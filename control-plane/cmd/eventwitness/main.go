@@ -47,6 +47,7 @@ import (
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
 )
 
 func main() {
@@ -62,14 +63,26 @@ func run() error {
 	if subjectType == "" || subjectID == "" {
 		return errors.New("EVENTWITNESS_SUBJECT_TYPE and EVENTWITNESS_SUBJECT_ID are required")
 	}
+	// SubscribeEvents requires an operator-granted Bearer API key
+	// (userauth.protectedStreamMethods, ADR-016's role model): the
+	// reference witness is exactly the kind of independently-run reader
+	// the credential exists for, so it must present one -- the mTLS
+	// client identity alone is no longer sufficient, by design (PR #203
+	// review fix B2). Same env-var credential shape workloadctl uses.
+	apiKey := os.Getenv("EVENTWITNESS_API_KEY")
+	if apiKey == "" {
+		return errors.New("EVENTWITNESS_API_KEY is required: SubscribeEvents rejects callers without an operator-granted Bearer API key")
+	}
 
-	client, closeConnection, err := connect(context.Background())
+	callCtx := metadata.AppendToOutgoingContext(context.Background(), "authorization", "Bearer "+apiKey)
+
+	client, closeConnection, err := connect(callCtx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = closeConnection() }()
 
-	stream, err := client.SubscribeEvents(context.Background(), &controlplanev1.SubscribeEventsRequest{
+	stream, err := client.SubscribeEvents(callCtx, &controlplanev1.SubscribeEventsRequest{
 		SubjectType: subjectType, SubjectId: []byte(subjectID), SinceSequence: 0,
 	})
 	if err != nil {

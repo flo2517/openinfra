@@ -111,30 +111,6 @@ var protectedStreamMethods = map[string]string{
 	"/openinfra.controlplane.v1.ControlPlaneService/SubscribeEvents": RoleOperatorReadOnly,
 }
 
-// roleSatisfies reports whether user's role meets a method's minimum.
-// Ranks are ordinal (tenant < operator_readonly < operator_admin); an
-// unrecognized role string on either side fails closed -- it must never
-// unlock a surface.
-func roleSatisfies(role, minimum string) bool {
-	if minimum == "" {
-		return true
-	}
-	rank := func(r string) int {
-		switch r {
-		case RoleTenant:
-			return 0
-		case RoleOperatorReadOnly:
-			return 1
-		case RoleOperatorAdmin:
-			return 2
-		default:
-			return -1
-		}
-	}
-	userRank, minRank := rank(role), rank(minimum)
-	return userRank >= 0 && minRank >= 0 && userRank >= minRank
-}
-
 // NewStreamInterceptor builds the streaming twin of NewUnaryInterceptor:
 // same correlation-ID assignment, same Bearer-key authentication, same
 // per-user rate limit (checked once per stream establishment -- a
@@ -167,7 +143,7 @@ func NewStreamInterceptor(repository Repository, limiter RateLimiter) grpc.Strea
 			return err
 		}
 
-		if !roleSatisfies(user.Role, minimumRole) {
+		if !RoleSatisfies(user.Role, minimumRole) {
 			slog.Warn("userauth: rejected stream from insufficient role", "method", info.FullMethod, "correlation_id", correlationID, "role", user.Role, "required_minimum", minimumRole)
 			return status.Error(codes.PermissionDenied, "this RPC requires an operator credential")
 		}
