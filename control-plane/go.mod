@@ -1,6 +1,6 @@
 module github.com/openinfra/network
 
-go 1.25.0
+go 1.26.12
 
 require (
 	github.com/ChainSafe/go-schnorrkel v1.1.0
