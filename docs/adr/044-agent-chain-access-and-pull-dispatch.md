@@ -1,0 +1,326 @@
+# ADR-044: Agent chain access and pull dispatch
+
+## Status
+
+Accepted (by the repository owner, explicitly, in-session on 2026-12-08 — *« OK for ADR-044 »* —
+after reviewing a full summary of this ADR's decisions and their reasoning). The Decision is accepted
+as written, which settles Open questions 1–3 in its direction: the embedded light client is the
+default and a full node is optional (§1); `MaxFinalityLag` starts at 20 blocks and is tuned at
+implementation (§5); Phase A ships before #229, with its residual named (§3). Open question 4 (the
+shape of Phase B failure reporting) is left to the implementation, as §2 already says. Nothing here
+is implemented by this document; issue #228 carries the implementation.
+
+This is the ADR that ADR-043 §5 names as the Stage 1 gate **"Agent chain access and pull
+dispatch"**, split out of ADR-012 §6's ADR-020 reservation. It lifts `AGENTS.md`'s "direct
+Agent-to-chain access" prohibition, and only for the scope defined below.
+
+**Numbering note.** `044` is the next number in submission order after ADR-043 (PR #227). This
+branch is stacked on PR #227's branch because it cites ADR-043 throughout; it should be merged after
+#227.
+
+## Context
+
+### Why this gate comes first
+
+ADR-043 (Accepted) fixes the end state: no Control Plane is required. Its §4 names one change as
+the pivot every other row depends on: **the Agent learns what to run from the chain, not from the
+Control Plane.** Until that holds, every other decentralization step leaves the Control Plane as
+the only channel through which a provider learns what work it has, so it stays the authority in
+practice whatever the runtime's origins say.
+
+ADR-038 §6 states the gap precisely. Once `schedule_workload` finalizes and names provider P, *"the
+Control Plane's orchestrator still relays a `DeployRequest` to P's Agent over the existing
+gRPC/mTLS channel"*, and *"a Control Plane that is compromised between reading the finalized
+decision and dispatching the `DeployRequest` can, in principle, dispatch to the wrong provider (or a
+right provider with a tampered `Image`/resource spec)"*. ADR-038 deliberately did not close this,
+because doing so needs Agent chain access, which it calls *"ADR-020's job, not this one."* This is
+that job.
+
+### What already exists and makes this smaller than it looks
+
+Read from source:
+
+- **The provider's chain account is the Agent's identity key.** The Agent holds an Ed25519
+  `SigningKey` (`provider-agent/crates/agent-core/src/identity.rs:3,21-22`), and the bridge
+  registers the provider on-chain under that 32-byte public key
+  (`control-plane/internal/blockchainbridge/registrar.go:98,387,393`: `EnsureActive(ctx, provider
+  [ed25519.PublicKeySize]byte)`). The Agent can already sign for its own provider account: no new key
+  and no new registration are needed.
+- **The lease already commits to the workload.** `pallet-lease`'s `Lease` stores `provider`,
+  `consumer`, `resource_hash: [u8; 32]`, `start`, `end`, `state`
+  (`blockchain/pallets/lease/src/lib.rs:63-70`). Both lease paths fill `resource_hash` with the same
+  value: the off-chain path via `canonicalResourceHash(item.Definition, item.Image)`
+  (`control-plane/internal/orchestrator/worker.go:281,308`), and the on-chain path because
+  `schedule_workload` passes its `workload_id_hash` (the same function, per ADR-038 §2) to
+  `LeaseCreator::create_lease` as `resource_hash` (slice 1b branch,
+  `blockchain/pallets/scheduling/src/lib.rs:613-619`). The function is
+  `sha256("openinfra-resource-v1\0" || definition || 0x00 || image)`, where `definition` is the
+  protobuf-encoded `WorkloadDefinition` (`worker.go:807-816`).
+- **The scheduling record names the provider.** `pallet-scheduling` stores
+  `ScheduledLeases: lease_id → SchedulingRecord { workload_id_hash, provider, cpu, ram, storage,
+  scheduled_at }` and emits `WorkloadScheduled { who, workload_id_hash, lease_id, provider,
+  total_bps }` (slice 1b, `:326-333,393-394,445-451`).
+- **Deployment confirmation is root-gated only because the Agent cannot sign.**
+  `confirm_deployed(origin, lease_id)` requires `T::SchedulingModeOrigin` (root), and its own doc
+  comment explains why: *"no chain-side deploy-confirmation signal exists today (the Agent never
+  talks to the chain), so the marker is a root-gated report"* (slice 1b, `:415-425,688-699`).
+- **The node already serves light clients.** The node wires GRANDPA warp-sync proofs
+  (`blockchain/node/src/service.rs:153,168`: `warp_proof::NetworkProvider`,
+  `WarpSyncConfig::WithProvider`), which is what an embedded light client needs to sync to a
+  finalized head without trusting the peer that serves it.
+- **The provider account exists on-chain.** Activation is bond-gated (ADR-036 §1), so an `Active`
+  provider's account holds a reserved balance and passes the runtime's nonce/existence checks for
+  signed extrinsics.
+
+### What the Agent receives today
+
+`DeployRequest` carries `workload_id`, `lease_id`, `image`, `limits`, `lease_end`, `runtime`, `vm`,
+`volumes` and `security_context` (`protocol/proto/openinfra/agent/v1/agent.proto:82-97`). It does **not** carry the encoded
+`WorkloadDefinition`, so even with chain access an Agent could not recompute `resource_hash` today.
+The Agent's `deploy` handler checks only ADR-028's disconnected-mode gate before handing the request
+to the executor (`provider-agent/crates/agent-api/src/lib.rs:435-470`).
+
+## Decision
+
+### 1. Chain source: an embedded light client, never a trusted RPC endpoint
+
+The Agent reads chain state through an **embedded light client** (smoldot-light, Rust, embeddable in
+the Agent's Tokio runtime) that warp-syncs with GRANDPA finality proofs from the configured boot
+peers and verifies every storage read against a finalized block's state root.
+
+Allowed chain sources, in order:
+
+1. **Embedded light client (default).** Configured with the chain spec and a boot-node list. The
+   boot-node list is a configuration trust anchor for *reachability only*: a malicious boot node can
+   withhold blocks, but cannot forge finality, because GRANDPA justifications are verified against
+   the authority set.
+2. **The operator's own full node**, over loopback or a local socket. The operator trusts its own
+   node; this adds no third party.
+
+**Not allowed: a remote RPC endpoint run by someone else**, including a Portal or the Control Plane.
+Trusting one would move the Control Plane's authority to whoever runs the endpoint, which is exactly
+what ADR-043 forbids. A remote RPC is not a supported configuration, in development or in release.
+
+**Runtime compatibility.** The Agent encodes calls and decodes storage from runtime metadata
+generated at build time. It reads the finalized runtime's `spec_version` and refuses to act
+(reporting degraded, never silently continuing) outside the runtime versions it was built for: the same exact-match
+rule the Control Plane's bridge already applies with `supportedSpecVersion`/`supportedTransactionVersion`
+(`control-plane/internal/blockchainbridge/networkvalidatorregistrar.go:243`). Issue #122's drift guard is extended to
+the Agent.
+
+### 2. What the Agent reads and what it writes
+
+**Reads (finalized state only, never best-block):**
+
+| Storage | Used for |
+|---|---|
+| `pallet-lease::Leases[lease_id]` | provider, consumer, `resource_hash`, `start`/`end`, `state` |
+| `pallet-scheduling::ScheduledLeases[lease_id]` | committed `cpu`/`ram`/`storage` for on-chain-scheduled leases |
+| `pallet-scheduling::DeployConfirmations[lease_id]` | whether a confirmation was already recorded |
+| `pallet-scheduling` `WorkloadScheduled` events (Phase B) | discovering new leases naming this provider |
+| `pallet-provider-registry` status of its own account | refusing new work when not `Active` |
+
+**Writes (extrinsics signed with the provider key, only for leases naming this provider):**
+
+| Call | Phase | Replaces |
+|---|---|---|
+| `confirm_deployed_by_provider(lease_id)` (new, `pallet-scheduling`) | A | the root-gated `confirm_deployed`, kept for one release |
+| a provider-signed failure report on an unconfirmed lease, releasing capacity (shape settled at implementation; may reuse `abandon_unstarted_lease`'s release path) | B | the Control Plane's `MarkFailed` → `abandon_unstarted_lease` path |
+
+`confirm_deployed_by_provider` is `ensure_signed` and requires `caller ==
+ScheduledLeases[lease_id].provider`. It writes the same `DeployConfirmations` marker and the same
+`DeployConfirmed` event, so every existing reader keeps working. It is idempotent: a second call for
+a confirmed lease is a no-op. The Agent's write set is bounded by the number of leases it holds, so
+the Agent is not a spam vector. Who pays for these extrinsics is #230's decision (§7).
+
+### 3. Phase A — verify before deploy (needs only this ADR)
+
+The Control Plane still pushes `DeployRequest`. The Agent stops trusting it: **a pushed request is
+executed only if it matches a finalized lease naming this Agent.**
+
+- **Protocol change.** `DeployRequest` gains one additive field: `bytes workload_definition`, the
+  exact encoded `WorkloadDefinition` bytes the Control Plane hashed. ADR-038 §6's planned
+  `scheduling_block_hash` field lands in the same change. Consumer analysis per `AGENTS.md`: the Go
+  orchestrator sets both, the Rust Agent reads both, `buf breaking` must pass (field additions only).
+- **Checks, in order, before the executor is called:**
+  1. `Leases[lease_id]` exists in finalized state, `provider` equals this Agent's account, the lease
+     is in a state that authorizes deployment, and the current finalized block is before `end`;
+  2. `sha256("openinfra-resource-v1\0" || workload_definition || 0x00 || image)` equals the lease's
+     `resource_hash`. This binds the **image and the full definition** (requirements, constraints,
+     profile, duration) to what the chain recorded;
+  3. the `limits` the Agent will enforce are no larger than the definition's requirements and, for
+     on-chain-scheduled leases, no larger than the `ScheduledLeases` committed capacity;
+  4. the lease has no recorded confirmation for a different deployment of this Agent (restart
+     safety: the Agent's local `sled` state maps `lease_id` to its container, ADR-028).
+- **Any failed check is an explicit refusal** (`FAILED_PRECONDITION` with the check that failed),
+  logged with `lease_id` and the check name and nothing secret. There is no silent fallback to
+  trusting the push.
+- **After `RUNNING` is confirmed locally**, the Agent submits `confirm_deployed_by_provider` itself.
+  It keeps reporting to the Control Plane as today; the chain marker no longer depends on the Control
+  Plane relaying it.
+
+**What Phase A closes:** ADR-038 §6's "dispatch to the wrong provider" and "tampered image/resource
+spec" cases, as far as the definition and image cover them. A compromised Control Plane can still
+withhold a push (liveness, not integrity) and can still tamper with `DeployRequest` fields that are
+**not** covered by the definition and image (`runtime`, `vm`, `volumes`, `security_context`). Those are
+covered once #229 lands a commitment to the full spec; this ADR names the gap and does not paper over
+it.
+
+### 4. Phase B — pull dispatch
+
+The Agent watches finalized `WorkloadScheduled` events (and, for the off-chain path, `Leases` entries)
+naming its own account and starts the deployment itself.
+
+- **The spec source becomes untrusted.** Because the lease commits to the definition and image, the
+  Agent may fetch the definition bytes and image reference from **any** source: the tenant directly,
+  a Portal, the Control Plane, or content-addressed storage. It verifies them with §3's check 2
+  before use. Who delivers the rest of the spec (`runtime`, `vm`, `volumes`, `security_context`, and any
+  secrets), and how it is encrypted to
+  the provider, is #229's decision. Phase B for workloads that need secrets starts when #229 lands.
+- **Push becomes optional.** A pushed `DeployRequest` and a pulled lease for the same `lease_id`
+  lead to one deployment: the executor is idempotent on `lease_id` (§6).
+- **Undeliverable specs fail closed.** If no spec arrives before ADR-038's `DeploymentTimeout`, the
+  lease is abandoned through the existing permissionless path and its capacity released. No Control
+  Plane has to notice.
+
+### 5. Readiness gate: amends ADR-028's disconnected mode
+
+ADR-028 §2 makes the Agent refuse new work when it has lost the Control Plane. Under this ADR, the
+condition that matters for new work is whether the Agent has a fresh, finalized view of the chain.
+
+- **Chain lag gate (new, both phases).** The Agent refuses new work while its finalized head is more
+  than `MaxFinalityLag` blocks behind what its peers announce, or older than a wall-clock bound
+  (proposed: 20 blocks, about 2 minutes at 6-second blocks; tuned at implementation). Same posture as
+  ADR-028: explicit refusal, never a silent timeout. `stop` stays exempt, as in ADR-028.
+- **Phase A** keeps ADR-028's Control Plane gate, since the push still comes from the Control Plane.
+- **Phase B** drops the Control Plane gate for the pull path: losing the Control Plane no longer
+  stops a provider from taking work, which is the point.
+
+### 6. Idempotency and restart
+
+- `lease_id` is the idempotency key across push, pull, and restart. The Agent's local state records
+  `lease_id → container` before the confirmation extrinsic is submitted.
+- On restart, the Agent re-reads finalized state for every lease in its local state, resumes
+  confirmations not yet recorded on-chain, and stops containers whose lease has reached `end` or a
+  terminal state.
+- The Agent acts only on **finalized** blocks, so a reorg cannot make it deploy on a lease that later
+  disappears.
+
+### 7. Fees, keys, and what stays out of this ADR
+
+- **Fees.** The runtime has no `pallet-transaction-payment` (ADR-032 §1), so the Agent's extrinsics
+  are feeless today. That is acceptable on the local testnet. **Pull dispatch must not be enabled on a
+  public network before #230 decides fees and anti-spam.** Phase A's single, provider-scoped
+  extrinsic per lease adds no meaningful spam surface.
+- **Key reuse.** The Agent's identity key now also signs extrinsics. Substrate extrinsic signing
+  payloads are SCALE-encoded and bound to the genesis hash and runtime version. The Agent's other
+  signed messages use `openinfra-…-v1\0` domain prefixes, so a signature for one cannot be replayed as
+  the other. Every new Agent-signed message must keep a domain prefix. Whether the chain account
+  should be split from the Agent identity key is ADR-041's open question; this ADR does not change it.
+- **Transport.** mTLS with the Control Plane CA (ADR-027) stays unchanged for the push path. Agent
+  peer authentication without a Control Plane CA belongs to ADR-020's mesh gate.
+
+### 8. Rollout and rollback (ADR-012 §7)
+
+The Agent gains a `chain_mode` setting: `off` (today's behaviour), `verify` (Phase A), `pull`
+(Phase B).
+
+- Release N: `verify` available, default `off`; the runtime gains `confirm_deployed_by_provider`
+  alongside the root-gated `confirm_deployed`.
+- Release N+1: default `verify`. The root-gated `confirm_deployed` stays for one more release.
+- `pull` is enabled per Agent once #229 delivers spec delivery for the workload classes it serves.
+- **Rollback** is a configuration change back to the previous mode; no runtime authority is
+  re-granted. The root-gated `confirm_deployed` is removed only after one full release in which no
+  Agent in `verify` or `pull` relied on it.
+
+## Threat model
+
+| Threat | Effect | Mitigation |
+|---|---|---|
+| Eclipse: the Agent sees only malicious peers | Withheld blocks; the Agent misses leases or lags | Finality verified, so no forged lease is accepted; several boot peers; the chain lag gate (§5) turns lag into an explicit refusal instead of acting on stale state |
+| Compromised Control Plane pushes a request for another provider's lease | Unauthorized work | Check 1 refuses (`provider` mismatch) |
+| Compromised Control Plane tampers with the image or definition | Wrong workload runs | Check 2 refuses (`resource_hash` mismatch) |
+| Compromised Control Plane tampers with `runtime`, `vm`, `volumes`, or `security_context` | Wrong configuration | **Not closed by this ADR**; closed by #229's full-spec commitment. Named residual |
+| Compromised Control Plane withholds pushes | Denial of service | Phase B (pull) removes the dependency; ADR-038 timeout releases capacity meanwhile |
+| Junk pushes to exhaust the Agent | Agent CPU / storage reads | Each refusal costs one finalized storage read; only an mTLS-authenticated Control Plane can push at all (ADR-027) |
+| Stolen provider key | Attacker signs confirmations for this provider's leases | Same key already impersonates the Agent today; confirmations are public and falsifiable; key rotation per ADR-041 |
+| Runtime upgrade changes storage layout | Agent misreads state | `spec_version` range check: refuse and report degraded |
+| Light client resource use on small providers | Memory / bandwidth | Warp sync, finalized-only reads; operators may use their own full node instead (§1) |
+
+## Tests required
+
+1. **Light client**: the Agent warp-syncs from the local testnet using only boot peers and reads a
+   finalized `Leases` entry. A peer serving an invalid justification is rejected.
+2. **Phase A refusals**, each with its own named error: lease absent; lease for another provider;
+   `resource_hash` mismatch (tampered image; tampered definition); limits above requirements or
+   committed capacity; lease past `end`; lease not yet finalized.
+3. **Phase A success**: a matching push deploys, and `confirm_deployed_by_provider` lands from the
+   Agent's own account; `DeployConfirmations` and `DeployConfirmed` match the root path's.
+4. **Runtime**: `confirm_deployed_by_provider` rejects a caller that is not the lease's provider,
+   rejects an unknown lease, and is idempotent; the root-gated path still works during transition.
+5. **Phase B**: with no Control Plane push, a finalized `WorkloadScheduled` for this provider leads
+   to one deployment from a spec fetched from an untrusted source; a mismatched spec is refused; push
+   plus pull for the same lease deploys exactly once.
+6. **Readiness**: the chain lag gate refuses new work when finality stalls and lifts when it resumes;
+   `stop` is never refused.
+7. **Restart**: an Agent killed between local `RUNNING` and the confirmation extrinsic resumes and
+   confirms exactly once.
+8. **Runtime upgrade**: a `spec_version` other than the one the Agent was built for makes the Agent refuse and report
+   degraded.
+9. **Wire compatibility**: `buf breaking` passes for the `DeployRequest` additions; an old Agent
+   ignores the new fields; a new Agent in `off` mode behaves exactly as today.
+
+These feed ADR-043's kill-test row K4.
+
+## Out of scope
+
+- Tenant identity, spec encryption, secrets delivery (#229).
+- Fees and anti-spam (#230). This ADR only constrains: no public-network pull before #230.
+- Validator-issued challenges and rewards (#231).
+- Peer-to-peer transport and WireGuard without the Control Plane (ADR-020's mesh gate).
+- Provider self-registration and activation from the Agent (ADR-041 §3's `activate()`; the Agent can
+  submit it once both ADRs are accepted, but this ADR does not design it).
+- Splitting the chain account from the Agent identity key (ADR-041's open question).
+
+## Consequences
+
+- `AGENTS.md`'s "The Provider Agent never talks directly to the blockchain" is lifted for the scope
+  of §2 at acceptance: finalized reads of the listed storage, and the listed provider-signed
+  extrinsics. Any other chain read or write by the Agent needs a further ADR.
+- `provider-agent` gains a chain client dependency (smoldot-light) and build-time metadata codegen.
+  This is a new framework in a frozen component, which this ADR is the record for.
+- `protocol/proto` gains two additive `DeployRequest` fields (`workload_definition`,
+  `scheduling_block_hash`).
+- `pallet-scheduling` gains `confirm_deployed_by_provider`; the root-gated `confirm_deployed` is
+  removed after the transition release. `SchedulingModeOrigin` then gates only the on-chain
+  scheduling kill switch.
+- ADR-028's disconnected mode is amended by §5.
+- ADR-038 §6's gap is closed for the image and definition in Phase A, and fully once #229 lands.
+- ADR-043's kill-test row K4 becomes testable once Phase B and #229 are in.
+
+## Open questions for the accepting reviewer
+
+1. **smoldot-light embedded vs. requiring each provider to run a full node.** This ADR makes the light
+   client the default and the full node optional. Should a full node be required instead (simpler
+   Agent, heavier providers)?
+2. **`MaxFinalityLag`**: is 20 blocks (about 2 minutes) the right bound before refusing new work?
+3. **Phase A before #229**: is it acceptable to ship verification that covers image and definition
+   but not `runtime`, `vm`, `volumes` and `security_context`, with that residual named, or should Phase A wait for
+   #229's full-spec commitment?
+4. **Failure reporting in Phase B**: a new provider-signed failure call, or reuse of the
+   permissionless `abandon_unstarted_lease` after timeout only?
+
+## Verification
+
+Read for this document: `docs/adr/043-control-plane-optional-end-state.md` (full),
+`docs/adr/038-on-chain-workload-orchestration.md` §2, §6, §7, threat model;
+`docs/adr/028-provider-agent-disconnected-mode.md` §1; `AGENTS.md`; `control-plane/internal/blockchainbridge/networkvalidatorregistrar.go:243`. Checked against source:
+`provider-agent/crates/agent-core/src/identity.rs:3,21-22`,
+`provider-agent/crates/agent-core/src/local_state.rs` (sled-backed `LocalState`),
+`provider-agent/crates/agent-api/src/lib.rs:435-470`,
+`control-plane/internal/blockchainbridge/registrar.go:98,387,393`,
+`control-plane/internal/orchestrator/worker.go:281,308,807-816`,
+`blockchain/pallets/lease/src/lib.rs:51-70,116-200`, `blockchain/node/src/service.rs:153,168`,
+`protocol/proto/openinfra/agent/v1/agent.proto:82-97`, and `blockchain/pallets/scheduling/src/lib.rs`
+on branch `feat/onchain-scheduling-slice-1b-pallet-scheduling` (`:95-106,326-333,385-434,438-470,
+526-699`). That branch is not merged; line numbers refer to its head at the time of writing.
