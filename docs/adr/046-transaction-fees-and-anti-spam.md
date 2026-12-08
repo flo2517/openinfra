@@ -2,9 +2,12 @@
 
 ## Status
 
-Proposed — held for the repository owner's explicit acceptance, per the convention established by
-ADR-016/018/025/026/027/028/029/030/031/033/034/035/038/039/043/044/045. Nothing here is implemented
-by this document; issue #230 carries the implementation once accepted.
+Accepted (by the repository owner, explicitly, in-session on 2026-12-08 — *« OK for ADR-046 »* —
+after reviewing a full summary of this ADR's decisions and their reasoning). The Decision is accepted
+as written, which settles all four Open questions in its direction: fees and tips are burned (§1);
+the duties listed in §2 are refunded on first success; `MaxPendingPerConsumer` starts at 16 (§4);
+redenomination is a prerequisite for a public network, designed in a separate change (§6). Nothing
+here is implemented by this document; issue #230 carries the implementation.
 
 This is the ADR that ADR-043 §5 names as the Stage 1 gate **"Transaction fees and anti-spam for a
 multi-signer chain"**. It supersedes ADR-032's feeless assumption (§1 of that ADR) and keeps its
