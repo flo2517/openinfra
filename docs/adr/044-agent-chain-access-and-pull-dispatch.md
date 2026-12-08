@@ -164,7 +164,8 @@ spec" cases, as far as the definition and image cover them. A compromised Contro
 withhold a push (liveness, not integrity) and can still tamper with `DeployRequest` fields that are
 **not** covered by the definition and image (`runtime`, `vm`, `volumes`, `security_context`). Those are
 covered once #229 lands a commitment to the full spec; this ADR names the gap and does not paper over
-it.
+it. *ADR-045 (accepted) closes it for tenant-signed workloads with the salted `openinfra-spec-v2`
+commitment; custodial v1 workloads keep the residual until that path is retired.*
 
 ### 4. Phase B — pull dispatch
 

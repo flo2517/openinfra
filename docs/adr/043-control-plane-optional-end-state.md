@@ -320,7 +320,9 @@ This ADR changes no code. The follow-up gate ADRs inherit these requirements:
 4. **Should Portals be allowed to offer opt-in custody** for tenants who do not want to manage keys,
    or should the protocol refuse custodial flows entirely?
 5. **Should spec delivery be tenant-to-Agent direct first**, or content-addressed storage first
-   (which pulls part of Stage 3's storage work forward)?
+   (which pulls part of Stage 3's storage work forward)? *Answered by ADR-045 §4 (accepted): neither;
+   untrusted mailboxes first, with direct delivery deferred to ADR-020 and content-addressed storage
+   added later as another locator type.*
 
 ## Verification
 
