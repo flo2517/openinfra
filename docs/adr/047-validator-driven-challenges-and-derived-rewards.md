@@ -9,9 +9,10 @@ as written, which settles all three Open questions in its direction: one round o
 Points for leases not scheduled on-chain (§4). Nothing here is implemented by this document; issue
 #231 carries the implementation, and #240 carries §1 ahead of the rest.
 
-**Amendment 1 (Proposed, 2026-12-08).** A gap in §4's eligibility rule, found while reviewing the
-#228 Phase A design, is closed by Amendment 1 below. It is held for the owner's explicit acceptance;
-until then §4 stands as written.
+**Amendment 1 (Accepted, 2026-12-08).** A gap in §4's eligibility rule, found while reviewing the
+#228 Phase A design, is closed by Amendment 1 below. The repository owner accepted it explicitly,
+in-session on 2026-12-08: *« OK for the amendment »*. Its effects are folded into §4, the threat
+model and the required tests.
 
 This is the ADR that ADR-043 §5 names as the Stage 1 gate **"Validator-driven challenges and derived
 rewards"** (kill-test row K6). ADR-043 preferred settling it as an amendment to ADR-041; ADR-041 is
@@ -119,16 +120,16 @@ input is read from finalized state instead of being passed in:
 | Input | Source |
 |---|---|
 | provider | `pallet-lease::Leases[lease_id].provider` |
-| eligibility | lease in a terminal state; a deploy confirmation exists (`DeployConfirmations`, ADR-044) |
+| eligibility | lease in a terminal state; a deploy confirmation exists (`DeployConfirmations`, ADR-044); **and Amendment 1's payment conditions hold**: a tenant-signed lease, an escrow paid by its consumer that settled in the provider's favour, and a closed dispute window |
 | resource units | `pallet-scheduling::ScheduledLeases[lease_id]` committed `cpu`/`ram`/`storage`, combined by a fixed integer formula defined at implementation |
-| duration | from the deploy-confirmation block to the block the lease became terminal (the lease records that block; a small storage addition) |
+| duration | from the deploy-confirmation block to the block the lease became terminal (the lease records that block; a small storage addition), clipped to the escrow's `last_period_end` (Amendment 1) |
 | reputation | `pallet-reputation`'s stored score for the provider at settlement |
 | availability | the provider's availability dimension score from validator rounds (bps converted to percent) |
 
 The existing arithmetic in `calculate_reward` (checked multiplication, integer division, the
 `ZeroReward` guard) is kept. Only where its inputs come from changes.
 
-**Scope.** Only leases scheduled on-chain (ADR-038) carry their resource commitment on-chain, so only
+**Scope.** Only leases scheduled on-chain (ADR-038) **by a tenant-signed `schedule_workload` (ADR-045; Amendment 1)** carry their resource commitment on-chain, so only
 they are settled this way. Leases created through the custodial bridge path have no on-chain resource
 record. They are not rewarded in Reward Points until they move to on-chain scheduling, which is
 consistent with ADR-043's direction. `RewardOrigin` is then removed.
@@ -151,7 +152,7 @@ path.
 1. **Round binding (§1).** Ships first, as a fix. Daemons read `RoundLength` from metadata.
 2. **Round seeds (§2).** Additive; committees change only for rounds that start after the upgrade.
 3. **Remove `issue_challenge` (§3).** No callers; storage migration clears its maps.
-4. **`settle_provider_reward` (§4)** ships alongside the root-gated `calculate_reward` for one release;
+4. **`settle_provider_reward` (§4)** ships with Amendment 1's payment conditions from day one, alongside the root-gated `calculate_reward` for one release;
    then `calculate_reward` and `RewardOrigin` are removed.
 
 **Rollback**: steps 1–2 revert by runtime upgrade with no state loss beyond `RoundSeed`; step 3 is not
@@ -166,7 +167,8 @@ reverted (no users); step 4's root path stays available for one release.
 | Block author biases `parent_hash` | Slightly steerable committees | Needs author–validator collusion; VRF or commit-reveal is the named follow-up |
 | Root sets challenge answers or reward inputs | Arbitrary pass/fail, arbitrary rewards | §3 and §4 remove both root paths |
 | Reward claimed twice | Double reward | `ProcessedLeases`, unchanged |
-| Reward for a lease never deployed | Unearned reward | Requires a deploy confirmation (ADR-044) and a terminal lease |
+| Reward for a lease never deployed | Unearned reward | The deploy confirmation is provider-signed, so it is not enough alone. Amendment 1 also requires payment by a separate tenant and a closed dispute window |
+| Self-dealing (provider acts as its own tenant) | Points bought with protocol and transaction fees | Named residual (Amendment 1). Cost vs. reward is tuned under ADR-029/030/#230; candidate fix: cap a lease's points by a multiple of the protocol fee it paid |
 | Quorum below `MinQuorum` | Scores freeze | Reported as degraded (§6), never silently replaced by a root path |
 
 ## Tests required
@@ -183,6 +185,15 @@ reverted (no users); step 4's root path stays available for one release.
    every input from storage, refuses a non-terminal or unconfirmed lease, and refuses a second call.
 7. A custodial lease without an on-chain resource record is refused with a specific error.
 8. Below `MinQuorum`, the degraded state is reported and no root path is used.
+9. (Amendment 1) Each of these is refused:
+   - a confirmed lease with no escrow;
+   - a `Refunded` escrow;
+   - settlement inside `DisputeWindow` (it succeeds after the window closes);
+   - a disputed escrow, until it is resolved, after which it settles according to the outcome;
+   - an escrow whose `payer` is not the consumer;
+   - a lease with a custodial consumer.
+
+   The rewarded duration is clipped to `last_period_end`.
 
 ## Out of scope
 
@@ -210,7 +221,7 @@ reverted (no users); step 4's root path stays available for one release.
 3. **No Reward Points for custodial leases** (§4): acceptable, as an incentive to move to on-chain
    scheduling?
 
-## Amendment 1 — provider rewards follow the tenant's payment (Proposed, 2026-12-08)
+## Amendment 1 — provider rewards follow the tenant's payment (Accepted, 2026-12-08)
 
 ### The gap
 
@@ -260,7 +271,7 @@ for a lease it paid for in full.
   disputed leases therefore wait on root adjudication until ADR-041 or ADR-023 replaces that origin.
   Undisputed leases, the normal case, need no root action.
 
-### Effect on the rest of this ADR, once accepted
+### Effect on the rest of this ADR (applied at acceptance)
 
 - **§4.** The eligibility row reads "lease terminal, deploy confirmation exists, and Amendment 1's
   payment conditions hold". The scope paragraph narrows from "scheduled on-chain" to "scheduled
