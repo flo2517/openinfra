@@ -3,6 +3,11 @@
 **Status:** Phase-1 design document, for review by the main thread / repository owner. **No
 implementation in this document's scope.** Branch: `feat/streaming-payments-design`.
 
+**Revision 2 (PR #254 owner review):** aligned with ADR-043…049. §2.5 maps the owner's six review
+items to the sections carrying them; substance lands in §2.3 (criterion-1 residual), §3.3
+(postscript), §3.6 (dispute origin), new §3.11-§3.13 (CP-kill end state, fees, reward
+eligibility), §4 (funding signer), §6 (Q1/Q4).
+
 **Scope note.** The on-chain half of #51 already landed via #183 (merged; see the issue comment by
 the repository owner): `pallet-escrow` gained `stream_settle`, `cumulative_charged`,
 `EscrowState::Degraded`, and 121/121 pallet tests pass. What remains open on #51 is exactly what
@@ -149,7 +154,9 @@ All in `blockchain/pallets/escrow/src/lib.rs` unless noted:
    is never called.
 4. **No funding flow** — `fund_escrow` is never called; no tenant-held on-chain key path exists
    yet (`walletlogin` is session auth, `control-plane/internal/walletlogin/`; ADR-029 §3 named
-   real extrinsic signing as required, non-optional work).
+   real extrinsic signing as required, non-optional work). ADR-045 §1 (Accepted since this
+   document was written) settles the signer: the tenant's own key becomes the lease's `consumer`
+   and the natural escrow `payer` — §6 Q1.
 5. **No degradation response** — nothing consumes `EscrowDegraded`/`EscrowStreamed`; the
    orchestrator cannot stop an under-funded tenant's workload.
 6. **No relay idempotency/reorg handling** — no outbox, no finality-confirmed settlement state.
@@ -191,7 +198,7 @@ dispute-re-arming findings, documented at `lib.rs:26-68`).
 
 | # | Acceptance criterion | A (on-chain, chosen) | B (off-chain accrual) | C (hybrid, single settle) |
 |---|---|---|---|---|
-| 1 | Accrual derives from attributable, verifiable measured usage — never provider self-reporting alone | Every tranche is verified on-chain at payment time against the provider's registered key (`verify_and_charge`, `lib.rs:1726-1764`); the CP relays bytes the provider signed, it cannot assert an amount | Evidence is signed, but the *accrued payable* is a Postgres number; the chain only verifies at terminal settlement, so between settlements the provider is paid (or not) on the CP's word — the counterparty risk #51 exists to remove | Verified once, at the end; interim accrual trust story is B's, with worse cash flow for the provider |
+| 1 | Accrual derives from attributable, verifiable measured usage — never provider self-reporting alone | **Met as to attribution; the correctness residual is stated, not claimed away (owner review, PR #254).** Every tranche is verified on-chain at payment time against the provider's registered key (`verify_and_charge`): the Ed25519 check proves *attribution* — these counters are the provider's own signed report — and the CP relays bytes the provider signed, it cannot assert an amount. It does **not** prove *correctness*: the usage figures remain provider self-reporting, which is ADR-029's accepted evidence model, with the tenant's once-only dispute (§3.6) as the only in-design backstop. **Named follow-up (out of this document's scope):** cross-check metered usage against independent validator round evidence (ADR-047's challenge/proof data; ADR-043 §3's own "Metering" row already anticipates "Agent-signed, validator-checked"), so correctness becomes verifiable too | Evidence is signed, but the *accrued payable* is a Postgres number; the chain only verifies at terminal settlement, so between settlements the provider is paid (or not) on the CP's word — the counterparty risk #51 exists to remove | Verified once, at the end; interim accrual trust story is B's, with worse cash flow for the provider |
 | 2 | Integer, checked arithmetic consistent with `pallet-rewards`; no floats in the runtime path | `compute_charge` is `checked_*` u64, erroring on overflow (`lib.rs:1775-1804`), the same convention as `pallet-rewards` (`blockchain/pallets/rewards/src/lib.rs:126-136`, `ArithmeticOverflow` at `:86`) | Monetary arithmetic migrates into Go/Postgres bigint; a bug there is not constrained by consensus and not covered by the pallet's tested arithmetic | Same as A, plus a micro-units layer: extra precision machinery that no criterion asks for, since per-period charges are already exact integers |
 | 3 | Accrual bounded per block; does not grow unbounded with lease count | No `on_initialize` hook; one `stream_settle` = O(1), independent of escrow count (`lib.rs:208-213`); the CP relay queue bounds *submission* rate (§3.10) | Chain work is zero, but the criterion is about the payment system: unbounded aggregation queries over `invoice_lines` grow with lease count, and "bounded" becomes a Postgres tuning question instead of a structural property | Same as A |
 | 4 | Ends/disputes/early-terminates → settles exactly once; no double payment, no lost accrual | Structural: `sequence` monotonicity + `last_period_end` overlap + `Funded`-only state machine make replay impossible on-chain (tests `tests.rs:2402-2445`, `:2745`); over-cap periods cap-and-degrade instead of discarding verified usage (`lib.rs:138-156`) — no lost accrual | Exactly-once becomes a CP-only problem: the chain cannot dedupe what it never saw, so a CP bug (double submit, missed submit) is a double payment or lost accrual with no on-chain backstop | Single settle is a single point of failure: any period whose evidence is dropped at the end is lost accrual; disputes at the end freeze everything |
@@ -215,6 +222,22 @@ criterion's real demand — per-block work bounded and independent of lease coun
 4. **Submission-rate bound off-chain.** The CP relay worker is a bounded worker pool (§3.10) — the
    only component that can *create* per-block settlement load, and it is bounded by construction.
 
+### 2.5 Alignment with ADR-043…049 (owner review, PR #254)
+
+The design above predates the decentralization ADRs merged into `main` on 2026-12-08; this
+subsection maps the owner's six review items to where each lands. Nothing below changes the
+Option-A decision or the on-chain shape — all six are alignment of the *surrounding system* with
+the accepted end-state architecture.
+
+| # | Review item | Decision recorded here | Lands in |
+|---|---|---|---|
+| 1 | CP-kill end state (ADR-043, ADR-044) | `stream_settle` is permissionless, so the stated end state is the **Agent relaying its own signed evidence** via its `agent-chain` access (ADR-044 §1/§2/§4); the CP collector/relay of slices 1-2 is a **transitional** relayer, not a required one. One K-row added to the CP-kill story. | §3.11 |
+| 2 | Funding signer (ADR-045) | `fund_escrow` is **tenant-signed** — the ADR-045 §1 tenant key (the tenant's own Ed25519/Sr25519 account, also the lease's `consumer`); the CP never signs for the tenant and never relays a modified extrinsic. Splitting funding into its own issue (option b) stays acceptable. | §3.1 funding line, §3.8, §4 Slice 3, §5 J4, §6 Q1 |
+| 3 | Who pays the fee (ADR-046) | Provider pays when the Agent relays; the CP pays while it relays (transitionally). These calls are **not** ADR-046 §2 "mandatory" duties — no refund; the signer bears the fee. Reasoning in full. | §3.12 |
+| 4 | Reward eligibility (ADR-047 Amendment 1) | The streaming relay **feeds reward eligibility** (escrow actually paid, no unresolved dispute, `DisputeWindow` elapsed, duration clipped to `last_period_end`); a stalled relay (J9's `failed_terminal`) costs the provider the rewards of the unsettled tail. | §3.13 (with §3.5's stalled-evidence path and §5 J9) |
+| 5 | Dispute origin (ADR-049) | `resolve_dispute`: **root today, validator governance after ADR-049 Stage B** — the intended resolution flow is governance, not operator action. | §3.6, §6 Q4 |
+| 6 | Criterion 1 wording | The on-chain Ed25519 check proves **attribution, not correctness**; §2.3 row 1 no longer claims the criterion fully met, states the residual, and names the follow-up (cross-check against ADR-047 validator round evidence). Wording only — no design change. | §2.3 row 1, §7 row 1 |
+
 ---
 
 ## 3. Detailed design
@@ -228,7 +251,8 @@ criterion's real demand — per-block work bounded and independent of lease coun
  [funding — Slice 3 / open Q1]
  tenant wallet key ── signs raw fund_escrow(lease_id, provider,
                       max_charge, price, schema) ──▶ relayed UNMODIFIED ────▶ fund_escrow: reserves
-   (CP transports bytes; never sees or holds the key — ADR-029 §3)            max_charge from payer
+   (ADR-045 §1 tenant key; CP transports bytes, never signs for                  max_charge from payer
+    the tenant, never sees or holds the key — ADR-029 §3, ADR-045 §1)
 
  [streaming loop — Slice 1+2]
  GetUsageSummary (signed,          Collector (Slice 2): hourly pull per
@@ -339,6 +363,18 @@ outbox's `evidence_id` is the off-chain handle; `(lease_id, sequence)` joins the
 The proto delegates this conversion to the relay path (§1.3); here is the design that discharges
 it.
 
+> **Postscript (revision 2, PR #254 review).** Two merged changes supersede most of this section
+> as *specification*: #234/#248 moved `pallet-escrow`'s on-chain `MeteringSummary` to carry the
+> Agent's signed Unix-second period endpoints and `workload_id` verbatim — the signed bytes and
+> the on-chain-verified bytes are now the same bytes (`METERING_SIGNING_DOMAIN`,
+> `blockchain/pallets/escrow/src/lib.rs:242`; the period bound is compared in raw seconds) — so
+> the **signed payload needs no conversion at all**; and slice 1 (#235) shipped the relay. The
+> mapping below therefore survives only as CP-side bookkeeping for settlement records and
+> pre-submission sanity bounds (`control-plane/internal/blockchainbridge/escrow.go`), whose slot
+> derivation also corrected this section's 6 s assumption against the real dev-chain block time.
+> Read the rest as design history, not instruction; §3.11's Agent-relays-itself end state makes
+> the CP-side conversion moot in any case.
+
 - **Mapping.** The CP reads a finalized header (block `N0`, timestamp `T0`) and maps
   `block(ts) = N0 + floor((ts - T0) / slot)`, with `slot = 6s` — the chain's Aura slot time (the
   runtime's own comments consistently size windows in "~1 day at 6s blocks", e.g.
@@ -441,8 +477,13 @@ never reads lease state, so terminal settlement does **not** need to wait for
   `metering_evidence`/`invoice_lines`), the relay worker holds those rows `queued` (it must not
   spam doomed submissions: on `EscrowNotFunded` for a *disputed* escrow the row stays `queued`
   with a backoff, not `failed_terminal`), and the CP surfaces the dispute to operators.
-- **Resolution:** `resolve_dispute` is `EnsureRoot`-gated (the sole sudo surface in the pallet,
-  ADR-029 §4.5) — **not automated by the CP**. Streaming-aware arithmetic is shipped:
+- **Resolution:** `resolve_dispute` is `EnsureRoot`-gated **today** (the sole sudo surface in the
+  pallet, ADR-029 §4.5), and ADR-049 migrates `DisputeOrigin` to validator governance in its
+  **Stage B** — the adjudication-origin migration
+  (`docs/adr/049-decentralized-identity-governance-validators.md:276`, `:478-484`) that also
+  closes ADR-047 Amendment 1's named residual. So: **root today, validator governance after
+  ADR-049 Stage B**; either way it is not automated by the CP, and the intended resolution flow is
+  governance adjudication, not operator action (Q4). Streaming-aware arithmetic is shipped:
   `PayProvider` may not go below `cumulative_charged` (`PayoutBelowAlreadyStreamed`) and only ever
   moves the still-reserved remainder; `RefundPayer` returns only the remainder plus the bounded
   reliability penalty. The CP's job post-resolution: read the terminal `DisputeResolved` event
@@ -516,7 +557,8 @@ Two halves — the on-chain signal (shipped) and the CP response (this design):
   `lib.rs:957-960`); the funding UX (Slice 3/Q1) should surface `max_charge` as an explicit
   tenant-chosen ceiling with a suggested value derived from the price schedule × expected
   duration, so "under-funded" is a visible tenant decision at funding time, not a surprise at
-  runtime.
+  runtime. The signer of that funding call is settled by ADR-045 §1: the tenant's own key —
+  never a CP-held one (§4 Slice 3, §6 Q1).
 
 ### 3.9 Finality and reorg
 
@@ -557,6 +599,116 @@ Two halves — the on-chain signal (shipped) and the CP response (this design):
 | Protocol fee | default 100 bps, hard cap 2,000 bps, split per streamed period | `lib.rs:677-690`, `runtime/src/lib.rs:250`; treasury must be set or fee 0 (prereq, §1.6.7) |
 | Sequence space | u64 per escrow; outbox `UNIQUE(lease_id, sequence)` | `lib.rs:597-599`, §3.2 |
 | Relay retry policy | bounded attempts per row before `failed_terminal` classification; tip-bump retries inherited from `submitSigned` (≤ 3 bumps, tip ≤ 100) | `registrar.go:75-93` |
+
+### 3.11 CP-kill end state: the Agent relays its own settlement evidence (ADR-043/044)
+
+`stream_settle` and `complete_and_payout` are permissionless (`ensure_signed`; any relayer
+holding the Agent's signed evidence may submit — ADR-029 §4.2/§9's design, which §2.2 ratified).
+The stated end state under ADR-043 is therefore:
+
+- **The Agent relays its own signed evidence** through its `agent-chain` access: the embedded
+  light client reading finalized state only (ADR-044 §1 — never a third-party RPC), submitting
+  provider-signed extrinsics bounded to the leases naming this provider (ADR-044 §2's write-set
+  discipline), in the Phase B posture where the Control Plane is not on any required path
+  (ADR-044 §4). The Agent's identity key already signs extrinsics (ADR-044 §7's key reuse;
+  Ed25519, per ADR-048's curve rule), and the evidence signature is the Agent's own — relaying one's
+  own signed report is not a new trust and grants no new authority. `complete_and_payout`'s
+  terminal step is in the same class: the Agent can submit the final period itself.
+- **The CP collector and relay of slices 1-2 (§3.1-§3.5) are a transitional relayer, not a
+  required one.** They exist because the Agent has no chain access yet; their removal is a
+  configuration change, not a migration. Everything they do — conversion bookkeeping (§3.3),
+  outbox dedupe (§3.4), finality gating (§3.9) — has a chain-side equivalent that works without
+  them, because the exactly-once and Degraded properties are on-chain properties (§2.2), not CP
+  properties.
+- **Degradation response honesty:** with the CP down there is no CP to stop an under-funded
+  tenant's workload (§3.8). In the end state that response belongs to the parties: the tenant
+  stops its own workload with its own key (ADR-045 §5; ADR-043 K5), and the Agent can act on the
+  same on-chain `EscrowDegraded` signal. The CP's stop is a convenience layered on an on-chain
+  fact, never the only path to it.
+
+The CP-kill story gains one row, in ADR-043 §2's K-row style (extending its K7 and §3's
+"Metering — Agent-signed, validator-checked ... settled by escrow" row):
+
+| # | Flow | Passes when |
+|---|---|---|
+| K7 (streaming extension) | Streaming payments | With the Control Plane down, the Agent relays its own signed metering evidence through `agent-chain` and the escrow settles period by period; the tenant funds, disputes, and stops with its own wallet (ADR-045 §1). Accrual, exactly-once, fee-bearing submission (§3.12), and Degraded behavior are unchanged — they are chain properties |
+
+### 3.12 Who pays the settlement fees (ADR-046)
+
+Once ADR-046 §1's `ChargeTransactionPayment` lands (replacing `ChargeTip`, fees burned), every
+`stream_settle` and `complete_and_payout` costs its signer a fee (base + length + weight). Who
+bears it, per ADR-046 §5's rule — *"Relayer of a signed extrinsic: nothing — the signer pays"*:
+
+- **End state (Agent relays, §3.11): the provider pays.** The Agent signs with the provider key
+  (ADR-044 §7), so the provider is the signer and the fee is its cost of getting paid —
+  economically coherent, since the provider is the beneficiary of every settled period. ADR-046
+  §2's operational-float rule applies: the provider keeps a small free balance next to its bond
+  and reports degraded when it falls below the threshold, never failing silently.
+- **Transitional period (CP relays, slices 1-2): the Control Plane pays** — ADR-046 §5's bridge
+  row: *"fees for every call it relays, like any signer"*, with nothing free. Its account must be
+  funded (as it already is at genesis on the local testnet), and this is exactly the "custodial
+  path's cost made visible" ADR-046 intended.
+- **Tenant funding is untouched by this:** `fund_escrow`'s fee is the tenant's as signer, on top
+  of the `max_charge` it reserves (ADR-046 §5's tenant row).
+
+**Mandatory? No — and the reasoning matters.** ADR-046 §2's refund rule covers *duties*:
+extrinsics *"the protocol needs a specific party to submit"*, where *"charging an honest party for
+doing its job would push it to skip the job"* — charged up front, refunded on success
+(`Pays::No` post-dispatch). Its table enumerates them: `confirm_deployed_by_provider`, the Phase
+B failure report, `submit_response`, `submit_heartbeat`, `submit_proof`/`submit_score`. Every
+entry is a call *some specific party is obligated to make* for the protocol to function.
+`stream_settle`/`complete_and_payout` are not that class and should not join it:
+
+1. They are **relays of provider-signed evidence, not transactions the protocol obligates anyone
+   to submit.** The protocol functions without any particular signer: the chain accepts the
+   evidence from whoever holds it, and the beneficiary (the provider) has a direct economic
+   incentive to submit its own — the duty rationale ("honest party would skip the job") does not
+   exist, because the party whose job it is gets paid for doing it.
+2. They are not tenant-mandatory either: the tenant's only payment obligations are funding the
+   escrow and its dispute rights, both already covered without refunding anyone else's relays.
+3. **No-refund is the correct anti-spam posture here.** ADR-046 §2's principle — *"A duty that
+   fails, or repeats one already recorded, keeps its fee. Spam therefore costs money"* —
+   generalizes without any duty classification: a replayed, overlapping, or otherwise rejected
+   settlement attempt keeps its fee, so spamming settlement submissions costs the spammer money
+   exactly as duties do, while honest successful relays are self-funded by their beneficiary.
+
+Recorded decision: **not mandatory, no refund, the signer bears the fee.** Should the owner later
+conclude settlement liveness *is* a protocol duty (e.g. to guarantee settlement when both provider
+and CP are unavailable), the change is additive and pallet-free: add the calls to ADR-046 §2's
+table with "refunded when it records a new period" — the refund is a `Pays::No` post-dispatch
+decision, not an escrow change.
+
+### 3.13 The streaming relay feeds reward eligibility (ADR-047 Amendment 1)
+
+Provider rewards are no longer independent of payments. ADR-047 Amendment 1 (Accepted
+2026-12-08) conditions a provider's reward on the escrow having been **actually paid by the
+tenant**: a tenant-signed lease; an escrow whose `payer` is the lease's `consumer`; settled in the
+provider's favour — `Completed`, **or `Degraded` for a streaming escrow**, never `Refunded`; the
+dispute window closed (`now > settled_at + DisputeWindow`); any dispute resolved in the
+provider's favour; and `cumulative_charged` non-zero, with the rewarded duration **clipped to
+`last_period_end`** (`docs/adr/047-validator-driven-challenges-and-derived-rewards.md:123-125`,
+`:244-252`). Consequences for this design, recorded as dependencies:
+
+- **The streaming relay is what feeds reward eligibility.** Every accepted `stream_settle`
+  advances exactly the fields Amendment 1 reads — `cumulative_charged` and `last_period_end`. A
+  lease whose streaming never happens earns rewards for nothing beyond whatever terminal
+  settlement occurred; the relay is not just a payment path, it is the rewards input path.
+- **A stalled relay costs the provider rewards.** J9's `failed_terminal` path (final evidence
+  never arrives, §3.5) leaves the escrow's tail unsettled: `last_period_end` stops short,
+  `cumulative_charged` stays below what was actually delivered, and the reward duration clips to
+  the last settled period. The same stall that costs the provider its payout costs it the
+  rewards of the unsettled tail — one honest consequence, not two bugs: the provider's incentive
+  is to keep evidence flowing and its fee float funded (§3.12). The refund-window fallback still
+  protects the *payer* in that scenario; it does not recover the provider's reward.
+- **Degraded counts as paid.** A streaming escrow ending `Degraded` satisfies Amendment 1's
+  "settled in the provider's favour" (`:245`) — the cap does not zero reward eligibility for the
+  settled portion. This matters for §3.8's under-funded case: the tenant's exhaustion costs the
+  provider future periods, not the reward for periods already verifiably delivered.
+- **Disputed leases wait on governance.** A disputed escrow blocks reward settlement until
+  resolution (`:247`), and the resolution origin migrates to validator governance with ADR-049
+  Stage B (§3.6) — reward timing for disputed leases now depends on governance latency. Named
+  here so neither this design nor ADR-047 hides it; ADR-049 §2 is the ADR that closes Amendment 1's
+  own named residual on this point.
 
 ---
 
@@ -638,11 +790,14 @@ summaries; the proto already carries everything the relay needs).
 ### Slice 3 — Funding flow, dev-chain operations, full e2e
 
 **Files / scope (contingent on Q1's answer — see §6):**
-- Funding flow: tenant-signed raw `fund_escrow` extrinsic, constructed and signed client-side
-  (the wallet key `walletlogin` already issues), relayed **unmodified** by a thin CP endpoint —
-  the CP never sees or holds the tenant key (ADR-029 §3's hard requirement). If the main thread
-  prefers, this splits into its own issue (as #21 originally named it) and Slice 3 ships without
-  it, with Slices 1-2 tested against escrows funded by a test payer key.
+- Funding flow: tenant-signed raw `fund_escrow` extrinsic using the **ADR-045 tenant key** — the
+  tenant's own Ed25519/Sr25519 account, which ADR-045 §1 makes the lease's `consumer` and the
+  natural escrow `payer` (Ed25519/sr25519 per ADR-048's curve rule) — constructed and signed
+  client-side and relayed **unmodified** at most. The CP never signs for the tenant, never sees or
+  holds the key, and never relays a modified extrinsic (ADR-029 §3 and ADR-045 §1's hard
+  requirements; owner review, PR #254). Splitting funding into its own issue (option b) remains
+  acceptable for review size; **whichever slice ships it uses the ADR-045 tenant key, never a
+  CP-held one.** Slices 1-2 can meanwhile be tested against escrows funded by a test payer key.
 - Dev-chain bootstrap (`deployments/`): set `TreasuryAccount` or `FeeBasisPoints = 0` (prerequisite
   §1.6.7 — without one of these, every settlement fails closed), fund the test payer, document
   the streaming scenario in the local testnet scripts.
@@ -675,8 +830,9 @@ file, named here as the integration point only); `blockchain/pallets/**` (ratifi
   (SHA-256 domain-separated off-chain; blake2_256 SCALE on-chain) stay domain-specific; the shared
   monotonic pair is the join key (§3.2).
 - **J4 — The CP never custodies funds and never gains settlement authority.** Funding is
-  payer-signed and relayed unmodified; settling is permissionless; the CP's relay is one of many
-  possible relayers. This preserves ADR-029 §3/§9's custody model end-to-end.
+  payer-signed (the ADR-045 §1 tenant key) and relayed unmodified; settling is permissionless;
+  the CP's relay is one of many possible relayers — a transitional one, per §3.11's ADR-043 end
+  state. This preserves ADR-029 §3/§9's custody model end-to-end.
 - **J5 — No collector exclusivity machinery.** Collection idempotence is already structural
   (sequence dedupe + outbox unique key), so the collector needs no claim/leader-election layer;
   worst case is duplicate RPC load, fixed later by staggering if it ever matters.
@@ -695,24 +851,30 @@ file, named here as the integration point only); `blockchain/pallets/**` (ratifi
 
 ## 6. Open questions for the main thread / owner
 
-- **Q1 — Funding flow scope.** `fund_escrow` needs a tenant-held key signing a real extrinsic;
-  `walletlogin` today is session auth (sr25519/ed25519 challenge-response,
-  `control-plane/internal/walletlogin/`), and the runtime's `frame_system` derives from
-  `SolochainDefaultConfig` (`runtime/src/lib.rs:284-290`) — the exact signature-type wiring for a
-  wallet key to *be* an extrinsic signer must be re-verified at implementation time. Options:
+- **Q1 — Funding flow scope (partly settled by the owner review, PR #254).** The *signer*
+  question is answered: under ADR-045 §1 the tenant signs and becomes the lease's `consumer`, and
+  the same account is the natural escrow `payer` — so `fund_escrow` is **tenant-signed** (the
+  tenant's own Ed25519/Sr25519 key per ADR-045 §1/ADR-048), the CP never signs for the tenant,
+  and the CP never relays a modified extrinsic. `walletlogin`'s existing session-auth keys are
+  not the funding path; ADR-045's tenant key is. What remains open is only *scope/transport*:
   (a) Slice 3 builds client-side raw-extrinsic signing + unmodified relay now; (b) split funding
   into its own issue (as ADR-029 §"Consequences" originally named it) and ship Slices 1-2 against
-  test-funded escrows. Recommendation: (b) for review size, (a) if the owner wants #51 closed
-  end-to-end in one milestone. **This is the largest scope decision in the document.**
+  test-funded escrows — the owner confirmed (b) remains acceptable for review size. Recommendation
+  unchanged: (b), with (a) if the owner wants #51 closed end-to-end in one milestone. Whichever
+  ships uses the ADR-045 tenant key, never a CP-held one. The runtime's `frame_system` derives
+  from `SolochainDefaultConfig` (`runtime/src/lib.rs:284-290`); the exact signature-type wiring
+  for a wallet key to *be* an extrinsic signer is re-verified at implementation time.
 - **Q2 — `max_charge` sizing UX.** Who proposes it (dashboard estimate from price × expected
   duration? tenant-entered?), and does the CP refuse to start a workload whose escrow is below a
   computed minimum for the lease duration? The criterion only requires explicit degradation at
   the cap; a funding-time minimum is a product choice layered on top.
 - **Q3 — Pre-emptive spend warning.** Warn at 80% of `max_charge` (J: optional §3.8), or keep the
   only signal the hard on-chain `Degraded`? Product decision; no architectural impact either way.
-- **Q4 — Dispute ergonomics.** Mid-stream disputes hold settlement rows `queued` with backoff
-  (§3.6). Is operator action (via the existing sudo/governance path) the intended resolution
-  flow for v3.0, or does the milestone expect a dashboard-driven dispute workflow on top?
+- **Q4 — Dispute ergonomics (partly settled by the owner review, PR #254).** Mid-stream disputes
+  hold settlement rows `queued` with backoff (§3.6). The intended resolution flow is **governance,
+  not operator action**: `DisputeOrigin` is root-gated today and migrates to validator governance
+  under ADR-049 Stage B (§3.6). What remains open is only whether a dashboard-driven dispute
+  *workflow* (filing, tracking, notification) sits on top of that governance path for v3.0.
 - **Q5 — Degraded-lease restart.** After `PAYMENT_FUNDS_EXHAUSTED` stops a workload, may the
   tenant top up and restart? On-chain that means a *new* escrow (new lease) — the old escrow is
   terminal. Confirm the intended UX (new lease = new escrow, cumulative history visible in the
@@ -728,7 +890,7 @@ file, named here as the integration point only); `blockchain/pallets/**` (ratifi
 
 | # | Acceptance criterion (issue #51) | Where this design satisfies it |
 |---|---|---|
-| 1 | Payment accrual derives from metered usage that is itself attributable and verifiable, never from provider self-reporting alone | §1.3 (shipped signed-evidence pipeline), §1.4 (on-chain Ed25519 verification per tranche, `verify_and_charge`), §2.3 row 1, §3.1 (relay carries, never asserts), §3.3 (signature is the security; conversion is bookkeeping) |
+| 1 | Payment accrual derives from metered usage that is itself attributable and verifiable, never from provider self-reporting alone | Satisfied as to **attribution**, with the correctness residual stated honestly per the owner review (PR #254): §1.3 (shipped signed-evidence pipeline), §1.4 (on-chain Ed25519 verification per tranche — proves the provider signed these counters, not that the counters are true), §2.3 row 1 (the residual + the named ADR-047 cross-check follow-up), §3.1 (relay carries, never asserts), §3.6 (the tenant's once-only dispute is the in-design backstop) |
 | 2 | All reward and settlement arithmetic integer and checked, consistent with `pallet-rewards`; no floats in the runtime path | §1.4 (`compute_charge` checked u64; fee split checked), §2.3 row 2 (pallet-rewards convention cited), §3.2 (outbox amounts are bigint audit copies; the chain computes its own), §3.10 (all bounds integer) |
 | 3 | Accrual bounded per block; does not grow with lease count in an unbounded way | §2.4 (no block hook; O(1) per extrinsic; per-(lease,period) idempotence; bounded relay pool), §3.8 (CP point-reads bounded by the CP's own lease set), §3.10 (chiffrées) |
 | 4 | A lease that ends, is disputed, or is terminated early settles exactly once — no double payment, no lost accrual | §3.4 (three independent dedupe layers; replay cases a/b; no-lost-accrual paths), §3.5 (terminal step idempotent, `EscrowNotFunded`=success), §3.6 (dispute: held rows, resolution arithmetic shipped), §3.9 (reorg resubmit → exactly-once) |
@@ -759,3 +921,18 @@ period bound, metering cursor); `protocol/proto/openinfra/shared/v1/shared.proto
 + the delegated BlockNumber conversion); `deployments/docker-compose.yml:141-143` (Aura/GRANDPA);
 `ROADMAP.md` (#51's gate row). Grep confirmed: no Go file calls any escrow extrinsic today;
 `walletlogin` is session-auth only.
+
+**Revision 2 (PR #254 owner review), re-read on the updated branch (which has `main` merged):**
+`docs/adr/043-control-plane-optional-end-state.md` (§2 K-row table `:128-146`, §3 destination
+table `:148-168`); `docs/adr/044-agent-chain-access-and-pull-dispatch.md` (§1 `:99`, §2 `:125`,
+§4 `:184`, §7 `:224`); `docs/adr/045-tenant-identity-and-spec-delivery.md` (§1 `:63-81`, `:251`);
+`docs/adr/046-transaction-fees-and-anti-spam.md` (§1 `:66`, §2 `:85`, §5 `:127`);
+`docs/adr/047-validator-driven-challenges-and-derived-rewards.md` (Amendment 1 `:12`, §4
+eligibility/duration `:123-125`, payment conditions `:244-252`); `docs/adr/048-no-nist-p256.md`;
+`docs/adr/049-decentralized-identity-governance-validators.md` (§2 origin map `:276`, §8 Stage B
+`:478-484`). Also re-verified against current code: `blockchain/pallets/escrow/src/lib.rs`
+post-#234/#248 (`METERING_SIGNING_DOMAIN` `:242`, `verify_and_charge` `:1869` — period bounds now
+compared in raw Unix seconds) and the shipped slice-1 relay
+(`control-plane/internal/blockchainbridge/{escrow,scale}.go`, #235), which supersedes parts of
+§3.3 — see that section's postscript. The paragraph above records the first-writing state; its
+"no Go file calls any escrow extrinsic" finding was true then and is no longer true after #235.
