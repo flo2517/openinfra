@@ -176,6 +176,10 @@ assumption from state, scheduling, identity, and economics, while the data plane
 stays as it is: #33 replicated off-chain data plane, #34 multiple Control Planes
 and scheduling relays, #35 content-addressed frontend, #36 decentralized identity
 and governance, #50 on-chain orchestration, #51 streaming payments, #52 slashing.
+*Amended by ADR-043 §6: Stage 1's exit requires that the Control Plane hold no authority,
+that Agents act on finalized chain state, and that tenants sign their own workload requests
+(kill-test rows K1–K7 and K9). ADR-043 §1 also adds the **Portal** term to §1's vocabulary: the
+optional, untrusted component today's Control Plane becomes.*
 
 **Stage 2 — decentralize the data plane (v4.0).** Remove the Control Plane from
 the packet path: #53 fully P2P WireGuard mesh, #54 gateway nodes for public
@@ -208,7 +212,7 @@ named in the last column.
 | **ADR-017** — multi-Control-Plane and relay protocol | #34 | single-Control-Plane component boundary. Must settle: leader/leaderless rules, idempotency, peer admission, and how an Agent refuses an unauthenticated relay |
 | **ADR-018** — slashing and economic penalties | #52 | none (new mechanism). Already demanded by ADR-011 §5, which ships rewards but explicitly defers slashing economics. Must settle: false-positive protection, appeals, and interaction with `dispute_round`. **Fulfilled**: accepted as `docs/adr/036-provider-slashing-economics.md` — `036`, not `018`, since that number was already claimed by validator-side slashing before this gate's document was written (see that ADR's own numbering note). |
 | **ADR-019** — on-chain orchestration | #50, #62 | "runtime orchestration". Must settle: what scheduling logic is deterministic enough for the runtime, and what stays off-chain. **Partially fulfilled**: accepted as `docs/adr/038-on-chain-workload-orchestration.md` — `038`, next-free at time of writing, not `019` — for #50 in full and #62's provider-reselection slice only. #62's failure-detection/fencing/migration-retry scope is still open and needs its own follow-up ADR. |
-| **ADR-020** — P2P mesh and DHT discovery | #53, #54, #55, #56 | "direct Agent-to-chain access", and the Control-Plane-mediated key exchange in `control-plane/internal/wireguard/wireguard.go`. Must settle: peer authentication without a central introducer, and what stays lease-gated per ADR-010 |
+| **ADR-020** — P2P mesh and DHT discovery | #53, #54, #55, #56 | "direct Agent-to-chain access", and the Control-Plane-mediated key exchange in `control-plane/internal/wireguard/wireguard.go`. Must settle: peer authentication without a central introducer, and what stays lease-gated per ADR-010. **Narrowed by ADR-043 §5**: "direct Agent-to-chain access" moves to a separate Stage 1 gate ("Agent chain access and pull dispatch"). ADR-043 §5 also adds three more Stage 1 gates: tenant identity and spec delivery, fees and anti-spam, and validator-driven challenges and rewards |
 | **ADR-021** — content-addressed distribution and decentralized storage | #35, #58, #59 | "another database". Must settle: pinning, retention proofs, erasure, and gateway trust. **Partially fulfilled**: accepted as `docs/adr/037-content-addressed-frontend-distribution.md` — `037`, next-free at time of writing, not `021` — for #35's static-frontend-assets slice only. #58/#59's broader object/block storage scope is still open and needs its own follow-up ADR. |
 | **ADR-022** — TEE and distributed attestation | #60, #61 | none (new trust root). Must settle: which vendor roots are trusted, revocation, and what an unattested provider may still do |
 | **ADR-023** — decentralized identity, key rotation, and governance | #36 | `EnsureRoot` as governance (`blockchain/runtime/src/lib.rs:316`). Must settle: rotation and recovery per role, stake/delegation, timelocks, and emergency constraints |

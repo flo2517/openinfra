@@ -2,9 +2,15 @@
 
 ## Status
 
-Proposed — held for the repository owner's explicit acceptance, per the convention established by
-ADR-016/018/025/026/027/028/029/030/031/033/034/035/038/039. This ADR authorizes no implementation
-by itself; like ADR-012, it is a roadmap decision that changes what the gate ADRs must aim for.
+Accepted (by the repository owner, explicitly, in-session on 2026-12-08 — *« ok pour moi »* — after
+reviewing a full summary of this ADR's decisions and their reasoning). The Decision is accepted as
+written: this settles Open questions 1 and 2 in the direction the Decision already takes (the kill
+test is the definition of done; Agent chain access moves to Stage 1). Open questions 3–5 remain
+open and are answered by the owner or by the gate ADRs they concern.
+
+This ADR authorizes no implementation by itself; like ADR-012, it is a roadmap decision that
+changes what the gate ADRs must aim for. Each gate in §5 still needs its own accepted ADR before
+any code lands.
 
 **Origin.** Written in response to the repository owner's question of 2026-12-08, while reviewing
 the open decentralization ADRs (040, 041, 042): *« le but final c'est de plus avoir de control plane
@@ -13,9 +19,10 @@ but nothing in the repository says so": ADR-012 reduces the Control Plane's *tru
 but never removes the Control Plane from any required path. This document writes the end state down
 so the gate ADRs can be judged against it.
 
-**Numbering note.** `043` is the working number: `039` is the highest number on `main`, and `040`,
-`041`, `042` are claimed as working numbers by open proposal PRs (#220, #219, #221). Per ADR-012
-§6's numbering policy, the final number is whatever is next free at acceptance. This ADR fills no
+**Numbering note.** `043` is kept as the final number. `039` was the highest number on `main`, and
+`040`, `041`, `042` had already been submitted as open proposal PRs (#220, #219, #221) before this
+one. ADR-012's Consequences assign numbers *"strictly in submission order"*, so accepting this ADR
+first does not take `040` away from the earlier submissions. This ADR fills no
 reservation in ADR-012 §6's gate table; it **amends ADR-012** (§1 vocabulary, §5 staging, §6 gates)
 and says so explicitly where it does.
 
