@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
@@ -118,7 +119,18 @@ func (r *PostgresRepository) AppendProviderSigned(ctx context.Context, tx pgx.Tx
 	// The audit trail must survive independently of what the caller does
 	// with its own transaction.
 	reject := func(reason error, detail string) error {
-		_ = r.RecordRejection(ctx, Rejection{SubjectType: entry.SubjectType, SubjectID: entry.SubjectID, Sequence: &entry.Sequence, EventID: &entry.EventID, Reason: reason.Error(), Detail: detail})
+		if err := r.RecordRejection(ctx, Rejection{SubjectType: entry.SubjectType, SubjectID: entry.SubjectID, Sequence: &entry.Sequence, EventID: &entry.EventID, Reason: reason.Error(), Detail: detail}); err != nil {
+			// ADR-039 §6's "quarantine, never silently drop" extends to the
+			// quarantine write itself: if the rejection row cannot be
+			// recorded (degraded database), the rejection still reaches
+			// the caller as *ErrRejected below, but the loss of its audit
+			// trail must not be silent -- log it loudly.
+			slog.Error("eventlog: failed to record a rejection in event_log_rejections; the audit trail for this rejected entry is lost",
+				"subject_type", string(entry.SubjectType),
+				"sequence", entry.Sequence,
+				"reason", reason.Error(),
+				"error", err)
+		}
 		return &ErrRejected{Reason: reason}
 	}
 	if entry.SignerPublicKey != expectedSigner {

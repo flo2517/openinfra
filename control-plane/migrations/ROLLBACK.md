@@ -43,10 +43,17 @@ this directory is: `event_log`/`event_log_rejections`/
 `event_log_witness_acks` are the *authoritative* signed history for every
 workload-lifecycle transition once ADR-039's dual-write is active (ADR-039
 §11) -- dropping them destroys that history, not merely a cache of it.
-`workloads` itself is completely unaffected (it stays the live, directly-
-written table it already is, per ADR-039 §11 -- this migration only adds a
-new table and one new nullable column, never touches an existing row), so
-rolling this back never breaks workload-lifecycle correctness; it only
+`workloads` itself stays the live, directly-written table it already is,
+per ADR-039 §11 -- this migration adds a new table and one new nullable
+column (`lease_block_hash`), and never changes what any other statement
+writes. The one honest caveat to "completely unaffected": `MarkLeased`
+writes that new column in BOTH the dual-write path and the toggle-off
+fallback (it carries the lease's chain-anchor block forward for every
+later event, and keeping it populated while the toggle is off is harmless
+-- the column is nullable and nothing else reads it when no events are
+being appended), so the fallback path is not byte-for-byte the pre-ADR-039
+SQL; every other statement is. Rolling this back never breaks
+workload-lifecycle correctness; it only
 means no witness can independently verify or replay what happened
 afterward. The governed toggle (ADR-039 §11, `Worker.SetEventLog`) is the
 operationally-correct way to stop *writing* new event_log rows without

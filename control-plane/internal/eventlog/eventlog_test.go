@@ -2,6 +2,7 @@ package eventlog
 
 import (
 	"crypto/ed25519"
+	"errors"
 	"testing"
 )
 
@@ -135,6 +136,98 @@ func TestVerifyChainDetectsHashChainBreak(t *testing.T) {
 	err := VerifyChain([]Entry{e1, e2})
 	if err == nil {
 		t.Fatal("expected a hash-chain break to be detected")
+	}
+}
+
+// buildFiveEventChain is the shared fixture for the pruning tests: a
+// well-formed 5-event subject chain (sequences 1..5, each following the
+// previous one's EventID).
+func buildFiveEventChain(t *testing.T, signer fakeSigner) []Entry {
+	t.Helper()
+	e1 := Sign(signer, SubjectWorkloadLifecycle, []byte("workload-1"), 1, ZeroHash, "SCHEDULING", nil, nil)
+	e2 := Sign(signer, SubjectWorkloadLifecycle, []byte("workload-1"), 2, e1.EventID, "LEASE_PENDING", []byte("provider-1"), nil)
+	e3 := Sign(signer, SubjectWorkloadLifecycle, []byte("workload-1"), 3, e2.EventID, "LEASED", nil, &ChainAnchor{LeaseID: 7, BlockHash: [32]byte{7, 7, 7}})
+	e4 := Sign(signer, SubjectWorkloadLifecycle, []byte("workload-1"), 4, e3.EventID, "RUNNING", []byte("container-abc"), &ChainAnchor{LeaseID: 7, BlockHash: [32]byte{7, 7, 7}})
+	e5 := Sign(signer, SubjectWorkloadLifecycle, []byte("workload-1"), 5, e4.EventID, "SNAPSHOT", nil, &ChainAnchor{LeaseID: 7, BlockHash: [32]byte{7, 7, 7}})
+	return []Entry{e1, e2, e3, e4, e5}
+}
+
+// TestVerifyChainFromAcceptsAPrunedLogResumingAtASnapshot is B3's core
+// regression (ADR-039 §8): after Prune deletes sequences < snapshot, a
+// witness catching up receives the SNAPSHOT first and VerifyChain's
+// genesis-from-1 assumption would reject the legitimately pruned history.
+// The snapshot is verified on its own (VerifyEntry), then everything
+// after it with the snapshot as the chain's starting boundary.
+func TestVerifyChainFromAcceptsAPrunedLogResumingAtASnapshot(t *testing.T) {
+	signer := newFakeSigner(t)
+	chain := buildFiveEventChain(t, signer)
+
+	// Prune at the sequence-5 SNAPSHOT keeps only the snapshot itself.
+	// A witness that had already verified sequences 1..4 elsewhere
+	// receives from the snapshot onward.
+	snapshot := chain[4]
+	if err := VerifyEntry(snapshot); err != nil {
+		t.Fatalf("the snapshot boundary entry must verify on its own: %v", err)
+	}
+	// The post-snapshot fragment is empty here; the meaningful case is
+	// events appended after the snapshot:
+	afterSnapshot := Sign(signer, SubjectWorkloadLifecycle, []byte("workload-1"), 6, snapshot.EventID, "STOPPED", nil, &ChainAnchor{LeaseID: 7, BlockHash: [32]byte{7, 7, 7}})
+	if err := VerifyChainFrom([]Entry{afterSnapshot}, snapshot.Sequence+1, snapshot.EventID); err != nil {
+		t.Fatalf("a pruned log resumed at its snapshot boundary must verify: %v", err)
+	}
+
+	// And the old genesis-assuming verifier indeed rejects the same
+	// fragment -- the exact incompatibility B3 names.
+	if err := VerifyChain([]Entry{afterSnapshot}); err == nil {
+		t.Fatal("VerifyChain must reject a post-prune fragment (it no longer starts at sequence 1)")
+	}
+}
+
+// TestVerifyChainFromRejectsWrongStartSequence: a fragment whose first
+// entry's sequence does not match the declared start must be rejected,
+// not silently renumbered.
+func TestVerifyChainFromRejectsWrongStartSequence(t *testing.T) {
+	signer := newFakeSigner(t)
+	chain := buildFiveEventChain(t, signer)
+	// Claim the fragment starts at 3 but hand it entries 2..5.
+	err := VerifyChainFrom(chain[1:], 3, chain[0].EventID)
+	if err == nil {
+		t.Fatal("expected a start-sequence mismatch to be rejected")
+	}
+}
+
+// TestVerifyChainFromRejectsWrongStartPrevHash: the first entry's
+// prev_event_hash must equal the declared boundary hash -- a fragment
+// spliced onto the wrong snapshot (or a tampered boundary) must fail as
+// a chain break.
+func TestVerifyChainFromRejectsWrongStartPrevHash(t *testing.T) {
+	signer := newFakeSigner(t)
+	chain := buildFiveEventChain(t, signer)
+	// Sequence matches (4 == 4) so the sequence check passes; the
+	// declared boundary hash does not match the fragment's first entry's
+	// actual prev_event_hash.
+	err := VerifyChainFrom(chain[3:], 4, [32]byte{9, 9, 9})
+	if err == nil {
+		t.Fatal("expected a start-prev-hash mismatch to be rejected as a chain break")
+	}
+	if !errors.Is(err, ErrHashChainBreak) {
+		t.Fatalf("expected ErrHashChainBreak, got %v", err)
+	}
+}
+
+// TestVerifyChainFromDetectsTamperAfterTheBoundary: the boundary only
+// vouches for the chain up to the snapshot; a tampered entry after it
+// must still be caught.
+func TestVerifyChainFromDetectsTamperAfterBoundary(t *testing.T) {
+	signer := newFakeSigner(t)
+	chain := buildFiveEventChain(t, signer)
+	snapshot := chain[4]
+	e6 := Sign(signer, SubjectWorkloadLifecycle, []byte("workload-1"), 6, snapshot.EventID, "STOPPED", nil, &ChainAnchor{LeaseID: 7, BlockHash: [32]byte{7, 7, 7}})
+	tampered := e6
+	tampered.Payload = []byte("evil") // payload_hash now stale: VerifyEntry must catch it
+	err := VerifyChainFrom([]Entry{tampered}, snapshot.Sequence+1, snapshot.EventID)
+	if err == nil {
+		t.Fatal("expected tampering after the boundary to be detected")
 	}
 }
 

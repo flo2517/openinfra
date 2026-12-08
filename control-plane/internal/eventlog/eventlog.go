@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -247,14 +248,37 @@ func VerifyEntry(entry Entry) error {
 // package has no dependency on, while hash-chain/signature verification
 // needs none.
 func VerifyChain(entries []Entry) error {
-	var prev [32]byte
+	return VerifyChainFrom(entries, 1, [32]byte{})
+}
+
+// VerifyChainFrom verifies a chain fragment whose first entry carries
+// startSequence and whose PrevEventHash must equal startPrevHash, then
+// continues the strict sequence/chain checks VerifyChain applies. It
+// exists because ADR-039 §8's pruning deletes everything before the
+// snapshot sequence: a witness catching up from a pruned log receives
+// entries that no longer start at 1, and VerifyChain's genesis assumption
+// would reject a legitimately pruned (and legitimately witnessed) history.
+//
+// The intended call shape for a pruned log: the first received entry is
+// the SNAPSHOT itself (Prune keeps it -- it deletes only sequence <
+// snapshotSequence). Verify the snapshot's own self-consistency and
+// signature with VerifyEntry, then verify the entries after it with
+// VerifyChainFrom(entries[1:], snapshot.Sequence+1, snapshot.EventID).
+// The snapshot is the trust boundary: it was gated on an independent
+// witness ack before Prune was allowed to run (ADR-039 §8), so its
+// PrevEventHash pointing at deleted rows is expected, not a chain break.
+//
+// VerifyChain is the genesis special case: VerifyChainFrom(entries, 1,
+// [32]byte{}), a full chain's first entry having the zero prev hash.
+func VerifyChainFrom(entries []Entry, startSequence uint64, startPrevHash [32]byte) error {
+	prev := startPrevHash
 	for i, entry := range entries {
 		if err := VerifyEntry(entry); err != nil {
 			return err
 		}
-		wantSequence := uint64(i + 1)
+		wantSequence := startSequence + uint64(i)
 		if entry.Sequence != wantSequence {
-			return errors.New("eventlog: sequence is not strictly increasing from 1")
+			return fmt.Errorf("eventlog: sequence is not strictly increasing from %d (got %d at position %d)", startSequence, entry.Sequence, i)
 		}
 		if entry.PrevEventHash != prev {
 			return ErrHashChainBreak
@@ -267,10 +291,14 @@ func VerifyChain(entries []Entry) error {
 // ChainAnchorChecker is a witness's (or the Control Plane's own) read
 // access to finalized chain state -- exactly enough to answer ADR-039
 // §5's question: does this claimed lease_id/block_hash correspond to a
-// real finalized fact, for the right provider/consumer? Implemented in
-// production by a thin adapter over blockchainbridge.RPCClient; a package
-// here takes only the interface, never the concrete chain client, so this
-// package stays free of any chain-RPC dependency.
+// real finalized fact, for the right provider/consumer? The production
+// adapter this seam was designed for -- a thin wrapper over
+// blockchainbridge's Substrate RPC client -- is NOT implemented yet;
+// today only test fakes implement this interface, and VerifyChainAnchors
+// has no production caller (cmd/eventwitness names this gap in its own
+// header comment; wiring the adapter is tracked follow-up work). The
+// interface exists so that wiring lands without this package ever taking
+// a dependency on any chain-RPC client.
 type ChainAnchorChecker interface {
 	// LeaseExistsAtBlock reports whether lease_id is present in finalized
 	// storage at exactly block_hash, per ADR-039 §5.

@@ -3,6 +3,8 @@ package workloadapi
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"time"
@@ -48,10 +50,13 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 // UPDATE, once this is called with non-nil arguments. Left unset (the
 // zero *PostgresRepository's default, and every existing test/deployment
 // that predates ADR-039), every method below takes its original,
-// single-statement, non-transactional path -- byte-for-byte the same SQL
-// this file issued before ADR-039, so disabling this dependency at
-// startup is a real, exercisable rollback (ADR-039 §11 Test 6), not just
-// a claim.
+// single-statement, non-transactional path -- the same SQL this file
+// issued before ADR-039, with one deliberate exception: MarkLeased's
+// UPDATE also writes the new nullable lease_block_hash column (the
+// finalized block hash at which the lease was confirmed Active) on both
+// paths, so the anchor survives a later toggle re-enable; no other
+// statement differs. Disabling this dependency at startup is therefore a
+// real, exercisable rollback (ADR-039 §11 Test 6), not just a claim.
 func (r *PostgresRepository) SetEventLog(eventLog *eventlog.PostgresRepository, signer eventlog.Signer) {
 	r.eventLog, r.eventSigner = eventLog, signer
 }
@@ -89,6 +94,88 @@ func (r *PostgresRepository) appendEvent(ctx context.Context, tx pgx.Tx, item Wo
 		return nil
 	}
 	_, err := r.eventLog.AppendControlPlaneSigned(ctx, tx, r.eventSigner, eventlog.SubjectWorkloadLifecycle, []byte(item.WorkloadID), eventType, payload, chainAnchorFromItem(item))
+	if errors.Is(err, eventlog.ErrConflict) {
+		return ErrConflict
+	}
+	return err
+}
+
+// workloadSnapshot is a SNAPSHOT event's payload (ADR-039 §8): the
+// subject's projected state at the moment it reached a terminal state,
+// so a late or recovering witness can resume from the most recent
+// verified snapshot instead of replaying from sequence 1. It is read
+// from the workloads row *inside the same transaction* as the terminal
+// transition, so it is the row's post-transition state by construction,
+// not the worker's possibly-stale view of it.
+//
+// Deliberately not included, named rather than omitted silently:
+//   - Definition: the tenant's request blob is input, not lifecycle
+//     state; it lives in the authoritative workloads table, and it can
+//     carry tenant-private fields -- ADR-039 §7's envelope encryption
+//     exists for exactly that class of data, and no production caller
+//     populates private fields today, so plaintext inclusion would be
+//     a leak with no upside.
+//   - last_error: the human-readable diagnostic is not part of the
+//     Workload projection anywhere in this codebase today (error_code
+//     is), and agent error strings can carry endpoints/identifiers; the
+//     snapshot mirrors state, not diagnostics.
+type workloadSnapshot struct {
+	WorkloadID    string `json:"workload_id"`
+	OwnerID       string `json:"owner_id,omitempty"`
+	ProjectID     string `json:"project_id,omitempty"`
+	State         string `json:"state"`
+	Image         string `json:"image,omitempty"`
+	VmImageSha256 string `json:"vm_image_sha256,omitempty"`
+	ProviderID    string `json:"provider_id,omitempty"`
+	LeaseID       string `json:"lease_id,omitempty"`
+	ContainerID   string `json:"container_id,omitempty"`
+	ErrorCode     string `json:"error_code,omitempty"`
+	RequestHash   string `json:"request_hash"`
+	ResourceHash  string `json:"resource_hash"`
+	Version       int64  `json:"version"`
+}
+
+// appendTerminalSnapshot emits ADR-039 §8's signed SNAPSHOT event for a
+// workload that has just reached a terminal state (STOPPED/FAILED). It
+// runs inside the terminal transition's own transaction: the snapshot
+// commits if and only if the transition did, and a rolled-back
+// transition leaves no snapshot behind.
+//
+// Scope honestly stated: only terminal-state snapshots are emitted here.
+// ADR-039 §8's alternative trigger -- "every SnapshotInterval events" --
+// needs a tunable per-subject counter and no production subject grows
+// fast enough to need it yet (a workload lifecycle is a bounded handful
+// of events before its terminal snapshot); the interval-based trigger is
+// tracked as follow-up work, named in the PR description, not silently
+// claimed.
+func (r *PostgresRepository) appendTerminalSnapshot(ctx context.Context, tx pgx.Tx, workloadID string) error {
+	if r.eventLog == nil {
+		return nil
+	}
+	row := tx.QueryRow(ctx, selectWorkload+` WHERE workload_id=$1`, workloadID)
+	projected, err := scanWorkload(row)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(workloadSnapshot{
+		WorkloadID:    projected.WorkloadID,
+		OwnerID:       projected.OwnerID,
+		ProjectID:     projected.ProjectID,
+		State:         projected.State,
+		Image:         projected.Image,
+		VmImageSha256: projected.VmImageSha256,
+		ProviderID:    projected.ProviderID,
+		LeaseID:       projected.LeaseID,
+		ContainerID:   projected.ContainerID,
+		ErrorCode:     projected.ErrorCode,
+		RequestHash:   hex.EncodeToString(projected.RequestHash[:]),
+		ResourceHash:  hex.EncodeToString(projected.ResourceHash[:]),
+		Version:       projected.Version,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = r.eventLog.AppendControlPlaneSigned(ctx, tx, r.eventSigner, eventlog.SubjectWorkloadLifecycle, []byte(workloadID), "SNAPSHOT", payload, chainAnchorFromItem(projected))
 	if errors.Is(err, eventlog.ErrConflict) {
 		return ErrConflict
 	}
@@ -401,6 +488,11 @@ func (r *PostgresRepository) MarkStopped(ctx context.Context, item Workload, lea
 	if err := r.appendEvent(ctx, tx, item, "STOPPED", nil); err != nil {
 		return err
 	}
+	// ADR-039 §8: STOPPED is a terminal state -- emit the signed
+	// snapshot a recovering witness resumes from, in this same tx.
+	if err := r.appendTerminalSnapshot(ctx, tx, item.WorkloadID); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
@@ -689,6 +781,11 @@ func (r *PostgresRepository) MarkFailed(ctx context.Context, item Workload, code
 		return ErrConflict
 	}
 	if err := r.appendEvent(ctx, tx, item, "FAILED", []byte(code+": "+message)); err != nil {
+		return err
+	}
+	// ADR-039 §8: FAILED is a terminal state -- emit the signed
+	// snapshot a recovering witness resumes from, in this same tx.
+	if err := r.appendTerminalSnapshot(ctx, tx, item.WorkloadID); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

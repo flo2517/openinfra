@@ -167,9 +167,22 @@ func run() error {
 		// after revocation must be rejected too.
 		interceptors = append([]grpc.UnaryServerInterceptor{pki.UnaryServerInterceptor(ca, revocationChecker)}, interceptors...)
 	}
+	// ADR-039 §10's SubscribeEvents is this server's first streaming RPC,
+	// and the unary chain above does not apply to streams: wire the same
+	// two guarantees onto streams explicitly. pki.StreamServerInterceptor
+	// extends ADR-027 §4's revocation guarantee to stream establishment,
+	// and userauth.NewStreamInterceptor requires a Bearer API key -- with
+	// an operator role (ADR-016's grant path), never a self-service
+	// tenant key -- for SubscribeEvents, so a Provider Agent's mTLS
+	// identity alone cannot read any subject's event history.
+	streamInterceptors := []grpc.StreamServerInterceptor{userauth.NewStreamInterceptor(userRepository, limiter)}
+	if ca != nil {
+		streamInterceptors = append([]grpc.StreamServerInterceptor{pki.StreamServerInterceptor(ca, revocationChecker)}, streamInterceptors...)
+	}
 	options = append(options,
 		grpc.MaxRecvMsgSize(1<<20), // 1 MiB: bounds a WorkloadDefinition/image payload far above any legitimate size
 		grpc.ChainUnaryInterceptor(interceptors...),
+		grpc.ChainStreamInterceptor(streamInterceptors...),
 	)
 	server := grpc.NewServer(options...)
 	workloadRepository := workloadapi.NewPostgresRepository(pool)
@@ -177,8 +190,10 @@ func run() error {
 	// by default (this is the actual mechanism issue #33 asks this PR to
 	// deliver), but a single env var lets an operator disable it --
 	// falling back to workloadRepository's pre-ADR-039, single-statement,
-	// non-transactional code path byte-for-byte (see SetEventLog's doc
-	// comment) -- without any code change or redeploy of anything else,
+	// non-transactional code path (the one deliberate exception:
+	// MarkLeased persists the new nullable lease_block_hash column on
+	// both paths -- see SetEventLog's doc comment) -- without any code
+	// change or redeploy of anything else,
 	// exactly the "operated, monitored, and rolled back independently"
 	// property ADR-039 §11 calls for. registrar already implements
 	// eventlog.Signer (blockchainbridge/eventsigning.go): the identical
@@ -193,7 +208,22 @@ func run() error {
 	// whatever event_log history already exists even if this specific
 	// Control Plane process is presently not appending to it.
 	eventLogRepository := eventlog.NewPostgresRepository(pool)
-	if envOrDefault("EVENT_LOG_ENABLED", "true") == "true" {
+	// Parsed as a real boolean (strconv.ParseBool: 1/t/TRUE/true/... and
+	// their negatives), not compared against the literal "true": a
+	// case-sensitive equality check silently DISABLED the audit log for
+	// an operator who set "1" or "TRUE" -- the dangerous direction for a
+	// fail-safe to err in. An unparseable value keeps the dual-write
+	// enabled (the default) and logs loudly rather than guessing.
+	eventLogEnabled := true
+	if raw := os.Getenv("EVENT_LOG_ENABLED"); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			slog.Warn("EVENT_LOG_ENABLED is not a parsable boolean; keeping the event-log dual-write enabled", "value", raw, "error", err)
+		} else {
+			eventLogEnabled = parsed
+		}
+	}
+	if eventLogEnabled {
 		workloadRepository.SetEventLog(eventLogRepository, registrar)
 	}
 	// Constructed once and shared: the gRPC ControlPlaneService server

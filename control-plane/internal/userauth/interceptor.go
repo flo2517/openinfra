@@ -96,6 +96,110 @@ func NewUnaryInterceptor(repository Repository, limiter RateLimiter) grpc.UnaryS
 	}
 }
 
+// protectedStreamMethods are the streaming RPCs that require an
+// authenticated caller, mapped to the minimum role that may open them.
+// SubscribeEvents (ADR-039 §10's witness export surface) is deliberately
+// NOT open to the default tenant role: the event log carries every
+// workload's lifecycle transitions (states, container IDs, error
+// messages, provider identity), so a witness credential -- the API key a
+// stream is opened with -- must be an operator-granted one
+// (cmd/controlplane-admin's grant-role, ADR-016's role model), never a
+// tenant's self-service key. Without this, any enrolled Provider Agent's
+// mTLS identity alone (which the transport layer does require, but which
+// every provider holds) could read any subject's full history.
+var protectedStreamMethods = map[string]string{
+	"/openinfra.controlplane.v1.ControlPlaneService/SubscribeEvents": RoleOperatorReadOnly,
+}
+
+// roleSatisfies reports whether user's role meets a method's minimum.
+// Ranks are ordinal (tenant < operator_readonly < operator_admin); an
+// unrecognized role string on either side fails closed -- it must never
+// unlock a surface.
+func roleSatisfies(role, minimum string) bool {
+	if minimum == "" {
+		return true
+	}
+	rank := func(r string) int {
+		switch r {
+		case RoleTenant:
+			return 0
+		case RoleOperatorReadOnly:
+			return 1
+		case RoleOperatorAdmin:
+			return 2
+		default:
+			return -1
+		}
+	}
+	userRank, minRank := rank(role), rank(minimum)
+	return userRank >= 0 && minRank >= 0 && userRank >= minRank
+}
+
+// NewStreamInterceptor builds the streaming twin of NewUnaryInterceptor:
+// same correlation-ID assignment, same Bearer-key authentication, same
+// per-user rate limit (checked once per stream establishment -- a
+// long-lived witness stream is one logical request, not one per event),
+// for protectedStreamMethods. Two deliberate differences from the unary
+// interceptor, both because a stream's lifetime is not an RPC's:
+//   - No default call deadline. unary's 30s bound exists so a client
+//     cannot pin a server goroutine open indefinitely on a request/response
+//     call; a witness catch-up stream legitimately runs long (up to
+//     eventExportLimit events), and the client can still set its own
+//     deadline via gRPC metadata. The per-message work stays bounded by
+//     ExportSubject's own limit.
+//   - Role gating via protectedStreamMethods' minimum-role values, which
+//     the unary surface has no use for.
+//
+// Unprotected streaming methods pass through untouched, exactly like
+// unprotected unary methods.
+func NewStreamInterceptor(repository Repository, limiter RateLimiter) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		ctx, correlationID := withCorrelationID(ss.Context())
+
+		minimumRole, protected := protectedStreamMethods[info.FullMethod]
+		if !protected {
+			return handler(srv, ss)
+		}
+
+		user, err := authenticate(ctx, repository)
+		if err != nil {
+			slog.Warn("userauth: rejected unauthenticated stream", "method", info.FullMethod, "correlation_id", correlationID, "error", err)
+			return err
+		}
+
+		if !roleSatisfies(user.Role, minimumRole) {
+			slog.Warn("userauth: rejected stream from insufficient role", "method", info.FullMethod, "correlation_id", correlationID, "role", user.Role, "required_minimum", minimumRole)
+			return status.Error(codes.PermissionDenied, "this RPC requires an operator credential")
+		}
+
+		if limiter != nil {
+			allowed, limitErr := limiter.Allow(ctx, user.UserID)
+			if limitErr != nil {
+				slog.Error("userauth: rate limiter unavailable; failing closed", "method", info.FullMethod, "correlation_id", correlationID, "error", limitErr)
+				return status.Error(codes.Unavailable, "rate limiter unavailable")
+			}
+			if !allowed {
+				return status.Error(codes.ResourceExhausted, "rate limit exceeded")
+			}
+		}
+
+		ctx = WithUserID(ctx, user.UserID)
+		return handler(srv, wrappedServerStream{ServerStream: ss, ctx: ctx})
+	}
+}
+
+// wrappedServerStream carries the authenticated user's context into the
+// handler: grpc.ServerStream exposes no way to swap the context the
+// handler sees, so the interceptor wraps it -- the same technique the
+// unary interceptor needs no equivalent of because it controls the
+// handler's context argument directly.
+type wrappedServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (w wrappedServerStream) Context() context.Context { return w.ctx }
+
 func authenticate(ctx context.Context, repository Repository) (User, error) {
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
