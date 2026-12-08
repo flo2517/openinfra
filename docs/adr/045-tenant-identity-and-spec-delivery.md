@@ -2,9 +2,13 @@
 
 ## Status
 
-Proposed — held for the repository owner's explicit acceptance, per the convention established by
-ADR-016/018/025/026/027/028/029/030/031/033/034/035/038/039/043/044. Nothing here is implemented by
-this document; issue #229 carries the implementation once accepted.
+Accepted (by the repository owner, explicitly, in-session on 2026-12-08 — *« OK for ADR-045 »* —
+after reviewing a full summary of this ADR's decisions and their reasoning). The Decision is accepted
+as written, which settles Open questions 1, 2 and 4 in its direction: mailboxes are the first
+delivery channel (§4); providers publish a dedicated X25519 encryption key (§3); `delivery` holds at
+most two locators of 128 bytes (§4). Open question 3 (whether the custodial Control Plane path stays
+indefinitely) remains open: this ADR keeps it for the transition and does not decide its end.
+Nothing here is implemented by this document; issue #229 carries the implementation.
 
 This is the ADR that ADR-043 §5 names as the Stage 1 gate **"Tenant on-chain identity and
 workload-spec delivery"**. It lifts no `AGENTS.md` prohibition; it adds a mechanism.
