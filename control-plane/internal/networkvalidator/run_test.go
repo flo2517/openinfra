@@ -78,16 +78,20 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 	defer f.mu.Unlock()
 	switch method {
 	case "state_getRuntimeVersion":
-		// specVersion 4, transactionVersion 2, not 3/1: ADR-032 appended
-		// ChargeTip as TxExtension's tenth element and bumped both fields
-		// in blockchain/runtime/src/lib.rs accordingly; blockchainbridge's
+		// specVersion 5, transactionVersion 2, not 4/2: ADR-038 §4 (issue
+		// #50, slice 1a) bumped spec_version for pallet-resource-market's
+		// ResourceOffer schema change -- the bump carries the codebase's
+		// first OnRuntimeUpgrade migration, which the executive only runs
+		// on a runtime-version change. transaction_version is unchanged
+		// (the new declare_offer_attributes calls extend the call space,
+		// not the extrinsic `extra` shape). blockchainbridge's
 		// supportedSpecVersion/supportedTransactionVersion guards were
 		// updated in the same change (see registrar.go), and this fake
 		// chain's values need to stay in sync with those guards for the
 		// fake to model a real, accepted chain response rather than a
 		// rejected one -- exactly the same reasoning that already applied
 		// to the specVersion-3-not-2 fix for #37.
-		return map[string]any{"specVersion": 4, "transactionVersion": 2}, nil
+		return map[string]any{"specVersion": 5, "transactionVersion": 2}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":

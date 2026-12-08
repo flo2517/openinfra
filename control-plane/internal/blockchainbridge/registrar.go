@@ -18,8 +18,8 @@ import (
 )
 
 const (
-	// supportedSpecVersion is 4, not 3, and supportedTransactionVersion is
-	// 2, not 1: ADR-032 appends ChargeTip as the tenth element of
+	// supportedSpecVersion is 5, not 4, and supportedTransactionVersion is
+	// 2, not 1: ADR-032 appended ChargeTip as the tenth element of
 	// TxExtension (blockchain/runtime/src/lib.rs), which changes every
 	// extrinsic's SCALE-decoded `extra` shape -- exactly what
 	// transaction_version exists to signal, independent of any pallet
@@ -52,7 +52,18 @@ const (
 	// can't hide a real drift. Running `go test ./...` directly (bypassing
 	// both) does not get that guarantee. If you're changing one side,
 	// check the other.
-	supportedSpecVersion        = 4
+	//
+	// spec_version 4 -> 5 (ADR-038 §4, issue #50 slice 1a): pallet-resource-market's
+	// ResourceOffer schema change carries the codebase's first
+	// OnRuntimeUpgrade migration, and the executive only runs migrations
+	// when runtime_upgraded() sees a version change -- the bump is
+	// load-bearing for the migration to run at all on existing chains.
+	// transaction_version is unchanged (the new declare_offer_attributes
+	// calls extend the call space, not the extrinsic `extra` shape).
+	// runtimeExtrinsicVersion does NOT track spec_version (verified via
+	// git history when this bump landed -- it tracks the extrinsic
+	// encoding version, which did not change).
+	supportedSpecVersion        = 5
 	supportedTransactionVersion = 2
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
