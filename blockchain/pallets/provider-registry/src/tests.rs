@@ -100,6 +100,7 @@ fn set_has_pending_slash(account: u64, value: bool) {
 impl crate::Config for Test {
     type RegistrationOrigin = frame_system::EnsureRoot<u64>;
     type StatusOrigin = frame_system::EnsureRoot<u64>;
+    type SchedulableMirror = ();
     type Currency = Balances;
     type EscrowInspector = TestEscrowInspector;
     type ValidatorInspector = TestValidatorInspector;

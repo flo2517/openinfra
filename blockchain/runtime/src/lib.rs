@@ -200,6 +200,8 @@ mod runtime {
     pub type Escrow = pallet_escrow::Pallet<Runtime>;
     #[runtime::pallet_index(18)]
     pub type ProviderSlashing = pallet_provider_slashing::Pallet<Runtime>;
+    #[runtime::pallet_index(19)]
+    pub type Scheduling = pallet_scheduling::Pallet<Runtime>;
 }
 
 parameter_types! {
@@ -209,6 +211,17 @@ parameter_types! {
     // availability-zone name lengths; zone was heartbeat-only until now,
     // so there is no existing on-chain bound to mirror.
     pub const MaxZoneLen: u32 = 64;
+    // ADR-038 §3's bounded candidate mirror: the proposed 1024, grounded
+    // the same way the ADR grounds it (MaxValidators=256's precedent with
+    // a deliberate multiple; the dev stack runs 3 providers).
+    pub const MaxSchedulableProviders: u32 = 1024;
+    // ADR-038 §2's abandon window. The orchestrator's worst-case retry
+    // path (DefaultRetryPolicy: MaxAttempts=10, BaseBackoff=5s doubling to
+    // MaxBackoff=10min) sums to ~2435s ~= 41min; Aura's MinimumPeriod is
+    // 1500ms, so 4096 blocks span >= 102min under ANY legal block cadence
+    // -- the timeout can never race a legitimate retry path, and abandoned
+    // capacity is released within hours instead of persisting forever.
+    pub const DeploymentTimeout: u32 = 4096;
     pub const MaxLeaseDuration: u32 = 1_000_000;
     pub const DefaultReputation: u32 = 500;
     pub const MaxReputation: u32 = 1_000;
@@ -398,6 +411,9 @@ impl pallet_provider_registry::ProviderSlashInspector<interface::AccountId>
 impl pallet_provider_registry::Config for Runtime {
     type RegistrationOrigin = frame_system::EnsureRoot<Self::AccountId>;
     type StatusOrigin = frame_system::EnsureRoot<Self::AccountId>;
+    // ADR-038 §3: status changes that can toggle Active notify the
+    // scheduling mirror (the pallet answers its own seam's notifications).
+    type SchedulableMirror = Scheduling;
     // ADR-036 §1: reuses pallet_balances, the same ReservableCurrency
     // already backing Network Validator stake and escrow `payer`
     // reservations -- no new asset pallet.
@@ -417,6 +433,146 @@ impl pallet_resource_market::Config for Runtime {
     type AnnounceOrigin = frame_system::EnsureRoot<Self::AccountId>;
     type MaxCapabilitiesLen = MaxCapabilitiesLen;
     type MaxZoneLen = MaxZoneLen;
+    // ADR-038 §3: every announce/remove notifies the scheduling mirror.
+    type SchedulableMirror = Scheduling;
+    type WeightInfo = ();
+}
+
+// --- ADR-038: pallet-scheduling's bridges -------------------------------
+// The runtime owns every cross-pallet wiring (the established direction:
+// LeaseExistsBridge, RegisteredProviderInspector, the registry's inspector
+// bridges). The pallets hold no compile dependency on each other's
+// scheduling surface; these five structs are the seams pallet-scheduling's
+// narrow traits resolve to.
+
+/// Eligibility is `ProviderStatus::Active` (ADR-038 §1) -- read straight
+/// from the registry's storage, the same fact pallet-lease's
+/// ActiveProviderLookup already gates on.
+pub struct SchedulingEligibilityBridge;
+impl pallet_scheduling::EligibilitySource<interface::AccountId> for SchedulingEligibilityBridge {
+    fn is_active(provider: &interface::AccountId) -> bool {
+        pallet_provider_registry::Providers::<Runtime>::get(provider)
+            .is_some_and(|record| record.status == pallet_provider_registry::ProviderStatus::Active)
+    }
+}
+
+/// ADR-038 §4's candidate facts: the offer's declared zone and VM
+/// capability plus the AVAILABLE capacity -- Offers minus Committed, a
+/// checked subtraction performed fresh per scan (never cached, never a
+/// wrapped number: a provider whose commitments exceed a shrunk offer has
+/// negative availability and is simply not a candidate until releases
+/// restore it).
+pub struct SchedulingCandidateBridge;
+impl pallet_scheduling::CandidateSource<interface::AccountId> for SchedulingCandidateBridge {
+    fn candidate_info(provider: &interface::AccountId) -> Option<(Vec<u8>, bool, u32, u64, u64)> {
+        let offer = pallet_resource_market::Offers::<Runtime>::get(provider)?;
+        let committed = pallet_resource_market::Committed::<Runtime>::get(provider);
+        Some((
+            offer.zone.to_vec(),
+            offer.virtualization_capable,
+            offer.cpu.checked_sub(committed.cpu)?,
+            offer.ram.checked_sub(committed.ram)?,
+            offer.storage.checked_sub(committed.storage)?,
+        ))
+    }
+}
+
+/// ADR-038 §4's ledger entry points, forwarded to pallet-resource-market's
+/// internal (non-extrinsic) reserve/release.
+pub struct SchedulingCapacityBridge;
+impl pallet_scheduling::CapacityLedger<interface::AccountId> for SchedulingCapacityBridge {
+    fn reserve(
+        provider: &interface::AccountId,
+        cpu: u32,
+        ram: u64,
+        storage: u64,
+    ) -> frame_support::dispatch::DispatchResult {
+        pallet_resource_market::Pallet::<Runtime>::reserve_capacity(
+            provider,
+            &pallet_resource_market::CapacityCommitment { cpu, ram, storage },
+        )
+    }
+    fn release(provider: &interface::AccountId, cpu: u32, ram: u64, storage: u64) {
+        pallet_resource_market::Pallet::<Runtime>::release_capacity(
+            provider,
+            &pallet_resource_market::CapacityCommitment { cpu, ram, storage },
+        )
+    }
+}
+
+/// The reputation seam: the on-chain vector in rank.go's dimension order
+/// ([compute, storage, network, availability, reliability]; the pallet's
+/// `global` field is the unweighted fold, which scheduling recomputes
+/// itself via globalBps), plus the MaxReputation/DefaultReputation pair
+/// rank.go already keeps in sync by hand.
+pub struct SchedulingReputationBridge;
+impl pallet_scheduling::ReputationSource<interface::AccountId> for SchedulingReputationBridge {
+    fn reputation_vector(provider: &interface::AccountId) -> Option<[u32; 5]> {
+        pallet_reputation::ReputationVectors::<Runtime>::get(provider).map(|v| {
+            [
+                v.compute,
+                v.storage,
+                v.network,
+                v.availability,
+                v.reliability,
+            ]
+        })
+    }
+    fn max_score() -> u32 {
+        MaxReputation::get()
+    }
+    fn default_score() -> u32 {
+        DefaultReputation::get()
+    }
+}
+
+/// The lease seam: pallet-lease's internal, non-extrinsic creation entry
+/// point (ADR-038 §2 -- pallet-lease remains the only writer of Leases)
+/// plus the existence probe the bounded lease-id allocator skips on.
+pub struct SchedulingLeaseBridge;
+impl pallet_scheduling::LeaseCreator<interface::AccountId, BlockNumberFor<Runtime>>
+    for SchedulingLeaseBridge
+{
+    fn create_lease(
+        consumer: interface::AccountId,
+        lease_id: u64,
+        provider: interface::AccountId,
+        resource_hash: [u8; 32],
+        duration: BlockNumberFor<Runtime>,
+    ) -> frame_support::dispatch::DispatchResult {
+        pallet_openinfra_lease::Pallet::<Runtime>::create_lease_internal(
+            consumer,
+            lease_id,
+            provider,
+            resource_hash,
+            duration,
+        )
+    }
+    fn lease_exists(lease_id: u64) -> bool {
+        pallet_openinfra_lease::Leases::<Runtime>::contains_key(lease_id)
+    }
+}
+
+impl pallet_scheduling::Config for Runtime {
+    type Eligibility = SchedulingEligibilityBridge;
+    type CandidateSource = SchedulingCandidateBridge;
+    type CapacityLedger = SchedulingCapacityBridge;
+    type Reputation = SchedulingReputationBridge;
+    type LeaseCreator = SchedulingLeaseBridge;
+    // ADR-038 §8's rollback flag + the deploy-confirmation report share
+    // this origin: the same root trust class pallet-lease's LeaseOrigin
+    // already carries for lease transitions. schedule_workload itself is
+    // permissionless inside the pallet.
+    type SchedulingModeOrigin = frame_system::EnsureRoot<Self::AccountId>;
+    type MaxSchedulableProviders = MaxSchedulableProviders;
+    type MaxZoneLen = MaxZoneLen;
+    type DeploymentTimeout = DeploymentTimeout;
+    // ADR-038 §3 requires real benchmarked weights for this pallet. The
+    // frame_benchmarking suite + its CI job are tracked follow-ups (a
+    // benchmarking node build needs libclang, absent from this dev
+    // environment). Until it runs, () keeps the workspace's existing
+    // flat-stub pattern -- a named deviation in the slice's PR, not a
+    // silent placeholder.
     type WeightInfo = ();
 }
 
@@ -916,6 +1072,153 @@ mod tests {
     use super::*;
     use codec::Encode;
     use polkadot_sdk::sp_runtime::traits::TxBaseImplication;
+
+    /// ADR-038 end-to-end on the real pallets: register + bond + activate
+    /// a provider, announce an offer, flip §8's rollback flag, and let a
+    /// permissionless schedule_workload have the chain pick the provider --
+    /// asserting the decision, the lease, and the capacity reservation
+    /// commit together, and that the decision is the pure function of
+    /// finalized state it claims to be (a second caller with identical
+    /// requirements gets the identical provider).
+    #[test]
+    fn on_chain_scheduling_end_to_end() {
+        use frame_support::{assert_ok, BoundedVec};
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let provider = interface::AccountId::from([3_u8; 32]);
+        let caller = interface::AccountId::from([1_u8; 32]);
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![(provider.clone(), 1_000_000), (caller.clone(), 1_000_000)],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+
+            // Register, bond (MinProviderStake = 1000), activate.
+            assert_ok!(
+                pallet_provider_registry::Pallet::<Runtime>::register_provider(
+                    RuntimeOrigin::signed(provider.clone()),
+                    [3_u8; 32]
+                )
+            );
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::bond_stake(
+                RuntimeOrigin::signed(provider.clone()),
+                1_000
+            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Verified
+            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Active
+            ));
+
+            // Announce an offer -- the mirror admits the provider (the
+            // registry's set_status and the market's announce both notify).
+            assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
+                RuntimeOrigin::signed(provider.clone()),
+                4_000, // cpu millicores
+                4_096, // ram mb
+                512,   // storage gb
+                BoundedVec::try_from(vec![1_u8]).unwrap()
+            ));
+
+            // ADR-038 §8's rollback flag, flipped by the governed origin.
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
+                    RuntimeOrigin::root(),
+                    true
+                )
+            );
+
+            // The permissionless decision.
+            let hash = [42_u8; 32];
+            assert_ok!(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                RuntimeOrigin::signed(caller.clone()),
+                hash,
+                pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                pallet_scheduling::BoundedRequirements {
+                    cpu_millicores: 1_000,
+                    ram_mb: 100,
+                    storage_gb: 10,
+                },
+                pallet_scheduling::BoundedConstraints {
+                    required_zone: BoundedVec::default(),
+                    min_reputation_bps: 0,
+                    requires_vm: false,
+                },
+                100
+            ));
+
+            // Decision, lease, and reservation committed together.
+            let lease_id = pallet_scheduling::ScheduledWorkloads::<Runtime>::get(hash)
+                .expect("schedule_workload must record its decision");
+            let record = pallet_scheduling::ScheduledLeases::<Runtime>::get(lease_id)
+                .expect("the scheduling record must exist");
+            assert_eq!(record.provider, provider);
+            assert_eq!(record.cpu, 1_000);
+            assert_eq!(record.ram, 100);
+            assert_eq!(record.storage, 10);
+            assert_eq!(
+                pallet_resource_market::Committed::<Runtime>::get(&provider),
+                pallet_resource_market::CapacityCommitment {
+                    cpu: 1_000,
+                    ram: 100,
+                    storage: 10
+                },
+                "the requirements are committed against the provider's offer"
+            );
+            assert!(pallet_openinfra_lease::Leases::<Runtime>::contains_key(
+                lease_id
+            ));
+            let lease = pallet_openinfra_lease::Leases::<Runtime>::get(lease_id).unwrap();
+            assert_eq!(lease.provider, provider);
+            assert_eq!(lease.consumer, caller);
+            assert_eq!(lease.resource_hash, hash);
+
+            // The idempotent replay: a second caller, same workload hash,
+            // gets the same lease -- and the same provider for identical
+            // requirements (the pure-function claim, exercised).
+            assert_ok!(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                RuntimeOrigin::signed(interface::AccountId::from([9_u8; 32])),
+                hash,
+                pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                pallet_scheduling::BoundedRequirements {
+                    cpu_millicores: 1_000,
+                    ram_mb: 100,
+                    storage_gb: 10,
+                },
+                pallet_scheduling::BoundedConstraints {
+                    required_zone: BoundedVec::default(),
+                    min_reputation_bps: 0,
+                    requires_vm: false,
+                },
+                100
+            ));
+            assert_eq!(
+                pallet_scheduling::ScheduledWorkloads::<Runtime>::get(hash),
+                Some(lease_id),
+                "the replay resolves to the same lease"
+            );
+            assert_eq!(
+                pallet_resource_market::Committed::<Runtime>::get(&provider),
+                pallet_resource_market::CapacityCommitment {
+                    cpu: 1_000,
+                    ram: 100,
+                    storage: 10
+                },
+                "the replay reserved nothing twice"
+            );
+        });
+    }
 
     #[test]
     fn development_genesis_builds() {

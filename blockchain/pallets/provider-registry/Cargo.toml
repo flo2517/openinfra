@@ -8,6 +8,9 @@ license = "Apache-2.0"
 codec = { package = "parity-scale-codec", version = "3.7.5", default-features = false, features = ["derive"] }
 frame-support = { version = "48.0.0", default-features = false }
 frame-system = { version = "48.0.0", default-features = false }
+# ADR-038 §3: the SchedulableMirror seam this pallet notifies on every
+# ProviderStatus change that can toggle Active.
+pallet-scheduling = { path = "../scheduling", default-features = false }
 scale-info = { version = "2.11.6", default-features = false, features = ["derive"] }
 
 [dev-dependencies]
@@ -24,5 +27,6 @@ std = [
     "codec/std",
     "frame-support/std",
     "frame-system/std",
+    "pallet-scheduling/std",
     "scale-info/std",
 ]

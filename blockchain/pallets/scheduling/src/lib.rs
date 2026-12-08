@@ -122,6 +122,17 @@ impl<AccountId> SchedulableMirror<AccountId> for () {
     }
 }
 
+/// The wiring for runtimes that INCLUDE pallet-scheduling: the pallet
+/// itself answers the mirror notifications -- on_eligibility_changed is
+/// the idempotent membership recompute ADR-038 §3 asks for. Runtimes that
+/// include the notifying pallets WITHOUT scheduling use the `()` default
+/// above.
+impl<T: pallet::Config> SchedulableMirror<T::AccountId> for pallet::Pallet<T> {
+    fn on_eligibility_changed(provider: &T::AccountId) -> DispatchResult {
+        pallet::Pallet::<T>::on_eligibility_changed(provider)
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
