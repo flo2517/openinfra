@@ -222,7 +222,6 @@ use frame_support::{
     weights::Weight,
     BoundedVec, Hashable,
 };
-use sp_runtime::traits::UniqueSaturatedInto;
 
 /// Reused from `pallet-lease` as a plain type alias (not a crate
 /// dependency): ADR-029 Sec3 deliberately gives this pallet no hard
@@ -467,14 +466,14 @@ pub mod pallet {
         type DisputeWindow: Get<BlockNumberFor<Self>>;
         /// Bound on a single evidence record's claimed
         /// `period_end - period_start`, mirroring
-        /// `pallet-availability::MaxProofAge`'s shape. Since #234 the
-        /// evidence period endpoints are signed Unix seconds, so this
-        /// bound is compared against a span in SECONDS -- the associated
-        /// type stays `BlockNumberFor<Self>` purely for runtime-wiring
-        /// compatibility (the runtime's constant is a u32) and is widened
-        /// losslessly at the comparison site.
+        /// `pallet-availability::MaxProofAge`'s shape. The evidence
+        /// period endpoints are signed Unix seconds (#234), so this bound
+        /// is a plain `u64` number of SECONDS -- no BlockNumber anywhere
+        /// near it. The runtime wires 86_400 (ADR-029's "~1 day", stated
+        /// explicitly in seconds); the Agent's own 3600 s cap remains the
+        /// strictest constraint in practice.
         #[pallet::constant]
-        type MaxMeteringPeriodSeconds: Get<BlockNumberFor<Self>>;
+        type MaxMeteringPeriodSeconds: Get<u64>;
         /// Dust threshold: rejects an escrow too small to be worth the
         /// storage.
         #[pallet::constant]
@@ -1894,14 +1893,10 @@ pub mod pallet {
                 Error::<T>::InvalidMeteringPeriod
             );
             let period_len = evidence.period_end.saturating_sub(evidence.period_start);
-            // The period endpoints are signed Unix seconds (#234), so the
-            // bound is compared in seconds. The associated type stays
-            // `BlockNumberFor<Self>` for runtime-wiring compatibility (the
-            // runtime's constant is a u32); widen it losslessly before
-            // comparing.
-            let max_period_len: u64 = T::MaxMeteringPeriodSeconds::get().unique_saturated_into();
+            // The period endpoints are signed Unix seconds (#234), and so
+            // is the bound: a plain u64 comparison.
             ensure!(
-                period_len <= max_period_len,
+                period_len <= T::MaxMeteringPeriodSeconds::get(),
                 Error::<T>::MeteringPeriodTooLong
             );
             ensure!(
