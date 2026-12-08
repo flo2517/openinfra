@@ -116,12 +116,14 @@ type pendingClose struct {
 // validator's local assignment for each (no chain call needed beyond the
 // active-validator-set read), challenge and submit evidence for anything
 // newly assigned, and periodically attempt to close rounds this process
-// itself evidenced. Returns only on ctx cancellation (with ctx.Err()) or
-// a setup-level failure; a single tick's transient error (an RPC hiccup,
-// one unreachable Agent) is logged and the loop continues -- one bad
-// tick must not stop the daemon, matching this whole feature's
-// "auditable, self-healing" design (see the package doc comment and
-// CloseRound's).
+// itself evidenced -- each attempt gated on that round having ended, the
+// condition pallet-network-validator now enforces on-chain (ADR-047 §1,
+// issue #240; see attemptPendingCloses). Returns only on ctx cancellation
+// (with ctx.Err()) or a setup-level failure; a single tick's transient
+// error (an RPC hiccup, one unreachable Agent) is logged and the loop
+// continues -- one bad tick must not stop the daemon, matching this whole
+// feature's "auditable, self-healing" design (see the package doc comment
+// and CloseRound's).
 func Run(ctx context.Context, cfg LoopConfig) error {
 	if cfg.Chain == nil || cfg.Registrar == nil || cfg.Challenger == nil {
 		return errors.New("networkvalidator.Run requires Chain, Registrar, and Challenger")
@@ -186,7 +188,7 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 		challengeAndSubmit(ctx, cfg, key, done, pending, lastUnscored)
 	}
 
-	attemptPendingCloses(ctx, cfg, pending)
+	attemptPendingCloses(ctx, cfg, pending, blockNumber)
 	return nil
 }
 
@@ -253,9 +255,27 @@ func challengeAndSubmit(ctx context.Context, cfg LoopConfig, key roundKey, done 
 	pending[key] = &pendingClose{evidencedAt: time.Now()}
 }
 
-func attemptPendingCloses(ctx context.Context, cfg LoopConfig, pending map[roundKey]*pendingClose) {
+// attemptPendingCloses periodically attempts close_round for the rounds
+// this process has evidenced. ADR-047 §1 (issue #240) made the pallet
+// reject a close_round for a round that has not ended yet, so this gates
+// every attempt on the same condition the pallet checks --
+// `current_round() > round`, computed here with the same RoundLength the
+// chain's constant came from (see ResolveRoundLength). Attempting earlier
+// would only burn the bounded retry budget on calls the pallet is now
+// guaranteed to reject; a dispatch-level rejection is not even visible at
+// the RPC layer (see CloseRound's doc comment), so the gate is what keeps
+// the retry budget for the attempts that can actually succeed.
+func attemptPendingCloses(ctx context.Context, cfg LoopConfig, pending map[roundKey]*pendingClose, blockNumber uint64) {
 	now := time.Now()
+	currentRound := cfg.RoundLength.Round(blockNumber)
 	for key, state := range pending {
+		if currentRound <= key.round {
+			// The round is still running: the pallet rejects closes of
+			// unfinished rounds (RoundNotEnded), so there is nothing to
+			// gain yet. Not an attempt -- the budget stays intact for
+			// after the boundary.
+			continue
+		}
 		if now.Sub(state.evidencedAt) < cfg.CloseAttemptDelay {
 			continue
 		}

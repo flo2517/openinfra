@@ -21,6 +21,19 @@
 //!    survived trimming into the wrong aggregate -- see
 //!    [`Pallet::resolve_dispute`] and [`RoundSubmitters`].
 //!
+//! **Rounds belong to the runtime, not to callers** (ADR-047 §1, issue
+//! #240): `round = block_number / RoundLength`, with `RoundLength` a
+//! runtime constant. [`Pallet::submit_evidence`] only admits evidence
+//! for the current round or the immediately preceding one (one round of
+//! grace for evidence gathered at a boundary), and
+//! [`Pallet::close_round`] only for rounds that have ended and are still
+//! inside the bounded closing window ([`ROUND_CLOSE_WINDOW_ROUNDS`]).
+//! Before this, `round` was a plain caller-supplied number the runtime
+//! never tied to the block, so a cartel could search round numbers
+//! offline for one whose committee favoured it and close it with chosen
+//! scores. The per-round seed that makes future committees
+//! unpredictable is a separate follow-up (ADR-047 §2).
+//!
 //! Still open per ADR-011: unpredictable (VRF-backed) committee entropy --
 //! see [`Pallet::committee`] for why assignment is currently predictable.
 //!
@@ -39,13 +52,37 @@ extern crate alloc;
 
 use frame_support::{
     pallet_prelude::*,
-    sp_runtime::traits::{Saturating, Zero},
+    sp_runtime::traits::{Saturating, UniqueSaturatedInto, Zero},
     traits::{Currency, EnsureOrigin, Get, ReservableCurrency},
     weights::Weight,
     Hashable,
 };
 use frame_system::pallet_prelude::*;
 pub use pallet::*;
+
+/// ADR-047 §1 (issue #240): how many rounds past a round's end it may
+/// still be closed. `close_round(provider, round, …)` is admitted while
+/// `current_round()` lies in `(round, round + ROUND_CLOSE_WINDOW_ROUNDS]`
+/// -- i.e. the round has ended (the first condition) and is no more than
+/// this many rounds old (the second).
+///
+/// **Why 3.** Evidence for round `r` is admissible while the chain is in
+/// round `r` or `r + 1` (the one-round grace), so a quorum can only be
+/// complete as late as the end of round `r + 1` -- block `(r + 2) *
+/// RoundLength`. A window of one round past the end (k = 1) would expire
+/// exactly when the last grace-period evidence lands, leaving no room to
+/// close a round whose slowest committee member submitted at the grace
+/// boundary; k = 2 would leave nothing for a daemon that restarted
+/// mid-window. Three rounds (~15 minutes at the runtime's 100-block
+/// rounds and ~3s block time) covers both with margin, while keeping the
+/// stale-close surface small: ADR-047 §2 will prune its per-round seeds
+/// after this same window, and a longer window would extend both that
+/// state's lifetime and how long a round's aggregate can be contested
+/// after the fact. It is a plain constant, deliberately not a `Config`
+/// item: this is a security bound chosen with the ADR, not a per-chain
+/// deployment knob, and a runtime misconfiguring it to 0 would silently
+/// disable closing entirely.
+pub const ROUND_CLOSE_WINDOW_ROUNDS: u64 = 3;
 
 /// A component of a provider's reputation vector that validators score
 /// independently. Mapped by the runtime onto `pallet-reputation`'s own
@@ -227,6 +264,18 @@ pub mod pallet {
         /// accepted (ADR-011 §5).
         #[pallet::constant]
         type MinQuorum: Get<u32>;
+        /// ADR-047 §1 (issue #240): how many blocks make up one round --
+        /// `current_round() = block_number / RoundLength`. The runtime
+        /// wires this to the same value the Go validator daemon uses to
+        /// derive its round (`DefaultRoundLengthBlocks` in
+        /// `control-plane/internal/networkvalidator/round.go`, which the
+        /// daemon reads back from this constant via runtime metadata), so
+        /// daemon and chain can never disagree about which round a block
+        /// belongs to. Must be nonzero: a zero value would make every
+        /// round undefined, and [`Pallet::current_round`] fails closed
+        /// with [`Error::RoundLengthZero`] rather than dividing by zero.
+        #[pallet::constant]
+        type RoundLength: Get<u64>;
         /// Committee size a fully-attested round is expected to reach.
         /// Doubles as the confidence denominator: a round closed with
         /// fewer submissions than this is visibly under-attested.
@@ -507,6 +556,29 @@ pub mod pallet {
         /// The round is already closed; it can neither accept new evidence
         /// nor be closed twice.
         RoundAlreadyClosed,
+        /// ADR-047 §1 (issue #240): the submitted `round` is neither the
+        /// round the chain is in nor the one immediately before it.
+        /// Rounds are defined by the runtime (`current_round()`), so a
+        /// caller-supplied round number cannot be chosen after the fact --
+        /// this is what stops a cartel from searching offline for a round
+        /// whose committee favours it. The immediately previous round is
+        /// admitted as a one-round grace for evidence gathered at a
+        /// boundary.
+        RoundNotOpen,
+        /// ADR-047 §1 (issue #240): `close_round` was called for a round
+        /// that has not ended yet (`current_round() <= round`). A round's
+        /// scores are only final once the round is over.
+        RoundNotEnded,
+        /// ADR-047 §1 (issue #240): the round has ended but is older than
+        /// [`ROUND_CLOSE_WINDOW_ROUNDS`] rounds -- closing it now would
+        /// write reputation from evidence the network can no longer be
+        /// expected to have observed in time.
+        RoundOutsideClosingWindow,
+        /// ADR-047 §1 (issue #240): the runtime wired `RoundLength` to
+        /// zero, so rounds are undefined. Every round-bound extrinsic
+        /// fails closed with this error rather than dividing by zero; it
+        /// signals a misconfigured runtime, not a caller mistake.
+        RoundLengthZero,
         /// Fewer than `MinQuorum` independent submissions -- closing would
         /// report a score the network cannot stand behind.
         QuorumNotReached,
@@ -690,7 +762,9 @@ pub mod pallet {
 
         /// Submit one validator's integer observation for a provider in a
         /// round. Attributable (the extrinsic signer is recorded), bounded,
-        /// replay-resistant, and never self-scoring.
+        /// replay-resistant, and never self-scoring. The round itself is
+        /// not caller-chosen authority: ADR-047 §1 (issue #240) admits
+        /// only the current round or the immediately previous one.
         #[pallet::call_index(5)]
         #[pallet::weight(T::WeightInfo::submit_evidence())]
         pub fn submit_evidence(
@@ -713,6 +787,19 @@ pub mod pallet {
             // already excludes the provider, but this keeps the guarantee
             // explicit rather than emergent).
             ensure!(validator != provider, Error::<T>::SelfScoringForbidden);
+            // ADR-047 §1 (issue #240): the round must be the one the chain
+            // is in, or the one immediately before it -- one round of
+            // grace for evidence gathered at a boundary. Checked before
+            // the (hash-heavy) committee computation so an out-of-window
+            // round is rejected cheaply and with a specific error, and so
+            // no evidence for any other round number can ever be stored --
+            // the round-grinding search this closes operated on exactly
+            // that freedom.
+            let current = Self::current_round()?;
+            ensure!(
+                current >= round && current - round <= 1,
+                Error::<T>::RoundNotOpen
+            );
             // Slots are assigned, not self-selected: a Sybil cluster cannot
             // fill a round by submitting first (ADR-011 §1).
             ensure!(
@@ -771,6 +858,9 @@ pub mod pallet {
         /// reputation. Callable by any active validator: closing is a
         /// deterministic function of already-committed state, so it needs
         /// no privileged origin -- only a bounded, quorum-gated trigger.
+        /// ADR-047 §1 (issue #240) bounds which rounds may be closed:
+        /// only rounds that have ended, and no more than
+        /// [`ROUND_CLOSE_WINDOW_ROUNDS`] rounds past their end.
         #[pallet::call_index(6)]
         #[pallet::weight(T::WeightInfo::close_round())]
         pub fn close_round(
@@ -784,6 +874,16 @@ pub mod pallet {
             ensure!(
                 Rounds::<T>::get((&provider, round, dimension)).is_none(),
                 Error::<T>::RoundAlreadyClosed
+            );
+            // ADR-047 §1 (issue #240): only rounds that have ended, and
+            // only inside the bounded closing window. `current > round`
+            // is exactly "the round is over"; `current - round <= k`
+            // (safe: current > round here, so no underflow) is the window.
+            let current = Self::current_round()?;
+            ensure!(current > round, Error::<T>::RoundNotEnded);
+            ensure!(
+                current - round <= ROUND_CLOSE_WINDOW_ROUNDS,
+                Error::<T>::RoundOutsideClosingWindow
             );
 
             let submissions = Evidence::<T>::get((&provider, round, dimension));
@@ -948,6 +1048,32 @@ pub mod pallet {
     }
 
     impl<T: Config> Pallet<T> {
+        /// ADR-047 §1 (issue #240): the round the chain is currently in --
+        /// `current_round() = block_number / RoundLength`, the exact
+        /// derivation the Go validator daemon applies off-chain (it reads
+        /// `RoundLength` back from this runtime's metadata, so the two can
+        /// never disagree about which round a block belongs to). Round 0
+        /// covers blocks `[0, RoundLength)`, round 1 covers
+        /// `[RoundLength, 2 * RoundLength)`, and so on.
+        ///
+        /// The block number is widened through
+        /// `UniqueSaturatedInto<u64>`: every block number type this
+        /// runtime's `frame_system::Config` admits fits u64 exactly, and
+        /// saturation only matters for hypothetical wider types, where a
+        /// block height beyond u64 is not a state anyone can reach.
+        ///
+        /// Fails closed with [`Error::RoundLengthZero`] if the runtime
+        /// wired `RoundLength` to zero -- rounds would be undefined, and
+        /// dividing by zero here would trap the block instead of
+        /// rejecting an extrinsic.
+        pub fn current_round() -> Result<u64, Error<T>> {
+            let round_length = T::RoundLength::get();
+            ensure!(round_length > 0, Error::<T>::RoundLengthZero);
+            let block_number: u64 =
+                frame_system::Pallet::<T>::block_number().unique_saturated_into();
+            Ok(block_number / round_length)
+        }
+
         fn join_active_set(who: &T::AccountId) -> DispatchResult {
             ActiveValidatorSet::<T>::try_mutate(|set| -> DispatchResult {
                 if !set.contains(who) {

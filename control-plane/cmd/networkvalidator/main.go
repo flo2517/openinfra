@@ -177,10 +177,13 @@ func printStatus(ctx context.Context, chain *blockchainbridge.RPCClient, registr
 
 // runLoop wires up and starts networkvalidator.Run: everything the
 // challenge loop needs beyond the chain client and Registrar already
-// constructed by run() above. Configured entirely through environment
-// variables, matching this binary's existing SUBSTRATE_RPC_URL/
+// constructed by run() above. Configured through environment variables,
+// matching this binary's existing SUBSTRATE_RPC_URL/
 // VALIDATOR_SIGNER_KEY_FILE convention rather than introducing a flag
-// parser for a single new subcommand.
+// parser for a single new subcommand -- except the round length, which
+// since ADR-047 §1 (issue #240) is not configurable at all: it is read
+// from the chain's runtime metadata (ResolveRoundLength), because the
+// pallet now enforces the round window on every submission.
 func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Registrar) error {
 	dashboardBaseURL := os.Getenv("DASHBOARD_BASE_URL")
 	if dashboardBaseURL == "" {
@@ -215,13 +218,24 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 		fmt.Fprintln(os.Stderr, "networkvalidator: WARNING -- AGENT_SERVER_CA_FILE is not set; Agent TLS server certificates will NOT be verified (InsecureSkipVerify). This validator's mTLS client identity is still fully verified by the Agent; what is weakened is only this validator's assurance that it is really talking to the Agent it intends to challenge. Set AGENT_SERVER_CA_FILE to the Control Plane's public CA certificate to close this gap.")
 	}
 
-	roundLength := networkvalidator.RoundLength(networkvalidator.DefaultRoundLengthBlocks)
-	if raw := os.Getenv("ROUND_LENGTH_BLOCKS"); raw != "" {
-		parsed, err := strconv.ParseUint(raw, 10, 64)
-		if err != nil {
-			return fmt.Errorf("parse ROUND_LENGTH_BLOCKS: %w", err)
-		}
-		roundLength = networkvalidator.RoundLength(parsed)
+	// ADR-047 §1 (issue #240): the round length is a protocol constant,
+	// not an operator convention -- pallet-network-validator derives
+	// `round = block_number / RoundLength` and enforces the window on
+	// every evidence/close call, so this daemon must use the chain's own
+	// value. It is read from runtime metadata at startup; the former
+	// ROUND_LENGTH_BLOCKS override is gone on purpose: a value disagreeing
+	// with the chain could only get this validator's submissions rejected.
+	// Read against context.Background(): this is a one-shot startup read,
+	// and the signal context below does not exist yet.
+	roundLength, roundLengthErr := networkvalidator.ResolveRoundLength(context.Background(), chain)
+	if roundLengthErr != nil {
+		// Loud, never silent: the fallback keeps a pre-upgrade chain (or a
+		// transient RPC failure) running with the daemon's historical
+		// default -- which is also the value the runtime constant ships
+		// with, so agreement with the chain survives even a parse failure
+		// on an upgraded chain -- but the operator must be able to see
+		// that the value did not come from the chain.
+		fmt.Fprintf(os.Stderr, "networkvalidator: WARNING -- could not read RoundLength from runtime metadata (%v); falling back to %d blocks (the runtime constant's value). On a chain predating ADR-047 §1 this is expected; on an upgraded chain, check node RPC access.\n", roundLengthErr, networkvalidator.DefaultRoundLengthBlocks)
 	}
 
 	pollInterval := networkvalidator.DefaultPollInterval
@@ -242,8 +256,12 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	fmt.Printf("networkvalidator: starting challenge loop (account=%x, round_length=%d blocks, poll_interval=%s)\n", registrar.Account(), roundLength, pollInterval)
-	fmt.Println("networkvalidator: round derivation (round = finalized_block_number / round_length_blocks) is an off-chain convention this implementation chooses, not enforced by pallet-network-validator -- see internal/networkvalidator/round.go")
+	roundSource := "runtime metadata"
+	if roundLengthErr != nil {
+		roundSource = fmt.Sprintf("fallback default (metadata read failed)")
+	}
+	fmt.Printf("networkvalidator: starting challenge loop (account=%x, round_length=%d blocks from %s, poll_interval=%s)\n", registrar.Account(), roundLength, roundSource, pollInterval)
+	fmt.Println("networkvalidator: round derivation (round = finalized_block_number / round_length_blocks) is enforced by pallet-network-validator (ADR-047 §1, issue #240) -- see internal/networkvalidator/round.go")
 
 	err = networkvalidator.Run(ctx, networkvalidator.LoopConfig{
 		Chain:        chain,
