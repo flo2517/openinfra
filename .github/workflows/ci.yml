@@ -471,6 +471,13 @@ jobs:
     name: Blockchain / Substrate
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      # Line tables keep panics and backtraces readable while dropping the
+      # bulk of DWARF: a much smaller target/ means a faster cache restore
+      # and save (the full-debuginfo cache was ~2.4 GB). No [profile.dev]
+      # or [profile.test] exists in blockchain/Cargo.toml to conflict with.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -547,18 +554,17 @@ jobs:
           toolchain: "1.98.0"
           target: wasm32-unknown-unknown
           components: rustfmt, rust-src
-      # Cache audit (this PR): the cache was already here and already
-      # optimal -- Swatinem/rust-cache v2 (SHA-pinned above) keys on a hash
-      # of blockchain/Cargo.lock plus the pinned toolchain and workspace
-      # path, and run logs confirm it hitting across PRs (~2.4 GB restored,
-      # e.g. "Cache hit for: v0-rust-blockchain-Linux-x64-f26ba395-3adfe997",
-      # taking the job from ~33 min cold to ~9 min warm). The key needs no
-      # change; the job's remaining slowness on cold caches is inherent to
-      # the from-source Substrate build.
+      # Swatinem/rust-cache keys on blockchain/Cargo.lock, the toolchain and
+      # CARGO_* env, and only saves on a key miss. prefix-key is bumped
+      # whenever the set of artifacts a run produces changes (here: the
+      # wasm32 no_std check and the line-tables-only debuginfo), so the
+      # next push to main saves a cache that actually contains them --
+      # otherwise an exact-key hit would keep serving the old contents.
       - name: Cache Rust build
         if: steps.guard.outputs.run == 'true'
         uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
         with:
+          prefix-key: v1-rust
           workspaces: blockchain -> target
       - name: Check formatting
         if: steps.guard.outputs.run == 'true'
@@ -578,7 +584,41 @@ jobs:
         env:
           SKIP_WASM_BUILD: "1"
         run: cargo test --workspace --exclude openinfra-node --locked
+      - name: Check runtime builds for no_std (wasm32)
+        if: steps.guard.outputs.run == 'true'
+        working-directory: blockchain
+        # The runtime's on-chain form is no_std WASM (AGENTS.md: no std
+        # access in runtime code). Checking it for wasm32 without default
+        # features catches a std leak in any pallet in seconds on a warm
+        # cache, without codegen. RUSTFLAGS only reach target (wasm32)
+        # artifacts when --target is given, so host build scripts and the
+        # cached host artifacts are untouched. `substrate_runtime` is the
+        # cfg wasm-builder itself sets for runtime builds.
+        env:
+          SKIP_WASM_BUILD: "1"
+          RUSTFLAGS: "--cfg substrate_runtime"
+        run: cargo check -p openinfra-runtime --no-default-features --target wasm32-unknown-unknown --locked
       - name: Check node compilation
         if: steps.guard.outputs.run == 'true'
         working-directory: blockchain
-        run: cargo check -p openinfra-node --locked
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        # On pull requests, skip only OUR runtime's WASM blob
+        # (SKIP_OPENINFRA_RUNTIME_WASM_BUILD, wasm-builder's per-crate
+        # switch). That blob is a release-mode cross-build of the whole
+        # runtime graph in a nested target dir the cache does not keep, so
+        # it cost ~10 min on every run even with a warm cache. The global
+        # SKIP_WASM_BUILD cannot be used here: polkadot-sdk test fixtures
+        # in the node's graph include_bytes! their own blobs (#42).
+        #
+        # On pushes to main the variable is NOT set, so the real blob is
+        # still built and linked after every merge -- the only place the
+        # wasm link step (`--allow-undefined`, runtime/build.rs) runs in CI.
+        # It must be left unset, not set empty: wasm-builder skips on any
+        # value, including "".
+        run: |
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            export SKIP_OPENINFRA_RUNTIME_WASM_BUILD=1
+            echo "pull_request: skipping openinfra-runtime's WASM blob (built on push to main)."
+          fi
+          cargo check -p openinfra-node --locked
