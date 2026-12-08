@@ -9,6 +9,11 @@ codec = { package = "parity-scale-codec", version = "3.7.5", default-features = 
 frame-support = { version = "48.0.0", default-features = false }
 frame-system = { version = "48.0.0", default-features = false }
 scale-info = { version = "2.11.6", default-features = false, features = ["derive"] }
+# OQ6's confirmation gate reads the lease's on-chain state through the
+# LeaseCreator seam, whose value type is pallet-lease's own LeaseState --
+# the real enum, not a mirror copy (AGENTS.md: no manual copies). The
+# dependency is acyclic: pallet-lease depends on no other pallet.
+pallet-openinfra-lease = { path = "../lease", default-features = false }
 
 [dev-dependencies]
 pallet-balances = { version = "=50.0.0" }
@@ -22,4 +27,5 @@ std = [
     "frame-support/std",
     "frame-system/std",
     "scale-info/std",
+    "pallet-openinfra-lease/std",
 ]

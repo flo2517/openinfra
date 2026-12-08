@@ -39,6 +39,12 @@ struct FakeState {
     committed: std::collections::HashMap<u64, (u32, u64, u64)>,
     reputation: std::collections::HashMap<u64, [u32; 5]>,
     leases: std::collections::HashMap<u64, (u64, u64, [u8; 32])>,
+    /// OQ6's gate input: the lease states the fake reports through the
+    /// seam. create_lease inserts Created, mirroring the real
+    /// pallet-lease (which creates every lease in Created); tests move
+    /// states along pallet-lease's transition table to exercise the
+    /// gate.
+    lease_states: std::collections::HashMap<u64, pallet_openinfra_lease::LeaseState>,
 }
 
 thread_local! {
@@ -160,11 +166,17 @@ impl LeaseCreator<u64, u64> for FakeLease {
             );
             st.leases
                 .insert(lease_id, (consumer, provider, resource_hash));
+            // The real pallet-lease creates every lease in Created.
+            st.lease_states
+                .insert(lease_id, pallet_openinfra_lease::LeaseState::Created);
             Ok(())
         })
     }
     fn lease_exists(lease_id: u64) -> bool {
         STATE.with(|s| s.borrow().leases.contains_key(&lease_id))
+    }
+    fn lease_state(lease_id: u64) -> Option<pallet_openinfra_lease::LeaseState> {
+        STATE.with(|s| s.borrow().lease_states.get(&lease_id).copied())
     }
 }
 
@@ -274,6 +286,22 @@ fn last_scheduled(workload_hash: &[u8; 32]) -> (u64, u64, u32) {
 
 fn committed(provider: u64) -> (u32, u64, u64) {
     STATE.with(|s| *s.borrow().committed.get(&provider).unwrap_or(&(0, 0, 0)))
+}
+
+/// Every DeployConfirmed event in order, as (lease_id, at) -- the marker
+/// both confirm writers (the root relayer and the scheduled provider,
+/// ADR-044 §2) emit, so the tests assert on the shared shape.
+fn deploy_confirmed_events() -> Vec<(u64, u64)> {
+    System::events()
+        .into_iter()
+        .filter_map(|e| match e.event {
+            RuntimeEvent::Scheduling(pallet_scheduling::Event::DeployConfirmed {
+                lease_id,
+                at,
+            }) => Some((lease_id, at)),
+            _ => None,
+        })
+        .collect()
 }
 
 // --- The tests -----------------------------------------------------------
@@ -1213,5 +1241,387 @@ fn a_release_is_verified_by_a_workload_that_only_fits_because_of_it() {
             1,
             "the released provider is the only candidate"
         );
+    });
+}
+
+// --- ADR-044 §2: the provider-signed confirmation path -------------------
+
+/// Schedules one workload on the seeded provider-1 and returns its lease
+/// id; shared setup for the confirm_deployed_by_provider tests below.
+fn schedule_for_provider_1(hash: &[u8; 32]) -> u64 {
+    enable_scheduling();
+    System::set_block_number(5);
+    assert_ok!(Scheduling::schedule_workload(
+        RuntimeOrigin::signed(42),
+        *hash,
+        PROFILE_COMPUTE_INTENSIVE,
+        req(1000, 100, 10),
+        no_constraints(),
+        100
+    ));
+    Scheduling::scheduled_workload(hash).unwrap().lease_id
+}
+
+#[test]
+fn the_scheduled_provider_can_confirm_its_own_deployment() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [90u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+        assert_eq!(Scheduling::scheduled_lease(lease_id).unwrap().provider, 1);
+
+        // The provider itself (account 1 won the decision) reports its
+        // own deployment at block 7.
+        System::set_block_number(7);
+        assert_ok!(Scheduling::confirm_deployed_by_provider(
+            RuntimeOrigin::signed(1),
+            lease_id
+        ));
+
+        // The SAME marker confirm_deployed writes, at this block...
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 7);
+        // ...and the SAME event, exactly once.
+        assert_eq!(deploy_confirmed_events(), vec![(lease_id, 7)]);
+        // The scheduling record is untouched: confirmation is a marker,
+        // not a transition of the record; capacity stays committed.
+        let record = Scheduling::scheduled_lease(lease_id).expect("record intact");
+        assert_eq!(record.provider, 1);
+        assert_eq!(record.cpu, 1000);
+        assert_eq!(committed(1), (1000, 100, 10));
+    });
+}
+
+#[test]
+fn only_the_scheduled_provider_may_confirm() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        // A second Active provider -- eligible, but not THIS lease's.
+        seed_provider(2, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [91u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+        assert_eq!(Scheduling::scheduled_lease(lease_id).unwrap().provider, 1);
+
+        // The consumer, a random account, AND the other Active provider
+        // are all refused with the dedicated error...
+        for caller in [42u64, 7, 2] {
+            assert_noop!(
+                Scheduling::confirm_deployed_by_provider(RuntimeOrigin::signed(caller), lease_id),
+                pallet_scheduling::Error::<Test>::NotTheScheduledProvider
+            );
+        }
+        // ...and NOTHING is written on refusal: no marker, no event.
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 0);
+        assert!(deploy_confirmed_events().is_empty());
+    });
+}
+
+#[test]
+fn a_repeated_provider_confirmation_is_an_idempotent_noop() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [92u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+
+        System::set_block_number(7);
+        assert_ok!(Scheduling::confirm_deployed_by_provider(
+            RuntimeOrigin::signed(1),
+            lease_id
+        ));
+        // A retry at a later block (lost response, Agent restart): Ok,
+        // no second event, and the marker keeps the FIRST confirmation's
+        // block -- ADR-044 §2's idempotency, §6's restart safety.
+        System::set_block_number(20);
+        assert_ok!(Scheduling::confirm_deployed_by_provider(
+            RuntimeOrigin::signed(1),
+            lease_id
+        ));
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 7);
+        assert_eq!(deploy_confirmed_events(), vec![(lease_id, 7)]);
+    });
+}
+
+#[test]
+fn provider_confirmation_on_an_unknown_lease_is_rejected() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        assert_noop!(
+            Scheduling::confirm_deployed_by_provider(RuntimeOrigin::signed(1), 999),
+            pallet_scheduling::Error::<Test>::UnknownLease
+        );
+        assert_eq!(Scheduling::deploy_confirmation(999), 0);
+        assert!(deploy_confirmed_events().is_empty());
+    });
+}
+
+#[test]
+fn the_root_relayer_path_still_works_alongside_the_provider_path() {
+    // Non-regression (ADR-044 §2 keeps confirm_deployed for one release):
+    // the root-gated writer is unchanged by the provider's addition.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [93u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+
+        // Still root-gated: a signed caller cannot fake the relayer.
+        assert_noop!(
+            Scheduling::confirm_deployed(RuntimeOrigin::signed(1), lease_id),
+            DispatchError::BadOrigin
+        );
+        System::set_block_number(9);
+        assert_ok!(Scheduling::confirm_deployed(
+            RuntimeOrigin::root(),
+            lease_id
+        ));
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 9);
+        assert_eq!(deploy_confirmed_events(), vec![(lease_id, 9)]);
+
+        // And the provider's idempotent no-op sees the root-written
+        // marker: two writers, one marker, one event.
+        System::set_block_number(12);
+        assert_ok!(Scheduling::confirm_deployed_by_provider(
+            RuntimeOrigin::signed(1),
+            lease_id
+        ));
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 9);
+        assert_eq!(deploy_confirmed_events(), vec![(lease_id, 9)]);
+    });
+}
+
+#[test]
+fn a_provider_confirmed_deployment_is_never_abandonable() {
+    // Non-regression: the provider-signed marker blocks abandonment
+    // exactly like the relayer's does (ADR-038 §2's precondition).
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [94u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+
+        System::set_block_number(6);
+        assert_ok!(Scheduling::confirm_deployed_by_provider(
+            RuntimeOrigin::signed(1),
+            lease_id
+        ));
+        // Past the abandon window (DeploymentTimeout = 10 from block 5):
+        // still refused, capacity still committed.
+        System::set_block_number(100);
+        assert_noop!(
+            Scheduling::abandon_unstarted_lease(RuntimeOrigin::signed(7), lease_id),
+            pallet_scheduling::Error::<Test>::AlreadyDeployConfirmed
+        );
+        assert_eq!(committed(1), (1000, 100, 10), "capacity stays committed");
+    });
+}
+
+// --- OQ6: the confirmation gate (issue #228 Phase A follow-up) -----------
+
+/// Moves a scheduled lease's state in the fake -- the OQ6 gate's input.
+fn set_lease_state(lease_id: u64, state: pallet_openinfra_lease::LeaseState) {
+    STATE.with(|s| {
+        s.borrow_mut().lease_states.insert(lease_id, state);
+    });
+}
+
+#[test]
+fn an_active_lease_is_confirmable() {
+    // The Created case is the default every confirmation test above runs
+    // against (the fake's create_lease inserts Created, as the real
+    // pallet-lease does); Active is the other half of the alive set.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [95u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+        set_lease_state(lease_id, pallet_openinfra_lease::LeaseState::Active);
+
+        System::set_block_number(7);
+        assert_ok!(Scheduling::confirm_deployed_by_provider(
+            RuntimeOrigin::signed(1),
+            lease_id
+        ));
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 7);
+        assert_eq!(deploy_confirmed_events(), vec![(lease_id, 7)]);
+    });
+}
+
+#[test]
+fn a_disputed_lease_stays_confirmable() {
+    // OQ6's decision, pinned: Disputed is NOT terminal -- pallet-lease's
+    // only exit from it is Completed -- so a confirmation written during
+    // a dispute still precedes the terminal block (ADR-047 §4's duration
+    // stays well-defined), and Amendment 1's payment conditions -- not
+    // the marker -- are what gate a disputed lease's settlement.
+    // Refusing here would hand any LeaseOrigin holder a permanent
+    // reward-denial vector (Error::LeaseTerminalOrExpired's doc).
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [96u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+        set_lease_state(lease_id, pallet_openinfra_lease::LeaseState::Disputed);
+
+        System::set_block_number(7);
+        assert_ok!(Scheduling::confirm_deployed_by_provider(
+            RuntimeOrigin::signed(1),
+            lease_id
+        ));
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 7);
+    });
+}
+
+#[test]
+fn a_completed_lease_is_refused_by_both_writers() {
+    // OQ6's core refusal, on BOTH marker writers: the gate guards the
+    // write, and both writers share it.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [97u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+        set_lease_state(lease_id, pallet_openinfra_lease::LeaseState::Completed);
+
+        assert_noop!(
+            Scheduling::confirm_deployed_by_provider(RuntimeOrigin::signed(1), lease_id),
+            pallet_scheduling::Error::<Test>::LeaseTerminalOrExpired
+        );
+        assert_noop!(
+            Scheduling::confirm_deployed(RuntimeOrigin::root(), lease_id),
+            pallet_scheduling::Error::<Test>::LeaseTerminalOrExpired
+        );
+        // Nothing written on refusal: no marker, no event.
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 0);
+        assert!(deploy_confirmed_events().is_empty());
+    });
+}
+
+#[test]
+fn an_expired_lease_is_refused_by_both_writers() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [98u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+        set_lease_state(lease_id, pallet_openinfra_lease::LeaseState::Expired);
+
+        assert_noop!(
+            Scheduling::confirm_deployed_by_provider(RuntimeOrigin::signed(1), lease_id),
+            pallet_scheduling::Error::<Test>::LeaseTerminalOrExpired
+        );
+        assert_noop!(
+            Scheduling::confirm_deployed(RuntimeOrigin::root(), lease_id),
+            pallet_scheduling::Error::<Test>::LeaseTerminalOrExpired
+        );
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 0);
+        assert!(deploy_confirmed_events().is_empty());
+    });
+}
+
+#[test]
+fn a_scheduling_record_without_a_lease_record_fails_closed() {
+    // The gate's absence case: the seam reports None (no lease record),
+    // which in production cannot arise (schedule_workload creates both
+    // records atomically; pallet-lease never removes a lease) -- but a
+    // corrupted state must not write the marker.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [99u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+        // Corrupt the fake: drop the lease record entirely, keeping the
+        // scheduling record -- the inconsistency the gate must refuse.
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.leases.remove(&lease_id);
+            st.lease_states.remove(&lease_id);
+        });
+
+        assert_noop!(
+            Scheduling::confirm_deployed_by_provider(RuntimeOrigin::signed(1), lease_id),
+            pallet_scheduling::Error::<Test>::LeaseTerminalOrExpired
+        );
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 0);
+        assert!(deploy_confirmed_events().is_empty());
+    });
+}
+
+#[test]
+fn a_replay_after_terminalization_stays_an_idempotent_noop() {
+    // The ordering pin: the idempotency check runs BEFORE the gate. A
+    // retry that arrives after the lease terminalized (confirm landed,
+    // response lost, lease expired in between) must still be Ok -- the
+    // call writes nothing, so the gate (which guards the WRITE) must not
+    // error. This is ADR-044 §6's restart safety and the same replay
+    // convention #250 settled for confirm_deployed.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [100u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+
+        System::set_block_number(7);
+        assert_ok!(Scheduling::confirm_deployed_by_provider(
+            RuntimeOrigin::signed(1),
+            lease_id
+        ));
+        // The lease terminalizes AFTER a valid confirmation...
+        set_lease_state(lease_id, pallet_openinfra_lease::LeaseState::Completed);
+        // ...and the Agent's late retry is still the idempotent no-op.
+        System::set_block_number(20);
+        assert_ok!(Scheduling::confirm_deployed_by_provider(
+            RuntimeOrigin::signed(1),
+            lease_id
+        ));
+        assert_ok!(Scheduling::confirm_deployed(
+            RuntimeOrigin::root(),
+            lease_id
+        ));
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 7);
+        assert_eq!(deploy_confirmed_events(), vec![(lease_id, 7)]);
+    });
+}
+
+// --- ADR-047 §4: the terminal-block registration entry -------------------
+
+#[test]
+fn the_terminal_block_entry_writes_once_and_keeps_the_first_block() {
+    // ADR-047 §4's "the lease records that block; a small storage
+    // addition": record_terminal_lease_block is the registration seam
+    // issue #252's hook (pallet-lease's update_lease_state) will call.
+    // Idempotent, first-write-wins -- a hook re-fire after a partial
+    // failure must not move the recorded block.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [101u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+
+        assert!(Scheduling::terminal_lease_block(lease_id).is_none());
+        assert_ok!(Scheduling::record_terminal_lease_block(lease_id, 42));
+        assert_eq!(Scheduling::terminal_lease_block(lease_id), Some(42));
+        // A re-fire (a different block) keeps the FIRST record...
+        assert_ok!(Scheduling::record_terminal_lease_block(lease_id, 99));
+        assert_eq!(Scheduling::terminal_lease_block(lease_id), Some(42));
+        // ...and entries are per-lease.
+        assert_ok!(Scheduling::record_terminal_lease_block(lease_id + 1, 7));
+        assert_eq!(Scheduling::terminal_lease_block(lease_id + 1), Some(7));
+        assert_eq!(Scheduling::terminal_lease_block(lease_id), Some(42));
     });
 }
