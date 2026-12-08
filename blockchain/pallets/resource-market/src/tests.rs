@@ -44,11 +44,13 @@ impl pallet_provider_registry::Config for Test {
 }
 
 frame_support::parameter_types! { pub const MaxCapabilitiesLen: u32 = 4; }
+frame_support::parameter_types! { pub const MaxZoneLen: u32 = 64; }
 
 impl crate::Config for Test {
     type ProviderRegistry = ProviderRegistry;
     type AnnounceOrigin = frame_system::EnsureRoot<u64>;
     type MaxCapabilitiesLen = MaxCapabilitiesLen;
+    type MaxZoneLen = MaxZoneLen;
     type WeightInfo = ();
 }
 
@@ -237,5 +239,333 @@ fn self_service_and_delegated_calls_share_the_same_offer_slot() {
             BoundedVec::try_from(vec![2]).unwrap()
         ));
         assert_eq!(ResourceMarket::offers(1).unwrap().cpu, 9);
+    });
+}
+
+// --- ADR-038 §4: zone/VM-capability attributes + capacity ledger ---
+
+fn zone(name: &str) -> BoundedVec<u8, MaxZoneLen> {
+    BoundedVec::try_from(name.as_bytes().to_vec()).unwrap()
+}
+
+#[test]
+fn new_offers_start_with_fail_closed_attributes() {
+    new_test_ext().execute_with(|| {
+        activate(1);
+        assert_ok!(ResourceMarket::announce_offer(
+            RuntimeOrigin::signed(1),
+            2,
+            1024,
+            4096,
+            BoundedVec::try_from(vec![1]).unwrap()
+        ));
+        let offer = ResourceMarket::offers(1).unwrap();
+        // Empty zone = undeclared ("" convention), false VM capability =
+        // ADR-033 §7's fail-closed proto3-default convention: "never
+        // declared" can never satisfy a requires-VM workload.
+        assert!(offer.zone.is_empty());
+        assert!(!offer.virtualization_capable);
+    });
+}
+
+#[test]
+fn re_announcing_replaces_capacity_but_preserves_declared_attributes() {
+    new_test_ext().execute_with(|| {
+        activate(1);
+        assert_ok!(ResourceMarket::announce_offer(
+            RuntimeOrigin::signed(1),
+            2,
+            1024,
+            4096,
+            BoundedVec::try_from(vec![1]).unwrap()
+        ));
+        assert_ok!(ResourceMarket::declare_offer_attributes(
+            RuntimeOrigin::signed(1),
+            zone("eu-west-1"),
+            true
+        ));
+        // A capacity re-announcement (the bridge's heartbeat sync path)
+        // must not wipe the attributes: they are declared separately and
+        // re-sending capacity must not race them back to defaults.
+        assert_ok!(ResourceMarket::announce_offer(
+            RuntimeOrigin::signed(1),
+            4,
+            2048,
+            8192,
+            BoundedVec::try_from(vec![2]).unwrap()
+        ));
+        let offer = ResourceMarket::offers(1).unwrap();
+        assert_eq!(offer.cpu, 4);
+        assert_eq!(offer.ram, 2048);
+        assert_eq!(offer.zone, zone("eu-west-1"));
+        assert!(offer.virtualization_capable);
+    });
+}
+
+#[test]
+fn declare_offer_attributes_requires_an_existing_offer() {
+    new_test_ext().execute_with(|| {
+        activate(1);
+        assert_noop!(
+            ResourceMarket::declare_offer_attributes(
+                RuntimeOrigin::signed(1),
+                zone("eu-west-1"),
+                false
+            ),
+            Error::<Test>::OfferNotFound
+        );
+    });
+}
+
+#[test]
+fn declare_offer_attributes_sets_zone_and_vm_capability_and_emits() {
+    new_test_ext().execute_with(|| {
+        activate(1);
+        assert_ok!(ResourceMarket::announce_offer(
+            RuntimeOrigin::signed(1),
+            2,
+            1024,
+            4096,
+            BoundedVec::try_from(vec![1]).unwrap()
+        ));
+        System::set_block_number(1);
+        assert_ok!(ResourceMarket::declare_offer_attributes(
+            RuntimeOrigin::signed(1),
+            zone("eu-west-1"),
+            true
+        ));
+        let offer = ResourceMarket::offers(1).unwrap();
+        assert_eq!(offer.zone, zone("eu-west-1"));
+        assert!(offer.virtualization_capable);
+        let events: Vec<_> = System::events()
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    &e.event,
+                    RuntimeEvent::ResourceMarket(
+                        pallet_resource_market::Event::ResourceAttributesDeclared { .. }
+                    )
+                )
+            })
+            .collect();
+        assert_eq!(
+            events.len(),
+            1,
+            "exactly one ResourceAttributesDeclared event"
+        );
+    });
+}
+
+#[test]
+fn zone_length_is_bounded() {
+    new_test_ext().execute_with(|| {
+        assert!(BoundedVec::<u8, MaxZoneLen>::try_from(vec![0; 65]).is_err());
+        assert!(BoundedVec::<u8, MaxZoneLen>::try_from(vec![0; 64]).is_ok());
+    });
+}
+
+#[test]
+fn declare_offer_attributes_for_requires_the_announce_origin() {
+    new_test_ext().execute_with(|| {
+        activate(1);
+        assert_ok!(ResourceMarket::announce_offer(
+            RuntimeOrigin::signed(1),
+            2,
+            1024,
+            4096,
+            BoundedVec::try_from(vec![1]).unwrap()
+        ));
+        assert_noop!(
+            ResourceMarket::declare_offer_attributes_for(
+                RuntimeOrigin::signed(2),
+                1,
+                zone("eu-west-1"),
+                true
+            ),
+            sp_runtime::DispatchError::BadOrigin
+        );
+        assert_noop!(
+            ResourceMarket::declare_offer_attributes_for(
+                RuntimeOrigin::root(),
+                99,
+                zone("eu-west-1"),
+                true
+            ),
+            Error::<Test>::OfferNotFound
+        );
+        assert_ok!(ResourceMarket::declare_offer_attributes_for(
+            RuntimeOrigin::root(),
+            1,
+            zone("eu-west-1"),
+            true
+        ));
+        assert_eq!(ResourceMarket::offers(1).unwrap().zone, zone("eu-west-1"));
+    });
+}
+
+#[test]
+fn reserve_capacity_fits_exactly_and_errors_past_the_offer_total() {
+    new_test_ext().execute_with(|| {
+        activate(1);
+        assert_ok!(ResourceMarket::announce_offer(
+            RuntimeOrigin::signed(1),
+            4,
+            1024,
+            512,
+            BoundedVec::try_from(vec![1]).unwrap()
+        ));
+        let amounts = |cpu: u32, ram: u64, storage: u64| {
+            pallet_resource_market::CapacityCommitment { cpu, ram, storage }
+        };
+        // Exactly the offer's total fits.
+        assert_ok!(ResourceMarket::reserve_capacity(&1, &amounts(4, 1024, 512)));
+        assert_eq!(ResourceMarket::committed(1), amounts(4, 1024, 512));
+        // One millicore over CPU: CapacityExceeded, nothing committed.
+        assert_noop!(
+            ResourceMarket::reserve_capacity(&1, &amounts(1, 0, 0)),
+            Error::<Test>::CapacityExceeded
+        );
+        // One MB over RAM, independently.
+        assert_noop!(
+            ResourceMarket::reserve_capacity(&1, &amounts(0, 1, 0)),
+            Error::<Test>::CapacityExceeded
+        );
+        // Storage too.
+        assert_noop!(
+            ResourceMarket::reserve_capacity(&1, &amounts(0, 0, 1)),
+            Error::<Test>::CapacityExceeded
+        );
+        // The failed reserves changed nothing.
+        assert_eq!(ResourceMarket::committed(1), amounts(4, 1024, 512));
+    });
+}
+
+#[test]
+fn reserve_capacity_requires_an_offer_and_guards_u32_overflow() {
+    new_test_ext().execute_with(|| {
+        // No offer at all.
+        assert_noop!(
+            ResourceMarket::reserve_capacity(
+                &1,
+                &pallet_resource_market::CapacityCommitment {
+                    cpu: 1,
+                    ram: 1,
+                    storage: 1
+                }
+            ),
+            Error::<Test>::OfferNotFound
+        );
+        activate(1);
+        assert_ok!(ResourceMarket::announce_offer(
+            RuntimeOrigin::signed(1),
+            u32::MAX,
+            u64::MAX,
+            u64::MAX,
+            BoundedVec::try_from(vec![1]).unwrap()
+        ));
+        // Reserve the full u32 CPU span, then any further CPU reservation
+        // overflows checked_add -> CapacityExceeded, never a wraparound.
+        assert_ok!(ResourceMarket::reserve_capacity(
+            &1,
+            &pallet_resource_market::CapacityCommitment {
+                cpu: u32::MAX,
+                ram: 0,
+                storage: 0
+            }
+        ));
+        assert_noop!(
+            ResourceMarket::reserve_capacity(
+                &1,
+                &pallet_resource_market::CapacityCommitment {
+                    cpu: 1,
+                    ram: 0,
+                    storage: 0
+                }
+            ),
+            Error::<Test>::CapacityExceeded
+        );
+    });
+}
+
+#[test]
+fn release_capacity_saturates_and_is_a_noop_at_zero() {
+    new_test_ext().execute_with(|| {
+        activate(1);
+        assert_ok!(ResourceMarket::announce_offer(
+            RuntimeOrigin::signed(1),
+            4,
+            1024,
+            512,
+            BoundedVec::try_from(vec![1]).unwrap()
+        ));
+        let amounts = |cpu: u32, ram: u64, storage: u64| {
+            pallet_resource_market::CapacityCommitment { cpu, ram, storage }
+        };
+        assert_ok!(ResourceMarket::reserve_capacity(&1, &amounts(2, 512, 256)));
+        System::set_block_number(1);
+
+        // A zero release emits nothing and changes nothing.
+        let events_before = System::events().len();
+        ResourceMarket::release_capacity(&1, &amounts(0, 0, 0));
+        assert_eq!(
+            System::events().len(),
+            events_before,
+            "a zero release must not emit an event"
+        );
+
+        // Partial release.
+        ResourceMarket::release_capacity(&1, &amounts(1, 12, 0));
+        assert_eq!(ResourceMarket::committed(1), amounts(1, 500, 256));
+
+        // Over-release saturates at zero instead of panicking or going
+        // negative (ADR-038 §4: bookkeeping drift must not panic).
+        ResourceMarket::release_capacity(&1, &amounts(99, 9999, 9999));
+        assert_eq!(ResourceMarket::committed(1), amounts(0, 0, 0));
+
+        // Releasing with nothing committed is a no-op, not an error.
+        ResourceMarket::release_capacity(&1, &amounts(1, 1, 1));
+        assert_eq!(ResourceMarket::committed(1), amounts(0, 0, 0));
+
+        // And capacity is usable again after a full release.
+        assert_ok!(ResourceMarket::reserve_capacity(&1, &amounts(4, 1024, 512)));
+    });
+}
+
+#[test]
+fn reserve_and_release_emit_audit_events() {
+    new_test_ext().execute_with(|| {
+        activate(1);
+        assert_ok!(ResourceMarket::announce_offer(
+            RuntimeOrigin::signed(1),
+            4,
+            1024,
+            512,
+            BoundedVec::try_from(vec![1]).unwrap()
+        ));
+        System::set_block_number(1);
+        let amounts = pallet_resource_market::CapacityCommitment {
+            cpu: 1,
+            ram: 2,
+            storage: 3,
+        };
+        assert_ok!(ResourceMarket::reserve_capacity(&1, &amounts));
+        ResourceMarket::release_capacity(&1, &amounts);
+        let events: Vec<_> = System::events()
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    &e.event,
+                    RuntimeEvent::ResourceMarket(
+                        pallet_resource_market::Event::CapacityReserved { .. }
+                            | pallet_resource_market::Event::CapacityReleased { .. }
+                    )
+                )
+            })
+            .collect();
+        assert_eq!(
+            events.len(),
+            2,
+            "one CapacityReserved + one CapacityReleased"
+        );
     });
 }
