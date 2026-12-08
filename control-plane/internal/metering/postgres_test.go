@@ -1,6 +1,7 @@
 package metering
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -288,5 +289,147 @@ func TestPostgresDisputeLifecycleIsInspectable(t *testing.T) {
 	}
 	if len(disputes) != 1 || disputes[0].DisputeID != dispute.DisputeID {
 		t.Fatalf("ListDisputes = %+v, want exactly the raised dispute", disputes)
+	}
+}
+
+// TestPostgresAcceptanceEnqueuesSettlementOutboxRow is issue #51 slice
+// 1's core enqueue guarantee (design §3.2/§3.4 layer 1): accepting
+// evidence writes the escrow_settlements outbox row in the SAME
+// transaction, with the evidence's own lease/sequence/period/charge, so
+// accepted evidence and its chain-settlement intent commit or roll back
+// together.
+func TestPostgresAcceptanceEnqueuesSettlementOutboxRow(t *testing.T) {
+	ctx, f := newPostgresFixture(t)
+	response := f.signedResponse(1, uint64(f.now.Unix()))
+
+	result, err := f.service.RecordUsage(ctx, f.providerID, response)
+	if err != nil || result.Outcome != OutcomeAccepted {
+		t.Fatalf("acceptance: outcome=%s err=%v", result.Outcome, err)
+	}
+
+	var (
+		settlementID string
+		leaseID      int64
+		sequence     int64
+		kind         string
+		chargeTotal  int64
+		status       string
+		attempts     int
+		evidenceID   string
+	)
+	err = f.pool.QueryRow(ctx, `
+		SELECT settlement_id, lease_id, sequence, kind, charge_total, status, attempts, evidence_id
+		FROM escrow_settlements WHERE evidence_id = $1`, result.EvidenceID).
+		Scan(&settlementID, &leaseID, &sequence, &kind, &chargeTotal, &status, &attempts, &evidenceID)
+	if err != nil {
+		t.Fatalf("read settlement outbox row: %v", err)
+	}
+	if leaseID != 42 || sequence != 1 {
+		t.Fatalf("outbox lease/sequence = %d/%d, want 42/1", leaseID, sequence)
+	}
+	if kind != "stream" {
+		t.Fatalf("outbox kind = %s, want stream (slice 1 enqueues stream only)", kind)
+	}
+	if chargeTotal != int64(result.TotalAmount) {
+		t.Fatalf("outbox charge_total = %d, want the accepted charge %d", chargeTotal, result.TotalAmount)
+	}
+	if status != "queued" || attempts != 0 {
+		t.Fatalf("outbox status/attempts = %s/%d, want queued/0", status, attempts)
+	}
+	if evidenceID != result.EvidenceID {
+		t.Fatalf("outbox evidence_id = %s, want %s", evidenceID, result.EvidenceID)
+	}
+}
+
+// TestPostgresDuplicateAcceptanceDoesNotDuplicateOutboxRow: the UNIQUE
+// (lease_id, sequence) key plus ON CONFLICT DO NOTHING make a duplicated
+// acceptance a structural no-op for the outbox -- the exactly-once
+// enqueue key of design §3.4 layer 1.
+func TestPostgresDuplicateAcceptanceDoesNotDuplicateOutboxRow(t *testing.T) {
+	ctx, f := newPostgresFixture(t)
+	response := f.signedResponse(1, uint64(f.now.Unix()))
+
+	first, err := f.service.RecordUsage(ctx, f.providerID, response)
+	if err != nil || first.Outcome != OutcomeAccepted {
+		t.Fatalf("first acceptance: outcome=%s err=%v", first.Outcome, err)
+	}
+	second, err := f.service.RecordUsage(ctx, f.providerID, response)
+	if err != nil || second.Outcome != OutcomeDuplicate {
+		t.Fatalf("second acceptance: outcome=%s err=%v", second.Outcome, err)
+	}
+
+	var count int
+	if err := f.pool.QueryRow(ctx, `
+		SELECT count(*) FROM escrow_settlements WHERE lease_id = 42 AND sequence = 1`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("outbox rows for (42, 1) = %d, want exactly 1", count)
+	}
+}
+
+// TestPostgresRejectedAcceptanceEnqueuesNothing: a quarantined submission
+// (here: a corrupted signature) writes its rejection audit row but never
+// a settlement outbox row -- the outbox only ever carries accepted
+// evidence.
+func TestPostgresRejectedAcceptanceEnqueuesNothing(t *testing.T) {
+	ctx, f := newPostgresFixture(t)
+	response := f.signedResponse(1, uint64(f.now.Unix()))
+	response.Signature[0] ^= 0xFF
+
+	result, err := f.service.RecordUsage(ctx, f.providerID, response)
+	if err != nil || result.Outcome != OutcomeInvalidSignature {
+		t.Fatalf("outcome = %s, want invalid_signature (err=%v)", result.Outcome, err)
+	}
+
+	var count int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM escrow_settlements`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("outbox rows = %d, want 0 for a rejected acceptance", count)
+	}
+}
+
+// TestPostgresAcceptanceWithoutPositiveLeaseSkipsOutboxEnqueue covers the
+// documented guard: metering_evidence admits lease_id >= 0 (a workload
+// not yet leased can carry evidence), while the outbox requires a
+// positive lease id -- there is no on-chain lease to settle against
+// otherwise, and a CHECK violation must not change #20's shipped
+// accept behavior for otherwise-valid evidence.
+func TestPostgresAcceptanceWithoutPositiveLeaseSkipsOutboxEnqueue(t *testing.T) {
+	ctx, f := newPostgresFixture(t)
+
+	unleasedWorkloadID := uuid.NewString()
+	if _, err := f.pool.Exec(ctx, `
+		INSERT INTO workloads (workload_id, request_id, owner_id, request_hash, definition, image, state,
+		                        provider_id, lease_id, container_id)
+		VALUES ($1,$2,$3,$4,$5,'test-image','REQUESTED',$6,NULL,'')`,
+		unleasedWorkloadID, uuid.NewString(), f.ownerID, bytes.Repeat([]byte{0x02}, 32), []byte("definition"), f.providerID); err != nil {
+		t.Fatalf("seed unleased workload: %v", err)
+	}
+
+	summary := &sharedv1.MeteringSummary{
+		WorkloadId: unleasedWorkloadID, LeaseId: "0", Sequence: 1,
+		PeriodStart: uint64(f.now.Unix()) - 1, PeriodEnd: uint64(f.now.Unix()),
+		MeteringSchemaVersion: 1,
+		CpuCoreSeconds:        10, RamMbSeconds: 20, StorageGbSeconds: 30,
+		NetworkEgressMb: 5, NetworkIngressMb: 5, GpuSeconds: 0,
+	}
+	signature := ed25519.Sign(f.privateKey, signedBytes(summary))
+	result, err := f.service.RecordUsage(ctx, f.providerID, &agentv1.GetUsageSummaryResponse{Summary: summary, Signature: signature})
+	if err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+	if result.Outcome != OutcomeAccepted {
+		t.Fatalf("outcome = %s, want accepted (evidence acceptance must not change)", result.Outcome)
+	}
+
+	var count int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM escrow_settlements WHERE lease_id = 0`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("outbox rows for lease 0 = %d, want 0 (no on-chain lease to settle)", count)
 	}
 }
