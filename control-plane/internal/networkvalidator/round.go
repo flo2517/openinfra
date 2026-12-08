@@ -8,49 +8,82 @@
 // dependency on flag parsing or os.Args so it stays testable.
 package networkvalidator
 
-// DefaultRoundLengthBlocks is this implementation's default round length:
-// 100 finalized blocks. At this runtime's ~3-second block time
+import (
+	"context"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
+)
+
+// DefaultRoundLengthBlocks is this daemon's fallback round length: 100
+// finalized blocks. At this runtime's ~3-second block time
 // (MinimumPeriod=1500ms, SlotDuration=MinimumPeriodTimesTwo -- see
 // blockchain/runtime/src/lib.rs), 100 blocks is ~5 minutes, a reasonable
-// default cadence for a challenge round: long enough that a
-// committee-sized burst of SolveChallenge calls per round is not
-// excessive load on any one Agent, short enough that reputation reacts to
-// a provider's behavior within a few rounds rather than hours.
+// cadence for a challenge round: long enough that a committee-sized
+// burst of SolveChallenge calls per round is not excessive load on any
+// one Agent, short enough that reputation reacts to a provider's
+// behavior within a few rounds rather than hours.
 //
-// *** This is an off-chain convention this validator implementation
-// chooses, not something pallet-network-validator enforces or defines. ***
-// `round: u64` in submit_evidence/close_round/committee is a plain
-// caller-supplied number -- see the pallet source, it is never derived
-// from block height by the runtime itself. Any two validator
-// implementations must agree on the same round-derivation function (or
-// at least converge on the same round value for the same block) for
-// their submissions to land in the same Evidence/Rounds entry and
-// contribute to the same quorum; nothing on-chain checks or enforces
-// that agreement. A future multi-implementation validator ecosystem
-// needs to standardize this in its own ADR -- flagged here, not silently
-// assumed to be canonical, per this task's explicit instructions.
+// *** Since ADR-047 §1 (issue #240) this is only a fallback. *** The
+// round length is now a protocol constant: pallet-network-validator
+// defines `round = block_number / RoundLength` with `RoundLength` a
+// runtime constant (ValidatorRoundLength in blockchain/runtime/src/lib.rs,
+// also 100), and rejects evidence/close_round calls whose round does not
+// match the chain's. The daemon reads that constant back from runtime
+// metadata (see ResolveRoundLength and
+// blockchainbridge.NetworkValidatorRoundLength) instead of deriving
+// rounds from a convention of its own -- the two sides can no longer
+// disagree about which round a block belongs to.
+//
+// The fallback exists for chains that predate the constant (no
+// RoundLength in metadata to read): those chains do not enforce the
+// round window at all (that was the defect #240 fixes), so any
+// self-consistent derivation works, and 100 preserves this daemon's
+// historical behavior exactly. Because the runtime constant ships as
+// 100, even a post-upgrade chain whose metadata cannot be parsed keeps
+// the daemon in agreement with it. A failed read is always reported
+// loudly by the caller -- never silently absorbed.
 const DefaultRoundLengthBlocks = 100
 
-// RoundLength is overridable (CLI flag / env var in cmd/networkvalidator)
-// precisely because it is a convention, not a protocol constant: an
-// operator running against a chain with a different block time, or who
-// wants a different challenge cadence, can change it without any pallet
-// change. Every validator that wants to land in the same rounds as this
-// one must be configured with the same value, though -- see the
-// package-level convention note above.
+// RoundLength is the round length in finalized blocks the loop derives
+// rounds with. It is set from the chain's runtime constant at startup
+// (see ResolveRoundLength), not from operator configuration: since
+// ADR-047 §1 the runtime, not the daemon, defines what a round is, so an
+// operator-chosen value that disagreed with the chain would only get its
+// evidence rejected on-chain.
 type RoundLength uint64
 
 // Round derives the current round number from a finalized block number:
 // round = finalizedBlockNumber / roundLengthBlocks (integer division).
 // Round 0 covers blocks [0, roundLengthBlocks), round 1 covers
-// [roundLengthBlocks, 2*roundLengthBlocks), and so on. roundLengthBlocks
-// of 0 is treated as DefaultRoundLengthBlocks rather than dividing by
-// zero, so a zero-value RoundLength (e.g. an unset config field) fails
-// safe into the documented default instead of panicking.
+// [roundLengthBlocks, 2*roundLengthBlocks), and so on -- the exact
+// formula pallet-network-validator's `current_round()` applies on-chain
+// with the same RoundLength (the daemon reads it from the runtime's
+// metadata), which is what makes daemon and chain agree on the round at
+// every block boundary. roundLengthBlocks of 0 is treated as
+// DefaultRoundLengthBlocks rather than dividing by zero, so a zero-value
+// RoundLength (e.g. an unset config field) fails safe into the
+// documented default instead of panicking.
 func (length RoundLength) Round(finalizedBlockNumber uint64) uint64 {
 	blocks := uint64(length)
 	if blocks == 0 {
 		blocks = DefaultRoundLengthBlocks
 	}
 	return finalizedBlockNumber / blocks
+}
+
+// ResolveRoundLength reads the chain's RoundLength runtime constant
+// (ADR-047 §1, issue #240) through blockchainbridge and returns it as
+// the loop's RoundLength. When the read fails -- a pre-upgrade chain
+// without the constant, an unreachable node, metadata this client cannot
+// parse -- it returns DefaultRoundLengthBlocks together with the
+// underlying error, so the caller can (and must) warn loudly instead of
+// pretending the value came from the chain. See DefaultRoundLengthBlocks'
+// doc comment for why falling back is safe on both pre-upgrade and
+// post-upgrade chains.
+func ResolveRoundLength(ctx context.Context, chain *blockchainbridge.RPCClient) (RoundLength, error) {
+	length, err := chain.NetworkValidatorRoundLength(ctx)
+	if err != nil {
+		return RoundLength(DefaultRoundLengthBlocks), err
+	}
+	return RoundLength(length), nil
 }

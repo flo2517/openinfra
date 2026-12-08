@@ -180,6 +180,10 @@ parameter_types! {
     pub const MaxValidators: u32 = 16;
     pub const DisputeWindow: u64 = 20;
     pub const PointsPerAcceptedSubmission: u64 = 7;
+    // ADR-047 §1 (issue #240): mirrors the runtime's ValidatorRoundLength
+    // -- 100 blocks per round, the value the Go daemon reads back from
+    // metadata. Round r therefore covers blocks [r*100, (r+1)*100).
+    pub const RoundLength: u64 = 100;
     // Deliberately less than MinStake (100): a single upheld dispute must
     // not be able to wipe a validator's whole bond in one call (ADR-018
     // §3), and tests below rely on being able to observe partial slashes
@@ -200,6 +204,7 @@ impl crate::Config for Test {
     type MinQuorum = MinQuorum;
     type TargetCommitteeSize = TargetCommitteeSize;
     type MaxValidators = MaxValidators;
+    type RoundLength = RoundLength;
     type DisputeWindow = DisputeWindow;
     type PointsPerAcceptedSubmission = PointsPerAcceptedSubmission;
     type SlashAmount = SlashAmount;
@@ -459,6 +464,27 @@ fn unregistered_account_is_never_active() {
 const PROVIDER: u64 = 1;
 const ROUND: u64 = 7;
 
+/// ADR-047 §1 (issue #240): at the mock's RoundLength = 100, ROUND covers
+/// blocks [700, 800). `submit_evidence` admits a round only while the
+/// chain is in that round or the one immediately after it (the one-round
+/// grace), so this puts the chain at the first block of ROUND -- evidence
+/// submitted from here lands in the current round. Returns the block.
+fn enter_scoring_round() -> u64 {
+    let block = ROUND * RoundLength::get();
+    System::set_block_number(block);
+    block
+}
+
+/// ADR-047 §1 (issue #240): the first block of ROUND + 1 -- the earliest
+/// block at which ROUND has ended (`current_round() > ROUND`, as
+/// `close_round` requires) and is still inside the closing window.
+/// Returns the block.
+fn enter_closing_round() -> u64 {
+    let block = (ROUND + 1) * RoundLength::get();
+    System::set_block_number(block);
+    block
+}
+
 /// Registers `count` validators (accounts 10..10+count), all funded and
 /// active, so scoring tests start from a realistic validator set.
 fn register_validators(count: u64) -> Vec<u64> {
@@ -578,6 +604,7 @@ fn suspended_and_exiting_validators_leave_the_committee_pool() {
 #[test]
 fn evidence_requires_an_active_validator() {
     new_test_ext().execute_with(|| {
+        enter_scoring_round();
         register_validators(6);
         // Account 2 is funded but never registered as a validator.
         assert_noop!(
@@ -590,6 +617,7 @@ fn evidence_requires_an_active_validator() {
 #[test]
 fn an_unassigned_validator_cannot_submit() {
     new_test_ext().execute_with(|| {
+        enter_scoring_round();
         let validators = register_validators(8);
         let assigned = committee();
         let outsider = validators
@@ -607,6 +635,7 @@ fn an_unassigned_validator_cannot_submit() {
 #[test]
 fn a_suspended_validator_cannot_submit_evidence() {
     new_test_ext().execute_with(|| {
+        enter_scoring_round();
         register_validators(6);
         let member = committee()[0];
         assert_ok!(NetworkValidator::suspend(RuntimeOrigin::root(), member));
@@ -620,6 +649,7 @@ fn a_suspended_validator_cannot_submit_evidence() {
 #[test]
 fn a_validator_cannot_score_itself() {
     new_test_ext().execute_with(|| {
+        enter_scoring_round();
         register_validators(6);
         let member = committee()[0];
         assert_noop!(
@@ -640,6 +670,7 @@ fn a_validator_cannot_score_itself() {
 #[test]
 fn evidence_rejects_duplicate_replayed_and_out_of_range_submissions() {
     new_test_ext().execute_with(|| {
+        enter_scoring_round();
         register_validators(6);
         let member = committee()[0];
         assert_noop!(
@@ -672,6 +703,7 @@ fn evidence_rejects_duplicate_replayed_and_out_of_range_submissions() {
 #[test]
 fn a_validator_cannot_submit_another_validators_evidence() {
     new_test_ext().execute_with(|| {
+        enter_scoring_round();
         register_validators(6);
         let assigned = committee();
         let (first, second) = (assigned[0], assigned[1]);
@@ -720,12 +752,14 @@ fn a_validator_cannot_submit_another_validators_evidence() {
 fn a_round_cannot_close_below_quorum() {
     new_test_ext().execute_with(|| {
         clear_recorded();
+        enter_scoring_round();
         register_validators(6);
         let assigned = committee();
         // Only two of the five assigned validators report; MinQuorum is 3.
         for member in assigned.iter().take(2) {
             assert_ok!(submit(*member, ScoreDimension::Compute, 5_000));
         }
+        enter_closing_round();
         assert_noop!(
             NetworkValidator::close_round(
                 RuntimeOrigin::signed(assigned[0]),
@@ -744,7 +778,7 @@ fn a_round_cannot_close_below_quorum() {
 fn closing_a_round_trims_outliers_and_records_the_aggregate() {
     new_test_ext().execute_with(|| {
         clear_recorded();
-        System::set_block_number(11);
+        enter_scoring_round();
         register_validators(6);
         let assigned = committee();
         // One low outlier (0), one high outlier (10_000), three honest
@@ -753,6 +787,7 @@ fn closing_a_round_trims_outliers_and_records_the_aggregate() {
         for (member, score) in assigned.iter().zip([0u16, 6_000, 6_000, 6_000, 10_000]) {
             assert_ok!(submit(*member, ScoreDimension::Compute, score));
         }
+        let closing_block = enter_closing_round();
         assert_ok!(NetworkValidator::close_round(
             RuntimeOrigin::signed(assigned[0]),
             PROVIDER,
@@ -765,7 +800,7 @@ fn closing_a_round_trims_outliers_and_records_the_aggregate() {
         assert_eq!(result.score_bps, 6_000, "outliers must be trimmed");
         assert_eq!(result.submissions, 5);
         assert_eq!(result.committee_target, TargetCommitteeSize::get());
-        assert_eq!(result.closed_at, 11);
+        assert_eq!(result.closed_at, closing_block);
         // The aggregate reached the reputation layer exactly once.
         assert_eq!(recorded(), vec![(PROVIDER, ScoreDimension::Compute, 6_000)]);
         // Raw submissions are cleared once aggregated.
@@ -779,11 +814,13 @@ fn closing_a_round_trims_outliers_and_records_the_aggregate() {
 fn a_closed_round_rejects_new_evidence_and_cannot_close_twice() {
     new_test_ext().execute_with(|| {
         clear_recorded();
+        enter_scoring_round();
         register_validators(6);
         let assigned = committee();
         for member in assigned.iter().take(3) {
             assert_ok!(submit(*member, ScoreDimension::Availability, 7_000));
         }
+        enter_closing_round();
         assert_ok!(NetworkValidator::close_round(
             RuntimeOrigin::signed(assigned[0]),
             PROVIDER,
@@ -813,11 +850,13 @@ fn a_closed_round_rejects_new_evidence_and_cannot_close_twice() {
 #[test]
 fn closing_requires_an_active_validator() {
     new_test_ext().execute_with(|| {
+        enter_scoring_round();
         register_validators(6);
         let assigned = committee();
         for member in assigned.iter().take(3) {
             assert_ok!(submit(*member, ScoreDimension::Network, 5_000));
         }
+        enter_closing_round();
         assert_noop!(
             NetworkValidator::close_round(
                 RuntimeOrigin::signed(2),
@@ -834,6 +873,7 @@ fn closing_requires_an_active_validator() {
 fn exactly_quorum_sized_committee_trims_to_the_median() {
     new_test_ext().execute_with(|| {
         clear_recorded();
+        enter_scoring_round();
         register_validators(6);
         let assigned = committee();
         // With exactly MinQuorum (3) submissions the trim drops the lowest
@@ -843,6 +883,7 @@ fn exactly_quorum_sized_committee_trims_to_the_median() {
         for (member, score) in assigned.iter().take(3).zip([0u16, 4_200, 10_000]) {
             assert_ok!(submit(*member, ScoreDimension::Storage, score));
         }
+        enter_closing_round();
         assert_ok!(NetworkValidator::close_round(
             RuntimeOrigin::signed(assigned[0]),
             PROVIDER,
@@ -866,15 +907,296 @@ fn the_active_set_is_bounded() {
     });
 }
 
+// ---------------------------------------------------------------------
+// ADR-047 §1 (issue #240): rounds belong to the runtime. Before this,
+// `round` was a plain caller-supplied number the pallet never tied to
+// the block, so a cartel of MinQuorum validators could search round
+// numbers offline for one whose committee favoured them, submit chosen
+// scores for it, and close it. Rounds are now `block_number /
+// RoundLength`: evidence is admissible only for the current round or the
+// one immediately before it, and only ended rounds inside the bounded
+// closing window may close.
+// ---------------------------------------------------------------------
+
+#[test]
+fn current_round_is_block_number_divided_by_round_length_at_every_boundary() {
+    new_test_ext().execute_with(|| {
+        // The same boundary table the Go daemon pins in
+        // control-plane/internal/networkvalidator/round_test.go: at and
+        // across every round boundary, both sides must derive the same
+        // round. That agreement is what lets the daemon submit evidence
+        // for a round the runtime will admit.
+        for (block, want_round) in [
+            (0_u64, 0_u64),
+            (1, 0),
+            (99, 0),
+            (100, 1),
+            (101, 1),
+            (199, 1),
+            (200, 2),
+            (12_345, 123),
+            (999_999, 9_999),
+        ] {
+            System::set_block_number(block);
+            assert_eq!(
+                NetworkValidator::current_round().expect("RoundLength is nonzero"),
+                want_round,
+                "block {block} should be round {want_round}"
+            );
+        }
+    });
+}
+
+#[test]
+fn evidence_for_a_future_round_is_rejected() {
+    new_test_ext().execute_with(|| {
+        enter_scoring_round(); // block 700 -> round 7
+        register_validators(6);
+        let member = committee()[0];
+        // Round 8 has not started yet.
+        assert_noop!(
+            NetworkValidator::submit_evidence(
+                RuntimeOrigin::signed(member),
+                PROVIDER,
+                ROUND + 1,
+                ScoreDimension::Compute,
+                5_000,
+                10,
+                payload_hash_for(member)
+            ),
+            crate::Error::<Test>::RoundNotOpen
+        );
+        // Nor can an absurd round number (the old attack's extreme case)
+        // reach any state: u64::MAX is not the current round.
+        assert_noop!(
+            NetworkValidator::submit_evidence(
+                RuntimeOrigin::signed(member),
+                PROVIDER,
+                u64::MAX,
+                ScoreDimension::Compute,
+                5_000,
+                10,
+                payload_hash_for(member)
+            ),
+            crate::Error::<Test>::RoundNotOpen
+        );
+    });
+}
+
+#[test]
+fn evidence_for_a_round_older_than_the_grace_is_rejected() {
+    new_test_ext().execute_with(|| {
+        register_validators(6);
+        let member = NetworkValidator::committee(&PROVIDER, ROUND)[0];
+        // Block 900 -> round 9. ROUND (7) is two rounds old: the
+        // one-round grace (round 8) has expired, so the evidence is no
+        // longer admissible even though the validator is assigned.
+        System::set_block_number(9 * RoundLength::get());
+        assert_noop!(
+            submit(member, ScoreDimension::Compute, 5_000),
+            crate::Error::<Test>::RoundNotOpen
+        );
+    });
+}
+
+#[test]
+fn evidence_for_the_current_or_previous_round_is_accepted() {
+    new_test_ext().execute_with(|| {
+        enter_scoring_round(); // block 700 -> round 7 = ROUND, current
+        register_validators(6);
+        let committee = NetworkValidator::committee(&PROVIDER, ROUND);
+        assert_ok!(submit(committee[0], ScoreDimension::Compute, 5_000));
+
+        // Block 800 -> round 8: ROUND is now the immediately previous
+        // round -- still admissible, that is the one-round grace for
+        // evidence gathered at a boundary.
+        System::set_block_number(8 * RoundLength::get());
+        assert_ok!(NetworkValidator::submit_evidence(
+            RuntimeOrigin::signed(committee[1]),
+            PROVIDER,
+            ROUND,
+            ScoreDimension::Storage,
+            5_000,
+            10,
+            payload_hash_for(committee[1])
+        ));
+
+        // Block 900 -> round 9: the grace has expired (see
+        // evidence_for_a_round_older_than_the_grace_is_rejected above);
+        // a third committee member cannot still file for ROUND.
+        System::set_block_number(9 * RoundLength::get());
+        assert_noop!(
+            NetworkValidator::submit_evidence(
+                RuntimeOrigin::signed(committee[2]),
+                PROVIDER,
+                ROUND,
+                ScoreDimension::Reliability,
+                5_000,
+                10,
+                payload_hash_for(committee[2])
+            ),
+            crate::Error::<Test>::RoundNotOpen
+        );
+    });
+}
+
+#[test]
+fn close_round_rejects_a_round_that_has_not_ended() {
+    new_test_ext().execute_with(|| {
+        enter_scoring_round(); // block 700 -> round 7
+        register_validators(6);
+        let assigned = committee();
+        for member in assigned.iter().take(3) {
+            assert_ok!(submit(*member, ScoreDimension::Compute, 5_000));
+        }
+        // Quorum exists, but the chain is still in round 7: the round has
+        // not ended, so it cannot close yet.
+        assert_noop!(
+            NetworkValidator::close_round(
+                RuntimeOrigin::signed(assigned[0]),
+                PROVIDER,
+                ROUND,
+                ScoreDimension::Compute
+            ),
+            crate::Error::<Test>::RoundNotEnded
+        );
+        // One block into round 8: ended and inside the window -> closes.
+        enter_closing_round();
+        assert_ok!(NetworkValidator::close_round(
+            RuntimeOrigin::signed(assigned[0]),
+            PROVIDER,
+            ROUND,
+            ScoreDimension::Compute
+        ));
+    });
+}
+
+#[test]
+fn close_round_rejects_a_round_outside_the_closing_window() {
+    new_test_ext().execute_with(|| {
+        enter_scoring_round(); // block 700 -> round 7
+        register_validators(6);
+        let assigned = committee();
+        for member in assigned.iter().take(3) {
+            assert_ok!(submit(*member, ScoreDimension::Compute, 5_000));
+            assert_ok!(submit(*member, ScoreDimension::Storage, 5_000));
+        }
+        // The window edge: round 7 stays closable while
+        // current_round() <= 7 + ROUND_CLOSE_WINDOW_ROUNDS = 10, i.e. up
+        // to block (7 + 4) * 100 - 1 = 1099 (round 10).
+        System::set_block_number(
+            (ROUND + 1 + crate::ROUND_CLOSE_WINDOW_ROUNDS) * RoundLength::get() - 1,
+        );
+        assert_ok!(NetworkValidator::close_round(
+            RuntimeOrigin::signed(assigned[0]),
+            PROVIDER,
+            ROUND,
+            ScoreDimension::Compute
+        ));
+        // One block later the chain is in round 11 -- four rounds past
+        // round 7: the Storage evidence for ROUND is stranded, exactly
+        // the bound ADR-047 §1 asks for.
+        System::set_block_number(
+            (ROUND + 1 + crate::ROUND_CLOSE_WINDOW_ROUNDS) * RoundLength::get(),
+        );
+        assert_noop!(
+            NetworkValidator::close_round(
+                RuntimeOrigin::signed(assigned[0]),
+                PROVIDER,
+                ROUND,
+                ScoreDimension::Storage
+            ),
+            crate::Error::<Test>::RoundOutsideClosingWindow
+        );
+    });
+}
+
+#[test]
+fn a_cartel_searching_round_numbers_cannot_reach_a_round_outside_the_current_window() {
+    new_test_ext().execute_with(|| {
+        // The attack (issue #240): MinQuorum validators colluding with a
+        // provider search round numbers offline for one whose committee
+        // gives the cartel quorum, then submit and close it with chosen
+        // scores. Step 1 -- the offline search -- is pure computation and
+        // still works; what must no longer be possible is step 2:
+        // reaching that round on-chain.
+        register_validators(6);
+        let cartel: Vec<u64> = (10..10 + MinQuorum::get() as u64).collect();
+        // Committee size 5 out of 6 candidates: every committee excludes
+        // exactly one validator, so a round gives the cartel quorum
+        // (>= MinQuorum slots) exactly when the excluded one is not a
+        // cartel member. The search over 0..64 must find one.
+        let mut grind_round = None;
+        for candidate in 0..64_u64 {
+            let members = NetworkValidator::committee(&PROVIDER, candidate);
+            let cartel_slots = members
+                .iter()
+                .filter(|member| cartel.contains(member))
+                .count() as u32;
+            if cartel_slots >= MinQuorum::get() {
+                grind_round = Some(candidate);
+                break;
+            }
+        }
+        let grind_round = grind_round.expect(
+            "with 6 validators and a committee of 5, some round in 0..64 gives the cartel quorum",
+        );
+
+        // Park the chain five rounds past the grind target: neither the
+        // current round nor its predecessor.
+        System::set_block_number((grind_round + 5) * RoundLength::get());
+        assert_noop!(
+            NetworkValidator::submit_evidence(
+                RuntimeOrigin::signed(cartel[0]),
+                PROVIDER,
+                grind_round,
+                ScoreDimension::Compute,
+                10_000,
+                10,
+                payload_hash_for(cartel[0])
+            ),
+            crate::Error::<Test>::RoundNotOpen
+        );
+
+        // Control: the only rounds still reachable are the current one
+        // (and its predecessor) whatever their committees look like. With
+        // 6 validators and a committee of 5, the current round's committee
+        // always shares at least 5 + 3 - 6 = 2 members with the cartel,
+        // so a cartel member is guaranteed to exist on it -- and its
+        // evidence is admitted like anyone else's.
+        let current = NetworkValidator::current_round().expect("RoundLength is nonzero");
+        let assigned_now = NetworkValidator::committee(&PROVIDER, current);
+        let member = assigned_now
+            .iter()
+            .find(|candidate| cartel.contains(candidate))
+            .copied()
+            .expect("a committee of 5 out of 6 validators always overlaps a cartel of 3");
+        assert_ok!(NetworkValidator::submit_evidence(
+            RuntimeOrigin::signed(member),
+            PROVIDER,
+            current,
+            ScoreDimension::Compute,
+            10_000,
+            10,
+            payload_hash_for(member)
+        ));
+    });
+}
+
 // --- Disputes (ADR-011 §5) ---
 
 /// Closes a round at `score`, returning the committee, so dispute tests
-/// start from a real Final round.
+/// start from a real Final round. ADR-047 §1 (issue #240) requires the
+/// round to have ended before it can close, so this drives the chain
+/// through both phases: submissions while ROUND is current, the close
+/// once ROUND has ended and is inside the closing window.
 fn close_round_at(dimension: ScoreDimension, score: u16) -> Vec<u64> {
+    enter_scoring_round();
     let assigned = committee();
     for member in assigned.iter().take(3) {
         assert_ok!(submit(*member, dimension, score));
     }
+    enter_closing_round();
     assert_ok!(NetworkValidator::close_round(
         RuntimeOrigin::signed(assigned[0]),
         PROVIDER,
@@ -888,11 +1210,14 @@ fn close_round_at(dimension: ScoreDimension, score: u16) -> Vec<u64> {
 fn a_dispute_rolls_reputation_back_to_the_pre_round_value() {
     new_test_ext().execute_with(|| {
         clear_recorded();
-        System::set_block_number(1);
+        // Establish a prior value via an earlier round -- ROUND - 1, which
+        // covers blocks [600, 700) at RoundLength = 100. Its evidence is
+        // submitted while it is current (block 650, inside round 6), and
+        // it is closed once it has ended (block 700 puts the chain in
+        // ROUND, one round past ROUND - 1 and inside that round's closing
+        // window).
+        System::set_block_number((ROUND - 1) * RoundLength::get() + 50);
         register_validators(6);
-        // Establish a prior value via an earlier round -- using that
-        // round's own committee -- so the rollback target is a real score
-        // rather than the zero default.
         let prior = NetworkValidator::committee(&PROVIDER, ROUND - 1);
         for member in prior.iter().take(3) {
             assert_ok!(NetworkValidator::submit_evidence(
@@ -905,6 +1230,7 @@ fn a_dispute_rolls_reputation_back_to_the_pre_round_value() {
                 payload_hash_for(*member)
             ));
         }
+        System::set_block_number(ROUND * RoundLength::get());
         assert_ok!(NetworkValidator::close_round(
             RuntimeOrigin::signed(prior[0]),
             PROVIDER,
@@ -939,7 +1265,6 @@ fn a_dispute_rolls_reputation_back_to_the_pre_round_value() {
 fn only_the_provider_or_a_committee_member_may_dispute() {
     new_test_ext().execute_with(|| {
         clear_recorded();
-        System::set_block_number(1);
         let validators = register_validators(8);
         let assigned = close_round_at(ScoreDimension::Network, 5_000);
         let outsider = validators
@@ -971,10 +1296,11 @@ fn only_the_provider_or_a_committee_member_may_dispute() {
 fn a_dispute_must_land_inside_the_window() {
     new_test_ext().execute_with(|| {
         clear_recorded();
-        System::set_block_number(1);
         register_validators(6);
         close_round_at(ScoreDimension::Storage, 5_000);
-        System::set_block_number(1 + DisputeWindow::get() + 1);
+        // close_round_at closed ROUND at block (ROUND + 1) * 100; the
+        // dispute window runs DisputeWindow blocks past that.
+        System::set_block_number((ROUND + 1) * RoundLength::get() + DisputeWindow::get() + 1);
         assert_noop!(
             NetworkValidator::dispute_round(
                 RuntimeOrigin::signed(PROVIDER),
@@ -991,7 +1317,6 @@ fn a_dispute_must_land_inside_the_window() {
 fn a_round_cannot_be_disputed_twice() {
     new_test_ext().execute_with(|| {
         clear_recorded();
-        System::set_block_number(1);
         register_validators(6);
         close_round_at(ScoreDimension::Reliability, 5_000);
         assert_ok!(NetworkValidator::dispute_round(
@@ -1032,7 +1357,6 @@ fn disputing_an_unknown_round_fails() {
 fn upholding_a_dispute_keeps_the_rollback() {
     new_test_ext().execute_with(|| {
         clear_recorded();
-        System::set_block_number(1);
         register_validators(6);
         close_round_at(ScoreDimension::Compute, 9_000);
         assert_ok!(NetworkValidator::dispute_round(
@@ -1062,7 +1386,6 @@ fn upholding_a_dispute_keeps_the_rollback() {
 fn rejecting_a_dispute_reapplies_the_aggregate() {
     new_test_ext().execute_with(|| {
         clear_recorded();
-        System::set_block_number(1);
         register_validators(6);
         close_round_at(ScoreDimension::Compute, 9_000);
         assert_ok!(NetworkValidator::dispute_round(
@@ -1093,7 +1416,6 @@ fn rejecting_a_dispute_reapplies_the_aggregate() {
 fn upholding_a_dispute_slashes_only_the_considered_validators() {
     new_test_ext().execute_with(|| {
         clear_recorded();
-        System::set_block_number(1);
         register_validators(6);
         let assigned = close_round_at(ScoreDimension::Compute, 9_000);
         let considered =
@@ -1157,7 +1479,6 @@ fn upholding_a_dispute_slashes_only_the_considered_validators() {
 fn rejecting_a_dispute_slashes_no_one() {
     new_test_ext().execute_with(|| {
         clear_recorded();
-        System::set_block_number(1);
         register_validators(6);
         close_round_at(ScoreDimension::Compute, 9_000);
         assert_ok!(NetworkValidator::dispute_round(
@@ -1191,13 +1512,19 @@ fn rejecting_a_dispute_slashes_no_one() {
 fn a_slash_that_exhausts_stake_force_suspends_the_validator() {
     new_test_ext().execute_with(|| {
         clear_recorded();
-        System::set_block_number(1);
         let validators = register_validators(6);
         // Two upheld disputes at SlashAmount=40 against a stake of 100
         // leaves 20; a third removes exactly what's left and must zero
         // the stake and force-suspend, not underflow or error.
+        //
+        // ADR-047 §1 (issue #240): each round must be evidenced while it
+        // is current and closed only once it has ended, so the chain
+        // walks forward one round per iteration: submit at round*100,
+        // close at (round+1)*100 (ended, one round into the closing
+        // window), dispute inside the 20-block window at the same block.
         for round in [7u64, 8u64, 9u64] {
             let assigned = NetworkValidator::committee(&PROVIDER, round);
+            System::set_block_number(round * RoundLength::get());
             for member in assigned.iter().take(3) {
                 assert_ok!(NetworkValidator::submit_evidence(
                     RuntimeOrigin::signed(*member),
@@ -1209,6 +1536,7 @@ fn a_slash_that_exhausts_stake_force_suspends_the_validator() {
                     payload_hash_for(*member)
                 ));
             }
+            System::set_block_number((round + 1) * RoundLength::get());
             assert_ok!(NetworkValidator::close_round(
                 RuntimeOrigin::signed(assigned[0]),
                 PROVIDER,
@@ -1262,7 +1590,6 @@ fn a_slash_that_exhausts_stake_force_suspends_the_validator() {
 fn resolving_requires_governance_and_an_actual_dispute() {
     new_test_ext().execute_with(|| {
         clear_recorded();
-        System::set_block_number(1);
         register_validators(6);
         let assigned = close_round_at(ScoreDimension::Compute, 9_000);
         // Not disputed yet.
@@ -1302,7 +1629,7 @@ fn resolving_requires_governance_and_an_actual_dispute() {
 fn only_submissions_surviving_trimming_are_rewarded() {
     new_test_ext().execute_with(|| {
         clear_recorded();
-        System::set_block_number(1);
+        enter_scoring_round();
         register_validators(6);
         let assigned = committee();
         // Sorted by score, the 0 and the 10_000 are trimmed; the three
@@ -1311,6 +1638,7 @@ fn only_submissions_surviving_trimming_are_rewarded() {
         for (member, score) in assigned.iter().zip(scores) {
             assert_ok!(submit(*member, ScoreDimension::Compute, score));
         }
+        enter_closing_round();
         assert_ok!(NetworkValidator::close_round(
             RuntimeOrigin::signed(assigned[0]),
             PROVIDER,
@@ -1336,12 +1664,13 @@ fn only_submissions_surviving_trimming_are_rewarded() {
 fn round_closed_event_reports_how_many_were_rewarded() {
     new_test_ext().execute_with(|| {
         clear_recorded();
-        System::set_block_number(1);
+        enter_scoring_round();
         register_validators(6);
         let assigned = committee();
         for member in assigned.iter().take(3) {
             assert_ok!(submit(*member, ScoreDimension::Network, 5_000));
         }
+        enter_closing_round();
         assert_ok!(NetworkValidator::close_round(
             RuntimeOrigin::signed(assigned[0]),
             PROVIDER,
@@ -1362,7 +1691,7 @@ fn round_closed_event_reports_how_many_were_rewarded() {
 fn tied_scores_are_trimmed_deterministically() {
     new_test_ext().execute_with(|| {
         clear_recorded();
-        System::set_block_number(1);
+        enter_scoring_round();
         register_validators(6);
         let assigned = committee();
         // All-equal scores: the mean is unambiguous, and the tie-break on
@@ -1371,6 +1700,7 @@ fn tied_scores_are_trimmed_deterministically() {
         for member in assigned.iter() {
             assert_ok!(submit(*member, ScoreDimension::Storage, 5_000));
         }
+        enter_closing_round();
         assert_ok!(NetworkValidator::close_round(
             RuntimeOrigin::signed(assigned[0]),
             PROVIDER,

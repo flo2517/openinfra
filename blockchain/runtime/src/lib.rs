@@ -65,7 +65,22 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // the new map starts empty and no existing record changes shape.
     // Stacked on #263 (spec 6 / transaction 3): the numbers renumber at
     // integration if the merge order changes.
-    spec_version: 7,
+    //
+    // Issue #240 (ADR-047 §1): bumped 7 -> 8 -- renumbered from the 6 -> 7
+    // this branch carried before #255/#264 merged, the renumber this PR's
+    // body promised. pallet-network-validator now defines rounds itself
+    // (`RoundLength` constant, `current_round() = block_number /
+    // RoundLength`), and submit_evidence/close_round enforce the round
+    // window at dispatch. This is a validation change only -- every
+    // extrinsic keeps its exact SCALE call encoding (same pallet/call
+    // indices, same argument shapes), so transaction_version stays 4;
+    // the bump exists because a daemon that derived rounds against an
+    // old runtime (where `round` was an unenforced caller-supplied
+    // number) must not be able to pass registrar.go's exact-match gate
+    // against the new one, and vice versa -- the same refusal logic that
+    // motivated the 5 -> 6 bump. No storage migration: no stored shape
+    // changed.
+    spec_version: 8,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -291,6 +306,14 @@ parameter_types! {
     pub const ValidatorMinQuorum: u32 = 3;
     pub const ValidatorTargetCommitteeSize: u32 = 5;
     pub const MaxNetworkValidators: u32 = 256;
+    // ADR-047 §1 (issue #240): one validator round is 100 finalized
+    // blocks -- the value the Go daemon's DefaultRoundLengthBlocks has
+    // always used, which this constant now makes authoritative: the
+    // daemon reads it back from runtime metadata instead of keeping its
+    // own copy, so `round = block_number / RoundLength` means the same
+    // thing on both sides at every block boundary. At this runtime's
+    // ~3s block time that is a ~5-minute round.
+    pub const ValidatorRoundLength: u64 = 100;
     // ~30 minutes at 6s blocks to contest a closed round.
     pub const ValidatorDisputeWindow: u32 = 300;
     pub const ValidatorPointsPerAcceptedSubmission: u64 = 10;
@@ -888,6 +911,9 @@ impl pallet_network_validator::Config for Runtime {
     type MinQuorum = ValidatorMinQuorum;
     type TargetCommitteeSize = ValidatorTargetCommitteeSize;
     type MaxValidators = MaxNetworkValidators;
+    // ADR-047 §1 (issue #240): rounds are defined by the runtime, not by
+    // the daemon's convention -- see the constant's own doc comment.
+    type RoundLength = ValidatorRoundLength;
     type DisputeWindow = ValidatorDisputeWindow;
     type PointsPerAcceptedSubmission = ValidatorPointsPerAcceptedSubmission;
     type SlashAmount = ValidatorSlashAmount;
@@ -1592,6 +1618,86 @@ mod tests {
     #[test]
     fn development_genesis_builds() {
         assert!(genesis_config_presets::development_config_genesis().is_object());
+    }
+
+    /// Issue #240 (review fix): the Go validator daemon reads
+    /// pallet-network-validator's RoundLength from runtime metadata
+    /// (blockchainbridge.NetworkValidatorRoundLength). It negotiates via
+    /// the `Metadata_metadata_versions` runtime API and parses the
+    /// highest of metadata v16/v15/v14 it is offered; this repo's runtime
+    /// (polkadot-sdk 2606.0.0 -> sp-metadata-ir) serves exactly
+    /// [14, 15, 16]. This test pins that contract from the runtime side:
+    /// a frame-metadata bump that changes the served version set fails
+    /// here, loudly, instead of leaving the daemon to silently fall back
+    /// to DefaultRoundLengthBlocks on every start.
+    ///
+    /// Setting METADATA_DUMP_DIR also dumps the served blobs -- the
+    /// reference fixtures under control-plane/internal/blockchainbridge/
+    /// testdata/, whose README documents the regeneration procedure.
+    #[test]
+    fn runtime_serves_the_metadata_versions_the_daemon_reader_parses() {
+        use std::ops::Deref;
+        let versions = Runtime::metadata_versions();
+        assert_eq!(versions, vec![14, 15, 16]);
+        for version in [14_u32, 15, 16] {
+            let opaque = Runtime::metadata_at_version(version)
+                .unwrap_or_else(|| panic!("metadata_at_version({version}) must serve the version metadata_versions() advertises"));
+            let Ok(out_dir) = std::env::var("METADATA_DUMP_DIR") else {
+                continue;
+            };
+            std::fs::create_dir_all(&out_dir).unwrap();
+            // sp_core::OpaqueMetadata's field is private; Deref reaches
+            // the encoded prefixed blob (magic + version byte + payload).
+            let blob: Vec<u8> = opaque.deref().clone();
+            std::fs::write(format!("{out_dir}/metadata-v{version}.bin"), blob).unwrap();
+        }
+    }
+
+    /// ADR-047 §1 (issue #240): the runtime half of the daemon/runtime
+    /// round agreement. `RoundLength` is wired to 100 -- the value the Go
+    /// daemon's `DefaultRoundLengthBlocks` has always used -- and
+    /// `current_round()` is exactly `block_number / RoundLength` at and
+    /// across every round boundary. The Go half of this agreement is
+    /// `TestRoundAgreesWithRuntimeAtEveryBoundary` in
+    /// `control-plane/internal/networkvalidator/round_test.go`; both pin
+    /// the same boundary blocks against the same formula, which is what
+    /// lets the daemon derive a round off-chain that the runtime will
+    /// accept on-chain.
+    #[test]
+    fn network_validator_rounds_are_block_number_divided_by_round_length() {
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        let storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+
+        // The constant the daemon falls back to (and reads back from
+        // metadata) must stay 100: a change here is a protocol change to
+        // the round cadence, not a tuning knob. (::get() -- the
+        // parameter_types struct itself implements neither PartialEq nor
+        // Debug.)
+        assert_eq!(ValidatorRoundLength::get(), 100);
+
+        ext.execute_with(|| {
+            for (block, want_round) in [
+                (0_u32, 0_u64),
+                (1, 0),
+                (99, 0),
+                (100, 1),
+                (101, 1),
+                (199, 1),
+                (200, 2),
+                (12_345, 123),
+                (1_000_000, 10_000),
+            ] {
+                System::set_block_number(block);
+                assert_eq!(
+                    NetworkValidator::current_round().expect("RoundLength is nonzero"),
+                    want_round,
+                    "block {block} should be round {want_round}"
+                );
+            }
+        });
     }
 
     /// End-to-end reproduction of the reserve-balance contamination

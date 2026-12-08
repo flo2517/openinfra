@@ -43,7 +43,7 @@ func marshalPKCS8(privateKey ed25519.PrivateKey) ([]byte, error) {
 // wire format rather than stubbing it away.
 type fakeChain struct {
 	mu             sync.Mutex
-	blockNumberHex string
+	blockNumber    uint64
 	activeSetSCALE []byte
 	providerKeys   []string
 	submittedCalls [][]byte // decoded call bytes (pallet_index, call_index, ...) per accepted extrinsic
@@ -78,26 +78,28 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 	defer f.mu.Unlock()
 	switch method {
 	case "state_getRuntimeVersion":
-		// specVersion 7, transactionVersion 4, not 6/3: issue #255's
-		// branch A1 (issue #228 Phase A) bumped both for
-		// pallet-scheduling's confirm_deployed_by_provider extrinsic +
-		// TerminalLeaseBlocks storage (full rationale in
-		// blockchainbridge/registrar.go's supportedSpecVersion comment).
+		// specVersion 8, transactionVersion 4, not 7/4: issue #240
+		// (ADR-047 §1) bumped spec_version for pallet-network-validator's
+		// runtime-defined rounds (RoundLength constant + the round-window
+		// enforcement in submit_evidence/close_round) -- a validation-only
+		// change, so transaction_version stays 4 (issue #255's value,
+		// untouched by this PR). Full rationale in
+		// blockchainbridge/registrar.go's supportedSpecVersion comment.
 		// blockchainbridge's supportedSpecVersion/supportedTransactionVersion
 		// guards were updated in the same change, and this fake chain's
 		// values need to stay in sync with those guards for the fake to
 		// model a real, accepted chain response rather than a rejected
 		// one -- exactly the same reasoning that already applied to the
-		// specVersion-3-not-2 fix for #37, the 5/2 sync for #218, and
-		// the 6/3 sync for #248.
-		return map[string]any{"specVersion": 7, "transactionVersion": 4}, nil
+		// specVersion-3-not-2 fix for #37, the 5/2 sync for #218, the 6/3
+		// sync for #248, and the 7/4 sync for #255.
+		return map[string]any{"specVersion": 8, "transactionVersion": 4}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":
 		return fixedHashHex, nil
 	case "chain_getHeader":
 		return map[string]any{
-			"parentHash": fixedHashHex, "number": f.blockNumberHex,
+			"parentHash": fixedHashHex, "number": fmt.Sprintf("0x%x", f.blockNumber),
 			"stateRoot": fixedHashHex, "extrinsicsRoot": fixedHashHex,
 		}, nil
 	case "state_getStorage":
@@ -153,6 +155,38 @@ func (f *fakeChain) calls() [][]byte {
 	return append([][]byte{}, f.submittedCalls...)
 }
 
+// advancePastRoundEnd moves the fake chain's finalized head to the first
+// block of the next round (the loop's RoundLength is 100 throughout these
+// tests) AND clears the provider list, in one locked step: no poll tick
+// can then observe the intermediate state and start work for the new
+// round, which would add evidence submissions the test's exact-count
+// assertions do not expect. ADR-047 §1 (issue #240): close_round is only
+// admitted once the round has ended, so tests exercising the close path
+// must move the head across the boundary -- this is how.
+func (f *fakeChain) advancePastRoundEnd() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.blockNumber = (f.blockNumber/100 + 1) * 100
+	// Empty, NOT nil: a nil slice marshals to JSON null, which
+	// RPCClient.call (the non-nullable variant stateGetKeysPaged uses)
+	// rejects as "returned no result" -- every tick would then error out
+	// before reaching attemptPendingCloses, and the test would measure a
+	// fake-chain bug instead of the close gate.
+	f.providerKeys = []string{}
+}
+
+// countCloseCalls counts close_round extrinsics (pallet index 16, call
+// index 6) seen by the fake chain.
+func countCloseCalls(chain *fakeChain) int {
+	count := 0
+	for _, call := range chain.calls() {
+		if len(call) >= 2 && call[0] == 16 && call[1] == 6 {
+			count++
+		}
+	}
+	return count
+}
+
 // scaleEncodeAccountIdVec builds a BoundedVec<AccountId32, _> SCALE
 // encoding (compact length prefix + raw 32-byte accounts), matching what
 // decodeAccountIdVec in blockchainbridge/networkvalidator.go expects.
@@ -196,7 +230,7 @@ func startValidatorLoop(t *testing.T, fake *fakeAgentServer, configure ...func(*
 	// regardless of the blake2 seed (see blockchainbridge.Committee):
 	// with exactly one candidate, index := seed % 1 == 0 always.
 	chain := &fakeChain{
-		blockNumberHex: "0x1068", // 4200 decimal -> round 42 at length 100
+		blockNumber:    4200, // round 42 at the test's RoundLength of 100
 		activeSetSCALE: scaleEncodeAccountIdVec([][32]byte{self}),
 		providerKeys:   []string{buildProviderStorageKeyHex(provider)},
 	}
@@ -285,23 +319,34 @@ func TestRunEndToEndSubmitsEvidenceThenAttemptsCloseRound(t *testing.T) {
 	chain, cancel, done := startValidatorLoop(t, fake)
 	defer cancel()
 
-	// Wait for at least one submit_evidence (call_index 5) and one
-	// close_round (call_index 6) to have been submitted.
+	// Wait for every dimension's evidence (call_index 5) to have been
+	// submitted for the round the fake chain is parked in.
 	deadline := time.Now().Add(3 * time.Second)
-	var sawEvidence, sawClose bool
+	for time.Now().Before(deadline) && countEvidenceCalls(chain) < len(Dimensions) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// ADR-047 §1 (issue #240): the pallet rejects close_round for a round
+	// that has not ended, and the loop must not burn its bounded retry
+	// budget on calls the chain is now guaranteed to reject either (see
+	// attemptPendingCloses). Well past CloseAttemptDelay (60ms in this
+	// test's config), with the head still inside the evidenced round, no
+	// close_round (call_index 6) may have been submitted at all.
+	time.Sleep(300 * time.Millisecond)
+	if got := countCloseCalls(chain); got != 0 {
+		t.Errorf("close_round called %d times while the round was still running, want 0: close attempts must wait for the round boundary (ADR-047 §1)", got)
+	}
+
+	// Cross the round boundary -- the first block of the next round, with
+	// the provider list cleared so the new round starts no fresh work. The
+	// close attempt for the evidenced round is now admitted.
+	chain.advancePastRoundEnd()
+
+	deadline = time.Now().Add(3 * time.Second)
+	var sawClose bool
 	for time.Now().Before(deadline) {
-		for _, call := range chain.calls() {
-			if len(call) < 2 || call[0] != 16 { // networkValidatorPalletIndex
-				continue
-			}
-			switch call[1] {
-			case 5:
-				sawEvidence = true
-			case 6:
-				sawClose = true
-			}
-		}
-		if sawEvidence && sawClose {
+		if countCloseCalls(chain) > 0 {
+			sawClose = true
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -309,16 +354,15 @@ func TestRunEndToEndSubmitsEvidenceThenAttemptsCloseRound(t *testing.T) {
 	cancel()
 	<-done
 
-	if !sawEvidence {
-		t.Error("expected at least one submit_evidence call")
-	}
 	if !sawClose {
-		t.Error("expected at least one close_round attempt")
+		t.Error("expected at least one close_round attempt once the round had ended")
 	}
 
 	// Exactly one submit_evidence per dimension (5 dimensions), never
-	// re-submitted across ticks -- the in-memory `done` map must prevent
-	// duplicates within this process's lifetime.
+	// re-submitted across ticks or across the round boundary -- the
+	// in-memory `done` map must prevent duplicates within this process's
+	// lifetime, and advancePastRoundEnd clears the providers so the next
+	// round cannot legitimately add more.
 	evidenceCount := countEvidenceCalls(chain)
 	if evidenceCount != len(Dimensions) {
 		t.Errorf("submit_evidence called %d times, want exactly %d (once per dimension, never re-submitted)", evidenceCount, len(Dimensions))

@@ -19,13 +19,18 @@ import (
 
 const (
 	// supportedSpecVersion is 7, not 6, and supportedTransactionVersion is
-	// 4, not 3: issue #255's branch A1 (issue #228 Phase A) added
-	// pallet-scheduling's confirm_deployed_by_provider extrinsic and the
-	// TerminalLeaseBlocks storage -- full rationale in the
-	// "spec_version 6 -> 7" paragraph below. Before that: issue #234
-	// (PR #248, option A) changed pallet-escrow's metering call encoding,
-	// EscrowRecord's storage layout, and its signature-verification logic
-	// ("spec_version 5 -> 6" paragraph). Before that: ADR-032
+	// supportedSpecVersion is 8, not 7, and supportedTransactionVersion is
+	// 4, not 3: issue #240 (ADR-047 §1) made pallet-network-validator's
+	// rounds runtime-defined (RoundLength constant + the round-window
+	// enforcement in submit_evidence/close_round) -- full rationale in the
+	// "spec_version 7 -> 8" paragraph below. Before that: issue #255's
+	// branch A1 (issue #228 Phase A) added pallet-scheduling's
+	// confirm_deployed_by_provider extrinsic and the TerminalLeaseBlocks
+	// storage -- full rationale in the "spec_version 6 -> 7" paragraph
+	// below. Before that: issue #234 (PR #248, option A) changed
+	// pallet-escrow's metering call encoding, EscrowRecord's storage
+	// layout, and its signature-verification logic ("spec_version 5 -> 6"
+	// paragraph). Before that: ADR-032
 	// appended ChargeTip as the tenth element of TxExtension
 	// (blockchain/runtime/src/lib.rs), which changes every
 	// extrinsic's SCALE-decoded `extra` shape -- exactly what
@@ -104,7 +109,24 @@ const (
 	// ENVELOPE (TxExtension/ChargeTip, signer/era/signature layout) is
 	// unchanged. Stacked on #263: merge after it; the numbers renumber at
 	// integration if the merge order changes.
-	supportedSpecVersion        = 7
+	//
+	// spec_version 7 -> 8, transaction_version unchanged at 4 (issue
+	// #240, ADR-047 §1): pallet-network-validator now defines rounds
+	// itself -- a `RoundLength` runtime constant,
+	// `current_round() = block_number / RoundLength`, and dispatch-time
+	// enforcement that evidence/close_round only apply to the current
+	// (or immediately previous) round and to ended rounds inside a
+	// bounded closing window. Validation-only change: every extrinsic
+	// keeps its exact SCALE call encoding (same pallet/call indices,
+	// same argument shapes), so transaction_version stays 4 -- #255's
+	// value from main, which this PR does not touch. The bump exists
+	// because a daemon deriving rounds against an old runtime (where
+	// `round` was an unenforced caller-supplied number -- the
+	// round-grinding defect #240 fixes) must not pass this gate against
+	// the new runtime, and vice versa: the gate's exact-match is the
+	// mechanism that keeps a bridge and a chain speaking the same round
+	// semantics, exactly as it did for #234's encoding change.
+	supportedSpecVersion        = 8
 	supportedTransactionVersion = 4
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
