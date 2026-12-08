@@ -3,6 +3,7 @@ package blockchainbridge
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,20 +16,23 @@ import (
 // goldenSummary is the fixture every SCALE golden vector below encodes.
 // The expected byte strings are hand-computed from the pallet's
 // declaration order (blockchain/pallets/escrow/src/lib.rs,
-// MeteringSummary): every integer fixed-width little-endian, six usage
-// counters, u16 schema, trailing 64-byte signature.
+// MeteringSummary, #234's layout): workload_id as a compact-length-
+// prefixed byte string, then every integer fixed-width little-endian in
+// declaration order -- lease, sequence, the two Unix-second period
+// endpoints, u16 schema, six usage counters, trailing 64-byte signature.
 var goldenSummary = OnchainMeteringSummary{
+	WorkloadID:            "22222222-2222-2222-2222-222222222222",
 	LeaseID:               0x0102030405060708,
 	Sequence:              11,
 	PeriodStart:           1000,
 	PeriodEnd:             2000,
+	MeteringSchemaVersion: 7,
 	CPUCoreSeconds:        0x0A0B0C0D0E0F1011,
 	RAMMBSeconds:          1,
 	StorageGBSeconds:      2,
 	NetworkEgressMB:       3,
 	NetworkIngressMB:      4,
 	GPUSeconds:            5,
-	MeteringSchemaVersion: 7,
 	Signature:             goldenSignature(),
 }
 
@@ -41,19 +45,28 @@ func goldenSignature() [64]byte {
 }
 
 // goldenSummaryEncoding is the hand-computed SCALE encoding of
-// goldenSummary: 138 bytes = 8+8+4+4+6*8+2+64.
+// goldenSummary: 183 bytes = 1 (compact(36)) + 36 (workload_id) +
+// 8+8+8+8 (lease, sequence, period_start, period_end) + 2 (schema) +
+// 6*8 (counters) + 64 (signature).
 var goldenSummaryEncoding = []byte{
+	0x90, // compact(36): workload_id's SCALE length prefix
+	// workload_id "22222222-2222-2222-2222-222222222222"
+	0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, // "22222222"
+	0x2d, 0x32, 0x32, 0x32, 0x32, // "-2222"
+	0x2d, 0x32, 0x32, 0x32, 0x32, // "-2222"
+	0x2d, 0x32, 0x32, 0x32, 0x32, // "-2222"
+	0x2d, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, // "-222222222222"
 	0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // lease_id 0x0102030405060708 LE
 	0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // sequence 11
-	0xe8, 0x03, 0x00, 0x00, // period_start 1000
-	0xd0, 0x07, 0x00, 0x00, // period_end 2000
+	0xe8, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // period_start 1000 (u64, Unix seconds)
+	0xd0, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // period_end 2000 (u64, Unix seconds)
+	0x07, 0x00, // metering_schema_version u16
 	0x11, 0x10, 0x0f, 0x0e, 0x0d, 0x0c, 0x0b, 0x0a, // cpu_core_seconds
 	0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // ram_mb_seconds
 	0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // storage_gb_seconds
 	0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // network_egress_mb
 	0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // network_ingress_mb
 	0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // gpu_seconds
-	0x07, 0x00, // metering_schema_version u16
 	0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
 	0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
 	0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
@@ -66,30 +79,67 @@ var goldenSummaryEncoding = []byte{
 
 func TestEncodeMeteringSummaryGoldenVector(t *testing.T) {
 	encoded := EncodeMeteringSummary(goldenSummary)
-	if len(encoded) != meteringSummaryEncodedLength {
-		t.Fatalf("encoded length = %d, want %d", len(encoded), meteringSummaryEncodedLength)
+	if len(encoded) != meteringSummaryEncodedLength(goldenSummary.WorkloadID) {
+		t.Fatalf("encoded length = %d, want %d", len(encoded),
+			meteringSummaryEncodedLength(goldenSummary.WorkloadID))
 	}
 	if !bytes.Equal(encoded, goldenSummaryEncoding) {
 		t.Fatalf("golden vector mismatch:\ngot  %x\nwant %x", encoded, goldenSummaryEncoding)
 	}
 }
 
-// TestEncodeMeteringSummarySigningPayloadPrefix pins the relationship
-// the pallet's verification depends on: metering_signing_payload
-// (blockchain/pallets/escrow/src/lib.rs) encodes the tuple's first
-// eleven fields -- exactly this encoder's output minus the trailing
-// 64-byte signature -- so the bytes an off-chain signer must cover and
-// the bytes the chain verifies are the same prefix, field for field.
-func TestEncodeMeteringSummarySigningPayloadPrefix(t *testing.T) {
-	encoded := EncodeMeteringSummary(goldenSummary)
-	payload := encoded[:len(encoded)-64]
-	if len(payload) != 8+8+4+4+8*6+2 {
-		t.Fatalf("signing payload length = %d, want 74", len(payload))
+// TestCanonicalSigningBytesMatchTheOffChainFixture pins the byte layout
+// the pallet reconstructs and verifies (#234) against the same
+// cross-language fixture hex agent-api's
+// metering_signed_bytes_are_a_pinned_cross_language_fixture and
+// control-plane/internal/metering/signing_test.go carry: the on-chain
+// signature-verification message is the off-chain canonical bytes --
+// METERING_DOMAIN ++ be_u32-prefixed workload_id / decimal-lease_id
+// strings ++ big-endian integers -- NOT this package's SCALE encoding.
+// The SCALE tuple's only job is to carry every field that layout covers,
+// in the pallet's declaration order; this test is the drift guard that
+// keeps the two understandings honest.
+func TestCanonicalSigningBytesMatchTheOffChainFixture(t *testing.T) {
+	summary := OnchainMeteringSummary{
+		WorkloadID:            "22222222-2222-2222-2222-222222222222",
+		LeaseID:               42,
+		Sequence:              7,
+		PeriodStart:           1_700_000_000,
+		PeriodEnd:             1_700_003_600,
+		MeteringSchemaVersion: 1,
+		CPUCoreSeconds:        3600,
+		RAMMBSeconds:          16_384_000,
+		StorageGBSeconds:      100,
+		NetworkEgressMB:       512,
+		NetworkIngressMB:      256,
+		GPUSeconds:            0,
 	}
-	// The payload must equal the golden vector minus its signature tail.
-	if !bytes.Equal(payload, goldenSummaryEncoding[:len(goldenSummaryEncoding)-64]) {
-		t.Fatalf("signing payload prefix does not match the golden vector:\ngot  %x\nwant %x",
-			payload, goldenSummaryEncoding[:len(goldenSummaryEncoding)-64])
+	const wantHex = "6f70656e696e6672612d6d65746572696e672d7631000000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa00000000000000000064000000000000020000000000000001000000000000000000"
+
+	// Built exactly the way the pallet's metering_signing_payload builds
+	// it from this tuple (the mirror of agent-api's metering_signed_bytes
+	// and internal/metering's signedBytes).
+	var signed []byte
+	signed = append(signed, "openinfra-metering-v1\x00"...)
+	signed = binary.BigEndian.AppendUint32(signed, uint32(len(summary.WorkloadID)))
+	signed = append(signed, summary.WorkloadID...)
+	leaseIDString := strconv.FormatUint(summary.LeaseID, 10)
+	signed = binary.BigEndian.AppendUint32(signed, uint32(len(leaseIDString)))
+	signed = append(signed, leaseIDString...)
+	signed = binary.BigEndian.AppendUint64(signed, summary.Sequence)
+	signed = binary.BigEndian.AppendUint64(signed, summary.PeriodStart)
+	signed = binary.BigEndian.AppendUint64(signed, summary.PeriodEnd)
+	signed = binary.BigEndian.AppendUint32(signed, uint32(summary.MeteringSchemaVersion))
+	for _, counter := range [6]uint64{
+		summary.CPUCoreSeconds, summary.RAMMBSeconds, summary.StorageGBSeconds,
+		summary.NetworkEgressMB, summary.NetworkIngressMB, summary.GPUSeconds,
+	} {
+		signed = binary.BigEndian.AppendUint64(signed, counter)
+	}
+	if got := hex.EncodeToString(signed); got != wantHex {
+		t.Fatalf("canonical signing bytes drifted from the pinned cross-language "+
+			"fixture -- update agent-api, internal/metering and this fixture "+
+			"together, never alone\ngot  %s\nwant %s", got, wantHex)
 	}
 }
 
@@ -108,8 +158,9 @@ func TestEncodeStreamSettleCallGoldenVector(t *testing.T) {
 	if !bytes.Equal(call, want) {
 		t.Fatalf("stream_settle call mismatch:\ngot  %x\nwant %x", call, want)
 	}
-	if len(call) != 2+8+meteringSummaryEncodedLength {
-		t.Fatalf("call length = %d, want %d", len(call), 2+8+meteringSummaryEncodedLength)
+	if len(call) != 2+8+meteringSummaryEncodedLength(goldenSummary.WorkloadID) {
+		t.Fatalf("call length = %d, want %d", len(call),
+			2+8+meteringSummaryEncodedLength(goldenSummary.WorkloadID))
 	}
 }
 
@@ -227,44 +278,84 @@ func TestAuraSlotDurationMatchesRuntime(t *testing.T) {
 	}
 }
 
-// TestEncodeMeteringSummaryFieldOrder pins each counter to its own
+// TestEncodeMeteringSummaryFieldOrder pins each field to its own
 // offset independently of the full golden vector, so a future field
 // reorder shows up as one precise failure instead of a whole-vector
-// diff.
+// diff. Offsets follow the #234 declaration order: compact-prefixed
+// workload_id (1 + 36 bytes for the golden fixture), then lease,
+// sequence, the two u64 Unix-second period endpoints, u16 schema, six
+// u64 counters, signature.
 func TestEncodeMeteringSummaryFieldOrder(t *testing.T) {
 	encoded := EncodeMeteringSummary(goldenSummary)
+	if encoded[0] != 0x90 {
+		t.Fatalf("workload_id length prefix = %#x, want 0x90 (compact(36))", encoded[0])
+	}
+	if got := string(encoded[1:37]); got != goldenSummary.WorkloadID {
+		t.Fatalf("workload_id at offset 1 = %q, want %q", got, goldenSummary.WorkloadID)
+	}
 	checks := []struct {
 		name   string
 		offset int
 		value  uint64
 	}{
-		{"lease_id", 0, goldenSummary.LeaseID},
-		{"sequence", 8, goldenSummary.Sequence},
-		{"cpu_core_seconds", 24, goldenSummary.CPUCoreSeconds},
-		{"ram_mb_seconds", 32, goldenSummary.RAMMBSeconds},
-		{"storage_gb_seconds", 40, goldenSummary.StorageGBSeconds},
-		{"network_egress_mb", 48, goldenSummary.NetworkEgressMB},
-		{"network_ingress_mb", 56, goldenSummary.NetworkIngressMB},
-		{"gpu_seconds", 64, goldenSummary.GPUSeconds},
+		{"lease_id", 37, goldenSummary.LeaseID},
+		{"sequence", 45, goldenSummary.Sequence},
+		{"cpu_core_seconds", 71, goldenSummary.CPUCoreSeconds},
+		{"ram_mb_seconds", 79, goldenSummary.RAMMBSeconds},
+		{"storage_gb_seconds", 87, goldenSummary.StorageGBSeconds},
+		{"network_egress_mb", 95, goldenSummary.NetworkEgressMB},
+		{"network_ingress_mb", 103, goldenSummary.NetworkIngressMB},
+		{"gpu_seconds", 111, goldenSummary.GPUSeconds},
 	}
 	for _, check := range checks {
 		if got := binary.LittleEndian.Uint64(encoded[check.offset : check.offset+8]); got != check.value {
 			t.Fatalf("%s at offset %d = %d, want %d", check.name, check.offset, got, check.value)
 		}
 	}
-	if got := binary.LittleEndian.Uint32(encoded[16:20]); got != goldenSummary.PeriodStart {
+	if got := binary.LittleEndian.Uint64(encoded[53:61]); got != goldenSummary.PeriodStart {
 		t.Fatalf("period_start = %d, want %d", got, goldenSummary.PeriodStart)
 	}
-	if got := binary.LittleEndian.Uint32(encoded[20:24]); got != goldenSummary.PeriodEnd {
+	if got := binary.LittleEndian.Uint64(encoded[61:69]); got != goldenSummary.PeriodEnd {
 		t.Fatalf("period_end = %d, want %d", got, goldenSummary.PeriodEnd)
 	}
-	if got := binary.LittleEndian.Uint16(encoded[72:74]); uint64(got) != uint64(goldenSummary.MeteringSchemaVersion) {
+	if got := binary.LittleEndian.Uint16(encoded[69:71]); uint64(got) != uint64(goldenSummary.MeteringSchemaVersion) {
 		t.Fatalf("metering_schema_version = %d, want %d", got, goldenSummary.MeteringSchemaVersion)
 	}
-	if !bytes.Equal(encoded[74:], goldenSummary.Signature[:]) {
+	if !bytes.Equal(encoded[119:], goldenSummary.Signature[:]) {
 		t.Fatal("signature is not the trailing 64 bytes")
 	}
-	if uint64(len(encoded)) != uint64(meteringSummaryEncodedLength) || meteringSummaryEncodedLength != 138 {
-		t.Fatalf("encoded length = %d; the tuple must be 138 bytes (8+8+4+4+48+2+64)", len(encoded))
+	if uint64(len(encoded)) != uint64(meteringSummaryEncodedLength(goldenSummary.WorkloadID)) ||
+		meteringSummaryEncodedLength(goldenSummary.WorkloadID) != 183 {
+		t.Fatalf("encoded length = %d; the tuple must be 183 bytes for a 36-byte "+
+			"workload_id (1+36+8+8+8+8+2+48+64)", len(encoded))
+	}
+}
+
+// TestEncodeSettlementCallWorkloadIDBounds pins the pre-submission bound
+// check: the pallet's MeteringSummary.workload_id is a
+// BoundedVec<u8, ConstU32<64>> (#234), so an empty or over-bound
+// workload_id must fail before a transaction is wasted -- the chain would
+// reject it at SCALE decode anyway.
+func TestEncodeSettlementCallWorkloadIDBounds(t *testing.T) {
+	for name, workloadID := range map[string]string{
+		"empty":      "",
+		"over-bound": strings.Repeat("a", maxOnchainWorkloadIDLen+1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			mismatched := goldenSummary
+			mismatched.WorkloadID = workloadID
+			if _, err := EncodeStreamSettleCall(goldenSummary.LeaseID, mismatched); err == nil {
+				t.Fatal("stream_settle accepted an out-of-bound workload_id")
+			}
+			if _, err := EncodeCompleteAndPayoutCall(goldenSummary.LeaseID, mismatched); err == nil {
+				t.Fatal("complete_and_payout accepted an out-of-bound workload_id")
+			}
+		})
+	}
+	// The bound itself (exactly 64 bytes) is accepted.
+	atBound := goldenSummary
+	atBound.WorkloadID = strings.Repeat("a", maxOnchainWorkloadIDLen)
+	if _, err := EncodeStreamSettleCall(goldenSummary.LeaseID, atBound); err != nil {
+		t.Fatalf("a workload_id at the bound was rejected: %v", err)
 	}
 }
