@@ -51,6 +51,13 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
         run: |
+          set -euo pipefail
+          # Load-bearing: steps default to GitHub's `bash -e {0}` (no
+          # pipefail), so without this line a failing `git diff ... | sort`
+          # below would exit 0 with an empty list -> run=false -> a required
+          # check would PASS without any test. A broken diff must fail this
+          # step visibly (fail-closed).
+          #
           # Path guard -- the fast-pass pattern for required checks.
           #
           # Every job in this workflow is a required branch-protection
@@ -86,8 +93,11 @@ jobs:
           git diff --name-only --no-renames "origin/${BASE_REF}...HEAD" | sort > "${CHANGED_FILE}"
           echo "Changed files in this PR (origin/${BASE_REF}...HEAD):"
           cat "${CHANGED_FILE}"
-          # Extraction of the changed paths into a step output, for
-          # debuggability and as the input of the explicit test below.
+          # Extraction of the changed paths into a step output: exactly the
+          # newline-separated list of paths this PR changes, published for
+          # debugging (visible in the run's step outputs). No step consumes
+          # this output -- the explicit test below reads the same list back
+          # from "${CHANGED_FILE}".
           {
             echo "files<<__OPENINFRA_CHANGED_FILES__"
             cat "${CHANGED_FILE}"
@@ -181,6 +191,13 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
         run: |
+          set -euo pipefail
+          # Load-bearing: steps default to GitHub's `bash -e {0}` (no
+          # pipefail), so without this line a failing `git diff ... | sort`
+          # below would exit 0 with an empty list -> run=false -> a required
+          # check would PASS without any test. A broken diff must fail this
+          # step visibly (fail-closed).
+          #
           # Path guard -- same fast-pass pattern and full-run policies as
           # the control-plane job's guard above (never a job-level `if:` on
           # a required check; the full explanation lives there).
@@ -265,6 +282,13 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
         run: |
+          set -euo pipefail
+          # Load-bearing: steps default to GitHub's `bash -e {0}` (no
+          # pipefail), so without this line a failing `git diff ... | sort`
+          # below would exit 0 with an empty list -> run=false -> a required
+          # check would PASS without any test. A broken diff must fail this
+          # step visibly (fail-closed).
+          #
           # Path guard -- same fast-pass pattern and full-run policies as
           # the control-plane job's guard above (never a job-level `if:` on
           # a required check; the full explanation lives there).
@@ -364,6 +388,13 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
         run: |
+          set -euo pipefail
+          # Load-bearing: steps default to GitHub's `bash -e {0}` (no
+          # pipefail), so without this line a failing `git diff ... | sort`
+          # below would exit 0 with an empty list -> run=false -> a required
+          # check would PASS without any test. A broken diff must fail this
+          # step visibly (fail-closed).
+          #
           # Path guard -- same fast-pass pattern and full-run policies as
           # the control-plane job's guard above (never a job-level `if:` on
           # a required check; the full explanation lives there).
@@ -451,6 +482,13 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
         run: |
+          set -euo pipefail
+          # Load-bearing: steps default to GitHub's `bash -e {0}` (no
+          # pipefail), so without this line a failing `git diff ... | sort`
+          # below would exit 0 with an empty list -> run=false -> a required
+          # check would PASS without any test. A broken diff must fail this
+          # step visibly (fail-closed).
+          #
           # Path guard -- same fast-pass pattern and full-run policies as
           # the control-plane job's guard above (never a job-level `if:` on
           # a required check; the full explanation lives there). This is
