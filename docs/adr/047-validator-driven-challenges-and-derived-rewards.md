@@ -9,6 +9,10 @@ as written, which settles all three Open questions in its direction: one round o
 Points for leases not scheduled on-chain (§4). Nothing here is implemented by this document; issue
 #231 carries the implementation, and #240 carries §1 ahead of the rest.
 
+**Amendment 1 (Proposed, 2026-12-08).** A gap in §4's eligibility rule, found while reviewing the
+#228 Phase A design, is closed by Amendment 1 below. It is held for the owner's explicit acceptance;
+until then §4 stands as written.
+
 This is the ADR that ADR-043 §5 names as the Stage 1 gate **"Validator-driven challenges and derived
 rewards"** (kill-test row K6). ADR-043 preferred settling it as an amendment to ADR-041; ADR-041 is
 still Proposed in another contributor's PR (#219), so this gate is a separate document. **If ADR-041
@@ -205,6 +209,77 @@ reverted (no users); step 4's root path stays available for one release.
 2. **`parent_hash` seeding** (§2) as a first step, with VRF or commit-reveal later: acceptable?
 3. **No Reward Points for custodial leases** (§4): acceptable, as an incentive to move to on-chain
    scheduling?
+
+## Amendment 1 — provider rewards follow the tenant's payment (Proposed, 2026-12-08)
+
+### The gap
+
+§4 makes a deploy confirmation (`DeployConfirmations[lease_id]`) the evidence that a lease ran.
+Since ADR-044 §3, that confirmation is `confirm_deployed_by_provider`, **signed by the provider
+itself**. A provider can therefore confirm a lease it never ran and claim
+`settle_provider_reward`. The threat-model row "Reward for a lease never deployed" is mitigated
+only by the provider's own word. The availability dimension of validator rounds does not close the
+gap either, because it measures the provider in general, not one lease.
+
+### The rule
+
+A lease is eligible for `settle_provider_reward` only when **the tenant paid for it and did not
+successfully contest it**. The rule reuses the escrow that ADR-029 already keys by `lease_id`
+(`pallet-escrow::Escrows`, `payer`, the once-only `dispute_escrow`, `DisputeWindow`):
+
+| Condition | Source |
+|---|---|
+| The lease's consumer signed it, not a custodial account | ADR-045's tenant-signed `schedule_workload`. Leases scheduled through the bridge's custodial account are not eligible (this extends §4's scope rule). |
+| An escrow exists for the lease, and its `payer` is the lease's `consumer` | `pallet-escrow::Escrows[lease_id]` |
+| The escrow settled in the provider's favour: `Completed`, or `Degraded` for a streaming escrow, and never `Refunded` | `EscrowState` |
+| The dispute window has closed: `now > settled_at + DisputeWindow` | `pallet-escrow::DisputeWindow`, the same constant as ADR-029 §4.4 |
+| If the escrow was disputed, the resolution paid the provider; settlement waits until it is resolved | `resolve_dispute` outcome |
+
+The **duration** in the reward formula is capped by what was actually charged. For a streaming
+escrow, the confirmed-to-terminal duration of §4 is clipped to the metered periods the escrow
+settled: the end point is clipped to the escrow's `last_period_end`, a block number, and
+`cumulative_charged` must be non-zero. A lease that was paid for only part of its life is rewarded
+only for that part.
+
+A consumer-signed `request_completion` (ADR-045) is **not required**. It ends the lease early, but
+payment is the stronger signal of assent, and requiring both would let a tenant withhold rewards
+for a lease it paid for in full.
+
+### What this buys, and what it does not
+
+- **Self-confirmation is no longer enough.** A reward needs a separate party, the tenant, to have
+  paid and to have let the dispute window close.
+- **The tenant cannot block a reward for free.** Disputing is once-only and goes to resolution. An
+  undisputed, paid lease settles once the window closes without anything from the tenant.
+- **Residual: self-dealing.** A provider acting as its own tenant pays itself through escrow. What
+  that costs is ADR-030's protocol fee plus ADR-046's transaction fees, all burned or sent to the
+  treasury. Whether that cost exceeds the Reward Points earned is an economic tuning question for
+  ADR-029/030 and #230. This amendment names it and does not settle it. A natural follow-up is to cap
+  a lease's points by a multiple of the protocol fee it paid.
+- **Residual: `resolve_dispute` is still `DisputeOrigin = EnsureRoot`** (ADR-029 §4.5). Rewards on
+  disputed leases therefore wait on root adjudication until ADR-041 or ADR-023 replaces that origin.
+  Undisputed leases, the normal case, need no root action.
+
+### Effect on the rest of this ADR, once accepted
+
+- **§4.** The eligibility row reads "lease terminal, deploy confirmation exists, and Amendment 1's
+  payment conditions hold". The scope paragraph narrows from "scheduled on-chain" to "scheduled
+  on-chain by a tenant-signed lease".
+- **Threat model.** "Reward for a lease never deployed" is mitigated by payment by a separate tenant
+  plus a closed dispute window. "Self-dealing provider-as-tenant" is added as a named residual.
+- **Tests required**, additions:
+  1. A lease that is confirmed but has no escrow is refused.
+  2. A `Refunded` escrow is refused.
+  3. Settlement inside `DisputeWindow` is refused, and succeeds after it closes.
+  4. A disputed escrow is refused until it is resolved, then settles according to the outcome.
+  5. A lease whose escrow `payer` is not the consumer is refused.
+  6. A custodial-consumer lease is refused.
+  7. Duration is clipped to the charged periods.
+- **Rollout (§7 step 4).** `settle_provider_reward` ships with these conditions from day one; no
+  release accepts the weaker rule.
+- **Dependency.** Provider Reward Points flow only once ADR-045's tenant-signed scheduling and
+  ADR-029's escrow funding by the tenant exist. Today no provider Reward Points flow at all (see
+  Context), so nothing is taken away.
 
 ## Verification
 
