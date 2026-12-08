@@ -6,14 +6,17 @@ gains chain access, and every pushed `DeployRequest` is verified against **final
 before the executor runs. Issue #228 carries the implementation; this document is its design, split
 into reviewable slices (§7).
 
-**Written against** `origin/main` at `3039cc5` (ADR-045 accepted, PR #233), plus the three stacked
-branches this design depends on (§7.1). Every `file:line` claim was verified against those refs; the
-full list is in §Verification.
+**Written against** `origin/main` at `3039cc5` (ADR-045 accepted, PR #233). **Owner-review
+corrections applied** (PR #243 review, `flo2517`) against `origin/main` at `df3a64c` — since the
+first draft, slice 1a (#218), PR #238's proto fields, ADR-046 (#236), ADR-047 (#239 + Amendment 1,
+#246), ADR-048 (#241) and the ADR-044 licence amendment (#245) merged. Every `file:line` claim was
+verified against those refs; the full list is in §Verification.
 
-**Scope guard.** No slice of this plan touches `blockchain/` or `protocol/`: the runtime extrinsic
-(`confirm_deployed_by_provider`, A1) and the two additive `DeployRequest` fields (PR #238) already
-exist on their own stacked branches and must merge first (§7.1). This design also does not amend any
-ADR; where it deviates from an ADR's wording it says so explicitly and defers to the owner (§8).
+**Scope guard.** No slice of this plan touches `blockchain/` or `protocol/`: the two additive
+`DeployRequest` fields are merged on `main` (`960f64f`/#238), and the runtime extrinsic
+(`confirm_deployed_by_provider`, A1) exists on its stacked branch and must merge first (§7.1).
+This design also does not amend any ADR; where it deviates from an ADR's wording it says so
+explicitly and defers to the owner (§8).
 
 ---
 
@@ -66,14 +69,13 @@ the event loop in `provider-agent/crates/agent-cli/src/main.rs:213` calls
 with `deployment()` validation (`lib.rs:1016`), which already enforces `lease_end` presence
 (ADR-028 §3) and the policy ceilings.
 
-**The proto fields exist on PR #238's branch.** `DeployRequest` on `main` carries fields 1–9
-(`protocol/proto/openinfra/agent/v1/agent.proto:82`, ending at `security_context = 9`). Branch
-`feat/deploy-request-verification-fields` (PR #238, commit `9636469`) adds the two additive fields
-ADR-044 §3 planned: `bytes workload_definition = 10` (the exact encoded `WorkloadDefinition` bytes
-the Control Plane hashed) and `bytes scheduling_block_hash = 11` (the finalized scheduling-decision
-block hash; the PR description is explicit it is "audit correlation, not Agent-verified"), and
-`fdb2c0a` already adapts the provider-agent exhaustively to them. **These fields are not on `main`
-yet** — Phase A slices stack on #238 (§7.1).
+**The proto fields exist and are merged.** `DeployRequest` carried fields 1–9 on `main` at the time
+of writing (`protocol/proto/openinfra/agent/v1/agent.proto:82`, ending at `security_context = 9`).
+PR #238 (merged as `960f64f`) added the two additive fields ADR-044 §3 planned:
+`bytes workload_definition = 10` (the exact encoded `WorkloadDefinition` bytes the Control Plane
+hashed) and `bytes scheduling_block_hash = 11` (the finalized scheduling-decision block hash; the
+PR description is explicit it is "audit correlation, not Agent-verified"), with the provider-agent
+exhaustive adaptation (`fdb2c0a`). Phase A slices consume them directly (§7.1).
 
 **The hash formula is exact and single-sourced.** `canonicalResourceHash`
 (`control-plane/internal/orchestrator/worker.go:807-816`):
@@ -135,18 +137,20 @@ Agent's only outbound connections are to the Control Plane (`ControlPlaneSetting
 `provider-agent/crates/agent-core/src/lib.rs:59-61`). The Agent has **no network path to a chain
 node yet** — §4.2 designs it.
 
-**Fees are already settled in direction.** ADR-046 (Accepted on its branch, PR #236 open) makes the
+**Fees are already settled in direction.** ADR-046 (Accepted, merged as `5a96c44`/#236) makes the
 first valid `confirm_deployed_by_provider` a **free duty refund** (§2's table and §5's refund list
-explicitly name it), and the runtime has no `pallet-transaction-payment` today (ADR-032 §1,
-restated in ADR-043 Context and ADR-044 §7). Phase A's single provider-scoped extrinsic per lease
-is therefore feeless-acceptable on the local testnet; no public-network pull before #230's
-implementation (ADR-044 §7).
+explicitly name it). The runtime still has no `pallet-transaction-payment` **today**
+(`blockchain/runtime/src/lib.rs:67`: "no fee mechanism (`pallet-transaction-payment` is deliberately
+not a …)"; ADR-032's Status records its feeless mechanism as partly superseded by ADR-046), so
+Phase A's single provider-scoped extrinsic per lease is feeless-acceptable on the local testnet
+until #230's implementation lands; no public-network pull before that (ADR-044 §7).
 
 ### 1.3 What the Agent lacks today (the gap this design closes)
 
 - No chain view: the `deploy` handler trusts the push after the disconnect gate
   (`agent-api/src/lib.rs:435-470`).
-- No `workload_definition` consumer: fields 10/11 don't exist on `main` (PR #238 adds them).
+- No `workload_definition` consumer: fields 10/11 are on `main` (merged `960f64f`/#238) but no
+  Agent code reads them yet.
 - No signing path to the chain: the identity key signs Control-Plane-facing messages only.
 - No chain-side confirmation: `RUNNING` is reported to the Control Plane
   (`worker.go:442` `MarkRunning`); the on-chain marker has no Agent writer (A1 adds it).
@@ -167,7 +171,18 @@ storage read against a finalized block's state root — a malicious boot node ca
 cannot forge finality (ADR-044 §1's exact claim). Its JSON-RPC surface (verified in
 `smoldot-0.19.4/src/json_rpc/methods.rs:408-456`) covers everything the Agent needs to *read*:
 `chain_getFinalizedHead`, `state_getStorage`, `state_getRuntimeVersion`, `state_call`,
-`system_accountNextIndex`, `chain_subscribeFinalizedHeads`, `state_getMetadata`.
+`system_accountNextIndex`, `chain_subscribeFinalizedHeads`, `state_getMetadata` — **and to write**:
+`author_submitExtrinsic` / `author_submitAndWatchExtrinsic` (`methods.rs:404-405`) and the
+transaction-v1 equivalents `transaction_v1_broadcast` / `transactionWatch_v1_submitAndWatch`
+(`methods.rs:510,513`). smoldot-light handles all four through its `transactions_service`, which
+**gossips the transaction to the light client's peers over p2p**
+(`smoldot-light-0.17.2/src/json_rpc_service/background.rs:860,888,2609`;
+`smoldot-light-0.17.2/src/transactions_service.rs:111,215`). Writes therefore need **no full-node
+JSON-RPC endpoint** in the default transport: submission has the *same* trust anchor as reads — the
+chain spec's boot peers. (This corrects the first draft of this document, which missed the write
+methods because they are declared in a macro DSL without string literals; owner review of PR #243
+caught it. The Agent still never believes a peer's word about the *result*: §4.4's verify-by-re-read
+rule is unchanged.)
 
 The honest weight list:
 
@@ -177,10 +192,11 @@ The honest weight list:
   a large binary addition to the Agent. Mitigating fact: wasmtime 36.x is **already in this repo's
   dependency graph** (the `blockchain` workspace depends on it — PR #207 bumped it), so this is not
   a new framework for the repository, only for `provider-agent`. Exact build/binary numbers must be
-  measured in slice 1 before the dependency is committed (§8, judgment call J2).
+  measured in slice 1 before the dependency is committed (§7.2).
 - **License.** smoldot is `GPL-3.0-or-later WITH Classpath-exception-2.0`; the repo carries no root
-  LICENSE file and `blockchain/Cargo.toml:19` declares Apache-2.0. This is an owner decision, not a
-  technical one (§8, OQ1).
+  LICENSE file and `blockchain/Cargo.toml:19` declares Apache-2.0. This was an owner decision, not
+  a technical one — **resolved: accepted** (ADR-044 Status-section licence amendment, merged
+  `b7f8dbc`/#245; §8 OQ1/J11).
 - **Toolchain.** smoldot/smoldot-light are edition 2024; CI pins Rust **1.98.0**
   (`.github/workflows/ci.yml:98,215`) — compatible (edition 2024 needs ≥ 1.85).
 - **Runtime glue.** smoldot-light's `DefaultPlatform` is smol-based; bridging its JSON-RPC response
@@ -188,11 +204,12 @@ The honest weight list:
 - **Chain spec management.** The Agent needs the testnet chain spec JSON (exportable from
   `blockchain/node/src/chain_spec.rs:28` `local_testnet_chain_spec`, id `openinfra-local`) and the
   genesis hash for extrinsic signing. Config-delivered, version-checked like the runtime versions.
-- **What it does NOT cover:** extrinsic submission. smoldot implements no `author_submitExtrinsic`
-  (verified: absent from its method table). Even with the light client, **writes go over JSON-RPC
-  to a full node** (boot peer or operator node) — the node merely relays a provider-signed
-  extrinsic, and the Agent verifies the *result* through its own light client. This is true for
-  every option below; it is a property of light clients, not a defect of smoldot.
+- **What it does cover, corrected:** extrinsic submission. As verified above, smoldot-light submits
+  transactions through its `transactions_service` (p2p gossip to the chain spec's boot peers), so
+  the default transport needs no separate full-node RPC endpoint for writes. The one property that
+  remains true for every option: the submitting peer only *relays* a provider-signed extrinsic, and
+  the Agent verifies the *result* by re-reading `DeployConfirmations` from its own verified
+  finalized state (§4.4) — a relay peer can drop or delay a transaction, never forge its effect.
 
 The Substrate-native alternative (a full `sc-light`/`sc-client-light` GRANDPA warp client) was
 considered and rejected: those crates are node-service machinery, not an embeddable library, and
@@ -272,11 +289,14 @@ so the frozen component boundaries are untouched. The cost of (c2) over (a)-only
 transport implementation (~few hundred lines) that buys ADR-044 §1 source-2 compliance and a
 testable seam. Neither cost is a reason to prefer (c1), which buys nothing the ACs don't require.
 
-**Honest residual of (c2), named:** the write path (extrinsic submission) always goes through a
-full node's JSON-RPC, because no light client submits extrinsics (§2.1a). The node cannot forge a
-confirmation (the extrinsic is provider-signed; the Agent re-reads the marker from its own verified
-finalized state before acting on it), but the Agent is dependent on *a* reachable full node for
-writes — the same bootstrap dependency ADR-043 §8 already names for the light client itself.
+**Honest residual of (c2), named (corrected per owner review):** with smoldot-light submitting
+transactions itself (§2.1a), the default transport's reads *and* writes rest on the same anchor —
+the chain spec's boot peers. The residual is therefore the one ADR-043 §8 already names for any
+light client: the Agent needs *reachable* boot peers (an eclipse/withholding exposure the finality
+verification bounds but does not remove — a peer network that withholds everything makes the Agent
+refuse work via the lag gate, §4.3, not act on stale state). The `operator_node` source instead
+submits over JSON-RPC to the operator's own node, which keeps the same control-based trust as its
+reads. No configuration path trusts a third party's endpoint for either reads or writes.
 
 ---
 
@@ -378,8 +398,19 @@ invalidate a decision already made.
   contract); the Agent logs it for audit correlation but does **not** make it a refusal criterion
   in Phase A — PR #238's own field doc scopes it as "audit correlation, not Agent-verified", and
   verifying "the referenced block finalized and scheduled this lease" is a deeper check left as an
-  open question (§8, OQ4). Absent → allowed (off-chain-path leases have no scheduling block); the
-  log records which path the lease came from.
+  open question (§8, OQ4 — resolved audit-only, see below). Absent → allowed (off-chain-path leases
+  have no scheduling block); the log records which path the lease came from.
+- **Commitment versioning (ADR-045), versioned here in the body, not just a footnote.** Phase A
+  verifies the `openinfra-resource-v1` hash above — that is the only commitment the current runtime
+  carries. When ADR-045 lands, leases will instead commit the salted
+  `spec_hash = sha256("openinfra-spec-v2\0" || spec_bytes)` over a `WorkloadSpec` carrying the
+  definition, image, `runtime`, `vm`, `volumes`, `security_context` and a 32-byte salt
+  (`docs/adr/045-tenant-identity-and-spec-delivery.md:83-93`). Check 2 must therefore **dispatch on
+  the commitment version** (carried by the lease/DeployRequest contract at that point), verify with
+  the matching formula, and **refuse an unknown version** — never guess. Without this dispatch the
+  first tenant-signed lease would be refused `resource_hash_mismatch`: safe (fail-closed) but
+  misleading, and it would silently strand the ADR-045 path. The v2 dispatch itself lands with
+  ADR-045's implementation; Phase A ships the v1 branch plus the refusal-on-unknown rule's seam.
 
 **Check 3 — `limits_within_commitment`.** The limits the Agent will enforce must not exceed what
 was committed:
@@ -412,7 +443,11 @@ have no recorded confirmation for a **different** deployment of this Agent.
   (`local_state.rs:49-61`). A confirmed lease with **no** matching local record means the
   confirmation belongs to a deployment this Agent process cannot see (lost state, or another
   deployment) → refusal `confirmation_without_local_record` (fail-closed; never deploy a second
-  time for an already-confirmed lease).
+  time for an already-confirmed lease). **The recovery path, named:** an Agent that has lost its
+  sled state refuses that confirmed lease *for good* — that is the intended fail-closed behaviour,
+  and recovery is **not** a forced redeploy. It is the lease's natural end: the lease reaches
+  `end`/a terminal state, and (if the workload still has demand) is rescheduled through ADR-038's
+  reselection path, producing a fresh lease the resuming Agent verifies and deploys normally.
 - Local uniqueness: at most one `WorkloadRecord` per `lease_id`. A push whose `workload_id`
   differs from the record already bound to this `lease_id` → refusal `lease_already_deployed`
   (one lease ↔ one workload; the orchestrator's own lifecycle guarantees this, so a violation is
@@ -459,12 +494,17 @@ not a new component — consistent with the per-concern crate layout `agent-core
 - `source_operator.rs` — operator-node transport: JSON-RPC (HTTP or WS) to a loopback/local-socket
   endpoint (§6), same trait.
 - `submit.rs` — the confirmation submitter (§4): nonce fetch, sequential single-flight queue,
-  `author_submitExtrinsic`, finality wait, restart rescan hook.
+  submission through the configured source's channel (light_client: smoldot-light's built-in
+  transactions service, §2.1a; operator_node: JSON-RPC `author_submitExtrinsic` to the operator's
+  own node), finality wait, restart-rescan hook.
 - `config` — `ChainSettings` added to `AgentConfig` (`agent-core/src/lib.rs:10-16`): `chain_mode`
   (`off` default / `verify` / `pull`—pull reserved for Phase B, rejected explicitly if set),
-  `source` (`light_client` default / `operator_node`), `chain_spec_path`, `submit_endpoints`,
-  `operator_node_endpoint` (loopback-validated), `supported_spec_versions`, `max_finality_lag`
-  (default 20), `verification_timeout_secs`.
+  `source` (`light_client` default / `operator_node`), `chain_spec_path`, `operator_node_endpoint`
+  (loopback/local-socket-validated; carries that source's reads *and* writes),
+  `supported_spec_versions`, `max_finality_lag` (default 20), `verification_timeout_secs`. There is
+  **no separate `submit_endpoints` setting**: the `light_client` source submits through
+  smoldot-light's transactions service over the same boot-peer anchor as its reads (§2.1a), and
+  `operator_node` submits to `operator_node_endpoint` itself.
 
 Dependency direction: `agent-chain → agent-core` (identity for signing, config types);
 `agent-api → agent-chain` (trait object injected into `AgentGrpcServer`); `agent-cli` constructs
@@ -504,14 +544,20 @@ ADR-044 §1's allowed sources:
 
 - **Reads** go through the configured source (§2.2): the embedded light client (default) or the
   operator's own node.
-- **Writes** (the only write Phase A makes) go over JSON-RPC `author_submitExtrinsic` to a
-  configured **submit endpoint** — a full node the operator trusts for *reachability*: one of the
-  chain's own full nodes (the testnet's alice/bob/charlie,
-  `deployments/local/blockchain-testnet/docker-compose.yml:27-90`) or the operator's own node. The
-  node cannot tamper: the extrinsic is signed by the provider key, and the Agent never believes the
-  node's word about the result — it re-reads `DeployConfirmations[lease_id]` from its own verified
-  finalized state (§4.4). This mirrors ADR-043 §1's Portal rule in miniature: relay of something
-  signed by its owner, never a signature for another party, never a source of fact.
+- **Writes** (the only write Phase A makes) follow the same source, with no separate endpoint
+  configuration (corrected per owner review — §2.1a):
+  - `light_client` (default): the Agent submits through smoldot-light's own JSON-RPC
+    (`author_submitExtrinsic`, or `transaction_v1_broadcast`), whose `transactions_service`
+    **gossips the signed transaction to the light client's p2p peers** — the chain spec's boot
+    peers, the same trust anchor as the reads. No full-node RPC client exists on this path.
+  - `operator_node`: JSON-RPC `author_submitExtrinsic` to the operator's own node
+    (`operator_node_endpoint`, loopback/local socket; TLS per ADR-048 §2 where `wss://`/HTTPS —
+    §6). The node only relays.
+  In both cases the node/peer cannot tamper: the extrinsic is signed by the provider key, and the
+  Agent never believes the relay's word about the result — it re-reads `DeployConfirmations
+  [lease_id]` from its own verified finalized state (§4.4). This mirrors ADR-043 §1's Portal rule in
+  miniature: relay of something signed by its owner, never a signature for another party, never a
+  source of fact.
 
 Extrinsic construction (Rust, mirroring the Go bridge byte-for-byte — `registrar.go:490-513`):
 
@@ -559,8 +605,10 @@ Two distinct lag concepts, kept separate (the ADR conflates them if read quickly
   double-report.
 - **Verification of the result:** after submission, the Agent waits (bounded, §4.3 concept 2) and
   re-reads `DeployConfirmations[lease_id]` from its **own verified finalized state**; only a
-  non-zero marker read this way counts as confirmed. The submit node's response is never the
-  evidence.
+  non-zero marker read this way counts as confirmed. The submit response — p2p gossip acknowledgement
+  or the operator node's JSON-RPC reply — is never the evidence. (This rule is unchanged by the
+  §2.1a submission-path correction: whatever channel carried the transaction, the proof is always a
+  re-read from verified finalized state.)
 - **Restart resume (no new sled state):** sled is durable, so after a crash the Agent scans its
   `WorkloadRecord`s (`local_state.rs:142`): for every record in a running/capacity-consuming phase
   with a `lease_id`, it reads `DeployConfirmations[lease_id]` at the finalized head — `0` and the
@@ -631,14 +679,35 @@ Rollout per ADR-044 §8: release N ships `verify` available, default `off`; rele
   endpoint is refused at config load, never at runtime. Rationale: the ADR's permission is
   control-based ("the operator trusts its own node; this adds no third party"), and loopback/local
   socket is its enforceable form. The dev Compose stack uses the `light_client` source against the
-  testnet peers anyway; a provider wanting the operator-node source runs their own node where the
-  Agent runs (§8, OQ5 covers the compose-topology nuance).
+  testnet peers anyway (OQ5, resolved that way); a provider wanting the operator-node source runs
+  their own node where the Agent runs.
 - **Never a third party's RPC.** No configuration path points the Agent at a Control-Plane- or
   Portal-run RPC endpoint — ADR-044 §1's prohibition, enforced by the fencing above and by the
   docs. The Control Plane remains reachable only on the mTLS gRPC push path (ADR-027, unchanged).
 - **Runtime drift as eclipse-adjacent failure:** a node (or light-client peer set) serving a
   different `spec_version` fails check 0 (§3.2) — the Agent refuses rather than acting on state it
   cannot interpret (ADR-044 §1's runtime-compatibility rule, required test 8).
+- **Transport crypto is ADR-048-compliant by construction (default path).** smoldot-light's native
+  `DefaultPlatform` only dials TCP/WebSocket with Noise (X25519 key exchange, Ed25519
+  signatures); its multi-stream WebRTC support is a `future::Pending` stub
+  (`smoldot-light-0.17.2/src/platform/default.rs:119`, `connect_multistream` at `:297`), so no
+  WebRTC/QUIC path exists to be non-compliant — and ADR-048 §3 (`docs/adr/048-no-nist-p256.md`,
+  merged as `302bb02`/#241) already refuses `/quic-v1` and `/webrtc-direct` multiaddrs in listen,
+  public and boot-node addresses, naming ADR-044's embedded light client as unaffected (TCP or
+  WebSocket with Noise). **Required test (slice 1):** a chain spec whose boot-node list carries a
+  `/webrtc-direct` or `/quic-v1` multiaddr is ignored or refused at config load — the Agent never
+  dials a non-ADR-048 transport.
+- **Operator-node TLS uses ADR-048 §2's configuration, never library defaults.** When
+  `source = operator_node` runs over `wss://` or HTTPS JSON-RPC, the Agent builds an explicit
+  rustls `CryptoProvider` with key-exchange groups limited to `X25519MLKEM768` (where the provider
+  offers it) and `X25519`, and `supported_verify_schemes` returning `ED25519` only (ADR-048 §2's
+  Rust rule). This is the same configuration the Control Plane's side takes from the shared
+  `internal/pki` helper (`CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519}` —
+  ADR-048 §2's Go rule; note the helper and the Agent dev-certificate Ed25519 migration are
+  ADR-048 implementation obligations still pending on `main`: `control-plane/internal/pki/tls.go`
+  does not carry `CurvePreferences` yet, and `deployments/scripts/generate-dev-certs.sh:102,139,143,151`
+  still generate RSA-3072). Slice 1 implements ADR-048 §2's Rust configuration directly rather
+  than accepting rustls defaults, so the Agent is compliant from its first release.
 
 ---
 
@@ -647,22 +716,24 @@ Rollout per ADR-044 §8: release N ships `verify` available, default `off`; rele
 ### 7.1 Stack dependencies (merge order — hard)
 
 The slices below touch **only** `provider-agent/`, `tests/`, `docs/`, `deployments/`. They depend
-on this chain, which must merge first (the task's "1a→1b→A1→#238"):
+on this chain (the task's "1a→1b→A1→#238"); as of `df3a64c` two of the four are merged:
 
-1. **Slice 1a** — `feat/onchain-scheduling-slice-1a-resource-market` (PR #218, open): zone/VM
-   capability on-chain + capacity ledger.
-2. **Slice 1b** — `feat/onchain-scheduling-slice-1b-pallet-scheduling` (no PR yet):
+1. **Slice 1a** — `feat/onchain-scheduling-slice-1a-resource-market`: zone/VM capability on-chain
+   + capacity ledger. **Merged** (`df3a64c`, #218).
+2. **Slice 1b** — `feat/onchain-scheduling-slice-1b-pallet-scheduling` (branch, **not merged**):
    `pallet-scheduling` + runtime wiring — provides `ScheduledLeases`, `DeployConfirmations`,
    `LeaseCreator` bridge.
-3. **A1** — `feat/scheduling-confirm-deployed-by-provider` (no PR yet, stacked on 1b): the
-   `confirm_deployed_by_provider` extrinsic (§1.2) — the write Phase A submits.
-4. **#238** — `feat/deploy-request-verification-fields` (open): `DeployRequest.workload_definition`
-   (10) + `scheduling_block_hash` (11) + the provider-agent exhaustive adaptation (`fdb2c0a`) — the
-   fields check 2 consumes.
+3. **A1** — `feat/scheduling-confirm-deployed-by-provider` (branch, **not merged**, stacked on
+   1b): the `confirm_deployed_by_provider` extrinsic (§1.2) — the write Phase A submits.
+4. **#238** — `feat/deploy-request-verification-fields`: `DeployRequest.workload_definition`
+   (10) + `scheduling_block_hash` (11) + the provider-agent exhaustive adaptation (`fdb2c0a`).
+   **Merged** (`960f64f`).
 
-Phase A slices stack on #238's branch state (the fields exist there); none of them modifies
-`protocol/` or `blockchain/` — if a slice discovers it needs a protocol/runtime change, that is a
-stop-and-rescope signal, not a silent expansion.
+So the remaining hard prerequisite is **1b → A1 merging** (the checks read `pallet-scheduling`
+storage and the submitter calls the A1 extrinsic; neither exists on `main` yet). Phase A slices
+stack on `main` + 1b + A1; none of them modifies `protocol/` or `blockchain/` — if a slice
+discovers it needs a protocol/runtime change, that is a stop-and-rescope signal, not a silent
+expansion.
 
 ### 7.2 Slice 1 — chain access layer (`agent-chain` crate)
 
@@ -676,15 +747,20 @@ transitives — the only lockfile churn in the plan); `provider-agent/crates/age
 **Contents:** the `ChainVerifier` trait and both transports; SCALE codec + storage keys + golden
 vectors cross-checked against the Go bridge's encoders (`registrar.go:583-620`); spec-version
 exact-match gate; lag gate; chain-spec loading and genesis-hash binding; tokio bridge for
-smoldot-light; operator-node endpoint fencing (loopback/socket only).
+smoldot-light (pinned as an unmodified crates.io dependency per the ADR-044 licence amendment, J11);
+operator-node endpoint fencing (loopback/socket only) and its ADR-048 §2 TLS configuration
+(explicit rustls `CryptoProvider`: X25519MLKEM768/X25519 key exchange, `ED25519`-only verify
+schemes — never rustls defaults, §6).
 
 **Tests (slice 1):** codec golden vectors (incl. cross-language vector from the Go bridge's
 `signCall` output shape); storage-key derivation vectors; `Lease`/`SchedulingRecord`/
 `DeployConfirmations` decode (incl. malformed-input refusals); spec-version mismatch refusal; lag
-gate refusal/lift; operator-node fencing refusal; smoldot-light integration test against the local
+gate refusal/lift; operator-node fencing refusal; a chain spec whose boot-node list carries a
+`/webrtc-direct` or `/quic-v1` multiaddr is ignored or refused at config load (ADR-048 §3's
+required test, §6); smoldot-light integration test against the local
 testnet: warp-sync from boot peers and read a finalized `Leases` entry, and a peer serving an
 invalid justification is rejected (ADR-044's required test 1); wasmtime build-weight measurement
-recorded in the PR (§8, J2).
+recorded in the PR.
 
 **Boundary:** no `deploy` behaviour changes; `chain_mode = off` remains the only mode, so merging
 this slice changes nothing observable.
@@ -694,8 +770,10 @@ this slice changes nothing observable.
 **Files:** `provider-agent/crates/agent-api/src/lib.rs` (inject `chain: Arc<dyn ChainVerifier>`
 into `AgentGrpcServer` `:206-218`; run check 0 + checks 1–4 in `deploy` between `:447` and
 `:461`; refusal contract §3.4; enqueue confirmation on success);
-`provider-agent/crates/agent-chain/src/submit.rs` (single-flight queue, nonce,
-`author_submitExtrinsic`, finality wait, restart-rescan entry point);
+`provider-agent/crates/agent-chain/src/submit.rs` (single-flight queue, nonce, submission through
+the configured source's channel — **no separate RPC client on the default path**: smoldot-light's
+transactions service gossips the transaction over p2p (§2.1a); `operator_node` keeps JSON-RPC
+`author_submitExtrinsic` to its own node; finality wait, restart-rescan entry point);
 `provider-agent/crates/agent-cli/src/main.rs` (wire `chain_mode`, spawn the confirmation worker +
 restart-rescan task); `provider-agent/crates/agent-core/src/local_state.rs` (read-only scan
 helpers if needed — no schema change).
@@ -713,7 +791,8 @@ retry; restart-rescan confirms exactly once after a kill between `RUNNING` and s
 ### 7.4 Slice 3 — rollout, E2E, docs
 
 **Files:** `deployments/local/agent/` entrypoint + compose wiring (chain-spec volume,
-`chain_mode: verify` opt-in for the dev stack, submit endpoint = testnet node);
+`chain_mode: verify` opt-in for the dev stack — the dev stack uses the `light_client` source
+against the testnet peers per the OQ5 resolution; no separate submit endpoint);
 `tests/e2e/suites/60-agent-chain-verify.sh` (+ `tests/e2e/lib/common.sh` helpers, `run.sh`
 dispatch); `deployments/provider-agent.md` (trust-anchor documentation, §6);
 `docs/228-phase-a-design.md` (this file — status updates only).
@@ -753,7 +832,12 @@ seam (codec+operator-node first, smoldot-light second) without changing slice 2'
 - **J3 — Only `Active` authorizes deployment** (check 1). Strictest reading; justified by both
   paths passing `EnsureLeaseActive` before dispatch (`worker.go:308` / 1b `:303`). If a future
   path ever deploys on a `Created` lease, this check must be revisited — named here so the
-  revisit is deliberate.
+  revisit is deliberate. **Flagged for Phase B (owner review):** the `Created → Active` transition
+  is today made by the Control Plane bridge (`EnsureLeaseActive`, `worker.go:308`) — a Control
+  Plane authority ADR-043 removes in the end state. Phase B (pull dispatch) cannot rely on it:
+  either the lease is `Active` at creation, or activation becomes a provider/consumer-signed
+  transition; otherwise the pull path waits on a lease that never activates, or on a CP authority
+  that no longer exists. Phase B's design must settle this before it ships.
 - **J4 — Confirmation submission is asynchronous** (queue + restart rescan), not blocking the gRPC
   response: the push path's latency/success semantics stay exactly today's (ADR-044 §3 "keeps
   reporting as today"), and a slow finality never converts a successful deploy into a failure.
@@ -762,7 +846,8 @@ seam (codec+operator-node first, smoldot-light second) without changing slice 2'
   state, less drift; the cost is one finalized read per running record at restart (bounded by
   `max_workloads`).
 - **J6 — `scheduling_block_hash` is audit-correlation only in Phase A** (logged, length-checked),
-  per PR #238's own field doc. Not a refusal criterion (OQ4 asks whether it should become one).
+  per PR #238's own field doc. Not a refusal criterion — OQ4 resolved: audit-only in Phase A
+  (PR #243 review).
 - **J7 — Millicores rounding:** check 3 compares `round(cpu_cores × 1000) ≤ record.cpu`; the
   rounding rule is documented in code and unit-tested both ways (exact and 0.5-off). A
   float→int boundary that refused legitimate deploys would be a liveness bug; one that accepted
@@ -777,42 +862,55 @@ seam (codec+operator-node first, smoldot-light second) without changing slice 2'
   component boundaries (AGENTS.md) are untouched; this is the same per-concern layout the
   component already uses. ADR-044 §Consequences already records "provider-agent gains a chain
   client dependency".
-- **J11 — smoldot-light's GPL-3.0-with-Classpath-exception is flagged, not decided here.** The
-  repo has no root LICENSE and `blockchain` is Apache-2.0; adding a GPL dep to `provider-agent`
-  is an owner call (OQ1). If the owner rejects it, there is no permissive pure-Rust GRANDPA-verifying
-  light client to swap in — the fallback would be (b)-only Phase A with the AC residual named
-  (§2.1b), which is why OQ1 gates slice 1's smoldot half.
+- **J11 — smoldot-light's GPL-3.0 + Classpath-exception licence: resolved, with obligations.** The
+  owner accepted it explicitly (« Yes, accept GPL+CE », in-session 2026-12-08), recorded as an
+  ADR-044 Status-section licence amendment (merged `b7f8dbc`/#245) — see OQ1's resolution below.
+  Slice 1 must honour the amendment's obligations: smoldot stays an **unmodified crates.io
+  dependency** pinned in `Cargo.lock`; the Classpath exception keeps the Agent's own code under its
+  own licence when linked; any distributed Agent binary/image ships the GPL-3.0 text with the
+  exception, names the exact smoldot/smoldot-light versions, and makes their Corresponding Source
+  available (GPL-3.0 §6); modifying smoldot or adding any other GPL dependency needs a new owner
+  decision. (Had it been rejected, the fallback would have been a (b)-only Phase A with the AC
+  residual named (§2.1b) — there is no permissive pure-Rust GRANDPA-verifying light client to swap
+  in.)
 
-### Open questions (for the main thread / owner)
+### Open questions — status (updated per the owner review of PR #243)
 
-- **OQ1 — License:** is `GPL-3.0-or-later WITH Classpath-exception-2.0` (smoldot/smoldot-light)
-  acceptable inside `provider-agent`? (J11.) Blocks slice 1's light-client half; the
-  operator-node half is unaffected.
-- **OQ2 — Metadata codegen deviation:** accept J2 (hand-rolled SCALE + exact-match version gate)
-  as consistent with ADR-044 §1's intent, or require an ADR erratum / literal metadata codegen?
-- **OQ3 — AC #1 vs the dual-source plan:** confirm that shipping `smoldot-light` as the default
-  with `operator_node` as an ADR-permitted fenced secondary satisfies #228's first acceptance
-  criterion (this design's reading: yes for the default path; the AC's "never by trusting an RPC
-  endpoint's word" is honoured by the default and by the fencing, and ADR-044 §1 source 2 exists
-  precisely for the operator's-own-node case).
-- **OQ4 — `scheduling_block_hash` depth:** keep it audit-correlation-only (J6), or should Phase A
-  additionally verify the referenced block is finalized and its `ScheduledLeases` write is the
-  lease's origin (a deeper provenance check, more reads, more refusal axes)?
-- **OQ5 — Dev-stack topology vs the loopback fencing:** the Compose Agent container reaches the
-  testnet nodes over the docker network (service names `alice`/`bob`/`charlie`), not loopback.
-  This design has the dev stack use the `light_client` source (peers = testnet nodes via the
-  chain spec), keeping `operator_node`'s loopback fencing literal. Confirm, or decide whether
-  "operator's own node" should be read as control-based (any endpoint the operator attests) rather
-  than topology-based.
-- **OQ6 — Runtime follow-up (not Phase A):** `confirm_deployed_by_provider` currently does not
-  check the lease's state/`end` (A1 `:750-770`) — confirming an expired lease still writes the
-  marker. Harmless for Phase A (the marker records "was deployed"; the Agent only submits for
-  Active leases it runs), but a runtime follow-up issue should decide whether the extrinsic should
-  refuse terminal leases. Filed separately; no Phase A slice depends on it.
-- **OQ7 — Fees sequencing:** Phase A ships feeless (no `pallet-transaction-payment` on `main`;
-  ADR-046 accepted on its branch, PR #236, implements the free-duty refund). Confirm Phase A does
-  not wait for #230's implementation — ADR-044 §7 already says feeless is acceptable on the local
-  testnet and blocks only public-network *pull* before #230.
+- **OQ1 — Licence: RESOLVED (owner).** The owner accepted
+  `GPL-3.0-or-later WITH Classpath-exception-2.0` (smoldot/smoldot-light) inside `provider-agent`
+  (« Yes, accept GPL+CE », in-session 2026-12-08), recorded as an ADR-044 Status-section licence
+  amendment, merged as `b7f8dbc` (#245). Obligations (unmodified pinned crates.io dependency;
+  distributed binaries ship the licence text, exact versions and Corresponding Source; modifying
+  smoldot or adding another GPL dependency needs a new owner decision) are listed in J11. Slice
+  1's light-client half is unblocked.
+- **OQ2 — Metadata-codegen deviation: ACCEPTABLE (reviewer, PR #243).** Hand-rolled SCALE +
+  exact-match version gate (J2) is consistent with ADR-044 §1's intent and with the Go bridge's
+  precedent. No ADR erratum required.
+- **OQ3 — AC #1 vs the dual-source plan: YES, AS WRITTEN (reviewer, PR #243).** The default
+  `smoldot-light` transport satisfies the first acceptance criterion; `operator_node` is the
+  ADR-044 §1-permitted fenced secondary, and its fencing (loopback/local socket, ADR-048 §2 TLS)
+  keeps the "never a third party's RPC" property.
+- **OQ4 — `scheduling_block_hash` depth: AUDIT-ONLY in Phase A (reviewer, PR #243).** J6 stands;
+  no provenance verification of the referenced block in Phase A.
+- **OQ5 — Dev-stack topology: light client in the dev stack, literal loopback fencing (reviewer,
+  PR #243).** The Compose stack uses the `light_client` source (peers = testnet nodes via the
+  chain spec); `operator_node` keeps its loopback/local-socket fencing unchanged.
+- **OQ6 — Runtime follow-up (not Phase A; note added per owner review):** `confirm_deployed_by_provider`
+  currently does not check the lease's state/`end` (A1 `:750-770`) — confirming an expired lease
+  still writes the marker. Harmless for Phase A (the marker records "was deployed"; the Agent only
+  submits for Active leases it runs), but a runtime follow-up issue should decide whether the
+  extrinsic should refuse terminal leases. **ADR-047 angle (owner review):** ADR-047 §4's
+  `settle_provider_reward(lease_id)` requires a deploy confirmation as an eligibility input
+  (`DeployConfirmations`, `docs/adr/047-validator-driven-challenges-and-derived-rewards.md` §4,
+  merged `ca3e57d`/#239) — and since ADR-044 that confirmation is **signed by the provider
+  itself**, so the confirmation alone does not prove that anything ran; the reward derivation must
+  account for that, which makes this OQ6 hardening (refusing terminal/expired confirmations) an
+  input to ADR-047 as well. The reviewer handles the ADR-047 side; nothing changes in Phase A.
+  Filed separately; no Phase A slice depends on it.
+- **OQ7 — Fees sequencing: Phase A does not wait for #230 (reviewer, PR #243).** ADR-046 is now
+  Accepted and merged (`5a96c44`/#236), but the runtime still has no `pallet-transaction-payment`
+  (`blockchain/runtime/src/lib.rs:67`); Phase A ships feeless, and #230's implementation gates
+  only public-network *pull* (ADR-044 §7).
 
 ---
 
@@ -833,10 +931,17 @@ seam (codec+operator-node first, smoldot-light second) without changing slice 2'
 ## Verification
 
 Read in full for this document: `docs/adr/044-agent-chain-access-and-pull-dispatch.md` (all
-sections, esp. §1–§8 + threat model + tests), `docs/adr/043-control-plane-optional-end-state.md`
-(§1–§3 + §7–§8), issue #228 via `gh issue view` (all seven acceptance criteria).
+sections, esp. §1–§8 + threat model + tests, **and its Status-section licence amendment**, merged
+`b7f8dbc`/#245), `docs/adr/043-control-plane-optional-end-state.md` (§1–§3 + §7–§8),
+`docs/adr/045-tenant-identity-and-spec-delivery.md` §2 (`openinfra-spec-v2`),
+`docs/adr/047-validator-driven-challenges-and-derived-rewards.md` §4 + Amendment 1,
+`docs/adr/048-no-nist-p256.md` §2–§3, issue #228 via `gh issue view` (all seven acceptance
+criteria), and the PR #243 owner review via `gh pr view 243 --json comments` (the correction, the
+licence settlement, and the merge-hold note).
 
-Checked against source, `main` at `3039cc5` unless noted:
+Checked against source — first draft at `main` `3039cc5`; corrections re-verified against `main` at
+`df3a64c` (which merged #218, #238, ADR-046 #236, ADR-047 #239+#246, ADR-048 #241, the licence
+amendment #245) unless noted:
 
 - `provider-agent/crates/agent-core/src/identity.rs:3,21-22,71,77-80` (Ed25519 identity, sign);
   `provider-agent/crates/agent-core/src/local_state.rs:49-61,142,144,147,481` (WorkloadRecord,
@@ -862,32 +967,55 @@ Checked against source, `main` at `3039cc5` unless noted:
   `control-plane/internal/blockchainbridge/networkvalidatorregistrar.go:243` (version gate).
 - `blockchain/pallets/lease/src/lib.rs:51-57,63-70,86,152,166-186` (LeaseState, Lease, Leases,
   creation state, transitions).
-- `protocol/proto/openinfra/agent/v1/agent.proto:82-158` (DeployRequest fields 1–9 on main);
+- `protocol/proto/openinfra/agent/v1/agent.proto:82-187` (DeployRequest fields 1–11 on `main` after
+  the #238 merge `960f64f`: `security_context = 9` at `:160`, `workload_definition = 10` at
+  `:174`, `scheduling_block_hash = 11` at `:186`, with the "fail closed when empty" / "audit
+  correlation, not Agent-verified" doc comments);
   `protocol/proto/openinfra/shared/v1/shared.proto:107-147` (WorkloadDefinition, requirements,
   constraints).
-- Branch `origin/feat/scheduling-confirm-deployed-by-provider` (= A1, head `7e4ba04`):
+- Branch `origin/feat/scheduling-confirm-deployed-by-provider` (= A1, head `7e4ba04`, **not
+  merged**):
   `blockchain/pallets/scheduling/src/lib.rs:176-179,330-337,396-398,436-438,515-517,600-655,
   706-717,750-770` (BoundedRequirements, SchedulingRecord, ScheduledLeases, DeployConfirmations,
   NotTheScheduledProvider, schedule_workload commit path, root confirm_deployed,
   confirm_deployed_by_provider). Branch `origin/feat/onchain-scheduling-slice-1b-pallet-scheduling`
-  (head `129dfe8`): same pallet + `control-plane/internal/orchestrator/worker.go:303`
-  (EnsureLeaseActive on the on-chain path).
-- PR #238 branch `feat/deploy-request-verification-fields` (commits `9636469`, `fdb2c0a`):
-  `protocol/proto/openinfra/agent/v1/agent.proto` fields 10/11 + their doc comments
-  ("fail closed when empty"; "audit correlation, not Agent-verified").
-- External (cargo registry cache, versions as cached): `smoldot-light-0.17.2` (Cargo.toml:
-  GPL-3.0-with-Classpath-exception, features, `Client::add_chain`/`json_rpc_request` API,
-  examples/basic.rs), `smoldot-0.19.4` (`src/json_rpc/methods.rs:408-456` — supported RPC methods,
-  no `author_submitExtrinsic`; `src/executor/vm.rs` wasmtime gating; edition 2024),
+  (head `129dfe8`, **not merged**): same pallet + `control-plane/internal/orchestrator/worker.go:303`
+  (EnsureLeaseActive on the on-chain path). Slice 1a is merged on `main` (`df3a64c`/#218):
+  `blockchain/pallets/resource-market/` exists, `blockchain/pallets/scheduling/` does not.
+- External (cargo registry cache, versions as cached; **re-verified for the correction**):
+  `smoldot-0.19.4` (`src/json_rpc/methods.rs:404-405` — `author_submitAndWatchExtrinsic` /
+  `author_submitExtrinsic`; `:510,513` — `transaction_v1_broadcast` /
+  `transactionWatch_v1_submitAndWatch`; `:408-456` — the read-method table; `src/executor/vm.rs`
+  wasmtime gating; edition 2024),
+  `smoldot-light-0.17.2` (`src/json_rpc_service/background.rs:860` — `author_submitExtrinsic`
+  handler calling `transactions_service.submit_transaction`; `:888` — `author_submitAndWatchExtrinsic`;
+  `:2609` — `transaction_v1_broadcast`/`transactionWatch_v1_submitAndWatch`;
+  `src/transactions_service.rs:111,215` — the service gossips transactions to the light client's
+  p2p peers; `src/platform/default.rs:119,297` — multi-stream WebRTC is a `future::Pending` stub;
+  Cargo.toml: GPL-3.0-with-Classpath-exception, features, `Client::add_chain`/`json_rpc_request`
+  API, examples/basic.rs),
   `wasmtime-36.x` (already in repo via `blockchain`, PR #207).
 - `deployments/local/blockchain-testnet/docker-compose.yml:27-90` (alice/bob/charlie topology,
   bootnodes, RPC ports); `deployments/provider-agent.md` (agent container posture);
   `blockchain/node/src/chain_spec.rs:16-46` (dev/local chain specs);
   `tests/e2e/suites/` (00,10,20,30,40,50 + `lib/common.sh`, `run.sh`);
-  `docs/adr/045-tenant-identity-and-spec-delivery.md:83-93` (`openinfra-spec-v2` salted commitment
-  — the ADR-044 §3 residual this design's check 2 does not yet cover);
-  ADR-046 proposal text on `origin/docs/adr-046-fees-anti-spam` (§2 duty table naming
-  `confirm_deployed_by_provider`, §5 first-confirmation refund, Status: accepted on branch).
+  `docs/adr/045-tenant-identity-and-spec-delivery.md:83-93` (`openinfra-spec-v2` salted
+  commitment — versioned into §3.3 check 2 per the owner review);
+  `docs/adr/046-transaction-fees-and-anti-spam.md` (merged `5a96c44`/#236; §2 duty table naming
+  `confirm_deployed_by_provider`, §5 first-confirmation refund);
+  `docs/adr/047-validator-driven-challenges-and-derived-rewards.md` §4 (`settle_provider_reward`
+  requires a `DeployConfirmations` input; merged `ca3e57d`/#239, Amendment 1 `99a75e3`/#246);
+  `docs/adr/048-no-nist-p256.md:77-92` (§2 TLS: Go `internal/pki` `CurvePreferences` helper, Rust
+  explicit `CryptoProvider` X25519MLKEM768/X25519 + `ED25519`-only verify schemes, dev-certificate
+  Ed25519 migration) and `:94-104` (§3 chain-node networking: TCP/WebSocket+Noise only,
+  `/quic-v1` and `/webrtc-direct` refused; ADR-044's light client unaffected — merged
+  `302bb02`/#241);
+  `blockchain/runtime/src/lib.rs:67` (no `pallet-transaction-payment` on `main` today);
+  `control-plane/internal/pki/` (no `CurvePreferences` yet — grep-verified: ADR-048 §2's helper is
+  an unimplemented obligation); `deployments/scripts/generate-dev-certs.sh:102,139,143,151` (still
+  RSA-3072 — the ADR-048 §2 Ed25519 migration is pending);
+  ADR-044 Status-section licence amendment (merged `b7f8dbc`/#245: « Yes, accept GPL+CE »;
+  obligations as listed in J11).
 
 Not re-verified here (taken from the ADRs' own Verification sections, which were checked against
 source at their acceptance): ADR-038 §2/§6 internals; ADR-028 §2/§3 text.
