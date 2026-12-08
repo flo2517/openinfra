@@ -95,6 +95,42 @@ func UnaryServerInterceptor(ca *CA, revocation RevocationChecker) grpc.UnaryServ
 	}
 }
 
+// StreamServerInterceptor is StreamServerInterceptor's unary twin for
+// streaming RPCs, added with the first streaming RPC (SubscribeEvents,
+// ADR-039 §10): ADR-027 §4's "an already-open connection's very next call
+// after revocation must be rejected too" guarantee must not depend on
+// whether the RPC happens to be unary or streaming. The check runs once at
+// stream establishment -- a stream's authorization is fixed for its
+// lifetime by the gRPC contract (mid-stream revocation is a transport-level
+// concern, and re-checking per message would put a store read on the
+// hot path of every event). Fails closed exactly like the unary
+// interceptor: any ambiguity (no peer certificate, unresolvable identity,
+// revocation-store error) rejects the stream.
+func StreamServerInterceptor(ca *CA, revocation RevocationChecker) grpc.StreamServerInterceptor {
+	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		providerID, _, chainVerified, ok := PeerIdentity(ss.Context(), ca)
+		if !ok {
+			return status.Error(codes.Unauthenticated, "no client certificate identity on this connection")
+		}
+		if !chainVerified {
+			if bootstrapAllowedMethods[methodSuffix(info.FullMethod)] {
+				return handler(srv, ss)
+			}
+			return status.Error(codes.Unauthenticated, "a bootstrap (self-signed) certificate may only call BeginJoin/CompleteJoin")
+		}
+		if revocation != nil {
+			revoked, err := revocation.IsRevoked(ss.Context(), providerID)
+			if err != nil {
+				return status.Error(codes.Unavailable, "revocation status is unavailable")
+			}
+			if revoked {
+				return status.Error(codes.PermissionDenied, "provider is revoked")
+			}
+		}
+		return handler(srv, ss)
+	}
+}
+
 // methodSuffix returns the trailing "/Method" segment of a gRPC
 // FullMethod ("/pkg.Service/Method" -> "/Method").
 func methodSuffix(fullMethod string) string {
