@@ -158,6 +158,32 @@ message DeployRequest {
   // nothing about VM-workload security groups, and agent-executor's
   // vm::VmExecutor does not read this field.
   PortSecurityContext security_context = 9;
+  // ADR-044 §3 / issue #228 Phase A: the EXACT encoded WorkloadDefinition
+  // bytes the Control Plane hashed (binding image + full definition:
+  // requirements, constraints, profile, duration) when it committed the
+  // lease's resource_hash on chain. Set by the Go orchestrator
+  // (control-plane/internal/orchestrator) at Deploy dispatch, from the
+  // same definition it hashes; read by the Rust Agent, which re-derives
+  // ADR-044 §3 check 2's
+  // sha256("openinfra-resource-v1\0" || workload_definition || 0x00 ||
+  // image) and refuses the deploy (FAILED_PRECONDITION, per ADR-044 §3's
+  // "no silent fallback to trusting the push") unless it equals the
+  // finalized lease's resource_hash. Empty (the proto3 default -- every
+  // DeployRequest built before this field existed) means the Agent cannot
+  // run check 2 and must fail closed rather than trust the push.
+  bytes workload_definition = 10;
+  // ADR-038 §6.2 / ADR-044 §3 / issue #228 Phase A: the hash of the
+  // finalized chain block the scheduling decision (schedule_workload's
+  // result) was read from, for audit correlation -- an external auditor
+  // can independently re-run the same deterministic function against
+  // this exact block and compare. Set by the Go orchestrator; expected
+  // to be exactly 32 bytes (a Substrate block hash, matching
+  // shared.proto's ChainAnchor.block_hash convention), though the wire
+  // type deliberately does not constrain the length. The Agent does not
+  // verify this field against the chain itself (it has no chain access
+  // at this stage, ADR-038 §6.2 / ADR-020); it reads and records it for
+  // the audit surface.
+  bytes scheduling_block_hash = 11;
 }
 
 enum Runtime {

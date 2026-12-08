@@ -117,6 +117,18 @@ const METERING_SCHEMA_VERSION: u32 = 1;
 // GetUsageSummary call more than once an hour under normal operation.
 const MAX_METERING_PERIOD_SECONDS: u64 = 3600;
 
+// ADR-044 §3 / issue #228: the two additive `bytes` fields on the
+// proto-generated DeployRequest (+48 bytes) push CmdDeploy's size
+// difference over the second-largest variant past clippy's default
+// 200-byte large_enum_variant threshold. The size is imposed by the
+// generated prost struct: the two byte fields cannot be boxed there
+// without touching generated code, and boxing the whole request in the
+// variant instead would change every construction and read site -- an
+// invasive restructure deliberately out of scope for that slice. The
+// payload is bounded by the Control Plane's own gRPC message limits and
+// these events are short-lived, in-process values, so the enum's memory
+// overhead is acceptable.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum AgentEvent {
     CmdDeploy {
