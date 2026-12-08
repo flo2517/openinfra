@@ -700,6 +700,18 @@ func (rf *relayFixture) settlementStatus(settlementID string) (string, *string, 
 	return status, lastError, attempts
 }
 
+// pointerText renders a nullable column's value for a failure message.
+// %v on the pointer prints its address (the 0xc00041a580 in #247's CI
+// log) instead of the value the column holds, which turns the diagnostic
+// into an unreadable heap pointer; dereferencing makes the next failure
+// say WHAT happened.
+func pointerText[T any](p *T) string {
+	if p == nil {
+		return "<NULL>"
+	}
+	return fmt.Sprint(*p)
+}
+
 // inclusionRecorded reports whether the relay has located its inclusion
 // block for the row (block_number persisted) -- the deterministic point
 // after which a fork switch produces a reorg-requeue rather than a
@@ -737,7 +749,7 @@ func TestRelayHappyPathStreamSettleFinalizes(t *testing.T) {
 
 	status, lastError, attempts := rf.settlementStatus(settlementID)
 	if status != settlementStatusFinalized {
-		t.Fatalf("row status = %s (last_error=%v), want finalized", status, lastError)
+		t.Fatalf("row status = %s (last_error=%s), want finalized", status, pointerText(lastError))
 	}
 	if attempts != 1 {
 		t.Fatalf("attempts = %d, want 1", attempts)
@@ -761,10 +773,10 @@ func TestRelayHappyPathStreamSettleFinalizes(t *testing.T) {
 		t.Fatalf("read settlement columns: %v", err)
 	}
 	if onchainStart == nil || *onchainStart != 80 || onchainEnd == nil || *onchainEnd != 100 {
-		t.Fatalf("conversion = %v/%v, want 80/100", onchainStart, onchainEnd)
+		t.Fatalf("conversion = %s/%s, want 80/100", pointerText(onchainStart), pointerText(onchainEnd))
 	}
 	if blockNumber == nil || *blockNumber != 101 {
-		t.Fatalf("block_number = %v, want 101 (the sealed block)", blockNumber)
+		t.Fatalf("block_number = %s, want 101 (the sealed block)", pointerText(blockNumber))
 	}
 	if len(txHash) != 32 || len(blockHash) != 32 {
 		t.Fatalf("tx_hash/block_hash lengths = %d/%d, want 32/32", len(txHash), len(blockHash))
@@ -786,7 +798,7 @@ func TestRelayReplayedEvidenceIsSupersededWithoutSubmitting(t *testing.T) {
 
 	status, lastError, attempts := rf.settlementStatus(settlementID)
 	if status != settlementStatusSuperseded {
-		t.Fatalf("row status = %s (last_error=%v), want superseded", status, lastError)
+		t.Fatalf("row status = %s (last_error=%s), want superseded", status, pointerText(lastError))
 	}
 	if attempts != 1 {
 		t.Fatalf("attempts = %d, want 1 (the claim happened before the pre-check)", attempts)
@@ -836,7 +848,7 @@ func TestRelayReorgRequeuesAndResubmitsExactlyOnce(t *testing.T) {
 
 	status, lastError, attempts := rf.settlementStatus(settlementID)
 	if status != settlementStatusQueued || attempts != 1 {
-		t.Fatalf("after reorg: status=%s attempts=%d (last_error=%v), want queued/1", status, attempts, lastError)
+		t.Fatalf("after reorg: status=%s attempts=%d (last_error=%s), want queued/1", status, attempts, pointerText(lastError))
 	}
 
 	// Second attempt on the winning fork: the relay resubmits, B includes
@@ -870,6 +882,16 @@ func TestRelayReorgRequeuesAndResubmitsExactlyOnce(t *testing.T) {
 // resubmission would be rejected EvidenceSequenceReplay -- the relay's
 // pre-check sees the accepted sequence and classifies superseded without
 // submitting. The money moved exactly once either way.
+//
+// The chain mutations are staged behind a causal barrier (#247). The
+// relay's finality gate proves finality with two separate reads -- the
+// canonical hash at the recorded height, then the finalized head's
+// number -- and applying the fork switch and B's finalization together
+// used to let a single poll straddle them: the canonical-hash read
+// answered from the old fork, the finalized-head read from the new one,
+// and the relay "confirmed" the reorged-out inclusion as finalized
+// instead of requeueing for the superseding resubmission this test
+// covers.
 func TestRelaySurvivingInclusionIsSupersededOnResubmission(t *testing.T) {
 	rf := newRelayFixture(t, testRelayConfig())
 	settlementID := rf.seedSettlement(1, settlementKindStream)
@@ -883,17 +905,34 @@ func TestRelaySurvivingInclusionIsSupersededOnResubmission(t *testing.T) {
 		return rf.inclusionRecorded(settlementID)
 	}, "inclusion recorded")
 
-	// B wins WITH the inclusion surviving and finalized: B's escrow
-	// already holds the sequence. B is advanced past the recorded
-	// inclusion height so the first batch's pending finality poll sees
-	// the canonical-hash mismatch (reorg) rather than a missing block.
+	// The reorg: B becomes canonical past the recorded inclusion height.
+	// B is deliberately not finalized and does not yet show the surviving
+	// sequence -- a poll straddling this mutation can only see the old
+	// fork's canonical hash against B's zero finalized head, which never
+	// confirms; the next poll sees the mismatch (or the height vanishing
+	// mid-switch) and requeues.
 	rf.chain.switchFork("B")
-	rf.chain.seedEscrow("B", 42, 1, escrowStateFunded)
 	rf.chain.advance(102)
+
+	// Causal barrier: the row is 'submitting' with its inclusion recorded,
+	// so only the relay's own reorg handling can move it back to queued.
+	// Observing the requeue proves no finality poll of this row is still
+	// in flight, so the two state changes that could produce a false
+	// confirmation cannot land mid-poll.
+	rf.waitUntil(func() bool {
+		status, _, _ := rf.settlementStatus(settlementID)
+		return status == settlementStatusQueued
+	}, "the reorg to requeue the row")
+
+	// The surviving inclusion, materialized only now that the relay has
+	// stopped polling this row: B's escrow holds the sequence (the
+	// reorged-out inclusion survived there) and B is finalized past the
+	// recorded inclusion height.
+	rf.chain.seedEscrow("B", 42, 1, escrowStateFunded)
 	rf.chain.finalize(rf.chain.tipNumber())
 
-	// Let the first batch finish (it will requeue on the reorg), then run
-	// a second batch: the pre-check must supersede without submitting.
+	// Let the first batch finish (it requeued on the reorg), then run a
+	// second batch: the pre-check must supersede without submitting.
 	wait()
 	time.Sleep(20 * time.Millisecond)
 	wait = rf.runBatchAsync()
@@ -901,7 +940,10 @@ func TestRelaySurvivingInclusionIsSupersededOnResubmission(t *testing.T) {
 
 	status, lastError, _ := rf.settlementStatus(settlementID)
 	if status != settlementStatusSuperseded {
-		t.Fatalf("status = %s (last_error=%v), want superseded", status, lastError)
+		t.Fatalf("status = %s (last_error=%s), want superseded", status, pointerText(lastError))
+	}
+	if lastError == nil || !strings.Contains(*lastError, "already accepted sequence 1") {
+		t.Fatalf("last_error = %s, want the pre-check's surviving-sequence note", pointerText(lastError))
 	}
 	if rf.chain.submissionCount() != 1 {
 		t.Fatalf("submissions = %d, want 1 (the resubmission must not happen)", rf.chain.submissionCount())
@@ -932,7 +974,7 @@ func TestRelayDisputedEscrowHoldsRowQueuedWithoutSpendingAttempts(t *testing.T) 
 		t.Fatalf("attempts = %d, want 0 (a hold must not spend the attempt budget)", attempts)
 	}
 	if lastError == nil || !strings.Contains(*lastError, "Disputed") {
-		t.Fatalf("last_error = %v, want a Disputed note", lastError)
+		t.Fatalf("last_error = %s, want a Disputed note", pointerText(lastError))
 	}
 	if rf.chain.submissionCount() != 0 {
 		t.Fatalf("submissions = %d, want 0", rf.chain.submissionCount())
@@ -953,7 +995,7 @@ func TestRelayTerminalSettlementOnCompletedEscrowIsIdempotentSuccess(t *testing.
 
 	status, lastError, _ := rf.settlementStatus(settlementID)
 	if status != settlementStatusSuperseded {
-		t.Fatalf("status = %s (last_error=%v), want superseded (idempotent terminal success)", status, lastError)
+		t.Fatalf("status = %s (last_error=%s), want superseded (idempotent terminal success)", status, pointerText(lastError))
 	}
 	if rf.chain.submissionCount() != 0 {
 		t.Fatalf("submissions = %d, want 0", rf.chain.submissionCount())
@@ -982,7 +1024,7 @@ func TestRelayDeadlineRequeuesWithoutKillingTheRow(t *testing.T) {
 		t.Fatalf("attempts = %d, want 1", attempts)
 	}
 	if lastError == nil || !strings.Contains(*lastError, "deadline") {
-		t.Fatalf("last_error = %v, want a deadline note", lastError)
+		t.Fatalf("last_error = %s, want a deadline note", pointerText(lastError))
 	}
 }
 
@@ -1035,7 +1077,7 @@ func TestRelayBoundedAttemptsReachFailedTerminal(t *testing.T) {
 		t.Fatalf("submissions = %d, want %d (bounded, not infinite)", rf.chain.submissionCount(), config.MaxAttempts)
 	}
 	if lastError == nil || !strings.Contains(*lastError, "not confirmed") {
-		t.Fatalf("last_error = %v, want a not-confirmed note", lastError)
+		t.Fatalf("last_error = %s, want a not-confirmed note", pointerText(lastError))
 	}
 }
 
