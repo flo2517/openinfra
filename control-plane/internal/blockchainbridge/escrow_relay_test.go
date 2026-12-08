@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -64,6 +65,16 @@ type mockChain struct {
 	nonces       map[[32]byte]uint32
 	genesisTime  time.Time
 	server       *httptest.Server
+
+	// hookMethod/hook stage a one-shot chain mutation to run inside the
+	// next dispatch of hookMethod, before its response is produced (#259):
+	// the hooked call answers from the post-mutation chain while every
+	// earlier read observed the pre-mutation chain -- a deterministic way
+	// to land a fork switch + finalization between two of the relay's
+	// reads. armHook installs it; the hook runs with c.mu held and must
+	// only use the *Locked helpers.
+	hookMethod string
+	hook       func(*mockChain)
 }
 
 func newMockChain(t *testing.T) *mockChain {
@@ -105,8 +116,12 @@ func (c *mockChain) url() string { return c.server.URL }
 func (c *mockChain) switchFork(name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.active = name
+	c.setActiveLocked(name)
 }
+
+// setActiveLocked is switchFork's lock-free core: the #259 hook ops run
+// with dispatch's mutex already held.
+func (c *mockChain) setActiveLocked(name string) { c.active = name }
 
 // seal produces one block on the active fork containing every pending
 // extrinsic, applying the mini-pallet's acceptance rules to the fork's
@@ -117,6 +132,12 @@ func (c *mockChain) switchFork(name string) {
 func (c *mockChain) seal() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.sealLocked()
+}
+
+// sealLocked is seal's lock-free core: the #259 hook ops run with
+// dispatch's mutex already held.
+func (c *mockChain) sealLocked() uint64 {
 	fork := c.forks[c.active]
 	number := uint64(len(fork.blocks))
 	timestamp := fork.blocks[len(fork.blocks)-1].timestamp.Add(time.Duration(auraSlotSeconds) * time.Second)
@@ -147,6 +168,12 @@ func (c *mockChain) seal() uint64 {
 func (c *mockChain) finalize(height uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.finalizeLocked(height)
+}
+
+// finalizeLocked is finalize's lock-free core: the #259 hook ops run with
+// dispatch's mutex already held.
+func (c *mockChain) finalizeLocked(height uint64) {
 	if height > c.finalized[c.active] {
 		c.finalized[c.active] = height
 	}
@@ -155,8 +182,16 @@ func (c *mockChain) finalize(height uint64) {
 // advance seals n empty blocks on the active fork (moving the head -- and
 // with it the relay's conversion anchor -- forward without any extrinsic).
 func (c *mockChain) advance(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.advanceLocked(n)
+}
+
+// advanceLocked is advance's lock-free core: the #259 hook ops run with
+// dispatch's mutex already held.
+func (c *mockChain) advanceLocked(n int) {
 	for range n {
-		c.seal()
+		c.sealLocked()
 	}
 }
 
@@ -284,6 +319,48 @@ func extrinsicSigner(raw []byte) ([32]byte, bool) {
 	return account, true
 }
 
+// armHook stages a one-shot chain mutation to run inside the next dispatch
+// of method, before its response is produced (#259): the hooked call
+// answers from the post-mutation chain while every earlier read observed
+// the pre-mutation chain. That is how the TOCTOU tests land a fork switch
+// + finalization deterministically between two of the relay's reads --
+// the mutation straddles the relay's read pair, with no barrier. The hook
+// runs with the chain mutex held; it must only use the *Locked helpers.
+func (c *mockChain) armHook(method string, hook func(*mockChain)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.hookMethod = method
+	c.hook = hook
+}
+
+// sealInclusionBlock seals one block on the active fork carrying a marker
+// "extrinsic" and returns its number and hash: the inclusion
+// waitForFinality's recorded hash is compared against. The block must
+// carry SOMETHING: the mock's block hash covers the extrinsics, so an
+// empty block would hash identically on both forks (same number, same
+// parent, no extrinsics) and the reorg mismatch the #259 tests exist to
+// produce would stay invisible. The marker is not a valid extrinsic --
+// the mini-pallet's parseSettlementCall rejects it and moves no state,
+// exactly as an unparseable extrinsic would be ignored.
+func (c *mockChain) sealInclusionBlock() (uint64, [32]byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pending = append(c.pending, []byte("inclusion-marker-#259"))
+	number := c.sealLocked()
+	return number, c.forks[c.active].blocks[number].hash
+}
+
+// The reorg steps the #259 tests interleave with the relay's finality
+// reads. Each runs with the chain mutex held (dispatch calls hooks under
+// c.mu), so they use the *Locked helpers.
+func opSwitchToForkB(c *mockChain) { c.setActiveLocked("B") }
+
+func opAdvanceActive(c *mockChain) { c.advanceLocked(102) }
+
+func opFinalizeActiveTip(c *mockChain) {
+	c.finalizeLocked(uint64(len(c.forks[c.active].blocks)) - 1)
+}
+
 // ---------------------------------------------------------------------------
 // Mock RPC server
 // ---------------------------------------------------------------------------
@@ -365,6 +442,17 @@ func paramUint(params []json.RawMessage, index int) (uint64, bool) {
 func (c *mockChain) dispatch(method string, params []json.RawMessage) (any, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	// One-shot hook (#259): the staged mutation lands BEFORE this call's
+	// response is produced, so this call answers from the post-mutation
+	// chain while every earlier read observed the pre-mutation one. The
+	// active-fork resolution below must therefore happen after the hook.
+	if c.hookMethod == method && c.hook != nil {
+		hook := c.hook
+		c.hookMethod, c.hook = "", nil
+		hook(c)
+	}
+
 	fork := c.forks[c.active]
 
 	switch method {
@@ -1114,5 +1202,228 @@ func TestRelayStaleClaimIsSweptAndReprocessed(t *testing.T) {
 	status, _, _ := rf.settlementStatus(settlementID)
 	if status != settlementStatusFinalized {
 		t.Fatalf("status = %s, want finalized after the stale sweep", status)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// #259: the waitForFinality two-read TOCTOU
+// ---------------------------------------------------------------------------
+
+// TestWaitForFinalityNeverConfirmsReorgedInclusion is the #259 regression
+// at the unit level. waitForFinality proves finality with two reads -- the
+// finalized head's number, then the canonical hash at the recorded height
+// -- and pre-#259 read them in the opposite order, so a fork switch plus
+// finalization landing between the reads could pair the old fork's
+// matching canonical hash with the new fork's finalized number and confirm
+// a reorged-out inclusion. The mock chain's one-shot hook (armHook) lands
+// the reorg atomically at a read boundary -- the hooked call answers from
+// the post-mutation chain, every earlier read saw the pre-mutation one --
+// and the table walks the landings and the reorg-step orders the race
+// could take. At NO interleaving may waitForFinality return nil (report
+// finalized) for an inclusion the active chain no longer carries at the
+// recorded height.
+func TestWaitForFinalityNeverConfirmsReorgedInclusion(t *testing.T) {
+	type toctouCase struct {
+		name          string
+		hookMethod    string
+		ops           []func(*mockChain)
+		finalizeFirst bool // finalize the inclusion on fork A before the call (control)
+		wantFinalized bool
+		wantReorged   bool
+	}
+	switchAdvanceFinalize := []func(*mockChain){opSwitchToForkB, opAdvanceActive, opFinalizeActiveTip}
+
+	tests := []toctouCase{
+		{
+			name:          "control: no reorg, inclusion finalized on fork A confirms",
+			finalizeFirst: true,
+			wantFinalized: true,
+		},
+		{
+			// The pre-#259 fatal landing: the canonical hash read (the
+			// FIRST read in the old order) answers from fork A, the
+			// finalized head (the second read) from the reorged-to fork
+			// B -- a matching hash paired with a finalized number above
+			// it. The fixed order reads the finalized head first, so the
+			// landing instead pairs B's finalized number with B's hash
+			// at the height: a mismatch, never a confirmation.
+			name:        "switch+advance+finalize lands before the finalized-head read",
+			hookMethod:  "chain_getFinalizedHead",
+			ops:         switchAdvanceFinalize,
+			wantReorged: true,
+		},
+		{
+			// The fixed order's own window: the finalized head answers
+			// from fork A (below the inclusion height), the canonical
+			// hash read lands after the reorg and answers from fork B.
+			name:        "switch+advance+finalize lands between the two reads",
+			hookMethod:  "chain_getBlockHash",
+			ops:         switchAdvanceFinalize,
+			wantReorged: true,
+		},
+		{
+			// A visible reorg the finalized head has not caught up with:
+			// the canonical-hash read in the not-yet-final branch is the
+			// reorg detector -- prompt requeue, still never a confirmation.
+			name:        "reorg visible but not finalized: prompt requeue via the hash read",
+			hookMethod:  "chain_getFinalizedHead",
+			ops:         []func(*mockChain){opSwitchToForkB, opAdvanceActive},
+			wantReorged: true,
+		},
+		{
+			name:       "bare fork switch: the inclusion height vanishes, never a confirmation",
+			hookMethod: "chain_getFinalizedHead",
+			ops:        []func(*mockChain){opSwitchToForkB},
+		},
+	}
+
+	// Every order the three reorg steps can take, applied atomically at
+	// the finalized-head read. Orders that advance or finalize fork A
+	// before the switch move the OLD fork (the two that finalize A past
+	// the inclusion model a state a real chain cannot reach -- finality
+	// is irreversible -- but the relay must still not confirm: it trusts
+	// only the finalized head the node reports NOW, and fork B's never
+	// carried the inclusion). None of the orders may confirm.
+	for _, perm := range []struct {
+		name string
+		ops  []func(*mockChain)
+	}{
+		{"switch, advance, finalize", []func(*mockChain){opSwitchToForkB, opAdvanceActive, opFinalizeActiveTip}},
+		{"switch, finalize, advance", []func(*mockChain){opSwitchToForkB, opFinalizeActiveTip, opAdvanceActive}},
+		{"advance, switch, finalize", []func(*mockChain){opAdvanceActive, opSwitchToForkB, opFinalizeActiveTip}},
+		{"advance, finalize, switch", []func(*mockChain){opAdvanceActive, opFinalizeActiveTip, opSwitchToForkB}},
+		{"finalize, switch, advance", []func(*mockChain){opFinalizeActiveTip, opSwitchToForkB, opAdvanceActive}},
+		{"finalize, advance, switch", []func(*mockChain){opFinalizeActiveTip, opAdvanceActive, opSwitchToForkB}},
+	} {
+		tests = append(tests, toctouCase{
+			name:       "reorg-step order -- " + perm.name + ": never confirms",
+			hookMethod: "chain_getFinalizedHead",
+			ops:        perm.ops,
+		})
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rf := newRelayFixture(t, testRelayConfig())
+			number, hash := rf.chain.sealInclusionBlock()
+			if tt.finalizeFirst {
+				rf.chain.finalize(number)
+			}
+			if tt.hookMethod != "" {
+				ops := tt.ops
+				rf.chain.armHook(tt.hookMethod, func(c *mockChain) {
+					for _, op := range ops {
+						op(c)
+					}
+				})
+			}
+			// A probe row that does not exist: the resolving cases must
+			// never reach the polling path's heartbeat, so an unexpected
+			// poll surfaces as errRowNoLongerClaimed instead of hanging.
+			probe := EscrowSettlement{SettlementID: uuid.NewString(), LeaseID: 42, Sequence: 1, Kind: settlementKindStream}
+			ctx, cancel := context.WithTimeout(rf.ctx, 5*time.Second)
+			defer cancel()
+			err := rf.relay.waitForFinality(ctx, probe, number, hash)
+
+			if tt.wantFinalized {
+				if err != nil {
+					t.Fatalf("waitForFinality() = %v, want nil (finalized)", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("waitForFinality() = nil (finalized) for a reorged-out inclusion -- the two-read TOCTOU (#259)")
+			}
+			if tt.wantReorged && !errors.Is(err, errInclusionReorged) {
+				t.Fatalf("waitForFinality() = %v, want %v", err, errInclusionReorged)
+			}
+		})
+	}
+}
+
+// TestWaitForFinalityKeepsPollingWhileHeadBelowInclusion pins the other
+// side of the #259 argument: a canonical-hash match at the inclusion
+// height is NOT finality on its own. With the finalized head below the
+// inclusion height, waitForFinality must keep polling (heartbeating the
+// claim) instead of confirming -- the hash match must not become a
+// confirmation path just because it is now read second.
+func TestWaitForFinalityKeepsPollingWhileHeadBelowInclusion(t *testing.T) {
+	rf := newRelayFixture(t, testRelayConfig())
+	number, hash := rf.chain.sealInclusionBlock()
+	settlementID := rf.db.seedSettlement(t, 42, 1, settlementKindStream, settlementStatusSubmitting, 1, 0)
+
+	ctx, cancel := context.WithTimeout(rf.ctx, 150*time.Millisecond)
+	defer cancel()
+	err := rf.relay.waitForFinality(ctx,
+		EscrowSettlement{SettlementID: settlementID, LeaseID: 42, Sequence: 1, Kind: settlementKindStream},
+		number, hash)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waitForFinality() = %v, want context.DeadlineExceeded (the finalized head never reaches the inclusion height: keep polling, never confirm on the hash match alone)", err)
+	}
+}
+
+// TestRelayReorgBetweenFinalityReadsRequeuesNotConfirms is the #259
+// end-to-end regression: the fork switch and finalization land INSIDE the
+// relay's finality poll -- the one-shot hook fires on the finalized-head
+// read, so the poll straddles the mutation exactly the way the pre-#259
+// race did, with no barrier. (The barrier #256 added to
+// TestRelaySurvivingInclusionIsSupersededOnResubmission exists to keep
+// that race from making the test itself flaky; here the race is the
+// subject.) Pre-fix, the poll paired the old fork's matching canonical
+// hash with the new fork's finalized number and "confirmed" the reorged-
+// out inclusion; the row must instead take the reorg requeue, and the
+// next batch must settle it legitimately on the winning fork.
+func TestRelayReorgBetweenFinalityReadsRequeuesNotConfirms(t *testing.T) {
+	rf := newRelayFixture(t, testRelayConfig())
+	settlementID := rf.seedSettlement(1, settlementKindStream)
+	rf.chain.seedEscrow("A", 42, 0, escrowStateFunded)
+	rf.chain.seedEscrow("B", 42, 0, escrowStateFunded)
+
+	wait := rf.runBatchAsync()
+	rf.waitUntil(func() bool { return rf.chain.pendingCount() > 0 }, "first submission")
+	rf.chain.seal() // the inclusion lands on fork A
+	rf.waitUntil(func() bool { return rf.inclusionRecorded(settlementID) }, "inclusion recorded")
+
+	// Land the reorg inside the finality poll: the hook runs with the
+	// chain mutex held, before the finalized-head response is produced,
+	// so this poll's reads straddle the fork switch + finalization.
+	rf.chain.armHook("chain_getFinalizedHead", func(c *mockChain) {
+		opSwitchToForkB(c)
+		opAdvanceActive(c)
+		opFinalizeActiveTip(c)
+	})
+
+	wait() // the batch must complete via the reorg requeue, not a confirmation
+
+	status, lastError, attempts := rf.settlementStatus(settlementID)
+	if status == settlementStatusFinalized {
+		t.Fatalf("row finalized on the reorged-out inclusion (last_error=%s): the two-read TOCTOU confirmed a reorg (#259)", pointerText(lastError))
+	}
+	if status != settlementStatusQueued || attempts != 1 {
+		t.Fatalf("after reorg: status=%s attempts=%d (last_error=%s), want queued/1", status, attempts, pointerText(lastError))
+	}
+	if lastError == nil || !strings.Contains(*lastError, "reorged out") {
+		t.Fatalf("last_error = %s, want the reorg requeue note (pre-fix the poll confirmed instead and requeued as 'not confirmed')", pointerText(lastError))
+	}
+
+	// Let the requeue's updated_at clear the 1 ms backoff floor before
+	// the next batch claims the row (as in TestRelayReorgRequeuesAndResubmitsExactlyOnce).
+	time.Sleep(20 * time.Millisecond)
+	wait = rf.runBatchAsync()
+	rf.waitUntil(func() bool { return rf.chain.submissionCount() >= 2 }, "the resubmission")
+	rf.chain.seal() // B includes and applies the resubmission
+	rf.chain.finalize(rf.chain.tipNumber())
+	wait()
+
+	status, lastError, attempts = rf.settlementStatus(settlementID)
+	if status != settlementStatusFinalized {
+		t.Fatalf("final status = %s (last_error=%s), want finalized on the winning fork", status, pointerText(lastError))
+	}
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want 2 (one per submission)", attempts)
+	}
+	winning, _ := rf.chain.escrowState("B", 42)
+	if winning.lastSequence != 1 || winning.applies != 1 {
+		t.Fatalf("winning escrow = %+v, want lastSequence=1 applies=1 (exactly once)", winning)
 	}
 }

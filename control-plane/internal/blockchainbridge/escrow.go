@@ -1265,21 +1265,23 @@ func (r *SettlementRelay) waitForInclusion(ctx context.Context, settlement Escro
 // so those two conditions together prove the recorded block is itself
 // finalized. A canonical-hash mismatch at the recorded height means the
 // inclusion was reorged out (errInclusionReorged).
+//
+// The two reads are ordered finalized-head-first (#259): heights at or
+// below the finalized head are immutable, so reading the canonical hash
+// only AFTER the finalized head covers the inclusion height means the
+// hash read cannot straddle a reorg. The reverse order (the pre-#259
+// code read the canonical hash first) is a two-read TOCTOU: a fork
+// switch plus finalization landing between the reads pairs the old
+// fork's matching canonical hash with the new fork's finalized number
+// and would confirm a reorged-out inclusion as finalized. The canonical
+// hash read kept in the not-yet-final branch is only a reorg detector
+// (a visible reorg requeues promptly); it can never confirm finality,
+// because the finalized head is below the inclusion height there.
 func (r *SettlementRelay) waitForFinality(ctx context.Context, settlement EscrowSettlement, inclusionNumber uint64, inclusionHash [32]byte) error {
 	inclusionHashHex := "0x" + hex.EncodeToString(inclusionHash[:])
 	ticker := time.NewTicker(r.cfg.PollInterval)
 	defer ticker.Stop()
 	for {
-		canonical, found, err := r.registrar.rpc.BlockHashAt(ctx, inclusionNumber)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return fmt.Errorf("inclusion height %d vanished from the canonical chain", inclusionNumber)
-		}
-		if canonical != inclusionHashHex {
-			return fmt.Errorf("%w: recorded %s, canonical %s", errInclusionReorged, inclusionHashHex, canonical)
-		}
 		finalizedHead, err := r.registrar.rpc.FinalizedHead(ctx)
 		if err != nil {
 			return err
@@ -1292,7 +1294,21 @@ func (r *SettlementRelay) waitForFinality(ctx context.Context, settlement Escrow
 		if err != nil {
 			return err
 		}
+
+		canonical, found, err := r.registrar.rpc.BlockHashAt(ctx, inclusionNumber)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("inclusion height %d vanished from the canonical chain", inclusionNumber)
+		}
+		if canonical != inclusionHashHex {
+			return fmt.Errorf("%w: recorded %s, canonical %s", errInclusionReorged, inclusionHashHex, canonical)
+		}
 		if finalizedNumber >= inclusionNumber {
+			// The finalized head covers the inclusion height and the
+			// canonical block there is still the recorded one: the
+			// recorded block is itself finalized.
 			slog.Info("settlement relay: inclusion finalized",
 				"settlement_id", settlement.SettlementID, "lease_id", settlement.LeaseID,
 				"block_number", inclusionNumber, "block_hash", inclusionHashHex)
