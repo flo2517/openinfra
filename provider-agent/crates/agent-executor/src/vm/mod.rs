@@ -1223,6 +1223,8 @@ mod tests {
             }),
             volumes: Vec::new(),
             security_context: None,
+            workload_definition: Vec::new(),
+            scheduling_block_hash: Vec::new(),
         }
     }
 
