@@ -59,7 +59,26 @@ impl EligibilitySource<u64> for FakeEligibility {
 pub struct FakeCandidate;
 impl CandidateSource<u64> for FakeCandidate {
     fn candidate_info(provider: &u64) -> Option<(Vec<u8>, bool, u32, u64, u64)> {
-        STATE.with(|s| s.borrow().candidates.get(provider).cloned())
+        STATE.with(|s| {
+            let st = s.borrow();
+            let (zone, vm, avail_cpu, avail_ram, avail_storage) =
+                st.candidates.get(provider).cloned()?;
+            // Mirror the real runtime bridge: AVAILABLE = the declared
+            // total minus the committed ledger, a checked subtraction
+            // (underflow -> not a candidate, never a wrapped number). The
+            // seeded available is the genesis available (committed = 0),
+            // so it shrinks as schedule_workload reserves against it --
+            // exactly what the real SchedulingCandidateBridge does with
+            // Offers - Committed.
+            let committed = st.committed.get(provider).copied().unwrap_or((0, 0, 0));
+            Some((
+                zone,
+                vm,
+                avail_cpu.checked_sub(committed.0)?,
+                avail_ram.checked_sub(committed.1)?,
+                avail_storage.checked_sub(committed.2)?,
+            ))
+        })
     }
 }
 
@@ -127,10 +146,12 @@ impl LeaseCreator<u64, u64> for FakeLease {
         resource_hash: [u8; 32],
         duration: u64,
     ) -> DispatchResult {
-        assert!(
-            duration > 0,
-            "the real pallet-lease rejects zero duration; mirror it"
-        );
+        // The real pallet-lease rejects zero duration (its ZeroDuration
+        // error); mirror that as an Err -- not a panic -- so the failed
+        // dispatch is observable by the caller.
+        if duration == 0 {
+            return Err(DispatchError::Other("zero duration"));
+        }
         STATE.with(|s| {
             let mut st = s.borrow_mut();
             assert!(
@@ -262,7 +283,6 @@ fn schedule_selects_the_highest_scorer_and_commits_atomically() {
     reset_fakes();
     new_test_ext().execute_with(|| {
         System::set_block_number(1);
-        System::set_block_number(1);
         enable_scheduling();
         // Both fit the requirements (fit clamps to 10_000), so reputation
         // decides: A is the strong provider, B the weak one. Hand-computed
@@ -307,7 +327,10 @@ fn schedule_selects_the_highest_scorer_and_commits_atomically() {
             lease_id >= LEASE_ID_SPACE_BASE,
             "lease ids come from the partitioned on-chain space"
         );
-        assert_eq!(Scheduling::scheduled_workload(hash), Some(lease_id));
+        assert_eq!(
+            Scheduling::scheduled_workload(hash).map(|w| w.lease_id),
+            Some(lease_id)
+        );
         assert_eq!(
             committed(1),
             (1000, 100, 10),
@@ -369,17 +392,22 @@ fn replay_of_a_scheduled_workload_is_an_idempotent_noop() {
             10
         ));
         let (lease_id, provider, _) = last_scheduled(&hash);
-        // A second caller replaying the same workload_id_hash gets Ok and
-        // the SAME decision -- no second lease, no second reservation.
+        // The SAME consumer replaying the same workload_id_hash gets Ok
+        // and the SAME decision -- no second lease, no second reservation.
+        // (A DIFFERENT consumer's replay is WorkloadIdTaken -- the test
+        // below covers that half of the contract.)
         assert_ok!(Scheduling::schedule_workload(
-            RuntimeOrigin::signed(99),
+            RuntimeOrigin::signed(42),
             hash,
             PROFILE_COMPUTE_INTENSIVE,
             req(100, 10, 1),
             no_constraints(),
             10
         ));
-        assert_eq!(Scheduling::scheduled_workload(hash), Some(lease_id));
+        assert_eq!(
+            Scheduling::scheduled_workload(hash).map(|w| w.lease_id),
+            Some(lease_id)
+        );
         assert_eq!(
             committed(provider),
             (100, 10, 1),
@@ -395,6 +423,75 @@ fn replay_of_a_scheduled_workload_is_an_idempotent_noop() {
             })
             .count();
         assert_eq!(events, 1, "the replay emits no second event");
+    });
+}
+
+#[test]
+fn a_different_consumer_cannot_replay_another_callers_workload_id() {
+    // The idempotency key names one workload commitment exactly once
+    // (ADR-038 §2): a DIFFERENT consumer resubmitting the hash is not
+    // retrying its own submission -- it would be claiming a decision the
+    // chain made for someone else. WorkloadIdTaken, not Ok. The SAME
+    // consumer's retry stays an Ok no-op: nothing reserved twice, no
+    // second event.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [95u8; 32];
+        // A submits.
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            hash,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(100, 10, 1),
+            no_constraints(),
+            10
+        ));
+        let (lease_id, provider, _) = last_scheduled(&hash);
+        // B resubmits A's hash: refused -- and nothing changes for A.
+        assert_noop!(
+            Scheduling::schedule_workload(
+                RuntimeOrigin::signed(99),
+                hash,
+                PROFILE_COMPUTE_INTENSIVE,
+                req(100, 10, 1),
+                no_constraints(),
+                10
+            ),
+            pallet_scheduling::Error::<Test>::WorkloadIdTaken
+        );
+        assert_eq!(
+            Scheduling::scheduled_workload(hash).map(|w| w.lease_id),
+            Some(lease_id),
+            "B's rejected replay leaves A's decision untouched"
+        );
+        // A retries (lost response): Ok, same lease, reserved exactly
+        // once, no second event.
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            hash,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(100, 10, 1),
+            no_constraints(),
+            10
+        ));
+        assert_eq!(
+            Scheduling::scheduled_workload(hash).map(|w| w.lease_id),
+            Some(lease_id)
+        );
+        assert_eq!(committed(provider), (100, 10, 1), "reserved exactly once");
+        let events = System::events()
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e.event,
+                    RuntimeEvent::Scheduling(pallet_scheduling::Event::WorkloadScheduled { .. })
+                )
+            })
+            .count();
+        assert_eq!(events, 1, "A's retry emits no second event");
     });
 }
 
@@ -435,8 +532,8 @@ fn capacity_exhaustion_fails_loudly_and_commits_nothing() {
 #[test]
 fn required_zone_excludes_undeclared_and_mismatched_providers() {
     // A matching-zone provider wins; an undeclared-zone provider is
-    // excluded (never a neutral default), and a mismatched one too --
-    // rank.go's ADR-026 §4 hard exclusion, ported.
+    // excluded (never a neutral default), and so is one whose DECLARED
+    // zone differs -- rank.go's ADR-026 §4 hard exclusion, ported.
     reset_fakes();
     new_test_ext().execute_with(|| {
         System::set_block_number(1);
@@ -457,6 +554,19 @@ fn required_zone_excludes_undeclared_and_mismatched_providers() {
             false,
             Some([100; 5]),
         );
+        // Declared but DIFFERENT zone, with the strongest reputation of
+        // the three: if a declared mismatch were not excluded, this
+        // provider would win (9800 > 9600 under COMPUTE) -- so the test
+        // is non-vacuous for the declared-different branch, not just the
+        // undeclared one.
+        seed_provider(
+            3,
+            (4000, 4096, 512),
+            (4000, 4096, 512),
+            b"us-east-1",
+            false,
+            Some([950; 5]),
+        );
         let mut constraints = no_constraints();
         constraints.required_zone = zone(b"eu-west-1");
         assert_ok!(Scheduling::schedule_workload(
@@ -468,6 +578,35 @@ fn required_zone_excludes_undeclared_and_mismatched_providers() {
             10
         ));
         assert_eq!(last_scheduled(&[20u8; 32]).1, 1);
+    });
+
+    // The declared-mismatch exclusion is total: when the ONLY candidate
+    // declared a different zone, nothing is eligible.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(
+            4,
+            (4000, 4096, 512),
+            (4000, 4096, 512),
+            b"us-east-1",
+            false,
+            Some([950; 5]),
+        );
+        let mut constraints = no_constraints();
+        constraints.required_zone = zone(b"eu-west-1");
+        assert_noop!(
+            Scheduling::schedule_workload(
+                RuntimeOrigin::signed(42),
+                [24u8; 32],
+                PROFILE_COMPUTE_INTENSIVE,
+                req(100, 10, 1),
+                constraints,
+                10
+            ),
+            pallet_scheduling::Error::<Test>::NoEligibleProvider
+        );
     });
 }
 
@@ -746,7 +885,7 @@ fn abandon_releases_capacity_only_after_timeout_and_unconfirmed() {
             no_constraints(),
             100
         ));
-        let lease_id = Scheduling::scheduled_workload(hash).unwrap();
+        let lease_id = Scheduling::scheduled_workload(hash).unwrap().lease_id;
         assert_eq!(committed(1), (1000, 100, 10));
 
         // Before the timeout: refused.
@@ -770,7 +909,10 @@ fn abandon_releases_capacity_only_after_timeout_and_unconfirmed() {
             pallet_scheduling::Error::<Test>::UnknownLease
         );
         // The forward idempotency index is permanent (scheduled exactly once).
-        assert_eq!(Scheduling::scheduled_workload(hash), Some(lease_id));
+        assert_eq!(
+            Scheduling::scheduled_workload(hash).map(|w| w.lease_id),
+            Some(lease_id)
+        );
     });
 }
 
@@ -791,7 +933,7 @@ fn a_confirmed_deployment_is_never_abandonable() {
             no_constraints(),
             100
         ));
-        let lease_id = Scheduling::scheduled_workload(hash).unwrap();
+        let lease_id = Scheduling::scheduled_workload(hash).unwrap().lease_id;
 
         // confirm_deployed is root-gated (a signed caller cannot fake it).
         assert_noop!(
@@ -807,6 +949,30 @@ fn a_confirmed_deployment_is_never_abandonable() {
             RuntimeOrigin::root(),
             lease_id
         ));
+        // Idempotent re-confirm (same convention as the stacked ADR-044 §2
+        // provider-signed path): an already-confirmed lease is an Ok no-op
+        // -- the marker keeps the FIRST confirmation's block, no second
+        // event. Re-confirming at a later block must not overwrite it.
+        System::set_block_number(50);
+        assert_ok!(Scheduling::confirm_deployed(
+            RuntimeOrigin::root(),
+            lease_id
+        ));
+        assert_eq!(
+            Scheduling::deploy_confirmation(lease_id),
+            5,
+            "the marker keeps the FIRST confirmation's block (5), not the re-confirm's 50"
+        );
+        let confirm_events = System::events()
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e.event,
+                    RuntimeEvent::Scheduling(pallet_scheduling::Event::DeployConfirmed { .. })
+                )
+            })
+            .count();
+        assert_eq!(confirm_events, 1, "the re-confirm emits no second event");
         System::set_block_number(100);
         assert_noop!(
             Scheduling::abandon_unstarted_lease(RuntimeOrigin::signed(7), lease_id),
@@ -880,5 +1046,172 @@ fn zero_requirements_are_always_satisfied_and_never_exclude() {
             10
         ));
         assert_eq!(last_scheduled(&[80u8; 32]).2, 8000);
+    });
+}
+
+#[test]
+fn an_unknown_profile_scores_with_the_fallback_row_which_can_flip_the_winner() {
+    // The fallback (index 0) row must do real work, not merely "return
+    // Ok": P2 (compute reputation) wins under COMPUTE; P1 (availability
+    // reputation) wins under an unknown profile value, because the
+    // fallback row weights availability more heavily. Hand-computed, both
+    // providers fit (fit clamps to 10_000):
+    //   COMPUTE:  P2 wr=5000 -> total 8000 ; P1 wr=3000 -> total 7200
+    //   fallback: P1 wr=2500 -> total 6250 ; P2 wr=2000 -> total 6000
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(
+            1,
+            (4000, 4096, 512),
+            (4000, 4096, 512),
+            b"",
+            false,
+            Some([0, 0, 0, 1000, 0]),
+        );
+        seed_provider(
+            2,
+            (4000, 4096, 512),
+            (4000, 4096, 512),
+            b"",
+            false,
+            Some([1000, 0, 0, 0, 0]),
+        );
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            [93u8; 32],
+            PROFILE_COMPUTE_INTENSIVE,
+            req(100, 10, 1),
+            no_constraints(),
+            10
+        ));
+        let (_, winner, total) = last_scheduled(&[93u8; 32]);
+        assert_eq!(
+            winner, 2,
+            "COMPUTE profile favors the compute-reputation provider"
+        );
+        assert_eq!(total, 8000);
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            [94u8; 32],
+            99, // unknown profile -> rank.go's fallbackWeights row
+            req(100, 10, 1),
+            no_constraints(),
+            10
+        ));
+        let (_, winner, total) = last_scheduled(&[94u8; 32]);
+        assert_eq!(
+            winner, 1,
+            "the fallback row flips the winner: availability-weighted, P1 outscores P2"
+        );
+        assert_eq!(total, 6250);
+    });
+}
+
+#[test]
+fn zero_duration_is_rejected_by_the_lease_seam_and_the_pallet_commits_nothing() {
+    // pallet-lease rejects a zero-duration lease (its ZeroDuration
+    // error); the failed dispatch must leave the pallet's own state
+    // untouched -- the lease-seam Err propagates through schedule_workload's
+    // `?` and the whole dispatch fails.
+    //
+    // Ordering note: reserve runs BEFORE create_lease, so the rejection
+    // happens with the reservation already made. On the real runtime that
+    // reservation lives in Committed storage and reverts with the failed
+    // dispatch (verified in the runtime's E2E zero-duration step, where
+    // Committed is real storage); this mock's ledger is thread-local state
+    // that no storage overlay reverts, so this test pins the pallet-side
+    // half of the atomicity guarantee: loud failure, no record, no event,
+    // and the lease-id cursor unmoved.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [92u8; 32];
+        assert_noop!(
+            Scheduling::schedule_workload(
+                RuntimeOrigin::signed(42),
+                hash,
+                PROFILE_COMPUTE_INTENSIVE,
+                req(100, 10, 1),
+                no_constraints(),
+                0 // duration -> the lease seam rejects ZeroDuration
+            ),
+            DispatchError::Other("zero duration")
+        );
+        assert!(Scheduling::scheduled_workload(hash).is_none());
+        assert_eq!(Scheduling::next_lease_id(), 0, "the cursor did not move");
+        let events = System::events()
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e.event,
+                    RuntimeEvent::Scheduling(pallet_scheduling::Event::WorkloadScheduled { .. })
+                )
+            })
+            .count();
+        assert_eq!(events, 0, "a failed dispatch emits no event");
+    });
+}
+
+#[test]
+fn a_release_is_verified_by_a_workload_that_only_fits_because_of_it() {
+    // ADR-038 "Tests required" #5's exact form: the release is verified by
+    // a subsequent schedule_workload for a workload that now fits ONLY if
+    // the abandoned capacity was actually released -- not by reading the
+    // ledger directly (the sibling abandon test does that).
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        // One provider, one offer; the first workload takes ALL of it.
+        seed_provider(1, (1000, 100, 10), (1000, 100, 10), b"", false, None);
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            [90u8; 32],
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100
+        ));
+        // While it holds the reservation, an identical-demand workload has
+        // no eligible provider.
+        let blocked = [91u8; 32];
+        assert_noop!(
+            Scheduling::schedule_workload(
+                RuntimeOrigin::signed(42),
+                blocked,
+                PROFILE_COMPUTE_INTENSIVE,
+                req(1000, 100, 10),
+                no_constraints(),
+                100
+            ),
+            pallet_scheduling::Error::<Test>::NoEligibleProvider
+        );
+        // The DEPLOYING dispatch fails every attempt; MarkFailed calls
+        // abandon_unstarted_lease once the timeout window has elapsed.
+        let lease_id = Scheduling::scheduled_workload([90u8; 32]).unwrap().lease_id;
+        System::set_block_number(11); // scheduled at 1 + DeploymentTimeout(10)
+        assert_ok!(Scheduling::abandon_unstarted_lease(
+            RuntimeOrigin::signed(7),
+            lease_id
+        ));
+        // THE verification the ADR names: the same workload now schedules --
+        // it fits only if the abandoned reservation was actually released.
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            blocked,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100
+        ));
+        assert_eq!(
+            last_scheduled(&blocked).1,
+            1,
+            "the released provider is the only candidate"
+        );
     });
 }

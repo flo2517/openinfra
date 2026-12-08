@@ -13,13 +13,18 @@ pub trait WeightInfo {
     fn set_on_chain_scheduling() -> Weight;
 }
 
-// Flat stubs for the mock-runtime tests, matching the workspace's existing
-// pattern. The runtime wires honest O(N)-derived weights (RocksDbWeight per
-// candidate) until the frame_benchmarking suite runs -- ADR-038 §3 requires
-// real benchmarks for this pallet; running them needs a benchmarking node
-// build (libclang, absent in this dev environment) and a benchmarking CI job
-// that does not exist yet. Both are tracked follow-ups, and the deviation is
-// named in the slice's PR rather than silently shipped.
+// Flat stubs -- the workspace's existing pattern (pallet-lease and
+// pallet-resource-market ship `type WeightInfo = ()` today, and the mock
+// tests here keep it). The OpenInfra runtime does NOT use (): it wires
+// SchedulingWeightInfo -- an honest O(N) DERIVATION from RocksDbWeight
+// (4 reads per scanned candidate + the dispatch's fixed writes), in the
+// shape ADR-038 §3 asks for. It is derived, not measured: the
+// frame_benchmarking suite + its CI job -- which replace the derivation
+// with measured weights -- are issue #253 (open; a benchmarking node
+// build needs libclang, absent in this dev environment). #253 stays a
+// PREREQUISITE for flipping ADR-038 §8's flag: extrinsics are feeless
+// today (no pallet-transaction-payment), so weights are the only
+// block-stuffing defense.
 impl WeightInfo for () {
     fn schedule_workload() -> Weight {
         Weight::from_parts(10_000, 0)
@@ -181,6 +186,12 @@ pub mod pallet {
     /// fail-closed (an offer that never declared VM capability cannot satisfy
     /// it). max_latency_ms/max_price are dropped at the Control-Plane boundary
     /// -- never enforced anywhere, ADR-038 §1's honest gap, not renamed here.
+    ///
+    /// Scale note for the Control-Plane boundary: the floor is in BASIS
+    /// POINTS (0..=10_000 -- the output scale of globalBps), NOT on rank.go's
+    /// MinReputation 0..MaxReputationScore scale. The CP converts
+    /// (score * 10_000 / MaxReputation) when it builds the call; that
+    /// conversion lands with SchedulingRegistrar.
     ///
     /// Clone/Debug/PartialEq/Eq are MANUAL impls below, not derives: the
     /// derives would attach `T: Clone`-style bounds to the Config type
@@ -377,13 +388,30 @@ pub mod pallet {
     #[pallet::pallet]
     pub struct Pallet<T>(_);
 
+    /// The forward idempotency index's value: the lease the chain decided
+    /// for a workload_id_hash, and the consumer that submitted it. The
+    /// consumer rides in the PERMANENT forward index -- not only in
+    /// SchedulingRecord, which abandon_unstarted_lease removes -- so the
+    /// replay contract (same consumer: Ok no-op; different consumer:
+    /// WorkloadIdTaken) stays answerable for the index's whole life.
+    #[derive(
+        Clone, Decode, DecodeWithMemTracking, Encode, Eq, MaxEncodedLen, PartialEq, Debug, TypeInfo,
+    )]
+    #[scale_info(skip_type_params(T))]
+    pub struct ScheduledWorkload<T: Config> {
+        pub lease_id: u64,
+        pub consumer: T::AccountId,
+    }
+
     /// ADR-038 §2's idempotency key: workload_id_hash (the canonical
     /// resource hash the Control Plane already computes -- sha256 of the
-    /// workload definition commitment) -> the lease the chain decided.
+    /// workload definition commitment) -> the lease the chain decided and
+    /// the consumer that submitted it. The key names one workload
+    /// commitment exactly once, and only its consumer may replay it.
     #[pallet::storage]
     #[pallet::getter(fn scheduled_workload)]
     pub type ScheduledWorkloads<T: Config> =
-        StorageMap<_, Blake2_128Concat, [u8; 32], u64, OptionQuery>;
+        StorageMap<_, Blake2_128Concat, [u8; 32], ScheduledWorkload<T>, OptionQuery>;
 
     /// The reverse index: lease -> its scheduling record. One-shot per
     /// lease (abandon removes it); the forward index above is permanent
@@ -407,6 +435,20 @@ pub mod pallet {
     /// stays operable for one release behind it; root flips it on only
     /// once the on-chain path is proven. A flip is a governance act, not
     /// an automatic one.
+    ///
+    /// PREREQUISITES before root flips this on -- a governance act with
+    /// real consequences, not an experiment toggle:
+    /// - Issue #252 (merged): the ADR-038 §4 release hook on pallet-lease's
+    ///   Active -> Completed/Expired transitions. Without it, every
+    ///   completed or expired on-chain lease leaks its committed capacity
+    ///   permanently (only abandon_unstarted_lease and remove_offer
+    ///   release), driving providers toward permanent NoEligibleProvider.
+    /// - Issue #253 (merged): the frame_benchmarking suite + CI job +
+    ///   MEASURED weights replacing the derived ones (SchedulingWeightInfo)
+    ///   wired today. Without it, this permissionless decision surface runs
+    ///   feeless extrinsics (no pallet-transaction-payment yet) priced by a
+    ///   derivation that has never been measured -- the only
+    ///   block-stuffing defense there is.
     #[pallet::storage]
     #[pallet::getter(fn on_chain_scheduling_enabled)]
     pub type OnChainSchedulingEnabled<T: Config> = StorageValue<_, bool, ValueQuery>;
@@ -483,6 +525,13 @@ pub mod pallet {
         /// The lease has no scheduling record (unknown, or already
         /// abandoned -- abandonment is one-shot).
         UnknownLease,
+        /// The workload_id_hash already belongs to a lease submitted by a
+        /// DIFFERENT consumer: ADR-038 §2's idempotency key names one
+        /// workload commitment exactly once, so only its consumer may
+        /// replay it. A different caller is not retrying its own
+        /// submission -- it would be claiming a decision the chain made
+        /// for someone else, which the permissionless model forbids.
+        WorkloadIdTaken,
         /// The lease's deployment was confirmed; its capacity is no longer
         /// abandonable.
         AlreadyDeployConfirmed,
@@ -511,7 +560,9 @@ pub mod pallet {
         /// computes the output as a pure function of those inputs plus
         /// finalized state; no argument lets a caller name, bias toward,
         /// or exclude a specific provider), idempotent on
-        /// workload_id_hash, and atomic (decision + capacity reservation +
+        /// workload_id_hash for its submitting consumer (a replay by
+        /// anyone else is WorkloadIdTaken -- the key names one commitment
+        /// exactly once), and atomic (decision + capacity reservation +
         /// lease creation commit in one dispatch or not at all).
         ///
         /// Judgment call (ADR-038 §5's signature gap): the extrinsic
@@ -544,12 +595,17 @@ pub mod pallet {
                 Error::<T>::InvalidMinReputationBps
             );
 
-            // Idempotency (ADR-038 §2): a replay of an already-scheduled
-            // workload is an Ok no-op returning the same lease -- the
-            // relayer that lost the first call's response reads the same
-            // answer from storage/event history instead of an opaque
-            // failure. No event, no state change.
-            if ScheduledWorkloads::<T>::contains_key(workload_id_hash) {
+            // Idempotency (ADR-038 §2), scoped to the submitting
+            // consumer: a replay by the SAME consumer is an Ok no-op
+            // returning the same decision -- the relayer that lost the
+            // first call's response reads the same answer from
+            // storage/event history instead of an opaque failure. No
+            // event, no state change. A replay by a DIFFERENT consumer
+            // is WorkloadIdTaken: the hash names one workload commitment
+            // exactly once, and claiming someone else's decision is not
+            // a retry.
+            if let Some(existing) = ScheduledWorkloads::<T>::get(workload_id_hash) {
+                ensure!(existing.consumer == caller, Error::<T>::WorkloadIdTaken);
                 return Ok(());
             }
 
@@ -567,6 +623,13 @@ pub mod pallet {
                 // encoding (for AccountId32 that is its byte-wise order) --
                 // not a meaningful preference by itself, but *some* total
                 // order, so two runs over the same input never disagree.
+                //
+                // Parity-contract note (ADR-038 §7, Go<->Rust): rank.go
+                // tie-breaks on the ProviderID STRING; the on-chain
+                // tie-break is over the AccountId's SCALE bytes. The parity
+                // contract must therefore use an order-preserving
+                // ProviderID encoding (the hex of the account bytes is) so
+                // both sides compare the same order.
                 let encoded = provider.encode();
                 let better = match &best {
                     None => true,
@@ -617,7 +680,13 @@ pub mod pallet {
                 workload_id_hash,
                 duration,
             )?;
-            ScheduledWorkloads::<T>::insert(workload_id_hash, lease_id);
+            ScheduledWorkloads::<T>::insert(
+                workload_id_hash,
+                ScheduledWorkload::<T> {
+                    lease_id,
+                    consumer: caller.clone(),
+                },
+            );
             ScheduledLeases::<T>::insert(
                 lease_id,
                 SchedulingRecord::<T> {
@@ -681,10 +750,16 @@ pub mod pallet {
             Ok(())
         }
 
-        /// The deploy-confirmed marker's only writer: the trusted relayer
+        /// The deploy-confirmed marker's relayer writer: the trusted relayer
         /// origin reports the Agent-confirmed deployment (see
         /// DeployConfirmations' doc comment for why this is a root-gated
         /// report rather than something the chain can observe by itself).
+        ///
+        /// Idempotent: re-confirming an already-confirmed lease is an Ok
+        /// no-op -- no second event, no state change, the marker keeps the
+        /// FIRST confirmation's block. Uniform invariant with the stacked
+        /// ADR-044 §2 provider-signed path (confirm_deployed_by_provider),
+        /// which uses the same convention for the same marker.
         #[pallet::call_index(2)]
         #[pallet::weight(T::WeightInfo::confirm_deployed())]
         pub fn confirm_deployed(origin: OriginFor<T>, lease_id: u64) -> DispatchResult {
@@ -693,6 +768,13 @@ pub mod pallet {
                 ScheduledLeases::<T>::contains_key(lease_id),
                 Error::<T>::UnknownLease
             );
+            // Idempotent no-op (the same convention schedule_workload uses
+            // for replays): the marker keeps the FIRST confirmation's
+            // block; a relayer retrying after a lost response never
+            // double-reports.
+            if DeployConfirmations::<T>::get(lease_id) != BlockNumberFor::<T>::zero() {
+                return Ok(());
+            }
             let at = frame_system::Pallet::<T>::block_number();
             DeployConfirmations::<T>::insert(lease_id, at);
             Self::deposit_event(Event::DeployConfirmed { lease_id, at });

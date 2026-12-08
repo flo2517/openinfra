@@ -5,6 +5,7 @@ include!(concat!(env!("OUT_DIR"), "/wasm_binary.rs"));
 
 extern crate alloc;
 use alloc::{vec, vec::Vec};
+use polkadot_sdk::frame_support;
 use polkadot_sdk::{
     polkadot_sdk_frame::{
         self as frame,
@@ -217,10 +218,13 @@ parameter_types! {
     pub const MaxSchedulableProviders: u32 = 1024;
     // ADR-038 §2's abandon window. The orchestrator's worst-case retry
     // path (DefaultRetryPolicy: MaxAttempts=10, BaseBackoff=5s doubling to
-    // MaxBackoff=10min) sums to ~2435s ~= 41min; Aura's MinimumPeriod is
-    // 1500ms, so 4096 blocks span >= 102min under ANY legal block cadence
-    // -- the timeout can never race a legitimate retry path, and abandoned
-    // capacity is released within hours instead of persisting forever.
+    // MaxBackoff=10min) waits 9 times before giving up on attempt 10
+    // (retry() gives up WITHOUT waiting after the final failed attempt):
+    // 5+10+20+40+80+160+320+600+600 = 1835s ~= 30.6min. Aura's
+    // MinimumPeriod is 1500ms, so 4096 blocks span >= 102min under ANY
+    // legal block cadence -- the timeout can never race a legitimate
+    // retry path, and abandoned capacity is released within hours instead
+    // of persisting forever.
     pub const DeploymentTimeout: u32 = 4096;
     pub const MaxLeaseDuration: u32 = 1_000_000;
     pub const DefaultReputation: u32 = 500;
@@ -553,6 +557,62 @@ impl pallet_scheduling::LeaseCreator<interface::AccountId, BlockNumberFor<Runtim
     }
 }
 
+/// ADR-038 §3's O(N) weight for pallet-scheduling, DERIVED from the SDK's
+/// RocksDbWeight constants rather than measured: schedule_workload's cost
+/// is dominated by the O(MaxSchedulableProviders) candidate scan, and
+/// every candidate costs exactly 4 storage reads -- the eligibility
+/// status (Providers), the offer (Offers), the committed ledger
+/// (Committed), and the reputation vector (ReputationVectors): the exact
+/// read set score_candidate performs per mirror entry. The base covers
+/// the dispatch's own fixed work (the capacity reservation, the lease
+/// creation, the two index inserts, the cursor, and the events), counted
+/// generously; the three O(1) extrinsics are flat derivations of their
+/// own read/write sets.
+///
+/// This is honest O(N) accounting in the FORM ADR-038 §3 asks for, but
+/// it is DERIVED, not MEASURED: the frame_benchmarking suite + its CI
+/// job -- which replace this derivation with measured weights -- are
+/// issue #253 (open). The runtime's own DbWeight is the SDK's zero
+/// default (issue #217 -- the same gap migrations.rs documents), so
+/// RocksDbWeight, the benchmarked constants of the node's real storage
+/// backend, is the honest scale factor available today.
+pub struct SchedulingWeightInfo;
+
+impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
+    fn schedule_workload() -> Weight {
+        // score_candidate's exact per-candidate read set: the eligibility
+        // status (Providers), the offer (Offers), the committed ledger
+        // (Committed), and the reputation vector (ReputationVectors) --
+        // 4 reads for every mirror entry the bounded scan visits.
+        //
+        // The base is the dispatch's fixed work, counted generously:
+        // reserve_capacity (offer + committed reads, committed write,
+        // event), the lease-existence probe, create_lease (contains_key
+        // read, lease write, event), the two index inserts, the
+        // lease-id cursor read/write, and the decision event.
+        let reads = 8u64.saturating_add(4u64.saturating_mul(MaxSchedulableProviders::get() as u64));
+        frame_support::weights::constants::RocksDbWeight::get().reads_writes(reads, 8)
+    }
+
+    fn abandon_unstarted_lease() -> Weight {
+        // O(1): the scheduling record, the deploy-confirmation marker,
+        // the committed-ledger release (read + write), the reverse-index
+        // removal, and the event.
+        frame_support::weights::constants::RocksDbWeight::get().reads_writes(4, 4)
+    }
+
+    fn confirm_deployed() -> Weight {
+        // O(1): the record-existence check, the marker read, the marker
+        // write, and the event.
+        frame_support::weights::constants::RocksDbWeight::get().reads_writes(3, 2)
+    }
+
+    fn set_on_chain_scheduling() -> Weight {
+        // O(1): the flag write and the event.
+        frame_support::weights::constants::RocksDbWeight::get().reads_writes(0, 2)
+    }
+}
+
 impl pallet_scheduling::Config for Runtime {
     type Eligibility = SchedulingEligibilityBridge;
     type CandidateSource = SchedulingCandidateBridge;
@@ -567,13 +627,19 @@ impl pallet_scheduling::Config for Runtime {
     type MaxSchedulableProviders = MaxSchedulableProviders;
     type MaxZoneLen = MaxZoneLen;
     type DeploymentTimeout = DeploymentTimeout;
-    // ADR-038 §3 requires real benchmarked weights for this pallet. The
-    // frame_benchmarking suite + its CI job are tracked follow-ups (a
-    // benchmarking node build needs libclang, absent from this dev
-    // environment). Until it runs, () keeps the workspace's existing
-    // flat-stub pattern -- a named deviation in the slice's PR, not a
-    // silent placeholder.
-    type WeightInfo = ();
+    // ADR-038 §3's "benchmarked O(N)" weight, wired as an honest
+    // DERIVATION (SchedulingWeightInfo above): RocksDbWeight x 4 reads
+    // per scanned candidate + the dispatch's fixed writes -- the O(N)
+    // shape the ADR asks for, derived rather than measured. The
+    // frame_benchmarking suite + its CI job that replace the derivation
+    // with measured weights are issue #253 (open; a benchmarking node
+    // build needs libclang, absent here), and #253 is a prerequisite for
+    // flipping OnChainSchedulingEnabled (§8): extrinsics are feeless
+    // (no pallet-transaction-payment yet), so these weights are the only
+    // block-stuffing defense on a permissionless decision surface. (The
+    // runtime's own DbWeight is the SDK zero-default -- issue #217, the
+    // gap migrations.rs documents -- hence RocksDbWeight directly.)
+    type WeightInfo = SchedulingWeightInfo;
 }
 
 pub struct RegisteredProviderInspector;
@@ -1077,12 +1143,13 @@ mod tests {
     /// a provider, announce an offer, flip §8's rollback flag, and let a
     /// permissionless schedule_workload have the chain pick the provider --
     /// asserting the decision, the lease, and the capacity reservation
-    /// commit together, and that the decision is the pure function of
-    /// finalized state it claims to be (a second caller with identical
-    /// requirements gets the identical provider).
+    /// commit together; that a zero-duration attempt commits nothing to
+    /// the real ledger; that the submitting consumer's replay is an
+    /// idempotent no-op; and that a different consumer's replay of the
+    /// same hash is WorkloadIdTaken.
     #[test]
     fn on_chain_scheduling_end_to_end() {
-        use frame_support::{assert_ok, BoundedVec};
+        use frame_support::{assert_noop, assert_ok, BoundedVec};
         use polkadot_sdk::sp_runtime::BuildStorage;
         let mut storage = frame_system::GenesisConfig::<Runtime>::default()
             .build_storage()
@@ -1139,6 +1206,38 @@ mod tests {
                 )
             );
 
+            // Zero-duration rejection (pallet-lease's ZeroDuration): the
+            // dispatch fails at the lease seam. The pallet's own records
+            // are absent, and the capacity reservation schedule_workload
+            // had already made reverts with the failed dispatch -- the real
+            // Committed ledger keeps nothing (the atomicity ADR-038 §2
+            // demands, exercised against the real pallets).
+            assert_noop!(
+                pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                    RuntimeOrigin::signed(caller.clone()),
+                    [43_u8; 32],
+                    pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                    pallet_scheduling::BoundedRequirements {
+                        cpu_millicores: 1_000,
+                        ram_mb: 100,
+                        storage_gb: 10,
+                    },
+                    pallet_scheduling::BoundedConstraints {
+                        required_zone: BoundedVec::default(),
+                        min_reputation_bps: 0,
+                        requires_vm: false,
+                    },
+                    0 // duration -> pallet-lease's ZeroDuration
+                ),
+                pallet_openinfra_lease::Error::<Runtime>::ZeroDuration
+            );
+            assert!(pallet_scheduling::ScheduledWorkloads::<Runtime>::get([43_u8; 32]).is_none());
+            assert_eq!(
+                pallet_resource_market::Committed::<Runtime>::get(&provider),
+                pallet_resource_market::CapacityCommitment::default(),
+                "the failed dispatch committed nothing to the real ledger"
+            );
+
             // The permissionless decision.
             let hash = [42_u8; 32];
             assert_ok!(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
@@ -1160,6 +1259,7 @@ mod tests {
 
             // Decision, lease, and reservation committed together.
             let lease_id = pallet_scheduling::ScheduledWorkloads::<Runtime>::get(hash)
+                .map(|w| w.lease_id)
                 .expect("schedule_workload must record its decision");
             let record = pallet_scheduling::ScheduledLeases::<Runtime>::get(lease_id)
                 .expect("the scheduling record must exist");
@@ -1184,11 +1284,11 @@ mod tests {
             assert_eq!(lease.consumer, caller);
             assert_eq!(lease.resource_hash, hash);
 
-            // The idempotent replay: a second caller, same workload hash,
-            // gets the same lease -- and the same provider for identical
-            // requirements (the pure-function claim, exercised).
+            // The idempotent replay: the SAME consumer retrying the same
+            // workload hash gets the same lease -- nothing reserved twice,
+            // no second decision (the relayer-lost-response contract).
             assert_ok!(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
-                RuntimeOrigin::signed(interface::AccountId::from([9_u8; 32])),
+                RuntimeOrigin::signed(caller.clone()),
                 hash,
                 pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
                 pallet_scheduling::BoundedRequirements {
@@ -1204,7 +1304,7 @@ mod tests {
                 100
             ));
             assert_eq!(
-                pallet_scheduling::ScheduledWorkloads::<Runtime>::get(hash),
+                pallet_scheduling::ScheduledWorkloads::<Runtime>::get(hash).map(|w| w.lease_id),
                 Some(lease_id),
                 "the replay resolves to the same lease"
             );
@@ -1217,7 +1317,80 @@ mod tests {
                 },
                 "the replay reserved nothing twice"
             );
+
+            // A DIFFERENT consumer resubmitting the hash is refused: the
+            // idempotency key names one workload commitment exactly once,
+            // and only its consumer may replay it.
+            assert_noop!(
+                pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                    RuntimeOrigin::signed(interface::AccountId::from([9_u8; 32])),
+                    hash,
+                    pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                    pallet_scheduling::BoundedRequirements {
+                        cpu_millicores: 1_000,
+                        ram_mb: 100,
+                        storage_gb: 10,
+                    },
+                    pallet_scheduling::BoundedConstraints {
+                        required_zone: BoundedVec::default(),
+                        min_reputation_bps: 0,
+                        requires_vm: false,
+                    },
+                    100
+                ),
+                pallet_scheduling::Error::<Runtime>::WorkloadIdTaken
+            );
+            assert_eq!(
+                pallet_resource_market::Committed::<Runtime>::get(&provider),
+                pallet_resource_market::CapacityCommitment {
+                    cpu: 1_000,
+                    ram: 100,
+                    storage: 10
+                },
+                "the refused replay committed nothing"
+            );
         });
+    }
+
+    /// ADR-038 §3's weight is DERIVED (O(N) in the candidate scan), not a
+    /// flat stub: schedule_workload carries the 4-reads-per-candidate term,
+    /// so it matches the derivation, dwarfs the flat () stub, and outweighs
+    /// the O(1) extrinsics. Guards the derivation against silently degrading
+    /// back to a stub (issue #253 still owns the measured benchmarking).
+    #[test]
+    fn scheduling_weight_is_derived_o_n_not_a_flat_stub() {
+        use frame_support::weights::constants::RocksDbWeight;
+        use pallet_scheduling::WeightInfo;
+        let n = u64::from(MaxSchedulableProviders::get());
+        let rocks = RocksDbWeight::get();
+        // The exact derived formula: base (8 reads, 8 writes) + 4 reads per
+        // scanned candidate. A reversion to a flat stub fails this.
+        assert_eq!(
+            SchedulingWeightInfo::schedule_workload(),
+            rocks.reads_writes(8 + 4 * n, 8)
+        );
+        let sched = SchedulingWeightInfo::schedule_workload();
+        // The O(N) scan term is present and dominates: the weight strictly
+        // exceeds the 4-reads-per-candidate term alone, and dwarfs the flat
+        // () stub's 10_000 ref_time.
+        assert!(
+            sched.ref_time() > rocks.reads(4 * n).ref_time(),
+            "the O(N) scan term must be present"
+        );
+        assert!(sched.ref_time() > 10_000, "not the flat () stub");
+        // The three O(1) extrinsics are flat, non-zero, and smaller than the
+        // O(N) scan.
+        for w in [
+            SchedulingWeightInfo::abandon_unstarted_lease(),
+            SchedulingWeightInfo::confirm_deployed(),
+            SchedulingWeightInfo::set_on_chain_scheduling(),
+        ] {
+            assert!(w.ref_time() > 0, "O(1) extrinsics must not be zero");
+            assert!(
+                sched.ref_time() > w.ref_time(),
+                "the O(N) scan outweighs the O(1) extrinsics"
+            );
+        }
     }
 
     #[test]

@@ -411,9 +411,19 @@ pub mod pallet {
         /// extrinsics (mirroring pallet-reputation's set_dimension_score
         /// internal-only shape): pallet-scheduling calls reserve_capacity
         /// inside schedule_workload's atomic dispatch, and
-        /// release_capacity inside abandon_unstarted_lease and pallet-lease's
-        /// Active -> Completed/Expired hook. No public surface can touch
-        /// the ledger directly.
+        /// release_capacity inside abandon_unstarted_lease (unstarted
+        /// leases only). No public surface can touch the ledger directly.
+        ///
+        /// KNOWN GAP, tracked in issue #252: ADR-038 §4 also marks a
+        /// release hook on pallet-lease's Active -> Completed/Expired
+        /// transitions as "(new, required)" -- that hook DOES NOT EXIST
+        /// yet. Until it lands, a lease that completes or expires on-chain
+        /// does NOT release its committed capacity: only
+        /// abandon_unstarted_lease (unstarted leases) and remove_offer (a
+        /// drastic reset that forfeits everything) free the ledger, so
+        /// providers drift toward permanent NoEligibleProvider. This is
+        /// one of the two prerequisites for flipping ADR-038 §8's flag
+        /// (see pallet-scheduling's OnChainSchedulingEnabled doc).
         ///
         /// Checked-add against the offer's declared totals, erroring (not
         /// saturating) on would-exceed: silently under-reserving capacity
@@ -462,6 +472,11 @@ pub mod pallet {
         /// ever drifts -- excess releases clamp at zero instead. Emits no
         /// event when there is nothing to release (a zero release is a
         /// no-op, not an audit entry).
+        ///
+        /// Today's only caller is abandon_unstarted_lease. ADR-038 §4's
+        /// Active -> Completed/Expired release hook on pallet-lease -- the
+        /// other caller this entry point exists for -- does not exist yet;
+        /// it is tracked in issue #252 (see reserve_capacity's doc).
         pub fn release_capacity(provider: &T::AccountId, amounts: &CapacityCommitment) {
             let current = Committed::<T>::get(provider);
             let released = CapacityCommitment {
