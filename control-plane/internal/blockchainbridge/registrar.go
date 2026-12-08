@@ -18,11 +18,14 @@ import (
 )
 
 const (
-	// supportedSpecVersion is 6, not 5, and supportedTransactionVersion is
-	// 3, not 2: issue #234 (PR #248, option A) changed pallet-escrow's
-	// metering call encoding, EscrowRecord's storage layout, and its
-	// signature-verification logic -- full rationale in the
-	// "spec_version 5 -> 6" paragraph below. Before that: ADR-032
+	// supportedSpecVersion is 7, not 6, and supportedTransactionVersion is
+	// 4, not 3: issue #255's branch A1 (issue #228 Phase A) added
+	// pallet-scheduling's confirm_deployed_by_provider extrinsic and the
+	// TerminalLeaseBlocks storage -- full rationale in the
+	// "spec_version 6 -> 7" paragraph below. Before that: issue #234
+	// (PR #248, option A) changed pallet-escrow's metering call encoding,
+	// EscrowRecord's storage layout, and its signature-verification logic
+	// ("spec_version 5 -> 6" paragraph). Before that: ADR-032
 	// appended ChargeTip as the tenth element of TxExtension
 	// (blockchain/runtime/src/lib.rs), which changes every
 	// extrinsic's SCALE-decoded `extra` shape -- exactly what
@@ -85,8 +88,24 @@ const (
 	// which is transaction_version's signal. The bump also sets the
 	// version boundary issue #249's storage_version + migration work
 	// hangs on.
-	supportedSpecVersion        = 6
-	supportedTransactionVersion = 3
+	//
+	// spec_version 6 -> 7, transaction_version 3 -> 4 (issue #255, branch
+	// A1, issue #228 Phase A): pallet-scheduling gains
+	// confirm_deployed_by_provider (ADR-044 §2's provider-signed
+	// deployment confirmation, call_index 4) and the TerminalLeaseBlocks
+	// storage (ADR-047 §4's terminal-block registration). #255's working
+	// rule bumps spec_version whenever calls or storage change, and moves
+	// transaction_version when the call encoding changes: the new
+	// extrinsic adds a call encoding to the chain's call space, and this
+	// gate's exact-match exists to refuse a runtime whose call vocabulary
+	// this bridge does not speak -- the constants must move in lockstep
+	// with blockchain/runtime/src/lib.rs (the drift tests catch a
+	// one-sided bump). runtimeExtrinsicVersion stays 4 -- the extrinsic
+	// ENVELOPE (TxExtension/ChargeTip, signer/era/signature layout) is
+	// unchanged. Stacked on #263: merge after it; the numbers renumber at
+	// integration if the merge order changes.
+	supportedSpecVersion        = 7
+	supportedTransactionVersion = 4
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0

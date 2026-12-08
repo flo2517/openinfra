@@ -78,18 +78,19 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 	defer f.mu.Unlock()
 	switch method {
 	case "state_getRuntimeVersion":
-		// specVersion 6, transactionVersion 3, not 5/2: issue #234 (PR
-		// #248, option A) bumped both for pallet-escrow's metering
-		// call-encoding + EscrowRecord storage-layout +
-		// signature-verification change (full rationale in
+		// specVersion 7, transactionVersion 4, not 6/3: issue #255's
+		// branch A1 (issue #228 Phase A) bumped both for
+		// pallet-scheduling's confirm_deployed_by_provider extrinsic +
+		// TerminalLeaseBlocks storage (full rationale in
 		// blockchainbridge/registrar.go's supportedSpecVersion comment).
 		// blockchainbridge's supportedSpecVersion/supportedTransactionVersion
 		// guards were updated in the same change, and this fake chain's
 		// values need to stay in sync with those guards for the fake to
 		// model a real, accepted chain response rather than a rejected
 		// one -- exactly the same reasoning that already applied to the
-		// specVersion-3-not-2 fix for #37 and the 5/2 sync for #218.
-		return map[string]any{"specVersion": 6, "transactionVersion": 3}, nil
+		// specVersion-3-not-2 fix for #37, the 5/2 sync for #218, and
+		// the 6/3 sync for #248.
+		return map[string]any{"specVersion": 7, "transactionVersion": 4}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":

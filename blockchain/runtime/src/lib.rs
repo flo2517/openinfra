@@ -55,7 +55,17 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // old runtime decodes with the old field layout (and vice versa).
     // This bump is also the version boundary issue #249's storage_version
     // + migration work hangs on.
-    spec_version: 6,
+    //
+    // Issue #255 (branch A1, issue #228 Phase A): bumped 6 -> 7.
+    // pallet-scheduling gains confirm_deployed_by_provider (ADR-044 §2's
+    // provider-signed deployment confirmation, call_index 4) and the
+    // TerminalLeaseBlocks storage (ADR-047 §4's terminal-block
+    // registration): #255's working rule bumps spec_version whenever
+    // calls or storage change. No OnRuntimeUpgrade migration needed --
+    // the new map starts empty and no existing record changes shape.
+    // Stacked on #263 (spec 6 / transaction 3): the numbers renumber at
+    // integration if the merge order changes.
+    spec_version: 7,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -75,7 +85,21 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // dispatch logic. The extrinsic ENVELOPE (TxExtension with ChargeTip,
     // signer/era/signature layout) is unchanged; the bridge's
     // runtimeExtrinsicVersion stays 4.
-    transaction_version: 3,
+    //
+    // Issue #255 (branch A1, issue #228 Phase A): bumped 3 -> 4. The new
+    // extrinsic adds a call encoding to the chain's call space
+    // (confirm_deployed_by_provider, call_index 4) -- #255's working rule
+    // moves transaction_version when the call encoding changes, and the
+    // registrar's exact-match version gate exists precisely to refuse a
+    // runtime whose call vocabulary the bridge does not speak, so the
+    // constant and registrar.go's supportedTransactionVersion must move
+    // in lockstep (the drift tests catch a one-sided bump). The narrower
+    // reading in #218's note above -- new calls extend the call space
+    // without moving this number -- predates #255's rule; under that
+    // rule the call-space change bumps both numbers. The extrinsic
+    // ENVELOPE (TxExtension/ChargeTip, signer/era/signature layout) is
+    // unchanged, so runtimeExtrinsicVersion stays 4.
+    transaction_version: 4,
     system_version: 1,
 };
 
