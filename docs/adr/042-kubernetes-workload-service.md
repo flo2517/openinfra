@@ -8,6 +8,14 @@ this ADR itself; issue #27's implementation work is unblocked by this acceptance
 it. This is the **last ticket of milestone v2.0 (OpenStack Compatibility)**: with this ADR
 accepted, every issue #22-#27 has its architecture decision settled.
 
+**Document history — owner ruling (2026-12-08).** Before acceptance, the repository owner ruled on
+this draft's direction: *« je veux que ce soit décentralisé »*. That ruling resolved this
+document's original Open question 1 (the tenant kube-apiserver access path) into a binding
+architectural constraint — **no Control-Plane-fronted tenant access path, ever**; any future
+access path must be peer-direct or via Stage 2's decentralized gateway nodes (§7's Owner-ruling
+note; Out of scope; Open question 1, marked resolved). No other content of this draft was changed
+by the ruling.
+
 **Numbering note**, following the identical precedent ADR-036/037/038/039 each established for
 themselves. `042` is the working number at the time this draft was written: `040` and `041` are
 being drafted concurrently by other agents on separate branches (this document does not touch,
@@ -281,11 +289,15 @@ approximation: the approximation is stated in the API's own semantics, never sil
 the real thing.
 
 **Cluster side — the cluster's own native Kubernetes API** (kube-apiserver) is **not**
-reimplemented, proxied, or terminated by the platform in this slice. It runs inside the tenant's
+reimplemented, proxied, or terminated by the platform — in this slice, and, per the owner ruling
+recorded in §7, **never on the tenant's packet path at any stage**. It runs inside the tenant's
 own cluster (on the control-plane node VM, §9) and is the tenant's own Kubernetes, reached via the
 kubeconfig. The platform's only jobs are the cluster's lifecycle, isolation, and reconciliation.
-Nova is deliberately **not** the cluster surface: Nova is compute; a cluster is a composite
-service, which is exactly Magnum's role in real OpenStack.
+Any future tenant access path must therefore be designed peer-direct (a bastion workload over
+peer-to-peer overlay connectivity) or via Stage 2's decentralized gateway nodes — the Control
+Plane never terminates or forwards tenant API traffic (§7's Owner-ruling note). Nova is
+deliberately **not** the cluster surface: Nova is compute; a cluster is a composite service,
+which is exactly Magnum's role in real OpenStack.
 
 **Cluster topology (first slice):** **1 control-plane node VM** (kube-apiserver, kube-scheduler,
 kube-controller-manager, etcd) + **0..N worker node VMs** (kubelet + containerd), N bounded by a
@@ -408,10 +420,31 @@ is about the property (bounded, least-privilege execution), not the mechanism:
   are v4.0), and the overlay's per-peer `/32` model gives an in-cluster L2 LB (MetalLB-style ARP)
   nothing to work with; NodePort exists in Kubernetes but is reachable only from within the
   overlay. **Tenant interactive access to the kube-apiserver does not exist in this slice** — the
-  service's defining limitation, Open question 1. Conformance testing does **not** depend on it
-  (§Tests required: the conformance harness runs as an in-cluster pod), so #27's test criterion is
-  satisfiable without the access path — stated honestly, because a lifecycle-managed cluster a
+  service's defining limitation, and now governed by a binding architectural constraint rather
+  than an open choice (§7's Owner-ruling note below). Conformance testing does **not** depend on
+  it (§Tests required: the conformance harness runs as an in-cluster pod), so #27's test criterion
+  is satisfiable without the access path — stated honestly, because a lifecycle-managed cluster a
   tenant cannot yet `kubectl` into is a real limitation, not a footnote.
+
+**Owner ruling — the tenant kube-apiserver access path (2026-12-08, binding).** The repository
+owner ruled on this draft's direction: *« je veux que ce soit décentralisé »*. Translated into an
+architectural constraint on this service: **the Control Plane must never appear on the tenant's
+kube-apiserver packet path.** The previously-considered candidate that would have done so — the
+Control-Plane-fronted reverse proxy floated by ADR-031 §5's own Stage-0 floating-IP sketch — is
+**formally excluded for this service, not merely deferred**: a CP-terminated proxy puts a central
+authority on the tenant's data path (visibility into, and a kill-switch over, every tenant
+Kubernetes-API call), contrary to this repository's vision (`AGENTS.md`: a decentralized provider
+cloud) and to ADR-012 §5's Stage-2 direction, whose stated purpose is to *"remove the Control
+Plane from the packet path"* (`ROADMAP.md` v4.0). This ADR does not amend ADR-031's text; it
+simply forecloses that candidate for the Kubernetes surface. Every future access-path slice for
+this service must therefore be designed **peer-direct** — a tenant bastion workload reaching the
+cluster's control-plane node over peer-to-peer overlay connectivity (Control-Plane-mediated
+*issuance* of overlay configuration is acceptable; Control-Plane *presence in the packet path* is
+not) — **or** via Stage 2's decentralized gateway nodes (v4.0, ADR-020's gate). What remains
+genuinely open is bounded implementation work — *which* decentralized candidate ships first, and
+when (Open question 1, resolved as to direction) — not the architectural direction itself. Until
+one ships, this service's first slice remains lifecycle-only; that limitation is accepted as the
+cost of the decentralization constraint, not worked around.
 
 ### 8. Storage: no CSI in this slice — node-local storage only
 
@@ -538,7 +571,19 @@ Threat model, ADR-039 Threat model), not gestured at:
   it is bounded by the same fencing/idempotence/recovery discipline the orchestrator already uses
   (§9) and by never asserting state beyond authoritative confirmation (§4). A compromised Control
   Plane can already affect every workload; this service adds no new privilege to it beyond
-  cluster lifecycle — and no chain authority (§9).
+  cluster lifecycle — and no chain authority (§9), and, per the owner ruling (§7), no position on
+  any tenant data path.
+- **Centralized tenant access path — excluded by owner ruling, closed by architecture rather than
+  mitigated.** A Control-Plane-fronted reverse proxy to a cluster's kube-apiserver would put the
+  Control Plane on the tenant's Kubernetes-API *packet* path — a new central authority on the data
+  path, exactly what ADR-012 §5's proviso and Stage 2's direction forbid. The owner has ruled it
+  out (§7), so the risk is architecturally foreclosed for this service, not managed. The residual
+  is forward-looking: any future access-path slice must re-prove the constraint (Tests required,
+  item 11). The remaining decentralized candidates localize risk differently — a tenant bastion
+  workload makes the exposure the tenant's own component inside the tenant's own overlay
+  reachability (the tenant opts into it); Stage-2 gateway nodes distribute it across
+  independently-operated gateways per ADR-012's own stage design. Both are the trade the ruling
+  accepts; neither is designed here.
 - **Resource exhaustion via clusters.** Bounded at three independent levels: `max_k8s_clusters`
   per project (quota), `max_nodes_per_cluster` per cluster (hard platform bound regardless of
   quota), and `max_vm_workloads` per provider host (already default 0, ADR-033 §6) — a tenant
@@ -595,6 +640,14 @@ Threat model, ADR-039 Threat model), not gestured at:
 10. **Node-to-node overlay reachability** (§7's named implementation-time verification): pod
     traffic across nodes on **different** providers flows over the per-node overlay peers once the
     VM-Backend prerequisite ships — tested, not assumed.
+11. **No Control Plane on the tenant API packet path (owner ruling, §7) — forward-looking,
+    required of whichever decentralized access-path slice ships it.** With the path live
+    (bastion-over-overlay or Stage-2 gateway), a packet capture/traceroute from the tenant's
+    client to the cluster's kube-apiserver shows no Control-Plane hop in the forwarding path, and
+    an architecture-level check asserts no Control-Plane process terminates or forwards tenant
+    Kubernetes-API traffic. Control-Plane-mediated *issuance* of overlay configuration remains
+    acceptable and is explicitly not what this test forbids — it asserts the data path. A future
+    slice that fails this test fails the owner ruling and must not ship.
 
 ## Out of scope
 
@@ -604,8 +657,14 @@ Threat model, ADR-039 Threat model), not gestured at:
   *"alternative runtimes are deferred"* clause (§1, §3). This ADR's lift is the hosted-service
   scope and nothing else.
 - **Tenant interactive access to the kube-apiserver** — floating IPs, ingress, gateway nodes,
-  bastion patterns: the service's defining first-slice limitation (§7, Open question 1). ADR-031
-  §5 defers floating IPs; ADR-012 Stage 2 gateway nodes are v4.0. No candidate is designed here.
+  bastion patterns: the service's defining first-slice limitation (§7). ADR-031 §5 defers
+  floating IPs; ADR-012 Stage 2 gateway nodes are v4.0. No candidate is designed here; the
+  direction is fixed by owner ruling (§7), only the which/when remains open.
+- **A Control-Plane-fronted reverse proxy to the kube-apiserver — excluded by owner ruling
+  (2026-12-08), not merely deferred** (§7's Owner-ruling note): it may never be built under any
+  slice of this service, at any stage. This forecloses ADR-031 §5's Stage-0 floating-IP sketch
+  *for the Kubernetes surface* without amending ADR-031's text; future access paths must be
+  peer-direct or Stage-2 gateway.
 - **LoadBalancer service type and in-cluster L2 load balancing** (§7 — no floating IPs; the
   per-peer `/32` overlay model gives ARP-based LBs nothing to work with). NodePort only, and only
   reachable from within the overlay.
@@ -664,21 +723,28 @@ Threat model, ADR-039 Threat model), not gestured at:
 - **A hard sequencing prerequisite is named, not built**: the VM-specific Control-Plane-side
   WireGuard `Backend` (the unfinished half `vm/tap.rs`'s own doc comment names) must ship before
   cluster node networking functions (§7, Open question 7).
+- **The tenant access path is architecturally constrained, not open (§7's owner ruling,
+  2026-12-08):** no Control-Plane-fronted proxy, ever, for this service; whichever decentralized
+  candidate ships (bastion-over-overlay or Stage-2 gateway) inherits the no-CP-on-packet-path
+  constraint and the forward-looking test (Tests required, item 11).
 - **Milestone v2.0 is architecturally complete on acceptance**: #22-#27 all have settled, accepted
   decisions. No `ROADMAP.md` text change is proposed by this ADR (same posture ADR-031 took).
 
 ## Open questions for the accepting reviewer
 
-- **1. Is a lifecycle-only first slice — no interactive tenant path to the kube-apiserver —
-  acceptable, or should a Stage-0 access mechanism be pulled forward?** The candidates each carry
-  a real trust-boundary cost this ADR declined to absorb silently: a Control-Plane-fronted reverse
-  proxy per cluster (ADR-031 §5's own Stage-0 floating-IP sketch) puts the Control Plane on the
-  tenant's Kubernetes-API packet path; a tenant bastion workload plus a new pairwise-overlay
-  configuration mechanism creates a new Control-Plane-mediated pairwise-ACL surface; waiting for
-  Stage 2's gateway nodes (v4.0) leaves the service unusable interactively for a long horizon.
-  This ADR judged deferral correct — conformance testing works without it, and each candidate is
-  exactly the class of decision this repository has consistently given its own ADR — but this is
-  the service's defining limitation and the reviewer may weigh it differently.
+- **1. RESOLVED (owner ruling, 2026-12-08) — the tenant kube-apiserver access path.** Originally
+  framed as *"is a lifecycle-only first slice acceptable, or should a Stage-0 access mechanism be
+  pulled forward?"*, with the candidates weighed as: a Control-Plane-fronted reverse proxy (ADR-031
+  §5's Stage-0 floating-IP sketch) putting the CP on the tenant's Kubernetes-API packet path; a
+  tenant bastion workload plus a new pairwise-overlay configuration mechanism; or waiting for
+  Stage 2's gateway nodes. The owner ruled *« je veux que ce soit décentralisé »*: the service
+  must not introduce a centralized tenant access path. The Control-Plane-fronted reverse-proxy
+  candidate is **formally excluded** — a CP on the tenant's data path is a central authority there,
+  contrary to the repo's vision and ADR-012 §5's Stage-2 direction (§7's Owner-ruling note). Both
+  remaining candidates are decentralized and stay on the table: a tenant bastion workload over
+  peer-to-peer overlay configuration (available now), or Stage 2's decentralized gateway nodes
+  (v4.0, ADR-020). What remains for the reviewer and implementation is the bounded question —
+  *which* candidate, and when — not the architectural direction.
 - **2. Single control-plane node vs 3-node HA etcd quorum in the first slice?** This ADR chose
   1 (smallest coherent change; HA is a real cost multiplier — 3 control-plane VMs per cluster).
   The consequences are named, not hidden: master loss = cluster unavailable until recreated; the
@@ -762,6 +828,14 @@ highest merged number) plus `gh pr list` and `git ls-remote --heads origin` (con
 or remote branch claims `040`/`041`/`042` at time of writing — `040`/`041` are being drafted
 concurrently by other agents per this task's briefing; `042` is this document's working number per
 ADR-012 §6's next-integer policy, final number assigned at acceptance).
+
+**Post-draft amendment (2026-12-08, owner ruling).** After the draft above was verified and
+committed, the repository owner ruled on the service's direction (*« je veux que ce soit
+décentralisé »*), resolving this document's original Open question 1 into a binding architectural
+constraint. The amendment touches §4 (cluster-side API surface), §7 (new Owner-ruling note),
+Threat model (new bullet + one clause), Tests required (new item 11), Out of scope (new exclusion
+bullet), Consequences (new bullet), Open questions (Q1 marked RESOLVED), and the Status section's
+document history — no other content was changed, and no other file was touched.
 
 Refs #27 (milestone v2.0 — OpenStack Compatibility, last ticket). Related: ADR-006 (Docker as the
 MVP runtime — the prohibition this ADR lifts additively for the hosted-service scope only, §3);
