@@ -94,3 +94,78 @@ func TestInterceptorRejectsMissingPeerCertificate(t *testing.T) {
 		t.Fatal("a connection with no peer certificate at all must be rejected, even for CompleteJoin")
 	}
 }
+
+// fakeServerStream is the minimal grpc.ServerStream a stream-interceptor
+// test needs: the interceptors under test only ever read Context(), and
+// the handler under test is a stub that records it was reached.
+type fakeServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (f *fakeServerStream) Context() context.Context { return f.ctx }
+
+func streamHandlerReached(_ interface{}, _ grpc.ServerStream) error { return nil }
+
+func TestStreamInterceptorAllowsChainVerifiedCertificate(t *testing.T) {
+	fixture := newTestCA(t)
+	cert := issueLeaf(t, fixture.ca, "provider-a", time.Now(), DefaultLeafTTL)
+	ctx := peerContext(cert)
+	interceptor := StreamServerInterceptor(fixture.ca, alwaysNotRevoked{})
+	stream := &fakeServerStream{ctx: ctx}
+
+	err := interceptor(nil, stream, &grpc.StreamServerInfo{FullMethod: "/openinfra.controlplane.v1.ControlPlaneService/SubscribeEvents"}, streamHandlerReached)
+	if err != nil {
+		t.Fatalf("a CA-chained certificate must be allowed to open a stream: %v", err)
+	}
+}
+
+func TestStreamInterceptorRejectsRevokedProviderAtStreamEstablishment(t *testing.T) {
+	fixture := newTestCA(t)
+	cert := issueLeaf(t, fixture.ca, "provider-revoked", time.Now(), DefaultLeafTTL)
+	ctx := peerContext(cert)
+	interceptor := StreamServerInterceptor(fixture.ca, fixedRevocation{"provider-revoked": true})
+	stream := &fakeServerStream{ctx: ctx}
+
+	err := interceptor(nil, stream, &grpc.StreamServerInfo{FullMethod: "/openinfra.controlplane.v1.ControlPlaneService/SubscribeEvents"}, streamHandlerReached)
+	if code := status.Code(err); code != codes.PermissionDenied {
+		t.Fatalf("a revoked provider's stream must be rejected with PermissionDenied at establishment, got %v (%v)", code, err)
+	}
+}
+
+func TestStreamInterceptorRejectsBootstrapCertificateForNonJoinMethods(t *testing.T) {
+	fixture := newTestCA(t)
+	cert := selfSignedCert(t)
+	ctx := peerContext(cert)
+	interceptor := StreamServerInterceptor(fixture.ca, alwaysNotRevoked{})
+	stream := &fakeServerStream{ctx: ctx}
+
+	err := interceptor(nil, stream, &grpc.StreamServerInfo{FullMethod: "/openinfra.controlplane.v1.ControlPlaneService/SubscribeEvents"}, streamHandlerReached)
+	if code := status.Code(err); code != codes.Unauthenticated {
+		t.Fatalf("a bootstrap certificate must not open a non-join stream, got %v (%v)", code, err)
+	}
+}
+
+func TestStreamInterceptorRevocationErrorFailsClosed(t *testing.T) {
+	fixture := newTestCA(t)
+	cert := issueLeaf(t, fixture.ca, "provider-a", time.Now(), DefaultLeafTTL)
+	ctx := peerContext(cert)
+	interceptor := StreamServerInterceptor(fixture.ca, erroringRevocation{})
+	stream := &fakeServerStream{ctx: ctx}
+
+	err := interceptor(nil, stream, &grpc.StreamServerInfo{FullMethod: "/openinfra.controlplane.v1.ControlPlaneService/SubscribeEvents"}, streamHandlerReached)
+	if err == nil {
+		t.Fatal("a revocation-store error on the stream interceptor must fail closed, not silently allow the stream")
+	}
+}
+
+func TestStreamInterceptorRejectsMissingPeerCertificate(t *testing.T) {
+	fixture := newTestCA(t)
+	interceptor := StreamServerInterceptor(fixture.ca, alwaysNotRevoked{})
+	stream := &fakeServerStream{ctx: context.Background()}
+
+	err := interceptor(nil, stream, &grpc.StreamServerInfo{FullMethod: "/openinfra.controlplane.v1.ControlPlaneService/SubscribeEvents"}, streamHandlerReached)
+	if err == nil {
+		t.Fatal("a stream on a connection with no peer certificate must be rejected")
+	}
+}
