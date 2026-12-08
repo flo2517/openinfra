@@ -11,6 +11,7 @@ pub trait WeightInfo {
     fn abandon_unstarted_lease() -> Weight;
     fn confirm_deployed() -> Weight;
     fn set_on_chain_scheduling() -> Weight;
+    fn confirm_deployed_by_provider() -> Weight;
 }
 
 // Flat stubs -- the workspace's existing pattern (pallet-lease and
@@ -36,6 +37,9 @@ impl WeightInfo for () {
         Weight::from_parts(10_000, 0)
     }
     fn set_on_chain_scheduling() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+    fn confirm_deployed_by_provider() -> Weight {
         Weight::from_parts(10_000, 0)
     }
 }
@@ -464,6 +468,12 @@ pub mod pallet {
     /// RUNNING (AGENTS.md). A false report is publicly falsifiable on-chain
     /// state -- the same trust class as pallet-lease's root-wrapped
     /// transitions, not a new one. Judgment call, named in the PR.
+    ///
+    /// Since ADR-044 §2 (issue #228 Phase A) the marker has TWO writers:
+    /// confirm_deployed (the trusted relayer, kept for one release) and
+    /// confirm_deployed_by_provider (the scheduled provider itself). Both
+    /// write this same marker and emit the same DeployConfirmed event, so
+    /// every existing reader keeps working unchanged.
     #[pallet::storage]
     #[pallet::getter(fn deploy_confirmation)]
     pub type DeployConfirmations<T: Config> =
@@ -551,6 +561,10 @@ pub mod pallet {
         /// floor no vector can ever reach would be a silently-empty
         /// candidate set, so it is rejected as caller error.
         InvalidMinReputationBps,
+        /// The signer of confirm_deployed_by_provider is not the provider
+        /// named in the lease's scheduling record (ADR-044 §2): only the
+        /// scheduled provider itself may report its own deployment.
+        NotTheScheduledProvider,
     }
 
     #[pallet::call]
@@ -754,6 +768,9 @@ pub mod pallet {
         /// origin reports the Agent-confirmed deployment (see
         /// DeployConfirmations' doc comment for why this is a root-gated
         /// report rather than something the chain can observe by itself).
+        /// ADR-044 §2 supersedes it with confirm_deployed_by_provider for
+        /// the Phase A path; it is kept unchanged for one release, per the
+        /// ADR's rollout plan.
         ///
         /// Idempotent: re-confirming an already-confirmed lease is an Ok
         /// no-op -- no second event, no state change, the marker keeps the
@@ -790,6 +807,47 @@ pub mod pallet {
             T::SchedulingModeOrigin::ensure_origin(origin)?;
             OnChainSchedulingEnabled::<T>::set(enabled);
             Self::deposit_event(Event::OnChainSchedulingToggled { enabled });
+            Ok(())
+        }
+
+        /// ADR-044 §2's provider-signed deployment confirmation (issue
+        /// #228 Phase A): the Provider Agent reports its OWN deployment
+        /// once it is locally RUNNING, instead of the Control Plane's
+        /// relayer reporting it. Requires the signer to be the lease's
+        /// scheduled provider -- nobody may confirm on another
+        /// provider's behalf. Writes the SAME DeployConfirmations marker
+        /// and emits the SAME DeployConfirmed event as the root-gated
+        /// confirm_deployed, so every existing reader (the abandon
+        /// precondition above, indexers, the orchestrator) keeps working
+        /// unchanged.
+        ///
+        /// Idempotent (ADR-044 §6): a second call for an already-confirmed
+        /// lease is an Ok no-op -- no state change, no second event -- so
+        /// the Agent retrying after a lost response never double-reports.
+        ///
+        /// The Agent's write set is bounded by the leases it holds (at most
+        /// one marker per lease), so the Agent is not a spam vector; who
+        /// pays for these extrinsics is issue #230's decision (ADR-044
+        /// §7), out of scope here.
+        #[pallet::call_index(4)]
+        #[pallet::weight(T::WeightInfo::confirm_deployed_by_provider())]
+        pub fn confirm_deployed_by_provider(origin: OriginFor<T>, lease_id: u64) -> DispatchResult {
+            let caller = ensure_signed(origin)?;
+            let record = ScheduledLeases::<T>::get(lease_id).ok_or(Error::<T>::UnknownLease)?;
+            ensure!(
+                caller == record.provider,
+                Error::<T>::NotTheScheduledProvider
+            );
+            // Idempotent no-op: a replay of an already-confirmed lease
+            // returns Ok with no second event and no state change -- the
+            // same convention schedule_workload uses for replays. The
+            // marker keeps the FIRST confirmation's block.
+            if DeployConfirmations::<T>::get(lease_id) != BlockNumberFor::<T>::zero() {
+                return Ok(());
+            }
+            let at = frame_system::Pallet::<T>::block_number();
+            DeployConfirmations::<T>::insert(lease_id, at);
+            Self::deposit_event(Event::DeployConfirmed { lease_id, at });
             Ok(())
         }
     }
