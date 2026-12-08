@@ -2,9 +2,12 @@
 
 ## Status
 
-Proposed — held for the repository owner's explicit acceptance, per the convention established by
-ADR-016/018/025/026/027/028/029/030/031/033/034/035/038/039/043/044/045/046. Nothing here is
-implemented by this document; issue #231 carries the implementation once accepted.
+Accepted (by the repository owner, explicitly, in-session on 2026-12-08 — *« OK for ADR-047 »* —
+after reviewing a full summary of this ADR's decisions and their reasoning). The Decision is accepted
+as written, which settles all three Open questions in its direction: one round of grace for evidence
+(§1); `parent_hash` seeding first, with VRF or commit-reveal as the named follow-up (§2); no Reward
+Points for leases not scheduled on-chain (§4). Nothing here is implemented by this document; issue
+#231 carries the implementation, and #240 carries §1 ahead of the rest.
 
 This is the ADR that ADR-043 §5 names as the Stage 1 gate **"Validator-driven challenges and derived
 rewards"** (kill-test row K6). ADR-043 preferred settling it as an amendment to ADR-041; ADR-041 is
