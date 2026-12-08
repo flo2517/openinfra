@@ -5,6 +5,11 @@
 Accepted (by the repository owner, explicitly, relayed in-session — after reviewing a full summary
 of this ADR's decisions and their reasoning, then confirming to proceed with implementation).
 
+*Partly superseded by ADR-046 (accepted): §1's feeless mechanism is replaced by
+`pallet-transaction-payment`'s `ChargeTransactionPayment` at the same tuple position. §2's tip-based
+priority and §3's wire format (one trailing `Compact<u64>` tip) are kept unchanged, and §4's Go-side
+tip-bump policy keeps working.*
+
 Originally written by Claude Code, autonomously, in response to issue #156, and held as Proposed
 per the convention established by ADR-016/018/025/026/027/028/029/030. Nothing here is implemented
 yet by this ADR itself; issue #156 is unblocked by this acceptance and now carries the
