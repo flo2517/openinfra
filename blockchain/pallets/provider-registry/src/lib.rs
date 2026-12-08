@@ -42,6 +42,11 @@ use frame_support::{
     weights::Weight,
 };
 use frame_system::pallet_prelude::*;
+// ADR-038 §3: the mirror-maintenance seam this pallet notifies on every
+// ProviderStatus change that can toggle Active. pallet-scheduling defines
+// the trait and holds no dependency back on this pallet, so the direction
+// is acyclic.
+use pallet_scheduling::SchedulableMirror;
 
 /// Narrow interface used by pallets that only need to inspect provider status.
 pub trait ProviderInspector<AccountId> {
@@ -157,6 +162,13 @@ pub mod pallet {
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
         type RegistrationOrigin: EnsureOrigin<Self::RuntimeOrigin>;
         type StatusOrigin: EnsureOrigin<Self::RuntimeOrigin>;
+        /// ADR-038 §3's mirror-maintenance seam: every ProviderStatus
+        /// change that can toggle Active (set_status, slash_bond's
+        /// forced suspension) notifies pallet-scheduling to recompute the
+        /// provider's membership in its bounded SchedulableProviders set.
+        /// The `()` default keeps mocks and non-scheduling runtimes working
+        /// unchanged.
+        type SchedulableMirror: SchedulableMirror<Self::AccountId>;
         /// Bonds a provider's stake (ADR-036 §1). Reuses the same
         /// `pallet_balances` instance already backing Network Validator
         /// stake and escrow `payer` reservations -- no new asset pallet.
@@ -363,6 +375,13 @@ pub mod pallet {
                 record.status = status;
                 Ok(())
             })?;
+            // ADR-038 §3: the status just written is an eligibility fact
+            // change -- notify the scheduling mirror (idempotent recompute
+            // of membership). A loud failure here (mirror at its bound,
+            // only reachable on a join) reverts the whole transition:
+            // committing an Active status nobody can schedule is the
+            // silent inconsistency this design refuses.
+            T::SchedulableMirror::on_eligibility_changed(&provider)?;
             Self::deposit_event(Event::StatusChanged { provider, status });
             Ok(())
         }
@@ -596,6 +615,17 @@ pub mod pallet {
                         provider: provider.clone(),
                         status: ProviderStatus::Suspended,
                     });
+                    // ADR-038 §3: the forced Active -> Suspended is an
+                    // eligibility change; the mirror recomputes membership.
+                    // slash_bond's signature is (BalanceOf, bool), not a
+                    // Result, and the mirror's LEAVE path is infallible by
+                    // construction (only its join path can fail, at the
+                    // bound) -- a suspension can never produce an error
+                    // here, so there is nothing to propagate. Documented
+                    // rather than silently swallowed: if the join/leave
+                    // shapes ever diverge, this call site is the one to
+                    // revisit.
+                    let _ = T::SchedulableMirror::on_eligibility_changed(provider);
                 }
             }
             (slashed, force_suspended)

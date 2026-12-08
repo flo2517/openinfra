@@ -113,18 +113,24 @@ pub mod pallet {
         LeaseNotYetExpired,
     }
 
-    #[pallet::call]
     impl<T: Config> Pallet<T> {
-        #[pallet::call_index(0)]
-        #[pallet::weight(T::WeightInfo::create_lease())]
-        pub fn create_lease(
-            origin: OriginFor<T>,
+        /// ADR-038 §2's internal-only lease-creation entry point: the same
+        /// logic `create_lease`'s extrinsic runs, reachable by other
+        /// pallets (pallet-scheduling's schedule_workload calls it inside
+        /// its own atomic dispatch) WITHOUT going through the public
+        /// extrinsic -- mirroring pallet-reputation::set_dimension_score's
+        /// internal-only shape, so pallet-lease remains the only writer of
+        /// `Leases` regardless of what triggers a new one. The extrinsic
+        /// below is a thin ensure_signed wrapper over this; its signature,
+        /// storage, and transition table are unchanged (ADR-038 §2's
+        /// "pallet-lease is not extended" constraint).
+        pub fn create_lease_internal(
+            consumer: T::AccountId,
             lease_id: LeaseId,
             provider: T::AccountId,
             resource_hash: [u8; 32],
             duration: BlockNumberFor<T>,
         ) -> DispatchResult {
-            let consumer = ensure_signed(origin)?;
             ensure!(
                 !Leases::<T>::contains_key(lease_id),
                 Error::<T>::LeaseAlreadyExists
@@ -159,6 +165,22 @@ pub mod pallet {
                 end,
             });
             Ok(())
+        }
+    }
+
+    #[pallet::call]
+    impl<T: Config> Pallet<T> {
+        #[pallet::call_index(0)]
+        #[pallet::weight(T::WeightInfo::create_lease())]
+        pub fn create_lease(
+            origin: OriginFor<T>,
+            lease_id: LeaseId,
+            provider: T::AccountId,
+            resource_hash: [u8; 32],
+            duration: BlockNumberFor<T>,
+        ) -> DispatchResult {
+            let consumer = ensure_signed(origin)?;
+            Self::create_lease_internal(consumer, lease_id, provider, resource_hash, duration)
         }
 
         #[pallet::call_index(1)]

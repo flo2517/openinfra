@@ -10,6 +10,7 @@ members = [
     "pallets/reputation",
     "pallets/resource-market",
     "pallets/rewards",
+    "pallets/scheduling",
     "runtime",
 ]
 resolver = "2"

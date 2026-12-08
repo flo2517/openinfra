@@ -9,6 +9,10 @@ codec = { package = "parity-scale-codec", version = "3.7.5", default-features = 
 frame-support = { version = "48.0.0", default-features = false }
 frame-system = { version = "48.0.0", default-features = false }
 pallet-provider-registry = { path = "../provider-registry", default-features = false }
+# ADR-038 §3: the SchedulableMirror seam this pallet notifies on every
+# offer announce/remove. pallet-scheduling defines the trait and holds no
+# dependency back on this pallet, so the direction is acyclic.
+pallet-scheduling = { path = "../scheduling", default-features = false }
 scale-info = { version = "2.11.6", default-features = false, features = ["derive"] }
 
 [dev-dependencies]
@@ -27,5 +31,6 @@ std = [
     "frame-support/std",
     "frame-system/std",
     "pallet-provider-registry/std",
+    "pallet-scheduling/std",
     "scale-info/std",
 ]

@@ -29,6 +29,7 @@ impl pallet_balances::Config for Test {
 impl pallet_provider_registry::Config for Test {
     type RegistrationOrigin = frame_system::EnsureRoot<u64>;
     type StatusOrigin = frame_system::EnsureRoot<u64>;
+    type SchedulableMirror = ();
     type Currency = Balances;
     // This pallet's own tests are not about ADR-036 bonding: no bond is
     // required to reach Active here (MinStake = 0), and the reserve-
@@ -49,6 +50,7 @@ frame_support::parameter_types! { pub const MaxZoneLen: u32 = 64; }
 impl crate::Config for Test {
     type ProviderRegistry = ProviderRegistry;
     type AnnounceOrigin = frame_system::EnsureRoot<u64>;
+    type SchedulableMirror = ();
     type MaxCapabilitiesLen = MaxCapabilitiesLen;
     type MaxZoneLen = MaxZoneLen;
     type WeightInfo = ();
