@@ -8644,6 +8644,7 @@ dependencies = [
  "pallet-provider-slashing",
  "pallet-reputation",
  "pallet-resource-market",
+ "pallet-scheduling",
  "parity-scale-codec",
  "polkadot-sdk",
  "scale-info",
@@ -10247,6 +10248,7 @@ dependencies = [
  "frame-support",
  "frame-system",
  "pallet-balances",
+ "pallet-scheduling",
  "parity-scale-codec",
  "scale-info",
  "sp-io",
@@ -10380,6 +10382,7 @@ dependencies = [
  "frame-system",
  "pallet-balances",
  "pallet-provider-registry",
+ "pallet-scheduling",
  "parity-scale-codec",
  "scale-info",
  "sp-io",
@@ -10559,6 +10562,19 @@ dependencies = [
  "sp-io",
  "sp-runtime",
  "sp-weights",
+]
+
+[[package]]
+name = "pallet-scheduling"
+version = "0.1.0"
+dependencies = [
+ "frame-support",
+ "frame-system",
+ "pallet-balances",
+ "parity-scale-codec",
+ "scale-info",
+ "sp-io",
+ "sp-runtime",
 ]
 
 [[package]]
