@@ -39,6 +39,12 @@ struct FakeState {
     committed: std::collections::HashMap<u64, (u32, u64, u64)>,
     reputation: std::collections::HashMap<u64, [u32; 5]>,
     leases: std::collections::HashMap<u64, (u64, u64, [u8; 32])>,
+    /// OQ6's gate input: the lease states the fake reports through the
+    /// seam. create_lease inserts Created, mirroring the real
+    /// pallet-lease (which creates every lease in Created); tests move
+    /// states along pallet-lease's transition table to exercise the
+    /// gate.
+    lease_states: std::collections::HashMap<u64, pallet_openinfra_lease::LeaseState>,
 }
 
 thread_local! {
@@ -160,11 +166,17 @@ impl LeaseCreator<u64, u64> for FakeLease {
             );
             st.leases
                 .insert(lease_id, (consumer, provider, resource_hash));
+            // The real pallet-lease creates every lease in Created.
+            st.lease_states
+                .insert(lease_id, pallet_openinfra_lease::LeaseState::Created);
             Ok(())
         })
     }
     fn lease_exists(lease_id: u64) -> bool {
         STATE.with(|s| s.borrow().leases.contains_key(&lease_id))
+    }
+    fn lease_state(lease_id: u64) -> Option<pallet_openinfra_lease::LeaseState> {
+        STATE.with(|s| s.borrow().lease_states.get(&lease_id).copied())
     }
 }
 
@@ -1409,5 +1421,207 @@ fn a_provider_confirmed_deployment_is_never_abandonable() {
             pallet_scheduling::Error::<Test>::AlreadyDeployConfirmed
         );
         assert_eq!(committed(1), (1000, 100, 10), "capacity stays committed");
+    });
+}
+
+// --- OQ6: the confirmation gate (issue #228 Phase A follow-up) -----------
+
+/// Moves a scheduled lease's state in the fake -- the OQ6 gate's input.
+fn set_lease_state(lease_id: u64, state: pallet_openinfra_lease::LeaseState) {
+    STATE.with(|s| {
+        s.borrow_mut().lease_states.insert(lease_id, state);
+    });
+}
+
+#[test]
+fn an_active_lease_is_confirmable() {
+    // The Created case is the default every confirmation test above runs
+    // against (the fake's create_lease inserts Created, as the real
+    // pallet-lease does); Active is the other half of the alive set.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [95u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+        set_lease_state(lease_id, pallet_openinfra_lease::LeaseState::Active);
+
+        System::set_block_number(7);
+        assert_ok!(Scheduling::confirm_deployed_by_provider(
+            RuntimeOrigin::signed(1),
+            lease_id
+        ));
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 7);
+        assert_eq!(deploy_confirmed_events(), vec![(lease_id, 7)]);
+    });
+}
+
+#[test]
+fn a_disputed_lease_stays_confirmable() {
+    // OQ6's decision, pinned: Disputed is NOT terminal -- pallet-lease's
+    // only exit from it is Completed -- so a confirmation written during
+    // a dispute still precedes the terminal block (ADR-047 §4's duration
+    // stays well-defined), and Amendment 1's payment conditions -- not
+    // the marker -- are what gate a disputed lease's settlement.
+    // Refusing here would hand any LeaseOrigin holder a permanent
+    // reward-denial vector (Error::LeaseTerminalOrExpired's doc).
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [96u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+        set_lease_state(lease_id, pallet_openinfra_lease::LeaseState::Disputed);
+
+        System::set_block_number(7);
+        assert_ok!(Scheduling::confirm_deployed_by_provider(
+            RuntimeOrigin::signed(1),
+            lease_id
+        ));
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 7);
+    });
+}
+
+#[test]
+fn a_completed_lease_is_refused_by_both_writers() {
+    // OQ6's core refusal, on BOTH marker writers: the gate guards the
+    // write, and both writers share it.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [97u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+        set_lease_state(lease_id, pallet_openinfra_lease::LeaseState::Completed);
+
+        assert_noop!(
+            Scheduling::confirm_deployed_by_provider(RuntimeOrigin::signed(1), lease_id),
+            pallet_scheduling::Error::<Test>::LeaseTerminalOrExpired
+        );
+        assert_noop!(
+            Scheduling::confirm_deployed(RuntimeOrigin::root(), lease_id),
+            pallet_scheduling::Error::<Test>::LeaseTerminalOrExpired
+        );
+        // Nothing written on refusal: no marker, no event.
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 0);
+        assert!(deploy_confirmed_events().is_empty());
+    });
+}
+
+#[test]
+fn an_expired_lease_is_refused_by_both_writers() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [98u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+        set_lease_state(lease_id, pallet_openinfra_lease::LeaseState::Expired);
+
+        assert_noop!(
+            Scheduling::confirm_deployed_by_provider(RuntimeOrigin::signed(1), lease_id),
+            pallet_scheduling::Error::<Test>::LeaseTerminalOrExpired
+        );
+        assert_noop!(
+            Scheduling::confirm_deployed(RuntimeOrigin::root(), lease_id),
+            pallet_scheduling::Error::<Test>::LeaseTerminalOrExpired
+        );
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 0);
+        assert!(deploy_confirmed_events().is_empty());
+    });
+}
+
+#[test]
+fn a_scheduling_record_without_a_lease_record_fails_closed() {
+    // The gate's absence case: the seam reports None (no lease record),
+    // which in production cannot arise (schedule_workload creates both
+    // records atomically; pallet-lease never removes a lease) -- but a
+    // corrupted state must not write the marker.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [99u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+        // Corrupt the fake: drop the lease record entirely, keeping the
+        // scheduling record -- the inconsistency the gate must refuse.
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.leases.remove(&lease_id);
+            st.lease_states.remove(&lease_id);
+        });
+
+        assert_noop!(
+            Scheduling::confirm_deployed_by_provider(RuntimeOrigin::signed(1), lease_id),
+            pallet_scheduling::Error::<Test>::LeaseTerminalOrExpired
+        );
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 0);
+        assert!(deploy_confirmed_events().is_empty());
+    });
+}
+
+#[test]
+fn a_replay_after_terminalization_stays_an_idempotent_noop() {
+    // The ordering pin: the idempotency check runs BEFORE the gate. A
+    // retry that arrives after the lease terminalized (confirm landed,
+    // response lost, lease expired in between) must still be Ok -- the
+    // call writes nothing, so the gate (which guards the WRITE) must not
+    // error. This is ADR-044 §6's restart safety and the same replay
+    // convention #250 settled for confirm_deployed.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [100u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+
+        System::set_block_number(7);
+        assert_ok!(Scheduling::confirm_deployed_by_provider(
+            RuntimeOrigin::signed(1),
+            lease_id
+        ));
+        // The lease terminalizes AFTER a valid confirmation...
+        set_lease_state(lease_id, pallet_openinfra_lease::LeaseState::Completed);
+        // ...and the Agent's late retry is still the idempotent no-op.
+        System::set_block_number(20);
+        assert_ok!(Scheduling::confirm_deployed_by_provider(
+            RuntimeOrigin::signed(1),
+            lease_id
+        ));
+        assert_ok!(Scheduling::confirm_deployed(
+            RuntimeOrigin::root(),
+            lease_id
+        ));
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 7);
+        assert_eq!(deploy_confirmed_events(), vec![(lease_id, 7)]);
+    });
+}
+
+// --- ADR-047 §4: the terminal-block registration entry -------------------
+
+#[test]
+fn the_terminal_block_entry_writes_once_and_keeps_the_first_block() {
+    // ADR-047 §4's "the lease records that block; a small storage
+    // addition": record_terminal_lease_block is the registration seam
+    // issue #252's hook (pallet-lease's update_lease_state) will call.
+    // Idempotent, first-write-wins -- a hook re-fire after a partial
+    // failure must not move the recorded block.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [101u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
+
+        assert!(Scheduling::terminal_lease_block(lease_id).is_none());
+        assert_ok!(Scheduling::record_terminal_lease_block(lease_id, 42));
+        assert_eq!(Scheduling::terminal_lease_block(lease_id), Some(42));
+        // A re-fire (a different block) keeps the FIRST record...
+        assert_ok!(Scheduling::record_terminal_lease_block(lease_id, 99));
+        assert_eq!(Scheduling::terminal_lease_block(lease_id), Some(42));
+        // ...and entries are per-lease.
+        assert_ok!(Scheduling::record_terminal_lease_block(lease_id + 1, 7));
+        assert_eq!(Scheduling::terminal_lease_block(lease_id + 1), Some(7));
+        assert_eq!(Scheduling::terminal_lease_block(lease_id), Some(42));
     });
 }

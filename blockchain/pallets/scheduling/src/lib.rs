@@ -5,6 +5,16 @@ extern crate alloc;
 pub use pallet::*;
 
 use frame_support::{dispatch::DispatchResult, weights::Weight};
+// OQ6's confirmation gate (issue #228 Phase A follow-up) reads the
+// lease's on-chain state through the LeaseCreator seam. The seam's value
+// type is pallet-lease's OWN LeaseState -- the real enum, not a mirror
+// copy, so a variant added upstream can never silently desynchronize the
+// gate. This is the one compile dependency scheduling holds on another
+// pallet (the owner's OQ6 spec names the type); it is acyclic --
+// pallet-lease depends on no other pallet -- and it follows the
+// workspace precedent of pallet-escrow depending on pallet-provider-
+// registry's concrete types.
+use pallet_openinfra_lease::LeaseState;
 
 pub trait WeightInfo {
     fn schedule_workload() -> Weight;
@@ -49,9 +59,11 @@ impl WeightInfo for () {
 // Every cross-pallet fact schedule_workload needs arrives through one of
 // these traits, bridged in the runtime -- the same narrow-trait-per-concern
 // discipline pallet-escrow's LeaseExists and pallet-provider-registry's
-// EscrowPayerInspector already use. pallet-scheduling holds NO compile
-// dependency on the pallets it reads or writes, and their storage shapes
-// can evolve without touching this crate.
+// EscrowPayerInspector already use. Scheduling's storage shapes can
+// evolve without touching the bridging crates. The one named exception:
+// the LeaseCreator seam's state getter returns pallet-lease's own
+// LeaseState (OQ6's confirmation gate -- issue #228 Phase A follow-up),
+// a deliberate compile dependency over a mirror copy that could drift.
 
 /// The candidate facts ADR-038 §4 moved on-chain: the declared zone and
 /// VM capability (both fail-closed when undeclared) plus the AVAILABLE
@@ -99,10 +111,12 @@ pub trait EligibilitySource<AccountId> {
 }
 
 /// The lease seam (ADR-038 §2): pallet-lease's internal, non-extrinsic
-/// creation entry point plus an existence probe (the lease-id allocator
-/// skips occupied ids). pallet-lease remains the ONLY writer of `Leases`
-/// regardless of what triggers a new one; the public create_lease
-/// extrinsic is untouched.
+/// creation entry point, an existence probe (the lease-id allocator skips
+/// occupied ids), and -- since OQ6's hardening (issue #228 Phase A
+/// follow-up, ADR-047 §4's duration input) -- a state getter both
+/// deploy-confirmation writers gate on. pallet-lease remains the ONLY
+/// writer of `Leases` regardless of what triggers a new one; the public
+/// create_lease extrinsic is untouched.
 pub trait LeaseCreator<AccountId, BlockNumber> {
     fn create_lease(
         consumer: AccountId,
@@ -112,6 +126,14 @@ pub trait LeaseCreator<AccountId, BlockNumber> {
         duration: BlockNumber,
     ) -> DispatchResult;
     fn lease_exists(lease_id: u64) -> bool;
+    /// The lease's on-chain state as pallet-lease records it, for the
+    /// deploy-confirmation gate (`ensure_lease_confirmable` below).
+    /// `None` = no lease record exists: the gate FAILS CLOSED on it -- a
+    /// scheduling record without a lease record is an inconsistency, not
+    /// a confirmable lease (in production it cannot arise:
+    /// schedule_workload creates both atomically, and pallet-lease never
+    /// removes a lease).
+    fn lease_state(lease_id: u64) -> Option<LeaseState>;
 }
 
 /// The mirror-maintenance seam (ADR-038 §3): pallet-resource-market and
@@ -148,8 +170,8 @@ mod tests;
 #[frame_support::pallet]
 pub mod pallet {
     use super::{
-        CandidateSource, CapacityLedger, EligibilitySource, LeaseCreator, ReputationSource,
-        WeightInfo,
+        CandidateSource, CapacityLedger, EligibilitySource, LeaseCreator, LeaseState,
+        ReputationSource, WeightInfo,
     };
     use alloc::vec::Vec;
     use frame_support::{
@@ -479,6 +501,25 @@ pub mod pallet {
     pub type DeployConfirmations<T: Config> =
         StorageMap<_, Blake2_128Concat, u64, BlockNumberFor<T>, ValueQuery>;
 
+    /// ADR-047 §4's duration input: the block at which each lease became
+    /// terminal (Completed or Expired). §4's reward duration runs "from
+    /// the deploy-confirmation block to the block the lease became
+    /// terminal (the lease records that block; a small storage addition)"
+    /// -- this map is that addition, kept in pallet-scheduling next to
+    /// the scheduling records settle_provider_reward reads.
+    ///
+    /// The intended writer is issue #252's hook: pallet-lease's
+    /// update_lease_state, at the Active/Disputed -> Completed/Expired
+    /// transitions, calls record_terminal_lease_block below (the same
+    /// single insertion point that will also call release_capacity --
+    /// #252 is NOT delivered here; it branches on this entry). Until
+    /// then the entry exists, is idempotent, and is tested; no on-chain
+    /// caller exists yet, so the map stays empty in production.
+    #[pallet::storage]
+    #[pallet::getter(fn terminal_lease_block)]
+    pub type TerminalLeaseBlocks<T: Config> =
+        StorageMap<_, Blake2_128Concat, u64, BlockNumberFor<T>, OptionQuery>;
+
     /// The on-chain scheduling lease-id allocator's cursor. Lazily
     /// initialized to LEASE_ID_SPACE_BASE on first use (0 = unset).
     #[pallet::storage]
@@ -565,6 +606,28 @@ pub mod pallet {
         /// named in the lease's scheduling record (ADR-044 §2): only the
         /// scheduled provider itself may report its own deployment.
         NotTheScheduledProvider,
+        /// OQ6's confirmation gate (issue #228 Phase A follow-up;
+        /// ADR-047 §4's duration input): the lease's on-chain state is
+        /// terminal -- Completed or Expired -- or no lease record exists
+        /// to prove aliveness (the gate fails closed on absence). The
+        /// deploy-confirmation marker feeds settle_provider_reward's
+        /// eligibility, and §4's reward duration runs FROM the
+        /// confirmation block TO the block the lease became terminal, so
+        /// a marker written after (or without a provable) terminalization
+        /// would make that duration meaningless -- and would let a
+        /// provider retroactively manufacture deployment evidence for a
+        /// lease it let die. Created, Active, and Disputed remain
+        /// confirmable: Disputed is NOT terminal (pallet-lease's only
+        /// exit from it is Completed), and what gates settlement of a
+        /// disputed lease is ADR-047 Amendment 1's payment conditions --
+        /// not the marker. Refusing to confirm Disputed leases would
+        /// hand any LeaseOrigin holder a permanent reward-denial vector:
+        /// move Active -> Disputed before the provider's confirmation
+        /// lands, and since Disputed -> Completed is the only exit and
+        /// Completed is terminal, the provider could never write the
+        /// marker §4's eligibility requires -- even when the dispute
+        /// resolution pays the provider.
+        LeaseTerminalOrExpired,
     }
 
     #[pallet::call]
@@ -776,7 +839,10 @@ pub mod pallet {
         /// no-op -- no second event, no state change, the marker keeps the
         /// FIRST confirmation's block. Uniform invariant with the stacked
         /// ADR-044 §2 provider-signed path (confirm_deployed_by_provider),
-        /// which uses the same convention for the same marker.
+        /// which uses the same convention for the same marker. The replay
+        /// check precedes OQ6's gate on purpose: once the marker exists,
+        /// the call writes nothing, so the gate (which guards the WRITE)
+        /// must not turn a post-terminalization retry into an error.
         #[pallet::call_index(2)]
         #[pallet::weight(T::WeightInfo::confirm_deployed())]
         pub fn confirm_deployed(origin: OriginFor<T>, lease_id: u64) -> DispatchResult {
@@ -792,6 +858,12 @@ pub mod pallet {
             if DeployConfirmations::<T>::get(lease_id) != BlockNumberFor::<T>::zero() {
                 return Ok(());
             }
+            // OQ6's gate (issue #228 Phase A follow-up, ADR-047 §4): a
+            // terminal or state-less lease is not confirmable -- the
+            // marker may only record a deployment DURING the lease's
+            // life, so §4's confirmation-to-terminal duration is
+            // well-defined.
+            Self::ensure_lease_confirmable(lease_id)?;
             let at = frame_system::Pallet::<T>::block_number();
             DeployConfirmations::<T>::insert(lease_id, at);
             Self::deposit_event(Event::DeployConfirmed { lease_id, at });
@@ -824,6 +896,21 @@ pub mod pallet {
         /// Idempotent (ADR-044 §6): a second call for an already-confirmed
         /// lease is an Ok no-op -- no state change, no second event -- so
         /// the Agent retrying after a lost response never double-reports.
+        /// The replay check precedes OQ6's gate on purpose: once the
+        /// marker exists, the call writes nothing, so the gate (which
+        /// guards the WRITE) must not turn a post-terminalization retry
+        /// into an error.
+        ///
+        /// OQ6's gate (issue #228 Phase A follow-up, ADR-047 §4): the
+        /// lease must be alive on-chain (Created, Active, or Disputed --
+        /// see Error::LeaseTerminalOrExpired for why Disputed stays
+        /// confirmable). A terminal or state-less lease is refused: the
+        /// marker feeds settle_provider_reward's eligibility, and §4's
+        /// duration runs FROM this marker's block TO the terminal block,
+        /// so confirming after (or without provable) terminalization
+        /// would make the reward duration meaningless and let a provider
+        /// retroactively manufacture deployment evidence for a lease it
+        /// let die.
         ///
         /// The Agent's write set is bounded by the leases it holds (at most
         /// one marker per lease), so the Agent is not a spam vector; who
@@ -845,6 +932,9 @@ pub mod pallet {
             if DeployConfirmations::<T>::get(lease_id) != BlockNumberFor::<T>::zero() {
                 return Ok(());
             }
+            // OQ6's gate: same as the root path -- only a live lease is
+            // confirmable, and both writers share the one marker.
+            Self::ensure_lease_confirmable(lease_id)?;
             let at = frame_system::Pallet::<T>::block_number();
             DeployConfirmations::<T>::insert(lease_id, at);
             Self::deposit_event(Event::DeployConfirmed { lease_id, at });
@@ -856,6 +946,88 @@ pub mod pallet {
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {}
 
     impl<T: Config> Pallet<T> {
+        /// OQ6's confirmation gate (issue #228 Phase A follow-up;
+        /// ADR-047 §4's duration input): the deploy-confirmation marker
+        /// may only be WRITTEN while the lease is alive on-chain --
+        /// Created, Active, or Disputed. Completed and Expired are
+        /// terminal (pallet-lease's transition table offers no exit from
+        /// them), and a missing state record fails closed: a scheduling
+        /// record without a lease record is an inconsistency, not a
+        /// confirmable lease (it cannot arise in production --
+        /// schedule_workload creates both atomically and pallet-lease
+        /// never removes a lease -- but a corrupted state must not write
+        /// the marker).
+        ///
+        /// Why Disputed stays confirmable (the OQ6 decision, documented
+        /// here and on Error::LeaseTerminalOrExpired): Disputed is not
+        /// terminal -- pallet-lease's only exit from it is Completed --
+        /// so a confirmation written during a dispute still precedes the
+        /// terminal block, keeping ADR-047 §4's duration well-defined;
+        /// §4's own eligibility gate ("lease in a terminal state")
+        /// already excludes Disputed leases from settlement, so allowing
+        /// the marker cannot shortcut it; and what ultimately gates a
+        /// disputed lease's reward is Amendment 1's payment conditions
+        /// (tenant-paid escrow, closed dispute window, resolution paying
+        /// the provider) -- the marker is not the mitigation, so refusing
+        /// to confirm would add no safety. It would add a denial vector:
+        /// any LeaseOrigin holder could move Active -> Disputed before
+        /// the provider's confirmation lands, and since Disputed ->
+        /// Completed is the only exit and Completed is terminal, the
+        /// provider could then NEVER write the marker §4 requires -- even
+        /// when the dispute resolution pays the provider ("settlement
+        /// waits until it is resolved", Amendment 1).
+        ///
+        /// Ordering note: callers run this AFTER the idempotent no-op --
+        /// a replay of an existing marker writes nothing, so the gate
+        /// must not error on a retry that arrives after the lease
+        /// terminalized (ADR-044 §6's restart safety, and the same
+        /// replay-first convention #250 settled for confirm_deployed).
+        fn ensure_lease_confirmable(lease_id: u64) -> Result<(), Error<T>> {
+            let state =
+                T::LeaseCreator::lease_state(lease_id).ok_or(Error::<T>::LeaseTerminalOrExpired)?;
+            ensure!(
+                !matches!(state, LeaseState::Completed | LeaseState::Expired),
+                Error::<T>::LeaseTerminalOrExpired
+            );
+            Ok(())
+        }
+
+        /// ADR-047 §4's terminal-block registration entry: records the
+        /// block at which `lease_id` became terminal (Completed or
+        /// Expired) in TerminalLeaseBlocks -- §4's reward duration runs
+        /// "from the deploy-confirmation block to the block the lease
+        /// became terminal (the lease records that block; a small storage
+        /// addition)".
+        ///
+        /// The intended writer is issue #252's hook (the ADR-038 §4
+        /// release hook on pallet-lease's update_lease_state
+        /// Active/Disputed -> Completed/Expired arms): that hook is the
+        /// ONE insertion point that will both call release_capacity with
+        /// the scheduling record's committed amounts and call this entry
+        /// -- #252 is deliberately NOT delivered here (it owns the hook;
+        /// this is the seam it branches on), so until #252 lands no
+        /// on-chain caller exists and the map stays empty in production.
+        ///
+        /// Idempotent, first-write-wins: a lease becomes terminal exactly
+        /// once (pallet-lease's transition table has no exit from a
+        /// terminal state), and a hook re-fire after a partial failure
+        /// must not move the recorded block -- the same convention the
+        /// deploy-confirmation marker uses (the FIRST confirmation's
+        /// block wins).
+        ///
+        /// Trust: like on_eligibility_changed below, this is a runtime-
+        /// wiring entry point, not an extrinsic -- no permissionless
+        /// caller exists. The caller asserts the transition happened;
+        /// #252's hook makes that assertion inside pallet-lease's
+        /// validated transition.
+        pub fn record_terminal_lease_block(lease_id: u64, at: BlockNumberFor<T>) -> DispatchResult {
+            if TerminalLeaseBlocks::<T>::contains_key(lease_id) {
+                return Ok(());
+            }
+            TerminalLeaseBlocks::<T>::insert(lease_id, at);
+            Ok(())
+        }
+
         /// The bounded-mirror maintenance entry point (ADR-038 §3: "kept
         /// in step on every announce_offer/remove_offer/status change
         /// touching eligibility, mirroring leave_active_set's existing

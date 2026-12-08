@@ -589,6 +589,12 @@ impl pallet_scheduling::LeaseCreator<interface::AccountId, BlockNumberFor<Runtim
     fn lease_exists(lease_id: u64) -> bool {
         pallet_openinfra_lease::Leases::<Runtime>::contains_key(lease_id)
     }
+    fn lease_state(lease_id: u64) -> Option<pallet_openinfra_lease::LeaseState> {
+        // OQ6's confirmation gate reads the lease's state through the
+        // seam -- scheduling never touches pallet-lease's storage
+        // directly, this bridge is the one read.
+        pallet_openinfra_lease::Leases::<Runtime>::get(lease_id).map(|lease| lease.state)
+    }
 }
 
 /// ADR-038 §3's O(N) weight for pallet-scheduling, DERIVED from the SDK's
@@ -600,7 +606,7 @@ impl pallet_scheduling::LeaseCreator<interface::AccountId, BlockNumberFor<Runtim
 /// read set score_candidate performs per mirror entry. The base covers
 /// the dispatch's own fixed work (the capacity reservation, the lease
 /// creation, the two index inserts, the cursor, and the events), counted
-/// generously; the three O(1) extrinsics are flat derivations of their
+/// generously; the four O(1) extrinsics are flat derivations of their
 /// own read/write sets.
 ///
 /// This is honest O(N) accounting in the FORM ADR-038 §3 asks for, but
@@ -636,7 +642,14 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
     }
 
     fn confirm_deployed() -> Weight {
-        // O(1): the record-existence check, the marker read, the marker
+        // O(1): the record read, the lease-state read (OQ6's gate), the
+        // marker read, the marker write, and the event.
+        frame_support::weights::constants::RocksDbWeight::get().reads_writes(3, 2)
+    }
+
+    fn confirm_deployed_by_provider() -> Weight {
+        // O(1): the scheduling-record read (signer check), the
+        // lease-state read (OQ6's gate), the marker read, the marker
         // write, and the event.
         frame_support::weights::constants::RocksDbWeight::get().reads_writes(3, 2)
     }
@@ -1179,8 +1192,9 @@ mod tests {
     /// asserting the decision, the lease, and the capacity reservation
     /// commit together; that a zero-duration attempt commits nothing to
     /// the real ledger; that the submitting consumer's replay is an
-    /// idempotent no-op; and that a different consumer's replay of the
-    /// same hash is WorkloadIdTaken.
+    /// idempotent no-op; that a different consumer's replay of the
+    /// same hash is WorkloadIdTaken; and OQ6's confirmation gate on the
+    /// real lease ledger (confirm while alive, refused once terminal).
     #[test]
     fn on_chain_scheduling_end_to_end() {
         use frame_support::{assert_noop, assert_ok, BoundedVec};
@@ -1383,6 +1397,129 @@ mod tests {
                 },
                 "the refused replay committed nothing"
             );
+
+            // OQ6's gate against the REAL ledger (issue #228 Phase A
+            // follow-up, ADR-047 §4), in three acts:
+            // (1) the scheduled provider confirms its own deployment
+            // while the lease is alive -- Created, the real pallet-
+            // lease's creation state, read through the seam's
+            // lease_state;
+            // (2) root terminalizes the lease along pallet-lease's
+            // transition table (Created -> Active -> Expired; Expired
+            // requires block_number >= end), and the provider's late
+            // retry is STILL the idempotent no-op -- the replay check
+            // precedes the gate, which guards the WRITE;
+            // (3) a second lease that terminalizes WITHOUT ever being
+            // confirmed is refused by BOTH writers with the dedicated
+            // error, and no marker is written.
+
+            // (1) The in-life confirmation.
+            System::set_block_number(5);
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
+                    RuntimeOrigin::signed(provider.clone()),
+                    lease_id
+                )
+            );
+            assert_eq!(
+                pallet_scheduling::DeployConfirmations::<Runtime>::get(lease_id),
+                5
+            );
+
+            // (2) Terminalization, then the late retries: Ok no-ops,
+            // the marker keeps the first (valid, in-life) confirmation.
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_id,
+                    pallet_openinfra_lease::LeaseState::Active
+                )
+            );
+            let end = pallet_openinfra_lease::Leases::<Runtime>::get(lease_id)
+                .expect("the lease exists")
+                .end;
+            System::set_block_number(end);
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_id,
+                    pallet_openinfra_lease::LeaseState::Expired
+                )
+            );
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
+                    RuntimeOrigin::signed(provider.clone()),
+                    lease_id
+                )
+            );
+            assert_ok!(pallet_scheduling::Pallet::<Runtime>::confirm_deployed(
+                RuntimeOrigin::root(),
+                lease_id
+            ));
+            assert_eq!(
+                pallet_scheduling::DeployConfirmations::<Runtime>::get(lease_id),
+                5,
+                "the marker keeps the first (valid, in-life) confirmation"
+            );
+
+            // (3) The unconfirmed terminal lease: both writers refused.
+            let hash2 = [44_u8; 32];
+            assert_ok!(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                RuntimeOrigin::signed(caller.clone()),
+                hash2,
+                pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                pallet_scheduling::BoundedRequirements {
+                    cpu_millicores: 1_000,
+                    ram_mb: 100,
+                    storage_gb: 10,
+                },
+                pallet_scheduling::BoundedConstraints {
+                    required_zone: BoundedVec::default(),
+                    min_reputation_bps: 0,
+                    requires_vm: false,
+                },
+                100
+            ));
+            let lease_id2 = pallet_scheduling::ScheduledWorkloads::<Runtime>::get(hash2)
+                .map(|w| w.lease_id)
+                .expect("the second decision is recorded");
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_id2,
+                    pallet_openinfra_lease::LeaseState::Active
+                )
+            );
+            let end2 = pallet_openinfra_lease::Leases::<Runtime>::get(lease_id2)
+                .expect("the second lease exists")
+                .end;
+            System::set_block_number(end2);
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_id2,
+                    pallet_openinfra_lease::LeaseState::Expired
+                )
+            );
+            assert_noop!(
+                pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
+                    RuntimeOrigin::signed(provider.clone()),
+                    lease_id2
+                ),
+                pallet_scheduling::Error::<Runtime>::LeaseTerminalOrExpired
+            );
+            assert_noop!(
+                pallet_scheduling::Pallet::<Runtime>::confirm_deployed(
+                    RuntimeOrigin::root(),
+                    lease_id2
+                ),
+                pallet_scheduling::Error::<Runtime>::LeaseTerminalOrExpired
+            );
+            assert_eq!(
+                pallet_scheduling::DeployConfirmations::<Runtime>::get(lease_id2),
+                0,
+                "the refused confirmation wrote no marker"
+            );
         });
     }
 
@@ -1412,12 +1549,13 @@ mod tests {
             "the O(N) scan term must be present"
         );
         assert!(sched.ref_time() > 10_000, "not the flat () stub");
-        // The three O(1) extrinsics are flat, non-zero, and smaller than the
+        // The O(1) extrinsics are flat, non-zero, and smaller than the
         // O(N) scan.
         for w in [
             SchedulingWeightInfo::abandon_unstarted_lease(),
             SchedulingWeightInfo::confirm_deployed(),
             SchedulingWeightInfo::set_on_chain_scheduling(),
+            SchedulingWeightInfo::confirm_deployed_by_provider(),
         ] {
             assert!(w.ref_time() > 0, "O(1) extrinsics must not be zero");
             assert!(
