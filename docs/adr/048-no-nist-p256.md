@@ -1,12 +1,18 @@
-# ADR-048: NIST P-256 is prohibited
+# ADR-048: NIST P-256 (and P-384, P-521) are prohibited
 
 ## Status
 
-Proposed. It is held for the repository owner's explicit acceptance, under the convention set by
-ADR-016/018/025/026/027/028/029/030/031/033/034/035/038/039/043/044/045/046/047. The prohibition
-itself is the owner's decision, stated in-session on 2026-12-08: *« faut dire qu'on doit bloquer
-p-256 et pas s'en servir »*. This document scopes that decision and states how it is enforced, and
-that part still needs acceptance.
+Accepted (by the repository owner, explicitly, in-session on 2026-12-08). The prohibition is the
+owner's own decision: *« faut dire qu'on doit bloquer p-256 et pas s'en servir »*. The owner then
+accepted this ADR's scope and enforcement (*« OK for ADR-048 »*) in answer to "accept ADR-048,
+extending the ban to P-384/P-521?".
+
+The Open questions are settled as follows:
+1. The ban extends to **P-384 and P-521** (§1).
+2. The hybrid `X25519MLKEM768` stays in the TLS allow-list (§2).
+3. RSA is allowed for browser-facing certificates only (§1).
+
+Nothing here is implemented by this document; issue #242 carries the implementation.
 
 **Numbering note.** `048` follows ADR-047 (PR #239) in submission order.
 
@@ -51,7 +57,9 @@ OpenInfra already standardizes on the Curve25519 family, and nothing on `main` g
 
 **NIST P-256 is prohibited** in every key, signature, key agreement, KEM and certificate that an
 OpenInfra component generates, accepts or verifies. The curve is also known as secp256r1 or
-prime256v1, and it appears as ECDSA-P256, ECDH-P256, ES256 and HPKE `DHKEM(P-256)`. The components
+prime256v1, and it appears as ECDSA-P256, ECDH-P256, ES256 and HPKE `DHKEM(P-256)`. **P-384**
+(secp384r1, ES384) and **P-521** (secp521r1, ES512) are prohibited on the same terms (Open question
+1, settled at acceptance). The components
 are the Provider Agent, the Control Plane / Portal, the chain node and runtime, the validator daemon,
 `workloadctl`, `eventwitness`, deployment scripts, and any future client.
 
@@ -106,10 +114,12 @@ separate decision.
 
 - **CI check.** A denylist script in CI fails on these identifiers in source and configuration
   (documentation and lockfiles excluded):
-  - Go: `elliptic.P256`, `ecdh.P256`, `tls.CurveP256`, `ecdsa.GenerateKey` called with a P-256 curve;
-  - generic: `secp256r1`, `prime256v1`;
-  - Rust: `PKCS_ECDSA_P256`, `ECDSA_NISTP256`, a direct dependency on the `p256` crate;
-  - `ES256`.
+  - Go: `elliptic.P256`/`P384`/`P521`, `ecdh.P256`/`P384`/`P521`, `tls.CurveP256`/`CurveP384`/
+    `CurveP521`, `ecdsa.GenerateKey` called with any NIST curve;
+  - generic: `secp256r1`, `prime256v1`, `secp384r1`, `secp521r1`;
+  - Rust: `PKCS_ECDSA_P256`/`P384`, `ECDSA_NISTP256`/`384`/`521`, a direct dependency on the `p256`,
+    `p384` or `p521` crates;
+  - `ES256`, `ES384`, `ES512`.
 - **Transitive copies.** P-256 code inside a library is tolerated only when no configured code path
   reaches it. §2 and §3 remove those paths, and the tests below prove it.
 - **AGENTS.md.** The Security section gains one sentence pointing to this ADR.
@@ -140,8 +150,6 @@ Rollback means reverting the configuration change. No on-chain state is involved
 
 ## Out of scope
 
-- Other NIST curves (P-384, P-521). §2's allow-list excludes them from TLS anyway; prohibiting them
-  outright is Open question 1.
 - secp256k1 in `MultiSignature`.
 - Hash functions and symmetric ciphers.
 
@@ -153,7 +161,7 @@ Rollback means reverting the configuration change. No on-chain state is involved
 - No WebRTC light clients in browsers, and no passkeys or P-256-only hardware keys as identities.
 - New dependencies need checking for P-256 defaults (ACME clients, TLS libraries, libp2p transports).
 
-## Open questions for the accepting reviewer
+## Open questions (settled at acceptance; see Status)
 
 1. Extend the prohibition to **P-384 and P-521**? Recommended: yes, for the same reasons. No code uses
    them.
