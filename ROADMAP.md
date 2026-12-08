@@ -67,7 +67,7 @@ Progressively remove centralized frontend, database, scheduler, and operational 
 | #228 — Agent chain access and pull dispatch | ADR-043 §5 gate, split out of ADR-020 — accepted as ADR-044 |
 | #229 — tenant on-chain identity and workload-spec delivery | ADR-043 §5 gate — accepted as ADR-045 |
 | #230 — transaction fees and anti-spam for a multi-signer chain | ADR-043 §5 gate — accepted as ADR-046 |
-| #231 — validator-driven challenges and derived rewards | ADR-043 §5 gate, preferably as an amendment to #36's ADR |
+| #231 — validator-driven challenges and derived rewards | ADR-043 §5 gate — accepted as ADR-047 (a separate document, since #36's ADR-041 is still Proposed) |
 
 ## v4.0 — P2P Mesh & Global Fabric
 
