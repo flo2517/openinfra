@@ -74,6 +74,15 @@ type Header struct {
 	ExtrinsicsRoot string `json:"extrinsicsRoot"`
 }
 
+// Block is the subset of chain_getBlock's result the issue #51 relay
+// needs: the header (for the block number) and the encoded extrinsics
+// (scanned for a submitted extrinsic's hash). Justifications and the
+// rest of the block payload are deliberately not decoded.
+type Block struct {
+	Header     Header   `json:"header"`
+	Extrinsics []string `json:"extrinsics"`
+}
+
 type RuntimeVersion struct {
 	SpecVersion        uint32 `json:"specVersion"`
 	TransactionVersion uint32 `json:"transactionVersion"`
@@ -159,6 +168,33 @@ func (c *RPCClient) HeaderAt(ctx context.Context, hash string) (Header, error) {
 		return Header{}, err
 	}
 	return header, nil
+}
+
+// Block fetches a full block by hash via chain_getBlock. The issue #51
+// settlement relay uses it to find the block that included one of its
+// submitted extrinsics (comparing blake2_256 of each encoded extrinsic
+// against the hash author_submitExtrinsic returned).
+func (c *RPCClient) Block(ctx context.Context, hash string) (Block, error) {
+	var block Block
+	if err := c.call(ctx, "chain_getBlock", []any{hash}, &block); err != nil {
+		return Block{}, err
+	}
+	return block, nil
+}
+
+// BlockHashAt returns the canonical (best-chain) hash at a height, or
+// found=false when the height is beyond the current head -- chain_getBlockHash
+// answers null there, which BlockHash (used for genesis, where null can
+// only mean a broken node) deliberately treats as an error instead.
+func (c *RPCClient) BlockHashAt(ctx context.Context, number uint64) (string, bool, error) {
+	var hash *string
+	if err := c.callNullable(ctx, "chain_getBlockHash", []any{number}, &hash); err != nil {
+		return "", false, err
+	}
+	if hash == nil {
+		return "", false, nil
+	}
+	return *hash, true, nil
 }
 
 func (c *RPCClient) AccountNextIndex(ctx context.Context, account string) (uint64, error) {

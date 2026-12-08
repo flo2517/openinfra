@@ -28,6 +28,24 @@ Run manually (against a real database, never against `$POSTGRES_DB` in the
 Compose dev stack unless you mean it) with `psql -f`, applying each block in
 the order below, top to bottom.
 
+## 000025_escrow_settlements.sql
+```sql
+DROP INDEX IF EXISTS escrow_settlements_pending_idx;
+DROP TABLE IF EXISTS escrow_settlements;
+```
+Rollback here is lossy in the same way every outbox/ledger migration in
+this directory is: `escrow_settlements` is the durable record of which
+accepted evidence was settled on-chain (and which is still pending), so
+dropping it destroys that settlement history, not merely a cache of it.
+Nothing else references the table (the relay in
+`internal/blockchainbridge` is the only writer/reader beyond the
+outbox enqueue inside `metering`'s acceptance transaction), and
+`metering_evidence`/`invoice_lines` are untouched -- rolling this back
+never breaks off-chain billing; it only means pending settlements are
+forgotten and already-finalized ones lose their off-chain tracking rows
+(the on-chain `EscrowStreamed`/`EscrowSettled` events remain the
+chain-side record).
+
 ## 000024_event_log.sql
 ```sql
 ALTER TABLE workloads DROP COLUMN IF EXISTS lease_block_hash;
