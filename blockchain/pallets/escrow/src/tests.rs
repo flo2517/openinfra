@@ -2,7 +2,8 @@ use crate as pallet_escrow;
 use crate::{DisputeOutcome, EscrowState, LeaseId, MeteringSummary, PriceSchedule};
 use frame_support::{
     assert_noop, assert_ok, derive_impl, parameter_types,
-    traits::{ConstU64, ReservableCurrency},
+    traits::{ConstU32, ConstU64, Currency, ReservableCurrency},
+    BoundedVec,
 };
 use sp_core::{ed25519, Pair};
 use sp_runtime::{BuildStorage, DispatchError};
@@ -35,6 +36,36 @@ const UNFUNDED: u64 = 4;
 const LEASE: LeaseId = 42;
 const OTHER_LEASE: LeaseId = 43;
 
+/// The workload_id every [`signed_evidence`] fixture signs with -- the
+/// tests in this file vary lease/sequence/period/counters, not workload
+/// identity; the workload-id-specific tests below sign explicitly.
+const TEST_WORKLOAD_ID: &str = "11111111-1111-1111-1111-111111111111";
+
+/// Issue #234's cross-language fixture, copied byte-for-byte from
+/// agent-api's `metering_signed_bytes_are_a_pinned_cross_language_fixture`
+/// (`provider-agent/crates/agent-api/src/lib.rs`) and mirrored in
+/// `control-plane/internal/metering/signing_test.go`: a fixed-field
+/// summary, its pinned canonical-byte hex, and the Ed25519 signature over
+/// it with the fixed 32-byte seed `[0x02; 32]`. If any of these drift,
+/// the off-chain twins' fixture tests fail too -- that is the point: one
+/// contract, pinned in all three languages' test suites.
+const FIXTURE_WORKLOAD_ID: &str = "22222222-2222-2222-2222-222222222222";
+const FIXTURE_LEASE_ID: LeaseId = 42;
+const FIXTURE_SEQUENCE: u64 = 7;
+const FIXTURE_PERIOD_START: u64 = 1_700_000_000;
+const FIXTURE_PERIOD_END: u64 = 1_700_003_600;
+const FIXTURE_CPU: u64 = 3600;
+const FIXTURE_RAM: u64 = 16_384_000;
+const FIXTURE_STORAGE: u64 = 100;
+const FIXTURE_EGRESS: u64 = 512;
+const FIXTURE_INGRESS: u64 = 256;
+const FIXTURE_GPU: u64 = 0;
+const FIXTURE_SCHEMA_VERSION: u16 = 1;
+const FIXTURE_WIRE_BYTES_HEX: &str = "6f70656e696e6672612d6d65746572696e672d7631000000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa00000000000000000064000000000000020000000000000001000000000000000000";
+const FIXTURE_PUBLIC_KEY_HEX: &str =
+    "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
+const FIXTURE_SIGNATURE_HEX: &str = "58698a07b133dae02aad9eda2d3ce20991cfeae5fcad6b380f7fe0074233826f7181d50929242193ffb3ef0dd8dd0ec717143282e3e6798534f64678342b740e";
+
 /// The provider's real, registered signing key -- deterministic so tests
 /// are reproducible.
 fn provider_pair() -> ed25519::Pair {
@@ -47,11 +78,29 @@ fn forged_pair() -> ed25519::Pair {
     ed25519::Pair::from_seed(&[9u8; 32])
 }
 
+thread_local! {
+    /// Per-test override of the provider's registered key, for the
+    /// #234 fixture test whose evidence is signed by the cross-language
+    /// fixture's own key (seed `[0x02; 32]`) rather than [`provider_pair`].
+    /// `None` (the default) keeps the established behavior.
+    static PROVIDER_KEY_OVERRIDE: std::cell::RefCell<Option<[u8; 32]>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn set_provider_key_override(key: Option<[u8; 32]>) {
+    PROVIDER_KEY_OVERRIDE.with(|cell| *cell.borrow_mut() = key);
+}
+
 pub struct TestProviderKeyLookup;
 impl crate::ProviderKeyLookup<u64> for TestProviderKeyLookup {
     fn public_key(provider: &u64) -> Option<[u8; 32]> {
         if *provider == PROVIDER {
-            Some(provider_pair().public().0)
+            PROVIDER_KEY_OVERRIDE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .copied()
+                    .or_else(|| Some(provider_pair().public().0))
+            })
         } else {
             None
         }
@@ -142,12 +191,18 @@ fn reset_fixtures() {
     PENALTIES.with(|cell| cell.borrow_mut().clear());
     REGISTERED_VALIDATORS.with(|set| set.borrow_mut().clear());
     BONDED_PROVIDERS.with(|set| set.borrow_mut().clear());
+    set_provider_key_override(None);
 }
 
 parameter_types! {
     pub const RefundWindow: u64 = 10;
     pub const DisputeWindow: u64 = 10;
-    pub const MaxMeteringPeriodSeconds: u64 = 100;
+    // Unix seconds since #234 (the evidence period is the Agent's signed
+    // Unix-second window). 3600 mirrors agent-api's
+    // MAX_METERING_PERIOD_SECONDS -- the producing side's own bound -- so
+    // the cross-language fixture's 3600-second period is accepted; the
+    // runtime wires the real bound (EscrowMaxMeteringPeriod).
+    pub const MaxMeteringPeriodSeconds: u64 = 3600;
     pub const MinEscrowAmount: u64 = 10;
     pub const ReliabilityPenaltyBps: u16 = 500;
     // ADR-030 Sec4: 2,000 bps (20%), matching the runtime's own default.
@@ -247,8 +302,9 @@ fn signed_evidence(
     ingress: u64,
     gpu: u64,
     schema_version: u16,
-) -> MeteringSummary<u64> {
+) -> MeteringSummary {
     let mut evidence = MeteringSummary {
+        workload_id: bounded_workload_id(TEST_WORKLOAD_ID),
         lease_id,
         sequence,
         period_start,
@@ -267,9 +323,21 @@ fn signed_evidence(
     evidence
 }
 
+/// `workload_id` as the pallet's bounded on-chain type
+/// (`BoundedVec<u8, ConstU32<64>>`). Every test workload id is a
+/// UUID-shaped string, far below the 64-byte bound; a failure here would
+/// mean the bound itself regressed.
+fn bounded_workload_id(workload_id: &str) -> BoundedVec<u8, ConstU32<64>> {
+    workload_id
+        .as_bytes()
+        .to_vec()
+        .try_into()
+        .expect("test workload_id fits the on-chain bound")
+}
+
 /// The "normal" evidence used by most `complete_and_payout` tests:
 /// charged_amount = 10*2 + 20*1 + 5*3 + (3+2)*5 = 20+20+15+25 = 80.
-fn normal_evidence() -> MeteringSummary<u64> {
+fn normal_evidence() -> MeteringSummary {
     signed_evidence(&provider_pair(), LEASE, 1, 0, 10, 10, 20, 5, 3, 2, 100, 1)
 }
 
@@ -1846,7 +1914,7 @@ fn first_legitimate_dispute_from_funded_still_pays_out_normally_with_no_other_es
 /// Evidence that charges exactly `cpu * price().cpu_core_second` --
 /// every other usage dimension is zero, so the charge is trivial to
 /// predict by hand.
-fn fee_evidence(lease_id: LeaseId, sequence: u64, cpu: u64) -> MeteringSummary<u64> {
+fn fee_evidence(lease_id: LeaseId, sequence: u64, cpu: u64) -> MeteringSummary {
     signed_evidence(
         &provider_pair(),
         lease_id,
@@ -2291,7 +2359,7 @@ fn stream_evidence(
     period_start: u64,
     period_end: u64,
     cpu: u64,
-) -> MeteringSummary<u64> {
+) -> MeteringSummary {
     signed_evidence(
         &provider_pair(),
         lease_id,
@@ -3274,4 +3342,329 @@ fn invariant_streaming_conserves_total_balance_across_scenarios() {
             );
         });
     }
+}
+
+// ---------------------------------------------------------------------
+// Issue #234: the pallet verifies the SHIPPED off-chain signing layout
+// ---------------------------------------------------------------------
+//
+// The tests below pin the on-chain verifier against the off-chain
+// contract from three directions:
+//
+//   1. `metering_signing_payload` must produce, byte for byte, the
+//      canonical layout agent-api signs and `internal/metering` verifies
+//      -- pinned against the same cross-language fixture hex all three
+//      codebases carry.
+//   2. Evidence signed with the off-chain layout (constructed in-test by
+//      the Agent's algorithm, NOT by the pallet's builder) must be
+//      accepted by `stream_settle` and `complete_and_payout`, with the
+//      fixture's pinned key producing the fixture's pinned signature.
+//   3. The pre-#234 raw-SCALE-tuple signature must be rejected
+//      `InvalidSignature`, and a post-signing workload_id swap must be
+//      rejected too (the workload_id is inside the signed bytes).
+
+/// Minimal hex encoder -- the pallet workspace carries no `hex`
+/// dependency and these fixtures only ever need to encode.
+fn to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// The decoding counterpart of [`to_hex`], fixed at 32 bytes (the
+/// fixtures' public keys).
+fn hex32(hex: &str) -> [u8; 32] {
+    assert_eq!(hex.len(), 64, "hex32 expects exactly 32 bytes of hex");
+    let mut out = [0u8; 32];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).expect("valid hex fixture");
+    }
+    out
+}
+
+/// The off-chain canonical layout, built exactly the way
+/// `provider-agent/crates/agent-api/src/lib.rs`'s `metering_signed_bytes`
+/// builds it (and `control-plane/internal/metering/signing.go` mirrors):
+/// domain ++ be_u32-prefixed workload_id/lease_id strings ++ big-endian
+/// integers. Deliberately independent of the pallet's own builder: a test
+/// that signed with the builder's output and checked it against the
+/// builder would prove nothing.
+#[allow(clippy::too_many_arguments)]
+fn off_chain_signed_bytes(
+    workload_id: &str,
+    lease_id: LeaseId,
+    sequence: u64,
+    period_start: u64,
+    period_end: u64,
+    metering_schema_version: u16,
+    cpu: u64,
+    ram: u64,
+    storage: u64,
+    egress: u64,
+    ingress: u64,
+    gpu: u64,
+) -> Vec<u8> {
+    const OFF_CHAIN_DOMAIN: &[u8] = b"openinfra-metering-v1\0";
+    let lease_id_string = lease_id.to_string();
+    let mut signed = Vec::new();
+    signed.extend_from_slice(OFF_CHAIN_DOMAIN);
+    signed.extend_from_slice(&(workload_id.len() as u32).to_be_bytes());
+    signed.extend_from_slice(workload_id.as_bytes());
+    signed.extend_from_slice(&(lease_id_string.len() as u32).to_be_bytes());
+    signed.extend_from_slice(lease_id_string.as_bytes());
+    signed.extend_from_slice(&sequence.to_be_bytes());
+    signed.extend_from_slice(&period_start.to_be_bytes());
+    signed.extend_from_slice(&period_end.to_be_bytes());
+    signed.extend_from_slice(&u32::from(metering_schema_version).to_be_bytes());
+    signed.extend_from_slice(&cpu.to_be_bytes());
+    signed.extend_from_slice(&ram.to_be_bytes());
+    signed.extend_from_slice(&storage.to_be_bytes());
+    signed.extend_from_slice(&egress.to_be_bytes());
+    signed.extend_from_slice(&ingress.to_be_bytes());
+    signed.extend_from_slice(&gpu.to_be_bytes());
+    signed
+}
+
+/// The cross-language fixture's summary as an on-chain struct (signature
+/// left zeroed; the tests that verify set it explicitly).
+fn fixture_evidence() -> MeteringSummary {
+    MeteringSummary {
+        workload_id: bounded_workload_id(FIXTURE_WORKLOAD_ID),
+        lease_id: FIXTURE_LEASE_ID,
+        sequence: FIXTURE_SEQUENCE,
+        period_start: FIXTURE_PERIOD_START,
+        period_end: FIXTURE_PERIOD_END,
+        cpu_core_seconds: FIXTURE_CPU,
+        ram_mb_seconds: FIXTURE_RAM,
+        storage_gb_seconds: FIXTURE_STORAGE,
+        network_egress_mb: FIXTURE_EGRESS,
+        network_ingress_mb: FIXTURE_INGRESS,
+        gpu_seconds: FIXTURE_GPU,
+        metering_schema_version: FIXTURE_SCHEMA_VERSION,
+        signature: [0u8; 64],
+    }
+}
+
+#[test]
+fn metering_signing_payload_matches_the_pinned_off_chain_fixture() {
+    new_test_ext().execute_with(|| {
+        let evidence = fixture_evidence();
+        let payload = Escrow::metering_signing_payload(&evidence);
+        assert_eq!(
+            to_hex(&payload),
+            FIXTURE_WIRE_BYTES_HEX,
+            "the pallet's signing payload drifted from the pinned \
+             cross-language fixture -- update agent-api, \
+             internal/metering and this fixture together, never alone"
+        );
+        // The in-test mirror of the Agent's algorithm produces the same
+        // bytes for the same fields (two independent implementations of
+        // one contract, agreeing).
+        assert_eq!(
+            payload,
+            off_chain_signed_bytes(
+                FIXTURE_WORKLOAD_ID,
+                FIXTURE_LEASE_ID,
+                FIXTURE_SEQUENCE,
+                FIXTURE_PERIOD_START,
+                FIXTURE_PERIOD_END,
+                FIXTURE_SCHEMA_VERSION,
+                FIXTURE_CPU,
+                FIXTURE_RAM,
+                FIXTURE_STORAGE,
+                FIXTURE_EGRESS,
+                FIXTURE_INGRESS,
+                FIXTURE_GPU,
+            )
+        );
+        assert_eq!(crate::METERING_SIGNING_DOMAIN, b"openinfra-metering-v1\0");
+    });
+}
+
+#[test]
+fn stream_settle_accepts_an_evidence_signed_with_the_off_chain_layout() {
+    new_test_ext().execute_with(|| {
+        // The fixture's fixed-seed key must derive, in sp-core, the same
+        // keypair the Agent's ed25519-dalek identity derives from the
+        // same seed -- pinned by the fixture's public-key and signature
+        // hex.
+        let pair = ed25519::Pair::from_seed(&[0x02u8; 32]);
+        assert_eq!(to_hex(&pair.public().0), FIXTURE_PUBLIC_KEY_HEX);
+        // Register the fixture's key as this provider's: the mock's
+        // default key (seed [7; 32]) is a different identity.
+        set_provider_key_override(Some(hex32(FIXTURE_PUBLIC_KEY_HEX)));
+        let payload = off_chain_signed_bytes(
+            FIXTURE_WORKLOAD_ID,
+            FIXTURE_LEASE_ID,
+            FIXTURE_SEQUENCE,
+            FIXTURE_PERIOD_START,
+            FIXTURE_PERIOD_END,
+            FIXTURE_SCHEMA_VERSION,
+            FIXTURE_CPU,
+            FIXTURE_RAM,
+            FIXTURE_STORAGE,
+            FIXTURE_EGRESS,
+            FIXTURE_INGRESS,
+            FIXTURE_GPU,
+        );
+        assert_eq!(to_hex(&payload), FIXTURE_WIRE_BYTES_HEX);
+        let signature = pair.sign(&payload);
+        assert_eq!(to_hex(&signature.0), FIXTURE_SIGNATURE_HEX);
+
+        // The fixture's full charge against the test price card:
+        // 3600*2 + 16_384_000*1 + 100*3 + (512+256)*5 = 16_395_340.
+        let fixture_charge: u64 = 16_395_340;
+        // PAYER's free balance must stay at or above the ExistentialDeposit
+        // after the reservation: reserving its *entire* free balance would
+        // drop it under ED while it holds a consumer ref, and the SDK's
+        // provider-refcount law rejects that (ConsumerRemaining) before
+        // fund_escrow even runs. One wei of headroom is the whole fix.
+        let _imbalance = <Balances as Currency<u64>>::deposit_creating(&PAYER, 19_000_001);
+        assert_ok!(Escrow::fund_escrow(
+            RuntimeOrigin::signed(PAYER),
+            LEASE,
+            PROVIDER,
+            20_000_000,
+            price(),
+            FIXTURE_SCHEMA_VERSION,
+        ));
+
+        let mut evidence = fixture_evidence();
+        evidence.signature = signature.0;
+        assert_ok!(Escrow::stream_settle(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            evidence
+        ));
+        assert_eq!(
+            Balances::free_balance(PROVIDER),
+            1_000_000 + fixture_charge,
+            "the fixture evidence's own counters must drive the payout"
+        );
+        let escrow = Escrow::escrows(LEASE).unwrap();
+        assert_eq!(escrow.state, EscrowState::Funded);
+        assert_eq!(escrow.cumulative_charged, fixture_charge);
+        assert_eq!(escrow.last_evidence_sequence, FIXTURE_SEQUENCE);
+        assert_eq!(escrow.last_period_end, FIXTURE_PERIOD_END);
+    });
+}
+
+#[test]
+fn complete_and_payout_accepts_an_evidence_signed_with_the_off_chain_layout() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        // Signed with the off-chain algorithm, not the pallet's builder:
+        // same charge as `normal_evidence` (80), but the bytes come from
+        // the Agent-side layout.
+        let payload =
+            off_chain_signed_bytes(TEST_WORKLOAD_ID, LEASE, 1, 0, 10, 1, 10, 20, 5, 3, 2, 0);
+        let mut evidence = MeteringSummary {
+            workload_id: bounded_workload_id(TEST_WORKLOAD_ID),
+            lease_id: LEASE,
+            sequence: 1,
+            period_start: 0,
+            period_end: 10,
+            cpu_core_seconds: 10,
+            ram_mb_seconds: 20,
+            storage_gb_seconds: 5,
+            network_egress_mb: 3,
+            network_ingress_mb: 2,
+            gpu_seconds: 0,
+            metering_schema_version: 1,
+            signature: [0u8; 64],
+        };
+        evidence.signature = provider_pair().sign(&payload).0;
+        assert_ok!(Escrow::complete_and_payout(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            evidence
+        ));
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000_080);
+    });
+}
+
+#[test]
+fn rejects_the_legacy_pre_234_scale_tuple_signature() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        // The pre-#234 builder's bytes: a raw SCALE tuple of the old
+        // struct's fields, little-endian, no domain prefix, no
+        // workload_id, numeric lease_id (the mock runtime's BlockNumber
+        // is u64, hence the 8-byte period endpoints here).
+        let mut legacy_payload = Vec::new();
+        legacy_payload.extend_from_slice(&LEASE.to_le_bytes());
+        legacy_payload.extend_from_slice(&1u64.to_le_bytes()); // sequence
+        legacy_payload.extend_from_slice(&0u64.to_le_bytes()); // period_start
+        legacy_payload.extend_from_slice(&10u64.to_le_bytes()); // period_end
+        legacy_payload.extend_from_slice(&10u64.to_le_bytes()); // cpu
+        legacy_payload.extend_from_slice(&20u64.to_le_bytes()); // ram
+        legacy_payload.extend_from_slice(&5u64.to_le_bytes()); // storage
+        legacy_payload.extend_from_slice(&3u64.to_le_bytes()); // egress
+        legacy_payload.extend_from_slice(&2u64.to_le_bytes()); // ingress
+        legacy_payload.extend_from_slice(&0u64.to_le_bytes()); // gpu
+        legacy_payload.extend_from_slice(&1u16.to_le_bytes()); // schema
+        let mut evidence = MeteringSummary {
+            workload_id: bounded_workload_id(TEST_WORKLOAD_ID),
+            lease_id: LEASE,
+            sequence: 1,
+            period_start: 0,
+            period_end: 10,
+            cpu_core_seconds: 10,
+            ram_mb_seconds: 20,
+            storage_gb_seconds: 5,
+            network_egress_mb: 3,
+            network_ingress_mb: 2,
+            gpu_seconds: 0,
+            metering_schema_version: 1,
+            signature: [0u8; 64],
+        };
+        evidence.signature = provider_pair().sign(&legacy_payload).0;
+        // Both settlement calls share one verification pipeline, so the
+        // legacy signature must be rejected identically by both.
+        assert_noop!(
+            Escrow::complete_and_payout(RuntimeOrigin::signed(OTHER), LEASE, evidence.clone()),
+            crate::Error::<Test>::InvalidSignature
+        );
+        assert_noop!(
+            Escrow::stream_settle(RuntimeOrigin::signed(OTHER), LEASE, evidence),
+            crate::Error::<Test>::InvalidSignature
+        );
+    });
+}
+
+#[test]
+fn rejects_a_workload_id_swapped_after_signing() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        let payload =
+            off_chain_signed_bytes(TEST_WORKLOAD_ID, LEASE, 1, 0, 10, 1, 10, 20, 5, 3, 2, 0);
+        let mut evidence = MeteringSummary {
+            workload_id: bounded_workload_id(TEST_WORKLOAD_ID),
+            lease_id: LEASE,
+            sequence: 1,
+            period_start: 0,
+            period_end: 10,
+            cpu_core_seconds: 10,
+            ram_mb_seconds: 20,
+            storage_gb_seconds: 5,
+            network_egress_mb: 3,
+            network_ingress_mb: 2,
+            gpu_seconds: 0,
+            metering_schema_version: 1,
+            signature: [0u8; 64],
+        };
+        evidence.signature = provider_pair().sign(&payload).0;
+        // The workload_id is inside the signed bytes: swapping it after
+        // signing breaks the signature, so evidence signed for one
+        // workload can never be re-pointed at another.
+        evidence.workload_id = bounded_workload_id("99999999-9999-9999-9999-999999999999");
+        assert_noop!(
+            Escrow::complete_and_payout(RuntimeOrigin::signed(OTHER), LEASE, evidence),
+            crate::Error::<Test>::InvalidSignature
+        );
+    });
 }

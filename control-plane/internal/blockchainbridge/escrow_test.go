@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -110,7 +111,7 @@ func encodeTestEscrowRecord(t *testing.T, mutate func(*[]byte)) []byte {
 	record = append(record, 0x00) // settled_at None
 	record = append(record, 0x00) // disputed_once false
 	u64(500)                      // cumulative_charged
-	u32(456)                      // last_period_end
+	u64(456)                      // last_period_end (Unix seconds since #234)
 	record = append(record, 0x01) // last_streamed_at Some
 	u32(789)
 	if mutate != nil {
@@ -239,19 +240,28 @@ func TestGroupSettlementsByLease(t *testing.T) {
 }
 
 func TestBuildOnchainSummary(t *testing.T) {
-	settlement := EscrowSettlement{SettlementID: "s1", LeaseID: 42, Sequence: 7}
+	settlement := EscrowSettlement{
+		SettlementID: "s1", LeaseID: 42, Sequence: 7,
+		PeriodStart: time.Unix(1_700_000_000, 0).UTC(),
+		PeriodEnd:   time.Unix(1_700_003_600, 0).UTC(),
+	}
 	signature := bytes.Repeat([]byte{0x5A}, 64)
 	evidence := settlementEvidence{
-		LeaseID: 42, Sequence: 7, Signature: signature,
+		WorkloadID: "22222222-2222-2222-2222-222222222222",
+		LeaseID:    42, Sequence: 7, Signature: signature,
 		CPUCoreSeconds: 10, RAMMBSeconds: 20, StorageGBSeconds: 30,
 		NetworkEgressMB: 5, NetworkIngressMB: 6, GPUSeconds: 0,
 		MeteringSchemaVersion: 1,
 	}
-	summary, err := buildOnchainSummary(settlement, evidence, 100, 200)
+	summary, err := buildOnchainSummary(settlement, evidence)
 	if err != nil {
 		t.Fatalf("buildOnchainSummary: %v", err)
 	}
-	if summary.LeaseID != 42 || summary.Sequence != 7 || summary.PeriodStart != 100 || summary.PeriodEnd != 200 {
+	// #234: the summary carries the signed fields verbatim -- the
+	// workload_id and the Agent's Unix-second period, not converted block
+	// numbers -- so the pallet can reconstruct the canonical signing bytes.
+	if summary.WorkloadID != evidence.WorkloadID || summary.LeaseID != 42 || summary.Sequence != 7 ||
+		summary.PeriodStart != 1_700_000_000 || summary.PeriodEnd != 1_700_003_600 {
 		t.Fatalf("summary identity wrong: %+v", summary)
 	}
 	if summary.CPUCoreSeconds != 10 || summary.NetworkIngressMB != 6 || summary.MeteringSchemaVersion != 1 {
@@ -262,21 +272,41 @@ func TestBuildOnchainSummary(t *testing.T) {
 	}
 
 	// Every rejection path fails closed.
-	if _, err := buildOnchainSummary(settlement, settlementEvidence{LeaseID: 43, Sequence: 7, Signature: signature}, 0, 0); err == nil {
-		t.Fatal("lease mismatch accepted")
+	reject := func(name string, settlement EscrowSettlement, evidence settlementEvidence) {
+		t.Run(name, func(t *testing.T) {
+			if _, err := buildOnchainSummary(settlement, evidence); err == nil {
+				t.Fatalf("%s accepted", name)
+			}
+		})
 	}
-	if _, err := buildOnchainSummary(settlement, settlementEvidence{LeaseID: 42, Sequence: 8, Signature: signature}, 0, 0); err == nil {
-		t.Fatal("sequence mismatch accepted")
-	}
-	if _, err := buildOnchainSummary(settlement, settlementEvidence{LeaseID: 42, Sequence: 7, Signature: signature[:63]}, 0, 0); err == nil {
-		t.Fatal("short signature accepted")
-	}
-	if _, err := buildOnchainSummary(settlement, settlementEvidence{LeaseID: 42, Sequence: 7, Signature: signature, MeteringSchemaVersion: 70000}, 0, 0); err == nil {
-		t.Fatal("schema version beyond u16 accepted")
-	}
-	if _, err := buildOnchainSummary(settlement, settlementEvidence{LeaseID: 42, Sequence: 7, Signature: signature, CPUCoreSeconds: -1}, 0, 0); err == nil {
-		t.Fatal("negative counter accepted")
-	}
+	leaseMismatch := evidence
+	leaseMismatch.LeaseID = 43
+	reject("lease mismatch", settlement, leaseMismatch)
+	sequenceMismatch := evidence
+	sequenceMismatch.Sequence = 8
+	reject("sequence mismatch", settlement, sequenceMismatch)
+	shortSignature := evidence
+	shortSignature.Signature = signature[:63]
+	reject("short signature", settlement, shortSignature)
+	bigSchema := evidence
+	bigSchema.MeteringSchemaVersion = 70000
+	reject("schema version beyond u16", settlement, bigSchema)
+	negativeCounter := evidence
+	negativeCounter.CPUCoreSeconds = -1
+	reject("negative counter", settlement, negativeCounter)
+	emptyWorkload := evidence
+	emptyWorkload.WorkloadID = ""
+	reject("empty workload_id", settlement, emptyWorkload)
+	overBoundWorkload := evidence
+	overBoundWorkload.WorkloadID = strings.Repeat("a", maxOnchainWorkloadIDLen+1)
+	reject("workload_id beyond the pallet's bound", settlement, overBoundWorkload)
+	negativePeriod := settlement
+	negativePeriod.PeriodStart = time.Unix(-1, 0).UTC()
+	reject("pre-epoch period", negativePeriod, evidence)
+	invertedPeriod := settlement
+	invertedPeriod.PeriodStart = time.Unix(1_700_003_600, 0).UTC()
+	invertedPeriod.PeriodEnd = time.Unix(1_700_000_000, 0).UTC()
+	reject("inverted period", invertedPeriod, evidence)
 }
 
 func TestEncodeSettlementCallKindDispatch(t *testing.T) {

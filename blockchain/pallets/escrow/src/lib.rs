@@ -121,7 +121,8 @@
 //!
 //! **Period accounting: increments, never cumulative-since-start.** Each
 //! [`MeteringSummary`] already carries its own `period_start`/`period_end`
-//! (ADR-029 Sec6) bounded by `MaxMeteringPeriodSeconds` -- a bound that only
+//! (ADR-029 Sec6; Unix seconds, exactly as the Agent signed them -- #234)
+//! bounded by `MaxMeteringPeriodSeconds` -- a bound that only
 //! makes sense if a period is a short, incremental window, not "usage since
 //! the lease began" (which would keep growing across a long-running lease
 //! until it *always* exceeded the bound). Streaming leans on this: each
@@ -217,16 +218,57 @@ extern crate alloc;
 pub use pallet::*;
 
 use frame_support::{
-    traits::{BalanceStatus, Currency, EnsureOrigin, Get, ReservableCurrency},
+    traits::{BalanceStatus, ConstU32, Currency, EnsureOrigin, Get, ReservableCurrency},
     weights::Weight,
-    Hashable,
+    BoundedVec, Hashable,
 };
+use sp_runtime::traits::UniqueSaturatedInto;
 
 /// Reused from `pallet-lease` as a plain type alias (not a crate
 /// dependency): ADR-029 Sec3 deliberately gives this pallet no hard
 /// dependency on `pallet-lease` beyond the narrow, read-only
 /// [`LeaseExists`] check below.
 pub type LeaseId = u64;
+
+/// Domain separator for the metering-evidence signing layout (issue
+/// #234). Byte-for-byte identical to `METERING_DOMAIN` in
+/// `provider-agent/crates/agent-api/src/lib.rs` and `meteringDomain` in
+/// `control-plane/internal/metering/signing.go` -- the three must never
+/// diverge: the domain separator is what makes a signature produced for
+/// one purpose unverifiable for another, and the off-chain pair is the
+/// shipped contract (ADR-029 Sec6) this pallet aligns to (#234, option
+/// A). Pinned cross-language by agent-api's and
+/// `control-plane/internal/metering/signing_test.go`'s shared fixture.
+pub const METERING_SIGNING_DOMAIN: &[u8] = b"openinfra-metering-v1\0";
+
+/// Appends `value`'s canonical decimal ASCII encoding (no leading
+/// zeros, no sign; `0` encodes as `b"0"`) to `payload`, behind its
+/// big-endian u32 length prefix -- exactly the string form the
+/// off-chain canonical layout carries `lease_id` in (#234). Every
+/// evidence row the Control Plane accepts has a lease_id whose signed
+/// string form is this canonical decimal (its ingest path parses the
+/// Agent's string as a base-10 int64 before storing it), so this
+/// reconstruction is byte-identical to the signed bytes for every
+/// evidence the relay can carry.
+fn append_lease_id_decimal(payload: &mut alloc::vec::Vec<u8>, value: LeaseId) {
+    // u64::MAX is 20 digits; fill least-significant digit first, then
+    // emit reversed.
+    let mut digits = [0u8; 20];
+    let mut remaining = value;
+    let mut len = 0usize;
+    loop {
+        digits[len] = b'0' + (remaining % 10) as u8;
+        len += 1;
+        remaining /= 10;
+        if remaining == 0 {
+            break;
+        }
+    }
+    payload.extend_from_slice(&(len as u32).to_be_bytes());
+    for index in (0..len).rev() {
+        payload.push(digits[index]);
+    }
+}
 
 /// Narrow, read-only interface for looking up a registered provider's
 /// Ed25519 public key -- redeclared here rather than depending on
@@ -425,7 +467,12 @@ pub mod pallet {
         type DisputeWindow: Get<BlockNumberFor<Self>>;
         /// Bound on a single evidence record's claimed
         /// `period_end - period_start`, mirroring
-        /// `pallet-availability::MaxProofAge`'s shape.
+        /// `pallet-availability::MaxProofAge`'s shape. Since #234 the
+        /// evidence period endpoints are signed Unix seconds, so this
+        /// bound is compared against a span in SECONDS -- the associated
+        /// type stays `BlockNumberFor<Self>` purely for runtime-wiring
+        /// compatibility (the runtime's constant is a u32) and is widened
+        /// losslessly at the comparison site.
         #[pallet::constant]
         type MaxMeteringPeriodSeconds: Get<BlockNumberFor<Self>>;
         /// Dust threshold: rejects an escrow too small to be worth the
@@ -571,7 +618,15 @@ pub mod pallet {
         /// given sequence number claims, so without this check a forged
         /// record could re-claim an already-paid period under a fresh,
         /// higher sequence and be paid twice for the same usage window.
-        pub last_period_end: BlockNumberFor<T>,
+        /// Unix seconds, matching `MeteringSummary::period_end`'s unit
+        /// (#234) -- NOT a block number: the overlap check compares two
+        /// signed period endpoints, so both must live in the signed
+        /// domain. Storage-layout note: this field widened u32 -> u64 with
+        /// #234; pre-upgrade `Escrows` entries must not be read by
+        /// post-upgrade code (dev-chain-only concern today -- the runtime
+        /// has no persisted state to migrate, and the Control Plane's
+        /// `decodeEscrowRecord` reads the new width).
+        pub last_period_end: u64,
         /// Streaming settlement: the block of the most recent successful
         /// `stream_settle` call, if any. `None` means streaming has never
         /// been used for this escrow. Backs `refund_escrow`'s liveness
@@ -584,21 +639,63 @@ pub mod pallet {
 
     /// Signed, hashed, bounded, replay-resistant usage evidence (ADR-029
     /// Sec6). Submitted as a call argument to [`Pallet::complete_and_payout`]
-    /// so the pallet can verify its signature and compute the charge
-    /// on-chain; it is **not** persisted past that call -- only its hash
-    /// (in [`Event::EscrowSettled`]) and the derived `charged_amount` land
-    /// in permanent storage/events, per `AGENTS.md`'s permanent
-    /// prohibition on detailed metrics on-chain.
+    /// or [`Pallet::stream_settle`] so the pallet can verify its signature
+    /// and compute the charge on-chain; it is **not** persisted past that
+    /// call -- only its hash (in [`Event::EscrowSettled`]) and the derived
+    /// `charged_amount` land in permanent storage/events, per `AGENTS.md`'s
+    /// permanent prohibition on detailed metrics on-chain.
+    ///
+    /// Issue #234 (decision: option A -- align the pallet to the shipped
+    /// off-chain contract; reversible by reverting this change, flagged for
+    /// the review owner's checkpoint): this struct deliberately mirrors the
+    /// SHIPPED off-chain evidence contract field for field --
+    /// `protocol/proto/openinfra/shared/v1/shared.proto`'s `MeteringSummary`
+    /// and, byte for byte, the canonical signing layout the Provider Agent
+    /// signs (`provider-agent/crates/agent-api/src/lib.rs`,
+    /// `METERING_DOMAIN` + `metering_signed_bytes`) and the Control Plane
+    /// mirrors for verification
+    /// (`control-plane/internal/metering/signing.go`). The off-chain layout
+    /// is the contract with real consumers (CP verification + the stored
+    /// evidence trail, ADR-029 Sec6); the pallet aligns to it, so an
+    /// evidence signature an Agent produces verifies here with no
+    /// translation step. The pre-#234 raw-SCALE-tuple verification could
+    /// never match any shipped producer's signature (issue #234).
+    ///
+    /// Declaration order mirrors the off-chain canonical layout (and the
+    /// proto's field order); `control-plane/internal/blockchainbridge/
+    /// scale.go`'s SCALE encoder follows this order exactly -- a reorder
+    /// here without the matching Go change breaks every settlement
+    /// submission at SCALE decode.
     #[derive(
         Clone, Decode, DecodeWithMemTracking, Encode, Eq, MaxEncodedLen, PartialEq, Debug, TypeInfo,
     )]
-    pub struct MeteringSummary<BlockNumber> {
+    pub struct MeteringSummary {
+        /// Which workload this summary covers -- the off-chain contract's
+        /// first field (proto `workload_id`), carried on-chain so the
+        /// signed bytes and the on-chain-verified bytes are the same bytes.
+        /// The off-chain proto leaves it an unbounded string; 64 bytes bound
+        /// it on-chain (the UUID-string form the Control Plane's
+        /// `workloads` table and every Agent workload record actually use is
+        /// 36 bytes, with headroom). A longer value fails the extrinsic at
+        /// SCALE decode -- closed, never truncated.
+        pub workload_id: BoundedVec<u8, ConstU32<64>>,
         pub lease_id: LeaseId,
         /// Monotonic per escrow; replay resistance, ADR-012 Sec4's pattern
         /// reused, not reinvented.
         pub sequence: u64,
-        pub period_start: BlockNumber,
-        pub period_end: BlockNumber,
+        /// Unix seconds (UTC), NOT a chain BlockNumber -- exactly the
+        /// values the Agent signed (#234). The Agent has no block-number
+        /// concept (the Provider Agent never talks to the chain directly,
+        /// ADR-029), so the signed period is Unix seconds and the pallet
+        /// verifies and books periods as such.
+        pub period_start: u64,
+        pub period_end: u64,
+        /// Explicit schema version (ADR-029 Sec1/Sec7), carried as u16
+        /// on-chain -- the width `fund_escrow` commits and the Control
+        /// Plane's relay range-checks. [`Pallet::metering_signing_payload`]
+        /// encodes it as the off-chain layout's be_u32, byte-identical for
+        /// every value representable in u16.
+        pub metering_schema_version: u16,
         pub cpu_core_seconds: u64,
         pub ram_mb_seconds: u64,
         pub storage_gb_seconds: u64,
@@ -606,12 +703,12 @@ pub mod pallet {
         pub network_ingress_mb: u64,
         /// Reserved; priced at 0 and not charged in v1 (ADR-029 Sec1/Sec11).
         pub gpu_seconds: u64,
-        pub metering_schema_version: u16,
         /// Ed25519 signature over [`Pallet::metering_signing_payload`] of
-        /// every field above, by the Provider Agent's existing
-        /// `agent-core::identity::Ed25519IdentityManager` key -- the same
-        /// key `pallet-provider-registry::Provider.public_key` already
-        /// records on-chain.
+        /// every field above -- the Agent's canonical signing bytes, not a
+        /// SCALE encoding of this struct -- by the Provider Agent's
+        /// existing `agent-core::identity::Ed25519IdentityManager` key,
+        /// the same key `pallet-provider-registry::Provider.public_key`
+        /// already records on-chain.
         pub signature: [u8; 64],
     }
 
@@ -996,7 +1093,7 @@ pub mod pallet {
                     settled_at: None,
                     disputed_once: false,
                     cumulative_charged: Zero::zero(),
-                    last_period_end: Zero::zero(),
+                    last_period_end: 0,
                     last_streamed_at: None,
                 },
             );
@@ -1022,7 +1119,7 @@ pub mod pallet {
         pub fn complete_and_payout(
             origin: OriginFor<T>,
             lease_id: LeaseId,
-            evidence: MeteringSummary<BlockNumberFor<T>>,
+            evidence: MeteringSummary,
         ) -> DispatchResult {
             let _submitter = ensure_signed(origin)?;
             ensure!(!EscrowPaused::<T>::get(), Error::<T>::Paused);
@@ -1582,7 +1679,7 @@ pub mod pallet {
         pub fn stream_settle(
             origin: OriginFor<T>,
             lease_id: LeaseId,
-            evidence: MeteringSummary<BlockNumberFor<T>>,
+            evidence: MeteringSummary,
         ) -> DispatchResult {
             let _submitter = ensure_signed(origin)?;
             ensure!(!EscrowPaused::<T>::get(), Error::<T>::Paused);
@@ -1687,28 +1784,74 @@ pub mod pallet {
 
     impl<T: Config> Pallet<T> {
         /// The exact byte sequence a [`MeteringSummary`]'s `signature`
-        /// field must cover: every field except the signature itself,
-        /// SCALE-encoded in declaration order. `pub` so tests (and any
-        /// future off-chain signer) construct precisely the bytes this
-        /// pallet will verify -- one source of truth, not two encodings
-        /// that could silently drift apart.
-        pub fn metering_signing_payload(
-            evidence: &MeteringSummary<BlockNumberFor<T>>,
-        ) -> alloc::vec::Vec<u8> {
-            (
-                evidence.lease_id,
-                evidence.sequence,
-                evidence.period_start,
-                evidence.period_end,
-                evidence.cpu_core_seconds,
-                evidence.ram_mb_seconds,
-                evidence.storage_gb_seconds,
-                evidence.network_egress_mb,
-                evidence.network_ingress_mb,
-                evidence.gpu_seconds,
-                evidence.metering_schema_version,
-            )
-                .encode()
+        /// field must cover: the canonical off-chain metering signing
+        /// layout itself (issue #234, option A) -- NOT a SCALE encoding of
+        /// the struct.
+        ///
+        /// ```text
+        /// METERING_SIGNING_DOMAIN
+        ///   ++ be_u32(len(workload_id)) ++ workload_id
+        ///   ++ be_u32(len(lease_id)) ++ lease_id   (canonical decimal ASCII)
+        ///   ++ be_u64(sequence)
+        ///   ++ be_u64(period_start)                (Unix seconds)
+        ///   ++ be_u64(period_end)                  (Unix seconds)
+        ///   ++ be_u32(metering_schema_version)
+        ///   ++ be_u64(cpu_core_seconds)
+        ///   ++ be_u64(ram_mb_seconds)
+        ///   ++ be_u64(storage_gb_seconds)
+        ///   ++ be_u64(network_egress_mb)
+        ///   ++ be_u64(network_ingress_mb)
+        ///   ++ be_u64(gpu_seconds)
+        /// ```
+        ///
+        /// Byte-for-byte identical to what the Provider Agent signs
+        /// (`provider-agent/crates/agent-api/src/lib.rs`,
+        /// `metering_signed_bytes`) and what the Control Plane verifies
+        /// (`control-plane/internal/metering/signing.go`) -- those two are
+        /// this function's twins, and this is deliberately the third copy
+        /// of one contract rather than a shared abstraction: the
+        /// off-chain layout is the SHIPPED contract with real consumers
+        /// (ADR-029 Sec6's evidence trail), so the chain aligns to it
+        /// (#234, option A -- reversible, review-owner checkpoint). The
+        /// agent-api and `internal/metering` fixture tests pin the exact
+        /// bytes cross-language; `tests.rs` pins this function against
+        /// the same fixture hex. Changing this requires changing both
+        /// twins in the same PR -- a mismatch here means every metering
+        /// signature fails on-chain verification.
+        ///
+        /// `pub` so tests construct precisely the bytes this pallet will
+        /// verify -- one source of truth for the on-chain side, not two
+        /// encodings that could silently drift apart.
+        pub fn metering_signing_payload(evidence: &MeteringSummary) -> alloc::vec::Vec<u8> {
+            let mut payload = alloc::vec::Vec::with_capacity(
+                METERING_SIGNING_DOMAIN.len()
+                    + 4
+                    + evidence.workload_id.len()
+                    + 4
+                    + 20 // max decimal digits of a u64 lease_id (+ length prefix accounted below)
+                    + 9 * 8 // sequence + two period endpoints + six usage counters
+                    + 4,
+            );
+            payload.extend_from_slice(METERING_SIGNING_DOMAIN);
+            payload.extend_from_slice(&(evidence.workload_id.len() as u32).to_be_bytes());
+            payload.extend_from_slice(&evidence.workload_id);
+            append_lease_id_decimal(&mut payload, evidence.lease_id);
+            payload.extend_from_slice(&evidence.sequence.to_be_bytes());
+            payload.extend_from_slice(&evidence.period_start.to_be_bytes());
+            payload.extend_from_slice(&evidence.period_end.to_be_bytes());
+            // The off-chain layout carries the schema version as be_u32;
+            // the on-chain struct carries it as u16 (the width
+            // `fund_escrow` commits and the relay range-checks) -- the
+            // encoded bytes are identical for every value representable
+            // in u16.
+            payload.extend_from_slice(&u32::from(evidence.metering_schema_version).to_be_bytes());
+            payload.extend_from_slice(&evidence.cpu_core_seconds.to_be_bytes());
+            payload.extend_from_slice(&evidence.ram_mb_seconds.to_be_bytes());
+            payload.extend_from_slice(&evidence.storage_gb_seconds.to_be_bytes());
+            payload.extend_from_slice(&evidence.network_egress_mb.to_be_bytes());
+            payload.extend_from_slice(&evidence.network_ingress_mb.to_be_bytes());
+            payload.extend_from_slice(&evidence.gpu_seconds.to_be_bytes());
+            payload
         }
 
         /// Shared verification pipeline for `complete_and_payout` and
@@ -1725,7 +1868,7 @@ pub mod pallet {
         /// identically, so they cannot silently drift apart.
         fn verify_and_charge(
             escrow: &EscrowRecord<T>,
-            evidence: &MeteringSummary<BlockNumberFor<T>>,
+            evidence: &MeteringSummary,
         ) -> Result<BalanceOf<T>, DispatchError> {
             ensure!(
                 evidence.metering_schema_version == escrow.metering_schema_version,
@@ -1751,8 +1894,14 @@ pub mod pallet {
                 Error::<T>::InvalidMeteringPeriod
             );
             let period_len = evidence.period_end.saturating_sub(evidence.period_start);
+            // The period endpoints are signed Unix seconds (#234), so the
+            // bound is compared in seconds. The associated type stays
+            // `BlockNumberFor<Self>` for runtime-wiring compatibility (the
+            // runtime's constant is a u32); widen it losslessly before
+            // comparing.
+            let max_period_len: u64 = T::MaxMeteringPeriodSeconds::get().unique_saturated_into();
             ensure!(
-                period_len <= T::MaxMeteringPeriodSeconds::get(),
+                period_len <= max_period_len,
                 Error::<T>::MeteringPeriodTooLong
             );
             ensure!(
@@ -1774,7 +1923,7 @@ pub mod pallet {
         /// through `AtLeast32BitUnsigned`.
         fn compute_charge(
             price: &PriceSchedule,
-            evidence: &MeteringSummary<BlockNumberFor<T>>,
+            evidence: &MeteringSummary,
         ) -> Result<BalanceOf<T>, DispatchError> {
             let cpu = evidence
                 .cpu_core_seconds

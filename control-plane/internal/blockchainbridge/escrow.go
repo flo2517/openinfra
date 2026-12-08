@@ -52,14 +52,18 @@ package blockchainbridge
 // finalized head before we submit) is classified superseded precisely,
 // before any transaction is wasted.
 //
-// KNOWN GAP (escalated, see scale.go's OnchainMeteringSummary comment):
-// the Agent's signature covers agent-api's domain-separated bytes, not
-// the SCALE tuple pallet-escrow verifies, so live-chain settlements will
-// be rejected InvalidSignature until that cross-component gap is closed.
-// Everything in this file is independent of that gap: the outbox, the
-// conversion, the state machine, and the finality/reorg handling are all
-// exercised by mock-chain tests, and the relay faithfully carries the
-// stored evidence bytes whichever signature format ends up being correct.
+// Issue #234 (option A) closed the cross-component signature gap this
+// file used to carry as a KNOWN GAP: pallet-escrow now verifies the
+// Agent's shipped off-chain signing layout (agent-api's METERING_DOMAIN
+// canonical bytes, mirrored by control-plane/internal/metering), so the
+// signature stored on an evidence row verifies on-chain as-is. The relay
+// carries every field that layout covers -- workload_id included -- and
+// the summary's period endpoints are the Agent's signed Unix seconds,
+// not converted block numbers (the block conversion below survives only
+// for the settlement record's onchain_start/onchain_end observability
+// columns). Everything else in this file is independent of that decision:
+// the outbox, the state machine, and the finality/reorg handling were and
+// remain exercised by mock-chain tests.
 
 import (
 	"context"
@@ -98,13 +102,15 @@ const (
 	// why the honest, drift-guarded value is used anyway.
 	auraSlotSeconds int64 = 3
 
-	// escrowMaxMeteringPeriodBlocks mirrors the runtime's
-	// EscrowMaxMeteringPeriod constant (blockchain/runtime/src/lib.rs),
-	// the on-chain bound pallet-escrow's verify_and_charge enforces on
-	// period_end - period_start. Duplicated here rather than read off the
-	// chain (runtime constant, not storage): used only as a pre-submission
-	// sanity bound -- a wrong value here rejects an over-long period the
-	// chain would reject anyway; it never changes what the chain accepts.
+	// escrowMaxMeteringPeriodBlocks mirrors the numeric value of the
+	// runtime's EscrowMaxMeteringPeriod constant
+	// (blockchain/runtime/src/lib.rs). Since #234 pallet-escrow compares
+	// it against the evidence's RAW Unix-second period span (the period is
+	// the Agent's signed seconds, not block numbers); this constant keeps
+	// its block-domain use here only -- a pre-submission sanity bound on
+	// the converted span recorded in onchain_start/onchain_end. A wrong
+	// value here can only reject an over-long period the chain would
+	// reject anyway; it never changes what the chain accepts.
 	escrowMaxMeteringPeriodBlocks uint32 = 14_400
 
 	// pallet-escrow EscrowState discriminants (declaration order in
@@ -257,7 +263,7 @@ type onchainEscrow struct {
 	SettledAt             *uint32
 	DisputedOnce          bool
 	CumulativeCharged     uint64
-	LastPeriodEnd         uint32
+	LastPeriodEnd         uint64
 	LastStreamedAt        *uint32
 }
 
@@ -283,8 +289,9 @@ func (e onchainEscrow) stateName() string {
 // u64, PriceSchedule (four u64s), metering_schema_version u16,
 // last_evidence_sequence u64, state (one-byte enum), funded_at u32,
 // settled_at Option<u32>, disputed_once bool, cumulative_charged u64,
-// last_period_end u32, last_streamed_at Option<u32>. Every read is
-// bounds-checked and the buffer must be consumed exactly.
+// last_period_end u64 (Unix seconds since #234 -- the evidence period's
+// own unit), last_streamed_at Option<u32>. Every read is bounds-checked
+// and the buffer must be consumed exactly.
 func decodeEscrowRecord(value []byte) (onchainEscrow, error) {
 	var escrow onchainEscrow
 	offset := 0
@@ -400,14 +407,9 @@ func decodeEscrowRecord(value []byte) (onchainEscrow, error) {
 	if err := readUint(&escrow.CumulativeCharged, 8, "cumulative_charged"); err != nil {
 		return onchainEscrow{}, err
 	}
-	var lastPeriodEnd uint64
-	if err := readUint(&lastPeriodEnd, 4, "last_period_end"); err != nil {
+	if err := readUint(&escrow.LastPeriodEnd, 8, "last_period_end"); err != nil {
 		return onchainEscrow{}, err
 	}
-	if lastPeriodEnd > math.MaxUint32 {
-		return onchainEscrow{}, errors.New("escrow record: last_period_end exceeds u32")
-	}
-	escrow.LastPeriodEnd = uint32(lastPeriodEnd)
 	if err := readOptionUint32(&escrow.LastStreamedAt, "last_streamed_at"); err != nil {
 		return onchainEscrow{}, err
 	}
@@ -475,9 +477,12 @@ type EscrowSettlement struct {
 }
 
 // settlementEvidence is the immutable metering_evidence payload a claimed
-// settlement encodes: the Agent's signature plus the usage counters the
-// on-chain compute_charge multiplies by the escrow's committed price.
+// settlement encodes: the Agent's signature plus the fields the on-chain
+// canonical signing layout covers (#234) -- workload_id and the signed
+// Unix-second period included -- and the usage counters the on-chain
+// compute_charge multiplies by the escrow's committed price.
 type settlementEvidence struct {
+	WorkloadID            string
 	LeaseID               int64
 	Sequence              int64
 	Signature             []byte
@@ -570,11 +575,11 @@ func (s *settlementStore) claimQueued(ctx context.Context, limit int, backoff ti
 func (s *settlementStore) evidenceFor(ctx context.Context, evidenceID string) (settlementEvidence, error) {
 	var evidence settlementEvidence
 	err := s.pool.QueryRow(ctx, `
-		SELECT lease_id, sequence, signature, cpu_core_seconds, ram_mb_seconds, storage_gb_seconds,
+		SELECT workload_id, lease_id, sequence, signature, cpu_core_seconds, ram_mb_seconds, storage_gb_seconds,
 		       network_egress_mb, network_ingress_mb, gpu_seconds, metering_schema_version
 		FROM metering_evidence
 		WHERE evidence_id = $1`, evidenceID).
-		Scan(&evidence.LeaseID, &evidence.Sequence, &evidence.Signature, &evidence.CPUCoreSeconds,
+		Scan(&evidence.WorkloadID, &evidence.LeaseID, &evidence.Sequence, &evidence.Signature, &evidence.CPUCoreSeconds,
 			&evidence.RAMMBSeconds, &evidence.StorageGBSeconds, &evidence.NetworkEgressMB,
 			&evidence.NetworkIngressMB, &evidence.GPUSeconds, &evidence.MeteringSchemaVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -987,7 +992,7 @@ func (r *SettlementRelay) processSettlementRow(ctx context.Context, claimed clai
 		}
 	}
 
-	summary, err := buildOnchainSummary(settlement, evidence, start, end)
+	summary, err := buildOnchainSummary(settlement, evidence)
 	if err != nil {
 		return r.failRow(ctx, settlement, err.Error())
 	}
@@ -1088,11 +1093,16 @@ func (r *SettlementRelay) classifyPreSubmittedEscrow(
 }
 
 // buildOnchainSummary assembles the SCALE argument tuple from the
-// accepted evidence and the converted period. Every widening is
-// range-checked: the evidence columns are bigints (range-checked at
-// insertion by metering's own checkBigintRange) and the schema version
-// must fit the pallet's u16.
-func buildOnchainSummary(settlement EscrowSettlement, evidence settlementEvidence, start, end uint32) (OnchainMeteringSummary, error) {
+// accepted evidence. Every widening is range-checked: the evidence
+// columns are bigints (range-checked at insertion by metering's own
+// checkBigintRange), the schema version must fit the pallet's u16, the
+// workload_id must fit the pallet's BoundedVec bound (#234), and the
+// period -- carried as the Agent's signed Unix seconds since #234, NOT
+// as converted block numbers -- must be non-negative and ordered to
+// convert to u64. The signature is carried verbatim: it covers exactly
+// these fields under the off-chain canonical layout the pallet now
+// verifies.
+func buildOnchainSummary(settlement EscrowSettlement, evidence settlementEvidence) (OnchainMeteringSummary, error) {
 	if evidence.LeaseID != settlement.LeaseID || evidence.Sequence != settlement.Sequence {
 		return OnchainMeteringSummary{}, fmt.Errorf(
 			"evidence row (lease %d, sequence %d) does not match the settlement row (lease %d, sequence %d)",
@@ -1103,6 +1113,19 @@ func buildOnchainSummary(settlement EscrowSettlement, evidence settlementEvidenc
 	}
 	if evidence.MeteringSchemaVersion < 0 || evidence.MeteringSchemaVersion > math.MaxUint16 {
 		return OnchainMeteringSummary{}, fmt.Errorf("metering schema version %d does not fit the pallet's u16", evidence.MeteringSchemaVersion)
+	}
+	if len(evidence.WorkloadID) == 0 || len(evidence.WorkloadID) > maxOnchainWorkloadIDLen {
+		return OnchainMeteringSummary{}, fmt.Errorf(
+			"evidence workload_id %q does not fit the pallet's 1..=%d byte bound",
+			evidence.WorkloadID, maxOnchainWorkloadIDLen)
+	}
+	periodStart := settlement.PeriodStart.Unix()
+	periodEnd := settlement.PeriodEnd.Unix()
+	if periodStart < 0 || periodEnd < 0 {
+		return OnchainMeteringSummary{}, fmt.Errorf("evidence period [%d, %d] predates the Unix epoch", periodStart, periodEnd)
+	}
+	if periodEnd < periodStart {
+		return OnchainMeteringSummary{}, fmt.Errorf("evidence period [%d, %d] is inverted", periodStart, periodEnd)
 	}
 	counters := []int64{
 		evidence.CPUCoreSeconds, evidence.RAMMBSeconds, evidence.StorageGBSeconds,
@@ -1118,10 +1141,11 @@ func buildOnchainSummary(settlement EscrowSettlement, evidence settlementEvidenc
 	var signature [64]byte
 	copy(signature[:], evidence.Signature)
 	return OnchainMeteringSummary{
+		WorkloadID:            evidence.WorkloadID,
 		LeaseID:               uint64(settlement.LeaseID),
 		Sequence:              uint64(settlement.Sequence),
-		PeriodStart:           start,
-		PeriodEnd:             end,
+		PeriodStart:           uint64(periodStart),
+		PeriodEnd:             uint64(periodEnd),
 		CPUCoreSeconds:        encoded[0],
 		RAMMBSeconds:          encoded[1],
 		StorageGBSeconds:      encoded[2],

@@ -251,11 +251,23 @@ func parseSettlementCall(raw []byte) (callIdx byte, leaseID, sequence uint64, ok
 		return 0, 0, 0, false
 	}
 	args := call[2:]
-	// args: lease_id u64 ++ summary (lease_id u64, sequence u64, ...)
-	if binary.LittleEndian.Uint64(args[8:16]) != binary.LittleEndian.Uint64(args[0:8]) {
+	// args: call's lease_id u64 ++ summary (#234 layout: compact-prefixed
+	// workload_id, then lease_id u64, sequence u64, ...).
+	if len(args) < 8+2+8+8 {
+		return 0, 0, 0, false
+	}
+	workloadLen, prefixLen, err := decodeCompactUint(args[8:])
+	if err != nil || workloadLen == 0 || workloadLen > maxOnchainWorkloadIDLen {
+		return 0, 0, 0, false
+	}
+	argsPos := 8 + prefixLen + int(workloadLen)
+	if len(args) < argsPos+16 {
+		return 0, 0, 0, false
+	}
+	if binary.LittleEndian.Uint64(args[argsPos:argsPos+8]) != binary.LittleEndian.Uint64(args[0:8]) {
 		return 0, 0, 0, false // the encoder forbids this; belt and braces
 	}
-	return call[1], binary.LittleEndian.Uint64(args[0:8]), binary.LittleEndian.Uint64(args[16:24]), true
+	return call[1], binary.LittleEndian.Uint64(args[0:8]), binary.LittleEndian.Uint64(args[argsPos+8 : argsPos+16]), true
 }
 
 func extrinsicSigner(raw []byte) ([32]byte, bool) {
@@ -536,7 +548,7 @@ func encodeMockEscrow(leaseID uint64, escrow *mockEscrow) []byte {
 	}
 	record = append(record, 0x00) // disputed_once
 	u64(0)                        // cumulative_charged
-	u32(0)                        // last_period_end
+	u64(0)                        // last_period_end (Unix seconds since #234)
 	if escrow.lastSequence == 0 {
 		record = append(record, 0x00) // last_streamed_at None
 	} else {
