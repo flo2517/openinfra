@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/pki"
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -253,9 +254,11 @@ func (c *ChallengeClient) dial(ctx context.Context, endpoint AgentEndpoint) (*gr
 		return nil, fmt.Errorf("agent endpoint %q is not a valid https address", endpoint.AgentEndpoint)
 	}
 	tlsConfig := &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{c.config.ClientCertificate},
-		ServerName:   parsed.Hostname(),
+		MinVersion:       tls.VersionTLS13,
+		Certificates:     []tls.Certificate{c.config.ClientCertificate},
+		ServerName:       parsed.Hostname(),
+		CurvePreferences: pki.CurvePreferences(),
+		VerifyConnection: pki.RequireEd25519Leaf,
 	}
 	if c.config.AgentServerCAPool != nil {
 		tlsConfig.RootCAs = c.config.AgentServerCAPool

@@ -622,3 +622,27 @@ jobs:
             echo "pull_request: skipping openinfra-runtime's WASM blob (built on push to main)."
           fi
           cargo check -p openinfra-node --locked
+
+  # ADR-048 §5 / issue #242 step 5: the NIST-curve denylist. Deliberately
+  # the one job here with NO path guard. Every other job guards on its
+  # input paths because a docs-only PR should not wait behind a 30-minute
+  # build; this job is the opposite -- a ~3-second, toolchain-free scan
+  # whose entire input surface is the repository's source, and a path
+  # guard would hand an attacker (or a careless PR) a blind spot: touch a
+  # path outside the list and a prohibited curve lands on main unscanned.
+  # Fail-closed is the right default for a security control, so it runs on
+  # every event and cannot be skipped. It proves itself in both directions
+  # first (the --self-test step fails on fixtures containing each listed
+  # identifier and passes on secp256k1/X25519/prohibition-documenting
+  # comments), then scans the tree.
+  adr-048-denylist:
+    name: ADR-048 / NIST curve denylist
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Self-test the denylist (fixtures must fail, legal material must pass)
+        run: deployments/scripts/check-no-nist-curves.sh --self-test
+      - name: Scan the repository for prohibited NIST curve usage
+        run: deployments/scripts/check-no-nist-curves.sh

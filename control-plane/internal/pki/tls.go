@@ -2,12 +2,57 @@ package pki
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
 )
+
+// CurvePreferences returns the key-agreement curve list every tls.Config
+// in this repository sets, per ADR-048 §2: the hybrid post-quantum
+// X25519MLKEM768 first, then X25519, and nothing else. ADR-048 §1
+// prohibits NIST P-256 (secp256r1/prime256v1), P-384 and P-521 in every
+// key agreement an OpenInfra component generates, accepts or verifies,
+// so Go's default curve list -- which includes those three -- must never
+// apply to a tls.Config built here. Both allowed curves are ECDHE-class
+// key agreement (X25519MLKEM768 is a hybrid MLKEM-768 + X25519 KEM),
+// which is all TLS 1.3 key exchange uses; every listener and client in
+// this repository already requires TLS 1.3, so no cipher-suite change
+// accompanies this (TLS 1.3's suite list is AEAD-only and carries no
+// key-agreement choice of its own).
+func CurvePreferences() []tls.CurveID {
+	return []tls.CurveID{tls.X25519MLKEM768, tls.X25519}
+}
+
+// RequireEd25519Leaf is a tls.Config VerifyConnection callback
+// implementing ADR-048 §2 / issue #242's client-side rule: an OpenInfra
+// client refuses any server whose leaf certificate key is not Ed25519.
+// ADR-027 already constrains what the CA issues (IssueLeaf returns
+// ErrNotEd25519Key otherwise), and the Agent's rustls verifier only
+// accepts Ed25519 handshake signatures, but Go's crypto/tls would
+// otherwise accept an RSA or ECDSA server leaf that chains to a trusted
+// CA -- including an ECDSA P-256 leaf, whose very existence ADR-048
+// prohibits. Setting this on a client config makes that client reject
+// such a server even when the chain itself verifies.
+//
+// Only OpenInfra mTLS peers (the Control Plane, Provider Agents) present
+// these certificates. Browser-facing RSA certificates are the one RSA
+// exception ADR-048 §1 allows ("Browser-facing HTTPS certificates only"),
+// and no Go client in this repository talks to one -- the dashboard and
+// OpenStack API HTTP surfaces are served by this process without TLS and
+// terminate at a deployment-layer reverse proxy at most.
+func RequireEd25519Leaf(conn tls.ConnectionState) error {
+	if len(conn.PeerCertificates) == 0 {
+		return errors.New("pki: peer presented no certificate (ADR-048 requires an Ed25519 mTLS leaf)")
+	}
+	if _, ok := conn.PeerCertificates[0].PublicKey.(ed25519.PublicKey); !ok {
+		return fmt.Errorf("pki: peer certificate leaf key is %T, not Ed25519 (ADR-048 §1/§2)", conn.PeerCertificates[0].PublicKey)
+	}
+	return nil
+}
 
 // ClientCertVerifier returns a crypto/tls VerifyPeerCertificate callback
 // implementing ADR-027 §2's dual trust basis for the Control Plane's mTLS
@@ -91,5 +136,6 @@ func ServerTLSConfig(serverCert tls.Certificate, ca *CA, revocation RevocationCh
 		Certificates:          []tls.Certificate{serverCert},
 		ClientAuth:            tls.RequireAnyClientCert,
 		VerifyPeerCertificate: ca.ClientCertVerifier(revocation),
+		CurvePreferences:      CurvePreferences(),
 	}
 }

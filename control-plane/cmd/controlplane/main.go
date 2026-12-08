@@ -542,10 +542,11 @@ func serverOptions(address string, ca *pki.CA, revocation pki.RevocationChecker)
 		return nil, errors.New("client CA contains no certificate")
 	}
 	configuration := &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{certificate},
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-		ClientCAs:    pool,
+		MinVersion:       tls.VersionTLS13,
+		Certificates:     []tls.Certificate{certificate},
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		ClientCAs:        pool,
+		CurvePreferences: pki.CurvePreferences(),
 	}
 	return []grpc.ServerOption{grpc.Creds(credentials.NewTLS(configuration))}, nil
 }

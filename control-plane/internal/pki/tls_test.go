@@ -64,10 +64,11 @@ func dial(t *testing.T, serverConfig *tls.Config, clientCert tls.Certificate) er
 	serverLeaf, _ := x509.ParseCertificate(serverConfig.Certificates[0].Certificate[0])
 	roots.AddCert(serverLeaf)
 	clientConfig := &tls.Config{
-		RootCAs:      roots,
-		Certificates: []tls.Certificate{clientCert},
-		ServerName:   "control-plane.local",
-		MinVersion:   tls.VersionTLS13,
+		RootCAs:          roots,
+		Certificates:     []tls.Certificate{clientCert},
+		ServerName:       "control-plane.local",
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: CurvePreferences(),
 	}
 	rawConn, err := net.Dial("tcp", listener.Addr().String())
 	if err != nil {
