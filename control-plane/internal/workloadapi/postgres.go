@@ -45,9 +45,9 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 
 // SetEventLog enables ADR-039's dual-write: every BeginScheduling/
 // AssignLease/MarkLeased/MarkDeploying/MarkRunning/MarkStopped/
-// MarkFailed/RetryLater call below additionally appends one signed
-// event_log row, in the same Postgres transaction as its own workloads
-// UPDATE, once this is called with non-nil arguments. Left unset (the
+// MarkFailed/RetryLater/ReconcileFromAgent call below additionally appends
+// one signed event_log row, in the same Postgres transaction as its own
+// workloads UPDATE, once this is called with non-nil arguments. Left unset (the
 // zero *PostgresRepository's default, and every existing test/deployment
 // that predates ADR-039), every method below takes its original,
 // single-statement, non-transactional path -- the same SQL this file
@@ -496,6 +496,39 @@ func (r *PostgresRepository) MarkStopped(ctx context.Context, item Workload, lea
 	return tx.Commit(ctx)
 }
 
+const (
+	// reconcileFailedSQL is ReconcileFromAgent's errorCode-non-empty (FAILED)
+	// variant; reconcileSQL is the RUNNING/STOPPED variant. Both are
+	// package-level constants so the SetEventLog-off path (pool) and the
+	// dual-write path (tx) run byte-identical SQL from one definition --
+	// see reconcileFromAgentExec.
+	reconcileFailedSQL = `UPDATE workloads SET state=$1, error_code=$2, last_error=$3, version=version+1, updated_at=now(), next_attempt_at=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$4 AND provider_id=$5 AND state=ANY($6)`
+	reconcileSQL       = `UPDATE workloads SET state=$1, container_id=COALESCE(NULLIF($2,''), container_id), error_code=NULL, last_error=NULL, version=version+1, updated_at=now(), next_attempt_at=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$3 AND provider_id=$4 AND state=ANY($5)`
+)
+
+// workloadExecer is the Exec surface both *pgxpool.Pool and pgx.Tx satisfy,
+// so ReconcileFromAgent's transition UPDATE exists exactly once and runs
+// against either the pool (SetEventLog off) or the dual-write transaction
+// (on) -- the same shape internal/eventlog's execer uses for RecordRejection.
+type workloadExecer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+func reconcileFromAgentExec(ctx context.Context, exec workloadExecer, workloadID, providerID string, fromStates []string, toState, containerID, errorCode string) (bool, error) {
+	if errorCode != "" {
+		command, err := exec.Exec(ctx, reconcileFailedSQL, toState, errorCode, "Agent reported "+errorCode, workloadID, providerID, fromStates)
+		if err != nil {
+			return false, err
+		}
+		return command.RowsAffected() == 1, nil
+	}
+	command, err := exec.Exec(ctx, reconcileSQL, toState, containerID, workloadID, providerID, fromStates)
+	if err != nil {
+		return false, err
+	}
+	return command.RowsAffected() == 1, nil
+}
+
 // ReconcileFromAgent implements Repository.ReconcileFromAgent (ADR-028
 // §4). Both providerID and fromStates are part of the WHERE clause, not a
 // fetch-then-compare in Go: an Agent can only ever reconcile a row it
@@ -508,23 +541,71 @@ func (r *PostgresRepository) MarkStopped(ctx context.Context, item Workload, lea
 // are always cleared: this write did not come from a worker claim, and
 // leaving a stale claim in place could block the next legitimate
 // ClaimNext for no reason.
+//
+// With SetEventLog enabled, the transition and its event_log append share
+// one transaction -- ADR-039's dual-write, issue #209: before that fix the
+// reconciler was the one lifecycle path that moved workloads without
+// leaving a signed event behind, so witnesses never saw heartbeat-driven
+// transitions. The event's chain anchor is read back from the row inside
+// the same transaction (unlike the Mark* methods, this one has no
+// caller-supplied Workload to anchor from), post-transition exactly as
+// appendTerminalSnapshot reads it; a terminal toState (STOPPED/FAILED)
+// gets ADR-039 §8's SNAPSHOT in the same tx, matching MarkStopped/
+// MarkFailed. A sequence conflict on the append surfaces as ErrConflict
+// and rolls the transition back with it -- a transition and its event
+// either both commit or neither does, and the heartbeat simply retries
+// from fresh state on the next tick.
 func (r *PostgresRepository) ReconcileFromAgent(ctx context.Context, workloadID, providerID string, fromStates []string, toState, containerID, errorCode string) (bool, error) {
 	if workloadID == "" || providerID == "" || toState == "" || len(fromStates) == 0 {
 		return false, errors.New("workload id, provider id, target state, and at least one source state are required")
 	}
-	var command pgconn.CommandTag
-	var err error
-	if errorCode != "" {
-		command, err = r.pool.Exec(ctx, `UPDATE workloads SET state=$1, error_code=$2, last_error=$3, version=version+1, updated_at=now(), next_attempt_at=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$4 AND provider_id=$5 AND state=ANY($6)`,
-			toState, errorCode, "Agent reported "+errorCode, workloadID, providerID, fromStates)
-	} else {
-		command, err = r.pool.Exec(ctx, `UPDATE workloads SET state=$1, container_id=COALESCE(NULLIF($2,''), container_id), error_code=NULL, last_error=NULL, version=version+1, updated_at=now(), next_attempt_at=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$3 AND provider_id=$4 AND state=ANY($5)`,
-			toState, containerID, workloadID, providerID, fromStates)
+	if r.eventLog == nil {
+		return reconcileFromAgentExec(ctx, r.pool, workloadID, providerID, fromStates, toState, containerID, errorCode)
 	}
+	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
-	return command.RowsAffected() == 1, nil
+	defer func() { _ = tx.Rollback(ctx) }()
+	applied, err := reconcileFromAgentExec(ctx, tx, workloadID, providerID, fromStates, toState, containerID, errorCode)
+	if err != nil || !applied {
+		return applied, err
+	}
+	// The reconciler's own guarded UPDATE just succeeded, so the row exists
+	// and is locked by this transaction; reading it back here is what makes
+	// the event's chain anchor come from the row itself (this method has no
+	// caller-supplied Workload the way MarkLeased & co. do).
+	stored, err := scanWorkload(tx.QueryRow(ctx, selectWorkload+` WHERE workload_id=$1`, workloadID))
+	if err != nil {
+		return false, err
+	}
+	// Event payloads follow the Mark* convention for the same target state:
+	// RUNNING carries the container id (MarkRunning), STOPPED nothing
+	// (MarkStopped), FAILED the error code (MarkFailed's code half -- the
+	// row's error_code, i.e. state rather than the last_error diagnostic,
+	// mirroring workloadSnapshot's "mirrors state, not diagnostics" rule).
+	var payload []byte
+	switch toState {
+	case "RUNNING":
+		payload = []byte(containerID)
+	case "FAILED":
+		payload = []byte(errorCode)
+	}
+	if err := r.appendEvent(ctx, tx, stored, toState, payload); err != nil {
+		return false, err
+	}
+	if toState == "STOPPED" || toState == "FAILED" {
+		// ADR-039 §8: STOPPED/FAILED are terminal states -- emit the signed
+		// snapshot a recovering witness resumes from, in this same tx,
+		// exactly as MarkStopped/MarkFailed do.
+		if err := r.appendTerminalSnapshot(ctx, tx, workloadID); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 const beginSchedulingSQL = `UPDATE workloads SET state='SCHEDULING', version=version+1, updated_at=now(), error_code=NULL, last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='REQUESTED' AND version=$2 AND worker_id=$3 AND worker_lease_until>now()`
