@@ -190,3 +190,98 @@ func assertCode(t *testing.T, err error, want codes.Code) {
 		t.Fatalf("status code = %v, want %v (error: %v)", got, want, err)
 	}
 }
+
+// --- NewStreamInterceptor (ADR-039 §10's SubscribeEvents auth surface) ---
+
+const subscribeEventsMethod = "/openinfra.controlplane.v1.ControlPlaneService/SubscribeEvents"
+
+// fakeStreamServerStream is the minimal grpc.ServerStream a stream
+// interceptor test needs: the interceptors under test read Context(), and
+// the handler under test is a stub recording the context it was reached
+// with.
+type fakeStreamServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (f *fakeStreamServerStream) Context() context.Context { return f.ctx }
+
+func callStreamWith(t *testing.T, interceptor grpc.StreamServerInterceptor, method string, md metadata.MD) error {
+	t.Helper()
+	ctx := metadata.NewIncomingContext(context.Background(), md)
+	stream := &fakeStreamServerStream{ctx: ctx}
+	return interceptor(nil, stream, &grpc.StreamServerInfo{FullMethod: method},
+		func(_ interface{}, _ grpc.ServerStream) error { return nil })
+}
+
+func repositoryWithRole(role string) fakeRepository {
+	user := userauth.User{UserID: "user-1", Role: role}
+	return fakeRepository{users: map[[32]byte]userauth.User{userauth.HashAPIKey(rawKey): user}}
+}
+
+func TestStreamInterceptorAcceptsAnOperatorKeyAndInjectsUserID(t *testing.T) {
+	repo := repositoryWithRole(userauth.RoleOperatorReadOnly)
+	interceptor := userauth.NewStreamInterceptor(repo, &fakeLimiter{allow: true})
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+rawKey))
+	var handlerCtx context.Context
+	stream := &fakeStreamServerStream{ctx: ctx}
+	err := interceptor(nil, stream, &grpc.StreamServerInfo{FullMethod: subscribeEventsMethod},
+		func(_ interface{}, ss grpc.ServerStream) error {
+			handlerCtx = ss.Context()
+			return nil
+		})
+	userID, ok := userauth.UserIDFromContext(handlerCtx)
+	if err != nil {
+		t.Fatalf("an operator_readonly key must be allowed to open SubscribeEvents: %v", err)
+	}
+	if !ok || userID != "user-1" {
+		t.Fatalf("UserIDFromContext() = %q, %v, want user-1, true", userID, ok)
+	}
+}
+
+func TestStreamInterceptorRejectsATenantKeyWithPermissionDenied(t *testing.T) {
+	repo := repositoryWithRole(userauth.RoleTenant)
+	interceptor := userauth.NewStreamInterceptor(repo, &fakeLimiter{allow: true})
+	md := metadata.Pairs("authorization", "Bearer "+rawKey)
+	assertCode(t, callStreamWith(t, interceptor, subscribeEventsMethod, md), codes.PermissionDenied)
+}
+
+func TestStreamInterceptorFailsClosedOnAnUnknownRole(t *testing.T) {
+	repo := repositoryWithRole("something_new")
+	interceptor := userauth.NewStreamInterceptor(repo, &fakeLimiter{allow: true})
+	md := metadata.Pairs("authorization", "Bearer "+rawKey)
+	assertCode(t, callStreamWith(t, interceptor, subscribeEventsMethod, md), codes.PermissionDenied)
+}
+
+func TestStreamInterceptorRejectsMissingAuthorization(t *testing.T) {
+	repo := repositoryWithRole(userauth.RoleOperatorAdmin)
+	interceptor := userauth.NewStreamInterceptor(repo, &fakeLimiter{allow: true})
+	assertCode(t, callStreamWith(t, interceptor, subscribeEventsMethod, metadata.MD{}), codes.Unauthenticated)
+}
+
+func TestStreamInterceptorEnforcesTheRateLimitOncePerStream(t *testing.T) {
+	repo := repositoryWithRole(userauth.RoleOperatorAdmin)
+	limiter := &fakeLimiter{allow: false}
+	interceptor := userauth.NewStreamInterceptor(repo, limiter)
+	md := metadata.Pairs("authorization", "Bearer "+rawKey)
+	assertCode(t, callStreamWith(t, interceptor, subscribeEventsMethod, md), codes.ResourceExhausted)
+	if len(limiter.calls) != 1 {
+		t.Fatalf("rate limiter checked %d times for one stream, want exactly 1 (a stream is one logical request)", len(limiter.calls))
+	}
+}
+
+func TestStreamInterceptorFailsClosedWhenTheRateLimiterErrors(t *testing.T) {
+	repo := repositoryWithRole(userauth.RoleOperatorAdmin)
+	interceptor := userauth.NewStreamInterceptor(repo, &fakeLimiter{err: errors.New("redis down")})
+	md := metadata.Pairs("authorization", "Bearer "+rawKey)
+	assertCode(t, callStreamWith(t, interceptor, subscribeEventsMethod, md), codes.Unavailable)
+}
+
+func TestStreamInterceptorSkipsAuthForUnprotectedStreams(t *testing.T) {
+	repo := repositoryWithRole("")
+	interceptor := userauth.NewStreamInterceptor(repo, &fakeLimiter{allow: false})
+	err := callStreamWith(t, interceptor, "/openinfra.controlplane.v1.ControlPlaneService/SomeFutureStream", metadata.MD{})
+	if err != nil {
+		t.Fatalf("an unprotected streaming method must pass through untouched: %v", err)
+	}
+}
