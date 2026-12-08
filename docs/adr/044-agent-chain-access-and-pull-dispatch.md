@@ -10,6 +10,20 @@ implementation (§5); Phase A ships before #229, with its residual named (§3). 
 shape of Phase B failure reporting) is left to the implementation, as §2 already says. Nothing here
 is implemented by this document; issue #228 carries the implementation.
 
+**Licence amendment (2026-12-08).** smoldot and smoldot-light (§1) are licensed
+`GPL-3.0-or-later WITH Classpath-exception-2.0`. Every other component of this repository is
+permissive (`blockchain/` is Apache-2.0), and the Phase A design (PR #243, open question OQ1) raised
+this as an owner decision. The repository owner accepted it explicitly, in-session on 2026-12-08:
+*« Yes, accept GPL+CE »*.
+
+The obligations, stated so that implementations don't rediscover them:
+- smoldot stays an **unmodified crates.io dependency** of `provider-agent`, pinned in `Cargo.lock`.
+- The Classpath exception lets the Agent's own code keep its own licence when linked with smoldot.
+- Any distributed Agent binary or image ships the GPL-3.0 text with the exception, names the exact
+  smoldot and smoldot-light versions, and makes their Corresponding Source available (GPL-3.0 §6).
+- Modifying smoldot itself, or adding another GPL dependency anywhere, needs a new owner decision.
+  This acceptance does not extend to them.
+
 This is the ADR that ADR-043 §5 names as the Stage 1 gate **"Agent chain access and pull
 dispatch"**, split out of ADR-012 §6's ADR-020 reservation. It lifts `AGENTS.md`'s "direct
 Agent-to-chain access" prohibition, and only for the scope defined below.
@@ -290,6 +304,8 @@ These feed ADR-043's kill-test row K4.
   extrinsics. Any other chain read or write by the Agent needs a further ADR.
 - `provider-agent` gains a chain client dependency (smoldot-light) and build-time metadata codegen.
   This is a new framework in a frozen component, which this ADR is the record for.
+  smoldot's GPL-3.0 + Classpath-exception licence is accepted, with the obligations in the Status
+  section's licence amendment.
 - `protocol/proto` gains two additive `DeployRequest` fields (`workload_definition`,
   `scheduling_block_hash`).
 - `pallet-scheduling` gains `confirm_deployed_by_provider`; the root-gated `confirm_deployed` is
