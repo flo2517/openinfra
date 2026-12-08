@@ -438,3 +438,150 @@ func eventTypesOf(entries []eventlog.Entry) []string {
 	}
 	return types
 }
+
+// waitForEventLogInsertWriters blocks until at least want transactions hold
+// a granted RowExclusiveLock on schema's event_log table. Table locks are
+// held for the whole transaction, so this count is exactly 1 (the racing
+// writer) until the writer under test's own INSERT starts, then 2 -- and
+// an INSERT only starts after that writer's own head() read, which is the
+// one ordering the append-conflict test must guarantee. pg_locks needs no
+// query-text visibility, so other packages' tests running concurrently
+// against the same server (go test -p) cannot fake the signal: the lock is
+// filtered to this test's own schema. done is the writer-under-test's
+// result channel, checked every iteration so a writer that failed before
+// reaching its INSERT fails the test immediately with that error instead
+// of burning the deadline.
+func waitForEventLogInsertWriters(t *testing.T, ctx context.Context, pool *pgxpool.Pool, schema string, want int, done <-chan error) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-done:
+			t.Fatalf("the writer under test returned before its INSERT could block on the racer: %v", err)
+		default:
+		}
+		var granted int
+		err := pool.QueryRow(ctx, `
+			SELECT count(*)
+			FROM pg_locks
+			JOIN pg_class ON pg_class.oid = pg_locks.relation
+			JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace
+			WHERE pg_locks.granted AND pg_locks.locktype = 'relation'
+			  AND pg_locks.mode = 'RowExclusiveLock'
+			  AND pg_class.relname = 'event_log'
+			  AND pg_namespace.nspname = $1`, schema).Scan(&granted)
+		if err != nil {
+			t.Fatalf("pg_locks poll: %v", err)
+		}
+		if granted >= want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for both event_log INSERTs to hold the table's RowExclusiveLock -- the race never materialized")
+}
+
+// TestDualWriteAppendSequenceConflictSurfacesErrConflict is issue #216's
+// test: workloadapi.appendEvent's eventlog.ErrConflict -> ErrConflict
+// conversion had never been exercised. The suite's only ErrConflict case
+// was the workload's own CAS (a stale MarkStopped), which fails before the
+// append ever runs; a genuine sequence conflict -- two writers racing for
+// the same next sequence on the append itself -- needs a second writer
+// appending to the same subject between head()'s read and the INSERT. That
+// cannot happen through the public API by design (the guarded UPDATE makes
+// every transition single-writer-per-subject, ADR-039 §1), which is
+// exactly why UNIQUE(subject, sequence) is the defense-in-depth backstop
+// it is documented as. This test deliberately breaks that invariant the
+// way a future buggy caller would:
+//
+//  1. a racing transaction appends the subject's sequence-1 event and
+//     holds it uncommitted, keeping its unique-index entry open;
+//  2. the writer under test (MarkDeploying) passes its guarded UPDATE,
+//     reads head = 0 (the racer's row is invisible to it), and blocks
+//     inside its INSERT on the racer's open entry;
+//  3. the test commits the racer only once the writer is provably inside
+//     its INSERT, so the writer deterministically loses the race: 23505 ->
+//     eventlog.ErrConflict -> workloadapi.ErrConflict, its own transition
+//     rolled back with it, and no stray event left behind.
+func TestDualWriteAppendSequenceConflictSurfacesErrConflict(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	signer := newEventlogFakeSigner(t)
+	eventLogRepository := eventlog.NewPostgresRepository(pool)
+	repository := workloadapi.NewPostgresRepository(pool)
+	repository.SetEventLog(eventLogRepository, signer)
+
+	insertProvider(t, ctx, pool, "provider-a")
+	workloadID, requestID := uuid.NewString(), uuid.NewString()
+	image := "example.invalid/image@sha256:" + strings.Repeat("a", 64)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO workloads (workload_id, request_id, owner_id, request_hash, definition, image, state,
+		                        provider_id, lease_id, container_id, reserved_cpu_millicores, reserved_ram_mb, reserved_storage_gb)
+		VALUES ($1,$2,$3,$4,$5,$6,'LEASED',$7,nextval('workload_lease_id_seq'),'container-original',1,1,0)`,
+		workloadID, requestID, insertOwner(t, ctx, pool), make([]byte, 32), []byte{1}, image, "provider-a"); err != nil {
+		t.Fatal(err)
+	}
+	var leaseID int64
+	if err := pool.QueryRow(ctx, `SELECT lease_id FROM workloads WHERE workload_id=$1`, workloadID).Scan(&leaseID); err != nil {
+		t.Fatal(err)
+	}
+	item, err := repository.ClaimNext(ctx, "race-test-worker", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item.WorkloadID != workloadID {
+		t.Fatalf("ClaimNext claimed %q, want %q", item.WorkloadID, workloadID)
+	}
+	// The test schema newCapacityTestPool pinned into the pool's
+	// search_path: waitForEventLogInsertWriters filters the lock count to
+	// it, so concurrent tests in other packages cannot interfere.
+	var schema string
+	if err := pool.QueryRow(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 1: the racing writer's uncommitted sequence-1 append.
+	raceTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// On any early t.Fatal this unblocks the writer instead of hanging it;
+	// a no-op once the race below has committed the racer.
+	t.Cleanup(func() { _ = raceTx.Rollback(ctx) })
+	if _, err := eventLogRepository.AppendControlPlaneSigned(ctx, raceTx, signer, eventlog.SubjectWorkloadLifecycle, []byte(workloadID), "RACING_WRITER", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 2: the writer under test, in the background.
+	done := make(chan error, 1)
+	go func() {
+		done <- repository.MarkDeploying(ctx, item, uint64(leaseID))
+	}()
+
+	// Step 3: commit the racer only once the writer is provably inside its
+	// INSERT (see waitForEventLogInsertWriters), so the loss of the race --
+	// and the ErrConflict conversion -- is deterministic, not timing luck.
+	waitForEventLogInsertWriters(t, ctx, pool, schema, 2, done)
+	if err := raceTx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := <-done; err != workloadapi.ErrConflict {
+		t.Fatalf("MarkDeploying under an append sequence conflict = %v, want ErrConflict", err)
+	}
+
+	// The conflicted writer's transaction rolled back as a unit: the
+	// workload row never moved ...
+	var state string
+	var version int64
+	if err := pool.QueryRow(ctx, `SELECT state, version FROM workloads WHERE workload_id=$1`, workloadID).Scan(&state, &version); err != nil {
+		t.Fatal(err)
+	}
+	if state != "LEASED" || version != item.Version {
+		t.Fatalf("row after the conflict = state %q version %d, want unchanged LEASED/version %d -- the conflicted transition must roll back", state, version, item.Version)
+	}
+	// ... and left no stray event: exactly the racer's one committed row.
+	entries := readEntries(t, ctx, eventLogRepository, workloadID)
+	if len(entries) != 1 || entries[0].EventType != "RACING_WRITER" || entries[0].Sequence != 1 {
+		t.Fatalf("event_log = %v, want exactly the racer's [RACING_WRITER @ sequence 1]", eventTypesOf(entries))
+	}
+}
