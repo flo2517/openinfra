@@ -6,8 +6,8 @@ Accepted (by the repository owner, in-session on 2026-12-08 — « Owner decisio
 **accept after alignment** ... Once those are pushed, I'll mark it Accepted with the decisions above
 and merge », PR #219 comment). The alignment the owner required is applied in this revision:
 renumbering to `049`, the §2 origin map updated against ADR-043/047, the proposal anti-spam bound
-added, the ADR-048 key-algorithm line added to §4, and the branch rebased on `main`. The formal
-`Accepted` marker on the PR is the owner's to set at merge.
+added, the ADR-048 key-algorithm line added to §4, and the branch rebased on `main`. Merged as
+Accepted via PR #219.
 
 The owner settled every open question in the same comment, recorded verbatim:
 
@@ -18,6 +18,7 @@ The owner settled every open question in the same comment, recorded verbatim:
 | Rotation mechanism | **On-chain old→new link**, as §4 proposes. |
 | Provider `AccountId` vs Agent key | **Keep them the same key.** ADR-044 (accepted) has the Agent sign `confirm_deployed_by_provider` with its identity key as the provider account, so separating them would need its own ADR. |
 | `RewardOrigin` | **Superseded by ADR-047.** |
+| Proposal anti-spam (settled in-session after merge, 2026-12-08: « Keep the cap of 4 ») | **Per-validator bound, `MaxActiveProposalsPerValidator = 4`**, as §1 proposes; no proposal deposit. |
 
 **Numbering note.** `049` is the **final** number, assigned by the owner on PR #219 (2026-12-08):
 *"the final number at acceptance is 049, the next free one, per ADR-012 §6's policy."* `041` was this
@@ -209,8 +210,8 @@ and timelock values are the owner's 2026-12-08 decisions, recorded in Status):
 - **Anti-spam bound on proposals (owner directive, 2026-12-08).** The owner required, on top of
   validator-only proposal: *"add either a per-validator bound on active proposals or a refundable
   proposal deposit under a dedicated `HoldReason`, following ADR-046 §3"* (PR #219 comment).
-  **Decision: a per-validator bound on simultaneously-active proposals** — proposed
-  `MaxActiveProposalsPerValidator = 4`, a named placeholder. Rationale: it bounds governance weight
+  **Decision: a per-validator bound on simultaneously-active proposals** —
+  `MaxActiveProposalsPerValidator = 4` (value settled by the owner). Rationale: it bounds governance weight
   without inventing a new fund flow, and it follows the idiom ADR-046 §4 already establishes for
   bounding unconfirmed work (*"A per-account bound on unconfirmed requests"*,
   `MaxPendingPerConsumer`, proposed 16, `docs/adr/046-transaction-fees-and-anti-spam.md:120-126`):
@@ -219,7 +220,7 @@ and timelock values are the owner's 2026-12-08 decisions, recorded in Status):
   `Currency::reserve`, `docs/adr/046-transaction-fees-and-anti-spam.md:106-118`) — remains available
   if the owner prefers explicit ADR-046 alignment; it costs a new hold-reason class and a
   refund-path test for a spam surface that validator-only proposal plus a bound already closes.
-  **Judgment call, flagged.**
+  **Owner-settled (2026-12-08): the bound, value 4.**
 - **Bootstrap floor**: governance is inert below `MinQuorum = 3` active validators
   (`blockchain/runtime/src/lib.rs:226`) — below that, the bounded emergency root path (Decision
   §7) operates. This is ADR-012 §2's "bootstrap centralization" cross-cutting threat
@@ -674,15 +675,10 @@ retained here, resolved, for the audit trail:
 - ~~**Are `VotingPeriod = 1,800` / `ExecutionDelay = 14,400` the right numbers**...~~ **Resolved:
   those numbers, one timelock**; two-speed deferred.
 
-One new judgment call was added by the owner's anti-spam directive and is **not** pre-settled by the
-owner (the owner offered a choice):
-
-- **Per-validator proposal bound vs. refundable deposit.** Decision §1 chooses the **per-validator
-  bound on active proposals** (`MaxActiveProposalsPerValidator`, proposed 4) — simpler, bounds
-  weight without a new fund flow, follows ADR-046 §4's bound-not-deposit idiom. The **refundable
-  deposit under a dedicated `HoldReason`** (ADR-046 §3, `fungible::MutateHold`) is the named
-  alternative if the owner prefers explicit ADR-046 alignment. The reviewer's preference on this
-  one point is open.
+- ~~**Per-validator proposal bound vs. refundable deposit**...~~ **Resolved (owner, 2026-12-08, «
+  Keep the cap of 4 »): the per-validator bound**, `MaxActiveProposalsPerValidator = 4`, as
+  Decision §1 proposes. No proposal deposit; the `HoldReason` deposit (ADR-046 §3) stays the named
+  fallback only if the bound proves insufficient, which would need an amendment.
 
 ## Verification
 
