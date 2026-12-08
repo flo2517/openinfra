@@ -2,10 +2,22 @@
 
 ## Status
 
-Proposed (2026-12-08). Requested in-session by the repository owner: « alors je veux pas de Ed25519
-256 bits c'est pas assez », then « Yes, write ADR-050 » after the hybrid Ed25519 + ML-DSA direction
-was proposed. The owner added: « si la bloackchain actuel est trop restrictive on par sur une propre à
-nous » (if the current blockchain is too restrictive, we build our own). §6 answers that question. It becomes Accepted only on explicit owner approval in-session.
+Accepted (by the repository owner, in-session on 2026-12-08: « Yes, accept », in answer to "Do you
+accept ADR-050 as written?"). Implementation is tracked in #262.
+
+The owner requested this ADR in-session with « alors je veux pas de Ed25519 256 bits c'est pas
+assez », then « Yes, write ADR-050 » after the hybrid Ed25519 + ML-DSA direction was proposed. The
+owner added: « si la bloackchain actuel est trop restrictive on par sur une propre à nous » (if the
+current blockchain is too restrictive, we build our own). §6 answers that question.
+
+Acceptance "as written" settles the open questions on their proposed defaults:
+
+| Open question | Decision (2026-12-08) |
+|---|---|
+| 1. Parameter sets | **ML-DSA-65 by default; ML-DSA-87 for validator, governance and CA keys.** |
+| 2. Stage-0 priority | **Yes.** The hybrid HPKE KEM lands with #229 or before it, never X25519-only. |
+| 3. Stage-3 licence (modifying smoldot) | **Deferred by design.** Stage 3 needs its own owner decision before any smoldot change; stages 0–2 do not depend on it. |
+| 4. Stage-4 date | **Open until every identity has rotated.** Stage 4 needs its own owner confirmation. |
 
 This ADR **extends** [ADR-048](048-no-nist-p256.md) and does not replace it. The ban on NIST curves
 (P-256, P-384, P-521) stays. ML-DSA and ML-KEM are NIST *standards*, but they are lattice schemes, not
@@ -247,7 +259,7 @@ composite signatures. Stage 4 is the one-way step and needs its own confirmation
 - **AGENTS.md:** at acceptance, its security rule gains one line: long-lived identities use the
   composite Ed25519 + ML-DSA scheme of ADR-050; stored encryption uses a hybrid ML-KEM KEM.
 
-## Open questions (for the owner at acceptance)
+## Open questions (settled at acceptance; see Status)
 
 1. **Parameter sets:** ML-DSA-65 by default and ML-DSA-87 for validator, governance and CA keys? Or
    ML-DSA-87 everywhere, which is stronger but adds about 1.3 KB more per signature?
