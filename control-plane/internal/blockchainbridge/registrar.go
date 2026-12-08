@@ -18,8 +18,8 @@ import (
 )
 
 const (
-	// supportedSpecVersion is 4, not 3, and supportedTransactionVersion is
-	// 2, not 1: ADR-032 appends ChargeTip as the tenth element of
+	// supportedSpecVersion is 5, not 4, and supportedTransactionVersion is
+	// 2, not 1: ADR-032 appended ChargeTip as the tenth element of
 	// TxExtension (blockchain/runtime/src/lib.rs), which changes every
 	// extrinsic's SCALE-decoded `extra` shape -- exactly what
 	// transaction_version exists to signal, independent of any pallet
