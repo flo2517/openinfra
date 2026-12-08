@@ -64,10 +64,10 @@ Progressively remove centralized frontend, database, scheduler, and operational 
 | #50 — orchestration in smart contracts | ADR-019 |
 | #51 — streaming payments | #19 (v1.1), no new ADR |
 | #52 — slashing for availability guarantees | ADR-018 |
-| Agent chain access and pull dispatch (no issue yet) | ADR-043 §5 gate, split out of ADR-020 |
-| Tenant on-chain identity and workload-spec delivery (no issue yet) | ADR-043 §5 gate |
-| Transaction fees and anti-spam for a multi-signer chain (no issue yet) | ADR-043 §5 gate |
-| Validator-driven challenges and derived rewards (no issue yet) | ADR-043 §5 gate, preferably as an amendment to #36's ADR |
+| #228 — Agent chain access and pull dispatch | ADR-043 §5 gate, split out of ADR-020 |
+| #229 — tenant on-chain identity and workload-spec delivery | ADR-043 §5 gate |
+| #230 — transaction fees and anti-spam for a multi-signer chain | ADR-043 §5 gate |
+| #231 — validator-driven challenges and derived rewards | ADR-043 §5 gate, preferably as an amendment to #36's ADR |
 
 ## v4.0 — P2P Mesh & Global Fabric
 
