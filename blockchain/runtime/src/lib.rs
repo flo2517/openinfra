@@ -14,6 +14,8 @@ use polkadot_sdk::{
     *,
 };
 
+mod migrations;
+
 #[runtime_version]
 pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: alloc::borrow::Cow::Borrowed("openinfra-runtime"),
@@ -26,7 +28,18 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // consensus/transaction-validity-affecting change, not for every
     // pallet addition (six pallets landed since #37 without a further
     // bump).
-    spec_version: 4,
+    //
+    // ADR-038 §4 (issue #50, slice 1a): bumped 4 -> 5 for pallet-resource-market's
+    // ResourceOffer schema change (zone + virtualization_capable). Unlike the
+    // six no-bump pallet additions above, this change CARRIES an
+    // OnRuntimeUpgrade storage migration (SingleBlockMigrations) -- and the
+    // executive only runs migrations when runtime_upgraded() sees the
+    // version change, so without this bump existing chains would keep
+    // old-shape offers that the new runtime can no longer decode.
+    // transaction_version is unchanged: the new extrinsics
+    // (declare_offer_attributes[_for]) extend the call space, not the
+    // SCALE shape of an extrinsic's `extra` field.
+    spec_version: 5,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -192,6 +205,10 @@ mod runtime {
 parameter_types! {
     pub const Version: RuntimeVersion = VERSION;
     pub const MaxCapabilitiesLen: u32 = 256;
+    // ADR-038 §4's proposed zone-name bound: matches typical
+    // availability-zone name lengths; zone was heartbeat-only until now,
+    // so there is no existing on-chain bound to mirror.
+    pub const MaxZoneLen: u32 = 64;
     pub const MaxLeaseDuration: u32 = 1_000_000;
     pub const DefaultReputation: u32 = 500;
     pub const MaxReputation: u32 = 1_000;
@@ -287,6 +304,11 @@ impl frame_system::Config for Runtime {
     type Block = Block;
     type Version = Version;
     type AccountData = pallet_balances::AccountData<u64>;
+    // ADR-038 §4's ResourceOffer schema change (zone + virtualization_capable)
+    // needs a real OnRuntimeUpgrade migration; the executive runs these on
+    // runtime upgrades, which the spec_version bump below triggers. This is
+    // the codebase's first registered migration.
+    type SingleBlockMigrations = (migrations::MigrateResourceOfferAttributes,);
 }
 
 #[derive_impl(pallet_timestamp::config_preludes::TestDefaultConfig)]
@@ -394,6 +416,7 @@ impl pallet_resource_market::Config for Runtime {
     // above: the Control Plane bridge publishes on a provider's behalf.
     type AnnounceOrigin = frame_system::EnsureRoot<Self::AccountId>;
     type MaxCapabilitiesLen = MaxCapabilitiesLen;
+    type MaxZoneLen = MaxZoneLen;
     type WeightInfo = ();
 }
 
