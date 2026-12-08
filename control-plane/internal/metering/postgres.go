@@ -63,7 +63,11 @@ func (r *PostgresRepository) Workload(ctx context.Context, workloadID string) (W
 // cursor and inserts the evidence + invoice-line rows, all inside one
 // transaction. Two concurrent calls for the same workload cannot both
 // observe "not yet seen": the second blocks on `FOR UPDATE` until the
-// first commits, then re-reads the now-advanced cursor.
+// first commits, then re-reads the now-advanced cursor. For a fresh
+// acceptance it also enqueues the issue #51 settlement outbox row
+// (escrow_settlements, migration 000025) in the same transaction, so
+// accepted evidence and its chain-settlement intent are committed
+// atomically.
 func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptRequest) (Result, error) {
 	if err := checkBigintRange(request); err != nil {
 		return Result{}, err
@@ -150,6 +154,42 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 	)
 	if err != nil {
 		return Result{}, err
+	}
+
+	// Issue #51 slice 1 (design §3.2/§3.4 layer 1): enqueue the on-chain
+	// settlement outbox row in THIS SAME transaction, so evidence
+	// acceptance and settlement intent commit or roll back together --
+	// there is no window where accepted evidence has no settlement row,
+	// and no window where a settlement row outlives a rolled-back
+	// acceptance. UNIQUE (lease_id, sequence) + ON CONFLICT DO NOTHING
+	// makes a retried/duplicated acceptance a structural no-op for the
+	// outbox (the chain's own sequence dedupe is the second, independent
+	// layer). kind is 'stream' for every slice-1 enqueue: deciding which
+	// evidence is a lease's LAST period (kind='terminal') needs the
+	// workload lifecycle state, which is the STOPPING flow's job (slice
+	// 2), not this acceptance path's.
+	//
+	// The lease_id > 0 guard exists because metering_evidence admits
+	// lease_id >= 0 (a workload not yet leased can in principle carry
+	// evidence) while the outbox's own CHECK requires a positive lease
+	// id -- there is no on-chain lease to settle against otherwise, and
+	// letting a CHECK violation fail the whole acceptance transaction
+	// would change #20's shipped accept/reject behavior for evidence
+	// that is perfectly valid off-chain. Such rows are never silently
+	// dropped from billing; they simply never enter the chain-relay
+	// queue, because the chain has nothing to settle them against.
+	if request.LeaseID > 0 {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO escrow_settlements (
+				settlement_id, lease_id, sequence, evidence_id, kind,
+				period_start, period_end, charge_total
+			) VALUES ($1,$2,$3,$4,'stream',$5,$6,$7)
+			ON CONFLICT (lease_id, sequence) DO NOTHING`,
+			uuid.NewString(), request.LeaseID, int64(request.Sequence), evidenceID,
+			request.PeriodStart, request.PeriodEnd, int64(request.Charge.TotalAmount),
+		); err != nil {
+			return Result{}, err
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
