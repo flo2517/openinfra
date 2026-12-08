@@ -532,6 +532,107 @@ fn release_capacity_saturates_and_is_a_noop_at_zero() {
 }
 
 #[test]
+fn removing_an_offer_clears_its_committed_capacity() {
+    // PR #218 review M3: the ledger must not outlive the offer it
+    // accounts against -- withdrawal clears it, loudly (event), instead
+    // of leaking an orphan commitment no lease hook can ever release.
+    new_test_ext().execute_with(|| {
+        activate(1);
+        assert_ok!(ResourceMarket::announce_offer(
+            RuntimeOrigin::signed(1),
+            4,
+            1024,
+            512,
+            BoundedVec::try_from(vec![1]).unwrap()
+        ));
+        assert_ok!(ResourceMarket::reserve_capacity(
+            &1,
+            &pallet_resource_market::CapacityCommitment {
+                cpu: 2,
+                ram: 512,
+                storage: 256
+            }
+        ));
+        System::set_block_number(1);
+        assert_ok!(ResourceMarket::remove_offer(RuntimeOrigin::signed(1)));
+        assert_eq!(
+            ResourceMarket::committed(1),
+            pallet_resource_market::CapacityCommitment::default(),
+            "removing the offer must clear its commitments"
+        );
+        let events: Vec<_> = System::events()
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    &e.event,
+                    RuntimeEvent::ResourceMarket(
+                        pallet_resource_market::Event::CapacityCleared { .. }
+                    )
+                )
+            })
+            .collect();
+        assert_eq!(events.len(), 1, "exactly one CapacityCleared event");
+    });
+}
+
+#[test]
+fn re_announcing_preserves_committed_capacity() {
+    // PR #218 review M3 (the other half): a replacement offer must NOT
+    // silently re-baseline the ledger -- commitments still back live
+    // leases. Shrinking below the commitment leaves available capacity
+    // negative (the scheduling slice excludes such a provider until
+    // releases bring it back), which is the honest consequence.
+    new_test_ext().execute_with(|| {
+        activate(1);
+        assert_ok!(ResourceMarket::announce_offer(
+            RuntimeOrigin::signed(1),
+            4,
+            1024,
+            512,
+            BoundedVec::try_from(vec![1]).unwrap()
+        ));
+        assert_ok!(ResourceMarket::reserve_capacity(
+            &1,
+            &pallet_resource_market::CapacityCommitment {
+                cpu: 3,
+                ram: 768,
+                storage: 384
+            }
+        ));
+        // Shrink the offer below what is committed.
+        assert_ok!(ResourceMarket::announce_offer(
+            RuntimeOrigin::signed(1),
+            1,
+            256,
+            128,
+            BoundedVec::try_from(vec![2]).unwrap()
+        ));
+        assert_eq!(
+            ResourceMarket::committed(1),
+            pallet_resource_market::CapacityCommitment {
+                cpu: 3,
+                ram: 768,
+                storage: 384
+            },
+            "re-announcing must preserve the commitment ledger"
+        );
+        // And a further reservation is still refused against the smaller
+        // offer (checked-add past the declared total errors).
+        assert_noop!(
+            ResourceMarket::reserve_capacity(
+                &1,
+                &pallet_resource_market::CapacityCommitment {
+                    cpu: 1,
+                    ram: 1,
+                    storage: 1
+                }
+            ),
+            Error::<Test>::CapacityExceeded
+        );
+    });
+}
+
+#[test]
 fn reserve_and_release_emit_audit_events() {
     new_test_ext().execute_with(|| {
         activate(1);

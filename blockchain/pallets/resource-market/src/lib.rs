@@ -42,7 +42,10 @@ impl WeightInfo for () {
 #[frame_support::pallet]
 pub mod pallet {
     use super::WeightInfo;
-    use frame_support::{pallet_prelude::*, traits::EnsureOrigin};
+    use frame_support::{
+        pallet_prelude::*,
+        traits::{EnsureOrigin, StorageVersion},
+    };
     use frame_system::pallet_prelude::*;
     use pallet_provider_registry::ProviderInspector;
 
@@ -69,7 +72,16 @@ pub mod pallet {
     }
 
     #[pallet::pallet]
+    #[pallet::storage_version(STORAGE_VERSION)]
     pub struct Pallet<T>(_);
+
+    /// The pallet's on-chain storage version. 1 = `ResourceOffer` carries
+    /// ADR-038 §4's `zone` + `virtualization_capable` fields; the runtime
+    /// crate's `MigrateResourceOfferAttributes` (a `VersionedMigration<0,1>`)
+    /// gates on this so the legacy-shape rewrite runs exactly once per
+    /// chain and can never re-run over offers whose attributes were
+    /// declared in between (PR #218 review M2).
+    const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
 
     #[derive(
         Clone, Decode, DecodeWithMemTracking, Encode, Eq, MaxEncodedLen, PartialEq, Debug, TypeInfo,
@@ -158,6 +170,16 @@ pub mod pallet {
         /// legitimately exceed what was reserved but must not panic if
         /// bookkeeping ever drifts.
         CapacityReleased {
+            provider: T::AccountId,
+            cpu: u32,
+            ram: u64,
+            storage: u64,
+        },
+        /// The provider's offer was removed while capacity was still
+        /// committed against it: the ledger was cleared with the offer
+        /// (do_remove's ADR-038 §4 cleanup). Amounts are what the
+        /// clearing removed, for the audit trail.
+        CapacityCleared {
             provider: T::AccountId,
             cpu: u32,
             ram: u64,
@@ -291,6 +313,15 @@ pub mod pallet {
             // a race where an attribute silently clears between two
             // calls. A brand-new offer starts with the fail-closed
             // defaults (empty zone, not virtualization-capable).
+            //
+            // The Committed ledger is likewise preserved across a
+            // replacement (PR #218 review M3): silently re-baselining it
+            // would forgive commitments that still back live leases. If
+            // a replacement shrinks the offer below what is committed,
+            // available capacity goes negative by checked subtraction and
+            // scheduling must exclude the provider until releases bring
+            // it back -- the honest consequence of shrinking an offer you
+            // have already promised, not a corruption to paper over.
             let (zone, virtualization_capable) = match Offers::<T>::get(&provider) {
                 Some(existing) => (existing.zone, existing.virtualization_capable),
                 None => (Default::default(), false),
@@ -316,6 +347,27 @@ pub mod pallet {
                 Error::<T>::OfferNotFound
             );
             Offers::<T>::remove(&provider);
+            // ADR-038 §4's ledger must not outlive the offer it accounts
+            // against (PR #218 review M3): with no offer, `Committed` is
+            // an orphan that would leak forever -- no lease hook can
+            // release capacity against a nonexistent offer, and
+            // available = Offers - Committed is undefined without the
+            // offer anyway. Clearing it here makes withdrawal complete.
+            // The on-chain ledger cannot enforce lease release itself
+            // (leases live in pallet-lease/off-chain), so this is the
+            // honest cleanup point: a provider withdrawing its offer
+            // forfeits any commitments against it, loudly (event) rather
+            // than silently leaking them.
+            let committed = Committed::<T>::get(&provider);
+            if committed.cpu != 0 || committed.ram != 0 || committed.storage != 0 {
+                Committed::<T>::remove(&provider);
+                Self::deposit_event(Event::CapacityCleared {
+                    provider: provider.clone(),
+                    cpu: committed.cpu,
+                    ram: committed.ram,
+                    storage: committed.storage,
+                });
+            }
             Self::deposit_event(Event::ResourceRemoved { provider });
             Ok(())
         }
