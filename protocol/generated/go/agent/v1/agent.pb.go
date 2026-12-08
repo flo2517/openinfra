@@ -498,8 +498,34 @@ type DeployRequest struct {
 	// nothing about VM-workload security groups, and agent-executor's
 	// vm::VmExecutor does not read this field.
 	SecurityContext *PortSecurityContext `protobuf:"bytes,9,opt,name=security_context,json=securityContext,proto3" json:"security_context,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// ADR-044 §3 / issue #228 Phase A: the EXACT encoded WorkloadDefinition
+	// bytes the Control Plane hashed (binding image + full definition:
+	// requirements, constraints, profile, duration) when it committed the
+	// lease's resource_hash on chain. Set by the Go orchestrator
+	// (control-plane/internal/orchestrator) at Deploy dispatch, from the
+	// same definition it hashes; read by the Rust Agent, which re-derives
+	// ADR-044 §3 check 2's
+	// sha256("openinfra-resource-v1\0" || workload_definition || 0x00 ||
+	// image) and refuses the deploy (FAILED_PRECONDITION, per ADR-044 §3's
+	// "no silent fallback to trusting the push") unless it equals the
+	// finalized lease's resource_hash. Empty (the proto3 default -- every
+	// DeployRequest built before this field existed) means the Agent cannot
+	// run check 2 and must fail closed rather than trust the push.
+	WorkloadDefinition []byte `protobuf:"bytes,10,opt,name=workload_definition,json=workloadDefinition,proto3" json:"workload_definition,omitempty"`
+	// ADR-038 §6.2 / ADR-044 §3 / issue #228 Phase A: the hash of the
+	// finalized chain block the scheduling decision (schedule_workload's
+	// result) was read from, for audit correlation -- an external auditor
+	// can independently re-run the same deterministic function against
+	// this exact block and compare. Set by the Go orchestrator; expected
+	// to be exactly 32 bytes (a Substrate block hash, matching
+	// shared.proto's ChainAnchor.block_hash convention), though the wire
+	// type deliberately does not constrain the length. The Agent does not
+	// verify this field against the chain itself (it has no chain access
+	// at this stage, ADR-038 §6.2 / ADR-020); it reads and records it for
+	// the audit surface.
+	SchedulingBlockHash []byte `protobuf:"bytes,11,opt,name=scheduling_block_hash,json=schedulingBlockHash,proto3" json:"scheduling_block_hash,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *DeployRequest) Reset() {
@@ -591,6 +617,20 @@ func (x *DeployRequest) GetVolumes() []*VolumeAttachment {
 func (x *DeployRequest) GetSecurityContext() *PortSecurityContext {
 	if x != nil {
 		return x.SecurityContext
+	}
+	return nil
+}
+
+func (x *DeployRequest) GetWorkloadDefinition() []byte {
+	if x != nil {
+		return x.WorkloadDefinition
+	}
+	return nil
+}
+
+func (x *DeployRequest) GetSchedulingBlockHash() []byte {
+	if x != nil {
+		return x.SchedulingBlockHash
 	}
 	return nil
 }
@@ -1891,7 +1931,7 @@ const file_openinfra_agent_v1_agent_proto_rawDesc = "" +
 	"\x06result\x18\x03 \x01(\fR\x06result\x12\x1f\n" +
 	"\vduration_ms\x18\x04 \x01(\rR\n" +
 	"durationMs\x12\x1c\n" +
-	"\tsignature\x18\x05 \x01(\fR\tsignature\"\xcd\x03\n" +
+	"\tsignature\x18\x05 \x01(\fR\tsignature\"\xb2\x04\n" +
 	"\rDeployRequest\x12\x1f\n" +
 	"\vworkload_id\x18\x01 \x01(\tR\n" +
 	"workloadId\x12\x19\n" +
@@ -1902,7 +1942,10 @@ const file_openinfra_agent_v1_agent_proto_rawDesc = "" +
 	"\aruntime\x18\x06 \x01(\x0e2\x1b.openinfra.agent.v1.RuntimeR\aruntime\x12*\n" +
 	"\x02vm\x18\a \x01(\v2\x1a.openinfra.agent.v1.VmSpecR\x02vm\x12>\n" +
 	"\avolumes\x18\b \x03(\v2$.openinfra.agent.v1.VolumeAttachmentR\avolumes\x12R\n" +
-	"\x10security_context\x18\t \x01(\v2'.openinfra.agent.v1.PortSecurityContextR\x0fsecurityContext\"k\n" +
+	"\x10security_context\x18\t \x01(\v2'.openinfra.agent.v1.PortSecurityContextR\x0fsecurityContext\x12/\n" +
+	"\x13workload_definition\x18\n" +
+	" \x01(\fR\x12workloadDefinition\x122\n" +
+	"\x15scheduling_block_hash\x18\v \x01(\fR\x13schedulingBlockHash\"k\n" +
 	"\x10VolumeAttachment\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x1d\n" +
 	"\n" +

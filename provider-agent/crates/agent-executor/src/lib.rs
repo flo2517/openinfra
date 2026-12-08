@@ -4015,6 +4015,8 @@ mod routing_tests {
             vm: None,
             volumes: Vec::new(),
             security_context: None,
+            workload_definition: Vec::new(),
+            scheduling_block_hash: Vec::new(),
         }
     }
 
@@ -4039,6 +4041,8 @@ mod routing_tests {
             }),
             volumes: Vec::new(),
             security_context: None,
+            workload_definition: Vec::new(),
+            scheduling_block_hash: Vec::new(),
         }
     }
 

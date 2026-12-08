@@ -24,7 +24,7 @@ Generated Go and Rust types must derive from Protobuf; do not add manual copies.
 
 ## Security
 
-Never commit or log secrets, private keys, session tokens, or credentials. Validate external input, use mTLS between Control Plane and Agent, bound retries and timeouts, and make operations idempotent. Docker workloads require CPU/memory/PID quotas, `no-new-privileges`, a maximum workload count, and persistent workload-to-container mapping. Substrate code must avoid floats, network/system access, unbounded data, unchecked arithmetic, and unauthorized state changes.
+Never commit or log secrets, private keys, session tokens, or credentials. Validate external input, use mTLS between Control Plane and Agent, bound retries and timeouts, and make operations idempotent. Docker workloads require CPU/memory/PID quotas, `no-new-privileges`, a maximum workload count, and persistent workload-to-container mapping. Substrate code must avoid floats, network/system access, unbounded data, unchecked arithmetic, and unauthorized state changes. Never use NIST curves (P-256, P-384, P-521) for any key, signature, key agreement, or certificate, and never leave a TLS or transport default that accepts them: use Ed25519/sr25519 signatures and X25519 (or hybrid X25519MLKEM768) key exchange; RSA only for browser-facing HTTPS certificates ([ADR-048](docs/adr/048-no-nist-p256.md)). An exception needs a new accepted ADR.
 
 ## Working Method
 
