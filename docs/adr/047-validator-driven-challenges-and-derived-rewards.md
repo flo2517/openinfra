@@ -61,7 +61,7 @@ party can compute it for every round number. A cartel of `MinQuorum` validators 
 provider can **search round numbers until all of them are assigned to that provider**, then submit
 and close a round with whatever scores they like. Bonds and disputes (ADR-018) still apply, but the
 committee-assignment defence of ADR-011 §1 (*"Slots are assigned, not self-selected"*) is bypassed.
-This is a defect in shipped code, filed as its own issue so it can be fixed before this ADR is
+This is a defect in shipped code, filed as #240 so it can be fixed before this ADR is
 implemented.
 
 ## Decision
