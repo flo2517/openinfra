@@ -67,9 +67,11 @@ The two quantum risks are different:
 
 ### Library support, checked on 2026-12-08
 
-- **Go:** `crypto/mldsa` (FIPS 204, ML-DSA-44/65/87) is in the standard library from **Go 1.26**,
-  according to the package source; it is documented for Go 1.27.x. The repo pins `go 1.25.0`, so a
-  toolchain bump is required.
+- **Go:** `crypto/mldsa` (FIPS 204, ML-DSA-44/65/87) is in the standard library from **Go 1.27**.
+  It is documented for Go 1.27.x and is **not** in go1.26.12's std (checked; erratum below). Go 1.26
+  does ship `crypto/hpke` with X-Wing (`MLKEM768X25519`, KEM `0x647a`) and `crypto/mlkem`, which is
+  enough for stage 0. The repo pinned `go 1.25.0`, so toolchain bumps are required: ≥ 1.26 for
+  stage 0, ≥ 1.27 for stage 1.
   - `crypto/tls` has an ML-DSA signature-verification path in recent sources, TLS 1.3 only.
   - **The first Go release that ships it is not yet confirmed.** The implementation must verify it
     before relying on it.
@@ -125,7 +127,7 @@ names the library it chose. It does not ship X25519-only and promise an upgrade 
   - metering evidence;
   - event-log entries;
   - frontend releases.
-- **Verification** uses Go `crypto/mldsa`, which needs a toolchain bump to ≥ 1.26, and `aws-lc-rs` on
+- **Verification** uses Go `crypto/mldsa`, which needs a toolchain bump to ≥ 1.27, and `aws-lc-rs` on
   the Agent.
 - **Migration** is dual-accept: verifiers accept the legacy Ed25519 form **and** the composite form
   until stage 4. Identities rotate through ADR-049's on-chain old→new link, so a rotation is signed by
@@ -206,7 +208,7 @@ The owner asked whether OpenInfra should build its own blockchain if Substrate i
 | Stage | Scope | Gate |
 |---|---|---|
 | 0 | Hybrid HPKE KEM for ADR-045's envelope; Go toolchain ≥ 1.26 | Lands with or before #229 |
-| 1 | Composite off-chain signatures, dual-accept; TLS channel binding | After stage 0 |
+| 1 | Composite off-chain signatures, dual-accept; TLS channel binding; Go toolchain ≥ 1.27 (`crypto/mldsa`) | After stage 0 |
 | 2 | Composite runtime signatures (host function), account rotation via ADR-049 | After #253 benchmarks; with ADR-046 fees |
 | 3 | Composite Aura keys; GRANDPA fork; smoldot verification | Separate licence decision (OQ3) |
 | 4 | Stop accepting legacy Ed25519/sr25519 **new** signatures on every surface | All identities rotated |
@@ -283,8 +285,13 @@ Checked before writing, on `origin/main` at the time of the PR:
   `crypto/aws_lc_rs/sign.rs:415-428` provides signing.
 - `rustls-webpki` 0.103.15, `src/aws_lc_rs_algs.rs:58+`: ML-DSA certificate verification.
 - `control-plane/go.mod`: `go 1.25.0`. The local toolchain is go1.25.1, which has no `crypto/mldsa`.
-  - Go's `crypto/mldsa` source states "available if using v1.26.0 or later":
-    [pkg.go.dev/crypto/mldsa](https://pkg.go.dev/crypto/mldsa).
+  - **Erratum (2026-12-08, PR #266 review):** the original text read the package source's "available
+    if using v1.26.0 or later" note as a release statement. `go doc crypto/mldsa` under go1.26.12
+    reports "not in std", so the first release is Go 1.27
+    ([pkg.go.dev/crypto/mldsa](https://pkg.go.dev/crypto/mldsa) documents 1.27.x). `go doc crypto/hpke
+    MLKEM768X25519` resolves under go1.26.12.
+  - Stage 0's library choice, named by its implementing PR (#266) as §2 requires: Go 1.26 std
+    `crypto/hpke` X-Wing. The Agent's Rust counterpart must pass the same vectors.
   - The `crypto/tls` ML-DSA path is in recent sources ([auth.go](https://go.googlesource.com/go/+/686bbb7f9a4a042cdea9877c7ca05875d7f2e793/src/crypto/tls/auth.go)),
     but its first release is unconfirmed.
 - `docs/adr/045-*.md:128-132`: the HPKE envelope is X25519-only.
