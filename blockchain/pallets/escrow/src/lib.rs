@@ -416,7 +416,25 @@ pub mod pallet {
     );
 
     #[pallet::pallet]
+    #[pallet::storage_version(STORAGE_VERSION)]
     pub struct Pallet<T>(_);
+
+    /// The pallet's on-chain storage version. 1 = the post-#248
+    /// `EscrowRecord` layout (`last_period_end` is `u64` Unix seconds,
+    /// #234/#248); the pallet predates the `#[pallet::storage_version]`
+    /// convention, so every chain that ever ran the pre-#248 layout reads
+    /// as 0, and the runtime crate's `MigrateEscrowStorageVersion` (a
+    /// `VersionedMigration<0, 1>` gate, issue #249) keys off this
+    /// declaration: it stamps 1 over post-#248 state and REFUSES the
+    /// runtime upgrade over pre-#248 state instead of guessing a
+    /// conversion (the widened field's unit changed -- block number to
+    /// Unix seconds -- and a legacy `last_streamed_at=Some` record decodes
+    /// to silent garbage under the new layout). Any future `EscrowRecord`
+    /// layout change must bump this AND register a matching
+    /// `VersionedMigration` -- never change the layout under a fixed
+    /// version: that is exactly the #248 failure mode this gate exists to
+    /// prevent.
+    const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
 
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {

@@ -80,7 +80,28 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // against the new one, and vice versa -- the same refusal logic that
     // motivated the 5 -> 6 bump. No storage migration: no stored shape
     // changed.
-    spec_version: 8,
+    //
+    // Issue #249 (pallet-escrow storage_version + migration gate): bumped
+    // 8 -> 9 -- renumbered from the 6 -> 7 this branch carried before
+    // #264/#268 merged. #248 widened EscrowRecord.last_period_end u32 ->
+    // u64 without a storage-version boundary of its own, so pre-#248
+    // records decode unsafely under the new layout --
+    // last_streamed_at=Some records corrupt SILENTLY (garbage
+    // last_period_end: escrow unsettled forever, premature refund
+    // possible). This bump carries pallet-escrow's first
+    // #[pallet::storage_version] declaration (1 = the post-#248 layout)
+    // and the VersionedMigration<0, 1> gate registered in
+    // SingleBlockMigrations below: the executive only runs migrations
+    // when runtime_upgraded() sees a version change, so without this
+    // bump the gate would never run on an existing chain. The gate is a
+    // GATE, not a rewrite: it refuses the upgrade (panics) over pre-#248
+    // escrow state instead of guessing a conversion, because the widened
+    // field's unit changed (block number -> Unix seconds) and no record
+    // carries enough information to convert it faithfully. Chains holding
+    // pre-#248 state must be reset (the documented remedy) or
+    // hand-migrated before upgrading -- see blockchain/MIGRATION.md.
+    // transaction_version stays 4: the gate adds no call-encoding change.
+    spec_version: 9,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -405,8 +426,13 @@ impl frame_system::Config for Runtime {
     // ADR-038 §4's ResourceOffer schema change (zone + virtualization_capable)
     // needs a real OnRuntimeUpgrade migration; the executive runs these on
     // runtime upgrades, which the spec_version bump below triggers. This is
-    // the codebase's first registered migration.
-    type SingleBlockMigrations = (migrations::MigrateResourceOfferAttributes,);
+    // the codebase's first registered migration. Issue #249 adds the second:
+    // pallet-escrow's storage-version gate, which REFUSES (rather than
+    // rewrites) an upgrade over pre-#248 escrow state.
+    type SingleBlockMigrations = (
+        migrations::MigrateResourceOfferAttributes,
+        migrations::MigrateEscrowStorageVersion,
+    );
 }
 
 #[derive_impl(pallet_timestamp::config_preludes::TestDefaultConfig)]
