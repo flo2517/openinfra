@@ -463,13 +463,15 @@ pub mod pallet {
     /// an automatic one.
     ///
     /// PREREQUISITES before root flips this on -- a governance act with
-    /// real consequences, not an experiment toggle:
-    /// - Issue #252 (merged): the ADR-038 §4 release hook on pallet-lease's
-    ///   Active -> Completed/Expired transitions. Without it, every
-    ///   completed or expired on-chain lease leaks its committed capacity
-    ///   permanently (only abandon_unstarted_lease and remove_offer
+    /// real consequences, not an experiment toggle. Both are OPEN issues,
+    /// not merged work:
+    /// - Issue #252 (open): the ADR-038 §4 release hook on pallet-lease's
+    ///   terminal transitions (into Completed/Expired -- Active ->
+    ///   Completed, Active -> Expired, and Disputed -> Completed). Without
+    ///   it, every completed or expired on-chain lease leaks its committed
+    ///   capacity permanently (only abandon_unstarted_lease and remove_offer
     ///   release), driving providers toward permanent NoEligibleProvider.
-    /// - Issue #253 (merged): the frame_benchmarking suite + CI job +
+    /// - Issue #253 (open): the frame_benchmarking suite + CI job +
     ///   MEASURED weights replacing the derived ones (SchedulingWeightInfo)
     ///   wired today. Without it, this permissionless decision surface runs
     ///   feeless extrinsics (no pallet-transaction-payment yet) priced by a
