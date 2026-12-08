@@ -48,6 +48,7 @@ pub mod pallet {
     };
     use frame_system::pallet_prelude::*;
     use pallet_provider_registry::ProviderInspector;
+    use pallet_scheduling::SchedulableMirror;
 
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
@@ -60,6 +61,13 @@ pub mod pallet {
         /// service announce_offer/remove_offer stay available for a
         /// future provider that does hold its own chain key.
         type AnnounceOrigin: EnsureOrigin<Self::RuntimeOrigin>;
+        /// ADR-038 §3's mirror-maintenance seam: every announce/remove
+        /// notifies pallet-scheduling to recompute the provider's
+        /// membership in its bounded SchedulableProviders set. The `()`
+        /// default keeps mocks and non-scheduling runtimes working
+        /// unchanged; a runtime that wires on-chain scheduling bridges
+        /// it to pallet-scheduling::on_eligibility_changed.
+        type SchedulableMirror: SchedulableMirror<Self::AccountId>;
         #[pallet::constant]
         type MaxCapabilitiesLen: Get<u32>;
         /// Bound on the declared availability-zone name (ADR-038 §4's
@@ -337,6 +345,12 @@ pub mod pallet {
                     virtualization_capable,
                 },
             );
+            // ADR-038 §3: a new or replaced offer is an eligibility fact
+            // change -- notify the scheduling mirror. A loud failure here
+            // (mirror at its bound) reverts the whole announce: the
+            // alternative, committing an offer nobody can schedule, is the
+            // silent-drop this design refuses.
+            T::SchedulableMirror::on_eligibility_changed(&provider)?;
             Self::deposit_event(Event::ResourceAnnounced { provider });
             Ok(())
         }
@@ -368,7 +382,13 @@ pub mod pallet {
                     storage: committed.storage,
                 });
             }
-            Self::deposit_event(Event::ResourceRemoved { provider });
+            Self::deposit_event(Event::ResourceRemoved {
+                provider: provider.clone(),
+            });
+            // ADR-038 §3: the offer is gone -> the provider is no longer
+            // a candidate; the mirror recomputes membership (and this is
+            // the cleanup point for its committed ledger, see above).
+            T::SchedulableMirror::on_eligibility_changed(&provider)?;
             Ok(())
         }
 
@@ -391,9 +411,19 @@ pub mod pallet {
         /// extrinsics (mirroring pallet-reputation's set_dimension_score
         /// internal-only shape): pallet-scheduling calls reserve_capacity
         /// inside schedule_workload's atomic dispatch, and
-        /// release_capacity inside abandon_unstarted_lease and pallet-lease's
-        /// Active -> Completed/Expired hook. No public surface can touch
-        /// the ledger directly.
+        /// release_capacity inside abandon_unstarted_lease (unstarted
+        /// leases only). No public surface can touch the ledger directly.
+        ///
+        /// KNOWN GAP, tracked in issue #252: ADR-038 §4 also marks a
+        /// release hook on pallet-lease's Active -> Completed/Expired
+        /// transitions as "(new, required)" -- that hook DOES NOT EXIST
+        /// yet. Until it lands, a lease that completes or expires on-chain
+        /// does NOT release its committed capacity: only
+        /// abandon_unstarted_lease (unstarted leases) and remove_offer (a
+        /// drastic reset that forfeits everything) free the ledger, so
+        /// providers drift toward permanent NoEligibleProvider. This is
+        /// one of the two prerequisites for flipping ADR-038 §8's flag
+        /// (see pallet-scheduling's OnChainSchedulingEnabled doc).
         ///
         /// Checked-add against the offer's declared totals, erroring (not
         /// saturating) on would-exceed: silently under-reserving capacity
@@ -442,6 +472,11 @@ pub mod pallet {
         /// ever drifts -- excess releases clamp at zero instead. Emits no
         /// event when there is nothing to release (a zero release is a
         /// no-op, not an audit entry).
+        ///
+        /// Today's only caller is abandon_unstarted_lease. ADR-038 §4's
+        /// Active -> Completed/Expired release hook on pallet-lease -- the
+        /// other caller this entry point exists for -- does not exist yet;
+        /// it is tracked in issue #252 (see reserve_capacity's doc).
         pub fn release_capacity(provider: &T::AccountId, amounts: &CapacityCommitment) {
             let current = Committed::<T>::get(provider);
             let released = CapacityCommitment {
