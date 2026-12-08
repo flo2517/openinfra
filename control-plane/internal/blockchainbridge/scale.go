@@ -5,35 +5,43 @@ package blockchainbridge
 // calls. Like registrar.go's existing byte assembly (and every other
 // codec in this package), these encoders are deliberately hand-maintained
 // copies of the runtime's wire shapes, not generated from metadata: the
-// three calls below have fixed-width, compact-free argument lists, so a
-// few dozen lines of LittleEndian appends are the whole encoder, and the
-// golden vectors in scale_test.go pin the exact bytes against the pallet's
-// own declaration order.
+// three calls below have fixed-width, compact-free argument lists --
+// except for the evidence's workload_id, which is a BoundedVec and so
+// carries a SCALE compact length prefix -- so a few dozen lines of
+// LittleEndian appends are the whole encoder, and the golden vectors in
+// scale_test.go pin the exact bytes against the pallet's own declaration
+// order.
 //
 // The load-bearing correctness anchor is pallet_escrow's
-// MeteringSummary::metering_signing_payload (blockchain/pallets/escrow/
-// src/lib.rs): the on-chain verification of a streamed/terminal evidence
-// signature is an Ed25519 verify over exactly the SCALE tuple encoded
-// here minus the signature field, in declaration order:
+// MeteringSummary (blockchain/pallets/escrow/src/lib.rs). Since issue
+// #234 (option A) the pallet verifies the Agent's SHIPPED off-chain
+// signature layout -- METERING_DOMAIN ++ be_u32-prefixed workload_id /
+// decimal-lease_id strings ++ big-endian integers (agent-api's
+// metering_signed_bytes, mirrored by control-plane/internal/metering's
+// signing.go) -- NOT a SCALE encoding of the tuple. This encoder's job
+// is therefore purely to carry, in the pallet's SCALE wire shape, every
+// field the canonical signing layout covers: the pallet reconstructs the
+// signed bytes from these fields (metering_signing_payload), so field
+// order and values here must match the pallet struct declaration order
+// exactly -- an order error is an on-chain rejection, and a value error
+// is an InvalidSignature.
 //
-//	lease_id u64, sequence u64, period_start u32, period_end u32,
-//	cpu_core_seconds u64, ram_mb_seconds u64, storage_gb_seconds u64,
-//	network_egress_mb u64, network_ingress_mb u64, gpu_seconds u64,
-//	metering_schema_version u16, signature [u8; 64]
-//
-// Every integer is fixed-width little-endian (no compact encoding
-// appears anywhere in these argument lists), which is why this encoder
-// needs no compactUint at all.
+// Every integer in the tuple is fixed-width little-endian; the only
+// compact encoding is the workload_id BoundedVec's length prefix (which
+// is why appendCompactUint exists).
 //
 // Block-number width: the runtime's Block type is
 // frame::runtime::types_common::BlockOf (blockchain/runtime/src/lib.rs),
 // whose header number type is u32 (verified against polkadot-sdk's
 // types_common at implementation time; TestRuntimeBlockNumberIsU32 in
 // scale_test.go fails if the runtime's Block alias stops referencing
-// BlockOf). The converter that feeds PeriodStart/PeriodEnd below
-// (escrow.go) range-checks against u32 and fails closed, so a runtime
-// that ever widens BlockNumber produces a loud conversion error rather
-// than silently truncated block numbers -- the same fail-closed
+// BlockOf). The summary's PeriodStart/PeriodEnd are NOT block numbers
+// since #234 -- they are the Agent's signed Unix seconds, carried
+// verbatim -- but the relay still converts the period to BlockNumbers
+// for the escrow_settlements record columns (escrow.go, design §3.3),
+// and that converter range-checks against u32 and fails closed, so a
+// runtime that ever widens BlockNumber produces a loud conversion error
+// rather than silently truncated block numbers -- the same fail-closed
 // discipline as the spec-version drift guard.
 
 import (
@@ -53,38 +61,44 @@ const (
 	fundEscrowCallIndex        = 0
 	completeAndPayoutCallIndex = 1
 	streamSettleCallIndex      = 8
+
+	// maxOnchainWorkloadIDLen mirrors pallet_escrow's
+	// MeteringSummary.workload_id bound (BoundedVec<u8, ConstU32<64>>,
+	// blockchain/pallets/escrow/src/lib.rs). The off-chain proto leaves
+	// workload_id an unbounded string; the on-chain contract bounds it at
+	// 64 bytes (the UUID-string form every Control Plane workload uses is
+	// 36). Enforced here so an over-bound row fails before a transaction
+	// is wasted; the chain would reject it at SCALE decode anyway.
+	maxOnchainWorkloadIDLen = 64
 )
 
 // OnchainMeteringSummary mirrors pallet_escrow's MeteringSummary
 // (blockchain/pallets/escrow/src/lib.rs) field for field, in declaration
-// order. PeriodStart/PeriodEnd are on-chain BlockNumbers (u32), NOT the
-// Unix seconds the Agent signs: the relay converts at submission time
-// (escrow.go, design §3.3). The conversion is bookkeeping only -- the
+// order. PeriodStart/PeriodEnd are the Agent's signed Unix seconds (#234)
+// -- the exact values the signature covers -- NOT converted block numbers:
+// the relay converts the period separately for the settlement record's
+// onchain_start/onchain_end columns only (escrow.go, design §3.3). The
 // on-chain charge is computed from the signed usage counters, never from
-// the period length (design J2) -- but the signature field covers the
-// converted values, because metering_signing_payload encodes exactly
-// these fields.
+// the period length (design J2).
 //
-// KNOWN GAP (escalated to the main thread, issue #51): the signature the
-// Agent produces today covers agent-api's metering_signed_bytes
-// (METERING_DOMAIN ++ big-endian fields incl. workload_id and the string
-// lease_id), which is a different byte sequence from
-// metering_signing_payload and can never verify on-chain against it.
-// This encoder faithfully carries whatever signature the evidence row
-// holds; closing the gap requires a provider-agent or pallet change,
-// both out of this slice's scope.
+// Since issue #234 (option A) this tuple carries every field the
+// pallet's metering_signing_payload reconstructs into the canonical
+// off-chain signing layout: the signature the Agent produces for a
+// GetUsageSummary response verifies on-chain against it, with no
+// translation step on either side.
 type OnchainMeteringSummary struct {
+	WorkloadID            string
 	LeaseID               uint64
 	Sequence              uint64
-	PeriodStart           uint32
-	PeriodEnd             uint32
+	PeriodStart           uint64
+	PeriodEnd             uint64
+	MeteringSchemaVersion uint16
 	CPUCoreSeconds        uint64
 	RAMMBSeconds          uint64
 	StorageGBSeconds      uint64
 	NetworkEgressMB       uint64
 	NetworkIngressMB      uint64
 	GPUSeconds            uint64
-	MeteringSchemaVersion uint16
 	Signature             [64]byte
 }
 
@@ -97,32 +111,92 @@ type OnchainPriceSchedule struct {
 	NetworkMB       uint64
 }
 
-// meteringSummaryEncodedLength is OnchainMeteringSummary's fixed SCALE
-// width: 8+8+4+4+8*6+2+64 (six usage counters: cpu, ram, storage,
-// egress, ingress, gpu). Documented here so callers (and tests) can
-// assert the encoder produced exactly the expected width.
-const meteringSummaryEncodedLength = 8 + 8 + 4 + 4 + 8*6 + 2 + 64
+// meteringSummaryFixedEncodedLength is OnchainMeteringSummary's
+// fixed-width SCALE tail: lease u64, sequence u64, period_start u64,
+// period_end u64, schema u16, six usage counters (u64 each), signature
+// [u8; 64]. The workload_id prefix (compact length + bytes) is variable.
+const meteringSummaryFixedEncodedLength = 8 + 8 + 8 + 8 + 2 + 8*6 + 64
+
+// meteringSummaryEncodedLength is OnchainMeteringSummary's full SCALE
+// width for a given workload_id. Documented here so callers (and tests)
+// can assert the encoder produced exactly the expected width.
+func meteringSummaryEncodedLength(workloadID string) int {
+	return compactUintEncodedLength(uint64(len(workloadID))) + len(workloadID) +
+		meteringSummaryFixedEncodedLength
+}
+
+// compactUintEncodedLength is the SCALE compact width of value: 1, 2, 4
+// or 8 bytes (the two-low-bit mode selector).
+func compactUintEncodedLength(value uint64) int {
+	switch {
+	case value < 1<<6:
+		return 1
+	case value < 1<<14:
+		return 2
+	case value < 1<<30:
+		return 4
+	default:
+		return 8
+	}
+}
+
+// appendCompactUint appends value to dst SCALE-compact-encoded, the
+// framing a BoundedVec's length prefix uses.
+func appendCompactUint(dst []byte, value uint64) []byte {
+	switch {
+	case value < 1<<6:
+		return append(dst, byte(value)<<2)
+	case value < 1<<14:
+		return binary.LittleEndian.AppendUint16(dst, uint16(value)<<2|0x01)
+	case value < 1<<30:
+		return binary.LittleEndian.AppendUint32(dst, uint32(value)<<2|0x02)
+	default:
+		return binary.LittleEndian.AppendUint64(dst, value<<2|0x03)
+	}
+}
 
 // EncodeMeteringSummary SCALE-encodes the summary tuple exactly as
-// pallet_escrow's metering_signing_payload does for its first eleven
-// fields plus the signature -- i.e. the full argument bytes the pallet
-// decodes, and (minus the trailing 64 signature bytes) the exact message
-// the pallet's Ed25519 verify covers.
+// pallet_escrow declares it: workload_id as compact-length-prefixed
+// bytes (BoundedVec), then every remaining field fixed-width
+// little-endian in declaration order, signature last.
 func EncodeMeteringSummary(summary OnchainMeteringSummary) []byte {
-	encoded := make([]byte, 0, meteringSummaryEncodedLength)
+	encoded := make([]byte, 0, meteringSummaryEncodedLength(summary.WorkloadID))
+	encoded = appendCompactUint(encoded, uint64(len(summary.WorkloadID)))
+	encoded = append(encoded, summary.WorkloadID...)
 	encoded = binary.LittleEndian.AppendUint64(encoded, summary.LeaseID)
 	encoded = binary.LittleEndian.AppendUint64(encoded, summary.Sequence)
-	encoded = binary.LittleEndian.AppendUint32(encoded, summary.PeriodStart)
-	encoded = binary.LittleEndian.AppendUint32(encoded, summary.PeriodEnd)
+	encoded = binary.LittleEndian.AppendUint64(encoded, summary.PeriodStart)
+	encoded = binary.LittleEndian.AppendUint64(encoded, summary.PeriodEnd)
+	encoded = binary.LittleEndian.AppendUint16(encoded, summary.MeteringSchemaVersion)
 	encoded = binary.LittleEndian.AppendUint64(encoded, summary.CPUCoreSeconds)
 	encoded = binary.LittleEndian.AppendUint64(encoded, summary.RAMMBSeconds)
 	encoded = binary.LittleEndian.AppendUint64(encoded, summary.StorageGBSeconds)
 	encoded = binary.LittleEndian.AppendUint64(encoded, summary.NetworkEgressMB)
 	encoded = binary.LittleEndian.AppendUint64(encoded, summary.NetworkIngressMB)
 	encoded = binary.LittleEndian.AppendUint64(encoded, summary.GPUSeconds)
-	encoded = binary.LittleEndian.AppendUint16(encoded, summary.MeteringSchemaVersion)
 	encoded = append(encoded, summary.Signature[:]...)
 	return encoded
+}
+
+// validateSettlementSummary applies the checks both settlement-call
+// encoders share: the evidence lease_id must name the call's lease
+// (the pallet rejects LeaseIdMismatch otherwise), and the workload_id
+// must fit the pallet's BoundedVec bound (SCALE decode would reject an
+// over-bound tuple; failing here is cheaper and names the evidence).
+func validateSettlementSummary(leaseID uint64, summary OnchainMeteringSummary) error {
+	if summary.LeaseID != leaseID {
+		return fmt.Errorf(
+			"evidence lease_id %d does not match the call's lease_id %d (pallet-escrow would reject LeaseIdMismatch)",
+			summary.LeaseID, leaseID,
+		)
+	}
+	if len(summary.WorkloadID) == 0 || len(summary.WorkloadID) > maxOnchainWorkloadIDLen {
+		return fmt.Errorf(
+			"evidence workload_id is %d bytes; pallet-escrow bounds it to 1..=%d (issue #234)",
+			len(summary.WorkloadID), maxOnchainWorkloadIDLen,
+		)
+	}
+	return nil
 }
 
 // EncodeStreamSettleCall builds pallet-escrow's stream_settle call bytes
@@ -132,11 +206,8 @@ func EncodeMeteringSummary(summary OnchainMeteringSummary) []byte {
 // Registrar.submitSigned unwrapped: stream_settle is ensure_signed, so
 // the bridge account is the origin, not a sudo wrapper.
 func EncodeStreamSettleCall(leaseID uint64, summary OnchainMeteringSummary) ([]byte, error) {
-	if summary.LeaseID != leaseID {
-		return nil, fmt.Errorf(
-			"evidence lease_id %d does not match the call's lease_id %d (pallet-escrow would reject LeaseIdMismatch)",
-			summary.LeaseID, leaseID,
-		)
+	if err := validateSettlementSummary(leaseID, summary); err != nil {
+		return nil, err
 	}
 	call := []byte{escrowPalletIndex, streamSettleCallIndex}
 	call = binary.LittleEndian.AppendUint64(call, leaseID)
@@ -147,11 +218,8 @@ func EncodeStreamSettleCall(leaseID uint64, summary OnchainMeteringSummary) ([]b
 // call bytes (call index 1) -- the terminal settlement call, same
 // argument shape as stream_settle.
 func EncodeCompleteAndPayoutCall(leaseID uint64, summary OnchainMeteringSummary) ([]byte, error) {
-	if summary.LeaseID != leaseID {
-		return nil, fmt.Errorf(
-			"evidence lease_id %d does not match the call's lease_id %d (pallet-escrow would reject LeaseIdMismatch)",
-			summary.LeaseID, leaseID,
-		)
+	if err := validateSettlementSummary(leaseID, summary); err != nil {
+		return nil, err
 	}
 	call := []byte{escrowPalletIndex, completeAndPayoutCallIndex}
 	call = binary.LittleEndian.AppendUint64(call, leaseID)
