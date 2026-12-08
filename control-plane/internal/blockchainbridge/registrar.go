@@ -18,9 +18,13 @@ import (
 )
 
 const (
-	// supportedSpecVersion is 5, not 4, and supportedTransactionVersion is
-	// 2, not 1: ADR-032 appended ChargeTip as the tenth element of
-	// TxExtension (blockchain/runtime/src/lib.rs), which changes every
+	// supportedSpecVersion is 6, not 5, and supportedTransactionVersion is
+	// 3, not 2: issue #234 (PR #248, option A) changed pallet-escrow's
+	// metering call encoding, EscrowRecord's storage layout, and its
+	// signature-verification logic -- full rationale in the
+	// "spec_version 5 -> 6" paragraph below. Before that: ADR-032
+	// appended ChargeTip as the tenth element of TxExtension
+	// (blockchain/runtime/src/lib.rs), which changes every
 	// extrinsic's SCALE-decoded `extra` shape -- exactly what
 	// transaction_version exists to signal, independent of any pallet
 	// dispatch logic changing; spec_version is bumped alongside it,
@@ -63,8 +67,26 @@ const (
 	// runtimeExtrinsicVersion does NOT track spec_version (verified via
 	// git history when this bump landed -- it tracks the extrinsic
 	// encoding version, which did not change).
-	supportedSpecVersion        = 5
-	supportedTransactionVersion = 2
+	//
+	// spec_version 5 -> 6, transaction_version 2 -> 3 (issue #234, PR
+	// #248, option A): pallet-escrow now verifies the Agent's shipped
+	// off-chain signing layout, changing (a) the SCALE encoding of the
+	// stream_settle/complete_and_payout calls (MeteringSummary gains a
+	// workload_id BoundedVec, period endpoints widen to u64 Unix
+	// seconds), (b) EscrowRecord's storage layout (last_period_end
+	// u32 -> u64), and (c) the signature-verification logic. This
+	// gate's exact-match exists precisely to refuse a runtime whose
+	// encoding this bridge does not speak: without the bump, a bridge
+	// built from #248 would pass the gate against an old-runtime node
+	// and submit encodings the old runtime decodes with the old field
+	// layout (and vice versa). runtimeExtrinsicVersion stays 4 -- the
+	// extrinsic ENVELOPE (TxExtension/ChargeTip, signer/era/signature
+	// layout) is unchanged; only the call argument encoding changed,
+	// which is transaction_version's signal. The bump also sets the
+	// version boundary issue #249's storage_version + migration work
+	// hangs on.
+	supportedSpecVersion        = 6
+	supportedTransactionVersion = 3
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0

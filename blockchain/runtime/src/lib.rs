@@ -39,7 +39,22 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // transaction_version is unchanged: the new extrinsics
     // (declare_offer_attributes[_for]) extend the call space, not the
     // SCALE shape of an extrinsic's `extra` field.
-    spec_version: 5,
+    //
+    // Issue #234 (PR #248, option A): bumped 5 -> 6. pallet-escrow's
+    // metering verification now checks the Agent's shipped off-chain
+    // signing layout, which changes (a) the SCALE encoding of the
+    // stream_settle/complete_and_payout calls (MeteringSummary gains a
+    // workload_id BoundedVec and its period endpoints widen to u64 Unix
+    // seconds), (b) EscrowRecord's storage layout (last_period_end
+    // u32 -> u64), and (c) the signature-verification logic itself.
+    // The Control Plane bridge's exact-match version gate (registrar.go's
+    // supportedSpecVersion) exists to refuse a runtime whose encoding it
+    // does not speak: without this bump, a bridge built from #248 would
+    // pass the gate against an old-runtime node and submit encodings the
+    // old runtime decodes with the old field layout (and vice versa).
+    // This bump is also the version boundary issue #249's storage_version
+    // + migration work hangs on.
+    spec_version: 6,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -50,7 +65,16 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // TestSupportedTransactionVersionMatchesRuntime (added alongside this
     // change) is this repo's first drift guard for it, closing the same
     // gap issue #123 found for spec_version alone.
-    transaction_version: 2,
+    //
+    // Issue #234 (PR #248, option A): bumped 2 -> 3. The SCALE-decoded
+    // shape of the stream_settle/complete_and_payout calls' argument
+    // changed: MeteringSummary gains a workload_id BoundedVec (compact
+    // length prefix) and its period endpoints widen from BlockNumber
+    // (u32) to u64 -- a transaction-encoding change, independent of
+    // dispatch logic. The extrinsic ENVELOPE (TxExtension with ChargeTip,
+    // signer/era/signature layout) is unchanged; the bridge's
+    // runtimeExtrinsicVersion stays 4.
+    transaction_version: 3,
     system_version: 1,
 };
 
@@ -247,9 +271,19 @@ parameter_types! {
     // period_end - period_start, mirroring MaxProofAge's shape. Not the
     // expected reporting cadence (that is #20's own, much shorter,
     // metering-interval concern) -- this only bounds how large one
-    // complete_and_payout call's claimed period may be. ~1 day at 6s
-    // blocks.
-    pub const EscrowMaxMeteringPeriod: u32 = 14_400;
+    // complete_and_payout call's claimed period may be.
+    //
+    // UNITS: SECONDS, stated explicitly. Since issue #234 (PR #248)
+    // pallet-escrow compares this bound against the evidence's signed
+    // Unix-second period span (the Agent has no block-number concept),
+    // so the value is no longer a block count: 86_400 preserves the
+    // "~1 day" intent this constant has carried since ADR-029 (the old
+    // 14_400 was "~1 day at 6s blocks" -- under #234's unit change that
+    // would have silently become 4 hours). The Agent's own
+    // MAX_METERING_PERIOD_SECONDS = 3600 (agent-api) remains the
+    // strictest constraint in practice; this on-chain bound is
+    // deliberately looser, per ADR-029's layering.
+    pub const EscrowMaxMeteringPeriod: u64 = 86_400;
     // ADR-029 §4.1/§7: dust threshold, just above ExistentialDeposit --
     // rejects escrows too small to be worth the storage.
     pub const MinEscrowAmount: u64 = 100;
