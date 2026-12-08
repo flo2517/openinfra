@@ -9,6 +9,11 @@ Milestones v3.0 and later are staged and gated by
 boundaries, the data classification, and the follow-up ADR each stage requires. No implementation
 in those milestones starts before its gate ADR is accepted.
 
+**End state.** [ADR-043](docs/adr/043-control-plane-optional-end-state.md) fixes the destination:
+no Control Plane is required. What remains of it is an optional, untrusted **Portal** that anyone
+may run. Progress is measured by its Control-Plane-kill test (rows K1–K9): Stage 1 (v3.0) must pass
+K1–K7 and K9, and Stage 2 (v4.0) must pass K8, completing the test.
+
 ## v0.1 — Provider Join and First Workload
 
 Deliver the MVP in this dependency order:
@@ -59,6 +64,10 @@ Progressively remove centralized frontend, database, scheduler, and operational 
 | #50 — orchestration in smart contracts | ADR-019 |
 | #51 — streaming payments | #19 (v1.1), no new ADR |
 | #52 — slashing for availability guarantees | ADR-018 |
+| #228 — Agent chain access and pull dispatch | ADR-043 §5 gate, split out of ADR-020 — accepted as ADR-044 |
+| #229 — tenant on-chain identity and workload-spec delivery | ADR-043 §5 gate — accepted as ADR-045 |
+| #230 — transaction fees and anti-spam for a multi-signer chain | ADR-043 §5 gate |
+| #231 — validator-driven challenges and derived rewards | ADR-043 §5 gate, preferably as an amendment to #36's ADR |
 
 ## v4.0 — P2P Mesh & Global Fabric
 

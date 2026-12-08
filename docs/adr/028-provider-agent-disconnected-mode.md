@@ -117,6 +117,11 @@ fail until renewal or manual intervention succeeds) but are not the same loop.
 
 ### 2. What the Agent does and does not do while disconnected
 
+*Amended by ADR-044 §5 (accepted): a chain-lag readiness gate is added in both of ADR-044's
+phases — the Agent refuses new work while its finalized chain view lags beyond `MaxFinalityLag` —
+and, in ADR-044's pull mode only, losing the Control Plane no longer blocks new work on the pull
+path. `stop` stays exempt in every mode. The rules below are unchanged for the push path.*
+
 - **Continues running already-deployed workloads, unmodified.** Docker containers do not require a
   live Control Plane connection to keep running, and nothing in this ADR adds a mechanism that
   could stop them beyond the lease-expiry enforcement in §3. No code path introduced here can pause,
