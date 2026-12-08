@@ -2,9 +2,13 @@
 
 ## Status
 
-Proposed — held for the repository owner's explicit acceptance, per the convention established by
-ADR-016/018/025/026/027/028/029/030/031/033/034/035/038/039/043. Nothing here is implemented by this
-document; issue #228 carries the implementation once accepted.
+Accepted (by the repository owner, explicitly, in-session on 2026-12-08 — *« OK for ADR-044 »* —
+after reviewing a full summary of this ADR's decisions and their reasoning). The Decision is accepted
+as written, which settles Open questions 1–3 in its direction: the embedded light client is the
+default and a full node is optional (§1); `MaxFinalityLag` starts at 20 blocks and is tuned at
+implementation (§5); Phase A ships before #229, with its residual named (§3). Open question 4 (the
+shape of Phase B failure reporting) is left to the implementation, as §2 already says. Nothing here
+is implemented by this document; issue #228 carries the implementation.
 
 This is the ADR that ADR-043 §5 names as the Stage 1 gate **"Agent chain access and pull
 dispatch"**, split out of ADR-012 §6's ADR-020 reservation. It lifts `AGENTS.md`'s "direct
