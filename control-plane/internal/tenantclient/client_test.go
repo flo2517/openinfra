@@ -1,0 +1,614 @@
+package tenantclient
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/hybridkem"
+)
+
+// --- the signing construction, pinned to the SAME committed vectors the
+// Rust agent-chain codec verifies (codec.rs's GO_SIGNING_PAYLOAD_HEX /
+// GO_SIGNED_EXTRINSIC_HEX: call = pallet 19 call 4 with lease_id 1, nonce
+// 7, tip 0, spec_version 7, transaction_version 4, genesis 0xaa..aa, key
+// seed 0x01..0x20). A drift in this client's signer fails here first.
+
+const goSigningPayloadHex = "13040100000000000000001c000700000004000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const goSignedExtrinsicHex = "c10184000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20001d8ff8f33efc9e1dd98c62c38ae80979a34a93693d66a93310b457931c0139c4fc711cd0ecf77a165569543bc4135e6d59f09bd4ddff8e9592684e7a76e51507001c0013040100000000000000"
+
+func TestSigningPayloadMatchesTheCommittedCrossStackVector(t *testing.T) {
+	var seed [32]byte
+	for i := range seed {
+		seed[i] = byte(i + 1)
+	}
+	client, err := NewClient("http://127.0.0.1:1", seed[:], http.DefaultClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := []byte{19, 4, 1, 0, 0, 0, 0, 0, 0, 0}
+	var genesis [32]byte
+	for i := range genesis {
+		genesis[i] = 0xaa
+	}
+	payload := client.SigningPayload(call, 7,
+		blockchainbridge.RuntimeVersion{SpecVersion: 7, TransactionVersion: 4}, genesis)
+	if got := hex.EncodeToString(payload); got != goSigningPayloadHex {
+		t.Fatalf("signing payload drifted from the committed vector:\ngot  %s\nwant %s", got, goSigningPayloadHex)
+	}
+
+	// The full extrinsic: the same signature + assembly the vector pins.
+	privateKey := ed25519.NewKeyFromSeed(seed[:])
+	signature := ed25519.Sign(privateKey, payload)
+	var account [32]byte
+	for i := range account {
+		account[i] = byte(i + 1)
+	}
+	extrinsic := BuildSignedExtrinsic(account, call, 7, signature)
+	if got := hex.EncodeToString(extrinsic); got != goSignedExtrinsicHex {
+		t.Fatalf("signed extrinsic drifted from the committed vector:\ngot  %s\nwant %s", got, goSignedExtrinsicHex)
+	}
+}
+
+// --- the call encoding ----------------------------------------------------
+
+func TestEncodeScheduleWorkloadCallGoldenBytes(t *testing.T) {
+	// Hand-computed against the pallet's declared argument layout:
+	// [19, 0] ++ hash(32) ++ profile ++ cpu(u32) ram(u64) storage(u64)
+	// ++ compact(zone-len) zone ++ min_rep(u16) ++ requires_vm ++ duration(u32)
+	// ++ spec_version(2) ++ compact(count) ++ count × 128.
+	var specHash [32]byte
+	specHash[0] = 0xab
+	params := ScheduleParams{
+		SpecHash:         specHash,
+		Profile:          1,
+		CPUMillicores:    1500,
+		RAMMB:            512,
+		StorageGB:        10,
+		Zone:             "eu",
+		MinReputationBps: 5000,
+		RequiresVM:       false,
+		DurationBlocks:   1000,
+		DeliveryLocators: []string{"http://mb1.example"},
+	}
+	call, err := EncodeScheduleWorkloadCall(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Join([]string{
+		"1300",                          // pallet 19, call 0
+		"ab" + strings.Repeat("00", 31), // spec hash
+		"01",                            // profile
+		"dc050000",                      // cpu 1500 LE u32
+		"0002000000000000",              // ram 512 LE u64
+		"0a00000000000000",              // storage 10 LE u64
+		"086575",                        // compact(2) ++ "eu"
+		"8813",                          // min_reputation 5000 LE u16
+		"00",                            // requires_vm false
+		"e8030000",                      // duration 1000 LE u32
+		"02",                            // spec_version 2
+		"04",                            // compact(1) locator
+	}, "")
+	// The locator: "http://mb1.example" (19 bytes) zero-padded to 128.
+	padded := make([]byte, 128)
+	copy(padded, "http://mb1.example")
+	want += hex.EncodeToString(padded)
+	if got := hex.EncodeToString(call); got != want {
+		t.Fatalf("call encoding drifted:\ngot  %s\nwant %s", got, want)
+	}
+}
+
+func TestEncodeScheduleWorkloadCallBounds(t *testing.T) {
+	var specHash [32]byte
+	base := ScheduleParams{SpecHash: specHash, DurationBlocks: 10}
+	// Three locators: above ADR-045 §4's bound.
+	base.DeliveryLocators = []string{"http://a", "http://b", "http://c"}
+	if _, err := EncodeScheduleWorkloadCall(base); !errors.Is(err, ErrTooManyLocators) {
+		t.Fatalf("three locators: got %v, want ErrTooManyLocators", err)
+	}
+	// A locator above 128 bytes.
+	base.DeliveryLocators = []string{strings.Repeat("x", 129)}
+	if _, err := EncodeScheduleWorkloadCall(base); err == nil {
+		t.Fatal("a 129-byte locator must be refused")
+	}
+	// Exactly two locators of exactly 128 bytes: accepted.
+	base.DeliveryLocators = []string{strings.Repeat("a", 128), strings.Repeat("b", 128)}
+	if _, err := EncodeScheduleWorkloadCall(base); err != nil {
+		t.Fatalf("two 128-byte locators must be accepted: %v", err)
+	}
+}
+
+// --- the spec serialization ------------------------------------------------
+
+func TestBuildSpecBytesIsSaltPlusPayload(t *testing.T) {
+	salt := make([]byte, SaltLen)
+	for i := range salt {
+		salt[i] = byte(i)
+	}
+	inputs := SpecInputs{
+		WorkloadID: "wl-1",
+		Image:      "docker.io/library/nginx:latest",
+		CPUCores:   1.5,
+		MemoryMB:   256,
+		Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
+	}
+	specBytes, err := BuildSpecBytes(inputs, salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(specBytes) < SaltLen {
+		t.Fatalf("spec too short: %d", len(specBytes))
+	}
+	if hex.EncodeToString(specBytes[:SaltLen]) != hex.EncodeToString(salt) {
+		t.Fatal("the salt must prefix the spec bytes verbatim")
+	}
+	// The payload decodes as a DeployRequest carrying the inputs.
+	var request agentv1.DeployRequest
+	if err := proto.Unmarshal(specBytes[SaltLen:], &request); err != nil {
+		t.Fatal(err)
+	}
+	if request.WorkloadId != "wl-1" || request.Image != "docker.io/library/nginx:latest" {
+		t.Fatalf("payload mismatch: %+v", &request)
+	}
+	if request.Limits == nil || request.Limits.CpuCores != 1.5 || request.Limits.MemoryMb != 256 {
+		t.Fatalf("limits mismatch: %+v", request.Limits)
+	}
+	// The chain-sourced fields are deliberately empty (the Agent fills them).
+	if request.LeaseId != "" || request.LeaseEnd != nil || len(request.SchedulingBlockHash) != 0 {
+		t.Fatal("lease-sourced fields must be empty in the tenant's spec")
+	}
+	// Deterministic with the same salt (the idempotency contract: the SAME
+	// bytes are the SAME request -- ADR-038 §2).
+	again, err := BuildSpecBytes(inputs, salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hex.EncodeToString(again) != hex.EncodeToString(specBytes) {
+		t.Fatal("the same inputs + salt must produce the same bytes")
+	}
+	// A wrong-length salt is refused; an empty salt is generated.
+	if _, err := BuildSpecBytes(inputs, make([]byte, 31)); err == nil {
+		t.Fatal("a 31-byte salt must be refused")
+	}
+	generated, err := BuildSpecBytes(inputs, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(generated) < SaltLen {
+		t.Fatal("a generated salt must still prefix 32 bytes")
+	}
+}
+
+func TestSpecHashIsTheV2Formula(t *testing.T) {
+	// The formula, recomputed independently here (the committed vectors file
+	// pins it cross-language; this pins THIS package's wiring to it).
+	specBytes := []byte("some spec bytes")
+	hash := SpecHash(specBytes)
+	h := sha256.New()
+	h.Write([]byte("openinfra-spec-v2\x00"))
+	h.Write(specBytes)
+	var want [32]byte
+	copy(want[:], h.Sum(nil))
+	if hash != want {
+		t.Fatalf("SpecHash drifted from the v2 formula:\ngot  %x\nwant %x", hash, want)
+	}
+}
+
+// --- the chain reads + the full flow over a fake chain + fake mailboxes ----
+
+// fakeChain is a minimal JSON-RPC double: finalized head, runtime version,
+// genesis, storage reads, submission recording.
+type fakeChain struct {
+	mu          sync.Mutex
+	storage     map[string][]byte
+	submitted   []string
+	specVersion uint32
+	txVersion   uint32
+	genesis     [32]byte
+}
+
+func newFakeChain() *fakeChain {
+	return &fakeChain{
+		storage:     map[string][]byte{},
+		specVersion: SupportedSpecVersion,
+		txVersion:   SupportedTransactionVersion,
+	}
+}
+
+func (f *fakeChain) handler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+			ID     any               `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var result any
+		switch request.Method {
+		case "chain_getFinalizedHead":
+			result = "0x" + strings.Repeat("07", 32)
+		case "state_getRuntimeVersion":
+			result = map[string]any{
+				"specVersion":        f.specVersion,
+				"transactionVersion": f.txVersion,
+			}
+		case "chain_getBlockHash":
+			var number uint64
+			_ = json.Unmarshal(request.Params[0], &number)
+			if number == 0 {
+				result = "0x" + hex.EncodeToString(f.genesis[:])
+			} else {
+				result = "0x" + strings.Repeat("07", 32)
+			}
+		case "state_getStorage":
+			var key string
+			_ = json.Unmarshal(request.Params[0], &key)
+			f.mu.Lock()
+			value, ok := f.storage[key]
+			f.mu.Unlock()
+			if !ok {
+				result = nil
+			} else {
+				result = "0x" + hex.EncodeToString(value)
+			}
+		case "author_submitExtrinsic":
+			var extrinsic string
+			_ = json.Unmarshal(request.Params[0], &extrinsic)
+			f.mu.Lock()
+			f.submitted = append(f.submitted, extrinsic)
+			f.mu.Unlock()
+			result = "0x" + strings.Repeat("11", 32)
+		default:
+			http.Error(w, "unsupported method "+request.Method, http.StatusBadRequest)
+			return
+		}
+		response, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": result})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(response)
+	}
+}
+
+func TestFlowEndToEndOverFakeChainAndFakeMailboxes(t *testing.T) {
+	ctx := context.Background()
+	chain := newFakeChain()
+	for i := range chain.genesis {
+		chain.genesis[i] = 0xcc
+	}
+	chainServer := httptest.NewServer(chain.handler())
+	defer chainServer.Close()
+
+	// The tenant's key + account.
+	var seed [32]byte
+	for i := range seed {
+		seed[i] = 0x42
+	}
+	client, err := NewClient(chainServer.URL, seed[:], http.DefaultClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The provider's published X-Wing key (a real one: the flow seals to it
+	// and the test opens the result -- the whole construction, real).
+	providerPublic, providerPrivate, err := hybridkem.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var provider [32]byte
+	provider[0] = 0x99
+
+	// The fake mailbox: records every PUT (method + path + body hex).
+	var mailboxHits []string
+	var mailboxMu sync.Mutex
+	mailbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mailboxMu.Lock()
+		mailboxHits = append(mailboxHits, r.Method+" "+r.URL.Path+"|"+hex.EncodeToString(body))
+		mailboxMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mailbox.Close()
+
+	// The fixed salt + the spec the flow will build (the test computes the
+	// same hash to plant the decision).
+	salt := make([]byte, SaltLen)
+	for i := range salt {
+		salt[i] = 0x5a
+	}
+	specBytes, err := BuildSpecBytes(SpecInputs{
+		WorkloadID: "tenant-wl-e2e",
+		Image:      "docker.io/library/busybox:1.36",
+		CPUCores:   0.5,
+		MemoryMB:   128,
+		Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
+	}, salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	specHash := SpecHash(specBytes)
+
+	// Plant the chain state: the provider's key, the scheduling decision,
+	// and the lease (all exist by the time the flow reads them).
+	chain.mu.Lock()
+	chain.storage[blockchainbridge.EncryptionKeysStorageKey(provider)] = providerPublic.Bytes()
+	account := client.Account()
+	decision := make([]byte, 40)
+	binary.LittleEndian.PutUint64(decision[:8], 4294967305)
+	copy(decision[8:], account[:])
+	chain.storage[blockchainbridge.MapStorageKey("Scheduling", "ScheduledWorkloads", specHash[:])] = decision
+	lease := make([]byte, 105)
+	copy(lease[:32], provider[:])
+	copy(lease[32:64], account[:])
+	copy(lease[64:96], specHash[:])
+	binary.LittleEndian.PutUint32(lease[96:100], 100) // start
+	binary.LittleEndian.PutUint32(lease[100:104], 5100)
+	lease[104] = 0 // Created
+	chain.storage[blockchainbridge.LeaseStorageKey(4294967305)] = lease
+	chain.mu.Unlock()
+
+	result, err := Submit(ctx, client, SubmitOptions{
+		Spec: SpecInputs{
+			WorkloadID: "tenant-wl-e2e",
+			Image:      "docker.io/library/busybox:1.36",
+			CPUCores:   0.5,
+			MemoryMB:   128,
+			Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
+		},
+		Salt: salt,
+		Params: ScheduleParams{
+			Profile:          1,
+			CPUMillicores:    500,
+			RAMMB:            128,
+			StorageGB:        1,
+			DurationBlocks:   5000,
+			DeliveryLocators: []string{mailbox.URL},
+		},
+		WaitTimeout:  5 * time.Second,
+		PollInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	if result.LeaseID != 4294967305 {
+		t.Fatalf("lease id: got %d", result.LeaseID)
+	}
+	if result.Provider != provider {
+		t.Fatal("the provider must be the lease's")
+	}
+	if !result.DeliveryComplete() {
+		t.Fatalf("delivery incomplete: %+v", result.Locators)
+	}
+	mailboxMu.Lock()
+	hits := len(mailboxHits)
+	hit := ""
+	if hits > 0 {
+		hit = mailboxHits[0]
+	}
+	mailboxMu.Unlock()
+	if hits != 1 || !strings.HasPrefix(hit, "PUT /envelopes/4294967305|") {
+		t.Fatalf("the mailbox must receive exactly one PUT for the lease: %+v", mailboxHits)
+	}
+
+	// The envelope the mailbox received opens with the provider's key under
+	// the bound info, and its plaintext is the exact spec bytes (the whole
+	// point of the flow).
+	sentEnvelope, err := hex.DecodeString(strings.TrimPrefix(hit, "PUT /envelopes/4294967305|"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := hybridkem.EnvelopeInfo(chain.genesis, result.LeaseID)
+	plaintext, err := hybridkem.Open(providerPrivate, info, sentEnvelope)
+	if err != nil {
+		t.Fatalf("the delivered envelope must open with the provider's key: %v", err)
+	}
+	if hex.EncodeToString(plaintext) != hex.EncodeToString(specBytes) {
+		t.Fatal("the delivered plaintext must be the exact committed spec bytes")
+	}
+	if SpecHash(plaintext) != result.SpecHash {
+		t.Fatal("the delivered spec's hash must be the committed one")
+	}
+	// The extrinsic was submitted (exactly one).
+	chain.mu.Lock()
+	submitted := len(chain.submitted)
+	chain.mu.Unlock()
+	if submitted != 1 {
+		t.Fatalf("exactly one extrinsic must be submitted, got %d", submitted)
+	}
+}
+
+func TestFlowRefusesAMismatchedLeaseHash(t *testing.T) {
+	// The AC's "mismatched spec refused" at the TENANT side: if the
+	// finalized lease's resource_hash is not the committed spec hash, the
+	// flow refuses before sealing/delivering (never delivers a spec the
+	// chain did not commit to).
+	ctx := context.Background()
+	chain := newFakeChain()
+	chainServer := httptest.NewServer(chain.handler())
+	defer chainServer.Close()
+
+	var seed [32]byte
+	seed[0] = 0x43
+	client, err := NewClient(chainServer.URL, seed[:], http.DefaultClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var provider [32]byte
+	provider[0] = 0x99
+	providerPublic, _, err := hybridkem.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	salt := make([]byte, SaltLen)
+	specBytes, err := BuildSpecBytes(SpecInputs{
+		WorkloadID: "wl-mismatch",
+		Image:      "busybox:1.36",
+		CPUCores:   0.5,
+		MemoryMB:   128,
+		Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
+	}, salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	specHash := SpecHash(specBytes)
+	wrongHash := specHash
+	wrongHash[0] ^= 0xff
+
+	chain.mu.Lock()
+	chain.storage[blockchainbridge.EncryptionKeysStorageKey(provider)] = providerPublic.Bytes()
+	account := client.Account()
+	decision := make([]byte, 40)
+	binary.LittleEndian.PutUint64(decision[:8], 7)
+	copy(decision[8:], account[:])
+	chain.storage[blockchainbridge.MapStorageKey("Scheduling", "ScheduledWorkloads", specHash[:])] = decision
+	lease := make([]byte, 105)
+	copy(lease[:32], provider[:])
+	copy(lease[64:96], wrongHash[:]) // <-- the mismatch
+	binary.LittleEndian.PutUint32(lease[100:104], 5100)
+	lease[104] = 1 // Active
+	chain.storage[blockchainbridge.LeaseStorageKey(7)] = lease
+	chain.mu.Unlock()
+
+	mailbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("the mailbox must not receive a PUT for a mismatched lease")
+	}))
+	defer mailbox.Close()
+
+	_, err = Submit(ctx, client, SubmitOptions{
+		Spec: SpecInputs{
+			WorkloadID: "wl-mismatch",
+			Image:      "busybox:1.36",
+			CPUCores:   0.5,
+			MemoryMB:   128,
+			Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
+		},
+		Salt: salt,
+		Params: ScheduleParams{
+			CPUMillicores:    500,
+			RAMMB:            128,
+			StorageGB:        1,
+			DurationBlocks:   5000,
+			DeliveryLocators: []string{mailbox.URL},
+		},
+		WaitTimeout:  2 * time.Second,
+		PollInterval: 10 * time.Millisecond,
+	})
+	if err == nil {
+		t.Fatal("a mismatched lease hash must refuse the flow")
+	}
+	if !strings.Contains(err.Error(), "resource_hash") {
+		t.Fatalf("the refusal must name the mismatch: %v", err)
+	}
+}
+
+func TestFlowRefusesAProviderWithoutAnEncryptionKey(t *testing.T) {
+	// ADR-045 §3: a provider without a published key is not eligible for v2
+	// workloads -- the flow fails loudly (the chain would also refuse to
+	// select it, but the tenant's read is the first gate).
+	ctx := context.Background()
+	chain := newFakeChain()
+	chainServer := httptest.NewServer(chain.handler())
+	defer chainServer.Close()
+
+	var seed [32]byte
+	seed[0] = 0x44
+	client, err := NewClient(chainServer.URL, seed[:], http.DefaultClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var provider [32]byte
+	provider[0] = 0x99
+	// NO encryption key planted.
+
+	salt := make([]byte, SaltLen)
+	specBytes, err := BuildSpecBytes(SpecInputs{
+		WorkloadID: "wl-nokey",
+		Image:      "busybox:1.36",
+		CPUCores:   0.5,
+		MemoryMB:   128,
+		Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
+	}, salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	specHash := SpecHash(specBytes)
+
+	chain.mu.Lock()
+	account := client.Account()
+	decision := make([]byte, 40)
+	binary.LittleEndian.PutUint64(decision[:8], 8)
+	copy(decision[8:], account[:])
+	chain.storage[blockchainbridge.MapStorageKey("Scheduling", "ScheduledWorkloads", specHash[:])] = decision
+	lease := make([]byte, 105)
+	copy(lease[:32], provider[:])
+	copy(lease[64:96], specHash[:])
+	binary.LittleEndian.PutUint32(lease[100:104], 5100)
+	lease[104] = 1
+	chain.storage[blockchainbridge.LeaseStorageKey(8)] = lease
+	chain.mu.Unlock()
+
+	mailbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("the mailbox must not receive a PUT without a provider key")
+	}))
+	defer mailbox.Close()
+
+	_, err = Submit(ctx, client, SubmitOptions{
+		Spec: SpecInputs{
+			WorkloadID: "wl-nokey",
+			Image:      "busybox:1.36",
+			CPUCores:   0.5,
+			MemoryMB:   128,
+			Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
+		},
+		Salt: salt,
+		Params: ScheduleParams{
+			CPUMillicores: 500, RAMMB: 128, StorageGB: 1, DurationBlocks: 5000,
+			DeliveryLocators: []string{mailbox.URL},
+		},
+		WaitTimeout:  2 * time.Second,
+		PollInterval: 10 * time.Millisecond,
+	})
+	if !errors.Is(err, ErrNoEncryptionKey) {
+		t.Fatalf("a provider without an encryption key must refuse with ErrNoEncryptionKey: %v", err)
+	}
+}
+
+func TestFlowRefusesAWrongRuntimeVersion(t *testing.T) {
+	// The exact-match posture: a chain whose runtime is not the pinned pair
+	// is refused before anything is signed (the call vocabulary differs).
+	ctx := context.Background()
+	chain := newFakeChain()
+	chain.specVersion = SupportedSpecVersion + 1
+	chainServer := httptest.NewServer(chain.handler())
+	defer chainServer.Close()
+
+	var seed [32]byte
+	client, err := NewClient(chainServer.URL, seed[:], http.DefaultClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Submit(ctx, client, SubmitOptions{
+		Spec:   SpecInputs{WorkloadID: "wl", Image: "busybox:1.36", CPUCores: 0.5, MemoryMB: 128},
+		Params: ScheduleParams{DurationBlocks: 10, DeliveryLocators: []string{"http://mb"}},
+	})
+	if !errors.Is(err, ErrVersionMismatch) {
+		t.Fatalf("a bumped runtime must refuse: %v", err)
+	}
+}

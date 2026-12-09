@@ -44,13 +44,14 @@ impl TestChain {
             finalized_number: AtomicU64::new(100),
             fail_reads: AtomicBool::new(false),
             not_ready: AtomicBool::new(false),
-            // The chain this mock models is main's current runtime: the
-            // pair the build constants name (#285 moved it 10 -> 11 for
-            // #275's runtime-code change; #229 slice 1 moved it to 12/5
-            // -- two new call encodings plus a re-encoded
-            // schedule_workload). The signature-reconstruction tests
-            // (submit.rs, abandon.rs) hard-code the same pair this mock
-            // reports, so the two sides move together.
+            // The chain this mock models: the pair the signature-
+            // reconstruction tests (submit.rs, abandon.rs) hard-code -- a
+            // self-consistent mock pair (mock chain + mock expected move
+            // together; the signing path uses the CHAIN-REPORTED version,
+            // not the build constants), per #291's/#294's established
+            // practice: when main's runtime renumbers (#296 moved it to
+            // 13/6), this pair stays where those tests pin it until the
+            // deferred cosmetic follow-up syncs all of them together.
             spec_version: 12,
         }
     }
@@ -94,6 +95,10 @@ impl TestChain {
     }
 
     /// The call bytes (the extrinsic tail) of every submission, in order.
+    /// The 10-byte tail is the abandon/confirm call's shape (pallet, index,
+    /// u64 lease id); calls of other lengths (set_encryption_key's 1218
+    /// bytes) use [`submitted_extrinsics`](Self::submitted_extrinsics) and
+    /// match their tail instead.
     pub fn submitted_calls(&self) -> Vec<Vec<u8>> {
         self.submissions
             .lock()
@@ -101,6 +106,11 @@ impl TestChain {
             .iter()
             .map(|extrinsic| extrinsic[extrinsic.len() - 10..].to_vec())
             .collect()
+    }
+
+    /// Every submitted extrinsic, whole, in order.
+    pub fn submitted_extrinsics(&self) -> Vec<Vec<u8>> {
+        self.submissions.lock().unwrap().clone()
     }
 
     pub fn lease(&self, provider: [u8; 32], state: LeaseState) -> Lease {

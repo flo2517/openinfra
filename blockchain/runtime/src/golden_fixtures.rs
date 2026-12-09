@@ -14,8 +14,11 @@
 //!   runtime types at test time -- the actual `pallet_openinfra_lease::Lease`
 //!   / `pallet_scheduling::SchedulingRecord` structs, the actual
 //!   `RuntimeCall::Scheduling(...)` encodings of BOTH provider-signed calls
-//!   (`confirm_deployed_by_provider` AND `abandon_unstarted_lease`), the
-//!   actual `DeployConfirmations` value type, and the actual storage-map
+//!   (`confirm_deployed_by_provider` AND `abandon_unstarted_lease`) AND the
+//!   tenant-signed `schedule_workload` with two delivery locators (#296's
+//!   re-encoded call -- the Go tenant client's hand-written encoder compares
+//!   against it, #284's precedent extended to the tenant side), the actual
+//!   `DeployConfirmations` value type, and the actual storage-map
 //!   prefixes (`twox_128(pallet) ++ twox_128(item)`, the
 //!   `Blake2_128Concat` enumeration prefixes `pull.rs` walks) -- and compare
 //!   them byte-for-byte against the committed files. Any encoding drift on
@@ -78,6 +81,17 @@ mod fixture_values {
     pub const CONFIRMATION_BLOCK: u32 = 1234;
     /// The lease id both call fixtures encode.
     pub const FIXTURE_LEASE_ID: u64 = 1;
+    // The tenant-signed schedule_workload fixture's inputs (#296's re-encoded
+    // call + ADR-045 §4's delivery argument). The Go tenant client's test
+    // (control-plane/internal/tenantclient/golden_fixture_test.go) MIRRORS
+    // these exact values -- the two sides compare against the same committed
+    // bytes, so one drift in either encoder fails a test instead of
+    // mis-encoding a real extrinsic.
+    pub const SCHED_ZONE: &[u8] = b"eu-west-1";
+    pub const SCHED_MIN_REPUTATION_BPS: u16 = 5000;
+    pub const SCHED_DURATION_BLOCKS: u32 = 1000;
+    pub const SCHED_LOCATOR_1: &[u8] = b"http://mailbox-1.example";
+    pub const SCHED_LOCATOR_2: &[u8] = b"http://mailbox-2.example";
 }
 
 /// The committed fixture directory: `provider-agent/crates/agent-chain/
@@ -148,6 +162,39 @@ fn regenerate_fixtures() -> Vec<(&'static str, Vec<u8>)> {
         lease_id: FIXTURE_LEASE_ID,
     });
 
+    // 5. The tenant-signed `schedule_workload` call WITH TWO delivery
+    //    locators (#296's re-encoded call + ADR-045 §4's `delivery`
+    //    argument): the actual `RuntimeCall` SCALE encoding of the call
+    //    tenantctl signs (pallet 19, call 0, spec_version 2, two 128-byte
+    //    zero-padded locators). The Go tenant client's hand-written encoder
+    //    (`internal/tenantclient`'s `EncodeScheduleWorkloadCall`) is compared
+    //    against these committed bytes by its own test -- #284's two-sided
+    //    precedent extended to the tenant side: a parallel-written encoder
+    //    checked only by its own tests is exactly the drift class this
+    //    mechanism exists for.
+    let schedule_call = RuntimeCall::Scheduling(pallet_scheduling::Call::schedule_workload {
+        workload_id_hash: SCHED_WORKLOAD_ID_HASH,
+        profile: pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+        requirements: pallet_scheduling::BoundedRequirements {
+            cpu_millicores: SCHED_CPU_MILLICORES,
+            ram_mb: SCHED_RAM_MB,
+            storage_gb: SCHED_STORAGE_GB,
+        },
+        constraints: pallet_scheduling::BoundedConstraints {
+            required_zone: frame_support::BoundedVec::try_from(SCHED_ZONE.to_vec())
+                .expect("the fixture zone fits MaxZoneLen"),
+            min_reputation_bps: SCHED_MIN_REPUTATION_BPS,
+            requires_vm: false,
+        },
+        duration: SCHED_DURATION_BLOCKS,
+        spec_version: pallet_scheduling::SPEC_VERSION_V2,
+        delivery: pallet_scheduling::BoundedDelivery::try_from(vec![
+            padded_locator(SCHED_LOCATOR_1),
+            padded_locator(SCHED_LOCATOR_2),
+        ])
+        .expect("two locators fit the bound"),
+    });
+
     vec![
         ("lease.bin", lease.encode()),
         ("scheduling_record.bin", record.encode()),
@@ -157,7 +204,8 @@ fn regenerate_fixtures() -> Vec<(&'static str, Vec<u8>)> {
             confirm_call.encode(),
         ),
         ("call_abandon_unstarted_lease.bin", abandon_call.encode()),
-        // 5. The `Blake2_128Concat` enumeration prefixes `pull.rs` walks
+        ("call_schedule_workload.bin", schedule_call.encode()),
+        // 6. The `Blake2_128Concat` enumeration prefixes `pull.rs` walks
         //    (the two lease maps) plus the confirmation map's prefix.
         (
             "map_prefix_leases.bin",
@@ -172,6 +220,15 @@ fn regenerate_fixtures() -> Vec<(&'static str, Vec<u8>)> {
             map_prefix(b"Scheduling", b"DeployConfirmations").to_vec(),
         ),
     ]
+}
+
+/// A 128-byte delivery-locator array: the ASCII content zero-padded -- the
+/// wire form the pallet's `BoundedDelivery` (`BoundedVec<[u8; 128], 2>`)
+/// carries and tenantctl's encoder produces.
+fn padded_locator(content: &[u8]) -> [u8; 128] {
+    let mut locator = [0u8; 128];
+    locator[..content.len()].copy_from_slice(content);
+    locator
 }
 
 /// The committed fixture files must equal the bytes regenerated from the

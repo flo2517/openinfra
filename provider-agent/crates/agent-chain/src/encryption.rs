@@ -1,0 +1,440 @@
+//! The Agent's dedicated encryption key (ADR-045 §3, issue #229 slice 2):
+//! generate it, persist it, and publish its public half on chain through
+//! pallet-provider-registry's `set_encryption_key` (#291) -- the key tenants
+//! seal workload-spec envelopes to.
+//!
+//! **Why the Agent owns this.** ADR-045 §3: "The provider publishes an …
+//! public key on-chain through a new provider-signed call in
+//! pallet-provider-registry (`set_encryption_key`) … It is separate from the
+//! Ed25519 identity key, so signing and encryption keys can be rotated
+//! independently." The Agent IS the provider: it generates the X-Wing seed,
+//! keeps it to itself (the file is the only copy -- ADR-045 §6: the private
+//! half never leaves the Agent), and publishes the 1216-byte encapsulation
+//! key provider-signed, exactly like the confirmation and abandonment
+//! extrinsics (the same [`sign_and_submit`](crate::submit) machinery: nonce
+//! from the source, genesis + runtime-version binding, the Agent's own
+//! identity key, the source's own channel).
+//!
+//! **A provider without a published key is not eligible for v2 workloads**
+//! (ADR-045 §3; the chain enforces it -- pallet-scheduling's
+//! `EncryptionKeySource` seam, #291). Publishing is therefore load-bearing
+//! for the pull path: this module publishes at startup and re-publishes on a
+//! bounded retry cadence until the finalized chain carries the Agent's
+//! current public key (the same restart-rescan shape the confirmation flow
+//! uses -- the chain, not a local flag, is the source of truth).
+//!
+//! **Rotation is insert-overwrite** (#291's pallet doc): publishing a new
+//! key overwrites the old one, and per ADR-045 §6 key rotation IS the
+//! erasure mechanism -- after a rotation plus destruction of the old seed,
+//! every envelope sealed to the old key becomes unreadable. This module
+//! publishes the key whose seed the Agent holds; rotating means replacing
+//! the seed file (the operator's act) and restarting.
+//!
+//! **Key file.** A 32-byte raw seed at the configured path (default
+//! `encryption.key`, next to `identity.key` in the Agent's working
+//! directory), written 0600. A missing file is generated once; a present
+//! file of the wrong length is a loud refusal -- never an overwrite (an
+//! accidental truncation must not silently rotate the key and orphan every
+//! envelope sealed to the old one).
+
+use std::path::Path;
+use std::sync::Arc;
+
+use tracing::{info, warn};
+
+use crate::codec;
+use crate::hybridkem::{self, PrivateKey, PublicKey};
+use crate::submit::sign_and_submit;
+use crate::verifier::{ChainError, ChainVerifier};
+use agent_core::identity::IdentityManager;
+
+/// `set_encryption_key`'s `call_index` in pallet-provider-registry (#291:
+/// the pallet's call ordering -- the call rides the ProviderRegistry pallet
+/// index, [`codec::PROVIDER_REGISTRY_PALLET_INDEX`]). Pinned by the same
+/// exact-match runtime-version gate as the other call indices: a runtime
+/// upgrade that reorders calls changes `spec_version` and is refused before
+/// any call is encoded against it.
+pub const SET_ENCRYPTION_KEY_CALL_INDEX: u8 = 6;
+
+/// Builds the `set_encryption_key(encryption_key)` call bytes: pallet index
+/// ++ call index ++ the 1216-byte encapsulation key. The pallet takes the
+/// key as `Box<[u8; 1216]>`, whose SCALE wire format is IDENTICAL to an
+/// inline fixed array (#291's pallet doc) -- no length prefix, no compact
+/// encoding.
+pub fn set_encryption_key_call(public_key: &PublicKey) -> Vec<u8> {
+    let key = public_key.to_bytes();
+    debug_assert_eq!(key.len(), codec::ENCRYPTION_KEY_LEN);
+    let mut call = Vec::with_capacity(2 + codec::ENCRYPTION_KEY_LEN);
+    call.push(codec::PROVIDER_REGISTRY_PALLET_INDEX);
+    call.push(SET_ENCRYPTION_KEY_CALL_INDEX);
+    call.extend_from_slice(&key);
+    call
+}
+
+/// Loads the Agent's X-Wing key pair from the seed file, generating and
+/// persisting a fresh seed when the file does not exist yet. A present file
+/// whose length is not exactly 32 bytes is a refusal, never an overwrite.
+pub fn load_or_generate_key_pair(path: &Path) -> Result<(PrivateKey, PublicKey), KeyFileError> {
+    if path.exists() {
+        let seed = std::fs::read(path).map_err(|error| KeyFileError::Io {
+            path: path.display().to_string(),
+            error: error.to_string(),
+        })?;
+        let private = PrivateKey::from_seed(&seed).map_err(|error| KeyFileError::Invalid {
+            path: path.display().to_string(),
+            detail: error.to_string(),
+        })?;
+        return Ok((private.clone(), private.public_key()));
+    }
+    let (public, private) =
+        hybridkem::generate_keypair().map_err(|error| KeyFileError::Invalid {
+            path: path.display().to_string(),
+            detail: error.to_string(),
+        })?;
+    write_seed_private(path, &private)?;
+    info!(
+        path = %path.display(),
+        "generated the Agent's X-Wing encryption key pair (ADR-045 §3); \
+         the 32-byte seed never leaves this host"
+    );
+    Ok((private, public))
+}
+
+/// Writes the seed file 0600 (the seed is the whole secret: ADR-045 §6).
+fn write_seed_private(path: &Path, private: &PrivateKey) -> Result<(), KeyFileError> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|error| KeyFileError::Io {
+        path: path.display().to_string(),
+        error: error.to_string(),
+    })?;
+    file.write_all(&private.to_bytes())
+        .map_err(|error| KeyFileError::Io {
+            path: path.display().to_string(),
+            error: error.to_string(),
+        })?;
+    file.flush().map_err(|error| KeyFileError::Io {
+        path: path.display().to_string(),
+        error: error.to_string(),
+    })?;
+    Ok(())
+}
+
+/// What one [`publish_until_finalized`] attempt concluded.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PublishOutcome {
+    /// The finalized chain already carries this exact public key: nothing
+    /// submitted (idempotent -- a restart never re-publishes).
+    AlreadyPublished,
+    /// The call was submitted AND the effect re-read from verified
+    /// finalized state (the key now matches). The evidence rule is the
+    /// confirmation flow's: a relay acknowledgement is never the proof.
+    Published,
+}
+
+/// Publishes the Agent's public encryption key if -- and only if -- the
+/// finalized chain does not already carry exactly it: reads
+/// `EncryptionKeys[account]`, and on absence or a DIFFERENT key submits
+/// `set_encryption_key` provider-signed, then waits (bounded) for the effect
+/// to appear in verified finalized state.
+///
+/// A different on-chain key is re-published deliberately: the Agent's seed
+/// file is the source of truth for what THIS Agent can decrypt, and a stale
+/// or foreign on-chain key would make tenants seal envelopes this Agent
+/// cannot open (fail-closed at delivery -- but a silent failure; the loud
+/// fix is to republish). The pallet's insert-overwrite semantics (#291) make
+/// this a rotation, which ADR-045 §6 names as the erasure mechanism's
+/// driver.
+///
+/// Bounded wait: [`submit::SubmitTiming`](crate::submit::SubmitTiming)'s
+/// finality window; a timeout returns the error (the caller's retry cadence
+/// resumes -- the effect may still land, and the next attempt's read-first
+/// check makes the whole operation idempotent).
+pub async fn publish_if_needed(
+    verifier: &dyn ChainVerifier,
+    identity: &dyn IdentityManager,
+    account: &[u8; 32],
+    public_key: &PublicKey,
+    timing: &crate::submit::SubmitTiming,
+) -> Result<PublishOutcome, ChainError> {
+    let want = public_key.to_bytes();
+    if let Some(onchain) = read_onchain_key(verifier, account).await? {
+        if onchain.as_slice() == want.as_slice() {
+            return Ok(PublishOutcome::AlreadyPublished);
+        }
+        warn!(
+            "the finalized chain carries a DIFFERENT encryption key for this account; \
+             republishing the Agent's current key (a rotation -- ADR-045 §6; envelopes \
+             sealed to the old key stop being openable by this Agent)"
+        );
+    }
+    sign_and_submit(
+        verifier,
+        identity,
+        account,
+        &set_encryption_key_call(public_key),
+    )
+    .await?;
+
+    // The evidence is the re-read effect from verified finalized state,
+    // never the relay's acknowledgement (design §4.4's rule, unchanged).
+    let deadline = tokio::time::Instant::now() + timing.finality_wait;
+    loop {
+        if let Some(onchain) = read_onchain_key(verifier, account).await? {
+            if onchain.as_slice() == want.as_slice() {
+                return Ok(PublishOutcome::Published);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ChainError::Timeout);
+        }
+        tokio::time::sleep(timing.poll_interval).await;
+    }
+}
+
+/// Reads `EncryptionKeys[account]` at the verified finalized head: `None` =
+/// the key has no entry (the provider is not eligible for v2 workloads
+/// until one exists -- ADR-045 §3).
+pub async fn read_onchain_key(
+    verifier: &dyn ChainVerifier,
+    account: &[u8; 32],
+) -> Result<Option<Vec<u8>>, ChainError> {
+    let value = verifier
+        .read_storage_finalized(&codec::encryption_keys_storage_key(account))
+        .await?;
+    value
+        .map(|bytes| codec::decode_encryption_key(&bytes).map(Vec::from))
+        .transpose()
+        .map_err(ChainError::Decode)
+}
+
+/// Spawns the startup publication loop: publish until the finalized chain
+/// carries this Agent's current public key, retrying on a bounded cadence
+/// (30 s -- the restart-rescan loop's shape), logging every failure loudly.
+/// Runs for the process's lifetime; a successful publication ends it.
+///
+/// Must be constructed from within a Tokio runtime context.
+pub fn spawn_publish_loop(
+    verifier: Arc<dyn ChainVerifier>,
+    identity: Arc<dyn IdentityManager>,
+    account: [u8; 32],
+    public_key: PublicKey,
+) {
+    tokio::spawn(async move {
+        let timing = crate::submit::SubmitTiming::default();
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
+            match publish_if_needed(&*verifier, &*identity, &account, &public_key, &timing).await {
+                Ok(PublishOutcome::AlreadyPublished) => {
+                    info!(
+                        "the finalized chain already carries this Agent's encryption key; \
+                         v2 tenant-signed workloads are eligible (ADR-045 §3)"
+                    );
+                    return;
+                }
+                Ok(PublishOutcome::Published) => {
+                    info!(
+                        "encryption key published on chain (set_encryption_key, effect re-read \
+                         from verified finalized state); this Agent is eligible for v2 \
+                         tenant-signed workloads (ADR-045 §3)"
+                    );
+                    return;
+                }
+                Err(error) => {
+                    warn!(
+                        attempt,
+                        %error,
+                        "encryption key publication failed; retrying in 30s (the provider is \
+                         not eligible for v2 workloads until the finalized chain carries the key)"
+                    );
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    });
+}
+
+/// The key file's failures. Every one is a loud refusal: a secret material
+/// error is never papered over with a regenerated key.
+#[derive(Debug, thiserror::Error)]
+pub enum KeyFileError {
+    #[error("encryption key file {path}: {error}")]
+    Io { path: String, error: String },
+    #[error("encryption key file {path}: {detail}")]
+    Invalid { path: String, detail: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_encryption_key_call_is_pallet_10_call_index_6_plus_the_raw_key() {
+        // The call shape: [ProviderRegistry index, call index, 1216 raw
+        // bytes] -- Box<[u8; 1216]> encodes as the inline array (#291's
+        // pallet doc: "the SCALE wire format is IDENTICAL").
+        let (_, private) = hybridkem::generate_keypair().expect("keygen");
+        let public = private.public_key();
+        let call = set_encryption_key_call(&public);
+        assert_eq!(call.len(), 2 + 1216);
+        assert_eq!(call[0], 10, "ProviderRegistry's runtime pallet index");
+        assert_eq!(call[1], 6, "set_encryption_key's call_index");
+        assert_eq!(&call[2..], &public.to_bytes()[..]);
+    }
+
+    #[test]
+    fn key_file_round_trips_and_a_wrong_length_file_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("encryption.key");
+
+        // Missing file: generated once, 32 bytes on disk, and a second load
+        // derives the SAME pair (the seed is the whole secret).
+        let (private_a, public_a) = load_or_generate_key_pair(&path).expect("generate");
+        assert_eq!(std::fs::read(&path).expect("read seed").len(), 32);
+        let (private_b, public_b) = load_or_generate_key_pair(&path).expect("reload");
+        assert_eq!(private_a.to_bytes(), private_b.to_bytes());
+        assert_eq!(public_a.to_bytes(), public_b.to_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "the seed file is owner-only");
+        }
+
+        // A wrong-length file is a refusal, never an overwrite.
+        let bad = dir.path().join("bad.key");
+        std::fs::write(&bad, [0u8; 31]).expect("write bad seed");
+        let error = load_or_generate_key_pair(&bad).expect_err("wrong length must refuse");
+        assert!(
+            matches!(error, KeyFileError::Invalid { .. }),
+            "got {error:?}"
+        );
+        assert_eq!(std::fs::read(&bad).expect("read").len(), 31, "untouched");
+    }
+
+    #[tokio::test]
+    async fn publish_is_idempotent_on_the_finalized_chain() {
+        use crate::testutil::TestChain;
+        use agent_core::identity::Ed25519IdentityManager;
+
+        let seed = [0x31; 32];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("identity.key");
+        std::fs::write(&key_path, seed).expect("write seed");
+        let identity = Ed25519IdentityManager::new(key_path).expect("identity");
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let account = signing_key.verifying_key().to_bytes();
+
+        let (_, private) = hybridkem::generate_keypair().expect("keygen");
+        let public = private.public_key();
+
+        let chain = Arc::new(TestChain::new());
+        let timing = crate::submit::SubmitTiming {
+            finality_wait: std::time::Duration::from_millis(120),
+            poll_interval: std::time::Duration::from_millis(5),
+            ..Default::default()
+        };
+
+        // Absent key: published, and the effect is made to land (the test
+        // double simulates the runtime accepting the transaction: the key
+        // appears once the extrinsic was relayed).
+        let chain_for_effect = Arc::clone(&chain);
+        let public_for_effect = public.clone();
+        let account_for_effect = account;
+        tokio::spawn(async move {
+            for _ in 0..200 {
+                if chain_for_effect.submission_count() > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            chain_for_effect.storage.lock().unwrap().insert(
+                codec::encryption_keys_storage_key(&account_for_effect),
+                public_for_effect.to_bytes(),
+            );
+        });
+        let outcome = publish_if_needed(&*chain, &identity, &account, &public, &timing)
+            .await
+            .expect("publish");
+        assert_eq!(outcome, PublishOutcome::Published);
+        assert_eq!(chain.submission_count(), 1, "exactly one extrinsic");
+        // The call is the extrinsic's tail (1218 bytes: pallet + index +
+        // the 1216-byte key -- TestChain's 10-byte submitted_calls tail is
+        // the abandon/confirm call's shape, not this call's).
+        let extrinsic = &chain.submitted_extrinsics()[0];
+        let call = set_encryption_key_call(&public);
+        assert!(
+            extrinsic.ends_with(&call[..]),
+            "the extrinsic must carry the set_encryption_key call as its tail"
+        );
+
+        // Already published: no second extrinsic (a restart never
+        // re-publishes -- idempotence on the finalized state).
+        let outcome = publish_if_needed(&*chain, &identity, &account, &public, &timing)
+            .await
+            .expect("republish check");
+        assert_eq!(outcome, PublishOutcome::AlreadyPublished);
+        assert_eq!(chain.submission_count(), 1, "still exactly one extrinsic");
+    }
+
+    #[tokio::test]
+    async fn a_foreign_onchain_key_is_republished_loudly() {
+        use crate::testutil::TestChain;
+        use agent_core::identity::Ed25519IdentityManager;
+
+        let seed = [0x41; 32];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("identity.key");
+        std::fs::write(&key_path, seed).expect("write seed");
+        let identity = Ed25519IdentityManager::new(key_path).expect("identity");
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let account = signing_key.verifying_key().to_bytes();
+
+        let (_, private) = hybridkem::generate_keypair().expect("keygen");
+        let public = private.public_key();
+
+        let chain = Arc::new(TestChain::new());
+        // A STALE/FOREIGN key on chain (a previous rotation's public half).
+        let (_, old_private) = hybridkem::generate_keypair().expect("keygen");
+        chain.storage.lock().unwrap().insert(
+            codec::encryption_keys_storage_key(&account),
+            old_private.public_key().to_bytes(),
+        );
+
+        let chain_for_effect = Arc::clone(&chain);
+        let public_for_effect = public.clone();
+        let account_for_effect = account;
+        tokio::spawn(async move {
+            for _ in 0..200 {
+                if chain_for_effect.submission_count() > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            chain_for_effect.storage.lock().unwrap().insert(
+                codec::encryption_keys_storage_key(&account_for_effect),
+                public_for_effect.to_bytes(),
+            );
+        });
+        let timing = crate::submit::SubmitTiming {
+            finality_wait: std::time::Duration::from_millis(200),
+            poll_interval: std::time::Duration::from_millis(5),
+            ..Default::default()
+        };
+        let outcome = publish_if_needed(&*chain, &identity, &account, &public, &timing)
+            .await
+            .expect("republish");
+        assert_eq!(outcome, PublishOutcome::Published);
+        assert_eq!(chain.submission_count(), 1);
+    }
+}

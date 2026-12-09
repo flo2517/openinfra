@@ -1,0 +1,505 @@
+// Package tenantclient is the tenant side of ADR-045 §3-§4 (issue #229
+// slice 2): the client a TENANT runs to submit a workload-spec request
+// themselves -- sign `schedule_workload` with their own wallet key (the
+// signature that makes them the lease's `consumer`, ADR-045 §1), wait for
+// the chain's decision, read the chosen provider's published encryption
+// key, seal the spec envelope to it, and deliver it to the mailbox
+// locators. "A Portal never signs for the tenant" (ADR-045 §1): this
+// client runs tenant-side and holds the tenant's key; nothing here talks
+// to a Control Plane.
+//
+// # The flow (ADR-045 §3, steps 1-4)
+//
+//  1. Build `spec_bytes` (the pinned serialization: salt ‖ payload --
+//     spec.go), compute `spec_hash = sha256("openinfra-spec-v2\0" ||
+//     spec_bytes)` (blockchainbridge.CanonicalSpecHashV2, #291's merged
+//     formula), and sign+submit `schedule_workload(spec_hash, …, delivery)`
+//     with the tenant's Ed25519 key.
+//  2. Wait for the decision: `ScheduledWorkloads[spec_hash]` appears at a
+//     finalized head -> the lease id + the consumer (checked == the tenant's
+//     account).
+//  3. Read the chosen provider's `EncryptionKeys[provider]` (the 1216-byte
+//     X-Wing key #291's set_encryption_key stores; absence = the provider
+//     is not eligible for v2 -- a loud failure, never a fallback).
+//  4. Seal `spec_bytes` to that key under the bound info
+//     (`hybridkem.EnvelopeInfo(genesis, lease_id)`) and PUT the envelope to
+//     every delivery locator.
+//
+// # The call encoding, and its runtime pin
+//
+// `schedule_workload`'s SCALE encoding here (pallet 19, call 0) carries the
+// ADR-045 §4 `delivery` argument -- up to two 128-byte locators. That
+// argument landed on chain with #296 (spec_version 13 / transaction_version
+// 6): `SupportedSpecVersion`/`SupportedTransactionVersion` pin exactly that
+// call vocabulary, and this client refuses any other chain BY NAME -- the
+// same exact-match posture the bridge and the Agent carry. The pins track
+// main at merge time: #295 (escrow quarantine, in flight toward 14/7 at the
+// time of writing) renumbers the pair again, so if it merges first the final
+// integration resyncs these constants to the pair main then carries -- the
+// same lockstep step #296's merge performed.
+//
+// # What the tenant key is
+//
+// A 32-byte Ed25519 seed (the wallet file): the runtime's MultiSignature
+// over AccountId32 accepts it (ADR-045 §1's "no runtime change" -- the same
+// keys ADR-014's wallet login accepts). Sr25519 is future work (the account
+// derivation and the signature-type byte differ; v1 is Ed25519 only).
+package tenantclient
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"golang.org/x/crypto/blake2b"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/hybridkem"
+)
+
+// The call-encoding constants (the on-chain contract this client encodes
+// against -- see the package doc's runtime pin).
+const (
+	// SchedulingPalletIndex is pallet-scheduling's runtime pallet index
+	// (construct_runtime order; the Agent's agent-chain carries the same
+	// constant for its own calls).
+	SchedulingPalletIndex = 19
+	// ScheduleWorkloadCallIndex is schedule_workload's call_index (0).
+	ScheduleWorkloadCallIndex = 0
+	// SpecVersionV2 is ADR-045 §2's tenant-signed commitment version.
+	SpecVersionV2 = 2
+	// MaxDeliveryLocators is ADR-045 §4's bound (two locators per lease).
+	MaxDeliveryLocators = 2
+	// LocatorLen is ADR-045 §4's per-locator bound (128 bytes).
+	LocatorLen = 128
+	// RuntimeExtrinsicVersion is the TxExtension envelope version (the
+	// extrinsic shape is independent of spec_version; the bridge and the
+	// Agent carry the same constant).
+	RuntimeExtrinsicVersion = 4
+)
+
+// SupportedSpecVersion / SupportedTransactionVersion pin the call vocabulary
+// this client encodes against: #296's delivery runtime (main at the time of
+// writing). The pins track main at merge time -- #295 in flight toward
+// 14/7: if it merges first, resync to the pair main then carries (the
+// package doc's runtime pin names the step).
+const (
+	SupportedSpecVersion        = 13
+	SupportedTransactionVersion = 6
+)
+
+// Errors, all named refusals.
+var (
+	// ErrBadSeed reports a wallet seed that is not 32 bytes.
+	ErrBadSeed = errors.New("tenantclient: the wallet seed must be exactly 32 bytes (Ed25519)")
+	// ErrVersionMismatch reports a chain whose runtime version is not the
+	// pinned pair (the call vocabulary differs -- refusing is the exact-match
+	// posture, never a guess).
+	ErrVersionMismatch = errors.New("tenantclient: unsupported runtime version")
+	// ErrNoEncryptionKey reports the chosen provider publishing no
+	// encryption key (ADR-045 §3: not eligible for v2 workloads).
+	ErrNoEncryptionKey = errors.New("tenantclient: the chosen provider has no published encryption key (not eligible for v2 workloads, ADR-045 §3)")
+	// ErrConsumerMismatch reports the scheduling decision naming a different
+	// consumer than the submitting account (the idempotency key was taken).
+	ErrConsumerMismatch = errors.New("tenantclient: the lease's consumer is not this tenant's account")
+	// ErrSpecHashMismatch reports the finalized lease's resource_hash
+	// differing from the spec hash this client committed (chain state and
+	// the request disagree -- refusing, never proceeding).
+	ErrSpecHashMismatch = errors.New("tenantclient: the finalized lease's resource_hash does not match the committed spec hash")
+	// ErrTooManyLocators reports more than ADR-045 §4's two locators.
+	ErrTooManyLocators = errors.New("tenantclient: at most two delivery locators (ADR-045 §4)")
+	// ErrLocatorTooLong reports a locator above ADR-045 §4's 128 bytes.
+	ErrLocatorTooLong = errors.New("tenantclient: a delivery locator exceeds 128 bytes (ADR-045 §4)")
+	// ErrTimedOut reports the scheduling decision not finalizing in time.
+	ErrTimedOut = errors.New("tenantclient: the scheduling decision did not finalize in time")
+)
+
+// Client is the tenant's chain client: reads, the schedule_workload call
+// encoding, and the Ed25519 signing/submission the tenant-signed flow needs.
+type Client struct {
+	rpc        *blockchainbridge.RPCClient
+	privateKey ed25519.PrivateKey
+	account    [32]byte
+}
+
+// NewClient builds the client from a chain endpoint and the tenant's 32-byte
+// Ed25519 seed. The account IS the seed's public key (the runtime's
+// AccountId32 over MultiSignature::Ed25519 -- ADR-045 §1).
+func NewClient(endpoint string, seed []byte, httpClient *http.Client) (*Client, error) {
+	if len(seed) != ed25519.SeedSize {
+		return nil, ErrBadSeed
+	}
+	rpc, err := blockchainbridge.NewRPCClient(endpoint, httpClient)
+	if err != nil {
+		return nil, fmt.Errorf("chain RPC client: %w", err)
+	}
+	privateKey := ed25519.NewKeyFromSeed(seed)
+	var account [32]byte
+	copy(account[:], privateKey.Public().(ed25519.PublicKey))
+	return &Client{rpc: rpc, privateKey: privateKey, account: account}, nil
+}
+
+// Account is the tenant's on-chain account (the seed's public key).
+func (c *Client) Account() [32]byte {
+	return c.account
+}
+
+// RPC exposes the underlying JSON-RPC client (the delivery step's genesis
+// read and the mailbox's own client are built by the caller).
+func (c *Client) RPC() *blockchainbridge.RPCClient {
+	return c.rpc
+}
+
+// FinalizedHead returns the chain's finalized head hash.
+func (c *Client) FinalizedHead(ctx context.Context) (string, error) {
+	return c.rpc.FinalizedHead(ctx)
+}
+
+// GenesisHash returns the genesis BLOCK hash (the envelope info's chain
+// binding -- ADR-045 §3: an envelope for one chain never opens on another).
+func (c *Client) GenesisHash(ctx context.Context) ([32]byte, error) {
+	genesisHex, err := c.rpc.BlockHash(ctx, 0)
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("genesis block hash: %w", err)
+	}
+	decoded, err := decode32(genesisHex)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return decoded, nil
+}
+
+// RuntimeVersion returns the chain's runtime version (the caller checks it
+// against the pinned pair -- EnsureVersionBelow).
+func (c *Client) RuntimeVersion(ctx context.Context) (blockchainbridge.RuntimeVersion, error) {
+	return c.rpc.RuntimeVersion(ctx)
+}
+
+// EnsureVersion checks the chain reports the pinned pair, refusing any
+// other (the exact-match posture: the call vocabulary and the storage
+// layouts this client encodes/reads against are valid for exactly one
+// runtime -- see the package doc).
+func (c *Client) EnsureVersion(ctx context.Context) error {
+	version, err := c.RuntimeVersion(ctx)
+	if err != nil {
+		return err
+	}
+	if version.SpecVersion != SupportedSpecVersion || version.TransactionVersion != SupportedTransactionVersion {
+		return fmt.Errorf("%w: chain reports spec=%d transaction=%d, this client encodes against spec=%d transaction=%d",
+			ErrVersionMismatch, version.SpecVersion, version.TransactionVersion,
+			SupportedSpecVersion, SupportedTransactionVersion)
+	}
+	return nil
+}
+
+// AccountNonce reads the tenant account's nonce at the finalized head (the
+// bridge's own finalized-nonce pattern: the System::Account storage's first
+// four bytes; an absent account is nonce 0).
+func (c *Client) AccountNonce(ctx context.Context) (uint64, error) {
+	head, err := c.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return 0, err
+	}
+	key := blockchainbridge.MapStorageKey("System", "Account", c.account[:])
+	value, found, err := c.rpc.Storage(ctx, key, head)
+	if err != nil {
+		return 0, err
+	}
+	if !found {
+		return 0, nil
+	}
+	if len(value) < 4 {
+		return 0, errors.New("tenantclient: system account storage is shorter than its nonce")
+	}
+	return uint64(binary.LittleEndian.Uint32(value[:4])), nil
+}
+
+// ScheduleParams is schedule_workload's argument set (the tenant's request).
+type ScheduleParams struct {
+	// SpecHash is the v2 commitment: sha256("openinfra-spec-v2\0" ||
+	// spec_bytes) over the EXACT spec_bytes the client seals (BuildSpecBytes).
+	SpecHash [32]byte
+	// Profile selects the scoring profile (shared.proto's WorkloadProfile
+	// values; unknown values fall back to the runtime's fallback row).
+	Profile uint8
+	// CPUMillicores / RAMMB / StorageGB are the declared requirements (the
+	// capacity the chain reserves and the Agent's check 3 bounds the spec by).
+	CPUMillicores uint32
+	RAMMB         uint64
+	StorageGB     uint64
+	// Zone constrains the candidate set ("" = no zone constraint).
+	Zone string
+	// MinReputationBps is the reputation floor (0 = none, 10_000 max).
+	MinReputationBps uint16
+	// RequiresVM fail-closes the candidate set to VM-capable providers.
+	RequiresVM bool
+	// DurationBlocks is the lease term in blocks.
+	DurationBlocks uint32
+	// DeliveryLocators are ADR-045 §4's mailbox locators (at most two, at
+	// most 128 bytes each; encoded as fixed 128-byte arrays, zero-padded).
+	DeliveryLocators []string
+}
+
+// EncodeScheduleWorkloadCall SCALE-encodes the schedule_workload call:
+//
+//	[19, 0] ++ spec_hash(32) ++ profile(1)
+//	  ++ requirements: cpu(u32 LE) ram(u64 LE) storage(u64 LE)
+//	  ++ constraints: compact(len(zone)) zone min_reputation(u16 LE) requires_vm(1)
+//	  ++ duration(u32 LE)
+//	  ++ spec_version(1)
+//	  ++ delivery: compact(count) count × 128 bytes (zero-padded locators)
+//
+// The delivery argument is ADR-045 §4's bounded `delivery` (the on-chain
+// half of #229 slice 2 -- see the package doc's runtime pin). BoundedVec
+// encodes as compact(count) ++ elements; each locator is a FIXED [u8; 128]
+// (the contract the Agent's codec decodes against -- PR body, contract
+// section).
+func EncodeScheduleWorkloadCall(p ScheduleParams) ([]byte, error) {
+	if len(p.DeliveryLocators) > MaxDeliveryLocators {
+		return nil, ErrTooManyLocators
+	}
+	call := make([]byte, 0, 2+32+1+20+2+128*MaxDeliveryLocators+4+1+1)
+	call = append(call, SchedulingPalletIndex, ScheduleWorkloadCallIndex)
+	call = append(call, p.SpecHash[:]...)
+	call = append(call, p.Profile)
+	// BoundedRequirements: plain fixed-width fields (the pallet declares no
+	// #[codec(compact)] on them).
+	call = binary.LittleEndian.AppendUint32(call, p.CPUMillicores)
+	call = binary.LittleEndian.AppendUint64(call, p.RAMMB)
+	call = binary.LittleEndian.AppendUint64(call, p.StorageGB)
+	// BoundedConstraints: required_zone BoundedVec<u8> (compact length +
+	// bytes), min_reputation_bps u16, requires_vm bool.
+	call = append(call, blockchainbridge.CompactUint(uint64(len(p.Zone)))...)
+	call = append(call, p.Zone...)
+	call = binary.LittleEndian.AppendUint16(call, p.MinReputationBps)
+	if p.RequiresVM {
+		call = append(call, 1)
+	} else {
+		call = append(call, 0)
+	}
+	call = binary.LittleEndian.AppendUint32(call, p.DurationBlocks)
+	call = append(call, SpecVersionV2)
+	// delivery: BoundedVec<[u8; 128], 2>.
+	call = append(call, blockchainbridge.CompactUint(uint64(len(p.DeliveryLocators)))...)
+	for _, locator := range p.DeliveryLocators {
+		if len(locator) > LocatorLen {
+			return nil, fmt.Errorf("%w: %q is %d bytes", ErrLocatorTooLong, locator, len(locator))
+		}
+		padded := make([]byte, LocatorLen)
+		copy(padded, locator)
+		call = append(call, padded...)
+	}
+	return call, nil
+}
+
+// SignAndSubmit signs `call` for the given nonce/version/genesis with the
+// tenant's Ed25519 key and submits it, returning the extrinsic hash. The
+// construction mirrors the bridge's signCall byte-for-byte (the Agent's
+// agent-chain codec pins the same construction with the same committed
+// vectors -- tenantclient_test.go reproduces them): extra = Immortal era ++
+// compact(nonce) ++ compact(tip 0); payload = call ++ extra ++ spec_version
+// ++ transaction_version ++ genesis ++ genesis, blake2b-256-hashed above
+// 256 bytes; body = [0x80|ext_version, era, account, sig-type 0, signature,
+// extra, call]; extrinsic = compact(len) ++ body.
+func (c *Client) SignAndSubmit(
+	ctx context.Context,
+	call []byte,
+	nonce uint64,
+	version blockchainbridge.RuntimeVersion,
+	genesis [32]byte,
+) (string, error) {
+	extra := []byte{0}
+	extra = append(extra, blockchainbridge.CompactUint(nonce)...)
+	extra = append(extra, blockchainbridge.CompactUint(0)...)
+	payload := append(append([]byte{}, call...), extra...)
+	implicit := make([]byte, 8, 8+64)
+	binary.LittleEndian.PutUint32(implicit[0:4], version.SpecVersion)
+	binary.LittleEndian.PutUint32(implicit[4:8], version.TransactionVersion)
+	implicit = append(implicit, genesis[:]...)
+	implicit = append(implicit, genesis[:]...)
+	payload = append(payload, implicit...)
+	if len(payload) > 256 {
+		digest := blake2b.Sum256(payload)
+		payload = digest[:]
+	}
+	signature := ed25519.Sign(c.privateKey, payload)
+	body := []byte{0x80 | RuntimeExtrinsicVersion, 0}
+	body = append(body, c.account[:]...)
+	body = append(body, 0) // MultiSignature::Ed25519
+	body = append(body, signature...)
+	body = append(body, extra...)
+	body = append(body, call...)
+	extrinsic := append(blockchainbridge.CompactUint(uint64(len(body))), body...)
+	return c.rpc.SubmitExtrinsic(ctx, "0x"+hex.EncodeToString(extrinsic))
+}
+
+// SigningPayload exposes the payload SignAndSubmit signs (the vector tests
+// pin it against the bridge's committed construction).
+func (c *Client) SigningPayload(
+	call []byte,
+	nonce uint64,
+	version blockchainbridge.RuntimeVersion,
+	genesis [32]byte,
+) []byte {
+	extra := []byte{0}
+	extra = append(extra, blockchainbridge.CompactUint(nonce)...)
+	extra = append(extra, blockchainbridge.CompactUint(0)...)
+	payload := append(append([]byte{}, call...), extra...)
+	implicit := make([]byte, 8, 8+64)
+	binary.LittleEndian.PutUint32(implicit[0:4], version.SpecVersion)
+	binary.LittleEndian.PutUint32(implicit[4:8], version.TransactionVersion)
+	implicit = append(implicit, genesis[:]...)
+	implicit = append(implicit, genesis[:]...)
+	payload = append(payload, implicit...)
+	if len(payload) > 256 {
+		digest := blake2b.Sum256(payload)
+		payload = digest[:]
+	}
+	return payload
+}
+
+// BuildSignedExtrinsic assembles the extrinsic around a signature (the same
+// vector-test seam SignAndSubmit uses internally).
+func BuildSignedExtrinsic(account [32]byte, call []byte, nonce uint64, signature []byte) []byte {
+	extra := []byte{0}
+	extra = append(extra, blockchainbridge.CompactUint(nonce)...)
+	extra = append(extra, blockchainbridge.CompactUint(0)...)
+	body := []byte{0x80 | RuntimeExtrinsicVersion, 0}
+	body = append(body, account[:]...)
+	body = append(body, 0)
+	body = append(body, signature...)
+	body = append(body, extra...)
+	body = append(body, call...)
+	return append(blockchainbridge.CompactUint(uint64(len(body))), body...)
+}
+
+// ScheduledWorkload reads pallet_scheduling::ScheduledWorkloads[spec_hash]
+// at the finalized head: the lease the chain decided + the consumer that
+// submitted (the forward idempotency index, #291's layout: lease_id u64 LE
+// ++ consumer 32).
+func (c *Client) ScheduledWorkload(ctx context.Context, specHash [32]byte) (leaseID uint64, consumer [32]byte, found bool, err error) {
+	head, err := c.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return 0, consumer, false, err
+	}
+	value, found, err := c.rpc.Storage(ctx,
+		blockchainbridge.MapStorageKey("Scheduling", "ScheduledWorkloads", specHash[:]), head)
+	if err != nil || !found {
+		return 0, consumer, false, err
+	}
+	if len(value) != 40 {
+		return 0, consumer, false, fmt.Errorf(
+			"tenantclient: ScheduledWorkloads[%x] is %d bytes, expected exactly 40 (lease_id u64 + consumer)",
+			specHash, len(value))
+	}
+	leaseID = binary.LittleEndian.Uint64(value[:8])
+	copy(consumer[:], value[8:])
+	return leaseID, consumer, true, nil
+}
+
+// WaitForScheduledWorkload polls the forward idempotency index at the
+// finalized head until the decision appears (bounded: timeout, poll
+// interval). The submission was accepted for relay; the FINALIZED index is
+// the evidence (AGENTS.md's finality rule -- never a relay acknowledgement).
+func (c *Client) WaitForScheduledWorkload(
+	ctx context.Context,
+	specHash [32]byte,
+	timeout, poll time.Duration,
+) (uint64, [32]byte, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		leaseID, consumer, found, err := c.ScheduledWorkload(ctx, specHash)
+		if err != nil {
+			return 0, consumer, err
+		}
+		if found {
+			return leaseID, consumer, nil
+		}
+		if time.Now().After(deadline) {
+			return 0, consumer, ErrTimedOut
+		}
+		select {
+		case <-ctx.Done():
+			return 0, consumer, ctx.Err()
+		case <-time.After(poll):
+		}
+	}
+}
+
+// FinalizedLease is the lease record the delivery step needs.
+type FinalizedLease struct {
+	Provider     [32]byte
+	ResourceHash [32]byte
+	State        byte
+	Start, End   uint32
+}
+
+// Lease reads pallet_lease::Leases[lease_id] at the finalized head (the
+// 105-byte fixed layout the Rust codec and registrar.go pin).
+func (c *Client) Lease(ctx context.Context, leaseID uint64) (FinalizedLease, bool, error) {
+	var lease FinalizedLease
+	head, err := c.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return lease, false, err
+	}
+	value, found, err := c.rpc.Storage(ctx, blockchainbridge.LeaseStorageKey(leaseID), head)
+	if err != nil || !found {
+		return lease, false, err
+	}
+	if len(value) != 105 {
+		return lease, false, fmt.Errorf("tenantclient: Leases[%d] is %d bytes, expected exactly 105", leaseID, len(value))
+	}
+	copy(lease.Provider[:], value[:32])
+	copy(lease.ResourceHash[:], value[64:96])
+	lease.Start = binary.LittleEndian.Uint32(value[96:100])
+	lease.End = binary.LittleEndian.Uint32(value[100:104])
+	lease.State = value[104]
+	return lease, true, nil
+}
+
+// EncryptionKey reads pallet_provider_registry::EncryptionKeys[provider] at
+// the finalized head: the 1216-byte X-Wing encapsulation key (#291). Not
+// found = the provider published no key (ADR-045 §3: not eligible for v2 --
+// the caller fails loudly, never falls back).
+func (c *Client) EncryptionKey(ctx context.Context, provider [32]byte) ([]byte, bool, error) {
+	head, err := c.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	value, found, err := c.rpc.Storage(ctx, blockchainbridge.EncryptionKeysStorageKey(provider), head)
+	if err != nil || !found {
+		return nil, false, err
+	}
+	if len(value) != hybridkem.PublicKeySize {
+		return nil, false, fmt.Errorf(
+			"tenantclient: EncryptionKeys[%x] is %d bytes, expected exactly %d",
+			provider, len(value), hybridkem.PublicKeySize)
+	}
+	return value, true, nil
+}
+
+// decode32 decodes a 0x-prefixed (or bare) 32-byte hex hash.
+func decode32(value string) ([32]byte, error) {
+	var result [32]byte
+	decoded, err := hex.DecodeString(trimHexPrefix(value))
+	if err != nil {
+		return result, fmt.Errorf("decode 32-byte hex: %w", err)
+	}
+	if len(decoded) != len(result) {
+		return result, fmt.Errorf("expected a 32-byte hexadecimal hash, got %d bytes", len(decoded))
+	}
+	copy(result[:], decoded)
+	return result, nil
+}
+
+func trimHexPrefix(value string) string {
+	if len(value) > 2 && value[:2] == "0x" {
+		return value[2:]
+	}
+	return value
+}

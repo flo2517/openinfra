@@ -150,29 +150,54 @@ async fn handle_start(dev: bool) -> Result<()> {
             }
             _ => None,
         };
-    // Issue #228 Phase B (ADR-044 §4/§2): `chain_mode = pull` adds the two
-    // autonomous pieces on top of verify's machinery -- the fail-closed
-    // abandon submitter (reusing the permissionless abandon_unstarted_lease
-    // release path; see agent-chain's abandon.rs for the verified semantics)
-    // and the finalized-chain watch loop (discovering the leases naming this
-    // Agent, deduping push+pull on lease_id, and driving the abandonment of
-    // undeliverable on-chain-scheduled leases past DeploymentTimeout).
-    if config.chain.chain_mode == agent_core::ChainMode::Pull {
-        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
-            let abandon_submitter = Arc::new(agent_chain::abandon::AbandonSubmitter::new(
+    // ADR-045 §3 (issue #229 slice 2): the Agent's DEDICATED encryption key
+    // -- the X-Wing seed whose public half tenants seal workload-spec
+    // envelopes to. Generated once (the seed file is the only copy; a
+    // present file of the wrong length is a loud refusal, never an
+    // overwrite), published provider-signed through set_encryption_key on a
+    // bounded retry cadence until the finalized chain carries it (a
+    // provider without a published key is not eligible for v2 workloads --
+    // the chain enforces it, ADR-045 §3). Both chain modes publish: the
+    // chain picks the provider, and a `verify`-mode Agent can be chosen for
+    // a v2 workload just like a `pull` one. The PRIVATE half stays here and
+    // only feeds the pull path's delivery component below.
+    let encryption_keypair: Option<(
+        agent_chain::hybridkem::PrivateKey,
+        agent_chain::hybridkem::PublicKey,
+    )> = match (chain_verifier.as_ref(), chain_account) {
+        (Some(verifier), Some(account)) => {
+            let (private, public) = agent_chain::encryption::load_or_generate_key_pair(
+                &config.chain.encryption_key_path,
+            )
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "encryption key file {}: {error}",
+                    config.chain.encryption_key_path.display()
+                )
+            })?;
+            agent_chain::encryption::spawn_publish_loop(
                 Arc::clone(verifier),
                 identity_manager.clone(),
                 account,
-            ));
-            agent_chain::pull::PullWatcher::spawn(
-                Arc::clone(verifier),
-                account,
-                Arc::clone(&local_state),
-                abandon_submitter,
+                public.clone(),
             );
-            info!("chain_mode = pull: the finalized-chain watch loop and the fail-closed abandon path are running");
+            Some((private, public))
         }
-    }
+        _ => None,
+    };
+    // Issue #228 Phase B (ADR-044 §4/§2) + ADR-045 §4 (issue #229 slice 2):
+    // `chain_mode = pull` adds the autonomous pieces on top of verify's
+    // machinery -- the fail-closed abandon submitter (reusing the
+    // permissionless abandon_unstarted_lease release path; see agent-chain's
+    // abandon.rs for the verified semantics), the spec-delivery component
+    // (polling the lease's on-chain delivery locators + the
+    // operator-configured mailboxes, opening the HPKE envelope, verifying
+    // the v2 commitment, and deploying verified specs through the same
+    // executor + confirmation queue the push path uses), and the
+    // finalized-chain watch loop that drives both (discovering the leases
+    // naming this Agent, deduping push+pull on lease_id). The wiring lives
+    // AFTER the executor is built below: the delivery hook deploys through
+    // it.
     // ADR-013 §3: the most recently ReportHeartbeat-pushed set of active
     // Network Validator keys, read live by the mTLS verifier built below
     // (non-dev branch) and updated after every successful heartbeat
@@ -299,6 +324,64 @@ async fn handle_start(dev: bool) -> Result<()> {
         vm_executor.map(|vm| vm as Arc<dyn Executor>),
         Arc::clone(&local_state),
     ));
+    // Issue #228 Phase B + ADR-045 §4 (issue #229 slice 2): the pull mode's
+    // autonomous machinery, wired now that the executor exists -- the
+    // fail-closed abandon submitter, the spec-delivery component (mailbox
+    // polling + HPKE open + v2 commitment verification; its deploy hook runs
+    // the SAME executor and confirmation queue the push path uses), and the
+    // watch loop that drives both. `off`/`verify` build none of it (verify
+    // keeps the push path as the only deploy trigger; the encryption-key
+    // publication above still runs in verify mode -- eligibility is the
+    // chain's decision, not the mode's).
+    if config.chain.chain_mode == agent_core::ChainMode::Pull {
+        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+            let abandon_submitter = Arc::new(agent_chain::abandon::AbandonSubmitter::new(
+                Arc::clone(verifier),
+                identity_manager.clone(),
+                account,
+            ));
+            // The delivery component: the Agent's X-Wing seed opens the
+            // envelopes; the operator-configured mailboxes (config) are
+            // polled IN ADDITION to each lease's on-chain delivery locators
+            // (ADR-045 §4). A malformed mailbox config is a startup refusal
+            // (SpecDelivery::new validates every entry), never a silently
+            // skipped mailbox.
+            let delivery = match encryption_keypair {
+                Some((private, _public)) => {
+                    let handler = Arc::new(agent_api::specdelivery::SpecDeliveryHandler::new(
+                        Arc::clone(&executor),
+                        confirmation_submitter.clone(),
+                        Arc::clone(verifier),
+                        Arc::clone(&local_state),
+                    ));
+                    Some(Arc::new(
+                        agent_chain::delivery::SpecDelivery::new(
+                            Arc::clone(verifier),
+                            private,
+                            config.chain.mailboxes.clone(),
+                            handler,
+                        )
+                        .map_err(|error| {
+                            anyhow::anyhow!("operator-configured mailboxes: {error}")
+                        })?,
+                    ))
+                }
+                None => None,
+            };
+            agent_chain::pull::PullWatcher::spawn_with_delivery(
+                Arc::clone(verifier),
+                account,
+                Arc::clone(&local_state),
+                abandon_submitter,
+                delivery,
+            );
+            info!(
+                mailboxes = config.chain.mailboxes.len(),
+                "chain_mode = pull: the finalized-chain watch loop, the spec-delivery path \
+                 (ADR-045 §4) and the fail-closed abandon path are running"
+            );
+        }
+    }
     let (event_bus, mut events) = tokio::sync::mpsc::channel(100);
     let event_executor = Arc::clone(&executor);
 
