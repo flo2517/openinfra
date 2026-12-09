@@ -116,6 +116,9 @@ impl WeightInfo for TestWeightInfo {
     fn update_lease_state() -> Weight {
         Weight::from_parts(10_000, 0)
     }
+    fn request_completion() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
 }
 
 impl Config for Test {
@@ -494,5 +497,140 @@ fn a_refired_hook_is_safe_saturating_release_and_first_write_wins() {
                 "first-write-wins: 30 kept, 77 ignored"
             );
         });
+    });
+}
+
+// ---------------------------------------------------------------------
+// ADR-045 §5 (issue #229 slice 1): request_completion -- the
+// consumer-signed stop
+// ---------------------------------------------------------------------
+
+/// Creates lease 7 (consumer 1, provider 2) and moves it to Active
+/// through the root-gated path -- the state a running tenant-signed
+/// workload is in when its tenant stops it.
+fn create_and_activate() {
+    create();
+    assert_ok!(Lease::update_lease_state(
+        RuntimeOrigin::signed(LeaseAuthority::get()),
+        7,
+        LeaseState::Active
+    ));
+}
+
+#[test]
+fn the_consumer_stops_its_own_active_lease_and_the_hook_fires() {
+    reset_hooks();
+    new_test_ext().execute_with(|| {
+        create_and_activate();
+        seed_reservation();
+
+        // ADR-045 §5: the consumer (account 1 -- the signer of the
+        // schedule_workload that created the lease) completes it.
+        assert_ok!(Lease::request_completion(RuntimeOrigin::signed(1), 7));
+
+        let lease = Lease::leases(7).unwrap();
+        assert_eq!(lease.state, LeaseState::Completed);
+        System::assert_last_event(RuntimeEvent::Lease(crate::Event::LeaseStateChanged {
+            lease_id: 7,
+            old_state: LeaseState::Active,
+            new_state: LeaseState::Completed,
+        }));
+
+        // The SAME terminal arm update_lease_state runs: issue #252's
+        // hook fired once -- capacity released, terminal block recorded.
+        HOOK_STATE.with(|s| {
+            let st = s.borrow();
+            assert_eq!(st.releases, 1, "the hook released exactly once");
+            assert_eq!(st.committed.get(&2), Some(&(0, 0, 0)));
+            assert_eq!(st.terminal_blocks.get(&7), Some(&10));
+            assert_eq!(st.terminal_records, 1);
+        });
+    });
+}
+
+#[test]
+fn request_completion_by_anyone_else_is_rejected() {
+    // ADR-045's stop authority, test 8: "request_completion by anyone
+    // other than the consumer is rejected" -- the provider itself
+    // (account 2), an unrelated account, and the root origin all fail.
+    new_test_ext().execute_with(|| {
+        create_and_activate();
+
+        assert_noop!(
+            Lease::request_completion(RuntimeOrigin::signed(2), 7),
+            Error::<Test>::NotTheConsumer
+        );
+        assert_noop!(
+            Lease::request_completion(RuntimeOrigin::signed(50), 7),
+            Error::<Test>::NotTheConsumer
+        );
+        // The root origin is NOT a bypass: this call is consumer-signed
+        // by design (the custodial lever remains update_lease_state) --
+        // ensure_signed refuses it before the consumer check even runs.
+        assert_noop!(
+            Lease::request_completion(RuntimeOrigin::root(), 7),
+            DispatchError::BadOrigin
+        );
+        assert_eq!(Lease::leases(7).unwrap().state, LeaseState::Active);
+    });
+}
+
+#[test]
+fn request_completion_is_active_only_and_strict() {
+    new_test_ext().execute_with(|| {
+        // A Created lease has not started: ADR-045 §5 moves an ACTIVE
+        // lease; the un-started path is ADR-038's abandon.
+        create();
+        assert_noop!(
+            Lease::request_completion(RuntimeOrigin::signed(1), 7),
+            Error::<Test>::InvalidStateTransition
+        );
+
+        // Active -> Completed, then a SECOND call: strict transition,
+        // no replay-Ok (judgment call, named in the PR -- the terminal
+        // effects already ran; a second "completion" would be a lie the
+        // event history would carry).
+        assert_ok!(Lease::update_lease_state(
+            RuntimeOrigin::signed(LeaseAuthority::get()),
+            7,
+            LeaseState::Active
+        ));
+        assert_ok!(Lease::request_completion(RuntimeOrigin::signed(1), 7));
+        assert_noop!(
+            Lease::request_completion(RuntimeOrigin::signed(1), 7),
+            Error::<Test>::InvalidStateTransition
+        );
+
+        // A Disputed lease's only exit is root-gated (ADR-047): a
+        // separate lease (7 is terminal now), Active -> Disputed, then
+        // the consumer's stop is refused.
+        assert_ok!(Lease::create_lease(
+            RuntimeOrigin::signed(1),
+            8,
+            2,
+            [3; 32],
+            20
+        ));
+        assert_ok!(Lease::update_lease_state(
+            RuntimeOrigin::signed(LeaseAuthority::get()),
+            8,
+            LeaseState::Active
+        ));
+        assert_ok!(Lease::update_lease_state(
+            RuntimeOrigin::signed(LeaseAuthority::get()),
+            8,
+            LeaseState::Disputed
+        ));
+        assert_noop!(
+            Lease::request_completion(RuntimeOrigin::signed(1), 8),
+            Error::<Test>::InvalidStateTransition
+        );
+
+        // Unknown lease: LeaseNotFound (the consumer check needs the
+        // record -- absence fails first).
+        assert_noop!(
+            Lease::request_completion(RuntimeOrigin::signed(1), 404),
+            Error::<Test>::LeaseNotFound
+        );
     });
 }

@@ -108,6 +108,28 @@ pub trait EligibilitySource<AccountId> {
     fn is_active(provider: &AccountId) -> bool;
 }
 
+/// ADR-045 §3's v2 eligibility fact (issue #229 slice 1): whether the
+/// provider has published a hybrid encryption key
+/// (pallet-provider-registry's `set_encryption_key`). Consulted ONLY
+/// for `spec_version == SPEC_VERSION_V2` requests: a provider without a
+/// key cannot receive the tenant's encrypted spec envelope, so the chain
+/// must not select it for a tenant-signed (v2) workload -- ADR-045 §3:
+/// "A provider without an encryption key is not eligible for
+/// tenant-signed (v2) workloads; the custodial v1 path is unaffected."
+///
+/// The `()` default answers false -- fail-closed: a runtime that does
+/// not wire the seam cannot schedule v2 workloads at all. v1 never
+/// consults it, so the custodial path is untouched by the default.
+pub trait EncryptionKeySource<AccountId> {
+    fn has_encryption_key(provider: &AccountId) -> bool;
+}
+
+impl<AccountId> EncryptionKeySource<AccountId> for () {
+    fn has_encryption_key(_: &AccountId) -> bool {
+        false
+    }
+}
+
 /// The lease seam (ADR-038 §2): pallet-lease's internal, non-extrinsic
 /// creation entry point, an existence probe (the lease-id allocator skips
 /// occupied ids), and -- since OQ6's hardening (issue #228 Phase A
@@ -168,8 +190,8 @@ mod tests;
 #[frame_support::pallet]
 pub mod pallet {
     use super::{
-        CandidateSource, CapacityLedger, EligibilitySource, LeaseCreator, LeaseState,
-        ReputationSource, WeightInfo,
+        CandidateSource, CapacityLedger, EligibilitySource, EncryptionKeySource, LeaseCreator,
+        LeaseState, ReputationSource, WeightInfo,
     };
     use alloc::vec::Vec;
     use frame_support::{
@@ -285,6 +307,32 @@ pub mod pallet {
     pub const PROFILE_STORAGE_INTENSIVE: u8 = 3;
     pub const PROFILE_LATENCY_SENSITIVE: u8 = 4;
 
+    /// schedule_workload's spec-commitment version (ADR-045 §2/§3, issue
+    /// #229 slice 1). The workload_id_hash itself CANNOT reveal the
+    /// version -- it is a one-way commitment (sha256 of the salted spec
+    /// for v2, of the definition+image for v1) -- so the caller declares
+    /// which path it submits on, and the chain applies the matching
+    /// eligibility rule:
+    ///
+    /// - `SPEC_VERSION_V1` (1): the custodial path. workload_id_hash is
+    ///   the `openinfra-resource-v1` commitment the Control Plane
+    ///   computes (worker.go's canonicalResourceHash); no encryption key
+    ///   is required of the chosen provider (ADR-045 §3: "the custodial
+    ///   v1 path is unaffected").
+    /// - `SPEC_VERSION_V2` (2): the tenant-signed path. workload_id_hash
+    ///   is the tenant's salted `openinfra-spec-v2` commitment (ADR-045
+    ///   §2); the chosen provider MUST have published an encryption key
+    ///   ([`EncryptionKeySource`]), or the scan excludes it.
+    ///
+    /// Any other value is [`Error::InvalidSpecVersion`]: eligibility is
+    /// a safety property, not a scoring preference, so unlike the
+    /// `profile` argument's rank.go fallback row there is NO silent
+    /// fallback -- an undeclared version would silently downgrade the v2
+    /// key gate. Judgment call, named in the PR (ADR-045 fixes the
+    /// requirement, not the on-chain signal that carries it).
+    pub const SPEC_VERSION_V1: u8 = 1;
+    pub const SPEC_VERSION_V2: u8 = 2;
+
     /// The scoring table, indexed by the profile u8 above -- an exact port of
     /// rank.go's DefaultProfileWeights plus its fallbackWeights, values
     /// unchanged. Judgment call (named in the slice's PR): ADR-038 §1 says
@@ -385,6 +433,11 @@ pub mod pallet {
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
         type Eligibility: EligibilitySource<Self::AccountId>;
+        /// ADR-045 §3's v2 eligibility fact (issue #229 slice 1): the
+        /// runtime bridges this to pallet-provider-registry's
+        /// `EncryptionKeys` map. Only `SPEC_VERSION_V2` requests consult
+        /// it; see the trait's doc for the fail-closed `()` default.
+        type EncryptionKey: EncryptionKeySource<Self::AccountId>;
         type CandidateSource: CandidateSource<Self::AccountId>;
         type CapacityLedger: CapacityLedger<Self::AccountId>;
         type Reputation: ReputationSource<Self::AccountId>;
@@ -608,6 +661,14 @@ pub mod pallet {
         /// floor no vector can ever reach would be a silently-empty
         /// candidate set, so it is rejected as caller error.
         InvalidMinReputationBps,
+        /// spec_version is neither [`SPEC_VERSION_V1`] nor
+        /// [`SPEC_VERSION_V2`]: the chain applies the v2
+        /// encryption-key eligibility only to declared v2 requests, and
+        /// an undeclared version would silently downgrade that gate --
+        /// fail-closed rejection, no fallback row (see the constants'
+        /// doc for why the `profile` argument's fallback convention does
+        /// not apply here).
+        InvalidSpecVersion,
         /// The signer of confirm_deployed_by_provider is not the provider
         /// named in the lease's scheduling record (ADR-044 §2): only the
         /// scheduled provider itself may report its own deployment.
@@ -657,6 +718,24 @@ pub mod pallet {
         /// the float conversion. An unknown profile value falls back to the
         /// fallback weight row (rank.go's documented convention), never an
         /// error.
+        ///
+        /// ADR-045 §1/§2 (issue #229 slice 1): the SIGNER of this
+        /// extrinsic is the workload's identity -- a tenant that signs
+        /// its own request becomes the lease's `consumer` (the runtime
+        /// already records whoever signs; no identity change was needed,
+        /// ADR-045 §1's "no runtime change"), and the custodial path
+        /// keeps recording the bridge. The trailing `spec_version: u8`
+        /// declares which commitment the hash is (see the
+        /// SPEC_VERSION_V1/V2 constants): the hash itself is one-way and
+        /// cannot reveal it, and v2 requests additionally require the
+        /// chosen provider to have published an encryption key (ADR-045
+        /// §3's eligibility). The salted v2 commitment itself
+        /// (sha256("openinfra-spec-v2\0" || spec_bytes)) is computed
+        /// OFF-chain by the tenant -- the chain only ever stores the
+        /// 32-byte result, which flows unchanged into the lease's
+        /// resource_hash (ADR-045 §2: no new storage field, and ADR-038
+        /// §2's idempotency key keeps working -- a retry with the same
+        /// bytes is the same request).
         #[pallet::call_index(0)]
         #[pallet::weight(T::WeightInfo::schedule_workload())]
         #[allow(clippy::too_many_arguments)]
@@ -667,6 +746,7 @@ pub mod pallet {
             requirements: BoundedRequirements,
             constraints: BoundedConstraints<T>,
             duration: BlockNumberFor<T>,
+            spec_version: u8,
         ) -> DispatchResult {
             let caller = ensure_signed(origin)?;
             ensure!(
@@ -676,6 +756,16 @@ pub mod pallet {
             ensure!(
                 constraints.min_reputation_bps <= 10_000,
                 Error::<T>::InvalidMinReputationBps
+            );
+            // ADR-045 §2/§3 (issue #229 slice 1): the declared
+            // commitment version selects the eligibility rule -- v2
+            // requires the chosen provider to have published an
+            // encryption key, v1 (custodial) does not. Validated before
+            // anything is read or written: an unknown version is caller
+            // error, never a silently-downgraded path.
+            ensure!(
+                spec_version == SPEC_VERSION_V1 || spec_version == SPEC_VERSION_V2,
+                Error::<T>::InvalidSpecVersion
             );
 
             // Idempotency (ADR-038 §2), scoped to the submitting
@@ -696,9 +786,13 @@ pub mod pallet {
             // worst case, every candidate scored by the same pure function.
             let mut best: Option<(u32, Vec<u8>, T::AccountId)> = None;
             for provider in SchedulableProviders::<T>::get().iter() {
-                let Some(score) =
-                    Self::score_candidate(provider, profile, &requirements, &constraints)
-                else {
+                let Some(score) = Self::score_candidate(
+                    provider,
+                    profile,
+                    &requirements,
+                    &constraints,
+                    spec_version,
+                ) else {
                     continue;
                 };
                 // rank.go's deterministic total order: higher TotalBps wins;
@@ -1067,15 +1161,26 @@ pub mod pallet {
         /// on-chain fact set (no bandwidth -- the declared-total-as-available
         /// convention is the only capacity signal on-chain, ADR-038 §1/§4; no
         /// AgentEndpoint -- reachability is not a consensus fact). `None` =
-        /// excluded (stale mirror entry, hard-constraint failure, or
-        /// insufficient capacity).
+        /// excluded (stale mirror entry, hard-constraint failure, missing
+        /// v2 encryption key, or insufficient capacity).
         fn score_candidate(
             provider: &T::AccountId,
             profile: u8,
             requirements: &BoundedRequirements,
             constraints: &BoundedConstraints<T>,
+            spec_version: u8,
         ) -> Option<u32> {
             if !T::Eligibility::is_active(provider) {
+                return None;
+            }
+            // ADR-045 §3's v2 eligibility gate: a provider without a
+            // published encryption key cannot receive the tenant's
+            // encrypted spec envelope, so a tenant-signed (v2) request
+            // never selects it. v1 (custodial) never consults the seam,
+            // which is what keeps "the custodial v1 path unaffected"
+            // literally true -- and the key read happens ONLY on the v2
+            // path (the v1 scan's read set is unchanged).
+            if spec_version == SPEC_VERSION_V2 && !T::EncryptionKey::has_encryption_key(provider) {
                 return None;
             }
             let (zone, virtualization_capable, avail_cpu, avail_ram, avail_storage) =

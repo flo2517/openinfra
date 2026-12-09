@@ -618,8 +618,8 @@ mod tests {
 
         async fn runtime_version(&self) -> Result<crate::verifier::RuntimeVersionInfo, ChainError> {
             Ok(crate::verifier::RuntimeVersionInfo {
-                spec_version: 11,
-                transaction_version: 4,
+                spec_version: 12,
+                transaction_version: 5,
             })
         }
 
@@ -707,8 +707,8 @@ mod tests {
 
         fn expected_runtime_version(&self) -> crate::verifier::ExpectedRuntimeVersion {
             crate::verifier::ExpectedRuntimeVersion {
-                spec_version: 11,
-                transaction_version: 4,
+                spec_version: 12,
+                transaction_version: 5,
             }
         }
 
@@ -831,8 +831,8 @@ mod tests {
             call,
             extra,
             &codec::RuntimeVersionPair {
-                spec_version: 11,
-                transaction_version: 4,
+                spec_version: 12,
+                transaction_version: 5,
             },
             &[0xaa; 32],
         );
@@ -1094,11 +1094,12 @@ mod tests {
                 } else if request.contains("system_accountNextIndex") {
                     r#"{"jsonrpc":"2.0","id":2,"result":3}"#.to_string()
                 } else if request.contains("state_getRuntimeVersion") {
-                    // The fake node models an ACCEPTED chain: spec 11 /
-                    // transaction 4, the pair this Agent build's constants
-                    // name (#285). A node reporting anything else is what
-                    // the readiness gate refuses.
-                    r#"{"jsonrpc":"2.0","id":3,"result":{"specVersion":11,"transactionVersion":4}}"#
+                    // The fake node models an ACCEPTED chain: spec 12 /
+                    // transaction 5, the pair this Agent build's constants
+                    // name (#229 slice 1 renumbered it at integration;
+                    // #285's 11 was the previous pair). A node reporting
+                    // anything else is what the readiness gate refuses.
+                    r#"{"jsonrpc":"2.0","id":3,"result":{"specVersion":12,"transactionVersion":5}}"#
                         .to_string()
                 } else if request.contains("state_getStorage") {
                     // Unconfirmed: the marker key has no value.
@@ -1186,8 +1187,8 @@ mod tests {
             call,
             extra,
             &codec::RuntimeVersionPair {
-                spec_version: 11,
-                transaction_version: 4,
+                spec_version: 12,
+                transaction_version: 5,
             },
             &genesis,
         );

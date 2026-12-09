@@ -77,6 +77,19 @@ pub struct SchedulingBench<T: Config>(pallet_scheduling::Pallet<T>);
 /// terminal-path suite (O-2 of PR #272's review).
 pub struct LeaseBench<T: Config>(pallet_openinfra_lease::Pallet<T>);
 
+/// The `#[benchmarks]`-generated `Benchmarking` impl target for the
+/// provider-registry suite (issue #229 slice 1, ADR-045 §3):
+/// `set_encryption_key`'s measured weight. Same separate-crate structure
+/// and same registration mechanism as the other two suites -- the
+/// runtime's `define_benchmarks!` registers it under
+/// `pallet_provider_registry`, so the CLI surface reads
+/// `benchmark pallet --pallet=pallet_provider_registry`. NOTE: the
+/// Benchmarks CI job's `--pallet` list names only `pallet_scheduling`
+/// and `pallet_openinfra_lease` today; measuring this suite needs that
+/// one-line list extension (named follow-up in issue #229's PR -- the
+/// .github surface is out of that slice's authorized scope).
+pub struct ProviderRegistryBench<T: Config>(pallet_provider_registry::Pallet<T>);
+
 /// The workload requirements every benchmark asks for (1 core / 100 MB /
 /// 10 GB -- the same figures `pallet-lease`'s hook tests seed), against an
 /// offer with generous headroom so available capacity never becomes the
@@ -88,11 +101,16 @@ const OFFER_CPU: u32 = 1_000_000;
 const OFFER_RAM: u64 = 100_000;
 const OFFER_STORAGE: u64 = 10_000;
 
-/// Seeds `provider` with all four candidate facts (registry status, offer,
-/// committed ledger, reputation vector) through the real pallets' storage,
-/// so every read `score_candidate` performs per scanned mirror entry
-/// (ADR-038 §3's 4 reads) resolves to a HIT -- the measured per-candidate
-/// cost is the production worst case, not an eligibility-miss shortcut.
+/// Seeds `provider` with all candidate facts (registry status, offer,
+/// committed ledger, reputation vector, and -- issue #229 slice 1 --
+/// ADR-045 §3's encryption key) through the real pallets' storage, so
+/// every read `score_candidate` performs per scanned mirror entry
+/// (ADR-038 §3's reads + the v2 encryption-key read) resolves to a HIT
+/// -- the measured per-candidate cost is the production worst case, not
+/// an eligibility-miss shortcut. The measured `schedule_workload` run is
+/// the v2 path (SPEC_VERSION_V2), which consults the key per candidate;
+/// v1-path setup calls never read it, so seeding it everywhere is
+/// harmless and keeps one seed helper for all suites.
 pub fn seed_candidate<T: Config>(provider: &T::AccountId) {
     pallet_provider_registry::Providers::<T>::insert(
         provider,
@@ -101,6 +119,13 @@ pub fn seed_candidate<T: Config>(provider: &T::AccountId) {
             public_key: [0u8; 32],
             status: pallet_provider_registry::ProviderStatus::Active,
         },
+    );
+    // ADR-045 §3's hybrid X-Wing key (ENCRYPTION_KEY_LEN = 1216 bytes,
+    // opaque on-chain -- any non-zero value is a valid seed for the
+    // read-set measurement).
+    pallet_provider_registry::EncryptionKeys::<T>::insert(
+        provider,
+        [0x07u8; pallet_provider_registry::ENCRYPTION_KEY_LEN],
     );
     pallet_resource_market::Offers::<T>::insert(
         provider,

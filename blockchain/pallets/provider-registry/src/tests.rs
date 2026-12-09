@@ -678,3 +678,142 @@ fn slash_bond_on_unbonded_provider_is_a_noop() {
         assert!(!force_suspended);
     });
 }
+
+// ---------------------------------------------------------------------
+// ADR-045 §3 (issue #229 slice 1): set_encryption_key
+// ---------------------------------------------------------------------
+
+fn encryption_key(byte: u8) -> [u8; crate::ENCRYPTION_KEY_LEN] {
+    [byte; crate::ENCRYPTION_KEY_LEN]
+}
+
+#[test]
+fn a_registered_provider_publishes_its_encryption_key() {
+    new_test_ext().execute_with(|| {
+        register(PROVIDER, 1);
+        // No key yet: the v2 eligibility fact is absent.
+        assert!(ProviderRegistry::encryption_key(PROVIDER).is_none());
+
+        assert_ok!(ProviderRegistry::set_encryption_key(
+            RuntimeOrigin::signed(PROVIDER),
+            Box::new(encryption_key(7))
+        ));
+        assert_eq!(
+            ProviderRegistry::encryption_key(PROVIDER),
+            Some(encryption_key(7)),
+            "the published key is stored verbatim -- the runtime treats it \
+             as opaque (ADR-045 §3)"
+        );
+        System::assert_last_event(RuntimeEvent::ProviderRegistry(
+            crate::Event::EncryptionKeySet { provider: PROVIDER },
+        ));
+    });
+}
+
+#[test]
+fn an_unregistered_account_cannot_publish_an_encryption_key() {
+    new_test_ext().execute_with(|| {
+        // Account 9 was never registered (neither self-service nor
+        // delegated): the call's gate is registration, nothing else.
+        assert_noop!(
+            ProviderRegistry::set_encryption_key(
+                RuntimeOrigin::signed(9),
+                Box::new(encryption_key(7))
+            ),
+            Error::<Test>::ProviderNotFound
+        );
+        assert!(ProviderRegistry::encryption_key(9).is_none());
+    });
+}
+
+#[test]
+fn the_all_zero_encryption_key_is_refused() {
+    new_test_ext().execute_with(|| {
+        register(PROVIDER, 1);
+        // The fixed-size array enforces the 1216-byte length; the zero
+        // key is the one pattern that is never a valid X-Wing public
+        // key (register_provider's all-zero identity-key guard, same
+        // shape).
+        assert_noop!(
+            ProviderRegistry::set_encryption_key(
+                RuntimeOrigin::signed(PROVIDER),
+                Box::new([0u8; crate::ENCRYPTION_KEY_LEN])
+            ),
+            Error::<Test>::InvalidEncryptionKey
+        );
+        assert!(ProviderRegistry::encryption_key(PROVIDER).is_none());
+    });
+}
+
+#[test]
+fn rotating_the_key_overwrites_and_keeps_working_while_suspended() {
+    new_test_ext().execute_with(|| {
+        register_and_verify(PROVIDER, 1);
+        // Active requires a bond (ADR-036 §1's Verified -> Active gate).
+        assert_ok!(ProviderRegistry::bond_stake(
+            RuntimeOrigin::signed(PROVIDER),
+            MinStake::get()
+        ));
+        assert_ok!(ProviderRegistry::set_status(
+            RuntimeOrigin::root(),
+            PROVIDER,
+            ProviderStatus::Active
+        ));
+        assert_ok!(ProviderRegistry::set_status(
+            RuntimeOrigin::root(),
+            PROVIDER,
+            ProviderStatus::Suspended
+        ));
+
+        // First publish, then rotation: the second call OVERWRITES (the
+        // erasure mechanism -- ADR-045 §6 / ADR-012 §4: the provider
+        // destroys the old private key after rotating, and every
+        // envelope encrypted to it becomes unreadable). The lifecycle
+        // status does not gate the call: erasure must work while
+        // suspended, and a first key is typically published before
+        // activation.
+        assert_ok!(ProviderRegistry::set_encryption_key(
+            RuntimeOrigin::signed(PROVIDER),
+            Box::new(encryption_key(7))
+        ));
+        assert_ok!(ProviderRegistry::set_encryption_key(
+            RuntimeOrigin::signed(PROVIDER),
+            Box::new(encryption_key(8))
+        ));
+        assert_eq!(
+            ProviderRegistry::encryption_key(PROVIDER),
+            Some(encryption_key(8)),
+            "rotation overwrites: the stored key is the newest one"
+        );
+        System::assert_last_event(RuntimeEvent::ProviderRegistry(
+            crate::Event::EncryptionKeySet { provider: PROVIDER },
+        ));
+    });
+}
+
+#[test]
+fn two_providers_may_publish_the_same_encryption_key() {
+    new_test_ext().execute_with(|| {
+        // Judgment call, named in the PR: NO uniqueness check across
+        // providers. The key is public by design, the HPKE info binds
+        // every envelope to its lease and chain (ADR-045 §3), and a
+        // shared key is the operator's own choice -- enforcing
+        // uniqueness would need a reverse index plus
+        // deletion-on-rotation, which neither eligibility nor erasure
+        // needs.
+        register(PROVIDER, 1);
+        register(OTHER_PROVIDER, 2);
+        assert_ok!(ProviderRegistry::set_encryption_key(
+            RuntimeOrigin::signed(PROVIDER),
+            Box::new(encryption_key(7))
+        ));
+        assert_ok!(ProviderRegistry::set_encryption_key(
+            RuntimeOrigin::signed(OTHER_PROVIDER),
+            Box::new(encryption_key(7))
+        ));
+        assert_eq!(
+            ProviderRegistry::encryption_key(PROVIDER),
+            ProviderRegistry::encryption_key(OTHER_PROVIDER)
+        );
+    });
+}

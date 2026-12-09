@@ -2169,7 +2169,7 @@ mod tests {
             Self {
                 storage: Mutex::new(HashMap::new()),
                 finalized_number: 100,
-                spec_version: 11,
+                spec_version: 12,
                 confirm_on_submit: true,
                 submissions: Mutex::new(Vec::new()),
                 nonce: std::sync::atomic::AtomicU64::new(0),
@@ -2236,7 +2236,7 @@ mod tests {
         ) -> Result<RuntimeVersionInfo, agent_chain::verifier::ChainError> {
             Ok(RuntimeVersionInfo {
                 spec_version: self.spec_version,
-                transaction_version: 4,
+                transaction_version: 5,
             })
         }
 
@@ -2330,8 +2330,8 @@ mod tests {
 
         fn expected_runtime_version(&self) -> ExpectedRuntimeVersion {
             ExpectedRuntimeVersion {
-                spec_version: 11,
-                transaction_version: 4,
+                spec_version: 12,
+                transaction_version: 5,
             }
         }
 
@@ -3378,8 +3378,8 @@ mod tests {
             call,
             extra,
             &codec::RuntimeVersionPair {
-                spec_version: 11,
-                transaction_version: 4,
+                spec_version: 12,
+                transaction_version: 5,
             },
             &[0xaa; 32],
         );

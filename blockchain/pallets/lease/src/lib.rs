@@ -55,6 +55,14 @@ pub trait OnLeaseTerminal<AccountId, BlockNumber> {
 pub trait WeightInfo {
     fn create_lease() -> Weight;
     fn update_lease_state() -> Weight;
+    /// ADR-045 §5's consumer-signed stop (issue #229 slice 1): a new
+    /// permissionless extrinsic, so per the #253/ADR-038 §3 discipline
+    /// it carries its own weight method. The `()` default below keeps
+    /// the pre-#253 stub shape; the runtime wires a derived weight and
+    /// the `pallet-scheduling-benchmarks` crate's lease suite measures
+    /// it (registered under `pallet_openinfra_lease`, which the Benchmarks
+    /// CI job already runs).
+    fn request_completion() -> Weight;
 }
 
 impl WeightInfo for () {
@@ -62,6 +70,9 @@ impl WeightInfo for () {
         Weight::zero()
     }
     fn update_lease_state() -> Weight {
+        Weight::zero()
+    }
+    fn request_completion() -> Weight {
         Weight::zero()
     }
 }
@@ -162,6 +173,11 @@ pub mod pallet {
         EndBlockOverflow,
         InvalidStateTransition,
         LeaseNotYetExpired,
+        /// ADR-045 §5 (issue #229 slice 1): `request_completion` was
+        /// signed by an account that is not the lease's `consumer`. The
+        /// tenant stops ITS OWN workload; the root-gated
+        /// `update_lease_state` remains the custodial path's lever.
+        NotTheConsumer,
     }
 
     impl<T: Config> Pallet<T> {
@@ -326,6 +342,68 @@ pub mod pallet {
                     lease_id,
                     old_state,
                     new_state,
+                });
+                Ok(())
+            })
+        }
+
+        /// ADR-045 §5's consumer-signed stop (issue #229 slice 1, ADR-043
+        /// kill-test row K5): the tenant stops its OWN workload. The
+        /// signer must be the lease's `consumer` -- for a tenant-signed
+        /// schedule_workload that is the tenant's own account (ADR-045
+        /// §1: the signer IS the identity), and nobody else -- not the
+        /// provider, not a Portal, not the bridge -- may complete it.
+        /// The root-gated `update_lease_state` remains for the custodial
+        /// path (ADR-045 §5's last sentence).
+        ///
+        /// Effects: an `Active` lease moves to `Completed` through the
+        /// SAME terminal arm as `update_lease_state`'s (ADR-045 §5: "it
+        /// moves an `Active` lease to `Completed`"), firing issue #252's
+        /// `apply_terminal_effects` -- the lease's committed capacity is
+        /// released and its terminal block recorded (ADR-047 §4) -- and
+        /// emitting the SAME `LeaseStateChanged` event, so every reader
+        /// (indexers, the Agent's ADR-044 §6 terminal-state watch) keeps
+        /// working unchanged: the stop reaches the provider with no
+        /// Control Plane involved.
+        ///
+        /// Judgment calls, named in the PR:
+        /// - `Active` ONLY. A `Created` lease has not started; its
+        ///   un-started path is ADR-038's permissionless
+        ///   `abandon_unstarted_lease` after DeploymentTimeout (ADR-045
+        ///   §3's fail-closed delivery story), and a `Disputed` lease's
+        ///   only exit is root-gated (ADR-047). Extending this call to
+        ///   either state would widen ADR-045 §5's prescription without
+        ///   an ADR asking for it.
+        /// - Strict transition, NO replay-Ok: a second call on an
+        ///   already-`Completed` lease is `InvalidStateTransition`, not
+        ///   an idempotent no-op. The deploy-confirmation marker's
+        ///   replay-Ok convention guards a MARKER write; here the state
+        ///   write's terminal effects already ran once, and a second
+        ///   "completion" would be a lie the event history would carry.
+        ///   A tenant retrying after a lost response reads the finalized
+        ///   state (the same answer the event gave) instead of a second
+        ///   transition.
+        #[pallet::call_index(2)]
+        #[pallet::weight(T::WeightInfo::request_completion())]
+        pub fn request_completion(origin: OriginFor<T>, lease_id: LeaseId) -> DispatchResult {
+            let caller = ensure_signed(origin)?;
+            Leases::<T>::try_mutate(lease_id, |maybe_lease| -> DispatchResult {
+                let lease = maybe_lease.as_mut().ok_or(Error::<T>::LeaseNotFound)?;
+                ensure!(lease.consumer == caller, Error::<T>::NotTheConsumer);
+                ensure!(
+                    lease.state == LeaseState::Active,
+                    Error::<T>::InvalidStateTransition
+                );
+                let old_state = lease.state;
+                lease.state = LeaseState::Completed;
+                // The same terminal arm update_lease_state runs: release
+                // the committed capacity + record the terminal block
+                // (issue #252's hook, ADR-047 §4's duration input).
+                Self::apply_terminal_effects(lease_id);
+                Self::deposit_event(Event::LeaseStateChanged {
+                    lease_id,
+                    old_state,
+                    new_state: LeaseState::Completed,
                 });
                 Ok(())
             })

@@ -142,7 +142,35 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // DbWeight, constants or logic; two runtimes must never share a
     // spec_version. transaction_version stays 4: no call encoding changed.
     // No storage migration: no stored shape changed.
-    spec_version: 11,
+    //
+    // Issue #229 slice 1 (ADR-045, tenant on-chain identity + spec
+    // delivery -- ADR-043 §5's Stage 1 gate, kill-test rows K2/K4):
+    // bumped 11 -> 12. Renumbered at integration: #285/#294 took 11
+    // first (this branch carried 11 before that bump merged, and the
+    // owner's review on this PR -- 2026-12-09 -- sets the post-rebase
+    // target at main+1 = 12); this bump SUPERSEDES #285's -- 12 > 11,
+    // so set_code from either the spec-10 or the spec-11 runtime is
+    // accepted. THREE call/storage changes ride together:
+    // (a) pallet-provider-registry gains set_encryption_key (call_index
+    // 6) and its EncryptionKeys storage map -- ADR-045 §3's dedicated
+    // hybrid X-Wing encryption key (ADR-050 §2 stage 0: never
+    // X25519-only), a SEPARATE map so no stored record changes shape
+    // (no migration; pre-existing providers are simply key-less, which
+    // is exactly ADR-045 §3's "not eligible for v2" semantics);
+    // (b) pallet-lease gains request_completion (call_index 2) --
+    // ADR-045 §5's consumer-signed stop (Active -> Completed through
+    // the same terminal arm as update_lease_state);
+    // (c) pallet-scheduling's schedule_workload gains the trailing
+    // spec_version: u8 argument (ADR-045 §2/§3: the declared
+    // commitment version selects the eligibility rule -- v2 requires
+    // the chosen provider's encryption key), and pallet-scheduling
+    // gains the EncryptionKeySource seam its runtime bridge resolves
+    // against (a)'s map. #255's working rule bumps spec_version
+    // whenever calls or storage change; all three do. No
+    // OnRuntimeUpgrade migration: no existing record changes shape.
+    // transaction_version moves alongside (below) for the new call
+    // encodings + the re-encoded schedule_workload.
+    spec_version: 12,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -176,7 +204,27 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // rule the call-space change bumps both numbers. The extrinsic
     // ENVELOPE (TxExtension/ChargeTip, signer/era/signature layout) is
     // unchanged, so runtimeExtrinsicVersion stays 4.
-    transaction_version: 4,
+    //
+    // Issue #229 slice 1 (ADR-045): bumped 4 -> 5. Same #255-rule
+    // reasoning as 3 -> 4, three call-encoding changes: two NEW call
+    // encodings join the chain's call space (pallet-provider-registry's
+    // set_encryption_key, call_index 6; pallet-lease's
+    // request_completion, call_index 2) and one EXISTING call is
+    // re-encoded (pallet-scheduling's schedule_workload gains the
+    // trailing spec_version: u8 argument). The registrar's exact-match
+    // gate exists precisely to refuse a runtime whose call vocabulary
+    // the bridge does not speak, so registrar.go's
+    // supportedTransactionVersion (and the networkvalidator fake chain's
+    // values) move in lockstep -- the drift tests catch a one-sided
+    // bump. The extrinsic ENVELOPE (TxExtension/ChargeTip,
+    // signer/era/signature layout) is unchanged, so the bridge's
+    // runtimeExtrinsicVersion stays 4. The agent-chain build constants
+    // (EXPECTED_SPEC_VERSION / EXPECTED_TRANSACTION_VERSION, issue
+    // #276's drift guard) are synced to 12/5 in this same PR -- the
+    // owner's review on this PR directed the sync (the drift test
+    // parses this literal; a mismatch fails the Provider Agent job,
+    // whose path guard now also fires on blockchain/runtime/ changes).
+    transaction_version: 5,
     system_version: 1,
 };
 
@@ -571,6 +619,65 @@ impl pallet_provider_registry::ProviderSlashInspector<interface::AccountId>
     }
 }
 
+/// `pallet-provider-registry`'s WeightInfo -- issue #229 slice 1
+/// (ADR-045 §3): the pallet's pre-existing wiring was the flat `()` stub
+/// for all six of its extrinsics (ADR-038 §3 names the sibling pallets'
+/// stubbed weights as pre-existing follow-up work, and this change does
+/// not silently re-weight them). The NEW permissionless extrinsic
+/// `set_encryption_key` gets its own method per the #253/ADR-038 §3
+/// discipline ("weights are benchmarked, not stubbed" for new
+/// permissionless surfaces): DERIVED for now (the pre-#253 interim
+/// pattern, #250's shape) -- the ref_time component is an order-of-
+/// magnitude estimate anchored to the measured O(1) sibling
+/// set_on_chain_scheduling (8_369_000 ps, CI run 48224883320), and the
+/// DbWeight terms price the actual read/write set (the Providers
+/// registration read + the EncryptionKeys write + the event). The
+/// benchmark suite exists -- `pallet-scheduling-benchmarks`'s
+/// `ProviderRegistryBench`, registered under `pallet_provider_registry`
+/// in define_benchmarks! -- but the Benchmarks CI job's `--pallet` list
+/// names only pallet_scheduling and pallet_openinfra_lease, so the
+/// measurement needs that one-line list extension (a .github follow-up,
+/// out of this slice's authorized surface; named in the PR). Replace
+/// with the measured figures when that run lands.
+pub struct ProviderRegistryWeightInfo;
+
+impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
+    fn register_provider() -> Weight {
+        // Pre-existing flat stub, unchanged by issue #229 (see the
+        // struct comment).
+        Weight::from_parts(10_000, 0)
+    }
+
+    fn register_provider_for() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+
+    fn set_status() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+
+    fn bond_stake() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+
+    fn request_unbond() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+
+    fn withdraw_unbonded() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+
+    fn set_encryption_key() -> Weight {
+        // DERIVED -- see the struct comment for the provenance and the
+        // replacement path.
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(8_000_000, 0)
+            .saturating_add(db.reads(2))
+            .saturating_add(db.writes(2))
+    }
+}
+
 impl pallet_provider_registry::Config for Runtime {
     type RegistrationOrigin = frame_system::EnsureRoot<Self::AccountId>;
     type StatusOrigin = frame_system::EnsureRoot<Self::AccountId>;
@@ -586,7 +693,11 @@ impl pallet_provider_registry::Config for Runtime {
     type SlashInspector = ProviderSlashInspectorBridge;
     type MinStake = MinProviderStake;
     type UnbondingPeriod = ProviderUnbondingPeriod;
-    type WeightInfo = ();
+    // Issue #229 slice 1: the NEW set_encryption_key extrinsic carries a
+    // derived weight (ProviderRegistryWeightInfo's doc names the
+    // provenance and the measured replacement path); the six pre-existing
+    // methods keep their former flat () values verbatim.
+    type WeightInfo = ProviderRegistryWeightInfo;
 }
 
 impl pallet_resource_market::Config for Runtime {
@@ -616,6 +727,21 @@ impl pallet_scheduling::EligibilitySource<interface::AccountId> for SchedulingEl
     fn is_active(provider: &interface::AccountId) -> bool {
         pallet_provider_registry::Providers::<Runtime>::get(provider)
             .is_some_and(|record| record.status == pallet_provider_registry::ProviderStatus::Active)
+    }
+}
+
+/// ADR-045 §3's v2 eligibility fact (issue #229 slice 1): whether the
+/// provider published a hybrid encryption key through
+/// pallet-provider-registry's set_encryption_key. Read straight from the
+/// registry's EncryptionKeys map -- the same narrow-bridge direction
+/// every other scheduling seam uses. Absence = not eligible for v2;
+/// pallet-scheduling consults this ONLY for SPEC_VERSION_V2 requests.
+pub struct SchedulingEncryptionKeyBridge;
+impl pallet_scheduling::EncryptionKeySource<interface::AccountId>
+    for SchedulingEncryptionKeyBridge
+{
+    fn has_encryption_key(provider: &interface::AccountId) -> bool {
+        pallet_provider_registry::EncryptionKeys::<Runtime>::contains_key(provider)
     }
 }
 
@@ -771,6 +897,14 @@ impl pallet_openinfra_lease::OnLeaseTerminal<interface::AccountId, BlockNumberFo
 /// the ADR's: **reads = 9 + (4 x n)** -- exactly the four-reads-per-candidate
 /// scan `score_candidate` performs -- over a fixed base of 7 writes.
 ///
+/// Issue #229 slice 1 (ADR-045 §3) moved the wired formula to
+/// **reads = 9 + (5 x n)**: the v2 branch of the scan adds one read per
+/// candidate (the EncryptionKeySource lookup), the benchmark suite now
+/// measures that heavier path, and ONE weight covers both versions
+/// (v1 carries the upper bound -- the conservative direction). The
+/// ref_time constants above are still the v1-path fit; the re-fit from
+/// the first Benchmarks CI run including this change is named in the PR.
+///
 /// The fit's validity range is [1, MaxSchedulableProviders] (= the suite's
 /// `MAX_CANDIDATES` = 1024): the weight is evaluated at the runtime's bound
 /// below; if the bound ever grows, re-run the suite with the higher ceiling
@@ -789,11 +923,28 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
         // Measured (CI run 48224883320, min-squares fit over the
         // Linear<1, 1024> sweep): ref_time 60_995_000 + 18_353_448 x n ps,
         // reads 9 + 4 x n, writes 7 + 0 x n, proof_size 351 + 385 x n.
+        //
+        // Issue #229 slice 1 (ADR-045 §3): the v2 branch of the scan adds
+        // ONE read per candidate -- the EncryptionKeySource lookup
+        // (pallet-provider-registry's EncryptionKeys map) that excludes
+        // key-less providers from tenant-signed requests. The DbWeight
+        // reads term is raised 9 + 4n -> 9 + 5n to price it at the
+        // production RocksDB rate (the canonical generated-weights form
+        // prices reads through DbWeight); ONE weight covers both versions
+        // (FRAME charges one weight per call), so v1 carries the upper
+        // bound -- the conservative direction, the same convention
+        // LeaseWeightInfo::update_lease_state's terminal arm already
+        // sets. The measured ref_time constants above were fitted on the
+        // v1 (4-reads) path: the benchmark suite now measures the v2 (5-
+        // reads) path, and the constants get re-fitted from the first
+        // Benchmarks CI run that includes this change (named in the PR);
+        // until then the DbWeight term is the honest carrier of the extra
+        // read's production price.
         let n = u64::from(MaxSchedulableProviders::get());
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         Weight::from_parts(60_995_000, 351)
             .saturating_add(Weight::from_parts(18_353_448, 385).saturating_mul(n))
-            .saturating_add(db.reads(9u64.saturating_add(4u64.saturating_mul(n))))
+            .saturating_add(db.reads(9u64.saturating_add(5u64.saturating_mul(n))))
             .saturating_add(db.writes(7))
     }
 
@@ -863,10 +1014,34 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
             .saturating_add(db.reads(8))
             .saturating_add(db.writes(5))
     }
+
+    fn request_completion() -> Weight {
+        // DERIVED (pre-#253 interim pattern, #250's shape), issue #229
+        // slice 1: ADR-045 §5's consumer-signed stop runs the SAME
+        // terminal arm as update_lease_state's Active -> Completed
+        // transition -- the identical #252 hook (scheduled_reservation
+        // read, Committed read+write, TerminalLeaseBlocks read+write)
+        // plus the lease record's own read+write -- so the measured
+        // sibling's terminal-path figures (CI run 48224883320: ref_time
+        // 35_087_000 ps, reads 8, writes 5, proof_size 618) are the
+        // honest anchor until the suite's own measurement lands. The
+        // pallet-scheduling-benchmarks lease suite measures it directly
+        // (the Benchmarks CI job runs pallet_openinfra_lease with
+        // --extrinsic='*'); replace these with that run's numbers when
+        // it lands (named in the PR). The consumer check adds no storage
+        // read (the consumer rides in the same Leases record).
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(35_087_000, 618)
+            .saturating_add(db.reads(8))
+            .saturating_add(db.writes(5))
+    }
 }
 
 impl pallet_scheduling::Config for Runtime {
     type Eligibility = SchedulingEligibilityBridge;
+    // ADR-045 §3's v2 eligibility fact (issue #229 slice 1): the v2
+    // branch of schedule_workload's candidate scan requires it.
+    type EncryptionKey = SchedulingEncryptionKeyBridge;
     type CandidateSource = SchedulingCandidateBridge;
     type CapacityLedger = SchedulingCapacityBridge;
     type Reputation = SchedulingReputationBridge;
@@ -1306,6 +1481,13 @@ mod benches {
     polkadot_sdk::frame_benchmarking::define_benchmarks!(
         [pallet_scheduling, SchedulingBench::<Runtime>]
         [pallet_openinfra_lease, LeaseBench::<Runtime>]
+        // Issue #229 slice 1 (ADR-045 §3): set_encryption_key's suite.
+        // The Benchmarks CI job's --pallet list names only the two
+        // suites above, so this one is measured by running the CLI with
+        // --pallet=pallet_provider_registry until that one-line list
+        // extension lands (named follow-up in the PR; .github is out of
+        // this slice's authorized surface).
+        [pallet_provider_registry, ProviderRegistryBench::<Runtime>]
     );
 }
 
@@ -1396,7 +1578,7 @@ impl_runtime_apis! {
             Vec<frame_support::traits::StorageInfo>,
         ) {
             use frame_benchmarking::BenchmarkList;
-            use pallet_scheduling_benchmarks::{LeaseBench, SchedulingBench};
+            use pallet_scheduling_benchmarks::{LeaseBench, ProviderRegistryBench, SchedulingBench};
 
             let mut list = Vec::<BenchmarkList>::new();
             list_benchmarks!(list, extra);
@@ -1412,7 +1594,7 @@ impl_runtime_apis! {
             config: frame_benchmarking::BenchmarkConfig,
         ) -> Result<Vec<frame_benchmarking::BenchmarkBatch>, alloc::string::String> {
             use frame_benchmarking::BenchmarkBatch;
-            use pallet_scheduling_benchmarks::{LeaseBench, SchedulingBench};
+            use pallet_scheduling_benchmarks::{LeaseBench, ProviderRegistryBench, SchedulingBench};
             use sp_storage::TrackedStorageKey;
 
             // No pallet whitelists storage keys (see benchmark_metadata),
@@ -1566,7 +1748,8 @@ mod tests {
                         min_reputation_bps: 0,
                         requires_vm: false,
                     },
-                    0 // duration -> pallet-lease's ZeroDuration
+                    0, // duration -> pallet-lease's ZeroDuration
+                    pallet_scheduling::SPEC_VERSION_V1,
                 ),
                 pallet_openinfra_lease::Error::<Runtime>::ZeroDuration
             );
@@ -1593,7 +1776,8 @@ mod tests {
                     min_reputation_bps: 0,
                     requires_vm: false,
                 },
-                100
+                100,
+                pallet_scheduling::SPEC_VERSION_V1,
             ));
 
             // Decision, lease, and reservation committed together.
@@ -1640,7 +1824,8 @@ mod tests {
                     min_reputation_bps: 0,
                     requires_vm: false,
                 },
-                100
+                100,
+                pallet_scheduling::SPEC_VERSION_V1,
             ));
             assert_eq!(
                 pallet_scheduling::ScheduledWorkloads::<Runtime>::get(hash).map(|w| w.lease_id),
@@ -1675,7 +1860,8 @@ mod tests {
                         min_reputation_bps: 0,
                         requires_vm: false,
                     },
-                    100
+                    100,
+                    pallet_scheduling::SPEC_VERSION_V1,
                 ),
                 pallet_scheduling::Error::<Runtime>::WorkloadIdTaken
             );
@@ -1783,7 +1969,8 @@ mod tests {
                     min_reputation_bps: 0,
                     requires_vm: false,
                 },
-                100
+                100,
+                pallet_scheduling::SPEC_VERSION_V1,
             ));
             let lease_id2 = pallet_scheduling::ScheduledWorkloads::<Runtime>::get(hash2)
                 .map(|w| w.lease_id)
@@ -1925,7 +2112,8 @@ mod tests {
                         min_reputation_bps: 0,
                         requires_vm: false,
                     },
-                    100
+                    100,
+                    pallet_scheduling::SPEC_VERSION_V1,
                 ));
                 lease_ids[i] = pallet_scheduling::ScheduledWorkloads::<Runtime>::get([seed; 32])
                     .expect("the decision is recorded")
@@ -2089,6 +2277,492 @@ mod tests {
         });
     }
 
+    // --- ADR-045 (issue #229 slice 1): tenant on-chain identity -----------
+
+    /// The canonical signing payload of a signed extrinsic, the same
+    /// formula the Go bridge's `signCall` and agent-chain's
+    /// `extrinsic_signing_payload` implement (all three verified against
+    /// each other): `call ++ extra ++ spec_version(u32 LE) ++
+    /// transaction_version(u32 LE) ++ genesis ++ genesis`, blake2_256-
+    /// hashed when longer than 256 bytes. The two genesis slots are the
+    /// implicits of CheckGenesis and CheckEra (an Immortal era's birth
+    /// block is 0, so both read `block_hash(0)`); `extra` is
+    /// `[Immortal era, compact(nonce), compact(tip)]` -- the other eight
+    /// TxExtension elements encode to zero bytes.
+    fn signing_payload_for(call: &RuntimeCall, genesis: &[u8; 32]) -> Vec<u8> {
+        let mut payload = call.encode();
+        payload.extend_from_slice(&[0u8, 0u8, 0u8]); // era(Immortal), nonce 0, tip 0
+        payload.extend_from_slice(&VERSION.spec_version.to_le_bytes());
+        payload.extend_from_slice(&VERSION.transaction_version.to_le_bytes());
+        payload.extend_from_slice(genesis);
+        payload.extend_from_slice(genesis);
+        if payload.len() > 256 {
+            payload = sp_io::hashing::blake2_256(&payload).to_vec();
+        }
+        payload
+    }
+
+    /// Assemble the extrinsic wire format around an already-computed
+    /// signature: `compact(len) ++ [0x80 | 4, MultiAddress::Id(account),
+    /// MultiSignature variant, signature(64), extra, call]` -- the exact
+    /// layout agent-chain's `build_signed_extrinsic` pins (its golden
+    /// fixture verifies the bytes against the Go bridge's output).
+    fn assemble_extrinsic(
+        account: &[u8; 32],
+        sig_type: u8,
+        signature: &[u8; 64],
+        call: &RuntimeCall,
+    ) -> Vec<u8> {
+        let mut body = vec![0x80u8 | 4]; // signed, extrinsic format version 4
+        body.push(0x00); // MultiAddress::Id
+        body.extend_from_slice(account);
+        body.push(sig_type);
+        body.extend_from_slice(signature);
+        body.extend_from_slice(&[0u8, 0u8, 0u8]); // era(Immortal), nonce 0, tip 0
+        body.extend_from_slice(&call.encode());
+        let mut extrinsic = codec::Compact(body.len() as u32).encode();
+        extrinsic.extend_from_slice(&body);
+        extrinsic
+    }
+
+    /// Build a tenant's `schedule_workload` call -- the shape a tenant
+    /// client (or the future wallet relay) signs.
+    fn tenant_schedule_call(hash: [u8; 32], spec_version: u8) -> RuntimeCall {
+        RuntimeCall::Scheduling(pallet_scheduling::Call::schedule_workload {
+            workload_id_hash: hash,
+            profile: pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+            requirements: pallet_scheduling::BoundedRequirements {
+                cpu_millicores: 1_000,
+                ram_mb: 100,
+                storage_gb: 10,
+            },
+            constraints: pallet_scheduling::BoundedConstraints {
+                required_zone: frame_support::BoundedVec::default(),
+                min_reputation_bps: 0,
+                requires_vm: false,
+            },
+            duration: 100,
+            spec_version,
+        })
+    }
+
+    /// The full provider stack the v2 tests need: registered, bonded,
+    /// Active, offer announced, scheduling flag on. `with_key` publishes
+    /// the provider's encryption key (ADR-045 §3) -- the v2 eligibility
+    /// fact.
+    fn setup_provider(with_key: bool) -> interface::AccountId {
+        use frame_support::assert_ok;
+        let provider = interface::AccountId::from([3_u8; 32]);
+        assert_ok!(
+            pallet_provider_registry::Pallet::<Runtime>::register_provider(
+                RuntimeOrigin::signed(provider.clone()),
+                [3_u8; 32]
+            )
+        );
+        assert_ok!(pallet_provider_registry::Pallet::<Runtime>::bond_stake(
+            RuntimeOrigin::signed(provider.clone()),
+            1_000
+        ));
+        assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
+            RuntimeOrigin::root(),
+            provider.clone(),
+            pallet_provider_registry::ProviderStatus::Verified
+        ));
+        assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
+            RuntimeOrigin::root(),
+            provider.clone(),
+            pallet_provider_registry::ProviderStatus::Active
+        ));
+        assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
+            RuntimeOrigin::signed(provider.clone()),
+            4_000,
+            4_096,
+            512,
+            frame_support::BoundedVec::try_from(vec![1_u8]).unwrap()
+        ));
+        if with_key {
+            assert_ok!(
+                pallet_provider_registry::Pallet::<Runtime>::set_encryption_key(
+                    RuntimeOrigin::signed(provider.clone()),
+                    alloc::boxed::Box::new([0x07_u8; pallet_provider_registry::ENCRYPTION_KEY_LEN])
+                )
+            );
+        }
+        provider
+    }
+
+    /// ADR-045's Tests required #1, end to end through the runtime's own
+    /// extrinsic machinery: a tenant wallet (Ed25519 AND Sr25519 -- the
+    /// two schemes ADR-014's wallet login accepts and ADR-045 §1 names)
+    /// signs `schedule_workload` itself, and the runtime records the
+    /// wallet-derived account as the lease's `consumer`. No mock in the
+    /// path: the signature is verified by the runtime's MultiSignature
+    /// layer inside `Executive::apply_extrinsic`, and the account is the
+    /// raw public key exactly as the chain derives it. The v2 commitment
+    /// rides along: both submissions are tenant-signed (v2) workloads,
+    /// so the provider's encryption key (published below) is what makes
+    /// them schedulable at all.
+    #[test]
+    fn a_tenant_wallet_signed_schedule_workload_becomes_the_lease_consumer() {
+        use codec::Decode;
+        use frame_support::assert_ok;
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        use sp_core::crypto::Pair as _;
+
+        // The two tenant wallets, derived BEFORE the genesis storage: the
+        // SDK's consumer model makes CheckNonce refuse an account with no
+        // provider refcount ("nonce storage not paid for",
+        // InvalidTransaction::Payment), and pallet-balances' genesis is
+        // what creates that refcount (inc_providers per funded account) --
+        // so every signing account is funded in the genesis below, exactly
+        // as the real chain funds the accounts that sign extrinsics.
+        let ed_pair = sp_core::ed25519::Pair::from_seed(&[0xE1_u8; 32]);
+        let ed_public: [u8; 32] = ed_pair.public().into();
+        let ed_account = interface::AccountId::from(ed_public);
+        let sr_pair = sp_core::sr25519::Pair::from_seed(&[0x51_u8; 32]);
+        let sr_public: [u8; 32] = sr_pair.public().into();
+        let sr_account = interface::AccountId::from(sr_public);
+
+        // The genesis implicit both CheckGenesis and CheckEra read:
+        // block_hash(0). Planted in storage (a fresh TestExternalities
+        // has no block 0 recorded) and signed over.
+        let genesis: [u8; 32] = [0xAA; 32];
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let provider_account = interface::AccountId::from([3_u8; 32]);
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![
+                (provider_account, 1_000_000),
+                (ed_account.clone(), 1_000_000),
+                (sr_account.clone(), 1_000_000),
+            ],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            // The genesis implicit, typed explicitly: `insert`'s value
+            // parameter is generic over `EncodeLike<Value>`, so a bare
+            // `genesis.into()` has no inferable target (E0283).
+            let genesis_hash: <Runtime as frame_system::Config>::Hash = genesis.into();
+            frame_system::BlockHash::<Runtime>::insert(0, genesis_hash);
+
+            let provider = setup_provider(true);
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
+                    RuntimeOrigin::root(),
+                    true
+                )
+            );
+
+            // --- The Ed25519 tenant -------------------------------------
+            let ed_call = tenant_schedule_call([0xC1_u8; 32], pallet_scheduling::SPEC_VERSION_V2);
+            let ed_payload = signing_payload_for(&ed_call, &genesis);
+            let ed_sig: [u8; 64] = ed_pair.sign(&ed_payload).into();
+            let ed_bytes = assemble_extrinsic(&ed_public, 0x00, &ed_sig, &ed_call);
+            let ed_xt =
+                <Block as frame::traits::Block>::Extrinsic::decode(&mut ed_bytes.as_slice())
+                    .expect("the assembled extrinsic decodes");
+            assert_ok!(RuntimeExecutive::apply_extrinsic(ed_xt));
+
+            // --- The Sr25519 tenant -------------------------------------
+            let sr_call = tenant_schedule_call([0xC2_u8; 32], pallet_scheduling::SPEC_VERSION_V2);
+            let sr_payload = signing_payload_for(&sr_call, &genesis);
+            let sr_sig: [u8; 64] = sr_pair.sign(&sr_payload).into();
+            let sr_bytes = assemble_extrinsic(&sr_public, 0x01, &sr_sig, &sr_call);
+            let sr_xt =
+                <Block as frame::traits::Block>::Extrinsic::decode(&mut sr_bytes.as_slice())
+                    .expect("the assembled extrinsic decodes");
+            assert_ok!(RuntimeExecutive::apply_extrinsic(sr_xt));
+
+            // --- The identity fact: each wallet IS its lease's consumer --
+            let ed_lease_id = pallet_scheduling::ScheduledWorkloads::<Runtime>::get([0xC1_u8; 32])
+                .expect("the Ed25519 tenant's decision committed")
+                .lease_id;
+            let ed_lease = pallet_openinfra_lease::Leases::<Runtime>::get(ed_lease_id)
+                .expect("the lease exists");
+            assert_eq!(ed_lease.consumer, ed_account);
+            assert_eq!(ed_lease.provider, provider);
+            assert_eq!(ed_lease.resource_hash, [0xC1_u8; 32]);
+
+            let sr_lease_id = pallet_scheduling::ScheduledWorkloads::<Runtime>::get([0xC2_u8; 32])
+                .expect("the Sr25519 tenant's decision committed")
+                .lease_id;
+            let sr_lease = pallet_openinfra_lease::Leases::<Runtime>::get(sr_lease_id)
+                .expect("the lease exists");
+            assert_eq!(sr_lease.consumer, sr_account);
+            assert_eq!(sr_lease.resource_hash, [0xC2_u8; 32]);
+
+            // A tampered signature is refused by the runtime's own
+            // verification (BadProof): flip one bit of the Ed25519
+            // signature and re-apply.
+            let mut bad_sig = ed_sig;
+            bad_sig[0] ^= 0x01;
+            let bad_bytes = assemble_extrinsic(&ed_public, 0x00, &bad_sig, &ed_call);
+            let bad_xt =
+                <Block as frame::traits::Block>::Extrinsic::decode(&mut bad_bytes.as_slice())
+                    .expect("the assembled extrinsic decodes");
+            let err = RuntimeExecutive::apply_extrinsic(bad_xt)
+                .expect_err("a tampered signature must be refused");
+            assert!(
+                format!("{err:?}").contains("BadProof"),
+                "the refusal must name the signature check, got {err:?}"
+            );
+        });
+    }
+
+    /// ADR-045 §3's eligibility on the REAL ledger: a provider without
+    /// an encryption key is not selected for a tenant-signed (v2)
+    /// workload (NoEligibleProvider, nothing committed), the same
+    /// provider IS selected once it publishes its key via the real
+    /// set_encryption_key extrinsic, and the custodial v1 path was
+    /// schedulable on it all along (the key-free v1 submission below).
+    #[test]
+    fn v2_scheduling_requires_the_provider_encryption_key_on_the_real_ledger() {
+        use frame_support::{assert_noop, assert_ok};
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let provider_account = interface::AccountId::from([3_u8; 32]);
+        let tenant = interface::AccountId::from([1_u8; 32]);
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![(provider_account, 1_000_000), (tenant.clone(), 1_000_000)],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            // Key-less provider: registered, bonded, Active, offer -- but
+            // no set_encryption_key.
+            let provider = setup_provider(false);
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
+                    RuntimeOrigin::root(),
+                    true
+                )
+            );
+
+            // The v2 refusal: NoEligibleProvider, nothing committed.
+            assert_noop!(
+                pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                    RuntimeOrigin::signed(tenant.clone()),
+                    [0xD1_u8; 32],
+                    pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                    pallet_scheduling::BoundedRequirements {
+                        cpu_millicores: 1_000,
+                        ram_mb: 100,
+                        storage_gb: 10,
+                    },
+                    pallet_scheduling::BoundedConstraints {
+                        required_zone: frame_support::BoundedVec::default(),
+                        min_reputation_bps: 0,
+                        requires_vm: false,
+                    },
+                    100,
+                    pallet_scheduling::SPEC_VERSION_V2,
+                ),
+                pallet_scheduling::Error::<Runtime>::NoEligibleProvider
+            );
+            assert!(pallet_scheduling::ScheduledWorkloads::<Runtime>::get([0xD1_u8; 32]).is_none());
+            assert_eq!(
+                pallet_resource_market::Committed::<Runtime>::get(&provider),
+                pallet_resource_market::CapacityCommitment::default(),
+                "the refused v2 submission committed nothing"
+            );
+
+            // The custodial v1 path is unaffected: the same key-less
+            // provider serves a v1 submission.
+            assert_ok!(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                RuntimeOrigin::signed(tenant.clone()),
+                [0xD2_u8; 32],
+                pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                pallet_scheduling::BoundedRequirements {
+                    cpu_millicores: 1_000,
+                    ram_mb: 100,
+                    storage_gb: 10,
+                },
+                pallet_scheduling::BoundedConstraints {
+                    required_zone: frame_support::BoundedVec::default(),
+                    min_reputation_bps: 0,
+                    requires_vm: false,
+                },
+                100,
+                pallet_scheduling::SPEC_VERSION_V1,
+            ));
+
+            // The provider publishes its key (the real extrinsic), and a
+            // SECOND v2 workload is now schedulable on it.
+            assert_ok!(
+                pallet_provider_registry::Pallet::<Runtime>::set_encryption_key(
+                    RuntimeOrigin::signed(provider.clone()),
+                    alloc::boxed::Box::new([0x07_u8; pallet_provider_registry::ENCRYPTION_KEY_LEN])
+                )
+            );
+            assert_eq!(
+                pallet_provider_registry::EncryptionKeys::<Runtime>::get(&provider),
+                Some([0x07_u8; pallet_provider_registry::ENCRYPTION_KEY_LEN]),
+                "the published key is stored verbatim"
+            );
+            assert_ok!(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                RuntimeOrigin::signed(tenant),
+                [0xD3_u8; 32],
+                pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                pallet_scheduling::BoundedRequirements {
+                    cpu_millicores: 1_000,
+                    ram_mb: 100,
+                    storage_gb: 10,
+                },
+                pallet_scheduling::BoundedConstraints {
+                    required_zone: frame_support::BoundedVec::default(),
+                    min_reputation_bps: 0,
+                    requires_vm: false,
+                },
+                100,
+                pallet_scheduling::SPEC_VERSION_V2,
+            ));
+            let lease_id = pallet_scheduling::ScheduledWorkloads::<Runtime>::get([0xD3_u8; 32])
+                .expect("the v2 decision committed")
+                .lease_id;
+            assert_eq!(
+                pallet_scheduling::ScheduledLeases::<Runtime>::get(lease_id)
+                    .expect("the record exists")
+                    .provider,
+                provider
+            );
+        });
+    }
+
+    /// ADR-045 §5's stop on the REAL ledger: the tenant completes its own
+    /// Active lease -- the #252 hook releases the committed capacity and
+    /// records the terminal block through the REAL bridges -- and nobody
+    /// else can (NotTheConsumer, including the provider itself).
+    #[test]
+    fn the_tenant_stops_its_own_lease_on_the_real_ledger() {
+        use frame_support::{assert_noop, assert_ok};
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let provider_account = interface::AccountId::from([3_u8; 32]);
+        let tenant = interface::AccountId::from([1_u8; 32]);
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![(provider_account, 1_000_000), (tenant.clone(), 1_000_000)],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            let provider = setup_provider(false);
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
+                    RuntimeOrigin::root(),
+                    true
+                )
+            );
+
+            // The tenant's v1 submission (the stop authority is the
+            // consumer -- the v2/v1 choice does not touch it).
+            let hash = [0xE0_u8; 32];
+            assert_ok!(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                RuntimeOrigin::signed(tenant.clone()),
+                hash,
+                pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                pallet_scheduling::BoundedRequirements {
+                    cpu_millicores: 1_000,
+                    ram_mb: 100,
+                    storage_gb: 10,
+                },
+                pallet_scheduling::BoundedConstraints {
+                    required_zone: frame_support::BoundedVec::default(),
+                    min_reputation_bps: 0,
+                    requires_vm: false,
+                },
+                100,
+                pallet_scheduling::SPEC_VERSION_V1,
+            ));
+            let lease_id = pallet_scheduling::ScheduledWorkloads::<Runtime>::get(hash)
+                .unwrap()
+                .lease_id;
+            assert_eq!(
+                pallet_openinfra_lease::Leases::<Runtime>::get(lease_id)
+                    .unwrap()
+                    .consumer,
+                tenant,
+                "the signer IS the consumer (ADR-045 §1)"
+            );
+
+            // Active (the root-gated custodial lever -- the state a
+            // running workload is in).
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_id,
+                    pallet_openinfra_lease::LeaseState::Active
+                )
+            );
+            assert_eq!(
+                pallet_resource_market::Committed::<Runtime>::get(&provider),
+                pallet_resource_market::CapacityCommitment {
+                    cpu: 1_000,
+                    ram: 100,
+                    storage: 10
+                },
+                "the capacity is committed while the lease runs"
+            );
+
+            // The provider cannot stop it; neither can a stranger.
+            assert_noop!(
+                pallet_openinfra_lease::Pallet::<Runtime>::request_completion(
+                    RuntimeOrigin::signed(provider.clone()),
+                    lease_id
+                ),
+                pallet_openinfra_lease::Error::<Runtime>::NotTheConsumer
+            );
+            assert_noop!(
+                pallet_openinfra_lease::Pallet::<Runtime>::request_completion(
+                    RuntimeOrigin::signed(interface::AccountId::from([9_u8; 32])),
+                    lease_id
+                ),
+                pallet_openinfra_lease::Error::<Runtime>::NotTheConsumer
+            );
+
+            // The tenant stops its own workload: Completed, capacity
+            // released, terminal block recorded -- the #252 hook through
+            // the REAL bridges, the same effects the root path has.
+            System::set_block_number(42);
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::request_completion(
+                    RuntimeOrigin::signed(tenant),
+                    lease_id
+                )
+            );
+            assert_eq!(
+                pallet_openinfra_lease::Leases::<Runtime>::get(lease_id)
+                    .unwrap()
+                    .state,
+                pallet_openinfra_lease::LeaseState::Completed
+            );
+            assert_eq!(
+                pallet_resource_market::Committed::<Runtime>::get(&provider),
+                pallet_resource_market::CapacityCommitment::default(),
+                "the hook released the committed capacity"
+            );
+            assert_eq!(
+                pallet_scheduling::TerminalLeaseBlocks::<Runtime>::get(lease_id),
+                Some(42),
+                "the hook recorded the terminal block (ADR-047 §4)"
+            );
+        });
+    }
+
     /// ADR-038 §3's weight is MEASURED (issue #253), not derived: the
     /// constants come from the frame_benchmarking suite's CI run (the
     /// `Blockchain / Benchmarks` job, run 48224883320, 2026-12-09 -- the
@@ -2106,11 +2780,17 @@ mod tests {
         use pallet_scheduling::WeightInfo;
         // The measured constants (CI run 48224883320, min-squares fit for
         // schedule_workload over the Linear<1, 1024> sweep; the O(1)
-        // extrinsics are medians of samples -- no components):
+        // extrinsics are medians of samples -- no components).
+        // PER_CAND_READS is 5, not the fit run's 4: issue #229 slice 1
+        // (ADR-045 §3) added the v2 encryption-key read per candidate and
+        // the suite now measures the v2 path -- the DbWeight term prices
+        // it at the production rate; the ref_time constants are re-fit
+        // from the first Benchmarks run including the change (named in
+        // the PR). See SchedulingWeightInfo's doc.
         const BASE_REF: u64 = 60_995_000;
         const PER_CAND_REF: u64 = 18_353_448;
         const BASE_READS: u64 = 9;
-        const PER_CAND_READS: u64 = 4;
+        const PER_CAND_READS: u64 = 5;
         const BASE_WRITES: u64 = 7;
         const BASE_PROOF: u64 = 351;
         const PER_CAND_PROOF: u64 = 385;

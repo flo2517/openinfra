@@ -34,6 +34,8 @@
 //! request time) because a breach can be detected after unbonding has
 //! already begun.
 
+extern crate alloc;
+
 pub use pallet::*;
 
 use frame_support::{
@@ -42,6 +44,22 @@ use frame_support::{
     weights::Weight,
 };
 use frame_system::pallet_prelude::*;
+
+/// ADR-045 §3's provider encryption key length, with ADR-050 §2's
+/// stage-0 hybrid KEM ("never X25519-only"): 1216 bytes = the X-Wing
+/// public key layout of draft-connolly-cfrg-xwing-kem §5.1 --
+/// ML-KEM-768 encapsulation key (1184 bytes, FIPS 203) followed by the
+/// X25519 public key (32 bytes). This is the exact format
+/// `control-plane/internal/hybridkem` documents as "the format a
+/// provider publishes on-chain through pallet-provider-registry's
+/// set_encryption_key (issue #229)": the tenant's client reads it from
+/// the chain and HPKE-seals the spec envelope to it.
+///
+/// The runtime treats the key as OPAQUE: the fixed-size array makes the
+/// length a type fact, the extrinsic adds the non-zero guard, and
+/// nothing parses an ML-KEM or X25519 key on-chain (ADR-045 §3). ADR-048
+/// compliance is structural: X25519 + ML-KEM-768 only, no NIST curve.
+pub const ENCRYPTION_KEY_LEN: usize = 1216;
 // ADR-038 §3: the mirror-maintenance seam this pallet notifies on every
 // ProviderStatus change that can toggle Active. pallet-scheduling defines
 // the trait and holds no dependency back on this pallet, so the direction
@@ -122,6 +140,13 @@ pub trait WeightInfo {
     fn bond_stake() -> Weight;
     fn request_unbond() -> Weight;
     fn withdraw_unbonded() -> Weight;
+    /// ADR-045 §3's `set_encryption_key` (issue #229 slice 1): a new
+    /// permissionless extrinsic, so per the #253/ADR-038 §3 discipline
+    /// it carries its own weight method -- the `()` default below is the
+    /// pre-#253 flat stub shape; the runtime wires a derived weight and
+    /// the `pallet-scheduling-benchmarks` crate carries the benchmark
+    /// suite (`ProviderRegistryBench`) that measures it.
+    fn set_encryption_key() -> Weight;
 }
 
 impl WeightInfo for () {
@@ -146,6 +171,10 @@ impl WeightInfo for () {
     }
 
     fn withdraw_unbonded() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+
+    fn set_encryption_key() -> Weight {
         Weight::from_parts(10_000, 0)
     }
 }
@@ -260,6 +289,25 @@ pub mod pallet {
     pub type ProviderByKey<T: Config> =
         StorageMap<_, Blake2_128Concat, [u8; 32], T::AccountId, OptionQuery>;
 
+    /// ADR-045 §3's provider encryption keys (ADR-050 §2's hybrid KEM):
+    /// AccountId -> the [`ENCRYPTION_KEY_LEN`]-byte X-Wing public key
+    /// published through [`Pallet::set_encryption_key`]. Absence IS the
+    /// "no key" state -- and a provider without a key is not eligible
+    /// for tenant-signed (v2) workloads (pallet-scheduling reads this
+    /// fact through its `EncryptionKeySource` seam).
+    ///
+    /// A SEPARATE map, not a field of [`Provider`], on purpose: adding a
+    /// field to the stored struct would change every existing record's
+    /// SCALE shape -- a migration an additive change must not carry
+    /// (the `ProviderBonds` map below is the same precedent: bonds are
+    /// their own map, not a Provider field) -- while a separate map
+    /// leaves pre-existing providers key-less, which is exactly
+    /// ADR-045 §3's semantics. Insertion overwrites: rotation.
+    #[pallet::storage]
+    #[pallet::getter(fn encryption_key)]
+    pub type EncryptionKeys<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, [u8; ENCRYPTION_KEY_LEN], OptionQuery>;
+
     /// Provider stake bonds (ADR-036 §1). A present entry means the
     /// provider's stake is currently reserved -- in `Active` status it
     /// backs the provider's `Active` status directly; in `Exiting` it
@@ -301,6 +349,14 @@ pub mod pallet {
             provider: T::AccountId,
             amount: BalanceOf<T>,
         },
+        /// ADR-045 §3: the provider published (or rotated) its hybrid
+        /// encryption key. The key itself is public by design and stays
+        /// readable in [`EncryptionKeys`]; the event names WHO rotated,
+        /// which is the fact ADR-045 §6's erasure story turns on (the
+        /// provider destroys the old private key after rotating).
+        EncryptionKeySet {
+            provider: T::AccountId,
+        },
     }
 
     #[pallet::error]
@@ -334,6 +390,12 @@ pub mod pallet {
         /// The caller is currently a registered Network Validator (see
         /// [`super::ValidatorRegistrationInspector`]).
         CallerIsRegisteredValidator,
+        /// ADR-045 §3: `set_encryption_key` was called with the all-zero
+        /// key. The fixed-size array already enforces the 1216-byte
+        /// length; the zero key is the one byte pattern that is never a
+        /// valid X-Wing public key, rejected exactly as
+        /// `register_provider` rejects the all-zero identity key.
+        InvalidEncryptionKey,
     }
 
     #[pallet::call]
@@ -520,6 +582,68 @@ pub mod pallet {
                 provider: who,
                 amount: record.stake,
             });
+            Ok(())
+        }
+
+        /// ADR-045 §3's dedicated provider encryption key (with ADR-050
+        /// §2's stage-0 hybrid KEM): the provider publishes its hybrid
+        /// X-Wing public key ([`ENCRYPTION_KEY_LEN`] bytes -- ML-KEM-768
+        /// encapsulation key followed by X25519, the
+        /// `control-plane/internal/hybridkem` published format) next to
+        /// its Ed25519 identity key. The two rotate INDEPENDENTLY: this
+        /// call overwrites the stored key, and a provider that rotates
+        /// and destroys the old private key makes every envelope still
+        /// encrypted to the old key unreadable -- ADR-012 §4 / ADR-045
+        /// §6's erasure mechanism.
+        ///
+        /// Validation is length + non-zero, nothing more: the key is
+        /// OPAQUE on-chain (the runtime never parses an ML-KEM or X25519
+        /// key -- ADR-045 §3 stores it for the tenant's client to read),
+        /// and the fixed-size array makes the length a type fact. NO
+        /// uniqueness check across providers (judgment call, named in
+        /// the PR): two providers publishing the same key is the
+        /// operator's own choice -- the key is public by design, the
+        /// HPKE `info` binds every envelope to its lease and chain
+        /// (ADR-045 §3), and enforcing uniqueness would need a reverse
+        /// index plus deletion-on-rotation, none of which eligibility
+        /// or erasure needs.
+        ///
+        /// A provider WITHOUT a stored key is not eligible for
+        /// tenant-signed (v2) workloads (ADR-045 §3): pallet-scheduling
+        /// reads this fact through its `EncryptionKeySource` seam when a
+        /// v2 request scans candidates. The custodial v1 path is
+        /// unaffected. Lifecycle status is deliberately NOT gated here:
+        /// a registered provider may publish or rotate its key at any
+        /// point (erasure must work while suspended, and a first key is
+        /// typically published before activation).
+        ///
+        /// The key rides in a `Box` so the generated `Call` enum keeps
+        /// its inline size small (clippy's `large_enum_variant`: the
+        /// other variants are tens of bytes, this one would be 1216).
+        /// The SCALE wire format is IDENTICAL to an inline array --
+        /// `Box<T>` encodes as `T` -- so the encoders that will submit
+        /// this call (the provider's own client, slice 2's tooling) see
+        /// no difference.
+        #[pallet::call_index(6)]
+        #[pallet::weight(T::WeightInfo::set_encryption_key())]
+        pub fn set_encryption_key(
+            origin: OriginFor<T>,
+            encryption_key: alloc::boxed::Box<[u8; ENCRYPTION_KEY_LEN]>,
+        ) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            ensure!(
+                Providers::<T>::contains_key(&who),
+                Error::<T>::ProviderNotFound
+            );
+            ensure!(
+                *encryption_key != [0u8; ENCRYPTION_KEY_LEN],
+                Error::<T>::InvalidEncryptionKey
+            );
+            // Insert, not try_mutate: overwriting IS the rotation
+            // (ADR-045 §6), and the non-zero guard above is the only
+            // write gate.
+            EncryptionKeys::<T>::insert(&who, *encryption_key);
+            Self::deposit_event(Event::EncryptionKeySet { provider: who });
             Ok(())
         }
     }
