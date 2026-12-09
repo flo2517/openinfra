@@ -73,6 +73,28 @@ async fn handle_doctor() -> Result<()> {
 
 async fn handle_start(dev: bool) -> Result<()> {
     let config = load_config()?;
+    // Issue #228 Phase A slice 1 (ADR-044 §8, design §7.2): build the chain
+    // verifier from config at startup. `chain_mode = off` (the default, and
+    // the only mode this slice ships behaviourally) builds nothing and changes
+    // nothing; `verify` constructs and config-validates the verifier (chain
+    // spec parsed + ADR-048 §3 boot-node filtered, or the operator endpoint
+    // fenced) but the deploy path does NOT consult it until slice 2 -- the
+    // warning below says so loudly rather than letting a `verify` config pass
+    // silently unverified; `pull` is refused explicitly (Phase B, never
+    // silently treated as `verify`). The verifier is deliberately dropped
+    // after construction: slice 1's guarantee is config validation plus zero
+    // behaviour change, and a live smoldot client nobody reads would be
+    // weight without purpose.
+    let chain_verifier = agent_chain::build_verifier(&config.chain).await?;
+    if let Some(verifier) = &chain_verifier {
+        warn!(
+            source = verifier.source_name(),
+            "chain_mode=verify: chain verifier constructed and config-validated, but \
+             deploy-path enforcement lands in Phase A slice 2 -- deploys are NOT \
+             chain-verified in this release"
+        );
+    }
+    drop(chain_verifier);
     let identity_manager = Arc::new(Ed25519IdentityManager::new(
         config.security.key_path.clone(),
     )?);
