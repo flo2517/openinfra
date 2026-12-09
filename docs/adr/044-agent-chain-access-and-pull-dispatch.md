@@ -24,6 +24,13 @@ The obligations, stated so that implementations don't rediscover them:
 - Modifying smoldot itself, or adding another GPL dependency anywhere, needs a new owner decision.
   This acceptance does not extend to them.
 
+**Amendment 1 (Accepted, 2026-12-09).** A fresh chain can never activate a provider: ADR-036 §1
+gates `Verified → Active` on a self-service bond, and nothing in the system ever placed one (found
+while diagnosing the dev-stack join timeout, PR #303). Amendment 1 below closes the gap by adding
+`bond_stake` to the Agent's write set and naming a dev-only funding step. The repository owner chose
+this direction explicitly, in-session on 2026-12-09, from the options "Agent-signed bond plus a dev
+funding script", "dev script only" and "no bond in dev": *« Agent + script dev »*.
+
 This is the ADR that ADR-043 §5 names as the Stage 1 gate **"Agent chain access and pull
 dispatch"**, split out of ADR-012 §6's ADR-020 reservation. It lifts `AGENTS.md`'s "direct
 Agent-to-chain access" prohibition, and only for the scope defined below.
@@ -247,6 +254,86 @@ The Agent gains a `chain_mode` setting: `off` (today's behaviour), `verify` (Pha
 - **Rollback** is a configuration change back to the previous mode; no runtime authority is
   re-granted. The root-gated `confirm_deployed` is removed only after one full release in which no
   Agent in `verify` or `pull` relied on it.
+
+## Amendment 1 — the Agent places its own bond (Accepted, 2026-12-09)
+
+### The gap
+
+ADR-036 §1 makes the provider bond self-service: `bond_stake` is `ensure_signed`, the bridge must
+never front collateral, and `set_status(Active)` is refused (`InsufficientBondForActive`) until
+`ProviderBonds[provider].stake >= MinProviderStake`. No production code path calls `bond_stake`. The
+Control Plane can register and verify a provider, but never activate it, and on a fresh chain every
+provider stays `Verified` forever. PR #303 makes this failure fast and explicit
+(`FailedPrecondition`, typed `ErrActivationBondRequired`); this amendment decides who places the
+bond.
+
+### The rule
+
+**1. The Agent's write set (§2) gains one call:**
+
+| Call | Phase | Replaces |
+|---|---|---|
+| `pallet-provider-registry::bond_stake(amount)`, signed with the provider key | any `chain_mode` that can submit (see 3) | nothing: no path placed the bond before |
+
+Only `bond_stake` is added. `unbond` and `withdraw_unbonded` stay **out** of the Agent's automatic
+write set: releasing collateral is an operator decision, never a daemon reflex.
+
+**2. When and how much.** The Agent bonds only when all of these hold, read from finalized state:
+- its own account is registered (`Providers[self]` exists; `bond_stake` refuses otherwise);
+- it has no bond, or its bond is below `MinProviderStake`;
+- its free balance covers the bond amount plus the fee float ADR-046 §2 requires.
+
+The amount is the operator-configured `chain.bond_amount`, which defaults to `MinProviderStake` and
+must be at least that. The Agent never bonds more than configured and never tops up on its own
+beyond reaching `MinProviderStake`. If the balance is short, the Agent reports a **degraded state**
+naming the missing amount, retries on a bounded cadence, and never fails silently (ADR-046 §2's
+operational-float rule applied to the bond).
+
+**3. Two entry points, one submitter.**
+- In `verify` and `pull` modes the Agent bonds automatically, through the same `agent-chain`
+  submitter that signs its confirmations (light client, finalized nonce, mortal era).
+- In any mode, including `off`, the operator can run a one-shot `agent-cli bond [--amount N]`
+  that uses the same submitter. That keeps `off` mode's promise (no chain access by the daemon)
+  while still letting its operator bond.
+
+**4. The join flow.** The Control Plane registers and verifies (sudo, unchanged); the Agent bonds;
+the Control Plane activates once it reads the finalized bond. On `FailedPrecondition` with the bond
+reason, the Agent bonds (or reports degraded), then retries the join on a bounded backoff. The
+Reconciler's activation retry (PR #303) completes it without a new join.
+
+**5. Funding: production and dev differ, and the difference is explicit.**
+- **Production.** The operator funds the provider account with OINF it obtained itself. How OINF is
+  obtained is tokenomics, out of scope here. No Control Plane code path ever transfers funds to a
+  provider: that would be fronting collateral, which ADR-036 §1 forbids.
+- **Dev and E2E only.** A script, `deployments/scripts/fund-dev-providers.sh`, in the style of
+  `bootstrap-network-validators.sh`, transfers `MinProviderStake` plus a fee float from the dev
+  genesis account to each dev provider account. It refuses to run against any chain whose chain
+  spec is not `openinfra-dev` or `openinfra-local`. This is not custody: the genesis account
+  transfers its own funds, and the provider still bonds with its own key, so ADR-036 §1's
+  self-service rule holds. The script lives in `deployments/`, never in a Control Plane binary.
+
+**6. Fees (ADR-046).** `bond_stake` is not a duty in ADR-046 §2's table, so it pays its fee like any
+signed call. The fee float in rule 2 covers it.
+
+### Threat model additions
+
+| Threat | Mitigation |
+|---|---|
+| Stolen Agent key bonds the whole balance | the Agent's bond amount is capped by `chain.bond_amount`; the key cannot unbond (rule 1), so funds stay reserved to the provider, not moved |
+| Stolen Agent key unbonds and drains | `unbond`/`withdraw_unbonded` are outside the Agent's write set; an attacker with the raw key can still sign them, which is ADR-041's key-split question, unchanged here |
+| Dev funding script run against a real network | refuses any chain spec other than `openinfra-dev` / `openinfra-local`; lives outside every binary |
+| Bridge quietly funds providers in production | forbidden by rule 5; a review rule, and the funding path exists only as a dev script |
+
+### Tests required (additions)
+
+1. A registered, unbonded, funded provider: the Agent submits exactly one `bond_stake(MinProviderStake)`, and the Control Plane then activates it.
+2. An already-bonded provider: no submission.
+3. An under-funded provider: no submission, a degraded state naming the missing amount, bounded retries.
+4. `chain.bond_amount` below `MinProviderStake`: a startup refusal.
+5. `agent-cli bond` in `off` mode bonds without starting the daemon's chain loop.
+6. The Agent never signs `unbond` or `withdraw_unbonded`.
+7. `fund-dev-providers.sh` refuses a chain spec other than `openinfra-dev` / `openinfra-local`.
+8. E2E: a fresh `make dev-up` stack plus the funding script reaches an `ACTIVE` provider with no manual step.
 
 ## Threat model
 
