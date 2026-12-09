@@ -57,6 +57,20 @@
 #                   optional -- but a spec carrying it is self-describing, and
 #                   it is the value smoldot verifies the synced chain against.
 #
+#                   WARNING (issue #274, investigated 2026-12-09): the
+#                   `--rpc-endpoint` form REPLACES genesis.raw, and a
+#                   stateRootHash-only spec is REFUSED by smoldot unless the
+#                   spec also carries a `lightSyncState` checkpoint -- which
+#                   no openinfra node can produce: smoldot's checkpoint format
+#                   is BABE-only in every smoldot version (0.17.2 through
+#                   6.0.0) and this chain is Aura + GRANDPA (see
+#                   provider-agent/crates/agent-chain/tests/
+#                   light_sync_state_checkpoint.rs for the executable pin).
+#                   For the Agent's light-client spec, keep the default RAW
+#                   genesis export (no --rpc-endpoint): smoldot warp-syncs
+#                   from the boot peers' GRANDPA proofs on its own, and a
+#                   long chain needs no node-exported checkpoint.
+#
 # Environment:
 #   OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE  the dev sudo public key (hex file);
 #                                       defaults to
@@ -207,6 +221,17 @@ spec = json.load(open(sys.argv[1]))
 print(f"  id:           {spec['id']}")
 print(f"  stateRootHash: {spec.get('genesis', {}).get('stateRootHash', '(none -- raw genesis only; smoldot computes the state root)')}")
 print(f"  boot nodes:   {len(spec.get('bootNodes', []))}")
+# Issue #274: a stateRootHash-only spec without a lightSyncState checkpoint
+# is refused by smoldot (ChainSpecNeitherGenesisStorageNorCheckpoint), and no
+# openinfra node can produce a checkpoint smoldot would accept (the format is
+# BABE-only; this chain is Aura + GRANDPA). Warn -- never silently ship a
+# spec the Agent's light client cannot use.
+genesis = spec.get('genesis', {})
+if genesis.get('stateRootHash') and not genesis.get('raw') and 'lightSyncState' not in spec:
+    print("  WARNING:       stateRootHash-only spec without a lightSyncState checkpoint:")
+    print("                 smoldot will REFUSE it (issue #274 -- no node-producible")
+    print("                 checkpoint exists for this Aura chain). Re-export WITHOUT")
+    print("                 --rpc-endpoint to keep the usable RAW genesis form.")
 PY
 echo
 echo "Point the Agent at it with (config.yaml):"

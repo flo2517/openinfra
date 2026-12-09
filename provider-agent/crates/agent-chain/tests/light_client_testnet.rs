@@ -22,7 +22,8 @@
 //! success.
 //!
 //! **Sync mode, stated precisely (corrected 2026-12-09 after running against
-//! a live testnet).** smoldot-light's `add_chain` accepts EITHER a
+//! a live testnet; node-side residual CLOSED by the #274 investigation the
+//! same day).** smoldot-light's `add_chain` accepts EITHER a
 //! `light_sync_state` checkpoint OR full `genesis.raw` storage (it computes
 //! the genesis state root from the storage itself --
 //! smoldot-0.19.4 src/chain_spec.rs `to_chain_information`). The openinfra
@@ -31,10 +32,22 @@
 //! format is BABE-centric while this chain is Aura + GRANDPA), so these
 //! tests run on the RAW genesis export: the client verifies the genesis
 //! state from the spec and syncs to the chain's current finalized head via
-//! the boot peers. What remains node-side (named follow-up, `blockchain/`
-//! work outside this slice's boundary): a node-generated checkpoint for
-//! WARP-SYNC-FROM-CHECKPOINT mode -- the fast start a long-running chain
-//! needs. The earlier "genesis alone is not enough" claim was wrong about
+//! the boot peers. The former "named follow-up" (a node-generated
+//! WARP-SYNC-FROM-CHECKPOINT artifact) was investigated under #274 and is
+//! both impossible and unnecessary: (a) impossible -- smoldot's
+//! `lightSyncState` format is BABE-only in EVERY smoldot version, 0.17.2
+//! through the current 6.0.0 (`to_chain_information` requires >= 2 BABE
+//! epochs and unconditionally builds Babe consensus chain information), so
+//! an Aura+GRANDPA node cannot produce a consumable one -- pinned
+//! executably in tests/light_sync_state_checkpoint.rs; (b) unnecessary --
+//! smoldot's fast start on a long chain is the NETWORK-level GRANDPA warp
+//! sync (src/sync/warp_sync.rs: Aura consensus explicitly supported,
+//! triggers when peers announce a head >= 32 blocks ahead, consumes the
+//! warp-sync proofs this node already serves -- service.rs:153,168), which
+//! needs no node-exported artifact. This test's RAW-genesis path therefore
+//! IS the complete fast-start story: on a chain with a > 32-block gap the
+//! client warp-syncs from the boot peers' proofs instead of replaying
+//! genesis. The earlier "genesis alone is not enough" claim was wrong about
 //! acceptance (it holds only for the `stateRootHash`-only variant, which is
 //! what the `--rpc-endpoint` export produced); corrected here and in the PR.
 //!
@@ -204,14 +217,17 @@ async fn light_client_warps_syncs_and_reads_finalized_state() {
     .expect("light client connects (sync continues in background)");
 
     // 1+2. Sync from the boot peers, proven by catching up with the chain's
-    // REAL finalized head. This spec carries genesis storage (the node-side
-    // checkpoint gap named in the module doc means the warp-sync-from-
-    // checkpoint mode is not yet exercisable): the client starts from the
-    // spec's genesis and must verify its way to the chain's current
-    // finalized head. The operator source (ADR-044 §1 source 2, over the
-    // testnet's loopback RPC) supplies the reference head and the genesis
-    // cross-check (design §2.1): its construction binds the genesis block
-    // hash from the chain itself.
+    // REAL finalized head. This spec carries genesis storage (the
+    // `lightSyncState` checkpoint format is BABE-only -- #274, see
+    // tests/light_sync_state_checkpoint.rs -- so the RAW export is the only
+    // spec form this chain can use): the client starts from the spec's
+    // genesis and must verify its way to the chain's current finalized head
+    // -- via smoldot's network-level GRANDPA warp sync once the peers'
+    // announced head is >= 32 blocks ahead (the fast path a long-running
+    // chain gets for free), via block-by-block sync on a fresh chain. The
+    // operator source (ADR-044 §1 source 2, over the testnet's loopback RPC)
+    // supplies the reference head and the genesis cross-check (design §2.1):
+    // its construction binds the genesis block hash from the chain itself.
     let mut reference_head: Option<u64> = None;
     if let Ok(rpc) = std::env::var(RPC_ENV) {
         let operator_settings = ChainSettings {

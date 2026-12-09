@@ -83,8 +83,11 @@ boot_node="/dns4/blockchain-node/tcp/30333/p2p/$peer_id"
 # 3. Export the spec from the running stack's own node image, so the spec's
 #    embedded runtime WASM matches the chain exactly. RAW genesis export (no
 #    --rpc-endpoint): smoldot computes the state root from genesis.raw itself
-#    -- the mode slice 1's live integration ran on; the checkpoint warp-sync
-#    mode is residual #274 (node-side gap).
+#    -- the mode slice 1's live integration ran on. The #274 checkpoint
+#    question is closed: smoldot's lightSyncState format is BABE-only (no
+#    node can produce one for this Aura chain) and unnecessary -- smoldot
+#    warp-syncs from the boot peers' GRANDPA proofs on its own (see
+#    provider-agent/crates/agent-chain/tests/light_sync_state_checkpoint.rs).
 node_image="$(docker inspect --format '{{.Config.Image}}' "$("${compose[@]}" ps -q blockchain-node)")"
 mkdir -p "$(dirname "$spec_out")"
 "$repo_root/deployments/scripts/export-agent-chain-spec.sh" \
