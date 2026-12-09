@@ -30,13 +30,14 @@
 // `schedule_workload`'s SCALE encoding here (pallet 19, call 0) carries the
 // ADR-045 §4 `delivery` argument -- up to two 128-byte locators. That
 // argument landed on chain with #296 (spec_version 13 / transaction_version
-// 6): `SupportedSpecVersion`/`SupportedTransactionVersion` pin exactly that
-// call vocabulary, and this client refuses any other chain BY NAME -- the
-// same exact-match posture the bridge and the Agent carry. The pins track
-// main at merge time: #295 (escrow quarantine, in flight toward 14/7 at the
-// time of writing) renumbers the pair again, so if it merges first the final
-// integration resyncs these constants to the pair main then carries -- the
-// same lockstep step #296's merge performed.
+// 6): `SupportedSpecVersion`/`SupportedTransactionVersion` pin the call
+// vocabulary, and this client refuses any other chain BY NAME -- the same
+// exact-match posture the bridge and the Agent carry. The pins track main at
+// merge time: THIS branch (#295) renumbers the runtime to 14/7 and resyncs
+// the pair here in the same change -- the fifth aligned location (runtime
+// lib.rs, blockchainbridge/registrar.go, the networkvalidator fake chain,
+// agent-chain's EXPECTED_*, and this one). drift_test.go is the drift
+// detector so the next bump cannot forget the tenant client.
 //
 // # What the tenant key is
 //
@@ -84,13 +85,14 @@ const (
 )
 
 // SupportedSpecVersion / SupportedTransactionVersion pin the call vocabulary
-// this client encodes against: #296's delivery runtime (main at the time of
-// writing). The pins track main at merge time -- #295 in flight toward
-// 14/7: if it merges first, resync to the pair main then carries (the
-// package doc's runtime pin names the step).
+// this client encodes against: #295's runtime (main at the time of writing,
+// after #295 merges). The pins track main at merge time -- see the package
+// doc's runtime pin and drift_test.go (the fifth aligned location; the drift
+// detector fails the build when the runtime renumbers and this pair does not
+// follow).
 const (
-	SupportedSpecVersion        = 13
-	SupportedTransactionVersion = 6
+	SupportedSpecVersion        = 14
+	SupportedTransactionVersion = 7
 )
 
 // Errors, all named refusals.

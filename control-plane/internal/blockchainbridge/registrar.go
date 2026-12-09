@@ -18,16 +18,23 @@ import (
 )
 
 const (
-	// supportedSpecVersion is 13, not 12, and supportedTransactionVersion
-	// is 6, not 5: issue #229 slice 2 (ADR-045 §4, the bounded mailbox
-	// delivery argument) re-encoded schedule_workload (a new `delivery`
-	// argument) and added the DeliveryLocators storage + the #252 hook's
-	// third effect -- full rationale in the "spec_version 12 -> 13"
-	// paragraph below. Before that: issue #229 slice 1 (ADR-045, tenant
-	// on-chain identity + workload-spec delivery) added two extrinsics and
-	// re-encoded one, renumbered at integration after #294 (#285) took 11
-	// -- full rationale in the "spec_version 11 -> 12" paragraph below.
-	// Before that: issue #285 -- #275 changed runtime code (DbWeight =
+	// supportedSpecVersion is 14, not 13, and supportedTransactionVersion
+	// is 7, not 6: issue #271 (escrow legacy quarantine replacing the
+	// panic-gate) moves pre-#248 escrow records into a quarantine map and
+	// adds one DisputeOrigin-gated release extrinsic -- renumbered per
+	// its own coordination clause ("whichever PR merges second renumbers
+	// to main+1") after #296 (#229 slice 2) took 13/6 -- full rationale in
+	// the "spec_version 13 -> 14" paragraph below. Before that: issue
+	// #229 slice 2 (ADR-045 §4, the bounded mailbox delivery argument)
+	// re-encoded schedule_workload (a new `delivery` argument) and added
+	// the DeliveryLocators storage + the #252 hook's third effect,
+	// renumbered at integration after #291 (#229 slice 1) took 12/5 --
+	// full rationale in the "spec_version 12 -> 13" paragraph below.
+	// Before that: issue #229 slice 1 (ADR-045, tenant on-chain identity +
+	// workload-spec delivery) added two extrinsics and re-encoded one,
+	// renumbered at integration after #294 (#285) took 11 -- full
+	// rationale in the "spec_version 11 -> 12" paragraph below. Before
+	// that: issue #285 -- #275 changed runtime code (DbWeight =
 	// RocksDbWeight + the measured WeightInfo) but landed under spec 10,
 	// leaving two runtime WASMs sharing one spec_version, which
 	// frame-system's can_set_code refuses to upgrade across -- full
@@ -261,8 +268,34 @@ const (
 	// issue #276's drift guard) are synced to 13/6 in this same PR --
 	// the drift test parses the runtime literal; a mismatch fails the
 	// Provider Agent job.
-	supportedSpecVersion        = 13
-	supportedTransactionVersion = 6
+	//
+	// spec_version 13 -> 14, transaction_version 6 -> 7 (issue #271):
+	// #269's EscrowLegacyLayoutGate PANICKED inside on_runtime_upgrade
+	// over pre-#248 escrow state -- which does not refuse an upgrade, it
+	// HALTS the chain (set_code at block N finalizes; SingleBlockMigrations
+	// run at block N+1 under the new code; the panic makes N+1 invalid and
+	// every retry re-panics -- block production stops, recovery needs an
+	// off-chain revert or hard fork). #271 replaces the panic with a
+	// quarantine: legacy-shaped Escrows entries move, as raw bytes, into
+	// pallet-escrow's new LegacyQuarantine map and out of Escrows (every
+	// settlement path fails EscrowNotFound -- nothing mis-settles, the
+	// chain keeps producing blocks), pallet-escrow gains the
+	// DisputeOrigin-gated release_quarantined_escrow extrinsic (call_index
+	// 9), and the operator's refusal moved off-chain into the migration's
+	// try-runtime pre_upgrade hook. The bump is load-bearing for the
+	// migration (the executive only runs SingleBlockMigrations on a version
+	// change), exactly as 8 -> 9 was for #249's gate. transaction_version
+	// moves 6 -> 7 under #255's rule: the new release extrinsic adds a call
+	// encoding to the chain's call space (the same reasoning that moved
+	// 3 -> 4 for confirm_deployed_by_provider). runtimeExtrinsicVersion
+	// stays 4 -- the extrinsic ENVELOPE (TxExtension/ChargeTip,
+	// signer/era/signature layout) is unchanged. The numbers are 14/7,
+	// not 13/6: #296 (ADR-045 slice 2) merged first (owner,
+	// 2026-12-09), and this PR's own body carried the coordination
+	// clause -- "whichever PR merges second renumbers to main+1 and
+	// re-syncs the four constants".
+	supportedSpecVersion        = 14
+	supportedTransactionVersion = 7
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0
