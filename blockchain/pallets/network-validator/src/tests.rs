@@ -1722,3 +1722,394 @@ fn tied_scores_are_trimmed_deterministically() {
         assert_eq!(points_of(sorted[4]), 0);
     });
 }
+
+// ---------------------------------------------------------------------
+// ADR-047 §2 (issue #231): per-round committee seeds. At the first
+// block of each round the on_initialize hook stores
+// RoundSeed[round] = parent_hash (one bounded write per round, pruned
+// after the closing window), and committee()'s draw folds the seed in
+// -- blake2_256((provider, round, nth, RoundSeed[round])) -- so a
+// round's committee is unpredictable until that round starts. Rounds
+// with no stored seed (round 0; the round in progress when the
+// mechanism's runtime upgrade lands) keep the pre-§2 draw.
+// ---------------------------------------------------------------------
+
+/// The mock runtime's Hash type, built from a single repeated byte so
+/// tests can name the seed they planted.
+fn ph(b: u8) -> <Test as frame_system::Config>::Hash {
+    [b; 32].into()
+}
+
+/// Drive the pallet's on_initialize hook for `block`, planting `parent`
+/// as the block's parent -- what frame_system's initialize does before
+/// any pallet hook runs on a real block.
+fn run_on_initialize(block: u64, parent: [u8; 32]) {
+    System::set_block_number(block);
+    frame_system::Pallet::<Test>::set_parent_hash(parent.into());
+    <NetworkValidator as frame_support::traits::Hooks<u64>>::on_initialize(block);
+}
+
+/// Independent mirror of the committee draw over ADR-047 §2's exact
+/// formula, built from raw SCALE bytes rather than through the pallet's
+/// own machinery: the AccountId's encoding (u64 in this mock) ++ round
+/// (u64 LE) ++ nth (u32 LE) ++ the 32 raw seed bytes (when the round
+/// has one), blake2_256 of that, first 8 bytes read little-endian as an
+/// index into the remaining candidates, drawn without replacement.
+fn expected_committee(provider: u64, round: u64, set: &[u64], seed: Option<[u8; 32]>) -> Vec<u64> {
+    let mut candidates: Vec<u64> = set.iter().copied().filter(|c| *c != provider).collect();
+    let wanted = (TargetCommitteeSize::get() as usize).min(candidates.len());
+    let mut committee = Vec::new();
+    for nth in 0..wanted {
+        let mut input = Vec::new();
+        input.extend_from_slice(&provider.to_le_bytes());
+        input.extend_from_slice(&round.to_le_bytes());
+        input.extend_from_slice(&(nth as u32).to_le_bytes());
+        if let Some(seed) = seed {
+            input.extend_from_slice(&seed);
+        }
+        let digest = sp_io::hashing::blake2_256(&input);
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&digest[..8]);
+        let index = (u64::from_le_bytes(raw) % candidates.len() as u64) as usize;
+        committee.push(candidates.remove(index));
+    }
+    committee
+}
+
+#[test]
+fn round_seed_is_written_only_at_the_first_block_of_each_round() {
+    new_test_ext().execute_with(|| {
+        // Block 100 = round 1's first block: the seed is the parent
+        // hash, and round 0 gets nothing (its first block is genesis,
+        // which is built without executing the block -- on_initialize
+        // never runs for it).
+        run_on_initialize(100, [0xAA; 32]);
+        assert_eq!(
+            pallet_network_validator::RoundSeed::<Test>::get(1),
+            Some(ph(0xAA))
+        );
+        assert!(pallet_network_validator::RoundSeed::<Test>::get(0).is_none());
+
+        // Mid-round (block 150 = round 1): no write, existing seed
+        // untouched.
+        run_on_initialize(150, [0xBB; 32]);
+        assert_eq!(
+            pallet_network_validator::RoundSeed::<Test>::get(1),
+            Some(ph(0xAA))
+        );
+        assert!(pallet_network_validator::RoundSeed::<Test>::get(2).is_none());
+
+        // Block 200 = round 2's first block: a second seed; different
+        // rounds carry different seeds (the chain produces a different
+        // parent hash per block).
+        run_on_initialize(200, [0xCC; 32]);
+        assert_eq!(
+            pallet_network_validator::RoundSeed::<Test>::get(2),
+            Some(ph(0xCC))
+        );
+        assert_ne!(
+            pallet_network_validator::RoundSeed::<Test>::get(1),
+            pallet_network_validator::RoundSeed::<Test>::get(2)
+        );
+    });
+}
+
+#[test]
+fn round_seed_pruning_is_bounded_one_seed_per_round() {
+    new_test_ext().execute_with(|| {
+        // Drive 15 consecutive round boundaries. After the hook runs
+        // for round r, the map holds exactly the seeds of rounds
+        // max(1, r - ROUND_CLOSE_WINDOW_ROUNDS)..=r: the seed of round
+        // r - ROUND_CLOSE_WINDOW_ROUNDS - 1 is pruned once its closing
+        // window has passed. One insert and one removal per round --
+        // no unbounded growth.
+        for round in 1..=15u64 {
+            run_on_initialize(round * RoundLength::get(), [round as u8; 32]);
+            let oldest_survivor = round.saturating_sub(crate::ROUND_CLOSE_WINDOW_ROUNDS);
+            for probe in 0..=round {
+                let present = pallet_network_validator::RoundSeed::<Test>::get(probe).is_some();
+                if probe >= oldest_survivor && probe >= 1 {
+                    assert!(present, "seed {probe} should survive at round {round}");
+                } else {
+                    assert!(
+                        !present,
+                        "seed {probe} should be pruned or never written at round {round}"
+                    );
+                }
+            }
+        }
+        // The bound itself: exactly ROUND_CLOSE_WINDOW_ROUNDS + 1
+        // entries in steady state.
+        assert_eq!(
+            pallet_network_validator::RoundSeed::<Test>::iter().count(),
+            (crate::ROUND_CLOSE_WINDOW_ROUNDS + 1) as usize
+        );
+    });
+}
+
+#[test]
+fn committee_uses_the_round_seed_and_differs_without_it() {
+    new_test_ext().execute_with(|| {
+        // Seven validators score PROVIDER (= 1, not among them): a
+        // 5-of-7 draw, so the seed measurably changes membership.
+        let validators = register_validators(7);
+        let round = 3u64;
+
+        // Before the round starts (no seed stored): the pre-§2 draw.
+        let unseeded = NetworkValidator::committee(&PROVIDER, round);
+        assert_eq!(
+            unseeded,
+            expected_committee(PROVIDER, round, &validators, None)
+        );
+
+        // The round's first block: the hook plants the seed, and the
+        // committee is now ADR-047 §2's exact seeded formula -- which
+        // differs from what anyone could have computed before the round
+        // started (that difference is the mechanism's whole point).
+        run_on_initialize(round * RoundLength::get(), [0x11; 32]);
+        let seeded = NetworkValidator::committee(&PROVIDER, round);
+        assert_eq!(
+            seeded,
+            expected_committee(PROVIDER, round, &validators, Some([0x11; 32]))
+        );
+        assert_ne!(seeded, unseeded);
+
+        // A different seed for the same round -> a different committee
+        // (ADR test 3: "Committees for round r differ when RoundSeed[r]
+        // differs").
+        pallet_network_validator::RoundSeed::<Test>::insert(round, ph(0x22));
+        let reseeds = NetworkValidator::committee(&PROVIDER, round);
+        assert_eq!(
+            reseeds,
+            expected_committee(PROVIDER, round, &validators, Some([0x22; 32]))
+        );
+        assert_ne!(reseeds, seeded);
+
+        // Different rounds carry different seeds -> different
+        // committees over the same validator set.
+        run_on_initialize(4 * RoundLength::get(), [0x33; 32]);
+        let round4 = NetworkValidator::committee(&PROVIDER, 4);
+        assert_eq!(
+            round4,
+            expected_committee(PROVIDER, 4, &validators, Some([0x33; 32]))
+        );
+        assert_ne!(round4, reseeds);
+    });
+}
+
+#[test]
+fn unseeded_rounds_keep_the_pre_seed_draw() {
+    new_test_ext().execute_with(|| {
+        let validators = register_validators(7);
+
+        // Round 0: its first block is genesis, so no seed exists and
+        // the committee keeps the pre-§2 draw.
+        assert_eq!(
+            NetworkValidator::committee(&PROVIDER, 0),
+            expected_committee(PROVIDER, 0, &validators, None)
+        );
+
+        // The round in progress when a runtime upgrade installs the
+        // mechanism (mid-round 1, the hook never ran for its first
+        // block): the same fallback -- ADR-047 §7 step 2's "committees
+        // change only for rounds that start after the upgrade" made
+        // literal.
+        System::set_block_number(150);
+        assert_eq!(
+            NetworkValidator::committee(&PROVIDER, 1),
+            expected_committee(PROVIDER, 1, &validators, None)
+        );
+
+        // And an unseeded round's evidence flow is unchanged: a
+        // pre-§2-draw committee member's evidence for round 0 is
+        // admitted exactly as before the mechanism existed.
+        System::set_block_number(50); // round 0
+        let member = NetworkValidator::committee(&PROVIDER, 0)[0];
+        assert_ok!(NetworkValidator::submit_evidence(
+            RuntimeOrigin::signed(member),
+            PROVIDER,
+            0,
+            ScoreDimension::Compute,
+            5_000,
+            10,
+            payload_hash_for(member),
+        ));
+    });
+}
+
+#[test]
+fn the_seed_is_in_place_before_the_rounds_first_extrinsics() {
+    new_test_ext().execute_with(|| {
+        let validators = register_validators(8);
+        let round = 3u64;
+
+        // The executive runs on_initialize BEFORE any extrinsic of the
+        // block, so at round 3's first block the seed is already stored
+        // when submit_evidence runs: evidence for round 3 is admitted
+        // for the SEEDED committee, and refused for a validator the
+        // pre-§2 draw would have assigned but the seeded draw did not.
+        run_on_initialize(round * RoundLength::get(), [0x11; 32]);
+        let seeded = NetworkValidator::committee(&PROVIDER, round);
+        let unseeded = expected_committee(PROVIDER, round, &validators, None);
+        let outsider = *unseeded
+            .iter()
+            .find(|v| !seeded.contains(v))
+            .expect("the two draws must differ for this test to mean anything");
+        assert_noop!(
+            NetworkValidator::submit_evidence(
+                RuntimeOrigin::signed(outsider),
+                PROVIDER,
+                round,
+                ScoreDimension::Compute,
+                5_000,
+                10,
+                payload_hash_for(outsider),
+            ),
+            crate::Error::<Test>::NotAssignedToRound
+        );
+        // A seeded member is admitted.
+        assert_ok!(NetworkValidator::submit_evidence(
+            RuntimeOrigin::signed(seeded[0]),
+            PROVIDER,
+            round,
+            ScoreDimension::Compute,
+            5_000,
+            10,
+            payload_hash_for(seeded[0]),
+        ));
+    });
+}
+
+#[test]
+fn round_boundary_block_seeds_the_new_round_and_keeps_the_grace() {
+    new_test_ext().execute_with(|| {
+        register_validators(8);
+
+        // Round 2's first block seeds round 2.
+        run_on_initialize(2 * RoundLength::get(), [0x22; 32]);
+        assert_eq!(
+            pallet_network_validator::RoundSeed::<Test>::get(2),
+            Some(ph(0x22))
+        );
+
+        // The last block of round 2 (299): not a boundary -- the hook
+        // writes nothing, and no seed appears for the round that has
+        // not started.
+        run_on_initialize(299, [0x99; 32]);
+        assert_eq!(
+            pallet_network_validator::RoundSeed::<Test>::get(2),
+            Some(ph(0x22))
+        );
+        assert!(pallet_network_validator::RoundSeed::<Test>::get(3).is_none());
+
+        // Block 300 = round 3's first block: round 3 is seeded, and
+        // round 2's seed is intact -- so the one-round grace still
+        // admits round-2 evidence from the seeded round-2 committee.
+        run_on_initialize(3 * RoundLength::get(), [0x33; 32]);
+        assert_eq!(
+            pallet_network_validator::RoundSeed::<Test>::get(3),
+            Some(ph(0x33))
+        );
+        let member = NetworkValidator::committee(&PROVIDER, 2)[0];
+        // current round = 3; round 2 is the immediately previous one.
+        assert_ok!(NetworkValidator::submit_evidence(
+            RuntimeOrigin::signed(member),
+            PROVIDER,
+            2,
+            ScoreDimension::Compute,
+            5_000,
+            10,
+            payload_hash_for(member),
+        ));
+    });
+}
+
+// ---------------------------------------------------------------------
+// ADR-047 §2's fail-closed guard: a runtime that misconfigures
+// RoundLength to 0 must not trap the block in on_initialize (a panic
+// there halts the chain, and round arithmetic would divide by zero).
+// Second mock runtime, wired with RoundLength = 0.
+// ---------------------------------------------------------------------
+
+mod zero_round_length {
+    use super::*;
+
+    frame_support::construct_runtime!(
+        pub enum Test {
+            System: frame_system,
+            Balances: pallet_balances,
+            NetworkValidator: pallet_network_validator,
+        }
+    );
+
+    #[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
+    impl frame_system::Config for Test {
+        type Block = frame_system::mocking::MockBlock<Test>;
+        type AccountData = pallet_balances::AccountData<u64>;
+    }
+
+    #[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
+    impl pallet_balances::Config for Test {
+        type ExistentialDeposit = frame_support::traits::ConstU64<1>;
+        type AccountStore = System;
+    }
+
+    parameter_types! {
+        pub const MinStake: u64 = 100;
+        pub const UnbondingPeriod: u64 = 5;
+        // The misconfiguration under test: rounds undefined.
+        pub const RoundLength: u64 = 0;
+    }
+
+    impl crate::Config for Test {
+        type Currency = Balances;
+        type SuspensionOrigin = frame_system::EnsureRoot<u64>;
+        type ReputationUpdater = super::RecordingUpdater;
+        type ValidatorRewards = super::RecordingRewards;
+        type EscrowInspector = super::TestEscrowInspector;
+        type ProviderBondInspector = super::TestProviderBondInspector;
+        type MinStake = MinStake;
+        type UnbondingPeriod = UnbondingPeriod;
+        type MaxSubmissionsPerRound = super::MaxSubmissionsPerRound;
+        type MinQuorum = super::MinQuorum;
+        type TargetCommitteeSize = super::TargetCommitteeSize;
+        type MaxValidators = super::MaxValidators;
+        type RoundLength = RoundLength;
+        type DisputeWindow = super::DisputeWindow;
+        type PointsPerAcceptedSubmission = super::PointsPerAcceptedSubmission;
+        type SlashAmount = super::SlashAmount;
+        type WeightInfo = ();
+    }
+
+    fn new_zero_ext() -> sp_io::TestExternalities {
+        let storage = frame_system::GenesisConfig::<Test>::default()
+            .build_storage()
+            .unwrap();
+        storage.into()
+    }
+
+    #[test]
+    fn on_initialize_writes_nothing_and_never_traps_when_round_length_is_zero() {
+        new_zero_ext().execute_with(|| {
+            // The round derivation fails closed ...
+            assert!(matches!(
+                NetworkValidator::current_round(),
+                Err(crate::Error::<Test>::RoundLengthZero)
+            ));
+            // ... and the hook, driven at blocks that would be round
+            // boundaries under any cadence, writes nothing and returns
+            // instead of dividing by zero: a panic in on_initialize
+            // would halt the chain, not refuse an extrinsic.
+            for block in [0_u64, 1, 100, 10_000] {
+                System::set_block_number(block);
+                frame_system::Pallet::<Test>::set_parent_hash([0xAAu8; 32].into());
+                let weight =
+                    <NetworkValidator as frame_support::traits::Hooks<u64>>::on_initialize(block);
+                assert_eq!(weight, frame_support::weights::Weight::zero());
+            }
+            for round in [0_u64, 1, 100] {
+                assert!(pallet_network_validator::RoundSeed::<Test>::get(round).is_none());
+            }
+        });
+    }
+}

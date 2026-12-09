@@ -252,7 +252,35 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     //     their first success; failures and repeats keep their fee.
     // No OnRuntimeUpgrade migration: no existing record changes shape (the
     // new maps start empty; the hold machinery is pallet-balances').
-    spec_version: 15,
+    //
+    // Issue #231 (ADR-047 §2 -- RoundSeed, the validator-challenge slice
+    // of Stage 1's last gate): bumped 15 -> 16. pallet-network-validator
+    // gains ADR-047 §2's per-round committee seed: a RoundSeed storage
+    // map (round -> parent_hash), an on_initialize hook that writes it at
+    // the first block of each round and prunes it once the closing window
+    // (ROUND_CLOSE_WINDOW_ROUNDS) has passed -- one insert and one removal
+    // per round, bounded at ROUND_CLOSE_WINDOW_ROUNDS + 1 entries -- and
+    // committee()'s draw folds the seed in,
+    // blake2_256((provider, round, nth, RoundSeed[round])), so a round's
+    // committee is unpredictable until that round starts (the residual the
+    // ADR names: the Aura block author can nudge parent_hash slightly;
+    // VRF/commit-reveal is the named follow-up). Rounds with no stored
+    // seed -- round 0, whose first block is genesis and never runs
+    // on_initialize, and the round in progress when this upgrade lands --
+    // keep the pre-§2 draw, which is ADR-047 §7 step 2's "committees
+    // change only for rounds that start after the upgrade" made literal.
+    // #255's rule bumps spec_version whenever calls, storage, weights,
+    // constants or logic change; here STORAGE (a new map) and LOGIC (the
+    // hook + the draw) both change. No OnRuntimeUpgrade migration: the new
+    // map starts empty, and no existing record changes shape.
+    // transaction_version stays 8: no call is added, removed, or
+    // re-encoded -- the seed is an internal on_initialize mechanism, and
+    // every extrinsic keeps its exact SCALE call encoding (the same
+    // argument that kept transaction_version at 4 for #240's
+    // validation-only change). The drift tests on both sides (blockchain-
+    // bridge's supportedSpecVersion, tenantclient's, and agent-chain's
+    // EXPECTED_SPEC_VERSION) move in lockstep.
+    spec_version: 16,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -3924,6 +3952,171 @@ mod tests {
                     "block {block} should be round {want_round}"
                 );
             }
+        });
+    }
+
+    /// ADR-047 §2 (issue #231): the RoundSeed hook on the real runtime
+    /// wiring -- pallet-network-validator's on_initialize stores
+    /// parent_hash at each round's first block (RoundLength = 100, the
+    /// ValidatorRoundLength constant), writes nothing at non-boundary
+    /// blocks, and prunes one seed per round once ROUND_CLOSE_WINDOW_
+    /// ROUNDS past the round's end.
+    #[test]
+    fn round_seed_hook_stores_and_prunes_under_the_real_runtime_wiring() {
+        use frame_support::traits::Hooks as _;
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        let storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+
+        fn ph(b: u8) -> <Runtime as frame_system::Config>::Hash {
+            [b; 32].into()
+        }
+
+        ext.execute_with(|| {
+            // Round 1's first block (100): the seed is the parent hash.
+            System::set_block_number(100);
+            frame_system::Pallet::<Runtime>::set_parent_hash(ph(0xAA));
+            NetworkValidator::on_initialize(100_u32);
+            assert_eq!(
+                pallet_network_validator::RoundSeed::<Runtime>::get(1),
+                Some(ph(0xAA))
+            );
+
+            // Mid-round (150): no write, existing seed untouched.
+            System::set_block_number(150);
+            frame_system::Pallet::<Runtime>::set_parent_hash(ph(0xBB));
+            NetworkValidator::on_initialize(150_u32);
+            assert_eq!(
+                pallet_network_validator::RoundSeed::<Runtime>::get(1),
+                Some(ph(0xAA))
+            );
+            assert!(pallet_network_validator::RoundSeed::<Runtime>::get(2).is_none());
+
+            // Round 2's first block (200): a second seed, first intact.
+            System::set_block_number(200);
+            frame_system::Pallet::<Runtime>::set_parent_hash(ph(0xCC));
+            NetworkValidator::on_initialize(200_u32);
+            assert_eq!(
+                pallet_network_validator::RoundSeed::<Runtime>::get(2),
+                Some(ph(0xCC))
+            );
+            assert_eq!(
+                pallet_network_validator::RoundSeed::<Runtime>::get(1),
+                Some(ph(0xAA))
+            );
+
+            // Rounds 3, 4, 5's first blocks. At round 5 the seed of
+            // round 1 has had its closing window pass (5 - 1 = 4 >
+            // ROUND_CLOSE_WINDOW_ROUNDS = 3): pruned. Rounds 2..=5
+            // survive -- exactly ROUND_CLOSE_WINDOW_ROUNDS + 1 entries.
+            for (block, byte) in [(300_u32, 0xDD_u8), (400, 0xEE), (500, 0xFF)] {
+                System::set_block_number(block);
+                frame_system::Pallet::<Runtime>::set_parent_hash(ph(byte));
+                NetworkValidator::on_initialize(block);
+            }
+            assert!(pallet_network_validator::RoundSeed::<Runtime>::get(1).is_none());
+            assert_eq!(
+                pallet_network_validator::RoundSeed::<Runtime>::get(2),
+                Some(ph(0xCC))
+            );
+            assert_eq!(
+                pallet_network_validator::RoundSeed::<Runtime>::get(5),
+                Some(ph(0xFF))
+            );
+        });
+    }
+
+    /// ADR-047 §2 (issue #231), runtime level: committee()'s draw folds
+    /// the round's seed in over the real 32-byte AccountId and Hash
+    /// types -- the seeded committee matches blake2_256((provider,
+    /// round, nth, seed)) computed independently from raw bytes, and an
+    /// unseeded round keeps the pre-§2 draw (ADR-047 §7 step 2).
+    #[test]
+    fn committee_folds_the_round_seed_under_the_real_runtime_wiring() {
+        use frame_support::{assert_ok, traits::Hooks as _};
+        use polkadot_sdk::sp_runtime::BuildStorage;
+
+        // Independent mirror of the draw over ADR-047 §2's exact formula,
+        // from raw SCALE bytes: AccountId32 (32 raw bytes) ++ round
+        // (u64 LE) ++ nth (u32 LE) ++ the 32 raw seed bytes (when the
+        // round has one), blake2_256 of that, first 8 bytes
+        // little-endian as an index into the remaining candidates, drawn
+        // without replacement.
+        fn expected_committee(
+            provider: &interface::AccountId,
+            round: u64,
+            set: &[interface::AccountId],
+            seed: Option<[u8; 32]>,
+        ) -> Vec<interface::AccountId> {
+            let mut candidates: Vec<interface::AccountId> =
+                set.iter().filter(|c| *c != provider).cloned().collect();
+            let wanted = (ValidatorTargetCommitteeSize::get() as usize).min(candidates.len());
+            let mut committee = Vec::new();
+            for nth in 0..wanted {
+                let mut input = Vec::new();
+                input.extend_from_slice(provider.as_ref());
+                input.extend_from_slice(&round.to_le_bytes());
+                input.extend_from_slice(&(nth as u32).to_le_bytes());
+                if let Some(seed) = seed {
+                    input.extend_from_slice(&seed);
+                }
+                let digest = sp_io::hashing::blake2_256(&input);
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(&digest[..8]);
+                let index = (u64::from_le_bytes(raw) % candidates.len() as u64) as usize;
+                committee.push(candidates.remove(index));
+            }
+            committee
+        }
+
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let provider = interface::AccountId::from([1_u8; 32]);
+        let validators: Vec<interface::AccountId> = (10..17u8)
+            .map(|a| interface::AccountId::from([a; 32]))
+            .collect();
+        let mut balances = vec![(provider.clone(), 1_000_000)];
+        balances.extend(validators.iter().cloned().map(|v| (v, 100_000)));
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances,
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            for validator in &validators {
+                assert_ok!(NetworkValidator::register_validator(
+                    RuntimeOrigin::signed(validator.clone()),
+                    MinValidatorStake::get(),
+                ));
+            }
+
+            // Unseeded round: the pre-§2 draw (the round in progress
+            // when the mechanism's upgrade lands keeps its committee).
+            let unseeded = NetworkValidator::committee(&provider, 3);
+            assert_eq!(
+                unseeded,
+                expected_committee(&provider, 3, &validators, None)
+            );
+
+            // Round 3's first block: the hook plants the seed; the
+            // committee is now the seeded draw -- and differs from what
+            // anyone could have computed before the round started.
+            System::set_block_number(300);
+            frame_system::Pallet::<Runtime>::set_parent_hash([0x11; 32].into());
+            NetworkValidator::on_initialize(300_u32);
+            let seeded = NetworkValidator::committee(&provider, 3);
+            assert_eq!(
+                seeded,
+                expected_committee(&provider, 3, &validators, Some([0x11; 32]))
+            );
+            assert_ne!(seeded, unseeded);
         });
     }
 
