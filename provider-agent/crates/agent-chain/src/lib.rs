@@ -554,22 +554,29 @@ mod tests {
 
     #[test]
     fn gates_from_settings_extracts_the_configured_values() {
-        // The light-client source's gates come from the CONFIGURED settings,
-        // never from the DEFAULT_* constants: a non-default config must
-        // surface non-default gates. (R2's root cause was a convenience
+        // The light-client source's lag gates come from the CONFIGURED
+        // settings, never from the DEFAULT_* constants: a non-default config
+        // must surface non-default gates. (R2's root cause was a convenience
         // constructor that hard-coded the defaults; it is gone, and this
-        // pins the extraction contract.)
+        // pins the extraction contract.) The expected runtime versions are
+        // the exception since issue #276 item 1: they are build constants
+        // (an encoding contract), NOT config -- no ChainSettings field can
+        // move them anymore.
         let settings = ChainSettings {
-            supported_spec_version: 11,
-            supported_transaction_version: 5,
             max_finality_lag: 5,
             max_finality_stale_secs: 7,
             ..ChainSettings::default()
         };
         let (expected, max_finality_lag, max_finality_stale) =
             source_light::LightClientSource::gates_from_settings(&settings);
-        assert_eq!(expected.spec_version, 11);
-        assert_eq!(expected.transaction_version, 5);
+        assert_eq!(
+            expected.spec_version,
+            crate::verifier::EXPECTED_SPEC_VERSION
+        );
+        assert_eq!(
+            expected.transaction_version,
+            crate::verifier::EXPECTED_TRANSACTION_VERSION
+        );
         assert_eq!(max_finality_lag, 5);
         assert_eq!(max_finality_stale, std::time::Duration::from_secs(7));
     }
@@ -620,9 +627,9 @@ mod tests {
             source: agent_core::ChainSource::OperatorNode,
             operator_node_endpoint: format!("http://{addr}"),
             // Non-default on purpose: the constructed source must expose
-            // exactly these, never the shipped defaults.
-            supported_spec_version: 11,
-            supported_transaction_version: 5,
+            // exactly these lag bounds, never the shipped defaults. (The
+            // expected runtime versions are build constants since issue
+            // #276 item 1 -- not configurable, asserted as such below.)
             max_finality_lag: 5,
             max_finality_stale_secs: 7,
             ..ChainSettings::default()
@@ -634,10 +641,10 @@ mod tests {
         assert_eq!(
             verifier.expected_runtime_version(),
             crate::verifier::ExpectedRuntimeVersion {
-                spec_version: 11,
-                transaction_version: 5,
+                spec_version: crate::verifier::EXPECTED_SPEC_VERSION,
+                transaction_version: crate::verifier::EXPECTED_TRANSACTION_VERSION,
             },
-            "the configured expected versions must reach the source"
+            "the build-constant expected versions must reach the source"
         );
         assert_eq!(
             verifier.max_finality_lag(),

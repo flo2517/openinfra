@@ -16,6 +16,11 @@ use polkadot_sdk::{
 };
 
 mod migrations;
+// Golden-byte fixtures (issue #276 item 1): the cross-workspace encoding
+// contract with `provider-agent/crates/agent-chain` -- test-only, no
+// production code path.
+#[cfg(test)]
+mod golden_fixtures;
 
 #[runtime_version]
 pub const VERSION: RuntimeVersion = RuntimeVersion {

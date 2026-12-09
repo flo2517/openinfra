@@ -31,8 +31,21 @@ blake2-rfc = "0.2"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 
 # ADR-044 §1 source 1 (default chain source): the embedded light client.
-# Pinned as an UNMODIFIED crates.io dependency per the ADR-044 Status-section
-# licence amendment (owner: « Yes, accept GPL+CE », 2026-12-08, J11).
+# Pinned as an UNMODIFIED, EXACTLY-PINNED crates.io dependency per the ADR-044
+# Status-section licence amendment (owner: « Yes, accept GPL+CE », 2026-12-08,
+# J11) and issue #276 item 2: `=0.17.2` is an exact requirement, not a caret
+# one -- the manifest itself pins, so no `cargo update` can move it. The CI
+# job's `cargo tree -i smoldot` assertion (issue #276 item 2) additionally
+# fails loudly if the transitive smoldot leaves 0.19.4, leaves the crates.io
+# registry, or a [patch]/git source appears: any smoldot/smoldot-light version
+# change is a licence-relevant event needing the same owner decision as the
+# original acceptance (it changes the dependency graph and the wasmtime weight
+# the amendment's obligations were stated against). The transitive `smoldot`
+# itself stays a lockfile pin (0.19.4, provider-agent/Cargo.lock): smoldot-light
+# 0.17.2 requires `smoldot = "0.19.0"` (caret), and the amendment's wording is
+# "pinned in Cargo.lock" -- pinning it here as a direct dependency would add an
+# unused edge to the graph; the CI assertion is the guard instead.
+#
 # smoldot-light 0.17.x / smoldot 0.19.x are the versions the Phase A design
 # (§2.1a, §Verification) verified against: pure Rust, embeddable, verifies
 # GRANDPA justifications against the authority set. smoldot's default features
@@ -43,13 +56,19 @@ ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 # original acceptance: it changes the dependency graph and the wasmtime
 # weight the amendment's obligations were stated against.
 #
+# The licence obligations this pin carries (GPL-3.0-or-later WITH
+# Classpath-exception-2.0, GPL-3.0 §6): the root NOTICE and
+# THIRD_PARTY_LICENSES/ carry the licence text, the exact versions and the
+# Corresponding Source pointers; provider-agent/Dockerfile copies both into
+# the Agent image.
+#
 # Lockfile pin required to build: `ed25519-zebra` is held at 4.0.3 in
 # provider-agent/Cargo.lock. smoldot 0.19.4 uses `ed25519_zebra::batch`,
 # which 4.1.0 moved behind the `alloc` feature without smoldot enabling it --
 # a semver-compatible upstream release that broke this dependent (4.0.3 has
 # the module ungated and stays inside smoldot's `^4.0.1` requirement). This
 # is a lockfile-only pin: smoldot itself is unmodified, per the amendment.
-smoldot-light = "0.17.2"
+smoldot-light = "=0.17.2"
 
 # ADR-048 §2 (operator-node source TLS): an EXPLICIT rustls CryptoProvider --
 # key exchange limited to X25519MLKEM768/X25519, ED25519-only verify schemes,

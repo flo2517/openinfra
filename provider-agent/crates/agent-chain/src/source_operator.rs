@@ -30,7 +30,7 @@ use tokio::net::{TcpStream, UnixStream};
 
 use crate::verifier::{
     ChainError, ChainVerifier, ExpectedRuntimeVersion, FinalityTracker, FinalizedHead, LagStatus,
-    RuntimeVersionInfo,
+    RuntimeVersionInfo, EXPECTED_SPEC_VERSION, EXPECTED_TRANSACTION_VERSION,
 };
 
 /// Per-RPC bound (design §3.4: expiry is a refusal, never a hang).
@@ -233,9 +233,13 @@ impl OperatorNodeSource {
             endpoint: endpoint.clone(),
             tls_ca_path: settings.operator_node_tls_ca_path.clone(),
             genesis_hash: [0u8; 32], // replaced below; never used in this state
+            // The expected versions are build constants (issue #276 item
+            // 1), never config: the fixed layouts/call encodings behind them
+            // are part of this build's contract. The lag bounds below stay
+            // configurable (operation bounds).
             expected: ExpectedRuntimeVersion {
-                spec_version: settings.supported_spec_version,
-                transaction_version: settings.supported_transaction_version,
+                spec_version: EXPECTED_SPEC_VERSION,
+                transaction_version: EXPECTED_TRANSACTION_VERSION,
             },
             max_finality_lag: settings.max_finality_lag,
             max_finality_stale: Duration::from_secs(settings.max_finality_stale_secs),

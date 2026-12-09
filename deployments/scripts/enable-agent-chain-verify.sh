@@ -114,7 +114,8 @@ if grep -q '^chain:' "$config_file"; then
 else
   # The entrypoint's template: append the section (every field but these
   # three takes its agent-core default -- lag gate 20 blocks / 60 s,
-  # verification timeout 10 s, runtime versions 10/4 matching this build).
+  # verification timeout 10 s; the expected runtime versions are NOT config
+  # fields -- they are build constants in agent-chain, issue #276 item 1).
   cat >>"$config_file" <<EOF
 chain:
   chain_mode: verify

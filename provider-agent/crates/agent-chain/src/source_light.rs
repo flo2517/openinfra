@@ -29,7 +29,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::verifier::{
     parse_keys_response, ChainError, ChainVerifier, ExpectedRuntimeVersion, FinalityTracker,
-    FinalizedHead, LagStatus, RuntimeVersionInfo,
+    FinalizedHead, LagStatus, RuntimeVersionInfo, EXPECTED_SPEC_VERSION,
+    EXPECTED_TRANSACTION_VERSION,
 };
 use crate::ChainSpecDocument;
 
@@ -77,17 +78,20 @@ pub struct LightClientSource {
 }
 
 impl LightClientSource {
-    /// The gate values this source runs with, extracted from the CONFIGURED
-    /// [`ChainSettings`] -- never hard-coded (verifier.rs's config-driven
-    /// contract; PR #273 review R2): the expected runtime versions,
-    /// `MaxFinalityLag`, and the wall-clock staleness bound.
+    /// The gate values this source runs with: the expected runtime versions
+    /// are the build constants ([`EXPECTED_SPEC_VERSION`] /
+    /// [`EXPECTED_TRANSACTION_VERSION`], issue #276 item 1 -- an encoding
+    /// contract, never config), while `MaxFinalityLag` and the wall-clock
+    /// staleness bound come from the CONFIGURED [`ChainSettings`] (operation
+    /// bounds; PR #273 review R2: never hard-coded, a non-default config must
+    /// surface non-default gates).
     pub fn gates_from_settings(
         settings: &ChainSettings,
     ) -> (ExpectedRuntimeVersion, u64, Duration) {
         (
             ExpectedRuntimeVersion {
-                spec_version: settings.supported_spec_version,
-                transaction_version: settings.supported_transaction_version,
+                spec_version: EXPECTED_SPEC_VERSION,
+                transaction_version: EXPECTED_TRANSACTION_VERSION,
             },
             settings.max_finality_lag,
             Duration::from_secs(settings.max_finality_stale_secs),
@@ -658,8 +662,8 @@ mod tests {
         let error = match LightClientSource::connect_with_gates(
             spec,
             ExpectedRuntimeVersion {
-                spec_version: agent_core::DEFAULT_SUPPORTED_SPEC_VERSION,
-                transaction_version: agent_core::DEFAULT_SUPPORTED_TRANSACTION_VERSION,
+                spec_version: EXPECTED_SPEC_VERSION,
+                transaction_version: EXPECTED_TRANSACTION_VERSION,
             },
             agent_core::DEFAULT_MAX_FINALITY_LAG,
             Duration::from_secs(agent_core::DEFAULT_MAX_FINALITY_STALE_SECS),

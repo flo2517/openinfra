@@ -86,11 +86,34 @@ impl FinalityTracker {
     }
 }
 
-/// The runtime versions this Agent build was compiled for (design §3.5's
-/// `supported_spec_versions` config; the values come from config, never from
-/// code, so a runtime bump is a config change -- the exact-match rule the
-/// Control Plane bridge already applies, extended to the Agent per ADR-044
-/// §1).
+/// The runtime versions this Agent build was compiled for -- the exact-match
+/// gate's expected side (design §3.5's `supported_spec_versions`, ADR-044
+/// §1's runtime-compatibility rule, the Control Plane bridge's
+/// `supportedSpecVersion` rule extended to the Agent).
+///
+/// **Build constants, not config** (issue #276 item 1): the Agent decodes
+/// `Leases`/`ScheduledLeases`/`DeployConfirmations` with fixed layouts and
+/// signs `confirm_deployed_by_provider`/`abandon_unstarted_lease` with fixed
+/// pallet/call indices -- all valid for exactly one runtime. While the
+/// expected versions were operator-editable config, editing them to "match a
+/// newer chain" bypassed the only defence against silently mis-decoding the
+/// lease that authorizes a deploy (and, in `pull` mode, against autonomous
+/// signed writes). A runtime bump is therefore an Agent REBUILD: update
+/// these two constants, the golden-byte fixtures in
+/// `crates/agent-chain/testdata/runtime-fixtures/`, and redeploy. The drift
+/// tests below (`expected_spec_version_matches_the_runtime_source` /
+/// `expected_transaction_version_matches_the_runtime_source`) fail the build
+/// when these constants fall behind `blockchain/runtime/src/lib.rs` -- the
+/// Rust mirror of control-plane's `TestSupportedSpecVersionMatchesRuntime`.
+///
+/// The values track `origin/main`'s runtime: spec 10 / transaction 4 (the
+/// #264 bump to 7/4 plus the #268/#269/#272 bumps that followed it on main).
+pub const EXPECTED_SPEC_VERSION: u32 = 10;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 4;
+
+/// The runtime version pair an Agent build was compiled for (see
+/// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source
+/// reports about the finalized chain is compared against these, exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpectedRuntimeVersion {
     pub spec_version: u32,
@@ -382,13 +405,12 @@ mod tests {
     }
 
     fn expected() -> ExpectedRuntimeVersion {
-        // Mirrors the shipped defaults (agent-core's DEFAULT_SUPPORTED_*):
-        // origin/main's runtime as of this slice's rebase (spec 10 / tx 4).
-        // The gate itself is config-driven -- these fixtures only stand in
-        // for "what a real config would carry".
+        // The shipped build constants (issue #276 item 1): the gate's
+        // expected side is compiled in, never configured. The fixtures below
+        // stand in for "what this build expects" by construction.
         ExpectedRuntimeVersion {
-            spec_version: 10,
-            transaction_version: 4,
+            spec_version: EXPECTED_SPEC_VERSION,
+            transaction_version: EXPECTED_TRANSACTION_VERSION,
         }
     }
 
@@ -415,8 +437,11 @@ mod tests {
 
     #[test]
     fn spec_version_mismatch_is_refused() {
-        // The expected versions come from config, not code: the same chain
-        // version that passes one config must fail another.
+        // The pure gate refuses any chain version that is not the expected
+        // one -- whatever the expected side carries (the production expected
+        // side is the build constant; a fixture with different values proves
+        // the comparison, not a config path: no config path exists anymore,
+        // issue #276 item 1).
         let error = check_readiness(
             &version(6, 3),
             &expected(),
@@ -432,8 +457,9 @@ mod tests {
                 actual: 6
             }
         ));
-        // And the mirror: expected 6/3 (a config built for the pre-#264
-        // runtime) accepts a 6/3 chain.
+        // And the mirror: an expected 6/3 (a build compiled for the
+        // pre-#264 runtime) accepts a 6/3 chain -- the gate compares, it
+        // does not hard-code.
         assert!(check_readiness(
             &version(6, 3),
             &ExpectedRuntimeVersion {
@@ -464,6 +490,127 @@ mod tests {
                 actual: 3
             }
         ));
+    }
+
+    // --- the build-constant drift guard (issue #276 item 1) -----------------
+    //
+    // EXPECTED_SPEC_VERSION / EXPECTED_TRANSACTION_VERSION are hand-maintained
+    // copies of blockchain/runtime/src/lib.rs's real spec_version /
+    // transaction_version -- the same bug class issue #123 found on the Go
+    // side (a runtime bump forgot the constant; nothing caught it until a
+    // live chain write failed). This test is the Rust mirror of control-plane
+    // blockchainbridge's TestSupportedSpecVersionMatchesRuntime /
+    // TestSupportedTransactionVersionMatchesRuntime: it reads the runtime
+    // source directly and fails on mismatch, so a bump that forgets the
+    // Agent side fails here instead of at a deploy refusal in the field.
+    //
+    // Like the Go test, this is a deliberate line-scan, not a Rust parser:
+    // it anchors on the `pub const VERSION: RuntimeVersion = RuntimeVersion
+    // {` literal, scans to the literal's closing `};`, and reads the two
+    // fields inside that block only -- never a whole-file search (which would
+    // silently validate against the first spec_version-shaped occurrence
+    // anywhere in the file). If the literal is ever restructured, these
+    // patterns fail loudly and need updating, exactly as the Go test's do.
+
+    /// Reads blockchain/runtime/src/lib.rs (sibling workspace, via
+    /// CARGO_MANIFEST_DIR -- the same cross-directory read the Go drift test
+    /// does with runtime.Caller). agent-chain sits at
+    /// `<repo>/provider-agent/crates/agent-chain`, so the repo root is three
+    /// levels up.
+    fn runtime_declared_version(field: &str) -> u32 {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../blockchain/runtime/src/lib.rs");
+        let contents = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!(
+                "could not read blockchain/runtime/src/lib.rs at {}: {error}\n\
+                 this test assumes provider-agent/ and blockchain/ are sibling directories \
+                 checked out from the same repo; if that is not the case here, the drift \
+                 guard needs a different way to obtain the runtime's version fields rather \
+                 than being skipped silently",
+                path.display()
+            )
+        });
+
+        // Anchor: the line opening the VERSION literal (the first one, as
+        // the Go test's regex does; the literal contains no nested braces,
+        // so its `};` terminator is unambiguous).
+        let mut block = Vec::new();
+        let mut inside = false;
+        for line in contents.lines() {
+            let trimmed = line.trim();
+            if !inside {
+                if trimmed == "pub const VERSION: RuntimeVersion = RuntimeVersion {" {
+                    inside = true;
+                }
+                continue;
+            }
+            block.push(trimmed.to_string());
+            if trimmed == "};" {
+                break;
+            }
+        }
+        assert!(
+            inside && !block.is_empty(),
+            "could not find the `pub const VERSION: RuntimeVersion = RuntimeVersion {{ ... }};` \
+             literal in blockchain/runtime/src/lib.rs; it may have been restructured -- \
+             update runtime_declared_version to match its new shape"
+        );
+
+        // The field, inside the anchored block only: exactly one
+        // `{field}: <digits>` line, or a loud failure (never a guess).
+        let prefix = format!("{field}:");
+        let mut found: Option<u32> = None;
+        for line in &block {
+            if let Some(value) = line.strip_prefix(&prefix) {
+                let value = value.trim().trim_end_matches(',').trim();
+                let parsed: u32 = value.parse().unwrap_or_else(|_| {
+                    panic!(
+                        "blockchain/runtime/src/lib.rs's `{field}: {value}` is not an integer \
+                         -- the VERSION literal was restructured; update runtime_declared_version"
+                    )
+                });
+                assert!(
+                    found.is_none(),
+                    "blockchain/runtime/src/lib.rs's VERSION literal declares `{field}` more \
+                     than once -- the drift guard needs an unambiguous value"
+                );
+                found = Some(parsed);
+            }
+        }
+        found.unwrap_or_else(|| {
+            panic!(
+                "could not find a `{field}: N` field inside the VERSION literal in \
+                 blockchain/runtime/src/lib.rs; it may have been restructured -- update \
+                 runtime_declared_version"
+            )
+        })
+    }
+
+    #[test]
+    fn expected_spec_version_matches_the_runtime_source() {
+        let declared = runtime_declared_version("spec_version");
+        assert_eq!(
+            declared, EXPECTED_SPEC_VERSION,
+            "blockchain/runtime/src/lib.rs declares spec_version: {declared}, but agent-chain's \
+             EXPECTED_SPEC_VERSION is still {EXPECTED_SPEC_VERSION} -- the Agent's fixed \
+             decode layouts and call encodings are only valid for the runtime these constants \
+             name. Update EXPECTED_SPEC_VERSION (verifier.rs), regenerate the golden-byte \
+             fixtures (blockchain: OPENINFRA_REGENERATE_RUNTIME_FIXTURES=1 cargo test -p \
+             openinfra-runtime), and rebuild the Agent -- never loosen the gate"
+        );
+    }
+
+    #[test]
+    fn expected_transaction_version_matches_the_runtime_source() {
+        let declared = runtime_declared_version("transaction_version");
+        assert_eq!(
+            declared, EXPECTED_TRANSACTION_VERSION,
+            "blockchain/runtime/src/lib.rs declares transaction_version: {declared}, but \
+             agent-chain's EXPECTED_TRANSACTION_VERSION is still \
+             {EXPECTED_TRANSACTION_VERSION} -- the extrinsic signing payloads are bound to \
+             this version pair. Update EXPECTED_TRANSACTION_VERSION (verifier.rs), regenerate \
+             the golden-byte fixtures, and rebuild the Agent -- never loosen the gate"
+        );
     }
 
     // --- lag gate (ADR-044 §5, required test 6: refuses when finality
