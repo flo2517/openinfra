@@ -13,14 +13,13 @@ Nothing here is implemented by this document; issue #229 carries the implementat
 **Amendment 1 (Accepted, 2026-12-09).** The mailbox-squatting gap in §4's `PutEnvelope`
 contract — first-write-wins from anyone, over an unauthenticated HPKE base
 mode — found in the #297 review (#300 item 1), is closed by Amendment 1
-below. The repository owner directed the recording of the acceptance
-in-session on 2026-12-09: *« flo2517/openinfra#301 attend que l'agent
-inscrive le statut Accepted dans l'amendement d'ADR-045 »* — the amendment
-is accepted as proposed, on the format model of ADR-047's Amendment 1
-(PR #246). Its effects fold into §4's PutEnvelope contract (consumer-signed
-only); the implementation is a separate future change — no code ships with
-this amendment, per issue #300's own rule (« à rédiger en Proposed et à
-faire accepter par le propriétaire »).
+below. The repository owner accepted it explicitly, in-session on
+2026-12-09: *« Oui, j'accepte »* (PR #301, owner decision). Its effects
+fold into §4's PutEnvelope contract (consumer-signed only); the
+implementation (mailbox verification and `tenantctl` signing) is the next
+code PR, tracked in #300 item 1 — no code ships with this amendment, per
+issue #300's own rule (« à rédiger en Proposed et à faire accepter par le
+propriétaire »).
 
 This is the ADR that ADR-043 §5 names as the Stage 1 gate **"Tenant on-chain identity and
 workload-spec delivery"**. It lifts no `AGENTS.md` prohibition; it adds a mechanism.
@@ -286,11 +285,11 @@ ADR-012 §4 requires tenant-private data to be erasable.
 
 ## Amendment 1 — consumer-signed PutEnvelope (Accepted, 2026-12-09)
 
-*Accepted by the repository owner in-session on 2026-12-09 (owner directive:
-« flo2517/openinfra#301 attend que l'agent inscrive le statut Accepted dans
-l'amendement d'ADR-045 ») — recorded in the Status section above. The
-consumer-signed PutEnvelope implementation is a separate future change; no
-code ships with this amendment.*
+*Accepted by the repository owner explicitly, in-session on 2026-12-09:
+« Oui, j'accepte » (PR #301) — recorded in the Status section above, in the
+ADR-047 Amendment 1 format. The consumer-signed PutEnvelope implementation
+is the next code PR, tracked in #300 item 1; no code ships with this
+amendment.*
 
 ### The gap
 
@@ -356,6 +355,11 @@ consumer (the bridge) signs.
   envelope hash, so it cannot be re-used for another lease or chain — but
   re-PUTting it to a second mailbox is the design's point (one signing,
   many locators).
+- **A captured envelope re-PUT is harmless.** `GetEnvelope` is public, so
+  a third party can copy the consumer's signed envelope from one mailbox
+  and PUT it to another first. That is harmless — it is the correct
+  envelope, verified by the same signature and hash, and it helps
+  delivery (test 6 covers the same-signed re-PUT by design).
 - **Residual: the consumer can squat its OWN lease** (self-DoS: plant a
   mismatch at its own mailboxes). That is the tenant's own lease; the
   timeout abandons it; no third party is harmed.
@@ -393,6 +397,11 @@ consumer (the bridge) signs.
      mailbox: still refused (the per-mailbox first-write-wins stands).
   7. The Agent's loop is unchanged: a consumer-signed matching envelope
      still deploys; #297's no-veto tests stay green.
+  8. The mailbox's `Leases` decoder (the consumer at bytes 32..64) is
+     pinned against the runtime's golden fixtures — the same discipline
+     the Agent (#284) and `tenantctl` (#297) use — so a future `Lease`
+     layout change fails a test instead of silently mis-attributing the
+     consumer.
 - **Consequences.** `control-plane/cmd/mailbox` verifies the signature
   (Go's `crypto/ed25519` + the Sr25519 verification the control plane
   already carries for ADR-014's wallet login); `tenantctl` signs (it
