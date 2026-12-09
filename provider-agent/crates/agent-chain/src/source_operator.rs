@@ -649,10 +649,15 @@ impl ChainVerifier for OperatorNodeSource {
     }
 
     async fn account_nonce(&self, account: &[u8; 32]) -> Result<u64, ChainError> {
+        // SS58, not hex: this node's `system_accountNextIndex` rejects the
+        // raw `0x`-hex public key ("Base 58 requirement is violated" --
+        // #305's live run) exactly like smoldot's light-client surface does
+        // (its AccountId deserializer runs ss58::decode -- no hex
+        // fallback). See the ss58 module's doc.
         let value = self
             .rpc(
                 "system_accountNextIndex",
-                serde_json::json!([format!("0x{}", hex::encode(account))]),
+                serde_json::json!([crate::ss58::ss58_address(account)]),
             )
             .await?;
         parse_account_index(&value)
