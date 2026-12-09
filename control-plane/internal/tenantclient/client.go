@@ -22,8 +22,11 @@
 //     X-Wing key #291's set_encryption_key stores; absence = the provider
 //     is not eligible for v2 -- a loud failure, never a fallback).
 //  4. Seal `spec_bytes` to that key under the bound info
-//     (`hybridkem.EnvelopeInfo(genesis, lease_id)`) and PUT the envelope to
-//     every delivery locator.
+//     (`hybridkem.EnvelopeInfo(genesis, lease_id)`), sign the envelope for
+//     PutEnvelope with the same key (ADR-045 Amendment 1: the mailbox
+//     accepts only a signature by the lease's `consumer`), and PUT the
+//     signed envelope to every delivery locator (one signing, many
+//     locators).
 //
 // # The call encoding, and its runtime pin
 //
@@ -62,6 +65,7 @@ import (
 	"golang.org/x/crypto/blake2b"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/envelopesig"
 	"github.com/openinfra/network/internal/hybridkem"
 )
 
@@ -127,6 +131,7 @@ var (
 // encoding, and the Ed25519 signing/submission the tenant-signed flow needs.
 type Client struct {
 	rpc        *blockchainbridge.RPCClient
+	httpClient *http.Client
 	privateKey ed25519.PrivateKey
 	account    [32]byte
 }
@@ -139,12 +144,21 @@ func NewClient(endpoint string, seed []byte, httpClient *http.Client) (*Client, 
 	if err != nil {
 		return nil, err
 	}
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
 	rpc, err := blockchainbridge.NewRPCClient(endpoint, httpClient)
 	if err != nil {
 		return nil, fmt.Errorf("chain RPC client: %w", err)
 	}
 	privateKey := ed25519.NewKeyFromSeed(seed)
-	return &Client{rpc: rpc, privateKey: privateKey, account: account}, nil
+	return &Client{rpc: rpc, httpClient: httpClient, privateKey: privateKey, account: account}, nil
+}
+
+// HTTPClient exposes the client's HTTP transport (the mailbox PUTs ride it:
+// the caller's timeout budget applies to the delivery step too).
+func (c *Client) HTTPClient() *http.Client {
+	return c.httpClient
 }
 
 // AccountFromSeed derives the tenant's on-chain account from the 32-byte
@@ -389,6 +403,21 @@ func (c *Client) SignAndSubmit(
 	signature := ed25519.Sign(c.privateKey, payload)
 	extrinsic := BuildSignedExtrinsic(c.account, call, nonce, signature, anchor)
 	return c.rpc.SubmitExtrinsic(ctx, "0x"+hex.EncodeToString(extrinsic))
+}
+
+// SignEnvelope signs an envelope for PutEnvelope (ADR-045 Amendment 1,
+// issue #300 item 1) and returns the wire shape (scheme tag ++ 64-byte
+// signature, envelopesig.SignatureLen bytes): the signature is by the
+// tenant's Ed25519 key -- the SAME key that signed schedule_workload (the
+// account IS the lease's `consumer`, ADR-045 §1: no new key, no
+// registration) -- over
+// sha256("openinfra-envelope-signature-v1\0" || genesis || lease_id ||
+// sha256(envelope)), the message internal/envelopesig composes and the
+// mailbox verifies. One signing serves every locator: the message binds
+// genesis + lease_id + the envelope's hash, none of which is the locator
+// (Amendment 1's "the tenant signs once, delivers many").
+func (c *Client) SignEnvelope(genesis [32]byte, leaseID uint64, envelope []byte) []byte {
+	return envelopesig.Sign(c.privateKey, genesis, leaseID, envelope)
 }
 
 // SigningPayload exposes the payload SignAndSubmit signs (the vector tests

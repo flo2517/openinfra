@@ -32,7 +32,11 @@
 #          suite schedules a lease committing spec A (tenantctl
 #          --no-deliver: the envelope is sealed but NOT PUT), then PUTs
 #          spec B's envelope (specseal -- a DIFFERENT image, so a different
-#          commitment) to the same mailbox. The Agent must OPEN B (right
+#          commitment) to the same mailbox -- SIGNED by the consumer
+#          (tenantctl put-envelope; ADR-045 Amendment 1: PutEnvelope is
+#          consumer-signed only, and the consumer here is the tenant
+#          itself -- the ADR's named residual "the consumer can squat its
+#          OWN lease", exercised deliberately). The Agent must OPEN B (right
 #          key, right lease/chain info -- the AEAD passes) and REFUSE it by
 #          hash: the log's "SPEC HASH MISMATCH" line, and NO container for
 #          B's workload. The lease stays tracked; the timeout owns it.
@@ -321,16 +325,27 @@ mismatch_salt="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   --out "$mismatch_envelope" >/dev/null \
   || fail "row 2: specseal failed to seal the mismatched spec"
 
-# The mailbox accepts the mismatched envelope (the lease exists, is
-# unconfirmed, and holds nothing yet -- ADR-045 §4's acceptance rules).
-put_code="$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
-  -H 'Content-Type: application/octet-stream' \
-  --data-binary "@${mismatch_envelope}" \
-  "http://127.0.0.1:${mailbox_port}/envelopes/${row2_lease}")"
-if [[ "$put_code" != "200" ]]; then
-  fail "row 2: the mailbox refused the mismatched envelope (HTTP $put_code; see $mailbox_log)"
+# The mailbox accepts the mismatched envelope -- SIGNED by the consumer
+# (ADR-045 Amendment 1: PutEnvelope is consumer-signed only; the lease
+# exists, is unconfirmed, and holds nothing yet). The consumer is the
+# tenant itself: it signs spec B's envelope (the signature authorizes
+# delivery of THESE bytes -- it says nothing about the spec's contents,
+# which the mailbox never sees in the clear). This is the ADR's named
+# residual "the consumer can squat its OWN lease" exercised deliberately:
+# the mailbox's accept rule and the Agent's hash check are separate gates,
+# and this row proves the second one still refuses when the first is
+# satisfied by the consumer's own signature.
+put_output="$("$E2E_BIN_DIR/tenantctl" put-envelope \
+  --wallet "$tenant_seed" \
+  --chain "$chain_rpc" \
+  --mailbox "http://127.0.0.1:${mailbox_port}" \
+  --lease-id "$row2_lease" \
+  --envelope "$mismatch_envelope" 2>&1)" \
+  || fail "row 2: the signed PUT failed ($put_output; see $mailbox_log)"
+if [[ "$put_output" != *"HTTP 200"* ]]; then
+  fail "row 2: the mailbox refused the consumer-signed mismatched envelope ($put_output; see $mailbox_log)"
 fi
-log "row 2: mismatched envelope (spec B for a lease committing spec A) delivered to the mailbox for lease $row2_lease"
+log "row 2: consumer-signed mismatched envelope (spec B for a lease committing spec A) delivered to the mailbox for lease $row2_lease"
 
 # The Agent must refuse it BY HASH: the delivery component's named refusal,
 # and NO container for spec B's workload. Bounded at 120 s (the watcher's

@@ -17,9 +17,11 @@
 //	        genesis from the chain, build a spec from the given inputs
 //	        (salt ‖ DeployRequest payload -- the pinned serialization),
 //	        seal it under info(genesis, lease_id), and print the envelope
-//	        as hex. The suite PUTs it to a mailbox with curl; the Agent
-//	        must OPEN it and REFUSE it by hash when the inputs differ from
-//	        what schedule_workload committed (the row's assertion).
+//	        as hex. The suite signs it with the tenant's key (tenantctl
+//	        put-envelope -- ADR-045 Amendment 1: PutEnvelope is
+//	        consumer-signed only) and PUTs it to a mailbox; the Agent must
+//	        OPEN it and REFUSE it by hash when the inputs differ from what
+//	        schedule_workload committed (the row's assertion).
 //
 // Exit codes: 0 = sealed (the printed line is the envelope), 1 = usage
 // error, 2 = transport/chain error, 3 = malformed value (refused loudly,

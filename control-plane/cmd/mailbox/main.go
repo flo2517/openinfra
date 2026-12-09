@@ -11,14 +11,24 @@
 //	PUT /envelopes/{lease_id}   PutEnvelope -- accepted only for a lease
 //	                            that exists in finalized state, is not
 //	                            confirmed, is not terminal, and has no
-//	                            envelope yet; bounded to 256 KiB.
+//	                            envelope yet; bounded to 256 KiB; AND
+//	                            carrying the lease consumer's signature
+//	                            (X-OpenInfra-Consumer-Signature: the
+//	                            runtime's MultiSignature shape over
+//	                            sha256(domain || genesis || lease_id ||
+//	                            sha256(envelope)) -- ADR-045 Amendment 1:
+//	                            first-write-wins from anyone became
+//	                            consumer-signed only).
 //	GET /envelopes/{lease_id}   GetEnvelope -- 200 with the envelope, 404
 //	                            when nothing is held, 410 when the envelope
 //	                            was deleted at confirmation/terminal.
 //
 // The mailbox needs a chain endpoint (JSON-RPC) to validate Puts against
-// finalized Leases + DeployConfirmations and to run its deletion sweep --
-// it holds no keys, signs nothing, and has no authority over the chain.
+// finalized Leases + DeployConfirmations (the consumer it verifies the
+// signature against comes from the same Leases read), the chain's genesis
+// (the signature's cross-chain-replay binding), and to run its deletion
+// sweep -- it holds no keys, signs nothing, and has no authority over the
+// chain.
 //
 //	mailbox --chain http://127.0.0.1:9944 [--listen 127.0.0.1:8081]
 //	        [--max-leases 1024] [--sweep-secs 30]
