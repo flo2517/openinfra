@@ -515,7 +515,12 @@ not a new component — consistent with the per-concern crate layout `agent-core
   (`off` default / `verify` / `pull`—pull reserved for Phase B, rejected explicitly if set),
   `source` (`light_client` default / `operator_node`), `chain_spec_path`, `operator_node_endpoint`
   (loopback/local-socket-validated; carries that source's reads *and* writes),
-  `supported_spec_versions`, `max_finality_lag` (default 20), `verification_timeout_secs`. There is
+  `max_finality_lag` (default 20), `verification_timeout_secs` -- **amended by #276**:
+  `supported_spec_versions`/`supported_transaction_version` were REMOVED from `ChainSettings`; the
+  expected runtime versions are build-time constants in `agent-chain`
+  (`EXPECTED_SPEC_VERSION`/`EXPECTED_TRANSACTION_VERSION`), because the fixed decode layouts are
+  valid for exactly one runtime and a config knob would let an operator retune the only defence
+  against silent mis-decoding. The lag/staleness/timeout bounds remain configurable. There is
   **no separate `submit_endpoints` setting**: the `light_client` source submits through
   smoldot-light's transactions service over the same boot-peer anchor as its reads (§2.1a), and
   `operator_node` submits to `operator_node_endpoint` itself.
@@ -575,9 +580,11 @@ ADR-044 §1's allowed sources:
 
 Extrinsic construction (Rust, mirroring the Go bridge byte-for-byte — `registrar.go:490-513`):
 
-- call = `pallet-scheduling` index ++ `call_index(4)` ++ compact(`lease_id: u64`) — the pallet/call
-  indices are fixed by the runtime's construct-runtime ordering and pinned by the
-  `supported_spec_versions` exact-match gate (a runtime upgrade that reorders them fails check 0,
+- call = `pallet-scheduling` index ++ `call_index(4)` ++ fixed-LE u64 `lease_id` (NOT compact --
+  the pallet declares `u64` without `#[codec(compact)]`; the layout is pinned by the #276
+  golden-byte fixtures) — the pallet/call indices are fixed by the runtime's construct-runtime
+  ordering and pinned by the build-constant exact-match gate (`EXPECTED_SPEC_VERSION` /
+  `EXPECTED_TRANSACTION_VERSION`, #276 -- a runtime upgrade that reorders them fails check 0,
   never mis-encodes);
 - `extra` = Immortal era (0x00) ++ compact(nonce) ++ compact(tip = 0 today — the runtime is feeless,
   ADR-032 §1 / ADR-044 §7; ADR-046 §2's duty refund makes the first confirmation free once

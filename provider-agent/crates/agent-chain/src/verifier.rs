@@ -373,8 +373,12 @@ pub trait ChainVerifier: Send + Sync {
         .map_err(ChainError::Readiness)
     }
 
-    /// The runtime versions this verifier was configured to accept (from
-    /// `ChainSettings`, never hard-coded -- design §3.5).
+    /// The runtime versions this verifier accepts. Build-time constants
+    /// (`EXPECTED_SPEC_VERSION` / `EXPECTED_TRANSACTION_VERSION`, issue #276)
+    /// -- NOT configurable: the fixed decode layouts (Lease 105 B,
+    /// SchedulingRecord 88 B, DeployConfirmations 4 B) are valid for exactly
+    /// one runtime, so the gate must not be retunable by config (design §3.5,
+    /// amended by #276). The lag/staleness bounds remain configurable.
     fn expected_runtime_version(&self) -> ExpectedRuntimeVersion;
 
     /// `MaxFinalityLag` in blocks (ADR-044 §5; config-driven, default 20).
