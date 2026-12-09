@@ -12,12 +12,18 @@
 //! TestSupportedSpecVersionMatchesRuntime.)
 //!
 //! Migrations registered here must be safe to re-run: they execute inside
-//! the upgrade block's weight budget, and a panic bricks the chain. Every
-//! weight below is derived from real constants, never a placeholder
-//! (blockchain/AGENTS.md).
+//! the upgrade block's weight budget, and a panic bricks the chain (issue
+//! #271's whole subject: #249's escrow gate DID panic, and a panic inside
+//! `on_runtime_upgrade` does not refuse an upgrade -- it halts block
+//! production, because the migration runs under the NEW code at block N+1
+//! and every retry re-panics). Every migration here is panic-free by
+//! construction; the escrow legacy-layout migration quarantines instead of
+//! refusing, and the operator's refusal lives off-chain, in its
+//! `try-runtime` `pre_upgrade` hook. Every weight below is derived from
+//! real constants, never a placeholder (blockchain/AGENTS.md).
 
 use alloc::vec::Vec;
-use codec::{Decode, Encode, Input};
+use codec::{Decode, DecodeAll, Encode, Input};
 use frame_support::{
     storage::migration::storage_key_iter,
     traits::{PalletInfoAccess, UncheckedOnRuntimeUpgrade},
@@ -168,11 +174,56 @@ pub type MigrateResourceOfferAttributes = frame_support::migrations::VersionedMi
 >;
 
 // ---------------------------------------------------------------------------
-// pallet-escrow: the pre-#248 layout gate (issue #249)
+// pallet-escrow: the pre-#248 layout quarantine (issue #271)
 // ---------------------------------------------------------------------------
+//
+// History: #249 (PR #269) landed `EscrowLegacyLayoutGate` here -- a gate
+// that DETECTED pre-#248-shaped `Escrows` entries and PANICKED when it
+// found any, on the theory that "the panic fails the upgrade block, so the
+// chain never reaches the new runtime". That theory is wrong, and #269's
+// blocking review says why: `set_code` in block N writes the new `:code`
+// and block N finalizes; `SingleBlockMigrations` run when block N+1
+// executes, ALREADY under the new code; a panic there makes N+1 invalid,
+// and every retry re-runs the same migration over the same state -- so
+// block production STOPS and recovery needs an off-chain revert or hard
+// fork. This file's own header has said "a panic bricks the chain" since
+// before #269 merged. Issue #271 replaces the panic with a quarantine:
+// legacy-shaped entries move, as raw bytes, into pallet-escrow's
+// `LegacyQuarantine`, every settlement path fails `EscrowNotFound` on
+// them (nothing can be mis-settled from a record the current layout
+// cannot read faithfully), the chain keeps producing blocks, and the only
+// way out of the quarantine is one `DisputeOrigin`-gated release
+// extrinsic. The operator's refusal behaviour is preserved -- moved
+// OFF-CHAIN, where it belongs: `pre_upgrade` (under `try-runtime`) returns
+// `Err` on any legacy state, BEFORE the code is ever enacted.
+
+/// Cap on legacy entries quarantined per migration run (issue #271's
+/// bounded-weight requirement). Derivation, in the runtime's own
+/// `DbWeight` (the SDK's benchmarked RocksDB constants: read 25 us, write
+/// 100 us of reference time): each quarantined entry costs one scan read,
+/// one quarantine insert, one `Escrows` remove, and one event append --
+/// together ~= 325 us, so the cap's worst case is ~32.5 ms of reference
+/// time per sweep block. On the citation the owner asked for (review of
+/// #271): this runtime sets NO block-weight budget anywhere -- there is no
+/// `BlockWeights`/`max_block` override in `blockchain/runtime/src/lib.rs`
+/// or the node config, so no runtime-specific budget exists to cite; the
+/// Aura 3-second slot time is the pacing constraint, and ~32.5 ms is a
+/// small fraction of any plausible block budget. What the review actually
+/// demanded -- and what the bounded sweep below now guarantees -- is that
+/// the upgrade-block cost is O(cap) per run, NOT O(map size): the batch,
+/// the work, and the returned weight are all bounded by
+/// MAX_LEGACY_QUARANTINE_PER_BLOCK regardless of how many Escrows exist.
+/// 100 also covers every
+/// realistic pre-MVP state: the pre-#248 window (spec <= 5) is short and
+/// the dev stack runs a handful of escrows; a chain that exceeds the cap
+/// is refused off-chain by `pre_upgrade` (which reports the exact count),
+/// and on-chain an over-cap run quarantines the first 100 and leaves the
+/// storage version at 0, so the NEXT runtime upgrade resumes the sweep --
+/// the chain never halts either way.
+pub const MAX_LEGACY_QUARANTINE_PER_BLOCK: u32 = 100;
 
 /// The pre-#248 shape of `pallet_escrow::EscrowRecord`, defined here
-/// SOLELY so the gate migration below can DETECT existing on-chain
+/// SOLELY so the quarantine migration below can DETECT existing on-chain
 /// values. The live pallet's struct has since widened exactly one
 /// field -- `last_period_end`, `BlockNumberFor<T>` (u32, a BLOCK NUMBER)
 /// -> `u64` Unix seconds (#234/#248) -- and SCALE structs are field
@@ -205,11 +256,11 @@ struct LegacyEscrowRecord {
 
 /// A STRICT decode of a legacy-shaped entry: decoding fails if any bytes
 /// remain after the fourteen legacy fields. That is the shape detector
-/// this gate runs on: a post-#248 entry carries an 8-byte
+/// this migration runs on: a post-#248 entry carries an 8-byte
 /// `last_period_end` where the legacy shape has 4, so the legacy decode
 /// consumes a strict PREFIX of it and the remaining-length check rejects
 /// every new-shape record -- `storage_key_iter` then skips it, and the
-/// gate can never mistake current-layout state for legacy state. The
+/// quarantine can never mistake current-layout state for legacy state. The
 /// rejection is length-based for every realistic value: a new-shape
 /// record's byte at the legacy Option-tag position is the Unix timestamp's
 /// byte 4 -- zero until seconds pass 2^32 in Feb 2106 -- which decodes as
@@ -236,132 +287,401 @@ impl Decode for StrictLegacyEscrowRecord {
     }
 }
 
-/// The gate's actual work: scan every `Escrows` entry for the pre-#248
-/// shape and REFUSE the runtime upgrade if any is found.
-///
-/// Why a gate and not a rewrite (issue #249's two named options): #248
-/// changed the widened field's UNIT -- `last_period_end` held a BLOCK
-/// NUMBER (u32) pre-#248 and holds Unix SECONDS (u64) after. A legacy
-/// record carries no chain metadata (genesis time, block time) to map its
-/// block number back to a timestamp, so no faithful conversion exists,
-/// and both candidate rewrites are fund-unsafe in opposite directions:
-/// widening the block number as-is makes the overlap check vacuous for
-/// that escrow (any real Unix-second `period_start` passes it, so an
-/// already-paid period can be re-claimed), while a sentinel (e.g.
-/// `u64::MAX`) blocks settlement forever and strands the provider's
-/// earned funds. With no faithful conversion and no safe default, issue
-/// #249's alternative applies: an explicit deploy gate refusing runtime
-/// upgrades over pre-#248 state.
-///
-/// EVERY legacy-shaped record triggers the refusal -- `None` (whose raw
-/// decode fails closed as truncated) AND `Some(last_streamed_at)` (whose
-/// raw decode SILENTLY corrupts `last_period_end`: the Option tag and the
-/// first value bytes land inside the widened 8-byte read, yielding
-/// garbage and no decode error) alike. A `None` record cannot be vouched
-/// for from bytes alone -- it can still carry a non-zero `last_period_end`
-/// from a pre-#248 `complete_and_payout`, whose block-number value would
-/// become a semantically wrong u64 -- so the gate's contract is that NO
-/// pre-#248 state crosses the boundary. The documented remedy (chain
-/// reset, blockchain/MIGRATION.md) is the standing rule at the
-/// stateful-deployment boundary anyway.
-///
-/// This is deliberately the codebase's first migration that can panic:
-/// the panic IS the gate. A panic fails the upgrade block, so the chain
-/// never reaches the new runtime while pre-#248 escrow state exists --
-/// refuse, never guess. On clean state (empty, or entirely post-#248
-/// records) it writes nothing, and the registered VersionedMigration
-/// below stamps the version.
-///
-/// Unchecked by design: the registered migration (below) wraps this in a
-/// `VersionedMigration<0, 1>` so the pallet's on-chain storage version --
-/// not this type -- decides whether it runs.
-pub struct EscrowLegacyLayoutGate;
+/// Why the operator gate refuses an upgrade (issue #271): the scan found
+/// legacy-shaped `Escrows` entries. `over_cap` distinguishes "quarantines
+/// in one run" from "needs several runtime upgrades (or a state reset --
+/// the documented dev-stack remedy)".
+#[allow(
+    dead_code // constructed only by `legacy_upgrade_refusal`, whose plain-
+              // build callers are the cfg(try-runtime) hooks below; the
+              // unit tests construct it through the same function
+)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct EscrowLegacyRefusal {
+    /// Legacy-shaped entries found.
+    pub count: u64,
+    /// `count > MAX_LEGACY_QUARANTINE_PER_BLOCK`.
+    pub over_cap: bool,
+}
 
-impl UncheckedOnRuntimeUpgrade for EscrowLegacyLayoutGate {
-    fn on_runtime_upgrade() -> Weight {
-        // The storage module name as registered in construct_runtime
-        // ("Escrow") -- read through PalletInfoAccess rather than
-        // hardcoded so the gate can never drift from the runtime's own
-        // registration.
+impl EscrowLegacyRefusal {
+    /// The operator-facing message: what was found, what the on-chain
+    /// migration will do about it, and the two documented remedies.
+    #[allow(
+        dead_code // the cfg(try-runtime) `pre_upgrade` hook is the only
+                  // plain caller; the unit tests assert on it too
+    )]
+    pub fn message(&self) -> alloc::string::String {
+        let were = if self.count == 1 { "was" } else { "were" };
+        let mut msg = alloc::string::String::from("pallet-escrow legacy-state gate (issue #271): ");
+        msg.push_str(&alloc::format!(
+            "{} pre-#248-shaped EscrowRecord {} found; the on-chain migration will \
+             QUARANTINE them (raw bytes into LegacyQuarantine, removed from Escrows -- \
+             no settlement path can read them, the chain does NOT halt), but ",
+            self.count,
+            were
+        ));
+        if self.over_cap {
+            msg.push_str(&alloc::format!(
+                "that exceeds the per-run cap of {} -- one upgrade quarantines at most \
+                 the cap and the NEXT runtime upgrade resumes (the storage version stays \
+                 0 until a sweep completes). Plan N = ceil({}/{}) upgrades, or reset the \
+                 chain (the documented dev-stack remedy). See blockchain/MIGRATION.md.",
+                MAX_LEGACY_QUARANTINE_PER_BLOCK,
+                self.count,
+                MAX_LEGACY_QUARANTINE_PER_BLOCK,
+            ));
+        } else {
+            msg.push_str(&alloc::format!(
+                "within the per-run cap of {}, so one upgrade completes the sweep. \
+                 After the upgrade, verify the EscrowQuarantined/LegacyQuarantineSweep \
+                 events and release each entry via escrow.release_quarantined_escrow \
+                 (DisputeOrigin). See blockchain/MIGRATION.md.",
+                MAX_LEGACY_QUARANTINE_PER_BLOCK,
+            ));
+        }
+        msg
+    }
+}
+
+/// The quarantine's actual work (issue #271): move every legacy-shaped
+/// `Escrows` entry into pallet-escrow's `LegacyQuarantine`, as raw bytes,
+/// and remove it from `Escrows` -- never panic, never decode a legacy
+/// record through the current layout for any operational purpose.
+///
+/// Why quarantine and not a rewrite (issue #249's original analysis,
+/// unchanged): #248 changed the widened field's UNIT -- `last_period_end`
+/// held a BLOCK NUMBER (u32) pre-#248 and holds Unix SECONDS (u64) after.
+/// A legacy record carries no chain metadata (genesis time, block time) to
+/// map its block number back to a timestamp, so no faithful conversion
+/// exists, and both candidate rewrites are fund-unsafe in opposite
+/// directions. A quarantine is the third option #249's analysis did not
+/// have: keep the record untouched (forensically), make it UNREADABLE by
+/// every settlement path (it is gone from `Escrows`, so each fails
+/// `EscrowNotFound`), and let governance release its still-reserved
+/// remainder through one audited, origin-gated extrinsic. The chain keeps
+/// producing blocks throughout -- which is the whole point of #271.
+///
+/// Unchecked by design: the registered migration below owns the version
+/// gate (stamping 1 only on a COMPLETE sweep, so an over-cap run resumes
+/// on the next runtime upgrade).
+pub struct EscrowLegacyQuarantine;
+
+impl EscrowLegacyQuarantine {
+    /// Count the legacy-shaped `Escrows` entries (read-only). Used by the
+    /// operator gate; the count IS the legacy count (`storage_key_iter`
+    /// yields only entries whose strict legacy decode succeeds).
+    #[allow(
+        dead_code // the cfg(try-runtime) `post_upgrade` hook calls this
+                  // directly and `legacy_upgrade_refusal` below wraps it;
+                  // the plain build has no other callers
+    )]
+    pub fn count_legacy() -> u64 {
         let module = <pallet_escrow::Pallet<crate::Runtime> as PalletInfoAccess>::name();
-
-        // Count, never rewrite: storage_key_iter SKIPs entries whose
-        // strict legacy decode fails (the new-shape records), so every
-        // entry that arrives here is pre-#248-shaped. The Escrows map is
-        // bounded in practice by the funded-lease count (the dev stack
-        // runs a handful; every lease carries at most one escrow), and
-        // runtime-upgrade migrations iterating full maps is the
-        // established pattern -- the weight below reflects the real
-        // count.
-        let mut legacy = 0u64;
-        // The subset in the SILENT-corruption shape (Some), counted for
-        // the refusal message: the operator sees at a glance how many of
-        // the found records would have decoded to garbage rather than
-        // failing closed at the raw read.
-        let mut silently_corrupting = 0u64;
-        for (_lease_id, StrictLegacyEscrowRecord(record)) in storage_key_iter::<
+        storage_key_iter::<
             pallet_escrow::LeaseId,
             StrictLegacyEscrowRecord,
             frame_support::Blake2_128Concat,
         >(module.as_bytes(), b"Escrows")
-        {
-            legacy = legacy.saturating_add(1);
-            if record.last_streamed_at.is_some() {
-                silently_corrupting = silently_corrupting.saturating_add(1);
+        .count() as u64
+    }
+
+    /// The TOTAL number of `Escrows` entries -- current AND legacy shapes
+    /// alike (owner review of #271, minimum-bar item 3: `pre_upgrade` logs
+    /// the scan cost an upgrade block will pay, not just the legacy count).
+    #[allow(
+        dead_code // the cfg(try-runtime) `pre_upgrade` hook is the only
+                  // plain-build caller (same pattern as count_legacy below)
+    )]
+    pub fn count_total_escrows() -> u64 {
+        let module = <pallet_escrow::Pallet<crate::Runtime> as PalletInfoAccess>::name();
+        let prefix = frame_support::storage::storage_prefix(module.as_bytes(), b"Escrows").to_vec();
+        frame_support::storage::PrefixIterator::<()>::new(prefix.clone(), prefix, |_key, _value| {
+            Ok(())
+        })
+        .count() as u64
+    }
+
+    /// The operator-gate decision (issue #271): `Ok(())` when the state is
+    /// clean (no legacy-shaped entries), `Err` describing the refusal when
+    /// any exist. Compiled unconditionally (not behind `try-runtime`) so
+    /// it is unit-testable in the plain test suite; the `try-runtime`
+    /// `pre_upgrade` hook below is a thin wrapper over it.
+    #[allow(
+        dead_code // the cfg(try-runtime) `pre_upgrade` hook is the only
+                  // plain-build caller; the unit tests below exercise it
+                  // directly
+    )]
+    pub fn legacy_upgrade_refusal() -> Result<(), EscrowLegacyRefusal> {
+        let count = Self::count_legacy();
+        if count == 0 {
+            return Ok(());
+        }
+        Err(EscrowLegacyRefusal {
+            count,
+            over_cap: count > u64::from(MAX_LEGACY_QUARANTINE_PER_BLOCK),
+        })
+    }
+
+    /// One sweep: a SINGLE bounded pass over the raw `Escrows` values,
+    /// quarantining up to [`MAX_LEGACY_QUARANTINE_PER_BLOCK`] legacy-shaped
+    /// entries. Returns `(weight, quarantined, remaining_legacy)`. Every
+    /// value the backend reads is counted in the returned weight (owner
+    /// review of #271: the weight must price the real read cost of the
+    /// upgrade block, current-shape entries included).
+    ///
+    /// Collect-then-write, the same order the `ResourceOfferAttributes`
+    /// migration above uses: the quarantine insert writes into a DIFFERENT
+    /// map than the one being iterated, but the `Escrows` remove writes
+    /// into the iterated one -- mutating a map mid-iteration is exactly
+    /// what that migration's comment warns against, so the scan completes
+    /// first and the writes happen after.
+    ///
+    /// Entries beyond the cap are counted as `remaining` and LEFT in
+    /// `Escrows` untouched. They are not fund-safe to leave readable
+    /// forever, which is why the registered migration stamps the storage
+    /// version only when `remaining == 0`: an over-cap run leaves the
+    /// version at 0 and the NEXT runtime upgrade resumes the sweep.
+    /// Between upgrades a leftover entry is inert-by-construction on every
+    /// settlement path: a `None`-shaped one fails the current layout's raw
+    /// decode (truncated -> `EscrowNotFound`), and a `Some`-shaped one
+    /// decodes `last_period_end` with the Option tag byte (0x01) inside
+    /// it, i.e. >= 2^32 -- forever greater than any real Unix-second
+    /// `period_start`, so every evidence submission fails
+    /// `MeteringPeriodOverlap`. (A payer could still self-`refund_escrow`
+    /// such an entry -- their OWN reserved remainder, the same outcome a
+    /// legitimate refund produces; and root could still dispute/resolve it
+    /// through the existing origin-gated paths. Neither loses, double-
+    /// spends, or misdirects funds.)
+    fn sweep() -> (Weight, u32, u64) {
+        let db_weight = <crate::Runtime as frame_system::Config>::DbWeight::get();
+        let module = <pallet_escrow::Pallet<crate::Runtime> as PalletInfoAccess>::name();
+
+        // Phase 1 (owner review of #271): ONE pass over the RAW values --
+        // every value the backend reads is counted (`scanned`), and the
+        // batch is bounded by MAX_LEGACY_QUARANTINE_PER_BLOCK, so neither
+        // the Vec nor the work grows with the full map. Blake2_128Concat
+        // raw key = 16-byte hash ++ raw LeaseId; PrefixIterator skips an
+        // undecodable key (corrupt state -- never panics, #271's whole
+        // point) and counts every yielded entry as one backend read.
+        let prefix = frame_support::storage::storage_prefix(module.as_bytes(), b"Escrows").to_vec();
+        let iter = frame_support::storage::PrefixIterator::<(pallet_escrow::LeaseId, Vec<u8>)>::new(
+            prefix.clone(),
+            prefix,
+            |key, value| {
+                let id = pallet_escrow::LeaseId::decode(&mut &key[16..])?;
+                Ok((id, value.to_vec()))
+            },
+        );
+        let mut scanned = 0u64;
+        let mut batch: Vec<(pallet_escrow::LeaseId, LegacyEscrowRecord)> = Vec::new();
+        let mut remaining = 0u64;
+        for (lease_id, raw) in iter {
+            scanned += 1;
+            let Ok(StrictLegacyEscrowRecord(record)) =
+                StrictLegacyEscrowRecord::decode_all(&mut &raw[..])
+            else {
+                // Current-shape (or garbage): read and counted, skipped.
+                continue;
+            };
+            if batch.len() < MAX_LEGACY_QUARANTINE_PER_BLOCK as usize {
+                batch.push((lease_id, record));
+            } else {
+                remaining = remaining.saturating_add(1);
             }
         }
 
-        if legacy > 0 {
-            let were = if legacy == 1 { "was" } else { "were" };
-            panic!(
-                "pallet-escrow storage-version gate (issue #249): {legacy} pre-#248-shaped \
-                 EscrowRecord {were} found ({silently_corrupting} with \
-                 last_streamed_at=Some -- the silent-corruption shape); refusing this \
-                 runtime upgrade. #248 widened last_period_end u32 -> u64 (block number \
-                 -> Unix seconds); decoding those records with the current layout \
-                 corrupts last_streamed_at=Some entries SILENTLY, and no record carries \
-                 enough information to convert the widened field faithfully, so the gate \
-                 refuses rather than guesses. Remedy: reset chain state (the documented \
-                 dev-stack remedy) or hand-migrate the records before upgrading -- see \
-                 blockchain/MIGRATION.md."
+        // Phase 2: quarantine the bounded batch. Entries beyond the cap
+        // were counted as `remaining` in phase 1 and are LEFT in Escrows
+        // untouched -- the version stamp waits for remaining == 0, so the
+        // next runtime upgrade resumes the sweep.
+        let mut quarantined: u32 = 0;
+        for (lease_id, record) in batch {
+            // The canonical SCALE re-encoding of the strict-decoded record
+            // is byte-identical to the stored bytes (the pre-#248 runtime
+            // wrote them with this same encoder, and the strict decode
+            // accepted exactly this shape), so the quarantine carries the
+            // record's exact former bytes.
+            let raw = codec::Encode::encode(&record);
+            let bounded = match BoundedVec::try_from(raw) {
+                Ok(bounded) => bounded,
+                // Unreachable for this runtime's layout (a strict-decoded
+                // legacy record is ~150 bytes, the bound is 512): fail
+                // CLOSED by leaving the entry in Escrows and counting it
+                // as remaining -- the migration never panics, per issue
+                // #271's whole point.
+                Err(_) => {
+                    remaining = remaining.saturating_add(1);
+                    continue;
+                }
+            };
+            pallet_escrow::Pallet::<crate::Runtime>::quarantine_legacy_entry(
+                lease_id,
+                pallet_escrow::QuarantinedEscrow::<crate::Runtime> {
+                    raw: bounded,
+                    payer: record.payer.clone(),
+                    provider: record.provider.clone(),
+                    max_charge: record.max_charge,
+                    cumulative_charged: record.cumulative_charged,
+                    state: record.state,
+                    settled_at: record.settled_at,
+                    quarantined_at: frame_system::Pallet::<crate::Runtime>::block_number(),
+                },
             );
+            pallet_escrow::Escrows::<crate::Runtime>::remove(lease_id);
+            quarantined = quarantined.saturating_add(1);
         }
 
-        // Issue #217 (landed with the benchmarking PR): the runtime's
-        // DbWeight is now the SDK's benchmarked RocksDB constants (the
-        // node's storage backend), so this migration uses the runtime's
-        // own DbWeight value directly -- no longer a workaround, exactly
-        // as in the migration above.
-        let db_weight = <crate::Runtime as frame_system::Config>::DbWeight::get();
-        // Honest accounting: one read per scanned entry (the iteration
-        // pass) plus one read for the version-check bookkeeping around
-        // us. The gate itself writes NOTHING -- the single write a
-        // successful run produces is the version stamp the
-        // VersionedMigration wrapper adds around this migration (and on
-        // refusal the panic fails the block, so nothing commits at all).
-        db_weight.reads_writes(legacy.saturating_add(1), 0)
+        // Honest accounting (owner review of #271): `scanned` counts EVERY
+        // Escrows value the backend read this run -- current-shape entries
+        // included (the old approximation "one read per yielded legacy
+        // entry" under-reported the upgrade block whenever current escrows
+        // exist, which is the normal case). Writes: quarantine insert +
+        // Escrows remove + per-entry event append per quarantined entry,
+        // plus the summary event append.
+        let writes = u64::from(quarantined).saturating_mul(3).saturating_add(1);
+        (
+            db_weight.reads_writes(scanned, writes),
+            quarantined,
+            remaining,
+        )
     }
 }
 
-/// The registered migration: `EscrowRecord` storage version 0 (never set
-/// -- pallet-escrow predates the `#[pallet::storage_version]` convention,
-/// so every existing chain reads as 0) -> 1 (the post-#248 layout the
-/// pallet now declares in code). Unlike `MigrateResourceOfferAttributes`
-/// this is a GATE, not a rewrite: on clean state the inner migration
-/// finds nothing and the wrapper stamps 1; on pre-#248 state the inner
-/// migration panics, failing the upgrade block -- issue #249's explicit
-/// deploy gate. The version gate makes a successful run happen EXACTLY
-/// once per chain: every later upgrade reads on-chain = 1 and no-ops,
-/// never re-scanning state written in between. Weight uses the runtime's
-/// own DbWeight (issue #217 landed: it is the SDK's benchmarked RocksDB
-/// constants, matching the node's storage backend).
-pub type MigrateEscrowStorageVersion = frame_support::migrations::VersionedMigration<
-    0,
-    1,
-    EscrowLegacyLayoutGate,
-    pallet_escrow::Pallet<crate::Runtime>,
-    <crate::Runtime as frame_system::Config>::DbWeight,
->;
+/// The registered migration (issue #271, replacing #249's
+/// `VersionedMigration<0, 1>` panic-gate wrapper): owns pallet-escrow's
+/// storage-version gate directly, because the stamp is CONDITIONAL -- a
+/// sweep that hit the cap leaves the version at 0 so the next runtime
+/// upgrade resumes it, which a `VersionedMigration` (whose wrapper stamps
+/// `TO` unconditionally after the inner migration returns) cannot express.
+///
+/// - On-chain version != 0 (already migrated): no-op, one read.
+/// - Clean state (empty or entirely post-#248): the sweep quarantines
+///   nothing, stamps 1. Every later upgrade no-ops.
+/// - Legacy state within the cap: the sweep quarantines every entry,
+///   stamps 1. The chain keeps producing blocks; the quarantined entries'
+///   funds await `release_quarantined_escrow`.
+/// - Legacy state over the cap: the sweep quarantines the first
+///   [`MAX_LEGACY_QUARANTINE_PER_BLOCK`], leaves the rest (inert-by-
+///   construction between upgrades -- see `sweep`'s doc comment), and
+///   leaves the version at 0; the next runtime upgrade resumes.
+pub struct MigrateEscrowStorageVersion;
+
+impl frame_support::traits::OnRuntimeUpgrade for MigrateEscrowStorageVersion {
+    fn on_runtime_upgrade() -> Weight {
+        let db_weight = <crate::Runtime as frame_system::Config>::DbWeight::get();
+        let on_chain = <pallet_escrow::Pallet<crate::Runtime>
+            as frame_support::traits::GetStorageVersion>::on_chain_storage_version();
+        if on_chain != frame_support::traits::StorageVersion::new(0) {
+            // Already migrated (or a future version): never re-scan state
+            // written in between -- the #218 precedent's version-gate
+            // semantics.
+            return db_weight.reads(1);
+        }
+
+        let (sweep_weight, quarantined, remaining) = EscrowLegacyQuarantine::sweep();
+        pallet_escrow::Pallet::<crate::Runtime>::note_quarantine_sweep(
+            quarantined,
+            remaining,
+            MAX_LEGACY_QUARANTINE_PER_BLOCK,
+        );
+
+        if remaining == 0 {
+            // Complete sweep: stamp the version so every later upgrade
+            // no-ops.
+            frame_support::traits::StorageVersion::new(1)
+                .put::<pallet_escrow::Pallet<crate::Runtime>>();
+            sweep_weight.saturating_add(db_weight.reads_writes(1, 1))
+        } else {
+            // Over cap: leave the version at 0 -- the next runtime upgrade
+            // resumes the sweep where this one stopped.
+            sweep_weight.saturating_add(db_weight.reads(1))
+        }
+    }
+
+    /// The operator gate (issue #271's off-chain refusal): under
+    /// `try-runtime`, return `Err` on ANY legacy-shaped entry, BEFORE the
+    /// new code is enacted. An operator running
+    /// `try-runtime on-runtime-upgrade` against the target state gets the
+    /// "refuse" behaviour #249 wanted -- off-chain, where a refusal cannot
+    /// halt anything -- plus the exact count and the cap verdict, so they
+    /// can decide with full information (proceed: the on-chain migration
+    /// quarantines safely; plan N upgrades: over cap; or reset: the
+    /// documented dev-stack remedy). Procedure: blockchain/MIGRATION.md.
+    ///
+    /// The dynamic detail (exact count, cap verdict, remedies) rides the
+    /// runtime log, not the error: sp-runtime 48's `DispatchError` (which
+    /// `TryRuntimeError` aliases) carries only `&'static str` messages, so
+    /// a formatted count cannot go into the `Err` itself -- the same
+    /// split the SDK's own migrations use (log the detail, refuse with a
+    /// static message).
+    #[cfg(feature = "try-runtime")]
+    fn pre_upgrade() -> Result<alloc::vec::Vec<u8>, polkadot_sdk::sp_runtime::TryRuntimeError> {
+        let on_chain = <pallet_escrow::Pallet<crate::Runtime>
+            as frame_support::traits::GetStorageVersion>::on_chain_storage_version();
+        if on_chain != frame_support::traits::StorageVersion::new(0) {
+            // This migration will not run (the pallet is already at 1+);
+            // nothing to gate.
+            return Ok(alloc::vec::Vec::new());
+        }
+        match EscrowLegacyQuarantine::legacy_upgrade_refusal() {
+            Ok(()) => {
+                let total = EscrowLegacyQuarantine::count_total_escrows();
+                log::info!(
+                    target: "runtime::escrow-quarantine",
+                    "state clean -- no legacy-shaped Escrows; an upgrade would scan {} total entries",
+                    total
+                );
+                Ok(alloc::vec::Vec::new())
+            }
+            Err(refusal) => {
+                let total = EscrowLegacyQuarantine::count_total_escrows();
+                log::warn!(
+                    target: "runtime::escrow-quarantine",
+                    "{} (total Escrows entries the sweep would scan: {})",
+                    refusal.message(),
+                    total
+                );
+                Err(polkadot_sdk::sp_runtime::TryRuntimeError::Other(
+                    "pallet-escrow legacy-state gate (issue #271): pre-#248-shaped \
+                     Escrows entries found -- refusing this runtime upgrade off-chain. \
+                     The on-chain migration QUARANTINES them safely (the chain does \
+                     not halt); the runtime log carries the exact count, the cap \
+                     verdict, and the remedies -- see blockchain/MIGRATION.md.",
+                ))
+            }
+        }
+    }
+
+    /// Integrity check (under `try-runtime`): a stamped version implies a
+    /// COMPLETE sweep -- no legacy-shaped entry may remain. An unstamped
+    /// (over-cap) run legitimately leaves entries behind, so the check is
+    /// conditional on the stamp.
+    #[cfg(feature = "try-runtime")]
+    fn post_upgrade(
+        _state: alloc::vec::Vec<u8>,
+    ) -> Result<(), polkadot_sdk::sp_runtime::TryRuntimeError> {
+        let on_chain = <pallet_escrow::Pallet<crate::Runtime>
+            as frame_support::traits::GetStorageVersion>::on_chain_storage_version();
+        if on_chain == frame_support::traits::StorageVersion::new(1) {
+            let remaining = EscrowLegacyQuarantine::count_legacy();
+            if remaining > 0 {
+                log::error!(
+                    target: "runtime::escrow-quarantine",
+                    "post-upgrade check: storage version stamped 1 but {remaining} \
+                     legacy-shaped Escrows entries remain -- the sweep must stamp \
+                     only on completion"
+                );
+                return Err(polkadot_sdk::sp_runtime::TryRuntimeError::Other(
+                    "pallet-escrow legacy-quarantine post-upgrade check (issue #271): \
+                     storage version stamped 1 but legacy-shaped Escrows entries \
+                     remain -- see the runtime log for the count.",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -554,7 +874,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // pallet-escrow: the pre-#248 layout gate (issue #249)
+    // pallet-escrow: the pre-#248 layout quarantine (issue #271)
     // -----------------------------------------------------------------------
 
     const ESCROW_LEASE_A: u64 = 42;
@@ -598,8 +918,38 @@ mod tests {
         put_storage_value(module.as_bytes(), b"Escrows", &key_material, legacy);
     }
 
+    /// The exact bytes [`plant_legacy_escrow`] writes for a given legacy
+    /// record -- the quarantine must carry these byte-for-byte.
+    fn legacy_escrow_bytes(
+        lease_id: u64,
+        last_period_end: u32,
+        last_streamed_at: Option<u32>,
+    ) -> Vec<u8> {
+        codec::Encode::encode(&LegacyEscrowRecord {
+            payer: account(1),
+            provider: account(2),
+            lease_id,
+            max_charge: Default::default(),
+            price: pallet_escrow::PriceSchedule {
+                cpu_core_second: 1,
+                ram_mb_second: 2,
+                storage_gb_second: 3,
+                network_mb: 4,
+            },
+            metering_schema_version: 1,
+            last_evidence_sequence: 0,
+            state: pallet_escrow::EscrowState::Funded,
+            funded_at: 100,
+            settled_at: None,
+            disputed_once: false,
+            cumulative_charged: Default::default(),
+            last_period_end,
+            last_streamed_at,
+        })
+    }
+
     /// Writes a post-#248 (current-layout) escrow through the typed API, as
-    /// the current runtime would -- the only shape a spec-6/7 chain can
+    /// the current runtime would -- the only shape a spec-6+ chain can
     /// legitimately hold.
     fn plant_new_escrow(lease_id: u64, last_period_end: u64, last_streamed_at: Option<u32>) {
         pallet_escrow::Escrows::<crate::Runtime>::insert(
@@ -632,108 +982,130 @@ mod tests {
         <pallet_escrow::Pallet<crate::Runtime> as frame_support::traits::GetStorageVersion>::on_chain_storage_version()
     }
 
-    #[test]
-    #[should_panic(expected = "refusing this runtime upgrade")]
-    fn escrow_gate_refuses_a_legacy_some_last_streamed_at_record() {
-        // The silent-corruption case (issue #249's core hazard): a
-        // pre-#248 record with last_streamed_at=Some decodes under the
-        // post-#248 layout WITHOUT error -- the Option tag and the first
-        // value bytes land inside the widened 8-byte last_period_end read,
-        // yielding a garbage last_period_end and last_streamed_at=None.
-        // The gate must REFUSE the upgrade over it, never let the
-        // corruption through.
-        let mut ext = TestExternalities::default();
-        ext.execute_with(|| {
-            plant_legacy_escrow(ESCROW_LEASE_A, 1_700_003_600, Some(12_345));
-            EscrowLegacyLayoutGate::on_runtime_upgrade();
-        });
+    /// Moves the bare test externalities off block 0. `frame_system`
+    /// DROPS events deposited at the genesis block ("Don't populate
+    /// events on genesis" -- `deposit_event_indexed` returns early on
+    /// `block_number.is_zero()`), and every event-asserting test below
+    /// needs the migration's deposits to actually record. The pallet's
+    /// own mock does the same thing (`System::set_block_number(1)` in
+    /// `new_test_ext`).
+    fn leave_genesis_block() {
+        frame_system::Pallet::<crate::Runtime>::set_block_number(1);
+    }
+
+    /// The pallet-escrow events in the current event record, in order.
+    fn escrow_events() -> Vec<pallet_escrow::Event<crate::Runtime>> {
+        polkadot_sdk::frame_system::Pallet::<crate::Runtime>::events()
+            .into_iter()
+            .filter_map(|record| match record.event {
+                crate::RuntimeEvent::Escrow(event) => Some(event),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
-    #[should_panic(expected = "refusing this runtime upgrade")]
-    fn escrow_gate_refuses_a_legacy_none_last_streamed_at_record() {
-        // The fail-closed case: a pre-#248 record with
-        // last_streamed_at=None leaves the widened u64 read three
-        // bytes short (five available: the u32 plus the 0x00 tag; its
-        // raw decode fails closed as truncated). The gate
-        // refuses it too, and deliberately so: "None" alone does not
-        // prove the record converts faithfully -- this one carries a
-        // non-zero last_period_end (a pre-#248 complete_and_payout could
-        // have settled it without ever streaming), whose block-number
-        // value would become a semantically wrong u64. The gate's
-        // contract is that NO pre-#248 state crosses the boundary.
+    fn escrow_quarantine_moves_a_legacy_some_last_streamed_at_record() {
+        // Issue #271's core replacement for #249's should_panic test: the
+        // silent-corruption shape (last_streamed_at=Some, whose raw decode
+        // under the new layout yields a garbage last_period_end) is
+        // QUARANTINED -- moved to LegacyQuarantine as its exact former
+        // bytes, removed from Escrows -- and the migration does NOT panic.
+        // The chain keeps producing blocks; no settlement path can read
+        // the record anymore.
         let mut ext = TestExternalities::default();
         ext.execute_with(|| {
-            plant_legacy_escrow(ESCROW_LEASE_B, 777, None);
-            EscrowLegacyLayoutGate::on_runtime_upgrade();
-        });
-    }
-
-    #[test]
-    #[should_panic(expected = "1 pre-#248-shaped EscrowRecord was found")]
-    fn escrow_gate_counts_only_legacy_records_and_refuses() {
-        // Mixed storage: the shape detector must skip the new-shape
-        // record (its strict legacy decode fails on the trailing bytes)
-        // and count only the legacy one -- the refusal message proves
-        // the count, so a misdetected new-shape record would surface as
-        // "2 pre-#248-shaped".
-        let mut ext = TestExternalities::default();
-        ext.execute_with(|| {
+            leave_genesis_block();
             plant_legacy_escrow(ESCROW_LEASE_A, 1_700_003_600, Some(12_345));
-            plant_new_escrow(ESCROW_LEASE_B, 1_700_003_600, None);
-            EscrowLegacyLayoutGate::on_runtime_upgrade();
-        });
-    }
+            let expected_raw = legacy_escrow_bytes(ESCROW_LEASE_A, 1_700_003_600, Some(12_345));
 
-    #[test]
-    fn escrow_versioned_gate_refusal_stamps_nothing_and_rewrites_nothing() {
-        // The gate at the registered (version-gated) level: a refusal
-        // must leave the chain EXACTLY as it was -- no version stamp (the
-        // wrapper stamps only after the inner migration returns), no
-        // rewritten record -- so the next upgrade attempt faces the same
-        // pre-#248 state and refuses again.
-        let mut ext = TestExternalities::default();
-        ext.execute_with(|| {
-            plant_legacy_escrow(ESCROW_LEASE_A, 1_700_003_600, Some(12_345));
-
-            // Silence the panic output: the refusal message itself is
-            // asserted by the should_panic tests above.
-            let default_hook = std::panic::take_hook();
-            std::panic::set_hook(Box::new(|_| {}));
-            let result = std::panic::catch_unwind(MigrateEscrowStorageVersion::on_runtime_upgrade);
-            std::panic::set_hook(default_hook);
-
+            let weight = MigrateEscrowStorageVersion::on_runtime_upgrade();
             assert!(
-                result.is_err(),
-                "the gate must refuse the upgrade over pre-#248 state"
+                weight.ref_time() > 0,
+                "migration must report a real, nonzero weight"
             );
+
+            // Gone from Escrows: every settlement path fails EscrowNotFound.
+            assert!(pallet_escrow::Escrows::<crate::Runtime>::get(ESCROW_LEASE_A).is_none());
+
+            // In the quarantine: exact former bytes + faithful structured
+            // fields (the ones that precede the widened field decode
+            // identically in both layouts).
+            let entry = pallet_escrow::LegacyQuarantine::<crate::Runtime>::get(ESCROW_LEASE_A)
+                .expect("the legacy record must be quarantined, not lost");
+            assert_eq!(entry.raw.to_vec(), expected_raw);
+            assert_eq!(entry.payer, account(1));
+            assert_eq!(entry.provider, account(2));
+            assert_eq!(entry.state, pallet_escrow::EscrowState::Funded);
+            assert!(entry.settled_at.is_none());
+            assert_eq!(entry.max_charge, 0u64);
+            assert_eq!(entry.cumulative_charged, 0u64);
+
+            // Events: one per quarantined entry + the sweep summary.
+            let events = escrow_events();
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    pallet_escrow::Event::EscrowQuarantined { lease_id, .. } if *lease_id == ESCROW_LEASE_A
+                )),
+                "a per-entry EscrowQuarantined event must fire"
+            );
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    pallet_escrow::Event::LegacyQuarantineSweep {
+                        quarantined: 1,
+                        remaining_legacy: 0,
+                        cap: MAX_LEGACY_QUARANTINE_PER_BLOCK,
+                    }
+                )),
+                "the sweep summary must report exactly one quarantined, none remaining"
+            );
+
+            // Complete sweep -> version stamped.
             assert_eq!(
                 escrow_on_chain_storage_version(),
-                frame_support::traits::StorageVersion::new(0),
-                "a refused upgrade must not stamp the storage version"
+                frame_support::traits::StorageVersion::new(1)
             );
-            // The record is still there, still legacy-shaped: the gate
-            // writes nothing on the refusal path either.
-            let module = <pallet_escrow::Pallet<crate::Runtime> as PalletInfoAccess>::name();
-            let still_legacy: Vec<(pallet_escrow::LeaseId, StrictLegacyEscrowRecord)> =
-                storage_key_iter::<_, _, frame_support::Blake2_128Concat>(
-                    module.as_bytes(),
-                    b"Escrows",
-                )
-                .collect();
-            assert_eq!(still_legacy.len(), 1);
         });
     }
 
     #[test]
-    fn escrow_versioned_gate_passes_the_current_layout_and_stamps_version_one() {
-        // The round-trip half of issue #249's test requirement: a
-        // post-#248 record -- the only shape a spec-6/7 chain can
-        // legitimately hold -- passes the gate untouched (every field
-        // identical through the typed API) and the wrapper stamps storage
-        // version 1 so later upgrades no-op.
+    fn escrow_quarantine_moves_a_legacy_none_last_streamed_at_record() {
+        // The fail-closed shape (last_streamed_at=None, whose raw decode
+        // under the new layout fails as truncated): quarantined too --
+        // "None" alone does not prove the record converts faithfully (it
+        // can carry a non-zero last_period_end from a pre-#248
+        // complete_and_payout), so NO pre-#248 state is left readable.
         let mut ext = TestExternalities::default();
         ext.execute_with(|| {
+            leave_genesis_block();
+            plant_legacy_escrow(ESCROW_LEASE_B, 777, None);
+            let expected_raw = legacy_escrow_bytes(ESCROW_LEASE_B, 777, None);
+
+            MigrateEscrowStorageVersion::on_runtime_upgrade();
+
+            assert!(pallet_escrow::Escrows::<crate::Runtime>::get(ESCROW_LEASE_B).is_none());
+            let entry = pallet_escrow::LegacyQuarantine::<crate::Runtime>::get(ESCROW_LEASE_B)
+                .expect("the None-shaped legacy record must be quarantined too");
+            assert_eq!(entry.raw.to_vec(), expected_raw);
+            assert_eq!(
+                escrow_on_chain_storage_version(),
+                frame_support::traits::StorageVersion::new(1)
+            );
+        });
+    }
+
+    #[test]
+    fn escrow_quarantine_leaves_current_layout_entries_untouched() {
+        // Issue #271's round-trip requirement: post-#248 records -- the
+        // only shape a spec-6+ chain can legitimately hold -- pass through
+        // untouched (every field identical through the typed API), nothing
+        // is quarantined, and the version is stamped so later upgrades
+        // no-op. (Replaces #249's gate round-trip test.)
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            leave_genesis_block();
             plant_new_escrow(ESCROW_LEASE_A, 1_700_003_600, Some(12_345));
             plant_new_escrow(ESCROW_LEASE_B, 0, None);
 
@@ -750,7 +1122,7 @@ mod tests {
             );
 
             let streamed = pallet_escrow::Escrows::<crate::Runtime>::get(ESCROW_LEASE_A)
-                .expect("the post-#248 record must survive the gate through the typed API");
+                .expect("the post-#248 record must survive the migration through the typed API");
             assert_eq!(streamed.last_period_end, 1_700_003_600);
             assert_eq!(streamed.last_streamed_at, Some(12_345));
             assert_eq!(
@@ -766,22 +1138,169 @@ mod tests {
             assert_eq!(unstreamed.last_period_end, 0);
             assert_eq!(unstreamed.last_streamed_at, None);
 
+            // Nothing quarantined; the summary reports the clean sweep.
+            assert!(pallet_escrow::LegacyQuarantine::<crate::Runtime>::iter()
+                .next()
+                .is_none());
+            assert!(escrow_events().iter().any(|event| matches!(
+                event,
+                pallet_escrow::Event::LegacyQuarantineSweep {
+                    quarantined: 0,
+                    remaining_legacy: 0,
+                    cap: MAX_LEGACY_QUARANTINE_PER_BLOCK,
+                }
+            )));
+
             assert_eq!(
                 escrow_on_chain_storage_version(),
                 frame_support::traits::StorageVersion::new(1),
-                "the gate must stamp version 1 over clean state"
+                "a clean sweep must stamp version 1"
             );
         });
     }
 
     #[test]
-    fn escrow_versioned_gate_noops_once_already_at_version_one() {
+    fn escrow_quarantine_mixed_storage_touches_only_the_legacy_entry() {
+        // The shape detector's discrimination, verified by outcome (this
+        // replaces #249's should_panic counting test): in mixed storage the
+        // strict decode skips the current-shape record and quarantines
+        // exactly the legacy one -- a misdetected new-shape record would
+        // show up as an unexpected quarantine entry or a damaged record.
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            leave_genesis_block();
+            plant_legacy_escrow(ESCROW_LEASE_A, 1_700_003_600, Some(12_345));
+            plant_new_escrow(ESCROW_LEASE_B, 1_700_003_600, None);
+
+            MigrateEscrowStorageVersion::on_runtime_upgrade();
+
+            assert!(
+                pallet_escrow::LegacyQuarantine::<crate::Runtime>::get(ESCROW_LEASE_A).is_some()
+            );
+            assert!(
+                pallet_escrow::LegacyQuarantine::<crate::Runtime>::get(ESCROW_LEASE_B).is_none()
+            );
+            assert!(pallet_escrow::Escrows::<crate::Runtime>::get(ESCROW_LEASE_A).is_none());
+            assert!(pallet_escrow::Escrows::<crate::Runtime>::get(ESCROW_LEASE_B).is_some());
+            assert!(escrow_events().iter().any(|event| matches!(
+                event,
+                pallet_escrow::Event::LegacyQuarantineSweep {
+                    quarantined: 1,
+                    remaining_legacy: 0,
+                    cap: MAX_LEGACY_QUARANTINE_PER_BLOCK,
+                }
+            )));
+        });
+    }
+
+    #[test]
+    fn escrow_quarantine_cap_batches_across_runtime_upgrades() {
+        // Issue #271's bounded-weight requirement: an over-cap state is
+        // NOT migrated in one unbounded run. Run 1 quarantines exactly the
+        // cap and leaves the version at 0 (the sweep is incomplete); run 2
+        // -- the next runtime upgrade -- resumes and completes it, stamping
+        // the version. No entry is ever quarantined twice, and the chain
+        // is never left in a state where the migration would re-panic or
+        // re-process already-moved entries.
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            leave_genesis_block();
+            let total = MAX_LEGACY_QUARANTINE_PER_BLOCK as usize + 5;
+            for index in 0..total {
+                plant_legacy_escrow(1_000 + index as u64, 1_700_003_600, Some(index as u32));
+            }
+
+            // Run 1: exactly the cap, 5 remaining, version unstamped.
+            let (quarantined_1, remaining_1) = run_sweep_and_report();
+            assert_eq!(quarantined_1, MAX_LEGACY_QUARANTINE_PER_BLOCK);
+            assert_eq!(remaining_1, 5);
+            assert_eq!(
+                escrow_on_chain_storage_version(),
+                frame_support::traits::StorageVersion::new(0),
+                "an incomplete sweep must NOT stamp the version -- the next \
+                 upgrade has to resume it"
+            );
+            assert_eq!(
+                pallet_escrow::LegacyQuarantine::<crate::Runtime>::iter().count(),
+                MAX_LEGACY_QUARANTINE_PER_BLOCK as usize
+            );
+
+            // Run 2 (the next runtime upgrade): resumes, completes, stamps.
+            let (quarantined_2, remaining_2) = run_sweep_and_report();
+            assert_eq!(quarantined_2, 5);
+            assert_eq!(remaining_2, 0);
+            assert_eq!(
+                escrow_on_chain_storage_version(),
+                frame_support::traits::StorageVersion::new(1)
+            );
+            assert_eq!(
+                pallet_escrow::LegacyQuarantine::<crate::Runtime>::iter().count(),
+                total
+            );
+            assert!(pallet_escrow::Escrows::<crate::Runtime>::iter()
+                .next()
+                .is_none());
+        });
+    }
+
+    #[test]
+    fn escrow_sweep_weight_counts_every_read_current_and_legacy() {
+        // Owner review of #271, minimum-bar item 2: the returned weight's
+        // read count equals the TOTAL number of Escrows entries -- current
+        // plus legacy -- not just the yielded legacy ones.
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            leave_genesis_block();
+            for i in 0..3u64 {
+                plant_new_escrow(2_000 + i, 1_800_000_000 + i, None);
+            }
+            for i in 0..7u64 {
+                plant_legacy_escrow(3_000 + i, 1_700_003_600, None);
+            }
+            let (weight, quarantined, remaining) = EscrowLegacyQuarantine::sweep();
+            let db = <crate::Runtime as frame_system::Config>::DbWeight::get();
+            let writes = u64::from(quarantined).saturating_mul(3).saturating_add(1);
+            assert_eq!(
+                weight,
+                db.reads_writes(10, writes),
+                "the sweep must price all 10 Escrows reads (3 current + 7 legacy)"
+            );
+            assert_eq!(quarantined, 7);
+            assert_eq!(remaining, 0);
+        });
+    }
+
+    /// Runs the registered migration and returns its sweep counts
+    /// `(quarantined, remaining_legacy)`, read back from the summary event
+    /// it just deposited (the migration's own return value is the weight,
+    /// not the counts).
+    fn run_sweep_and_report() -> (u32, u64) {
+        MigrateEscrowStorageVersion::on_runtime_upgrade();
+        let events = escrow_events();
+        let summary = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                pallet_escrow::Event::LegacyQuarantineSweep {
+                    quarantined,
+                    remaining_legacy,
+                    cap: _,
+                } => Some((*quarantined, *remaining_legacy)),
+                _ => None,
+            })
+            .expect("the migration must deposit a sweep summary");
+        summary
+    }
+
+    #[test]
+    fn escrow_migration_noops_once_already_at_version_one() {
         // Second-upgrade-cycle semantics (the #218 precedent's
-        // version-gate test, mirrored): after the stamp, the gate reads
-        // on-chain = 1 != FROM = 0 and no-ops -- a record written between
+        // version-gate test, mirrored): after the stamp, the migration
+        // reads on-chain = 1 != 0 and no-ops -- a record written between
         // upgrades is never re-scanned or touched.
         let mut ext = TestExternalities::default();
         ext.execute_with(|| {
+            leave_genesis_block();
             plant_new_escrow(ESCROW_LEASE_A, 1_700_003_600, Some(12_345));
             MigrateEscrowStorageVersion::on_runtime_upgrade();
 
@@ -808,19 +1327,101 @@ mod tests {
                 escrow_on_chain_storage_version(),
                 frame_support::traits::StorageVersion::new(1)
             );
+            assert!(pallet_escrow::LegacyQuarantine::<crate::Runtime>::iter()
+                .next()
+                .is_none());
         });
     }
 
     #[test]
-    fn escrow_gate_over_empty_storage_is_a_noop() {
+    fn escrow_migration_over_empty_storage_is_a_noop() {
         // A chain that never funded an escrow (or a fresh genesis) passes
-        // the gate without a single legacy-shaped entry.
+        // without a single legacy-shaped entry: clean sweep, stamped,
+        // nothing moved.
         let mut ext = TestExternalities::default();
         ext.execute_with(|| {
-            let _weight = EscrowLegacyLayoutGate::on_runtime_upgrade();
+            leave_genesis_block();
+            let _weight = MigrateEscrowStorageVersion::on_runtime_upgrade();
             assert!(pallet_escrow::Escrows::<crate::Runtime>::iter()
                 .next()
                 .is_none());
+            assert!(pallet_escrow::LegacyQuarantine::<crate::Runtime>::iter()
+                .next()
+                .is_none());
+            assert_eq!(
+                escrow_on_chain_storage_version(),
+                frame_support::traits::StorageVersion::new(1)
+            );
+        });
+    }
+
+    #[test]
+    fn escrow_operator_gate_refuses_legacy_state_and_passes_clean_state() {
+        // Issue #271's off-chain refusal, tested at the LOGIC level (the
+        // `try-runtime` `pre_upgrade` hook is a thin wrapper over this
+        // function; the full try-runtime run needs a chain state and is a
+        // documented MIGRATION.md operational step).
+        //
+        // Clean state passes...
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            assert!(EscrowLegacyQuarantine::legacy_upgrade_refusal().is_ok());
+            // ...including state that holds ONLY current-shape records.
+            plant_new_escrow(ESCROW_LEASE_B, 1_700_003_600, None);
+            assert!(EscrowLegacyQuarantine::legacy_upgrade_refusal().is_ok());
+        });
+
+        // One legacy entry: refusal, exact count, within cap.
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            plant_legacy_escrow(ESCROW_LEASE_A, 1_700_003_600, Some(12_345));
+            let refusal = EscrowLegacyQuarantine::legacy_upgrade_refusal()
+                .expect_err("legacy state must refuse the upgrade off-chain");
+            assert_eq!(refusal.count, 1);
+            assert!(!refusal.over_cap);
+            assert!(refusal.message().contains("1 pre-#248-shaped"));
+        });
+
+        // Over the cap: the refusal flips to over_cap -- the message tells
+        // the operator to plan N upgrades or reset the chain.
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            let total = MAX_LEGACY_QUARANTINE_PER_BLOCK as usize + 1;
+            for index in 0..total {
+                plant_legacy_escrow(2_000 + index as u64, 777, None);
+            }
+            let refusal = EscrowLegacyQuarantine::legacy_upgrade_refusal()
+                .expect_err("over-cap legacy state must refuse off-chain");
+            assert_eq!(refusal.count, total as u64);
+            assert!(refusal.over_cap);
+            assert!(refusal
+                .message()
+                .contains(&MAX_LEGACY_QUARANTINE_PER_BLOCK.to_string()));
+        });
+    }
+
+    /// The `try-runtime` hook itself: `pre_upgrade` returns `Err` on
+    /// legacy state (the operator gate) and `Ok` on clean state. Compiled
+    /// only under the runtime's `try-runtime` feature -- run with
+    /// `cargo test -p openinfra-runtime --features try-runtime` (the plain
+    /// suite above tests the same logic unconditionally).
+    #[cfg(feature = "try-runtime")]
+    #[test]
+    fn escrow_pre_upgrade_hook_refuses_legacy_state() {
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            // Clean state: the hook passes.
+            assert!(MigrateEscrowStorageVersion::pre_upgrade().is_ok());
+
+            // Legacy state: the hook refuses, before any code is enacted.
+            plant_legacy_escrow(ESCROW_LEASE_A, 1_700_003_600, Some(12_345));
+            let error = MigrateEscrowStorageVersion::pre_upgrade()
+                .expect_err("pre_upgrade must refuse legacy state off-chain");
+            let message = format!("{error:?}");
+            assert!(
+                message.contains("pre-#248-shaped"),
+                "the refusal must name the legacy shape, got: {message}"
+            );
         });
     }
 }

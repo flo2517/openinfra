@@ -3669,16 +3669,16 @@ fn rejects_a_workload_id_swapped_after_signing() {
     });
 }
 
-/// Issue #249: the pallet declares storage_version 1 = the post-#248
+/// Issue #271: the pallet declares storage_version 1 = the post-#248
 /// `EscrowRecord` layout (`last_period_end` u64 Unix seconds). The
-/// runtime's `MigrateEscrowStorageVersion` (a `VersionedMigration<0, 1>`
-/// gate, blockchain/runtime/src/migrations.rs) keys off this declaration:
-/// it stamps 1 over post-#248 state and refuses the upgrade over
-/// pre-#248 state. Any future `EscrowRecord` layout change must bump this
-/// constant AND register a matching `VersionedMigration` -- never change
-/// the layout under a fixed version (the #248 failure mode the gate
-/// exists to prevent). This test is the pallet-side drift guard for that
-/// declaration.
+/// runtime's `MigrateEscrowStorageVersion` (blockchain/runtime/src/
+/// migrations.rs) keys off this declaration: it stamps 1 once every
+/// pre-#248 record has been moved into `LegacyQuarantine` (it no longer
+/// panics -- #269's gate did, and a panic halts the chain). Any future
+/// `EscrowRecord` layout change must bump this constant AND register a
+/// matching migration -- never change the layout under a fixed version
+/// (the #248 failure mode this exists to prevent). This test is the
+/// pallet-side drift guard for that declaration.
 #[test]
 fn storage_version_is_one_for_the_post_248_layout() {
     use frame_support::traits::GetStorageVersion;
@@ -3686,4 +3686,464 @@ fn storage_version_is_one_for_the_post_248_layout() {
         <crate::Pallet<Test> as GetStorageVersion>::in_code_storage_version(),
         frame_support::traits::StorageVersion::new(1)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #271: the legacy quarantine and its DisputeOrigin-gated release.
+//
+// The runtime's migration is what MOVES entries between `Escrows` and
+// `LegacyQuarantine` (the strict legacy decode lives in the runtime crate);
+// these tests exercise the pallet-side properties the migration relies on:
+// a quarantined escrow is gone from `Escrows` (every settlement path fails
+// `EscrowNotFound`), and the release extrinsic moves funds exactly as
+// decided -- no more, no less, never to another account, never twice.
+// ---------------------------------------------------------------------------
+
+/// Moves a live escrow into the quarantine the way the runtime's migration
+/// does: read the record's faithful fields (everything up to
+/// `cumulative_charged` decodes identically in both layouts), remove it
+/// from `Escrows`, and insert the structured quarantine entry with a
+/// synthetic raw-bytes payload (the pallet-side tests care about the
+/// structured fields; the byte-for-byte raw payload is asserted on the
+/// runtime side, in `migrations.rs`'s tests).
+fn quarantine_escrow(lease_id: LeaseId) {
+    let record =
+        crate::Escrows::<Test>::get(lease_id).expect("the escrow to quarantine must exist");
+    crate::Escrows::<Test>::remove(lease_id);
+    crate::LegacyQuarantine::<Test>::insert(
+        lease_id,
+        crate::QuarantinedEscrow::<Test> {
+            raw: vec![0xde, 0xad, 0xbe, 0xef].try_into().unwrap(),
+            payer: record.payer,
+            provider: record.provider,
+            max_charge: record.max_charge,
+            cumulative_charged: record.cumulative_charged,
+            state: record.state,
+            settled_at: record.settled_at,
+            quarantined_at: System::block_number(),
+        },
+    );
+}
+
+/// Same, for a synthetic entry with no live escrow behind it (terminal-
+/// state cases whose funds left the reservation long ago).
+fn plant_quarantine_entry(
+    lease_id: LeaseId,
+    max_charge: u64,
+    cumulative_charged: u64,
+    state: EscrowState,
+    settled_at: Option<u64>,
+) {
+    crate::LegacyQuarantine::<Test>::insert(
+        lease_id,
+        crate::QuarantinedEscrow::<Test> {
+            raw: vec![0xde, 0xad, 0xbe, 0xef].try_into().unwrap(),
+            payer: PAYER,
+            provider: PROVIDER,
+            max_charge,
+            cumulative_charged,
+            state,
+            settled_at,
+            quarantined_at: System::block_number(),
+        },
+    );
+}
+
+#[test]
+fn quarantined_escrow_cannot_complete_and_payout() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        quarantine_escrow(LEASE);
+        // Gone from Escrows -> the settlement path fails EscrowNotFound
+        // before it ever reads (misread) accounting.
+        assert!(Escrow::escrows(LEASE).is_none());
+        let evidence = signed_evidence(
+            &provider_pair(),
+            LEASE,
+            1,
+            1_700_000_000,
+            1_700_003_600,
+            10,
+            20,
+            5,
+            3,
+            2,
+            0,
+            1,
+        );
+        assert_noop!(
+            Escrow::complete_and_payout(RuntimeOrigin::signed(OTHER), LEASE, evidence),
+            crate::Error::<Test>::EscrowNotFound
+        );
+        // The reservation is untouched by the failed attempt.
+        assert_eq!(Balances::reserved_balance(PAYER), 1_000);
+    });
+}
+
+#[test]
+fn quarantined_escrow_cannot_stream_settle() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        quarantine_escrow(LEASE);
+        let evidence = signed_evidence(
+            &provider_pair(),
+            LEASE,
+            1,
+            1_700_000_000,
+            1_700_003_600,
+            10,
+            20,
+            5,
+            3,
+            2,
+            0,
+            1,
+        );
+        assert_noop!(
+            Escrow::stream_settle(RuntimeOrigin::signed(OTHER), LEASE, evidence),
+            crate::Error::<Test>::EscrowNotFound
+        );
+        assert_eq!(Balances::reserved_balance(PAYER), 1_000);
+    });
+}
+
+#[test]
+fn quarantined_escrow_cannot_refund() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        System::set_block_number(1 + RefundWindow::get());
+        quarantine_escrow(LEASE);
+        // Even the payer's self-service refund fails: the record is gone.
+        assert_noop!(
+            Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE),
+            crate::Error::<Test>::EscrowNotFound
+        );
+        assert_eq!(Balances::reserved_balance(PAYER), 1_000);
+        assert_eq!(Balances::free_balance(PAYER), 1_000_000 - 1_000);
+    });
+}
+
+#[test]
+fn quarantined_escrow_cannot_be_disputed_or_resolved() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        quarantine_escrow(LEASE);
+        assert_noop!(
+            Escrow::dispute_escrow(RuntimeOrigin::signed(PAYER), LEASE, [0u8; 32]),
+            crate::Error::<Test>::EscrowNotFound
+        );
+        assert_noop!(
+            Escrow::resolve_dispute(
+                RuntimeOrigin::root(),
+                LEASE,
+                crate::DisputeOutcome::PayProvider(1_000),
+            ),
+            crate::Error::<Test>::EscrowNotFound
+        );
+        assert_eq!(Balances::reserved_balance(PAYER), 1_000);
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000_000);
+    });
+}
+
+#[test]
+fn release_quarantined_escrow_releases_the_remainder_to_the_payer() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        quarantine_escrow(LEASE);
+
+        assert_ok!(Escrow::release_quarantined_escrow(
+            RuntimeOrigin::root(),
+            LEASE
+        ));
+
+        // The FULL reserved remainder is back in the payer's free balance
+        // -- the account that reserved it at fund time, never anyone else.
+        assert_eq!(Balances::reserved_balance(PAYER), 0);
+        assert_eq!(Balances::free_balance(PAYER), 1_000_000);
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000_000);
+        assert_eq!(Balances::free_balance(OTHER), 1_000_000);
+        // The entry is gone: a release can never run a second time.
+        assert!(crate::LegacyQuarantine::<Test>::get(LEASE).is_none());
+        // The contamination guard's counter closed with the funds.
+        assert_eq!(crate::PayerOpenEscrowCount::<Test>::get(PAYER), 0);
+        let found = System::events().into_iter().any(|record| {
+            matches!(
+                record.event,
+                RuntimeEvent::Escrow(crate::Event::QuarantinedEscrowReleased {
+                    lease_id: LEASE,
+                    payer: PAYER,
+                    provider: PROVIDER,
+                    released_amount: 1_000,
+                })
+            )
+        });
+        assert!(found, "QuarantinedEscrowReleased was not emitted");
+    });
+}
+
+#[test]
+fn release_quarantined_escrow_releases_only_the_unstreamed_remainder() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        // Simulate a pre-#248 stream of 400 the way `stream_settle` would
+        // have: the currency ACTUALLY moved (payer's reservation ->
+        // provider), and the record's faithful `cumulative_charged` field
+        // carries 400. Both layouts decode that field identically, so the
+        // quarantine entry carries it -- and the release releases exactly
+        // the 600 that still remain reserved (the 400 already repatriated
+        // pre-#248 is not double-counted as refundable).
+        let shortfall = Balances::repatriate_reserved(
+            &PAYER,
+            &PROVIDER,
+            400,
+            frame_support::traits::BalanceStatus::Free,
+        )
+        .unwrap();
+        assert_eq!(shortfall, 0);
+        crate::Escrows::<Test>::mutate(LEASE, |maybe| {
+            if let Some(record) = maybe {
+                record.cumulative_charged = 400;
+            }
+        });
+        quarantine_escrow(LEASE);
+
+        assert_ok!(Escrow::release_quarantined_escrow(
+            RuntimeOrigin::root(),
+            LEASE
+        ));
+
+        assert_eq!(Balances::reserved_balance(PAYER), 0);
+        // The payer's free balance: 999_000 after funding, plus the 600
+        // the release unreserved back. The 400 repatriated to the provider
+        // never passed through the payer's free balance (repatriate moves
+        // reserved -> beneficiary directly).
+        assert_eq!(Balances::free_balance(PAYER), 999_600);
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000_400);
+        let found = System::events().into_iter().any(|record| {
+            matches!(
+                record.event,
+                RuntimeEvent::Escrow(crate::Event::QuarantinedEscrowReleased {
+                    released_amount: 600,
+                    ..
+                })
+            )
+        });
+        assert!(found, "the release must report the 600 remainder");
+    });
+}
+
+#[test]
+fn release_quarantined_escrow_terminal_state_releases_nothing_and_does_not_double_decrement() {
+    new_test_ext().execute_with(|| {
+        // A second, still-open escrow keeps the payer's open count at 2,
+        // so a double-decrement by the terminal release below would show.
+        assert_ok!(fund(1_000));
+        assert_ok!(Escrow::fund_escrow(
+            RuntimeOrigin::signed(PAYER),
+            OTHER_LEASE,
+            PROVIDER,
+            500,
+            price(),
+            1,
+        ));
+        assert_eq!(crate::PayerOpenEscrowCount::<Test>::get(PAYER), 2);
+
+        // Settle LEASE the normal way (funds leave the reservation, the
+        // count decrements to 1), then quarantine the terminal record.
+        let evidence = normal_evidence();
+        assert_ok!(Escrow::complete_and_payout(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            evidence
+        ));
+        quarantine_escrow(LEASE);
+        assert_eq!(crate::PayerOpenEscrowCount::<Test>::get(PAYER), 1);
+
+        assert_ok!(Escrow::release_quarantined_escrow(
+            RuntimeOrigin::root(),
+            LEASE
+        ));
+
+        // Zero moved: the reservation left when the escrow settled
+        // pre-#248 (80 to the provider, 920 unreserved back to the
+        // payer); releasing it again would have drawn on OTHER_LEASE's
+        // reservation. The open count stays at 1 (OTHER_LEASE's slot).
+        // The payer's free balance: 1_000_000 genesis, minus BOTH
+        // reservations (LEASE 1_000 + OTHER_LEASE 500), plus the 920
+        // `complete_and_payout` unreserved back.
+        assert_eq!(Balances::reserved_balance(PAYER), 500);
+        assert_eq!(Balances::free_balance(PAYER), 1_000_000 - 1_500 + 920);
+        assert_eq!(crate::PayerOpenEscrowCount::<Test>::get(PAYER), 1);
+        assert!(crate::LegacyQuarantine::<Test>::get(LEASE).is_none());
+    });
+}
+
+#[test]
+fn release_quarantined_escrow_releases_a_disputed_from_funded_entry() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        // Disputed pre-#248 and never resolved: `settled_at` unset is the
+        // funds-still-reserved signal, exactly as resolve_dispute reads
+        // it -- the reservation is still on-chain and must be releasable.
+        crate::Escrows::<Test>::mutate(LEASE, |maybe| {
+            if let Some(record) = maybe {
+                record.state = EscrowState::Disputed;
+            }
+        });
+        quarantine_escrow(LEASE);
+
+        assert_ok!(Escrow::release_quarantined_escrow(
+            RuntimeOrigin::root(),
+            LEASE
+        ));
+
+        assert_eq!(Balances::reserved_balance(PAYER), 0);
+        assert_eq!(Balances::free_balance(PAYER), 1_000_000);
+        assert_eq!(crate::PayerOpenEscrowCount::<Test>::get(PAYER), 0);
+    });
+}
+
+#[test]
+fn release_quarantined_escrow_synthetic_terminal_entry_releases_nothing() {
+    new_test_ext().execute_with(|| {
+        // A synthetic terminal-state entry with no live escrow behind it
+        // (the plant helper's case: an escrow that settled pre-#248, its
+        // funds long gone from the reservation). The release moves no
+        // currency, decrements no counter, and still clears the entry.
+        plant_quarantine_entry(LEASE, 1_000, 1_000, EscrowState::Completed, Some(50));
+
+        assert_ok!(Escrow::release_quarantined_escrow(
+            RuntimeOrigin::root(),
+            LEASE
+        ));
+
+        assert_eq!(Balances::reserved_balance(PAYER), 0);
+        assert_eq!(Balances::free_balance(PAYER), 1_000_000);
+        assert_eq!(crate::PayerOpenEscrowCount::<Test>::get(PAYER), 0);
+        assert!(crate::LegacyQuarantine::<Test>::get(LEASE).is_none());
+        let found = System::events().into_iter().any(|record| {
+            matches!(
+                record.event,
+                RuntimeEvent::Escrow(crate::Event::QuarantinedEscrowReleased {
+                    lease_id: LEASE,
+                    released_amount: 0,
+                    ..
+                })
+            )
+        });
+        assert!(found, "the release event must report the zero amount");
+    });
+}
+
+#[test]
+fn release_quarantined_escrow_rejects_non_dispute_origin() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        quarantine_escrow(LEASE);
+        // Neither the payer nor a random account: only DisputeOrigin
+        // (root today, governance per ADR-049 §2) may release.
+        assert_noop!(
+            Escrow::release_quarantined_escrow(RuntimeOrigin::signed(PAYER), LEASE),
+            DispatchError::BadOrigin
+        );
+        assert_noop!(
+            Escrow::release_quarantined_escrow(RuntimeOrigin::signed(OTHER), LEASE),
+            DispatchError::BadOrigin
+        );
+        assert_eq!(Balances::reserved_balance(PAYER), 1_000);
+    });
+}
+
+#[test]
+fn release_quarantined_escrow_unknown_lease_finds_nothing() {
+    new_test_ext().execute_with(|| {
+        // A normal (non-quarantined) escrow is NOT releasable: the release
+        // path reads LegacyQuarantine only.
+        assert_ok!(fund(1_000));
+        assert_noop!(
+            Escrow::release_quarantined_escrow(RuntimeOrigin::root(), LEASE),
+            crate::Error::<Test>::QuarantinedEscrowNotFound
+        );
+        assert_noop!(
+            Escrow::release_quarantined_escrow(RuntimeOrigin::root(), OTHER_LEASE),
+            crate::Error::<Test>::QuarantinedEscrowNotFound
+        );
+        assert_eq!(Balances::reserved_balance(PAYER), 1_000);
+    });
+}
+
+#[test]
+fn release_quarantined_escrow_is_one_shot() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        quarantine_escrow(LEASE);
+        assert_ok!(Escrow::release_quarantined_escrow(
+            RuntimeOrigin::root(),
+            LEASE
+        ));
+        // The entry is removed on release: a second call finds nothing --
+        // the reservation can never be drained twice (double-spend).
+        assert_noop!(
+            Escrow::release_quarantined_escrow(RuntimeOrigin::root(), LEASE),
+            crate::Error::<Test>::QuarantinedEscrowNotFound
+        );
+        assert_eq!(Balances::free_balance(PAYER), 1_000_000);
+    });
+}
+
+#[test]
+fn release_quarantined_escrow_rejects_when_paused() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        quarantine_escrow(LEASE);
+        assert_ok!(Escrow::set_paused(RuntimeOrigin::root(), true));
+        // The emergency pause freezes every state transition in this
+        // pallet, quarantine releases included: funds stay frozen until
+        // governance unpauses.
+        assert_noop!(
+            Escrow::release_quarantined_escrow(RuntimeOrigin::root(), LEASE),
+            crate::Error::<Test>::Paused
+        );
+        assert_eq!(Balances::reserved_balance(PAYER), 1_000);
+        assert!(crate::LegacyQuarantine::<Test>::get(LEASE).is_some());
+    });
+}
+
+#[test]
+fn release_quarantined_escrow_fails_closed_on_reserve_shortfall() {
+    new_test_ext().execute_with(|| {
+        // Two escrows for the same payer: LEASE (1_000 reserved) and
+        // OTHER_LEASE (500 reserved).
+        assert_ok!(fund(1_000));
+        assert_ok!(Escrow::fund_escrow(
+            RuntimeOrigin::signed(PAYER),
+            OTHER_LEASE,
+            PROVIDER,
+            500,
+            price(),
+            1,
+        ));
+        quarantine_escrow(LEASE);
+
+        // Simulate the #160 contamination class: 900 of the payer's
+        // account-wide reservation consumed out-of-band (a validator
+        // slash, say), leaving 600 -- LESS than LEASE's 1_000 remainder.
+        // The release must fail closed WITHOUT moving anything: drawing
+        // the 600 available would consume OTHER_LEASE's reservation.
+        let unreleased = Balances::unreserve(&PAYER, 900);
+        assert_eq!(unreleased, 0);
+        assert_eq!(Balances::reserved_balance(PAYER), 600);
+
+        assert_noop!(
+            Escrow::release_quarantined_escrow(RuntimeOrigin::root(), LEASE),
+            crate::Error::<Test>::ReserveAccountingInconsistent
+        );
+        // Nothing moved: OTHER_LEASE's 500 are intact, the payer's free
+        // balance is untouched by the failed release, and the entry stays
+        // in quarantine (the governance decision is retryable once the
+        // underlying contamination is resolved).
+        assert_eq!(Balances::reserved_balance(PAYER), 600);
+        assert_eq!(Balances::free_balance(PAYER), 1_000_000 - 1_500 + 900);
+        assert!(crate::LegacyQuarantine::<Test>::get(LEASE).is_some());
+    });
 }

@@ -212,6 +212,37 @@
 //! cost, independent of how many other escrows exist -- the same "bounded,
 //! doesn't scale with lease count" property `complete_and_payout` already
 //! had, now exercised N times per escrow instead of once.
+//!
+//! # Legacy quarantine (issue #271, replacing #249's panic-gate)
+//!
+//! #248 widened `EscrowRecord::last_period_end` `u32 -> u64` (block number
+//! -> Unix seconds) without a storage-version boundary of its own; #269's
+//! `EscrowLegacyLayoutGate` detected pre-#248-shaped records at runtime
+//! upgrade -- but by PANICKING inside `on_runtime_upgrade`, which does not
+//! refuse an upgrade, it HALTS the chain (the panic makes the first block
+//! under the new code invalid, and every retry re-panics: block production
+//! stops, recovery needs an off-chain revert or hard fork -- see
+//! `blockchain/runtime/src/migrations.rs`'s own header). #271 replaces the
+//! panic with a quarantine: the runtime's migration moves every legacy-
+//! shaped entry, as raw bytes, into [`LegacyQuarantine`] and removes it
+//! from [`Escrows`], so every settlement path fails `EscrowNotFound` and
+//! nothing can be mis-settled from a misread record. The chain keeps
+//! producing blocks throughout.
+//!
+//! Quarantined funds are the payer's OWN still-reserved remainder
+//! (`max_charge - cumulative_charged`, the fields that decode faithfully
+//! in BOTH layouts). The only exit is [`Pallet::release_quarantined_escrow`],
+//! `DisputeOrigin`-gated (root today; governance per ADR-049 §2): it
+//! unreserves exactly that remainder back to the payer -- never to any
+//! other account, never more than the record's own reservation -- and
+//! removes the entry, so a release can never run twice. Entries whose
+//! funds already left the reservation pre-#248 (terminal states, i.e.
+//! `settled_at` set -- the same signal `resolve_dispute` uses) release
+//! zero and are simply cleared. A payer whose actual reserved balance is
+//! short of the entry's remainder (the pre-existing #160 reserve-
+//! contamination class) fails the release closed: no currency moves at
+//! all, so a short release can never draw on the payer's OTHER escrows'
+//! reservation.
 
 extern crate alloc;
 
@@ -363,6 +394,9 @@ pub trait WeightInfo {
     fn set_fee_basis_points() -> Weight;
     fn set_treasury_account() -> Weight;
     fn stream_settle() -> Weight;
+    /// Issue #271: the `DisputeOrigin`-gated release of a legacy-
+    /// quarantined escrow's reserved remainder.
+    fn release_quarantined_escrow() -> Weight;
 }
 
 impl WeightInfo for () {
@@ -391,6 +425,9 @@ impl WeightInfo for () {
         Weight::from_parts(10_000, 0)
     }
     fn stream_settle() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+    fn release_quarantined_escrow() -> Weight {
         Weight::from_parts(10_000, 0)
     }
 }
@@ -423,17 +460,19 @@ pub mod pallet {
     /// `EscrowRecord` layout (`last_period_end` is `u64` Unix seconds,
     /// #234/#248); the pallet predates the `#[pallet::storage_version]`
     /// convention, so every chain that ever ran the pre-#248 layout reads
-    /// as 0, and the runtime crate's `MigrateEscrowStorageVersion` (a
-    /// `VersionedMigration<0, 1>` gate, issue #249) keys off this
-    /// declaration: it stamps 1 over post-#248 state and REFUSES the
-    /// runtime upgrade over pre-#248 state instead of guessing a
-    /// conversion (the widened field's unit changed -- block number to
-    /// Unix seconds -- and a legacy `last_streamed_at=Some` record decodes
-    /// to silent garbage under the new layout). Any future `EscrowRecord`
-    /// layout change must bump this AND register a matching
-    /// `VersionedMigration` -- never change the layout under a fixed
-    /// version: that is exactly the #248 failure mode this gate exists to
-    /// prevent.
+    /// as 0, and the runtime crate's `MigrateEscrowStorageVersion` (issue
+    /// #271's quarantine migration, replacing #249's panic-gate) keys off
+    /// this declaration: it stamps 1 once every pre-#248 record has been
+    /// moved into `LegacyQuarantine` (stamping only on a COMPLETE sweep --
+    /// an over-cap run leaves the version at 0 so the next runtime upgrade
+    /// resumes), and no longer panics on pre-#248 state. `LegacyQuarantine`
+    /// itself (issue #271) is an ADDITIVE map -- no existing item's layout
+    /// changed when it landed, so the version stays 1 (the #252 precedent:
+    /// new writers/maps need no bump; only a change to an EXISTING item's
+    /// decode does). Any future `EscrowRecord` layout change must bump this
+    /// AND register a matching migration -- never change the layout under a
+    /// fixed version: that is exactly the #248 failure mode this gate
+    /// exists to prevent.
     const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
 
     #[pallet::config]
@@ -654,6 +693,57 @@ pub mod pallet {
         pub last_streamed_at: Option<BlockNumberFor<T>>,
     }
 
+    /// Bound on [`QuarantinedEscrow::raw`] (issue #271). A pre-#248
+    /// `EscrowRecord` is ~150 bytes under this runtime's `AccountId32` /
+    /// `u64`-balance layout (the strict legacy decode in the runtime's
+    /// migration accepts EXACTLY that shape, so every entry that reaches
+    /// the quarantine fits); 512 leaves >3x headroom for a wider
+    /// `AccountId`/`Balance` generic. An entry that ever exceeded the
+    /// bound would be SKIPPED by the migration (left in `Escrows`,
+    /// counted as remaining) -- the migration never panics, per issue
+    /// #271's whole point.
+    pub const MAX_QUARANTINED_RAW_LEN: u32 = 512;
+
+    /// One legacy-quarantined escrow (issue #271). Built by the runtime's
+    /// `MigrateEscrowStorageVersion` migration from a strict pre-#248
+    /// decode: `raw` is the legacy record's exact stored bytes (the
+    /// forensic record -- the migration re-encodes the canonical SCALE
+    /// shape it strict-decoded, byte-identical to what the pre-#248
+    /// runtime wrote), and the structured fields are the ones that decode
+    /// FAITHFULLY in both layouts (everything up to and including
+    /// `cumulative_charged` precedes the one widened field, so their
+    /// encodings are identical pre/post #248). [`Pallet::release_quarantined_escrow`]
+    /// moves funds using ONLY the structured fields -- never the raw
+    /// bytes, never a guess.
+    #[derive(
+        Clone, Decode, DecodeWithMemTracking, Encode, Eq, MaxEncodedLen, PartialEq, Debug, TypeInfo,
+    )]
+    #[scale_info(skip_type_params(T))]
+    pub struct QuarantinedEscrow<T: Config> {
+        /// The legacy record's exact stored bytes, as moved by the
+        /// migration. Kept for audit/forensics; no pallet logic decodes
+        /// it.
+        pub raw: BoundedVec<u8, ConstU32<MAX_QUARANTINED_RAW_LEN>>,
+        pub payer: T::AccountId,
+        pub provider: T::AccountId,
+        /// The legacy record's cap -- faithful in both layouts.
+        pub max_charge: BalanceOf<T>,
+        /// The legacy record's streamed total -- faithful in both
+        /// layouts. `max_charge - cumulative_charged` is the remainder
+        /// this escrow's reservation could still hold, when it holds one.
+        pub cumulative_charged: BalanceOf<T>,
+        /// The legacy record's state at quarantine time -- faithful in
+        /// both layouts (it precedes the widened field).
+        pub state: EscrowState,
+        /// The legacy record's settlement block, if it ever settled --
+        /// faithful in both layouts. `None` is the funds-still-reserved
+        /// signal [`Pallet::release_quarantined_escrow`] uses (the same
+        /// signal `resolve_dispute` uses).
+        pub settled_at: Option<BlockNumberFor<T>>,
+        /// The block the migration quarantined this entry in.
+        pub quarantined_at: BlockNumberFor<T>,
+    }
+
     /// Signed, hashed, bounded, replay-resistant usage evidence (ADR-029
     /// Sec6). Submitted as a call argument to [`Pallet::complete_and_payout`]
     /// or [`Pallet::stream_settle`] so the pallet can verify its signature
@@ -762,6 +852,26 @@ pub mod pallet {
     #[pallet::getter(fn escrows)]
     pub type Escrows<T: Config> =
         StorageMap<_, Blake2_128Concat, LeaseId, EscrowRecord<T>, OptionQuery>;
+
+    /// Issue #271: the legacy quarantine. Pre-#248-shaped `EscrowRecord`s
+    /// (the layout whose `last_period_end` was a `u32` BLOCK NUMBER before
+    /// #248 widened it to `u64` Unix seconds) are moved here, as raw bytes,
+    /// by the runtime's `MigrateEscrowStorageVersion` -- and removed from
+    /// [`Escrows`], so every settlement path (`complete_and_payout`,
+    /// `stream_settle`, `refund_escrow`, `dispute_escrow`,
+    /// `resolve_dispute`) fails `EscrowNotFound` on them: nothing can be
+    /// settled, streamed, or refunded from a record the current layout
+    /// cannot read faithfully. The ONLY exit is
+    /// [`Pallet::release_quarantined_escrow`] (`DisputeOrigin`-gated),
+    /// which releases the entry's still-reserved remainder to its payer
+    /// and removes the entry. Lives in THIS pallet (not the runtime) for
+    /// cohesion with `Escrows`: the migration that fills it, the release
+    /// that drains it, and the funds it guards all share this pallet's
+    /// custody machinery (`ReservableCurrency`, `PayerOpenEscrowCount`).
+    #[pallet::storage]
+    #[pallet::getter(fn legacy_quarantine)]
+    pub type LegacyQuarantine<T: Config> =
+        StorageMap<_, Blake2_128Concat, LeaseId, QuarantinedEscrow<T>, OptionQuery>;
 
     /// Emergency circuit breaker (ADR-029 Sec10). While `true`, no new
     /// escrow can be funded and no existing escrow can change state --
@@ -937,6 +1047,40 @@ pub mod pallet {
             capped_amount: BalanceOf<T>,
             requested_amount: BalanceOf<T>,
         },
+        /// Issue #271: one pre-#248-shaped `EscrowRecord` was moved out of
+        /// `Escrows` into [`LegacyQuarantine`] by the runtime's migration.
+        /// Emitted per quarantined entry; the sweep that produced them
+        /// always ends with exactly one [`Event::LegacyQuarantineSweep`].
+        EscrowQuarantined {
+            lease_id: LeaseId,
+            payer: T::AccountId,
+            provider: T::AccountId,
+        },
+        /// Issue #271: end-of-sweep summary -- `quarantined` entries moved
+        /// into [`LegacyQuarantine`] this run, `remaining_legacy` legacy-
+        /// shaped entries still in `Escrows` afterwards (non-zero ONLY when
+        /// the run hit the runtime's per-run cap --
+        /// `MAX_LEGACY_QUARANTINE_PER_BLOCK`, 100 -- and the next runtime
+        /// upgrade resumes the sweep: the storage version stays 0 until a
+        /// sweep completes with nothing remaining), and `cap` the bound
+        /// this run applied.
+        LegacyQuarantineSweep {
+            quarantined: u32,
+            remaining_legacy: u64,
+            cap: u32,
+        },
+        /// Issue #271: [`Pallet::release_quarantined_escrow`] released a
+        /// quarantined escrow: `released_amount` is the still-reserved
+        /// remainder (`max_charge - cumulative_charged`) unreserved back to
+        /// `payer` -- zero for an entry whose funds already left the
+        /// reservation pre-#248 (terminal state). The entry is removed, so
+        /// the release can never run a second time.
+        QuarantinedEscrowReleased {
+            lease_id: LeaseId,
+            payer: T::AccountId,
+            provider: T::AccountId,
+            released_amount: BalanceOf<T>,
+        },
     }
 
     #[pallet::error]
@@ -1042,6 +1186,11 @@ pub mod pallet {
         /// verified evidence. Redirect only the still-reserved remainder
         /// instead.
         PayoutBelowAlreadyStreamed,
+        /// Issue #271: no [`LegacyQuarantine`] entry exists for this
+        /// `lease_id` -- either it was never legacy-shaped (never
+        /// quarantined), or it was already released (releases are
+        /// one-shot: the entry is removed on release).
+        QuarantinedEscrowNotFound,
     }
 
     #[pallet::call]
@@ -1797,6 +1946,91 @@ pub mod pallet {
             }
             Ok(())
         }
+
+        /// Issue #271: release a legacy-quarantined escrow's reserved
+        /// remainder back to its payer. `DisputeOrigin`-gated -- the same
+        /// adjudication origin as `resolve_dispute` (root today, governance
+        /// per ADR-049 §2): releasing quarantined funds is an explicit,
+        /// human-checked decision about funds the chain can no longer read
+        /// faithfully.
+        ///
+        /// The released amount is DETERMINED BY THE RECORD, never by the
+        /// caller: the still-reserved remainder `max_charge -
+        /// cumulative_charged` (both fields decode faithfully in the legacy
+        /// layout), and only when the record's `settled_at` is `None` (the
+        /// funds-still-reserved signal `resolve_dispute` uses) -- an entry
+        /// whose escrow already settled pre-#248 had its reservation fully
+        /// released then, so it releases zero and is simply cleared. The
+        /// destination is always the record's own `payer` (the account that
+        /// reserved the funds at `fund_escrow` time) -- the caller names no
+        /// account and no amount, so a release can never be misdirected or
+        /// oversized. A short actual reservation (the #160
+        /// reserve-contamination class) fails the call closed with
+        /// [`Error::ReserveAccountingInconsistent`] BEFORE any currency
+        /// moves, so it can never draw on the payer's other escrows'
+        /// reservation either. The entry is removed on success: one
+        /// release, ever.
+        #[pallet::call_index(9)]
+        #[pallet::weight(T::WeightInfo::release_quarantined_escrow())]
+        pub fn release_quarantined_escrow(
+            origin: OriginFor<T>,
+            lease_id: LeaseId,
+        ) -> DispatchResult {
+            T::DisputeOrigin::ensure_origin(origin)?;
+            ensure!(!EscrowPaused::<T>::get(), Error::<T>::Paused);
+            let entry = LegacyQuarantine::<T>::get(lease_id)
+                .ok_or(Error::<T>::QuarantinedEscrowNotFound)?;
+
+            // Funds-still-reserved signal: `settled_at` unset means this
+            // escrow never reached a terminal state pre-#248, so its
+            // reservation is still on-chain. Same signal `resolve_dispute`
+            // uses for the same question.
+            let funds_still_reserved = entry.settled_at.is_none();
+            let remainder = if funds_still_reserved {
+                entry.max_charge.saturating_sub(entry.cumulative_charged)
+            } else {
+                Zero::zero()
+            };
+
+            if !remainder.is_zero() {
+                // Fail-closed pre-check: `unreserve` draws on the payer's
+                // ACCOUNT-WIDE reserved balance (untagged -- this pallet's
+                // fundamental limitation, see the module doc comment), so
+                // releasing into a shortfall would silently consume the
+                // payer's OTHER escrows' reservations. Check first, move
+                // nothing on a shortfall.
+                ensure!(
+                    T::Currency::reserved_balance(&entry.payer) >= remainder,
+                    Error::<T>::ReserveAccountingInconsistent
+                );
+                let unreleased = T::Currency::unreserve(&entry.payer, remainder);
+                ensure!(
+                    unreleased.is_zero(),
+                    Error::<T>::ReserveAccountingInconsistent
+                );
+            }
+
+            if funds_still_reserved {
+                // The escrow's fund lifecycle ends here (its reservation is
+                // released or was already gone): close its slot in the
+                // contamination guard's counter, exactly like every other
+                // release path. Entries that settled pre-#248 had their
+                // count decremented back then -- `funds_still_reserved`
+                // keeps that from happening twice.
+                Self::decrement_payer_open_count(&entry.payer);
+            }
+            LegacyQuarantine::<T>::remove(lease_id);
+
+            let payer = entry.payer;
+            let provider = entry.provider;
+            Self::deposit_event(Event::QuarantinedEscrowReleased {
+                lease_id,
+                payer,
+                provider,
+                released_amount: remainder,
+            });
+            Ok(())
+        }
     }
 
     impl<T: Config> Pallet<T> {
@@ -1968,12 +2202,43 @@ pub mod pallet {
         /// Decrement [`PayerOpenEscrowCount`] for `payer` by one,
         /// saturating at zero. Called exactly once per escrow, at the
         /// point its reserved funds are actually released --
-        /// `complete_and_payout`, `refund_escrow`, or `resolve_dispute`
+        /// `complete_and_payout`, `refund_escrow`, `resolve_dispute`
         /// (guarded there by `funds_still_reserved` so a `Completed`/
         /// `Refunded` escrow re-disputed and resolved again within
-        /// `DisputeWindow` is not double-decremented).
+        /// `DisputeWindow` is not double-decremented), or (issue #271)
+        /// `release_quarantined_escrow`.
         fn decrement_payer_open_count(payer: &T::AccountId) {
             PayerOpenEscrowCount::<T>::mutate(payer, |count| *count = count.saturating_sub(1));
+        }
+
+        /// Issue #271 -- internal API for the runtime's
+        /// `MigrateEscrowStorageVersion` migration: insert one
+        /// legacy-quarantined entry and emit its event. `pub` (not a
+        /// `#[pallet::call]`) because the quarantine is filled by the
+        /// runtime migration, never by a signed extrinsic; the pallet
+        /// macro's `deposit_event` stays `pub(super)`, so the migration
+        /// goes through this helper rather than depositing events itself.
+        pub fn quarantine_legacy_entry(lease_id: LeaseId, entry: QuarantinedEscrow<T>) {
+            let payer = entry.payer.clone();
+            let provider = entry.provider.clone();
+            LegacyQuarantine::<T>::insert(lease_id, entry);
+            Self::deposit_event(Event::EscrowQuarantined {
+                lease_id,
+                payer,
+                provider,
+            });
+        }
+
+        /// Issue #271 -- end-of-sweep summary event for the runtime's
+        /// migration (same `pub`-helper reason as
+        /// [`Self::quarantine_legacy_entry`]). `remaining_legacy > 0` means
+        /// the run hit the cap and the next runtime upgrade resumes it.
+        pub fn note_quarantine_sweep(quarantined: u32, remaining_legacy: u64, cap: u32) {
+            Self::deposit_event(Event::LegacyQuarantineSweep {
+                quarantined,
+                remaining_legacy,
+                cap,
+            });
         }
 
         /// Splits a settled amount into `(provider_amount, fee_amount,

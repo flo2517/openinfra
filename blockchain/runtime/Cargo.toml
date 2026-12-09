@@ -8,6 +8,14 @@ build = "build.rs"
 [dependencies]
 codec = { workspace = true }
 polkadot-sdk = { version = "=2606.0.0", default-features = false, features = ["pallet-aura", "pallet-balances", "pallet-grandpa", "pallet-sudo", "pallet-timestamp", "runtime", "sp-consensus-aura", "sp-consensus-grandpa"] }
+# Issue #271: the operator-gate build's logging facade -- the escrow
+# quarantine migration's `try-runtime` `pre_upgrade`/`post_upgrade` hooks
+# log their dynamic detail (exact legacy count, cap verdict) through it,
+# the SDK idiom for try-runtime refusals (sp-runtime 48's DispatchError
+# carries only `&'static str` messages, so the dynamic part cannot ride
+# the error itself). Already in the workspace graph via frame-support;
+# this only adds the runtime's own edge to it.
+log = { version = "0.4", default-features = false }
 pallet-availability = { path = "../pallets/availability", default-features = false }
 pallet-escrow = { path = "../pallets/escrow", default-features = false }
 pallet-network-validator = { path = "../pallets/network-validator", default-features = false }
@@ -38,6 +46,16 @@ polkadot-sdk = { version = "=2606.0.0", optional = true, features = ["substrate-
 
 [features]
 default = ["std"]
+# Issue #271: the operator-gate build's feature. `try-runtime` forwards the
+# polkadot-sdk umbrella's `try-runtime` (frame-support/frame-executive/
+# frame-system/frame-try-runtime/sp-runtime), which is what makes the
+# `OnRuntimeUpgrade::pre_upgrade`/`post_upgrade` hooks exist: the runtime's
+# `MigrateEscrowStorageVersion` refuses pre-#248 escrow state there (the
+# off-chain operator gate -- see blockchain/MIGRATION.md), and the plain
+# build never carries the hook. Operators build it explicitly:
+# `cargo build -p openinfra-runtime --features try-runtime`; the default
+# (and the node's) build is unaffected.
+try-runtime = ["polkadot-sdk/try-runtime"]
 # Issue #253: the benchmarking build's feature -- the CI job builds it
 # (`cargo build -p openinfra-runtime --features runtime-benchmarks`) to
 # produce the benchmarking WASM blob the node's `benchmark pallet`
