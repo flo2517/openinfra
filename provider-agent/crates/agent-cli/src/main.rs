@@ -160,6 +160,12 @@ fn bond_amount_for(config: &AgentConfig, amount: Option<u64>) -> Result<u64> {
 /// printing every outcome and degraded state gets. Split from
 /// [`handle_bond`] so required test 5 can drive it without the CLI's
 /// config-file loading.
+///
+/// Owner directive 2026-12-09: the one-shot is the operator's EXPLICIT
+/// action ([`agent_chain::bond::ReleasePolicy::Explicit`]) -- it re-places a
+/// released bond (the sanctioned way back) and records the durable
+/// bond-satisfied marker on success, so a LATER daemon start never
+/// auto-re-bonds a bond this one-shot placed or observed.
 async fn run_bond_once(
     config: &AgentConfig,
     identity: &Ed25519IdentityManager,
@@ -167,7 +173,7 @@ async fn run_bond_once(
     bond_amount: u64,
     verifier: &dyn agent_chain::ChainVerifier,
 ) -> Result<()> {
-    use agent_chain::bond::{BondError, BondOutcome};
+    use agent_chain::bond::{BondError, BondOutcome, ReleasePolicy};
     match agent_chain::bond::bond_once(
         verifier,
         identity,
@@ -175,10 +181,12 @@ async fn run_bond_once(
         bond_amount,
         config.chain.bond_fee_float,
         &agent_chain::submit::SubmitTiming::default(),
+        ReleasePolicy::Explicit,
     )
     .await
     {
         Ok(BondOutcome::Bonded { requested, stake }) => {
+            record_bond_marker_best_effort(config, stake);
             println!(
                 "Bonded {requested}: the finalized chain now carries this provider's bond \
                  (stake {stake} >= MinProviderStake {}); the Control Plane activates once it \
@@ -188,6 +196,7 @@ async fn run_bond_once(
             Ok(())
         }
         Ok(BondOutcome::AlreadyBonded { stake }) => {
+            record_bond_marker_best_effort(config, stake);
             println!(
                 "Already bonded: the finalized chain carries stake {stake} >= MinProviderStake \
                  {}; nothing submitted (ADR-044 Amendment 1 rule 2: never a top-up beyond the \
@@ -216,7 +225,50 @@ async fn run_bond_once(
              top up an exiting bond (the pallet refuses AlreadyExiting) -- operator action \
              required",
         ),
+        // Unreachable under ReleasePolicy::Explicit (the explicit one-shot
+        // never respects the marker) -- handled loudly anyway: a bond error
+        // is never a silent pass.
+        Err(BondError::ReleasedAfterSatisfaction) => anyhow::bail!(
+            "bond released after being satisfied -- automatic re-bond disabled; explicit \
+             `agent-cli bond` re-places it (owner directive 2026-12-09)"
+        ),
         Err(BondError::Chain(error)) => Err(anyhow::anyhow!("bond submission failed: {error}")),
+    }
+}
+
+/// Records the durable bond-satisfied marker (owner directive 2026-12-09,
+/// ADR-044 Amendment 1) after an EXPLICIT bond action placed or observed a
+/// bond satisfying MinProviderStake -- so a LATER daemon start never
+/// auto-re-bonds a bond this action placed (the directive's "must not
+/// re-place after the operator's release" armed across restarts).
+///
+/// Best-effort BY LOUDNESS: the bond's effect is on chain (authoritative);
+/// the marker is this Agent's durable memory. A local-state failure is a
+/// loud warn, never a failed bond -- and the daemon's own `LocalState` open
+/// at startup already proves the store healthy in practice. A stake below
+/// the minimum is never recorded (the marker means "a SATISFIED bond was
+/// observed").
+fn record_bond_marker_best_effort(config: &AgentConfig, stake: u64) {
+    if stake < agent_chain::bond::MIN_PROVIDER_STAKE {
+        return;
+    }
+    match LocalState::open(&config.executor.state_path) {
+        Ok(state) => {
+            if let Err(error) = state.record_bond_satisfied_observed() {
+                warn!(
+                    %error,
+                    "the bond is on chain, but the durable bond-satisfied marker could not \
+                     be recorded: a future automatic tick after an operator release might \
+                     re-bond -- fix the Agent's local state (owner directive 2026-12-09)"
+                );
+            }
+        }
+        Err(error) => warn!(
+            %error,
+            "could not open the Agent's local state to record the durable bond-satisfied \
+             marker: a future automatic tick after an operator release might re-bond (owner \
+             directive 2026-12-09)"
+        ),
     }
 }
 
@@ -363,6 +415,7 @@ async fn handle_start(dev: bool) -> Result<()> {
                 account,
                 bond_amount,
                 config.chain.bond_fee_float,
+                Arc::clone(&local_state),
             );
             info!(
                 bond_amount,
@@ -833,14 +886,29 @@ async fn handle_join(dev: bool) -> Result<()> {
                             join_bond_amount,
                             config.chain.bond_fee_float,
                             &agent_chain::submit::SubmitTiming::default(),
+                            // Owner directive 2026-12-09: the join flow's bond
+                            // step is an operator-initiated EXPLICIT action
+                            // (the operator ran `join`): it re-places a
+                            // released bond (the sanctioned way back) and
+                            // records the durable marker on success.
+                            agent_chain::bond::ReleasePolicy::Explicit,
                         )
                         .await
                         {
-                            Ok(outcome) => info!(
-                                ?outcome,
-                                "join bond step: the Agent placed its own bond (ADR-044 \
-                                     Amendment 1 rule 1)"
-                            ),
+                            Ok(outcome) => {
+                                let stake = match &outcome {
+                                    agent_chain::bond::BondOutcome::Bonded { stake, .. } => *stake,
+                                    agent_chain::bond::BondOutcome::AlreadyBonded { stake } => {
+                                        *stake
+                                    }
+                                };
+                                record_bond_marker_best_effort(&config, stake);
+                                info!(
+                                    ?outcome,
+                                    "join bond step: the Agent placed its own bond (ADR-044 \
+                                         Amendment 1 rule 1)"
+                                );
+                            }
                             Err(error) => warn!(
                                 %error,
                                 "DEGRADED: the join's bond step did not place a bond (the \
@@ -1906,6 +1974,10 @@ mod tests {
         config.chain.chain_mode = agent_core::ChainMode::Off;
         config.chain.source = agent_core::ChainSource::OperatorNode;
         config.chain.operator_node_endpoint = node.addr.clone();
+        // The one-shot records the durable bond-satisfied marker (owner
+        // directive 2026-12-09) in the executor state path -- a tempdir here,
+        // never the crate directory.
+        config.executor.state_path = dir.path().join("state");
 
         // (a) The daemon's chain machinery: nothing in off mode.
         assert!(
@@ -1954,6 +2026,28 @@ mod tests {
         // The effect landed (the fake node's inclusion simulation) and the
         // one-shot re-read it as its evidence.
         assert!(node.bond.lock().unwrap().is_some());
+        // Owner directive 2026-12-09: the one-shot recorded the durable
+        // bond-satisfied marker (a later daemon start never auto-re-bonds a
+        // bond this one-shot placed). Reopen bounded on sled's async lock
+        // release (the #283 flake class -- agent-core's test twin).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let state = loop {
+            match LocalState::open(&config.executor.state_path) {
+                Ok(state) => break state,
+                Err(error) if error.to_string().contains("could not acquire lock") => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "sled db lock still held after 10s: {error}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => panic!("open local state: {error}"),
+            }
+        };
+        assert!(
+            state.bond_satisfied_observed().expect("read marker"),
+            "the one-shot recorded the durable bond-satisfied marker"
+        );
     }
 
     #[test]
