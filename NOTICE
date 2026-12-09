@@ -1,0 +1,76 @@
+OpenInfra Network — Provider Agent
+==================================
+
+The OpenInfra Provider Agent (`provider-agent/`, binary `agent-cli`) links the
+following third-party Rust crates, licensed
+**GPL-3.0-or-later WITH Classpath-exception-2.0**, through the `agent-chain`
+crate (ADR-044 §1's embedded light client, the default chain source):
+
+| Crate           | Exact version | Licence                                       |
+| --------------- | ------------- | --------------------------------------------- |
+| `smoldot`       | 0.19.4        | GPL-3.0-or-later WITH Classpath-exception-2.0 |
+| `smoldot-light` | 0.17.2        | GPL-3.0-or-later WITH Classpath-exception-2.0 |
+
+Both are used as **unmodified crates.io dependencies**. `smoldot-light` is
+pinned exactly in `provider-agent/crates/agent-chain/Cargo.toml`
+(`=0.17.2`); the transitive `smoldot` is pinned in
+`provider-agent/Cargo.lock` (0.19.4). The repository owner accepted this
+licence in the ADR-044 Status-section licence amendment (2026-12-08). Any
+change to either crate's version, source, or the addition of another GPL
+dependency requires a new owner decision — the CI's `cargo tree` assertion
+(issue #276 item 2) enforces the pins on every change.
+
+Corresponding Source (GPL-3.0 §6)
+---------------------------------
+
+The complete machine-readable Corresponding Source for each exact version, as
+published on crates.io (the crates the Agent was built against):
+
+- `smoldot` 0.19.4
+  - crates.io: <https://crates.io/crates/smoldot/0.19.4>
+  - source download:
+    <https://crates.io/api/v1/crates/smoldot/0.19.4/download>
+  - SHA-256 (crates.io checksum):
+    `e16e5723359f0048bf64bfdfba64e5732a56847d42c4fd3fe56f18280c813413`
+- `smoldot-light` 0.17.2
+  - crates.io: <https://crates.io/crates/smoldot-light/0.17.2>
+  - source download:
+    <https://crates.io/api/v1/crates/smoldot-light/0.17.2/download>
+  - SHA-256 (crates.io checksum):
+    `f1bba9e591716567d704a8252feeb2f1261a286e1e2cbdd4e49e9197c34a14e2`
+
+Upstream project repository (both crates):
+<https://github.com/smol-dot/smoldot> (redirects to
+<https://github.com/paritytech/smoldot-archive>). Written offer for
+Corresponding Source: contact the repository owner via the OpenInfra Network
+repository (<https://github.com/flo2517/openinfra>); the crates.io downloads
+above are the authoritative source for the published versions.
+
+Licence texts
+-------------
+
+The GNU General Public License Version 3 text and the Classpath exception are
+shipped in `THIRD_PARTY_LICENSES/` (with their provenance in that
+directory's `README.md`):
+
+- `THIRD_PARTY_LICENSES/GPL-3.0.txt`
+- `THIRD_PARTY_LICENSES/Classpath-exception-2.0.txt`
+
+Every distributed Provider Agent binary or container image ships this NOTICE
+together with `THIRD_PARTY_LICENSES/`. The Provider Agent image
+(`provider-agent/Dockerfile`) copies both to
+`/usr/local/share/openinfra/` inside the image.
+
+Classpath exception
+-------------------
+
+Per the Classpath exception to the GPL (text in
+`THIRD_PARTY_LICENSES/Classpath-exception-2.0.txt`), linking these libraries
+with the Agent's own modules produces an executable that the Agent's own code
+may be licensed under its own terms; the exception's conditions (including
+GPL-3.0 §6's Corresponding Source obligations for the linked GPL code) are
+discharged by this NOTICE, `THIRD_PARTY_LICENSES/`, and the copies shipped
+with the image.
+
+See also: `docs/adr/044-agent-chain-access-and-pull-dispatch.md` (Status
+section, licence amendment) and issue #276 item 2.

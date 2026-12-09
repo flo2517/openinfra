@@ -95,21 +95,16 @@ pub enum ChainSource {
     OperatorNode,
 }
 
-/// The runtime versions this Agent build expects the finalized chain to
-/// report (design §3.5's `supported_spec_versions`): the exact-match gate's
-/// expected side. They live in CONFIG, never in gate code, so a runtime bump
-/// is a config change -- and the gate exists precisely to refuse a chain
-/// whose versions drifted from what this build speaks (ADR-044 §1's
-/// runtime-compatibility rule, the Control Plane bridge's
-/// `supportedSpecVersion` rule extended to the Agent).
-///
-/// The defaults track `origin/main`'s runtime as of this slice's rebase:
-/// spec 10 / transaction 4 (the #264 bump to 7/4 plus the #268/#269/#272
-/// bumps that followed it on main). When the runtime moves again, update
-/// these defaults AND the deployed config -- the gate refuses anything else
-/// until then, which is the point.
-pub const DEFAULT_SUPPORTED_SPEC_VERSION: u32 = 10;
-pub const DEFAULT_SUPPORTED_TRANSACTION_VERSION: u32 = 4;
+// The expected runtime spec_version/transaction_version are NOT config: they
+// are build constants in `agent_chain::verifier` (EXPECTED_SPEC_VERSION /
+// EXPECTED_TRANSACTION_VERSION), issue #276 item 1. The Agent decodes fixed
+// storage layouts and signs fixed call encodings that are valid for exactly
+// one runtime, so the expected versions are part of the build's encoding
+// contract -- an operator-editable config field was a defence bypass, not a
+// setting. A drift test in agent-chain parses blockchain/runtime/src/lib.rs
+// and fails when the constants fall behind the runtime. The lag/staleness
+// bounds below STAY configurable: they are operation bounds, not encoding
+// contracts.
 
 /// ADR-044 §5's `MaxFinalityLag`: refuse new work while the finalized head
 /// is more than this many blocks behind what peers announce (design §4.3,
@@ -160,13 +155,15 @@ pub struct ChainSettings {
     /// refused fail-closed (no insecure fallback exists).
     #[serde(default)]
     pub operator_node_tls_ca_path: PathBuf,
-    /// The runtime spec_version this build expects (exact match; see
-    /// [`DEFAULT_SUPPORTED_SPEC_VERSION`]).
-    #[serde(default = "default_supported_spec_version")]
-    pub supported_spec_version: u32,
-    /// The runtime transaction_version this build expects (exact match).
-    #[serde(default = "default_supported_transaction_version")]
-    pub supported_transaction_version: u32,
+    // The runtime spec_version/transaction_version this build expects are
+    // NOT config fields (issue #276 item 1): they are build constants in
+    // `agent_chain::verifier` (EXPECTED_SPEC_VERSION /
+    // EXPECTED_TRANSACTION_VERSION), because the fixed decode layouts and
+    // call encodings they gate are part of the build's encoding contract.
+    // Configs written before this removal may still carry
+    // `supported_spec_version`/`supported_transaction_version` keys; they
+    // are ignored (serde's default unknown-field behaviour) -- the build
+    // constants decide, never the config.
     /// ADR-044 §5's `MaxFinalityLag` in blocks (default 20).
     #[serde(default = "default_max_finality_lag")]
     pub max_finality_lag: u64,
@@ -176,14 +173,6 @@ pub struct ChainSettings {
     /// Bounded sub-budget for one verification, seconds (design §3.4).
     #[serde(default = "default_verification_timeout_secs")]
     pub verification_timeout_secs: u64,
-}
-
-fn default_supported_spec_version() -> u32 {
-    DEFAULT_SUPPORTED_SPEC_VERSION
-}
-
-fn default_supported_transaction_version() -> u32 {
-    DEFAULT_SUPPORTED_TRANSACTION_VERSION
 }
 
 fn default_max_finality_lag() -> u64 {
@@ -206,8 +195,6 @@ impl Default for ChainSettings {
             chain_spec_path: PathBuf::new(),
             operator_node_endpoint: String::new(),
             operator_node_tls_ca_path: PathBuf::new(),
-            supported_spec_version: default_supported_spec_version(),
-            supported_transaction_version: default_supported_transaction_version(),
             max_finality_lag: default_max_finality_lag(),
             max_finality_stale_secs: default_max_finality_stale_secs(),
             verification_timeout_secs: default_verification_timeout_secs(),

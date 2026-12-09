@@ -1,0 +1,301 @@
+//! Golden-byte fixtures -- the cross-workspace encoding contract (issue
+//! #276 item 1, #255's working rule, ADR-044 §2's storage surface).
+//!
+//! The two workspaces (`blockchain/` and `provider-agent/`) cannot share
+//! types: the Agent decodes the chain's storage with a hand-rolled codec
+//! (`agent-chain`'s `codec.rs`, `submit.rs`, `abandon.rs`) that is a mirror,
+//! not a compilation, of what this runtime actually encodes. The mirror is
+//! only as correct as its last cross-check -- so the cross-check is a set of
+//! **committed golden-byte files** under
+//! `provider-agent/crates/agent-chain/testdata/runtime-fixtures/`, and this
+//! module is one half of the contract:
+//!
+//! - **This side (runtime)**: regenerate every fixture byte from the REAL
+//!   runtime types at test time -- the actual `pallet_openinfra_lease::Lease`
+//!   / `pallet_scheduling::SchedulingRecord` structs, the actual
+//!   `RuntimeCall::Scheduling(...)` encodings of BOTH provider-signed calls
+//!   (`confirm_deployed_by_provider` AND `abandon_unstarted_lease`), the
+//!   actual `DeployConfirmations` value type, and the actual storage-map
+//!   prefixes (`twox_128(pallet) ++ twox_128(item)`, the
+//!   `Blake2_128Concat` enumeration prefixes `pull.rs` walks) -- and compare
+//!   them byte-for-byte against the committed files. Any encoding drift on
+//!   the runtime side (a field reordered, a type widened, a pallet or call
+//!   index moved, a map renamed, a hasher changed) fails this test.
+//! - **The Agent side**: `agent-chain`'s `tests/golden_fixtures.rs` decodes
+//!   the SAME committed files with the production decoders and asserts the
+//!   layouts, the call bytes, and the prefixes against what the Agent
+//!   actually sends/reads. If someone regenerates the fixtures from a drifted
+//!   runtime without moving the Agent, that side fails.
+//!
+//! The mechanism is deliberately "regenerate + compare" (not "write and
+//! trust"): the committed bytes are the contract, and BOTH test suites pin
+//! themselves to them independently. Moving the contract is a deliberate,
+//! reviewed act on both sides at once (a runtime upgrade that changes an
+//! encoding must bump `spec_version`/`transaction_version` per #255's rule,
+//! which `agent-chain`'s drift test then forces the Agent's build constants
+//! to follow).
+//!
+//! Regenerating after an INTENTIONAL encoding change:
+//!
+//! ```text
+//! OPENINFRA_REGENERATE_RUNTIME_FIXTURES=1 cargo test -p openinfra-runtime golden_fixtures
+//! ```
+//!
+//! rewrites the committed files from the real structs; review the diff and
+//! commit it together with the Agent-side update. CI never sets the
+//! variable -- the default mode is pure comparison.
+//!
+//! The map-prefix names are additionally tied to the runtime's own
+//! declarations by a line-scan (`map_prefix_names_match_the_runtime_
+//! declarations`), the same idiom control-plane's
+//! `TestSupportedSpecVersionMatchesRuntime` uses: a pallet or storage-map
+//! rename without a fixture regeneration fails loudly instead of silently
+//! re-hashing a stale name.
+
+use super::*;
+use codec::Encode;
+use std::path::{Path, PathBuf};
+
+/// The fixture values -- the contract both workspaces assert. They mirror
+/// the existing golden-vector inputs in `agent-chain`'s `codec.rs` tests
+/// (the same sample lease/record, the same confirmation block, the same
+/// lease id) so one mental model covers both stacks.
+mod fixture_values {
+    pub const LEASE_PROVIDER: [u8; 32] = [0x11; 32];
+    pub const LEASE_CONSUMER: [u8; 32] = [0x22; 32];
+    pub const LEASE_RESOURCE_HASH: [u8; 32] = [0x33; 32];
+    pub const LEASE_START: u32 = 100;
+    pub const LEASE_END: u32 = 200;
+    // Lease state: Active (the pallet's discriminant 1 -- the only state a
+    // deploy-authorized lease is in).
+    pub const SCHED_WORKLOAD_ID_HASH: [u8; 32] = [0x44; 32];
+    pub const SCHED_PROVIDER: [u8; 32] = [0x55; 32];
+    pub const SCHED_CPU_MILLICORES: u32 = 1500;
+    pub const SCHED_RAM_MB: u64 = 2048;
+    pub const SCHED_STORAGE_GB: u64 = 10;
+    pub const SCHED_SCHEDULED_AT: u32 = 42;
+    /// The `DeployConfirmations` value: a confirming block number (u32).
+    pub const CONFIRMATION_BLOCK: u32 = 1234;
+    /// The lease id both call fixtures encode.
+    pub const FIXTURE_LEASE_ID: u64 = 1;
+}
+
+/// The committed fixture directory: `provider-agent/crates/agent-chain/
+/// testdata/runtime-fixtures/`, reached from this crate's manifest dir as a
+/// sibling workspace (the same cross-directory assumption control-plane's Go
+/// drift test makes; a checkout without the sibling fails loudly, never
+/// skips silently).
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../provider-agent/crates/agent-chain/testdata/runtime-fixtures")
+}
+
+/// `twox_128(a) ++ twox_128(b)` -- the 32-byte enumeration prefix of a
+/// `Blake2_128Concat` storage map (Substrate's own
+/// `sp_crypto_hashing::twox_128`, the XXH64 seeds 0/1 little-endian
+/// construction; `agent-chain`'s twox128 is the same construction over
+/// twox-hash 2.x -- the fixtures pin the two implementations to the same
+/// bytes across the workspace boundary).
+fn map_prefix(pallet: &[u8], item: &[u8]) -> [u8; 32] {
+    let mut prefix = [0u8; 32];
+    prefix[..16].copy_from_slice(&polkadot_sdk::sp_crypto_hashing::twox_128(pallet));
+    prefix[16..].copy_from_slice(&polkadot_sdk::sp_crypto_hashing::twox_128(item));
+    prefix
+}
+
+/// Every fixture, regenerated from the REAL runtime types. Order is stable
+/// (the tests iterate this); names are the committed file names.
+fn regenerate_fixtures() -> Vec<(&'static str, Vec<u8>)> {
+    use fixture_values::*;
+
+    // 1. A real `pallet_openinfra_lease::Leases` value: the actual struct,
+    //    the actual field types (AccountId / BlockNumberFor / LeaseState),
+    //    the actual SCALE encoding.
+    let lease = pallet_openinfra_lease::Lease::<Runtime> {
+        provider: interface::AccountId::from(LEASE_PROVIDER),
+        consumer: interface::AccountId::from(LEASE_CONSUMER),
+        resource_hash: LEASE_RESOURCE_HASH,
+        start: LEASE_START,
+        end: LEASE_END,
+        state: pallet_openinfra_lease::LeaseState::Active,
+    };
+
+    // 2. A real `pallet_scheduling::ScheduledLeases` value.
+    let record = pallet_scheduling::SchedulingRecord::<Runtime> {
+        workload_id_hash: SCHED_WORKLOAD_ID_HASH,
+        provider: interface::AccountId::from(SCHED_PROVIDER),
+        cpu: SCHED_CPU_MILLICORES,
+        ram: SCHED_RAM_MB,
+        storage: SCHED_STORAGE_GB,
+        scheduled_at: SCHED_SCHEDULED_AT,
+    };
+
+    // 3. A real `DeployConfirmations` value: the map's value type is the
+    //    runtime's block number (the confirming block) -- the same alias the
+    //    pallet's storage declaration uses.
+    let confirmation: frame_system::pallet_prelude::BlockNumberFor<Runtime> = CONFIRMATION_BLOCK;
+
+    // 4. BOTH provider-signed call encodings -- the actual `RuntimeCall`
+    //    SCALE encoding of the two calls the Agent signs (pallet index ++
+    //    call index ++ the plain-u64 lease_id the pallets declare). These
+    //    are the bytes `agent-chain`'s `confirm_deployed_call` /
+    //    `abandon_unstarted_lease_call` must produce byte-for-byte.
+    let confirm_call =
+        RuntimeCall::Scheduling(pallet_scheduling::Call::confirm_deployed_by_provider {
+            lease_id: FIXTURE_LEASE_ID,
+        });
+    let abandon_call = RuntimeCall::Scheduling(pallet_scheduling::Call::abandon_unstarted_lease {
+        lease_id: FIXTURE_LEASE_ID,
+    });
+
+    vec![
+        ("lease.bin", lease.encode()),
+        ("scheduling_record.bin", record.encode()),
+        ("deploy_confirmation.bin", confirmation.encode()),
+        (
+            "call_confirm_deployed_by_provider.bin",
+            confirm_call.encode(),
+        ),
+        ("call_abandon_unstarted_lease.bin", abandon_call.encode()),
+        // 5. The `Blake2_128Concat` enumeration prefixes `pull.rs` walks
+        //    (the two lease maps) plus the confirmation map's prefix.
+        (
+            "map_prefix_leases.bin",
+            map_prefix(b"Lease", b"Leases").to_vec(),
+        ),
+        (
+            "map_prefix_scheduled_leases.bin",
+            map_prefix(b"Scheduling", b"ScheduledLeases").to_vec(),
+        ),
+        (
+            "map_prefix_deploy_confirmations.bin",
+            map_prefix(b"Scheduling", b"DeployConfirmations").to_vec(),
+        ),
+    ]
+}
+
+/// The committed fixture files must equal the bytes regenerated from the
+/// real runtime types -- byte-for-byte. This is the runtime side's half of
+/// the anti-drift mechanism (see the module doc): drift anywhere in the
+/// runtime's encodings fails here; the Agent side pins the same committed
+/// bytes from its own decoder.
+#[test]
+fn golden_fixtures_match_the_committed_files() {
+    let dir = fixture_dir();
+    assert!(
+        dir.is_dir(),
+        "the fixture directory {} does not exist -- this test assumes \
+         provider-agent/ and blockchain/ are sibling directories checked out \
+         from the same repo (see the module doc)",
+        dir.display()
+    );
+
+    let regenerate = std::env::var("OPENINFRA_REGENERATE_RUNTIME_FIXTURES").is_ok();
+    for (name, generated) in regenerate_fixtures() {
+        let path = dir.join(name);
+        if regenerate {
+            std::fs::write(&path, &generated).unwrap_or_else(|error| {
+                panic!(
+                    "OPENINFRA_REGENERATE_RUNTIME_FIXTURES is set but writing {} failed: {error}",
+                    path.display()
+                )
+            });
+            println!(
+                "regenerated fixture {name} ({} bytes) -- review the diff and commit it \
+                 together with the agent-chain side's update",
+                generated.len()
+            );
+            continue;
+        }
+        let committed = std::fs::read(&path).unwrap_or_else(|error| {
+            panic!(
+                "could not read the committed fixture {} ({error}) -- the fixture files are \
+                 part of the repository; if they are missing, regenerate them with \
+                 OPENINFRA_REGENERATE_RUNTIME_FIXTURES=1 and commit the result",
+                path.display()
+            )
+        });
+        assert_eq!(
+            committed,
+            generated,
+            "the golden fixture {name} does not match the bytes the REAL runtime types \
+             encode -- an encoding drifted (field order/type, pallet or call index, map \
+             name, hasher) or the committed file was edited by hand. The committed bytes \
+             are the contract between the two workspaces: if this change is intentional, \
+             regenerate (OPENINFRA_REGENERATE_RUNTIME_FIXTURES=1 cargo test -p \
+             openinfra-runtime golden_fixtures) and update agent-chain in the same change; \
+             if it is not, fix the encoding. committed: {} generated: {}",
+            hex(&committed),
+            hex(&generated),
+        );
+    }
+}
+
+/// The map-prefix names must be the runtime's own: the pallet names as
+/// `construct_runtime` declares them, the storage-map names as the pallets
+/// declare them, with the `Blake2_128Concat` hasher the prefix construction
+/// assumes. A rename without a fixture regeneration fails here (the same
+/// line-scan drift-detector idiom control-plane's spec-version test uses --
+/// deliberately not a Rust parser; if these declarations are ever
+/// restructured, update the patterns, do not drop the check).
+#[test]
+fn map_prefix_names_match_the_runtime_declarations() {
+    let runtime_lib =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
+            .expect("this crate's own src/lib.rs");
+    let lease_pallet = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../pallets/lease/src/lib.rs"),
+    )
+    .expect("pallet-lease's source (sibling path dependency)");
+    let scheduling_pallet = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../pallets/scheduling/src/lib.rs"),
+    )
+    .expect("pallet-scheduling's source (sibling path dependency)");
+
+    // Whitespace-collapsed containment checks: the declarations may wrap
+    // across lines; the names, the hasher, and the value types may not move.
+    let collapse = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let runtime_lib = collapse(&runtime_lib);
+    let lease_pallet = collapse(&lease_pallet);
+    let scheduling_pallet = collapse(&scheduling_pallet);
+
+    for (source, declaration, what) in [
+        (
+            &runtime_lib,
+            "pub type Lease = pallet_openinfra_lease::Pallet<Runtime>;",
+            "the Lease pallet name in construct_runtime (the storage-key segment)",
+        ),
+        (
+            &runtime_lib,
+            "pub type Scheduling = pallet_scheduling::Pallet<Runtime>;",
+            "the Scheduling pallet name in construct_runtime (the storage-key segment)",
+        ),
+        (
+            &lease_pallet,
+            "pub type Leases<T: Config> = StorageMap<_, Blake2_128Concat, LeaseId, Lease<T>, OptionQuery>;",
+            "pallet-lease's Leases map name and hasher",
+        ),
+        (
+            &scheduling_pallet,
+            "pub type ScheduledLeases<T: Config> = StorageMap<_, Blake2_128Concat, u64, SchedulingRecord<T>, OptionQuery>;",
+            "pallet-scheduling's ScheduledLeases map name and hasher",
+        ),
+        (
+            &scheduling_pallet,
+            "pub type DeployConfirmations<T: Config> = StorageMap<_, Blake2_128Concat, u64, BlockNumberFor<T>, ValueQuery>;",
+            "pallet-scheduling's DeployConfirmations map name and hasher",
+        ),
+    ] {
+        assert!(
+            source.contains(declaration),
+            "the runtime/pallet declarations moved -- {what} no longer reads \
+             `{declaration}`. The map-prefix fixtures hash these exact names with \
+             Blake2_128Concat; regenerate the fixtures (and the Agent's codec) in the \
+             same change as any rename, and update this check's pattern"
+        );
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}

@@ -52,10 +52,11 @@
 //!    is slice 2's `confirm_deployed_by_provider` / bridge-driven lease
 //!    creation -- slice 1 proves the read seam, not the write flow.
 //! 2. The runtime-version exact-match gate against the LIVE chain: the
-//!    configured expected versions come from config (here: the versions the
-//!    testnet actually reports), a mismatched expectation refuses with
-//!    `SpecVersionMismatch`, and the matching one passes -- design §3.2's
-//!    gate, exercised against a real runtime, not a fixture.
+//!    expected versions are build constants (issue #276 item 1); here the
+//!    gate is exercised against the versions the testnet actually reports,
+//!    a mismatched expectation refuses with `SpecVersionMismatch`, and the
+//!    matching one passes -- design §3.2's gate, exercised against a real
+//!    runtime, not a fixture.
 //! 3. Genesis binding: the operator-node source (ADR-044 §1 source 2, over
 //!    the testnet's loopback RPC) binds the genesis block hash from the
 //!    chain itself, and the two sources agree on the finalized head within
@@ -180,8 +181,10 @@ async fn light_client_warps_syncs_and_reads_finalized_state() {
         "test chain spec loaded"
     );
 
-    // Gate values: the versions this test expects come from config (the
-    // testnet's real ones, read below) -- never hard-coded in the gate code.
+    // Gate values: the lag bounds come from the configured settings; the
+    // expected runtime versions are build constants (issue #276 item 1) --
+    // this test feeds them explicitly to exercise the gate against the live
+    // chain's real versions (read below).
     let settings = ChainSettings {
         source: ChainSource::LightClient,
         ..ChainSettings::default()

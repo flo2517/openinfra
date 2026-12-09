@@ -18,6 +18,14 @@ RUN groupadd --gid 65532 nonroot \
 COPY --from=builder /src/provider-agent/target/release/agent-cli /usr/local/bin/openinfra-agent
 COPY provider-agent/docker/entrypoint.sh /usr/local/bin/openinfra-agent-entrypoint
 COPY provider-agent/docker/healthcheck.sh /usr/local/bin/openinfra-agent-healthcheck
+# GPL-3.0 licence obligations for the linked smoldot / smoldot-light crates
+# (ADR-044 Status-section licence amendment, issue #276 item 2; GPL-3.0 §6):
+# every distributed Agent image ships the licence texts, the NOTICE naming
+# the exact versions with their Corresponding Source pointers, and the
+# provenance of both texts. Build context is the repository root
+# (deployments/docker-compose.yml), so both root-level paths are reachable.
+COPY THIRD_PARTY_LICENSES/ /usr/local/share/openinfra/THIRD_PARTY_LICENSES/
+COPY NOTICE /usr/local/share/openinfra/NOTICE
 
 WORKDIR /var/lib/openinfra-agent
 USER 65532:65532

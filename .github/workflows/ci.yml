@@ -254,6 +254,50 @@ jobs:
         uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
         with:
           workspaces: provider-agent -> target
+      - name: Assert smoldot licence pins (issue #276 item 2)
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        # ADR-044's licence amendment accepts smoldot / smoldot-light ONLY as
+        # unmodified, exactly-pinned crates.io dependencies (GPL-3.0-or-later
+        # WITH Classpath-exception-2.0; the licence texts + NOTICE ship in
+        # THIRD_PARTY_LICENSES/ + NOTICE). A version move, a git source, or a
+        # [patch] override is a licence-relevant event needing a new owner
+        # decision -- never a routine `cargo update` outcome. Fail loudly on
+        # any of them.
+        run: |
+          set -euo pipefail
+          # 1. The graph (issue #276's required assertion): both crates are
+          #    in agent-chain's dependency graph, at the pinned versions.
+          tree_smoldot="$(cargo tree -p agent-chain -i smoldot --locked)"
+          tree_light="$(cargo tree -p agent-chain -i smoldot-light --locked)"
+          echo "$tree_smoldot"
+          echo "$tree_light"
+          printf '%s\n' "$tree_smoldot" | grep -qx 'smoldot v0.19.4' \
+            || { echo "::error::smoldot v0.19.4 is not in agent-chain's dependency graph (the ADR-044 licence amendment pins this exact version)"; exit 1; }
+          printf '%s\n' "$tree_light" | grep -qx 'smoldot-light v0.17.2' \
+            || { echo "::error::smoldot-light v0.17.2 is not in agent-chain's dependency graph (the ADR-044 licence amendment pins this exact version)"; exit 1; }
+          # 2. The manifest: smoldot-light stays an EXACT requirement.
+          grep -qx 'smoldot-light = "=0.17.2"' crates/agent-chain/Cargo.toml \
+            || { echo "::error::crates/agent-chain/Cargo.toml no longer pins smoldot-light = \"=0.17.2\" exactly"; exit 1; }
+          # 3. The lockfile: both crates resolve from the crates.io registry
+          #    at the exact versions. A git source, a path override, or a
+          #    [patch] section would show a different (or absent) source
+          #    line here -- that is the loud failure, not a silent pass.
+          for entry in 'smoldot|0.19.4' 'smoldot-light|0.17.2'; do
+            name="${entry%%|*}"; version="${entry##*|}"
+            block="$(grep -A2 "^name = \"$name\"$" Cargo.lock || true)"
+            printf '%s\n' "$block" | grep -qx "version = \"$version\"" \
+              || { echo "::error::Cargo.lock no longer pins $name at $version"; exit 1; }
+            printf '%s\n' "$block" | grep -qx 'source = "registry+https://github.com/rust-lang/crates.io-index"' \
+              || { echo "::error::$name in Cargo.lock does not come from the crates.io registry (git/path source or [patch] override -- a licence-relevant change needing an owner decision)"; exit 1; }
+          done
+          # 4. No [patch] section anywhere in the workspace manifests (the
+          #    lockfile check above catches its effects; this names the cause).
+          if grep -rn '^\s*\[patch' Cargo.toml crates/*/Cargo.toml 2>/dev/null; then
+            echo "::error::a [patch] section appeared in the workspace manifests -- the ADR-044 licence amendment requires unmodified crates.io dependencies"
+            exit 1
+          fi
+          echo "smoldot licence pins asserted: smoldot v0.19.4 + smoldot-light v0.17.2, crates.io, no [patch], no git source."
       - name: Check formatting
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
