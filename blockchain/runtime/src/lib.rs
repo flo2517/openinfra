@@ -190,7 +190,30 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // starts empty). transaction_version moves alongside (below): the
     // schedule_workload call is RE-ENCODED (a new argument), the
     // 4 -> 5 / 5 -> 6 precedent verbatim.
-    spec_version: 13,
+    //
+    // Issue #271 (escrow legacy quarantine replaces the panic-gate):
+    // bumped 13 -> 14 -- renumbered per this PR's own coordination
+    // clause ("whichever PR merges second renumbers to main+1 and
+    // re-syncs the four constants"): #291 (ADR-045 slice 1) landed the
+    // 11 -> 12 bump first, #296 (ADR-045 slice 2) landed the 12 -> 13
+    // bump second (owner, 2026-12-09), and this PR -- the third to land
+    // -- takes 14. #269's EscrowLegacyLayoutGate PANICKED inside
+    // on_runtime_upgrade over pre-#248 escrow state -- which does not
+    // refuse an upgrade, it HALTS the chain (set_code at block N
+    // finalizes; SingleBlockMigrations run at block N+1 under the new
+    // code; the panic makes N+1 invalid and every retry re-panics). This
+    // bump carries the replacement: the migration quarantines legacy-
+    // shaped Escrows entries (raw bytes into pallet-escrow's new
+    // LegacyQuarantine map, removed from Escrows -- every settlement path
+    // fails EscrowNotFound, the chain keeps producing blocks), pallet-escrow
+    // gains the DisputeOrigin-gated release_quarantined_escrow extrinsic
+    // (call_index 9) and the LegacyQuarantine storage, and the operator's
+    // refusal moved off-chain into the migration's try-runtime pre_upgrade
+    // hook (the runtime's new `try-runtime` feature). The bump is
+    // load-bearing for the migration exactly as 8 -> 9 was for #249's
+    // gate: the executive only runs SingleBlockMigrations when
+    // runtime_upgraded() sees a version change.
+    spec_version: 14,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -261,7 +284,24 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // runtimeExtrinsicVersion stays 4. The agent-chain build constants
     // (EXPECTED_SPEC_VERSION / EXPECTED_TRANSACTION_VERSION, issue
     // #276's drift guard) are synced to 13/6 in this same PR.
-    transaction_version: 6,
+    //
+    // Issue #271 (escrow legacy quarantine): bumped 6 -> 7 -- renumbered
+    // per this PR's own coordination clause ("whichever PR merges second
+    // renumbers to main+1"): #291 landed the 4 -> 5 bump, #296 landed
+    // the 5 -> 6 bump, and this PR -- the third to land -- takes 7.
+    // pallet-escrow gains a new call -- release_quarantined_escrow
+    // (call_index 9), the DisputeOrigin-gated release of a legacy-
+    // quarantined escrow's reserved remainder. #255's working rule moves
+    // transaction_version when the call encoding changes: the new
+    // extrinsic adds a call encoding to the chain's call space (the same
+    // reasoning that moved 3 -> 4 for confirm_deployed_by_provider), and
+    // the registrar's exact-match gate exists to refuse a runtime whose
+    // call vocabulary the bridge does not speak, so the constant and
+    // registrar.go's supportedTransactionVersion move in lockstep (the
+    // drift tests catch a one-sided bump). The extrinsic ENVELOPE
+    // (TxExtension/ChargeTip, signer/era/signature layout) is unchanged,
+    // so runtimeExtrinsicVersion stays 4.
+    transaction_version: 7,
     system_version: 1,
 };
 
@@ -563,9 +603,14 @@ impl frame_system::Config for Runtime {
     // ADR-038 §4's ResourceOffer schema change (zone + virtualization_capable)
     // needs a real OnRuntimeUpgrade migration; the executive runs these on
     // runtime upgrades, which the spec_version bump below triggers. This is
-    // the codebase's first registered migration. Issue #249 adds the second:
-    // pallet-escrow's storage-version gate, which REFUSES (rather than
-    // rewrites) an upgrade over pre-#248 escrow state.
+    // the codebase's first registered migration. Issue #249 added the
+    // second (a panic-gate over pre-#248 escrow state -- which HALTED the
+    // chain instead of refusing the upgrade); issue #271 replaced that gate
+    // with a QUARANTINE: pre-#248-shaped Escrows entries move, as raw
+    // bytes, into pallet-escrow's LegacyQuarantine and every settlement
+    // path fails EscrowNotFound on them -- the chain keeps producing
+    // blocks, and the operator's refusal lives off-chain, in the
+    // migration's try-runtime pre_upgrade hook.
     type SingleBlockMigrations = (
         migrations::MigrateResourceOfferAttributes,
         migrations::MigrateEscrowStorageVersion,

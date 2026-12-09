@@ -87,18 +87,30 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		// changes move spec_version. Renumbered at integration if
 		// another bump merges first (PR #295 carries the same 13/6 from
 		// spec 12/5; full rationale in blockchainbridge/registrar.go's
-		// supportedSpecVersion comment). blockchainbridge's
-		// supportedSpecVersion/supportedTransactionVersion guards were
-		// updated in the same change, and this fake chain's values need
-		// to stay in sync with those guards for the fake to model a
-		// real, accepted chain response rather than a rejected one --
-		// exactly the same reasoning that already applied to the
+		// supportedSpecVersion comment).
+		//
+		// Now specVersion 14, transactionVersion 7, not 13/6: issue #271
+		// (escrow legacy quarantine replaces #269's panic-gate) makes
+		// pallet-escrow gain the LegacyQuarantine map and the
+		// DisputeOrigin-gated release_quarantined_escrow call (call_index
+		// 9) -- a call-space change, so transaction_version moves 6 -> 7
+		// (#255's rule), and the migration-carrying storage change moves
+		// spec_version 13 -> 14. #296 (ADR-045 slice 2) merged first
+		// (owner, 2026-12-09), and this PR's own body carried the
+		// coordination clause -- "whichever PR merges second renumbers
+		// to main+1 and re-syncs the four constants". Full rationale in
+		// blockchainbridge/registrar.go's supportedSpecVersion comment.
+		// blockchainbridge's supportedSpecVersion/supportedTransactionVersion
+		// guards were updated in the same change, and this fake chain's
+		// values need to stay in sync with those guards for the fake to
+		// model a real, accepted chain response rather than a rejected
+		// one -- exactly the same reasoning that already applied to the
 		// specVersion-3-not-2 fix for #37, the 5/2 sync for #218, the
 		// 6/3 sync for #248/#263, the 7/4 sync for #255, the 8/4 sync
 		// for #240, the 9/4 sync for #249, the 10/4 sync for #252, the
-		// 11/4 sync for #285, the 12/5 sync for #229 slice 1, and the
-		// 13/6 sync for #229 slice 2.
-		return map[string]any{"specVersion": 13, "transactionVersion": 6}, nil
+		// 11/4 sync for #285, the 12/5 sync for #229 slice 1, the 13/6
+		// sync for #229 slice 2, and the 14/7 sync for #271.
+		return map[string]any{"specVersion": 14, "transactionVersion": 7}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":

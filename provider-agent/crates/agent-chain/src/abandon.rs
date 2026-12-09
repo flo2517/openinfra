@@ -421,6 +421,10 @@ mod tests {
         let payload = crate::codec::extrinsic_signing_payload(
             call,
             extra,
+            // The signing path uses the CHAIN-REPORTED version (testutil's
+            // self-consistent mock pair, 12/5), not the build constants --
+            // main's established practice (#297's comment): the pair moves
+            // together or not at all.
             &crate::codec::RuntimeVersionPair {
                 spec_version: 12,
                 transaction_version: 5,
