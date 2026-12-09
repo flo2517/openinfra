@@ -1,0 +1,121 @@
+package tenantclient
+
+// The spec serialization (ADR-045 §2's WorkloadSpec, this repository's
+// pinned wire form until a protocol/ change lands the message -- the PR
+// body names the decision and its reasoning):
+//
+//	spec_bytes = salt(32) ‖ proto3-encoded DeployRequest
+//
+// - The 32-byte SALT is ADR-045 §2's hiding field: without it, a low-entropy
+//   spec (a well-known image with default settings) could be guessed by
+//   hashing candidates against the on-chain commitment. It is part of the
+//   committed bytes (the hash covers all of spec_bytes) and carries no
+//   deploy meaning.
+// - The PAYLOAD is the existing `DeployRequest` proto (agent.proto): it
+//   already carries everything the Agent acts on -- workload_id, image,
+//   limits (cpu/memory/egress), runtime, vm, volumes, security_context --
+//   with generated code on BOTH sides (Go: protocol/generated; Rust:
+//   agent-api's build-time codegen). Reusing it means the envelope's
+//   plaintext needs no new message to be deployable by the Agent's existing
+//   executor path, and "the spec reaches the chosen Agent without a Control
+//   Plane" (issue #229's AC) holds end to end.
+// - The fields the tenant CANNOT know at commit time -- `lease_id` (the
+//   chain allocates it inside schedule_workload) and `lease_end` (the
+//   lease's term is an on-chain fact) -- are left empty here and OVERWRITTEN
+//   by the Agent from the finalized lease (agent-api's specdelivery hook).
+//   `workload_definition` (the v1 commitment's input) is likewise left
+//   empty: no v2 check consumes it, and its custodial duration_seconds
+//   concept does not map to the block-denominated on-chain lease duration
+//   (the PR body states the decision; filling it is additive and
+//   hash-covered whenever a producer has an honest value).
+//
+// The commitment is ADR-045 §2's pinned formula (blockchainbridge's
+// CanonicalSpecHashV2, #291): sha256("openinfra-spec-v2\0" || spec_bytes)
+// over the EXACT bytes produced here -- whoever verifies hashes the bytes
+// it received, so no canonical-encoding requirement arises.
+
+import (
+	"crypto/rand"
+	"fmt"
+
+	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
+)
+
+// SaltLen is ADR-045 §2's salt size (32 bytes).
+const SaltLen = 32
+
+// SpecInputs is the workload the tenant wants run: the spec's deploy-relevant
+// fields (the chain-sourced lease_id/lease_end are NOT inputs -- the Agent
+// fills them from the finalized lease).
+type SpecInputs struct {
+	// WorkloadID names the workload (one lease binds one workload; the
+	// Agent's local state keys on it).
+	WorkloadID string
+	// Image is the OCI reference (container runtime) -- required.
+	Image string
+	// CPUCores / MemoryMB / EgressMbps are the limits the Agent will enforce
+	// (the on-chain requirements bound them -- check 3; the types mirror
+	// agent.proto's ResourceLimits: float / int64 / int32).
+	CPUCores   float32
+	MemoryMB   int64
+	EgressMbps int32
+	// Runtime selects the execution backend (v1: container; the VM/volumes/
+	// security_context fields ride the same serialization whenever a
+	// producer fills them).
+	Runtime agentv1.Runtime
+}
+
+// BuildSpecBytes returns the tenant's spec_bytes: the 32-byte salt ‖ the
+// proto3 encoding of the DeployRequest payload. The salt is generated from
+// crypto/rand unless `salt` is supplied (tests + the deterministic-retry
+// case: the SAME bytes are the SAME request -- ADR-038 §2's idempotency).
+func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
+	if inputs.WorkloadID == "" {
+		return nil, fmt.Errorf("tenantclient: the spec needs a workload_id (one lease binds one named workload)")
+	}
+	if inputs.Image == "" {
+		return nil, fmt.Errorf("tenantclient: the spec needs an image")
+	}
+	if len(salt) == 0 {
+		salt = make([]byte, SaltLen)
+		if _, err := rand.Read(salt); err != nil {
+			return nil, fmt.Errorf("tenantclient: generate the spec salt: %w", err)
+		}
+	}
+	if len(salt) != SaltLen {
+		return nil, fmt.Errorf("tenantclient: the spec salt must be exactly %d bytes, got %d", SaltLen, len(salt))
+	}
+	request := &agentv1.DeployRequest{
+		WorkloadId: inputs.WorkloadID,
+		Image:      inputs.Image,
+		Limits: &agentv1.ResourceLimits{
+			CpuCores:   inputs.CPUCores,
+			MemoryMb:   inputs.MemoryMB,
+			EgressMbps: inputs.EgressMbps,
+		},
+		Runtime: inputs.Runtime,
+		// lease_id / lease_end / scheduling_block_hash: deliberately empty
+		// -- the Agent overwrites them from the finalized chain (the module
+		// doc's chain-fills-the-lease-sourced-fields rule).
+	}
+	payload, err := proto.Marshal(request)
+	if err != nil {
+		return nil, fmt.Errorf("tenantclient: encode the spec payload: %w", err)
+	}
+	specBytes := make([]byte, 0, SaltLen+len(payload))
+	specBytes = append(specBytes, salt...)
+	specBytes = append(specBytes, payload...)
+	return specBytes, nil
+}
+
+// SpecHash returns ADR-045 §2's commitment over the exact spec_bytes:
+// sha256("openinfra-spec-v2\0" || spec_bytes) -- the formula #291 merged
+// (blockchainbridge.CanonicalSpecHashV2) and the cross-language vectors pin.
+// This is the value schedule_workload's workload_id_hash carries and the
+// lease's resource_hash becomes.
+func SpecHash(specBytes []byte) [32]byte {
+	return blockchainbridge.CanonicalSpecHashV2(specBytes)
+}

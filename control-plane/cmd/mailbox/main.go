@@ -1,0 +1,113 @@
+// Command mailbox runs an ADR-045 §4 mailbox (issue #229 slice 2): the
+// untrusted delivery channel that carries workload-spec envelopes between a
+// tenant and the chosen Provider Agent. Anyone may run one -- the tenant
+// itself, a Portal, a stranger; the envelope's confidentiality and
+// integrity come from HPKE + the on-chain commitment, never from the
+// channel (the mailbox sees ciphertext and size only, and its only power is
+// to withhold -- which the Agent's DeploymentTimeout abandonment covers).
+//
+// Two operations over HTTP (internal/mailbox):
+//
+//	PUT /envelopes/{lease_id}   PutEnvelope -- accepted only for a lease
+//	                            that exists in finalized state, is not
+//	                            confirmed, is not terminal, and has no
+//	                            envelope yet; bounded to 256 KiB.
+//	GET /envelopes/{lease_id}   GetEnvelope -- 200 with the envelope, 404
+//	                            when nothing is held, 410 when the envelope
+//	                            was deleted at confirmation/terminal.
+//
+// The mailbox needs a chain endpoint (JSON-RPC) to validate Puts against
+// finalized Leases + DeployConfirmations and to run its deletion sweep --
+// it holds no keys, signs nothing, and has no authority over the chain.
+//
+//	mailbox --chain http://127.0.0.1:9944 [--listen 127.0.0.1:8081]
+//	        [--max-leases 1024] [--sweep-secs 30]
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/mailbox"
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "mailbox:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	flags := flag.NewFlagSet("mailbox", flag.ExitOnError)
+	chainEndpoint := flags.String("chain", "", "the chain's JSON-RPC endpoint (required): the mailbox validates PutEnvelope against finalized Leases + DeployConfirmations and sweeps deletions through it")
+	listen := flags.String("listen", "127.0.0.1:8081", "the listen address (the safe default is loopback; a public mailbox binds externally at the operator's choice)")
+	maxLeases := flags.Int("max-leases", 1024, "the held-lease bound: Puts beyond it are refused (503), bounding the mailbox's resource use")
+	sweepSeconds := flags.Int("sweep-secs", 30, "the deletion sweep's cadence in seconds (0 disables the background sweep; the lazy per-Get deletion still runs)")
+	flags.Usage = func() {
+		fmt.Fprintln(os.Stderr, "usage: mailbox --chain <json-rpc-endpoint> [--listen addr] [--max-leases n] [--sweep-secs n]")
+		flags.PrintDefaults()
+	}
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if *chainEndpoint == "" {
+		return errors.New("--chain is required: the mailbox validates against the finalized chain (ADR-045 §4's acceptance rules)")
+	}
+	if *maxLeases < 1 {
+		return errors.New("--max-leases must be at least 1")
+	}
+
+	logger := slog.Default()
+	rpc, err := blockchainbridge.NewRPCClient(*chainEndpoint, &http.Client{Timeout: 10 * time.Second})
+	if err != nil {
+		return fmt.Errorf("chain RPC client: %w", err)
+	}
+	store := mailbox.NewStore(*maxLeases)
+	server := mailbox.NewServer(store, mailbox.NewRPCValidator(rpc), logger)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	httpServer := &http.Server{
+		Addr:              *listen,
+		Handler:           server.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		// No write/read idle timeout games: the bodies are bounded (256
+		// KiB) and the connections are short-lived by design (the Agent
+		// polls; the tenant Puts once per lease).
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("mailbox listening", "addr", *listen, "max_leases", *maxLeases, "sweep_secs", *sweepSeconds)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+	if *sweepSeconds > 0 {
+		go server.RunSweeper(ctx, time.Duration(*sweepSeconds)*time.Second)
+	}
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		logger.Info("shutting down")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return httpServer.Shutdown(shutdownCtx)
+	}
+}

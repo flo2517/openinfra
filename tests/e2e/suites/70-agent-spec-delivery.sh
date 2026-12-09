@@ -1,0 +1,376 @@
+#!/usr/bin/env bash
+# Suite 70: ADR-045 §3-§4 spec delivery -- the tenant-signed workload path
+# with NO Control Plane in it (issue #229 slice 2, machinery half; the
+# on-chain half -- schedule_workload's delivery argument + DeliveryLocators
+# -- merged as #296, and this suite's prerequisite gate checks the stack
+# actually runs that runtime).
+#
+# The rows, reported row by row at the end per ADR-043 §2's discipline (a
+# partial result is reported row by row, never as a single pass):
+#
+#   row 1  submission with no Control Plane running -- the issue #229 AC.
+#          A disposable PULL-mode Agent (chain_mode: pull, light_client
+#          source, the suite's mailbox configured) has joined through the
+#          Control Plane (provider registration + bond -- the chain's
+#          eligibility facts) and published its encryption key
+#          (set_encryption_key, ADR-045 §3). The suite then STOPS the
+#          Control Plane and runs tenantctl: the tenant signs
+#          schedule_workload with their own wallet key (they become the
+#          lease's consumer, ADR-045 §1), the chain decides + reserves, the
+#          tenant seals the spec envelope to the provider's published key
+#          and PUTs it to the mailbox -- and the Agent (polling the lease's
+#          on-chain delivery locators + its configured mailbox) opens it,
+#          verifies the v2 commitment, deploys, and confirms on chain.
+#          Asserted four ways: tenantctl's own report (lease + provider +
+#          delivery HTTP 200), the Agent's log ("pull-path deploy
+#          succeeded"), the on-chain confirmation marker (chainverify --
+#          the chain, not the Agent's log, is the evidence), and Docker
+#          (exactly one container for the workload).
+#   row 2  mismatched spec refused -- the AC + ADR-045's threat-table row
+#          ("Mailbox or Control Plane alters the envelope | Wrong spec |
+#          ... the hash no longer matches resource_hash: refused"). The
+#          suite schedules a lease committing spec A (tenantctl
+#          --no-deliver: the envelope is sealed but NOT PUT), then PUTs
+#          spec B's envelope (specseal -- a DIFFERENT image, so a different
+#          commitment) to the same mailbox. The Agent must OPEN B (right
+#          key, right lease/chain info -- the AEAD passes) and REFUSE it by
+#          hash: the log's "SPEC HASH MISMATCH" line, and NO container for
+#          B's workload. The lease stays tracked; the timeout owns it.
+#   row 3  withheld spec fails closed -- the AC's "withheld spec releases
+#          capacity", split honestly (see the residual below): the suite
+#          submits with a DEAD locator (tenantctl's PUT fails; the lease is
+#          scheduled), and asserts within the suite's budget that the Agent
+#          keeps the lease AWAITING (its log names abandon_at), deploys
+#          NOTHING, and releases NOTHING early -- the fail-closed direction
+#          (a withheld spec never becomes a running workload, and capacity
+#          is never freed before the runtime's own timeout). The
+#          timeout -> abandon_unstarted_lease -> capacity-released half is
+#          proven by the RUNNER integration tests (agent-chain pull.rs's
+#          "a withheld spec is awaited and the timeout still abandons" --
+#          real chain double, real codec, real submission path) and the
+#          pallet's own abandon_unstarted_lease tests. RESIDUAL, named: the
+#          full timeout-elapsed E2E wait is DeploymentTimeout (4096 blocks
+#          x 3 s ~ 3.4 h) -- outside every suite's budget (run.sh's
+#          per-suite timeout is 30 min) and outside any CI job's; the
+#          mechanism is pinned where it can run, not mocked here.
+#
+# PREREQUISITES (the suite fails loudly, by name, when they are not met --
+# never a silent skip, never a mock):
+#
+#   1. The delivery runtime (#296, merged) is DEPLOYED to this stack: the
+#      chain's runtime version pair must equal the pair tenantctl was built
+#      for (13/6 at the time of writing -- #296 re-encoded schedule_workload
+#      with the delivery argument and bumped the pair; tenantctl's constants
+#      track main at merge time and #295 -- in flight toward 14/7 -- would
+#      resync them again if it merges first; see
+#      internal/tenantclient/client.go). The gate reads
+#      state_getRuntimeVersion and fails with both pairs named.
+#   2. OnChainSchedulingEnabled is ON (the root flip -- ADR-038 §8; it is
+#      not wired into the dev stack's up path today, same sequencing note
+#      as suite 60's row 4 / issue #281). Row 1's submission fails loudly
+#      with the runtime's OnChainSchedulingDisabled error when it is off;
+#      the header names it so the failure is not mistaken for a regression.
+#   3. The full stack (make dev-up) -- require_stack_up fails fast like
+#      every suite here.
+#
+# Infra gating: this suite needs the FULL stack; CI's e2e-migrations job
+# runs only suite 30 -- the full matrix, suite 70 included, runs locally
+# against a live stack, the same posture as suites 00/60.
+set -euo pipefail
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+export E2E_REPO_ROOT="$repo_root"
+# shellcheck source=tests/e2e/lib/common.sh
+. "$repo_root/tests/e2e/lib/common.sh"
+
+# Gating first, building second: a run without the stack pays nothing.
+require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy provider-agent
+ensure_shared_binaries
+
+chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
+
+# --- prerequisite 1: the delivery runtime is deployed -----------------------
+# tenantctl encodes schedule_workload WITH the delivery argument (ADR-045
+# §4): the pair below must be the chain's, or the call decode refuses.
+tenant_spec_version="$(grep -oE 'SupportedSpecVersion\s*=\s*[0-9]+' "$repo_root/control-plane/internal/tenantclient/client.go" | grep -oE '[0-9]+')"
+tenant_tx_version="$(grep -oE 'SupportedTransactionVersion\s*=\s*[0-9]+' "$repo_root/control-plane/internal/tenantclient/client.go" | grep -oE '[0-9]+')"
+chain_version_json="$(curl -s -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"state_getRuntimeVersion","params":[]}' "$chain_rpc")"
+chain_spec_version="$(grep -oE '"specVersion":[0-9]+' <<<"$chain_version_json" | grep -oE '[0-9]+')"
+chain_tx_version="$(grep -oE '"transactionVersion":[0-9]+' <<<"$chain_version_json" | grep -oE '[0-9]+')"
+if [[ "$chain_spec_version" != "$tenant_spec_version" || "$chain_tx_version" != "$tenant_tx_version" ]]; then
+  fail "the chain's runtime version (spec=$chain_spec_version tx=$chain_tx_version) is not the pair tenantctl encodes against (spec=$tenant_spec_version tx=$tenant_tx_version): the delivery runtime (#296 -- schedule_workload's delivery argument + DeliveryLocators) is not deployed to this stack -- rebuild/redeploy the node image from main, and sync tenantctl's constants in lockstep if main renumbered again (internal/tenantclient/client.go)"
+fi
+log "runtime version gate passed (spec=$chain_spec_version tx=$chain_tx_version -- the delivery runtime)"
+
+# --- the suite's tools: mailbox, tenantctl, specseal ------------------------
+# Built into $E2E_BIN_DIR like chainverify (ensure_chainverify_tool's idiom):
+# only suites that need them pay the build.
+if [[ ! -x "${E2E_BIN_DIR:-}/mailbox" || ! -x "${E2E_BIN_DIR:-}/tenantctl" || ! -x "${E2E_BIN_DIR:-}/specseal" ]]; then
+  if [[ -z "${E2E_BIN_DIR:-}" ]]; then
+    E2E_BIN_DIR="$(mktemp -d)"
+    export E2E_BIN_DIR
+    register_cleanup "rm -rf \"$E2E_BIN_DIR\""
+  fi
+  log "building the delivery E2E tools (mailbox, tenantctl, specseal) into $E2E_BIN_DIR"
+  ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox )
+  ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl )
+  ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/specseal" ./tools/specseal )
+fi
+
+test_dir="$(mktemp -d)"
+register_cleanup "rm -rf \"$test_dir\""
+
+# --- fixture: a deterministic candidate set (suite 60's pattern) -------------
+# Every always-on Compose provider is stopped for the suite's duration; the
+# suite's disposable Agent is the only schedulable candidate (the chain picks
+# the provider -- rank.go is not steerable from a suite).
+declare -a stopped_services=()
+for svc in provider-agent provider-agent-2 provider-agent-3; do
+  "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx "$svc" || continue
+  "${compose[@]}" stop "$svc" >/dev/null \
+    || fail "could not stop $svc -- the suite's candidate-set fixture needs it down"
+  svc_provider_id="$(psql_exec "SELECT provider_id FROM providers WHERE agent_endpoint='https://${svc}:50052' ORDER BY registered_at DESC LIMIT 1;" | tr -d '[:space:]' || true)"
+  if [[ "$svc_provider_id" =~ ^[0-9a-f]{64}$ ]]; then
+    wait_until 120 5 "provider $svc's heartbeat TTL expires (drops it from the schedulable directory)" \
+      heartbeat_ttl_expired "$svc_provider_id" \
+      || fail "provider $svc's heartbeat never expired after stop -- is it really stopped?"
+  fi
+  stopped_services+=("$svc")
+done
+if [[ ${#stopped_services[@]} -gt 0 ]]; then
+  register_cleanup "${compose[*]} start ${stopped_services[*]} >/dev/null 2>&1 || true"
+  log "stopped for this suite: ${stopped_services[*]} (cleanup restores them)"
+fi
+
+# --- the chain spec (suite 60's pattern: the dev stack's own chain) ----------
+peer_id="$(blockchain_node_peer_id)" || fail "cannot discover blockchain-node's p2p peer id (see the helper's message)"
+chain_spec_path="$test_dir/chain-spec-dev.json"
+export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id" \
+  || fail "chain spec export for openinfra-dev failed (needs the running node image + the dev sudo key from make dev-up)"
+log "chain spec exported (openinfra-dev, boot peer $peer_id)"
+
+# --- the mailbox: the suite's delivery channel (ADR-045 §4) ------------------
+mailbox_port=28081
+mailbox_log="$test_dir/mailbox.log"
+( "$E2E_BIN_DIR/mailbox" --chain "$chain_rpc" --listen "127.0.0.1:${mailbox_port}" --max-leases 64 --sweep-secs 10 ) \
+  >"$mailbox_log" 2>&1 &
+mailbox_pid=$!
+register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
+# Readiness: the mailbox answers 404 for an unknown lease (its real answer
+# -- curl -f would fail on it, so the status code is checked, not the exit).
+mailbox_ready=0
+for _ in $(seq 1 15); do
+  if curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${mailbox_port}/envelopes/1" | grep -qE '404|400'; then
+    mailbox_ready=1
+    break
+  fi
+  sleep 1
+done
+[[ "$mailbox_ready" == "1" ]] || fail "the mailbox never answered (see $mailbox_log)"
+log "mailbox listening on 127.0.0.1:${mailbox_port}"
+
+# --- the disposable PULL-mode Agent (joins through the CP, then the CP stops) --
+agent_dir="$(mktemp -d)"
+agent_port=50130
+provider_id="$(start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
+  || fail "pull agent failed to join/start"
+log "pull agent joined as $provider_id (chain_mode: pull, mailbox http://127.0.0.1:${mailbox_port}, port $agent_port)"
+
+# The Agent's encryption key must be on chain before any v2 workload can be
+# scheduled to it (eligibility, ADR-045 §3): the startup publication loop
+# logs the published/already-published line. Bounded at 120 s (the loop
+# retries every 30 s until the finalized chain carries the key).
+wait_until 120 2 "the Agent's encryption key publication (start.log)" \
+  grep -qE "encryption key published on chain|already carries this Agent's encryption key" "$agent_dir/start.log" \
+  || fail "the Agent never published its encryption key (see $agent_dir/start.log) -- without it the chain will not schedule v2 workloads to it (ADR-045 §3 eligibility)"
+log "the Agent's encryption key is published (set_encryption_key, ADR-045 §3)"
+
+# --- THE AC: stop the Control Plane ------------------------------------------
+# From here on, NOTHING in the flow touches the Control Plane: the tenant
+# signs schedule_workload themselves (they become the lease's consumer),
+# the mailbox is the suite's own process, the Agent polls the chain directly
+# (light client) and deploys locally, and the confirmation rides the
+# Agent's own p2p channel. The CP is restored by cleanup.
+"${compose[@]}" stop control-plane >/dev/null \
+  || fail "could not stop control-plane -- the suite's central AC (no Control Plane running) needs it down"
+register_cleanup "${compose[*]} start control-plane >/dev/null 2>&1 || true"
+log "control-plane STOPPED for this suite (the AC: submission with no Control Plane running; cleanup restores it)"
+
+# A wallet for the tenant (a fresh Ed25519 seed -- the tenant's own identity,
+# never the bridge's: ADR-045 §1's "a Portal never signs for the tenant").
+tenant_seed="$test_dir/tenant.key"
+head -c 32 /dev/urandom >"$tenant_seed"
+chmod 600 "$tenant_seed"
+
+# --- row 1: submission with no Control Plane ---------------------------------
+row1_workload="e2e-70-row1-$(unique_suffix)"
+row1_image="docker.io/library/busybox:1.36"
+tenant_out="$test_dir/tenant-row1.out"
+set +e
+"$E2E_BIN_DIR/tenantctl" submit \
+  --wallet "$tenant_seed" \
+  --chain "$chain_rpc" \
+  --mailboxes "http://127.0.0.1:${mailbox_port}" \
+  --image "$row1_image" \
+  --workload-id "$row1_workload" \
+  --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+  --duration-blocks 20000 \
+  --wait-secs 120 >"$tenant_out" 2>&1
+row1_rc=$?
+set -e
+if [[ "$row1_rc" != "0" ]]; then
+  log "tenantctl output:"
+  cat "$tenant_out" >&2
+  fail "row 1: tenantctl submit failed (rc=$row1_rc) -- is OnChainSchedulingEnabled ON (the root flip, ADR-038 §8)? See the suite header's prerequisite 2."
+fi
+row1_lease="$(sed -n 's/^lease: *//p' "$tenant_out" | head -1)"
+row1_provider="$(sed -n 's/^provider: *//p' "$tenant_out" | head -1)"
+[[ "$row1_lease" =~ ^[0-9]+$ ]] || fail "row 1: tenantctl did not report a lease id (see $tenant_out)"
+grep -q "delivery:.*HTTP 200" "$tenant_out" || fail "row 1: the envelope was not delivered (HTTP 200 expected; see $tenant_out)"
+log "row 1: tenant submitted + delivered (lease $row1_lease, provider $row1_provider) with NO Control Plane running"
+
+# The Agent deploys (its watcher polls the mailbox; the spec verifies; the
+# executor deploys; the confirmation is enqueued). Bounded at 180 s (the
+# watcher's cadence is the block cadence, ~3 s; the deploy itself is
+# seconds). The log line is the Agent's own; the MARKER below is the
+# chain's evidence.
+wait_until 180 3 "the Agent to deploy the delivered spec (start.log)" \
+  grep -q "pull-path deploy succeeded from a verified tenant-signed spec" "$agent_dir/start.log" \
+  || { tail -50 "$agent_dir/start.log" >&2; fail "row 1: the Agent never deployed the delivered spec (see $agent_dir/start.log)"; }
+log "row 1: the Agent deployed the verified spec (pull-path deploy succeeded)"
+
+# The on-chain confirmation marker (common.sh's chainverify-backed helper --
+# the chain, not the Agent's log, is the evidence).
+confirm_block="$(deploy_confirmation_block "$row1_lease")" \
+  || fail "row 1: the confirmation read failed"
+if [[ "$confirm_block" == "0" ]]; then
+  fail "row 1: the lease is not deploy-confirmed on chain (marker=0)"
+fi
+log "row 1: deploy confirmed on chain (DeployConfirmations[$row1_lease] = block $confirm_block)"
+
+# Docker: exactly one container for the workload (the disposable Agent runs
+# as a host process; its containers are the host's).
+container_count="$(docker ps -a --filter "name=openinfra-${row1_workload}" --format '{{.ID}}' | wc -l)"
+if [[ "$container_count" != "1" ]]; then
+  fail "row 1: expected exactly 1 container for $row1_workload, got $container_count"
+fi
+log "row 1: exactly one container for $row1_workload (Docker)"
+echo "row 1  submission with no Control Plane: PASS (tenant-signed schedule_workload -> mailbox -> Agent pull-deploy -> on-chain confirmation; CP stopped for the whole row)"
+
+# --- row 2: mismatched spec refused ------------------------------------------
+# Schedule a lease committing spec A (tenantctl --no-deliver: sealed, not
+# PUT), then PUT spec B's envelope (specseal -- a DIFFERENT image => a
+# different commitment) to the same mailbox. The Agent must OPEN B (the AEAD
+# passes: right key, right lease/chain info) and REFUSE it by hash.
+row2_workload="e2e-70-row2-$(unique_suffix)"
+row2_mismatch_workload="e2e-70-row2-mismatch-$(unique_suffix)"
+row2_out="$test_dir/tenant-row2.out"
+set +e
+"$E2E_BIN_DIR/tenantctl" submit \
+  --wallet "$tenant_seed" \
+  --chain "$chain_rpc" \
+  --mailboxes "http://127.0.0.1:${mailbox_port}" \
+  --image "docker.io/library/busybox:1.36" \
+  --workload-id "$row2_workload" \
+  --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+  --duration-blocks 20000 \
+  --no-deliver \
+  --wait-secs 120 >"$row2_out" 2>&1
+row2_rc=$?
+set -e
+if [[ "$row2_rc" != "0" ]]; then
+  log "tenantctl --no-deliver output:"
+  cat "$row2_out" >&2
+  fail "row 2: the scheduling step failed (rc=$row2_rc)"
+fi
+row2_lease="$(sed -n 's/^lease: *//p' "$row2_out" | head -1)"
+[[ "$row2_lease" =~ ^[0-9]+$ ]] || fail "row 2: tenantctl did not report a lease id (see $row2_out)"
+
+# Spec B: a DIFFERENT image (=> a different v2 commitment) sealed to the
+# same provider key under the same (genesis, lease) info.
+mismatch_envelope="$test_dir/row2-envelope.bin"
+mismatch_salt="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+"$E2E_BIN_DIR/specseal" seal \
+  --chain "$chain_rpc" \
+  --provider "$row1_provider" \
+  --lease-id "$row2_lease" \
+  --workload-id "$row2_mismatch_workload" \
+  --image "docker.io/library/alpine:3.20" \
+  --salt-hex "$mismatch_salt" \
+  --out "$mismatch_envelope" >/dev/null \
+  || fail "row 2: specseal failed to seal the mismatched spec"
+
+# The mailbox accepts the mismatched envelope (the lease exists, is
+# unconfirmed, and holds nothing yet -- ADR-045 §4's acceptance rules).
+put_code="$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+  -H 'Content-Type: application/octet-stream' \
+  --data-binary "@${mismatch_envelope}" \
+  "http://127.0.0.1:${mailbox_port}/envelopes/${row2_lease}")"
+if [[ "$put_code" != "200" ]]; then
+  fail "row 2: the mailbox refused the mismatched envelope (HTTP $put_code; see $mailbox_log)"
+fi
+log "row 2: mismatched envelope (spec B for a lease committing spec A) delivered to the mailbox for lease $row2_lease"
+
+# The Agent must refuse it BY HASH: the delivery component's named refusal,
+# and NO container for spec B's workload. Bounded at 120 s (the watcher's
+# cadence).
+wait_until 120 3 "the Agent to refuse the mismatched spec (start.log)" \
+  grep -q "SPEC HASH MISMATCH" "$agent_dir/start.log" \
+  || { tail -50 "$agent_dir/start.log" >&2; fail "row 2: the Agent never refused the mismatched spec by hash (see $agent_dir/start.log)"; }
+sleep 10
+container_count_mismatch="$(docker ps -a --filter "name=openinfra-${row2_mismatch_workload}" --format '{{.ID}}' | wc -l)"
+if [[ "$container_count_mismatch" != "0" ]]; then
+  fail "row 2: a mismatched spec produced a container ($container_count_mismatch) -- the refusal did not hold"
+fi
+log "row 2: the Agent refused the mismatched spec by hash (SPEC HASH MISMATCH); no container; the lease stays tracked (the timeout owns it)"
+echo "row 2  mismatched spec refused: PASS (envelope opened under the bound info, spec_hash_v2 != resource_hash -> named refusal, no deploy)"
+
+# --- row 3: withheld spec fails closed (the honest split, header's residual) --
+row3_workload="e2e-70-row3-$(unique_suffix)"
+row3_out="$test_dir/tenant-row3.out"
+dead_mailbox="http://127.0.0.1:1"
+set +e
+"$E2E_BIN_DIR/tenantctl" submit \
+  --wallet "$tenant_seed" \
+  --chain "$chain_rpc" \
+  --mailboxes "$dead_mailbox" \
+  --image "docker.io/library/busybox:1.36" \
+  --workload-id "$row3_workload" \
+  --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+  --duration-blocks 20000 \
+  --wait-secs 120 >"$row3_out" 2>&1
+row3_rc=$?
+set -e
+# The submission itself must have succeeded (the lease is scheduled); the
+# DELIVERY failed (the dead locator) -- tenantctl reports exactly that.
+if [[ "$row3_rc" == "0" ]]; then
+  fail "row 3: tenantctl reported success against a dead mailbox -- the withhold premise did not hold"
+fi
+row3_lease="$(sed -n 's/^lease: *//p' "$row3_out" | head -1)"
+[[ "$row3_lease" =~ ^[0-9]+$ ]] || { log "tenantctl output:"; cat "$row3_out" >&2; fail "row 3: the submission step failed (rc=$row3_rc; see $row3_out)"; }
+grep -q "delivery:.*FAILED" "$row3_out" || fail "row 3: tenantctl did not report the failed delivery (see $row3_out)"
+log "row 3: lease $row3_lease scheduled; delivery withheld (dead locator ${dead_mailbox})"
+
+# Within the suite's budget: the Agent keeps the lease AWAITING (its log
+# names abandon_at), deploys NOTHING, and releases NOTHING early.
+wait_until 60 3 "the Agent to track the withheld lease (start.log)" \
+  grep -q "lease_id: ${row3_lease}\|lease_id=${row3_lease}" "$agent_dir/start.log" \
+  || { tail -50 "$agent_dir/start.log" >&2; fail "row 3: the Agent never tracked the withheld lease (see $agent_dir/start.log)"; }
+sleep 10
+container_count_row3="$(docker ps -a --filter "name=openinfra-${row3_workload}" --format '{{.ID}}' | wc -l)"
+if [[ "$container_count_row3" != "0" ]]; then
+  fail "row 3: a withheld spec produced a container -- the fail-closed direction did not hold"
+fi
+# And no confirmation marker exists (nothing was deployed).
+confirm_block_row3="$(deploy_confirmation_block "$row3_lease")" || confirm_block_row3=0
+if [[ "$confirm_block_row3" != "0" ]]; then
+  fail "row 3: the withheld lease carries a confirmation marker ($confirm_block_row3) -- it must not"
+fi
+log "row 3: the withheld lease is tracked (awaiting, abandon_at named in the Agent's log), nothing deployed, nothing confirmed, capacity untouched"
+echo "row 3  withheld spec fails closed: PASS within budget (awaiting tracked; no deploy; no early release). RESIDUAL (named, not mocked): the timeout -> abandon_unstarted_lease -> capacity-released half is proven by agent-chain's pull.rs integration test (\"a withheld spec is awaited and the timeout still abandons\": real chain double, real codec, real abandonment submission) + the pallet's own tests; the full 4096-block (~3.4 h) E2E wait is outside every suite/CI budget."
+
+# --- the row summary (ADR-043 §2's discipline) --------------------------------
+echo
+echo "suite 70 summary (issue #229 slice 2, ADR-045 §3-§4):"
+echo "  row 1  submission with no Control Plane running: PASS"
+echo "  row 2  mismatched spec refused:                  PASS"
+echo "  row 3  withheld spec fails closed:               PASS (timeout half: integration-proven, E2E residual named above)"

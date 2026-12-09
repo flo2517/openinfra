@@ -439,6 +439,170 @@ pub fn decode_deploy_confirmation(bytes: &[u8]) -> Result<u32, CodecError> {
 }
 
 // ---------------------------------------------------------------------------
+// ADR-045 slice 2 (issue #229): delivery locators, the provider encryption
+// key, the chain clock, and the v2 spec commitment
+// ---------------------------------------------------------------------------
+
+/// `pallet-provider-registry`'s runtime pallet name in storage keys (the
+/// `construct_runtime!` type name, runtime/src/lib.rs -- index 10).
+pub const PROVIDER_REGISTRY_PALLET_NAME: &str = "ProviderRegistry";
+
+/// `pallet-provider-registry`'s runtime pallet index (construct_runtime
+/// order, runtime/src/lib.rs): the `set_encryption_key` call
+/// (call_index 6, #291) is encoded against it.
+pub const PROVIDER_REGISTRY_PALLET_INDEX: u8 = 10;
+
+/// ADR-045 §3's provider encryption key size: the X-Wing encapsulation key
+/// (1216 bytes = ML-KEM-768 ek ‖ X25519 pk), the format
+/// pallet-provider-registry's `set_encryption_key` stores (#291) and
+/// [`crate::hybridkem::PUBLIC_KEY_LEN`] pins.
+pub const ENCRYPTION_KEY_LEN: usize = 1216;
+
+/// ADR-045 §4's delivery locator size: each of the lease's at most two
+/// mailbox locators is a fixed 128-byte array (ASCII content, zero-padded --
+/// the bound `schedule_workload`'s `delivery` argument carries).
+pub const LOCATOR_LEN: usize = 128;
+
+/// ADR-045 §4's bound on the locators per lease.
+pub const MAX_DELIVERY_LOCATORS: usize = 2;
+
+/// ADR-045 §2's spec-commitment domain (the formula #291 merged as
+/// control-plane's `blockchainbridge.CanonicalSpecHashV2`):
+/// `sha256("openinfra-spec-v2\0" || spec_bytes)`, where `spec_bytes` is the
+/// exact encoded WorkloadSpec the tenant produced. The NUL is part of the
+/// domain. A v1 hash can never verify as v2, or the reverse (the domain
+/// prefixes differ).
+pub const SPEC_HASH_DOMAIN_V2: &[u8] = b"openinfra-spec-v2\0";
+
+/// `pallet_timestamp`'s runtime pallet name in storage keys (the chain's own
+/// clock -- the pull path's lease_end wall-clock anchor, delivery.rs).
+pub const TIMESTAMP_PALLET_NAME: &str = "Timestamp";
+
+/// `pallet_scheduling::DeliveryLocators[lease_id]` -- ADR-045 §4's bounded
+/// `delivery` argument's storage: written by `schedule_workload` (#296,
+/// merged), read by the pull watcher's delivery polling, removed when the
+/// workload ends (the #252 hook's terminal arms AND abandon_unstarted_lease).
+///
+/// ON-CHAIN CONTRACT (merged with #296; the reviewer reconciled this
+/// decoder against the real pallet shape -- identical): the value is the
+/// SCALE encoding of `BoundedDelivery = BoundedVec<[u8; 128], ConstU32<2>>`
+/// -- a compact count (0..=2) followed by that many fixed 128-byte
+/// locators. A lease whose `schedule_workload` carried no locators has NO
+/// entry (absent = none; the pallet never writes an empty entry); an entry
+/// that exists always decodes to 0..=2 locators.
+pub fn delivery_locators_storage_key(lease_id: u64) -> Vec<u8> {
+    map_storage_key(
+        SCHEDULING_PALLET_NAME,
+        "DeliveryLocators",
+        &encode_u64_key(lease_id),
+    )
+}
+
+/// The 32-byte enumeration prefix of `pallet_scheduling::DeliveryLocators`
+/// (the same construction as the other two maps' prefixes).
+pub fn delivery_locators_map_prefix() -> [u8; 32] {
+    let mut prefix = [0u8; 32];
+    prefix[..16].copy_from_slice(&twox128(SCHEDULING_PALLET_NAME.as_bytes()));
+    prefix[16..].copy_from_slice(&twox128(b"DeliveryLocators"));
+    prefix
+}
+
+/// Decodes a finalized `DeliveryLocators[lease_id]` value: compact count
+/// (refused above [`MAX_DELIVERY_LOCATORS`]) followed by that many fixed
+/// [`LOCATOR_LEN`]-byte locators. Truncation, trailing bytes, or an
+/// out-of-bound count are refusals, never guessed locators (the codec's
+/// fail-closed rule). A locator is returned verbatim (the zero padding is
+/// the writer's; the consumer trims at the trailing NUL -- delivery.rs).
+pub fn decode_delivery_locators(bytes: &[u8]) -> Result<Vec<Vec<u8>>, CodecError> {
+    let (count, consumed) = compact_decode(bytes)?;
+    if count > MAX_DELIVERY_LOCATORS as u64 {
+        return Err(CodecError::InvalidFormat(format!(
+            "DeliveryLocators carries {count} locators, above the bound of {MAX_DELIVERY_LOCATORS}"
+        )));
+    }
+    let count = count as usize;
+    let expected = consumed + count * LOCATOR_LEN;
+    if bytes.len() != expected {
+        return Err(CodecError::InvalidFormat(format!(
+            "DeliveryLocators value is {} bytes, expected exactly {expected} \
+             (compact count {count} + {count} × {LOCATOR_LEN}-byte locators)",
+            bytes.len()
+        )));
+    }
+    let mut locators = Vec::with_capacity(count);
+    for index in 0..count {
+        let start = consumed + index * LOCATOR_LEN;
+        locators.push(bytes[start..start + LOCATOR_LEN].to_vec());
+    }
+    Ok(locators)
+}
+
+/// `pallet_provider_registry::EncryptionKeys[account]` -- ADR-045 §3's
+/// dedicated provider encryption key (#291): the tenant client reads it to
+/// seal the spec envelope; absence IS the "no key" state (the provider is
+/// then not eligible for v2 workloads).
+pub fn encryption_keys_storage_key(account: &[u8; ACCOUNT_ID_LEN]) -> Vec<u8> {
+    map_storage_key(PROVIDER_REGISTRY_PALLET_NAME, "EncryptionKeys", account)
+}
+
+/// Decodes a finalized `EncryptionKeys[account]` value: exactly
+/// [`ENCRYPTION_KEY_LEN`] bytes (the fixed-size array #291 stores; the
+/// pallet's doc: "the SCALE wire format is IDENTICAL to an inline array" --
+/// no length prefix).
+pub fn decode_encryption_key(bytes: &[u8]) -> Result<[u8; ENCRYPTION_KEY_LEN], CodecError> {
+    if bytes.len() != ENCRYPTION_KEY_LEN {
+        return Err(CodecError::InvalidFormat(format!(
+            "EncryptionKeys value is {} bytes, expected exactly {ENCRYPTION_KEY_LEN}",
+            bytes.len()
+        )));
+    }
+    let mut key = [0u8; ENCRYPTION_KEY_LEN];
+    key.copy_from_slice(bytes);
+    Ok(key)
+}
+
+/// `frame_system`-side chain clock: `pallet_timestamp::Now[()]` -- the
+/// storage key of the pallet's single `Now` ValueQuery (fixed 32-byte
+/// prefix, no map tail). The pull path's lease_end wall-clock anchor
+/// (delivery.rs): a finalized on-chain fact, never the Agent's local clock.
+pub fn timestamp_now_storage_key() -> Vec<u8> {
+    let mut key = Vec::with_capacity(32);
+    key.extend_from_slice(&twox128(TIMESTAMP_PALLET_NAME.as_bytes()));
+    key.extend_from_slice(&twox128(b"Now"));
+    key
+}
+
+/// Decodes a finalized `Timestamp::Now` value: the u64 little-endian
+/// milliseconds-since-unix the pallet stores.
+pub fn decode_timestamp_now(bytes: &[u8]) -> Result<u64, CodecError> {
+    if bytes.len() != 8 {
+        return Err(CodecError::InvalidFormat(format!(
+            "Timestamp::Now value is {} bytes, expected exactly 8",
+            bytes.len()
+        )));
+    }
+    Ok(u64::from_le_bytes(
+        bytes.try_into().expect("length checked above"),
+    ))
+}
+
+/// ADR-045 §2's spec commitment, the Agent's verification side:
+/// `sha256("openinfra-spec-v2\0" || spec_bytes)` over the EXACT encoded
+/// WorkloadSpec bytes the tenant produced (the formula #291 merged as
+/// control-plane's `blockchainbridge.CanonicalSpecHashV2`; the cross-language
+/// vectors in testdata/spec-hash-v2.json pin both sides). The pull path
+/// recomputes it over the opened envelope's plaintext and compares with the
+/// finalized lease's `resource_hash` -- a mismatch is a named refusal
+/// (delivery.rs), never a deploy.
+pub fn spec_hash_v2(spec_bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(SPEC_HASH_DOMAIN_V2);
+    hasher.update(spec_bytes);
+    hasher.finalize().into()
+}
+
+// ---------------------------------------------------------------------------
 // Extrinsic signing payload (design §4.2; slice 2 submits, slice 1 pins the
 // byte-exact construction against the Go bridge)
 // ---------------------------------------------------------------------------
@@ -782,6 +946,192 @@ mod tests {
         );
         assert!(decode_deploy_confirmation(&[0u8; 3]).is_err());
         assert!(decode_deploy_confirmation(&[0u8; 5]).is_err());
+    }
+
+    // --- ADR-045 slice 2: delivery locators, encryption key, clock, v2 hash
+
+    /// Builds a `DeliveryLocators` value the way the on-chain half writes
+    /// one: compact count + count × 128-byte locators.
+    fn encode_delivery_locators(locators: [&[u8; 128]; 2], count: usize) -> Vec<u8> {
+        let mut out = compact_encode(count as u64);
+        for locator in locators.iter().take(count) {
+            out.extend_from_slice(*locator);
+        }
+        out
+    }
+
+    fn locator_with(prefix: u8) -> [u8; 128] {
+        let mut locator = [0u8; 128];
+        for (index, byte) in locator.iter_mut().enumerate() {
+            *byte = if index < 5 {
+                prefix.wrapping_add(index as u8)
+            } else {
+                0
+            };
+        }
+        locator
+    }
+
+    #[test]
+    fn delivery_locators_decode_round_trip_and_refuse_malformed() {
+        let one = locator_with(0x61); // "abcde" zero-padded
+        let two = locator_with(0x66);
+        // One locator.
+        let encoded = encode_delivery_locators([&one, &two], 1);
+        assert_eq!(encoded.len(), 1 + 128);
+        assert_eq!(
+            decode_delivery_locators(&encoded).expect("decode"),
+            vec![one.to_vec()]
+        );
+        // Both locators (the ADR-045 §4 bound).
+        let encoded = encode_delivery_locators([&one, &two], 2);
+        assert_eq!(encoded.len(), 1 + 256);
+        assert_eq!(
+            decode_delivery_locators(&encoded).expect("decode"),
+            vec![one.to_vec(), two.to_vec()]
+        );
+        // Zero locators (an empty entry decodes to none).
+        assert!(decode_delivery_locators(&compact_encode(0))
+            .expect("decode")
+            .is_empty());
+        // Refusals: truncated, trailing bytes, out-of-bound count.
+        assert!(decode_delivery_locators(&encoded[..encoded.len() - 1]).is_err());
+        let mut over_bound = compact_encode(3);
+        over_bound.extend_from_slice(&[0u8; 3 * 128]);
+        assert!(
+            decode_delivery_locators(&over_bound).is_err(),
+            "count 3 above the bound of 2"
+        );
+        let mut trailing = encode_delivery_locators([&one, &two], 1);
+        trailing.push(0x00);
+        assert!(decode_delivery_locators(&trailing).is_err());
+        assert!(decode_delivery_locators(&[]).is_err());
+    }
+
+    #[test]
+    fn delivery_locators_prefix_is_the_shared_32_byte_head() {
+        let prefix = delivery_locators_map_prefix();
+        let key = delivery_locators_storage_key(7);
+        assert_eq!(&key[..32], &prefix[..]);
+        assert_eq!(key.len(), 32 + 16 + 8);
+        assert_eq!(lease_id_from_map_key(&key).expect("key"), 7);
+        // Distinct from the other Scheduling maps' prefixes.
+        assert_ne!(prefix, scheduled_leases_map_prefix());
+        assert_ne!(prefix, leases_map_prefix());
+    }
+
+    #[test]
+    fn encryption_key_decode_is_exact_length() {
+        let key = encryption_keys_storage_key(&[0x11; 32]);
+        assert_eq!(key.len(), 32 + 16 + 32);
+        assert_eq!(key[..16], twox128(PROVIDER_REGISTRY_PALLET_NAME.as_bytes()));
+        assert_eq!(key[16..32], twox128(b"EncryptionKeys"));
+
+        let mut value = [0xabu8; ENCRYPTION_KEY_LEN];
+        value[0] = 0x01;
+        assert_eq!(decode_encryption_key(&value).expect("decode"), value);
+        assert!(decode_encryption_key(&value[..ENCRYPTION_KEY_LEN - 1]).is_err());
+        assert!(decode_encryption_key(&[0u8; ENCRYPTION_KEY_LEN + 1]).is_err());
+    }
+
+    #[test]
+    fn timestamp_now_key_and_decode() {
+        let key = timestamp_now_storage_key();
+        assert_eq!(key.len(), 32, "a ValueQuery key has no map tail");
+        assert_eq!(key[..16], twox128(TIMESTAMP_PALLET_NAME.as_bytes()));
+        assert_eq!(key[16..], twox128(b"Now"));
+        assert_eq!(
+            decode_timestamp_now(&1_700_000_000_000u64.to_le_bytes()).expect("decode"),
+            1_700_000_000_000
+        );
+        assert!(decode_timestamp_now(&[0u8; 7]).is_err());
+        assert!(decode_timestamp_now(&[0u8; 9]).is_err());
+    }
+
+    // --- cross-language pins for ADR-045 slice 2's new keys ----------------
+    //
+    // PROVENANCE: generated by the Go side (control-plane's
+    // blockchainbridge.StorageKeys surface -- the mailbox + tenant client's
+    // derivation) and pinned here: the two stacks must derive byte-identical
+    // keys for the new storage items, or the mailbox/tenant would validate
+    // and read against keys the chain (and the Agent) never wrote. The Go
+    // side carries the same values (storagekeys_test.go).
+    #[test]
+    fn slice2_storage_keys_match_the_go_derivation() {
+        // twox128 of the new pallet/item names.
+        assert_eq!(
+            hex::encode(twox128(b"DeliveryLocators")),
+            "d99040258df00d6a8d65d09e61bf359d"
+        );
+        assert_eq!(
+            hex::encode(twox128(b"ProviderRegistry")),
+            "8ae833e7616670f24357a8868c9c30cd"
+        );
+        assert_eq!(
+            hex::encode(twox128(b"EncryptionKeys")),
+            "92cf1b742637570366a1cd074ba35270"
+        );
+        assert_eq!(
+            hex::encode(twox128(b"Timestamp")),
+            "f0c365c3cf59d671eb72da0e7a4113c4"
+        );
+        assert_eq!(
+            hex::encode(twox128(b"Now")),
+            "9f1f0515f462cdcf84e0f1d6045dfcbb"
+        );
+
+        // The full keys: DeliveryLocators[7], Timestamp::Now, and
+        // EncryptionKeys[0x11, 0x22, 0 ... 0] (the Go test's fixed account).
+        assert_eq!(
+            hex::encode(delivery_locators_storage_key(7)),
+            "4214f4b7aac0525ecca0973cf29156d4d99040258df00d6a8d65d09e61bf359da5e47192376d46472707aad6430c235b0700000000000000"
+        );
+        assert_eq!(
+            hex::encode(timestamp_now_storage_key()),
+            "f0c365c3cf59d671eb72da0e7a4113c49f1f0515f462cdcf84e0f1d6045dfcbb"
+        );
+        let mut account = [0u8; 32];
+        account[0] = 0x11;
+        account[1] = 0x22;
+        assert_eq!(
+            hex::encode(encryption_keys_storage_key(&account)),
+            "8ae833e7616670f24357a8868c9c30cd92cf1b742637570366a1cd074ba352709657e0bb742ebedc4a95d440b5ea82221122000000000000000000000000000000000000000000000000000000000000"
+        );
+    }
+
+    #[test]
+    fn spec_hash_v2_matches_the_committed_cross_language_vectors() {
+        // The vectors #291 committed (control-plane/internal/blockchainbridge/
+        // testdata/spec-hash-v2.json, generated by the pallet-scheduling Rust
+        // test and verified by the Go bridge's test): the Agent's side of the
+        // formula must reproduce them exactly. Cross-directory read, the same
+        // convention verifier.rs's drift guard uses.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../control-plane/internal/blockchainbridge/testdata/spec-hash-v2.json");
+        let contents = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!(
+                "could not read the spec-hash v2 vectors at {}: {error}",
+                path.display()
+            )
+        });
+        let fixtures: serde_json::Value = serde_json::from_str(&contents).expect("valid JSON");
+        let vectors = fixtures["vectors"].as_array().expect("vectors array");
+        assert!(!vectors.is_empty());
+        for vector in vectors {
+            let name = vector["name"].as_str().expect("name");
+            let spec_bytes =
+                hex::decode(vector["spec_bytes_hex"].as_str().expect("spec_bytes")).expect("hex");
+            let want =
+                hex::decode(vector["spec_hash_v2_hex"].as_str().expect("hash")).expect("hex");
+            let got = spec_hash_v2(&spec_bytes);
+            assert_eq!(
+                hex::encode(got),
+                hex::encode(&want),
+                "vector {name} drifted"
+            );
+        }
+        // The domain itself, pinned: the NUL-terminated "openinfra-spec-v2".
+        assert_eq!(SPEC_HASH_DOMAIN_V2, b"openinfra-spec-v2\0");
     }
 
     // --- extrinsic signing payload (Go signCall parity) -------------------
