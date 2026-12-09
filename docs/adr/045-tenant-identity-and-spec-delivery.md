@@ -10,13 +10,17 @@ most two locators of 128 bytes (§4). Open question 3 (whether the custodial Con
 indefinitely) remains open: this ADR keeps it for the transition and does not decide its end.
 Nothing here is implemented by this document; issue #229 carries the implementation.
 
-**Amendment 1 (Proposed).** The mailbox-squatting gap in §4's `PutEnvelope`
+**Amendment 1 (Accepted, 2026-12-09).** The mailbox-squatting gap in §4's `PutEnvelope`
 contract — first-write-wins from anyone, over an unauthenticated HPKE base
-mode — found in the #297 review (#300 item 1), is proposed to be closed by
-Amendment 1 below. It is **Proposed, not accepted**: like ADR-047's
-Amendment 1 (PR #246, this document's format model), it needs the
-repository owner's explicit acceptance in-session before any code ships,
-and no code ships with this proposal.
+mode — found in the #297 review (#300 item 1), is closed by Amendment 1
+below. The repository owner directed the recording of the acceptance
+in-session on 2026-12-09: *« flo2517/openinfra#301 attend que l'agent
+inscrive le statut Accepted dans l'amendement d'ADR-045 »* — the amendment
+is accepted as proposed, on the format model of ADR-047's Amendment 1
+(PR #246). Its effects fold into §4's PutEnvelope contract (consumer-signed
+only); the implementation is a separate future change — no code ships with
+this amendment, per issue #300's own rule (« à rédiger en Proposed et à
+faire accepter par le propriétaire »).
 
 This is the ADR that ADR-043 §5 names as the Stage 1 gate **"Tenant on-chain identity and
 workload-spec delivery"**. It lifts no `AGENTS.md` prohibition; it adds a mechanism.
@@ -280,7 +284,13 @@ ADR-012 §4 requires tenant-private data to be erasable.
    kill test passes?
 4. **Are two locators of 128 bytes** the right bound for `delivery`?
 
-## Amendment 1 — consumer-signed PutEnvelope (Proposed)
+## Amendment 1 — consumer-signed PutEnvelope (Accepted, 2026-12-09)
+
+*Accepted by the repository owner in-session on 2026-12-09 (owner directive:
+« flo2517/openinfra#301 attend que l'agent inscrive le statut Accepted dans
+l'amendement d'ADR-045 ») — recorded in the Status section above. The
+consumer-signed PutEnvelope implementation is a separate future change; no
+code ships with this amendment.*
 
 ### The gap
 
