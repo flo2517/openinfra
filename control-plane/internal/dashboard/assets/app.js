@@ -76,7 +76,11 @@ async function loadValidatorHealth(fallbackAccounts,activeCount,signal){
     const data=await response.json();
     text('validator-quorum',data.min_quorum);text('validator-committee',data.target_committee_size);
     for(const validator of data.validators||[])validators.append(row([validator.validator,validatorStatusLabel(validator),validator.found?validator.stake:'—',validator.found?`#${validator.registered_at_block}`:'—']));
-    if(activeCount<0){warning.hidden=false;warning.textContent=unavailable}
+    // ADR-047 §6 (issue #231 slice 4): a degraded validator quorum leads
+    // the warning chain -- "no round can close" outranks presentation
+    // qualifiers like truncation, and must never render as an all-clear.
+    if(data.quorum_degraded){warning.hidden=false;warning.textContent=`Quorum de validateurs dégradé : ${data.active_count} validateur(s) actif(s) on-chain, sous le minimum de ${data.min_quorum} — aucun round ne peut être clos : réputation et disponibilité figées, récompenses on-chain calculées sur des scores périmés (ADR-047 §6).`}
+    else if(activeCount<0){warning.hidden=false;warning.textContent=unavailable}
     else if(data.partial){warning.hidden=false;warning.textContent='État de certains validateurs illisible on-chain — les lignes concernées le disent explicitement.'}
     else if(data.truncated){warning.hidden=false;warning.textContent=`Ensemble actif tronqué : ${data.validators.length} validateurs affichés sur ${data.active_count}.`}
     else{warning.hidden=true}
