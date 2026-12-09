@@ -184,6 +184,23 @@ pub struct ChainSettings {
     /// -- ADR-048's no-implicit-transport-default posture).
     #[serde(default)]
     pub mailboxes: Vec<String>,
+    /// Issue #300 (ADR-045 §4's "a locator names a public service
+    /// endpoint"): the explicit dev/E2E opt-in that lets the lease's
+    /// ON-CHAIN delivery locators name NON-PUBLIC addresses (loopback,
+    /// RFC 1918, link-local incl. 169.254.169.254, CGNAT, the IPv6
+    /// analogues -- the table lives in agent-chain's
+    /// `non_public_address_reason`). DEFAULT (false) refuses them: the
+    /// Agent resolves each on-chain locator once, refuses it when any
+    /// answer is non-public, and dials the checked IP (the DNS-rebinding
+    /// defence). Operator-configured mailboxes (`mailboxes` above) are
+    /// always exempt. **DANGEROUS -- dev/E2E stacks only**: the Compose
+    /// dev stack's mailbox is a loopback/container address, so a local
+    /// stack sets this to true; NEVER set it in production -- a non-public
+    /// locator then becomes dialable by whoever writes the on-chain
+    /// `delivery` argument (the Agent's own metadata services, LAN
+    /// services and docker-socket-proxy are the classic targets).
+    #[serde(default)]
+    pub allow_non_public_locators_dev: bool,
     /// The Agent's X-Wing encryption-key seed file (ADR-045 §3, issue #229
     /// slice 2): the 32-byte decapsulation seed whose public half is
     /// published on chain through `set_encryption_key` and to which tenants
@@ -224,6 +241,7 @@ impl Default for ChainSettings {
             max_finality_stale_secs: default_max_finality_stale_secs(),
             verification_timeout_secs: default_verification_timeout_secs(),
             mailboxes: Vec::new(),
+            allow_non_public_locators_dev: false,
             encryption_key_path: default_encryption_key_path(),
         }
     }
