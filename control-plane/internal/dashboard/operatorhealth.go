@@ -3,9 +3,12 @@ package dashboard
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
 )
 
 // operatorTerminalStates are the workload states no retry can move out of.
@@ -106,13 +109,36 @@ func (s *Server) operatorHealth(w http.ResponseWriter, r *http.Request) {
 	// pallet-network-validator's close_round quorum check). Reported as a
 	// warning rather than left to be inferred from a validator count of
 	// zero somewhere else on the page.
-	if validators, err := s.activeValidatorsForAlert(ctx); err == nil && validators == 0 {
-		result.Alerts = append(result.Alerts, OperatorAlert{
-			ID:       "no_active_validators",
-			Severity: "warning",
-			Summary:  "no Network Validator is active on-chain: no scoring round can be assigned or closed",
-			Source:   "pallet-network-validator ActiveValidatorSet",
-		})
+	//
+	// ADR-047 §6 (issue #231 slice 4) generalizes this to the whole
+	// below-MinQuorum band: with fewer active validators than MinQuorum no
+	// committee can reach the submission count close_round demands for any
+	// provider, so rounds stick open, reputation and availability stop
+	// updating, and provider rewards would settle on stale scores. §6
+	// requires the degraded state to be visible with the active count, and
+	// forbids any root fallback that would close rounds anyway -- reporting
+	// it is the only correct response. A failed chain read raises nothing
+	// here: "could not ask" is not "degraded", and the dependency probe
+	// above already reports the chain's own state.
+	if validators, err := s.activeValidatorsForAlert(ctx); err == nil {
+		switch {
+		case validators == 0:
+			result.Alerts = append(result.Alerts, OperatorAlert{
+				ID:       "no_active_validators",
+				Severity: "warning",
+				Summary:  "no Network Validator is active on-chain: no scoring round can be assigned or closed",
+				Source:   "pallet-network-validator ActiveValidatorSet",
+			})
+		case validatorQuorumDegraded(validators):
+			result.Alerts = append(result.Alerts, OperatorAlert{
+				ID:       "validator_quorum_degraded",
+				Severity: "warning",
+				Summary: fmt.Sprintf("validator quorum degraded: %d active validator(s) on-chain, below the MinQuorum of %d -- no round can close, reputation and availability scores are frozen, and provider rewards would settle on stale scores",
+					validators, blockchainbridge.NetworkValidatorMinQuorum),
+				Count:  validators,
+				Source: "pallet-network-validator ActiveValidatorSet vs runtime ValidatorMinQuorum",
+			})
+		}
 	}
 
 	writeJSON(w, http.StatusOK, result)

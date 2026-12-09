@@ -262,14 +262,46 @@ type ValidatorHealth struct {
 
 // ValidatorSet is GET /api/v1/validator/health's response body.
 type ValidatorSet struct {
-	ActiveCount int               `json:"active_count"`
-	MinQuorum   uint32            `json:"min_quorum"`
-	Committee   uint32            `json:"target_committee_size"`
-	Validators  []ValidatorHealth `json:"validators"`
+	ActiveCount int    `json:"active_count"`
+	MinQuorum   uint32 `json:"min_quorum"`
+	// QuorumDegraded is ADR-047 §6's machine-readable "validator quorum
+	// degraded" signal: ActiveCount below MinQuorum means no scoring round
+	// can close for any provider (see validatorQuorumDegraded). Any Portal
+	// consuming this endpoint should surface the flag itself rather than
+	// re-deriving it from the two counts and getting the boundary wrong.
+	QuorumDegraded bool              `json:"quorum_degraded"`
+	Committee      uint32            `json:"target_committee_size"`
+	Validators     []ValidatorHealth `json:"validators"`
 	// Truncated is true when the active set is larger than this endpoint
 	// reads records for.
 	Truncated bool `json:"truncated,omitempty"`
 	Partial   bool `json:"partial,omitempty"`
+}
+
+// validatorQuorumDegraded reports ADR-047 §6's degraded state (issue
+// #231 slice 4): below MinQuorum active validators, no scoring round can
+// close for any provider, so reputation and availability stop updating and
+// provider rewards would settle on stale scores.
+//
+// The threshold is MinQuorum itself, not the committee size. close_round
+// requires >= MinQuorum independent submissions, and submissions can only
+// come from the (provider, round) committee -- drawn from the active set
+// with the scored provider filtered out, self-scoring forbidden. The
+// widest possible committee therefore spans min(TargetCommitteeSize,
+// activeCount) candidates (when the scored provider is not itself an
+// active validator), and the runtime wires TargetCommitteeSize (5) >=
+// MinQuorum (3), so a round can close for at least one provider exactly
+// when activeCount >= MinQuorum. Below that, every committee is short and
+// every round sticks open forever. (If a future runtime ever wired
+// TargetCommitteeSize below MinQuorum, no set size would suffice and this
+// predicate would have to say so unconditionally.)
+//
+// This is a read-only report: ADR-047 §6 forbids any fallback to a root
+// path that would close rounds or move scores anyway ("Nothing falls back
+// to a root path"), so reporting the degraded state is the only correct
+// response to it.
+func validatorQuorumDegraded(activeCount int) bool {
+	return activeCount < int(blockchainbridge.NetworkValidatorMinQuorum)
 }
 
 // validatorHealth serves #76's "validator health" view: who is in the
@@ -291,10 +323,11 @@ func (s *Server) validatorHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result := ValidatorSet{
-		ActiveCount: len(accounts),
-		MinQuorum:   blockchainbridge.NetworkValidatorMinQuorum,
-		Committee:   blockchainbridge.NetworkValidatorTargetCommitteeSize,
-		Validators:  []ValidatorHealth{},
+		ActiveCount:    len(accounts),
+		MinQuorum:      blockchainbridge.NetworkValidatorMinQuorum,
+		QuorumDegraded: validatorQuorumDegraded(len(accounts)),
+		Committee:      blockchainbridge.NetworkValidatorTargetCommitteeSize,
+		Validators:     []ValidatorHealth{},
 	}
 	if len(accounts) > validatorHealthMaxAccounts {
 		result.Truncated = true
