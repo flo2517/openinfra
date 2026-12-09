@@ -102,15 +102,20 @@ const (
 	// why the honest, drift-guarded value is used anyway.
 	auraSlotSeconds int64 = 3
 
-	// escrowMaxMeteringPeriodBlocks mirrors the numeric value of the
-	// runtime's EscrowMaxMeteringPeriod constant
-	// (blockchain/runtime/src/lib.rs). Since #234 pallet-escrow compares
-	// it against the evidence's RAW Unix-second period span (the period is
-	// the Agent's signed seconds, not block numbers); this constant keeps
-	// its block-domain use here only -- a pre-submission sanity bound on
-	// the converted span recorded in onchain_start/onchain_end. A wrong
-	// value here can only reject an over-long period the chain would
-	// reject anyway; it never changes what the chain accepts.
+	// escrowMaxMeteringPeriodBlocks is the bridge's OWN pre-submission
+	// sanity bound on the CONVERTED period span (blocks) recorded in
+	// onchain_start/onchain_end -- it is NOT a mirror of the runtime's
+	// EscrowMaxMeteringPeriod: #263 made that constant an explicit
+	// 86_400 SECONDS (Get<u64>, blockchain/runtime/src/lib.rs) compared
+	// against the evidence's raw Unix-second period span, while this
+	// bound stays in the block domain and is deliberately stricter
+	// (14_400 blocks at the 3 s slot ~ 12 h, vs the runtime's ~1 day).
+	// The Agent caps its own summaries at 3600 s, so neither bound is
+	// reachable by a well-formed submission; a wrong value here can
+	// only reject an over-long period early, never change what the
+	// chain accepts. (Issue #249's doc follow-up from PR #263's review:
+	// this comment used to claim a mirror relationship that stopped
+	// existing with #263 -- the values differ by design.)
 	escrowMaxMeteringPeriodBlocks uint32 = 14_400
 
 	// pallet-escrow EscrowState discriminants (declaration order in
@@ -292,6 +297,23 @@ func (e onchainEscrow) stateName() string {
 // last_period_end u64 (Unix seconds since #234 -- the evidence period's
 // own unit), last_streamed_at Option<u32>. Every read is bounds-checked
 // and the buffer must be consumed exactly.
+//
+// Transition-window note (issue #249): this decoder reads
+// last_period_end at the post-#248 width (u64). Against a pre-#248
+// (spec <= 5) record it either fails closed -- a last_streamed_at=None
+// record leaves the widened 8-byte read three bytes short (five are
+// available: the u32 plus the 0x00 tag; four short across the whole
+// record) ("truncated") -- or, for
+// last_streamed_at=Some records, silently misreads: the Option tag and
+// the first value bytes land inside the 8-byte read, yielding a garbage
+// LastPeriodEnd and LastStreamedAt=None with no error -- the same
+// silent corruption the runtime's MigrateEscrowStorageVersion gate
+// (issue #249) exists to make impossible. No CP-side change is needed
+// or possible: the CP only READS EscrowRecord (it never writes it), the
+// gate refuses any runtime upgrade over pre-#248 escrow state, and this
+// bridge's exact-match spec-version gate refuses every node old enough
+// to hold such a record -- so no spec-7 chain can carry one and no
+// bridge can talk to a chain that does.
 func decodeEscrowRecord(value []byte) (onchainEscrow, error) {
 	var escrow onchainEscrow
 	offset := 0
