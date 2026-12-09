@@ -14,8 +14,16 @@
 //! Slice 1 (merged #273) shipped the seam with `chain_mode = off` as the
 //! only mode. Slice 2 (this crate's `submit` module + agent-api's deploy
 //! path) wires `chain_mode = verify`: the four pre-deploy checks and the
-//! confirmation flow run against this seam. `chain_mode = off` still builds
-//! nothing and changes nothing (ADR-044 §8's release-N posture).
+//! confirmation flow run against this seam. Phase B (issue #228, this
+//! crate's `pull` + `abandon` modules) wires `chain_mode = pull`: the
+//! watcher discovers the leases naming this Agent at the verified finalized
+//! head (the storage-equivalent of ADR-044 §4's event watch), dedupes
+//! push+pull on `lease_id` (one deployment), and fails closed on undeliverable
+//! on-chain-scheduled leases by reusing the permissionless
+//! `abandon_unstarted_lease` release path (ADR-044 §2's write-set row 2,
+//! open question 4 resolved as "reuse after timeout only"). `chain_mode =
+//! off` still builds nothing and changes nothing (ADR-044 §8's release-N
+//! posture).
 //!
 //! Licence note (ADR-044 Status-section licence amendment, J11): smoldot and
 //! smoldot-light are `GPL-3.0-or-later WITH Classpath-exception-2.0`, accepted
@@ -26,10 +34,14 @@
 //! that distribution obligation is recorded against the Agent's packaging, not
 //! this crate's code.
 
+pub mod abandon;
 pub mod codec;
+pub mod pull;
 pub mod source_light;
 pub mod source_operator;
 pub mod submit;
+#[cfg(test)]
+pub(crate) mod testutil;
 pub mod verifier;
 
 use std::sync::Arc;
@@ -261,14 +273,20 @@ fn parse_hash32(hex_value: &str) -> Result<[u8; 32], String> {
 ///   the operator endpoint fenced); agent-cli pairs it with the
 ///   confirmation submitter and injects both into the deploy path, which
 ///   runs the four pre-deploy checks (ADR-044 §3) against it.
-/// - `chain_mode = pull`: refused -- Phase B, not implemented (design §3.5:
-///   "rejected explicitly if set", never silently treated as `verify`).
+/// - `chain_mode = pull` (Phase B, ADR-044 §4): the SAME verifier as
+///   `verify` -- pull is verify's checks and confirmations PLUS the watch
+///   loop and the fail-closed abandon path, which agent-cli adds on top
+///   (`pull::PullWatcher` + `abandon::AbandonSubmitter`, both built from
+///   this verifier). The mode difference lives in agent-cli's wiring and in
+///   the deploy handler's disconnect gate (ADR-044 §5: pull drops the
+///   Control Plane gate for new work -- the chain is the anchor), never in
+///   the verifier's construction.
 pub async fn build_verifier(
     settings: &ChainSettings,
 ) -> Result<Option<Arc<dyn ChainVerifier>>, ChainError> {
     match settings.chain_mode {
         agent_core::ChainMode::Off => Ok(None),
-        agent_core::ChainMode::Verify => {
+        agent_core::ChainMode::Verify | agent_core::ChainMode::Pull => {
             let verifier: Arc<dyn ChainVerifier> = match settings.source {
                 agent_core::ChainSource::LightClient => {
                     let spec = ChainSpecDocument::load(&settings.chain_spec_path)?;
@@ -305,11 +323,6 @@ pub async fn build_verifier(
             };
             Ok(Some(verifier))
         }
-        agent_core::ChainMode::Pull => Err(ChainError::UnsupportedMode(
-            "chain_mode = pull is Phase B (ADR-044 §4) and is not implemented; it is \
-             refused here explicitly, never silently treated as verify"
-                .to_string(),
-        )),
     }
 }
 
@@ -441,22 +454,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_verifier_pull_is_refused_explicitly() {
-        // Phase B is not implemented: refused by name, never silently
-        // treated as verify (design §3.5).
+    async fn build_verifier_pull_builds_the_same_verifier_as_verify() {
+        // Phase B (issue #228, ADR-044 §4): `pull` is no longer refused --
+        // it builds the SAME verifier as `verify` (the mode difference lives
+        // in agent-cli's wiring: the watcher + the abandon submitter, and in
+        // the deploy handler's disconnect gate per ADR-044 §5). Proven here
+        // with the R2 test's fake loopback operator node: pull + a reachable
+        // source constructs a working verifier, with the configured gates.
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let genesis_hex = format!("0x{}", "cd".repeat(32));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake operator node");
+        let addr = listener.local_addr().expect("fake operator node addr");
+        let response_genesis = genesis_hex.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 8192];
+            let read = socket.read(&mut buf).await.expect("read request");
+            let request = String::from_utf8_lossy(&buf[..read]).to_string();
+            assert!(
+                request.contains("chain_getBlockHash"),
+                "construction must bind the genesis: {request}"
+            );
+            let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{response_genesis}"}}"#);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+            socket.shutdown().await.ok();
+        });
+
         let settings = ChainSettings {
             chain_mode: agent_core::ChainMode::Pull,
+            source: agent_core::ChainSource::OperatorNode,
+            operator_node_endpoint: format!("http://{addr}"),
             ..ChainSettings::default()
         };
-        let result = build_verifier(&settings).await;
-        assert!(result.is_err(), "pull must be refused, not built");
-        if let Err(error) = result {
-            assert!(
-                matches!(error, ChainError::UnsupportedMode(_)),
-                "refusal must be the explicit mode error, got {error}"
-            );
-            assert!(error.to_string().contains("pull"));
-        }
+        let verifier = build_verifier(&settings)
+            .await
+            .expect("pull must build, not refuse")
+            .expect("chain_mode=pull builds a verifier");
+        assert_eq!(verifier.source_name(), "operator_node");
+        assert_eq!(
+            verifier.genesis_hash(),
+            Some([0xcdu8; 32]),
+            "the genesis binding must come from the chain, not the config"
+        );
     }
 
     #[tokio::test]

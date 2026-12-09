@@ -521,7 +521,22 @@ export_dev_chain_spec() {
 # (suite 60's restart row -- ADR-044 required test 7's E2E half). Echoes the
 # provider_id on success, non-zero on failure.
 start_chain_verify_agent() {
-  local work_dir="$1" listen_port="$2" chain_spec_path="$3" pid_file="$4"
+  start_chain_mode_agent "$1" "$2" "$3" "$4" "verify"
+}
+
+# start_chain_mode_agent <work_dir> <listen_port> <chain_spec_path> <pid_file> <mode>
+# start_chain_verify_agent's shape, parameterized by chain mode (Phase B,
+# issue #228 / ADR-044 §4): <mode> is `verify` (Phase A) or `pull` (Phase B
+# -- the watch loop + fail-closed abandon on top of verify's checks). Same
+# config-flip discipline: every sed is verified by a grep, so a config format
+# drift fails loudly here, never starts an agent on the wrong mode. Echoes
+# the provider_id on success, non-zero on failure.
+start_chain_mode_agent() {
+  local work_dir="$1" listen_port="$2" chain_spec_path="$3" pid_file="$4" mode="$5"
+  [[ "$mode" == "verify" || "$mode" == "pull" ]] || {
+    log "start_chain_mode_agent: unknown chain mode '$mode' (verify|pull)"
+    return 1
+  }
   mkdir -p "$work_dir"
   register_cleanup "rm -rf \"$work_dir\""
   (
@@ -533,9 +548,9 @@ start_chain_verify_agent() {
     # empty chain_spec_path): flip exactly those two lines. Every sed is
     # verified by a grep below -- a config format drift fails loudly here,
     # never starts an agent on the wrong mode.
-    sed -i "s/^  chain_mode: off$/  chain_mode: verify/" config.yaml
+    sed -i "s/^  chain_mode: off$/  chain_mode: ${mode}/" config.yaml
     sed -i "s|^  chain_spec_path: ''$|  chain_spec_path: '${chain_spec_path}'|" config.yaml
-    grep -q '^  chain_mode: verify$' config.yaml || { echo "config.yaml: chain_mode was not flipped to verify" >&2; exit 1; }
+    grep -q "^  chain_mode: ${mode}$" config.yaml || { echo "config.yaml: chain_mode was not flipped to ${mode}" >&2; exit 1; }
     grep -q "^  chain_spec_path: '${chain_spec_path}'\$" config.yaml || { echo "config.yaml: chain_spec_path was not set" >&2; exit 1; }
     grep -q '^  source: light_client$' config.yaml || { echo "config.yaml: unexpected chain source (expected the light_client default)" >&2; exit 1; }
   )
@@ -543,12 +558,12 @@ start_chain_verify_agent() {
   local join_output provider_id
   eval "$(agent_client_tls_env)"
   if ! join_output="$(agent_join_with_retry "$work_dir")"; then
-    log "verify agent join in $work_dir did not succeed after 5 attempts"
+    log "${mode} agent join in $work_dir did not succeed after 5 attempts"
     return 1
   fi
   provider_id="$(sed -n 's/^Provider ACTIVE: //p' <<<"$join_output")"
   if [[ ! "$provider_id" =~ ^[0-9a-f]{64}$ ]]; then
-    log "verify agent in $work_dir did not report a valid provider_id"
+    log "${mode} agent in $work_dir did not report a valid provider_id"
     return 1
   fi
   register_cleanup "redis_exec DEL \"openinfra:heartbeat:$provider_id\" >/dev/null 2>&1 || true"
@@ -565,7 +580,7 @@ start_chain_verify_agent() {
   register_cleanup "kill $agent_pid >/dev/null 2>&1 || true; wait $agent_pid 2>/dev/null || true"
 
   if ! wait_until 15 1 "heartbeat TTL for $provider_id" heartbeat_ttl_positive "$provider_id"; then
-    log "verify agent in $work_dir never reported a live heartbeat"
+    log "${mode} agent in $work_dir never reported a live heartbeat"
     return 1
   fi
 

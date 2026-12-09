@@ -606,6 +606,32 @@ impl ChainVerifier for OperatorNodeSource {
         }
     }
 
+    async fn read_storage_keys_paged(
+        &self,
+        prefix: &[u8],
+        count: u32,
+        start_key: Option<&[u8]>,
+    ) -> Result<Vec<Vec<u8>>, ChainError> {
+        // Finalized-only, like every read here (ADR-044 §2): the node's own
+        // finalized head is the block argument. The operator's node is a full
+        // Substrate node, so state_getKeysPaged is the standard method
+        // (prefix, count, startKey, blockHash) -- the same shape smoldot
+        // answers (source_light.rs's implementation).
+        let head = self.finalized_head().await?;
+        let value = self
+            .rpc(
+                "state_getKeysPaged",
+                serde_json::json!([
+                    format!("0x{}", hex::encode(prefix)),
+                    count,
+                    start_key.map(|key| format!("0x{}", hex::encode(key))),
+                    format!("0x{}", hex::encode(head.hash))
+                ]),
+            )
+            .await?;
+        crate::verifier::parse_keys_response("state_getKeysPaged", &value)
+    }
+
     fn genesis_hash(&self) -> Option<[u8; 32]> {
         // The operator source binds the genesis at construction (fail-closed:
         // an unbindable node is a construction error), so this is always Some.

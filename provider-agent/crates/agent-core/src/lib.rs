@@ -69,8 +69,11 @@ pub struct ControlPlaneSettings {
 /// Issue #228 Phase A (ADR-044 §8, design §3.5): the Agent's chain access
 /// mode. `off` is today's behaviour and the default; `verify` is Phase A's
 /// verified-push mode (slice 2 wires it into the deploy path); `pull` is
-/// Phase B (ADR-044 §4) and is refused explicitly wherever it is validated,
-/// never silently treated as `verify`.
+/// Phase B (ADR-044 §4, issue #228): verify's checks and confirmations PLUS
+/// the finalized-chain watch loop and the fail-closed abandon path
+/// (`agent-chain`'s `pull` + `abandon` modules, wired by agent-cli), and --
+/// per ADR-044 §5 amending ADR-028 §2 -- the deploy handler drops the
+/// Control Plane disconnect gate for new work (the chain is the anchor).
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ChainMode {
@@ -130,7 +133,9 @@ pub const DEFAULT_VERIFICATION_TIMEOUT_SECS: u64 = 10;
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ChainSettings {
     /// `off` (default, today's behaviour) / `verify` (Phase A) / `pull`
-    /// (Phase B -- refused explicitly, never silently treated as `verify`).
+    /// (Phase B -- ADR-044 §4: the watch + fail-closed abandon on top of
+    /// verify's checks; ADR-044 §5: the deploy path's Control Plane
+    /// disconnect gate is dropped for new work in this mode).
     #[serde(default)]
     pub chain_mode: ChainMode,
     /// ADR-044 §1 source selection: `light_client` (default) or

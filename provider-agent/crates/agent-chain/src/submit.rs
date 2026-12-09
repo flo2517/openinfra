@@ -327,6 +327,61 @@ pub enum RescanError {
     Chain(#[from] ChainError),
 }
 
+/// Signs and submits ONE provider-signed extrinsic (ADR-044 §1.2/§7, design
+/// §4.2): nonce from the source, genesis + runtime-version binding, the
+/// Agent's own identity key, through the source's OWN channel. Shared by the
+/// confirmation worker below and Phase B's failure-report submitter
+/// ([`crate::abandon`]) -- both are provider-signed writes to
+/// pallet-scheduling and both must ride the same sequential-nonce,
+/// single-flight discipline (one extrinsic in flight per account at a time).
+pub(crate) async fn sign_and_submit(
+    verifier: &dyn ChainVerifier,
+    identity: &dyn IdentityManager,
+    account: &[u8; 32],
+    call: &[u8],
+) -> Result<(), ChainError> {
+    let nonce = verifier.account_nonce(account).await?;
+    let genesis = verifier.signing_genesis_hash().await?;
+    let version = verifier.runtime_version().await?;
+    // Immortal era ++ compact(nonce) ++ compact(tip = 0): the runtime is
+    // feeless until #230 (ADR-044 §7); ADR-046's duty refund makes the
+    // first confirmation free once implemented, so the tip path stays a
+    // no-op placeholder (design §4.2).
+    let extra = extrinsic_extra(nonce, 0);
+    let payload = extrinsic_signing_payload(
+        call,
+        &extra,
+        &RuntimeVersionPair {
+            spec_version: version.spec_version,
+            transaction_version: version.transaction_version,
+        },
+        &genesis,
+    );
+    // Signed with the Agent's OWN identity key (ADR-044 §1.2): the same
+    // Ed25519 key the bridge registered the provider under. The payload
+    // is bound to genesis + runtime versions, so it can never collide
+    // with the Agent's openinfra-domain-signed messages (ADR-044 §7).
+    let signature = identity.sign(&payload).await.map_err(|error| {
+        ChainError::Source(format!(
+            "identity signing failed for the extrinsic: {error}"
+        ))
+    })?;
+    let signature: [u8; 64] = signature.as_slice().try_into().map_err(|_| {
+        ChainError::Source(format!(
+            "identity signature is {} bytes, expected 64",
+            signature.len()
+        ))
+    })?;
+    let extrinsic =
+        build_signed_extrinsic(account, call, &extra, &signature, RUNTIME_EXTRINSIC_VERSION);
+    // Through the configured source's OWN channel: light_client gossips
+    // via smoldot-light's transactions service (p2p to the boot peers);
+    // operator_node relays over JSON-RPC to the operator's own node. No
+    // separate RPC client exists on either path (design §4.2).
+    verifier.submit_extrinsic(&extrinsic).await?;
+    Ok(())
+}
+
 /// The sequential worker behind [`ConfirmationSubmitter`]: one confirmation
 /// processed at a time (sequential nonces by construction), bounded attempts
 /// per confirmation, loud logging on every outcome.
@@ -392,9 +447,10 @@ impl ConfirmationWorker {
         Outcome::Pending(last_error)
     }
 
-    /// One attempt: re-read the marker (idempotence first), then fetch the
-    /// nonce, sign, submit through the source's channel, and wait for the
-    /// marker in verified finalized state.
+    /// One attempt: re-read the marker (idempotence first), then sign and
+    /// submit `confirm_deployed_by_provider(lease_id)` through the shared
+    /// provider-signed path, and wait for the marker in verified finalized
+    /// state.
     async fn attempt(&self, lease_id: u64) -> Result<Outcome, ChainError> {
         // Idempotence first (design §4.4): a previous attempt may have
         // landed -- the re-read is always safe and stops the loop without a
@@ -403,51 +459,13 @@ impl ConfirmationWorker {
             return Ok(Outcome::Confirmed(block));
         }
 
-        let nonce = self.verifier.account_nonce(&self.account).await?;
-        let genesis = self.verifier.signing_genesis_hash().await?;
-        let version = self.verifier.runtime_version().await?;
-        let call = confirm_deployed_call(lease_id);
-        // Immortal era ++ compact(nonce) ++ compact(tip = 0): the runtime is
-        // feeless until #230 (ADR-044 §7); ADR-046's duty refund makes the
-        // first confirmation free once implemented, so the tip path stays a
-        // no-op placeholder (design §4.2).
-        let extra = extrinsic_extra(nonce, 0);
-        let payload = extrinsic_signing_payload(
-            &call,
-            &extra,
-            &RuntimeVersionPair {
-                spec_version: version.spec_version,
-                transaction_version: version.transaction_version,
-            },
-            &genesis,
-        );
-        // Signed with the Agent's OWN identity key (ADR-044 §1.2): the same
-        // Ed25519 key the bridge registered the provider under. The payload
-        // is bound to genesis + runtime versions, so it can never collide
-        // with the Agent's openinfra-domain-signed messages (ADR-044 §7).
-        let signature = self.identity.sign(&payload).await.map_err(|error| {
-            ChainError::Source(format!(
-                "identity signing failed for the confirmation: {error}"
-            ))
-        })?;
-        let signature: [u8; 64] = signature.as_slice().try_into().map_err(|_| {
-            ChainError::Source(format!(
-                "identity signature is {} bytes, expected 64",
-                signature.len()
-            ))
-        })?;
-        let extrinsic = build_signed_extrinsic(
+        sign_and_submit(
+            &*self.verifier,
+            &*self.identity,
             &self.account,
-            &call,
-            &extra,
-            &signature,
-            RUNTIME_EXTRINSIC_VERSION,
-        );
-        // Through the configured source's OWN channel: light_client gossips
-        // via smoldot-light's transactions service (p2p to the boot peers);
-        // operator_node relays over JSON-RPC to the operator's own node. No
-        // separate RPC client exists on either path (design §4.2).
-        self.verifier.submit_extrinsic(&extrinsic).await?;
+            &confirm_deployed_call(lease_id),
+        )
+        .await?;
 
         // The evidence is the re-read marker from verified finalized state,
         // never the relay's acknowledgement (design §4.4).
@@ -621,6 +639,34 @@ mod tests {
                 return Err(ChainError::NotSynced("mock: reads disabled".into()));
             }
             Ok(self.storage.lock().unwrap().get(key).cloned())
+        }
+
+        async fn read_storage_keys_paged(
+            &self,
+            prefix: &[u8],
+            count: u32,
+            start_key: Option<&[u8]>,
+        ) -> Result<Vec<Vec<u8>>, ChainError> {
+            if self.fail_reads {
+                return Err(ChainError::NotSynced("mock: reads disabled".into()));
+            }
+            let mut keys: Vec<Vec<u8>> = self
+                .storage
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|key| key.starts_with(prefix))
+                .cloned()
+                .collect();
+            keys.sort();
+            if let Some(start) = start_key {
+                // Substrate's state_getKeysPaged resumes AFTER start_key; the
+                // filter keeps the mock's pagination semantics identical
+                // regardless of the caller's inclusive/exclusive assumption.
+                keys.retain(|key| key.as_slice() > start);
+            }
+            keys.truncate(count as usize);
+            Ok(keys)
         }
 
         fn genesis_hash(&self) -> Option<[u8; 32]> {
