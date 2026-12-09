@@ -209,8 +209,9 @@ func (c *RPCClient) metadataAtVersion(ctx context.Context, version uint32) ([]by
 		return nil, fmt.Errorf("opaque metadata is v%d, not the requested v%d", embedded, version)
 	}
 	// Everything from here on is the version's payload; the version byte
-	// itself is implicit in which struct follows, and v14/v15/v16 share
-	// the layout this reader walks (see supportedMetadataVersions).
+	// itself is implicit in which struct follows. The three layouts are
+	// NOT identical (see the file header): the version-aware skip
+	// functions below walk v14/v15/v16 respectively.
 	return ir.rest(), nil
 }
 
