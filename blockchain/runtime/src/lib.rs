@@ -101,7 +101,26 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // pre-#248 state must be reset (the documented remedy) or
     // hand-migrated before upgrading -- see blockchain/MIGRATION.md.
     // transaction_version stays 4: the gate adds no call-encoding change.
-    spec_version: 9,
+    //
+    // Issue #252 (ADR-038 §4 release hook, ADR-047 §4 terminal block):
+    // bumped 9 -> 10 -- renumbered from the 8 -> 9 this branch carried
+    // before #269 merged, the renumber this PR's body promised.
+    // pallet-lease gains the OnLeaseTerminal hook: every transition into
+    // a terminal state (Active -> Completed, Active -> Expired, Disputed
+    // -> Completed) now writes pallet-resource-market's Committed ledger
+    // (saturating release of the scheduling record's committed amounts)
+    // and pallet-scheduling's TerminalLeaseBlocks map (first-write-wins
+    // terminal-block registration). #255's working rule bumps
+    // spec_version whenever calls or storage change; here it is STORAGE
+    // BEHAVIOUR that changes -- no call is added or re-encoded
+    // (update_lease_state keeps its exact SCALE shape, the transition
+    // table is untouched), so transaction_version stays 4. A bridge
+    // built against spec 9 expects terminal transitions to leak capacity
+    // and to record no terminal block; the gate's exact-match is what
+    // refuses that bridge against the new runtime, and vice versa. No
+    // storage migration: no stored shape changed (Committed and
+    // TerminalLeaseBlocks already exist, they simply gain writers).
+    spec_version: 10,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -670,6 +689,41 @@ impl pallet_scheduling::LeaseCreator<interface::AccountId, BlockNumberFor<Runtim
     }
 }
 
+/// ADR-038 §4's terminal-transition hook (issue #252) + ADR-047 §4's
+/// terminal-block registration, resolved for pallet-lease: the three
+/// methods forward to the pallets that own the facts -- the scheduling
+/// record read (the committed amounts and the provider they were
+/// reserved against), the saturating capacity release
+/// (pallet-resource-market), and the first-write-wins terminal-block
+/// entry (pallet-scheduling). Same direction as the five bridges above:
+/// the runtime owns the wiring, and pallet-lease holds no compile
+/// dependency on pallet-scheduling or pallet-resource-market (the trait
+/// is pallet-lease's own; the dependency graph stays acyclic, since
+/// pallet-scheduling already depends on pallet-lease's LeaseState).
+pub struct LeaseTerminalBridge;
+impl pallet_openinfra_lease::OnLeaseTerminal<interface::AccountId, BlockNumberFor<Runtime>>
+    for LeaseTerminalBridge
+{
+    fn scheduled_reservation(lease_id: u64) -> Option<(interface::AccountId, u32, u64, u64)> {
+        pallet_scheduling::ScheduledLeases::<Runtime>::get(lease_id)
+            .map(|record| (record.provider, record.cpu, record.ram, record.storage))
+    }
+    fn release(provider: &interface::AccountId, cpu: u32, ram: u64, storage: u64) {
+        pallet_resource_market::Pallet::<Runtime>::release_capacity(
+            provider,
+            &pallet_resource_market::CapacityCommitment { cpu, ram, storage },
+        )
+    }
+    fn record_terminal_block(
+        lease_id: u64,
+        at: BlockNumberFor<Runtime>,
+    ) -> frame_support::dispatch::DispatchResult {
+        // First-write-wins insert, infallible by construction; the
+        // pallet's hook ignores the result deliberately.
+        pallet_scheduling::Pallet::<Runtime>::record_terminal_lease_block(lease_id, at)
+    }
+}
+
 /// ADR-038 §3's O(N) weight for pallet-scheduling, DERIVED from the SDK's
 /// RocksDbWeight constants rather than measured: schedule_workload's cost
 /// is dominated by the O(MaxSchedulableProviders) candidate scan, and
@@ -801,6 +855,10 @@ impl pallet_openinfra_lease::ProviderLookup<interface::AccountId> for ActiveProv
 impl pallet_openinfra_lease::Config for Runtime {
     type LeaseOrigin = frame_system::EnsureRoot<Self::AccountId>;
     type ProviderLookup = ActiveProviderLookup;
+    // ADR-038 §4's terminal-transition hook (issue #252): release the
+    // lease's committed capacity + record its terminal block on every
+    // terminal transition, through the bridge above.
+    type OnLeaseTerminal = LeaseTerminalBridge;
     type MaxDuration = MaxLeaseDuration;
     type WeightInfo = ();
 }
@@ -1522,6 +1580,20 @@ mod tests {
                     pallet_openinfra_lease::LeaseState::Expired
                 )
             );
+            // ADR-038 §4's hook (issue #252) fired on this terminal
+            // transition against the REAL ledger: the committed capacity
+            // is released back to zero, and ADR-047 §4's terminal block
+            // is recorded as this transition's block.
+            assert_eq!(
+                pallet_resource_market::Committed::<Runtime>::get(&provider),
+                pallet_resource_market::CapacityCommitment::default(),
+                "the terminal transition released the lease's committed capacity"
+            );
+            assert_eq!(
+                pallet_scheduling::TerminalLeaseBlocks::<Runtime>::get(lease_id),
+                Some(end),
+                "the terminal block is the transition's block"
+            );
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
                     RuntimeOrigin::signed(provider.clone()),
@@ -1577,6 +1649,19 @@ mod tests {
                     pallet_openinfra_lease::LeaseState::Expired
                 )
             );
+            // The second lease's terminal transition released its
+            // capacity too: the ledger is back to zero (the first
+            // lease's release above already drained the first
+            // reservation), and its terminal block is recorded likewise.
+            assert_eq!(
+                pallet_resource_market::Committed::<Runtime>::get(&provider),
+                pallet_resource_market::CapacityCommitment::default(),
+                "the second terminal transition released the second lease's capacity"
+            );
+            assert_eq!(
+                pallet_scheduling::TerminalLeaseBlocks::<Runtime>::get(lease_id2),
+                Some(end2)
+            );
             assert_noop!(
                 pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
                     RuntimeOrigin::signed(provider.clone()),
@@ -1595,6 +1680,254 @@ mod tests {
                 pallet_scheduling::DeployConfirmations::<Runtime>::get(lease_id2),
                 0,
                 "the refused confirmation wrote no marker"
+            );
+        });
+    }
+
+    /// ADR-038 §4's terminal-transition hook (issue #252) end to end on
+    /// the REAL ledger: each of the three terminal arms -- Active ->
+    /// Completed, Active -> Expired, and Disputed -> Completed (the
+    /// third terminal path PR #264's review O-1 added) -- releases
+    /// exactly the scheduling record's committed amounts from the real
+    /// Committed ledger and records the transition's block in the real
+    /// TerminalLeaseBlocks map (ADR-047 §4's settle_provider_reward
+    /// input). A lease with NO scheduling record (the custodial-bridge
+    /// path's shape: a direct create_lease) terminalizes without panic
+    /// and without touching the ledger -- the documented no-op, since no
+    /// on-chain capacity was ever committed for it -- while still
+    /// recording its terminal block.
+    #[test]
+    fn terminal_transitions_release_capacity_on_the_real_ledger() {
+        use frame_support::{assert_ok, BoundedVec};
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let provider = interface::AccountId::from([3_u8; 32]);
+        let caller = interface::AccountId::from([1_u8; 32]);
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![(provider.clone(), 1_000_000), (caller.clone(), 1_000_000)],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+
+            // The same setup as on_chain_scheduling_end_to_end: register,
+            // bond, activate, announce an offer, flip §8's flag.
+            assert_ok!(
+                pallet_provider_registry::Pallet::<Runtime>::register_provider(
+                    RuntimeOrigin::signed(provider.clone()),
+                    [3_u8; 32]
+                )
+            );
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::bond_stake(
+                RuntimeOrigin::signed(provider.clone()),
+                1_000
+            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Verified
+            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Active
+            ));
+            assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
+                RuntimeOrigin::signed(provider.clone()),
+                4_000, // cpu millicores
+                4_096, // ram mb
+                512,   // storage gb
+                BoundedVec::try_from(vec![1_u8]).unwrap()
+            ));
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
+                    RuntimeOrigin::root(),
+                    true
+                )
+            );
+
+            // Three scheduled leases, 1_000/100/10 committed each.
+            let mut lease_ids = [0_u64; 3];
+            for (i, seed) in [51_u8, 52, 53].into_iter().enumerate() {
+                assert_ok!(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                    RuntimeOrigin::signed(caller.clone()),
+                    [seed; 32],
+                    pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                    pallet_scheduling::BoundedRequirements {
+                        cpu_millicores: 1_000,
+                        ram_mb: 100,
+                        storage_gb: 10,
+                    },
+                    pallet_scheduling::BoundedConstraints {
+                        required_zone: BoundedVec::default(),
+                        min_reputation_bps: 0,
+                        requires_vm: false,
+                    },
+                    100
+                ));
+                lease_ids[i] = pallet_scheduling::ScheduledWorkloads::<Runtime>::get([seed; 32])
+                    .expect("the decision is recorded")
+                    .lease_id;
+            }
+            assert_eq!(
+                pallet_resource_market::Committed::<Runtime>::get(&provider),
+                pallet_resource_market::CapacityCommitment {
+                    cpu: 3_000,
+                    ram: 300,
+                    storage: 30
+                },
+                "three reservations committed against the provider's offer"
+            );
+
+            // Arm 1 -- Active -> Completed, at block 10.
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_ids[0],
+                    pallet_openinfra_lease::LeaseState::Active
+                )
+            );
+            System::set_block_number(10);
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_ids[0],
+                    pallet_openinfra_lease::LeaseState::Completed
+                )
+            );
+            assert_eq!(
+                pallet_resource_market::Committed::<Runtime>::get(&provider),
+                pallet_resource_market::CapacityCommitment {
+                    cpu: 2_000,
+                    ram: 200,
+                    storage: 20
+                },
+                "Active -> Completed released exactly the first record's amounts"
+            );
+            assert_eq!(
+                pallet_scheduling::TerminalLeaseBlocks::<Runtime>::get(lease_ids[0]),
+                Some(10),
+                "the terminal block is the transition's block"
+            );
+
+            // Arm 2 -- Active -> Disputed -> Completed, at block 20:
+            // Disputed is NOT terminal (the hook must not fire on
+            // Active -> Disputed), Completed is, and this arm releases
+            // too.
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_ids[1],
+                    pallet_openinfra_lease::LeaseState::Active
+                )
+            );
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_ids[1],
+                    pallet_openinfra_lease::LeaseState::Disputed
+                )
+            );
+            assert_eq!(
+                pallet_scheduling::TerminalLeaseBlocks::<Runtime>::get(lease_ids[1]),
+                None,
+                "Active -> Disputed is not terminal: nothing recorded"
+            );
+            System::set_block_number(20);
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_ids[1],
+                    pallet_openinfra_lease::LeaseState::Completed
+                )
+            );
+            assert_eq!(
+                pallet_resource_market::Committed::<Runtime>::get(&provider),
+                pallet_resource_market::CapacityCommitment {
+                    cpu: 1_000,
+                    ram: 100,
+                    storage: 10
+                },
+                "Disputed -> Completed released exactly the second record's amounts"
+            );
+            assert_eq!(
+                pallet_scheduling::TerminalLeaseBlocks::<Runtime>::get(lease_ids[1]),
+                Some(20)
+            );
+
+            // Arm 3 -- Active -> Expired, at the lease's end block.
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_ids[2],
+                    pallet_openinfra_lease::LeaseState::Active
+                )
+            );
+            let end = pallet_openinfra_lease::Leases::<Runtime>::get(lease_ids[2])
+                .expect("the third lease exists")
+                .end;
+            System::set_block_number(end);
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_ids[2],
+                    pallet_openinfra_lease::LeaseState::Expired
+                )
+            );
+            assert_eq!(
+                pallet_resource_market::Committed::<Runtime>::get(&provider),
+                pallet_resource_market::CapacityCommitment::default(),
+                "Active -> Expired released the third record: the ledger is back to zero"
+            );
+            assert_eq!(
+                pallet_scheduling::TerminalLeaseBlocks::<Runtime>::get(lease_ids[2]),
+                Some(end)
+            );
+
+            // The lease-sans-record case on the real ledger: a direct
+            // create_lease (the custodial path's shape) has no scheduling
+            // record, so no on-chain capacity was ever committed for it.
+            // Terminalizing it must not panic and must not touch the
+            // ledger -- but its terminal block is recorded regardless.
+            let recordless = 5_u64;
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::create_lease_internal(
+                    caller.clone(),
+                    recordless,
+                    provider.clone(),
+                    [9_u8; 32],
+                    100
+                )
+            );
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    recordless,
+                    pallet_openinfra_lease::LeaseState::Active
+                )
+            );
+            System::set_block_number(160);
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    recordless,
+                    pallet_openinfra_lease::LeaseState::Completed
+                )
+            );
+            assert_eq!(
+                pallet_resource_market::Committed::<Runtime>::get(&provider),
+                pallet_resource_market::CapacityCommitment::default(),
+                "no scheduling record: no on-chain capacity was ever committed, nothing to release"
+            );
+            assert_eq!(
+                pallet_scheduling::TerminalLeaseBlocks::<Runtime>::get(recordless),
+                Some(160),
+                "the terminal block is a property of the lease, recorded regardless"
             );
         });
     }

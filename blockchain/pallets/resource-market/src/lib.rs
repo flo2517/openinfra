@@ -412,18 +412,21 @@ pub mod pallet {
         /// internal-only shape): pallet-scheduling calls reserve_capacity
         /// inside schedule_workload's atomic dispatch, and
         /// release_capacity inside abandon_unstarted_lease (unstarted
-        /// leases only). No public surface can touch the ledger directly.
+        /// leases) and inside pallet-lease's terminal-transition hook
+        /// (ADR-038 §4, issue #252: every transition into Completed or
+        /// Expired releases the lease's committed capacity through
+        /// pallet-lease's OnLeaseTerminal seam). No public surface can
+        /// touch the ledger directly.
         ///
-        /// KNOWN GAP, tracked in issue #252: ADR-038 §4 also marks a
-        /// release hook on pallet-lease's Active -> Completed/Expired
-        /// transitions as "(new, required)" -- that hook DOES NOT EXIST
-        /// yet. Until it lands, a lease that completes or expires on-chain
-        /// does NOT release its committed capacity: only
-        /// abandon_unstarted_lease (unstarted leases) and remove_offer (a
-        /// drastic reset that forfeits everything) free the ledger, so
-        /// providers drift toward permanent NoEligibleProvider. This is
-        /// one of the two prerequisites for flipping ADR-038 §8's flag
-        /// (see pallet-scheduling's OnChainSchedulingEnabled doc).
+        /// History: ADR-038 §4 marked this hook "(new, required)" and it
+        /// did not exist until issue #252 landed it -- until then a lease
+        /// that completed or expired on-chain did NOT release its
+        /// committed capacity (only abandon_unstarted_lease and
+        /// remove_offer freed the ledger), driving providers toward
+        /// permanent NoEligibleProvider. That leak is now closed; the
+        /// flag-on prerequisite it was (see pallet-scheduling's
+        /// OnChainSchedulingEnabled doc) still also requires issue #253's
+        /// measured weights.
         ///
         /// Checked-add against the offer's declared totals, erroring (not
         /// saturating) on would-exceed: silently under-reserving capacity
@@ -473,10 +476,11 @@ pub mod pallet {
         /// event when there is nothing to release (a zero release is a
         /// no-op, not an audit entry).
         ///
-        /// Today's only caller is abandon_unstarted_lease. ADR-038 §4's
-        /// Active -> Completed/Expired release hook on pallet-lease -- the
-        /// other caller this entry point exists for -- does not exist yet;
-        /// it is tracked in issue #252 (see reserve_capacity's doc).
+        /// Callers: abandon_unstarted_lease (unstarted leases) and
+        /// pallet-lease's terminal-transition hook (issue #252, ADR-038
+        /// §4): every transition into Completed or Expired releases the
+        /// lease's committed amounts through pallet-lease's
+        /// OnLeaseTerminal seam, via the runtime bridge.
         pub fn release_capacity(provider: &T::AccountId, amounts: &CapacityCommitment) {
             let current = Committed::<T>::get(provider);
             let released = CapacityCommitment {

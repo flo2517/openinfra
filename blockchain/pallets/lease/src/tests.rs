@@ -5,7 +5,7 @@ use frame_support::{
     weights::Weight,
 };
 use frame_system::EnsureSignedBy;
-use sp_runtime::{BuildStorage, DispatchError};
+use sp_runtime::{BuildStorage, DispatchError, DispatchResult};
 
 type AccountId = u64;
 
@@ -30,6 +30,80 @@ impl ProviderLookup<AccountId> for EligibleProviders {
     }
 }
 
+// --- ADR-038 §4's terminal-transition hook seam (issue #252) --------------
+//
+// The fake implements OnLeaseTerminal over thread-local state, the same
+// split pallet-scheduling's tests use for their seams: the lease-side
+// logic under test is WHEN the hook fires (which transitions) and WHAT it
+// passes (the record's provider and amounts); the real release/record
+// semantics (saturating, first-write-wins) are mirrored here so the
+// re-fire test exercises the real conventions, and are the real pallets'
+// own job to verify in their own tests + the runtime's end-to-end test.
+
+#[derive(Default)]
+struct HookState {
+    /// lease_id -> (provider, cpu, ram, storage): the scheduling records
+    /// the seam reports through scheduled_reservation, seeded as if
+    /// schedule_workload had run.
+    reservations: std::collections::HashMap<u64, (u64, u32, u64, u64)>,
+    /// provider -> committed, mirroring resource-market's saturating
+    /// ledger: seeded as if reserve_capacity had charged it, drained by
+    /// release_capacity.
+    committed: std::collections::HashMap<u64, (u32, u64, u64)>,
+    /// lease_id -> terminal block, first-write-wins (the real entry's
+    /// convention).
+    terminal_blocks: std::collections::HashMap<u64, u64>,
+    /// Hook call counts, for fires / does-not-fire assertions.
+    releases: usize,
+    terminal_records: usize,
+}
+
+thread_local! {
+    static HOOK_STATE: std::cell::RefCell<HookState> =
+        std::cell::RefCell::new(HookState::default());
+}
+
+fn reset_hooks() {
+    HOOK_STATE.with(|s| *s.borrow_mut() = HookState::default());
+}
+
+/// Seeds lease 7's scheduling record and the committed ledger as if
+/// schedule_workload had reserved provider 2's capacity at 1_000/100/10.
+fn seed_reservation() {
+    HOOK_STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.reservations.insert(7, (2, 1_000, 100, 10));
+        st.committed.insert(2, (1_000, 100, 10));
+    });
+}
+
+pub struct FakeOnLeaseTerminal;
+impl OnLeaseTerminal<AccountId, u64> for FakeOnLeaseTerminal {
+    fn scheduled_reservation(lease_id: u64) -> Option<(AccountId, u32, u64, u64)> {
+        HOOK_STATE.with(|s| s.borrow().reservations.get(&lease_id).copied())
+    }
+    fn release(provider: &AccountId, cpu: u32, ram: u64, storage: u64) {
+        HOOK_STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.releases += 1;
+            // Saturating, mirroring resource-market's release_capacity.
+            let entry = st.committed.entry(*provider).or_insert((0, 0, 0));
+            entry.0 = entry.0.saturating_sub(cpu);
+            entry.1 = entry.1.saturating_sub(ram);
+            entry.2 = entry.2.saturating_sub(storage);
+        });
+    }
+    fn record_terminal_block(lease_id: u64, at: u64) -> DispatchResult {
+        HOOK_STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.terminal_records += 1;
+            // First-write-wins, mirroring record_terminal_lease_block.
+            st.terminal_blocks.entry(lease_id).or_insert(at);
+        });
+        Ok(())
+    }
+}
+
 frame_support::ord_parameter_types! {
     pub const LeaseAuthority: AccountId = 99;
 }
@@ -47,6 +121,7 @@ impl WeightInfo for TestWeightInfo {
 impl Config for Test {
     type LeaseOrigin = EnsureSignedBy<LeaseAuthority, AccountId>;
     type ProviderLookup = EligibleProviders;
+    type OnLeaseTerminal = FakeOnLeaseTerminal;
     type MaxDuration = ConstU64<100>;
     type WeightInfo = TestWeightInfo;
 }
@@ -145,5 +220,279 @@ fn checked_end_rejects_overflow() {
             Lease::create_lease(RuntimeOrigin::signed(1), 1, 2, [0; 32], 10),
             Error::<Test>::EndBlockOverflow
         );
+    });
+}
+
+// --- ADR-038 §4's terminal-transition hook (issue #252) -------------------
+
+/// ADR-038 §4's hook fires on EVERY transition into a terminal state --
+/// Active -> Completed, Active -> Expired, and Disputed -> Completed (the
+/// third terminal path PR #264's review O-1 added; without it that arm
+/// leaks capacity and records no terminal block) -- releasing exactly the
+/// scheduling record's amounts against the record's provider, and
+/// recording the transition's block (ADR-047 §4).
+#[test]
+fn each_terminal_transition_releases_the_record_and_records_the_block() {
+    // Act 1 -- Active -> Completed.
+    reset_hooks();
+    new_test_ext().execute_with(|| {
+        create();
+        seed_reservation();
+        assert_ok!(Lease::update_lease_state(
+            RuntimeOrigin::signed(99),
+            7,
+            LeaseState::Active
+        ));
+        System::set_block_number(30);
+        assert_ok!(Lease::update_lease_state(
+            RuntimeOrigin::signed(99),
+            7,
+            LeaseState::Completed
+        ));
+        HOOK_STATE.with(|s| {
+            let st = s.borrow();
+            assert_eq!(st.releases, 1, "the hook released once");
+            assert_eq!(
+                st.committed.get(&2),
+                Some(&(0, 0, 0)),
+                "exactly the record's amounts (1_000/100/10) were released"
+            );
+            assert_eq!(st.terminal_records, 1);
+            assert_eq!(
+                st.terminal_blocks.get(&7),
+                Some(&30),
+                "the recorded block is the transition's block"
+            );
+        });
+    });
+
+    // Act 2 -- Active -> Expired (the end-block precondition aside, the
+    // same fire-and-release shape).
+    reset_hooks();
+    new_test_ext().execute_with(|| {
+        create();
+        seed_reservation();
+        assert_ok!(Lease::update_lease_state(
+            RuntimeOrigin::signed(99),
+            7,
+            LeaseState::Active
+        ));
+        System::set_block_number(30);
+        assert_ok!(Lease::update_lease_state(
+            RuntimeOrigin::signed(99),
+            7,
+            LeaseState::Expired
+        ));
+        HOOK_STATE.with(|s| {
+            let st = s.borrow();
+            assert_eq!(st.releases, 1);
+            assert_eq!(st.committed.get(&2), Some(&(0, 0, 0)));
+            assert_eq!(st.terminal_blocks.get(&7), Some(&30));
+        });
+    });
+
+    // Act 3 -- Disputed -> Completed: the third terminal path. Active ->
+    // Disputed is NOT terminal (it fires nothing), the exit to Completed
+    // is.
+    reset_hooks();
+    new_test_ext().execute_with(|| {
+        create();
+        seed_reservation();
+        assert_ok!(Lease::update_lease_state(
+            RuntimeOrigin::signed(99),
+            7,
+            LeaseState::Active
+        ));
+        assert_ok!(Lease::update_lease_state(
+            RuntimeOrigin::signed(99),
+            7,
+            LeaseState::Disputed
+        ));
+        HOOK_STATE.with(|s| {
+            let st = s.borrow();
+            assert_eq!(st.releases, 0, "Active -> Disputed is not terminal");
+            assert_eq!(st.terminal_records, 0);
+        });
+        System::set_block_number(42);
+        assert_ok!(Lease::update_lease_state(
+            RuntimeOrigin::signed(99),
+            7,
+            LeaseState::Completed
+        ));
+        HOOK_STATE.with(|s| {
+            let st = s.borrow();
+            assert_eq!(st.releases, 1, "Disputed -> Completed fires the hook");
+            assert_eq!(st.committed.get(&2), Some(&(0, 0, 0)));
+            assert_eq!(st.terminal_blocks.get(&7), Some(&42));
+        });
+    });
+}
+
+/// The hook is keyed on the new state being terminal: the table's two
+/// non-terminal transitions (Created -> Active, Active -> Disputed) fire
+/// nothing and leave the committed ledger untouched.
+#[test]
+fn non_terminal_transitions_do_not_fire_the_hook() {
+    reset_hooks();
+    new_test_ext().execute_with(|| {
+        create();
+        seed_reservation();
+        assert_ok!(Lease::update_lease_state(
+            RuntimeOrigin::signed(99),
+            7,
+            LeaseState::Active
+        ));
+        assert_ok!(Lease::update_lease_state(
+            RuntimeOrigin::signed(99),
+            7,
+            LeaseState::Disputed
+        ));
+        HOOK_STATE.with(|s| {
+            let st = s.borrow();
+            assert_eq!(st.releases, 0);
+            assert_eq!(st.terminal_records, 0);
+            assert!(st.terminal_blocks.is_empty());
+            assert_eq!(
+                st.committed.get(&2),
+                Some(&(1_000, 100, 10)),
+                "the committed ledger is untouched"
+            );
+        });
+    });
+}
+
+/// Completed/Expired reached from a state the table does not allow
+/// (Created, or Disputed -> Expired) is rejected by the UNCHANGED
+/// transition table and fires nothing -- the hook is an effect of a
+/// validated transition, never a path of its own.
+#[test]
+fn transitions_into_terminal_states_from_other_states_are_rejected_without_firing() {
+    reset_hooks();
+    new_test_ext().execute_with(|| {
+        create();
+        seed_reservation();
+        // Created -> Completed / Expired: not in the table.
+        assert_noop!(
+            Lease::update_lease_state(RuntimeOrigin::signed(99), 7, LeaseState::Completed),
+            Error::<Test>::InvalidStateTransition
+        );
+        assert_noop!(
+            Lease::update_lease_state(RuntimeOrigin::signed(99), 7, LeaseState::Expired),
+            Error::<Test>::InvalidStateTransition
+        );
+        // Disputed's only exit is Completed: Disputed -> Expired is not
+        // in the table either.
+        assert_ok!(Lease::update_lease_state(
+            RuntimeOrigin::signed(99),
+            7,
+            LeaseState::Active
+        ));
+        assert_ok!(Lease::update_lease_state(
+            RuntimeOrigin::signed(99),
+            7,
+            LeaseState::Disputed
+        ));
+        assert_noop!(
+            Lease::update_lease_state(RuntimeOrigin::signed(99), 7, LeaseState::Expired),
+            Error::<Test>::InvalidStateTransition
+        );
+        HOOK_STATE.with(|s| {
+            let st = s.borrow();
+            assert_eq!(st.releases, 0);
+            assert_eq!(st.terminal_records, 0);
+            assert!(st.terminal_blocks.is_empty());
+        });
+        assert_eq!(
+            Lease::leases(7).unwrap().state,
+            LeaseState::Disputed,
+            "the lease is still Disputed, not terminal"
+        );
+    });
+}
+
+/// The documented lease-sans-record decision (issue #252): a lease with
+/// no scheduling record (never went through schedule_workload -- e.g. a
+/// direct create_lease) had no on-chain capacity committed for it
+/// (reserve_capacity only runs inside schedule_workload), so the hook's
+/// release is a NO-OP -- and crucially no panic. The terminal block is
+/// still recorded: it is a property of the lease, not of the scheduling
+/// path (ADR-047 §4), the entry is first-write-wins and infallible, and
+/// the write is inert-but-uniform for leases no settlement will ever
+/// read.
+#[test]
+fn a_lease_without_a_scheduling_record_releases_nothing_but_still_records_the_terminal_block() {
+    reset_hooks();
+    new_test_ext().execute_with(|| {
+        create(); // no reservation seeded
+        assert_ok!(Lease::update_lease_state(
+            RuntimeOrigin::signed(99),
+            7,
+            LeaseState::Active
+        ));
+        System::set_block_number(30);
+        assert_ok!(Lease::update_lease_state(
+            RuntimeOrigin::signed(99),
+            7,
+            LeaseState::Completed
+        ));
+        HOOK_STATE.with(|s| {
+            let st = s.borrow();
+            assert_eq!(st.releases, 0, "no record: nothing to release");
+            assert!(st.committed.is_empty(), "no release touched the ledger");
+            assert_eq!(st.terminal_records, 1);
+            assert_eq!(
+                st.terminal_blocks.get(&7),
+                Some(&30),
+                "the terminal block is recorded regardless"
+            );
+        });
+    });
+}
+
+/// Double-fire safety: the transition table has no exit from a terminal
+/// state, so the hook cannot re-fire through update_lease_state -- but
+/// both effects are individually idempotent, so even a direct re-fire of
+/// the entry (a replayed effect, a future caller) cannot corrupt the
+/// ledger or move a recorded block: the saturating release keeps
+/// Committed at zero, the terminal block keeps the FIRST record.
+#[test]
+fn a_refired_hook_is_safe_saturating_release_and_first_write_wins() {
+    reset_hooks();
+    new_test_ext().execute_with(|| {
+        create();
+        seed_reservation();
+        assert_ok!(Lease::update_lease_state(
+            RuntimeOrigin::signed(99),
+            7,
+            LeaseState::Active
+        ));
+        System::set_block_number(30);
+        assert_ok!(Lease::update_lease_state(
+            RuntimeOrigin::signed(99),
+            7,
+            LeaseState::Completed
+        ));
+        HOOK_STATE.with(|s| {
+            let st = s.borrow();
+            assert_eq!(st.committed.get(&2), Some(&(0, 0, 0)));
+            assert_eq!(st.terminal_blocks.get(&7), Some(&30));
+        });
+        // Re-fire at a LATER block.
+        System::set_block_number(77);
+        Lease::apply_terminal_effects(7);
+        HOOK_STATE.with(|s| {
+            let st = s.borrow();
+            assert_eq!(st.releases, 2, "the release entry ran again");
+            assert_eq!(
+                st.committed.get(&2),
+                Some(&(0, 0, 0)),
+                "saturating: no negative drift, no panic"
+            );
+            assert_eq!(
+                st.terminal_blocks.get(&7),
+                Some(&30),
+                "first-write-wins: 30 kept, 77 ignored"
+            );
+        });
     });
 }
