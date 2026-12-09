@@ -2015,17 +2015,71 @@ mod tests {
         }
     }
 
+    /// Issue #283: opens the sled-backed `LocalState` at `path`, waiting
+    /// bounded on sled's *asynchronous* release of the database-file lock.
+    ///
+    /// sled's drop path never joins its global write threadpool: the last
+    /// `Arc<File>` -- and with it the exclusive `fs2` lock on the db file
+    /// -- can still be held by a queued `write_to_log` task for a sliver
+    /// after the final `Db` handle is dropped. A restart-shaped test that
+    /// drops one `LocalState` and immediately reopens the same directory
+    /// can therefore meet sled's non-blocking `try_lock_exclusive` still
+    /// holding `WouldBlock` under CI load -- the #283 flake class, observed
+    /// in CI (run 48224883320, job "Provider Agent / Rust") on the
+    /// byte-identical agent-core twin test
+    /// `local_state::tests::workload_mapping_survives_reopen_and_enforces_conflicts`
+    /// (`could not acquire lock on "/tmp/.tmp3aetrc/db": WouldBlock`); the
+    /// same drop-then-reopen shape exists in this crate's restart tests.
+    ///
+    /// The retry engages only for that exact contention error and is
+    /// bounded by a hard deadline, so no assertion is weakened: every
+    /// other storage error -- and a lock that is genuinely never released
+    /// -- still fails the test loudly. (sled's own `testing` feature makes
+    /// the same trade for the same reason: it blocks on `lock_exclusive`
+    /// instead of `try_lock_exclusive` "because during testing there are
+    /// many filesystem race condition[s] ... causing locks to be held for
+    /// long periods of time".) The brief `thread::sleep` only ever blocks
+    /// the current test thread while that contention window is open; these
+    /// tests drive `FakeEngine`s and have no runtime-timing sensitivity.
+    pub(crate) fn open_local_state(path: &std::path::Path) -> Arc<LocalState> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match LocalState::open(path) {
+                Ok(state) => return Arc::new(state),
+                Err(err) if is_sled_db_lock_contention(&err) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "sled db lock at {} still held after 10s: {err}",
+                        path.display()
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("open local state at {}: {err}", path.display()),
+            }
+        }
+    }
+
+    /// The contention signal sled surfaces through `LocalStateError`:
+    /// its failed `try_lock_exclusive` is an `io::Error` whose Display
+    /// reads `could not acquire lock on "<path>": ... WouldBlock ...`
+    /// (wrapped by sled as `IO error: ...`, then by `LocalStateError` as
+    /// `local state storage failed: ...`). agent-executor deliberately
+    /// does not depend on sled directly -- adding one would rewrite the
+    /// workspace Cargo.lock, which is out of #283's scope -- so the
+    /// signal is matched on the error text. Should sled ever reword it,
+    /// the retry simply never engages and the test behaves exactly as
+    /// before; it can never fail silently.
+    fn is_sled_db_lock_contention(err: &LocalStateError) -> bool {
+        matches!(err, LocalStateError::Storage(_))
+            && err.to_string().contains("could not acquire lock")
+    }
+
     fn executor(engine: Arc<FakeEngine>, path: &std::path::Path, max: usize) -> DockerExecutor {
         let settings = ExecutorSettings {
             max_workloads: max,
             ..Default::default()
         };
-        DockerExecutor::with_engine(
-            engine,
-            Arc::new(LocalState::open(path).expect("state")),
-            settings,
-        )
-        .expect("executor")
+        DockerExecutor::with_engine(engine, open_local_state(path), settings).expect("executor")
     }
 
     #[tokio::test]

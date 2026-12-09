@@ -878,7 +878,10 @@ mod tests {
         };
         VmExecutor::with_engine(
             engine,
-            Arc::new(LocalState::open(path).expect("state")),
+            // #283: the bounded-wait open lives with the Docker-path test
+            // helpers in the crate root's test module; both restart-shaped
+            // suites need the same sled lock-release wait.
+            crate::tests::open_local_state(path),
             settings,
             Arc::new(FakeImageFetcher { bytes: image_bytes }),
         )
