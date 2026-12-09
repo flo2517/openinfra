@@ -2,10 +2,54 @@
 
 pub use pallet::*;
 
-use frame_support::weights::Weight;
+use frame_support::{dispatch::DispatchResult, weights::Weight};
 
 pub trait ProviderLookup<AccountId> {
     fn is_lease_eligible(provider: &AccountId) -> bool;
+}
+
+/// ADR-038 §4's terminal-transition hook (issue #252) + ADR-047 §4's
+/// terminal-block registration: what pallet-lease calls when a lease
+/// enters a terminal state (Completed or Expired). The runtime bridges
+/// the three methods to the pallets that own the facts -- the same
+/// narrow-trait-per-concern discipline every other cross-pallet seam in
+/// this codebase uses (pallet-scheduling's CapacityLedger/LeaseCreator,
+/// pallet-escrow's LeaseExists): pallet-lease holds NO compile
+/// dependency on pallet-scheduling or pallet-resource-market (it depends
+/// on no other pallet at all -- the direction that keeps the dependency
+/// graph acyclic, since pallet-scheduling already depends on this
+/// crate's LeaseState), and the hook is an effect of a validated
+/// transition, not a change to `update_lease_state`'s signature or its
+/// transition table (ADR-038 §4's constraint).
+pub trait OnLeaseTerminal<AccountId, BlockNumber> {
+    /// The on-chain scheduling record's reservation for `lease_id`: the
+    /// provider the capacity was committed against, and the committed
+    /// amounts (cpu millicores, ram MB, storage GB) -- read from
+    /// pallet-scheduling's ScheduledLeases through the runtime bridge.
+    /// `None` = the lease has no scheduling record (it never went
+    /// through schedule_workload -- e.g. a direct create_lease from the
+    /// custodial-bridge path): no on-chain capacity was ever committed
+    /// for it (reserve_capacity is only ever called inside
+    /// schedule_workload), so there is nothing to release -- the hook
+    /// skips the release, a documented no-op and not an error.
+    fn scheduled_reservation(lease_id: u64) -> Option<(AccountId, u32, u64, u64)>;
+
+    /// Saturating release of `amounts` from `provider`'s committed
+    /// capacity (pallet-resource-market's release_capacity, through the
+    /// runtime bridge). Saturating so that even a hypothetical re-fire
+    /// of the hook cannot drive the ledger negative or panic on drift.
+    fn release(provider: &AccountId, cpu: u32, ram: u64, storage: u64);
+
+    /// ADR-047 §4's terminal-block registration (pallet-scheduling's
+    /// record_terminal_lease_block, through the runtime bridge): records
+    /// `at` as the block at which `lease_id` became terminal,
+    /// first-write-wins. Called on EVERY terminal transition, including
+    /// for leases with no scheduling record -- the terminal block is a
+    /// property of the lease, not of the scheduling path, and the entry
+    /// is infallible (an always-Ok insert), so the DispatchResult is
+    /// returned for fidelity to the entry it forwards to and ignored by
+    /// the caller.
+    fn record_terminal_block(lease_id: u64, at: BlockNumber) -> DispatchResult;
 }
 
 pub trait WeightInfo {
@@ -24,7 +68,7 @@ impl WeightInfo for () {
 
 #[frame_support::pallet]
 pub mod pallet {
-    use super::{ProviderLookup, WeightInfo};
+    use super::{OnLeaseTerminal, ProviderLookup, WeightInfo};
     use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
     use frame_support::{
         ensure,
@@ -73,6 +117,13 @@ pub mod pallet {
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
         type LeaseOrigin: EnsureOrigin<Self::RuntimeOrigin>;
         type ProviderLookup: ProviderLookup<Self::AccountId>;
+        /// ADR-038 §4's terminal-transition hook (issue #252): called on
+        /// every transition into a terminal state (Completed or Expired)
+        /// to release the lease's on-chain committed capacity and record
+        /// its terminal block (ADR-047 §4). The runtime bridges it to
+        /// pallet-scheduling's scheduling record + terminal-block entry
+        /// and pallet-resource-market's release_capacity.
+        type OnLeaseTerminal: OnLeaseTerminal<Self::AccountId, BlockNumberFor<Self>>;
         #[pallet::constant]
         type MaxDuration: Get<BlockNumberFor<Self>>;
         type WeightInfo: WeightInfo;
@@ -166,6 +217,54 @@ pub mod pallet {
             });
             Ok(())
         }
+
+        /// ADR-038 §4's release hook + ADR-047 §4's terminal-block
+        /// registration (issue #252): the effects every transition into
+        /// a terminal state (Completed or Expired) carries. Within the
+        /// current transition table those are exactly the
+        /// Active -> Completed, Active -> Expired, and Disputed ->
+        /// Completed arms; the hook keys on the NEW state being terminal
+        /// rather than on the (old, new) pair, so any future arm added
+        /// to the table that lands in a terminal state fires it too --
+        /// and no exit from a terminal state exists, so a lease becomes
+        /// terminal exactly once. Internal-only entry point, mirroring
+        /// create_lease_internal's shape: `update_lease_state`'s terminal
+        /// arms call it; no public surface and no other pallet reaches it
+        /// directly, and it changes no signature, no call encoding, and
+        /// no transition table (ADR-038 §4's constraint: the hook is an
+        /// effect of the transition, not a change to it).
+        ///
+        /// Effects, in order:
+        /// 1. Release the lease's on-chain committed capacity -- the
+        ///    scheduling record's amounts, released against the
+        ///    record's provider (the one reserve_capacity charged; for
+        ///    scheduled leases it is always the lease's own provider,
+        ///    schedule_workload creating both atomically). A lease with
+        ///    NO scheduling record releases nothing: no on-chain
+        ///    capacity was ever committed for it (reserve_capacity is
+        ///    only called inside schedule_workload), so the release is a
+        ///    documented no-op, not an error and not a panic.
+        /// 2. Record the block at which the lease became terminal
+        ///    (ADR-047 §4's duration input for settle_provider_reward),
+        ///    on EVERY terminal transition including record-less leases:
+        ///    the terminal block is a property of the lease, the entry
+        ///    is first-write-wins and infallible, and the write is
+        ///    inert-but-uniform for leases no settlement will ever read.
+        ///
+        /// Both effects are individually idempotent (saturating release,
+        /// first-write-wins record), so even a hypothetical re-fire of
+        /// this entry cannot corrupt the ledger or move a recorded block.
+        pub fn apply_terminal_effects(lease_id: LeaseId) {
+            let at = frame_system::Pallet::<T>::block_number();
+            if let Some((provider, cpu, ram, storage)) =
+                T::OnLeaseTerminal::scheduled_reservation(lease_id)
+            {
+                T::OnLeaseTerminal::release(&provider, cpu, ram, storage);
+            }
+            // Infallible by construction (first-write-wins insert); the
+            // DispatchResult is deliberately ignored.
+            let _ = T::OnLeaseTerminal::record_terminal_block(lease_id, at);
+        }
     }
 
     #[pallet::call]
@@ -212,6 +311,17 @@ pub mod pallet {
                     );
                 }
                 lease.state = new_state;
+                // ADR-038 §4's hook (issue #252): every transition into
+                // a terminal state releases the lease's committed
+                // capacity and records its terminal block (ADR-047 §4).
+                // Keyed on the new state being terminal -- within this
+                // table exactly the Active -> Completed, Active ->
+                // Expired, and Disputed -> Completed arms; Created ->
+                // Active and Active -> Disputed are not terminal and
+                // fire nothing. The table itself above is unchanged.
+                if matches!(new_state, LeaseState::Completed | LeaseState::Expired) {
+                    Self::apply_terminal_effects(lease_id);
+                }
                 Self::deposit_event(Event::LeaseStateChanged {
                     lease_id,
                     old_state,

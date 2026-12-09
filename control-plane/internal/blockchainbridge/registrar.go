@@ -18,14 +18,17 @@ import (
 )
 
 const (
-	// supportedSpecVersion is 7, not 6, and supportedTransactionVersion is
-	// supportedSpecVersion is 9, not 8, and supportedTransactionVersion is
-	// 4, not 3: issue #249's pallet-escrow storage-version gate rides this
-	// spec bump (the executive runs SingleBlockMigrations only when
-	// runtime_upgraded() sees a version change) -- full rationale in the
-	// "spec_version 8 -> 9" paragraph below. Before that: issue #240
-	// (ADR-047 §1) made pallet-network-validator's rounds runtime-defined
-	// (RoundLength constant + the round-window enforcement in
+	// supportedSpecVersion is 10, not 9, and supportedTransactionVersion is
+	// 4: issue #252 (ADR-038 §4's release hook, ADR-047 §4's terminal
+	// block) made pallet-lease's terminal transitions write the capacity
+	// ledger and the terminal-block map -- full rationale in the
+	// "spec_version 9 -> 10" paragraph below. Before that: issue #249's
+	// pallet-escrow storage-version gate rides the spec 8 -> 9 bump (the
+	// executive runs SingleBlockMigrations only when runtime_upgraded()
+	// sees a version change) -- full rationale in the "spec_version 8 ->
+	// 9" paragraph below. Before that: issue #240 (ADR-047 §1) made
+	// pallet-network-validator's rounds runtime-defined (RoundLength
+	// constant + the round-window enforcement in
 	// submit_evidence/close_round) -- full rationale in the
 	// "spec_version 7 -> 8" paragraph below. Before that: issue #255's
 	// branch A1 (issue #228 Phase A) added pallet-scheduling's
@@ -146,7 +149,30 @@ const (
 	// stays 4 (the gate adds no call-encoding change). Chains holding
 	// pre-#248 escrow state must be reset or hand-migrated before
 	// upgrading -- see blockchain/MIGRATION.md.
-	supportedSpecVersion        = 9
+	//
+	// spec_version 9 -> 10, transaction_version unchanged at 4 (issue
+	// #252, ADR-038 §4 + ADR-047 §4): pallet-lease gains the
+	// OnLeaseTerminal hook -- every transition into a terminal state
+	// (Active -> Completed, Active -> Expired, Disputed -> Completed)
+	// now releases the lease's committed capacity from
+	// pallet-resource-market's ledger and records the transition's block
+	// in pallet-scheduling's TerminalLeaseBlocks map. #255's working
+	// rule bumps spec_version whenever calls or storage change; here it
+	// is STORAGE BEHAVIOUR that changes -- no call is added or re-encoded
+	// (update_lease_state keeps its exact SCALE shape, pallet-lease's
+	// transition table is untouched), so transaction_version stays 4.
+	// This is the flag-on prerequisite for ADR-038 §8's
+	// OnChainSchedulingEnabled (with issue #253's measured weights still
+	// outstanding): without the hook, every completed or expired
+	// on-chain lease leaked its committed capacity permanently. The bump
+	// exists because a bridge built against spec 9 expects terminal
+	// transitions to leak capacity and record no terminal block; this
+	// gate's exact-match refuses that bridge against the new runtime,
+	// and vice versa. No storage migration: no stored shape changed
+	// (both maps already exist, they simply gain writers). Renumbered
+	// from the 8 -> 9 this branch carried before #269 merged -- the
+	// renumber this PR's body promised.
+	supportedSpecVersion        = 10
 	supportedTransactionVersion = 4
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2

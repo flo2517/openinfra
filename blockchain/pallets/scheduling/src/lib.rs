@@ -463,20 +463,22 @@ pub mod pallet {
     /// an automatic one.
     ///
     /// PREREQUISITES before root flips this on -- a governance act with
-    /// real consequences, not an experiment toggle. Both are OPEN issues,
-    /// not merged work:
-    /// - Issue #252 (open): the ADR-038 §4 release hook on pallet-lease's
-    ///   terminal transitions (into Completed/Expired -- Active ->
-    ///   Completed, Active -> Expired, and Disputed -> Completed). Without
-    ///   it, every completed or expired on-chain lease leaks its committed
-    ///   capacity permanently (only abandon_unstarted_lease and remove_offer
-    ///   release), driving providers toward permanent NoEligibleProvider.
+    /// real consequences, not an experiment toggle:
+    /// - Issue #252's release hook: LANDED. pallet-lease's OnLeaseTerminal
+    ///   hook (Active -> Completed, Active -> Expired, and Disputed ->
+    ///   Completed) releases the lease's committed capacity into
+    ///   pallet-resource-market and records its terminal block here
+    ///   (ADR-047 §4). Without it, every completed or expired on-chain
+    ///   lease leaked its committed capacity permanently (only
+    ///   abandon_unstarted_lease and remove_offer released), driving
+    ///   providers toward permanent NoEligibleProvider.
     /// - Issue #253 (open): the frame_benchmarking suite + CI job +
     ///   MEASURED weights replacing the derived ones (SchedulingWeightInfo)
     ///   wired today. Without it, this permissionless decision surface runs
     ///   feeless extrinsics (no pallet-transaction-payment yet) priced by a
     ///   derivation that has never been measured -- the only
-    ///   block-stuffing defense there is.
+    ///   block-stuffing defense there is. This is the remaining
+    ///   prerequisite; the flag stays OFF until it lands too.
     #[pallet::storage]
     #[pallet::getter(fn on_chain_scheduling_enabled)]
     pub type OnChainSchedulingEnabled<T: Config> = StorageValue<_, bool, ValueQuery>;
@@ -510,13 +512,15 @@ pub mod pallet {
     /// -- this map is that addition, kept in pallet-scheduling next to
     /// the scheduling records settle_provider_reward reads.
     ///
-    /// The intended writer is issue #252's hook: pallet-lease's
+    /// The writer is issue #252's hook (landed): pallet-lease's
     /// update_lease_state, at the Active/Disputed -> Completed/Expired
-    /// transitions, calls record_terminal_lease_block below (the same
-    /// single insertion point that will also call release_capacity --
-    /// #252 is NOT delivered here; it branches on this entry). Until
-    /// then the entry exists, is idempotent, and is tested; no on-chain
-    /// caller exists yet, so the map stays empty in production.
+    /// transitions, calls record_terminal_lease_block below through its
+    /// OnLeaseTerminal seam -- the same single insertion point that also
+    /// calls release_capacity. The entry stays idempotent (first-write-
+    /// wins) so a hypothetical re-fire cannot move a recorded block.
+    /// Leases with no scheduling record (never scheduled on-chain) get
+    /// their terminal block recorded too: the block is a property of the
+    /// lease, and the write is inert for leases no settlement will read.
     #[pallet::storage]
     #[pallet::getter(fn terminal_lease_block)]
     pub type TerminalLeaseBlocks<T: Config> =
@@ -1001,14 +1005,13 @@ pub mod pallet {
         /// became terminal (the lease records that block; a small storage
         /// addition)".
         ///
-        /// The intended writer is issue #252's hook (the ADR-038 §4
-        /// release hook on pallet-lease's update_lease_state
-        /// Active/Disputed -> Completed/Expired arms): that hook is the
-        /// ONE insertion point that will both call release_capacity with
-        /// the scheduling record's committed amounts and call this entry
-        /// -- #252 is deliberately NOT delivered here (it owns the hook;
-        /// this is the seam it branches on), so until #252 lands no
-        /// on-chain caller exists and the map stays empty in production.
+        /// The writer is issue #252's hook (landed): pallet-lease's
+        /// update_lease_state terminal arms call this entry through the
+        /// OnLeaseTerminal seam -- the ONE insertion point that both
+        /// releases the scheduling record's committed capacity
+        /// (release_capacity) and calls this entry, so no second seam on
+        /// the same arms exists. The hook asserts the transition
+        /// happened inside pallet-lease's validated transition.
         ///
         /// Idempotent, first-write-wins: a lease becomes terminal exactly
         /// once (pallet-lease's transition table has no exit from a
