@@ -1456,11 +1456,20 @@ mod tests {
             fail: std::sync::atomic::AtomicBool::new(false),
         });
         let delivery = Arc::new(
-            crate::delivery::SpecDelivery::new(
+            crate::delivery::SpecDelivery::with_options(
                 Arc::clone(&chain) as Arc<dyn ChainVerifier>,
                 private.clone(),
                 Vec::new(),
                 Arc::clone(&handler) as Arc<dyn crate::delivery::VerifiedSpecHandler>,
+                crate::delivery::DeliveryOptions {
+                    // The fixture's mailboxes are loopback test servers named
+                    // as on-chain locators -- the dev/E2E opt-in's exact case
+                    // (#300: strict-by-default refuses non-public on-chain
+                    // locators; this fixture IS the documented dev/E2E
+                    // scenario, and the per-dial warning still fires).
+                    allow_non_public_locators_dev: true,
+                    ..Default::default()
+                },
             )
             .expect("delivery builds"),
         );

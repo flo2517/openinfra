@@ -31,6 +31,22 @@
 //! TLS mailbox transport is future work; a locator that needs one stays a
 //! withheld spec (timeout -> abandonment), never a silent downgrade.
 //!
+//! **Locator addresses (#300, ADR-045 §4's "public service endpoint").**
+//! The tenant writes the locators, so their ADDRESSES are untrusted input
+//! too. An on-chain locator is therefore resolved ONCE (through a
+//! mockable [`HostResolver`] seam; production is the OS resolver), EVERY
+//! answer is checked against the documented non-public table
+//! ([`non_public_address_reason`] -- loopback, RFC 1918, link-local incl.
+//! `169.254.169.254`, CGNAT, the IPv6 analogues, ...), and the socket
+//! then connects to the checked IP, never the hostname: a second,
+//! rebound, DNS answer can never reach it (the DNS-rebinding defence).
+//! A locator that fails the policy is a SKIPPED CANDIDATE -- named,
+//! logged, exactly like a failed fetch -- never a veto: the no-veto loop
+//! below stands. Operator-configured mailboxes (`chain.mailboxes`) are
+//! exempt (the operator configured them) and are dialled as before, and
+//! the dev/E2E opt-in (`chain.allow_non_public_locators_dev`, DEFAULT
+//! OFF, loudly warned) lets a local stack dial non-public addresses.
+//!
 //! **What a delivered spec is.** The envelope's plaintext is the tenant's
 //! `spec_bytes`: ADR-045 §2's exact encoded `WorkloadSpec` -- this
 //! repository's pinned serialization is `salt(32) ‖ proto3-encoded
@@ -87,6 +103,7 @@
 //! [`DELIVERY_ATTEMPT_TIMEOUT`]. Nothing here is durable state: a restart
 //! re-discovers from the chain (the watcher's J5 discipline).
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -165,6 +182,21 @@ pub enum DeliveryOutcome {
     Refused(String),
 }
 
+/// Issue #300's locator-policy options for [`SpecDelivery`]. The defaults
+/// are the production posture: strict (non-public on-chain locators
+/// refused) + the OS resolver.
+#[derive(Default)]
+pub struct DeliveryOptions {
+    /// `chain.allow_non_public_locators_dev` (agent-core): the explicit
+    /// dev/E2E opt-in letting on-chain locators name non-public
+    /// addresses, loudly warned per dial. DEFAULT OFF -- never set in
+    /// production. Operator-configured mailboxes are exempt regardless.
+    pub allow_non_public_locators_dev: bool,
+    /// The hostname resolver; `None` = [`SystemHostResolver`]. Tests mock
+    /// it (the DNS-rebinding test answers "public then private").
+    pub resolver: Option<Arc<dyn HostResolver>>,
+}
+
 /// The delivery component: the Agent's mailbox client + envelope opener +
 /// commitment verifier. Constructed once per process (agent-cli, pull
 /// mode) from the configured [`ChainVerifier`], the Agent's X-Wing seed,
@@ -175,18 +207,47 @@ pub struct SpecDelivery {
     mailboxes: Vec<String>,
     handler: Arc<dyn VerifiedSpecHandler>,
     http: reqwest::Client,
+    /// #300: the explicit dev/E2E opt-in (DEFAULT OFF) letting on-chain
+    /// locators name non-public addresses; operator-configured mailboxes
+    /// are exempt regardless.
+    allow_non_public_locators_dev: bool,
+    /// #300: the hostname resolver (mocked in tests; the OS resolver in
+    /// production). On-chain locators are resolved ONCE through it and
+    /// dialled at the checked IP.
+    resolver: Arc<dyn HostResolver>,
 }
 
 impl SpecDelivery {
-    /// Builds the component. `mailboxes` are the operator-configured base
-    /// URLs (ADR-045 §4: "may also poll mailboxes its operator configures");
-    /// each is validated here (fail-fast at construction -- a bad config is
-    /// a startup error, never a silently-skipped mailbox).
+    /// Builds the component with the production posture ([`DeliveryOptions::default`]:
+    /// strict locator policy + the OS resolver). `mailboxes` are the
+    /// operator-configured base URLs (ADR-045 §4: "may also poll
+    /// mailboxes its operator configures"); each is validated here
+    /// (fail-fast at construction -- a bad config is a startup error,
+    /// never a silently-skipped mailbox).
     pub fn new(
         verifier: Arc<dyn ChainVerifier>,
         private_key: PrivateKey,
         mailboxes: Vec<String>,
         handler: Arc<dyn VerifiedSpecHandler>,
+    ) -> Result<Self, String> {
+        Self::with_options(
+            verifier,
+            private_key,
+            mailboxes,
+            handler,
+            DeliveryOptions::default(),
+        )
+    }
+
+    /// Builds the component with explicit [`DeliveryOptions`] (agent-cli
+    /// passes the config's `allow_non_public_locators_dev` + the resolver
+    /// seam; tests mock the resolver).
+    pub fn with_options(
+        verifier: Arc<dyn ChainVerifier>,
+        private_key: PrivateKey,
+        mailboxes: Vec<String>,
+        handler: Arc<dyn VerifiedSpecHandler>,
+        options: DeliveryOptions,
     ) -> Result<Self, String> {
         let mut validated = Vec::with_capacity(mailboxes.len());
         for mailbox in &mailboxes {
@@ -203,6 +264,10 @@ impl SpecDelivery {
             mailboxes: validated,
             handler,
             http,
+            allow_non_public_locators_dev: options.allow_non_public_locators_dev,
+            resolver: options
+                .resolver
+                .unwrap_or_else(|| Arc::new(SystemHostResolver)),
         })
     }
 
@@ -266,9 +331,24 @@ impl SpecDelivery {
 
         // -- 3. The locators: the lease's on-chain delivery locators first
         // (the tenant named them in schedule_workload), then the
-        // operator-configured mailboxes.
-        let mut candidates = self.onchain_locators(lease_id).await?;
-        candidates.extend(self.mailboxes.iter().cloned());
+        // operator-configured mailboxes. Each candidate remembers WHERE it
+        // came from (#300): on-chain locators go through the address
+        // policy + resolve-once-dial-the-IP below; operator-configured
+        // mailboxes are exempt (the operator configured them) and are
+        // dialled as before.
+        let mut candidates: Vec<Candidate> = self
+            .onchain_locators(lease_id)
+            .await?
+            .into_iter()
+            .map(|base| Candidate {
+                base,
+                onchain: true,
+            })
+            .collect();
+        candidates.extend(self.mailboxes.iter().cloned().map(|base| Candidate {
+            base,
+            onchain: false,
+        }));
         if candidates.is_empty() {
             // No locator anywhere: the spec cannot arrive through a
             // channel this Agent knows -- the timeout owns the fail-closed
@@ -302,8 +382,40 @@ impl SpecDelivery {
         //   `Nothing` -- the withholding state the timeout owns.
         let mut failures: Vec<String> = Vec::new();
         let mut saw_mismatch = false;
-        for base in &candidates {
-            match self.fetch_envelope(base, lease_id).await? {
+        for candidate in &candidates {
+            let base = &candidate.base;
+            // #300: an on-chain locator is resolved ONCE, every answer is
+            // checked against the non-public policy, and the dial goes to
+            // the checked IP -- never the hostname (the DNS-rebinding
+            // defence). A refused locator is a SKIPPED CANDIDATE (exactly
+            // like a failed fetch: named, logged, next candidate) -- never
+            // a veto (the no-veto loop above stands). Operator-configured
+            // mailboxes are exempt and dial as before.
+            let dial = if candidate.onchain {
+                match resolve_locator_target(
+                    self.resolver.as_ref(),
+                    self.allow_non_public_locators_dev,
+                    base,
+                )
+                .await
+                {
+                    Ok(target) => Some(target),
+                    Err(reason) => {
+                        warn!(
+                            lease_id,
+                            locator = %base,
+                            %reason,
+                            "on-chain delivery locator refused by the address policy (#300); \
+                             skipping it (a refused locator is a skipped candidate, never a veto)"
+                        );
+                        failures.push(format!("{base}: {reason}"));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            match self.fetch_envelope(base, lease_id, dial.as_ref()).await? {
                 Fetch::Envelope(envelope) => {
                     // -- 4. Open: wrong key / lease / chain / tampering all
                     // fail here, by construction (the AEAD + the bound
@@ -465,10 +577,28 @@ impl SpecDelivery {
         Ok(locators)
     }
 
-    /// One mailbox's answer for this lease.
-    async fn fetch_envelope(&self, base: &str, lease_id: u64) -> Result<Fetch, ChainError> {
-        let url = format!("{base}/envelopes/{lease_id}");
-        let mut response = match self.http.get(&url).send().await {
+    /// One mailbox's answer for this lease. `dial` (on-chain locators
+    /// only, #300) overrides the URL origin with the checked resolved IP
+    /// and preserves the locator's authority as the `Host` header;
+    /// operator-configured mailboxes pass `None` and are fetched by their
+    /// configured URL, as before.
+    async fn fetch_envelope(
+        &self,
+        base: &str,
+        lease_id: u64,
+        dial: Option<&DialTarget>,
+    ) -> Result<Fetch, ChainError> {
+        let url = match dial {
+            Some(target) => format!("{}{}/envelopes/{}", target.base, target.path, lease_id),
+            None => format!("{base}/envelopes/{lease_id}"),
+        };
+        let mut request = self.http.get(&url);
+        if let Some(target) = dial {
+            // The mailbox still sees the URL the tenant named: the dial
+            // goes to the checked IP, the header preserves the authority.
+            request = request.header(reqwest::header::HOST, target.host_header.as_str());
+        }
+        let mut response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
                 // A transport failure is NOT a chain error and not a refusal
@@ -537,6 +667,14 @@ impl SpecDelivery {
     }
 }
 
+/// A delivery candidate and where it came from (#300): on-chain locators
+/// (tenant-named) go through the address policy + resolve-once-dial-the-
+/// IP; operator-configured mailboxes are exempt and dial as before.
+struct Candidate {
+    base: String,
+    onchain: bool,
+}
+
 /// What one mailbox GET concluded.
 enum Fetch {
     /// 200: the raw envelope bytes (within the bound).
@@ -547,6 +685,325 @@ enum Fetch {
     Gone,
     /// Any other answer: an unusable response, named and logged.
     Unusable(String),
+}
+
+/// The named non-public address classes an on-chain delivery locator must
+/// not name or resolve to (issue #300, enforcing ADR-045 §4's "A locator
+/// names a public service endpoint, never a person or a home address").
+///
+/// The list is the "not globally routable" closure, decided and drawn
+/// here (the issue asked for the line to be stated):
+///
+/// | Class | Ranges |
+/// |---|---|
+/// | "This host" on any network (RFC 1122) | `0.0.0.0/8` |
+/// | RFC 1918 private | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` |
+/// | Carrier-grade NAT (RFC 6598) | `100.64.0.0/10` |
+/// | Loopback | `127.0.0.0/8`, `::1/128` |
+/// | Link-local (incl. `169.254.169.254`, the cloud metadata address) | `169.254.0.0/16`, `fe80::/10` |
+/// | IETF protocol assignments | `192.0.0.0/24` |
+/// | Documentation (RFC 5737 / RFC 3849) | `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32` |
+/// | Benchmarking (RFC 2544) | `198.18.0.0/15` |
+/// | Deprecated site-local (RFC 3879) | `fec0::/10` |
+/// | Multicast / reserved / broadcast | `224.0.0.0/4`, `240.0.0.0/4` (incl. `255.255.255.255`) |
+/// | Unspecified | `::/128` |
+/// | Unique-local addresses (ULA) | `fc00::/7` |
+/// | NAT64 local-use (RFC 8215) | `64:ff9b:1::/48` |
+/// | Deprecated IPv4-compatible (RFC 4291) | the `::/96` remainder (after `::`, `::1`, mapped) -- refused outright: obsolete format, stack-dependent routing, no legitimate mailbox uses it |
+/// | IPv4-mapped / NAT64-translated | `::ffff:0:0/96`, `64:ff9b::/96` -- the embedded v4 address is checked against the v4 rows (a mapped PUBLIC address stays public) |
+///
+/// Everything else is treated as globally reachable. The check is strict
+/// in one direction, stated here because the caller relies on it: a
+/// hostname whose answers include ANY non-public address is refused in
+/// full (an attacker's DNS answering with a public/private mix gains
+/// nothing), and the Agent then dials the FIRST resolved IP -- never the
+/// hostname (the DNS-rebinding defence: the answer is checked once, at
+/// resolve time, and the checked IP is what the socket connects to).
+pub fn non_public_address_reason(ip: IpAddr) -> Option<&'static str> {
+    match ip {
+        IpAddr::V4(v4) => non_public_v4_reason(v4),
+        IpAddr::V6(v6) => non_public_v6_reason(v6),
+    }
+}
+
+/// The IPv4 rows of [`non_public_address_reason`].
+fn non_public_v4_reason(ip: Ipv4Addr) -> Option<&'static str> {
+    let addr = u32::from(ip);
+    let in4 = |prefix: u32, bits: u8| {
+        let mask = u32::MAX << (32 - u32::from(bits));
+        addr & mask == prefix & mask
+    };
+    if in4(0x0000_0000, 8) {
+        return Some("0.0.0.0/8 (this host, RFC 1122)");
+    }
+    if in4(0x0A00_0000, 8) {
+        return Some("10.0.0.0/8 (RFC 1918 private)");
+    }
+    if in4(0x6440_0000, 10) {
+        return Some("100.64.0.0/10 (RFC 6598 carrier-grade NAT)");
+    }
+    if in4(0x7F00_0000, 8) {
+        return Some("127.0.0.0/8 (loopback)");
+    }
+    if in4(0xA9FE_0000, 16) {
+        return Some("169.254.0.0/16 (link-local, incl. 169.254.169.254 cloud metadata)");
+    }
+    if in4(0xAC10_0000, 12) {
+        return Some("172.16.0.0/12 (RFC 1918 private)");
+    }
+    if in4(0xC000_0000, 24) {
+        return Some("192.0.0.0/24 (IETF protocol assignments)");
+    }
+    if in4(0xC000_0200, 24) {
+        return Some("192.0.2.0/24 (RFC 5737 TEST-NET-1 documentation)");
+    }
+    if in4(0xC0A8_0000, 16) {
+        return Some("192.168.0.0/16 (RFC 1918 private)");
+    }
+    if in4(0xC612_0000, 15) {
+        return Some("198.18.0.0/15 (RFC 2544 benchmarking)");
+    }
+    if in4(0xC633_6400, 24) {
+        return Some("198.51.100.0/24 (RFC 5737 TEST-NET-2 documentation)");
+    }
+    if in4(0xCB00_7100, 24) {
+        return Some("203.0.113.0/24 (RFC 5737 TEST-NET-3 documentation)");
+    }
+    if in4(0xE000_0000, 4) {
+        return Some("224.0.0.0/4 (multicast)");
+    }
+    if in4(0xF000_0000, 4) {
+        return Some("240.0.0.0/4 (reserved, incl. 255.255.255.255 broadcast)");
+    }
+    None
+}
+
+/// The IPv6 rows of [`non_public_address_reason`]. The mapped and
+/// translated ranges delegate to the v4 rows: such an address is as
+/// (non-)public as the v4 address embedded in its low 32 bits.
+fn non_public_v6_reason(ip: Ipv6Addr) -> Option<&'static str> {
+    let mut buf = [0u8; 16];
+    for (i, group) in ip.segments().iter().enumerate() {
+        buf[i * 2..i * 2 + 2].copy_from_slice(&group.to_be_bytes());
+    }
+    let addr = u128::from_be_bytes(buf);
+    let in6 = |prefix: u128, bits: u8| {
+        let mask = u128::MAX << (128 - u32::from(bits));
+        addr & mask == prefix & mask
+    };
+    // The embedded-v4 delegation, shared by the mapped and translated
+    // ranges (the low 32 bits ARE the v4 address in both shapes).
+    let embedded_v4 = || non_public_v4_reason(Ipv4Addr::from((addr & 0xFFFF_FFFF) as u32));
+    if in6(0, 128) {
+        return Some("::/128 (unspecified)");
+    }
+    if in6(1, 128) {
+        return Some("::1/128 (loopback)");
+    }
+    if in6(0x0000_0000_0000_0000_0000_FFFF_0000_0000, 96) {
+        return embedded_v4();
+    }
+    // The deprecated IPv4-compatible `::/96` remainder (::a.b.c.d, after
+    // ::/::1/mapped): an obsolete format (RFC 4291) with stack-dependent
+    // routing -- refused outright, not delegated (no legitimate mailbox
+    // uses it; the mapped and translated forms below ARE real
+    // reachability vectors, so they delegate to the embedded v4).
+    if in6(0, 96) {
+        return Some("::/96 remainder (deprecated IPv4-compatible address, RFC 4291)");
+    }
+    if in6(0x0064_FF9B_0001_0000_0000_0000_0000_0000, 48) {
+        return Some("64:ff9b:1::/48 (RFC 8215 NAT64 local-use)");
+    }
+    if in6(0x0064_FF9B_0000_0000_0000_0000_0000_0000, 96) {
+        return embedded_v4();
+    }
+    if in6(0xFC00_0000_0000_0000_0000_0000_0000_0000, 7) {
+        return Some("fc00::/7 (unique-local address)");
+    }
+    if in6(0xFE80_0000_0000_0000_0000_0000_0000_0000, 10) {
+        return Some("fe80::/10 (link-local)");
+    }
+    if in6(0xFEC0_0000_0000_0000_0000_0000_0000_0000, 10) {
+        return Some("fec0::/10 (deprecated site-local, RFC 3879)");
+    }
+    if in6(0x2001_0DB8_0000_0000_0000_0000_0000_0000, 32) {
+        return Some("2001:db8::/32 (RFC 3849 documentation)");
+    }
+    None
+}
+
+/// Resolves a locator hostname to the addresses the resolver answers with
+/// (the DNS half of #300's "resolve once, check every answer, dial the
+/// checked IP" rule). A trait so the DNS-rebinding test can mock it;
+/// production is [`SystemHostResolver`].
+#[async_trait]
+pub trait HostResolver: Send + Sync {
+    /// One lookup of `host` (no cache, no retry): every address the
+    /// resolver answers with, in its order. An error (or an empty list)
+    /// is a refusal the candidate loop names and skips.
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, String>;
+}
+
+/// The production resolver: the OS resolver via tokio's `lookup_host` --
+/// the same resolution reqwest would perform, except the Agent performs
+/// it ONCE, checks every answer, and dials the checked IP, so a second
+/// (rebound) answer can never reach the socket.
+pub struct SystemHostResolver;
+
+#[async_trait]
+impl HostResolver for SystemHostResolver {
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
+        tokio::net::lookup_host((host, port))
+            .await
+            .map(|addresses| addresses.map(|socket| socket.ip()).collect())
+            .map_err(|error| format!("locator hostname {host} did not resolve: {error}"))
+    }
+}
+
+/// Where a checked on-chain locator is actually dialled: the resolved IP,
+/// never the hostname (#300's DNS-rebinding defence). The locator's
+/// original authority rides along as the HTTP `Host` header (so the
+/// mailbox still sees the URL the tenant named), and its path prefix (a
+/// base may carry one) is preserved in the URL.
+#[derive(Debug, Clone)]
+struct DialTarget {
+    /// `http://ip:port` (IPv6 bracketed): the URL origin the socket
+    /// connects to -- the checked IP, verbatim.
+    base: String,
+    /// The locator's path prefix ("" when none): kept between the origin
+    /// and `/envelopes/{id}` exactly as the configured URL carried it.
+    path: String,
+    /// The locator's original authority (`host` or `host:port`): the
+    /// `Host` header of the GET.
+    host_header: String,
+}
+
+/// Resolves + policy-checks one on-chain locator and returns its dial
+/// target. A free function (not a method) so the rebinding and opt-in
+/// tests drive it with a mock resolver and no chain: every answer is
+/// checked against [`non_public_address_reason`] (ANY non-public answer
+/// refuses the locator in full), and the FIRST answer is what gets
+/// dialled -- the hostname is never handed to the HTTP client, so a
+/// second, rebound, DNS answer can never reach the socket.
+async fn resolve_locator_target(
+    resolver: &dyn HostResolver,
+    allow_non_public_locators_dev: bool,
+    base: &str,
+) -> Result<DialTarget, String> {
+    let (authority, path) = authority_and_path(base)?;
+    let (host, port) = split_host_port(authority)?;
+    // A literal IP names itself: no DNS, the policy applies directly.
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        check_locator_address(ip, base, allow_non_public_locators_dev)?;
+        return Ok(DialTarget {
+            base: ip_dial_base(ip, port),
+            path: path.to_string(),
+            host_header: authority.to_string(),
+        });
+    }
+    let addresses = resolver.resolve(&host, port).await?;
+    if addresses.is_empty() {
+        return Err(format!("locator {base} resolved to no address"));
+    }
+    // EVERY answer is checked: an attacker's DNS answering with a
+    // public/private mix gains nothing.
+    for ip in &addresses {
+        check_locator_address(*ip, base, allow_non_public_locators_dev)?;
+    }
+    Ok(DialTarget {
+        base: ip_dial_base(addresses[0], port),
+        path: path.to_string(),
+        host_header: authority.to_string(),
+    })
+}
+
+/// The policy for one resolved address: refused (named) when non-public
+/// and the dev opt-in is off; allowed WITH A LOUD WARN when the opt-in is
+/// on (#300: dev/E2E stacks only, never production).
+fn check_locator_address(
+    ip: IpAddr,
+    base: &str,
+    allow_non_public_locators_dev: bool,
+) -> Result<(), String> {
+    match non_public_address_reason(ip) {
+        Some(reason) if !allow_non_public_locators_dev => Err(format!(
+            "locator {base} names/resolves to a non-public address {ip} ({reason}); on-chain \
+             locators must name a public service endpoint (ADR-045 §4, #300) -- a dev/E2E stack \
+             opts in with chain.allow_non_public_locators_dev"
+        )),
+        Some(reason) => {
+            warn!(
+                %ip,
+                %reason,
+                locator = %base,
+                "allow_non_public_locators_dev is set: dialling a NON-PUBLIC locator address \
+                 -- dev/E2E opt-in only, never in production"
+            );
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
+/// The dial origin for a checked IP: `http://ip:port`, IPv6 bracketed
+/// (the URL form RFC 3986 requires for v6 literals).
+fn ip_dial_base(ip: IpAddr, port: u16) -> String {
+    match ip {
+        IpAddr::V6(ip) => format!("http://[{ip}]:{port}"),
+        IpAddr::V4(ip) => format!("http://{ip}:{port}"),
+    }
+}
+
+/// The authority + path of a validated base URL: the `http://` prefix
+/// stripped, split at the first `/`. A base may carry a path prefix (the
+/// authority is what gets resolved and dialled; the path is preserved in
+/// the dialled URL exactly as the configured URL carried it).
+fn authority_and_path(base: &str) -> Result<(&str, &str), String> {
+    let rest =
+        stripped_scheme(base).ok_or_else(|| format!("locator {base} is not an http:// URL"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err(format!("locator {base} has no host"));
+    }
+    Ok((authority, path))
+}
+
+/// Splits an authority (`host`, `host:port`, `[v6]`, `[v6]:port`) into
+/// its host and port (default 80). A malformed authority is a refusal,
+/// never a guess.
+fn split_host_port(authority: &str) -> Result<(String, u16), String> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let close = rest
+            .find(']')
+            .ok_or_else(|| format!("malformed IPv6 authority {authority:?} (no ']')"))?;
+        let host = &rest[..close];
+        let tail = &rest[close + 1..];
+        let port = match tail.strip_prefix(':') {
+            Some(port) => port
+                .parse::<u16>()
+                .map_err(|_| format!("malformed port in authority {authority:?}"))?,
+            None if tail.is_empty() => 80,
+            _ => return Err(format!("malformed IPv6 authority {authority:?}")),
+        };
+        if host.is_empty() || host.parse::<Ipv6Addr>().is_err() {
+            return Err(format!("malformed IPv6 authority {authority:?}"));
+        }
+        return Ok((host.to_string(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() => Ok((
+            host.to_string(),
+            port.parse::<u16>()
+                .map_err(|_| format!("malformed port in authority {authority:?}"))?,
+        )),
+        // No port: the whole authority is the host. A bare `:port` or an
+        // empty host stays as-is and the resolver/DNS refuses it loudly
+        // (fail closed).
+        _ => Ok((authority.to_string(), 80)),
+    }
 }
 
 /// Validates an operator-configured mailbox (or an on-chain locator's
@@ -601,6 +1058,9 @@ fn trim_nul_terminator(bytes: &[u8]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
     use super::*;
 
     #[test]
@@ -633,5 +1093,380 @@ mod tests {
         assert!(trim_nul_terminator(&all_zero).is_empty());
         let full = [b'x'; 128];
         assert_eq!(trim_nul_terminator(&full).len(), 128);
+    }
+
+    // -- #300: the on-chain locator address policy -------------------------
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().expect("test address parses")
+    }
+
+    /// #300's refusal table: every documented non-public class (the issue
+    /// names loopback, RFC 1918, link-local incl. the metadata address,
+    /// CGNAT and the IPv6 analogues), plus the range boundaries and the
+    /// mapped/translated/compatible IPv4-embedded shapes.
+    #[test]
+    fn non_public_locator_table() {
+        for text in [
+            // IPv4 -- "this host", RFC 1918, CGNAT, loopback, link-local
+            "0.1.2.3",
+            "10.0.0.1",
+            "10.255.255.255",
+            "100.64.0.1",
+            "100.127.255.255",
+            "127.0.0.1",
+            "127.255.255.254",
+            "169.254.1.1",
+            "169.254.169.254", // the cloud metadata address the issue names
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.168.0.1",
+            "192.168.255.255",
+            "198.18.0.1",
+            "198.19.255.255",
+            "198.51.100.7",
+            "203.0.113.7",
+            "224.0.0.1",
+            "239.255.255.255",
+            "240.0.0.1",
+            "255.255.255.255",
+            // IPv6 -- unspecified, loopback, ULA, link-local, deprecated
+            // site-local, documentation, NAT64 local-use ...
+            "::",
+            "::1",
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "fe80::1",
+            "febf::9",
+            "fec0::1",
+            "2001:db8::1",
+            "64:ff9b:1::1",
+            // ... and the IPv4-embedded shapes: mapped and
+            // NAT64-translated (the embedded v4 decides) plus the
+            // deprecated compatible form (refused outright).
+            "::ffff:0.0.0.0",
+            "::ffff:10.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:192.168.1.1",
+            "::1.2.3.4",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::169.254.169.254",
+        ] {
+            let parsed = ip(text);
+            assert!(
+                non_public_address_reason(parsed).is_some(),
+                "{text} must be refused as non-public"
+            );
+        }
+    }
+
+    /// #300's acceptance table: public addresses (incl. the boundaries
+    /// just outside the refused ranges, and mapped/NAT64-translated
+    /// PUBLIC addresses -- the embedded v4 decides).
+    #[test]
+    fn public_locator_table() {
+        for text in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "100.63.255.255", // just below CGNAT (100.64.0.0/10)
+            "100.128.0.0",    // just above CGNAT
+            "172.15.255.255", // just below RFC 1918's 172.16.0.0/12
+            "172.32.0.0",     // just above
+            "192.169.1.1",    // not 192.168.0.0/16, not 192.0.2.0/24
+            "2606:2800:220:1:248:1893:25c8:1946",
+            "2001:4860:4860::8888",
+            "::ffff:8.8.8.8",   // mapped public
+            "64:ff9b::8.8.8.8", // NAT64-translated public
+        ] {
+            let parsed = ip(text);
+            assert!(
+                non_public_address_reason(parsed).is_none(),
+                "{text} must be accepted as public"
+            );
+        }
+    }
+
+    /// A mock [`HostResolver`] answering each call from a scripted list --
+    /// the DNS-rebinding test answers "public then private" and asserts
+    /// the second answer is never consulted.
+    struct ScriptedResolver {
+        answers: Mutex<Vec<Vec<IpAddr>>>,
+        calls: AtomicUsize,
+    }
+
+    impl ScriptedResolver {
+        fn new(answers: Vec<Vec<IpAddr>>) -> Self {
+            Self {
+                answers: Mutex::new(answers),
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl HostResolver for ScriptedResolver {
+        async fn resolve(&self, _host: &str, _port: u16) -> Result<Vec<IpAddr>, String> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let answers = self.answers.lock().unwrap();
+            answers
+                .get(call)
+                .cloned()
+                .ok_or_else(|| "scripted resolver ran out of answers".to_string())
+        }
+    }
+
+    /// #300's DNS-rebinding test: the resolver answers PUBLIC on the first
+    /// lookup and PRIVATE on the second. The policy checks the first
+    /// answer and the dial target is built from it -- the second (rebound)
+    /// answer is never consulted: a dial-by-hostname design would consult
+    /// it and connect to the private address.
+    #[tokio::test]
+    async fn rebinding_the_second_answer_is_never_consulted() {
+        let resolver = ScriptedResolver::new(vec![
+            vec![ip("93.184.216.34")], // the first answer: public
+            vec![ip("127.0.0.1")],     // the rebound answer: private
+        ]);
+        let target = resolve_locator_target(&resolver, false, "http://rebind.test:8080")
+            .await
+            .expect("the first (public) answer must carry the locator");
+        assert_eq!(target.base, "http://93.184.216.34:8080");
+        assert_eq!(target.host_header, "rebind.test:8080");
+        assert_eq!(
+            resolver.calls(),
+            1,
+            "the resolver is consulted ONCE -- the rebound second answer \
+             must never reach the socket"
+        );
+    }
+
+    /// #300's opt-in: OFF (the default) refuses a non-public locator,
+    /// naming the class and the opt-in; ON accepts it (the loud warn in
+    /// `check_locator_address` is the other half -- dev/E2E only).
+    #[tokio::test]
+    async fn the_dev_opt_in_gates_non_public_locators() {
+        // OFF (the default): the metadata address is refused, by name.
+        let resolver = ScriptedResolver::new(vec![vec![ip("169.254.169.254")]]);
+        let error = resolve_locator_target(&resolver, false, "http://meta.test")
+            .await
+            .expect_err("a non-public locator is refused by default");
+        assert!(error.contains("169.254.169.254"), "{error}");
+        assert!(error.contains("allow_non_public_locators_dev"), "{error}");
+
+        // ON: the same locator is accepted, dialled at the checked IP.
+        let resolver = ScriptedResolver::new(vec![vec![ip("169.254.169.254")]]);
+        let target = resolve_locator_target(&resolver, true, "http://meta.test")
+            .await
+            .expect("the dev opt-in accepts it");
+        assert_eq!(target.base, "http://169.254.169.254:80");
+        assert_eq!(target.host_header, "meta.test");
+    }
+
+    /// A literal IP names itself: the policy applies directly and the
+    /// resolver is never consulted.
+    #[tokio::test]
+    async fn literal_addresses_skip_dns_but_not_the_policy() {
+        let resolver = ScriptedResolver::new(vec![]);
+        // The metadata address as a literal: refused, resolver never asked.
+        let error = resolve_locator_target(&resolver, false, "http://169.254.169.254")
+            .await
+            .expect_err("a literal non-public locator is refused");
+        assert!(error.contains("169.254.169.254"), "{error}");
+        assert_eq!(resolver.calls(), 0, "a literal IP is not resolved");
+        // A public literal: accepted, resolver never asked.
+        let target = resolve_locator_target(&resolver, false, "http://93.184.216.34:8080")
+            .await
+            .expect("a literal public locator is accepted");
+        assert_eq!(target.base, "http://93.184.216.34:8080");
+        assert_eq!(resolver.calls(), 0);
+    }
+
+    /// ONE non-public answer refuses the locator in full: an attacker's
+    /// DNS answering with a public/private mix gains nothing.
+    #[tokio::test]
+    async fn any_non_public_answer_refuses_the_locator() {
+        let resolver = ScriptedResolver::new(vec![vec![ip("93.184.216.34"), ip("10.0.0.1")]]);
+        let error = resolve_locator_target(&resolver, false, "http://mix.test")
+            .await
+            .expect_err("a public/private mix is refused");
+        assert!(error.contains("10.0.0.1"), "{error}");
+    }
+
+    /// A locator's path prefix survives the resolve-and-dial: the dialled
+    /// URL keeps the configured path (`http://<ip>:<port><path>/envelopes/
+    /// <id>`) -- the pre-#300 fetch semantics, with the hostname replaced
+    /// by the checked IP.
+    #[tokio::test]
+    async fn a_locator_path_prefix_survives_the_dial() {
+        let resolver = ScriptedResolver::new(vec![vec![ip("93.184.216.34")]]);
+        let target = resolve_locator_target(&resolver, false, "http://mail.test/mailbox")
+            .await
+            .expect("a public locator with a path prefix is accepted");
+        assert_eq!(target.base, "http://93.184.216.34:80");
+        assert_eq!(target.path, "/mailbox");
+        assert_eq!(target.host_header, "mail.test");
+    }
+
+    /// IPv6 literals are bracketed in the dial base (RFC 3986's URL form);
+    /// the ULA analogue is refused.
+    #[tokio::test]
+    async fn ipv6_literals_are_bracketed_and_ulas_refused() {
+        let resolver = ScriptedResolver::new(vec![]);
+        let target = resolve_locator_target(
+            &resolver,
+            false,
+            "http://[2606:2800:220:1:248:1893:25c8:1946]:8080",
+        )
+        .await
+        .expect("a public v6 literal is accepted");
+        assert_eq!(
+            target.base,
+            "http://[2606:2800:220:1:248:1893:25c8:1946]:8080"
+        );
+        assert_eq!(
+            target.host_header,
+            "[2606:2800:220:1:248:1893:25c8:1946]:8080"
+        );
+        assert!(
+            resolve_locator_target(&resolver, false, "http://[fd00::1]:80")
+                .await
+                .is_err()
+        );
+    }
+
+    /// Records every verified spec the deploy hook receives.
+    struct RecordingHandler {
+        specs: Mutex<Vec<VerifiedSpec>>,
+    }
+
+    #[async_trait]
+    impl VerifiedSpecHandler for RecordingHandler {
+        async fn on_verified_spec(&self, verified: VerifiedSpec) -> Result<(), String> {
+            self.specs.lock().unwrap().push(verified);
+            Ok(())
+        }
+    }
+
+    /// The minimal HTTP/1.1 responder (the pull.rs fixture's shape): every
+    /// GET answers `status` + `body`. Returns the bound loopback port.
+    async fn spawn_mailbox(status: &'static str, body: Vec<u8>) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mailbox");
+        let port = listener.local_addr().expect("mailbox addr").port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let body = body.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                    let mut buf = vec![0u8; 4096];
+                    let _ = socket.read(&mut buf).await.unwrap_or(0);
+                    let mut response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    response.extend_from_slice(&body);
+                    let _ = socket.write_all(&response).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        port
+    }
+
+    /// #300's operator exemption + no-veto, end to end through
+    /// `try_deliver`: the operator's mailbox (loopback -- exempt, no opt-in
+    /// needed) delivers the verified spec WHILE the lease's on-chain
+    /// locator names the metadata address (refused by the policy, skipped
+    /// -- never a veto). The hook receives the exact committed bytes.
+    #[tokio::test]
+    async fn an_operator_mailbox_is_exempt_and_a_refused_locator_is_no_veto() {
+        let lease_id = 7u64;
+        let spec: Vec<u8> = {
+            let mut spec = vec![0xa5u8; 32];
+            spec.extend_from_slice(b"payload-bytes-for-the-delivery-test");
+            spec
+        };
+        // The tenant's envelope: sealed to the Agent's key under the
+        // fixture chain's genesis ([0xaa; 32] -- TestChain) + lease id.
+        let private = PrivateKey::from_seed(&[0x11; 32]).expect("test seed");
+        let info = hybridkem::envelope_info(&[0xaa; 32], lease_id);
+        let envelope = hybridkem::seal(&private.public_key(), &info, &spec).expect("seal");
+
+        // The operator's mailbox: loopback, holding the envelope. Exempt
+        // from the address policy (the operator configured it).
+        let mailbox_port = spawn_mailbox("200 OK", envelope.clone()).await;
+
+        // The chain: a live lease committing to the spec + its scheduled
+        // record + the chain clock + ONE on-chain locator: the metadata
+        // address (the issue's named attack).
+        let chain = Arc::new(crate::testutil::TestChain::new());
+        let lease = Lease {
+            provider: [0x11; 32],
+            consumer: [0x22; 32],
+            resource_hash: codec::spec_hash_v2(&spec),
+            start: 90,
+            end: 5000,
+            state: LeaseState::Active,
+        };
+        chain.with_lease(lease_id, &lease);
+        chain.with_scheduled(
+            lease_id,
+            &SchedulingRecord {
+                workload_id_hash: [0x44; 32],
+                provider: [0x11; 32],
+                cpu: 1000,
+                ram: 512,
+                storage: 10,
+                scheduled_at: 90,
+            },
+        );
+        chain.storage.lock().unwrap().insert(
+            codec::timestamp_now_storage_key(),
+            1_700_000_000_000u64.to_le_bytes().to_vec(),
+        );
+        let url = "http://169.254.169.254";
+        let mut locator_value = codec::compact_encode(1u64);
+        let mut locator = [0u8; 128];
+        locator[..url.len()].copy_from_slice(url.as_bytes());
+        locator_value.extend_from_slice(&locator);
+        chain.storage.lock().unwrap().insert(
+            codec::delivery_locators_storage_key(lease_id),
+            locator_value,
+        );
+
+        // Strict default (`new`): the operator mailbox is exempt, the
+        // on-chain locator is not -- and the refusal must not veto the
+        // operator's mailbox.
+        let handler = Arc::new(RecordingHandler {
+            specs: Mutex::new(Vec::new()),
+        });
+        let delivery = SpecDelivery::new(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            private,
+            vec![format!("http://127.0.0.1:{mailbox_port}")],
+            Arc::clone(&handler) as Arc<dyn VerifiedSpecHandler>,
+        )
+        .expect("delivery builds");
+
+        let outcome = delivery.try_deliver(lease_id).await.expect("attempt");
+        assert!(
+            matches!(outcome, DeliveryOutcome::Handled),
+            "the operator mailbox must deliver despite the refused on-chain locator: {outcome:?}"
+        );
+        let specs = handler.specs.lock().unwrap();
+        assert_eq!(specs.len(), 1, "exactly one verified delivery");
+        assert_eq!(specs[0].spec_bytes, spec, "the exact committed bytes");
     }
 }

@@ -345,7 +345,18 @@ async fn handle_start(dev: bool) -> Result<()> {
             // polled IN ADDITION to each lease's on-chain delivery locators
             // (ADR-045 §4). A malformed mailbox config is a startup refusal
             // (SpecDelivery::new validates every entry), never a silently
-            // skipped mailbox.
+            // skipped mailbox. Issue #300: on-chain locators are resolved
+            // once, checked against the non-public address table, and
+            // dialled at the checked IP; `allow_non_public_locators_dev`
+            // (DEFAULT false) is the explicit dev/E2E opt-in that lifts
+            // the refusal -- operator-configured mailboxes stay exempt.
+            if config.chain.allow_non_public_locators_dev {
+                warn!(
+                    "chain.allow_non_public_locators_dev is SET: on-chain delivery locators \
+                     may name non-public addresses (loopback, RFC 1918, link-local, ...). \
+                     DEV/E2E opt-in only -- never set this in production"
+                );
+            }
             let delivery = match encryption_keypair {
                 Some((private, _public)) => {
                     let handler = Arc::new(agent_api::specdelivery::SpecDeliveryHandler::new(
@@ -355,11 +366,17 @@ async fn handle_start(dev: bool) -> Result<()> {
                         Arc::clone(&local_state),
                     ));
                     Some(Arc::new(
-                        agent_chain::delivery::SpecDelivery::new(
+                        agent_chain::delivery::SpecDelivery::with_options(
                             Arc::clone(verifier),
                             private,
                             config.chain.mailboxes.clone(),
                             handler,
+                            agent_chain::delivery::DeliveryOptions {
+                                allow_non_public_locators_dev: config
+                                    .chain
+                                    .allow_non_public_locators_dev,
+                                resolver: None,
+                            },
                         )
                         .map_err(|error| {
                             anyhow::anyhow!("operator-configured mailboxes: {error}")
@@ -377,8 +394,10 @@ async fn handle_start(dev: bool) -> Result<()> {
             );
             info!(
                 mailboxes = config.chain.mailboxes.len(),
+                allow_non_public_locators_dev = config.chain.allow_non_public_locators_dev,
                 "chain_mode = pull: the finalized-chain watch loop, the spec-delivery path \
-                 (ADR-045 §4) and the fail-closed abandon path are running"
+                 (ADR-045 §4; on-chain locators refuse non-public addresses and dial the \
+                 resolved IP -- #300) and the fail-closed abandon path are running"
             );
         }
     }
