@@ -31,6 +31,12 @@ impl pallet_provider_registry::Config for Test {
     type StatusOrigin = frame_system::EnsureRoot<u64>;
     type SchedulableMirror = ();
     type Currency = Balances;
+    // ADR-046 §3 (issue #230): the encryption-key deposit's tagged hold
+    // + amount. This pallet's own tests never call set_encryption_key;
+    // the mock carries the items because the Config trait requires them
+    // (the value is inert here).
+    type RuntimeHoldReason = RuntimeHoldReason;
+    type EncryptionKeyDeposit = ConstU64<10>;
     // This pallet's own tests are not about ADR-036 bonding: no bond is
     // required to reach Active here (MinStake = 0), and the reserve-
     // contamination/pending-slash guards are permissively disabled ((),
