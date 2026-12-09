@@ -44,21 +44,33 @@
 //!   same "require a certificate chaining to one of these roots" CA
 //!   verifier, just constructed through 0.23's builder API. `ca` below
 //!   holds that trait object instead of the old concrete type.
-//! - `verify_tls12_signature`/`verify_tls13_signature`/
-//!   `supported_verify_schemes` are new *required* trait methods in 0.23
-//!   (0.21 supplied them as default methods backed by the same webpki
-//!   verification internally, so the old impl never had to mention them).
-//!   Delegated here to `self.ca`'s own implementation, which is exactly
-//!   the same "does this signature verify against the presented
-//!   certificate's own SubjectPublicKeyInfo" check the old default
-//!   performed -- it validates the handshake signature against whatever
-//!   certificate was presented, independent of how that certificate's
-//!   trust was established, so it applies identically to a CA-chained
-//!   certificate and an allowlisted self-signed one. A validator cannot
-//!   pass this verifier without a valid signature over its self-signed
-//!   certificate's own key, matching how a Control-Plane-issued client
-//!   can't either -- exactly the same guarantee the 0.21 code's doc
-//!   comment described, now explicit instead of inherited.
+//! - `verify_tls12_signature`/`verify_tls13_signature` are new *required*
+//!   trait methods in 0.23 (0.21 supplied them as default methods backed
+//!   by the same webpki verification internally, so the old impl never
+//!   had to mention them). Delegated here to `self.ca`'s own
+//!   implementation, which is exactly the same "does this signature
+//!   verify against the presented certificate's own SubjectPublicKeyInfo"
+//!   check the old default performed -- it validates the handshake
+//!   signature against whatever certificate was presented, independent of
+//!   how that certificate's trust was established, so it applies
+//!   identically to a CA-chained certificate and an allowlisted
+//!   self-signed one. A validator cannot pass this verifier without a
+//!   valid signature over its self-signed certificate's own key, matching
+//!   how a Control-Plane-issued client can't either -- exactly the same
+//!   guarantee the 0.21 code's doc comment described, now explicit
+//!   instead of inherited.
+//! - `supported_verify_schemes` is the third new required method, and the
+//!   one place this module deliberately does *not* delegate: ADR-048 §2
+//!   (issue #242) restricts it to `ED25519` only. webpki's default list
+//!   -- what rustls 0.21 used internally -- also accepts
+//!   ECDSA_NISTP256_SHA256 and the RSA/PSS schemes; ADR-048 §1 prohibits
+//!   every NIST curve, and every OpenInfra leaf certificate is Ed25519
+//!   (ADR-027's issuance rule, plus ADR-048's move of the dev server
+//!   certificate off RSA), so no legitimate client needs any other
+//!   scheme. Listing only ED25519 is what makes an RSA or ECDSA client
+//!   certificate fail the handshake even when its chain verifies: rustls
+//!   offers the peer only the schemes in this list for its
+//!   CertificateVerify.
 
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
@@ -201,8 +213,18 @@ impl ClientCertVerifier for AllowlistClientCertVerifier {
         self.ca.verify_tls13_signature(message, cert, dss)
     }
 
+    // ADR-048 §2 (issue #242): ED25519 only -- deliberately NOT delegated
+    // to the webpki-backed CA verifier like the two methods above.
+    // webpki's default list includes ECDSA_NISTP256_SHA256 and the
+    // RSA/PSS schemes; ADR-048 §1 prohibits every NIST curve, and every
+    // OpenInfra leaf certificate is Ed25519, so no legitimate client
+    // needs another scheme. Restricting the list is what makes an RSA or
+    // ECDSA client certificate fail the handshake even when its chain
+    // verifies: rustls offers the peer only these schemes for its
+    // CertificateVerify. See this module's doc comment for the full
+    // old-API-to-new-API mapping.
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.ca.supported_verify_schemes()
+        vec![SignatureScheme::ED25519]
     }
 }
 
@@ -277,34 +299,21 @@ pub fn build_server_config(
     Ok(config)
 }
 
-/// Installs `aws-lc-rs` as the process-wide rustls `CryptoProvider`, once.
-///
-/// Both this module's `ServerConfig`/`WebPkiClientVerifier` construction
-/// above and tonic's own internal TLS config building (`main.rs`'s
-/// `connect_control_plane_with_identity`, via `ClientTlsConfig`) resolve
-/// their cryptography through rustls's *process-default* `CryptoProvider`
-/// rather than one threaded through explicitly. Relying on rustls's
-/// automatic "exactly one of the ring/aws-lc-rs crate features is enabled"
-/// resolution is not safe in this workspace: `agent-executor` also depends
-/// on `reqwest` (for qcow2 boot-image fetches), whose `rustls-tls` feature
-/// pulls in rustls's `ring` feature alongside the `aws_lc_rs` feature
-/// tonic/tokio-rustls's own "tls" feature already enables. With both crate
-/// features compiled into the same binary, automatic resolution is
-/// ambiguous and panics the first time any code builds a rustls config
-/// without an explicit provider (`CryptoProvider::
-/// get_default_or_install_from_crate_features`'s own panic message).
-/// Installing explicitly, once, before any TLS code path runs removes that
-/// ambiguity: aws-lc-rs is the same backend tokio-rustls already defaults
-/// to, so this changes nothing about which cryptography actually verifies
-/// certificates and handshakes, only how the choice is made explicit
-/// rather than left to feature-unification luck.
-///
-/// Idempotent: `install_default` only ever takes effect on the first call
-/// in a process; every later call (multiple tests sharing one test
-/// binary, or an accidental second call from `main`) is a harmless no-op.
-pub fn install_default_crypto_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-}
+// ADR-048 §2 / PR #273 review N2 (convergence): the Agent's TLS crypto
+// policy -- the ED25519-only verification statics, `openinfra_crypto_provider`
+// and `install_default_crypto_provider` -- lives in the shared `agent-tls`
+// crate (the strictest of the two former copies: #258's here and
+// agent-chain's operator-source copy, converged). `main.rs`'s call site keeps
+// working through the re-export below; #258's tests (which exercise
+// `openinfra_crypto_provider` directly) import it from `agent_tls` in the test
+// module. The direct `rustls-webpki` edge this crate carried for the statics
+// is gone with them. #258's merged behaviour is preserved identically: the
+// key-exchange and ED25519-verification restrictions are exactly what this
+// provider applies (its tests pass against the shared helper), and the
+// convergence's added cipher-suite restriction (TLS 1.3 AEAD only) only
+// narrows -- see agent-tls's module doc for why that is safe for every peer
+// in this repository.
+pub use agent_tls::install_default_crypto_provider;
 
 /// Binds `addr` and returns a stream of TLS-terminated connections ready
 /// for `tonic::transport::Server::serve_with_incoming`. Each accepted TCP
@@ -364,7 +373,14 @@ pub async fn serve_incoming(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // PR #273 review N2 (convergence): the provider itself lives in the
+    // shared agent-tls crate; #258's tests below exercise it directly, so
+    // they import it here (the bin target no longer references it --
+    // main.rs goes through the file-level install_default_crypto_provider
+    // re-export). NamedGroup likewise: only these tests name it now.
+    use agent_tls::openinfra_crypto_provider;
     use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ED25519};
+    use rustls::NamedGroup;
 
     fn empty_params() -> CertificateParams {
         CertificateParams::new(Vec::<String>::new()).unwrap()
@@ -522,6 +538,56 @@ mod tests {
         assert_eq!(config.unwrap().alpn_protocols, vec![ALPN_H2.to_vec()]);
     }
 
+    /// ADR-048 §2 (issue #242): the provider every Agent TLS endpoint
+    /// installs offers only X25519 and X25519MLKEM768 key exchange.
+    /// aws-lc-rs's default list also carries SECP256R1/SECP384R1 (the
+    /// NIST P-256/P-384 curves ADR-048 §1 prohibits); the filter must
+    /// remove them, keep X25519, and keep X25519MLKEM768 wherever the
+    /// backend offers it.
+    #[test]
+    fn openinfra_provider_limits_key_exchange_to_adr048_groups() {
+        let provider = openinfra_crypto_provider();
+        let groups: Vec<NamedGroup> = provider
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert!(
+            groups.contains(&NamedGroup::X25519),
+            "X25519 must stay available: {groups:?}"
+        );
+        for group in &groups {
+            assert!(
+                matches!(group, NamedGroup::X25519 | NamedGroup::X25519MLKEM768),
+                "ADR-048 §1 prohibits the {group:?} key-exchange group"
+            );
+        }
+        let backend_offers_hybrid = rustls::crypto::aws_lc_rs::default_provider()
+            .kx_groups
+            .iter()
+            .any(|group| group.name() == NamedGroup::X25519MLKEM768);
+        if backend_offers_hybrid {
+            assert!(
+                groups.contains(&NamedGroup::X25519MLKEM768),
+                "X25519MLKEM768 must be kept where the backend offers it (ADR-048 §2): {groups:?}"
+            );
+        }
+    }
+
+    /// ADR-048 §2 (issue #242): the mTLS verifier accepts Ed25519 client
+    /// certificate signatures only -- no ECDSA_NISTP256_SHA256 (webpki's
+    /// default, and a NIST-curve signature) and no RSA scheme.
+    #[test]
+    fn supported_verify_schemes_are_ed25519_only() {
+        let fixture = build_fixture();
+        let roots = load_root_store(&fixture.client_ca_pem).unwrap();
+        let verifier = AllowlistClientCertVerifier::new(roots, ValidatorAllowlist::new()).unwrap();
+        assert_eq!(
+            verifier.supported_verify_schemes(),
+            vec![SignatureScheme::ED25519]
+        );
+    }
+
     /// End-to-end sanity check that `build_server_config` + `incoming`'s
     /// `TlsAcceptor` actually complete a real TLS 1.3 handshake against a
     /// real client, on top of the focused `AllowlistClientCertVerifier`
@@ -570,6 +636,146 @@ mod tests {
         let mut server_stream = accept_task.await.unwrap().unwrap();
         let mut buffer = [0u8; 4];
         server_stream.read_exact(&mut buffer).await.unwrap();
+        assert_eq!(&buffer, b"ping");
+    }
+
+    /// ADR-048 §2 (issue #242 owner review, #260 item 2): the
+    /// process-default provider verifies ED25519 signatures only.
+    /// webpki's default set -- ECDSA_NISTP256_SHA256 (a NIST-curve
+    /// signature) and the RSA schemes included -- is replaced, so every
+    /// rustls client resolving through this provider (tonic's outbound
+    /// Control-Plane connection included) offers the peer only ED25519 in
+    /// `signature_algorithms` and verifies certificate chains against the
+    /// same single algorithm, with no tonic hook.
+    #[test]
+    fn openinfra_provider_limits_signature_verification_to_ed25519() {
+        let provider = openinfra_crypto_provider();
+        let algorithms = &provider.signature_verification_algorithms;
+        assert_eq!(
+            algorithms.supported_schemes(),
+            vec![SignatureScheme::ED25519],
+            "the provider must offer only ED25519 (ADR-048 §2)"
+        );
+        assert_eq!(
+            algorithms.all.len(),
+            1,
+            "the certificate-chain verification set must carry exactly one algorithm (ED25519)"
+        );
+    }
+
+    /// ADR-048 §1 (issue #242 owner review, #260 item 2): an ECDSA P-256
+    /// server -- a leaf key type ADR-048 prohibits outright -- must make
+    /// the Agent's client handshake fail when the client resolves its
+    /// cryptography through the process-default provider, exactly what
+    /// tonic's outbound Control-Plane connection does. The server below
+    /// runs the FULL aws-lc-rs default provider and would happily sign
+    /// CertificateVerify with its P-256 key; only the client's
+    /// ED25519-only verification set stands in the way. The Ed25519
+    /// control at the end proves the failure comes from the server's key
+    /// type, not from the harness.
+    ///
+    /// The prohibited server material is a committed testdata fixture --
+    /// the ADR-048 §5 denylist excludes testdata/ from its scan, the
+    /// repository's sanctioned home for deliberately non-compliant curve
+    /// material (same rule the Go-side P-256 fixtures follow); no
+    /// NIST-curve identifier appears in code.
+    #[tokio::test]
+    async fn full_handshake_fails_against_ecdsa_p256_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        install_default_crypto_provider();
+
+        let cert_pem =
+            std::fs::read("testdata/ecdsa-p256-server.crt").expect("read ECDSA server certificate");
+        let key_pem =
+            std::fs::read("testdata/ecdsa-p256-server.key").expect("read ECDSA server key");
+        let cert_chain = load_cert_chain(&cert_pem).unwrap();
+        let private_key = load_private_key(&key_pem).unwrap();
+
+        // The non-compliant server: full aws-lc-rs defaults, any certificate
+        // chain, any handshake signature scheme it likes. TLS 1.3 only, per
+        // this repository's "every listener requires TLS 1.3" rule.
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(cert_chain, private_key)
+        .expect("build ECDSA server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            acceptor.accept(stream).await
+        });
+
+        // The Agent's client shape: ClientConfig::builder() resolves the
+        // process-default CryptoProvider -- openinfra_crypto_provider(),
+        // with its ED25519-only signature verification.
+        let mut client_root_store = RootCertStore::empty();
+        for cert in load_cert_chain(&cert_pem).unwrap() {
+            client_root_store.add(cert).unwrap();
+        }
+        let client_config = rustls::ClientConfig::builder()
+            .with_root_certificates(client_root_store)
+            .with_no_client_auth();
+        let client_connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let server_name = "ecdsa-p256.local".try_into().unwrap();
+        let result = client_connector.connect(server_name, tcp).await;
+        assert!(
+            result.is_err(),
+            "an ECDSA P-256 server must fail the Agent's client handshake (ADR-048 §1)"
+        );
+        let _ = accept_task.await;
+
+        // Control: the same client shape completes against an Ed25519
+        // server -- same harness, same provider, only the server's key
+        // type differs.
+        let fixture = build_fixture();
+        let control_chain = load_cert_chain(&fixture.server_cert_pem).unwrap();
+        let control_key = load_private_key(&fixture.server_key_pem).unwrap();
+        let control_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(control_chain, control_key)
+        .expect("build Ed25519 control server config");
+        let control_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(control_config));
+        let control_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control_addr = control_listener.local_addr().unwrap();
+        let control_accept_task = tokio::spawn(async move {
+            let (stream, _) = control_listener.accept().await.unwrap();
+            control_acceptor.accept(stream).await
+        });
+
+        let mut control_root_store = RootCertStore::empty();
+        for cert in load_cert_chain(&fixture.server_cert_pem).unwrap() {
+            control_root_store.add(cert).unwrap();
+        }
+        let control_client_config = rustls::ClientConfig::builder()
+            .with_root_certificates(control_root_store)
+            .with_no_client_auth();
+        let control_connector = tokio_rustls::TlsConnector::from(Arc::new(control_client_config));
+        let tcp = TcpStream::connect(control_addr).await.unwrap();
+        let server_name = "agent.local".try_into().unwrap();
+        let mut client_stream = control_connector
+            .connect(server_name, tcp)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "the Ed25519 control server must complete the same client's handshake: {error}"
+                )
+            });
+        client_stream.write_all(b"ping").await.unwrap();
+
+        let mut control_server_stream = control_accept_task.await.unwrap().unwrap();
+        let mut buffer = [0u8; 4];
+        control_server_stream.read_exact(&mut buffer).await.unwrap();
         assert_eq!(&buffer, b"ping");
     }
 }

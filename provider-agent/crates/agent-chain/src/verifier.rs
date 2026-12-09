@@ -1,0 +1,542 @@
+//! The [`ChainVerifier`] seam (design §3.5) and the readiness gates (design
+//! §3.2, ADR-044 §1's runtime-compatibility rule and §5's chain lag gate).
+//!
+//! The trait is transport-agnostic: the embedded light client
+//! ([`crate::source_light`]) and the operator's own node
+//! ([`crate::source_operator`]) implement the same finalized-read surface, so
+//! slice 2's four pre-deploy checks and the confirmation flow are written
+//! once against this seam and are identical for both sources.
+//!
+//! **Finalized-only, always.** Every read here targets the source's verified
+//! finalized head (ADR-044 §2's rule): a reorg can never invalidate a
+//! decision already made against a finalized head.
+
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+
+use crate::codec::{Lease, SchedulingRecord};
+
+/// A verified finalized head: block hash + number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinalizedHead {
+    pub hash: [u8; 32],
+    pub number: u64,
+}
+
+/// The runtime version a finalized head reports (the two fields the
+/// exact-match gate consumes -- design §3.2, ADR-044 §1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeVersionInfo {
+    pub spec_version: u32,
+    pub transaction_version: u32,
+}
+
+/// What a source reports about its finality freshness (design §4.3 concept
+/// 1). `announced` is the best block the source's peers announce (the light
+/// client's latest-known best block; the operator node's `chain_getHeader`
+/// height); `finalized_head_stale` is how long the finalized head has not
+/// advanced as observed by this Agent -- the wall-clock half of ADR-044 §5's
+/// gate, which catches a total finality stall that a block-count lag alone
+/// would miss (withholding peers can freeze both numbers equally).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LagStatus {
+    pub finalized: FinalizedHead,
+    pub announced: Option<FinalizedHead>,
+    pub finalized_head_stale: Option<Duration>,
+}
+
+/// Finality-tracking state shared by both sources (design §4.3 concept 1,
+/// D1 of PR #273's review: the operator source measures the wall-clock half
+/// too -- a frozen node whose best == finalized but whose head is old passes
+/// a block-count-only gate). Updated on every finalized-head observation:
+/// records when the finalized head's number last advanced.
+#[derive(Debug)]
+pub(crate) struct FinalityTracker {
+    last_number: u64,
+    last_advance: Instant,
+    initialized: bool,
+}
+
+impl FinalityTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            last_number: 0,
+            last_advance: Instant::now(),
+            initialized: false,
+        }
+    }
+
+    /// Records an observation of the finalized head's number; returns how
+    /// long ago the head last advanced (zero right after an advance).
+    pub(crate) fn observe(&mut self, number: u64, now: Instant) -> Duration {
+        if !self.initialized || number > self.last_number {
+            self.last_number = number;
+            self.last_advance = now;
+            self.initialized = true;
+        }
+        now.saturating_duration_since(self.last_advance)
+    }
+
+    /// The staleness since the finalized head last advanced, `None` before
+    /// the first observation.
+    pub(crate) fn staleness(&self, now: Instant) -> Option<Duration> {
+        self.initialized
+            .then(|| now.saturating_duration_since(self.last_advance))
+    }
+}
+
+/// The runtime versions this Agent build was compiled for (design §3.5's
+/// `supported_spec_versions` config; the values come from config, never from
+/// code, so a runtime bump is a config change -- the exact-match rule the
+/// Control Plane bridge already applies, extended to the Agent per ADR-044
+/// §1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpectedRuntimeVersion {
+    pub spec_version: u32,
+    pub transaction_version: u32,
+}
+
+/// Why the readiness gate refused (design §3.2: every refusal names its
+/// check; never a silent continuation).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReadinessRefusal {
+    #[error("no finalized head: the chain source has not synced a finalized block yet")]
+    NoFinalizedHead,
+    #[error("runtime spec_version mismatch: chain reports {actual}, this Agent was built for {expected}")]
+    SpecVersionMismatch { expected: u32, actual: u32 },
+    #[error("runtime transaction_version mismatch: chain reports {actual}, this Agent was built for {expected}")]
+    TransactionVersionMismatch { expected: u32, actual: u32 },
+    #[error("finality lag {lag} blocks exceeds MaxFinalityLag {max}: the finalized view is too stale to act on")]
+    FinalityLag { lag: u64, max: u64 },
+    #[error("finalized head has not advanced for {stale_secs}s (bound {bound_secs}s): finality appears stalled")]
+    FinalityStalled { stale_secs: u64, bound_secs: u64 },
+}
+
+/// The readiness gate as a pure function (design §3.2 check 0): runtime
+/// version exact-match, then the lag gate. Testable without any node.
+///
+/// Lag semantics (ADR-044 §5, design §4.3): refuse while the finalized head
+/// is more than `max_finality_lag` blocks behind what peers announce, or the
+/// finalized head has not advanced for longer than `max_finality_stale`.
+/// Lifts the moment either recovers -- the gate is re-evaluated per call,
+/// never latched.
+pub fn check_readiness(
+    version: &RuntimeVersionInfo,
+    expected: &ExpectedRuntimeVersion,
+    lag: &LagStatus,
+    max_finality_lag: u64,
+    max_finality_stale: Duration,
+) -> Result<(), ReadinessRefusal> {
+    if version.spec_version != expected.spec_version {
+        return Err(ReadinessRefusal::SpecVersionMismatch {
+            expected: expected.spec_version,
+            actual: version.spec_version,
+        });
+    }
+    if version.transaction_version != expected.transaction_version {
+        return Err(ReadinessRefusal::TransactionVersionMismatch {
+            expected: expected.transaction_version,
+            actual: version.transaction_version,
+        });
+    }
+    if let Some(announced) = lag.announced {
+        let lag_blocks = announced.number.saturating_sub(lag.finalized.number);
+        if lag_blocks > max_finality_lag {
+            return Err(ReadinessRefusal::FinalityLag {
+                lag: lag_blocks,
+                max: max_finality_lag,
+            });
+        }
+    }
+    if let Some(stale) = lag.finalized_head_stale {
+        if stale > max_finality_stale {
+            return Err(ReadinessRefusal::FinalityStalled {
+                stale_secs: stale.as_secs(),
+                bound_secs: max_finality_stale.as_secs(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The chain-source errors. Every one is a refusal for the caller: a chain
+/// read that cannot complete is never a pass (design §3.4's no-silent-
+/// fallback rule; AGENTS.md: never report success before authoritative
+/// confirmation).
+#[derive(Debug, thiserror::Error)]
+pub enum ChainError {
+    #[error("chain spec: {0}")]
+    ChainSpec(String),
+    #[error("chain source configuration: {0}")]
+    Source(String),
+    #[error("JSON-RPC against the chain source failed: {0}")]
+    Rpc(String),
+    #[error("chain source response is malformed: {0}")]
+    MalformedResponse(String),
+    #[error("chain state decode failed: {0}")]
+    Decode(#[from] crate::codec::CodecError),
+    #[error("chain source endpoint refused: {0}")]
+    EndpointRefused(String),
+    #[error("chain source timed out")]
+    Timeout,
+    #[error("chain source is not synced: {0}")]
+    NotSynced(String),
+    #[error("readiness gate refused: {0}")]
+    Readiness(#[from] ReadinessRefusal),
+    #[error("{0}")]
+    UnsupportedMode(String),
+}
+
+/// The chain access seam (design §3.5): finalized reads of the three ADR-044
+/// §2 storage items, the runtime version, the finalized head and the lag
+/// status -- plus the composed readiness gate slice 2's check 0 calls.
+///
+/// Implemented by both ADR-044 §1 sources; identical semantics, different
+/// trust anchors (the light client verifies GRANDPA finality itself; the
+/// operator node is the operator's own trusted node, fenced to loopback /
+/// local sockets).
+#[async_trait]
+pub trait ChainVerifier: Send + Sync {
+    /// The source's human-readable name (logging/diagnostics).
+    fn source_name(&self) -> &'static str;
+
+    /// The current verified finalized head.
+    async fn finalized_head(&self) -> Result<FinalizedHead, ChainError>;
+
+    /// The runtime version at the finalized head.
+    async fn runtime_version(&self) -> Result<RuntimeVersionInfo, ChainError>;
+
+    /// Finality freshness (design §4.3 concept 1).
+    async fn lag_status(&self) -> Result<LagStatus, ChainError>;
+
+    /// Read a raw storage value at the verified finalized head. The
+    /// finalized-head hash is the block argument of every read (ADR-044 §2's
+    /// finalized-only rule). `None` = the key has no value at that head
+    /// (OptionQuery/ValueQuery absence), never an error.
+    async fn read_storage_finalized(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ChainError>;
+
+    /// `pallet_lease::Leases[lease_id]` at the finalized head.
+    async fn read_lease(&self, lease_id: u64) -> Result<Option<Lease>, ChainError> {
+        let value = self
+            .read_storage_finalized(&crate::codec::leases_storage_key(lease_id))
+            .await?;
+        value
+            .map(|bytes| Lease::decode(&bytes))
+            .transpose()
+            .map_err(ChainError::Decode)
+    }
+
+    /// `pallet_scheduling::ScheduledLeases[lease_id]` at the finalized head.
+    async fn read_scheduled(&self, lease_id: u64) -> Result<Option<SchedulingRecord>, ChainError> {
+        let value = self
+            .read_storage_finalized(&crate::codec::scheduled_leases_storage_key(lease_id))
+            .await?;
+        value
+            .map(|bytes| SchedulingRecord::decode(&bytes))
+            .transpose()
+            .map_err(ChainError::Decode)
+    }
+
+    /// `pallet_scheduling::DeployConfirmations[lease_id]` at the finalized
+    /// head: the confirming block number, `0` = unconfirmed (ValueQuery
+    /// default -- an absent key reads as 0, not as an error).
+    async fn read_confirmation(&self, lease_id: u64) -> Result<u32, ChainError> {
+        let value = self
+            .read_storage_finalized(&crate::codec::deploy_confirmations_storage_key(lease_id))
+            .await?;
+        match value {
+            Some(bytes) => Ok(crate::codec::decode_deploy_confirmation(&bytes)?),
+            None => Ok(0),
+        }
+    }
+
+    /// The genesis hash this source's chain is bound to (ADR-044 §7's
+    /// domain-binding value for extrinsic signatures; slice 2 uses it).
+    /// `None` = not bound yet / not available from the source's inputs (a
+    /// raw chain-spec export carries no precomputed hash; the light-client
+    /// source binds it post-sync in slice 2 via `chain_getBlockHash(0)`, the
+    /// operator-node source binds it at construction and always answers
+    /// `Some`).
+    fn genesis_hash(&self) -> Option<[u8; 32]>;
+
+    /// The genesis BLOCK hash extrinsic signatures are bound to (ADR-044
+    /// §7's domain-binding value, design §4.2). The async companion of
+    /// [`ChainVerifier::genesis_hash`]: the operator-node source answers its
+    /// construction-bound value immediately; the light-client source reads
+    /// `chain_getBlockHash(0)` once (post-sync) and caches it, refusing with
+    /// `NotSynced` until the chain answers -- a signature is never computed
+    /// over an unbound or zero genesis hash.
+    async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError>;
+
+    /// The account's nonce at the finalized head (`system_accountNextIndex`,
+    /// design §4.2): the sequential submission counter the confirmation
+    /// submitter fetches per extrinsic. Read through the source's own
+    /// verified channel -- never a separate RPC client.
+    async fn account_nonce(&self, account: &[u8; 32]) -> Result<u64, ChainError>;
+
+    /// ADR-044 §2's write channel (design §4.2): submit a fully signed
+    /// extrinsic through THIS source's own transport. The light-client
+    /// source hands it to smoldot-light's transactions service, which
+    /// gossips it to the chain spec's boot peers over p2p -- the same trust
+    /// anchor as its reads, no separate full-node RPC endpoint on the
+    /// default path; the operator-node source relays it over JSON-RPC
+    /// `author_submitExtrinsic` to the operator's own node.
+    ///
+    /// `Ok(())` means the transaction was ACCEPTED FOR RELAY by the source's
+    /// channel -- never that it was included: per design §4.4 the evidence
+    /// of inclusion is always a re-read of the effect from verified
+    /// finalized state, which the submitter does. A relay peer can drop or
+    /// delay a transaction, never forge its effect.
+    async fn submit_extrinsic(&self, extrinsic: &[u8]) -> Result<(), ChainError>;
+
+    /// Check 0 (design §3.2): the readiness gate -- runtime version
+    /// exact-match against the configured expected versions, then the lag
+    /// gate. Any failure is an explicit refusal carrying the reason class.
+    async fn readiness(&self) -> Result<(), ChainError> {
+        let version = self.runtime_version().await?;
+        let lag = self.lag_status().await?;
+        let expected = self.expected_runtime_version();
+        let max_finality_lag = self.max_finality_lag();
+        let max_finality_stale = self.max_finality_stale();
+        check_readiness(
+            &version,
+            &expected,
+            &lag,
+            max_finality_lag,
+            max_finality_stale,
+        )
+        .map_err(ChainError::Readiness)
+    }
+
+    /// The runtime versions this verifier was configured to accept (from
+    /// `ChainSettings`, never hard-coded -- design §3.5).
+    fn expected_runtime_version(&self) -> ExpectedRuntimeVersion;
+
+    /// `MaxFinalityLag` in blocks (ADR-044 §5; config-driven, default 20).
+    fn max_finality_lag(&self) -> u64;
+
+    /// The wall-clock half of the lag gate (ADR-044 §5's "or older than a
+    /// wall-clock bound"): the finalized head must have advanced within this
+    /// window.
+    fn max_finality_stale(&self) -> Duration;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lag_status(finalized: u64, announced: Option<u64>, stale: Option<Duration>) -> LagStatus {
+        LagStatus {
+            finalized: FinalizedHead {
+                hash: [1u8; 32],
+                number: finalized,
+            },
+            announced: announced.map(|number| FinalizedHead {
+                hash: [2u8; 32],
+                number,
+            }),
+            finalized_head_stale: stale,
+        }
+    }
+
+    fn expected() -> ExpectedRuntimeVersion {
+        // Mirrors the shipped defaults (agent-core's DEFAULT_SUPPORTED_*):
+        // origin/main's runtime as of this slice's rebase (spec 10 / tx 4).
+        // The gate itself is config-driven -- these fixtures only stand in
+        // for "what a real config would carry".
+        ExpectedRuntimeVersion {
+            spec_version: 10,
+            transaction_version: 4,
+        }
+    }
+
+    fn version(spec: u32, tx: u32) -> RuntimeVersionInfo {
+        RuntimeVersionInfo {
+            spec_version: spec,
+            transaction_version: tx,
+        }
+    }
+
+    // --- spec-version exact-match gate (design §3.2, ADR-044 required test 8)
+
+    #[test]
+    fn matching_runtime_version_passes() {
+        let result = check_readiness(
+            &version(10, 4),
+            &expected(),
+            &lag_status(100, Some(105), Some(Duration::from_secs(5))),
+            20,
+            Duration::from_secs(60),
+        );
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn spec_version_mismatch_is_refused() {
+        // The expected versions come from config, not code: the same chain
+        // version that passes one config must fail another.
+        let error = check_readiness(
+            &version(6, 3),
+            &expected(),
+            &lag_status(100, Some(100), None),
+            20,
+            Duration::from_secs(60),
+        )
+        .expect_err("spec 6 against expected 10 must refuse");
+        assert!(matches!(
+            error,
+            ReadinessRefusal::SpecVersionMismatch {
+                expected: 10,
+                actual: 6
+            }
+        ));
+        // And the mirror: expected 6/3 (a config built for the pre-#264
+        // runtime) accepts a 6/3 chain.
+        assert!(check_readiness(
+            &version(6, 3),
+            &ExpectedRuntimeVersion {
+                spec_version: 6,
+                transaction_version: 3,
+            },
+            &lag_status(1, None, None),
+            20,
+            Duration::from_secs(60),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn transaction_version_mismatch_is_refused() {
+        let error = check_readiness(
+            &version(10, 3),
+            &expected(),
+            &lag_status(100, Some(100), None),
+            20,
+            Duration::from_secs(60),
+        )
+        .expect_err("tx 3 against expected 4 must refuse");
+        assert!(matches!(
+            error,
+            ReadinessRefusal::TransactionVersionMismatch {
+                expected: 4,
+                actual: 3
+            }
+        ));
+    }
+
+    // --- lag gate (ADR-044 §5, required test 6: refuses when finality
+    // stalls, lifts when it resumes) ----------------------------------------
+
+    #[test]
+    fn lag_gate_refuses_above_max_and_lifts_when_it_recovers() {
+        let max = 20;
+        // Lag exactly at the bound: still ready (refuse only when > max).
+        assert!(check_readiness(
+            &version(10, 4),
+            &expected(),
+            &lag_status(100, Some(120), None),
+            max,
+            Duration::from_secs(60),
+        )
+        .is_ok());
+        // One block over: refused.
+        let error = check_readiness(
+            &version(10, 4),
+            &expected(),
+            &lag_status(100, Some(121), None),
+            max,
+            Duration::from_secs(60),
+        )
+        .expect_err("lag 21 > 20 must refuse");
+        assert!(matches!(
+            error,
+            ReadinessRefusal::FinalityLag { lag: 21, max: 20 }
+        ));
+        // Finality resumes: the same gate call passes again (the gate is
+        // re-evaluated per call, never latched).
+        assert!(check_readiness(
+            &version(10, 4),
+            &expected(),
+            &lag_status(121, Some(125), Some(Duration::from_secs(2))),
+            max,
+            Duration::from_secs(60),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn wall_clock_stall_gate_refuses_and_lifts() {
+        // A total stall freezes announced and finalized equally -- the
+        // block-count lag stays 0, and only the wall-clock bound catches it
+        // (ADR-044 §5's "or older than a wall-clock bound").
+        let error = check_readiness(
+            &version(10, 4),
+            &expected(),
+            &lag_status(100, Some(100), Some(Duration::from_secs(61))),
+            20,
+            Duration::from_secs(60),
+        )
+        .expect_err("a 61s-old finalized head must refuse");
+        assert!(matches!(
+            error,
+            ReadinessRefusal::FinalityStalled {
+                stale_secs: 61,
+                bound_secs: 60
+            }
+        ));
+        // It lifts when the head advances (staleness resets).
+        assert!(check_readiness(
+            &version(10, 4),
+            &expected(),
+            &lag_status(101, Some(101), Some(Duration::from_secs(1))),
+            20,
+            Duration::from_secs(60),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn no_announced_head_yet_is_not_a_lag_refusal() {
+        // Before the first peer announcement there is no lag measurement;
+        // the gate must not fabricate one (the caller's sync check covers
+        // "not synced yet" -- design §3.2 item 1).
+        assert!(check_readiness(
+            &version(10, 4),
+            &expected(),
+            &lag_status(0, None, None),
+            20,
+            Duration::from_secs(60),
+        )
+        .is_ok());
+    }
+
+    // --- FinalityTracker (shared by both sources; D1 of PR #273's review
+    // made the operator source measure the wall-clock half too) -------------
+
+    #[test]
+    fn finality_tracker_resets_on_advance_and_holds_on_stall() {
+        let mut tracker = FinalityTracker::new();
+        let now = Instant::now();
+        let stale = tracker.observe(100, now);
+        assert_eq!(stale, Duration::ZERO, "first observation is fresh");
+        // Same number later: staleness grows.
+        let later = now + Duration::from_secs(30);
+        let stale = tracker.observe(100, later);
+        assert_eq!(stale, Duration::from_secs(30));
+        // A higher number: fresh again.
+        let stale = tracker.observe(101, later + Duration::from_secs(1));
+        assert_eq!(stale, Duration::ZERO);
+        // A lower number (a reorg below the finalized head cannot happen,
+        // but the tracker must not go negative or reset spuriously): keeps
+        // the newer head's clock.
+        let stale = tracker.observe(50, later + Duration::from_secs(2));
+        assert_eq!(stale, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn finality_tracker_staleness_is_none_before_the_first_observation() {
+        let tracker = FinalityTracker::new();
+        assert_eq!(tracker.staleness(Instant::now()), None);
+    }
+}

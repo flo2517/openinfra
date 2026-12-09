@@ -2,12 +2,77 @@ package pki
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
 )
+
+// CurvePreferences returns the key-agreement curve list every tls.Config
+// in this repository sets, per ADR-048 §2: the hybrid post-quantum
+// X25519MLKEM768 first, then X25519, and nothing else. ADR-048 §1
+// prohibits NIST P-256 (secp256r1/prime256v1), P-384 and P-521 in every
+// key agreement an OpenInfra component generates, accepts or verifies,
+// so Go's default curve list -- which includes those three -- must never
+// apply to a tls.Config built here. Both allowed curves are ECDHE-class
+// key agreement (X25519MLKEM768 is a hybrid MLKEM-768 + X25519 KEM),
+// which is all TLS 1.3 key exchange uses; every listener and client in
+// this repository already requires TLS 1.3, so no cipher-suite change
+// accompanies this (TLS 1.3's suite list is AEAD-only and carries no
+// key-agreement choice of its own).
+func CurvePreferences() []tls.CurveID {
+	return []tls.CurveID{tls.X25519MLKEM768, tls.X25519}
+}
+
+// RequireEd25519Leaf is a tls.Config VerifyConnection callback implementing
+// ADR-048 §1/§2's leaf-key rule in both directions of an OpenInfra mTLS
+// connection: whoever sets it refuses a peer whose leaf certificate key is
+// not Ed25519.
+//
+// Client side (the original issue #242 wiring): an OpenInfra client refuses
+// any server whose leaf certificate key is not Ed25519. ADR-027 already
+// constrains what the CA issues (IssueLeaf returns ErrNotEd25519Key
+// otherwise), and the Agent's rustls verifier only accepts Ed25519
+// handshake signatures, but Go's crypto/tls would otherwise accept an RSA
+// or ECDSA server leaf that chains to a trusted CA -- including an ECDSA
+// P-256 leaf, whose very existence ADR-048 prohibits. Setting this on a
+// client config makes that client reject such a server even when the chain
+// itself verifies.
+//
+// Server side (the owner-review blocker, closed the same way): both Control
+// Plane server configs -- pki.ServerTLSConfig and the fallback config in
+// cmd/controlplane/main.go -- set this on VerifyConnection, so the server
+// refuses a joining client's non-Ed25519 leaf too. ServerTLSConfig's
+// bootstrap trust branch (ClientCertVerifier's IsSelfSigned path) accepts
+// the *shape* of any well-formed self-signed certificate per ADR-027 §2,
+// and the fallback's RequireAndVerifyClientCert verifies the chain but not
+// the key type; without this callback a self-signed (or CA-chained) P-256
+// client certificate would complete the handshake and Go would verify its
+// P-256 CertificateVerify -- exactly the "accepts or verifies" a NIST key
+// ADR-048 §1 prohibits.
+//
+// Only OpenInfra mTLS peers (the Control Plane, Provider Agents) present
+// these certificates. Browser-facing RSA certificates are the one RSA
+// exception ADR-048 §1 allows ("Browser-facing HTTPS certificates only"),
+// and no Go client in this repository talks to one -- the dashboard and
+// OpenStack API HTTP surfaces are served by this process without TLS and
+// terminate at a deployment-layer reverse proxy at most. The server-side
+// rule is stricter still: a Control Plane listener presents its own leaf
+// (whatever the operator's deployment gave it) but admits only Ed25519
+// client leaves, and TestEveryClientAuthTLSConfigEnforcesEd25519Leaf keeps
+// every future server literal wired this way.
+func RequireEd25519Leaf(conn tls.ConnectionState) error {
+	if len(conn.PeerCertificates) == 0 {
+		return errors.New("pki: peer presented no certificate (ADR-048 requires an Ed25519 mTLS leaf)")
+	}
+	if _, ok := conn.PeerCertificates[0].PublicKey.(ed25519.PublicKey); !ok {
+		return fmt.Errorf("pki: peer certificate leaf key is %T, not Ed25519 (ADR-048 §1/§2)", conn.PeerCertificates[0].PublicKey)
+	}
+	return nil
+}
 
 // ClientCertVerifier returns a crypto/tls VerifyPeerCertificate callback
 // implementing ADR-027 §2's dual trust basis for the Control Plane's mTLS
@@ -35,6 +100,14 @@ import (
 // RequireAndVerifyClientCert) so Go's own default chain verification --
 // which would reject a self-signed certificate before this callback ever
 // runs -- is not performed; this callback is the sole verifier.
+//
+// ADR-048 §1/§2 note: this callback decides the *trust basis* only. The
+// leaf *key type* is enforced one layer up, by the tls.Config that carries
+// it: ServerTLSConfig (and the fallback config in cmd/controlplane/main.go)
+// sets VerifyConnection: RequireEd25519Leaf, so neither the CA-chained nor
+// the self-signed bootstrap branch can admit a P-256 (or RSA) client leaf
+// -- a joining client must present an Ed25519 certificate on either trust
+// basis. See TestEveryClientAuthTLSConfigEnforcesEd25519Leaf.
 func (ca *CA) ClientCertVerifier(revocation RevocationChecker) func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		if len(rawCerts) == 0 {
@@ -85,11 +158,23 @@ func (ca *CA) ClientCertVerifier(revocation RevocationChecker) func(rawCerts [][
 // today); ca is the same CA used for leaf issuance, doubling here as the
 // client verifier; revocation may be nil only in tests that don't exercise
 // revocation.
+//
+// VerifyConnection: RequireEd25519Leaf enforces ADR-048 §1/§2 on the
+// client side of this listener: ClientCertVerifier's bootstrap branch
+// (IsSelfSigned) admits any well-formed self-signed certificate's trust
+// basis, and its CA-chained branch trusts whatever chains to ca -- neither
+// checks the leaf key type, and Go would then happily verify a P-256
+// CertificateVerify. This callback is what makes a non-Ed25519 client leaf
+// fail the handshake on both branches; the owner review of PR #258 required
+// it on both Control Plane server configs (this one and the fallback in
+// cmd/controlplane/main.go).
 func ServerTLSConfig(serverCert tls.Certificate, ca *CA, revocation RevocationChecker) *tls.Config {
 	return &tls.Config{
 		MinVersion:            tls.VersionTLS13,
 		Certificates:          []tls.Certificate{serverCert},
 		ClientAuth:            tls.RequireAnyClientCert,
 		VerifyPeerCertificate: ca.ClientCertVerifier(revocation),
+		VerifyConnection:      RequireEd25519Leaf,
+		CurvePreferences:      CurvePreferences(),
 	}
 }

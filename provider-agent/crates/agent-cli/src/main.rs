@@ -73,11 +73,74 @@ async fn handle_doctor() -> Result<()> {
 
 async fn handle_start(dev: bool) -> Result<()> {
     let config = load_config()?;
+    // Issue #228 Phase A (ADR-044 §8, design §7.2/§7.3): build the chain
+    // verifier from config at startup. `chain_mode = off` (the default)
+    // builds nothing and changes nothing -- today's behaviour exactly
+    // (required test 9); `verify` constructs the verifier, the
+    // provider-signed confirmation submitter, and spawns the restart
+    // rescan; `pull` is refused explicitly (Phase B, never silently treated
+    // as `verify`).
+    let chain_verifier = agent_chain::build_verifier(&config.chain).await?;
     let identity_manager = Arc::new(Ed25519IdentityManager::new(
         config.security.key_path.clone(),
     )?);
     let inventory_manager = Arc::new(InventoryManager::new());
     let local_state = Arc::new(LocalState::open(&config.executor.state_path)?);
+    // design §4.1/§4.4: the confirmation queue (single-flight per lease,
+    // sequential nonces, bounded finality wait, restart rescan). The
+    // Agent's chain account IS its identity key (ADR-044 §1.2): the
+    // confirmation extrinsics are signed by the same Ed25519 key the bridge
+    // registered the provider under. Submissions ride the configured
+    // source's OWN channel (light_client: smoldot-light's transactions
+    // service gossips over p2p; operator_node: JSON-RPC to the operator's
+    // own node) -- no separate RPC client exists on any path.
+    let confirmation_submitter: Option<Arc<agent_chain::submit::ConfirmationSubmitter>> =
+        match chain_verifier.as_ref() {
+            Some(verifier) => {
+                let public_key_hex = identity_manager.get_public_key().await?;
+                let public_key_bytes = hex::decode(&public_key_hex)?;
+                let account: [u8; 32] = public_key_bytes.as_slice().try_into().map_err(|_| {
+                    anyhow::anyhow!(
+                        "identity public key is {} bytes, expected 32",
+                        public_key_bytes.len()
+                    )
+                })?;
+                let submitter = Arc::new(agent_chain::submit::ConfirmationSubmitter::new(
+                    Arc::clone(verifier),
+                    identity_manager.clone(),
+                    account,
+                ));
+                // design §4.4 / ADR-044 required test 7: the restart rescan
+                // resumes confirmations not yet recorded on chain -- an
+                // Agent killed between local RUNNING and the extrinsic
+                // confirms exactly once after restart (the chain, not a
+                // local flag, is the source of truth). A not-yet-synced
+                // light client refuses with NotSynced until it can answer:
+                // retry on a bounded cadence, never give up silently.
+                let rescan_submitter = Arc::clone(&submitter);
+                let rescan_state = Arc::clone(&local_state);
+                tokio::spawn(async move {
+                    loop {
+                        match rescan_submitter.rescan(&rescan_state).await {
+                            Ok(enqueued) => {
+                                info!(
+                                    enqueued,
+                                    "restart rescan complete: unconfirmed on-chain \
+                                     deployments resumed"
+                                );
+                                break;
+                            }
+                            Err(error) => {
+                                warn!(%error, "restart rescan failed; retrying in 30s");
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                            }
+                        }
+                    }
+                });
+                Some(submitter)
+            }
+            None => None,
+        };
     // ADR-013 §3: the most recently ReportHeartbeat-pushed set of active
     // Network Validator keys, read live by the mTLS verifier built below
     // (non-dev branch) and updated after every successful heartbeat
@@ -241,6 +304,12 @@ async fn handle_start(dev: bool) -> Result<()> {
         executor,
         bandwidth_rate_limiter: agent_api::BandwidthRateLimiter::new(),
         disconnect_state,
+        // Issue #228 Phase A slice 2 (design §3.1): the verifier and the
+        // confirmation queue the deploy handler consults in `verify` mode;
+        // both None in `off` mode (today's behaviour exactly).
+        chain: chain_verifier,
+        confirmations: confirmation_submitter,
+        local_state: Arc::clone(&local_state),
     };
 
     // tonic's default per-message limit (4 MiB, both directions) predates

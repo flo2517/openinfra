@@ -1,7 +1,7 @@
 use crate::{
     chain_spec,
     cli::{Cli, Subcommand},
-    service,
+    network_policy, service,
 };
 use polkadot_sdk::{sc_cli::SubstrateCli, sc_service::PartialComponents, *};
 
@@ -145,6 +145,11 @@ pub fn run() -> sc_cli::Result<()> {
         None => {
             let runner = cli.create_runner(&cli.run)?;
             runner.run_node_until_exit(|config| async move {
+                // ADR-048 §3 (issue #242 step 4): refuse QUIC/WebRTC multiaddrs
+                // in listen, public, boot-node, reserved-node and IPFS-boot-node
+                // addresses before any network I/O, on either network backend.
+                network_policy::validate_network_config(&config.network)
+                    .map_err(sc_cli::Error::Input)?;
                 match config.network.network_backend {
                     sc_network::config::NetworkBackendType::Libp2p => {
                         service::new_full::<sc_network::NetworkWorker<_, _>>(config)

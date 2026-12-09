@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 agent-core = { path = "../agent-core" }
 agent-api = { path = "../agent-api" }
+agent-chain = { path = "../agent-chain" }
 agent-executor = { path = "../agent-executor" }
 agent-inventory = { path = "../agent-inventory" }
 clap = { version = "4.0", features = ["derive"] }
@@ -30,6 +31,13 @@ prost-types = "0.13"
 # removed -- the danger APIs are always present, just namespaced under
 # `rustls::server::danger`/`rustls::client::danger` as a naming signal).
 rustls = "0.23"
+# ADR-048 §2 / PR #273 review N2 (convergence): the Agent's TLS crypto policy
+# (openinfra_crypto_provider + install_default_crypto_provider, the ED25519-only
+# WebPkiSupportedAlgorithms statics) lives in the shared agent-tls crate --
+# mtls.rs re-exports it, so main.rs's call site and #258's tests are unchanged.
+# The direct rustls-webpki edge this crate used to carry for the statics is
+# gone with them (rustls itself still resolves rustls-webpki in the lockfile).
+agent-tls = { path = "../agent-tls" }
 rustls-pemfile = "2"
 tokio-rustls = "0.26"
 tokio-stream = "0.1"

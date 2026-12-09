@@ -1,0 +1,9 @@
+# This fixture is deliberately non-compliant (NIST P-256) test material for
+# the ADR-048 server-handshake test (an ECDSA P-256 server must fail the
+# Agent's client handshake): the repository root .gitignore excludes
+# *.crt/*.key as secrets, and testdata/ is the sanctioned home for
+# non-compliant curve material (the ADR-048 §5 denylist excludes it from its
+# scan). Re-include exactly these two fixture types here so they commit;
+# nothing outside this directory is affected.
+!*.crt
+!*.key

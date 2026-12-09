@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/openinfra/network/internal/pki"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 	"google.golang.org/grpc"
@@ -132,10 +133,11 @@ func (e e2eEnv) submitWorkload(t *testing.T, apiKey string) string {
 		t.Fatal("CA file contained no usable certificate")
 	}
 	transport := credentials.NewTLS(&tls.Config{
-		Certificates: []tls.Certificate{certificate},
-		RootCAs:      pool,
-		ServerName:   e.serverName,
-		MinVersion:   tls.VersionTLS13,
+		Certificates:     []tls.Certificate{certificate},
+		RootCAs:          pool,
+		ServerName:       e.serverName,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: pki.CurvePreferences(),
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -258,10 +260,11 @@ func assertGRPCGetIsDenied(t *testing.T, env e2eEnv, apiKey, workloadID string) 
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(caPEM)
 	connection, err := grpc.NewClient(env.grpcAddr, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
-		Certificates: []tls.Certificate{certificate},
-		RootCAs:      pool,
-		ServerName:   env.serverName,
-		MinVersion:   tls.VersionTLS13,
+		Certificates:     []tls.Certificate{certificate},
+		RootCAs:          pool,
+		ServerName:       env.serverName,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: pki.CurvePreferences(),
 	})))
 	if err != nil {
 		t.Fatal(err)
