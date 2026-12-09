@@ -1,0 +1,183 @@
+//! frame_benchmarking suite for `pallet-scheduling` (issue #253,
+//! ADR-038 §3's "weights are benchmarked, not stubbed" hard requirement)
+//! plus `pallet-lease::update_lease_state`'s terminal path (PR #272's
+//! review O-2).
+//!
+//! # Why this is a separate crate, not a `benchmarks.rs` inside
+//! `pallet-scheduling`
+//!
+//! ADR-038 §3 asks for the suite "checked into the crate". The dependency
+//! graph forbids it: `schedule_workload`'s O(N) scan reads four facts per
+//! candidate through the runtime's bridges -- provider-registry's
+//! `Providers`, resource-market's `Offers`/`Committed`, reputation's
+//! `ReputationVectors` -- and seeding them honestly requires writing that
+//! storage, but BOTH notifying pallets already depend on `pallet-scheduling`
+//! (the `SchedulableMirror` seam), so a `pallet-scheduling` -> them
+//! dependency would be a cycle. Mirroring their storage shapes inside
+//! `pallet-scheduling` is the manual-copy pattern AGENTS.md prohibits. The
+//! SDK's answer to this exact structure is a separate benchmarking crate --
+//! `pallet-session-benchmarking`'s own header comment: "This is separated
+//! into its own crate due to cyclic dependency issues" -- and this crate
+//! follows it. The runtime's `define_benchmarks!` still registers the suite
+//! under the real pallet's name, so the CLI surface is unchanged:
+//! `openinfra-node benchmark pallet --pallet=pallet_scheduling`.
+//!
+//! # What the measurements mean
+//!
+//! Every benchmark here is generic over [`Config`], the superset of the
+//! five pallets' configs. The runtime instantiates it at `T = Runtime`
+//! (its `impl frame_benchmarking::Benchmark<Block> for Runtime`), so at
+//! benchmark-run time every seam -- including pallet-lease's
+//! `OnLeaseTerminal`, whose real bridge releases capacity through
+//! resource-market and records the terminal block in scheduling -- resolves
+//! to the PRODUCTION wiring. Nothing is mocked: the setup writes real
+//! storage through the real pallets' types, and the measured read/write
+//! sets are the ones a real dispatch pays.
+//!
+//! # The O(N) shape
+//!
+//! `schedule_workload` is benchmarked with a `Linear<1, MAX_CANDIDATES>`
+//! component: the CLI runs it across the candidate-count range and fits the
+//! ADR §3 formula `base_weight + N * per_candidate_weight` from the
+//! measurements -- the real scan, not the derivation that preceded it.
+//! `MAX_CANDIDATES` must track the runtime's `MaxSchedulableProviders`
+//! (currently 1024 in `blockchain/runtime/src/lib.rs`): seeding beyond the
+//! runtime's bound fails loudly (the bounded mirror rejects it), and the
+//! fitted range is only valid up to `MAX_CANDIDATES` -- if the bound ever
+//! grows, re-run the suite with the higher ceiling (the runtime's guard
+//! test names this coupling).
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+
+/// The candidate-count ceiling the suite measures up to. Must equal the
+/// runtime's `MaxSchedulableProviders` (see the crate docs' coupling note).
+pub const MAX_CANDIDATES: u32 = 1024;
+
+/// The superset config the suite is generic over. The runtime implements
+/// it for `Runtime` (empty body: `Runtime` already satisfies every
+/// supertrait); at `T = Runtime` the extrinsics dispatch through the real
+/// pallets with the real runtime wiring.
+pub trait Config:
+    pallet_openinfra_lease::Config
+    + pallet_provider_registry::Config
+    + pallet_reputation::Config
+    + pallet_resource_market::Config
+    + pallet_scheduling::Config
+{
+}
+
+/// The `#[benchmarks]`-generated `Benchmarking` impl target for the
+/// scheduling suite (imported as `Pallet` inside the benchmark module).
+pub struct SchedulingBench<T: Config>(pallet_scheduling::Pallet<T>);
+
+/// The `#[benchmarks]`-generated `Benchmarking` impl target for the lease
+/// terminal-path suite (O-2 of PR #272's review).
+pub struct LeaseBench<T: Config>(pallet_openinfra_lease::Pallet<T>);
+
+/// The workload requirements every benchmark asks for (1 core / 100 MB /
+/// 10 GB -- the same figures `pallet-lease`'s hook tests seed), against an
+/// offer with generous headroom so available capacity never becomes the
+/// binding constraint: the scan's cost is the scoring path.
+pub const REQ_CPU: u32 = 1_000;
+pub const REQ_RAM: u64 = 100;
+pub const REQ_STORAGE: u64 = 10;
+const OFFER_CPU: u32 = 1_000_000;
+const OFFER_RAM: u64 = 100_000;
+const OFFER_STORAGE: u64 = 10_000;
+
+/// Seeds `provider` with all four candidate facts (registry status, offer,
+/// committed ledger, reputation vector) through the real pallets' storage,
+/// so every read `score_candidate` performs per scanned mirror entry
+/// (ADR-038 §3's 4 reads) resolves to a HIT -- the measured per-candidate
+/// cost is the production worst case, not an eligibility-miss shortcut.
+pub fn seed_candidate<T: Config>(provider: &T::AccountId) {
+    pallet_provider_registry::Providers::<T>::insert(
+        provider,
+        pallet_provider_registry::Provider {
+            owner: provider.clone(),
+            public_key: [0u8; 32],
+            status: pallet_provider_registry::ProviderStatus::Active,
+        },
+    );
+    pallet_resource_market::Offers::<T>::insert(
+        provider,
+        pallet_resource_market::ResourceOffer {
+            cpu: OFFER_CPU,
+            ram: OFFER_RAM,
+            storage: OFFER_STORAGE,
+            capabilities: Default::default(),
+            zone: Default::default(),
+            virtualization_capable: false,
+        },
+    );
+    // ValueQuery ledger: seeded explicitly so the scan's committed-ledger
+    // read is a hit like production's, not a default-valued miss.
+    pallet_resource_market::Committed::<T>::insert(
+        provider,
+        pallet_resource_market::CapacityCommitment {
+            cpu: 0,
+            ram: 0,
+            storage: 0,
+        },
+    );
+    pallet_reputation::ReputationVectors::<T>::insert(
+        provider,
+        pallet_reputation::ReputationVector {
+            compute: 500,
+            storage: 500,
+            network: 500,
+            availability: 500,
+            reliability: 500,
+            global: 500,
+        },
+    );
+}
+
+/// The requirements argument every benchmark passes.
+pub fn requirements() -> pallet_scheduling::BoundedRequirements {
+    pallet_scheduling::BoundedRequirements {
+        cpu_millicores: REQ_CPU,
+        ram_mb: REQ_RAM,
+        storage_gb: REQ_STORAGE,
+    }
+}
+
+/// No zone constraint, no reputation floor, no VM requirement: the
+/// constraint set every seeded candidate satisfies.
+pub fn constraints<T: Config>() -> pallet_scheduling::BoundedConstraints<T> {
+    pallet_scheduling::BoundedConstraints {
+        required_zone: Default::default(),
+        min_reputation_bps: 0,
+        requires_vm: false,
+    }
+}
+
+/// A deterministic, distinct workload id hash per call site index -- the
+/// idempotency key is per-instance state (the framework wipes between
+/// repeats), so a fixed per-benchmark hash is correct and reproducible.
+pub fn workload_id_hash(seed: u8) -> [u8; 32] {
+    let mut hash = [0u8; 32];
+    hash[0] = seed;
+    hash
+}
+
+/// The full `schedule_workload` setup: ADR-038 §8's flag on + `n`
+/// fully-fact candidates in the bounded mirror.
+pub fn setup_candidates<T: Config>(n: u32) {
+    pallet_scheduling::OnChainSchedulingEnabled::<T>::put(true);
+    let providers: Vec<T::AccountId> = (0..n)
+        .map(|i| frame_benchmarking::account("provider", i, 0))
+        .collect();
+    for provider in &providers {
+        seed_candidate::<T>(provider);
+    }
+    let set: frame_support::BoundedVec<T::AccountId, T::MaxSchedulableProviders> = providers
+        .try_into()
+        .expect("n <= MAX_CANDIDATES == the runtime's MaxSchedulableProviders");
+    pallet_scheduling::SchedulableProviders::<T>::put(set);
+}
+
+pub mod benchmarks;

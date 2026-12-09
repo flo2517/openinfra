@@ -16,6 +16,13 @@ pallet-openinfra-rewards = { path = "../pallets/rewards", default-features = fal
 pallet-provider-registry = { path = "../pallets/provider-registry", default-features = false }
 pallet-provider-slashing = { path = "../pallets/provider-slashing", default-features = false }
 pallet-scheduling = { path = "../pallets/scheduling", default-features = false }
+# Issue #253's frame_benchmarking suite for pallet-scheduling (+ the
+# lease terminal-path benchmark, PR #272 review O-2). Optional: compiled
+# only under `runtime-benchmarks` (the benchmarking node build), never in
+# the production runtime graph. Separate crate because the fact pallets
+# the O(N) scan reads depend on pallet-scheduling itself -- see the crate's
+# docs.
+pallet-scheduling-benchmarks = { path = "../pallets/scheduling-benchmarks", optional = true, default-features = false }
 pallet-reputation = { path = "../pallets/reputation", default-features = false }
 pallet-resource-market = { path = "../pallets/resource-market", default-features = false }
 scale-info = { workspace = true }
@@ -26,7 +33,24 @@ polkadot-sdk = { version = "=2606.0.0", optional = true, features = ["substrate-
 
 [features]
 default = ["std"]
+# Issue #253: the benchmarking build's feature -- enables frame-benchmarking
+# in the SDK graph (the Benchmark runtime API's dispatch code in the WASM)
+# and pulls in the scheduling benchmark suite. The benchmarking CI job
+# builds the node with this; the production runtime never carries it.
+# pallet-availability / pallet-reputation: their EnsureOrigin impls carry a
+# `try_successful_origin` method that becomes REQUIRED (frame-support's
+# runtime-benchmarks gate) and is gated on each pallet's own same-named
+# feature -- the two must be enabled in lockstep or the graph fails to
+# compile (the same lockstep the SDK's own pallets follow).
+runtime-benchmarks = [
+    "polkadot-sdk/runtime-benchmarks",
+    "dep:pallet-scheduling-benchmarks",
+    "pallet-scheduling-benchmarks/runtime-benchmarks",
+    "pallet-availability/runtime-benchmarks",
+    "pallet-reputation/runtime-benchmarks",
+]
 std = [
+    "pallet-scheduling-benchmarks?/std",
     "codec/std",
     "polkadot-sdk/std",
     "pallet-availability/std",

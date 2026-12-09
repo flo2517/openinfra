@@ -1,0 +1,274 @@
+//! The suite itself. Two `#[benchmarks]` modules: the five
+//! `pallet-scheduling` extrinsics (ADR-038 §3's hard requirement), and
+//! `pallet-lease::update_lease_state`'s terminal path (PR #272 review O-2,
+//! issue #253 item 2).
+//!
+//! Every measured dispatch runs at `T = Runtime` (the runtime's
+//! `Benchmark` impl), so the seams resolve to the production wiring:
+//! `schedule_workload`'s candidate reads go through the runtime's real
+//! bridges into provider-registry/resource-market/reputation, and the
+//! lease terminal transition fires the runtime's real `OnLeaseTerminal`
+//! bridge (capacity release + terminal-block record). The setup writes
+//! real storage through the real pallets' types -- no mock stands in for
+//! any measured path.
+
+// The `#[benchmarks]` attribute macro (and the v2 suite idioms) must be in
+// scope at the module DECLARATIONS below -- the attribute is resolved
+// where the `mod` item stands, not inside it.
+use frame_benchmarking::v2::*;
+
+/// The five `pallet-scheduling` extrinsics. Registered by the runtime
+/// under the pallet's own name (`define_benchmarks!` entry
+/// `[pallet_scheduling, SchedulingBench::<Runtime>]`), so the CLI surface
+/// is `benchmark pallet --pallet=pallet_scheduling`.
+#[benchmarks]
+mod scheduling {
+    use crate::{
+        constraints, requirements, setup_candidates, workload_id_hash, Config,
+        SchedulingBench as Pallet, MAX_CANDIDATES, REQ_CPU, REQ_RAM, REQ_STORAGE,
+    };
+    use frame_benchmarking::v2::*;
+    use frame_support::{assert_ok, traits::Get};
+    use frame_system::RawOrigin;
+    use pallet_scheduling::Call;
+    use sp_runtime::traits::Saturating;
+
+    /// ADR-038 §3's O(N) decision extrinsic, benchmarked in the shape the
+    /// ADR names: `base_weight + N * per_candidate_weight`. The `n`
+    /// component drives the bounded mirror's fill level; every candidate
+    /// carries all four candidate facts (see `seed_candidate`), so the
+    /// fitted per-candidate term is the production worst case -- the full
+    /// 4-read scan + scoring path -- not an eligibility-miss shortcut.
+    #[benchmark]
+    fn schedule_workload(n: Linear<1, MAX_CANDIDATES>) {
+        setup_candidates::<T>(n);
+        let caller = whitelisted_caller::<T::AccountId>();
+        let hash = workload_id_hash(1);
+
+        #[extrinsic_call]
+        _(
+            RawOrigin::Signed(caller.clone()),
+            hash,
+            pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+            requirements(),
+            constraints::<T>(),
+            // The lease seam's duration bound (the runtime's
+            // MaxLeaseDuration): non-zero, in range, and its value does
+            // not change the measured read/write set.
+            T::MaxDuration::get(),
+        );
+
+        // The decision, the reverse index, and the winner's reservation
+        // all committed in the one dispatch.
+        let scheduled =
+            pallet_scheduling::ScheduledWorkloads::<T>::get(hash).expect("decision committed");
+        let record = pallet_scheduling::ScheduledLeases::<T>::get(scheduled.lease_id)
+            .expect("reverse index committed");
+        assert_eq!(
+            pallet_resource_market::Committed::<T>::get(&record.provider),
+            pallet_resource_market::CapacityCommitment {
+                cpu: REQ_CPU,
+                ram: REQ_RAM,
+                storage: REQ_STORAGE,
+            },
+            "the winner's capacity was reserved exactly once"
+        );
+    }
+
+    /// ADR-038 §2's capacity-release path: a real scheduled lease (the
+    /// full `schedule_workload` decision, unmeasured), the block number
+    /// advanced past `DeploymentTimeout`, then the measured abandon.
+    #[benchmark]
+    fn abandon_unstarted_lease() {
+        setup_candidates::<T>(1);
+        let caller = whitelisted_caller::<T::AccountId>();
+        let hash = workload_id_hash(2);
+        assert_ok!(pallet_scheduling::Pallet::<T>::schedule_workload(
+            RawOrigin::Signed(caller.clone()).into(),
+            hash,
+            pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+            requirements(),
+            constraints::<T>(),
+            T::MaxDuration::get(),
+        ));
+        let lease_id = pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
+            .expect("setup scheduled")
+            .lease_id;
+        let provider = pallet_scheduling::ScheduledLeases::<T>::get(lease_id)
+            .expect("setup recorded")
+            .provider;
+        // Past the extrinsic's own window (its saturating check).
+        let now = frame_system::Pallet::<T>::block_number();
+        frame_system::Pallet::<T>::set_block_number(
+            now.saturating_add(T::DeploymentTimeout::get()),
+        );
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(caller), lease_id);
+
+        assert!(
+            pallet_scheduling::ScheduledLeases::<T>::get(lease_id).is_none(),
+            "the reverse index entry was removed"
+        );
+        assert_eq!(
+            pallet_resource_market::Committed::<T>::get(&provider),
+            pallet_resource_market::CapacityCommitment::default(),
+            "the reservation was released"
+        );
+    }
+
+    /// The trusted-relayer confirmation writer: a real scheduled lease
+    /// (Created -- OQ6's gate passes), then the measured root-gated
+    /// confirmation.
+    #[benchmark]
+    fn confirm_deployed() {
+        setup_candidates::<T>(1);
+        let lease_id = scheduled_lease::<T>(workload_id_hash(3));
+
+        #[extrinsic_call]
+        _(RawOrigin::Root, lease_id);
+
+        // The marker records THIS dispatch's block (the benchmark does not
+        // advance blocks inside a dispatch).
+        assert_eq!(
+            pallet_scheduling::DeployConfirmations::<T>::get(lease_id),
+            frame_system::Pallet::<T>::block_number(),
+            "the marker was written"
+        );
+    }
+
+    /// ADR-044 §2's provider-signed confirmation: same setup, but the
+    /// signer IS the scheduled provider (the extrinsic's own gate).
+    #[benchmark]
+    fn confirm_deployed_by_provider() {
+        setup_candidates::<T>(1);
+        let lease_id = scheduled_lease::<T>(workload_id_hash(4));
+        let provider = pallet_scheduling::ScheduledLeases::<T>::get(lease_id)
+            .expect("setup recorded")
+            .provider;
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(provider), lease_id);
+
+        assert_eq!(
+            pallet_scheduling::DeployConfirmations::<T>::get(lease_id),
+            frame_system::Pallet::<T>::block_number(),
+            "the marker was written"
+        );
+    }
+
+    /// ADR-038 §8's rollback flag: starts OFF in the setup so the measured
+    /// call performs the real write, not a no-op rewrite.
+    #[benchmark]
+    fn set_on_chain_scheduling() {
+        pallet_scheduling::OnChainSchedulingEnabled::<T>::put(false);
+
+        #[extrinsic_call]
+        _(RawOrigin::Root, true);
+
+        assert!(
+            pallet_scheduling::OnChainSchedulingEnabled::<T>::get(),
+            "the flag was written"
+        );
+    }
+
+    /// Shared setup for the confirmation benchmarks: one candidate + a
+    /// real `schedule_workload` decision; returns the lease id.
+    fn scheduled_lease<T: Config>(hash: [u8; 32]) -> u64 {
+        let caller = whitelisted_caller::<T::AccountId>();
+        assert_ok!(pallet_scheduling::Pallet::<T>::schedule_workload(
+            RawOrigin::Signed(caller).into(),
+            hash,
+            pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+            requirements(),
+            constraints::<T>(),
+            T::MaxDuration::get(),
+        ));
+        pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
+            .expect("setup scheduled")
+            .lease_id
+    }
+}
+
+/// `pallet-lease::update_lease_state`'s TERMINAL path (PR #272 review O-2,
+/// issue #253 item 2): the Active -> Completed transition with a real
+/// scheduling record behind it, so the measured dispatch carries the hook's
+/// full work -- `scheduled_reservation` (the ScheduledLeases read),
+/// `release_capacity` (the Committed read + write), `record_terminal_block`
+/// (the TerminalLeaseBlocks read + write) -- through the runtime's REAL
+/// `OnLeaseTerminal` bridge (T = Runtime: no mirror, no mock).
+///
+/// One weight covers every transition of the extrinsic (FRAME charges one
+/// weight per call): the terminal arm is the heaviest (the hook fires), so
+/// the lighter arms (Created -> Active, Active -> Disputed) carry an upper
+/// bound -- the conservative direction. The other two terminal arms
+/// (Active -> Expired, Disputed -> Completed) fire the identical hook
+/// keyed on the new state; their measured cost is this one's.
+///
+/// `create_lease` keeps its pre-existing `()` zero stub: ADR-038 §3 already
+/// names the sibling pallets' stubbed weights as a known pre-existing gap
+/// out of scope here, and issue #253's boundary for pallet-lease is
+/// `update_lease_state`'s weight only.
+#[benchmarks]
+mod lease {
+    use crate::{
+        constraints, requirements, setup_candidates, workload_id_hash, Config, LeaseBench as Pallet,
+    };
+    use frame_benchmarking::v2::*;
+    use frame_support::{assert_ok, traits::Get};
+    use frame_system::RawOrigin;
+    use pallet_openinfra_lease::{Call, LeaseState};
+
+    #[benchmark]
+    fn update_lease_state() {
+        // A real scheduled lease: the full schedule_workload decision
+        // (record + committed capacity), moved to Active so the measured
+        // transition is the terminal Active -> Completed arm.
+        setup_candidates::<T>(1);
+        let hash = workload_id_hash(5);
+        let caller = whitelisted_caller::<T::AccountId>();
+        assert_ok!(pallet_scheduling::Pallet::<T>::schedule_workload(
+            RawOrigin::Signed(caller).into(),
+            hash,
+            pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+            requirements(),
+            constraints::<T>(),
+            T::MaxDuration::get(),
+        ));
+        let lease_id = pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
+            .expect("setup scheduled")
+            .lease_id;
+        let provider = pallet_scheduling::ScheduledLeases::<T>::get(lease_id)
+            .expect("setup recorded")
+            .provider;
+        assert_ok!(pallet_openinfra_lease::Pallet::<T>::update_lease_state(
+            RawOrigin::Root.into(),
+            lease_id,
+            LeaseState::Active
+        ));
+
+        #[extrinsic_call]
+        _(RawOrigin::Root, lease_id, LeaseState::Completed);
+
+        // The hook's real effects, on the real ledgers: the lease is
+        // terminal, the record's committed amounts are released, and the
+        // transition's block is recorded.
+        assert_eq!(
+            pallet_openinfra_lease::Leases::<T>::get(lease_id)
+                .expect("lease exists")
+                .state,
+            LeaseState::Completed,
+            "the transition committed"
+        );
+        assert_eq!(
+            pallet_resource_market::Committed::<T>::get(&provider),
+            pallet_resource_market::CapacityCommitment::default(),
+            "the hook released the record's committed amounts"
+        );
+        assert_eq!(
+            pallet_scheduling::TerminalLeaseBlocks::<T>::get(lease_id),
+            Some(frame_system::Pallet::<T>::block_number()),
+            "the hook recorded the terminal block"
+        );
+    }
+}

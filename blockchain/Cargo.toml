@@ -11,6 +11,7 @@ members = [
     "pallets/resource-market",
     "pallets/rewards",
     "pallets/scheduling",
+    "pallets/scheduling-benchmarks",
     "runtime",
 ]
 resolver = "2"

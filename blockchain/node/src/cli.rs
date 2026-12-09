@@ -21,4 +21,11 @@ pub enum Subcommand {
     PurgeChain(sc_cli::PurgeChainCmd),
     Revert(sc_cli::RevertCmd),
     ChainInfo(sc_cli::ChainInfoCmd),
+    /// Issue #253: the benchmarking subcommand (frame-benchmarking-cli),
+    /// available in the `runtime-benchmarks` node build. Only the
+    /// `pallet` sub-command is wired -- the CI benchmarking job runs
+    /// `benchmark pallet` against the runtime's Benchmark API; the
+    /// overhead/block/machine/extrinsic variants need inherent-data
+    /// builders this development node does not provide.
+    Benchmark(polkadot_sdk::frame_benchmarking_cli::BenchmarkCmd),
 }

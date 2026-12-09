@@ -22,3 +22,9 @@ polkadot-sdk = { version = "=2606.0.0", features = ["substrate-build-script-util
 [features]
 default = ["std"]
 std = ["openinfra-runtime/std", "polkadot-sdk/std"]
+# Issue #253: the benchmarking build. Passes runtime-benchmarks to the
+# runtime -- the Benchmark runtime API + the scheduling suite's dispatch
+# code compile into the WASM the `benchmark pallet` subcommand drives.
+# The CI benchmarking job builds with this; `benchmark pallet` refuses to
+# run (loudly) without it.
+runtime-benchmarks = ["openinfra-runtime/runtime-benchmarks"]

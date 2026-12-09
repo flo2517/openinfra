@@ -442,6 +442,20 @@ impl frame_system::Config for Runtime {
     type Block = Block;
     type Version = Version;
     type AccountData = pallet_balances::AccountData<u64>;
+    // Issue #217: the SDK's zero default (`()`, whose Get<RuntimeDbWeight>
+    // is 0/0) made every weight computed through DbWeight compute to zero
+    // -- storage-migration weights, FRAME machinery charging DB reads /
+    // writes, all of it free. The node's storage backend is RocksDB (the
+    // service's kvdb-rocksdb), so the honest wiring is the SDK's own
+    // benchmarked RocksDB constants: frame_support's
+    // `weights::constants::RocksDbWeight` (read 25_000 ns, write
+    // 100_000 ns -- the reference values frame-support ships for the
+    // default Substrate backend, the same ones the substrate node's own
+    // runtime wires). This is a WEIGHT-accounting change only: no call
+    // encoding, no storage shape, no extrinsic semantics change, so per
+    // the repo's bump rule (#255's working rule: calls or storage change)
+    // neither spec_version nor transaction_version moves.
+    type DbWeight = frame_support::weights::constants::RocksDbWeight;
     // ADR-038 §4's ResourceOffer schema change (zone + virtualization_capable)
     // needs a real OnRuntimeUpgrade migration; the executive runs these on
     // runtime upgrades, which the spec_version bump below triggers. This is
@@ -1197,6 +1211,35 @@ type Block = frame::runtime::types_common::BlockOf<Runtime, TxExtension>;
 type RuntimeExecutive =
     Executive<Runtime, Block, frame_system::ChainContext<Runtime>, Runtime, AllPalletsWithSystem>;
 
+// ---------------------------------------------------------------------------
+// Issue #253: the benchmarking wiring (runtime-benchmarks feature only).
+//
+// The suite itself lives in `pallet-scheduling-benchmarks` -- a separate
+// crate because the fact pallets the O(N) scan reads (provider-registry,
+// resource-market, reputation) depend on pallet-scheduling itself, so an
+// in-crate benchmarks.rs could not seed them without a cycle (the SDK's
+// own answer to this structure: pallet-session-benchmarking). It is
+// registered here under the real pallet's name, and instantiated at
+// T = Runtime below, so every benchmark dispatch runs against the
+// production wiring.
+// ---------------------------------------------------------------------------
+
+/// The suite's superset config: `Runtime` already satisfies every
+/// supertrait (each pallet's own Config impl above), so the body is empty.
+#[cfg(feature = "runtime-benchmarks")]
+impl pallet_scheduling_benchmarks::Config for Runtime {}
+
+#[cfg(feature = "runtime-benchmarks")]
+mod benches {
+    // The pallet-name strings the CLI matches (`--pallet=pallet_scheduling`,
+    // `--pallet=pallet_openinfra_lease`); the instance strings name the
+    // wrapper types the Benchmark impl below dispatches through.
+    polkadot_sdk::frame_benchmarking::define_benchmarks!(
+        [pallet_scheduling, SchedulingBench::<Runtime>]
+        [pallet_openinfra_lease, LeaseBench::<Runtime>]
+    );
+}
+
 impl_runtime_apis! {
     impl apis::Core<Block> for Runtime {
         fn version() -> RuntimeVersion { VERSION }
@@ -1268,6 +1311,51 @@ impl_runtime_apis! {
         fn build_state(config: Vec<u8>) -> sp_genesis_builder::Result { build_state::<RuntimeGenesisConfig>(config) }
         fn get_preset(id: &Option<PresetId>) -> Option<Vec<u8>> { get_preset::<RuntimeGenesisConfig>(id, genesis_config_presets::get_preset) }
         fn preset_names() -> Vec<PresetId> { genesis_config_presets::preset_names() }
+    }
+    /// Issue #253: the benchmarking runtime API the node's
+    /// `benchmark pallet` subcommand drives (the CLI calls the
+    /// `Benchmark_dispatch_benchmark` / `Benchmark_benchmark_metadata`
+    /// exports this impl compiles into the benchmarking WASM). Only
+    /// present under `runtime-benchmarks`: the production runtime carries
+    /// no benchmark dispatch surface at all.
+    #[cfg(feature = "runtime-benchmarks")]
+    impl frame_benchmarking::Benchmark<Block> for Runtime {
+        fn benchmark_metadata(
+            extra: bool,
+        ) -> (
+            Vec<frame_benchmarking::BenchmarkList>,
+            Vec<frame_support::traits::StorageInfo>,
+        ) {
+            use frame_benchmarking::BenchmarkList;
+            use pallet_scheduling_benchmarks::{LeaseBench, SchedulingBench};
+
+            let mut list = Vec::<BenchmarkList>::new();
+            list_benchmarks!(list, extra);
+
+            // No pallet in this runtime declares #[pallet::whitelist_storage]
+            // items today, so there is no pallet-provided storage info to
+            // report; the CLI's storage analysis degrades gracefully.
+            let storage_info = Vec::<frame_support::traits::StorageInfo>::new();
+            (list, storage_info)
+        }
+
+        fn dispatch_benchmark(
+            config: frame_benchmarking::BenchmarkConfig,
+        ) -> Result<Vec<frame_benchmarking::BenchmarkBatch>, alloc::string::String> {
+            use frame_benchmarking::BenchmarkBatch;
+            use pallet_scheduling_benchmarks::{LeaseBench, SchedulingBench};
+            use sp_storage::TrackedStorageKey;
+
+            // No pallet whitelists storage keys (see benchmark_metadata),
+            // and the benchmarking macro whitelists the caller account, the
+            // system well-known keys, and the transactional layer itself.
+            let whitelist: Vec<TrackedStorageKey> = Vec::new();
+
+            let mut batches = Vec::<BenchmarkBatch>::new();
+            let params = (&config, &whitelist);
+            add_benchmarks!(params, batches);
+            Ok(batches)
+        }
     }
 }
 
