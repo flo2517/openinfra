@@ -738,66 +738,111 @@ impl pallet_openinfra_lease::OnLeaseTerminal<interface::AccountId, BlockNumberFo
     }
 }
 
-/// ADR-038 §3's O(N) weight for pallet-scheduling, DERIVED from the SDK's
-/// RocksDbWeight constants rather than measured: schedule_workload's cost
-/// is dominated by the O(MaxSchedulableProviders) candidate scan, and
-/// every candidate costs exactly 4 storage reads -- the eligibility
-/// status (Providers), the offer (Offers), the committed ledger
-/// (Committed), and the reputation vector (ReputationVectors): the exact
-/// read set score_candidate performs per mirror entry. The base covers
-/// the dispatch's own fixed work (the capacity reservation, the lease
-/// creation, the two index inserts, the cursor, and the events), counted
-/// generously; the four O(1) extrinsics are flat derivations of their
-/// own read/write sets.
+/// ADR-038 §3's O(N) weight for pallet-scheduling, MEASURED (issue #253):
+/// the frame_benchmarking suite in `pallet-scheduling-benchmarks` ran
+/// `schedule_workload` across a `Linear<1, 1024>` candidate sweep -- every
+/// seeded candidate carrying all four candidate facts (registry status,
+/// offer, committed ledger, reputation vector), so the fitted per-candidate
+/// term is the production worst case, not an eligibility-miss shortcut --
+/// and the CLI's min-squares analysis fitted `base + N x per_candidate`.
+/// These constants are that fit: CI run 48224883320 (`Blockchain /
+/// Benchmarks` job, 2026-12-09, GitHub-hosted ubuntu-24.04 runner,
+/// `--steps=10 --repeat=20`; the run's `bench-weights.json` artifact and
+/// the fitted analysis are in the job log). The measured shape confirms
+/// the ADR's: **reads = 9 + (4 x n)** -- exactly the four-reads-per-candidate
+/// scan `score_candidate` performs -- over a fixed base of 7 writes.
 ///
-/// This is honest O(N) accounting in the FORM ADR-038 §3 asks for, but
-/// it is DERIVED, not MEASURED: the frame_benchmarking suite + its CI
-/// job -- which replace this derivation with measured weights -- are
-/// issue #253 (open). The runtime's own DbWeight is the SDK's zero
-/// default (issue #217 -- the same gap migrations.rs documents), so
-/// RocksDbWeight, the benchmarked constants of the node's real storage
-/// backend, is the honest scale factor available today.
+/// The fit's validity range is [1, MaxSchedulableProviders] (= the suite's
+/// `MAX_CANDIDATES` = 1024): the weight is evaluated at the runtime's bound
+/// below; if the bound ever grows, re-run the suite with the higher ceiling
+/// (the guard test names this coupling).
+///
+/// The DbWeight terms are the canonical generated-weights form: the
+/// measured ref_time prices the benchmark machine, the DbWeight terms price
+/// the production RocksDB -- issue #217's fix is what makes them non-zero
+/// and honest. Weights change no call encoding and no storage shape, so
+/// per the repo's bump rule (#255: calls or storage change) neither
+/// spec_version nor transaction_version moves.
 pub struct SchedulingWeightInfo;
 
 impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
     fn schedule_workload() -> Weight {
-        // score_candidate's exact per-candidate read set: the eligibility
-        // status (Providers), the offer (Offers), the committed ledger
-        // (Committed), and the reputation vector (ReputationVectors) --
-        // 4 reads for every mirror entry the bounded scan visits.
-        //
-        // The base is the dispatch's fixed work, counted generously:
-        // reserve_capacity (offer + committed reads, committed write,
-        // event), the lease-existence probe, create_lease (contains_key
-        // read, lease write, event), the two index inserts, the
-        // lease-id cursor read/write, and the decision event.
-        let reads = 8u64.saturating_add(4u64.saturating_mul(MaxSchedulableProviders::get() as u64));
-        frame_support::weights::constants::RocksDbWeight::get().reads_writes(reads, 8)
+        // Measured (CI run 48224883320, min-squares fit over the
+        // Linear<1, 1024> sweep): ref_time 60_995_000 + 18_353_448 x n ps,
+        // reads 9 + 4 x n, writes 7 + 0 x n, proof_size 351 + 385 x n.
+        let n = u64::from(MaxSchedulableProviders::get());
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(60_995_000, 351)
+            .saturating_add(Weight::from_parts(18_353_448, 385).saturating_mul(n))
+            .saturating_add(db.reads(9u64.saturating_add(4u64.saturating_mul(n))))
+            .saturating_add(db.writes(7))
     }
 
     fn abandon_unstarted_lease() -> Weight {
-        // O(1): the scheduling record, the deploy-confirmation marker,
-        // the committed-ledger release (read + write), the reverse-index
-        // removal, and the event.
-        frame_support::weights::constants::RocksDbWeight::get().reads_writes(4, 4)
+        // Measured (same run; median of samples -- no components):
+        // ref_time 29_195_000 ps, reads 7, writes 4, proof_size 457.
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(29_195_000, 457)
+            .saturating_add(db.reads(7))
+            .saturating_add(db.writes(4))
     }
 
     fn confirm_deployed() -> Weight {
-        // O(1): the record read, the lease-state read (OQ6's gate), the
-        // marker read, the marker write, and the event.
-        frame_support::weights::constants::RocksDbWeight::get().reads_writes(3, 2)
+        // Measured (same run; median): ref_time 23_899_000 ps, reads 7,
+        // writes 3, proof_size 427.
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(23_899_000, 427)
+            .saturating_add(db.reads(7))
+            .saturating_add(db.writes(3))
     }
 
     fn confirm_deployed_by_provider() -> Weight {
-        // O(1): the scheduling-record read (signer check), the
-        // lease-state read (OQ6's gate), the marker read, the marker
-        // write, and the event.
-        frame_support::weights::constants::RocksDbWeight::get().reads_writes(3, 2)
+        // Measured (same run; median): ref_time 24_913_000 ps, reads 7,
+        // writes 3, proof_size 486.
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(24_913_000, 486)
+            .saturating_add(db.reads(7))
+            .saturating_add(db.writes(3))
     }
 
     fn set_on_chain_scheduling() -> Weight {
-        // O(1): the flag write and the event.
-        frame_support::weights::constants::RocksDbWeight::get().reads_writes(0, 2)
+        // Measured (same run; median): ref_time 8_369_000 ps, reads 4,
+        // writes 3, proof_size 25.
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(8_369_000, 25)
+            .saturating_add(db.reads(4))
+            .saturating_add(db.writes(3))
+    }
+}
+
+/// `pallet-lease`'s WeightInfo -- issue #253 item 2 (PR #272 review O-2):
+/// `update_lease_state` carries the MEASURED terminal-path weight -- the
+/// Active -> Completed transition with a real scheduling record behind it,
+/// fired through the runtime's REAL `OnLeaseTerminal` bridge (the suite
+/// dispatches at T = Runtime, so no mock stands in for the hook): CI run
+/// 48224883320, median of samples (no components) -- ref_time 35_087_000
+/// ps, reads 8, writes 5, proof_size 618. One weight covers every
+/// transition of the extrinsic (FRAME charges one weight per call): the
+/// terminal arm is the heaviest (the hook fires), so the lighter arms
+/// (Created -> Active, Active -> Disputed) carry an upper bound -- the
+/// conservative direction. `create_lease` keeps its pre-existing `()` zero
+/// stub: ADR-038 §3 already names the sibling pallets' stubbed weights as
+/// a known pre-existing gap out of scope here, and #253's boundary for
+/// pallet-lease is `update_lease_state`'s weight only.
+pub struct LeaseWeightInfo;
+
+impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
+    fn create_lease() -> Weight {
+        // Pre-existing zero stub -- out of scope here (see the struct
+        // comment; ADR-038 §3 names it as pre-existing follow-up work).
+        Weight::zero()
+    }
+
+    fn update_lease_state() -> Weight {
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(35_087_000, 618)
+            .saturating_add(db.reads(8))
+            .saturating_add(db.writes(5))
     }
 }
 
@@ -815,18 +860,17 @@ impl pallet_scheduling::Config for Runtime {
     type MaxSchedulableProviders = MaxSchedulableProviders;
     type MaxZoneLen = MaxZoneLen;
     type DeploymentTimeout = DeploymentTimeout;
-    // ADR-038 §3's "benchmarked O(N)" weight, wired as an honest
-    // DERIVATION (SchedulingWeightInfo above): RocksDbWeight x 4 reads
-    // per scanned candidate + the dispatch's fixed writes -- the O(N)
-    // shape the ADR asks for, derived rather than measured. The
-    // frame_benchmarking suite + its CI job that replace the derivation
-    // with measured weights are issue #253 (open; a benchmarking node
-    // build needs libclang, absent here), and #253 is a prerequisite for
-    // flipping OnChainSchedulingEnabled (§8): extrinsics are feeless
-    // (no pallet-transaction-payment yet), so these weights are the only
-    // block-stuffing defense on a permissionless decision surface. (The
-    // runtime's own DbWeight is the SDK zero-default -- issue #217, the
-    // gap migrations.rs documents -- hence RocksDbWeight directly.)
+    // ADR-038 §3's "benchmarked O(N)" weight, wired MEASURED (issue
+    // #253): SchedulingWeightInfo above carries the frame_benchmarking
+    // suite's fitted constants (CI run 48224883320 -- base + N x
+    // per_candidate, reads 9 + 4n -- the production per-candidate read
+    // set), replacing the RocksDbWeight derivation #250 shipped until the
+    // suite landed. With #252's release hook (#272) merged, #253 was the
+    // remaining prerequisite for flipping OnChainSchedulingEnabled (§8):
+    // extrinsics are feeless (no pallet-transaction-payment yet), so
+    // these weights are the only block-stuffing defense on a
+    // permissionless decision surface. (#217's DbWeight fix is what makes
+    // the canonical DbWeight terms in the measured weights non-zero.)
     type WeightInfo = SchedulingWeightInfo;
 }
 
@@ -874,7 +918,13 @@ impl pallet_openinfra_lease::Config for Runtime {
     // terminal transition, through the bridge above.
     type OnLeaseTerminal = LeaseTerminalBridge;
     type MaxDuration = MaxLeaseDuration;
-    type WeightInfo = ();
+    // Issue #253 item 2 (PR #272 review O-2): update_lease_state carries
+    // the MEASURED terminal-path weight (LeaseWeightInfo above -- the
+    // Active -> Completed transition through the REAL OnLeaseTerminal
+    // bridge); create_lease keeps its pre-existing zero stub (ADR-038 §3
+    // names the sibling pallets' stubbed weights as pre-existing, out of
+    // scope here).
+    type WeightInfo = LeaseWeightInfo;
 }
 
 impl pallet_reputation::Config for Runtime {
@@ -2020,34 +2070,50 @@ mod tests {
         });
     }
 
-    /// ADR-038 §3's weight is DERIVED (O(N) in the candidate scan), not a
-    /// flat stub: schedule_workload carries the 4-reads-per-candidate term,
-    /// so it matches the derivation, dwarfs the flat () stub, and outweighs
-    /// the O(1) extrinsics. Guards the derivation against silently degrading
-    /// back to a stub (issue #253 still owns the measured benchmarking).
+    /// ADR-038 §3's weight is MEASURED (issue #253), not derived: the
+    /// constants come from the frame_benchmarking suite's CI run (the
+    /// `Blockchain / Benchmarks` job, run 48224883320, 2026-12-09 -- the
+    /// provenance is named at SchedulingWeightInfo). This test pins the
+    /// measured formula: a reversion to the derivation (#250's interim) or
+    /// to a flat stub fails here. The O(N) shape is the suite's own
+    /// `Linear<1, 1024>` component -- the fitted formula IS
+    /// `base + N x per_candidate` -- and its validity range is
+    /// [1, MaxSchedulableProviders]: the suite's `MAX_CANDIDATES` tracks
+    /// that bound, and if the bound ever grows the suite must be re-run
+    /// with the higher ceiling (the wiring comment names the coupling).
     #[test]
-    fn scheduling_weight_is_derived_o_n_not_a_flat_stub() {
-        use frame_support::weights::constants::RocksDbWeight;
+    fn scheduling_weight_is_the_measured_benchmark_formula() {
+        use pallet_openinfra_lease::WeightInfo as _;
         use pallet_scheduling::WeightInfo;
+        // The measured constants (CI run 48224883320, min-squares fit for
+        // schedule_workload over the Linear<1, 1024> sweep; the O(1)
+        // extrinsics are medians of samples -- no components):
+        const BASE_REF: u64 = 60_995_000;
+        const PER_CAND_REF: u64 = 18_353_448;
+        const BASE_READS: u64 = 9;
+        const PER_CAND_READS: u64 = 4;
+        const BASE_WRITES: u64 = 7;
+        const BASE_PROOF: u64 = 351;
+        const PER_CAND_PROOF: u64 = 385;
         let n = u64::from(MaxSchedulableProviders::get());
-        let rocks = RocksDbWeight::get();
-        // The exact derived formula: base (8 reads, 8 writes) + 4 reads per
-        // scanned candidate. A reversion to a flat stub fails this.
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        // The exact measured formula, evaluated at the runtime's bound --
+        // the canonical generated-weights shape (measured ref_time +
+        // proof, DbWeight-priced reads/writes).
+        let expected = Weight::from_parts(BASE_REF, BASE_PROOF)
+            .saturating_add(Weight::from_parts(PER_CAND_REF, PER_CAND_PROOF).saturating_mul(n))
+            .saturating_add(db.reads(BASE_READS + PER_CAND_READS * n))
+            .saturating_add(db.writes(BASE_WRITES));
         assert_eq!(
             SchedulingWeightInfo::schedule_workload(),
-            rocks.reads_writes(8 + 4 * n, 8)
+            expected,
+            "the measured formula, evaluated at MaxSchedulableProviders"
         );
         let sched = SchedulingWeightInfo::schedule_workload();
-        // The O(N) scan term is present and dominates: the weight strictly
-        // exceeds the 4-reads-per-candidate term alone, and dwarfs the flat
-        // () stub's 10_000 ref_time.
-        assert!(
-            sched.ref_time() > rocks.reads(4 * n).ref_time(),
-            "the O(N) scan term must be present"
-        );
+        // The O(N) scan term is present and dominates: not the flat ()
+        // stub's 10_000 ref_time, and the scan outweighs the O(1)
+        // extrinsics at the bound.
         assert!(sched.ref_time() > 10_000, "not the flat () stub");
-        // The O(1) extrinsics are flat, non-zero, and smaller than the
-        // O(N) scan.
         for w in [
             SchedulingWeightInfo::abandon_unstarted_lease(),
             SchedulingWeightInfo::confirm_deployed(),
@@ -2060,6 +2126,14 @@ mod tests {
                 "the O(N) scan outweighs the O(1) extrinsics"
             );
         }
+        // Issue #253 item 2 (PR #272 review O-2): the lease terminal-path
+        // weight is measured + wired (non-zero), and create_lease keeps
+        // its documented pre-existing zero stub.
+        assert!(
+            LeaseWeightInfo::update_lease_state().ref_time() > 0,
+            "update_lease_state carries the measured terminal-path weight"
+        );
+        assert_eq!(LeaseWeightInfo::create_lease(), Weight::zero());
     }
 
     #[test]
