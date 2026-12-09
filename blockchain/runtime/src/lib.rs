@@ -125,7 +125,24 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // refuses that bridge against the new runtime, and vice versa. No
     // storage migration: no stored shape changed (Committed and
     // TerminalLeaseBlocks already exist, they simply gain writers).
-    spec_version: 10,
+    //
+    // Issue #285: bumped 10 -> 11 -- #275 changed runtime CODE (DbWeight =
+    // RocksDbWeight, and the measured WeightInfo for pallet-scheduling and
+    // pallet-lease) but landed under spec 10, leaving main with two
+    // different runtime WASMs sharing one spec_version. frame-system's
+    // can_set_code (48.0.0, src/lib.rs:2435-2437) refuses any set_code
+    // whose spec_version does not strictly increase
+    // (SpecVersionNeedsToIncrease), so a chain running the post-#272
+    // runtime could never upgrade to the post-#275 one -- the owner's
+    // OnChainSchedulingEnabled flag-on that #275 was meant to unblock
+    // would have needed a fresh chain instead, and the Go bridge's
+    // supportedSpecVersion gate (plus the Agent's version gate) could not
+    // tell the two runtimes apart. #255's rule, as restated in #285: bump
+    // spec_version on EVERY runtime code change -- calls, storage, weights,
+    // DbWeight, constants or logic; two runtimes must never share a
+    // spec_version. transaction_version stays 4: no call encoding changed.
+    // No storage migration: no stored shape changed.
+    spec_version: 11,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -456,10 +473,7 @@ impl frame_system::Config for Runtime {
     // `weights::constants::RocksDbWeight` (read 25_000 ns, write
     // 100_000 ns -- the reference values frame-support ships for the
     // default Substrate backend, the same ones the substrate node's own
-    // runtime wires). This is a WEIGHT-accounting change only: no call
-    // encoding, no storage shape, no extrinsic semantics change, so per
-    // the repo's bump rule (#255's working rule: calls or storage change)
-    // neither spec_version nor transaction_version moves.
+    // runtime wires).
     type DbWeight = frame_support::weights::constants::RocksDbWeight;
     // ADR-038 §4's ResourceOffer schema change (zone + virtualization_capable)
     // needs a real OnRuntimeUpgrade migration; the executive runs these on

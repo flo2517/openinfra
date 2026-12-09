@@ -422,7 +422,7 @@ mod tests {
             call,
             extra,
             &crate::codec::RuntimeVersionPair {
-                spec_version: 10,
+                spec_version: 11,
                 transaction_version: 4,
             },
             &[0xaa; 32],
