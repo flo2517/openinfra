@@ -29,8 +29,32 @@ func CurvePreferences() []tls.CurveID {
 
 // RequireEd25519Leaf is a tls.Config VerifyConnection callback implementing
 // ADR-048 §1/§2's leaf-key rule in both directions of an OpenInfra mTLS
-// connection: whoever sets it refuses a peer whose leaf certificate key is
-// not Ed25519.
+// connection: whoever sets it refuses a peer whose leaf certificate -- or
+// any intermediate certificate the peer presents alongside it -- has a key
+// that is not Ed25519.
+//
+// Whole-chain scope (issue #260 item 1, review #258 follow-up): the check
+// walks EVERY certificate in conn.PeerCertificates, not just the leaf. A
+// leaf-only check lets a P-256 INTERMEDIATE CA signing an Ed25519 leaf
+// through -- the intermediate's own key is P-256, so checking each link's
+// key type rejects exactly that chain (unexploitable today: IssueLeaf
+// forces Ed25519 leaves and the dev CA has no intermediate issuance path,
+// but ADR-048 §1 prohibits NIST curves in every certificate an OpenInfra
+// component "accepts or verifies", and verifying the whole chain costs
+// nothing). The check tests each certificate's public key type rather than
+// its signature algorithm on purpose: an RSA external CA that LoadCA
+// documents as acceptable signs Ed25519 leaves with SHA256-RSA signatures,
+// so a signature-algorithm check would reject that tolerated deployment
+// for nothing. Nor does the key-type check let a NIST signature hide
+// behind an Ed25519 key: x509 verification dispatches on the certificate's
+// declared signature algorithm, so a link whose issuer key is Ed25519 can
+// only ever carry a valid Ed25519 signature -- an ECDSA/RSA-declared
+// signature over Ed25519 key material fails CheckSignature/
+// CheckSignatureFrom outright. With every presented certificate's key
+// Ed25519, no NIST-curve signature can survive verification anywhere in
+// the chain; the only non-Ed25519 signature that can remain is the
+// tolerated external RSA root's, which is never presented as a peer
+// certificate and carries no NIST curve.
 //
 // Client side (the original issue #242 wiring): an OpenInfra client refuses
 // any server whose leaf certificate key is not Ed25519. ADR-027 already
@@ -68,8 +92,14 @@ func RequireEd25519Leaf(conn tls.ConnectionState) error {
 	if len(conn.PeerCertificates) == 0 {
 		return errors.New("pki: peer presented no certificate (ADR-048 requires an Ed25519 mTLS leaf)")
 	}
-	if _, ok := conn.PeerCertificates[0].PublicKey.(ed25519.PublicKey); !ok {
-		return fmt.Errorf("pki: peer certificate leaf key is %T, not Ed25519 (ADR-048 §1/§2)", conn.PeerCertificates[0].PublicKey)
+	for i, cert := range conn.PeerCertificates {
+		if _, ok := cert.PublicKey.(ed25519.PublicKey); !ok {
+			role := "leaf"
+			if i > 0 {
+				role = fmt.Sprintf("intermediate at chain position %d", i)
+			}
+			return fmt.Errorf("pki: peer certificate %s has key %T, not Ed25519 (ADR-048 §1/§2: the leaf and every intermediate it presents must be Ed25519)", role, cert.PublicKey)
+		}
 	}
 	return nil
 }
