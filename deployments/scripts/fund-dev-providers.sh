@@ -169,7 +169,7 @@ for i in "${!accounts[@]}"; do
   # fund_output is kept so the LAST attempt's output can be surfaced if
   # funding never succeeds -- distinguishing a permanent misconfiguration
   # (wrong signer key, wrong RPC endpoint) from a transient one.
-  fund_output="" attempt funded=0
+  fund_output=""; attempt=0; funded=0
   for attempt in $(seq 1 10); do
     if fund_output=$(
       cd "$repo_root/control-plane"
