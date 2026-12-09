@@ -16,6 +16,18 @@ pallet-openinfra-rewards = { path = "../pallets/rewards", default-features = fal
 pallet-provider-registry = { path = "../pallets/provider-registry", default-features = false }
 pallet-provider-slashing = { path = "../pallets/provider-slashing", default-features = false }
 pallet-scheduling = { path = "../pallets/scheduling", default-features = false }
+# Issue #253: OPTIONAL, runtime-benchmarks-only -- the narrow path to
+# frame-system's benchmarking feature (see the `runtime-benchmarks` feature
+# comment below for why the polkadot-sdk umbrella is NOT used). Never
+# compiled into the production runtime graph.
+frame-system = { version = "48.0.0", default-features = false, optional = true }
+# Issue #253's frame_benchmarking suite for pallet-scheduling (+ the
+# lease terminal-path benchmark, PR #272 review O-2). Optional: compiled
+# only under `runtime-benchmarks` (the benchmarking node build), never in
+# the production runtime graph. Separate crate because the fact pallets
+# the O(N) scan reads depend on pallet-scheduling itself -- see the crate's
+# docs.
+pallet-scheduling-benchmarks = { path = "../pallets/scheduling-benchmarks", optional = true, default-features = false }
 pallet-reputation = { path = "../pallets/reputation", default-features = false }
 pallet-resource-market = { path = "../pallets/resource-market", default-features = false }
 scale-info = { workspace = true }
@@ -26,7 +38,43 @@ polkadot-sdk = { version = "=2606.0.0", optional = true, features = ["substrate-
 
 [features]
 default = ["std"]
+# Issue #253: the benchmarking build's feature -- the CI job builds it
+# (`cargo build -p openinfra-runtime --features runtime-benchmarks`) to
+# produce the benchmarking WASM blob the node's `benchmark pallet`
+# subcommand drives via `--runtime <blob>`; the node itself is built
+# WITHOUT this feature (its graph carries the CLI's transitive test-runtime
+# chain -- ~350 crates whose runtime-benchmarks-gated impls are incomplete
+# unless each crate's OWN same-named feature is enabled; the node's Cargo.toml
+# comment names the failures). The runtime's own graph carries no such
+# chain, so this build is clean.
+#
+# The NARROW feature path, on purpose:
+# - `frame-system/runtime-benchmarks` (via the optional direct dep above)
+#   is what makes `set_block_number` -- which the generated benchmark code
+#   calls in the no_std WASM build -- exist; it forwards frame-support's
+#   and sp-runtime's benchmarking features with it.
+# - The polkadot-sdk UMBRELLA `runtime-benchmarks` is deliberately NOT
+#   used: it forwards ~200 crates' benchmarking features, more than the
+#   suite needs; the narrow path enables only what the generated code and
+#   the no_std WASM build require.
+# - pallet-availability / pallet-reputation: frame-support's feature makes
+#   `try_successful_origin` a REQUIRED EnsureOrigin method, and their impls
+#   are gated on each pallet's own same-named feature -- enabled here in
+#   lockstep (the trap the first CI run hit; the lockstep is bidirectional:
+#   enabling theirs without frame-support's fails with "method not a member
+#   of trait", which is why this feature and the frame-system dep stand or
+#   fall together).
+runtime-benchmarks = [
+    "dep:frame-system",
+    "frame-system/runtime-benchmarks",
+    "dep:pallet-scheduling-benchmarks",
+    "pallet-scheduling-benchmarks/runtime-benchmarks",
+    "pallet-availability/runtime-benchmarks",
+    "pallet-reputation/runtime-benchmarks",
+]
 std = [
+    "frame-system?/std",
+    "pallet-scheduling-benchmarks?/std",
     "codec/std",
     "polkadot-sdk/std",
     "pallet-availability/std",

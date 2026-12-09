@@ -623,6 +623,167 @@ jobs:
           fi
           cargo check -p openinfra-node --locked
 
+  # Issue #253: the benchmarking job. Builds the node WITH
+  # runtime-benchmarks (the libclang-dependent WASM build the suite needs
+  # -- the reason this cannot run in a plain dev environment) and RUNS the
+  # pallet-scheduling + lease terminal-path suites, producing the measured
+  # weights as reusable numbers: a JSON artifact (raw per-sample data), the
+  # CLI's fitted analysis in the job log, and the JSON cat'd into the log so
+  # the numbers survive without artifact retention. The runtime's wired
+  # constants are transcribed from these runs (the PR body names the run);
+  # nothing here is invented -- a failed benchmark run fails this job loudly
+  # (the CLI's verify pass runs every benchmark before measuring).
+  #
+  # Path guard: same fast-pass pattern as every other job in this workflow
+  # (never a job-level `if:` on a required check). Whether this job becomes
+  # a REQUIRED check is the owner's branch-protection call -- it is heavy
+  # (~1 h cold) and its natural cadence is "whenever blockchain/** changes".
+  benchmarks:
+    name: Blockchain / Benchmarks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          # Full history so the Path guard below can compute the PR's
+          # three-dot diff against the base branch (same as the other jobs).
+          fetch-depth: 0
+      - name: Path guard
+        id: guard
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          # Path guard -- same fast-pass pattern and full-run policies as
+          # the blockchain job's guard above (the full explanation lives
+          # there). This job's input surface is the same conservative list:
+          # blockchain/** -- Cargo.lock and all -- plus this workflow file.
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            echo "Event ${EVENT_NAME}: no PR diff to guard on -- running in full."
+            echo "run=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          CHANGED_FILE="${RUNNER_TEMP}/changed-files.txt"
+          git diff --name-only --no-renames "origin/${BASE_REF}...HEAD" | sort > "${CHANGED_FILE}"
+          echo "Changed files in this PR (origin/${BASE_REF}...HEAD):"
+          cat "${CHANGED_FILE}"
+          if grep -qxF ".github/workflows/ci.yml" "${CHANGED_FILE}"; then
+            echo ".github/workflows/ci.yml changed: running in full."
+            echo "run=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if grep -qE "^blockchain/" "${CHANGED_FILE}"; then
+            echo "Relevant paths changed: running in full."
+            echo "run=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "Nothing in this job's path list changed: the steps below are"
+          echo "conditioned off and this job reports a fast PASS."
+          echo "run=false" >> "${GITHUB_OUTPUT}"
+      - name: Install native build dependencies
+        if: steps.guard.outputs.run == 'true'
+        # Same list as the blockchain job: the benchmarking node build needs
+        # libclang (the WASM runtime blob + the benchmarking feature graph).
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            clang cmake libclang-dev llvm-dev libssl-dev pkg-config protobuf-compiler
+      - name: Set up Rust
+        if: steps.guard.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          # Pinned, same as the blockchain job (the floating-stable lesson
+          # is documented there).
+          toolchain: "1.98.0"
+          target: wasm32-unknown-unknown
+          components: rustfmt, rust-src
+      - name: Cache Rust build
+        if: steps.guard.outputs.run == 'true'
+        uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        with:
+          # Separate prefix from the blockchain job's v1-rust cache: this
+          # job's target/ holds the release + runtime-benchmarks artifacts,
+          # a different set from the dev/test artifacts the other job keeps.
+          prefix-key: v1-bench-rust
+          workspaces: blockchain -> target
+      - name: Build the benchmarking WASM blob
+        if: steps.guard.outputs.run == 'true'
+        working-directory: blockchain
+        # Step 1 of 2 (issue #253): the benchmarking runtime WASM -- the
+        # runtime built WITH runtime-benchmarks, so the Benchmark runtime
+        # API + the suite's dispatch code compile into the blob (the
+        # no_std wasm build needs frame-system's benchmarking feature for
+        # set_block_number -- the runtime's narrow feature path; see its
+        # Cargo.toml). The blob is what the node's `benchmark pallet`
+        # subcommand drives via `--runtime`. Built SEPARATELY from the node
+        # because the node's graph (the CLI's transitive test-runtime chain,
+        # ~350 crates) is incompatible with frame-support's runtime-
+        # benchmarks feature in SDK 2606 -- the node's Cargo.toml comment
+        # names the failures; the runtime's own graph carries no such
+        # chain, so this build is clean.
+        run: cargo build -p openinfra-runtime --features runtime-benchmarks --locked
+      - name: Build the node
+        if: steps.guard.outputs.run == 'true'
+        working-directory: blockchain
+        # Step 2 of 2: the node -- WITHOUT runtime-benchmarks (it needs
+        # none: the CLI it carries drives the blob from step 1). The WASM
+        # blob embedded in the node itself is NOT the benchmarking one (the
+        # subcommand is fed step 1's blob explicitly); the node's own blob
+        # is built here as part of its normal build (no SKIP_* -- the dev
+        # chain spec needs the real blob).
+        run: cargo build --release -p openinfra-node --locked
+      - name: Run the pallet benchmarks
+        if: steps.guard.outputs.run == 'true'
+        working-directory: blockchain
+        env:
+          # The node's Configuration always loads a chain spec (even with
+          # `--runtime`, whose genesis comes from the blob's own
+          # BuildGenesisConfig API instead) -- and the dev chain spec
+          # requires a sudo public key file (the dev stack mounts one --
+          # deployments/docker-compose.yml). The benchmark run never
+          # exercises sudo or consensus; a fixed well-formed dev key (the
+          # all-zero account) stands in: deterministic, no secret involved.
+          OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE: ${{ runner.temp }}/bench-sudo-pub.hex
+        # `--runtime <blob>`: the CLI loads the benchmarking WASM from step
+        # 1 and builds the genesis state through the blob's own
+        # BuildGenesisConfig runtime API (dev preset). --pallet names the
+        # two suites as the runtime registers them (define_benchmarks!):
+        # pallet_scheduling (the five extrinsics, schedule_workload fitted
+        # base + N x per_candidate over Linear<1, 1024>) and
+        # pallet_openinfra_lease (update_lease_state's terminal path, PR
+        # #272 review O-2). --steps/--repeat size the component sweep and
+        # the per-benchmark sample floor; the CLI's verify pass runs every
+        # benchmark before measuring (a benchmark whose setup/verification
+        # is wrong fails this step, loudly).
+        run: |
+          printf '0000000000000000000000000000000000000000000000000000000000000000' \
+            > "${OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE}"
+          BLOB=$(find target/debug/wbuild/openinfra-runtime -maxdepth 1 -name '*.wasm' | head -1)
+          test -n "$BLOB" || { echo "benchmarking blob not found"; exit 1; }
+          echo "benchmarking blob: $BLOB"
+          ./target/release/openinfra-node benchmark pallet \
+            --runtime "$BLOB" \
+            --pallet=pallet_scheduling,pallet_openinfra_lease \
+            --extrinsic='*' \
+            --steps=10 \
+            --repeat=20 \
+            --json-file=bench-weights.json
+          # The fitted analysis (median-slopes + min-squares per benchmark)
+          # is printed by the CLI above; make the raw reusable numbers part
+          # of the job log itself, so they survive without artifact
+          # retention and are greppable from `gh run view --log`.
+          echo '--- bench-weights.json (measured weights, issue #253) ---'
+          cat bench-weights.json
+      - name: Upload benchmark weights
+        if: steps.guard.outputs.run == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bench-weights
+          path: blockchain/bench-weights.json
+          if-no-files-found: error
+
   # ADR-048 §5 / issue #242 step 5: the NIST-curve denylist. Deliberately
   # the one job here with NO path guard. Every other job guards on its
   # input paths because a docs-only PR should not wait behind a 30-minute
