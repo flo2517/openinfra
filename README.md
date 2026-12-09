@@ -1,83 +1,184 @@
 # OpenInfra Network
 
-OpenInfra Network is an early MVP prototype for a decentralized provider cloud. Independent providers will advertise resources, receive leased workloads, report availability, and earn reputation and Reward Points.
+OpenInfra Network is an MVP of a decentralized provider cloud. Independent providers offer CPU, RAM, storage and network capacity. Workloads are matched to providers and run as Docker containers. A Substrate blockchain records provider identity and stake, leases, availability, reputation, escrowed payments and Reward Points.
 
-## Status
+> **Status: development MVP.** Everything here runs locally. The chain uses development keys and a `sudo` account, has no transaction fees, and must never be exposed or reused in production. The long-term goal ([ADR-043](docs/adr/043-control-plane-optional-end-state.md)) is a network where the Control Plane becomes optional. The work towards it is tracked in [issue #255](https://github.com/flo2517/openinfra/issues/255).
 
-The local Provider Join, signed heartbeat, finalized lease, and first workload flow are runnable end to end. The Compose stack includes PostgreSQL, Redis, the mTLS Control Plane with its internal durable worker, a read-only operations dashboard, and a development-only Substrate node. A workload becomes `RUNNING` only after an exact `Active` lease is visible at a finalized head and the Provider Agent confirms the Docker container is running.
-
-## Architecture
+## How it works
 
 ```text
-User -> Control Plane (Go) -> Provider Agent (Rust) -> Docker
-              |
-              +-> PostgreSQL / Redis
-              +-> Blockchain Bridge -> Substrate runtime
+                     gRPC + mTLS (protocol/proto)
+ Tenant ──► Control Plane (Go) ─────────────────────► Provider Agent (Rust) ──► Docker
+               │                                         │
+               ├─► PostgreSQL  (authoritative off-chain)  ├─► local Ed25519 identity + sled state
+               ├─► Redis       (heartbeats, cache)        │
+               └─► blockchainbridge ── JSON-RPC ──┐       └─► (opt-in) embedded light client
+                                                  ▼                        │  p2p, finalized reads
+                                     OpenInfra chain (Substrate) ◄─────────┘
 ```
 
-Protobuf contracts in `protocol/proto/` are the interface source of truth. The Provider Agent does not communicate directly with the blockchain in the MVP.
+1. **Join.** The Agent creates or loads its Ed25519 identity and joins the Control Plane through a signed `BeginJoin`/`CompleteJoin` exchange. It then sends a signed heartbeat every 15 s.
+2. **Schedule.** A tenant submits a workload. The Control Plane ranks providers, creates a lease on chain, and pushes a `DeployRequest` to the chosen Agent.
+3. **Run.** The Agent runs the container through Docker. A workload is reported `RUNNING` only once its lease is `Active` at a **finalized** block and the Agent has confirmed the container is up.
+4. **Account.** Availability evidence from Network Validators feeds reputation, and escrowed payments and Reward Points settle on chain.
 
-## Repository Layout
+**Agent chain access** ([ADR-044](docs/adr/044-agent-chain-access-and-pull-dispatch.md)) is opt-in through `chain_mode`, which is `off` by default.
+- In `verify` mode, the Agent checks every pushed deploy against finalized chain state with an embedded smoldot light client, and signs its own deploy confirmation.
+- In `pull` mode, it also discovers its leases from the chain, and abandons leases that never receive a spec.
 
-- `provider-agent/`: Rust workspace for identity, inventory, gRPC, and Docker.
-- `control-plane/`: Go orchestration, scheduling, persistence, and chain bridge.
-- `blockchain/`: Substrate node, WASM runtime, and six MVP pallets.
-- `protocol/`: Protobuf definitions and generation configuration.
-- `deployments/`: reproducible local Compose environment.
-- `tests/`: cross-component integration and E2E suites.
-- `docs/`: architecture, specifications, ADRs, and audit records.
+See [`deployments/provider-agent.md`](deployments/provider-agent.md).
 
-## Prerequisites
+## The blockchain
 
-Rust/Cargo, Go, Docker with Compose, GNU Make, `protoc`, Clang/LLVM, CMake, and Buf are expected. The blockchain Docker build installs its native build dependencies and pins the Rust and Debian base images by digest.
+The chain lives in [`blockchain/`](blockchain/): a Cargo workspace containing the node, the runtime and the OpenInfra pallets.
 
-## Development
+| | |
+|---|---|
+| Runtime | `openinfra-runtime`, `spec_version` 10, `transaction_version` 4 ([`runtime/src/lib.rs`](blockchain/runtime/src/lib.rs)) |
+| SDK | `polkadot-sdk` 2606.0.0, solochain (not a parachain) |
+| Block production | Aura (sr25519), 3 s slots |
+| Finality | GRANDPA (ed25519), justification period 512 |
+| Governance | `pallet-sudo`, held by the Control Plane's bridge account. **Development only.** |
+| Fees | none yet ([ADR-046](docs/adr/046-transaction-fees-and-anti-spam.md) is accepted but not implemented) |
+| Chain specs | `dev` / `openinfra-dev`: one authority (Alice), used by `make dev-up`. `local` / `openinfra-local`: Alice + Bob, used by the three-node testnet. Or a JSON spec file. |
+| Node subcommands | the standard Substrate CLI, plus `benchmark pallet` (built with `--features runtime-benchmarks`) |
 
-Run `make help` for commands. `make test-agent`, `make test-control-plane`, and `make test-blockchain` validate each native toolchain. `make dev-up` builds and waits for all local service healthchecks. `make e2e` runs the full E2E suite matrix (happy path, multi-provider concurrency, chaos injection, migration rollback) against that running stack -- see `tests/e2e/AGENTS.md`; `make e2e-happy-path`, `make e2e-multi-provider`, `make e2e-chaos`, and `make e2e-migrations` run one suite at a time.
+### Pallets
 
-### Provider Join development flow
+The index is the `#[runtime::pallet_index]` in `construct_runtime`. It is part of every signed call's encoding, so it never changes silently.
 
-Copy the safe local environment, start PostgreSQL, Redis, and the mTLS Control Plane, then initialize and join the Agent:
+| Index | Pallet | What it does | Main calls |
+|---:|---|---|---|
+| 0–5 | `System`, `Timestamp`, `Sudo`, `Balances`, `Aura`, `Grandpa` | FRAME system pallets | |
+| 10 | `pallet-provider-registry` | Provider identity, lifecycle and stake bonding ([ADR-036](docs/adr/036-provider-slashing-economics.md)) | `register_provider`, `set_status`, `bond_stake`, `request_unbond`, `withdraw_unbonded` |
+| 11 | `pallet-resource-market` | Provider offers, zone/VM attributes and the committed-capacity ledger ([ADR-038 §4](docs/adr/038-on-chain-workload-orchestration.md)) | `announce_offer`, `remove_offer`, `declare_offer_attributes` |
+| 12 | `pallet-openinfra-lease` | Lease records and their state machine (`Created → Active → Completed / Expired / Disputed`); terminal transitions release capacity | `create_lease`, `update_lease_state` |
+| 13 | `pallet-reputation` | Per-provider reputation vectors and scores | `submit_score`, `update_vector`, `record_availability` |
+| 14 | `pallet-openinfra-rewards` | Reward Points accounting | `calculate_reward`, `claim_reward` |
+| 15 | `pallet-availability` | Heartbeats, challenges and availability proofs | `submit_heartbeat`, `issue_challenge`, `submit_response`, `submit_proof` |
+| 16 | `pallet-network-validator` | Validator identity, stake, evidence rounds (`MinQuorum` 3) and disputes ([ADR-011](docs/adr/011-network-validator-protocol.md)) | `register_validator`, `submit_evidence`, `close_round`, `dispute_round` |
+| 17 | `pallet-escrow` | Lease payments: escrow, metering-gated payout, streaming settlement, disputes ([ADR-029](docs/adr/029-metering-billing-escrow-settlement.md)) | `fund_escrow`, `complete_and_payout`, `stream_settle`, `dispute_escrow` |
+| 18 | `pallet-provider-slashing` | Slashing stake for missed availability, with appeal ([ADR-036](docs/adr/036-provider-slashing-economics.md)) | `record_breach`, `appeal_slash`, `execute_slash` |
+| 19 | `pallet-scheduling` | The on-chain scheduling decision and deploy confirmation ([ADR-038](docs/adr/038-on-chain-workload-orchestration.md)) | `schedule_workload`, `confirm_deployed_by_provider`, `abandon_unstarted_lease`, `set_on_chain_scheduling` |
+
+`pallet-scheduling-benchmarks` is a separate crate holding the benchmark suite for `pallet-scheduling` and `update_lease_state`. It is separate because the pallets it seeds would otherwise create a dependency cycle.
+
+**On-chain scheduling is off by default.** `OnChainSchedulingEnabled` is a root-only switch. While it is off, the Control Plane schedules off chain and creates leases with `create_lease`. Turning it on makes `schedule_workload` the authoritative path, with capacity reserved in `pallet-resource-market` and released by the lease terminal hook.
+
+**Runtime rules.** These are binding, see [`AGENTS.md`](AGENTS.md) and [`blockchain/AGENTS.md`](blockchain/AGENTS.md):
+- no floats, no unchecked arithmetic and no unbounded storage;
+- an explicit origin check on every call;
+- bump `spec_version` on **every** runtime code change, and `transaction_version` whenever call encoding changes;
+- keep the Go bridge (`registrar.go`) and the Agent (`agent-chain` `EXPECTED_*_VERSION`) in lockstep. Drift tests in both enforce this.
+
+For storage migrations, see [`blockchain/MIGRATION.md`](blockchain/MIGRATION.md).
+
+## Repository layout
+
+| Path | What it is |
+|---|---|
+| [`blockchain/`](blockchain/) | Substrate node, runtime and pallets (Rust workspace) |
+| [`control-plane/`](control-plane/) | Go module `github.com/openinfra/network`. Binaries in `cmd/` (`controlplane`, `controlplane-admin`, `networkvalidator`, `workloadctl`, `eventwitness`, `frontendrelease`); packages in `internal/` (`providerjoin`, `scheduler`, `orchestrator`, `blockchainbridge`, `workloadapi`, `openstackapi`, `wireguard`, `dashboard`, …); SQL migrations in `migrations/` |
+| [`provider-agent/`](provider-agent/) | Rust workspace with these crates: `agent-core` (identity, local state), `agent-api` (gRPC server), `agent-executor` (Docker/VM execution), `agent-inventory`, `agent-chain` (light client, verifier, chain writes), `agent-tls` (TLS policy), `agent-cli` (the `agent-cli` binary) |
+| [`protocol/`](protocol/) | Protobuf contracts (`proto/openinfra/{shared,agent,controlplane}/v1`), the source of truth for every cross-process message. Generated Go is committed in `protocol/generated/go`. |
+| [`deployments/`](deployments/) | Local Compose stack, three-node testnet, scripts and operator notes |
+| [`tests/e2e/`](tests/e2e/) | End-to-end suites against the running stack |
+| [`docs/`](docs/) | Architecture, designs and the [ADRs](docs/adr/) that record every accepted decision |
+
+## Quick start
+
+**Prerequisites:** Rust/Cargo, Go, Docker with Compose, GNU Make, `protoc`, Buf, Clang/LLVM and CMake. The blockchain image installs its own native build dependencies.
 
 ```bash
 cp .env.example .env
-make dev-up
+make dev-up        # builds the stack and waits for every healthcheck
+```
+
+`make dev-up` starts these services:
+- PostgreSQL and Redis;
+- the Substrate node (`openinfra-dev`, RPC on `127.0.0.1:9944`);
+- the mTLS Control Plane;
+- a Provider Agent with `docker-socket-proxy`;
+- a Network Validator;
+- an IPFS node.
+
+It also generates development certificates and keys, and registers the validator. Then join a provider from the host:
+
+```bash
 (cd provider-agent && cargo run -p agent-cli -- init)
 (set -a; . ./.env; set +a; cd provider-agent && cargo run -p agent-cli -- join)
 ```
 
-For a locally reachable Agent server, set `agent.listen_address` to `0.0.0.0:50052` and `agent.advertised_endpoint` to `https://host.docker.internal:50052`, then run `agent-cli start` with `AGENT_TLS_CERT_FILE`, `AGENT_TLS_KEY_FILE`, and `AGENT_TLS_CLIENT_CA_FILE`. The same process sends signed heartbeats every 15 seconds. The development certificate script creates a dedicated Agent server certificate; plaintext serving is restricted to explicit `--dev` loopback mode.
+| Check | How |
+|---|---|
+| Dashboard (read-only): providers, heartbeats, finalized chain progress | <http://127.0.0.1:8080/dashboard/> |
+| Chain health | `curl -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}' http://127.0.0.1:9944/` |
+| Stop, keeping data | `make dev-down` |
+| Stop and wipe PostgreSQL, Redis and chain data | `make dev-clean` |
 
-The Control Plane applies versioned PostgreSQL migrations at every startup. `make dev-up` also generates a local Ed25519 bridge identity: its private key is mounted only into the Control Plane, while the public account is endowed and configured as sudo at development genesis. The local blockchain RPC is available at `http://127.0.0.1:9944`; verify it with `curl -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}' http://127.0.0.1:9944/`. `make dev-down` preserves named volumes, while `make dev-clean` removes PostgreSQL, Redis, and Substrate data. Development keys and certificates must never be reused in production.
+`agent-cli` subcommands: `init`, `doctor`, `join`, `start`, `heartbeat`. `status` is not implemented yet. To run an Agent that serves on a reachable address, see [`deployments/provider-agent.md`](deployments/provider-agent.md).
 
-### Operations dashboard
+### Larger local networks
 
-Open `http://127.0.0.1:8080/dashboard/` after `make dev-up`. The dashboard polls a same-origin, read-only endpoint and reports registered providers, fresh heartbeats, available CPU/RAM, and finalized-chain progress. PostgreSQL status and Redis liveness are deliberately shown separately. The local Compose port is bound to loopback; non-local exposure requires a separate authenticated TLS deployment.
+- **Multi-node:** `COMPOSE_PROFILES=multi-node make dev-up` adds two more Provider Agents and two more Network Validators. You need three validators for a round to reach `MinQuorum` and update reputation. Pass the same prefix to `make dev-down` / `dev-clean`. See [`deployments/network-validator.md`](deployments/network-validator.md).
+- **Three-node testnet with real GRANDPA finality:** Alice and Bob author blocks, with one observer node. See [`deployments/local/blockchain-testnet/`](deployments/local/blockchain-testnet/README.md).
+- **Fault injection:** the `chaos` profile adds toxiproxy in front of PostgreSQL. Only the chaos E2E suite uses it.
+- **Agent chain access:** [`deployments/scripts/enable-agent-chain-verify.sh`](deployments/scripts/enable-agent-chain-verify.sh) switches the dev Agent to `chain_mode: verify`.
 
-### Multi-provider, multi-validator local network
-
-By default `make dev-up` runs one Provider Agent and one Network Validator (`cmd/networkvalidator`, ADR-011/013's continuous challenge loop). `deployments/scripts/generate-dev-certs.sh` always generates the certificates and Ed25519 signing keys for two more of each, and `deployments/scripts/bootstrap-network-validators.sh` (run automatically at the end of `make dev-up`) funds and registers whichever Network Validators are actually running from the Control Plane's own endowed bridge account -- so scaling up costs one environment variable, not a re-run of key generation:
+## Testing
 
 ```bash
-COMPOSE_PROFILES=multi-node make dev-up
+make fmt                 # cargo fmt --check + gofmt
+make lint                # clippy -D warnings + go vet + buf lint
+make test                # all three: make test-agent, make test-control-plane, make test-blockchain
+make proto               # buf lint + generate; generated code must stay committed and in sync
 ```
 
-This starts `provider-agent-2`/`provider-agent-3` (host ports `50053`/`50054` by default, override with `PROVIDER_AGENT_2_PORT`/`PROVIDER_AGENT_3_PORT`) and `networkvalidator-2`/`networkvalidator-3` alongside the default instances -- three providers to schedule across, and three validators, which matters because `pallet-network-validator`'s `MinQuorum` is 3 (`blockchain/runtime/src/lib.rs`): a round cannot actually *close* into a reputation update with fewer than three active validators submitting evidence, no matter how many are registered. The default single-validator stack can register, go `ACTIVE`, and submit evidence, but will never see a round close on its own.
+Single tests:
 
-All provider instances share the one `docker-socket-proxy` and the one agent-server certificate (its SAN already covers every instance's hostname) -- local dev's purpose here is observable multi-provider scheduling and multi-validator committee behavior, not real resource or trust isolation between simulated providers, which would need per-provider Docker isolation this MVP does not have regardless of instance count. See `deployments/provider-agent.md` and `deployments/network-validator.md` for the full trust-boundary notes, including how to add a fourth or later instance by extending the pattern in `deployments/docker-compose.yml` and the `for validator in ...` / SAN list in `generate-dev-certs.sh`.
+```bash
+cd blockchain && cargo test -p pallet-scheduling
+cd provider-agent && cargo test -p agent-chain
+cd control-plane && go test ./internal/providerjoin/ -run TestJoinCompletesOnlyWithValidSignature -v
+```
 
-`COMPOSE_PROFILES` is read directly by the `docker compose` CLI, so no Makefile flag is needed; pass the same `COMPOSE_PROFILES=multi-node` prefix to `make dev-down`/`make dev-clean` too, so they tear down the profile's extra services instead of leaving them running. Re-running `make dev-up` (with or without the profile) is safe: certificate/key generation and validator registration are both idempotent.
+The **E2E suites** in [`tests/e2e/suites/`](tests/e2e/suites/) run against the live Compose stack. Use `make e2e` for all of them, or `tests/e2e/run.sh <suite>` for one.
 
-`tests/e2e/suites/10-multi-provider-concurrency.sh` detects this profile automatically: with it enabled, two of its three extra Provider Agents are the real containerized `provider-agent-2`/`provider-agent-3` services above (instead of another disposable host process), and with the full three-validator committee also up it additionally proves `pallet-network-validator`'s `MinQuorum` actually closing a round -- a genuine multi-node scenario the default single-validator stack cannot exercise. See `tests/e2e/AGENTS.md`.
+| Suite | Covers | In CI |
+|---|---|---|
+| `00-happy-path` | join → heartbeat → lease → workload `RUNNING` | no |
+| `10-multi-provider-concurrency` | concurrent scheduling; quorum with `multi-node` | no |
+| `20-chaos-injection` | PostgreSQL, Redis and Agent failures | no |
+| `30-migrations-rollback` | SQL migrations up and down | **yes** |
+| `40-content-addressed-frontend` | signed, IPFS-pinned dashboard releases | no |
+| `50-nova-placement` | OpenStack Nova/Placement-compatible API | no |
+| `60-agent-chain-verify` | Agent verify/pull against the chain | no |
 
-### Fault injection: torn connections (`COMPOSE_PROFILES=chaos`)
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these jobs:
+- the Control Plane, Provider Agent, Protocol and Blockchain jobs, each running fmt, lint and tests;
+- `e2e-migrations`;
+- the ADR-048 NIST-curve denylist;
+- an optional runtime benchmarks job.
 
-A second opt-in profile, `chaos`, starts [toxiproxy](https://github.com/Shopify/toxiproxy) in front of PostgreSQL (`deployments/docker-compose.yml`), used by `tests/e2e/suites/20-chaos-injection.sh`'s `scenario_postgres_torn_connection` to inject a real TCP RST into an already-established Postgres connection -- a genuinely torn mid-flight failure, not the clean `docker compose stop`/`start` its other Postgres/Redis scenarios use. It is never started by plain `make dev-up` or by the `multi-node` profile, and nothing outside that one suite's own disposable extra `controlplane` worker ever talks through it -- the always-on Compose control-plane's own Postgres connection is untouched. The suite manages its own lifecycle (`docker compose --profile chaos up -d --wait toxiproxy` / `stop toxiproxy`); there is no need to pass `COMPOSE_PROFILES=chaos` to `make dev-up` yourself unless you want to poke the proxy's admin API (`http://127.0.0.1:8474` by default) directly.
+## Security model
 
-## MVP Limits
+- **Transport.** mTLS everywhere between the Control Plane and Agents. Internal certificates are Ed25519 only (RSA is allowed only for browser-facing HTTPS), and only X25519 or hybrid X25519MLKEM768 key exchange. NIST curves are refused in Go, in rustls and on the node's p2p transport ([ADR-048](docs/adr/048-no-nist-p256.md)).
+- **Post-quantum migration.** Long-lived identities are moving to composite Ed25519 + ML-DSA signatures, and stored encryption to hybrid X25519 + ML-KEM ([ADR-050](docs/adr/050-post-quantum-hybrid-signatures.md)).
+- **Workloads.** Every container gets CPU, memory and PID quotas, `cap_drop: ALL` and `no-new-privileges`. The Agent reaches Docker only through `docker-socket-proxy`.
+- **`CAP_NET_ADMIN`.** The Agent holds this one capability, to enforce each workload's egress reservation with `tc` ([ADR-025 §3](docs/adr/025-bandwidth-usage-reporting-and-rate-limit-enforcement.md)).
+- **What goes on chain.** Only hashes and commitments. Never tenant payloads, logs, secrets or personal data.
 
-The blockchain node uses deterministic three-second manual sealing and a sudo bridge account for local development only; neither is production governance or consensus. Provider Join recovery currently occurs when the Agent retries `CompleteJoin`; an autonomous outbox reconciler remains future hardening. The MVP targets Docker workloads, CPU/RAM/storage inventory, Provider Join, heartbeats, leases, availability, reputation, and Reward Points. Kubernetes, direct Agent-to-chain calls, GPU scheduling, token economics, and production-grade decentralization are out of scope unless approved by ADR. WireGuard is scheduled after lease-gated workload execution.
+## Known limits
 
-### Agent trust model: `CAP_NET_ADMIN`
+- **Development-only chain.** The genesis authorities are Alice (and Bob), `sudo` is held by the Control Plane, and there are no fees. None of this is production governance or consensus.
+- **The Control Plane is still on the critical path** for spec delivery ([ADR-045](docs/adr/045-tenant-identity-and-spec-delivery.md) is accepted but not yet implemented) and for off-chain scheduling.
+- **The scheduler** (`control-plane/internal/scheduler`) is a minimal scorer, not the reputation-vector scheduler described in [`docs/`](docs/).
+- **Not supported** unless an ADR approves them: Kubernetes, GPUs and token economics.
 
-The Provider Agent process runs with `cap_drop: ALL` plus one capability added back, `CAP_NET_ADMIN` (ADR-025 §3), so it can enforce each workload's reserved egress bandwidth as a host-side `tc` rule against the workload's veth pair -- Docker's own `HostConfig` has no bandwidth-limit field, so this is the only way to actually throttle a workload's declared reservation rather than merely book-keep it. This is a real, standing privilege increase for the Agent's own process (explicitly signed off, not self-accepted, per the ADR), separate from and in addition to the Agent's existing Docker-socket access via `docker-socket-proxy`. It does not touch the workload containers themselves, which keep their own independent `cap_drop: ALL` / `no-new-privileges` posture. See `deployments/provider-agent.md` for the full boundary.
+## Contributing
+
+Read [`AGENTS.md`](AGENTS.md) first. It holds the frozen architecture, the security rules, the prohibited changes, and the merge-authority rule: the author of a change never merges it. Any structural change needs an accepted ADR in [`docs/adr/`](docs/adr/) before implementation.
+
+## Licence
+
+No licence has been chosen for OpenInfra itself yet. The Provider Agent links third-party GPL-3.0-or-later WITH Classpath-exception-2.0 crates (smoldot); see [`NOTICE`](NOTICE) and [`THIRD_PARTY_LICENSES/`](THIRD_PARTY_LICENSES/).
