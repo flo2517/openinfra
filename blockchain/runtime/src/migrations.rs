@@ -131,15 +131,15 @@ impl UncheckedOnRuntimeUpgrade for ResourceOfferAttributesMigration {
             migrated = migrated.saturating_add(1);
         }
 
-        // The runtime's own `DbWeight` is the SDK's zero default (`()`) --
-        // a pre-existing configuration gap (the node's storage backend is
-        // RocksDB, per kvdb-rocksdb in the dependency tree) that would
-        // make every weight computed through it zero -- a placeholder,
-        // which blockchain/AGENTS.md prohibits. Use the RocksDB backend's
-        // real benchmarked constants directly until the runtime sets
-        // DbWeight properly (tracked as follow-up, issue #217); the
-        // migration's own read/write shape is unchanged either way.
-        let db_weight = frame_support::weights::constants::RocksDbWeight::get();
+        // Issue #217 (landed with the benchmarking PR): the runtime now
+        // wires `DbWeight` to the SDK's benchmarked RocksDB constants
+        // (frame_support's `weights::constants::RocksDbWeight` -- the
+        // node's storage backend), so the runtime's own DbWeight value is
+        // the honest scale factor, and this migration uses it directly
+        // instead of the RocksDB constants-by-workaround it carried while
+        // #217 was open. Same numbers either way; the migration's own
+        // read/write shape is unchanged.
+        let db_weight = <crate::Runtime as frame_system::Config>::DbWeight::get();
         // Honest accounting: one read per iterated entry (the collect
         // pass), one write per migrated entry, plus one read/write for the
         // upgrade bookkeeping around us.
@@ -157,14 +157,14 @@ impl UncheckedOnRuntimeUpgrade for ResourceOfferAttributesMigration {
 /// gate makes the rewrite run EXACTLY once per chain: a later runtime
 /// upgrade reads on-chain = 1, no-ops, and never touches offers whose
 /// attributes were declared in between (PR #218 review M2). Weight uses
-/// the RocksDB constants for the same reason as inside the inner
-/// migration: the runtime's DbWeight is a zero placeholder (issue #217).
+/// the runtime's own DbWeight (issue #217 landed: it is the SDK's
+/// benchmarked RocksDB constants, matching the node's storage backend).
 pub type MigrateResourceOfferAttributes = frame_support::migrations::VersionedMigration<
     0,
     1,
     ResourceOfferAttributesMigration,
     pallet_resource_market::Pallet<crate::Runtime>,
-    frame_support::weights::constants::RocksDbWeight,
+    <crate::Runtime as frame_system::Config>::DbWeight,
 >;
 
 // ---------------------------------------------------------------------------
@@ -327,13 +327,12 @@ impl UncheckedOnRuntimeUpgrade for EscrowLegacyLayoutGate {
             );
         }
 
-        // The runtime's own `DbWeight` is the SDK's zero default -- a
-        // pre-existing configuration gap (issue #217) that would make
-        // every weight computed through it a placeholder, which
-        // blockchain/AGENTS.md prohibits; the RocksDB backend's real
-        // benchmarked constants are used directly instead, exactly as in
-        // the migration above.
-        let db_weight = frame_support::weights::constants::RocksDbWeight::get();
+        // Issue #217 (landed with the benchmarking PR): the runtime's
+        // DbWeight is now the SDK's benchmarked RocksDB constants (the
+        // node's storage backend), so this migration uses the runtime's
+        // own DbWeight value directly -- no longer a workaround, exactly
+        // as in the migration above.
+        let db_weight = <crate::Runtime as frame_system::Config>::DbWeight::get();
         // Honest accounting: one read per scanned entry (the iteration
         // pass) plus one read for the version-check bookkeeping around
         // us. The gate itself writes NOTHING -- the single write a
@@ -353,15 +352,15 @@ impl UncheckedOnRuntimeUpgrade for EscrowLegacyLayoutGate {
 /// migration panics, failing the upgrade block -- issue #249's explicit
 /// deploy gate. The version gate makes a successful run happen EXACTLY
 /// once per chain: every later upgrade reads on-chain = 1 and no-ops,
-/// never re-scanning state written in between. Weight uses the RocksDB
-/// constants for the same reason as inside the other migration: the
-/// runtime's DbWeight is a zero placeholder (issue #217).
+/// never re-scanning state written in between. Weight uses the runtime's
+/// own DbWeight (issue #217 landed: it is the SDK's benchmarked RocksDB
+/// constants, matching the node's storage backend).
 pub type MigrateEscrowStorageVersion = frame_support::migrations::VersionedMigration<
     0,
     1,
     EscrowLegacyLayoutGate,
     pallet_escrow::Pallet<crate::Runtime>,
-    frame_support::weights::constants::RocksDbWeight,
+    <crate::Runtime as frame_system::Config>::DbWeight,
 >;
 
 #[cfg(test)]

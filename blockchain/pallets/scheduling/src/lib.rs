@@ -24,18 +24,16 @@ pub trait WeightInfo {
     fn confirm_deployed_by_provider() -> Weight;
 }
 
-// Flat stubs -- the workspace's existing pattern (pallet-lease and
-// pallet-resource-market ship `type WeightInfo = ()` today, and the mock
-// tests here keep it). The OpenInfra runtime does NOT use (): it wires
-// SchedulingWeightInfo -- an honest O(N) DERIVATION from RocksDbWeight
-// (4 reads per scanned candidate + the dispatch's fixed writes), in the
-// shape ADR-038 §3 asks for. It is derived, not measured: the
-// frame_benchmarking suite + its CI job -- which replace the derivation
-// with measured weights -- are issue #253 (open; a benchmarking node
-// build needs libclang, absent in this dev environment). #253 stays a
-// PREREQUISITE for flipping ADR-038 §8's flag: extrinsics are feeless
-// today (no pallet-transaction-payment), so weights are the only
-// block-stuffing defense.
+// Flat stubs -- the workspace's existing pattern (pallet-resource-market
+// ships `type WeightInfo = ()` today, and the mock tests here keep it).
+// The OpenInfra runtime does NOT use (): it wires SchedulingWeightInfo --
+// the MEASURED ADR-038 §3 O(N) weights (issue #253 landed: the
+// frame_benchmarking suite in `pallet-scheduling-benchmarks` + its
+// `Blockchain / Benchmarks` CI job produced them; the runtime's wiring
+// comment names the run and the fitted constants). #253 was a PREREQUISITE
+// for flipping ADR-038 §8's flag: extrinsics are feeless today (no
+// pallet-transaction-payment), so weights are the only block-stuffing
+// defense.
 impl WeightInfo for () {
     fn schedule_workload() -> Weight {
         Weight::from_parts(10_000, 0)
@@ -472,13 +470,15 @@ pub mod pallet {
     ///   lease leaked its committed capacity permanently (only
     ///   abandon_unstarted_lease and remove_offer released), driving
     ///   providers toward permanent NoEligibleProvider.
-    /// - Issue #253 (open): the frame_benchmarking suite + CI job +
-    ///   MEASURED weights replacing the derived ones (SchedulingWeightInfo)
-    ///   wired today. Without it, this permissionless decision surface runs
-    ///   feeless extrinsics (no pallet-transaction-payment yet) priced by a
-    ///   derivation that has never been measured -- the only
-    ///   block-stuffing defense there is. This is the remaining
-    ///   prerequisite; the flag stays OFF until it lands too.
+    /// - Issue #253: LANDED -- the frame_benchmarking suite
+    ///   (`pallet-scheduling-benchmarks`) + its `Blockchain / Benchmarks`
+    ///   CI job + the MEASURED weights (`SchedulingWeightInfo` in the
+    ///   runtime, wired from the CI run's fitted analysis: base + N x
+    ///   per_candidate, reads 9 + 4n -- the production per-candidate read
+    ///   set) replaced the derivation #250 shipped. Together with #252's
+    ///   hook (#272, merged), both prerequisites are satisfied at merge;
+    ///   the flag stays OFF until the owner flips it -- a governance act,
+    ///   not an automatic one.
     #[pallet::storage]
     #[pallet::getter(fn on_chain_scheduling_enabled)]
     pub type OnChainSchedulingEnabled<T: Config> = StorageValue<_, bool, ValueQuery>;

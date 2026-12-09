@@ -1,0 +1,73 @@
+[package]
+name = "pallet-scheduling-benchmarks"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# Why a separate crate (issue #253, ADR-038 §3's "real benchmarks.rs"):
+# frame_benchmarking's suite for pallet-scheduling's schedule_workload must
+# seed the candidate facts the O(N) scan reads -- provider-registry's
+# Providers, resource-market's Offers/Committed, reputation's
+# ReputationVectors -- and those pallets DEPEND ON pallet-scheduling (the
+# SchedulableMirror seam), so a benchmarks.rs inside pallet-scheduling could
+# never name their storage without a dependency cycle. This is the exact
+# structure the SDK solves the same way: pallet-session-benchmarking's own
+# header comment -- "This is separated into its own crate due to cyclic
+# dependency issues" -- and the runtime's define_benchmarks! wiring still
+# registers the suite under the real pallet's name (pallet_scheduling), so
+# the CLI surface reads `benchmark pallet --pallet=pallet_scheduling`.
+#
+# The suite is generic over a superset Config (Config below) and is
+# instantiated by the runtime at T = Runtime: at benchmark-run time every
+# seam (including pallet-lease's OnLeaseTerminal) resolves to the REAL
+# runtime wiring, so the measured read/write sets are the production ones.
+[dependencies]
+frame-benchmarking = { version = "49.0.0", default-features = false }
+frame-support = { version = "48.0.0", default-features = false }
+frame-system = { version = "48.0.0", default-features = false }
+# The benchmarked pallet + the fact pallets the O(N) scan reads through the
+# runtime's bridges (and, for the terminal-path benchmark, pallet-lease --
+# whose OnLeaseTerminal hook resolves to the runtime's real bridge at T =
+# Runtime, so no mirror of it exists or is needed here).
+pallet-openinfra-lease = { path = "../lease", default-features = false }
+pallet-provider-registry = { path = "../provider-registry", default-features = false }
+pallet-reputation = { path = "../reputation", default-features = false }
+pallet-resource-market = { path = "../resource-market", default-features = false }
+pallet-scheduling = { path = "../scheduling", default-features = false }
+sp-runtime = { version = "48.0.0", default-features = false }
+
+[features]
+default = ["std", "runtime-benchmarks"]
+# The generated `Benchmarking` impls (and the suite's dispatch surface) are
+# cfg-gated on this feature by the `#[benchmarks]` macro. EMPTY on purpose,
+# exactly like the repo's pallets' own `runtime-benchmarks = []` markers:
+# enabling `frame-benchmarking/runtime-benchmarks` (and through it
+# frame-support's) HERE would leak into every unified workspace build --
+# `cargo test --workspace` unifies the bench crate's features with the
+# runtime's graph, and frame-support's runtime-benchmarks makes
+# `try_successful_origin` a REQUIRED EnsureOrigin method whose impls in
+# pallet-availability/pallet-reputation are gated on THOSE crates' own
+# same-named features -- a lockstep this crate (which depends on neither)
+# cannot complete. The runtime's narrow feature path (its Cargo.toml
+# comment names the whole story: why the polkadot-sdk umbrella is not used,
+# and why frame-system's benchmarking feature arrives through an optional
+# direct dep instead) keeps this crate's own feature empty and correct.
+# Default-on: this crate IS benchmark code -- a direct build of it
+# (workspace clippy/tests) means "build the suite". The runtime opts the
+# crate in explicitly under its own `runtime-benchmarks` feature (with
+# default-features = false), so the production runtime graph never carries
+# it.
+runtime-benchmarks = []
+std = [
+    "frame-benchmarking/std",
+    "frame-support/std",
+    "frame-system/std",
+    "pallet-openinfra-lease/std",
+    "pallet-provider-registry/std",
+    "pallet-reputation/std",
+    "pallet-resource-market/std",
+    "pallet-scheduling/std",
+    "sp-runtime/std",
+]

@@ -13,6 +13,24 @@ clap = { version = "4.5.13", features = ["derive"] }
 hex = "0.4.3"
 jsonrpsee = { version = "0.24.11", features = ["server"] }
 openinfra-runtime = { path = "../runtime" }
+# Issue #253: the `benchmark pallet` subcommand (cli.rs/command.rs) drives
+# frame-benchmarking-cli, which the metacrate's "node" feature already
+# carries -- the node needs NO `runtime-benchmarks` feature of its own:
+# the benchmarking WASM blob is built SEPARATELY (`cargo build -p
+# openinfra-runtime --features runtime-benchmarks`, the CI job's first
+# step) and fed to the subcommand via the CLI's `--runtime <blob>` option.
+# The separation is forced by SDK 2606's graph: the node's graph carries
+# the CLI's transitive test-runtime chain (frame-storage-access-test-
+# runtime -> cumulus-pallet-parachain-system -> polkadot-runtime-parachains
+# -> ~350 crates), whose runtime-benchmarks-gated impls (parachains-common's
+# `Pay`, pallet-staking's `StakingUnchecked`, staging-xcm-builder's
+# `EnsureOrigin`, ...) are incomplete unless each crate's OWN same-named
+# feature is enabled -- and frame-support's runtime-benchmarks (which the
+# suite's no_std WASM build needs, via frame-system's forwarding) makes
+# those methods REQUIRED, so a node build with runtime-benchmarks on fails
+# across that chain (the CI failures the first two runs of PR #275 hit).
+# The runtime's own graph carries no such chain, so the blob build is
+# clean; the node build stays feature-identical to main.
 polkadot-sdk = { version = "=2606.0.0", features = ["experimental", "node"] }
 serde_json = "1"
 
