@@ -211,10 +211,44 @@ pub struct ChainSettings {
     /// silently rotate the key and orphan every sealed envelope).
     #[serde(default = "default_encryption_key_path")]
     pub encryption_key_path: PathBuf,
+    /// ADR-044 Amendment 1 rule 2: the bond amount the Agent places with its
+    /// OWN key through `pallet-provider-registry::bond_stake` (the
+    /// ADR-036 §1 collateral that gates `Verified -> Active`). `None`
+    /// (the default) = the runtime's `MinProviderStake` -- resolved to
+    /// `agent_chain::bond::MIN_PROVIDER_STAKE` at use, the one place the
+    /// constant lives (with its drift guard), because this crate cannot
+    /// depend on agent-chain. Any value set here MUST be at least
+    /// `MinProviderStake`: a lower configured amount is a startup refusal
+    /// (Amendment 1 required test 4), never a silently-clamped bond. The
+    /// Agent never bonds more than this and never tops up on its own beyond
+    /// reaching `MinProviderStake` (Amendment 1 rule 2).
+    #[serde(default)]
+    pub bond_amount: Option<u64>,
+    /// ADR-046 §2's operational float the bond rule requires ON TOP of the
+    /// bond amount (Amendment 1 rule 2's third condition: free balance >=
+    /// bond amount + fee float; rule 6: `bond_stake` is not a duty, so it
+    /// pays its fee like any signed call). The runtime is feeless until
+    /// #230 wires `pallet-transaction-payment` (ADR-046 §7), so today this
+    /// is a forward-looking guard; default 100 = 10% of MinProviderStake,
+    /// the same fraction the Control Plane's join float already uses
+    /// (providerjoin's `joinFloatAmount`). Re-evaluate when #230 sets the
+    /// fee parameters. NOTE: PR #298 (in review) adds `float_threshold` --
+    /// the same ADR-046 §2 concept applied to duty submissions; the two
+    /// fields are deliberately separate until #298's shape settles, and the
+    /// reporting should be unified after it merges (named in the PR body).
+    #[serde(default = "default_bond_fee_float")]
+    pub bond_fee_float: u64,
 }
 
 fn default_encryption_key_path() -> PathBuf {
     PathBuf::from("encryption.key")
+}
+
+/// ADR-044 Amendment 1 rule 2's fee float default: 100 = 10% of
+/// MinProviderStake (1_000), the same fraction providerjoin's
+/// `joinFloatAmount` already uses. See `ChainSettings::bond_fee_float`.
+fn default_bond_fee_float() -> u64 {
+    100
 }
 
 fn default_max_finality_lag() -> u64 {
@@ -243,6 +277,8 @@ impl Default for ChainSettings {
             mailboxes: Vec::new(),
             allow_non_public_locators_dev: false,
             encryption_key_path: default_encryption_key_path(),
+            bond_amount: None,
+            bond_fee_float: default_bond_fee_float(),
         }
     }
 }
