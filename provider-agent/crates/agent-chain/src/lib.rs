@@ -35,6 +35,7 @@
 //! this crate's code.
 
 pub mod abandon;
+pub mod bond;
 pub mod codec;
 pub mod delivery;
 pub mod encryption;
@@ -290,42 +291,68 @@ pub async fn build_verifier(
     match settings.chain_mode {
         agent_core::ChainMode::Off => Ok(None),
         agent_core::ChainMode::Verify | agent_core::ChainMode::Pull => {
-            let verifier: Arc<dyn ChainVerifier> = match settings.source {
-                agent_core::ChainSource::LightClient => {
-                    let spec = ChainSpecDocument::load(&settings.chain_spec_path)?;
-                    tracing::info!(
-                        chain = %spec.name,
-                        id = %spec.id,
-                        boot_nodes = spec.original_boot_nodes().len(),
-                        "loaded chain spec for the light-client source"
-                    );
-                    // R2 (PR #273 review): the gate values come from the
-                    // CONFIGURED settings -- never from the DEFAULT_*
-                    // constants. The bare `connect()` convenience that
-                    // hard-coded the defaults was removed for exactly this
-                    // reason: an operator who configures max_finality_lag=50
-                    // or custom expected versions must get them on the
-                    // default source, not the defaults (verifier.rs's
-                    // config-driven contract).
-                    let (expected, max_finality_lag, max_finality_stale) =
-                        source_light::LightClientSource::gates_from_settings(settings);
-                    Arc::new(
-                        source_light::LightClientSource::connect_with_gates(
-                            spec,
-                            expected,
-                            max_finality_lag,
-                            max_finality_stale,
-                        )
-                        .await
-                        .map_err(|error| ChainError::Source(format!("light client: {error}")))?,
-                    )
-                }
-                agent_core::ChainSource::OperatorNode => {
-                    Arc::new(source_operator::OperatorNodeSource::connect(settings).await?)
-                }
-            };
-            Ok(Some(verifier))
+            Ok(Some(build_source_verifier(settings).await?))
         }
+    }
+}
+
+/// Builds the configured source's [`ChainVerifier`] regardless of
+/// `chain_mode` -- the one-shot entry point ADR-044 Amendment 1 rule 3 names
+/// for `agent-cli bond` (any mode, `off` included) and for the join flow's
+/// bond retry (rule 4).
+///
+/// The `off` promise is untouched by this: the DAEMON's chain machinery
+/// still goes through [`build_verifier`], which builds nothing in `off` mode
+/// (required test 9 / ADR-044 §8's release-N posture). This function is only
+/// ever called by the operator's explicit one-shot commands -- an action the
+/// operator initiated, not a daemon reflex -- and it fails closed on any
+/// source the mode-gated path would have refused (an unconfigured or remote
+/// source is a loud config error here too).
+pub async fn build_verifier_any_mode(
+    settings: &ChainSettings,
+) -> Result<Arc<dyn ChainVerifier>, ChainError> {
+    build_source_verifier(settings).await
+}
+
+/// The source construction shared by [`build_verifier`] (mode-gated) and
+/// [`build_verifier_any_mode`] (one-shots): identical validation and gates
+/// for both callers -- only the mode decision differs.
+async fn build_source_verifier(
+    settings: &ChainSettings,
+) -> Result<Arc<dyn ChainVerifier>, ChainError> {
+    match settings.source {
+        agent_core::ChainSource::LightClient => {
+            let spec = ChainSpecDocument::load(&settings.chain_spec_path)?;
+            tracing::info!(
+                chain = %spec.name,
+                id = %spec.id,
+                boot_nodes = spec.original_boot_nodes().len(),
+                "loaded chain spec for the light-client source"
+            );
+            // R2 (PR #273 review): the gate values come from the
+            // CONFIGURED settings -- never from the DEFAULT_*
+            // constants. The bare `connect()` convenience that
+            // hard-coded the defaults was removed for exactly this
+            // reason: an operator who configures max_finality_lag=50
+            // or custom expected versions must get them on the
+            // default source, not the defaults (verifier.rs's
+            // config-driven contract).
+            let (expected, max_finality_lag, max_finality_stale) =
+                source_light::LightClientSource::gates_from_settings(settings);
+            Ok(Arc::new(
+                source_light::LightClientSource::connect_with_gates(
+                    spec,
+                    expected,
+                    max_finality_lag,
+                    max_finality_stale,
+                )
+                .await
+                .map_err(|error| ChainError::Source(format!("light client: {error}")))?,
+            ))
+        }
+        agent_core::ChainSource::OperatorNode => Ok(Arc::new(
+            source_operator::OperatorNodeSource::connect(settings).await?,
+        )),
     }
 }
 

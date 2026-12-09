@@ -18,6 +18,12 @@ const RENEWAL_NONCE_KEY: &[u8] = b"renewal_nonce";
 // continuing on whatever certificate they authenticated with, not about
 // this Agent process needing to remember more than one.
 const LEAF_CERTIFICATE_KEY: &[u8] = b"leaf_certificate";
+// Owner directive 2026-12-09 (ADR-044 Amendment 1, PR #306): the durable
+// "a bond satisfying MinProviderStake was observed at least once" marker.
+// Its PRESENCE is the fact (the value is a placeholder) -- see
+// LocalState::bond_satisfied_observed for the semantics and why the marker
+// must survive restarts (sled, durable, like every other key here).
+const BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const METERING_TREE: &str = "metering-cursors-v1";
 
@@ -570,6 +576,49 @@ impl LocalState {
             .filter(|record| record.lease_id == lease_id)
             .collect())
     }
+
+    /// Owner directive 2026-12-09 (ADR-044 Amendment 1, PR #306): whether
+    /// this Agent has EVER observed a provider bond satisfying
+    /// `MinProviderStake` (at or above the minimum, in finalized state).
+    ///
+    /// The directive: « il ne doit pas redéposer la caution après la sortie
+    /// de l'opérateur » -- the Agent must never re-place a bond the operator
+    /// released. `unbond`/`withdraw_unbonded` are operator decisions
+    /// (Amendment 1 rule 1), and the daemon's automatic bond loop must not
+    /// override one. The marker distinguishes the two "no bond" states the
+    /// finalized chain alone cannot: "never bonded / fresh chain" (auto-bond
+    /// OK -- Amendment 1 rule 2) vs "a satisfied bond was released" (NO
+    /// automatic re-bond -- the named degraded state reports it, and only an
+    /// explicit `agent-cli bond` re-places).
+    ///
+    /// DURABLE on purpose: "must not re-place after the release" includes a
+    /// daemon restart AFTER an unbond -- the marker lives in this sled store
+    /// (the same durability class as the heartbeat sequence and the leaf
+    /// certificate), so a restarted daemon still knows.
+    ///
+    /// Written by whoever observes or places a satisfied bond: the daemon's
+    /// auto-bond loop ([`agent_chain::bond::bond_auto_tick`]) and the
+    /// explicit one-shots (`agent-cli bond`, the join flow's bond step).
+    /// The chain carries no trace of a withdrawn bond (the pallet removes
+    /// the record), so this Agent's own durable memory is the only available
+    /// record -- a release completing entirely outside every observation
+    /// window of this Agent is indistinguishable from a fresh chain on-chain
+    /// (named residual in the PR body).
+    pub fn bond_satisfied_observed(&self) -> Result<bool, LocalStateError> {
+        Ok(self.database.contains_key(BOND_SATISFIED_KEY)?)
+    }
+
+    /// Records the durable bond-satisfied marker (see
+    /// [`LocalState::bond_satisfied_observed`]). Idempotent: the marker is a
+    /// presence fact, recorded once and never cleared by the Agent (clearing
+    /// it would re-arm automatic re-bonding after a release -- exactly what
+    /// the directive forbids; only an operator wiping the Agent's state
+    /// directory resets it, a deliberate act).
+    pub fn record_bond_satisfied_observed(&self) -> Result<(), LocalStateError> {
+        self.database.insert(BOND_SATISFIED_KEY, &[1u8])?;
+        self.database.flush()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -755,6 +804,38 @@ mod tests {
             .store_leaf_certificate(&second)
             .expect("store renewed leaf certificate");
         assert_eq!(state.leaf_certificate().expect("read"), Some(second));
+    }
+
+    #[test]
+    fn bond_satisfied_marker_is_absent_then_recorded_and_survives_reopen() {
+        // Owner directive 2026-12-09 (ADR-044 Amendment 1): the durable
+        // "a satisfied bond was observed" marker -- absent on a fresh Agent,
+        // recorded once, and DURABLE across a restart (the directive's "must
+        // not re-place after the release" includes a daemon restart after an
+        // unbond).
+        let directory = tempfile::tempdir().expect("temporary directory");
+        {
+            let state = LocalState::open(directory.path()).expect("open state");
+            assert!(
+                !state.bond_satisfied_observed().expect("read"),
+                "a fresh Agent has never observed a satisfied bond"
+            );
+            state
+                .record_bond_satisfied_observed()
+                .expect("record marker");
+            assert!(state.bond_satisfied_observed().expect("read after record"));
+            // Idempotent: recording again changes nothing.
+            state
+                .record_bond_satisfied_observed()
+                .expect("record twice");
+            assert!(state.bond_satisfied_observed().expect("read"));
+        }
+        // The restart-shaped reopen: the marker must still be there.
+        let state = open_local_state(directory.path());
+        assert!(
+            state.bond_satisfied_observed().expect("read after reopen"),
+            "the marker survives a daemon restart (sled, durable)"
+        );
     }
 
     #[test]

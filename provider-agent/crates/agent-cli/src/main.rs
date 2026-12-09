@@ -45,6 +45,27 @@ enum Commands {
     Start,
     Doctor,
     Status,
+    /// ADR-044 Amendment 1 rule 3: place this provider's on-chain bond
+    /// (pallet-provider-registry's `bond_stake`, signed with the Agent's own
+    /// key) as a ONE-SHOT -- in ANY chain mode, `off` included. The `off`
+    /// promise holds: the daemon's chain loop stays mode-gated (an `off`
+    /// daemon builds no chain connection at all); this command is the
+    /// operator's explicit one-shot action through the same submitter the
+    /// automatic path uses.
+    Bond {
+        /// Bond amount in OINF base units. Default: `chain.bond_amount`
+        /// (itself defaulting to the runtime's MinProviderStake). Must be
+        /// at least MinProviderStake -- a lower amount is refused, never
+        /// silently clamped (Amendment 1 rule 2 / required test 4).
+        #[arg(long)]
+        amount: Option<u64>,
+    },
+    /// Print this Agent's chain account (the hex of its identity key's
+    /// public half -- the account the Control Plane registers and the
+    /// provider bonds from). Purely local: no chain access, any mode. Used
+    /// to answer "which account do I fund?" for the dev funding script
+    /// (deployments/scripts/fund-dev-providers.sh).
+    Account,
 }
 
 async fn handle_init() -> Result<()> {
@@ -71,8 +92,195 @@ async fn handle_doctor() -> Result<()> {
     Ok(())
 }
 
+/// Derives the Agent's 32-byte chain account from its identity key: the
+/// chain account IS the identity key's public half (ADR-044 §1.2 -- the
+/// bridge registers the provider under it), the same derivation
+/// `handle_start` runs whenever a chain verifier exists.
+async fn chain_account_from_identity(identity: &Ed25519IdentityManager) -> Result<[u8; 32]> {
+    let public_key_hex = identity.get_public_key().await?;
+    let public_key_bytes = hex::decode(&public_key_hex)?;
+    public_key_bytes.as_slice().try_into().map_err(|_| {
+        anyhow::anyhow!(
+            "identity public key is {} bytes, expected 32",
+            public_key_bytes.len()
+        )
+    })
+}
+
+/// ADR-044 Amendment 1 rule 3's one-shot bond (`agent-cli bond`): works in
+/// ANY chain mode, `off` included, through the same submitter the automatic
+/// path uses. The `off` promise holds because this is the operator's
+/// explicit one-shot action -- the daemon (`start`) still builds no chain
+/// connection in `off` mode (`build_verifier` returns None there; only
+/// `build_verifier_any_mode`, used by these one-shot commands, constructs
+/// the configured source regardless of mode).
+async fn handle_bond(amount: Option<u64>) -> Result<()> {
+    let config = load_config()?;
+    let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
+    let account = chain_account_from_identity(&identity).await?;
+    let bond_amount = bond_amount_for(&config, amount)?;
+    // Any mode, `off` included (rule 3 / required test 5): the configured
+    // source is built directly. An unconfigured or remote source is a loud
+    // config error here exactly as on the mode-gated path.
+    let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
+    run_bond_once(&config, &identity, &account, bond_amount, verifier.as_ref()).await
+}
+
+/// `agent-cli account`: prints the chain account (bare 64-char hex, the
+/// form `controlplane-admin fund-account` and the dev funding script take).
+/// Purely local -- the identity key is read, its public half printed; no
+/// chain access, any mode.
+async fn handle_account() -> Result<()> {
+    let config = load_config()?;
+    let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
+    let account = chain_account_from_identity(&identity).await?;
+    println!("{}", hex::encode(account));
+    Ok(())
+}
+
+/// Resolves the bond amount for a one-shot: an explicit `--amount` must be
+/// at least MinProviderStake (the same floor `chain.bond_amount` must clear
+/// -- Amendment 1 rule 2, required test 4), and is never silently clamped;
+/// without one, the configured amount (or its MinProviderStake default) is
+/// resolved with the startup-refusal check.
+fn bond_amount_for(config: &AgentConfig, amount: Option<u64>) -> Result<u64> {
+    match amount {
+        Some(requested) if requested < agent_chain::bond::MIN_PROVIDER_STAKE => anyhow::bail!(
+            "--amount {requested} is below MinProviderStake {} (ADR-044 Amendment 1 rule 2): \
+             the bond amount must be at least the runtime's minimum -- never silently clamped",
+            agent_chain::bond::MIN_PROVIDER_STAKE
+        ),
+        Some(requested) => Ok(requested),
+        None => agent_chain::bond::resolve_bond_amount(config.chain.bond_amount)
+            .map_err(|error| anyhow::anyhow!("{error}")),
+    }
+}
+
+/// The shared one-shot body: [`agent_chain::bond::bond_once`] plus the
+/// printing every outcome and degraded state gets. Split from
+/// [`handle_bond`] so required test 5 can drive it without the CLI's
+/// config-file loading.
+///
+/// Owner directive 2026-12-09: the one-shot is the operator's EXPLICIT
+/// action ([`agent_chain::bond::ReleasePolicy::Explicit`]) -- it re-places a
+/// released bond (the sanctioned way back) and records the durable
+/// bond-satisfied marker on success, so a LATER daemon start never
+/// auto-re-bonds a bond this one-shot placed or observed.
+async fn run_bond_once(
+    config: &AgentConfig,
+    identity: &Ed25519IdentityManager,
+    account: &[u8; 32],
+    bond_amount: u64,
+    verifier: &dyn agent_chain::ChainVerifier,
+) -> Result<()> {
+    use agent_chain::bond::{BondError, BondOutcome, ReleasePolicy};
+    match agent_chain::bond::bond_once(
+        verifier,
+        identity,
+        account,
+        bond_amount,
+        config.chain.bond_fee_float,
+        &agent_chain::submit::SubmitTiming::default(),
+        ReleasePolicy::Explicit,
+    )
+    .await
+    {
+        Ok(BondOutcome::Bonded { requested, stake }) => {
+            record_bond_marker_best_effort(config, stake);
+            println!(
+                "Bonded {requested}: the finalized chain now carries this provider's bond \
+                 (stake {stake} >= MinProviderStake {}); the Control Plane activates once it \
+                 reads the bond (ADR-036 §1)",
+                agent_chain::bond::MIN_PROVIDER_STAKE
+            );
+            Ok(())
+        }
+        Ok(BondOutcome::AlreadyBonded { stake }) => {
+            record_bond_marker_best_effort(config, stake);
+            println!(
+                "Already bonded: the finalized chain carries stake {stake} >= MinProviderStake \
+                 {}; nothing submitted (ADR-044 Amendment 1 rule 2: never a top-up beyond the \
+                 minimum on the Agent's own)",
+                agent_chain::bond::MIN_PROVIDER_STAKE
+            );
+            Ok(())
+        }
+        Err(BondError::Shortfall {
+            free,
+            needed,
+            missing,
+        }) => anyhow::bail!(
+            "bond shortfall (DEGRADED): free balance {free} does not cover the bond {needed} \
+             (bond amount {bond_amount} + ADR-046 §2 fee float {}); missing {missing} -- no \
+             bond_stake submitted; fund the account (dev: \
+             deployments/scripts/fund-dev-providers.sh $(openinfra-agent account)) and retry",
+            config.chain.bond_fee_float
+        ),
+        Err(BondError::NotRegistered) => anyhow::bail!(
+            "this account is not a registered provider on chain; run `openinfra-agent join` \
+             first -- bond_stake requires Providers[self] (ADR-036 §1 self-service)"
+        ),
+        Err(BondError::Unbonding { stake }) => anyhow::bail!(
+            "the bond record is Exiting (stake {stake}); the Agent never unbonds and will not \
+             top up an exiting bond (the pallet refuses AlreadyExiting) -- operator action \
+             required",
+        ),
+        // Unreachable under ReleasePolicy::Explicit (the explicit one-shot
+        // never respects the marker) -- handled loudly anyway: a bond error
+        // is never a silent pass.
+        Err(BondError::ReleasedAfterSatisfaction) => anyhow::bail!(
+            "bond released after being satisfied -- automatic re-bond disabled; explicit \
+             `agent-cli bond` re-places it (owner directive 2026-12-09)"
+        ),
+        Err(BondError::Chain(error)) => Err(anyhow::anyhow!("bond submission failed: {error}")),
+    }
+}
+
+/// Records the durable bond-satisfied marker (owner directive 2026-12-09,
+/// ADR-044 Amendment 1) after an EXPLICIT bond action placed or observed a
+/// bond satisfying MinProviderStake -- so a LATER daemon start never
+/// auto-re-bonds a bond this action placed (the directive's "must not
+/// re-place after the operator's release" armed across restarts).
+///
+/// Best-effort BY LOUDNESS: the bond's effect is on chain (authoritative);
+/// the marker is this Agent's durable memory. A local-state failure is a
+/// loud warn, never a failed bond -- and the daemon's own `LocalState` open
+/// at startup already proves the store healthy in practice. A stake below
+/// the minimum is never recorded (the marker means "a SATISFIED bond was
+/// observed").
+fn record_bond_marker_best_effort(config: &AgentConfig, stake: u64) {
+    if stake < agent_chain::bond::MIN_PROVIDER_STAKE {
+        return;
+    }
+    match LocalState::open(&config.executor.state_path) {
+        Ok(state) => {
+            if let Err(error) = state.record_bond_satisfied_observed() {
+                warn!(
+                    %error,
+                    "the bond is on chain, but the durable bond-satisfied marker could not \
+                     be recorded: a future automatic tick after an operator release might \
+                     re-bond -- fix the Agent's local state (owner directive 2026-12-09)"
+                );
+            }
+        }
+        Err(error) => warn!(
+            %error,
+            "could not open the Agent's local state to record the durable bond-satisfied \
+             marker: a future automatic tick after an operator release might re-bond (owner \
+             directive 2026-12-09)"
+        ),
+    }
+}
+
 async fn handle_start(dev: bool) -> Result<()> {
     let config = load_config()?;
+    // ADR-044 Amendment 1 rule 2 / required test 4: the configured bond
+    // amount is resolved (and a below-MinProviderStake amount REFUSED)
+    // before anything else starts -- in every chain mode, `off` included:
+    // a misconfigured amount is a startup refusal, never a silently-clamped
+    // bond and never a config that only fails later at bond time.
+    let bond_amount = agent_chain::bond::resolve_bond_amount(config.chain.bond_amount)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
     // Issue #228 Phase A (ADR-044 §8, design §7.2/§7.3): build the chain
     // verifier from config at startup. `chain_mode = off` (the default)
     // builds nothing and changes nothing -- today's behaviour exactly
@@ -185,6 +393,38 @@ async fn handle_start(dev: bool) -> Result<()> {
         }
         _ => None,
     };
+    // ADR-044 Amendment 1 rules 2-3: the AUTO-BOND loop -- in `verify` and
+    // `pull` modes the Agent places its own bond (pallet-provider-registry's
+    // `bond_stake`, signed with its own key) through the same agent-chain
+    // submitter that signs its confirmations, on the bounded 30 s cadence,
+    // until the finalized bond satisfies ADR-036 §1's gate. This is where
+    // the loop lives and why: rule 3 names BOTH chain modes (the pull
+    // watcher alone would miss `verify`), and the encryption-publication
+    // loop above is the exact precedent -- a per-mode background task
+    // composed here in agent-cli, running until its condition is satisfied,
+    // loud on every failure. `off` builds nothing (the promise holds); the
+    // operator's one-shot is `agent-cli bond` (rule 3's second entry point).
+    if matches!(
+        config.chain.chain_mode,
+        agent_core::ChainMode::Verify | agent_core::ChainMode::Pull
+    ) {
+        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+            agent_chain::bond::spawn_bond_loop(
+                Arc::clone(verifier),
+                identity_manager.clone(),
+                account,
+                bond_amount,
+                config.chain.bond_fee_float,
+                Arc::clone(&local_state),
+            );
+            info!(
+                bond_amount,
+                fee_float = config.chain.bond_fee_float,
+                "chain_mode = verify|pull: the auto-bond loop is running (ADR-044 Amendment 1; \
+                 bond_stake is the Agent's own write, MinProviderStake is the floor)"
+            );
+        }
+    }
     // Issue #228 Phase B (ADR-044 §4/§2) + ADR-045 §4 (issue #229 slice 2):
     // `chain_mode = pull` adds the autonomous pieces on top of verify's
     // machinery -- the fail-closed abandon submitter (reusing the
@@ -534,34 +774,180 @@ async fn handle_join(dev: bool) -> Result<()> {
     let mut client =
         controlplanev1::control_plane_service_client::ControlPlaneServiceClient::new(channel);
 
-    let mut begin_request = tonic::Request::new(controlplanev1::BeginJoinRequest {
-        request_id: Uuid::new_v4().to_string(),
-        public_key,
-        protocol_version: config.agent.protocol_version.clone(),
-        agent_version: config.agent.agent_version.clone(),
-        agent_endpoint: config.agent.advertised_endpoint.clone(),
-    });
-    begin_request.set_timeout(Duration::from_secs(10));
-    let challenge = client.begin_join(begin_request).await?.into_inner();
+    // ADR-044 Amendment 1 rule 4: the join flow with the bond. The Control
+    // Plane registers and verifies (sudo, unchanged); the Agent bonds; the
+    // Control Plane activates once it reads the finalized bond. On
+    // FailedPrecondition with the bond reason (providerjoin's typed
+    // ErrActivationBondRequired surfaced by PR #303), the Agent bonds (or
+    // reports degraded -- never silent), then retries the join on a bounded
+    // backoff; the Control Plane's Reconciler (PR #303) completes activation
+    // without a new join -- the outbox row the first CompleteJoin committed
+    // is what it drives. Nothing Control-Plane-side changes here.
+    const JOIN_MAX_ATTEMPTS: usize = 5;
+    const JOIN_RETRY_BASE_BACKOFF: Duration = Duration::from_secs(5);
+    const JOIN_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
-    let mut signed = Vec::with_capacity(JOIN_DOMAIN.len() + challenge.challenge_nonce.len());
-    signed.extend_from_slice(JOIN_DOMAIN);
-    signed.extend_from_slice(&challenge.challenge_nonce);
-    let signature = identity.sign(&signed).await?;
+    // The join's bond step is a one-shot operator-initiated action (the same
+    // class as `agent-cli bond`), so it builds the chain source regardless
+    // of chain_mode -- `off` included (rule 3's second entry point; the
+    // daemon's own promise is untouched: `start` in `off` mode still builds
+    // no chain connection). Built at most once per join run: a source that
+    // cannot be constructed (unconfigured, remote, out-of-spec) is a
+    // deterministic config error -- reported degraded ONCE, not rebuilt per
+    // retry.
+    let account = chain_account_from_identity(&identity).await?;
+    let mut bond_verifier: Option<Arc<dyn agent_chain::ChainVerifier>> = None;
+    let mut bond_verifier_unavailable = false;
+    let join_bond_amount = match agent_chain::bond::resolve_bond_amount(config.chain.bond_amount) {
+        Ok(amount) => amount,
+        Err(error) => {
+            // Invalid configured amount: bonding is impossible with this
+            // config -- report degraded loudly, but still run the bounded
+            // join retry (a transient Control Plane condition may clear on
+            // its own, and the Reconciler completes activation once ANY
+            // path lands the bond).
+            warn!(%error, "chain.bond_amount is invalid; the join's bond step is DEGRADED");
+            bond_verifier_unavailable = true;
+            agent_chain::bond::MIN_PROVIDER_STAKE
+        }
+    };
 
-    let mut complete_request = tonic::Request::new(controlplanev1::CompleteJoinRequest {
-        request_id: Uuid::new_v4().to_string(),
-        challenge_id: challenge.challenge_id,
-        challenge_signature: signature,
-        capabilities: Some(resource_capability(&config, &inventory)),
-        tls_public_key: bootstrap
-            .as_ref()
-            .map(|keypair| keypair.public_key_raw.to_vec())
-            .unwrap_or_default(),
-    });
-    // Registration may span multiple manually sealed blocks before finality.
-    complete_request.set_timeout(Duration::from_secs(30));
-    let joined = client.complete_join(complete_request).await?.into_inner();
+    let mut joined_response = None;
+    for attempt in 1..=JOIN_MAX_ATTEMPTS {
+        let mut begin_request = tonic::Request::new(controlplanev1::BeginJoinRequest {
+            request_id: Uuid::new_v4().to_string(),
+            public_key: public_key.clone(),
+            protocol_version: config.agent.protocol_version.clone(),
+            agent_version: config.agent.agent_version.clone(),
+            agent_endpoint: config.agent.advertised_endpoint.clone(),
+        });
+        begin_request.set_timeout(Duration::from_secs(10));
+        let challenge = match client.begin_join(begin_request).await {
+            Ok(response) => response.into_inner(),
+            Err(status) => return Err(status.into()),
+        };
+
+        let mut signed = Vec::with_capacity(JOIN_DOMAIN.len() + challenge.challenge_nonce.len());
+        signed.extend_from_slice(JOIN_DOMAIN);
+        signed.extend_from_slice(&challenge.challenge_nonce);
+        let signature = identity.sign(&signed).await?;
+
+        let mut complete_request = tonic::Request::new(controlplanev1::CompleteJoinRequest {
+            request_id: Uuid::new_v4().to_string(),
+            challenge_id: challenge.challenge_id,
+            challenge_signature: signature,
+            capabilities: Some(resource_capability(&config, &inventory)),
+            tls_public_key: bootstrap
+                .as_ref()
+                .map(|keypair| keypair.public_key_raw.to_vec())
+                .unwrap_or_default(),
+        });
+        // Registration may span multiple manually sealed blocks before finality.
+        complete_request.set_timeout(Duration::from_secs(30));
+        match client.complete_join(complete_request).await {
+            Ok(response) => {
+                joined_response = Some(response.into_inner());
+                break;
+            }
+            Err(status) if is_activation_bond_precondition(&status) => {
+                warn!(
+                    attempt,
+                    %status,
+                    "join hit the activation bond precondition (ADR-036 §1): the \
+                     Control Plane registered and verified this provider but cannot \
+                     activate it unbonded -- bonding with the Agent's own key, then \
+                     retrying join on a bounded backoff (ADR-044 Amendment 1 rule 4)"
+                );
+                // Bond -- or report degraded. Never silent (rule 2's
+                // operational-float rule applied to the bond).
+                if !bond_verifier_unavailable {
+                    if bond_verifier.is_none() {
+                        match agent_chain::build_verifier_any_mode(&config.chain).await {
+                            Ok(verifier) => bond_verifier = Some(verifier),
+                            Err(error) => {
+                                bond_verifier_unavailable = true;
+                                warn!(
+                                    %error,
+                                    "DEGRADED: cannot build a chain source for the join's \
+                                     bond step; the provider stays Verified until the bond \
+                                     lands by any path -- fund the account (dev: \
+                                     deployments/scripts/fund-dev-providers.sh), then \
+                                     `openinfra-agent bond`, or run a verify/pull-mode \
+                                     daemon"
+                                );
+                            }
+                        }
+                    }
+                    if let Some(verifier) = bond_verifier.as_ref() {
+                        match agent_chain::bond::bond_once(
+                            &**verifier,
+                            &identity,
+                            &account,
+                            join_bond_amount,
+                            config.chain.bond_fee_float,
+                            &agent_chain::submit::SubmitTiming::default(),
+                            // Owner directive 2026-12-09: the join flow's bond
+                            // step is an operator-initiated EXPLICIT action
+                            // (the operator ran `join`): it re-places a
+                            // released bond (the sanctioned way back) and
+                            // records the durable marker on success.
+                            agent_chain::bond::ReleasePolicy::Explicit,
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                let stake = match &outcome {
+                                    agent_chain::bond::BondOutcome::Bonded { stake, .. } => *stake,
+                                    agent_chain::bond::BondOutcome::AlreadyBonded { stake } => {
+                                        *stake
+                                    }
+                                };
+                                record_bond_marker_best_effort(&config, stake);
+                                info!(
+                                    ?outcome,
+                                    "join bond step: the Agent placed its own bond (ADR-044 \
+                                         Amendment 1 rule 1)"
+                                );
+                            }
+                            Err(error) => warn!(
+                                %error,
+                                "DEGRADED: the join's bond step did not place a bond (the \
+                                 reason is named above); retrying join -- the Control \
+                                 Plane's Reconciler completes activation once the \
+                                 finalized bond lands (ADR-044 Amendment 1 rule 4, PR #303)"
+                            ),
+                        }
+                    }
+                }
+                if attempt == JOIN_MAX_ATTEMPTS {
+                    anyhow::bail!(
+                        "join did not complete after {JOIN_MAX_ATTEMPTS} attempts on the \
+                             activation bond precondition: registration IS recorded \
+                             Control-Plane-side and its Reconciler activates the provider once \
+                             the finalized bond lands -- fund the account (dev: \
+                             deployments/scripts/fund-dev-providers.sh), bond \
+                             (`openinfra-agent bond`), then re-run `openinfra-agent join` to \
+                             persist the provider id"
+                    );
+                }
+                let backoff = (JOIN_RETRY_BASE_BACKOFF * 2u32.saturating_pow(attempt as u32 - 1))
+                    .min(JOIN_RETRY_MAX_BACKOFF);
+                warn!(
+                    attempt,
+                    backoff_secs = backoff.as_secs(),
+                    "retrying join after backoff (the Reconciler may complete activation \
+                         in the meantime -- no new join is required for that)"
+                );
+                tokio::time::sleep(backoff).await;
+            }
+            Err(status) => return Err(status.into()),
+        }
+    }
+    // The loop either broke with the response or bailed/returned: the
+    // final attempt's bond-precondition branch bails with the bounded-retry
+    // guidance, so reaching here without a response is impossible.
+    let joined =
+        joined_response.expect("the join loop either breaks with a response or bails/returns");
     if joined.status != sharedv1::NodeStatus::Active as i32 {
         anyhow::bail!("Control Plane returned non-active provider status")
     }
@@ -596,6 +982,24 @@ async fn handle_join(dev: bool) -> Result<()> {
     info!(provider_id = %joined.provider_id, "provider joined Control Plane");
     println!("Provider ACTIVE: {}", joined.provider_id);
     Ok(())
+}
+
+/// Whether a failed CompleteJoin is ADR-044 Amendment 1 rule 4's bond
+/// precondition: `FailedPrecondition` whose message names the self-service
+/// on-chain bond (providerjoin's CompleteJoin bond error, PR #303:
+/// "provider activation requires a self-service on-chain bond (ADR-036);
+/// registration is recorded, bond the provider then retry").
+///
+/// The wire carries no structured reason (CompleteJoin's error is a bare
+/// gRPC status), so the message IS the signal. The coupling is deliberate
+/// and one-directional: a reworded Control Plane message degrades this to
+/// the pre-amendment behaviour (the join fails loudly, exactly as before
+/// this amendment), never to a wrong bond -- the safe direction. The match
+/// is case-insensitive on "bond" under `FailedPrecondition`, the one
+/// CompleteJoin error class that carries it.
+fn is_activation_bond_precondition(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::FailedPrecondition
+        && status.message().to_ascii_lowercase().contains("bond")
 }
 
 async fn handle_heartbeat(dev: bool) -> Result<()> {
@@ -1124,6 +1528,8 @@ async fn main() -> Result<()> {
         Commands::Start => handle_start(cli.dev).await?,
         Commands::Join => handle_join(cli.dev).await?,
         Commands::Heartbeat => handle_heartbeat(cli.dev).await?,
+        Commands::Bond { amount } => handle_bond(amount).await?,
+        Commands::Account => handle_account().await?,
         Commands::Status => error!("status is not implemented"),
     }
     Ok(())
@@ -1361,5 +1767,336 @@ mod tests {
         println!("wire_bytes_hex = {}", hex::encode(&signed));
         println!("public_key_hex = {public_key}");
         println!("signature_hex = {}", hex::encode(&signature));
+    }
+
+    // --- ADR-044 Amendment 1: the one-shot bond (required test 5) ----------
+
+    /// A fake JSON-RPC operator node on loopback (the slice-1 R2/D1
+    /// fake-node idiom submit.rs's tests use), shaped for the bond flow:
+    /// genesis binding, finalized head, runtime version, the three storage
+    /// reads rule 2 makes (registration present, bond absent, funded
+    /// balance), a monotonic nonce, and an `author_submitExtrinsic` that
+    /// captures the extrinsic and simulates inclusion by writing the
+    /// ProviderBonds record.
+    struct FakeBondNode {
+        addr: String,
+        submissions: Arc<Mutex<Vec<String>>>,
+        bond: Arc<Mutex<Option<Vec<u8>>>>,
+    }
+
+    impl FakeBondNode {
+        async fn start(account: [u8; 32]) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind fake operator node");
+            let addr = format!("http://{}", listener.local_addr().expect("addr"));
+            let genesis = [0xbbu8; 32];
+            let finalized = [0xccu8; 32];
+            let submissions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let bond: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+            let nonce: Arc<Mutex<u64>> = Arc::new(Mutex::new(3));
+
+            let submissions_sink = Arc::clone(&submissions);
+            let bond_sink = Arc::clone(&bond);
+            let nonce_sink = Arc::clone(&nonce);
+            let account_sink = account;
+            tokio::spawn(async move {
+                // The Providers[account] record the fake chain carries:
+                // owner(32) ++ public_key(32) ++ status(1 = Verified). The
+                // Agent only reads EXISTENCE, the shape is for honesty.
+                let mut provider_record = Vec::with_capacity(65);
+                provider_record.extend_from_slice(&account_sink);
+                provider_record.extend_from_slice(&account_sink);
+                provider_record.push(1);
+                let providers_key = format!(
+                    "0x{}",
+                    hex::encode(agent_chain::bond::providers_storage_key(&account_sink))
+                );
+                let bonds_key = format!(
+                    "0x{}",
+                    hex::encode(agent_chain::bond::provider_bonds_storage_key(&account_sink))
+                );
+                let balance_key = format!(
+                    "0x{}",
+                    hex::encode(agent_chain::bond::account_storage_key(&account_sink))
+                );
+                // frame_system Account value (the runtime's AccountStore =
+                // System): nonce(u32) + consumers/providers/sufficients(u32
+                // each) + AccountData { free = 1100 (MinProviderStake +
+                // float), reserved/frozen 0, flags } -- free at byte offset
+                // 16, the layout decode_account_free_balance reads.
+                let mut account_data = Vec::with_capacity(56);
+                account_data.extend_from_slice(&0u32.to_le_bytes()); // nonce
+                account_data.extend_from_slice(&0u32.to_le_bytes()); // consumers
+                account_data.extend_from_slice(&1u32.to_le_bytes()); // providers
+                account_data.extend_from_slice(&0u32.to_le_bytes()); // sufficients
+                account_data.extend_from_slice(&1100u64.to_le_bytes());
+                account_data.extend_from_slice(&0u64.to_le_bytes()); // reserved
+                account_data.extend_from_slice(&0u64.to_le_bytes()); // frozen
+                account_data
+                    .extend_from_slice(&[0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                    let mut buf = vec![0u8; 16384];
+                    let Ok(read) = socket.read(&mut buf).await else {
+                        break;
+                    };
+                    let request = String::from_utf8_lossy(&buf[..read]).to_string();
+                    let body = request
+                        .split_once("\r\n\r\n")
+                        .map(|(_, body)| body.to_string())
+                        .unwrap_or_default();
+                    // Method dispatch by substring -- the repo's fake-node
+                    // idiom (submit.rs's tests match method names the same
+                    // way). The requests are machine-generated JSON-RPC with
+                    // a single string parameter, so the param extraction
+                    // below (the first "0x..." string in the body) is exact
+                    // for them; no JSON dependency needed in this crate.
+                    let response = if body.contains("chain_getBlockHash") {
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":1,"result":"0x{}"}}"#,
+                            hex::encode(genesis)
+                        )
+                    } else if body.contains("chain_getFinalizedHead") {
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":2,"result":"0x{}"}}"#,
+                            hex::encode(finalized)
+                        )
+                    } else if body.contains("chain_getHeader") {
+                        // finalized_head() pairs the finalized hash with its
+                        // header (the block number lives there -- the fake
+                        // node models a settled chain at height 100).
+                        r#"{"jsonrpc":"2.0","id":8,"result":{"number":"0x64","hash":"0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","parentHash":"0x00","stateRoot":"0x00","extrinsicsRoot":"0x00"}}"#
+                            .to_string()
+                    } else if body.contains("state_getRuntimeVersion") {
+                        r#"{"jsonrpc":"2.0","id":3,"result":{"specVersion":14,"transactionVersion":7}}"#.to_string()
+                    } else if body.contains("system_accountNextIndex") {
+                        let mut nonce = nonce_sink.lock().unwrap();
+                        *nonce += 1;
+                        format!(r#"{{"jsonrpc":"2.0","id":4,"result":{nonce}}}"#)
+                    } else if body.contains("state_getStorage") {
+                        // Which key the read targets: the request carries it
+                        // as its first params string (the three keys are
+                        // distinct, fixed derivations of the test account).
+                        let value = if body.contains(&providers_key) {
+                            Some(provider_record.clone())
+                        } else if body.contains(&bonds_key) {
+                            bond_sink.lock().unwrap().clone()
+                        } else if body.contains(&balance_key) {
+                            Some(account_data.clone())
+                        } else {
+                            None
+                        };
+                        match value {
+                            Some(bytes) => format!(
+                                r#"{{"jsonrpc":"2.0","id":5,"result":"0x{}"}}"#,
+                                hex::encode(bytes)
+                            ),
+                            None => r#"{"jsonrpc":"2.0","id":5,"result":null}"#.to_string(),
+                        }
+                    } else if body.contains("author_submitExtrinsic") {
+                        // Capture and simulate inclusion: a bond_stake call
+                        // writes the ProviderBonds record (stake = the call's
+                        // amount, BondStatus::Active). The extrinsic hex is
+                        // the request's first "0x..." string (captured WITH
+                        // its prefix -- the test strips it).
+                        let hex_start = body.find("0x").expect("hex extrinsic in the request");
+                        let end = hex_start
+                            + 2
+                            + body[hex_start + 2..].find('"').expect("closed hex string");
+                        let extrinsic_hex = body[hex_start..end].to_string();
+                        submissions_sink.lock().unwrap().push(extrinsic_hex.clone());
+                        let extrinsic =
+                            hex::decode(extrinsic_hex.strip_prefix("0x").expect("0x prefix"))
+                                .expect("hex extrinsic from the request");
+                        let call = &extrinsic[extrinsic.len() - 10..];
+                        if call[..2]
+                            == [
+                                agent_chain::codec::PROVIDER_REGISTRY_PALLET_INDEX,
+                                agent_chain::bond::BOND_STAKE_CALL_INDEX,
+                            ]
+                        {
+                            let mut amount = [0u8; 8];
+                            amount.copy_from_slice(&call[2..]);
+                            let mut record = u64::from_le_bytes(amount).to_le_bytes().to_vec();
+                            record.push(0); // BondStatus::Active
+                            *bond_sink.lock().unwrap() = Some(record);
+                        }
+                        r#"{"jsonrpc":"2.0","id":6,"result":"0xabababababababababababababababababababababababababababababababababab"}"#
+                            .to_string()
+                    } else {
+                        r#"{"jsonrpc":"2.0","id":7,"result":null}"#.to_string()
+                    };
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                        response.len()
+                    );
+                    let _ = socket.write_all(http.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+
+            Self {
+                addr,
+                submissions,
+                bond,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn off_mode_bond_uses_the_same_submitter_without_the_daemons_chain_loop() {
+        // Required test 5: `agent-cli bond` in chain_mode = off bonds
+        // WITHOUT starting the daemon's chain loop. Both halves:
+        //  (a) the daemon's mode-gated build builds NOTHING in off mode --
+        //      the promise an off daemon never touches the chain is intact
+        //      (this is the function `handle_start` calls);
+        //  (b) the one-shot path builds the configured source regardless of
+        //      mode (`build_verifier_any_mode` -- what `handle_bond` and the
+        //      join's bond step call) and places exactly one
+        //      bond_stake(MinProviderStake) from the Agent's own account,
+        //      proven by the extrinsic the fake node captured.
+        let seed = [0x35u8; 32];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("identity.key");
+        std::fs::write(&key_path, seed).expect("write seed key");
+        let identity = Ed25519IdentityManager::new(key_path).expect("identity from seed");
+        let account = chain_account_from_identity(&identity)
+            .await
+            .expect("account derivation");
+
+        let node = FakeBondNode::start(account).await;
+        let mut config = AgentConfig::default();
+        config.chain.chain_mode = agent_core::ChainMode::Off;
+        config.chain.source = agent_core::ChainSource::OperatorNode;
+        config.chain.operator_node_endpoint = node.addr.clone();
+        // The one-shot records the durable bond-satisfied marker (owner
+        // directive 2026-12-09) in the executor state path -- a tempdir here,
+        // never the crate directory.
+        config.executor.state_path = dir.path().join("state");
+
+        // (a) The daemon's chain machinery: nothing in off mode.
+        assert!(
+            agent_chain::build_verifier(&config.chain)
+                .await
+                .expect("off mode must not fail")
+                .is_none(),
+            "an off-mode daemon builds no chain connection (the promise holds)"
+        );
+
+        // (b) The one-shot: any-mode build + the shared bond body.
+        let verifier = agent_chain::build_verifier_any_mode(&config.chain)
+            .await
+            .expect("the one-shot builds the configured source in off mode");
+        run_bond_once(
+            &config,
+            &identity,
+            &account,
+            agent_chain::bond::MIN_PROVIDER_STAKE,
+            &*verifier,
+        )
+        .await
+        .expect("the off-mode one-shot bonds");
+
+        let submissions = node.submissions.lock().unwrap().clone();
+        assert_eq!(submissions.len(), 1, "exactly one extrinsic submitted");
+        let extrinsic =
+            hex::decode(submissions[0].strip_prefix("0x").expect("0x")).expect("hex extrinsic");
+        // Envelope: compact(len) ++ [0x84, era, account(32), 0x00, signature
+        // (64), extra, call]. The call is the tail; the account at body[2..34].
+        let (body_len, consumed) =
+            agent_chain::codec::compact_decode(&extrinsic).expect("length prefix");
+        assert_eq!(consumed + body_len as usize, extrinsic.len());
+        let body = &extrinsic[consumed..];
+        assert_eq!(
+            &body[2..34],
+            &account[..],
+            "the bond extrinsic is FROM the Agent's own chain account"
+        );
+        let call = &body[body.len() - 10..];
+        assert_eq!(
+            call,
+            &agent_chain::bond::bond_stake_call(agent_chain::bond::MIN_PROVIDER_STAKE),
+            "exactly one bond_stake(MinProviderStake): pallet 10, call index 3, the amount"
+        );
+        // The effect landed (the fake node's inclusion simulation) and the
+        // one-shot re-read it as its evidence.
+        assert!(node.bond.lock().unwrap().is_some());
+        // Owner directive 2026-12-09: the one-shot recorded the durable
+        // bond-satisfied marker (a later daemon start never auto-re-bonds a
+        // bond this one-shot placed). Reopen bounded on sled's async lock
+        // release (the #283 flake class -- agent-core's test twin).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let state = loop {
+            match LocalState::open(&config.executor.state_path) {
+                Ok(state) => break state,
+                Err(error) if error.to_string().contains("could not acquire lock") => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "sled db lock still held after 10s: {error}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => panic!("open local state: {error}"),
+            }
+        };
+        assert!(
+            state.bond_satisfied_observed().expect("read marker"),
+            "the one-shot recorded the durable bond-satisfied marker"
+        );
+    }
+
+    #[test]
+    fn bond_amount_floor_refuses_below_min_provider_stake() {
+        // Required test 4's CLI half: an explicit --amount below the
+        // minimum is refused, never silently clamped; the configured amount
+        // goes through resolve_bond_amount's same refusal.
+        let config = AgentConfig::default();
+        assert_eq!(
+            bond_amount_for(&config, Some(agent_chain::bond::MIN_PROVIDER_STAKE))
+                .expect("at the minimum is accepted"),
+            agent_chain::bond::MIN_PROVIDER_STAKE
+        );
+        let error = bond_amount_for(&config, Some(agent_chain::bond::MIN_PROVIDER_STAKE - 1))
+            .expect_err("below the minimum must refuse");
+        assert!(
+            error.to_string().contains("MinProviderStake"),
+            "the refusal must name the rule: {error}"
+        );
+        // A below-minimum CONFIGURED amount refuses the same way (None =
+        // the MinProviderStake default resolves cleanly).
+        assert_eq!(
+            bond_amount_for(&config, None).expect("the default resolves"),
+            agent_chain::bond::MIN_PROVIDER_STAKE
+        );
+        let mut configured = config.clone();
+        configured.chain.bond_amount = Some(500);
+        assert!(bond_amount_for(&configured, None).is_err());
+    }
+
+    #[test]
+    fn activation_bond_precondition_detection_is_code_and_message_bound() {
+        // Rule 4's wire signal: FailedPrecondition naming the bond. Any
+        // other code, or a FailedPrecondition that does not name the bond,
+        // degrades to the pre-amendment behaviour (fail loudly), never to a
+        // wrong bond.
+        let bond = tonic::Status::failed_precondition(
+            "provider activation requires a self-service on-chain bond (ADR-036); registration \
+             is recorded, bond the provider then retry",
+        );
+        assert!(is_activation_bond_precondition(&bond));
+        let unavailable = tonic::Status::unavailable("provider registration is not finalized");
+        assert!(!is_activation_bond_precondition(&unavailable));
+        let other_precondition = tonic::Status::failed_precondition("provider is not active");
+        assert!(!is_activation_bond_precondition(&other_precondition));
+        let internal = tonic::Status::internal("bond machinery exploded");
+        assert!(
+            !is_activation_bond_precondition(&internal),
+            "code must match too"
+        );
     }
 }
