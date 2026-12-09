@@ -30,6 +30,8 @@ Never commit or log secrets, private keys, session tokens, or credentials. Valid
 
 Inspect applicable documentation and local `AGENTS.md`, propose the smallest coherent change, and add success and failure tests. Do not hide errors, ship silent mocks, or use placeholder success paths. Sub-agents may analyze independently but must not edit the same files concurrently; the primary thread owns integration and final verification.
 
+**Merge authority.** The agent that writes a change never merges it. Its own review, a sub-agent's approval, or green CI is not enough. A pull request is merged only by the review agent or by the repository owner, and only as a squash, once the required checks are green and every blocking review point is resolved. A blocking point is resolved by a commit that addresses it or by a reply the reviewer accepts. Re-asserting a rule or a design note does not resolve it. Never run `gh pr merge`, enable auto-merge, or push to `main` for your own change. Both agents use the same GitHub account, so branch protection cannot enforce this: this rule is the enforcement.
+
 ## Global Commands
 
 Use `make fmt`, `make lint`, `make test`, or component targets documented by `make help`. A command is successful only when it was actually executed. Missing manifests and tools are blockers to document, never reasons to substitute the stack.
