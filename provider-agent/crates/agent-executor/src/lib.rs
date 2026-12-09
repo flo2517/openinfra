@@ -2041,6 +2041,15 @@ mod tests {
     /// long periods of time".) The brief `thread::sleep` only ever blocks
     /// the current test thread while that contention window is open; these
     /// tests drive `FakeEngine`s and have no runtime-timing sensitivity.
+    ///
+    /// This helper deliberately mirrors the canonical, regression-tested
+    /// twin in agent-core's `local_state.rs` test module: `cfg(test)` items
+    /// do not cross crate boundaries, and promoting test-only logic into
+    /// agent-core's production API was rejected (production opens
+    /// `LocalState` once per process and `flock` is per-fd, so a
+    /// same-process drop->reopen is the only shape that can hit the race).
+    /// agent-core's `open_local_state_waits_out_a_briefly_held_db_lock`
+    /// guards the shared mechanism; keep the two matchers byte-identical.
     pub(crate) fn open_local_state(path: &std::path::Path) -> Arc<LocalState> {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {

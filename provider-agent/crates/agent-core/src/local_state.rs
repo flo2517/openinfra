@@ -576,6 +576,95 @@ impl LocalState {
 mod tests {
     use super::*;
 
+    /// Issue #283: opens the sled-backed `LocalState` at `path`, waiting
+    /// bounded on sled's *asynchronous* release of the database-file lock.
+    ///
+    /// sled's drop path never joins its global write threadpool: the last
+    /// `Arc<File>` -- and with it the exclusive `fs2` lock on the db file
+    /// -- can still be held by a queued `write_to_log` task for a sliver
+    /// after the final `Db` handle is dropped. A restart-shaped test that
+    /// drops one `LocalState` and immediately reopens the same directory
+    /// can therefore meet sled's non-blocking `try_lock_exclusive` still
+    /// holding `WouldBlock` under CI load -- the #283 flake class, observed
+    /// in CI (run 48224883320, job "Provider Agent / Rust") on
+    /// `workload_mapping_survives_reopen_and_enforces_conflicts` below
+    /// (`could not acquire lock on "/tmp/.tmp3aetrc/db": WouldBlock`), and
+    /// reproduced under load on `renewal_nonce_survives_reopen...` here.
+    ///
+    /// The retry engages only for that exact contention error and is
+    /// bounded by a hard deadline, so no assertion is weakened: every
+    /// other storage error -- and a lock that is genuinely never released
+    /// -- still fails the test loudly. (sled's own `testing` feature makes
+    /// the same trade for the same reason: it blocks on `lock_exclusive`
+    /// instead of `try_lock_exclusive` "because during testing there are
+    /// many filesystem race condition[s] ... causing locks to be held for
+    /// long periods of time".) The brief `thread::sleep` only ever blocks
+    /// the current test thread while that contention window is open.
+    ///
+    /// This is the canonical, regression-tested copy of the helper (see
+    /// `open_local_state_waits_out_a_briefly_held_db_lock` below); the
+    /// agent-executor test suite carries a deliberate twin
+    /// (`tests::open_local_state`) because `cfg(test)` items do not cross
+    /// crate boundaries, and promoting test-only logic into agent-core's
+    /// production API was rejected: production opens `LocalState` once per
+    /// process and `flock` is per-fd, so a same-process drop->reopen is the
+    /// only shape that can hit this race.
+    fn open_local_state(path: &Path) -> LocalState {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match LocalState::open(path) {
+                Ok(state) => return state,
+                Err(err) if is_sled_db_lock_contention(&err) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "sled db lock at {} still held after 10s: {err}",
+                        path.display()
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(err) => panic!("open local state at {}: {err}", path.display()),
+            }
+        }
+    }
+
+    /// The contention signal sled surfaces through `LocalStateError`:
+    /// its failed `try_lock_exclusive` is an `io::Error` whose Display
+    /// reads `could not acquire lock on "<path>": ... WouldBlock ...`
+    /// (wrapped by sled as `IO error: ...`, then by `LocalStateError` as
+    /// `local state storage failed: ...`). The inner `io::Error` carries
+    /// no discriminating kind (`ErrorKind::Other` around the formatted
+    /// message), so the text is the only precise signal; the matcher is
+    /// kept byte-identical to the agent-executor twin's. Should sled ever
+    /// reword it, the retry simply never engages and the test behaves
+    /// exactly as before; it can never fail silently.
+    fn is_sled_db_lock_contention(err: &LocalStateError) -> bool {
+        matches!(err, LocalStateError::Storage(_))
+            && err.to_string().contains("could not acquire lock")
+    }
+
+    /// Regression guard for [`open_local_state`]'s retry path (#283): the
+    /// contention window it waits out is a scheduler sliver that plain
+    /// test runs rarely hit, so induce it deterministically -- hold the
+    /// db-file lock with a second sled handle on the same directory (the
+    /// exact `could not acquire lock ... WouldBlock` error the CI flake
+    /// produced), release it after a short hold, and require the bounded
+    /// open to succeed. If the retry loop, the deadline, or the contention
+    /// match ever breaks -- including sled rewording its error -- this
+    /// test fails immediately instead of the reopen tests flaking.
+    #[test]
+    fn open_local_state_waits_out_a_briefly_held_db_lock() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let holder = sled::open(directory.path()).expect("hold the db lock");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(holder);
+        });
+        let state = open_local_state(directory.path());
+        releaser.join().expect("releaser thread");
+        // The waited-out open yields a fully usable store.
+        assert_eq!(state.next_heartbeat_sequence().expect("sequence"), 1);
+    }
+
     #[test]
     fn sequence_survives_reopen() {
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -583,7 +672,7 @@ mod tests {
             let state = LocalState::open(directory.path()).expect("open state");
             assert_eq!(state.next_heartbeat_sequence().expect("first sequence"), 1);
         }
-        let state = LocalState::open(directory.path()).expect("reopen state");
+        let state = open_local_state(directory.path());
         assert_eq!(state.next_heartbeat_sequence().expect("second sequence"), 2);
     }
 
@@ -596,7 +685,7 @@ mod tests {
             assert_eq!(state.next_renewal_nonce().expect("renewal 1"), 1);
             assert_eq!(state.next_heartbeat_sequence().expect("heartbeat 2"), 2);
         }
-        let state = LocalState::open(directory.path()).expect("reopen state");
+        let state = open_local_state(directory.path());
         assert_eq!(
             state.next_renewal_nonce().expect("renewal survives reopen"),
             2
@@ -635,7 +724,7 @@ mod tests {
                 Some(certificate)
             );
         }
-        let state = LocalState::open(directory.path()).expect("reopen state");
+        let state = open_local_state(directory.path());
         let reloaded = state
             .leaf_certificate()
             .expect("read after reopen")
@@ -694,7 +783,7 @@ mod tests {
                 Reservation::New
             );
         }
-        let state = LocalState::open(directory.path()).expect("reopen state");
+        let state = open_local_state(directory.path());
         assert_eq!(state.workload("workload-1").expect("mapping"), record);
         assert_eq!(
             state.reserve_workload(&record, 1).expect("retry"),
@@ -854,7 +943,7 @@ mod tests {
         // Simulates an Agent process restart: reopening the same sled
         // path must resume from sequence 3, not silently reset to 1 --
         // issue #20's restart acceptance criterion.
-        let state = LocalState::open(directory.path()).expect("reopen state");
+        let state = open_local_state(directory.path());
         let third = state
             .next_metering_period("workload-1", 1_700_001_800, 3600)
             .expect("third metering period after reopen");
