@@ -438,10 +438,15 @@ func leaseIDFromPath(path string) (uint64, error) {
 // the envelope's digest (the X-OpenInfra-Consumer-Signature header). A
 // chain read that cannot complete refuses the Put (validation is the gate --
 // fail closed); a Get is not blocked by the same failure (the package doc's
-// deletion note). The signature check runs LAST among the acceptance
-// conditions (the ADR's own order): every existing refusal keeps its status,
-// and a bad signature is a named 403 only where the Put would otherwise have
-// been accepted.
+// deletion note). The signature is verified after the lease-state conditions
+// and the size bound, but BEFORE the store's own first-write-wins check --
+// the "has no envelope yet" condition lives in Store.Put, which runs after
+// the signature -- so a well-formed signature that does not verify is a
+// named 403 even at a FULL mailbox, where a valid signature would get the
+// 409. Deliberate, and safer than checking the store first: an unverified
+// PUT gets the same 403 whether the mailbox is full or empty (no "mailbox
+// full" oracle; nothing is stored either way), and only the consumer's own
+// valid signature can see the 200/409 distinction.
 func (s *Server) putEnvelope(w http.ResponseWriter, r *http.Request, leaseID uint64) {
 	// The signature's wire shape is parsed first -- a PUT without it is
 	// malformed whatever the lease says (the cheapest refusal, no chain
@@ -486,12 +491,12 @@ func (s *Server) putEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 		writeError(w, http.StatusConflict, ErrLeaseConfirmed.Error())
 		return
 	}
-	// Amendment 1's condition, last: the signature must verify against the
-	// lease's consumer over sha256(domain || genesis || lease_id ||
-	// sha256(envelope)) -- the consumer from the SAME Leases read above
-	// (no new chain storage read), the genesis from the node's own
-	// metadata. Fail closed: an unverifiable lease or an unreachable genesis
-	// is a refused Put.
+	// Amendment 1's condition, the last gate before the store: the
+	// signature must verify against the lease's consumer over sha256(domain
+	// || genesis || lease_id || sha256(envelope)) -- the consumer from the
+	// SAME Leases read above (no new chain storage read), the genesis from
+	// the node's own metadata. Fail closed: an unverifiable lease or an
+	// unreachable genesis is a refused Put.
 	genesis, err := s.validator.Genesis(r.Context())
 	if err != nil {
 		s.log.Warn("PutEnvelope validation failed (genesis unavailable); refusing",
