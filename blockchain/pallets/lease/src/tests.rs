@@ -62,6 +62,11 @@ struct HookState {
     /// (there is no DeliveryLocators map to mutate here; the real
     /// removal semantics are pallet-scheduling's own job to verify).
     delivery_clears: std::collections::HashSet<u64>,
+    /// ADR-046 §3/§4 (issue #230): the lease ids the seam's
+    /// release_scheduling was called with -- same record-the-call fake
+    /// shape (the real deposit/pending semantics are
+    /// pallet-scheduling's own job to verify).
+    scheduling_releases: std::collections::HashSet<u64>,
 }
 
 thread_local! {
@@ -110,6 +115,9 @@ impl OnLeaseTerminal<AccountId, u64> for FakeOnLeaseTerminal {
     }
     fn clear_delivery(lease_id: u64) {
         HOOK_STATE.with(|s| s.borrow_mut().delivery_clears.insert(lease_id));
+    }
+    fn release_scheduling(lease_id: u64) {
+        HOOK_STATE.with(|s| s.borrow_mut().scheduling_releases.insert(lease_id));
     }
 }
 

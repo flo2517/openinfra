@@ -430,6 +430,9 @@ mod tests {
                 transaction_version: 5,
             },
             &[0xaa; 32],
+            // The mortal era's implicit: the finalized head's hash the
+            // test double reports (ADR-046/#230).
+            &[7u8; 32],
         );
         use ed25519_dalek::{Signature, Verifier, VerifyingKey};
         VerifyingKey::from_bytes(&account)

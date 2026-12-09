@@ -1,6 +1,7 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 use frame_support::{
+    dispatch::{DispatchResultWithPostInfo, Pays, PostDispatchInfo},
     pallet_prelude::*,
     traits::{EnsureOrigin, Get, OriginTrait},
     weights::Weight,
@@ -160,7 +161,7 @@ pub mod pallet {
             origin: OriginFor<T>,
             provider: T::AccountId,
             delta: i32,
-        ) -> DispatchResult {
+        ) -> DispatchResultWithPostInfo {
             T::UpdateOrigin::ensure_origin(origin)?;
             ensure!(
                 T::ProviderInspector::is_registered(&provider),
@@ -193,7 +194,19 @@ pub mod pallet {
                 old_score,
                 new_score,
             });
-            Ok(())
+            // ADR-046 §2 (issue #230): submit_score is a duty -- "the
+            // submission is accepted" by an active Network Validator
+            // (UpdateOrigin is the validator-gated origin). Every refusal
+            // above keeps its fee; the accepted score write is free. The
+            // ADR row's "for a round it is assigned to" phrasing has no
+            // round concept in THIS pallet (rounds live in
+            // pallet-network-validator, whose calls ADR-046 §2 does not
+            // name); the pallet's own acceptance conditions are the
+            // acceptance this duty row can mean here.
+            Ok(PostDispatchInfo {
+                actual_weight: None,
+                pays_fee: Pays::No,
+            })
         }
 
         #[pallet::call_index(1)]

@@ -38,12 +38,13 @@ type rpcRequest struct {
 	Params []string `json:"params"`
 }
 
-// decodeExtrinsicTip parses ChargeTip's Compact<u64> back out of a raw,
-// hex-decoded extrinsic -- the extra field's shape is
-// Era(1) ++ Compact(nonce) ++ Compact(tip) (ADR-032 Sec3), sitting right
-// after extrinsic := Compact(len(body)) ++ body, and
-// body := version(1) ++ signerType(1) ++ account(32) ++ sigType(1) ++
-// signature(64) ++ extra ++ call.
+// decodeExtrinsicTip parses ChargeTransactionPayment's Compact<Balance>
+// back out of a raw, hex-decoded extrinsic -- the extra field's shape is
+// Era(2 bytes, MORTAL since ADR-046/#230) ++ Compact(nonce) ++
+// Compact(tip) (ADR-032 Sec3's tip slot, kept byte-identical by
+// ADR-046 Sec1), sitting right after extrinsic := Compact(len(body)) ++
+// body, and body := version(1) ++ signerType(1) ++ account(32) ++
+// sigType(1) ++ signature(64) ++ extra ++ call.
 func decodeExtrinsicTip(t *testing.T, raw []byte) uint64 {
 	t.Helper()
 	_, lenOffset, err := decodeCompactUint(raw)
@@ -52,11 +53,13 @@ func decodeExtrinsicTip(t *testing.T, raw []byte) uint64 {
 	}
 	body := raw[lenOffset:]
 	const fixedPrefix = 1 + 1 + 32 + 1 + 64 // version + signerType + account + sigType + signature
-	if len(body) < fixedPrefix+1 {
+	if len(body) < fixedPrefix+2 {
 		t.Fatalf("extrinsic body shorter than its fixed-size prefix: %d bytes", len(body))
 	}
 	extra := body[fixedPrefix:]
-	afterEra := extra[1:] // era is always a single hardcoded-Immortal byte
+	// The era is MORTAL (ADR-046/#230): a 2-byte period/phase u16 LE,
+	// never the single Immortal byte the pre-#230 runtime accepted.
+	afterEra := extra[2:]
 	_, nonceLen, err := decodeCompactUint(afterEra)
 	if err != nil {
 		t.Fatalf("decode nonce from extra: %v", err)
@@ -69,14 +72,23 @@ func decodeExtrinsicTip(t *testing.T, raw []byte) uint64 {
 	return tip
 }
 
-// tipBumpMockServer implements just enough of author_submitExtrinsic to
-// drive submitSigned's retry loop: the first len(errorCodes) calls fail
-// with the given RPC error codes (in order), and every call after that
-// succeeds, computing the real extrinsic hash from the submitted bytes
-// (mirroring what a real node's hash-matches-what-we-signed check would
-// see) so submitSigned's own "Substrate returned an unexpected extrinsic
-// hash" guard never trips. Every call's submitted extrinsic bytes are
-// recorded, in order, in *calls.
+// The fixed finalized head the tip-bump mock reports: the era anchor
+// submitSigned reads before every submission (ADR-046/#230 -- the mortal
+// era is anchored at the verified finalized head).
+var (
+	tipBumpFinalizedHash   = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	tipBumpFinalizedNumber = "0x64" // 100
+)
+
+// tipBumpMockServer implements just enough of the node's JSON-RPC surface
+// to drive submitSigned: the era anchor's two reads (chain_getFinalizedHead
+// + chain_getHeader) and author_submitExtrinsic -- the first
+// len(errorCodes) submissions fail with the given RPC error codes (in
+// order), and every call after that succeeds, computing the real
+// extrinsic hash from the submitted bytes (mirroring what a real node's
+// hash-matches-what-we-signed check would see) so submitSigned's own
+// "Substrate returned an unexpected extrinsic hash" guard never trips.
+// Every submission's bytes are recorded, in order, in *calls.
 func tipBumpMockServer(t *testing.T, errorCodes []int64, calls *[][]byte) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -88,7 +100,16 @@ func tipBumpMockServer(t *testing.T, errorCodes []int64, calls *[][]byte) *httpt
 		if err := json.Unmarshal(body, &req); err != nil {
 			t.Fatalf("decode request body: %v", err)
 		}
-		if req.Method != "author_submitExtrinsic" {
+		switch req.Method {
+		case "chain_getFinalizedHead":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":%q}`, req.ID, tipBumpFinalizedHash)
+			return
+		case "chain_getHeader":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"parentHash":%q,"number":%q,"stateRoot":%q,"extrinsicsRoot":%q}}`,
+				req.ID, tipBumpFinalizedHash, tipBumpFinalizedNumber, tipBumpFinalizedHash, tipBumpFinalizedHash)
+			return
+		case "author_submitExtrinsic":
+		default:
 			t.Fatalf("unexpected RPC method %q", req.Method)
 		}
 		if len(req.Params) != 1 {

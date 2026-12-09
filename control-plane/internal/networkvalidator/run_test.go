@@ -78,16 +78,18 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 	defer f.mu.Unlock()
 	switch method {
 	case "state_getRuntimeVersion":
-		// specVersion 13, transactionVersion 6, not 12/5: issue #229
-		// slice 2 (ADR-045 §4, the bounded mailbox delivery argument)
-		// re-encoded pallet-scheduling's schedule_workload (the trailing
-		// `delivery` argument) and added the DeliveryLocators storage +
-		// the #252 hook's third effect -- the call re-encoding moves
-		// transaction_version under #255's rule, the call/storage
-		// changes move spec_version. Renumbered at integration if
-		// another bump merges first (PR #295 carries the same 13/6 from
-		// spec 12/5; full rationale in blockchainbridge/registrar.go's
-		// supportedSpecVersion comment).
+		// specVersion 15, transactionVersion 8, not 14/7: issue #230
+		// (ADR-046 -- transaction fees and anti-spam) wired
+		// pallet-transaction-payment (ChargeTransactionPayment replaces
+		// ChargeTip; fees burned), made the era MORTAL-only
+		// (CheckMortalEra), added the §3 deposits + §4 pending bound,
+		// and the §2 duty refunds -- the extension's identity change
+		// moves transaction_version under #255's rule, the runtime-code
+		// changes move spec_version. Renumbered at integration per the
+		// owner's 2026-12-09 directive: #295 (the escrow legacy
+		// quarantine) landed the 13/6 -> 14/7 bump first, so this PR
+		// takes main+1 = 15/8 -- full rationale in
+		// blockchainbridge/registrar.go's supportedSpecVersion comment.
 		//
 		// Now specVersion 14, transactionVersion 7, not 13/6: issue #271
 		// (escrow legacy quarantine replaces #269's panic-gate) makes
@@ -109,8 +111,9 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		// 6/3 sync for #248/#263, the 7/4 sync for #255, the 8/4 sync
 		// for #240, the 9/4 sync for #249, the 10/4 sync for #252, the
 		// 11/4 sync for #285, the 12/5 sync for #229 slice 1, the 13/6
-		// sync for #229 slice 2, and the 14/7 sync for #271.
-		return map[string]any{"specVersion": 14, "transactionVersion": 7}, nil
+		// sync for #229 slice 2, the 14/7 sync for #271, and the 15/8
+		// sync for #230.
+		return map[string]any{"specVersion": 15, "transactionVersion": 8}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":
@@ -149,12 +152,14 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		// Fixed body shape for this test's single-signer, nonce-always-0,
 		// tip-always-0 scenario (documented in the package test file): a
 		// 2-byte compact length prefix, then [0x84,0]+account(32)+[0]+
-		// sig(64)+extra(3), then the call itself. extra is 3 bytes, not
-		// 2: era(1) ++ compact(nonce=0, 1 byte) ++ compact(tip=0, 1 byte)
-		// -- ADR-032 appended ChargeTip's Compact<u64> tip as a third
-		// extra field, one byte here since every call in this test signs
-		// with tip 0.
-		const fixedHeaderLen = 2 + 32 + 1 + 64 + 3
+		// sig(64)+extra(4), then the call itself. extra is 4 bytes, not
+		// 3: ADR-046/#230 made the era MORTAL -- a 2-byte period/phase
+		// u16 LE (the runtime refuses Immortal outright, CheckMortalEra)
+		// -- ++ compact(nonce=0, 1 byte) ++ compact(tip=0, 1 byte).
+		// (ADR-032 had appended ChargeTip's Compact<u64> tip as a third
+		// extra field; ADR-046 Sec1 kept the tip's wire format -- the
+		// extension's identity changed, the bytes did not.)
+		const fixedHeaderLen = 2 + 32 + 1 + 64 + 4
 		if len(extrinsic) < 2+fixedHeaderLen {
 			return nil, fmt.Errorf("fakeChain: extrinsic too short (%d bytes)", len(extrinsic))
 		}

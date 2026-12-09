@@ -27,7 +27,8 @@ use frame_benchmarking::v2::*;
 mod scheduling {
     use crate::{
         constraints, delivery, no_delivery, requirements, setup_candidates, workload_id_hash,
-        Config, SchedulingBench as Pallet, MAX_CANDIDATES, REQ_CPU, REQ_RAM, REQ_STORAGE,
+        Config, SchedulingBench as Pallet, BENCH_ENDOWMENT, MAX_CANDIDATES, REQ_CPU, REQ_RAM,
+        REQ_STORAGE,
     };
     use frame_benchmarking::v2::*;
     use frame_support::{assert_ok, traits::Get};
@@ -58,6 +59,9 @@ mod scheduling {
     fn schedule_workload(n: Linear<1, MAX_CANDIDATES>) {
         setup_candidates::<T>(n);
         let caller = whitelisted_caller::<T::AccountId>();
+        // ADR-046 §3 (issue #230): the deposit hold is Exact -- the
+        // measured dispatch needs the caller's free balance.
+        T::endow_account(&caller, BENCH_ENDOWMENT);
         let hash = workload_id_hash(1);
 
         #[extrinsic_call]
@@ -112,6 +116,9 @@ mod scheduling {
     fn abandon_unstarted_lease() {
         setup_candidates::<T>(1);
         let caller = whitelisted_caller::<T::AccountId>();
+        // ADR-046 §3 (issue #230): the setup's schedule_workload holds
+        // the deposit from the caller (Exact).
+        T::endow_account(&caller, BENCH_ENDOWMENT);
         let hash = workload_id_hash(2);
         assert_ok!(pallet_scheduling::Pallet::<T>::schedule_workload(
             RawOrigin::Signed(caller.clone()).into(),
@@ -215,6 +222,9 @@ mod scheduling {
     /// confirmation dispatches do not touch delivery.
     fn scheduled_lease<T: Config>(hash: [u8; 32]) -> u64 {
         let caller = whitelisted_caller::<T::AccountId>();
+        // ADR-046 §3 (issue #230): the setup's schedule_workload holds
+        // the deposit from the caller (Exact).
+        T::endow_account(&caller, BENCH_ENDOWMENT);
         assert_ok!(pallet_scheduling::Pallet::<T>::schedule_workload(
             RawOrigin::Signed(caller).into(),
             hash,
@@ -238,9 +248,12 @@ mod scheduling {
 /// scheduling record behind it, so the measured dispatch carries the hook's
 /// full work -- `scheduled_reservation` (the ScheduledLeases read),
 /// `release_capacity` (the Committed read + write), `record_terminal_block`
-/// (the TerminalLeaseBlocks read + write), and `clear_delivery` (the
+/// (the TerminalLeaseBlocks read + write), `clear_delivery` (the
 /// DeliveryLocators removal, ADR-045 §4 / issue #229 slice 2 -- the setup
-/// seeds the max-shape delivery so the removal runs against a PRESENT key)
+/// seeds the max-shape delivery so the removal runs against a PRESENT key),
+/// and `release_scheduling` (ADR-046 §3/§4, issue #230 -- the scheduling
+/// deposit release + pending-slot removal; the setup's schedule_workload
+/// holds the deposit, so the measured terminal dispatch releases it)
 /// -- through the runtime's REAL `OnLeaseTerminal` bridge (T = Runtime: no
 /// mirror, no mock).
 ///
@@ -259,7 +272,7 @@ mod scheduling {
 mod lease {
     use crate::{
         constraints, delivery, requirements, setup_candidates, workload_id_hash, Config,
-        LeaseBench as Pallet,
+        LeaseBench as Pallet, BENCH_ENDOWMENT,
     };
     use frame_benchmarking::v2::*;
     use frame_support::{assert_ok, traits::Get};
@@ -277,6 +290,10 @@ mod lease {
         setup_candidates::<T>(1);
         let hash = workload_id_hash(5);
         let caller = whitelisted_caller::<T::AccountId>();
+        // ADR-046 §3 (issue #230): the setup's schedule_workload holds
+        // the deposit from the caller (Exact); the measured terminal
+        // dispatch's release_scheduling effect releases it.
+        T::endow_account(&caller, BENCH_ENDOWMENT);
         assert_ok!(pallet_scheduling::Pallet::<T>::schedule_workload(
             RawOrigin::Signed(caller).into(),
             hash,
@@ -343,6 +360,10 @@ mod lease {
         setup_candidates::<T>(1);
         let hash = workload_id_hash(6);
         let caller = whitelisted_caller::<T::AccountId>();
+        // ADR-046 §3 (issue #230): the setup's schedule_workload holds
+        // the deposit from the caller (Exact); the measured stop's
+        // release_scheduling effect releases it.
+        T::endow_account(&caller, BENCH_ENDOWMENT);
         assert_ok!(pallet_scheduling::Pallet::<T>::schedule_workload(
             RawOrigin::Signed(caller.clone()).into(),
             hash,
@@ -408,12 +429,15 @@ mod lease {
 /// slice's authorized surface).
 ///
 /// The measured dispatch is the FIRST publish (no prior key): the
-/// Providers registration read (the call's own gate) + the EncryptionKeys
-/// insert + the event. Rotation (overwrite) has the identical read/write
-/// set -- one weight covers both.
+/// Providers registration read (the call's own gate) + ADR-046 §3's
+/// deposit hold (issue #230 -- the Exact hold from the provider's free
+/// balance, hence the endowed setup account) + the EncryptionKeys insert
+/// + the events. Rotation (overwrite) is STRICTLY cheaper -- the
+/// idempotency check skips the hold -- so one weight (the first-set
+/// worst case) covers both, the repo's upper-bound convention.
 #[benchmarks]
 mod provider_registry {
-    use crate::{Config, ProviderRegistryBench as Pallet};
+    use crate::{Config, ProviderRegistryBench as Pallet, BENCH_ENDOWMENT};
     use frame_system::RawOrigin;
     use pallet_provider_registry::Call;
 
@@ -425,6 +449,10 @@ mod provider_registry {
         // AccountId resolves through T's frame_system bound (the crate's
         // Config superset trait declares no AccountId of its own).
         let provider: T::AccountId = frame_benchmarking::account("provider", 0, 0);
+        // ADR-046 §3 (issue #230): the FIRST publish holds the
+        // encryption-key deposit (Exact) -- the measured dispatch is the
+        // first-set worst case.
+        T::endow_account(&provider, BENCH_ENDOWMENT);
         pallet_provider_registry::Providers::<T>::insert(
             &provider,
             pallet_provider_registry::Provider {

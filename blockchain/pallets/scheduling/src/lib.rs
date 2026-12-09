@@ -194,11 +194,16 @@ pub mod pallet {
         LeaseState, ReputationSource, WeightInfo,
     };
     use alloc::vec::Vec;
+    use codec::Encode;
     use frame_support::{
+        dispatch::{DispatchResultWithPostInfo, Pays, PostDispatchInfo},
         ensure,
         pallet_prelude::*,
-        sp_runtime::traits::Saturating,
-        traits::{ConstU32, EnsureOrigin, Get},
+        sp_runtime::traits::{SaturatedConversion, Saturating},
+        traits::{
+            tokens::{fungible::MutateHold, Precision},
+            ConstU32, EnsureOrigin, Get,
+        },
     };
     use frame_system::pallet_prelude::*;
 
@@ -464,6 +469,29 @@ pub mod pallet {
     /// partitioned 2^32-wide space and fails loudly when it does.
     pub const LEASE_ID_SKIP_LIMIT: u64 = 1024;
 
+    /// The balance type this pallet's currency moves -- the deposit
+    /// constants ([`Config::SchedulingDeposit`]) are denominated in it.
+    pub type BalanceOf<T> =
+        <<T as Config>::Currency as frame_support::traits::tokens::fungible::Inspect<
+            <T as frame_system::Config>::AccountId,
+        >>::Balance;
+
+    /// A reason for the pallet placing a hold on funds (ADR-046 §3, issue
+    /// #230). `construct_runtime!` folds this into the runtime's
+    /// `RuntimeHoldReason` (the `From` impl the runtime's derived enum
+    /// carries), so the deposit is tagged distinctly from bonds and
+    /// escrow reservations -- ADR-046 §3's "a dedicated hold reason,
+    /// never `Currency::reserve`".
+    #[pallet::composite_enum]
+    pub enum HoldReason {
+        /// The per-lease [`SchedulingDeposit`](Config::SchedulingDeposit):
+        /// held from the caller at schedule_workload, released when the
+        /// lease reaches a terminal state, is completed, or is abandoned
+        /// (ADR-046 §3's release list, verbatim).
+        #[codec(index = 0)]
+        SchedulingDeposit,
+    }
+
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
         type Eligibility: EligibilitySource<Self::AccountId>;
@@ -493,6 +521,44 @@ pub mod pallet {
         /// unconfirmed lease's capacity may be released.
         #[pallet::constant]
         type DeploymentTimeout: Get<BlockNumberFor<Self>>;
+        /// ADR-046 §3 (issue #230): the currency the per-lease scheduling
+        /// deposit is held in -- [`MutateHold`] only, never
+        /// `Currency::reserve` (the ADR's words: a plain reserve would be
+        /// indistinguishable from bonds and escrow). The runtime wires
+        /// pallet-balances, whose holds are tagged per
+        /// [`HoldReason`]; the ADR-036 §5 role guards read bookkeeping
+        /// maps (ProviderBonds / PayerOpenEscrowCount / Validators), not
+        /// the reserved balance, so they ignore held deposits -- verified
+        /// for this runtime's wiring (see the runtime's own guard tests).
+        type Currency: MutateHold<Self::AccountId, Reason = Self::RuntimeHoldReason>;
+        /// The overarching hold reason (the runtime's derived
+        /// `RuntimeHoldReason`): the pallet's [`HoldReason`] folds into it
+        /// through the `construct_runtime!`-generated `From` impl.
+        type RuntimeHoldReason: From<HoldReason>;
+        /// ADR-046 §3's fixed part of the per-lease scheduling deposit:
+        /// held from the caller at schedule_workload, released when the
+        /// lease reaches a terminal state, is completed, or is abandoned.
+        /// ADR-046 §6: set at implementation, documented next to the
+        /// runtime's economic constants -- 10 = 1% of MinProviderStake,
+        /// the per-lease floor.
+        #[pallet::constant]
+        type SchedulingDeposit: Get<BalanceOf<Self>>;
+        /// ADR-046 §3's per-byte part of the scheduling deposit, priced
+        /// per 100 bytes of the `delivery` argument's SCALE encoding
+        /// (integer-only, AGENTS.md: a fraction-per-byte constant is not
+        /// representable; the ceiling division rounds any non-empty
+        /// delivery up to the next whole 100-byte step). An EMPTY
+        /// delivery (the custodial v1 shape) pays the fixed part only --
+        /// the per-byte part exists to cover ADR-045's locators.
+        #[pallet::constant]
+        type SchedulingDepositPerHundredBytes: Get<BalanceOf<Self>>;
+        /// ADR-046 §4's per-account bound on unconfirmed scheduled
+        /// leases (proposed 16): the Sybil cost grows linearly with the
+        /// attack's size because every account must be funded for fees
+        /// and deposits; this bound caps how many leases one account can
+        /// keep in the unconfirmed queue at once.
+        #[pallet::constant]
+        type MaxPendingPerConsumer: Get<u32>;
         type WeightInfo: WeightInfo;
     }
 
@@ -650,6 +716,47 @@ pub mod pallet {
     #[pallet::getter(fn next_lease_id)]
     pub type NextLeaseId<T: Config> = StorageValue<_, u64, ValueQuery>;
 
+    /// ADR-046 §4 (issue #230): the consumer's unconfirmed scheduled
+    /// leases -- the bounded set schedule_workload's per-account cap
+    /// counts. A lease enters at its FIRST (non-replay) submission and
+    /// leaves at any of its three ends: deploy-confirmation (either
+    /// writer -- "unconfirmed" is this codebase's DeployConfirmations
+    /// marker), abandonment, or terminalization (the #252 hook's new
+    /// fourth effect, through the runtime bridge's
+    /// `release_scheduling`). Removal is by value from a bounded set, so
+    /// every end is idempotent and a double-end cannot underflow anyone.
+    ///
+    /// A `BoundedVec` rather than a bare counter: the cap check and the
+    /// set are the same storage item (no second source of truth to
+    /// drift), and removal-by-value is self-correcting where a counter
+    /// would need per-end exactness. Empty set = the key is removed
+    /// (storage hygiene: an account that scheduled and finished every
+    /// lease leaves nothing behind).
+    #[pallet::storage]
+    #[pallet::getter(fn pending_leases)]
+    pub type PendingLeases<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        T::AccountId,
+        BoundedVec<u64, T::MaxPendingPerConsumer>,
+        ValueQuery,
+    >;
+
+    /// ADR-046 §3 (issue #230): the per-lease scheduling deposit amount,
+    /// held from the caller under [`HoldReason::SchedulingDeposit`]. The
+    /// hold itself is per-(reason, account) in pallet-balances -- several
+    /// leases' deposits aggregate into one hold entry -- so the per-lease
+    /// amounts live here, keyed by lease, and each lease's release
+    /// unholds exactly its own recorded amount. Removed at the same three
+    /// ends as the [`PendingLeases`] entry's deposit-relevant two
+    /// (terminalization and abandonment -- confirmation does NOT release
+    /// a deposit: the lease's state outlives the confirmation, ADR-046
+    /// §3's release list is "terminal state, completed, or abandoned").
+    #[pallet::storage]
+    #[pallet::getter(fn scheduling_deposit)]
+    pub type SchedulingDeposits<T: Config> =
+        StorageMap<_, Blake2_128Concat, u64, BalanceOf<T>, OptionQuery>;
+
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
@@ -774,6 +881,20 @@ pub mod pallet {
         /// marker §4's eligibility requires -- even when the dispute
         /// resolution pays the provider.
         LeaseTerminalOrExpired,
+        /// ADR-046 §4 (issue #230): the caller already has
+        /// `MaxPendingPerConsumer` unconfirmed scheduled leases. The
+        /// bound is per-account and fail-closed: wait for one of the
+        /// pending leases to reach an end (confirmation, abandonment,
+        /// terminalization) before scheduling another.
+        TooManyPendingLeases,
+        /// ADR-046 §3 (issue #230): the caller's free balance cannot
+        /// cover the scheduling deposit's hold (the hold is Exact --
+        /// an unfunded or under-funded account's schedule_workload is
+        /// refused, which is the anti-spam half of the deposit: fees
+        /// price block space, the deposit locks capital per lease). The
+        /// hold's own TokenError detail is not part of this pallet's
+        /// error space; the named refusal is.
+        InsufficientDepositFunds,
     }
 
     #[pallet::call]
@@ -879,6 +1000,19 @@ pub mod pallet {
                 return Ok(());
             }
 
+            // ADR-046 §4 (issue #230): the per-account bound on
+            // unconfirmed scheduled leases. Checked before the O(N)
+            // scan so an over-cap caller is refused cheaply; the push
+            // below re-establishes the bound inside the commit phase
+            // (same dispatch, no reentrancy -- the check cannot go
+            // stale between the two).
+            let pending_count =
+                u32::try_from(PendingLeases::<T>::get(&caller).len()).unwrap_or(u32::MAX);
+            ensure!(
+                pending_count < T::MaxPendingPerConsumer::get(),
+                Error::<T>::TooManyPendingLeases
+            );
+
             // The bounded linear scan (ADR-038 §3): O(MaxSchedulableProviders)
             // worst case, every candidate scored by the same pure function.
             let mut best: Option<(u32, Vec<u8>, T::AccountId)> = None;
@@ -983,6 +1117,43 @@ pub mod pallet {
             if !delivery.is_empty() {
                 DeliveryLocators::<T>::insert(lease_id, delivery.clone());
             }
+
+            // ADR-046 §3 (issue #230): the per-lease scheduling deposit.
+            // Fixed part plus a per-100-bytes part (ceiling) covering
+            // the delivery argument's SCALE encoding -- an empty delivery
+            // (the custodial v1 shape) pays the fixed part only. The hold
+            // is Exact: an under-funded caller's schedule fails here (and
+            // the whole dispatch reverts with it -- atomicity is
+            // unaffected). The hold is per-(reason, account) in
+            // pallet-balances, so this ADDS to any deposit the caller
+            // already holds for other leases; SchedulingDeposits keeps
+            // the per-lease amount for the release side.
+            let mut deposit = T::SchedulingDeposit::get();
+            if !delivery.is_empty() {
+                let encoded_len =
+                    u64::try_from(delivery.using_encoded(|bytes| bytes.len())).unwrap_or(u64::MAX);
+                // Ceiling division in u64, then ONE saturating conversion
+                // into the balance type (integer-only, AGENTS.md: no
+                // float ever participates; saturating so an absurd length
+                // can never wrap the deposit).
+                let steps: BalanceOf<T> = (encoded_len.saturating_add(99) / 100).saturated_into();
+                deposit = deposit.saturating_add(
+                    T::SchedulingDepositPerHundredBytes::get().saturating_mul(steps),
+                );
+            }
+            T::Currency::hold(&HoldReason::SchedulingDeposit.into(), &caller, deposit)
+                .map_err(|_| Error::<T>::InsufficientDepositFunds)?;
+            SchedulingDeposits::<T>::insert(lease_id, deposit);
+
+            // ADR-046 §4 (issue #230): the lease enters its consumer's
+            // unconfirmed set. The cap was checked above; try_push
+            // re-establishes it here (a BoundedVec full set can only
+            // mean the bound moved mid-dispatch, which cannot happen --
+            // the refusal is the fail-closed direction regardless).
+            PendingLeases::<T>::mutate(&caller, |pending| {
+                let _ = pending.try_push(lease_id);
+            });
+
             NextLeaseId::<T>::put(lease_id.saturating_add(1));
 
             Self::deposit_event(Event::WorkloadScheduled {
@@ -1004,9 +1175,39 @@ pub mod pallet {
         /// is the intended caller. Releases exactly what was reserved;
         /// the forward idempotency index is permanent (a workload is
         /// scheduled exactly once).
+        ///
+        /// ADR-046 §2 (issue #230): a DUTY -- "Phase B provider failure
+        /// report (ADR-044 §2): the lease's provider, refunded when it
+        /// releases an unconfirmed lease the provider holds". The
+        /// Phase B failure report IS this call: ADR-044 §2's write-set
+        /// row 2 names it "shape settled at implementation; may reuse
+        /// `abandon_unstarted_lease`'s release path", and the Agent's
+        /// Phase B submitter (`agent-chain`'s abandon.rs) took exactly
+        /// that reuse -- so the refund lands here, on the first success:
+        /// `Pays::No` in the post-dispatch info refunds the up-front
+        /// charge. The call is permissionless (any account may submit
+        /// it), so the refund follows the CALLER, not exclusively the
+        /// lease's provider -- the ADR row names the intended Phase B
+        /// signer (the Agent, for its own leases); the spam economics
+        /// hold regardless, because the one-shot record structure bounds
+        /// the refund to one per lease: a repeat finds no record
+        /// (`UnknownLease`) and keeps its fee, exactly as the ADR's
+        /// "a duty that fails, or repeats one already recorded, keeps
+        /// its fee" requires.
+        ///
+        /// ADR-046 §3/§4 (issue #230): abandonment is one of the
+        /// deposit's two scheduling-side release ends -- the lease's
+        /// deposit hold and its pending-set slot are released here (the
+        /// terminal hook's `release_scheduling` covers the other end;
+        /// the two cannot double-dip: an abandoned lease stays Created
+        /// forever and can never terminalize, and a terminalized lease's
+        /// record survives but its deposit is already gone).
         #[pallet::call_index(1)]
         #[pallet::weight(T::WeightInfo::abandon_unstarted_lease())]
-        pub fn abandon_unstarted_lease(origin: OriginFor<T>, lease_id: u64) -> DispatchResult {
+        pub fn abandon_unstarted_lease(
+            origin: OriginFor<T>,
+            lease_id: u64,
+        ) -> DispatchResultWithPostInfo {
             ensure_signed(origin)?;
             let record = ScheduledLeases::<T>::get(lease_id).ok_or(Error::<T>::UnknownLease)?;
             ensure!(
@@ -1036,6 +1237,14 @@ pub mod pallet {
             // permanently. Idempotent like every removal here (an
             // unconditional kill; absent = no-op).
             DeliveryLocators::<T>::remove(lease_id);
+            // ADR-046 §3/§4 (issue #230): the scheduling-side end of the
+            // lease's life -- deposit released, pending slot freed. The
+            // consumer lookup rides the record read above (the hash is
+            // in hand; ScheduledWorkloads is the permanent index).
+            if let Some(consumer) = Self::consumer_of_record(&record) {
+                Self::release_deposit(&consumer, lease_id);
+                Self::remove_pending(&consumer, lease_id);
+            }
             Self::deposit_event(Event::LeaseAbandoned {
                 lease_id,
                 provider: record.provider,
@@ -1043,7 +1252,13 @@ pub mod pallet {
                 ram: record.ram,
                 storage: record.storage,
             });
-            Ok(())
+            // ADR-046 §2's duty refund: the first (and only) successful
+            // release of this lease is free; every failed or repeated
+            // attempt above returns Err and keeps its fee.
+            Ok(PostDispatchInfo {
+                actual_weight: None,
+                pays_fee: Pays::No,
+            })
         }
 
         /// The deploy-confirmed marker's relayer writer: the trusted relayer
@@ -1066,10 +1281,7 @@ pub mod pallet {
         #[pallet::weight(T::WeightInfo::confirm_deployed())]
         pub fn confirm_deployed(origin: OriginFor<T>, lease_id: u64) -> DispatchResult {
             T::SchedulingModeOrigin::ensure_origin(origin)?;
-            ensure!(
-                ScheduledLeases::<T>::contains_key(lease_id),
-                Error::<T>::UnknownLease
-            );
+            let record = ScheduledLeases::<T>::get(lease_id).ok_or(Error::<T>::UnknownLease)?;
             // Idempotent no-op (the same convention schedule_workload uses
             // for replays): the marker keeps the FIRST confirmation's
             // block; a relayer retrying after a lost response never
@@ -1085,6 +1297,16 @@ pub mod pallet {
             Self::ensure_lease_confirmable(lease_id)?;
             let at = frame_system::Pallet::<T>::block_number();
             DeployConfirmations::<T>::insert(lease_id, at);
+            // ADR-046 §4 (issue #230): a confirmed lease is no longer
+            // unconfirmed -- its consumer's pending slot is freed (the
+            // deposit is NOT released here: ADR-046 §3's release list is
+            // terminal/completed/abandoned, and a confirmed lease's state
+            // outlives the confirmation). This root-gated writer is not
+            // one of ADR-046 §2's duties (the table names
+            // confirm_deployed_by_provider), so it keeps its fee.
+            if let Some(consumer) = Self::consumer_of_record(&record) {
+                Self::remove_pending(&consumer, lease_id);
+            }
             Self::deposit_event(Event::DeployConfirmed { lease_id, at });
             Ok(())
         }
@@ -1134,10 +1356,25 @@ pub mod pallet {
         /// The Agent's write set is bounded by the leases it holds (at most
         /// one marker per lease), so the Agent is not a spam vector; who
         /// pays for these extrinsics is issue #230's decision (ADR-044
-        /// §7), out of scope here.
+        /// §7), settled by ADR-046 §2/§5: the provider (Agent) pays the
+        /// up-front charge like any signer, and this call -- the ADR's
+        /// first duty row -- is refunded on its first success
+        /// (`Pays::No` in the post-dispatch info). A failed attempt
+        /// (NotTheScheduledProvider, UnknownLease, LeaseTerminalOrExpired)
+        /// and a replay of an already-recorded confirmation keep their
+        /// fee: "A duty that fails, or repeats one already recorded,
+        /// keeps its fee" (ADR-046 §2).
+        ///
+        /// ADR-046 §4 (issue #230): the first confirmation also frees
+        /// the lease's consumer pending slot (the lease is no longer
+        /// unconfirmed); the deposit is NOT released here (§3's release
+        /// list is terminal/completed/abandoned).
         #[pallet::call_index(4)]
         #[pallet::weight(T::WeightInfo::confirm_deployed_by_provider())]
-        pub fn confirm_deployed_by_provider(origin: OriginFor<T>, lease_id: u64) -> DispatchResult {
+        pub fn confirm_deployed_by_provider(
+            origin: OriginFor<T>,
+            lease_id: u64,
+        ) -> DispatchResultWithPostInfo {
             let caller = ensure_signed(origin)?;
             let record = ScheduledLeases::<T>::get(lease_id).ok_or(Error::<T>::UnknownLease)?;
             ensure!(
@@ -1147,17 +1384,26 @@ pub mod pallet {
             // Idempotent no-op: a replay of an already-confirmed lease
             // returns Ok with no second event and no state change -- the
             // same convention schedule_workload uses for replays. The
-            // marker keeps the FIRST confirmation's block.
+            // marker keeps the FIRST confirmation's block. ADR-046 §2:
+            // the replay keeps its fee (the default post-dispatch info).
             if DeployConfirmations::<T>::get(lease_id) != BlockNumberFor::<T>::zero() {
-                return Ok(());
+                return Ok(().into());
             }
             // OQ6's gate: same as the root path -- only a live lease is
             // confirmable, and both writers share the one marker.
             Self::ensure_lease_confirmable(lease_id)?;
             let at = frame_system::Pallet::<T>::block_number();
             DeployConfirmations::<T>::insert(lease_id, at);
+            if let Some(consumer) = Self::consumer_of_record(&record) {
+                Self::remove_pending(&consumer, lease_id);
+            }
             Self::deposit_event(Event::DeployConfirmed { lease_id, at });
-            Ok(())
+            // ADR-046 §2's duty refund: the FIRST confirmation of this
+            // lease is free for the provider that recorded it.
+            Ok(PostDispatchInfo {
+                actual_weight: None,
+                pays_fee: Pays::No,
+            })
         }
     }
 
@@ -1267,6 +1513,88 @@ pub mod pallet {
         /// validated transition.
         pub fn clear_delivery_locators(lease_id: u64) {
             DeliveryLocators::<T>::remove(lease_id);
+        }
+
+        /// ADR-046 §3/§4 (issue #230): the scheduling-side end of a
+        /// lease's on-chain life reached through the #252 terminal hook
+        /// -- releases the lease's scheduling deposit and frees its
+        /// consumer's pending slot. The writer is the runtime's
+        /// LeaseTerminalBridge (the ONE terminal insertion point, next
+        /// to `clear_delivery_locators`); abandonment covers the other
+        /// end inside `abandon_unstarted_lease` itself.
+        ///
+        /// Idempotent by construction: a lease with no scheduling record
+        /// (the custodial-bridge path's shape -- never scheduled on
+        /// chain, so no deposit was ever held and no pending slot ever
+        /// taken), a lease whose deposit was already released, or a
+        /// re-fire of the hook are all no-ops. The consumer lookup
+        /// mirrors the abandonment path's: ScheduledLeases ->
+        /// workload_id_hash -> ScheduledWorkloads (the permanent index).
+        pub fn release_scheduling(lease_id: u64) {
+            let Some(record) = ScheduledLeases::<T>::get(lease_id) else {
+                return;
+            };
+            let Some(consumer) = Self::consumer_of_record(&record) else {
+                return;
+            };
+            Self::release_deposit(&consumer, lease_id);
+            Self::remove_pending(&consumer, lease_id);
+        }
+
+        /// The consumer that submitted `record`'s schedule_workload --
+        /// the [`PendingLeases`] key and the deposit hold's account.
+        /// `None` = the permanent forward index has no entry for the
+        /// record's hash: unreachable in production (schedule_workload
+        /// inserts both atomically), and every caller treats it as
+        /// "nothing to release" -- the fail-visible direction (a leaked
+        /// hold stays visible in storage; a guessed account would move
+        /// funds).
+        fn consumer_of_record(record: &SchedulingRecord<T>) -> Option<T::AccountId> {
+            ScheduledWorkloads::<T>::get(record.workload_id_hash).map(|workload| workload.consumer)
+        }
+
+        /// Releases `lease_id`'s scheduling deposit: BestEffort unhold
+        /// of the recorded amount from the consumer, then the map
+        /// removal. BestEffort because the release runs on lifecycle
+        /// paths (terminal hook, abandonment) where failing closed
+        /// would brick the lease's end: the deposit prices state
+        /// (anti-spam), it is not custody. The only operation that can
+        /// consume held funds on an account is a slash
+        /// (`slash_reserved`, untagged -- pallet-balances keeps holds
+        /// and reserves in the same reserved bucket), and the roles it
+        /// targets are fenced from every other role by ADR-036 §5's
+        /// guards; a consumer whose own account was slashed for a role
+        /// it legitimately holds releases whatever remains of its
+        /// deposits. Exact would be the wrong precision here: it would
+        /// trade a bounded, documented funding leak for a lifecycle
+        /// brick.
+        fn release_deposit(consumer: &T::AccountId, lease_id: u64) {
+            if let Some(deposit) = SchedulingDeposits::<T>::get(lease_id) {
+                let _ = T::Currency::release(
+                    &HoldReason::SchedulingDeposit.into(),
+                    consumer,
+                    deposit,
+                    Precision::BestEffort,
+                );
+                SchedulingDeposits::<T>::remove(lease_id);
+            }
+        }
+
+        /// Removes `lease_id` from `consumer`'s unconfirmed set
+        /// (ADR-046 §4). Removal by value from a bounded set: a lease
+        /// that never entered (or already left -- every end removes by
+        /// value) is a no-op, so the three ends (confirmation,
+        /// abandonment, terminalization) cannot double-decrement each
+        /// other. An emptied set removes the key (storage hygiene).
+        fn remove_pending(consumer: &T::AccountId, lease_id: u64) {
+            PendingLeases::<T>::mutate_exists(consumer, |maybe| {
+                if let Some(pending) = maybe {
+                    pending.retain(|id| *id != lease_id);
+                    if pending.is_empty() {
+                        *maybe = None;
+                    }
+                }
+            });
         }
 
         /// The bounded-mirror maintenance entry point (ADR-038 §3: "kept

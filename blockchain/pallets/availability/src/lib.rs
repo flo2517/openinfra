@@ -5,6 +5,7 @@ extern crate alloc;
 pub use pallet::*;
 
 use frame_support::{
+    dispatch::{DispatchResultWithPostInfo, Pays, PostDispatchInfo},
     pallet_prelude::*,
     traits::{EnsureOrigin, Get, OriginTrait},
     weights::Weight,
@@ -121,6 +122,18 @@ pub mod pallet {
         type MaxChallengeLifetime: Get<BlockNumberFor<Self>>;
         #[pallet::constant]
         type MaxProofAge: Get<BlockNumberFor<Self>>;
+        /// ADR-046 §2 (issue #230): the heartbeat refund window -- at
+        /// most one refunded `submit_heartbeat` per this many blocks.
+        /// The ADR names the duty ("at most one refunded heartbeat per
+        /// heartbeat interval") and leaves the interval to the
+        /// implementation ("the pallet has no such window today"); the
+        /// runtime wires 5 blocks, the on-chain expression of the
+        /// system's declared heartbeat cadence (providerjoin's
+        /// `defaultHeartbeatInterval` = 15s at the runtime's ~3s Aura
+        /// cadence). An honest heartbeat is refunded; a spammer beating
+        /// that cadence pays for every beat inside the window.
+        #[pallet::constant]
+        type HeartbeatRefundInterval: Get<BlockNumberFor<Self>>;
         #[pallet::constant]
         type MaxProofSamples: Get<u32>;
         type WeightInfo: WeightInfo;
@@ -131,6 +144,20 @@ pub mod pallet {
 
     #[pallet::storage]
     pub type LastHeartbeat<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, BlockNumberFor<T>, OptionQuery>;
+
+    /// ADR-046 §2 (issue #230): the block of the provider's last
+    /// REFUNDED heartbeat -- the duty-refund window's anchor. Deliberately
+    /// a separate map from [`LastHeartbeat`]: LastHeartbeat is the
+    /// protocol's liveness fact (written by submit_heartbeat AND by
+    /// submit_proof's observed_at), while this one tracks only the refund
+    /// slots -- conflating them would let a proof submission shift a
+    /// provider's refund window, and vice versa. Updated only on a
+    /// refunded heartbeat: a heartbeat that pays (inside the window) does
+    /// not move the anchor, so a spammer cannot extend their own free
+    /// window by paying.
+    #[pallet::storage]
+    pub type LastRefundedHeartbeat<T: Config> =
         StorageMap<_, Blake2_128Concat, T::AccountId, BlockNumberFor<T>, OptionQuery>;
 
     #[pallet::storage]
@@ -234,7 +261,7 @@ pub mod pallet {
     impl<T: Config> Pallet<T> {
         #[pallet::call_index(0)]
         #[pallet::weight(T::WeightInfo::submit_heartbeat())]
-        pub fn submit_heartbeat(origin: OriginFor<T>) -> DispatchResult {
+        pub fn submit_heartbeat(origin: OriginFor<T>) -> DispatchResultWithPostInfo {
             let provider = ensure_signed(origin)?;
             ensure!(
                 T::ProviderInspector::is_registered(&provider),
@@ -242,8 +269,31 @@ pub mod pallet {
             );
             let block = frame_system::Pallet::<T>::block_number();
             LastHeartbeat::<T>::insert(&provider, block);
-            Self::deposit_event(Event::HeartbeatReceived { provider, block });
-            Ok(())
+            Self::deposit_event(Event::HeartbeatReceived {
+                provider: provider.clone(),
+                block,
+            });
+            // ADR-046 §2 (issue #230): submit_heartbeat is a duty -- the
+            // provider's up-front charge is refunded at most once per
+            // HeartbeatRefundInterval (the ADR names the duty and leaves
+            // the window to the implementation; the runtime wires 5
+            // blocks ~ the system's 15s cadence). First heartbeat ever:
+            // refunded. Inside the window since the last REFUNDED one:
+            // keeps its fee (and does not move the anchor -- paying can
+            // never extend a spammer's free window).
+            let refunded = match LastRefundedHeartbeat::<T>::get(&provider) {
+                None => true,
+                Some(last) => block >= last.saturating_add(T::HeartbeatRefundInterval::get()),
+            };
+            if refunded {
+                LastRefundedHeartbeat::<T>::insert(&provider, block);
+                Ok(PostDispatchInfo {
+                    actual_weight: None,
+                    pays_fee: Pays::No,
+                })
+            } else {
+                Ok(().into())
+            }
         }
 
         #[pallet::call_index(1)]
@@ -299,7 +349,7 @@ pub mod pallet {
             origin: OriginFor<T>,
             challenge_id: u64,
             response: [u8; 32],
-        ) -> DispatchResult {
+        ) -> DispatchResultWithPostInfo {
             let provider = ensure_signed(origin)?;
             let challenge = Challenges::<T>::get(&provider, challenge_id)
                 .ok_or(Error::<T>::ChallengeNotFound)?;
@@ -321,7 +371,18 @@ pub mod pallet {
                 provider,
                 challenge_id,
             });
-            Ok(())
+            // ADR-046 §2 (issue #230): submit_response is a duty -- "it
+            // answers an open challenge addressed to it". The challenge
+            // lookup is keyed by the SIGNER's own account, so only the
+            // addressed provider can ever reach this success path; a
+            // failed answer (not found, timed out, wrong response) keeps
+            // its fee, and so does a replay (the challenge is gone --
+            // ChallengeNotFound: "repeats one already recorded, keeps
+            // its fee").
+            Ok(PostDispatchInfo {
+                actual_weight: None,
+                pays_fee: Pays::No,
+            })
         }
 
         /// Commit a validator-verified, provider-signed availability summary.
@@ -340,7 +401,7 @@ pub mod pallet {
             total_samples: u32,
             payload_hash: [u8; 32],
             signature: Vec<u8>,
-        ) -> DispatchResult {
+        ) -> DispatchResultWithPostInfo {
             T::ProofOrigin::ensure_origin(origin)?;
             ensure!(
                 T::ProviderInspector::is_registered(&provider),
@@ -391,7 +452,23 @@ pub mod pallet {
                 successful_samples,
                 total_samples,
             });
-            Ok(())
+            // ADR-046 §2 (issue #230): submit_proof is a duty -- "the
+            // submission is accepted". Every refusal above (unregistered
+            // provider, replayed sequence, invalid samples, too-old
+            // proof, bad signature) returns Err and keeps its fee; a
+            // replay of an already-accepted sequence keeps its fee for
+            // the same reason ("repeats one already recorded, keeps its
+            // fee"). The ADR row's "for a round it is assigned to"
+            // phrasing has no round concept in THIS pallet (rounds live
+            // in pallet-network-validator, whose calls ADR-046 §2 does
+            // not name); the pallet's own acceptance conditions -- the
+            // sequence, the samples, the age, the signature -- are the
+            // acceptance this duty row can mean here, and they are all
+            // checked before this point.
+            Ok(PostDispatchInfo {
+                actual_weight: None,
+                pays_fee: Pays::No,
+            })
         }
     }
 }

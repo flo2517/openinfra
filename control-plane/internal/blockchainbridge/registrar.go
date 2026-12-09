@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/bits"
 	"os"
 	"sync"
 	"time"
@@ -18,17 +19,25 @@ import (
 )
 
 const (
-	// supportedSpecVersion is 14, not 13, and supportedTransactionVersion
-	// is 7, not 6: issue #271 (escrow legacy quarantine replacing the
-	// panic-gate) moves pre-#248 escrow records into a quarantine map and
-	// adds one DisputeOrigin-gated release extrinsic -- renumbered per
-	// its own coordination clause ("whichever PR merges second renumbers
-	// to main+1") after #296 (#229 slice 2) took 13/6 -- full rationale in
-	// the "spec_version 13 -> 14" paragraph below. Before that: issue
-	// #229 slice 2 (ADR-045 §4, the bounded mailbox delivery argument)
-	// re-encoded schedule_workload (a new `delivery` argument) and added
-	// the DeliveryLocators storage + the #252 hook's third effect,
-	// renumbered at integration after #291 (#229 slice 1) took 12/5 --
+	// supportedSpecVersion is 15, not 14, and supportedTransactionVersion
+	// is 8, not 7: issue #230 (ADR-046 -- transaction fees and anti-spam)
+	// wired pallet-transaction-payment (ChargeTransactionPayment replaces
+	// ADR-032's ChargeTip at the same tuple position; fees and tips are
+	// burned), made the era MORTAL-only (CheckMortalEra refuses Immortal
+	// -- the #277 review note's replay bound), added ADR-046 §3's deposits
+	// + §4's pending bound, and the §2 duty refunds -- renumbered at
+	// integration per the owner's 2026-12-09 directive: #295 (#271, the
+	// escrow legacy quarantine) took 14/7 first, so this PR takes
+	// main+1 = 15/8 -- full rationale in the "spec_version 14 -> 15"
+	// paragraph below. Before that: issue #271 (escrow legacy quarantine
+	// replacing the panic-gate) moves pre-#248 escrow records into a
+	// quarantine map and adds one DisputeOrigin-gated release extrinsic --
+	// full rationale in the "spec_version 13 -> 14" paragraph below.
+	// Before that: issue #229 slice 2 (ADR-045 §4, the bounded mailbox
+	// delivery argument) re-encoded schedule_workload (a new `delivery`
+	// argument) and added the DeliveryLocators storage + the #252 hook's
+	// third effect, renumbered at integration after #291 (#229 slice 1)
+	// took 12/5 --
 	// full rationale in the "spec_version 12 -> 13" paragraph below.
 	// Before that: issue #229 slice 1 (ADR-045, tenant on-chain identity +
 	// workload-spec delivery) added two extrinsics and re-encoded one,
@@ -57,11 +66,10 @@ const (
 	// below. Before that: issue #234 (PR #248, option A) changed
 	// pallet-escrow's metering call encoding, EscrowRecord's storage
 	// layout, and its signature-verification logic ("spec_version 5 -> 6"
-	// paragraph). Before that: ADR-032
-	// appended ChargeTip as the tenth element of TxExtension
-	// (blockchain/runtime/src/lib.rs), which changes every
-	// extrinsic's SCALE-decoded `extra` shape -- exactly what
-	// transaction_version exists to signal, independent of any pallet
+	// paragraph). Before that: ADR-032 appended ChargeTip as the tenth
+	// element of TxExtension (blockchain/runtime/src/lib.rs), which
+	// changes every extrinsic's SCALE-decoded `extra` shape -- exactly
+	// what transaction_version exists to signal, independent of any pallet
 	// dispatch logic changing; spec_version is bumped alongside it,
 	// matching this repo's established practice (#37's spec_version-only
 	// bump for the manual-sealing -> Aura/GRANDPA move).
@@ -294,8 +302,45 @@ const (
 	// 2026-12-09), and this PR's own body carried the coordination
 	// clause -- "whichever PR merges second renumbers to main+1 and
 	// re-syncs the four constants".
-	supportedSpecVersion        = 14
-	supportedTransactionVersion = 7
+	//
+	// spec_version 14 -> 15, transaction_version 7 -> 8 (issue #230,
+	// ADR-046 -- transaction fees and anti-spam, ADR-043 §5's Stage 1
+	// gate for ADR-044 §7 / ADR-045 §7): renumbered at integration per
+	// the owner's 2026-12-09 directive -- #295 (the escrow legacy
+	// quarantine) landed the 13/6 -> 14/7 bump first, so this PR takes
+	// main+1 = 15/8 (the convention #291's renumber note established).
+	// FOUR changes ride together (#255's rule: a spec_version bump on
+	// EVERY runtime code change). (a) pallet-transaction-payment is
+	// WIRED: ChargeTransactionPayment replaces ADR-032's ChargeTip at the
+	// same TxExtension position, and fees + tips are BURNED
+	// (FungibleAdapter<Balances, ()> -- the imbalance is dropped; ADR-046
+	// §1: "They go to no account"). transaction_version moves with it:
+	// the tip's WIRE format is kept (one trailing Compact<Balance>,
+	// Balance = u64 -- the same bytes), but the extension's IDENTITY
+	// changes (it now charges), which is exactly what transaction_version
+	// signals. (b) The era becomes MORTAL-only: CheckMortalEra refuses
+	// Immortal (the #277 review note's replay bound -- once fees can reap
+	// an account, an immortal extrinsic's replay window after a nonce
+	// reset is no longer free); signCall now anchors a 64-block mortal
+	// era at the verified finalized head and binds the signature payload
+	// to that head's hash (the CheckMortality implicit) instead of the
+	// genesis an Immortal era contributed -- the Agent's codec mirrors
+	// both (cross-language vectors regenerated, pinned on BOTH sides).
+	// (c) ADR-046 §3's deposits + §4's bound: schedule_workload holds
+	// SchedulingDeposit under its own HoldReason (released at
+	// terminalization/completion/abandonment), PendingLeases caps each
+	// consumer at 16 unconfirmed leases, set_encryption_key holds
+	// EncryptionKeyDeposit. (d) The §2 duty refunds (Pays::No on first
+	// success): confirm_deployed_by_provider, abandon_unstarted_lease,
+	// submit_heartbeat (windowed), submit_response, submit_proof,
+	// submit_score. runtimeExtrinsicVersion stays 4 -- the extrinsic
+	// ENVELOPE format (the TxExtension layout's version) did not change;
+	// the era is a per-extrinsic VALUE the signer chooses. The
+	// agent-chain build constants (EXPECTED_SPEC_VERSION /
+	// EXPECTED_TRANSACTION_VERSION) are synced to 15/8 in this same PR;
+	// the networkvalidator fake chain's values move with them.
+	supportedSpecVersion        = 15
+	supportedTransactionVersion = 8
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0
@@ -344,16 +389,16 @@ const (
 	// maxTipBumpAttempts and maxTip bound ADR-032 Sec4's tip-bump retry
 	// policy inside submitSigned: on a confirmed 1014 ("Priority is too
 	// low") rejection, retry the same logical call with a strictly
-	// increasing ChargeTip tip -- 1, 2, 4, doubling each attempt, matching
-	// this codebase's existing exponential-backoff style
+	// increasing tip -- 1, 2, 4, doubling each attempt, matching this
+	// codebase's existing exponential-backoff style
 	// (providerjoin.Reconciler, orchestrator.Worker) -- for up to
 	// maxTipBumpAttempts resubmissions before giving up and returning the
-	// error to the caller. maxTip is NOT a spend/exposure cap the way
-	// ADR-030's MaxFeeBasisPoints is: ChargeTip never withdraws, reserves,
-	// or burns any account's balance (verified by the runtime's own
-	// charge_tip_never_touches_any_balance test), so there is nothing to
-	// bound the exposure of -- maxTip exists only to keep retry state small
-	// and predictable. Exhausting maxTipBumpAttempts without success is not
+	// error to the caller. Since ADR-046/#230 the tip is no longer free:
+	// ChargeTransactionPayment charges AND burns it with the fee (the
+	// runtime's duty refunds give successful duty calls theirs back), so
+	// maxTip is now a real -- if small -- exposure bound on a stuck-entry
+	// retry: 100 units ~ 10% of MinProviderStake, kept at ADR-032's value.
+	// Exhausting maxTipBumpAttempts without success is not
 	// a replacement for #157's MaxBackoff safety net: submitSigned simply
 	// returns the last error, letting the caller's own bounded-retry loop
 	// (providerjoin.Reconciler's backoff, orchestrator.Worker's
@@ -630,17 +675,30 @@ func (r *Registrar) finalizedLease(ctx context.Context, leaseID uint64) (Finaliz
 // bounded tip-bump policy: a confirmed 1014 ("Priority is too low", not
 // 1012's "Temporarily banned" -- see IsPriorityTooLow's doc comment for why
 // these two pool rejections need genuinely different responses) retries
-// the exact same logical call with a strictly increasing ChargeTip tip, up
-// to maxTipBumpAttempts times, capped at maxTip. Every top-level call
+// the exact same logical call with a strictly increasing tip, up to
+// maxTipBumpAttempts times, capped at maxTip. Every top-level call
 // starts this local tip state fresh at 0/no-tip; nothing here is shared
 // across calls beyond the mutex every caller already takes. Any other
 // error -- including 1012 -- returns immediately on the first attempt, so
 // the caller's own bounded-retry loop (and #157's existing
 // IsTemporarilyBanned -> MaxBackoff jump) is reached unchanged.
+//
+// ADR-046/#230: the mortal era is anchored ONCE per submitSigned, at the
+// chain's finalized head (the same head the caller read the nonce from).
+// The tip-bump retries reuse the anchor -- they happen within the same
+// call, far inside the 64-block window; a caller-level retry is a fresh
+// submitSigned and re-anchors. An extrinsic that outlives its window
+// (the node was down for minutes) is refused by the runtime as a bad
+// proof; the caller's own bounded-retry loop resubmits with a fresh
+// anchor, which is exactly the mortal era's designed behavior.
 func (r *Registrar) submitSigned(ctx context.Context, call []byte, nonce uint64, version RuntimeVersion, genesis [32]byte) ([32]byte, error) {
+	anchor, err := r.finalizedEraAnchor(ctx)
+	if err != nil {
+		return [32]byte{}, err
+	}
 	tip := uint64(0)
 	for attempt := 0; ; attempt++ {
-		extrinsic, hash, err := r.signCall(call, nonce, tip, version, genesis)
+		extrinsic, hash, err := r.signCall(call, nonce, tip, version, genesis, anchor)
 		if err != nil {
 			return [32]byte{}, err
 		}
@@ -831,22 +889,111 @@ func statusCall(provider [32]byte, status byte) []byte {
 	return append(call, status)
 }
 
+// mortalEraPeriod is the mortal era's validity window, in blocks: the
+// #277 review note's example ("for example 64 blocks"), carried by
+// #230/ADR-046. An era anchored at block H is valid for inclusion at
+// blocks [H, H+64) and dead afterwards -- the bounded replay window the
+// note exists for: once fees can reap an account (free balance below
+// the existential deposit) and a recreated account's nonce reset, an
+// old extrinsic's replay window has expired long before. The runtime
+// REFUSES Immortal eras outright (CheckMortalEra in the runtime's
+// TxExtension), so every extrinsic this bridge signs must carry one.
+const mortalEraPeriod = 64
+
+// eraAnchor is the block an extrinsic's mortal era is anchored at: the
+// VERIFIED FINALIZED HEAD at signing time (the #277 note's "anchored at
+// the verified finalized head"). Both halves matter: the number sets the
+// era's phase (the validity window's start), the hash is what the
+// signature payload binds (the runtime's CheckMortality implicit is the
+// hash of the era's birth block -- for an era anchored at H and a
+// validation block in [H, H+64), the birth block IS H, so the client
+// signs block_hash(H)).
+type eraAnchor struct {
+	number uint64
+	hash   [32]byte
+}
+
+// finalizedEraAnchor reads the chain's finalized head -- hash AND number
+// -- as the era anchor. The same head the nonce is read from
+// (finalizedAccountNonce), so the era window and the nonce describe the
+// same finalized state.
+func (r *Registrar) finalizedEraAnchor(ctx context.Context) (eraAnchor, error) {
+	head, err := r.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return eraAnchor{}, err
+	}
+	header, err := r.rpc.HeaderAt(ctx, head)
+	if err != nil {
+		return eraAnchor{}, err
+	}
+	number, err := header.BlockNumber()
+	if err != nil {
+		return eraAnchor{}, err
+	}
+	hash, err := fixedHash(head)
+	if err != nil {
+		return eraAnchor{}, err
+	}
+	return eraAnchor{number: number, hash: hash}, nil
+}
+
+// encodeMortalEra SCALE-encodes Era::Mortal(mortalEraPeriod,
+// anchor.number) byte-for-byte as sp-runtime does (sp-runtime-48's
+// src/generic/era.rs -- Era::mortal + Encode): period 64 is a power of
+// two in [4, 65536], so Era::mortal's clamp is the identity; the
+// quantize factor is max(period>>12, 1) = 1; the phase is
+// anchor.number % 64; and the encoding is a little-endian u16
+//
+//	(period.trailing_zeros() - 1).clamp(1, 15) | (phase << 4)
+//
+// The runtime's decode (Era::decode) inverts exactly this, so the two
+// stacks can never drift silently -- the cross-language golden vectors
+// (agent-chain's codec.rs GO_* constants, regenerated from this very
+// function) pin the bytes on both sides.
+func encodeMortalEra(anchor uint64) []byte {
+	phase := anchor % mortalEraPeriod
+	// (period.trailing_zeros() - 1).clamp(1, 15): for period 64 that is
+	// 6 - 1 = 5, computed rather than hardcoded so a period change moves
+	// it the same way the SDK's does.
+	low := uint16(bits.TrailingZeros64(mortalEraPeriod) - 1)
+	if low < 1 {
+		low = 1
+	}
+	if low > 15 {
+		low = 15
+	}
+	encoded := low | uint16(phase)<<4
+	out := make([]byte, 2)
+	binary.LittleEndian.PutUint16(out, encoded)
+	return out
+}
+
 // signCall SCALE-encodes and signs call for nonce, appending tip as
-// ChargeTip's Compact<u64> -- the tenth and last TxExtension element
-// (ADR-032 Sec2/Sec3), so extra is Era(1 byte, hardcoded Immortal) ++
-// Compact(nonce) ++ Compact(tip), a strict extension of the pre-ADR-032
-// wire format: every existing caller passing tip 0 produces the exact same
-// `extra` prefix as before, with one new trailing compact-encoded zero
-// byte.
-func (r *Registrar) signCall(call []byte, nonce uint64, tip uint64, version RuntimeVersion, genesis [32]byte) ([]byte, [32]byte, error) {
-	extra := append([]byte{0}, compactUint(nonce)...)
+// ChargeTransactionPayment's Compact<Balance> -- the tenth and last
+// TxExtension element (ADR-046 §1, replacing ADR-032 Sec2/Sec3's
+// ChargeTip at the same position; Balance = u64, so the tip's bytes are
+// the ones ChargeTip encoded). Since #230/ADR-046 the era is MORTAL:
+// extra is Era(2 bytes, Mortal period 64 anchored at the finalized head)
+// ++ Compact(nonce) ++ Compact(tip), and the signing payload binds the
+// anchor block's hash (the runtime's CheckMortality implicit) instead of
+// the genesis hash an Immortal era contributed. The runtime refuses
+// Immortal eras (CheckMortalEra), so this is the only shape the bridge
+// produces.
+func (r *Registrar) signCall(call []byte, nonce uint64, tip uint64, version RuntimeVersion, genesis [32]byte, anchor eraAnchor) ([]byte, [32]byte, error) {
+	extra := encodeMortalEra(anchor.number)
+	extra = append(extra, compactUint(nonce)...)
 	extra = append(extra, compactUint(tip)...)
 	payload := append(append([]byte{}, call...), extra...)
 	implicit := make([]byte, 8, 8+64)
 	binary.LittleEndian.PutUint32(implicit[0:4], version.SpecVersion)
 	binary.LittleEndian.PutUint32(implicit[4:8], version.TransactionVersion)
 	implicit = append(implicit, genesis[:]...)
-	implicit = append(implicit, genesis[:]...)
+	// The CheckMortality implicit: the hash of the era's birth block. An
+	// era anchored at `anchor` has birth == anchor for every validation
+	// block in [anchor, anchor+64), so the client signs the anchor's own
+	// hash -- an Immortal era's birth block was 0 (the genesis), which is
+	// why the pre-#230 payload ended in genesis twice.
+	implicit = append(implicit, anchor.hash[:]...)
 	payload = append(payload, implicit...)
 	if len(payload) > 256 {
 		digest := blake2b.Sum256(payload)

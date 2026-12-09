@@ -329,6 +329,7 @@ pub enum RescanError {
 
 /// Signs and submits ONE provider-signed extrinsic (ADR-044 §1.2/§7, design
 /// §4.2): nonce from the source, genesis + runtime-version binding, the
+/// mortal era anchored at the verified finalized head (ADR-046/#230), the
 /// Agent's own identity key, through the source's OWN channel. Shared by the
 /// confirmation worker below and Phase B's failure-report submitter
 /// ([`crate::abandon`]) -- both are provider-signed writes to
@@ -343,11 +344,21 @@ pub(crate) async fn sign_and_submit(
     let nonce = verifier.account_nonce(account).await?;
     let genesis = verifier.signing_genesis_hash().await?;
     let version = verifier.runtime_version().await?;
-    // Immortal era ++ compact(nonce) ++ compact(tip = 0): the runtime is
-    // feeless until #230 (ADR-044 §7); ADR-046's duty refund makes the
-    // first confirmation free once implemented, so the tip path stays a
-    // no-op placeholder (design §4.2).
-    let extra = extrinsic_extra(nonce, 0);
+    // ADR-046/#230 (the #277 review note): the mortal era, anchored at
+    // the VERIFIED FINALIZED HEAD -- the same head the nonce was read
+    // from, so the era window and the nonce describe the same finalized
+    // state. The era is valid for inclusion at [H, H+64) and dead
+    // afterwards; the runtime refuses Immortal eras outright
+    // (CheckMortalEra), which is what closes the note's replay threat
+    // (a reaped-then-recreated account's nonce reset can no longer
+    // replay an old extrinsic: its window expired).
+    let head = verifier.finalized_head().await?;
+    // Mortal era (2 bytes, anchored at the head's number) ++
+    // compact(nonce) ++ compact(tip = 0): the tip path stays a no-op
+    // placeholder (design §4.2) -- ADR-046's duty refund makes the
+    // first confirmation free for the provider that records it, and a
+    // tip would only be burned priority.
+    let extra = extrinsic_extra(nonce, 0, head.number);
     let payload = extrinsic_signing_payload(
         call,
         &extra,
@@ -356,11 +367,17 @@ pub(crate) async fn sign_and_submit(
             transaction_version: version.transaction_version,
         },
         &genesis,
+        // The CheckMortality implicit: the hash of the era's birth
+        // block. Anchored at H, the birth block IS H for every
+        // validation block in the window -- so the payload binds the
+        // finalized head's own hash.
+        &head.hash,
     );
     // Signed with the Agent's OWN identity key (ADR-044 §1.2): the same
     // Ed25519 key the bridge registered the provider under. The payload
-    // is bound to genesis + runtime versions, so it can never collide
-    // with the Agent's openinfra-domain-signed messages (ADR-044 §7).
+    // is bound to genesis + runtime versions + the era anchor, so it can
+    // never collide with the Agent's openinfra-domain-signed messages
+    // (ADR-044 §7).
     let signature = identity.sign(&payload).await.map_err(|error| {
         ChainError::Source(format!(
             "identity signing failed for the extrinsic: {error}"
@@ -803,13 +820,13 @@ mod tests {
         let extrinsic = chain.submissions.lock().unwrap()[0].clone();
 
         // Parse the envelope (codec.rs's build_signed_extrinsic layout):
-        // compact(length) ++ [0x84, era 0x00, account(32), 0x00 (Ed25519),
-        // signature(64), extra, call].
+        // compact(length) ++ [0x84, MultiAddress::Id 0x00, account(32),
+        // 0x00 (Ed25519), signature(64), extra, call].
         let (body_len, consumed) = codec::compact_decode(&extrinsic).expect("length prefix");
         assert_eq!(consumed + body_len as usize, extrinsic.len());
         let body = &extrinsic[consumed..];
         assert_eq!(body[0], 0x80 | codec::RUNTIME_EXTRINSIC_VERSION);
-        assert_eq!(body[1], 0x00, "Immortal era");
+        assert_eq!(body[1], 0x00, "MultiAddress::Id variant");
         assert_eq!(
             &body[2..34],
             &account[..],
@@ -819,14 +836,21 @@ mod tests {
         let signature: [u8; 64] = body[35..99].try_into().expect("64-byte signature");
         let call = &body[body.len() - 10..];
         assert_eq!(call, &confirm_deployed_call(7));
-        // extra = Immortal era ++ compact(nonce = 0, the mock's first) ++
-        // compact(tip = 0).
+        // extra = MORTAL era (2 bytes, anchored at the mock's finalized
+        // head number 100 -- ADR-046/#230) ++ compact(nonce = 0, the
+        // mock's first) ++ compact(tip = 0).
         let extra = &body[99..body.len() - 10];
-        assert_eq!(extra, &codec::extrinsic_extra(0, 0));
+        assert_eq!(extra, &codec::extrinsic_extra(0, 0, 100));
+        assert_eq!(
+            &extra[..2],
+            &codec::encode_mortal_era(100),
+            "the era is mortal, anchored at the finalized head"
+        );
 
         // The signature verifies against the Agent's public key over the
-        // canonical signing payload (genesis-bound, runtime-version-bound):
-        // the same construction the Go bridge's signCall produces.
+        // canonical signing payload (genesis-bound, runtime-version-bound,
+        // era-anchor-bound): the same construction the Go bridge's
+        // signCall produces.
         let payload = codec::extrinsic_signing_payload(
             call,
             extra,
@@ -835,6 +859,7 @@ mod tests {
                 transaction_version: 7,
             },
             &[0xaa; 32],
+            &[7u8; 32],
         );
         use ed25519_dalek::{Signature, Verifier, VerifyingKey};
         let verifying = VerifyingKey::from_bytes(&account).expect("account public key");
@@ -1094,12 +1119,17 @@ mod tests {
                 } else if request.contains("system_accountNextIndex") {
                     r#"{"jsonrpc":"2.0","id":2,"result":3}"#.to_string()
                 } else if request.contains("state_getRuntimeVersion") {
-                    // The fake node models an ACCEPTED chain: spec 14 /
-                    // transaction 7, the pair this Agent build's constants
-                    // name (#271 renumbered it at integration after #296
-                    // landed; #229 slice 2's 13/6 was the previous pair).
-                    // A node reporting anything else is what the readiness
-                    // gate refuses.
+                    // The fake node models the chain this test's payloads
+                    // are bound to: sign_and_submit binds the signing
+                    // payload to the CHAIN-REPORTED version, and the test
+                    // recomputes the payload with the same pair below --
+                    // a self-consistent pair that does not move with the
+                    // build constants (#297's documented practice; the
+                    // constants' own drift guard is
+                    // expected_spec_version_matches_the_runtime_source,
+                    // and the readiness gate that exact-matches them lives
+                    // in agent-api's deploy-readiness check, which this
+                    // test bypasses).
                     r#"{"jsonrpc":"2.0","id":3,"result":{"specVersion":14,"transactionVersion":7}}"#
                         .to_string()
                 } else if request.contains("state_getStorage") {
@@ -1174,7 +1204,8 @@ mod tests {
 
         // The submitted extrinsic: the Agent's account, call_index 4, the
         // node's nonce (3), signed by the Agent's key over the genesis-bound
-        // payload.
+        // payload with the mortal era anchored at the node's finalized head
+        // (number 0x64 = 100, hash 0xcc..cc -- ADR-046/#230).
         let (body_len, consumed) = codec::compact_decode(&extrinsic).expect("length prefix");
         assert_eq!(consumed + body_len as usize, extrinsic.len());
         let body = &extrinsic[consumed..];
@@ -1183,7 +1214,11 @@ mod tests {
         let call = &body[body.len() - 10..];
         assert_eq!(call, &confirm_deployed_call(7));
         let extra = &body[99..body.len() - 10];
-        assert_eq!(extra, &codec::extrinsic_extra(3, 0), "the node's nonce");
+        assert_eq!(
+            extra,
+            &codec::extrinsic_extra(3, 0, 100),
+            "the node's nonce, mortal era anchored at its finalized head (100)"
+        );
         let payload = codec::extrinsic_signing_payload(
             call,
             extra,
@@ -1192,6 +1227,7 @@ mod tests {
                 transaction_version: 7,
             },
             &genesis,
+            &[0xccu8; 32],
         );
         use ed25519_dalek::{Signature, Verifier, VerifyingKey};
         VerifyingKey::from_bytes(&account)

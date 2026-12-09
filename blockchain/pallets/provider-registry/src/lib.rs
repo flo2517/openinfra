@@ -14,8 +14,7 @@
 //!
 //! **Reserve-balance contamination guard, third edge.** This pallet, like
 //! `pallet-network-validator` and `pallet-escrow`, reserves against the
-//! same untagged, per-account `pallet_balances` reserved balance (this
-//! codebase predates `fungible::MutateHold`/`HoldReason`). Bonding is a
+//! same untagged, per-account `pallet_balances` reserved balance. Bonding is a
 //! third role reserving into that pool. [`Pallet::bond_stake`] refuses a
 //! caller that currently has funds locked in an open `pallet-escrow` escrow
 //! as `payer` ([`EscrowPayerInspector`]) or that is a registered Network
@@ -26,6 +25,13 @@
 //! consume, closing the third edge of the same contamination class: an
 //! `AccountId` may hold at most one of {Network Validator, escrow payer,
 //! bonded provider} at a time.
+//!
+//! ADR-046 §3 (issue #230) adds the runtime's first tagged hold to this
+//! pallet: `set_encryption_key`'s deposit, under its own `HoldReason`
+//! (never a plain `reserve`). The guards above read the bookkeeping maps
+//! (`ProviderBonds` / `PayerOpenEscrowCount` / `Validators`), not the
+//! reserved balance, so held deposits do not interfere with them -- the
+//! interaction ADR-046 §3 asked the implementation to confirm.
 //!
 //! **Slash-then-exit race.** [`Pallet::request_unbond`] and
 //! [`Pallet::withdraw_unbonded`] both refuse to proceed while
@@ -182,10 +188,44 @@ impl WeightInfo for () {
 #[frame_support::pallet]
 pub mod pallet {
     use super::*;
-    use frame_support::pallet_prelude::*;
+    use frame_support::{
+        pallet_prelude::*,
+        traits::tokens::fungible::{InspectHold, MutateHold},
+    };
 
     pub type BalanceOf<T> =
         <<T as Config>::Currency as Currency<<T as frame_system::Config>::AccountId>>::Balance;
+
+    /// The balance type the deposit hold moves -- the [`MutateHold`]
+    /// side's associated `Balance` (via the plain `fungible::Inspect`
+    /// supertrait). For the runtime's wiring (pallet-balances) this is
+    /// the SAME concrete type as [`BalanceOf`]'s; the two
+    /// associated-type paths differ only at the generic level, and the
+    /// deposit constant is denominated in the hold side's.
+    pub type HoldBalanceOf<T> =
+        <<T as Config>::Currency as frame_support::traits::fungible::Inspect<
+            <T as frame_system::Config>::AccountId,
+        >>::Balance;
+
+    /// A reason for the pallet placing a hold on funds (ADR-046 §3, issue
+    /// #230). `construct_runtime!` folds this into the runtime's
+    /// `RuntimeHoldReason`, so the encryption-key deposit is tagged
+    /// distinctly from bonds and escrow reservations -- ADR-046 §3's "a
+    /// dedicated hold reason, never `Currency::reserve`".
+    #[pallet::composite_enum]
+    pub enum HoldReason {
+        /// The [`EncryptionKeyDeposit`](Config::EncryptionKeyDeposit):
+        /// held from the provider at its first `set_encryption_key`, for
+        /// the `EncryptionKeys` state's whole life. ADR-046 §3: "released
+        /// when the key is removed" -- and no removal path exists today
+        /// (issue #230's own survey: the key is "overwritten on rotation,
+        /// never removed"), so the deposit persists with the state it
+        /// prices; a future removal path releases it there. Rotation does
+        /// NOT re-hold (the hold is per-(reason, account); re-holding a
+        /// fixed amount would double it).
+        #[codec(index = 0)]
+        EncryptionKeyDeposit,
+    }
 
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
@@ -201,7 +241,29 @@ pub mod pallet {
         /// Bonds a provider's stake (ADR-036 §1). Reuses the same
         /// `pallet_balances` instance already backing Network Validator
         /// stake and escrow `payer` reservations -- no new asset pallet.
-        type Currency: ReservableCurrency<Self::AccountId>;
+        /// ADR-046 §3 (issue #230) adds the [`MutateHold`] half: the
+        /// encryption-key deposit is a tagged hold, never a plain
+        /// `reserve` (the ADR's words: a plain reserve would be
+        /// indistinguishable from bonds and escrow). The ADR-036 §5 role
+        /// guards read the bookkeeping maps (ProviderBonds /
+        /// PayerOpenEscrowCount / Validators), not the reserved balance,
+        /// so they ignore held deposits -- verified for this runtime's
+        /// wiring.
+        type Currency: ReservableCurrency<Self::AccountId>
+            + MutateHold<Self::AccountId, Reason = Self::RuntimeHoldReason>;
+        /// The overarching hold reason (the runtime's derived
+        /// `RuntimeHoldReason`): the pallet's [`HoldReason`] folds into it
+        /// through the `construct_runtime!`-generated `From` impl.
+        type RuntimeHoldReason: From<HoldReason>;
+        /// ADR-046 §3 (issue #230): the deposit `set_encryption_key`
+        /// holds from the provider for its `EncryptionKeys` state. "A
+        /// small deposit" (the ADR's words): 10 = 1% of MinProviderStake,
+        /// the same per-state floor pallet-scheduling's fixed deposit
+        /// part uses. The key's size is fixed by type (1216 bytes), so a
+        /// flat deposit prices it; ADR-046 §6: set at implementation,
+        /// documented next to the runtime's economic constants.
+        #[pallet::constant]
+        type EncryptionKeyDeposit: Get<HoldBalanceOf<Self>>;
         /// Backs [`Pallet::bond_stake`]'s reserve-contamination guard; the
         /// runtime wires this to `pallet-escrow::PayerOpenEscrowCount`.
         type EscrowInspector: EscrowPayerInspector<Self::AccountId>;
@@ -396,6 +458,13 @@ pub mod pallet {
         /// valid X-Wing public key, rejected exactly as
         /// `register_provider` rejects the all-zero identity key.
         InvalidEncryptionKey,
+        /// ADR-046 §3 (issue #230): the caller's free balance cannot
+        /// cover the [`EncryptionKeyDeposit`](Config::EncryptionKeyDeposit)
+        /// hold. The hold is Exact: an under-funded provider's first
+        /// `set_encryption_key` is refused -- the deposit is the
+        /// anti-spam price of the `EncryptionKeys` state, and fees alone
+        /// (charged per call, not per state) would not bound it.
+        InsufficientKeyDepositFunds,
     }
 
     #[pallet::call]
@@ -624,6 +693,19 @@ pub mod pallet {
         /// `Box<T>` encodes as `T` -- so the encoders that will submit
         /// this call (the provider's own client, slice 2's tooling) see
         /// no difference.
+        ///
+        /// ADR-046 §3 (issue #230): the first call holds
+        /// [`Config::EncryptionKeyDeposit`] from the provider under
+        /// [`HoldReason::EncryptionKeyDeposit`] -- the deposit list's
+        /// second entry (issue #230's own survey named this exact map:
+        /// 1216 bytes per provider, "overwritten on rotation, never
+        /// removed"). The hold is Exact (an under-funded provider is
+        /// refused -- `InsufficientKeyDepositFunds`) and idempotent on
+        /// rotation: the hold is per-(reason, account), so a re-set
+        /// checks `balance_on_hold` first and never doubles it. The ADR
+        /// releases it "when the key is removed" -- no removal path
+        /// exists today, so the deposit persists with the state it
+        /// prices; a future removal path releases it there.
         #[pallet::call_index(6)]
         #[pallet::weight(T::WeightInfo::set_encryption_key())]
         pub fn set_encryption_key(
@@ -639,6 +721,20 @@ pub mod pallet {
                 *encryption_key != [0u8; ENCRYPTION_KEY_LEN],
                 Error::<T>::InvalidEncryptionKey
             );
+            // ADR-046 §3 (issue #230): the deposit hold. Idempotent on
+            // rotation -- the hold is per-(reason, account), so re-holding
+            // the fixed amount would double it; the balance check skips
+            // the hold when one is already in place.
+            if T::Currency::balance_on_hold(&HoldReason::EncryptionKeyDeposit.into(), &who)
+                .is_zero()
+            {
+                T::Currency::hold(
+                    &HoldReason::EncryptionKeyDeposit.into(),
+                    &who,
+                    T::EncryptionKeyDeposit::get(),
+                )
+                .map_err(|_| Error::<T>::InsufficientKeyDepositFunds)?;
+            }
             // Insert, not try_mutate: overwriting IS the rotation
             // (ADR-045 §6), and the non-zero guard above is the only
             // write gate.

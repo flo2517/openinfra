@@ -18,6 +18,7 @@ type Block = frame_system::mocking::MockBlock<Test>;
 frame_support::construct_runtime!(
     pub enum Test {
         System: frame_system,
+        Balances: pallet_balances,
         Scheduling: pallet_scheduling,
     }
 );
@@ -25,6 +26,59 @@ frame_support::construct_runtime!(
 #[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
 impl frame_system::Config for Test {
     type Block = Block;
+    type AccountData = pallet_balances::AccountData<u64>;
+}
+
+#[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
+impl pallet_balances::Config for Test {
+    type ExistentialDeposit = frame_support::traits::ConstU64<1>;
+    type AccountStore = System;
+    // ADR-046 §3 (issue #230): the deposit's tagged holds -- the mock's
+    // RuntimeHoldReason is the one construct_runtime generates from the
+    // pallets' HoldReason parts (Scheduling's SchedulingDeposit).
+    type RuntimeHoldReason = RuntimeHoldReason;
+}
+
+impl pallet_scheduling::Config for Test {
+    type Eligibility = FakeEligibility;
+    type EncryptionKey = FakeEncryptionKey;
+    type CandidateSource = FakeCandidate;
+    type CapacityLedger = FakeLedger;
+    type Reputation = FakeReputation;
+    type LeaseCreator = FakeLease;
+    type SchedulingModeOrigin = frame_system::EnsureRoot<u64>;
+    type MaxSchedulableProviders = ConstU32<4>;
+    type MaxZoneLen = ConstU32<64>;
+    type DeploymentTimeout = frame_support::traits::ConstU64<10>;
+    // ADR-046 §3/§4 (issue #230): the deposit's currency + holds and the
+    // per-consumer pending bound. The mock's deposit parameters mirror
+    // the runtime's wiring (10 fixed + 1 per 100 bytes, ceiling) so the
+    // pallet-level tests exercise the real arithmetic.
+    type Currency = Balances;
+    type RuntimeHoldReason = RuntimeHoldReason;
+    type SchedulingDeposit = frame_support::traits::ConstU64<10>;
+    type SchedulingDepositPerHundredBytes = frame_support::traits::ConstU64<1>;
+    type MaxPendingPerConsumer = ConstU32<16>;
+    type WeightInfo = ();
+}
+
+fn new_test_ext() -> sp_io::TestExternalities {
+    let mut storage = frame_system::GenesisConfig::<Test>::default()
+        .build_storage()
+        .unwrap();
+    // ADR-046 §3 (issue #230): the deposit hold is Exact -- every test
+    // account that signs a schedule_workload needs free balance for it.
+    // The suite's accounts are small u64 ids (1, 7, 11, 22, 42, 43, 99,
+    // ...); endowing 1..=100 covers all of them with room to spare.
+    // Tests of the under-funded refusal mint their own low-balance
+    // account explicitly.
+    pallet_balances::GenesisConfig::<Test> {
+        balances: (1..=100u64).map(|id| (id, 1_000_000)).collect(),
+        ..Default::default()
+    }
+    .assimilate_storage(&mut storage)
+    .unwrap();
+    storage.into()
 }
 
 // --- The fake seams -----------------------------------------------------
@@ -192,27 +246,6 @@ impl LeaseCreator<u64, u64> for FakeLease {
     fn lease_state(lease_id: u64) -> Option<pallet_openinfra_lease::LeaseState> {
         STATE.with(|s| s.borrow().lease_states.get(&lease_id).copied())
     }
-}
-
-impl pallet_scheduling::Config for Test {
-    type Eligibility = FakeEligibility;
-    type EncryptionKey = FakeEncryptionKey;
-    type CandidateSource = FakeCandidate;
-    type CapacityLedger = FakeLedger;
-    type Reputation = FakeReputation;
-    type LeaseCreator = FakeLease;
-    type SchedulingModeOrigin = frame_system::EnsureRoot<u64>;
-    type MaxSchedulableProviders = ConstU32<4>;
-    type MaxZoneLen = ConstU32<64>;
-    type DeploymentTimeout = frame_support::traits::ConstU64<10>;
-    type WeightInfo = ();
-}
-
-fn new_test_ext() -> sp_io::TestExternalities {
-    frame_system::GenesisConfig::<Test>::default()
-        .build_storage()
-        .unwrap()
-        .into()
 }
 
 fn zone(name: &[u8]) -> BoundedVec<u8, <Test as pallet_scheduling::Config>::MaxZoneLen> {
