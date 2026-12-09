@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/eventlog"
 	"github.com/openinfra/network/internal/pki"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
@@ -284,9 +285,25 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 		}
 		var publicKey [ed25519.PublicKeySize]byte
 		copy(publicKey[:], challenge.PublicKey)
+		// Logged before the attempt, not only after a failure: every join
+		// attempt must leave a trace. The dev-stack bug this replaces made
+		// retries after the first failure completely invisible (no log, no
+		// state change) because they blocked on the registrar mutex -- the
+		// attempt-start line plus the outbox row's state is what makes a
+		// retry loop diagnosable.
+		slog.Info("provider blockchain registration started", "provider_id", completed.ProviderID)
 		extrinsicHash, blockHash, blockNumber, registerErr := s.registrar.EnsureActive(ctx, publicKey)
 		if registerErr != nil {
 			slog.Error("provider blockchain registration failed", "provider_id", completed.ProviderID, "error", registerErr)
+			if errors.Is(registerErr, blockchainbridge.ErrActivationBondRequired) {
+				// ADR-036 §1: activation is gated on a bond the provider
+				// places with its OWN key -- the Control Plane cannot and
+				// must not place it for them. FailedPrecondition (not
+				// Unavailable) so the Agent/operator sees a missing
+				// prerequisite, distinct from "the chain is unreachable".
+				return nil, status.Error(codes.FailedPrecondition,
+					"provider activation requires a self-service on-chain bond (ADR-036); registration is recorded, bond the provider then retry")
+			}
 			return nil, status.Error(codes.Unavailable, "provider registration is not finalized")
 		}
 		completed, err = s.repository.ActivateProvider(ctx, completed.ProviderID, ChainFinalization{

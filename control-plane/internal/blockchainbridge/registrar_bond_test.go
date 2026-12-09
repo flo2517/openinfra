@@ -1,0 +1,448 @@
+package blockchainbridge
+
+// Regression tests for the dev-stack Provider Join failure (issue: "the
+// Provider Agent no longer joins the network" on a fresh stack). Root cause
+// chain these pin:
+//
+//   - ADR-036 §1 gates pallet-provider-registry's Verified -> Active edge on
+//     a SELF-SERVICE bond (ProviderBonds[provider].stake >= MinStake). The
+//     bridge account must never front that collateral, and the Agent's
+//     ADR-044 §2 write set does not include bond_stake, so an unbonded
+//     provider's set_status(Active) extrinsic can only ever be rejected
+//     (InsufficientBondForActive).
+//   - Before this fix, EnsureActive submitted that doomed extrinsic anyway
+//     and then waited in waitForFinalizedStatus for an ACTIVE finality that
+//     could never arrive: inline (CompleteJoin) it ran until the Agent's
+//     RPC deadline killed it ("context canceled"), and the background
+//     Reconciler -- on the never-cancelled server context -- polled forever
+//     while holding the registrar mutex, so every later join attempt blocked
+//     silently on Lock() with no log and no state change.
+//
+// The mocks below serve just enough JSON-RPC for EnsureActive's real read +
+// submit path (same httptest discipline as registrar_tipbump_test.go) and
+// assert the new bounded, typed, traceable behavior.
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/blake2b"
+)
+
+const (
+	bondTestGenesisHash = "0x00000000000000000000000000000000000000000000000000000000000000aa"
+	bondTestHeadHash    = "0x1111111111111111111111111111111111111111111111111111111111111111"
+)
+
+// The 32-byte pallet++item storage prefixes the mock dispatches on.
+var (
+	bondTestProvidersPrefix = append(twox128([]byte("ProviderRegistry")), twox128([]byte("Providers"))...)
+	bondTestBondsPrefix     = append(twox128([]byte("ProviderRegistry")), twox128([]byte("ProviderBonds"))...)
+)
+
+// bondTestChain is a stateful mock of the slice of Substrate RPC
+// EnsureActive exercises: runtime version, genesis/finalized head reads,
+// the three storage maps it reads (Providers, ProviderBonds, System::Account
+// for the nonce), and extrinsic submission (which records every call and can
+// flip the provider's status once the Active transition is submitted, to
+// stand in for finality).
+type bondTestChain struct {
+	t *testing.T
+
+	mu sync.Mutex
+	// providerStatus nil => no Providers record; otherwise the stored status
+	// byte (statusRegistered/statusVerified/statusActive).
+	providerStatus *byte
+	// bondStake nil => no ProviderBonds record; otherwise the stored stake.
+	bondStake *uint64
+	// activateOnSubmit flips providerStatus to statusActive as soon as a
+	// set_status(provider, statusActive) extrinsic is submitted.
+	activateOnSubmit bool
+
+	submissions [][]byte
+}
+
+func newBondTestChain(t *testing.T) *bondTestChain {
+	return &bondTestChain{t: t}
+}
+
+func (c *bondTestChain) recordLocked(raw []byte) {
+	// Caller holds c.mu.
+	c.submissions = append(c.submissions, raw)
+	if c.activateOnSubmit {
+		call := decodeBondTestCall(c.t, raw)
+		if call.setStatus != nil && *call.setStatus == statusActive {
+			active := byte(statusActive)
+			c.providerStatus = &active
+		}
+	}
+}
+
+func (c *bondTestChain) handler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			c.t.Fatalf("read request body: %v", err)
+		}
+		var req struct {
+			ID     json.RawMessage   `json:"id"`
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			c.t.Fatalf("decode request body: %v", err)
+		}
+		result, err := c.dispatch(req.Method, req.Params)
+		if err != nil {
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":%q}}`, req.ID, err.Error())
+			return
+		}
+		encoded, err := json.Marshal(result)
+		if err != nil {
+			c.t.Fatalf("marshal result: %v", err)
+		}
+		w.Header().Set("content-type", "application/json")
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":%s}`, req.ID, encoded)
+	}
+}
+
+func (c *bondTestChain) dispatch(method string, params []json.RawMessage) (any, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch method {
+	case "state_getRuntimeVersion":
+		return map[string]any{"specVersion": supportedSpecVersion, "transactionVersion": supportedTransactionVersion}, nil
+	case "chain_getBlockHash":
+		return bondTestGenesisHash, nil
+	case "chain_getFinalizedHead":
+		return bondTestHeadHash, nil
+	case "chain_getHeader":
+		return map[string]any{
+			"parentHash":     bondTestGenesisHash,
+			"number":         "0x2a",
+			"stateRoot":      bondTestHeadHash,
+			"extrinsicsRoot": bondTestHeadHash,
+		}, nil
+	case "state_getStorage":
+		if len(params) != 2 {
+			return nil, fmt.Errorf("state_getStorage expects 2 params, got %d", len(params))
+		}
+		var key string
+		if err := json.Unmarshal(params[0], &key); err != nil {
+			return nil, err
+		}
+		// Blake2_128Concat layout: the 32-byte pallet++item prefix identifies
+		// the map, the trailing 32 bytes are the raw account key -- match on
+		// the prefix (the mock serves one fixed provider account, whichever
+		// one EnsureActive is driving) and recover the account from the tail.
+		keyBytes, err := decodeHex(key)
+		if err != nil || len(keyBytes) != 80 {
+			return nil, fmt.Errorf("mock storage key has unexpected shape: %q", key)
+		}
+		var account [32]byte
+		copy(account[:], keyBytes[48:])
+		switch {
+		case bytes.Equal(keyBytes[:32], bondTestProvidersPrefix):
+			if c.providerStatus == nil {
+				return nil, nil
+			}
+			record := make([]byte, 65)
+			copy(record[:32], account[:])
+			copy(record[32:64], account[:])
+			record[64] = *c.providerStatus
+			return "0x" + hex.EncodeToString(record), nil
+		case bytes.Equal(keyBytes[:32], bondTestBondsPrefix):
+			if c.bondStake == nil {
+				return nil, nil
+			}
+			record := make([]byte, 9)
+			binary.LittleEndian.PutUint64(record[:8], *c.bondStake)
+			record[8] = 0 // BondStatus::Active
+			return "0x" + hex.EncodeToString(record), nil
+		default:
+			// System::Account (nonce) and anything else: absent => nonce 0.
+			return nil, nil
+		}
+	case "author_submitExtrinsic":
+		if len(params) != 1 {
+			return nil, fmt.Errorf("author_submitExtrinsic expects 1 param, got %d", len(params))
+		}
+		var encoded string
+		if err := json.Unmarshal(params[0], &encoded); err != nil {
+			return nil, err
+		}
+		raw, err := decodeHex(encoded)
+		if err != nil {
+			return nil, err
+		}
+		c.recordLocked(raw)
+		hash := blake2b.Sum256(raw)
+		return "0x" + hex.EncodeToString(hash[:]), nil
+	default:
+		return nil, fmt.Errorf("unexpected RPC method %q", method)
+	}
+}
+
+// bondTestCall is the decoded shape of one submitted extrinsic's inner call.
+type bondTestCall struct {
+	sudo      bool
+	pallet    byte
+	callIndex byte
+	// set_status(provider, status) payload, when callIndex == setStatusCallIndex.
+	setStatusProvider *[32]byte
+	setStatus         *byte
+	// register_provider_for(provider, public_key) payload.
+	registerProvider *[32]byte
+}
+
+func decodeBondTestCall(t *testing.T, raw []byte) bondTestCall {
+	t.Helper()
+	_, lenOffset, err := decodeCompactUint(raw)
+	if err != nil {
+		t.Fatalf("decode extrinsic length prefix: %v", err)
+	}
+	body := raw[lenOffset:]
+	const fixedPrefix = 1 + 1 + 32 + 1 + 64 // version + signerType + account + sigType + signature
+	if len(body) < fixedPrefix {
+		t.Fatalf("extrinsic body shorter than its fixed-size prefix: %d bytes", len(body))
+	}
+	extra := body[fixedPrefix:]
+	if len(extra) < 1 {
+		t.Fatal("extrinsic body has no extra field")
+	}
+	afterEra := extra[1:]
+	_, nonceLen, err := decodeCompactUint(afterEra)
+	if err != nil {
+		t.Fatalf("decode nonce from extra: %v", err)
+	}
+	_, tipLen, err := decodeCompactUint(afterEra[nonceLen:])
+	if err != nil {
+		t.Fatalf("decode tip from extra: %v", err)
+	}
+	call := body[fixedPrefix+1+nonceLen+tipLen:]
+	var decoded bondTestCall
+	if len(call) < 2 || call[0] != sudoPalletIndex || call[1] != sudoCallIndex {
+		t.Fatalf("expected a sudo extrinsic, got call bytes %x", call)
+	}
+	decoded.sudo = true
+	inner := call[2:]
+	if len(inner) < 2 {
+		t.Fatal("sudo payload shorter than pallet+call index")
+	}
+	decoded.pallet = inner[0]
+	decoded.callIndex = inner[1]
+	if decoded.pallet != providerRegistryPalletIndex {
+		return decoded
+	}
+	switch decoded.callIndex {
+	case setStatusCallIndex:
+		if len(inner) < 2+32+1 {
+			t.Fatalf("set_status payload too short: %d bytes", len(inner))
+		}
+		var provider [32]byte
+		copy(provider[:], inner[2:34])
+		status := inner[34]
+		decoded.setStatusProvider = &provider
+		decoded.setStatus = &status
+	case registerForCallIndex:
+		if len(inner) < 2+32 {
+			t.Fatalf("register_provider_for payload too short: %d bytes", len(inner))
+		}
+		var provider [32]byte
+		copy(provider[:], inner[2:34])
+		decoded.registerProvider = &provider
+	}
+	return decoded
+}
+
+func newBondTestRegistrar(t *testing.T, chain *bondTestChain) *Registrar {
+	t.Helper()
+	server := httptest.NewServer(chain.handler())
+	t.Cleanup(server.Close)
+	rpc, err := NewRPCClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatalf("configure RPC client: %v", err)
+	}
+	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate signing key: %v", err)
+	}
+	registrar := &Registrar{rpc: rpc, privateKey: privateKey, pollInterval: 5 * time.Millisecond}
+	copy(registrar.account[:], privateKey.Public().(ed25519.PublicKey))
+	return registrar
+}
+
+func testBondProvider(seed byte) [32]byte {
+	var provider [32]byte
+	for i := range provider {
+		provider[i] = seed
+	}
+	return provider
+}
+
+// TestEnsureActiveRefusesUnbondedProviderWithTypedError reproduces the
+// dev-stack failure's root cause: a fresh provider (no on-chain record, no
+// bond) must NOT get a doomed set_status(Active) submission followed by an
+// unbounded finality wait. It gets its prerequisites submitted (so the
+// provider exists on-chain for the self-service bond_stake that follows) and
+// a typed ErrActivationBondRequired instead.
+func TestEnsureActiveRefusesUnbondedProviderWithTypedError(t *testing.T) {
+	chain := newBondTestChain(t)
+	registrar := newBondTestRegistrar(t, chain)
+	provider := testBondProvider(7)
+
+	_, _, _, err := registrar.EnsureActive(context.Background(), provider)
+	if err == nil {
+		t.Fatal("expected EnsureActive to refuse an unbonded provider")
+	}
+	if !errors.Is(err, ErrActivationBondRequired) {
+		t.Fatalf("expected ErrActivationBondRequired, got %v", err)
+	}
+
+	chain.mu.Lock()
+	defer chain.mu.Unlock()
+	if len(chain.submissions) != 2 {
+		t.Fatalf("expected exactly 2 prerequisite submissions (register + verify), got %d", len(chain.submissions))
+	}
+	register := decodeBondTestCall(t, chain.submissions[0])
+	if register.callIndex != registerForCallIndex || register.registerProvider == nil || *register.registerProvider != provider {
+		t.Fatalf("first submission is not register_provider_for for this provider: %+v", register)
+	}
+	verify := decodeBondTestCall(t, chain.submissions[1])
+	if verify.callIndex != setStatusCallIndex || verify.setStatus == nil || *verify.setStatus != statusVerified {
+		t.Fatalf("second submission is not set_status(Verified): %+v", verify)
+	}
+	for i, raw := range chain.submissions {
+		call := decodeBondTestCall(t, raw)
+		if call.setStatus != nil && *call.setStatus == statusActive {
+			t.Fatalf("submission %d is the doomed set_status(Active) the bond gate must prevent", i)
+		}
+	}
+}
+
+// TestEnsureActiveRefusesInsufficientBond covers the bonded-but-under-
+// collateralized case (e.g. after a slash below MinStake): the provider is
+// already Verified on-chain, so there is nothing to submit -- the refusal
+// must be immediate and name the actual stake.
+func TestEnsureActiveRefusesInsufficientBond(t *testing.T) {
+	chain := &bondTestChain{t: t, bondStake: func() *uint64 { v := uint64(500); return &v }()}
+	verified := byte(statusVerified)
+	chain.providerStatus = &verified
+	registrar := newBondTestRegistrar(t, chain)
+	provider := testBondProvider(8)
+
+	_, _, _, err := registrar.EnsureActive(context.Background(), provider)
+	if !errors.Is(err, ErrActivationBondRequired) {
+		t.Fatalf("expected ErrActivationBondRequired for stake 500 < %d, got %v", minProviderStake, err)
+	}
+	chain.mu.Lock()
+	defer chain.mu.Unlock()
+	if len(chain.submissions) != 0 {
+		t.Fatalf("expected no submissions for an already-Verified unbonded provider, got %d", len(chain.submissions))
+	}
+}
+
+// TestEnsureActiveActivatesBondedProvider is the happy-path non-regression:
+// with a sufficient finalized bond, the Verified -> Active transition is
+// submitted and EnsureActive returns once it is finalized -- the exact flow
+// that used to hang forever when the bond was missing.
+func TestEnsureActiveActivatesBondedProvider(t *testing.T) {
+	chain := &bondTestChain{
+		t:                t,
+		bondStake:        func() *uint64 { v := minProviderStake; return &v }(),
+		activateOnSubmit: true,
+	}
+	verified := byte(statusVerified)
+	chain.providerStatus = &verified
+	registrar := newBondTestRegistrar(t, chain)
+	provider := testBondProvider(9)
+
+	_, _, blockNumber, err := registrar.EnsureActive(context.Background(), provider)
+	if err != nil {
+		t.Fatalf("EnsureActive for a bonded Verified provider: %v", err)
+	}
+	if blockNumber == 0 {
+		t.Fatal("expected a finalized block number")
+	}
+	chain.mu.Lock()
+	defer chain.mu.Unlock()
+	if len(chain.submissions) != 1 {
+		t.Fatalf("expected exactly 1 submission (set_status Active), got %d", len(chain.submissions))
+	}
+	call := decodeBondTestCall(t, chain.submissions[0])
+	if call.setStatus == nil || *call.setStatus != statusActive || call.setStatusProvider == nil || *call.setStatusProvider != provider {
+		t.Fatalf("expected set_status(provider, Active), got %+v", call)
+	}
+}
+
+// TestEnsureActiveReturnsEarlyForAlreadyActiveProvider pins the existing
+// idempotent fast path: an ACTIVE provider short-circuits with no
+// submissions and no bond read at all.
+func TestEnsureActiveReturnsEarlyForAlreadyActiveProvider(t *testing.T) {
+	chain := newBondTestChain(t)
+	active := byte(statusActive)
+	chain.providerStatus = &active
+	// No bond record: irrelevant once the provider is already Active, and
+	// the early return must not read one.
+	registrar := newBondTestRegistrar(t, chain)
+	provider := testBondProvider(10)
+
+	_, _, _, err := registrar.EnsureActive(context.Background(), provider)
+	if err != nil {
+		t.Fatalf("EnsureActive for an already-Active provider: %v", err)
+	}
+	chain.mu.Lock()
+	defer chain.mu.Unlock()
+	if len(chain.submissions) != 0 {
+		t.Fatalf("expected no submissions for an already-Active provider, got %d", len(chain.submissions))
+	}
+}
+
+// TestRegistrarLockRespectsContext is the "subsequent attempts leave no
+// trace" fix at the mutex level: while one registration holds r.mu, a later
+// caller with a cancelled (or short-deadlined) context must leave promptly
+// with ctx.Err() instead of parking on sync.Mutex.Lock() forever.
+func TestRegistrarLockRespectsContext(t *testing.T) {
+	chain := newBondTestChain(t)
+	registrar := newBondTestRegistrar(t, chain)
+
+	// No t.Cleanup here: the test deliberately unlocks mid-body, and a
+	// second unlock would panic. Each test owns its own Registrar, so a
+	// t.Fatalf mid-body cannot corrupt another test's mutex.
+	registrar.mu.Lock()
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := registrar.lock(cancelled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("lock with a cancelled context = %v, want context.Canceled", err)
+	}
+
+	shortDeadline, cancelDeadline := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelDeadline()
+	start := time.Now()
+	if err := registrar.lock(shortDeadline); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lock with an exceeded deadline = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("lock waited %v despite the deadline -- it did not respect the context", elapsed)
+	}
+
+	registrar.mu.Unlock()
+	if err := registrar.lock(context.Background()); err != nil {
+		t.Fatalf("lock on a free mutex = %v, want nil", err)
+	}
+	registrar.mu.Unlock()
+}
