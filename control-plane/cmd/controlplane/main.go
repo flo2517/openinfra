@@ -537,17 +537,41 @@ func serverOptions(address string, ca *pki.CA, revocation pki.RevocationChecker)
 	if err != nil {
 		return nil, fmt.Errorf("read client CA: %w", err)
 	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(clientCA) {
-		return nil, errors.New("client CA contains no certificate")
-	}
-	configuration := &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{certificate},
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-		ClientCAs:    pool,
+	configuration, err := fallbackServerTLSConfig(certificate, clientCA)
+	if err != nil {
+		return nil, err
 	}
 	return []grpc.ServerOption{grpc.Creds(credentials.NewTLS(configuration))}, nil
+}
+
+// fallbackServerTLSConfig builds the *tls.Config for the Control Plane's
+// gRPC listener in the single-fixed-CA mode the Control Plane runs when no
+// CA is configured (no pki.CA, so no ADR-027 §2 dual trust basis): client
+// certificates must chain to TLS_CLIENT_CA_FILE's pool, full stop.
+//
+// VerifyConnection: pki.RequireEd25519Leaf closes the ADR-048 §1/§2 gap
+// the owner review of PR #258 flagged on this config: RequireAndVerifyClientCert
+// plus ClientCAs verifies the client's certificate *chain* but nothing about
+// its leaf *key type*, so a client presenting a self-signed-or-CA-issued
+// P-256 (or RSA) certificate chaining to this pool would complete the
+// handshake and Go would verify its NIST-curve CertificateVerify -- exactly
+// the "accepts or verifies" ADR-048 §1 prohibits. The same callback on
+// pki.ServerTLSConfig covers the dual-trust-basis mode; the AST scan in
+// internal/pki/adr048_test.go (TestEveryClientAuthTLSConfigEnforcesEd25519Leaf)
+// keeps every future server literal wired this way.
+func fallbackServerTLSConfig(serverCert tls.Certificate, clientCAPEM []byte) (*tls.Config, error) {
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(clientCAPEM) {
+		return nil, errors.New("client CA contains no certificate")
+	}
+	return &tls.Config{
+		MinVersion:       tls.VersionTLS13,
+		Certificates:     []tls.Certificate{serverCert},
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		ClientCAs:        pool,
+		CurvePreferences: pki.CurvePreferences(),
+		VerifyConnection: pki.RequireEd25519Leaf,
+	}, nil
 }
 
 // marketBridge combines *blockchainbridge.Registrar's write methods with

@@ -57,7 +57,10 @@ var ErrNotEd25519Key = errors.New("pki: public key is not a 32-byte Ed25519 key"
 // type is left to whatever generate-dev-certs.sh (or a real external CA in
 // a non-dev deployment) produced -- ADR-027's open question leaves the
 // root's algorithm unresolved, so LoadCA accepts any crypto.Signer PEM
-// parses to (RSA today, matching generate-dev-certs.sh's ca.key).
+// parses to (Ed25519 since ADR-048 / issue #242, matching
+// generate-dev-certs.sh's ca.key; an RSA root stays acceptable here for
+// a deployment whose external CA still uses one -- ADR-048 §1 prohibits
+// NIST curves, not RSA, and this key never signs a TLS handshake).
 type CA struct {
 	cert    *x509.Certificate
 	certDER []byte

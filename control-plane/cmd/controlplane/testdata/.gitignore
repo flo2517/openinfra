@@ -1,0 +1,9 @@
+# These fixtures are deliberately non-compliant (NIST P-256) test material
+# for the ADR-048 server-side Ed25519 leaf enforcement tests (the fallback
+# config's CA-chained P-256 leaf): the repository root .gitignore excludes
+# *.crt/*.key as secrets, and testdata/ is the sanctioned home for
+# non-compliant curve material (the ADR-048 §5 denylist excludes it from its
+# scan). Re-include exactly these two fixture types here so they commit;
+# nothing outside this directory is affected.
+!*.crt
+!*.key

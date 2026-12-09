@@ -99,10 +99,14 @@ done
 # version, printed "already exist" and exited 0 without updating
 # agent-server.crt.
 generate_agent_server_cert() {
-  openssl req -newkey rsa:3072 -sha256 -nodes \
+  # Ed25519 per ADR-048 §2 (issue #242): the Agent's dev server
+  # certificate moves off RSA-3072 "so mTLS uses no signature scheme
+  # other than Ed25519". Ed25519 keys take no external digest, so neither
+  # this keygen nor the signing call below carries an -sha256 flag.
+  openssl req -newkey ed25519 -nodes \
     -subj "/CN=provider-agent" \
     -keyout "$cert_dir/agent-server.key" -out "$cert_dir/agent-server.csr"
-  openssl x509 -req -sha256 -days 90 \
+  openssl x509 -req -days 90 \
     -in "$cert_dir/agent-server.csr" -CA "$cert_dir/ca.crt" -CAkey "$cert_dir/ca.key" \
     -CAcreateserial -out "$cert_dir/agent-server.crt" \
     -extfile <(printf '%s' "$agent_server_san")
@@ -110,11 +114,25 @@ generate_agent_server_cert() {
   rm -f "$cert_dir/agent-server.csr" "$cert_dir"/*.srl
 }
 
+# cert_key_is_ed25519 reports (via exit status) whether a certificate's
+# public key is Ed25519. ADR-048 (issue #242): every key and certificate
+# this script generates for OpenInfra's mTLS surfaces is Ed25519. The one
+# RSA allowance ADR-048 §1's table makes -- "Browser-facing HTTPS
+# certificates only | RSA (>= 3072 bits), because browsers do not accept
+# Ed25519 certificates" -- applies to no file here: nothing this script
+# generates is ever presented to a browser (the dashboard and OpenStack
+# API HTTP surfaces carry no TLS of their own in this repository;
+# browser-facing TLS termination is a deployment-layer concern), so no
+# certificate stays RSA.
+cert_key_is_ed25519() {
+  openssl x509 -in "$1" -noout -text 2>/dev/null | grep -qE 'Public Key Algorithm:.*(ED25519|id-Ed25519)'
+}
+
 # agent_server_san_is_current reports (via exit status) whether
 # agent-server.crt already exists and its SAN already covers every
 # hostname $agent_server_san currently requires. This is what lets the
 # short-circuit below skip regenerating the certificate on an ordinary
-# re-run (no wasted RSA keygen/signing on every `make dev-up`) while
+# re-run (no wasted keygen/signing on every `make dev-up`) while
 # still converging when this script's own SAN list has grown since the
 # certificate was last (re)issued.
 agent_server_san_is_current() {
@@ -127,31 +145,63 @@ agent_server_san_is_current() {
   grep -qE 'IP Address:127\.0\.0\.1(,|$)' <<<"$existing"
 }
 
+# agent_server_cert_is_current: exists, SAN-current, and Ed25519 per
+# ADR-048 §2 -- a pre-#242 stack's RSA agent-server.crt converges through
+# the same path a stale-SAN one does.
+agent_server_cert_is_current() {
+  [[ -f "$cert_dir/agent-server.crt" ]] || return 1
+  agent_server_san_is_current || return 1
+  cert_key_is_ed25519 "$cert_dir/agent-server.crt"
+}
+
 if [[ -f "$cert_dir/ca.crt" && -f "$cert_dir/ca.key" && -f "$cert_dir/server.crt" && -f "$cert_dir/client.crt" ]]; then
-  if [[ ! -f "$cert_dir/agent-server.crt" ]] || ! agent_server_san_is_current; then
-    echo "generate-dev-certs: agent-server.crt is missing or its SAN doesn't cover the current provider-agent hostnames -- regenerating it from the existing development CA"
+  if ! cert_key_is_ed25519 "$cert_dir/ca.crt"; then
+    # ADR-048 §6 rollout step 2: the whole development PKI moves to
+    # Ed25519 together -- a pre-#242 stack's RSA CA (and everything it
+    # signed) regenerates in full below rather than mixing an Ed25519
+    # leaf under an RSA root. The certificates are bind-mounted into the
+    # Compose services read-only, so running services keep the old files
+    # until restarted: `make dev-down && make dev-up` (or `make
+    # dev-clean` first, per the issue's rollout note) picks the new PKI
+    # up.
+    echo "generate-dev-certs: the existing development CA is not Ed25519 (a pre-ADR-048 stack) -- regenerating the whole development PKI as Ed25519; restart the Compose stack to pick up the new certificates" >&2
+  elif ! agent_server_cert_is_current; then
+    echo "generate-dev-certs: agent-server.crt is missing, its SAN doesn't cover the current provider-agent hostnames, or it is not Ed25519 (ADR-048 §2) -- regenerating it from the existing development CA"
     generate_agent_server_cert
+    echo "Development certificates and blockchain bridge identity exist in $cert_dir"
+    exit 0
+  else
+    echo "Development certificates and blockchain bridge identity exist in $cert_dir"
+    exit 0
   fi
-  echo "Development certificates and blockchain bridge identity exist in $cert_dir"
-  exit 0
 fi
 
-openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 365 \
+# ADR-048 (issue #242) rollout step 2: the entire development mTLS PKI
+# below is Ed25519 -- CA, Control Plane server identity, Control Plane
+# client identity, and the Agent's server certificate (generated at the
+# bottom of this script). ADR-048 §1 prohibits the NIST curves
+# P-256/P-384/P-521 (RSA is not a curve and was never the prohibited
+# part), and §2 moves the Agent's dev server certificate to Ed25519 "so
+# mTLS uses no signature scheme other than Ed25519" -- which the CA and
+# the Control Plane's own identities follow here, since ADR-048 §1's RSA
+# allowance covers browser-facing HTTPS certificates only and this script
+# generates none (see cert_key_is_ed25519's comment).
+openssl req -x509 -newkey ed25519 -nodes -days 365 \
   -subj "/CN=OpenInfra Development CA" \
   -keyout "$cert_dir/ca.key" -out "$cert_dir/ca.crt"
 
-openssl req -newkey rsa:3072 -sha256 -nodes \
+openssl req -newkey ed25519 -nodes \
   -subj "/CN=control-plane" \
   -keyout "$cert_dir/server.key" -out "$cert_dir/server.csr"
-openssl x509 -req -sha256 -days 90 \
+openssl x509 -req -days 90 \
   -in "$cert_dir/server.csr" -CA "$cert_dir/ca.crt" -CAkey "$cert_dir/ca.key" \
   -CAcreateserial -out "$cert_dir/server.crt" \
   -extfile <(printf 'subjectAltName=DNS:control-plane,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n')
 
-openssl req -newkey rsa:3072 -sha256 -nodes \
+openssl req -newkey ed25519 -nodes \
   -subj "/CN=provider-agent-dev" \
   -keyout "$cert_dir/client.key" -out "$cert_dir/client.csr"
-openssl x509 -req -sha256 -days 90 \
+openssl x509 -req -days 90 \
   -in "$cert_dir/client.csr" -CA "$cert_dir/ca.crt" -CAkey "$cert_dir/ca.key" \
   -CAcreateserial -out "$cert_dir/client.crt" \
   -extfile <(printf 'extendedKeyUsage=clientAuth\n')

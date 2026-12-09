@@ -13,6 +13,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/openinfra/network/internal/pki"
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -67,7 +68,7 @@ func NewMTLSClient(certFile, keyFile, caFile string) (*Client, error) {
 	if !pool.AppendCertsFromPEM(ca) {
 		return nil, errors.New("Agent CA contains no certificate")
 	}
-	return &Client{tlsConfig: &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, RootCAs: pool}, dialTimeout: 5 * time.Second}, nil
+	return &Client{tlsConfig: &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, RootCAs: pool, CurvePreferences: pki.CurvePreferences(), VerifyConnection: pki.RequireEd25519Leaf}, dialTimeout: 5 * time.Second}, nil
 }
 
 func (c *Client) ConnectVerified(ctx context.Context, provider RegisteredProvider) (*grpc.ClientConn, agentv1.ProviderAgentServiceClient, error) {

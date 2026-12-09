@@ -43,6 +43,7 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/eventlog"
+	"github.com/openinfra/network/internal/pki"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 	"google.golang.org/grpc"
@@ -204,7 +205,7 @@ func connect(ctx context.Context) (controlplanev1.ControlPlaneServiceClient, fun
 	if !pool.AppendCertsFromPEM(caPEM) {
 		return nil, nil, errors.New("CA file contains no certificate")
 	}
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, RootCAs: pool, ServerName: serverName}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, RootCAs: pool, ServerName: serverName, CurvePreferences: pki.CurvePreferences(), VerifyConnection: pki.RequireEd25519Leaf}
 
 	address := os.Getenv("CONTROL_PLANE_GRPC_ADDR")
 	if address == "" {

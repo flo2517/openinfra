@@ -3,6 +3,7 @@
 mod chain_spec;
 mod cli;
 mod command;
+mod network_policy;
 mod rpc;
 mod service;
 

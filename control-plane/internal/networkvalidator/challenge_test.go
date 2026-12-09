@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/pki"
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -188,9 +189,10 @@ func startTestAgentHarness(t *testing.T, fake *fakeAgentServer) *testAgentHarnes
 	}
 	serverTLSCert := generateSelfSignedTestServerCert(t, "127.0.0.1")
 	tlsConfig := &tls.Config{
-		Certificates: []tls.Certificate{serverTLSCert},
-		ClientAuth:   tls.RequireAnyClientCert,
-		MinVersion:   tls.VersionTLS13,
+		Certificates:     []tls.Certificate{serverTLSCert},
+		ClientAuth:       tls.RequireAnyClientCert,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: pki.CurvePreferences(),
 	}
 	// MaxRecvMsgSize/MaxSendMsgSize: this fake server stands in for the
 	// real Agent, which (agent-cli/src/main.rs) raises tonic's default
