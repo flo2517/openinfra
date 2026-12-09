@@ -1,5 +1,6 @@
 pub mod disconnect;
 pub mod errors;
+pub mod float;
 pub mod identity;
 pub mod local_state;
 
@@ -122,6 +123,21 @@ pub const DEFAULT_MAX_FINALITY_STALE_SECS: u64 = 60;
 /// under one timeout, well inside the handler's 60 s deploy budget).
 pub const DEFAULT_VERIFICATION_TIMEOUT_SECS: u64 = 10;
 
+/// ADR-046 §2 (issue #230)'s operational-float threshold: the Agent reports
+/// a degraded state when its free balance falls STRICTLY below this many
+/// Balance units. 20 = two of the runtime's flat deposits (`SchedulingDeposit`
+/// / `EncryptionKeyDeposit`, 10 each) -- the point at which the next
+/// deposit-paying action (an encryption-key rotation) or a duty's up-front
+/// charge would be refused, i.e. the earliest honest warning line. It sits
+/// far below the Control Plane's join float (providerjoin's
+/// `joinFloatAmount` = 100 = 10% of MinProviderStake), so a freshly joined,
+/// funded Agent never starts degraded, and far above the existential dust
+/// (1), so a reading near zero is still a healthy-vs-degraded distinction,
+/// not an underflow. Configurable per ADR-046 §2's "a configured threshold";
+/// like the lag bounds below it is an operational bound, not an encoding
+/// contract.
+pub const DEFAULT_FLOAT_THRESHOLD: u64 = 20;
+
 /// Issue #228 Phase A chain access settings (design §3.5). Every field is
 /// `#[serde(default)]` so configs predating the field load unchanged with
 /// `chain_mode = off` behaviour.
@@ -173,6 +189,13 @@ pub struct ChainSettings {
     /// Bounded sub-budget for one verification, seconds (design §3.4).
     #[serde(default = "default_verification_timeout_secs")]
     pub verification_timeout_secs: u64,
+    /// ADR-046 §2 (issue #230): the operational-float threshold -- the
+    /// Agent's float monitor (agent-cli) reports a degraded state when its
+    /// free balance falls strictly below this many Balance units, instead of
+    /// its provider-signed writes failing at validation silently. Default
+    /// [`DEFAULT_FLOAT_THRESHOLD`] (20).
+    #[serde(default = "default_float_threshold")]
+    pub float_threshold: u64,
     /// ADR-045 §4's operator-configured mailboxes (issue #229 slice 2):
     /// base URLs (`http://host[:port]`) the pull watcher polls IN ADDITION
     /// to the lease's own on-chain `delivery` locators. Empty (the default)
@@ -263,6 +286,10 @@ fn default_verification_timeout_secs() -> u64 {
     DEFAULT_VERIFICATION_TIMEOUT_SECS
 }
 
+fn default_float_threshold() -> u64 {
+    DEFAULT_FLOAT_THRESHOLD
+}
+
 impl Default for ChainSettings {
     fn default() -> Self {
         Self {
@@ -274,6 +301,7 @@ impl Default for ChainSettings {
             max_finality_lag: default_max_finality_lag(),
             max_finality_stale_secs: default_max_finality_stale_secs(),
             verification_timeout_secs: default_verification_timeout_secs(),
+            float_threshold: default_float_threshold(),
             mailboxes: Vec::new(),
             allow_non_public_locators_dev: false,
             encryption_key_path: default_encryption_key_path(),

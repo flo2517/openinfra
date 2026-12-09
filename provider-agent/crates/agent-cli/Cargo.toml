@@ -68,3 +68,6 @@ num-bigint = "0.4"
 # Test-only: a fixed-seed identity key file for the ADR-025 §2
 # cross-language heartbeat wire-bytes fixture.
 tempfile = "3"
+# Test-only: the float monitor's FakeVerifier implements agent-chain's
+# ChainVerifier trait (async_trait), same version agent-chain/agent-api carry.
+async-trait = "0.1"

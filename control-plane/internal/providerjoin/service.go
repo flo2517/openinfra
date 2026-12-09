@@ -33,6 +33,32 @@ const (
 	defaultHeartbeatInterval = 15 * time.Second
 	defaultHeartbeatTTL      = 45 * time.Second
 	maxHeartbeatClockSkew    = 2 * time.Minute
+
+	// joinFloatAmount is the minimal OPERATIONAL FLOAT (ADR-046 §2, issue
+	// #230, owner directive 2026-12-09) the Control Plane transfers from
+	// its own bridge account to a provider's account right after the join
+	// registration finalizes. ADR-046 put fees on every extrinsic, and the
+	// dev genesis endows only the sudo/bridge account
+	// (blockchain/node/src/chain_spec.rs): without float, the Agent's own
+	// provider-signed writes (confirm_deployed_by_provider,
+	// abandon_unstarted_lease, set_encryption_key) are refused at validation
+	// (Payment / InsufficientDepositFunds) -- verify and pull modes and the
+	// E2E suites break on a fresh stack. 100 = 10% of MinProviderStake
+	// (1_000): it covers the persistent EncryptionKeyDeposit (10, held under
+	// its hold reason, ADR-046 §3) plus the up-front charges of many duty
+	// submissions whose fees ADR-046 §2 REFUNDS on success (refunds keep the
+	// float stable in normal operation), with headroom for failed attempts
+	// (which keep their fees) until the Agent's own below-threshold degraded
+	// report (agent-core's float threshold) takes over. The bridge account
+	// carries 1_000_000 at genesis, so the cost per join is negligible.
+	//
+	// This is FLOAT, not BOND: it prices block space and state (ADR-046),
+	// it is not the ADR-036 §1 collateral that gates Verified -> Active
+	// (MinProviderStake, bonded by the provider's OWN key -- the bonding
+	// path decision is pending with the owner and deliberately untouched
+	// here). A funded Agent is still not Active-bondable until that decision
+	// lands.
+	joinFloatAmount uint64 = 100
 )
 
 var (
@@ -87,6 +113,13 @@ type Repository interface {
 
 type ProviderRegistrar interface {
 	EnsureActive(context.Context, [ed25519.PublicKeySize]byte) ([]byte, []byte, uint64, error)
+	// FundAccount transfers amount (the runtime's u64 Balance unit) from
+	// the Control Plane's own bridge account to dest -- the same plain
+	// pallet_balances::transfer_allow_death blockchainbridge's FundAccount
+	// submits (deployments' validator bootstrap uses it too). CompleteJoin
+	// calls it right after a join registration finalizes, to give the new
+	// provider the ADR-046 §2 operational float (see joinFloatAmount).
+	FundAccount(context.Context, [ed25519.PublicKeySize]byte, uint64) error
 }
 
 type HeartbeatStore interface {
@@ -311,6 +344,25 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 		})
 		if err != nil {
 			return nil, repositoryError(err)
+		}
+		// ADR-046 §2 (issue #230, owner directive 2026-12-09): the
+		// operational float. Registration is finalized and the provider is
+		// ACTIVE; now the provider's account gets the minimal free balance
+		// its own provider-signed writes need (fees up front, duty refunds
+		// on success -- see joinFloatAmount). Deliberately AFTER
+		// ActivateProvider and best-effort: a transfer failure must not
+		// fail a join whose registration already finalized (the provider
+		// IS active off-chain; failing here would desync the Agent from
+		// the repository), so it is logged LOUDLY instead -- and the
+		// Agent's own below-threshold degraded report (agent-core float
+		// threshold, ADR-046 §2's "never failing silently") announces the
+		// consequence until an operator tops up (controlplane-admin
+		// fund-account). One shot per provider by construction: a retried
+		// join finds the provider ACTIVE and skips this whole branch, so
+		// the non-idempotent transfer is never sent twice.
+		if err := s.registrar.FundAccount(ctx, publicKey, joinFloatAmount); err != nil {
+			slog.Error("provider join float transfer failed -- the provider is ACTIVE but unfunded; its provider-signed writes will be refused until an operator tops it up (controlplane-admin fund-account)",
+				"provider_id", completed.ProviderID, "amount", joinFloatAmount, "error", err)
 		}
 	}
 	response := &controlplanev1.CompleteJoinResponse{

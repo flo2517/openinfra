@@ -51,11 +51,26 @@ func (r *memoryRepository) ActivateProvider(_ context.Context, providerID string
 type memoryRegistrar struct {
 	err   error
 	calls int
+	// fundCalls/fundErr/fundDest/fundAmount track the ADR-046 §2 join-float
+	// transfer (CompleteJoin calls FundAccount right after a registration
+	// finalizes): fundErr injects a transfer failure, the rest record what
+	// was sent.
+	fundCalls  int
+	fundErr    error
+	fundDest   [ed25519.PublicKeySize]byte
+	fundAmount uint64
 }
 
 func (r *memoryRegistrar) EnsureActive(_ context.Context, _ [ed25519.PublicKeySize]byte) ([]byte, []byte, uint64, error) {
 	r.calls++
 	return nil, nil, 1, r.err
+}
+
+func (r *memoryRegistrar) FundAccount(_ context.Context, dest [ed25519.PublicKeySize]byte, amount uint64) error {
+	r.fundCalls++
+	r.fundDest = dest
+	r.fundAmount = amount
+	return r.fundErr
 }
 
 // memoryValidatorSource stubs blockchainbridge's LatestActiveNetworkValidators
@@ -190,6 +205,111 @@ func TestJoinCompletesOnlyWithValidSignature(t *testing.T) {
 	}
 	if registrar.calls != 1 {
 		t.Fatalf("idempotent retry resubmitted registration: calls = %d", registrar.calls)
+	}
+}
+
+// ADR-046 §2 (issue #230, owner directive 2026-12-09): a finalized join
+// funds the provider's operational float -- one transfer, from the
+// registrar's (bridge) account to the provider's own account, for exactly
+// joinFloatAmount. The transfer is non-idempotent on chain, so an idempotent
+// join retry must NEVER send it twice.
+func TestCompleteJoinFundsTheProvidersOperationalFloat(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate identity: %v", err)
+	}
+	repository := newMemoryRepository()
+	registrar := &memoryRegistrar{}
+	service := NewService(repository, newMemoryHeartbeatStore(), registrar)
+	service.now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
+
+	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
+		RequestId:       uuid.NewString(),
+		PublicKey:       publicKey,
+		ProtocolVersion: "1",
+		AgentVersion:    "0.1.0",
+	})
+	if err != nil {
+		t.Fatalf("begin join: %v", err)
+	}
+	signature := ed25519.Sign(privateKey, append([]byte(joinDomain), begin.ChallengeNonce...))
+	completeRequest := &controlplanev1.CompleteJoinRequest{
+		RequestId:          uuid.NewString(),
+		ChallengeId:        begin.ChallengeId,
+		ChallengeSignature: signature,
+		Capabilities:       &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
+	}
+	completed, err := service.CompleteJoin(context.Background(), completeRequest)
+	if err != nil {
+		t.Fatalf("complete join: %v", err)
+	}
+	if completed.Status != sharedv1.NodeStatus_NODE_STATUS_ACTIVE {
+		t.Fatalf("status = %s, want ACTIVE", completed.Status)
+	}
+	if registrar.fundCalls != 1 {
+		t.Fatalf("fund calls = %d, want exactly 1 (the join float)", registrar.fundCalls)
+	}
+	var wantDest [ed25519.PublicKeySize]byte
+	copy(wantDest[:], publicKey)
+	if registrar.fundDest != wantDest {
+		t.Fatalf("funded account = %x, want the provider's own account %x", registrar.fundDest, wantDest)
+	}
+	if registrar.fundAmount != joinFloatAmount {
+		t.Fatalf("funded amount = %d, want joinFloatAmount (%d)", registrar.fundAmount, joinFloatAmount)
+	}
+
+	// The idempotent retry finds the provider ACTIVE: the registration
+	// branch (and with it the float transfer) is skipped entirely.
+	retried, err := service.CompleteJoin(context.Background(), completeRequest)
+	if err != nil {
+		t.Fatalf("retry complete join: %v", err)
+	}
+	if retried.ProviderId != completed.ProviderId {
+		t.Fatal("idempotent retry returned another provider")
+	}
+	if registrar.fundCalls != 1 {
+		t.Fatalf("idempotent retry re-sent the float transfer: fund calls = %d", registrar.fundCalls)
+	}
+}
+
+// The float transfer is best-effort BY DESIGN: registration already
+// finalized and the provider is ACTIVE, so a failed transfer must not fail
+// the join (that would desync the Agent from the repository). It is logged
+// loudly instead, and the Agent's own below-threshold degraded report
+// (ADR-046 §2) announces the consequence.
+func TestCompleteJoinSucceedsWhenTheFloatTransferFails(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate identity: %v", err)
+	}
+	registrar := &memoryRegistrar{fundErr: errors.New("chain refused the transfer")}
+	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), registrar)
+	service.now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
+
+	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
+		RequestId:       uuid.NewString(),
+		PublicKey:       publicKey,
+		ProtocolVersion: "1",
+		AgentVersion:    "0.1.0",
+	})
+	if err != nil {
+		t.Fatalf("begin join: %v", err)
+	}
+	signature := ed25519.Sign(privateKey, append([]byte(joinDomain), begin.ChallengeNonce...))
+	completed, err := service.CompleteJoin(context.Background(), &controlplanev1.CompleteJoinRequest{
+		RequestId:          uuid.NewString(),
+		ChallengeId:        begin.ChallengeId,
+		ChallengeSignature: signature,
+		Capabilities:       &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
+	})
+	if err != nil {
+		t.Fatalf("complete join must succeed despite the failed float transfer: %v", err)
+	}
+	if completed.Status != sharedv1.NodeStatus_NODE_STATUS_ACTIVE {
+		t.Fatalf("status = %s, want ACTIVE", completed.Status)
+	}
+	if registrar.fundCalls != 1 {
+		t.Fatalf("fund calls = %d, want the one attempted transfer", registrar.fundCalls)
 	}
 }
 

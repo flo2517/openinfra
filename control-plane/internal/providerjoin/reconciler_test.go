@@ -106,6 +106,13 @@ func (r *fakeRegistrar) EnsureActive(_ context.Context, provider [ed25519.Public
 	return r.behavior(r.calls[key])
 }
 
+// FundAccount satisfies the extended ProviderRegistrar interface; the
+// Reconciler only ever calls EnsureActive (the join float is CompleteJoin's
+// one-shot responsibility), so this is never exercised here.
+func (r *fakeRegistrar) FundAccount(context.Context, [ed25519.PublicKeySize]byte, uint64) error {
+	return nil
+}
+
 func testPublicKey(seed byte) []byte {
 	key := make([]byte, ed25519.PublicKeySize)
 	for i := range key {

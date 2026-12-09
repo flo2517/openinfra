@@ -33,11 +33,13 @@
 // 6): `SupportedSpecVersion`/`SupportedTransactionVersion` pin the call
 // vocabulary, and this client refuses any other chain BY NAME -- the same
 // exact-match posture the bridge and the Agent carry. The pins track main at
-// merge time: THIS branch (#295) renumbers the runtime to 14/7 and resyncs
-// the pair here in the same change -- the fifth aligned location (runtime
-// lib.rs, blockchainbridge/registrar.go, the networkvalidator fake chain,
-// agent-chain's EXPECTED_*, and this one). drift_test.go is the drift
-// detector so the next bump cannot forget the tenant client.
+// merge time: THIS branch (#298, #230's fees) renumbers the runtime to 15/8
+// and resyncs the pair here in the same change -- the fifth aligned location
+// (runtime lib.rs, blockchainbridge/registrar.go, the networkvalidator fake
+// chain, agent-chain's EXPECTED_*, and this one); #295 (the escrow legacy
+// quarantine) landed the 13/6 -> 14/7 resync first, so this PR takes
+// main+1. drift_test.go is the drift detector so the next bump cannot forget
+// the tenant client.
 //
 // # What the tenant key is
 //
@@ -85,14 +87,14 @@ const (
 )
 
 // SupportedSpecVersion / SupportedTransactionVersion pin the call vocabulary
-// this client encodes against: #295's runtime (main at the time of writing,
-// after #295 merges). The pins track main at merge time -- see the package
-// doc's runtime pin and drift_test.go (the fifth aligned location; the drift
-// detector fails the build when the runtime renumbers and this pair does not
-// follow).
+// this client encodes against: #298's runtime (#230's ADR-046 fees; main at
+// the time of writing, after #295's 14/7 landed first). The pins track main
+// at merge time -- see the package doc's runtime pin and drift_test.go (the
+// fifth aligned location; the drift detector fails the build when the
+// runtime renumbers and this pair does not follow).
 const (
-	SupportedSpecVersion        = 14
-	SupportedTransactionVersion = 7
+	SupportedSpecVersion        = 15
+	SupportedTransactionVersion = 8
 )
 
 // Errors, all named refusals.
