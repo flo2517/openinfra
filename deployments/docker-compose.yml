@@ -333,6 +333,20 @@ services:
     volumes:
       - ./local/agent:/var/lib/openinfra-agent
       - ./local/certs:/run/openinfra-tls:ro
+      # Issue #228 Phase A slice 3 (design §7.4, OQ5): the Agent's chain-spec
+      # directory, read-only -- deployments/local/chain/ holds the generated
+      # dev sudo key (already mounted this way into blockchain-node) and, once
+      # exported, chain-spec-agent.json (deployments/scripts/export-agent-
+      # chain-spec.sh --chain openinfra-dev; the opt-in wrapper is
+      # deployments/scripts/enable-agent-chain-verify.sh). INERT until the
+      # operator opts in: the Agent's config.yaml keeps `chain_mode: off`
+      # (ADR-044 §8's rollout posture -- off by default, verify is explicit),
+      # and nothing reads this mount. The light_client source verifies GRANDPA
+      # finality against the chain spec's boot peers (the node's p2p identity,
+      # the reachability trust anchor of ADR-044 §1) -- there is deliberately
+      # no separate submit endpoint: the provider-signed confirmation rides
+      # the same smoldot p2p channel as the reads (design §2.1a/§4.2).
+      - ./local/chain:/run/openinfra-chain:ro
     networks:
       - default
       - docker-executor
