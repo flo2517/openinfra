@@ -27,11 +27,24 @@
 # Comments are stripped before matching, per language: the rule's own
 # words (an ADR citation explaining that tls.CurveP256 is prohibited, a
 # test asserting a curve is absent in prose) are not usage and must not
-# fail the build -- only code/config positions are. Trade-off, stated
-# honestly: a `//` or `#` inside a string literal (a URL, a shell
-# ${var#prefix} expansion) truncates the rest of that line from matching;
-# code after such a construct on the same line is rare, and none of the
-# identifiers above ever appears inside a URL.
+# fail the build -- only code/config positions are. Two comment syntaxes
+# are handled (issue #260 item 3):
+#
+#   - "//" line comments AND "/* */" block comments for the C-family
+#     languages (Go, Rust, JS, .proto). Block comments may span lines and
+#     nest (Rust allows /* /* */ */); the stripper preserves line
+#     structure, so reported line numbers stay true.
+#   - "#" comments for shell, YAML, TOML, Dockerfiles and Makefiles.
+#
+# JSON has no comment syntax at all and is scanned raw -- a "//" inside a
+# JSON string is therefore harmless there, unlike in the "#" languages.
+# Trade-off that stays, stated honestly: string literals are NOT tracked,
+# so a "//", "/*" or "#" inside a string (a URL, a shell ${var#prefix}
+# expansion) truncates the rest of that line from matching -- a documented
+# false negative. Tracking quotes would misfire on Rust lifetimes ('a),
+# Go raw strings and JS template literals, so the honest trade-off beats
+# a clever stripper; code after such a construct on the same line is rare,
+# and none of the identifiers above ever appears inside a URL.
 #
 # Excluded, per ADR-048 §5 ("documentation and lockfiles excluded") and
 # for hygiene: docs/ and every *.md, lockfiles (Cargo.lock, go.sum, ...)
@@ -40,6 +53,11 @@
 # testdata/ fixtures (deliberately non-compliant test material lives
 # there, outside compiled code), and this script itself (its pattern
 # list is the one place the identifiers must appear).
+#
+# Scanned file types (issue #260 item 3 widened the list to close the
+# partial-coverage gap vs ADR-048 §5): *.go, *.rs, *.sh, *.bash, *.yml,
+# *.yaml, *.toml, Dockerfile*, *.dockerfile, *.proto, *.json, *.js and
+# Makefile.
 #
 # Usage:
 #   check-no-nist-curves.sh [--self-test] [path ...]
@@ -71,16 +89,54 @@ toml_pattern='^[[:space:]]*(\[dependencies\.(p256|p384|p521)\]|\[workspace\.depe
 
 # strip_comments <file>: the file's contents with comment payloads
 # removed, line structure (and therefore line numbers) preserved.
+#
+# The C-family branch runs an awk state machine over "//" + "/* */"
+# (nested block comments included, Rust-style): it emits one output line
+# per input line with comment payloads blanked, so grep -n's line numbers
+# still point at the right source line. Strings are deliberately not
+# tracked -- see the header's false-negative note. The case switch runs
+# on the file's BASENAME: a bare pattern like "Makefile" or "Dockerfile*"
+# must match every directory's file of that name, not just one spelled
+# as the whole path.
 strip_comments() {
-  local file=$1
-  case "$file" in
-    *.go | *.rs)
-      # Line comments and doc comments (//, ///, //!).
-      sed -E 's@//.*$@@' "$file"
+  local file=$1 base
+  base=${file##*/}
+  case "$base" in
+    *.go | *.rs | *.js | *.proto)
+      # Line comments (//, ///, //! included -- the first "//" ends the
+      # line) and block comments (/* */, nestable, multi-line).
+      awk '
+        {
+          out = ""
+          i = 1
+          n = length($0)
+          while (i <= n) {
+            two = substr($0, i, 2)
+            if (inblock) {
+              if (two == "/*") { depth++; i += 2 }
+              else if (two == "*/") { depth--; i += 2; if (depth == 0) inblock = 0 }
+              else { i++ }
+            } else if (two == "//") {
+              i = n + 1 # the rest of the line is a line comment
+            } else if (two == "/*") {
+              inblock = 1; depth = 1; i += 2
+            } else {
+              out = out substr($0, i, 1)
+              i++
+            }
+          }
+          print out
+        }
+      ' "$file"
       ;;
-    *.sh | *.bash | *.yml | *.yaml | *.toml | Dockerfile* | *.dockerfile)
+    *.sh | *.bash | *.yml | *.yaml | *.toml | Dockerfile* | *.dockerfile | Makefile)
       # Hash comments.
       sed -E 's@#.*$@@' "$file"
+      ;;
+    *.json)
+      # JSON has no comment syntax; scanned raw (a "//" inside a JSON
+      # string is harmless here -- see the header).
+      cat "$file"
       ;;
     *)
       cat "$file"
@@ -138,7 +194,8 @@ scan() {
          -o -name testdata -o -name docs \) -prune -o \
       -type f \( -name '*.go' -o -name '*.rs' -o -name '*.sh' -o -name '*.bash' \
          -o -name '*.yml' -o -name '*.yaml' -o -name '*.toml' \
-         -o -name 'Dockerfile*' -o -name '*.dockerfile' -o -name '*.proto' \) -print
+         -o -name 'Dockerfile*' -o -name '*.dockerfile' -o -name '*.proto' \
+         -o -name '*.json' -o -name '*.js' -o -name 'Makefile' \) -print
   )
 
   if [[ $violations -gt 0 ]]; then
@@ -198,16 +255,53 @@ self_test() {
     rm -f "$fixture"
   done
 
+  # Issue #260 item 3's widened coverage: a forbidden identifier in code
+  # position in each newly scanned file type must FAIL (|.delimiter: the
+  # contents contain colons). The Makefile gets its own loop because
+  # find selects files named exactly "Makefile" -- no suffix fits.
+  local -a new_type_forbidden=(
+    "forbidden-$RANDOM.js|const curve = \"secp256r1\";"
+    "forbidden-$RANDOM.json|{ \"curve\": \"prime256v1\" }"
+    "forbidden-$RANDOM.proto|string curve = \"secp256r1\";"
+    "forbidden-$RANDOM.rs|const CURVE: &str = \"secp384r1\";"
+  )
+  local entry type_name type_content
+  for entry in "${new_type_forbidden[@]}"; do
+    type_name=${entry%%|*}
+    type_content=${entry#*|}
+    printf '%s\n' "$type_content" >"$tmp/$type_name"
+    if scan "$tmp" >/dev/null 2>&1; then
+      echo "SELF-TEST FAIL: scanner accepted a $type_name fixture containing '$type_content'" >&2
+      failures=$((failures + 1))
+    fi
+    rm -f "$tmp/$type_name"
+  done
+  printf 'CURVE := prime256v1\n' >"$tmp/Makefile"
+  if scan "$tmp" >/dev/null 2>&1; then
+    echo "SELF-TEST FAIL: scanner accepted a Makefile containing 'prime256v1'" >&2
+    failures=$((failures + 1))
+  fi
+  rm -f "$tmp/Makefile"
+
   # Material that must stay legal must PASS: secp256k1 (ADR-048's Out of
   # scope section), the allowed curve family, and comments documenting
-  # the prohibition (the rule's own words are not usage).
+  # the prohibition (the rule's own words are not usage) -- in every
+  # comment syntax the stripper handles: "//" line comments, multi-line
+  # "/* */" block comments (including nested ones, Rust-style, issue
+  # #260 item 3), and "#" hash comments.
   local -a legal_files=(
     "legal-kx.go:package main\n\nimport \"crypto/tls\"\n\nvar prefs = []tls.CurveID{tls.X25519MLKEM768, tls.X25519}\n"
     "legal-k1.rs:// MultiSignature::Ecdsa is secp256k1, not P-256: ADR-048 Out of scope.\nfn f() -> u32 { 0 }\n"
     "legal-comment.go:// ADR-048 prohibits elliptic.P256(), tls.CurveP256, secp256r1,\n// prime256v1, ECDSA_NISTP256_SHA256 and ES256; none may be used.\npackage main\n"
     "legal-comment.sh:# generate-dev-certs.sh: the pre-#242 stack used rsa:3072 and\n# prime256v1-style NIST curves nowhere; ADR-048 keeps it that way.\ntrue\n"
+    "legal-block.go:package main\n\nvar y = 2 /* a block comment naming secp384r1 */ + 3\nvar z = 4\n"
+    "legal-block.rs:/*\n * ADR-048 §1 prohibits secp256r1 and elliptic.P256() here:\n * a Rust block comment documenting the ban must not trip the\n * denylist (issue #260 item 3: block-comment stripping).\n */\nfn f2() -> u32 { 0 }\n"
+    "legal-nested.rs:/* outer\n * /* inner /* deeper: secp521r1 stays commented */\n * back to outer, ECDSA_NISTP384_SHA384 too\n */\nfn g() -> u32 { 1 }\n"
+    "legal-comment.js:// ADR-048: no secp256r1 in code.\n/* nor ECDSA_NISTP256_SHA256 in blocks. */\nexport const curve = \"x25519\";\n"
+    "legal-comment.proto:// ADR-048 §1 prohibits prime256v1.\n/* and ES256 credentials. */\nsyntax = \"proto3\";\n"
+    "Makefile:# ADR-048: the dev PKI is Ed25519; no prime256v1 anywhere.\ncurve := x25519\n"
   )
-  local entry name content
+  local name content
   for entry in "${legal_files[@]}"; do
     name=${entry%%:*}
     content=${entry#*:}
@@ -217,7 +311,7 @@ self_test() {
     echo "SELF-TEST FAIL: scanner rejected material that must stay legal (see above)" >&2
     failures=$((failures + 1))
   fi
-  rm -f "$tmp"/legal-*
+  rm -f "$tmp"/legal-* "$tmp/Makefile"
 
   if [[ $failures -gt 0 ]]; then
     echo "SELF-TEST FAIL: $failures failure(s)" >&2
