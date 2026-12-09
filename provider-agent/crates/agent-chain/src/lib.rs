@@ -1,17 +1,21 @@
 //! `agent-chain` -- the Provider Agent's chain access layer.
 //!
-//! Issue #228 Phase A, slice 1 (docs/228-phase-a-design.md §7.2): the
-//! [`ChainVerifier`] seam (verifier.rs) with its two ADR-044 §1-allowed
-//! transports -- the embedded smoldot-light client (source_light.rs, the
-//! default, the only source that verifies GRANDPA finality itself) and the
-//! operator's own full node (source_operator.rs, fenced to loopback/local
-//! sockets) -- plus the hand-rolled SCALE codec and storage-key derivations
-//! (codec.rs), cross-checked against the Go bridge's encoders.
+//! Issue #228 Phase A (ADR-044): the [`ChainVerifier`] seam (verifier.rs)
+//! with its two ADR-044 §1-allowed transports -- the embedded smoldot-light
+//! client (source_light.rs, the default, the only source that verifies
+//! GRANDPA finality itself) and the operator's own full node
+//! (source_operator.rs, fenced to loopback/local sockets) -- plus the
+//! hand-rolled SCALE codec and storage-key derivations (codec.rs),
+//! cross-checked against the Go bridge's encoders, and the
+//! provider-signed confirmation flow (submit.rs: single-flight queue,
+//! nonce, submission through the configured source's channel, finality
+//! wait, restart rescan).
 //!
-//! **This slice changes no deploy behaviour.** `chain_mode` defaults to
-//! `off` and stays the only mode the deploy path knows; the verifier is
-//! constructed from config and nothing else. The four pre-deploy checks and
-//! the confirmation flow land in slice 2 against this seam.
+//! Slice 1 (merged #273) shipped the seam with `chain_mode = off` as the
+//! only mode. Slice 2 (this crate's `submit` module + agent-api's deploy
+//! path) wires `chain_mode = verify`: the four pre-deploy checks and the
+//! confirmation flow run against this seam. `chain_mode = off` still builds
+//! nothing and changes nothing (ADR-044 §8's release-N posture).
 //!
 //! Licence note (ADR-044 Status-section licence amendment, J11): smoldot and
 //! smoldot-light are `GPL-3.0-or-later WITH Classpath-exception-2.0`, accepted
@@ -25,6 +29,7 @@
 pub mod codec;
 pub mod source_light;
 pub mod source_operator;
+pub mod submit;
 pub mod verifier;
 
 use std::sync::Arc;
@@ -248,14 +253,14 @@ fn parse_hash32(hex_value: &str) -> Result<[u8; 32], String> {
 /// Builds the [`ChainVerifier`] this Agent's config selects (design §3.5's
 /// dependency direction: agent-cli constructs, agent-chain implements).
 ///
-/// - `chain_mode = off` (the default, and the only mode slice 1 ships):
-///   `Ok(None)` -- no chain connection, no behaviour change (ADR-044 §8's
-///   release-N posture).
+/// - `chain_mode = off` (the default): `Ok(None)` -- no chain connection, no
+///   behaviour change (ADR-044 §8's release-N posture; the deploy path's
+///   `chain`/`confirmations` stay `None`, today's behaviour exactly).
 /// - `chain_mode = verify`: the configured source is constructed and its
 ///   config validated end-to-end (chain spec parsed and ADR-048-filtered, or
-///   the operator endpoint fenced). Enforcement in the deploy path lands in
-///   slice 2; until then agent-cli logs this loudly rather than letting a
-///   `verify` config pass silently unverified.
+///   the operator endpoint fenced); agent-cli pairs it with the
+///   confirmation submitter and injects both into the deploy path, which
+///   runs the four pre-deploy checks (ADR-044 §3) against it.
 /// - `chain_mode = pull`: refused -- Phase B, not implemented (design §3.5:
 ///   "rejected explicitly if set", never silently treated as `verify`).
 pub async fn build_verifier(

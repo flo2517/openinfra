@@ -25,6 +25,7 @@ dependencies = [
 name = "agent-api"
 version = "0.1.0"
 dependencies = [
+ "agent-chain",
  "agent-core",
  "agent-inventory",
  "anyhow",

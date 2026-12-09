@@ -30,12 +30,17 @@ pub use openinfra::agent::v1 as proto;
 
 use crate::openinfra::shared::v1::MeteringSummary;
 use crate::proto::*;
+use agent_chain::submit::ConfirmationSubmitter;
+use agent_chain::verifier::ChainVerifier;
 use agent_core::{
-    disconnect::DisconnectState, identity::IdentityManager, local_state::LocalStateError,
+    disconnect::DisconnectState,
+    identity::IdentityManager,
+    local_state::{LocalState, LocalStateError},
     AgentConfig,
 };
 use agent_inventory::InventoryManager;
 use async_trait::async_trait;
+use prost::Message as _;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -45,7 +50,7 @@ use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 fn executor_status_error(error: anyhow::Error) -> Status {
     if matches!(
@@ -227,6 +232,22 @@ pub struct AgentGrpcServer {
     /// heartbeat task is the only writer (`record_success`/
     /// `record_failure`).
     pub disconnect_state: DisconnectState,
+    /// Issue #228 Phase A slice 2 (design §3.1): the chain verifier
+    /// `deploy` consults between the disconnect gate and the event bus when
+    /// `chain_mode = verify` -- the four pre-deploy checks (ADR-044 §3) run
+    /// strictly before the executor. `None` when `chain_mode = off`:
+    /// today's behaviour exactly (ADR-044 §8's release-N posture, required
+    /// test 9).
+    pub chain: Option<Arc<dyn ChainVerifier>>,
+    /// The provider-signed confirmation queue (design §4.1): enqueued on
+    /// deploy success when `chain_mode = verify`; `None` when off. Paired
+    /// with `chain` by agent-cli (both built from the same verifier).
+    pub confirmations: Option<Arc<ConfirmationSubmitter>>,
+    /// ADR-028's durable `lease_id -> container` mapping (agent-core's
+    /// LocalState): check 4 (no_foreign_confirmation, design §3.3) reads it
+    /// to tell this Agent's own deployments from foreign ones. The executor
+    /// writes it (before `deploy` returns); the server only reads.
+    pub local_state: Arc<LocalState>,
 }
 
 /// Sentinel key for a MeasureBandwidth caller this handler could not
@@ -410,6 +431,29 @@ fn metering_signed_bytes(summary: &MeteringSummary) -> Vec<u8> {
     signed
 }
 
+/// This Agent's gRPC service implementation.
+impl AgentGrpcServer {
+    /// This Agent's on-chain account: its Ed25519 identity public key
+    /// (ADR-044 §1.2 -- the same 32-byte key the Control Plane bridge
+    /// registered the provider under, so check 1 compares the lease's
+    /// `provider` against the Agent's own identity).
+    async fn chain_account(&self) -> Result<[u8; 32], Status> {
+        let public_key = self
+            .identity_manager
+            .get_public_key()
+            .await
+            .map_err(|e| Status::internal(format!("Identity error: {:?}", e)))?;
+        let bytes = hex::decode(&public_key)
+            .map_err(|e| Status::internal(format!("identity public key is not hex: {e}")))?;
+        bytes.as_slice().try_into().map_err(|_| {
+            Status::internal(format!(
+                "identity public key is {} bytes, expected 32",
+                bytes.len()
+            ))
+        })
+    }
+}
+
 #[tonic::async_trait]
 impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
     async fn get_agent_info(
@@ -468,6 +512,68 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             req.workload_id
         );
 
+        // Issue #228 Phase A slice 2 (ADR-044 §3, design §3.1): the chain
+        // verification runs strictly AFTER the disconnect gate above and
+        // BEFORE the CmdDeploy event -- before the executor is called, for
+        // both runtimes. `chain_mode = off` (chain/confirmations None) keeps
+        // today's behaviour exactly (required test 9); in `verify` mode a
+        // push executes only if it matches a finalized lease naming this
+        // Agent, and every failure is an explicit named refusal -- never a
+        // silent fallback to trusting the push (design §3.4).
+        if let Some(chain) = self.chain.as_ref() {
+            let account = self.chain_account().await?;
+            // One bounded sub-budget for the whole verification (checks 0-4,
+            // design §3.4): well inside the handler's 60 s deploy budget;
+            // expiry is a refusal, never a hang and never a pass.
+            let timeout = Duration::from_secs(self.config.chain.verification_timeout_secs);
+            match tokio::time::timeout(
+                timeout,
+                // `&**chain`: the &Arc<dyn ChainVerifier> -> &dyn ChainVerifier
+                // deref coercion does not fire for an unsized target (rustc
+                // tries the unsize path instead); the double deref is explicit.
+                run_predeploy_verification(&**chain, &self.local_state, &req, &account),
+            )
+            .await
+            {
+                Err(_elapsed) => {
+                    let status = Status::failed_precondition(format!(
+                        "chain_readiness (lease_id={}, workload_id={}): verification_timeout \
+                         after {}s -- a verification that cannot complete is a refusal, \
+                         never a pass",
+                        req.lease_id,
+                        req.workload_id,
+                        timeout.as_secs()
+                    ));
+                    warn!(
+                        lease_id = %req.lease_id,
+                        workload_id = %req.workload_id,
+                        timeout_secs = timeout.as_secs(),
+                        "deploy refused: chain verification timed out"
+                    );
+                    return Err(status);
+                }
+                Ok(Err(refusal)) => {
+                    // Audit trail (design §3.4): check name, ids, refusal
+                    // class -- nothing secret in the log or the response.
+                    warn!(
+                        check = refusal.check_name(),
+                        lease_id = %req.lease_id,
+                        workload_id = %req.workload_id,
+                        reason = %refusal.detail(),
+                        "deploy refused by chain verification"
+                    );
+                    return Err(refusal.into_status(&req));
+                }
+                Ok(Ok(())) => {
+                    info!(
+                        lease_id = %req.lease_id,
+                        workload_id = %req.workload_id,
+                        "deploy passed chain verification (check 0 readiness + checks 1-4)"
+                    );
+                }
+            }
+        }
+
         let (tx, rx) = oneshot::channel();
 
         let event = AgentEvent::CmdDeploy {
@@ -481,11 +587,41 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         }
 
         match tokio::time::timeout(Duration::from_secs(60), rx).await {
-            Ok(Ok(Ok(container_id))) => Ok(Response::new(DeployResponse {
-                success: true,
-                container_id,
-                error: "".to_string(),
-            })),
+            Ok(Ok(Ok(container_id))) => {
+                // design §4.1 (ADR-044 §3/§6): enqueue the provider-signed
+                // confirmation ASYNCHRONOUSLY -- the gRPC response goes back
+                // to the Control Plane immediately (the push path's latency
+                // and success semantics are unchanged, "keeps reporting as
+                // today"), and the executor persisted the lease_id ->
+                // container record BEFORE returning, so the submission can
+                // never precede the durable mapping.
+                if let Some(submitter) = self.confirmations.as_ref() {
+                    match req.lease_id.parse::<u64>() {
+                        Ok(lease_id) => {
+                            let queued = submitter.enqueue(lease_id);
+                            info!(
+                                lease_id,
+                                queued, "deploy confirmation enqueued (single-flight queue)"
+                            );
+                        }
+                        Err(_) => {
+                            // Unreachable in verify mode: check 1 refused an
+                            // unparseable lease_id before the executor ran.
+                            // Logged, never silently dropped.
+                            error!(
+                                lease_id = %req.lease_id,
+                                "deploy succeeded but lease_id is not a u64: \
+                                 the confirmation cannot be queued"
+                            );
+                        }
+                    }
+                }
+                Ok(Response::new(DeployResponse {
+                    success: true,
+                    container_id,
+                    error: "".to_string(),
+                }))
+            }
             Ok(Ok(Err(e))) => Ok(Response::new(DeployResponse {
                 success: false,
                 container_id: "".to_string(),
@@ -792,6 +928,464 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Issue #228 Phase A slice 2: the four pre-deploy checks (ADR-044 §3,
+// design §3). Check 0 (readiness) + checks 1-4 run in `deploy` between the
+// ADR-028 disconnect gate and the CmdDeploy event -- strictly before the
+// executor is called, for both runtimes (design §3.1).
+//
+// The refusal contract (design §3.4):
+//   - gRPC FAILED_PRECONDITION -- the same code the disconnect gate uses --
+//     with the message carrying the CHECK NAME and the lease_id/workload_id
+//     only. Nothing secret: no key material, no definition bytes, no peer
+//     addresses in the response.
+//   - Every refusal is logged (check name, ids, refusal class) -- the audit
+//     trail "refused X against finalized head H".
+//   - No silent fallback: a verification that cannot complete (chain
+//     unreachable, timeout, decode error, version mismatch) is a refusal,
+//     never a pass.
+//   - The whole verification runs under one bounded timeout
+//     (verification_timeout_secs, default 10 s); expiry = refusal, never a
+//     hang and never a pass.
+// ---------------------------------------------------------------------------
+
+/// The canonical commitment formula, byte-identical to the Control Plane's
+/// `canonicalResourceHash` (control-plane/internal/orchestrator/worker.go:
+/// 807-816): `sha256("openinfra-resource-v1\0" || definition || 0x00 ||
+/// image)`, where `definition` is the protobuf-encoded `WorkloadDefinition`
+/// and `image` the runtime-appropriate image field (design §3.3 check 2).
+///
+/// Commitment versioning (ADR-045, design §3.3): Phase A verifies the
+/// `openinfra-resource-v1` hash -- the only commitment the current runtime
+/// carries. When ADR-045 lands, leases will commit the salted
+/// `openinfra-spec-v2` hash instead; this function is the v1 branch of the
+/// dispatch that check 2 grows with that implementation (the seam: an
+/// unknown commitment version is refused, never guessed -- there is no
+/// version field to dispatch on yet, so v1 is unconditional today).
+fn canonical_resource_hash_v1(definition: &[u8], image: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"openinfra-resource-v1\0");
+    hasher.update(definition);
+    hasher.update([0u8]);
+    hasher.update(image);
+    hasher.finalize().into()
+}
+
+/// The named, distinct refusals of the four pre-deploy checks (design
+/// §3.3/§3.4). Every variant maps 1:1 to a check name in the gRPC message --
+/// the tenant/operator must know WHICH check refused and WHY.
+#[derive(Debug)]
+enum PreDeployRefusal {
+    /// Check 0 (design §3.2): the readiness gate -- no finalized head,
+    /// runtime-version mismatch, or the ADR-044 §5 lag gate. The
+    /// whole-verification timeout carries this name too (design §3.4:
+    /// "chain_readiness/verification_timeout"), via the deploy handler's
+    /// own timeout branch.
+    ChainReadiness(String),
+    /// A verification step that could not complete: a chain read or decode
+    /// failed, or a request field could not be processed against the chain.
+    /// Design §3.4's no-silent-fallback class -- a refusal, never a pass.
+    VerificationError(String),
+    /// Check 1: no lease at the finalized head (includes a lease_id that is
+    /// not the decimal u64 of an on-chain lease -- it can never match one).
+    LeaseAbsent(String),
+    /// Check 1: the lease names a different provider (the compromised-
+    /// Control-Plane-pushes-another-provider's-lease case, ADR-044's threat
+    /// table).
+    LeaseProviderMismatch,
+    /// Check 1: the lease state is not Active -- only Active authorizes
+    /// deployment (design §3.3's J3 strictness: both lease paths pass
+    /// EnsureLeaseActive before dispatch, so every legitimate push finds an
+    /// Active lease).
+    LeaseNotActive(String),
+    /// Check 1: the finalized block number is at or past the lease's `end`.
+    LeaseExpired { finalized: u64, end: u32 },
+    /// Check 2: `workload_definition` is empty -- the field is the hashed
+    /// bytes; an empty value can never match a real lease (fail closed per
+    /// PR #238's field doc).
+    WorkloadDefinitionMissing,
+    /// Check 2: the recomputed canonical hash of (workload_definition,
+    /// hashed image) does not equal the finalized lease's `resource_hash` --
+    /// the image or the definition was altered in transit (ADR-044's threat
+    /// table row 3). The detail names which input was hashed, never the
+    /// bytes or hashes themselves (design §3.4: nothing secret in the
+    /// response).
+    ResourceHashMismatch(&'static str),
+    /// Check 2: the VM-flavored request's image fields are inconsistent --
+    /// a non-empty `image` on a RUNTIME_VM request, or a missing/empty qcow2
+    /// reference: the field the lease hashed (`vm.vm_image_url`, design
+    /// §3.3's verified subtlety) and the field that would execute are
+    /// desynchronized -- exactly what a compromised pusher would use to
+    /// trick the Agent.
+    VmImageFieldInconsistent(String),
+    /// Check 3: the limits the Agent will enforce exceed what was committed
+    /// -- the definition's requirements or, for on-chain-scheduled leases,
+    /// the ScheduledLeases record's committed capacity. The detail names
+    /// which bound and carries the values (not secret).
+    LimitsExceedCommitment(String),
+    /// Check 4: the lease is confirmed on chain but this Agent holds no
+    /// capacity-consuming local record for it -- the confirmation belongs to
+    /// a deployment this Agent process cannot see (lost state, or another
+    /// deployment). Fail closed; the named recovery is the lease's natural
+    /// end + rescheduling, never a forced redeploy (design §3.3).
+    ConfirmationWithoutLocalRecord,
+    /// Check 4: the lease is already bound to a DIFFERENT workload_id on
+    /// this Agent -- one lease <-> one workload; a violation is forgery or
+    /// state corruption (design §3.3).
+    LeaseAlreadyDeployed(String),
+}
+
+impl PreDeployRefusal {
+    /// The check name the gRPC message carries (design §3.4).
+    fn check_name(&self) -> &'static str {
+        match self {
+            Self::ChainReadiness(_) => "chain_readiness",
+            Self::VerificationError(_) => "verification_error",
+            Self::LeaseAbsent(_) => "lease_absent",
+            Self::LeaseProviderMismatch => "lease_provider_mismatch",
+            Self::LeaseNotActive(_) => "lease_not_active",
+            Self::LeaseExpired { .. } => "lease_expired",
+            Self::WorkloadDefinitionMissing => "workload_definition_missing",
+            Self::ResourceHashMismatch(_) => "resource_hash_mismatch",
+            Self::VmImageFieldInconsistent(_) => "vm_image_field_inconsistent",
+            Self::LimitsExceedCommitment(_) => "limits_exceed_commitment",
+            Self::ConfirmationWithoutLocalRecord => "confirmation_without_local_record",
+            Self::LeaseAlreadyDeployed(_) => "lease_already_deployed",
+        }
+    }
+
+    /// The refusal's reason (logged and carried in the message; no secrets).
+    fn detail(&self) -> String {
+        match self {
+            Self::ChainReadiness(reason) => reason.clone(),
+            Self::VerificationError(reason) => reason.clone(),
+            Self::LeaseAbsent(reason) => reason.clone(),
+            Self::LeaseProviderMismatch => {
+                "the finalized lease names a different provider than this Agent".to_string()
+            }
+            Self::LeaseNotActive(reason) => reason.clone(),
+            Self::LeaseExpired { finalized, end } => {
+                format!("finalized block {finalized} is at or past the lease's end ({end})")
+            }
+            Self::WorkloadDefinitionMissing => {
+                "workload_definition is empty: the Agent cannot re-derive the \
+                 lease's resource_hash commitment"
+                    .to_string()
+            }
+            Self::ResourceHashMismatch(hashed) => format!(
+                "the recomputed openinfra-resource-v1 hash over ({hashed}) does not match the \
+                 finalized lease's resource_hash: the image or the definition was altered"
+            ),
+            Self::VmImageFieldInconsistent(reason) => reason.clone(),
+            Self::LimitsExceedCommitment(reason) => reason.clone(),
+            Self::ConfirmationWithoutLocalRecord => {
+                "the lease is confirmed on chain but no capacity-consuming local record \
+                 exists: the confirmation belongs to a deployment this Agent cannot see"
+                    .to_string()
+            }
+            Self::LeaseAlreadyDeployed(reason) => reason.clone(),
+        }
+    }
+
+    /// The gRPC refusal (design §3.4): FAILED_PRECONDITION -- the same code
+    /// the disconnect gate uses -- carrying the check name and the
+    /// lease_id/workload_id only.
+    fn into_status(self, req: &DeployRequest) -> Status {
+        Status::failed_precondition(format!(
+            "{} (lease_id={}, workload_id={}): {}",
+            self.check_name(),
+            req.lease_id,
+            req.workload_id,
+            self.detail()
+        ))
+    }
+}
+
+fn verification_error(error: impl std::fmt::Display) -> PreDeployRefusal {
+    PreDeployRefusal::VerificationError(error.to_string())
+}
+
+/// Check 0 + checks 1-4 (design §3.2/§3.3), in ADR-044 §3's order, against
+/// the verifier's VERIFIED FINALIZED state (ADR-044 §2's finalized-only
+/// rule: every read targets the source's finalized head, so a reorg can
+/// never invalidate a decision already made). `account` is this Agent's
+/// on-chain account (its identity public key). Returns `Ok(())` only when
+/// every check passed; every failure is a named [`PreDeployRefusal`].
+async fn run_predeploy_verification(
+    chain: &dyn ChainVerifier,
+    local_state: &LocalState,
+    req: &DeployRequest,
+    account: &[u8; 32],
+) -> Result<(), PreDeployRefusal> {
+    // -- Check 0: chain readiness (design §3.2) ----------------------------
+    // Synced (a source without a finalized head refuses), runtime-version
+    // exact-match, and the ADR-044 §5 lag gate. This is also what makes
+    // "lease not yet finalized" (ADR-044's required test 2) a refusal rather
+    // than a hang: every read below targets the verified finalized head.
+    chain
+        .readiness()
+        .await
+        .map_err(|error| PreDeployRefusal::ChainReadiness(error.to_string()))?;
+
+    // The on-chain lease id: DeployRequest.lease_id carries the decimal
+    // string of the u64 the Control Plane's bridge registered (the
+    // orchestrator itself parses it with strconv.ParseUint before
+    // EnsureLeaseActive). An unparseable id can never match a finalized
+    // lease: folded into lease_absent with the reason named.
+    let lease_id: u64 = req.lease_id.parse().map_err(|_| {
+        PreDeployRefusal::LeaseAbsent(format!(
+            "lease_id {:?} is not the decimal u64 of an on-chain lease",
+            req.lease_id
+        ))
+    })?;
+
+    let head = chain.finalized_head().await.map_err(verification_error)?;
+
+    // -- Check 1: lease_authorized (design §3.3) ----------------------------
+    let lease = chain
+        .read_lease(lease_id)
+        .await
+        .map_err(verification_error)?
+        .ok_or_else(|| {
+            PreDeployRefusal::LeaseAbsent(format!(
+                "no lease {lease_id} at finalized head {}",
+                head.number
+            ))
+        })?;
+    if lease.provider != *account {
+        return Err(PreDeployRefusal::LeaseProviderMismatch);
+    }
+    if lease.state != agent_chain::codec::LeaseState::Active {
+        return Err(PreDeployRefusal::LeaseNotActive(format!(
+            "lease state is {:?}: only Active authorizes deployment",
+            lease.state
+        )));
+    }
+    if head.number >= u64::from(lease.end) {
+        return Err(PreDeployRefusal::LeaseExpired {
+            finalized: head.number,
+            end: lease.end,
+        });
+    }
+    // J9 (design §8): lease.start is logged, not enforced -- a legitimate
+    // lease is always started before activation; enforcing it would only add
+    // a clock-skew refusal axis.
+    tracing::debug!(
+        lease_id,
+        start = lease.start,
+        end = lease.end,
+        finalized = head.number,
+        "lease term verified against the finalized head"
+    );
+
+    // -- Check 2: resource_hash_bound (design §3.3) -------------------------
+    if req.workload_definition.is_empty() {
+        return Err(PreDeployRefusal::WorkloadDefinitionMissing);
+    }
+    // The hashed image is runtime-dependent (design §3.3's verified
+    // subtlety): for VM-flavored workloads the orchestrator moves the qcow2
+    // reference to vm.vm_image_url and empties request.image, while the
+    // lease's resource_hash was computed over that same qcow2 reference.
+    let hashed_image: &[u8] = match Runtime::try_from(req.runtime) {
+        Ok(Runtime::Vm) => {
+            if !req.image.is_empty() {
+                return Err(PreDeployRefusal::VmImageFieldInconsistent(
+                    "image must be empty on a RUNTIME_VM request: the hashed field is \
+                     vm.vm_image_url"
+                        .to_string(),
+                ));
+            }
+            let vm = req.vm.as_ref().ok_or_else(|| {
+                PreDeployRefusal::VmImageFieldInconsistent(
+                    "RUNTIME_VM request carries no vm spec: the hashed qcow2 reference is \
+                     absent"
+                        .to_string(),
+                )
+            })?;
+            if vm.vm_image_url.is_empty() {
+                return Err(PreDeployRefusal::VmImageFieldInconsistent(
+                    "RUNTIME_VM request carries an empty vm.vm_image_url".to_string(),
+                ));
+            }
+            vm.vm_image_url.as_bytes()
+        }
+        // RUNTIME_CONTAINER and RUNTIME_UNSPECIFIED (which the Agent treats
+        // as container, design §3.3) hash request.image.
+        Ok(Runtime::Container | Runtime::Unspecified) => req.image.as_bytes(),
+        Err(_) => {
+            return Err(PreDeployRefusal::VerificationError(format!(
+                "runtime value {} is not a valid Runtime",
+                req.runtime
+            )));
+        }
+    };
+    let recomputed = canonical_resource_hash_v1(&req.workload_definition, hashed_image);
+    if recomputed != lease.resource_hash {
+        return Err(PreDeployRefusal::ResourceHashMismatch(
+            if hashed_image == req.image.as_bytes() {
+                "workload_definition, image"
+            } else {
+                "workload_definition, vm.vm_image_url"
+            },
+        ));
+    }
+    // scheduling_block_hash (field 11): audit correlation only in Phase A
+    // (design J6, OQ4 resolved): length-checked and logged, never a refusal
+    // criterion. Absent = the off-chain-path lease (allowed).
+    if !req.scheduling_block_hash.is_empty() && req.scheduling_block_hash.len() != 32 {
+        warn!(
+            lease_id,
+            len = req.scheduling_block_hash.len(),
+            "scheduling_block_hash is not 32 bytes: audit correlation only in Phase A, \
+             logged not refused (design J6)"
+        );
+    } else if !req.scheduling_block_hash.is_empty() {
+        tracing::debug!(
+            lease_id,
+            scheduling_block_hash = %hex::encode(&req.scheduling_block_hash),
+            "lease came from the on-chain scheduling path (audit correlation)"
+        );
+    }
+
+    // -- Check 3: limits_within_commitment (design §3.3) --------------------
+    // A push without limits has nothing for this check to bound; the
+    // executor's deployment() refuses it explicitly ("resource limits are
+    // required") -- existing behaviour, unchanged.
+    if let Some(limits) = req.limits.as_ref() {
+        // (a) against the DEFINITION: the limits the Agent will enforce must
+        // not exceed what the committed definition's requirements declare.
+        let definition: crate::openinfra::shared::v1::WorkloadDefinition =
+            crate::openinfra::shared::v1::WorkloadDefinition::decode(
+                req.workload_definition.as_slice(),
+            )
+            .map_err(|error| {
+                PreDeployRefusal::VerificationError(format!(
+                    "workload_definition does not decode as a WorkloadDefinition: {error}"
+                ))
+            })?;
+        let requirements = definition.requirements.as_ref().ok_or_else(|| {
+            PreDeployRefusal::VerificationError(
+                "the committed WorkloadDefinition carries no requirements: the limits cannot \
+                 be verified against the commitment"
+                    .to_string(),
+            )
+        })?;
+        if limits.cpu_cores > requirements.cpu {
+            return Err(PreDeployRefusal::LimitsExceedCommitment(format!(
+                "limits.cpu_cores {} exceeds the definition's requirements.cpu {}",
+                limits.cpu_cores, requirements.cpu
+            )));
+        }
+        if limits.memory_mb > requirements.ram_mb {
+            return Err(PreDeployRefusal::LimitsExceedCommitment(format!(
+                "limits.memory_mb {} exceeds the definition's requirements.ram_mb {}",
+                limits.memory_mb, requirements.ram_mb
+            )));
+        }
+        // Bandwidth: a declared requirement bounds the egress limit; an
+        // UNDECLARED requirement bounds it at 0 (the Control Plane's own
+        // workloadEgressMbps convention -- no Bandwidth means 0 -- so a
+        // legitimate push never carries egress the definition didn't ask
+        // for, and a tampered one is caught fail-closed).
+        let egress_bound = requirements
+            .bandwidth
+            .as_ref()
+            .map(|bandwidth| bandwidth.egress_mbps)
+            .unwrap_or(0);
+        if limits.egress_mbps > egress_bound {
+            return Err(PreDeployRefusal::LimitsExceedCommitment(format!(
+                "limits.egress_mbps {} exceeds the definition's committed egress ({}: \
+                 no declared bandwidth requirement means 0)",
+                limits.egress_mbps, egress_bound
+            )));
+        }
+
+        // (b) against the ON-CHAIN commitment, for leases that have a
+        // ScheduledLeases record (the on-chain-scheduled path). A lease with
+        // no record (off-chain path) is bounded by the definition alone.
+        if let Some(record) = chain
+            .read_scheduled(lease_id)
+            .await
+            .map_err(verification_error)?
+        {
+            if record.provider != *account {
+                return Err(PreDeployRefusal::VerificationError(format!(
+                    "ScheduledLeases[{lease_id}] names a different provider than the lease: \
+                     inconsistent on-chain state"
+                )));
+            }
+            // J7 (design §8): the record stores cpu in MILLOCORES (u32)
+            // while limits.cpu_cores is a float core count -- compare
+            // round(cpu_cores × 1000) ≤ record.cpu with round-half-away-
+            // from-zero, the same rule the Control Plane's
+            // CPUCoresToMillicores applies (math.Round). Tested both ways
+            // (exact and off-boundary): a boundary that refused legitimate
+            // deploys would be a liveness bug, one that accepted
+            // over-commitment a security bug.
+            let millicores = (f64::from(limits.cpu_cores) * 1000.0).round() as u64;
+            if millicores > u64::from(record.cpu) {
+                return Err(PreDeployRefusal::LimitsExceedCommitment(format!(
+                    "limits.cpu_cores {} (~{millicores} millicores) exceeds the on-chain \
+                     commitment of {} millicores",
+                    limits.cpu_cores, record.cpu
+                )));
+            }
+            if limits.memory_mb > 0 && (limits.memory_mb as u128) > record.ram as u128 {
+                return Err(PreDeployRefusal::LimitsExceedCommitment(format!(
+                    "limits.memory_mb {} exceeds the on-chain commitment of {} MB",
+                    limits.memory_mb, record.ram
+                )));
+            }
+            // The record's storage commitment has no push-side counterpart:
+            // ResourceLimits carries cpu/memory/egress only (storage is
+            // committed and enforced at scheduling time, not at deploy).
+        }
+    }
+
+    // -- Check 4: no_foreign_confirmation (design §3.3) ---------------------
+    // Restart safety (ADR-044 §3 check 4 + §6): the lease must have no
+    // recorded confirmation for a DIFFERENT deployment of this Agent.
+    let confirmation = chain
+        .read_confirmation(lease_id)
+        .await
+        .map_err(verification_error)?;
+    let records = local_state
+        .workloads_for_lease(&req.lease_id)
+        .map_err(|error| {
+            PreDeployRefusal::VerificationError(format!("local state read failed: {error}"))
+        })?;
+    if confirmation != 0
+        && !records
+            .iter()
+            .any(|record| record.phase.consumes_capacity())
+    {
+        // A confirmed lease was deployed by this Agent already: the local
+        // record that was confirmed must still be visible. Missing = lost
+        // state or a foreign confirmation -- fail closed; never deploy a
+        // second time for an already-confirmed lease. The named recovery is
+        // the lease's natural end + ADR-038's reselection path, not a forced
+        // redeploy.
+        return Err(PreDeployRefusal::ConfirmationWithoutLocalRecord);
+    }
+    // Local uniqueness: at most one workload per lease. A push whose
+    // workload_id differs from the record already bound to this lease_id is
+    // forgery or state corruption; a push with the SAME workload_id is the
+    // legitimate retry case (the executor's reserve_workload → Existing →
+    // inspect/reconcile idempotency makes it a no-or-reconcile, never a
+    // second container).
+    for record in &records {
+        if record.workload_id != req.workload_id {
+            return Err(PreDeployRefusal::LeaseAlreadyDeployed(format!(
+                "lease {lease_id} is already bound to workload {} on this Agent: one lease \
+                 <-> one workload",
+                record.workload_id
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -878,16 +1472,25 @@ mod tests {
         (Arc::new(identity), dir)
     }
 
-    fn test_server(identity_manager: Arc<dyn IdentityManager>) -> AgentGrpcServer {
+    fn test_server(
+        identity_manager: Arc<dyn IdentityManager>,
+    ) -> (AgentGrpcServer, tempfile::TempDir) {
         test_server_with_executor(identity_manager, Arc::new(NoopExecutor))
     }
 
     fn test_server_with_executor(
         identity_manager: Arc<dyn IdentityManager>,
         executor: Arc<dyn Executor>,
-    ) -> AgentGrpcServer {
+    ) -> (AgentGrpcServer, tempfile::TempDir) {
         let (event_bus, _receiver) = mpsc::channel(1);
-        AgentGrpcServer {
+        // Issue #228 Phase A slice 2: check 4 reads the durable
+        // lease_id -> container mapping, so every test server carries a real
+        // LocalState. The TempDir must outlive the server (sled holds the
+        // directory open), hence the tuple return.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_state =
+            Arc::new(agent_core::local_state::LocalState::open(dir.path()).expect("open state"));
+        let server = AgentGrpcServer {
             config: AgentConfig::default(),
             event_bus,
             identity_manager,
@@ -895,7 +1498,13 @@ mod tests {
             executor,
             bandwidth_rate_limiter: BandwidthRateLimiter::new(),
             disconnect_state: DisconnectState::new(),
-        }
+            // chain_mode = off: the default posture -- no chain, no
+            // confirmation queue (required test 9's wiring).
+            chain: None,
+            confirmations: None,
+            local_state,
+        };
+        (server, dir)
     }
 
     // --- ADR-028: disconnected-mode Deploy refusal ---
@@ -910,6 +1519,10 @@ mod tests {
     async fn deploy_is_allowed_below_the_disconnect_threshold() {
         let (identity, _dir) = test_identity();
         let (event_bus, mut receiver) = mpsc::channel(1);
+        let state_dir = tempfile::tempdir().expect("tempdir");
+        let local_state = Arc::new(
+            agent_core::local_state::LocalState::open(state_dir.path()).expect("open state"),
+        );
         let server = Arc::new(AgentGrpcServer {
             config: AgentConfig::default(),
             event_bus,
@@ -918,6 +1531,9 @@ mod tests {
             executor: Arc::new(NoopExecutor),
             bandwidth_rate_limiter: BandwidthRateLimiter::new(),
             disconnect_state: DisconnectState::new(),
+            chain: None,
+            confirmations: None,
+            local_state,
         });
         server.disconnect_state.record_failure();
         server.disconnect_state.record_failure();
@@ -955,7 +1571,7 @@ mod tests {
     #[tokio::test]
     async fn deploy_is_refused_once_disconnected() {
         let (identity, _dir) = test_identity();
-        let server = test_server(identity);
+        let (server, _dir) = test_server(identity);
         for _ in 0..agent_core::disconnect::DISCONNECT_THRESHOLD {
             server.disconnect_state.record_failure();
         }
@@ -980,7 +1596,7 @@ mod tests {
     #[tokio::test]
     async fn deploy_is_allowed_again_immediately_after_reconnecting() {
         let (identity, _dir) = test_identity();
-        let server = test_server(identity);
+        let (server, _dir) = test_server(identity);
         for _ in 0..agent_core::disconnect::DISCONNECT_THRESHOLD {
             server.disconnect_state.record_failure();
         }
@@ -992,7 +1608,7 @@ mod tests {
     #[tokio::test]
     async fn valid_probe_succeeds_and_hash_and_signature_verify() {
         let (identity, _dir) = test_identity();
-        let server = test_server(identity.clone());
+        let (server, _dir) = test_server(identity.clone());
 
         let upload_payload = vec![7u8; 1024];
         let request = Request::new(MeasureBandwidthRequest {
@@ -1039,7 +1655,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_upload_payload_is_rejected() {
         let (identity, _dir) = test_identity();
-        let server = test_server(identity);
+        let (server, _dir) = test_server(identity);
 
         let request = Request::new(MeasureBandwidthRequest {
             probe_id: "probe-oversized-upload".to_string(),
@@ -1057,7 +1673,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_requested_download_bytes_is_rejected() {
         let (identity, _dir) = test_identity();
-        let server = test_server(identity);
+        let (server, _dir) = test_server(identity);
 
         let request = Request::new(MeasureBandwidthRequest {
             probe_id: "probe-oversized-download".to_string(),
@@ -1075,7 +1691,7 @@ mod tests {
     #[tokio::test]
     async fn empty_probe_id_is_rejected() {
         let (identity, _dir) = test_identity();
-        let server = test_server(identity);
+        let (server, _dir) = test_server(identity);
 
         let request = Request::new(MeasureBandwidthRequest {
             probe_id: String::new(),
@@ -1093,7 +1709,7 @@ mod tests {
     #[tokio::test]
     async fn download_payload_length_exactly_matches_the_request() {
         let (identity, _dir) = test_identity();
-        let server = test_server(identity);
+        let (server, _dir) = test_server(identity);
 
         let request = Request::new(MeasureBandwidthRequest {
             probe_id: "probe-exact-length".to_string(),
@@ -1116,7 +1732,8 @@ mod tests {
     #[tokio::test]
     async fn concurrent_calls_with_the_same_probe_id_do_not_cross_talk() {
         let (identity, _dir) = test_identity();
-        let server = Arc::new(test_server(identity));
+        let (server, _dir) = test_server(identity);
+        let server = Arc::new(server);
 
         let upload_a = vec![1u8; 4096];
         let upload_b = vec![2u8; 8192];
@@ -1186,7 +1803,7 @@ mod tests {
     #[tokio::test]
     async fn rate_limit_exceeded_is_reported_as_resource_exhausted() {
         let (identity, _dir) = test_identity();
-        let server = test_server(identity);
+        let (server, _dir) = test_server(identity);
 
         let make_request = || {
             Request::new(MeasureBandwidthRequest {
@@ -1274,7 +1891,7 @@ mod tests {
     #[tokio::test]
     async fn get_usage_summary_returns_a_signature_that_verifies_against_the_response() {
         let (identity, _dir) = test_identity();
-        let server = test_server_with_executor(
+        let (server, _state_dir) = test_server_with_executor(
             identity.clone(),
             Arc::new(FixedUsageExecutor(fixed_usage_sample())),
         );
@@ -1317,7 +1934,7 @@ mod tests {
     #[tokio::test]
     async fn get_usage_summary_rejects_empty_workload_id() {
         let (identity, _dir) = test_identity();
-        let server =
+        let (server, _state_dir) =
             test_server_with_executor(identity, Arc::new(FixedUsageExecutor(fixed_usage_sample())));
         let status = server
             .get_usage_summary(Request::new(GetUsageSummaryRequest {
@@ -1352,7 +1969,7 @@ mod tests {
             }
         }
         let (identity, _dir) = test_identity();
-        let server = test_server_with_executor(identity, Arc::new(MissingWorkloadExecutor));
+        let (server, _dir) = test_server_with_executor(identity, Arc::new(MissingWorkloadExecutor));
         let status = server
             .get_usage_summary(Request::new(GetUsageSummaryRequest {
                 workload_id: "missing".to_string(),
@@ -1423,5 +2040,1278 @@ mod tests {
              f7181d50929242193ffb3ef0dd8dd0ec717143282e3e6798534f64678342b74\
              0e"
         );
+    }
+
+    // =========================================================================
+    // Issue #228 Phase A slice 2: the four pre-deploy checks (ADR-044 §3,
+    // design §3) -- each refusal named and distinct (design §3.4 / §7.3's
+    // item-by-item list, ADR-044 required test 2), the success path with the
+    // provider-signed confirmation (required test 3), the idempotent retry,
+    // `chain_mode = off` equivalence (required test 9), and the bounded
+    // verification timeout.
+    // =========================================================================
+
+    use crate::openinfra::shared::v1::{Bandwidth, ResourceRequirements, WorkloadDefinition};
+    use agent_chain::codec::{self, Lease, LeaseState, SchedulingRecord};
+    use agent_chain::verifier::{
+        ExpectedRuntimeVersion, FinalizedHead, LagStatus, RuntimeVersionInfo,
+    };
+    use agent_core::local_state::{WorkloadPhase, WorkloadRecord, WorkloadRuntime};
+
+    /// An in-memory [`ChainVerifier`] double for the check tests: storage
+    /// backed by the codec's REAL key derivations and decoders (so
+    /// `read_lease`/`read_scheduled`/`read_confirmation` exercise the
+    /// production read path), a configurable runtime version (check 0's
+    /// exact-match gate), a configurable read hang (the timeout test), and a
+    /// recording submission channel that can simulate inclusion (the success
+    /// path).
+    struct MockChain {
+        storage: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+        finalized_number: u64,
+        spec_version: u32,
+        confirm_on_submit: bool,
+        submissions: Mutex<Vec<Vec<u8>>>,
+        nonce: std::sync::atomic::AtomicU64,
+        hang_reads: bool,
+    }
+
+    impl MockChain {
+        fn new() -> Self {
+            Self {
+                storage: Mutex::new(HashMap::new()),
+                finalized_number: 100,
+                spec_version: 10,
+                confirm_on_submit: true,
+                submissions: Mutex::new(Vec::new()),
+                nonce: std::sync::atomic::AtomicU64::new(0),
+                hang_reads: false,
+            }
+        }
+
+        fn with_lease(&self, lease_id: u64, lease: &Lease) -> &Self {
+            self.storage
+                .lock()
+                .unwrap()
+                .insert(codec::leases_storage_key(lease_id), lease.encode());
+            self
+        }
+
+        fn with_scheduled(&self, lease_id: u64, record: &SchedulingRecord) -> &Self {
+            self.storage.lock().unwrap().insert(
+                codec::scheduled_leases_storage_key(lease_id),
+                record.encode(),
+            );
+            self
+        }
+
+        fn with_confirmation(&self, lease_id: u64, block: u32) -> &Self {
+            self.storage.lock().unwrap().insert(
+                codec::deploy_confirmations_storage_key(lease_id),
+                block.to_le_bytes().to_vec(),
+            );
+            self
+        }
+
+        fn confirmation(&self, lease_id: u64) -> u32 {
+            match self
+                .storage
+                .lock()
+                .unwrap()
+                .get(&codec::deploy_confirmations_storage_key(lease_id))
+            {
+                Some(bytes) => u32::from_le_bytes(bytes.as_slice().try_into().expect("4 bytes")),
+                None => 0,
+            }
+        }
+
+        fn submissions(&self) -> std::sync::MutexGuard<'_, Vec<Vec<u8>>> {
+            self.submissions.lock().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl ChainVerifier for MockChain {
+        fn source_name(&self) -> &'static str {
+            "mock"
+        }
+
+        async fn finalized_head(&self) -> Result<FinalizedHead, agent_chain::verifier::ChainError> {
+            Ok(FinalizedHead {
+                hash: [7u8; 32],
+                number: self.finalized_number,
+            })
+        }
+
+        async fn runtime_version(
+            &self,
+        ) -> Result<RuntimeVersionInfo, agent_chain::verifier::ChainError> {
+            Ok(RuntimeVersionInfo {
+                spec_version: self.spec_version,
+                transaction_version: 4,
+            })
+        }
+
+        async fn lag_status(&self) -> Result<LagStatus, agent_chain::verifier::ChainError> {
+            Ok(LagStatus {
+                finalized: FinalizedHead {
+                    hash: [7u8; 32],
+                    number: self.finalized_number,
+                },
+                announced: None,
+                finalized_head_stale: None,
+            })
+        }
+
+        async fn read_storage_finalized(
+            &self,
+            key: &[u8],
+        ) -> Result<Option<Vec<u8>>, agent_chain::verifier::ChainError> {
+            if self.hang_reads {
+                // Far beyond any test's verification budget: the bounded
+                // timeout must fire first (design §3.4: expiry is a refusal,
+                // never a hang).
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            Ok(self.storage.lock().unwrap().get(key).cloned())
+        }
+
+        fn genesis_hash(&self) -> Option<[u8; 32]> {
+            Some([0xaa; 32])
+        }
+
+        async fn signing_genesis_hash(
+            &self,
+        ) -> Result<[u8; 32], agent_chain::verifier::ChainError> {
+            Ok([0xaa; 32])
+        }
+
+        async fn account_nonce(
+            &self,
+            _account: &[u8; 32],
+        ) -> Result<u64, agent_chain::verifier::ChainError> {
+            Ok(self.nonce.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+        }
+
+        async fn submit_extrinsic(
+            &self,
+            extrinsic: &[u8],
+        ) -> Result<(), agent_chain::verifier::ChainError> {
+            self.submissions.lock().unwrap().push(extrinsic.to_vec());
+            if self.confirm_on_submit {
+                // Simulate inclusion: the call is the extrinsic's tail --
+                // pallet index ++ call index ++ lease_id (8-byte LE u64).
+                let call = &extrinsic[extrinsic.len() - 10..];
+                if call[..2] == [19u8, 4u8] {
+                    let mut lease_id = [0u8; 8];
+                    lease_id.copy_from_slice(&call[2..]);
+                    let lease_id = u64::from_le_bytes(lease_id);
+                    self.storage.lock().unwrap().insert(
+                        codec::deploy_confirmations_storage_key(lease_id),
+                        (self.finalized_number as u32).to_le_bytes().to_vec(),
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        fn expected_runtime_version(&self) -> ExpectedRuntimeVersion {
+            ExpectedRuntimeVersion {
+                spec_version: 10,
+                transaction_version: 4,
+            }
+        }
+
+        fn max_finality_lag(&self) -> u64 {
+            20
+        }
+
+        fn max_finality_stale(&self) -> Duration {
+            Duration::from_secs(60)
+        }
+    }
+
+    /// The Agent's on-chain account: its identity public key (ADR-044
+    /// §1.2), decoded the same way agent-cli wires the submitter.
+    async fn account_of(identity: &Arc<dyn IdentityManager>) -> [u8; 32] {
+        let public_key = identity.get_public_key().await.expect("public key");
+        hex::decode(public_key)
+            .expect("hex public key")
+            .as_slice()
+            .try_into()
+            .expect("32-byte account")
+    }
+
+    /// A committed `WorkloadDefinition` (the exact bytes the Control Plane
+    /// hashed), encoded with prost -- the same bytes field 10 carries.
+    fn definition(cpu: f32, ram_mb: i64, egress_mbps: Option<i32>) -> Vec<u8> {
+        WorkloadDefinition {
+            workload_id: "workload-7".to_string(),
+            profile: 1,
+            requirements: Some(ResourceRequirements {
+                cpu,
+                ram_mb,
+                storage_gb: 10,
+                gpu_count: 0,
+                bandwidth: egress_mbps.map(|egress| Bandwidth {
+                    egress_mbps: egress,
+                    ..Default::default()
+                }),
+            }),
+            constraints: None,
+            duration_seconds: 3600,
+        }
+        .encode_to_vec()
+    }
+
+    /// The finalized lease for (account, definition, image): the production
+    /// `canonicalResourceHash` commitment over the same bytes.
+    fn lease_for(account: [u8; 32], definition: &[u8], image: &str) -> Lease {
+        Lease {
+            provider: account,
+            consumer: [0x22; 32],
+            resource_hash: canonical_resource_hash_v1(definition, image.as_bytes()),
+            start: 90,
+            end: 200,
+            state: LeaseState::Active,
+        }
+    }
+
+    fn deploy_request(
+        workload_id: &str,
+        lease_id: &str,
+        image: &str,
+        definition: Vec<u8>,
+        limits: Option<ResourceLimits>,
+    ) -> DeployRequest {
+        DeployRequest {
+            workload_id: workload_id.to_string(),
+            lease_id: lease_id.to_string(),
+            image: image.to_string(),
+            limits,
+            lease_end: None,
+            runtime: 1, // RUNTIME_CONTAINER
+            workload_definition: definition,
+            ..Default::default()
+        }
+    }
+
+    fn limits(cpu_cores: f32, memory_mb: i64, egress_mbps: i32) -> ResourceLimits {
+        ResourceLimits {
+            cpu_cores,
+            memory_mb,
+            egress_mbps,
+        }
+    }
+
+    fn workload_record(workload_id: &str, lease_id: &str, phase: WorkloadPhase) -> WorkloadRecord {
+        WorkloadRecord {
+            workload_id: workload_id.to_string(),
+            lease_id: lease_id.to_string(),
+            image: "busybox:1.36".to_string(),
+            spec_hash: [0x42; 32],
+            container_id: Some(format!("container-{workload_id}")),
+            vm_handle: None,
+            runtime: WorkloadRuntime::Container,
+            phase,
+            egress_mbps: 0,
+            rate_limited: false,
+            lease_end: Some(17_000_003_600),
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            security_groups_applied: false,
+        }
+    }
+
+    /// An executor whose deploy always confirms RUNNING (the success-path
+    /// tests need the handler's post-executor branch, not NoopExecutor's
+    /// unimplemented!()).
+    struct ContainerOkExecutor;
+
+    #[async_trait]
+    impl Executor for ContainerOkExecutor {
+        async fn deploy(&self, _req: DeployRequest) -> anyhow::Result<String> {
+            Ok("container-1".to_string())
+        }
+        async fn stop(&self, _workload_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_status(&self, _workload_id: &str) -> anyhow::Result<WorkloadStatus> {
+            unimplemented!("not exercised by the check tests")
+        }
+        async fn usage_summary(
+            &self,
+            _workload_id: &str,
+            _now: u64,
+            _max_period_seconds: u64,
+        ) -> anyhow::Result<UsageSample> {
+            unimplemented!("not exercised by the check tests")
+        }
+    }
+
+    /// A server wired the way agent-cli wires `chain_mode = verify` (chain +
+    /// confirmations + local_state) or `off` (all None / the durable state
+    /// only), with a known event-bus receiver for the success-path tests.
+    fn verify_test_server(
+        identity: Arc<dyn IdentityManager>,
+        chain: Option<Arc<dyn ChainVerifier>>,
+        confirmations: Option<Arc<ConfirmationSubmitter>>,
+        config: AgentConfig,
+    ) -> (
+        AgentGrpcServer,
+        mpsc::Receiver<AgentEvent>,
+        tempfile::TempDir,
+    ) {
+        let (event_bus, receiver) = mpsc::channel(4);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_state =
+            Arc::new(agent_core::local_state::LocalState::open(dir.path()).expect("open state"));
+        let server = AgentGrpcServer {
+            config,
+            event_bus,
+            identity_manager: identity,
+            inventory_manager: Arc::new(InventoryManager::new()),
+            executor: Arc::new(ContainerOkExecutor),
+            bandwidth_rate_limiter: BandwidthRateLimiter::new(),
+            disconnect_state: DisconnectState::new(),
+            chain,
+            confirmations,
+            local_state,
+        };
+        (server, receiver, dir)
+    }
+
+    /// Drives one deploy to success: the handler must reach the event bus,
+    /// the test answers as the executor would, and the gRPC response comes
+    /// back.
+    async fn drive_deploy(
+        server: AgentGrpcServer,
+        mut receiver: mpsc::Receiver<AgentEvent>,
+        request: Request<DeployRequest>,
+    ) -> Result<DeployResponse, Status> {
+        let handle = tokio::spawn(async move { server.deploy(request).await });
+        let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("the deploy reached the event bus (checks passed)")
+            .expect("event bus open");
+        let AgentEvent::CmdDeploy { responder, .. } = event else {
+            panic!("expected a CmdDeploy event");
+        };
+        let _ = responder.send(Ok("container-1".to_string()));
+        handle
+            .await
+            .expect("deploy task joined")
+            .map(|response| response.into_inner())
+    }
+
+    /// The refusal assertion every check shares (design §3.4):
+    /// FAILED_PRECONDITION carrying the check's name.
+    async fn expect_named_refusal(
+        server: &AgentGrpcServer,
+        request: Request<DeployRequest>,
+        check_name: &str,
+    ) -> Status {
+        let status = tokio::time::timeout(Duration::from_secs(10), server.deploy(request))
+            .await
+            .expect("the refusal must be immediate -- no hang")
+            .expect_err("the push must be refused");
+        assert_eq!(
+            status.code(),
+            tonic::Code::FailedPrecondition,
+            "the refusal contract is FAILED_PRECONDITION: {status:?}"
+        );
+        assert!(
+            status.message().contains(check_name),
+            "the message must carry the check name {check_name:?}: {}",
+            status.message()
+        );
+        status
+    }
+
+    // --- Check 0: chain readiness (design §3.2) -----------------------------
+
+    #[tokio::test]
+    async fn check_zero_readiness_refusal_is_named_chain_readiness() {
+        // The chain reports a spec_version this Agent was not built for:
+        // check 0's exact-match gate refuses at the deploy handler's
+        // insertion point (ADR-044 required test 8's mechanism).
+        let (identity, _dir) = test_identity();
+        let chain = Arc::new(MockChain {
+            spec_version: 6,
+            ..MockChain::new()
+        });
+        let (server, mut receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        let status = expect_named_refusal(
+            &server,
+            Request::new(deploy_request(
+                "workload-7",
+                "7",
+                "busybox:1.36",
+                definition(2.0, 4096, None),
+                None,
+            )),
+            "chain_readiness",
+        )
+        .await;
+        assert!(
+            status.message().contains("spec_version"),
+            "the reason class must be named: {}",
+            status.message()
+        );
+        // Strictly before the executor: the event bus was never touched.
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn verification_timeout_refuses_and_never_hangs() {
+        // A chain view that cannot answer within the bounded sub-budget
+        // (design §3.4): the verification timeout fires, the deploy is
+        // REFUSED -- never a hang, never a pass.
+        let (identity, _dir) = test_identity();
+        let chain = Arc::new(MockChain {
+            hang_reads: true,
+            ..MockChain::new()
+        });
+        let mut config = AgentConfig::default();
+        config.chain.verification_timeout_secs = 1;
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            config,
+        );
+        let started = Instant::now();
+        let status = tokio::time::timeout(
+            Duration::from_secs(10),
+            server.deploy(Request::new(deploy_request(
+                "workload-7",
+                "7",
+                "busybox:1.36",
+                definition(2.0, 4096, None),
+                None,
+            ))),
+        )
+        .await
+        .expect("the 1s verification budget must fire long before the 30s hang -- no hang")
+        .expect_err("a timed-out verification is a refusal, never a pass");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            status.message().contains("verification_timeout"),
+            "the timeout refusal names its class: {}",
+            status.message()
+        );
+        assert!(
+            status.message().contains("chain_readiness"),
+            "the timeout carries the check-0 name (design §3.4): {}",
+            status.message()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "bounded: refused at the 1s budget, not the 30s hang"
+        );
+    }
+
+    // --- Check 1: lease_authorized (design §3.3) ----------------------------
+
+    #[tokio::test]
+    async fn lease_absent_is_refused_by_name() {
+        // No lease at the finalized head (this is also how "lease not yet
+        // finalized" -- ADR-044 required test 2's item -- surfaces: reads
+        // target the verified finalized head, where the lease does not
+        // exist yet).
+        let (identity, _dir) = test_identity();
+        let chain = Arc::new(MockChain::new());
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        expect_named_refusal(
+            &server,
+            Request::new(deploy_request(
+                "workload-7",
+                "7",
+                "busybox:1.36",
+                definition(2.0, 4096, None),
+                None,
+            )),
+            "lease_absent",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_unparseable_lease_id_is_refused_as_lease_absent() {
+        // A lease_id that is not the decimal u64 of an on-chain lease can
+        // never match one: folded into lease_absent with the reason named.
+        let (identity, _dir) = test_identity();
+        let chain = Arc::new(MockChain::new());
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        let status = expect_named_refusal(
+            &server,
+            Request::new(deploy_request(
+                "workload-7",
+                "not-a-u64",
+                "busybox:1.36",
+                definition(2.0, 4096, None),
+                None,
+            )),
+            "lease_absent",
+        )
+        .await;
+        assert!(
+            status.message().contains("decimal u64"),
+            "the reason must be named: {}",
+            status.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lease_for_another_provider_is_refused_by_name() {
+        // The compromised-Control-Plane-pushes-another-provider's-lease case
+        // (ADR-044's threat table row 2).
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let definition = definition(2.0, 4096, None);
+        let mut lease = lease_for(account, &definition, "busybox:1.36");
+        lease.provider = [0x99; 32];
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &lease);
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        expect_named_refusal(
+            &server,
+            Request::new(deploy_request(
+                "workload-7",
+                "7",
+                "busybox:1.36",
+                definition,
+                None,
+            )),
+            "lease_provider_mismatch",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_lease_that_is_not_active_is_refused_by_name() {
+        // Only Active authorizes deployment (design §3.3's J3 strictness:
+        // both lease paths pass EnsureLeaseActive before dispatch).
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let definition = definition(2.0, 4096, None);
+        let mut lease = lease_for(account, &definition, "busybox:1.36");
+        lease.state = LeaseState::Created;
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &lease);
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        let status = expect_named_refusal(
+            &server,
+            Request::new(deploy_request(
+                "workload-7",
+                "7",
+                "busybox:1.36",
+                definition,
+                None,
+            )),
+            "lease_not_active",
+        )
+        .await;
+        assert!(
+            status.message().contains("Created"),
+            "the actual state is named: {}",
+            status.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lease_past_its_end_is_refused_by_name() {
+        // The finalized block number is at or past lease.end.
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let definition = definition(2.0, 4096, None);
+        let mut lease = lease_for(account, &definition, "busybox:1.36");
+        lease.end = 50; // finalized head is 100
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &lease);
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        expect_named_refusal(
+            &server,
+            Request::new(deploy_request(
+                "workload-7",
+                "7",
+                "busybox:1.36",
+                definition,
+                None,
+            )),
+            "lease_expired",
+        )
+        .await;
+    }
+
+    // --- Check 2: resource_hash_bound (design §3.3) -------------------------
+
+    #[tokio::test]
+    async fn an_empty_workload_definition_is_refused_by_name() {
+        // The field is the hashed bytes; empty can never match a real lease
+        // (fail closed per PR #238's field doc).
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(
+            7,
+            &lease_for(account, &definition(2.0, 4096, None), "busybox:1.36"),
+        );
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        expect_named_refusal(
+            &server,
+            Request::new(deploy_request(
+                "workload-7",
+                "7",
+                "busybox:1.36",
+                Vec::new(),
+                None,
+            )),
+            "workload_definition_missing",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_tampered_image_is_refused_as_resource_hash_mismatch() {
+        // ADR-044's threat table row 3 (tampered image): the push's image
+        // does not hash to the finalized lease's commitment.
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let definition = definition(2.0, 4096, None);
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &lease_for(account, &definition, "busybox:1.36"));
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        expect_named_refusal(
+            &server,
+            Request::new(deploy_request(
+                "workload-7",
+                "7",
+                "evil@sha256:tampered",
+                definition,
+                None,
+            )),
+            "resource_hash_mismatch",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_tampered_definition_is_refused_as_resource_hash_mismatch() {
+        // The same threat row for the definition: flipping a byte of the
+        // hashed definition breaks the commitment.
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let definition = definition(2.0, 4096, None);
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &lease_for(account, &definition, "busybox:1.36"));
+        let mut tampered = definition.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        expect_named_refusal(
+            &server,
+            Request::new(deploy_request(
+                "workload-7",
+                "7",
+                "busybox:1.36",
+                tampered,
+                None,
+            )),
+            "resource_hash_mismatch",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inconsistent_vm_image_fields_are_refused_by_name() {
+        // design §3.3's verified subtlety: for VM workloads the hashed field
+        // is vm.vm_image_url and request.image must be EMPTY -- a
+        // desynchronization is exactly what a compromised pusher would use
+        // to trick the Agent.
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let definition = definition(2.0, 4096, None);
+        let chain = Arc::new(MockChain::new());
+        // The lease hashes the qcow2 reference (what the orchestrator put in
+        // item.Image for a VM workload).
+        chain.with_lease(7, &lease_for(account, &definition, "file:///vm.qcow2"));
+
+        // Variant 1: a non-empty `image` on a RUNTIME_VM request.
+        let mut request =
+            deploy_request("workload-7", "7", "busybox:1.36", definition.clone(), None);
+        request.runtime = 2; // RUNTIME_VM
+        request.vm = Some(proto::VmSpec {
+            vm_image_url: "file:///vm.qcow2".to_string(),
+            vm_image_sha256: String::new(),
+        });
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity.clone(),
+            Some(Arc::clone(&chain) as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        expect_named_refusal(
+            &server,
+            Request::new(request.clone()),
+            "vm_image_field_inconsistent",
+        )
+        .await;
+
+        // Variant 2: RUNTIME_VM with no vm spec at all (the hashed qcow2
+        // reference is absent).
+        let mut request = request.clone();
+        request.image = String::new();
+        request.vm = None;
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity.clone(),
+            Some(Arc::clone(&chain) as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        expect_named_refusal(
+            &server,
+            Request::new(request.clone()),
+            "vm_image_field_inconsistent",
+        )
+        .await;
+
+        // Variant 3: RUNTIME_VM with an empty qcow2 reference.
+        let mut request = request.clone();
+        request.vm = Some(proto::VmSpec {
+            vm_image_url: String::new(),
+            vm_image_sha256: String::new(),
+        });
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        expect_named_refusal(
+            &server,
+            Request::new(request),
+            "vm_image_field_inconsistent",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_consistent_vm_request_hashes_the_qcow2_reference_and_passes() {
+        // The positive half of the VM subtlety: image empty, vm_image_url
+        // carrying exactly what the lease hashed -> the checks pass.
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let definition = definition(2.0, 4096, None);
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &lease_for(account, &definition, "file:///vm.qcow2"));
+        let mut request = deploy_request("workload-7", "7", "", definition, None);
+        request.runtime = 2; // RUNTIME_VM
+        request.vm = Some(proto::VmSpec {
+            vm_image_url: "file:///vm.qcow2".to_string(),
+            vm_image_sha256: String::new(),
+        });
+        let (server, receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        let response = drive_deploy(server, receiver, Request::new(request))
+            .await
+            .expect("a consistent VM push passes the checks");
+        assert!(response.success);
+    }
+
+    // --- Check 3: limits_within_commitment (design §3.3) --------------------
+
+    #[tokio::test]
+    async fn limits_above_the_definition_requirements_are_refused_by_name() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let cases: Vec<(Vec<u8>, ResourceLimits, &str)> = vec![
+            (
+                definition(2.0, 4096, Some(100)),
+                limits(3.0, 1024, 0),
+                "requirements.cpu",
+            ),
+            (
+                definition(2.0, 4096, Some(100)),
+                limits(1.0, 5000, 0),
+                "requirements.ram_mb",
+            ),
+            (
+                definition(2.0, 4096, Some(100)),
+                limits(1.0, 1024, 200),
+                "committed egress",
+            ),
+            // An UNDECLARED bandwidth requirement bounds egress at 0 (the
+            // Control Plane's workloadEgressMbps convention): a tampered
+            // push carrying egress the definition never asked for is caught.
+            (
+                definition(2.0, 4096, None),
+                limits(1.0, 1024, 50),
+                "committed egress",
+            ),
+        ];
+        for (case_definition, case_limits, expected_detail) in cases {
+            // A fresh chain per case: the lease commits the case's own
+            // definition bytes (check 2 passes; check 3 is what fires).
+            let chain = Arc::new(MockChain::new());
+            chain.with_lease(7, &lease_for(account, &case_definition, "busybox:1.36"));
+            let (server, _receiver, _state_dir) = verify_test_server(
+                identity.clone(),
+                Some(chain as Arc<dyn ChainVerifier>),
+                None,
+                AgentConfig::default(),
+            );
+            let status = expect_named_refusal(
+                &server,
+                Request::new(deploy_request(
+                    "workload-7",
+                    "7",
+                    "busybox:1.36",
+                    case_definition,
+                    Some(case_limits),
+                )),
+                "limits_exceed_commitment",
+            )
+            .await;
+            assert!(
+                status.message().contains(expected_detail),
+                "the bound that fired must be named ({expected_detail:?}): {}",
+                status.message()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn limits_above_the_committed_capacity_are_refused_with_millicores_rounding() {
+        // J7 (design §8): the on-chain record stores cpu in MILLOCORES; the
+        // comparison is round(cpu_cores × 1000) ≤ record.cpu, round-half-
+        // away-from-zero -- the same rule the Control Plane's
+        // CPUCoresToMillicores applies. Tested both ways: the exact boundary
+        // passes (a liveness bug if it refused), one millicore over refuses
+        // (a security bug if it accepted).
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        // The definition is deliberately LOOSE (cpu 4.0 / ram 8192) so the
+        // on-chain record -- not the definition -- is the bound that fires.
+        let definition = definition(4.0, 8192, None);
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &lease_for(account, &definition, "busybox:1.36"));
+        chain.with_scheduled(
+            7,
+            &SchedulingRecord {
+                workload_id_hash: [0x44; 32],
+                provider: account,
+                cpu: 1500,
+                ram: 2048,
+                storage: 10,
+                scheduled_at: 42,
+            },
+        );
+
+        // The exact boundary passes: 1.5 cores = 1500 millicores ≤ 1500.
+        let (server, receiver, _state_dir) = verify_test_server(
+            identity.clone(),
+            Some(Arc::clone(&chain) as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        let response = drive_deploy(
+            server,
+            receiver,
+            Request::new(deploy_request(
+                "workload-7",
+                "7",
+                "busybox:1.36",
+                definition.clone(),
+                Some(limits(1.5, 2048, 0)),
+            )),
+        )
+        .await
+        .expect("the exact millicore boundary must pass (liveness)");
+        assert!(response.success);
+
+        // One millicore over: 1.5006 cores → round(1500.6) = 1501 > 1500.
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity.clone(),
+            Some(Arc::clone(&chain) as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        let status = expect_named_refusal(
+            &server,
+            Request::new(deploy_request(
+                "workload-7",
+                "7",
+                "busybox:1.36",
+                definition.clone(),
+                Some(limits(1.5006, 2048, 0)),
+            )),
+            "limits_exceed_commitment",
+        )
+        .await;
+        assert!(
+            status.message().contains("millicores"),
+            "the millicore comparison is named: {}",
+            status.message()
+        );
+
+        // RAM over the committed record (the definition bound is loose).
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        expect_named_refusal(
+            &server,
+            Request::new(deploy_request(
+                "workload-7",
+                "7",
+                "busybox:1.36",
+                definition,
+                Some(limits(1.0, 2049, 0)),
+            )),
+            "limits_exceed_commitment",
+        )
+        .await;
+    }
+
+    // --- Check 4: no_foreign_confirmation (design §3.3) ---------------------
+
+    #[tokio::test]
+    async fn a_confirmed_lease_without_a_local_record_is_refused_by_name() {
+        // The marker says this Agent already deployed the lease; the local
+        // state cannot see it (lost state, or another deployment): fail
+        // closed -- never deploy a second time for an already-confirmed
+        // lease.
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let definition = definition(2.0, 4096, None);
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &lease_for(account, &definition, "busybox:1.36"));
+        chain.with_confirmation(7, 42);
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        expect_named_refusal(
+            &server,
+            Request::new(deploy_request(
+                "workload-7",
+                "7",
+                "busybox:1.36",
+                definition,
+                None,
+            )),
+            "confirmation_without_local_record",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_lease_whose_local_record_no_longer_consumes_capacity_is_refused() {
+        // design §3.3: the record that was confirmed must be a
+        // running/capacity-consuming one -- a Stopped record is not it.
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let definition = definition(2.0, 4096, None);
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &lease_for(account, &definition, "busybox:1.36"));
+        chain.with_confirmation(7, 42);
+        let (server, _receiver, state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        server
+            .local_state
+            .reserve_workload(
+                &workload_record("workload-7", "7", WorkloadPhase::Stopped),
+                8,
+            )
+            .expect("reserve");
+        expect_named_refusal(
+            &server,
+            Request::new(deploy_request(
+                "workload-7",
+                "7",
+                "busybox:1.36",
+                definition,
+                None,
+            )),
+            "confirmation_without_local_record",
+        )
+        .await;
+        drop(state_dir);
+    }
+
+    #[tokio::test]
+    async fn a_lease_already_deployed_to_another_workload_is_refused_by_name() {
+        // One lease <-> one workload: a push whose workload_id differs from
+        // the record already bound to this lease_id is forgery or state
+        // corruption.
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let definition = definition(2.0, 4096, None);
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &lease_for(account, &definition, "busybox:1.36"));
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        server
+            .local_state
+            .reserve_workload(
+                &workload_record("some-other-workload", "7", WorkloadPhase::Running),
+                8,
+            )
+            .expect("reserve");
+        expect_named_refusal(
+            &server,
+            Request::new(deploy_request(
+                "workload-7",
+                "7",
+                "busybox:1.36",
+                definition,
+                None,
+            )),
+            "lease_already_deployed",
+        )
+        .await;
+    }
+
+    // --- The idempotent retry (design §3.3 check 4's legitimate case) -------
+
+    #[tokio::test]
+    async fn a_retry_with_the_same_workload_id_on_a_confirmed_lease_proceeds() {
+        // The legitimate retry: same workload_id, same lease -- the checks
+        // pass and the executor's existing idempotency (reserve_workload ->
+        // Existing -> inspect/reconcile) makes it a no-or-reconcile, never a
+        // second container.
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let definition = definition(2.0, 4096, None);
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &lease_for(account, &definition, "busybox:1.36"));
+        chain.with_confirmation(7, 42);
+        let (server, receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        server
+            .local_state
+            .reserve_workload(
+                &workload_record("workload-7", "7", WorkloadPhase::Running),
+                8,
+            )
+            .expect("reserve");
+        let response = drive_deploy(
+            server,
+            receiver,
+            Request::new(deploy_request(
+                "workload-7",
+                "7",
+                "busybox:1.36",
+                definition,
+                None,
+            )),
+        )
+        .await
+        .expect("the legitimate retry proceeds");
+        assert!(response.success);
+    }
+
+    // --- The success path (ADR-044 required test 3, Agent-side half) --------
+
+    #[tokio::test]
+    async fn a_matching_push_deploys_and_the_confirmation_lands_from_the_agents_own_account() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let definition = definition(2.0, 4096, None);
+        let image = "busybox:1.36";
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &lease_for(account, &definition, image));
+        let submitter = Arc::new(ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            Arc::clone(&identity),
+            account,
+            agent_chain::submit::SubmitTiming {
+                finality_wait: Duration::from_millis(300),
+                poll_interval: Duration::from_millis(10),
+                max_attempts: 3,
+                retry_backoff: Duration::from_millis(5),
+            },
+        ));
+        let identity_for_verify = Arc::clone(&identity);
+        let (server, receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(Arc::clone(&chain) as Arc<dyn ChainVerifier>),
+            Some(submitter),
+            AgentConfig::default(),
+        );
+        let response = drive_deploy(
+            server,
+            receiver,
+            Request::new(deploy_request(
+                "workload-7",
+                "7",
+                image,
+                definition,
+                Some(limits(2.0, 4096, 0)),
+            )),
+        )
+        .await
+        .expect("a matching push deploys");
+        assert!(response.success);
+        assert_eq!(response.container_id, "container-1");
+
+        // The confirmation lands: the worker submitted it and the marker was
+        // re-read from (simulated) verified finalized state -- the relay's
+        // acknowledgement was never the evidence (design §4.4).
+        let mut landed = 0;
+        for _ in 0..300 {
+            landed = chain.confirmation(7);
+            if landed != 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(landed, 100, "DeployConfirmations marker landed");
+        assert_eq!(chain.submissions().len(), 1, "exactly one extrinsic");
+
+        // The extrinsic itself (test 3's Agent-side half): FROM the Agent's
+        // own account, call = confirm_deployed_by_provider(7) (pallet 19,
+        // call_index 4), signed by the Agent's key over the genesis-bound
+        // payload. The DeployConfirmations/DeployConfirmed shape parity with
+        // the root-gated path is the pallet's own tested property (the two
+        // writers share the one marker and the one event).
+        let extrinsic = chain.submissions()[0].clone();
+        let (body_len, consumed) = codec::compact_decode(&extrinsic).expect("length prefix");
+        assert_eq!(consumed + body_len as usize, extrinsic.len());
+        let body = &extrinsic[consumed..];
+        assert_eq!(body[0], 0x80 | codec::RUNTIME_EXTRINSIC_VERSION);
+        assert_eq!(body[1], 0x00, "Immortal era");
+        assert_eq!(
+            &body[2..34],
+            &account[..],
+            "the confirmation is submitted from the Agent's own chain account"
+        );
+        assert_eq!(body[34], 0x00, "Ed25519 signature type");
+        let signature: [u8; 64] = body[35..99].try_into().expect("64-byte signature");
+        let call = &body[body.len() - 10..];
+        assert_eq!(
+            call,
+            &agent_chain::submit::confirm_deployed_call(7),
+            "the call is confirm_deployed_by_provider(7)"
+        );
+        let extra = &body[99..body.len() - 10];
+        let payload = codec::extrinsic_signing_payload(
+            call,
+            extra,
+            &codec::RuntimeVersionPair {
+                spec_version: 10,
+                transaction_version: 4,
+            },
+            &[0xaa; 32],
+        );
+        let public_key = hex::decode(
+            // The identity double-checks its own signature over the exact
+            // payload: the confirmation is provider-signed (ADR-044 §3).
+            identity_for_verify
+                .get_public_key()
+                .await
+                .expect("public key"),
+        )
+        .expect("hex public key");
+        assert!(
+            identity_for_verify
+                .verify(&payload, &signature, &public_key)
+                .await
+                .expect("verify"),
+            "the confirmation signature must verify against the Agent's key"
+        );
+    }
+
+    // --- chain_mode = off (ADR-044 required test 9) -------------------------
+
+    #[tokio::test]
+    async fn chain_mode_off_behaves_exactly_as_today() {
+        // No chain, no confirmation queue (agent-cli's `off` wiring): a push
+        // that verify mode would refuse on every count -- unparseable
+        // lease_id, empty definition, no limits -- reaches the event bus and
+        // deploys exactly as before this slice existed.
+        let (identity, _dir) = test_identity();
+        let (server, receiver, _state_dir) =
+            verify_test_server(identity, None, None, AgentConfig::default());
+        let response = drive_deploy(
+            server,
+            receiver,
+            Request::new(deploy_request(
+                "workload-7",
+                "not-a-u64",
+                "busybox:1.36",
+                Vec::new(),
+                None,
+            )),
+        )
+        .await
+        .expect("off mode changes nothing: the deploy proceeds untouched");
+        assert!(response.success);
+        assert_eq!(response.container_id, "container-1");
     }
 }

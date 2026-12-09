@@ -9,6 +9,12 @@ prost = "0.13"
 prost-types = "0.13"
 tokio = { version = "1.0", features = ["full"] }
 agent-core = { path = "../agent-core" }
+# Issue #228 Phase A slice 2 (design §3.5's dependency direction:
+# agent-api -> agent-chain, the ChainVerifier trait object injected into
+# AgentGrpcServer): the four pre-deploy checks read finalized chain state
+# through this seam, and deploy success enqueues the provider-signed
+# confirmation through it.
+agent-chain = { path = "../agent-chain" }
 agent-inventory = { path = "../agent-inventory" }
 anyhow = "1.0"
 tracing = "0.1"

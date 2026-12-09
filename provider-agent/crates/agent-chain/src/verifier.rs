@@ -260,6 +260,36 @@ pub trait ChainVerifier: Send + Sync {
     /// `Some`).
     fn genesis_hash(&self) -> Option<[u8; 32]>;
 
+    /// The genesis BLOCK hash extrinsic signatures are bound to (ADR-044
+    /// §7's domain-binding value, design §4.2). The async companion of
+    /// [`ChainVerifier::genesis_hash`]: the operator-node source answers its
+    /// construction-bound value immediately; the light-client source reads
+    /// `chain_getBlockHash(0)` once (post-sync) and caches it, refusing with
+    /// `NotSynced` until the chain answers -- a signature is never computed
+    /// over an unbound or zero genesis hash.
+    async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError>;
+
+    /// The account's nonce at the finalized head (`system_accountNextIndex`,
+    /// design §4.2): the sequential submission counter the confirmation
+    /// submitter fetches per extrinsic. Read through the source's own
+    /// verified channel -- never a separate RPC client.
+    async fn account_nonce(&self, account: &[u8; 32]) -> Result<u64, ChainError>;
+
+    /// ADR-044 §2's write channel (design §4.2): submit a fully signed
+    /// extrinsic through THIS source's own transport. The light-client
+    /// source hands it to smoldot-light's transactions service, which
+    /// gossips it to the chain spec's boot peers over p2p -- the same trust
+    /// anchor as its reads, no separate full-node RPC endpoint on the
+    /// default path; the operator-node source relays it over JSON-RPC
+    /// `author_submitExtrinsic` to the operator's own node.
+    ///
+    /// `Ok(())` means the transaction was ACCEPTED FOR RELAY by the source's
+    /// channel -- never that it was included: per design §4.4 the evidence
+    /// of inclusion is always a re-read of the effect from verified
+    /// finalized state, which the submitter does. A relay peer can drop or
+    /// delay a transaction, never forge its effect.
+    async fn submit_extrinsic(&self, extrinsic: &[u8]) -> Result<(), ChainError>;
+
     /// Check 0 (design §3.2): the readiness gate -- runtime version
     /// exact-match against the configured expected versions, then the lag
     /// gate. Any failure is an explicit refusal carrying the reason class.

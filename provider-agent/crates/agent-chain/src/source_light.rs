@@ -68,6 +68,12 @@ pub struct LightClientSource {
     commands: mpsc::UnboundedSender<RpcCommand>,
     next_id: std::sync::atomic::AtomicU64,
     tracker: Arc<Mutex<FinalityTracker>>,
+    /// The genesis BLOCK hash extrinsic signatures bind to (ADR-044 §7,
+    /// design §4.2), bound post-sync via `chain_getBlockHash(0)` and cached
+    /// (the value never changes for a synced chain). `None` = not bound yet:
+    /// [`ChainVerifier::signing_genesis_hash`] reads and caches it on first
+    /// use, refusing with `NotSynced` until the chain answers.
+    signing_genesis: Mutex<Option<[u8; 32]>>,
 }
 
 impl LightClientSource {
@@ -204,6 +210,7 @@ impl LightClientSource {
             commands: commands_tx,
             next_id: std::sync::atomic::AtomicU64::new(1),
             tracker,
+            signing_genesis: Mutex::new(None),
         })
     }
 
@@ -391,10 +398,75 @@ impl ChainVerifier for LightClientSource {
     fn genesis_hash(&self) -> Option<[u8; 32]> {
         // The signing genesis hash is the genesis BLOCK hash
         // (`chain_getBlockHash(0)`), a value this source can only read once
-        // synced -- slice 2 binds it post-sync (named there). Slice 1
-        // honestly answers None rather than substituting the spec's state
-        // root (a different value) or fabricating a zero hash.
+        // synced -- [`ChainVerifier::signing_genesis_hash`] binds it
+        // post-sync and caches it. Slice 1 honestly answers None rather than
+        // substituting the spec's state root (a different value) or
+        // fabricating a zero hash.
         None
+    }
+
+    async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
+        // Bound once, post-sync, and cached (design §4.2): the genesis block
+        // hash never changes for a synced chain, so the first successful read
+        // is the only read. Before the chain answers, this is an explicit
+        // NotSynced refusal -- a signature is never computed over an unbound
+        // or zero genesis hash (ADR-044 §7's domain binding).
+        if let Some(genesis) = *self
+            .signing_genesis
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            return Ok(genesis);
+        }
+        let value = self
+            .rpc("chain_getBlockHash", serde_json::json!([0]))
+            .await?;
+        if value.is_null() {
+            return Err(ChainError::NotSynced(
+                "the light client cannot answer chain_getBlockHash(0) yet".into(),
+            ));
+        }
+        let hash_hex = value.as_str().ok_or_else(|| {
+            ChainError::MalformedResponse("chain_getBlockHash(0): expected a hex string".into())
+        })?;
+        let genesis = parse_hash32(hash_hex)?;
+        *self
+            .signing_genesis
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(genesis);
+        Ok(genesis)
+    }
+
+    async fn account_nonce(&self, account: &[u8; 32]) -> Result<u64, ChainError> {
+        let value = self
+            .rpc(
+                "system_accountNextIndex",
+                serde_json::json!([format!("0x{}", hex::encode(account))]),
+            )
+            .await?;
+        parse_account_index(&value)
+    }
+
+    async fn submit_extrinsic(&self, extrinsic: &[u8]) -> Result<(), ChainError> {
+        // smoldot-light's own JSON-RPC write surface: its transactions
+        // service gossips the signed transaction to the chain spec's boot
+        // peers over p2p -- the same trust anchor as this source's reads, no
+        // separate full-node RPC client on the default path (design §4.2,
+        // §2.1a). The result (the transaction hash) is NOT evidence of
+        // inclusion: the submitter verifies the effect by re-reading
+        // finalized state (design §4.4).
+        let value = self
+            .rpc(
+                "author_submitExtrinsic",
+                serde_json::json!([format!("0x{}", hex::encode(extrinsic))]),
+            )
+            .await?;
+        if value.is_null() {
+            return Err(ChainError::MalformedResponse(
+                "author_submitExtrinsic: null result".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn expected_runtime_version(&self) -> ExpectedRuntimeVersion {
@@ -471,9 +543,39 @@ fn parse_u32_field(value: &serde_json::Value, field: &str) -> Result<u32, ChainE
     }
 }
 
+/// Parses a `system_accountNextIndex` result: a JSON number or a hex
+/// quantity string (the two shapes Substrate-family nodes answer across
+/// versions; smoldot answers a number). Refuses anything else -- a nonce is
+/// never guessed.
+fn parse_account_index(value: &serde_json::Value) -> Result<u64, ChainError> {
+    match value {
+        serde_json::Value::Number(number) => number
+            .as_u64()
+            .ok_or_else(|| ChainError::MalformedResponse("account nonce out of u64 range".into())),
+        serde_json::Value::String(text) => {
+            let trimmed = text.strip_prefix("0x").unwrap_or(text);
+            u64::from_str_radix(trimmed, 16).map_err(|error| {
+                ChainError::MalformedResponse(format!("account nonce {text:?}: {error}"))
+            })
+        }
+        other => Err(ChainError::MalformedResponse(format!(
+            "account nonce: unexpected JSON shape {other}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_account_index_accepts_numbers_and_hex_strings() {
+        assert_eq!(parse_account_index(&serde_json::json!(7)).unwrap(), 7);
+        assert_eq!(parse_account_index(&serde_json::json!("0x1a")).unwrap(), 26);
+        assert!(parse_account_index(&serde_json::json!(null)).is_err());
+        assert!(parse_account_index(&serde_json::json!("not-a-number")).is_err());
+        assert!(parse_account_index(&serde_json::json!(-1)).is_err());
+    }
 
     #[test]
     fn parse_block_number_accepts_hex_and_json_numbers() {
