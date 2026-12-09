@@ -2169,7 +2169,7 @@ mod tests {
             Self {
                 storage: Mutex::new(HashMap::new()),
                 finalized_number: 100,
-                spec_version: 10,
+                spec_version: 11,
                 confirm_on_submit: true,
                 submissions: Mutex::new(Vec::new()),
                 nonce: std::sync::atomic::AtomicU64::new(0),
@@ -2330,7 +2330,7 @@ mod tests {
 
         fn expected_runtime_version(&self) -> ExpectedRuntimeVersion {
             ExpectedRuntimeVersion {
-                spec_version: 10,
+                spec_version: 11,
                 transaction_version: 4,
             }
         }
@@ -3378,7 +3378,7 @@ mod tests {
             call,
             extra,
             &codec::RuntimeVersionPair {
-                spec_version: 10,
+                spec_version: 11,
                 transaction_version: 4,
             },
             &[0xaa; 32],

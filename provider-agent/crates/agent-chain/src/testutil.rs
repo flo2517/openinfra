@@ -44,7 +44,12 @@ impl TestChain {
             finalized_number: AtomicU64::new(100),
             fail_reads: AtomicBool::new(false),
             not_ready: AtomicBool::new(false),
-            spec_version: 10,
+            // The chain this mock models is main's current runtime: the
+            // pair the build constants name (#285 moved it 10 -> 11 for
+            // #275's runtime-code change). The signature-reconstruction
+            // tests (submit.rs, abandon.rs) hard-code the same pair this
+            // mock reports, so the two sides move together.
+            spec_version: 11,
         }
     }
 

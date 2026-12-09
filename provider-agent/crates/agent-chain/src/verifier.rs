@@ -106,9 +106,11 @@ impl FinalityTracker {
 /// when these constants fall behind `blockchain/runtime/src/lib.rs` -- the
 /// Rust mirror of control-plane's `TestSupportedSpecVersionMatchesRuntime`.
 ///
-/// The values track `origin/main`'s runtime: spec 10 / transaction 4 (the
-/// #264 bump to 7/4 plus the #268/#269/#272 bumps that followed it on main).
-pub const EXPECTED_SPEC_VERSION: u32 = 10;
+/// The values track `origin/main`'s runtime: spec 11 / transaction 4 (the
+/// #264 bump to 7/4 plus the #268/#269/#272 bumps that followed it on
+/// main, then #285's 10 -> 11 for #275's runtime-code change that had
+/// landed under spec 10).
+pub const EXPECTED_SPEC_VERSION: u32 = 11;
 pub const EXPECTED_TRANSACTION_VERSION: u32 = 4;
 
 /// The runtime version pair an Agent build was compiled for (see
@@ -430,7 +432,7 @@ mod tests {
     #[test]
     fn matching_runtime_version_passes() {
         let result = check_readiness(
-            &version(10, 4),
+            &version(11, 4),
             &expected(),
             &lag_status(100, Some(105), Some(Duration::from_secs(5))),
             20,
@@ -453,11 +455,11 @@ mod tests {
             20,
             Duration::from_secs(60),
         )
-        .expect_err("spec 6 against expected 10 must refuse");
+        .expect_err("spec 6 against expected 11 must refuse");
         assert!(matches!(
             error,
             ReadinessRefusal::SpecVersionMismatch {
-                expected: 10,
+                expected: 11,
                 actual: 6
             }
         ));
@@ -480,7 +482,7 @@ mod tests {
     #[test]
     fn transaction_version_mismatch_is_refused() {
         let error = check_readiness(
-            &version(10, 3),
+            &version(11, 3),
             &expected(),
             &lag_status(100, Some(100), None),
             20,
@@ -625,7 +627,7 @@ mod tests {
         let max = 20;
         // Lag exactly at the bound: still ready (refuse only when > max).
         assert!(check_readiness(
-            &version(10, 4),
+            &version(11, 4),
             &expected(),
             &lag_status(100, Some(120), None),
             max,
@@ -634,7 +636,7 @@ mod tests {
         .is_ok());
         // One block over: refused.
         let error = check_readiness(
-            &version(10, 4),
+            &version(11, 4),
             &expected(),
             &lag_status(100, Some(121), None),
             max,
@@ -648,7 +650,7 @@ mod tests {
         // Finality resumes: the same gate call passes again (the gate is
         // re-evaluated per call, never latched).
         assert!(check_readiness(
-            &version(10, 4),
+            &version(11, 4),
             &expected(),
             &lag_status(121, Some(125), Some(Duration::from_secs(2))),
             max,
@@ -663,7 +665,7 @@ mod tests {
         // block-count lag stays 0, and only the wall-clock bound catches it
         // (ADR-044 §5's "or older than a wall-clock bound").
         let error = check_readiness(
-            &version(10, 4),
+            &version(11, 4),
             &expected(),
             &lag_status(100, Some(100), Some(Duration::from_secs(61))),
             20,
@@ -679,7 +681,7 @@ mod tests {
         ));
         // It lifts when the head advances (staleness resets).
         assert!(check_readiness(
-            &version(10, 4),
+            &version(11, 4),
             &expected(),
             &lag_status(101, Some(101), Some(Duration::from_secs(1))),
             20,
@@ -694,7 +696,7 @@ mod tests {
         // the gate must not fabricate one (the caller's sync check covers
         // "not synced yet" -- design §3.2 item 1).
         assert!(check_readiness(
-            &version(10, 4),
+            &version(11, 4),
             &expected(),
             &lag_status(0, None, None),
             20,

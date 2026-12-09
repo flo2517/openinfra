@@ -18,17 +18,21 @@ import (
 )
 
 const (
-	// supportedSpecVersion is 10, not 9, and supportedTransactionVersion is
-	// 4: issue #252 (ADR-038 §4's release hook, ADR-047 §4's terminal
-	// block) made pallet-lease's terminal transitions write the capacity
-	// ledger and the terminal-block map -- full rationale in the
-	// "spec_version 9 -> 10" paragraph below. Before that: issue #249's
-	// pallet-escrow storage-version gate rides the spec 8 -> 9 bump (the
-	// executive runs SingleBlockMigrations only when runtime_upgraded()
-	// sees a version change) -- full rationale in the "spec_version 8 ->
-	// 9" paragraph below. Before that: issue #240 (ADR-047 §1) made
-	// pallet-network-validator's rounds runtime-defined (RoundLength
-	// constant + the round-window enforcement in
+	// supportedSpecVersion is 11, not 10, and supportedTransactionVersion is
+	// 4: issue #285 -- #275 changed runtime code (DbWeight = RocksDbWeight +
+	// the measured WeightInfo) but landed under spec 10, leaving two runtime
+	// WASMs sharing one spec_version, which frame-system's can_set_code
+	// refuses to upgrade across -- full rationale in the "spec_version 10 ->
+	// 11" paragraph below. Before that: issue #252 (ADR-038 §4's release
+	// hook, ADR-047 §4's terminal block) made pallet-lease's terminal
+	// transitions write the capacity ledger and the terminal-block map --
+	// full rationale in the "spec_version 9 -> 10" paragraph below. Before
+	// that: issue #249's pallet-escrow storage-version gate rides the spec 8
+	// -> 9 bump (the executive runs SingleBlockMigrations only when
+	// runtime_upgraded() sees a version change) -- full rationale in the
+	// "spec_version 8 -> 9" paragraph below. Before that: issue #240
+	// (ADR-047 §1) made pallet-network-validator's rounds runtime-defined
+	// (RoundLength constant + the round-window enforcement in
 	// submit_evidence/close_round) -- full rationale in the
 	// "spec_version 7 -> 8" paragraph below. Before that: issue #255's
 	// branch A1 (issue #228 Phase A) added pallet-scheduling's
@@ -172,7 +176,24 @@ const (
 	// (both maps already exist, they simply gain writers). Renumbered
 	// from the 8 -> 9 this branch carried before #269 merged -- the
 	// renumber this PR's body promised.
-	supportedSpecVersion        = 10
+	//
+	// spec_version 10 -> 11, transaction_version unchanged at 4 (issue
+	// #285): #275 changed runtime CODE -- DbWeight = RocksDbWeight and
+	// the measured WeightInfo for pallet-scheduling and pallet-lease --
+	// but landed under spec 10, so main carried two different runtime
+	// WASMs under one spec_version. frame-system's can_set_code refuses
+	// any set_code whose spec_version does not strictly increase
+	// (SpecVersionNeedsToIncrease), so a chain on the post-#272 runtime
+	// could never upgrade to the post-#275 one: the owner's
+	// OnChainSchedulingEnabled flag-on that #275 was meant to unblock
+	// would have needed a fresh chain instead, and this gate (plus the
+	// Agent's version gate) could not tell the two runtimes apart.
+	// #255's rule, as restated in #285, bumps spec_version on EVERY
+	// runtime code change -- calls, storage, weights, DbWeight,
+	// constants or logic: two runtimes must never share a spec_version.
+	// No call encoding changed, so transaction_version stays 4; no
+	// stored shape changed, so no migration rides this bump.
+	supportedSpecVersion        = 11
 	supportedTransactionVersion = 4
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2

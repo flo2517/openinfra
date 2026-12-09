@@ -78,12 +78,14 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 	defer f.mu.Unlock()
 	switch method {
 	case "state_getRuntimeVersion":
-		// specVersion 10, transactionVersion 4, not 9/4: issue #252
-		// (ADR-038 §4's release hook, ADR-047 §4's terminal block) made
-		// pallet-lease's terminal transitions write the capacity ledger
-		// and the TerminalLeaseBlocks map -- a storage-behaviour change,
-		// no call re-encoded, so transaction_version stays 4 (#255's
-		// value, untouched by this PR). Full rationale in
+		// specVersion 11, transactionVersion 4, not 10/4: issue #285 --
+		// #275 changed runtime code (DbWeight = RocksDbWeight + the
+		// measured WeightInfo) under spec 10, and frame-system's
+		// can_set_code refuses a set_code whose spec_version does not
+		// strictly increase, so EVERY runtime code change bumps
+		// (#255's rule, restated in #285): two runtimes must never share
+		// a spec_version. No call re-encoded, so transaction_version
+		// stays 4. Full rationale in
 		// blockchainbridge/registrar.go's supportedSpecVersion comment.
 		// blockchainbridge's supportedSpecVersion/supportedTransactionVersion
 		// guards were updated in the same change, and this fake chain's
@@ -92,8 +94,9 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		// one -- exactly the same reasoning that already applied to the
 		// specVersion-3-not-2 fix for #37, the 5/2 sync for #218, the
 		// 6/3 sync for #248/#263, the 7/4 sync for #255, the 8/4 sync
-		// for #240, and the 9/4 sync for #249.
-		return map[string]any{"specVersion": 10, "transactionVersion": 4}, nil
+		// for #240, the 9/4 sync for #249, the 10/4 sync for #252, and
+		// the 11/4 sync for #285.
+		return map[string]any{"specVersion": 11, "transactionVersion": 4}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":
