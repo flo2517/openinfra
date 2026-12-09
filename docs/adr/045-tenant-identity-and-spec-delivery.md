@@ -10,6 +10,17 @@ most two locators of 128 bytes (§4). Open question 3 (whether the custodial Con
 indefinitely) remains open: this ADR keeps it for the transition and does not decide its end.
 Nothing here is implemented by this document; issue #229 carries the implementation.
 
+**Amendment 1 (Accepted, 2026-12-09).** The mailbox-squatting gap in §4's `PutEnvelope`
+contract — first-write-wins from anyone, over an unauthenticated HPKE base
+mode — found in the #297 review (#300 item 1), is closed by Amendment 1
+below. The repository owner accepted it explicitly, in-session on
+2026-12-09: *« Oui, j'accepte »* (PR #301, owner decision). Its effects
+fold into §4's PutEnvelope contract (consumer-signed only); the
+implementation (mailbox verification and `tenantctl` signing) is the next
+code PR, tracked in #300 item 1 — no code ships with this amendment, per
+issue #300's own rule (« à rédiger en Proposed et à faire accepter par le
+propriétaire »).
+
 This is the ADR that ADR-043 §5 names as the Stage 1 gate **"Tenant on-chain identity and
 workload-spec delivery"**. It lifts no `AGENTS.md` prohibition; it adds a mechanism.
 
@@ -271,6 +282,138 @@ ADR-012 §4 requires tenant-private data to be erasable.
 3. **Should the custodial Control Plane path stay indefinitely** as an opt-in, or be removed once the
    kill test passes?
 4. **Are two locators of 128 bytes** the right bound for `delivery`?
+
+## Amendment 1 — consumer-signed PutEnvelope (Accepted, 2026-12-09)
+
+*Accepted by the repository owner explicitly, in-session on 2026-12-09:
+« Oui, j'accepte » (PR #301) — recorded in the Status section above, in the
+ADR-047 Amendment 1 format. The consumer-signed PutEnvelope implementation
+is the next code PR, tracked in #300 item 1; no code ships with this
+amendment.*
+
+### The gap
+
+§4's `PutEnvelope` is first-write-wins from anyone: a mailbox accepts an
+envelope for any finalized, unconfirmed, unfilled lease from whoever asks.
+And §3's HPKE is base mode — unauthenticated: anyone who knows the
+provider's published encryption key and the public `info` can seal a
+valid-looking envelope to P over ANY spec bytes. The two facts compose
+into **mailbox squatting at the source**: a squatter races the tenant's
+PUT to each mailbox the tenant names, plants a mismatching envelope, and
+the Agent — which since #297 correctly tries every locator — finds a
+`SPEC HASH MISMATCH` at every candidate and deploys nothing. The lease
+times out and is abandoned (`DeploymentTimeout` → fail-closed
+abandonment), so the squat costs the tenant the workload's start and
+nothing else — but it is a free, permissionless denial of service against
+every v2 lease.
+
+The tenant's locators are no shelter: the `delivery` argument is public
+on-chain, so the squatter knows exactly which mailboxes to squat, and can
+take every one. The Agent's candidate loop is exactly where the fix must
+NOT be — a veto there re-introduces the denial of service #297 removed.
+The squat is at the mailbox's accept rule, so the fix belongs at the
+mailbox's accept rule.
+
+### The rule
+
+`PutEnvelope` carries a **signature by the finalized lease's `consumer`**,
+and the mailbox verifies it BEFORE accepting:
+
+| Piece | Value |
+|---|---|
+| The signed message | `sha256("openinfra-envelope-signature-v1\0" \|\| genesis_hash \|\| lease_id \|\| sha256(envelope))` — a domain prefix (the practice of §2's `openinfra-spec-v2` and §3's envelope `info`), the chain's genesis (no cross-chain replay), the lease id as a little-endian u64 (no cross-lease replay), and the envelope's hash (any tampering with the stored bytes invalidates the signature; signing the hash, not the envelope, keeps the signed message bounded whatever the envelope's size) |
+| The signer | the finalized lease's `consumer` account — the tenant's own on-chain identity (ADR-045 §1): the same Ed25519 or Sr25519 key that signed `schedule_workload`. No new key, no registration, no storage: the account's 32 bytes ARE the public key for both schemes, and the chain already records the consumer (`create_lease`'s `ensure_signed`; `schedule_workload` passes its signer) |
+| The signature | the runtime's `MultiSignature` shape (scheme tag + 64 bytes), so the mailbox verifies with exactly the chain's own signature semantics — no new crypto, and ADR-048 holds (Ed25519/Sr25519 only; no NIST curves). Both schemes are the ones ADR-014's wallet login already accepts |
+| The verifier | the mailbox, at its own verified finalized head — a read it ALREADY performs: acceptance needs the lease (exists, finalized, unconfirmed, unfilled), and the `Leases` value's fixed layout carries the `consumer` at bytes 32..64. The check adds no new chain read, and inherits the mailbox's fail-closed Put posture (an unverifiable lease is a refused PUT) |
+
+The mailbox's accept rule becomes: the lease exists in finalized state,
+has not been confirmed, has no envelope yet, is within the size bound —
+**AND the PUT's signature verifies against the lease's `consumer` over
+the message above**. First-write-wins from anyone becomes
+**consumer-signed only**.
+
+The custodial path is unaffected by construction: its consumer is the
+bridge account, its delivery is the push path (§4's "the push path
+carries the same envelope"), and the bridge never names mailboxes. If a
+custodial lease ever did use a mailbox, the rule is uniform — the
+consumer (the bridge) signs.
+
+### What this buys, and what it does not
+
+- **The squatting source dies.** A third party can no longer plant an
+  envelope at any mailbox: without the consumer's signature the PUT is
+  refused. The Agent's no-veto candidate loop stays exactly as #297
+  merged it — a mismatching envelope can now only come from the consumer
+  itself or from a corrupt/buggy mailbox, both already handled
+  per-candidate.
+- **Nothing on-chain changes.** The signature is verified off-chain by
+  the mailbox; the chain never sees it. No new call, no new storage, no
+  fee surface (ADR-046 untouched), no runtime change, no
+  `protocol/proto` change (the mailbox protocol is HTTP, not proto).
+- **The tenant signs once, delivers many.** The same signature rides the
+  same envelope to every locator: the message binds genesis + lease_id +
+  envelope hash, so it cannot be re-used for another lease or chain — but
+  re-PUTting it to a second mailbox is the design's point (one signing,
+  many locators).
+- **A captured envelope re-PUT is harmless.** `GetEnvelope` is public, so
+  a third party can copy the consumer's signed envelope from one mailbox
+  and PUT it to another first. That is harmless — it is the correct
+  envelope, verified by the same signature and hash, and it helps
+  delivery (test 6 covers the same-signed re-PUT by design).
+- **Residual: the consumer can squat its OWN lease** (self-DoS: plant a
+  mismatch at its own mailboxes). That is the tenant's own lease; the
+  timeout abandons it; no third party is harmed.
+- **Residual: a stolen tenant key still squats** — the existing "stolen
+  tenant key" threat row (non-custodial by design, ADR-012 §4: no
+  recovery backdoor). This amendment neither widens nor narrows it.
+- **Residual: the mailbox still withholds** — its only power, unchanged;
+  the timeout owns the fail-closed path.
+- **The mailbox's chain read stays its own trust decision.** A mailbox
+  that skips the verification simply fails to serve honest tenants (its
+  own loss — anyone may run one, §4); the Agent's verification is
+  unchanged either way, so a lying mailbox cannot make the Agent deploy
+  a wrong spec.
+
+### Effect on the rest of this ADR (on acceptance)
+
+- **§4.** `PutEnvelope`'s accept rule gains the signature condition
+  ("... and the PUT carries a signature by the lease's `consumer` over
+  `sha256("openinfra-envelope-signature-v1\0" || genesis_hash || lease_id
+  || sha256(envelope))`, in the runtime's `MultiSignature` shape").
+  `GetEnvelope`, the deletion mechanism and the "how the Agent knows
+  where to look" paragraph are unchanged.
+- **Threat model.** "Mailbox spam" gains the consumer signature as a
+  mitigation (only the consumer can fill a mailbox); a new row "Third
+  party squats the tenant's mailboxes" is mitigated by exactly that.
+  "Mailbox withholds" and "Mailbox reads the envelope" are unchanged.
+- **Tests required**, additions:
+  1. `PutEnvelope` without a signature: refused.
+  2. `PutEnvelope` signed by a non-consumer: refused.
+  3. A valid consumer signature is accepted (Ed25519 and Sr25519).
+  4. A signature over another `lease_id` or another genesis: refused.
+  5. A tampered envelope (the stored bytes ≠ the signed hash): refused.
+  6. The same signed PUT re-sent to a second mailbox: accepted (one
+     signing, many locators — by design); re-PUT to an already-filled
+     mailbox: still refused (the per-mailbox first-write-wins stands).
+  7. The Agent's loop is unchanged: a consumer-signed matching envelope
+     still deploys; #297's no-veto tests stay green.
+  8. The mailbox's `Leases` decoder (the consumer at bytes 32..64) is
+     pinned against the runtime's golden fixtures — the same discipline
+     the Agent (#284) and `tenantctl` (#297) use — so a future `Lease`
+     layout change fails a test instead of silently mis-attributing the
+     consumer.
+- **Consequences.** `control-plane/cmd/mailbox` verifies the signature
+  (Go's `crypto/ed25519` + the Sr25519 verification the control plane
+  already carries for ADR-014's wallet login); `tenantctl` signs (it
+  already holds the tenant's seed — it signs `schedule_workload`); the
+  mailbox HTTP contract gains the signature field (additive on the wire;
+  the mailbox is the only consumer of its own PUT shape).
+- **Rollout / migration.** The network is a local testnet (#230 gates
+  public networks), so there is no deployed mailbox to migrate: the
+  contract changes in one step, with **no transition knob** — a knob
+  would be a first-write-wins-from-anyone window, i.e. the gap re-opened.
+  Rollback = revert the mailbox + tenantctl change; the Agent is
+  unaffected either way (it verifies envelopes, never signatures).
 
 ## Verification
 
