@@ -510,6 +510,13 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         // that is the point of pull dispatch. `off`/`verify` keep
         // ADR-028's gate exactly (the push still comes from the Control
         // Plane in both).
+        //
+        // F3 (PR #280 review): the gate keys on the CONFIGURED mode, not on
+        // the verifier's presence -- `pull` + `chain: None` would bypass both
+        // gates, but is unreachable through agent-cli (`build_verifier`
+        // returns `Some` for `Pull` or its error fails startup); the unit
+        // test below builds that combination deliberately as a seam isolating
+        // THIS gate, not as a production shape.
         if self.config.chain.chain_mode != ChainMode::Pull
             && self.disconnect_state.is_disconnected()
         {

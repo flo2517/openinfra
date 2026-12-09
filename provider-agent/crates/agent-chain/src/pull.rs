@@ -835,6 +835,43 @@ mod tests {
         assert_eq!(outcome.newly_awaiting_spec, 0, "no re-announcement");
     }
 
+    /// F2 (PR #280 review): a `ScheduledLeases` record of ANOTHER provider is
+    /// never seen or acted on by this Agent's watcher -- the on-chain-path
+    /// provider filter (pull.rs's `record.provider != self.account`) holds on
+    /// its own, not merely by analogy with the off-chain filter the discovery
+    /// test above covers. The other provider's record is past the abandonment
+    /// timeout AND unconfirmed, so a filter leak would abandon it -- the
+    /// assertion pins that it is neither seen, tracked, nor abandoned.
+    #[tokio::test]
+    async fn another_provider_scheduled_lease_is_never_seen_nor_abandoned() {
+        let fx = fixture(0x12);
+        let other = [0x99; 32];
+        // An on-chain-scheduled lease of ANOTHER provider, far past the
+        // DeploymentTimeout and unconfirmed: exactly the shape this Agent
+        // would abandon if its own lease -- so a provider-filter leak would
+        // submit an abandonment for it.
+        fx.chain.with_scheduled(42, &scheduled_record(other, 90));
+        fx.chain.with_lease(42, &active_lease(other));
+        fx.chain.finalized_number.store(
+            90 + u64::from(DEPLOYMENT_TIMEOUT_BLOCKS),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(
+            outcome.scheduled_seen, 0,
+            "another provider's record is never seen"
+        );
+        assert_eq!(outcome.leases_seen, 0, "nor its Leases entry");
+        assert_eq!(outcome.newly_awaiting_spec, 0);
+        assert_eq!(outcome.deduped, 0);
+        assert_eq!(
+            outcome.abandon_enqueued, 0,
+            "never abandoned for another provider"
+        );
+        assert_eq!(fx.chain.submission_count(), 0, "no extrinsic submitted");
+    }
+
     #[tokio::test]
     async fn a_forged_or_unfinalized_lease_is_never_discoverable() {
         // The mock's storage IS the finalized view: a lease that exists only
