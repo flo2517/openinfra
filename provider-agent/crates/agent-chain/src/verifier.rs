@@ -160,6 +160,29 @@ pub fn check_readiness(
     Ok(())
 }
 
+/// Parses a `state_getKeysPaged` JSON-RPC result: an array of `0x`-prefixed
+/// hex key strings. Shared by both sources' enumeration implementations so
+/// the response contract (and its refusals) is written once.
+pub(crate) fn parse_keys_response(
+    method: &str,
+    value: &serde_json::Value,
+) -> Result<Vec<Vec<u8>>, ChainError> {
+    let entries = value.as_array().ok_or_else(|| {
+        ChainError::MalformedResponse(format!("{method}: expected an array of keys"))
+    })?;
+    let mut keys = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let text = entry.as_str().ok_or_else(|| {
+            ChainError::MalformedResponse(format!("{method}: a key is not a hex string"))
+        })?;
+        let trimmed = text.strip_prefix("0x").unwrap_or(text);
+        let bytes = hex::decode(trimmed)
+            .map_err(|error| ChainError::MalformedResponse(format!("{method}: {error}")))?;
+        keys.push(bytes);
+    }
+    Ok(keys)
+}
+
 /// The chain-source errors. Every one is a refusal for the caller: a chain
 /// read that cannot complete is never a pass (design §3.4's no-silent-
 /// fallback rule; AGENTS.md: never report success before authoritative
@@ -215,6 +238,24 @@ pub trait ChainVerifier: Send + Sync {
     /// finalized-only rule). `None` = the key has no value at that head
     /// (OptionQuery/ValueQuery absence), never an error.
     async fn read_storage_finalized(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ChainError>;
+
+    /// Enumerate storage keys under a prefix at the verified finalized head
+    /// (`state_getKeysPaged`), at most `count` per call, optionally resuming
+    /// after `start_key` (the pagination seam; `None` = from the beginning of
+    /// the prefix's key range). Returns the keys in ascending byte order.
+    ///
+    /// Phase B's pull watcher (ADR-044 §4) uses it to discover the leases
+    /// naming this Agent -- the `ScheduledLeases` map (the on-chain
+    /// scheduling path; the storage equivalent of the `WorkloadScheduled`
+    /// event) and the `Leases` map (the off-chain path). Finalized-only,
+    /// like every read here: a forged or unfinalized lease is never
+    /// discoverable through this seam.
+    async fn read_storage_keys_paged(
+        &self,
+        prefix: &[u8],
+        count: u32,
+        start_key: Option<&[u8]>,
+    ) -> Result<Vec<Vec<u8>>, ChainError>;
 
     /// `pallet_lease::Leases[lease_id]` at the finalized head.
     async fn read_lease(&self, lease_id: u64) -> Result<Option<Lease>, ChainError> {

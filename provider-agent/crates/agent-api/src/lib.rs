@@ -36,7 +36,7 @@ use agent_core::{
     disconnect::DisconnectState,
     identity::IdentityManager,
     local_state::{LocalState, LocalStateError},
-    AgentConfig,
+    AgentConfig, ChainMode,
 };
 use agent_inventory::InventoryManager;
 use async_trait::async_trait;
@@ -500,7 +500,19 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         // why refusing it would make disconnection strictly more
         // dangerous, not less). Never a silent timeout, never a
         // fabricated success -- an explicit, immediate refusal.
-        if self.disconnect_state.is_disconnected() {
+        //
+        // ADR-044 §5 (Phase B, issue #228) AMENDS ADR-028 §2 here: in
+        // `chain_mode = pull` the Control Plane gate is DROPPED for new
+        // work -- the condition that matters is whether the Agent has a
+        // fresh, finalized view of the CHAIN (the readiness gate below,
+        // check 0), not whether the Control Plane is reachable. Losing
+        // the Control Plane no longer stops a provider from taking work;
+        // that is the point of pull dispatch. `off`/`verify` keep
+        // ADR-028's gate exactly (the push still comes from the Control
+        // Plane in both).
+        if self.config.chain.chain_mode != ChainMode::Pull
+            && self.disconnect_state.is_disconnected()
+        {
             return Err(Status::failed_precondition(
                 "agent is disconnected from the Control Plane, refusing new work",
             ));
@@ -1605,6 +1617,76 @@ mod tests {
         assert!(!server.disconnect_state.is_disconnected());
     }
 
+    /// ADR-044 §5 (Phase B, issue #228) amends ADR-028 §2: in
+    /// `chain_mode = pull` the Control Plane disconnect gate is DROPPED for
+    /// new work -- the chain's readiness gate (check 0, exercised by the
+    /// check tests above) is what gates new work in pull mode. Losing the
+    /// Control Plane no longer stops a provider from taking work. `off` and
+    /// `verify` keep ADR-028's gate exactly (proven by
+    /// `deploy_is_refused_once_disconnected`, which runs the default `off`
+    /// config).
+    #[tokio::test]
+    async fn deploy_is_allowed_while_disconnected_in_pull_mode() {
+        let (identity, _dir) = test_identity();
+        let (event_bus, mut receiver) = mpsc::channel(1);
+        let state_dir = tempfile::tempdir().expect("tempdir");
+        let local_state = Arc::new(
+            agent_core::local_state::LocalState::open(state_dir.path()).expect("open state"),
+        );
+        let mut config = AgentConfig::default();
+        config.chain.chain_mode = ChainMode::Pull;
+        let server = Arc::new(AgentGrpcServer {
+            config,
+            event_bus,
+            identity_manager: identity,
+            inventory_manager: Arc::new(InventoryManager::new()),
+            executor: Arc::new(NoopExecutor),
+            bandwidth_rate_limiter: BandwidthRateLimiter::new(),
+            disconnect_state: DisconnectState::new(),
+            // The gate test is about the DISCONNECT gate, not the chain
+            // checks: no verifier injected (the watch/verification wiring
+            // is exercised by the check tests and agent-chain's own).
+            chain: None,
+            confirmations: None,
+            local_state,
+        });
+        for _ in 0..agent_core::disconnect::DISCONNECT_THRESHOLD {
+            server.disconnect_state.record_failure();
+        }
+        assert!(server.disconnect_state.is_disconnected());
+
+        let request = Request::new(DeployRequest {
+            workload_id: "11111111-1111-1111-1111-111111111111".to_string(),
+            lease_id: "11111111-1111-1111-1111-111111111111".to_string(),
+            image: "busybox:1.36".to_string(),
+            limits: None,
+            lease_end: None,
+            ..Default::default()
+        });
+        let deploy_server = server.clone();
+        let handle = tokio::spawn(async move { deploy_server.deploy(request).await });
+
+        // The request reaches the event bus: the disconnect gate did not
+        // short-circuit it (ADR-044 §5's amendment, at the handler's
+        // insertion point).
+        let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("the deploy must reach the event bus in pull mode while disconnected")
+            .expect("event bus must have an event");
+        let AgentEvent::CmdDeploy { responder, .. } = event else {
+            panic!("expected a CmdDeploy event");
+        };
+        let _ = responder.send(Ok("container-1".to_string()));
+
+        let response = handle
+            .await
+            .expect("deploy task joined")
+            .expect("deploy must not be refused by the disconnect gate in pull mode")
+            .into_inner();
+        assert!(response.success);
+        assert_eq!(response.container_id, "container-1");
+    }
+
     #[tokio::test]
     async fn valid_probe_succeeds_and_hash_and_signature_verify() {
         let (identity, _dir) = test_identity();
@@ -2173,6 +2255,31 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
             Ok(self.storage.lock().unwrap().get(key).cloned())
+        }
+
+        async fn read_storage_keys_paged(
+            &self,
+            prefix: &[u8],
+            count: u32,
+            start_key: Option<&[u8]>,
+        ) -> Result<Vec<Vec<u8>>, agent_chain::verifier::ChainError> {
+            // The deploy-path tests never enumerate (the watch loop is
+            // agent-chain's, tested there); the honest in-memory semantics
+            // keep the mock a faithful seam double regardless.
+            let mut keys: Vec<Vec<u8>> = self
+                .storage
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|key| key.starts_with(prefix))
+                .cloned()
+                .collect();
+            keys.sort();
+            if let Some(start) = start_key {
+                keys.retain(|key| key.as_slice() > start);
+            }
+            keys.truncate(count as usize);
+            Ok(keys)
         }
 
         fn genesis_hash(&self) -> Option<[u8; 32]> {
