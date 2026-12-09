@@ -78,21 +78,19 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 	defer f.mu.Unlock()
 	switch method {
 	case "state_getRuntimeVersion":
-		// specVersion 8, transactionVersion 4, not 7/4: issue #240
-		// (ADR-047 §1) bumped spec_version for pallet-network-validator's
-		// runtime-defined rounds (RoundLength constant + the round-window
-		// enforcement in submit_evidence/close_round) -- a validation-only
-		// change, so transaction_version stays 4 (issue #255's value,
-		// untouched by this PR). Full rationale in
-		// blockchainbridge/registrar.go's supportedSpecVersion comment.
-		// blockchainbridge's supportedSpecVersion/supportedTransactionVersion
-		// guards were updated in the same change, and this fake chain's
-		// values need to stay in sync with those guards for the fake to
-		// model a real, accepted chain response rather than a rejected
-		// one -- exactly the same reasoning that already applied to the
-		// specVersion-3-not-2 fix for #37, the 5/2 sync for #218, the 6/3
-		// sync for #248, and the 7/4 sync for #255.
-		return map[string]any{"specVersion": 8, "transactionVersion": 4}, nil
+		// specVersion 9, transactionVersion 4, not 8/4: issue #249
+		// bumped spec_version for pallet-escrow's storage-version gate
+		// (full rationale in blockchainbridge/registrar.go's
+		// supportedSpecVersion comment). blockchainbridge's
+		// supportedSpecVersion/supportedTransactionVersion guards were
+		// updated in the same change, and this fake chain's values need
+		// to stay in sync with those guards for the fake to model a
+		// real, accepted chain response rather than a rejected one --
+		// exactly the same reasoning that already applied to the
+		// specVersion-3-not-2 fix for #37, the 5/2 sync for #218, the
+		// 6/3 sync for #248/#263, the 7/4 sync for #255, and the 8/4
+		// sync for #240.
+		return map[string]any{"specVersion": 9, "transactionVersion": 4}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":

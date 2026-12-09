@@ -19,10 +19,14 @@ import (
 
 const (
 	// supportedSpecVersion is 7, not 6, and supportedTransactionVersion is
-	// supportedSpecVersion is 8, not 7, and supportedTransactionVersion is
-	// 4, not 3: issue #240 (ADR-047 §1) made pallet-network-validator's
-	// rounds runtime-defined (RoundLength constant + the round-window
-	// enforcement in submit_evidence/close_round) -- full rationale in the
+	// supportedSpecVersion is 9, not 8, and supportedTransactionVersion is
+	// 4, not 3: issue #249's pallet-escrow storage-version gate rides this
+	// spec bump (the executive runs SingleBlockMigrations only when
+	// runtime_upgraded() sees a version change) -- full rationale in the
+	// "spec_version 8 -> 9" paragraph below. Before that: issue #240
+	// (ADR-047 §1) made pallet-network-validator's rounds runtime-defined
+	// (RoundLength constant + the round-window enforcement in
+	// submit_evidence/close_round) -- full rationale in the
 	// "spec_version 7 -> 8" paragraph below. Before that: issue #255's
 	// branch A1 (issue #228 Phase A) added pallet-scheduling's
 	// confirm_deployed_by_provider extrinsic and the TerminalLeaseBlocks
@@ -126,7 +130,23 @@ const (
 	// the new runtime, and vice versa: the gate's exact-match is the
 	// mechanism that keeps a bridge and a chain speaking the same round
 	// semantics, exactly as it did for #234's encoding change.
-	supportedSpecVersion        = 8
+	//
+	// spec_version 8 -> 9, transaction_version unchanged at 4 (issue
+	// #249): pallet-escrow gains its first #[pallet::storage_version] (1 =
+	// the post-#248 EscrowRecord layout) and the runtime registers
+	// MigrateEscrowStorageVersion, a VersionedMigration<0, 1> GATE: over
+	// clean (post-#248 or empty) state it stamps the version and rewrites
+	// nothing; over ANY pre-#248 EscrowRecord it refuses the upgrade
+	// (panics) instead of guessing a conversion, because #248 changed the
+	// widened field's UNIT (block number -> Unix seconds) and a legacy
+	// last_streamed_at=Some record decodes to silent garbage under the new
+	// layout. The bump is load-bearing for the gate exactly as 4 -> 5 was
+	// for #218's migration: the executive only runs SingleBlockMigrations
+	// when runtime_upgraded() sees a version change. transaction_version
+	// stays 4 (the gate adds no call-encoding change). Chains holding
+	// pre-#248 escrow state must be reset or hand-migrated before
+	// upgrading -- see blockchain/MIGRATION.md.
+	supportedSpecVersion        = 9
 	supportedTransactionVersion = 4
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2

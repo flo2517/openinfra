@@ -3668,3 +3668,22 @@ fn rejects_a_workload_id_swapped_after_signing() {
         );
     });
 }
+
+/// Issue #249: the pallet declares storage_version 1 = the post-#248
+/// `EscrowRecord` layout (`last_period_end` u64 Unix seconds). The
+/// runtime's `MigrateEscrowStorageVersion` (a `VersionedMigration<0, 1>`
+/// gate, blockchain/runtime/src/migrations.rs) keys off this declaration:
+/// it stamps 1 over post-#248 state and refuses the upgrade over
+/// pre-#248 state. Any future `EscrowRecord` layout change must bump this
+/// constant AND register a matching `VersionedMigration` -- never change
+/// the layout under a fixed version (the #248 failure mode the gate
+/// exists to prevent). This test is the pallet-side drift guard for that
+/// declaration.
+#[test]
+fn storage_version_is_one_for_the_post_248_layout() {
+    use frame_support::traits::GetStorageVersion;
+    assert_eq!(
+        <crate::Pallet<Test> as GetStorageVersion>::in_code_storage_version(),
+        frame_support::traits::StorageVersion::new(1)
+    );
+}
