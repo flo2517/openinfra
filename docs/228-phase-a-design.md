@@ -7,14 +7,18 @@ before the executor runs. Issue #228 carries the implementation; this document i
 into reviewable slices (§7).
 
 **Implementation status** (updated per slice merges): slice 1 (§7.2) **merged** as #273 (`f296c56`);
-slice 2 (§7.3) **merged** as #277 (`8f31cca`); slice 3 (§7.4 — rollout, E2E, docs) **in progress**
-(branch `feat/228-phase-a-slice3-rollout-e2e`, PR against `main` at spec 10 / transaction 4). Named
-residuals carried forward: **#274** (the node produces no light-sync checkpoint, so the light client
-syncs from RAW genesis — the mode slice 1's live integration ran on — and the walk is slow on a
-long-lived chain; node-side follow-up), plus slice 2's PR-body residuals (live-chain landing of its
-test 3 rides with slice 3's E2E; bounded-attempts-exhausted confirmations wait for the next restart's
-rescan; smoldot-light head-of-line blocking on an abandoned announced-head query; the OQ6
-terminal-lease interaction; the ADR-045 v2-dispatch seam).
+slice 2 (§7.3) **merged** as #277 (`8f31cca`); slice 3 (§7.4 — rollout, E2E, docs) **merged** as
+#278 (`7f54d53`). **Phase B** (ADR-044 §4 — pull dispatch: the finalized-chain watch loop, the
+`chain_mode = pull` wiring, `lease_id` dual-mode idempotence, and the fail-closed abandon reusing
+`abandon_unstarted_lease`) is **in progress** on branch `feat/228-phase-b-pull-dispatch` (issue
+#255's P2 row, against `main` at spec 10 / transaction 4); this document is Phase A's design and
+carries no Phase B design content — Phase B's decisions live in its PR body. Named residuals carried
+forward: **#274** (the node produces no light-sync checkpoint, so the light client syncs from RAW
+genesis — the mode slice 1's live integration ran on — and the walk is slow on a long-lived chain;
+node-side follow-up), plus slice 2's PR-body residuals (live-chain landing of its test 3 rides with
+slice 3's E2E — now carried by suite 60's rows; bounded-attempts-exhausted confirmations wait for the
+next restart's rescan; smoldot-light head-of-line blocking on an abandoned announced-head query; the
+OQ6 terminal-lease interaction; the ADR-045 v2-dispatch seam).
 
 **Written against** `origin/main` at `3039cc5` (ADR-045 accepted, PR #233). **Owner-review
 corrections applied** (PR #243 review, `flo2517`) against `origin/main` at `df3a64c` — since the
@@ -809,8 +813,7 @@ retry; restart-rescan confirms exactly once after a kill between `RUNNING` and s
 
 ### 7.4 Slice 3 — rollout, E2E, docs
 
-**Status: IN PROGRESS** (branch `feat/228-phase-a-slice3-rollout-e2e`, PR against `main` at
-`8f31cca`). Beyond the file list below, the slice adds: `deployments/scripts/export-agent-chain-spec.sh`
+**Status: MERGED** (#278, `7f54d53`). Beyond the file list below, the slice adds: `deployments/scripts/export-agent-chain-spec.sh`
 gained a `--chain` flag (the dev stack's Agent must verify `openinfra-dev` — the chain the Compose
 control-plane writes its leases to — not only the standalone `openinfra-local` testnet);
 `deployments/scripts/enable-agent-chain-verify.sh` (the opt-in wrapper: peer-id discovery from the

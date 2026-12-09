@@ -28,8 +28,8 @@ use agent_core::ChainSettings;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::verifier::{
-    ChainError, ChainVerifier, ExpectedRuntimeVersion, FinalityTracker, FinalizedHead, LagStatus,
-    RuntimeVersionInfo,
+    parse_keys_response, ChainError, ChainVerifier, ExpectedRuntimeVersion, FinalityTracker,
+    FinalizedHead, LagStatus, RuntimeVersionInfo,
 };
 use crate::ChainSpecDocument;
 
@@ -393,6 +393,32 @@ impl ChainVerifier for LightClientSource {
                 "state_getStorage: unexpected response shape {other}"
             ))),
         }
+    }
+
+    async fn read_storage_keys_paged(
+        &self,
+        prefix: &[u8],
+        count: u32,
+        start_key: Option<&[u8]>,
+    ) -> Result<Vec<Vec<u8>>, ChainError> {
+        // Finalized-only, like every read here (ADR-044 §2): the verified
+        // finalized head's hash is the block argument. smoldot's signature
+        // (smoldot-0.19.4 src/json_rpc/methods.rs:430):
+        // state_getKeysPaged(prefix: Option<HexString>, count: u32,
+        // start_key: Option<HexString>, hash: Option<HashHexString>).
+        let head = self.observed_finalized_head().await?;
+        let value = self
+            .rpc(
+                "state_getKeysPaged",
+                serde_json::json!([
+                    format!("0x{}", hex::encode(prefix)),
+                    count,
+                    start_key.map(|key| format!("0x{}", hex::encode(key))),
+                    format!("0x{}", hex::encode(head.hash))
+                ]),
+            )
+            .await?;
+        parse_keys_response("state_getKeysPaged", &value)
     }
 
     fn genesis_hash(&self) -> Option<[u8; 32]> {

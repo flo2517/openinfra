@@ -78,33 +78,42 @@ async fn handle_start(dev: bool) -> Result<()> {
     // builds nothing and changes nothing -- today's behaviour exactly
     // (required test 9); `verify` constructs the verifier, the
     // provider-signed confirmation submitter, and spawns the restart
-    // rescan; `pull` is refused explicitly (Phase B, never silently treated
-    // as `verify`).
+    // rescan; `pull` (Phase B, issue #228 / ADR-044 §4) builds the same
+    // verifier and ADDS the finalized-chain watch loop + the fail-closed
+    // abandon submitter below. The deploy handler's Control Plane
+    // disconnect gate is dropped in `pull` mode inside agent-api (ADR-044
+    // §5 amending ADR-028 §2: the chain is the anchor for new work).
     let chain_verifier = agent_chain::build_verifier(&config.chain).await?;
     let identity_manager = Arc::new(Ed25519IdentityManager::new(
         config.security.key_path.clone(),
     )?);
     let inventory_manager = Arc::new(InventoryManager::new());
     let local_state = Arc::new(LocalState::open(&config.executor.state_path)?);
+    // The Agent's chain account IS its identity key (ADR-044 §1.2): every
+    // provider-signed write (confirmations, and Phase B's abandonments) is
+    // signed by the same Ed25519 key the bridge registered the provider
+    // under. Derived once, whenever a verifier exists.
+    let chain_account: Option<[u8; 32]> = if chain_verifier.is_some() {
+        let public_key_hex = identity_manager.get_public_key().await?;
+        let public_key_bytes = hex::decode(&public_key_hex)?;
+        let account: [u8; 32] = public_key_bytes.as_slice().try_into().map_err(|_| {
+            anyhow::anyhow!(
+                "identity public key is {} bytes, expected 32",
+                public_key_bytes.len()
+            )
+        })?;
+        Some(account)
+    } else {
+        None
+    };
     // design §4.1/§4.4: the confirmation queue (single-flight per lease,
-    // sequential nonces, bounded finality wait, restart rescan). The
-    // Agent's chain account IS its identity key (ADR-044 §1.2): the
-    // confirmation extrinsics are signed by the same Ed25519 key the bridge
-    // registered the provider under. Submissions ride the configured
-    // source's OWN channel (light_client: smoldot-light's transactions
-    // service gossips over p2p; operator_node: JSON-RPC to the operator's
-    // own node) -- no separate RPC client exists on any path.
+    // sequential nonces, bounded finality wait, restart rescan). Submissions
+    // ride the configured source's OWN channel (light_client: smoldot-light's
+    // transactions service gossips over p2p; operator_node: JSON-RPC to the
+    // operator's own node) -- no separate RPC client exists on any path.
     let confirmation_submitter: Option<Arc<agent_chain::submit::ConfirmationSubmitter>> =
-        match chain_verifier.as_ref() {
-            Some(verifier) => {
-                let public_key_hex = identity_manager.get_public_key().await?;
-                let public_key_bytes = hex::decode(&public_key_hex)?;
-                let account: [u8; 32] = public_key_bytes.as_slice().try_into().map_err(|_| {
-                    anyhow::anyhow!(
-                        "identity public key is {} bytes, expected 32",
-                        public_key_bytes.len()
-                    )
-                })?;
+        match (chain_verifier.as_ref(), chain_account) {
+            (Some(verifier), Some(account)) => {
                 let submitter = Arc::new(agent_chain::submit::ConfirmationSubmitter::new(
                     Arc::clone(verifier),
                     identity_manager.clone(),
@@ -139,8 +148,31 @@ async fn handle_start(dev: bool) -> Result<()> {
                 });
                 Some(submitter)
             }
-            None => None,
+            _ => None,
         };
+    // Issue #228 Phase B (ADR-044 §4/§2): `chain_mode = pull` adds the two
+    // autonomous pieces on top of verify's machinery -- the fail-closed
+    // abandon submitter (reusing the permissionless abandon_unstarted_lease
+    // release path; see agent-chain's abandon.rs for the verified semantics)
+    // and the finalized-chain watch loop (discovering the leases naming this
+    // Agent, deduping push+pull on lease_id, and driving the abandonment of
+    // undeliverable on-chain-scheduled leases past DeploymentTimeout).
+    if config.chain.chain_mode == agent_core::ChainMode::Pull {
+        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+            let abandon_submitter = Arc::new(agent_chain::abandon::AbandonSubmitter::new(
+                Arc::clone(verifier),
+                identity_manager.clone(),
+                account,
+            ));
+            agent_chain::pull::PullWatcher::spawn(
+                Arc::clone(verifier),
+                account,
+                Arc::clone(&local_state),
+                abandon_submitter,
+            );
+            info!("chain_mode = pull: the finalized-chain watch loop and the fail-closed abandon path are running");
+        }
+    }
     // ADR-013 §3: the most recently ReportHeartbeat-pushed set of active
     // Network Validator keys, read live by the mTLS verifier built below
     // (non-dev branch) and updated after every successful heartbeat

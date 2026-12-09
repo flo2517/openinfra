@@ -191,6 +191,47 @@ pub fn deploy_confirmations_storage_key(lease_id: u64) -> Vec<u8> {
     )
 }
 
+/// The 32-byte enumeration prefix of a `Blake2_128Concat` map:
+/// `twox128(pallet) ++ twox128(item)` -- the first 32 bytes every key of
+/// [`map_storage_key`] shares. Phase B's pull watcher enumerates the two
+/// lease maps with `state_getKeysPaged` under these prefixes to discover
+/// leases naming this Agent (ADR-044 §4's watch: the `WorkloadScheduled`
+/// event's storage equivalent, `ScheduledLeases`, plus the off-chain path's
+/// `Leases` -- see `pull.rs`'s module doc for why storage discovery replaces
+/// event walking, following the Go bridge's merged escrow.go precedent).
+pub fn leases_map_prefix() -> [u8; 32] {
+    let mut prefix = [0u8; 32];
+    prefix[..16].copy_from_slice(&twox128(LEASE_PALLET_NAME.as_bytes()));
+    prefix[16..].copy_from_slice(&twox128(b"Leases"));
+    prefix
+}
+
+/// The 32-byte enumeration prefix of `pallet_scheduling::ScheduledLeases`.
+pub fn scheduled_leases_map_prefix() -> [u8; 32] {
+    let mut prefix = [0u8; 32];
+    prefix[..16].copy_from_slice(&twox128(SCHEDULING_PALLET_NAME.as_bytes()));
+    prefix[16..].copy_from_slice(&twox128(b"ScheduledLeases"));
+    prefix
+}
+
+/// Extracts the `u64` lease id from a `Blake2_128Concat` map key over a
+/// u64 SCALE key (both lease maps): the key is
+/// `twox128(pallet) ++ twox128(item) ++ blake2_128(lease_id LE) ++ lease_id LE`,
+/// so the id is the final 8 bytes, little-endian. Refuses any key that is not
+/// exactly 32 + 16 + 8 bytes -- a malformed key is a decode refusal, never a
+/// guessed id (the codec's fail-closed rule).
+pub fn lease_id_from_map_key(key: &[u8]) -> Result<u64, CodecError> {
+    if key.len() != 32 + 16 + 8 {
+        return Err(CodecError::InvalidFormat(format!(
+            "u64-keyed map key is {} bytes, expected exactly 56",
+            key.len()
+        )));
+    }
+    let mut id = [0u8; 8];
+    id.copy_from_slice(&key[48..]);
+    Ok(u64::from_le_bytes(id))
+}
+
 // ---------------------------------------------------------------------------
 // Storage value decoding (fixed layouts, design §3.5)
 // ---------------------------------------------------------------------------
@@ -637,6 +678,49 @@ mod tests {
             hex::encode(&confirmations),
             GO_DEPLOY_CONFIRMATIONS_STORAGE_KEY_7
         );
+    }
+
+    // --- Phase B (issue #228): map enumeration prefixes + key decoding -----
+
+    #[test]
+    fn map_prefixes_are_the_shared_32_byte_head_of_every_map_key() {
+        // The enumeration prefix (Phase B's pull watcher) must be exactly the
+        // first 32 bytes of the point-read keys -- otherwise a keys page and
+        // the point reads below it would describe different sets.
+        let leases_prefix = leases_map_prefix();
+        assert_eq!(&leases_storage_key(1)[..32], &leases_prefix[..]);
+        let scheduled_prefix = scheduled_leases_map_prefix();
+        assert_eq!(
+            &scheduled_leases_storage_key(1)[..32],
+            &scheduled_prefix[..]
+        );
+        // The two prefixes differ (a Leases key never matches the Scheduling
+        // enumeration and vice versa).
+        assert_ne!(leases_prefix, scheduled_prefix);
+    }
+
+    #[test]
+    fn lease_id_from_map_key_round_trips_and_refuses_malformed_keys() {
+        // Includes the on-chain scheduling path's lease-id space base
+        // (pallet-scheduling's LEASE_ID_SPACE_BASE = 1 << 32): the watcher's
+        // key decoding must handle both id ranges.
+        for lease_id in [0u64, 1, 42, 1u64 << 32, u64::MAX] {
+            let key = leases_storage_key(lease_id);
+            assert_eq!(
+                lease_id_from_map_key(&key).expect("well-formed key"),
+                lease_id
+            );
+            let scheduled_key = scheduled_leases_storage_key(lease_id);
+            assert_eq!(
+                lease_id_from_map_key(&scheduled_key).expect("well-formed key"),
+                lease_id
+            );
+        }
+        // Truncated, extended, and empty keys are refusals -- never a guessed
+        // id (the codec's fail-closed rule).
+        assert!(lease_id_from_map_key(&[]).is_err());
+        assert!(lease_id_from_map_key(&[0u8; 55]).is_err());
+        assert!(lease_id_from_map_key(&[0u8; 57]).is_err());
     }
 
     // --- Lease / SchedulingRecord / DeployConfirmations decode ------------
