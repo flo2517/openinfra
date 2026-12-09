@@ -24,6 +24,13 @@ pallet-openinfra-rewards = { path = "../pallets/rewards", default-features = fal
 pallet-provider-registry = { path = "../pallets/provider-registry", default-features = false }
 pallet-provider-slashing = { path = "../pallets/provider-slashing", default-features = false }
 pallet-scheduling = { path = "../pallets/scheduling", default-features = false }
+# ADR-046 §1 (issue #230): the fee mechanism. Direct dependency, not the
+# umbrella's `runtime` feature (which does not carry it): v49.0.0 is the
+# version ADR-032's context verified as already resolvable in this
+# workspace's lockfile (transitively, via the umbrella's test utilities),
+# and its frame-support/frame-system 48.0.0 bounds match this workspace's
+# pins exactly -- zero new dependency-resolution risk.
+pallet-transaction-payment = { version = "49.0.0", default-features = false }
 # Issue #253: OPTIONAL, runtime-benchmarks-only -- the narrow path to
 # frame-system's benchmarking feature (see the `runtime-benchmarks` feature
 # comment below for why the polkadot-sdk umbrella is NOT used). Never
@@ -105,6 +112,7 @@ std = [
     "pallet-scheduling/std",
     "pallet-reputation/std",
     "pallet-resource-market/std",
+    "pallet-transaction-payment/std",
     "scale-info/std",
     "serde_json/std",
 ]

@@ -57,9 +57,9 @@ use alloc::vec::Vec;
 pub const MAX_CANDIDATES: u32 = 1024;
 
 /// The superset config the suite is generic over. The runtime implements
-/// it for `Runtime` (empty body: `Runtime` already satisfies every
-/// supertrait); at `T = Runtime` the extrinsics dispatch through the real
-/// pallets with the real runtime wiring.
+/// it for `Runtime` (the body endows benchmark accounts -- see
+/// `endow_account`); at `T = Runtime` the extrinsics dispatch through the
+/// real pallets with the real runtime wiring.
 pub trait Config:
     pallet_openinfra_lease::Config
     + pallet_provider_registry::Config
@@ -67,7 +67,22 @@ pub trait Config:
     + pallet_resource_market::Config
     + pallet_scheduling::Config
 {
+    /// ADR-046 §3 (issue #230): endows `who` with `amount` of the
+    /// runtime's balance. The deposit holds are Exact -- a benchmark
+    /// caller without free balance fails the measured dispatch at the
+    /// hold, so every setup that schedules a workload or publishes an
+    /// encryption key endows its account first. The trait cannot express
+    /// "mint" generically (pallet-scheduling's Currency bound is
+    /// MutateHold-only), so the runtime implements this over its own
+    /// Currency wiring (pallet-balances' mint).
+    fn endow_account(who: &Self::AccountId, amount: u64);
 }
+
+/// ADR-046 §3 (issue #230): the benchmark endowment -- far above the
+/// heaviest deposit (10 fixed + 3 per-byte at the max-shape delivery) so
+/// the funding level never becomes the measured constraint; the balance
+/// does not change the measured read/write set.
+pub const BENCH_ENDOWMENT: u64 = 1_000_000;
 
 /// The `#[benchmarks]`-generated `Benchmarking` impl target for the
 /// scheduling suite (imported as `Pallet` inside the benchmark module).

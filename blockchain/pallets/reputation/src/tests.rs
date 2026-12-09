@@ -137,3 +137,28 @@ fn ensure_active_validator_rejects_root_even_though_it_outranks_everything_else(
 fn ensure_active_validator_rejects_none_origin() {
     assert!(EnsureActiveValidator::<Test>::ensure_origin(RuntimeOrigin::none()).is_err());
 }
+
+// --- ADR-046 §2 (issue #230): submit_score's duty refund -----------------
+//
+// The accepted score write is refunded (`Pays::No` in the post-dispatch
+// info); every refusal keeps its fee (the error path carries no refund).
+#[test]
+fn accepted_submit_score_is_a_refunded_duty() {
+    new_test_ext().execute_with(|| {
+        use frame_support::dispatch::Pays;
+
+        // Accepted: refunded.
+        let ok = Reputation::submit_score(RuntimeOrigin::root(), 2, 10).expect("ok");
+        assert_eq!(
+            ok.pays_fee,
+            Pays::No,
+            "an accepted validator score submission is free"
+        );
+
+        // Refused (delta out of bounds): keeps its fee.
+        assert_noop!(
+            Reputation::submit_score(RuntimeOrigin::root(), 2, 501),
+            crate::Error::<Test>::DeltaOutOfBounds
+        );
+    });
+}

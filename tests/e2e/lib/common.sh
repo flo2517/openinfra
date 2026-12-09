@@ -569,6 +569,41 @@ start_chain_mode_agent() {
     fi
   )
 
+  # ADR-046 §2 operational float, BEFORE the join (owner decision
+  # 2026-12-09, B2 option 1 -- ADR-044 Amendment 1 rule 5: "No Control
+  # Plane code path ever transfers funds to a provider"; the join-time CP
+  # transfer was removed). The Agent's first provider-signed writes (the
+  # encryption-key publication loop, confirm_deployed_by_provider) need
+  # float from the start, and the dev funding path is the EXPLICIT script:
+  # fund-dev-providers.sh funds MinProviderStake + FEE_FLOAT (it covers the
+  # ADR-036 bond too), guards the chain spec itself (system_chain must be
+  # openinfra-dev/openinfra-local -- a hard refusal otherwise), and waits
+  # for finality before returning. Self-contained: no Control Plane change,
+  # no dev-up change -- the script lives in deployments/ (merged, #306).
+  local agent_account fund_output
+  agent_account="$(cd "$work_dir" && "$E2E_BIN_DIR/agent-cli" account)" || {
+    log "agent-cli account failed for $work_dir"
+    return 1
+  }
+  if [[ ! "$agent_account" =~ ^[0-9a-f]{64}$ ]]; then
+    log "agent-cli account did not print a 64-hex account: '$agent_account'"
+    return 1
+  fi
+  if ! fund_output="$(SUBSTRATE_RPC_URL="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}" \
+      "$repo_root/deployments/scripts/fund-dev-providers.sh" "$agent_account:${mode}-agent" 2>&1)"; then
+    log "fund-dev-providers.sh failed for the ${mode} agent in $work_dir: $fund_output"
+    return 1
+  fi
+  grep -q "chain spec guard passed" <<<"$fund_output" || {
+    log "the funding script did not pass its own chain-spec guard: $fund_output"
+    return 1
+  }
+  grep -q "funded" <<<"$fund_output" || {
+    log "the funding script did not report funding: $fund_output"
+    return 1
+  }
+  log "${mode} agent funded ($agent_account) via fund-dev-providers.sh"
+
   local join_output provider_id
   eval "$(agent_client_tls_env)"
   if ! join_output="$(agent_join_with_retry "$work_dir")"; then

@@ -259,7 +259,8 @@ func (c *mockChain) applyExtrinsic(fork *mockFork, raw []byte) {
 // parseSettlementCall decodes a relay-signed extrinsic down to its escrow
 // call: (call index, lease_id, evidence sequence). The extrinsic layout
 // is signCall's: Compact(len) ++ version(1) signerType(1) account(32)
-// sigType(1) signature(64) ++ era(1) Compact(nonce) Compact(tip) ++ call.
+// sigType(1) signature(64) ++ era(2, MORTAL since ADR-046/#230)
+// Compact(nonce) Compact(tip) ++ call.
 func parseSettlementCall(raw []byte) (callIdx byte, leaseID, sequence uint64, ok bool) {
 	_, offset, err := decodeCompactUint(raw)
 	if err != nil {
@@ -267,10 +268,10 @@ func parseSettlementCall(raw []byte) (callIdx byte, leaseID, sequence uint64, ok
 	}
 	body := raw[offset:]
 	const fixedPrefix = 1 + 1 + 32 + 1 + 64
-	if len(body) < fixedPrefix+1 {
+	if len(body) < fixedPrefix+2 {
 		return 0, 0, 0, false
 	}
-	pos := fixedPrefix + 1 // skip the era byte (always Immortal here)
+	pos := fixedPrefix + 2 // skip the 2-byte MORTAL era (ADR-046/#230)
 	_, nonceLen, err := decodeCompactUint(body[pos:])
 	if err != nil {
 		return 0, 0, 0, false

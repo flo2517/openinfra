@@ -94,6 +94,7 @@ dependencies = [
  "agent-inventory",
  "agent-tls",
  "anyhow",
+ "async-trait",
  "clap",
  "hex",
  "num-bigint",

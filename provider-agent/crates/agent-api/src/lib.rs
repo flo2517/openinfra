@@ -3361,7 +3361,7 @@ mod tests {
         assert_eq!(consumed + body_len as usize, extrinsic.len());
         let body = &extrinsic[consumed..];
         assert_eq!(body[0], 0x80 | codec::RUNTIME_EXTRINSIC_VERSION);
-        assert_eq!(body[1], 0x00, "Immortal era");
+        assert_eq!(body[1], 0x00, "MultiAddress::Id variant");
         assert_eq!(
             &body[2..34],
             &account[..],
@@ -3384,6 +3384,9 @@ mod tests {
                 transaction_version: 7,
             },
             &[0xaa; 32],
+            // The mortal era's implicit: the finalized head's hash the
+            // test double reports (ADR-046/#230).
+            &[7u8; 32],
         );
         let public_key = hex::decode(
             // The identity double-checks its own signature over the exact

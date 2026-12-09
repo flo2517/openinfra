@@ -27,9 +27,19 @@ pub const LEASE_PALLET_NAME: &str = "Lease";
 pub const SCHEDULING_PALLET_NAME: &str = "Scheduling";
 
 /// The extrinsic encoding version the runtime accepts (registrar.go's
-/// `runtimeExtrinsicVersion = 4`: the TxExtension/ChargeTip envelope shape,
-/// independent of spec_version).
+/// `runtimeExtrinsicVersion = 4`: the TxExtension/ChargeTransactionPayment
+/// envelope shape -- ADR-046 §1 kept ChargeTip's wire format (one trailing
+/// Compact<Balance> tip, Balance = u64), so the extrinsic FORMAT version
+/// did not move; the extension's identity did, which is the
+/// transaction_version's signal, not this constant's).
 pub const RUNTIME_EXTRINSIC_VERSION: u8 = 4;
+
+/// The mortal era's validity window in blocks (ADR-046/#230, the #277
+/// review note's example): an era anchored at block H is valid for
+/// inclusion at [H, H+64) and dead afterwards. The runtime REFUSES
+/// Immortal eras outright (its CheckMortalEra extension), so every
+/// extrinsic the Agent signs carries one of these.
+pub const MORTAL_ERA_PERIOD: u64 = 64;
 
 /// Maximum payload length signed directly (vs blake2b-hashed): Substrate's
 /// 256-byte threshold, registrar.go:531-534.
@@ -615,31 +625,64 @@ pub struct RuntimeVersionPair {
     pub transaction_version: u32,
 }
 
-/// The `extra` field of a signed extrinsic: Immortal era (0x00) ++
-/// compact(nonce) ++ compact(tip) (registrar.go `signCall` :523-525; tip 0
-/// today -- the runtime is feeless until #230, ADR-044 §7).
-pub fn extrinsic_extra(nonce: u64, tip: u64) -> Vec<u8> {
-    let mut extra = vec![0u8];
+/// SCALE-encodes `Era::Mortal(MORTAL_ERA_PERIOD, anchor)` byte-for-byte
+/// as sp-runtime does (sp-runtime-48's src/generic/era.rs --
+/// `Era::mortal` + `Encode`): period 64 is a power of two in [4, 65536]
+/// (the clamp is the identity), the quantize factor is
+/// `max(period >> 12, 1)` = 1, the phase is `anchor % 64`, and the
+/// encoding is a little-endian u16
+/// `(period.trailing_zeros() - 1).clamp(1, 15) | (phase << 4)`.
+///
+/// The mirror of the Go bridge's `encodeMortalEra` (registrar.go) --
+/// the cross-language golden vectors pin the two to the same bytes.
+pub fn encode_mortal_era(anchor: u64) -> [u8; 2] {
+    let phase = anchor % MORTAL_ERA_PERIOD;
+    // (period.trailing_zeros() - 1).clamp(1, 15) -- computed, not
+    // hardcoded, so a period change moves it the SDK's way.
+    let low = ((MORTAL_ERA_PERIOD.trailing_zeros() - 1) as u16).clamp(1, 15);
+    let encoded = low | (phase as u16) << 4;
+    encoded.to_le_bytes()
+}
+
+/// The `extra` field of a signed extrinsic (ADR-046/#230): the MORTAL
+/// era's 2-byte encoding anchored at `era_anchor` (the verified
+/// finalized head -- the #277 note's anchor) ++ compact(nonce) ++
+/// compact(tip). The pre-#230 shape was Immortal era (1 byte, 0x00) ++
+/// the same two compacts; the runtime now refuses Immortal
+/// (CheckMortalEra), and ChargeTransactionPayment kept ChargeTip's tip
+/// wire format (ADR-046 §1: the same bytes).
+pub fn extrinsic_extra(nonce: u64, tip: u64, era_anchor: u64) -> Vec<u8> {
+    let mut extra = encode_mortal_era(era_anchor).to_vec();
     extra.extend_from_slice(&compact_encode(nonce));
     extra.extend_from_slice(&compact_encode(tip));
     extra
 }
 
 /// The payload an extrinsic signature is computed over (registrar.go
-/// `signCall` :526-535): `call ++ extra ++ spec_version(u32 LE) ++
-/// transaction_version(u32 LE) ++ genesis ++ genesis`, blake2b-256-hashed
-/// when longer than 256 bytes.
+/// `signCall`): `call ++ extra ++ spec_version(u32 LE) ++
+/// transaction_version(u32 LE) ++ genesis ++ era_implicit`, blake2b-256-
+/// hashed when longer than 256 bytes.
+///
+/// `era_implicit` is the runtime's CheckMortality implicit: the hash of
+/// the era's BIRTH block. For a mortal era anchored at H (valid over
+/// [H, H+64)), the birth block IS H for every validation block in the
+/// window, so the Agent passes its verified finalized head's hash. (An
+/// Immortal era's birth block was 0 -- the genesis -- which is why the
+/// pre-#230 payload ended in the genesis hash twice; the runtime
+/// refuses Immortal now, and the second genesis is gone.)
 ///
 /// Returns the exact bytes the Ed25519 key signs -- the Agent's identity key
 /// (ADR-044 §1.2), so a signature here can never be replayed as one of the
 /// Agent's `openinfra-…-v1\0`-prefixed messages and vice versa (ADR-044 §7's
 /// domain-binding point: this payload is additionally bound to the genesis
-/// hash, which differs per network).
+/// hash, which differs per network, and to the era anchor, which bounds
+/// the replay window).
 pub fn extrinsic_signing_payload(
     call: &[u8],
     extra: &[u8],
     version: &RuntimeVersionPair,
     genesis: &[u8; 32],
+    era_implicit: &[u8; 32],
 ) -> Vec<u8> {
     let mut payload = Vec::with_capacity(call.len() + extra.len() + 72);
     payload.extend_from_slice(call);
@@ -647,7 +690,7 @@ pub fn extrinsic_signing_payload(
     payload.extend_from_slice(&version.spec_version.to_le_bytes());
     payload.extend_from_slice(&version.transaction_version.to_le_bytes());
     payload.extend_from_slice(genesis);
-    payload.extend_from_slice(genesis);
+    payload.extend_from_slice(era_implicit);
     if payload.len() > SIGNING_PAYLOAD_HASH_THRESHOLD {
         blake2_256(&payload).to_vec()
     } else {
@@ -656,9 +699,11 @@ pub fn extrinsic_signing_payload(
 }
 
 /// Assembles the full signed extrinsic around an already-computed signature
-/// (registrar.go `signCall` :536-544):
-/// `[0x80 | ext_version, 0x00 (era), account(32), 0x00 (Ed25519 signature
-/// type), signature(64), extra, call]`, length-prefixed with compact(uint).
+/// (registrar.go `signCall`):
+/// `[0x80 | ext_version, 0x00 (MultiAddress::Id variant -- NOT the era;
+/// the era rides inside `extra` as its first bytes), account(32), 0x00
+/// (Ed25519 signature type), signature(64), extra, call]`,
+/// length-prefixed with compact(uint).
 ///
 /// Slice 2's submitter pairs this with [`extrinsic_signing_payload`] and the
 /// Agent's identity key; slice 1 pins the assembly byte-for-byte against the
@@ -672,7 +717,7 @@ pub fn build_signed_extrinsic(
 ) -> Vec<u8> {
     let mut body = Vec::with_capacity(2 + ACCOUNT_ID_LEN + 1 + 64 + extra.len() + call.len());
     body.push(0x80 | ext_version);
-    body.push(0x00); // Immortal era
+    body.push(0x00); // MultiAddress::Id -- the signer is an account id, not an index
     body.extend_from_slice(account);
     body.push(0x00); // MultiSignature::Ed25519
     body.extend_from_slice(signature);
@@ -1141,9 +1186,13 @@ mod tests {
     // lease_id = 1 as the fixed 8-byte LE u64 the A1 pallet declares -- no
     // #[codec(compact)], correcting design §4.2's wording), nonce = 7,
     // tip = 0, spec_version = 7, transaction_version = 4,
-    // genesis = 0xaa..aa, key seed = 0x01..0x20 (ed25519).
-    // GO outputs pinned below, generated by the standalone Go program running
-    // the bridge's signCall verbatim.
+    // genesis = 0xaa..aa, MORTAL era anchored at number 1000 with
+    // anchor hash = 0xbb..bb (ADR-046/#230: the #277 note's mortal era,
+    // the anchor hash being the CheckMortality implicit the signature
+    // payload binds), key seed = 0x01..0x20 (ed25519).
+    // GO outputs pinned below, generated by the standalone Go program
+    // running the bridge's signCall verbatim (the same idiom as the
+    // pre-#230 vectors -- its PROVENANCE note above).
 
     #[test]
     fn signing_payload_and_extrinsic_match_go_bridge_vectors() {
@@ -1164,9 +1213,10 @@ mod tests {
             transaction_version: 4,
         };
         let genesis = [0xaau8; 32];
-        let extra = extrinsic_extra(7, 0);
+        let anchor_hash = [0xbbu8; 32];
+        let extra = extrinsic_extra(7, 0, 1000);
 
-        let payload = extrinsic_signing_payload(&call, &extra, &version, &genesis);
+        let payload = extrinsic_signing_payload(&call, &extra, &version, &genesis, &anchor_hash);
         assert_eq!(hex::encode(&payload), GO_SIGNING_PAYLOAD_HEX);
 
         // Sign with the fixed seed key and pin the full extrinsic.
@@ -1191,30 +1241,61 @@ mod tests {
 
     #[test]
     fn signing_payload_over_256_bytes_is_blake2b_hashed() {
-        // A call longer than the threshold forces the hash path (registrar.go
-        // :531-534): the signed payload is exactly blake2_256 of the
-        // un-hashed concatenation.
+        // A call longer than the threshold forces the hash path (registrar.go):
+        // the signed payload is exactly blake2_256 of the un-hashed
+        // concatenation.
         let long_call = vec![0xcdu8; 300];
         let version = RuntimeVersionPair {
             spec_version: 7,
             transaction_version: 4,
         };
         let genesis = [0xaau8; 32];
-        let extra = extrinsic_extra(7, 0);
-        let payload = extrinsic_signing_payload(&long_call, &extra, &version, &genesis);
+        let anchor_hash = [0xbbu8; 32];
+        let extra = extrinsic_extra(7, 0, 1000);
+        let payload =
+            extrinsic_signing_payload(&long_call, &extra, &version, &genesis, &anchor_hash);
         assert_eq!(payload.len(), 32);
         let mut unhashed = long_call.clone();
         unhashed.extend_from_slice(&extra);
         unhashed.extend_from_slice(&7u32.to_le_bytes());
         unhashed.extend_from_slice(&4u32.to_le_bytes());
         unhashed.extend_from_slice(&genesis);
-        unhashed.extend_from_slice(&genesis);
+        unhashed.extend_from_slice(&anchor_hash);
         assert_eq!(payload, blake2_256(&unhashed));
         // GO vector: the same 300-byte-call signCall output, hashed payload
         // pinned byte-for-byte against the Go bridge's blake2b.Sum256 path.
+        assert_eq!(hex::encode(&payload), GO_HASHED_PAYLOAD_HEX);
+    }
+
+    #[test]
+    fn mortal_era_encoding_matches_the_sp_runtime_arithmetic() {
+        // The phase arithmetic pinned against the Go bridge's
+        // encodeMortalEra (same program, same inputs -- sp-runtime-48's
+        // Era::mortal + Encode: phase = anchor % 64, quantize factor 1,
+        // low nibble = trailing_zeros(64) - 1 = 5, u16 LE):
+        //   era(0)    = 0500  (phase 0)
+        //   era(1)    = 1500  (phase 1)
+        //   era(63)   = f503  (phase 63 -- the u16 crosses a byte: 5|63<<4)
+        //   era(64)   = 0500  (phase 0 again -- the window wraps)
+        //   era(100)  = 4502  (phase 36)
+        //   era(1000) = 8502  (phase 40 -- the golden-vector anchor)
+        //   era(65535)= f503  (phase 63)
+        assert_eq!(encode_mortal_era(0), [0x05, 0x00]);
+        assert_eq!(encode_mortal_era(1), [0x15, 0x00]);
+        assert_eq!(encode_mortal_era(63), [0xf5, 0x03]);
+        assert_eq!(encode_mortal_era(64), [0x05, 0x00]);
+        assert_eq!(encode_mortal_era(100), [0x45, 0x02]);
+        assert_eq!(encode_mortal_era(1000), [0x85, 0x02]);
+        assert_eq!(encode_mortal_era(65535), [0xf5, 0x03]);
+        // The extra field carries the era FIRST (the tuple order:
+        // CheckMortality's era is the extension ahead of CheckNonce and
+        // ChargeTransactionPayment) -- 2 era bytes + the two compacts.
+        let extra = extrinsic_extra(7, 0, 1000);
+        assert_eq!(extra.len(), 4);
+        assert_eq!(&extra[..2], &encode_mortal_era(1000));
         assert_eq!(
-            hex::encode(&payload),
-            "bd1b90ee5f9fa5f2d24ea347be2a60890189339f5d0054844301c29f8f045755"
+            &extra[2..],
+            &[compact_encode(7), compact_encode(0)].concat()[..]
         );
     }
 
@@ -1233,7 +1314,9 @@ mod tests {
     const GO_DEPLOY_CONFIRMATIONS_STORAGE_KEY_7: &str =
         "4214f4b7aac0525ecca0973cf29156d48dc7f022ebd8b4ac506e7cc206ca7bc6a5e47192376d46472707aad6430c235b0700000000000000";
     const GO_SIGNING_PAYLOAD_HEX: &str =
-        "13040100000000000000001c000700000004000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        "1304010000000000000085021c000700000004000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const GO_SIGNED_EXTRINSIC_HEX: &str =
-        "c10184000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20001d8ff8f33efc9e1dd98c62c38ae80979a34a93693d66a93310b457931c0139c4fc711cd0ecf77a165569543bc4135e6d59f09bd4ddff8e9592684e7a76e51507001c0013040100000000000000";
+        "c50184000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20004d4a108976676687a8af50d7dbb2c34dd9ae3b079ba6689da35d3e18c0f17405106fed1929788999203e3c7bf2e953fa257695914315dab30abe89841393cb0585021c0013040100000000000000";
+    const GO_HASHED_PAYLOAD_HEX: &str =
+        "8a0d1414f3755e2e8634c58a5678f7461511c85d1f7d3459d915c6c8196375d0";
 }

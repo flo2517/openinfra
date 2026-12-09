@@ -201,6 +201,28 @@ tenant_seed="$test_dir/tenant.key"
 head -c 32 /dev/urandom >"$tenant_seed"
 chmod 600 "$tenant_seed"
 
+# The tenant's operational float BEFORE its first submit (owner decision
+# 2026-12-09, B2 option 1 -- ADR-044 Amendment 1 rule 5: the Control Plane
+# never funds a provider, and a tenant has no join flow to fund at): the
+# explicit dev funding script, which accepts ANY account (the tenant's
+# account IS its wallet seed's public half -- `tenantctl account`, the same
+# contract as `agent-cli account` in suite 80). ADR-046 §2: schedule_workload
+# pays its fee up front + holds the scheduling deposit; an unfunded tenant's
+# submission is refused at validation (Payment / InsufficientDepositFunds --
+# never silent). The Control Plane is STOPPED at this point by design (the
+# suite's central AC) and the script does not need it: it talks to the chain
+# node directly (controlplane-admin fund-account + the bridge key), and its
+# chain-spec guard passes on openinfra-dev.
+tenant_account="$("$E2E_BIN_DIR/tenantctl" account --wallet "$tenant_seed")" \
+  || fail "tenantctl account failed for the tenant wallet"
+[[ "$tenant_account" =~ ^[0-9a-f]{64}$ ]] || fail "tenantctl account did not print a 64-hex account: '$tenant_account'"
+tenant_fund_output="$(SUBSTRATE_RPC_URL="$chain_rpc" \
+  "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite70-tenant" 2>&1)" \
+  || fail "fund-dev-providers.sh failed for the tenant ($tenant_account): $tenant_fund_output"
+grep -q "chain spec guard passed" <<<"$tenant_fund_output" || fail "the funding script did not pass its own chain-spec guard: $tenant_fund_output"
+grep -q "funded" <<<"$tenant_fund_output" || fail "the funding script did not report funding: $tenant_fund_output"
+log "tenant funded ($tenant_account) via fund-dev-providers.sh"
+
 # --- row 1: submission with no Control Plane ---------------------------------
 row1_workload="e2e-70-row1-$(unique_suffix)"
 row1_image="docker.io/library/busybox:1.36"

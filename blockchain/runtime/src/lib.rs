@@ -213,7 +213,46 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // load-bearing for the migration exactly as 8 -> 9 was for #249's
     // gate: the executive only runs SingleBlockMigrations when
     // runtime_upgraded() sees a version change.
-    spec_version: 14,
+    //
+    // Issue #230 (ADR-046 -- transaction fees and anti-spam, the Stage 1
+    // gate ADR-043 §5 names for ADR-044 §7's pull dispatch and ADR-045
+    // §7's tenant-signed submission): bumped 14 -> 15. Renumbered at
+    // integration per the owner's 2026-12-09 directive: #295 (the escrow
+    // legacy quarantine) landed the 13 -> 14 bump first, so this PR --
+    // the second to land on top of it -- takes main+1 = 15 (the
+    // convention #291's renumber note established). FOUR changes ride
+    // together, per #255's rule (a spec_version bump on EVERY runtime
+    // code change -- calls, storage, weights, constants or logic):
+    // (a) pallet-transaction-payment is WIRED: ChargeTransactionPayment
+    //     replaces ADR-032's ChargeTip at the same TxExtension position,
+    //     and fees + tips are BURNED (FungibleAdapter<Balances, ()> --
+    //     the SDK's `()` OnUnbalanced drops the imbalance; ADR-046 §1:
+    //     "They go to no account" -- no treasury, no block authors);
+    // (b) CheckEra becomes CheckMortalEra -- the #277 review note's
+    //     mortal era (period 64, anchored at the verified finalized
+    //     head), Immortal REFUSED: once fees can reap an account (free
+    //     balance below the existential deposit), an immortal extrinsic's
+    //     replay window after a nonce reset is no longer free;
+    // (c) the §3 deposits + §4 bound: pallet-scheduling's schedule_workload
+    //     holds SchedulingDeposit (fixed + per-100-bytes delivery part)
+    //     under its own HoldReason (the runtime's first tagged holds,
+    //     never `reserve`), released at terminalization (the #252 hook's
+    //     FOURTH effect, through pallet-lease's OnLeaseTerminal) and
+    //     abandonment; PendingLeases caps each consumer at
+    //     MaxPendingPerConsumer = 16 unconfirmed leases;
+    //     pallet-provider-registry's set_encryption_key holds
+    //     EncryptionKeyDeposit (idempotent on rotation; no removal path
+    //     exists, so it persists with the state it prices);
+    // (d) the §2 duty refunds: confirm_deployed_by_provider,
+    //     abandon_unstarted_lease (ADR-044 §2's Phase B failure report --
+    //     agent-chain's abandon.rs reuses its release path),
+    //     submit_heartbeat (windowed: at most one refund per
+    //     HeartbeatRefundInterval), submit_response, submit_proof, and
+    //     submit_score return DispatchResultWithPostInfo with Pays::No on
+    //     their first success; failures and repeats keep their fee.
+    // No OnRuntimeUpgrade migration: no existing record changes shape (the
+    // new maps start empty; the hold machinery is pallet-balances').
+    spec_version: 15,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -301,7 +340,30 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // drift tests catch a one-sided bump). The extrinsic ENVELOPE
     // (TxExtension/ChargeTip, signer/era/signature layout) is unchanged,
     // so runtimeExtrinsicVersion stays 4.
-    transaction_version: 7,
+    //
+    // Issue #230 (ADR-046 §1 + the #277 review note): bumped 7 -> 8 --
+    // renumbered at integration per the owner's 2026-12-09 directive
+    // (#295 landed the 6 -> 7 bump first; this PR takes main+1 = 8). The
+    // extension's IDENTITY changes at the same tuple position:
+    // ChargeTransactionPayment replaces ChargeTip -- ADR-046 §1 keeps the
+    // tip's WIRE format (one trailing Compact<Balance>, Balance = u64:
+    // the same bytes ChargeTip encoded, so Go's signCall and the Agent's
+    // codec keep producing the same extra tip bytes), but the extension
+    // now CHARGES and BURNS -- exactly what transaction_version exists to
+    // signal. And the era every signer may carry changes: CheckMortalEra
+    // refuses Immortal, and a mortal era binds the signature payload to
+    // its anchor block's hash (the CheckMortality implicit) instead of
+    // the genesis an Immortal era's birth block (0) contributed -- the
+    // signed payload's shape moves with it. The registrar's exact-match
+    // gate exists precisely to refuse a runtime whose transaction shape
+    // the bridge does not speak, so registrar.go's
+    // supportedTransactionVersion (and the networkvalidator fake chain's
+    // values + the agent-chain build constants) move in lockstep -- the
+    // drift tests catch a one-sided bump. The extrinsic ENVELOPE format
+    // (runtimeExtrinsicVersion = 4: the TxExtension layout's version) is
+    // unchanged -- the extension swap kept the wire, and the era is a
+    // per-extrinsic VALUE the signer chooses, not a format change.
+    transaction_version: 8,
     system_version: 1,
 };
 
@@ -313,63 +375,118 @@ pub fn native_version() -> NativeVersion {
     }
 }
 
-/// Carries an optional tip, used only to influence transaction-pool
-/// `priority` (ADR-032). Deducts nothing from any account -- this chain has
-/// no fee mechanism (`pallet-transaction-payment` is deliberately not a
-/// dependency: its `prepare` step unconditionally withdraws
-/// `inclusion_fee + tip` from every signed extrinsic, a real behavioral
-/// change this MVP chain has no reason to take on for a problem that
-/// doesn't require it), and this extension does not introduce one -- see
-/// `charge_tip_never_touches_any_balance` below.
+/// ADR-046 §1 (issue #230): the MORTAL-ONLY replacement for
+/// `frame_system::CheckEra` (`CheckMortality`). The note that named it
+/// (PR #277's review, non-blocking, carried by #230): an immortal signed
+/// extrinsic can be replayed if the account's nonce ever resets (account
+/// reaped and recreated); once #230 introduces fees, an account's free
+/// balance can fall below the existential deposit and be reaped, so the
+/// immortality guarantee stops being free. This extension keeps
+/// `CheckMortality`'s wire format and signing-payload contribution
+/// EXACTLY -- same `Era` encoding (Immortal 0x00, Mortal a 2-byte
+/// period/phase u16 LE), same `Implicit` (the hash of the era's birth
+/// block, which is what binds the signature to a block window), same
+/// longevity -- and changes one rule: an Immortal era is refused.
 ///
-/// Mechanism: nothing in this runtime's `TxExtension` tuple sets a nonzero
-/// `priority` on the `ValidTransaction` it returns today (every extension
-/// ahead of `ChargeTip` affects only `requires`/`provides`/weight), so a
-/// direct `priority = tip + 1` is the entire signal needed -- no
-/// `max_tx_per_block`-scaled formula (the shape
-/// `pallet-transaction-payment::get_priority` uses to stay meaningful
-/// alongside *other* weight-based-fee priority contributions) is solving a
-/// problem this chain has. The `+ 1` tie-breaks two zero-tip transactions
-/// ahead of the bare-default priority of 0, matching
-/// `pallet-transaction-payment`'s own convention for the same reason. The
-/// transaction pool's own displacement rule
-/// (`sc-transaction-pool::graph::ready::replace_previous`) rejects an
-/// incoming transaction with `old_priority >= tx.priority` and otherwise
-/// evicts the old one -- so any resubmission with a strictly higher tip
-/// than whatever it collides with wins the slot outright.
+/// Refusal happens in `implicit()`, the earliest point the pipeline
+/// reaches: an Immortal extrinsic can never build a signing payload, so
+/// the pool rejects it and `apply_extrinsic` rejects it -- pre-#230
+/// Immortal extrinsics die with this runtime upgrade, which is what
+/// closes the replay window (a client-side-only switch to mortal eras
+/// would leave every previously signed Immortal extrinsic valid forever).
+/// The error is this runtime's first `InvalidTransaction::Custom` code
+/// (1 = "immortal era refused"; the standard variants all describe
+/// something else -- the signature is not bad, the birth block exists,
+/// the call is fine).
 ///
-/// `ChargeTip` is appended as the tenth and last `TxExtension` element,
-/// after `WeightReclaim`: every extension ahead of it keeps encoding
-/// exactly the bytes it does today, so existing `extra` bytes are a strict
-/// prefix of the new `extra` bytes, not reshuffled.
-#[derive(Encode, Decode, DecodeWithMemTracking, Clone, Eq, PartialEq, TypeInfo, Debug)]
-pub struct ChargeTip(#[codec(compact)] pub u64);
+/// Wire compatibility with `CheckMortality` is deliberate: the extrinsic
+/// ENVELOPE's `extra` layout does not move (era ++ nonce ++ tip), only
+/// the era VALUE clients are allowed to carry changes -- and the
+/// transaction_version bump (below) is what makes a mismatched client
+/// refuse instead of silently diverging. Clients sign mortal eras
+/// anchored at their verified finalized head (the Agent: `agent-chain`'s
+/// codec/submit; the Control Plane bridge: `registrar.go`'s signCall),
+/// period 64 blocks -- the review note's example, anchored per its
+/// "anchored at the verified finalized head".
+#[derive(Encode, Decode, DecodeWithMemTracking, Clone, Eq, PartialEq, TypeInfo)]
+#[scale_info(skip_type_params(T))]
+pub struct CheckMortalEra<T: frame_system::Config + Send + Sync>(
+    pub sp_runtime::generic::Era,
+    core::marker::PhantomData<T>,
+);
 
-impl TransactionExtension<RuntimeCall> for ChargeTip {
-    const IDENTIFIER: &'static str = "ChargeTip";
-    type Implicit = ();
-    type Val = ();
+// Manual Debug (the CheckMortality pattern): a derive would attach a
+// `T: Debug` bound the runtime's generated Runtime type does not carry.
+impl<T: frame_system::Config + Send + Sync> core::fmt::Debug for CheckMortalEra<T> {
+    #[cfg(feature = "std")]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "CheckMortalEra({:?})", self.0)
+    }
+    #[cfg(not(feature = "std"))]
+    fn fmt(&self, _: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        Ok(())
+    }
+}
+
+impl<T: frame_system::Config + Send + Sync> TransactionExtension<T::RuntimeCall>
+    for CheckMortalEra<T>
+{
+    const IDENTIFIER: &'static str = "CheckMortalEra";
+    type Implicit = T::Hash;
     type Pre = ();
+    type Val = ();
 
-    fn weight(&self, _call: &RuntimeCall) -> Weight {
-        // Pure function of `self`, no storage reads.
-        Weight::zero()
+    fn implicit(&self) -> Result<Self::Implicit, TransactionValidityError> {
+        // The one rule this extension adds: mortal only. See the struct
+        // doc for why (the #277 review note's replay threat, closed at
+        // the earliest pipeline point).
+        if self.0.is_immortal() {
+            return Err(InvalidTransaction::Custom(1).into());
+        }
+        // Identical to CheckMortality's implicit: the era's birth block
+        // at the current block, whose hash the signature payload binds.
+        // A pruned birth block (the era is too old) is AncientBirthBlock,
+        // exactly as CheckMortality reports it.
+        let current_u64 = <frame_system::Pallet<T>>::block_number().saturated_into::<u64>();
+        let n = self
+            .0
+            .birth(current_u64)
+            .saturated_into::<BlockNumberFor<T>>();
+        if !<frame_system::BlockHash<T>>::contains_key(n) {
+            Err(InvalidTransaction::AncientBirthBlock.into())
+        } else {
+            Ok(<frame_system::Pallet<T>>::block_hash(n))
+        }
+    }
+
+    fn weight(&self, _: &T::RuntimeCall) -> Weight {
+        // Only the mortal branch is reachable (Immortal never gets here:
+        // implicit() refuses it first), so the mortal weight is the whole
+        // weight -- frame-system's own measured extension weight for a
+        // mortal transaction (the runtime's ExtensionsWeightInfo is the
+        // SDK's measured () impl).
+        <T::ExtensionsWeightInfo as frame_system::ExtensionsWeightInfo>::check_mortality_mortal_transaction()
     }
 
     fn validate(
         &self,
-        origin: RuntimeOrigin,
-        _call: &RuntimeCall,
-        _info: &DispatchInfoOf<RuntimeCall>,
+        origin: <T::RuntimeCall as sp_runtime::traits::Dispatchable>::RuntimeOrigin,
+        _call: &T::RuntimeCall,
+        _info: &DispatchInfoOf<T::RuntimeCall>,
         _len: usize,
         _self_implicit: Self::Implicit,
         _inherited_implication: &impl Encode,
         _source: TransactionSource,
-    ) -> ValidateResult<Self::Val, RuntimeCall> {
-        let priority = self.0.saturating_add(1);
+    ) -> ValidateResult<Self::Val, T::RuntimeCall> {
+        // Identical to CheckMortality's validate: the longevity is the
+        // era's remaining window -- the pool's own expiry mechanism, and
+        // the replay bound's off-chain half (an expired era's extrinsic
+        // leaves the pool by itself).
+        let current_u64 = <frame_system::Pallet<T>>::block_number().saturated_into::<u64>();
+        let valid_till = self.0.death(current_u64);
         Ok((
             ValidTransaction {
-                priority,
+                longevity: valid_till.saturating_sub(current_u64),
                 ..Default::default()
             },
             (),
@@ -377,18 +494,7 @@ impl TransactionExtension<RuntimeCall> for ChargeTip {
         ))
     }
 
-    fn prepare(
-        self,
-        _val: Self::Val,
-        _origin: &RuntimeOrigin,
-        _call: &RuntimeCall,
-        _info: &DispatchInfoOf<RuntimeCall>,
-        _len: usize,
-    ) -> Result<Self::Pre, TransactionValidityError> {
-        // Never withdraws, reserves, or otherwise touches any account's
-        // balance -- see charge_tip_never_touches_any_balance below.
-        Ok(())
-    }
+    sp_runtime::impl_tx_ext_default!(T::RuntimeCall; prepare);
 }
 
 type TxExtension = (
@@ -397,11 +503,20 @@ type TxExtension = (
     frame_system::CheckSpecVersion<Runtime>,
     frame_system::CheckTxVersion<Runtime>,
     frame_system::CheckGenesis<Runtime>,
-    frame_system::CheckEra<Runtime>,
+    // ADR-046/#230: CheckEra's mortal-only replacement -- same tuple
+    // position, same wire format, Immortal refused (see CheckMortalEra).
+    CheckMortalEra<Runtime>,
     frame_system::CheckNonce<Runtime>,
     frame_system::CheckWeight<Runtime>,
     frame_system::WeightReclaim<Runtime>,
-    ChargeTip,
+    // ADR-046 §1 (issue #230): ChargeTransactionPayment replaces ADR-032's
+    // ChargeTip at the SAME tenth position. The wire format is unchanged
+    // (one trailing Compact<Balance> tip, Balance = u64 -- the same bytes
+    // ChargeTip encoded); the extension's IDENTITY changes (it now charges
+    // and burns), which is what the transaction_version bump signals.
+    // Priority keeps working: ChargeTransactionPayment derives priority
+    // from tip AND fee (ADR-032 §2's resubmission behaviour preserved).
+    pallet_transaction_payment::ChargeTransactionPayment<Runtime>,
 );
 
 #[frame_construct_runtime]
@@ -453,6 +568,12 @@ mod runtime {
     pub type ProviderSlashing = pallet_provider_slashing::Pallet<Runtime>;
     #[runtime::pallet_index(19)]
     pub type Scheduling = pallet_scheduling::Pallet<Runtime>;
+    // ADR-046 §1 (issue #230): the fee pallet. Index 20 -- every existing
+    // pallet keeps its index (the Agent's codec and the Go bridge pin
+    // Scheduling at 19 and the lease/registry/scheduling maps by name;
+    // a new pallet APPENDS, it never renumbers).
+    #[runtime::pallet_index(20)]
+    pub type TransactionPayment = pallet_transaction_payment::Pallet<Runtime>;
 }
 
 parameter_types! {
@@ -582,6 +703,49 @@ parameter_types! {
     // existing magnitude -- long enough for a provider to assemble
     // off-chain counter-evidence for a human-reviewed appeal.
     pub const SlashAppealWindow: u32 = 14_400;
+    // --- ADR-046 (issue #230): fee, deposit, and anti-spam parameters --
+    // ADR-046 §6: "runtime constants set at implementation, chosen so
+    // that a normal tenant workflow costs a small fraction of
+    // MinProviderStake, and documented in the runtime next to the
+    // existing economic constants." Balance = u64, ExistentialDeposit = 1,
+    // MinProviderStake = MinValidatorStake = 1_000: the unit is coarse
+    // (ADR-046 §6 names redenomination as the public-launch prerequisite),
+    // so every parameter here is anchored to the stake, not to a fiat
+    // price. Rationale per constant inline.
+
+    /// ADR-046 §3: the fixed part of the per-lease scheduling deposit --
+    /// 10 = 1% of MinProviderStake, the per-lease floor. Held (refundable)
+    /// from the caller at schedule_workload; released at terminalization,
+    /// completion, or abandonment.
+    pub const SchedulingDeposit: u64 = 10;
+    /// ADR-046 §3: the per-byte part of the scheduling deposit, per 100
+    /// bytes of the `delivery` argument's SCALE encoding (ceiling) --
+    /// 1 unit per 100 bytes, the same unit price the length fee uses:
+    /// one documented price for a byte, whether it costs block space
+    /// (fee, burned) or storage (deposit, held). The maximum delivery
+    /// (two 128-byte locators + prefix = 257 bytes) adds 3.
+    pub const SchedulingDepositPerHundredBytes: u64 = 1;
+    /// ADR-046 §3: `set_encryption_key`'s deposit -- "a small deposit",
+    /// 10 = 1% of MinProviderStake, the same per-state floor as the
+    /// scheduling fixed part. The key's size is fixed by type (1216
+    /// bytes), so a flat deposit prices its permanent state; the ADR
+    /// releases it when the key is removed, and no removal path exists
+    /// (issue #230's survey: "overwritten on rotation, never removed"),
+    /// so it persists with the state until one does.
+    pub const EncryptionKeyDeposit: u64 = 10;
+    /// ADR-046 §4: the per-account bound on unconfirmed scheduled
+    /// leases -- the ADR's proposed 16, accepted verbatim ("MaxPending-
+    /// PerConsumer starts at 16"). A lease leaves the bound at
+    /// confirmation, abandonment, or terminalization.
+    pub const MaxPendingPerConsumer: u32 = 16;
+    /// ADR-046 §2: the heartbeat refund window -- at most one refunded
+    /// `submit_heartbeat` per 5 blocks. The ADR names the duty and leaves
+    /// the window to the implementation; 5 blocks is the on-chain
+    /// expression of the system's declared heartbeat cadence
+    /// (providerjoin's `defaultHeartbeatInterval` = 15s at the runtime's
+    /// ~3s Aura cadence). An honest heartbeat is refunded; spam beating
+    /// that cadence pays for every beat inside the window.
+    pub const HeartbeatRefundInterval: u32 = 5;
 }
 
 #[derive_impl(frame_system::config_preludes::SolochainDefaultConfig)]
@@ -648,6 +812,104 @@ impl pallet_sudo::Config for Runtime {}
 impl pallet_balances::Config for Runtime {
     type ExistentialDeposit = frame::traits::ConstU64<1>;
     type AccountStore = System;
+}
+
+// --- ADR-046 §1 (issue #230): the fee conversions ------------------------
+//
+// Fee = base fee + length fee + weight fee (the pallet's formula), all
+// integer-only (AGENTS.md), with a CONSTANT fee multiplier to start
+// (FeeMultiplierUpdate = (): NextFeeMultiplier never moves off its
+// genesis value; ADR-046 §1 names the dynamic, congestion-driven
+// multiplier as a later change, made only once real load data exists).
+//
+// The unit is too coarse to price a single extrinsic finely (ADR-046
+// §6: with ExistentialDeposit = 1 and stakes of 1_000, the smallest
+// meaningful fee is 1 unit), so the weight conversion carries a FIXED
+// 1-unit floor: without it, every small extrinsic's weight fee would
+// truncate to zero and an unfunded account's extrinsic would validate
+// for free -- ADR-046's own required test ("an unfunded account's
+// extrinsic is rejected at validation") demands no extrinsic is free.
+// The floor is the degree-0 polynomial term; the linear term is 1 unit
+// per 1e9 picoseconds of ref_time (~1 ms).
+
+/// ADR-046 §1's WeightToFee: fixed 1 unit + 1 unit per 1e9 ps of
+/// ref_time. Used for BOTH the base-fee component (the pallet evaluates
+/// WeightToFee at the class's base_extrinsic weight) and the weight
+/// component. Saturating polynomial evaluation -- integer-only, no
+/// overflow path (the SDK's FeePolynomial saturates every step).
+pub struct FeeWeightToFee;
+
+impl frame_support::weights::WeightToFeePolynomial for FeeWeightToFee {
+    type Balance = u64;
+
+    fn polynomial() -> frame_support::weights::WeightToFeeCoefficients<u64> {
+        use frame_support::weights::WeightToFeeCoefficient;
+        // [fixed 1] + [1 per 1e9 ps]
+        vec![
+            WeightToFeeCoefficient {
+                coeff_integer: 1,
+                coeff_frac: sp_runtime::Perbill::zero(),
+                negative: false,
+                degree: 0,
+            },
+            WeightToFeeCoefficient {
+                coeff_integer: 0,
+                coeff_frac: sp_runtime::Perbill::from_rational(1u32, 1_000_000_000u32),
+                negative: false,
+                degree: 1,
+            },
+        ]
+        .into()
+    }
+}
+
+/// ADR-046 §1's LengthToFee: 1 unit per 100 bytes, pure linear (the
+/// pallet evaluates it at Weight(len, 0), so the "weight" input is the
+/// extrinsic's length). The same unit price the scheduling deposit's
+/// per-byte part uses -- one documented price for a byte.
+pub struct FeeLengthToFee;
+
+impl frame_support::weights::WeightToFeePolynomial for FeeLengthToFee {
+    type Balance = u64;
+
+    fn polynomial() -> frame_support::weights::WeightToFeeCoefficients<u64> {
+        use frame_support::weights::WeightToFeeCoefficient;
+        vec![WeightToFeeCoefficient {
+            coeff_integer: 0,
+            coeff_frac: sp_runtime::Perbill::from_rational(1u32, 100u32),
+            negative: false,
+            degree: 1,
+        }]
+        .into()
+    }
+}
+
+impl pallet_transaction_payment::Config for Runtime {
+    type RuntimeEvent = RuntimeEvent;
+    // ADR-046 §1: "Fees and tips are burned. They go to no account."
+    // The SDK's unbalance handler for `()` DROPS the imbalance
+    // (`OnUnbalanced for ()` -- frame-support's default
+    // `on_nonzero_unbalanced` is `drop`), which is exactly a burn: the
+    // withdrawn fee leaves total issuance and reaches nobody. No
+    // treasury, no block author -- Chain Authorities are not economic
+    // actors (ADR-012 §1), and the treasury already earns ADR-030's
+    // protocol fee.
+    type OnChargeTransaction = pallet_transaction_payment::FungibleAdapter<Balances, ()>;
+    type WeightToFee = FeeWeightToFee;
+    type LengthToFee = FeeLengthToFee;
+    // ADR-046 §1: a constant fee multiplier to start -- the SDK's `()`
+    // MultiplierUpdate is the identity, so NextFeeMultiplier stays at
+    // its genesis value (1.0) forever.
+    type FeeMultiplierUpdate = ();
+    // No extrinsic in this runtime is DispatchClass::Operational (every
+    // call is Normal; the Aura/GRANDPA inheritables are bare, unsigned,
+    // and never reach this extension), so the multiplier is inert. 1 =
+    // the neutral value; a future Operational surface re-decides it.
+    type OperationalFeeMultiplier = frame::traits::ConstU8<1>;
+    // The SDK's own measured charge_transaction_payment weight (the
+    // pallet's `()` WeightInfo impl -- frame-omni-bencher figures, not
+    // stubs).
+    type WeightInfo = ();
 }
 
 /// Bridges `pallet-escrow`'s per-payer open-escrow counter into
@@ -753,10 +1015,25 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
     fn set_encryption_key() -> Weight {
         // DERIVED -- see the struct comment for the provenance and the
         // replacement path.
+        //
+        // Issue #230 (ADR-046 §3): reads 2 -> 10, writes 2 -> 6 --
+        // DERIVED: the first call holds the encryption-key deposit
+        // (pallet-balances 50's MutateHold path, counted from its
+        // implementation: ensure_can_hold's reducible-balance +
+        // providers + Holds reads, decrease_balance's Account R+W,
+        // increase_balance_on_hold's Holds read + set_balance_on_hold's
+        // Account R+W + Holds R+W -- 7R + 3W), the idempotency check's
+        // balance_on_hold read (1R), and the Held event (~1W). The
+        // weight covers the FIRST-set worst case; a rotation skips the
+        // hold (the balance check) and is strictly cheaper -- the
+        // declared weight stays the upper bound, the repo's convention.
+        // RE-FIT from the first Benchmarks CI run including this change
+        // (named in the PR; the ProviderRegistryBench suite seeds a
+        // fresh provider, so the measured path carries the hold).
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         Weight::from_parts(8_000_000, 0)
-            .saturating_add(db.reads(2))
-            .saturating_add(db.writes(2))
+            .saturating_add(db.reads(10))
+            .saturating_add(db.writes(6))
     }
 }
 
@@ -770,6 +1047,9 @@ impl pallet_provider_registry::Config for Runtime {
     // already backing Network Validator stake and escrow `payer`
     // reservations -- no new asset pallet.
     type Currency = Balances;
+    // ADR-046 §3 (issue #230): the encryption-key deposit's tagged hold.
+    type RuntimeHoldReason = RuntimeHoldReason;
+    type EncryptionKeyDeposit = EncryptionKeyDeposit;
     type EscrowInspector = ProviderRegistryEscrowInspectorBridge;
     type ValidatorInspector = ProviderRegistryValidatorInspectorBridge;
     type SlashInspector = ProviderSlashInspectorBridge;
@@ -972,6 +1252,16 @@ impl pallet_openinfra_lease::OnLeaseTerminal<interface::AccountId, BlockNumberFo
         // without locators (the custodial v1 shape) are no-ops.
         pallet_scheduling::Pallet::<Runtime>::clear_delivery_locators(lease_id);
     }
+    fn release_scheduling(lease_id: u64) {
+        // ADR-046 §3/§4 (issue #230): the fourth effect at the ONE
+        // terminal insertion point -- the lease's scheduling deposit is
+        // released and its consumer's pending slot freed (pallet-
+        // scheduling's release_scheduling; idempotent by construction --
+        // record-less leases and re-fires are no-ops). Abandonment
+        // covers the scheduling-side other end inside pallet-scheduling
+        // itself (an abandoned lease never reaches a terminal arm).
+        pallet_scheduling::Pallet::<Runtime>::release_scheduling(lease_id);
+    }
 }
 
 /// ADR-038 §3's O(N) weight for pallet-scheduling, MEASURED (issue #253):
@@ -1052,12 +1342,34 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
         // change (named in the PR). An empty delivery (the custodial v1
         // argument) writes nothing -- the declared weight stays the upper
         // bound.
+        //
+        // Issue #230 (ADR-046 §3/§4): reads 9 + 5n -> 18 + 5n, writes
+        // 8 -> 14 -- DERIVED, counted from the storage items the call
+        // now touches on top of the above:
+        //   - the deposit hold (pallet-balances 50's MutateHold path,
+        //     counted from its implementation): ensure_can_hold's
+        //     reducible-balance read + hold_available's providers and
+        //     Holds reads (3R), decrease_balance's Account R+W, and
+        //     increase_balance_on_hold's balance_on_hold Holds read +
+        //     set_balance_on_hold's Account R+W + Holds R+W -- 7R + 3W;
+        //   - PendingLeases: the cap-check get (1R) + the commit-phase
+        //     mutate (1R + 1W);
+        //   - SchedulingDeposits: the insert (1W);
+        //   - the Held event append (~1W).
+        // The ref_time/proof constants stay the run's fit; the DbWeight
+        // terms carry the new ops at the production rate (the canonical
+        // generated-weights form). RE-FIT from the first Benchmarks CI
+        // run including this change (named in the PR -- the suite now
+        // funds the caller, so the hold path executes under measurement;
+        // #291/#296's same-PR derived-bump precedent). An under-funded
+        // caller never reaches the scan (the hold is Exact), so the
+        // O(N) term is unaffected by the funding state.
         let n = u64::from(MaxSchedulableProviders::get());
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         Weight::from_parts(60_995_000, 351)
             .saturating_add(Weight::from_parts(18_353_448, 385).saturating_mul(n))
-            .saturating_add(db.reads(9u64.saturating_add(5u64.saturating_mul(n))))
-            .saturating_add(db.writes(8))
+            .saturating_add(db.reads(18u64.saturating_add(5u64.saturating_mul(n))))
+            .saturating_add(db.writes(14))
     }
 
     fn abandon_unstarted_lease() -> Weight {
@@ -1073,28 +1385,61 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
         // (FRAME's map removal does not check existence first), so the
         // read term is unchanged. ref_time/proof re-fit from the first
         // Benchmarks CI run including this change (named in the PR).
+        //
+        // Issue #230 (ADR-046 §3/§4): reads 7 -> 16, writes 5 -> 10 --
+        // DERIVED, counted from the storage items the call now touches:
+        //   - the consumer lookup (ScheduledLeases already read; the
+        //     permanent forward index ScheduledWorkloads: 1R);
+        //   - the deposit release (SchedulingDeposits get 1R; pallet-
+        //     balances' MutateHold::release path -- can_deposit's
+        //     Account read, decrease_balance_on_hold's Holds read +
+        //     set_balance_on_hold's Account R+W + Holds R+W,
+        //     increase_balance's Account R+W -- 5R + 3W; the
+        //     SchedulingDeposits removal 1W; the Released event ~1W);
+        //   - the pending-slot removal (PendingLeases mutate_exists
+        //     1R + 1W, or the removal when the set empties).
+        // RE-FIT from the first Benchmarks CI run including this change
+        // (named in the PR; #291/#296's same-PR derived-bump precedent).
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         Weight::from_parts(29_195_000, 457)
-            .saturating_add(db.reads(7))
-            .saturating_add(db.writes(5))
+            .saturating_add(db.reads(16))
+            .saturating_add(db.writes(10))
     }
 
     fn confirm_deployed() -> Weight {
         // Measured (same run; median): ref_time 23_899_000 ps, reads 7,
         // writes 3, proof_size 427.
+        //
+        // Issue #230 (ADR-046 §4): reads 7 -> 9, writes 3 -> 4 --
+        // DERIVED: the first confirmation frees the consumer's pending
+        // slot (the ScheduledWorkloads consumer lookup 1R + the
+        // PendingLeases removal 1R + 1W). NOT a duty (ADR-046 §2's table
+        // names confirm_deployed_by_provider), so no refund path changes
+        // its cost. RE-FIT from the first Benchmarks CI run including
+        // this change (named in the PR).
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         Weight::from_parts(23_899_000, 427)
-            .saturating_add(db.reads(7))
-            .saturating_add(db.writes(3))
+            .saturating_add(db.reads(9))
+            .saturating_add(db.writes(4))
     }
 
     fn confirm_deployed_by_provider() -> Weight {
         // Measured (same run; median): ref_time 24_913_000 ps, reads 7,
         // writes 3, proof_size 486.
+        //
+        // Issue #230 (ADR-046 §2/§4): reads 7 -> 9, writes 3 -> 4 --
+        // DERIVED, same op set as confirm_deployed's bump (the consumer
+        // lookup + the pending-slot removal); the duty refund itself
+        // (Pays::No in the post-dispatch info) changes no storage op --
+        // the fee machinery lives in the transaction-payment extension,
+        // priced by ITS OWN weight (ChargeTransactionPayment's measured
+        // charge_transaction_payment), not by this call's. RE-FIT from
+        // the first Benchmarks CI run including this change (named in
+        // the PR).
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         Weight::from_parts(24_913_000, 486)
-            .saturating_add(db.reads(7))
-            .saturating_add(db.writes(3))
+            .saturating_add(db.reads(9))
+            .saturating_add(db.writes(4))
     }
 
     fn set_on_chain_scheduling() -> Weight {
@@ -1128,6 +1473,24 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
 /// `update_lease_state` and `request_completion`; the ref_time/proof
 /// constants stay the run's fit until the suite's next measurement (the
 /// lease benchmark now seeds a max-shape delivery) -- named in the PR.
+///
+/// Issue #230 (ADR-046 §3/§4) raises the wired terminal-path terms
+/// again -- reads 8 -> 17, writes 6 -> 12 (DERIVED) -- for the hook's
+/// FOURTH effect: `release_scheduling` (pallet-scheduling's deposit
+/// release + pending-slot removal). Worst case (a scheduled lease with
+/// its deposit held, counted from the implementation): the ScheduledLeases
+/// read + the ScheduledWorkloads consumer lookup (2R); the
+/// SchedulingDeposits read (1R); pallet-balances' MutateHold::release
+/// path -- can_deposit's Account read, decrease_balance_on_hold's Holds
+/// read + set_balance_on_hold's Account R+W + Holds R+W,
+/// increase_balance's Account R+W (5R + 3W); the Released event (~1W);
+/// the SchedulingDeposits removal (1W); the PendingLeases mutate_exists
+/// (1R + 1W). A record-less lease (the custodial path) pays only the
+/// ScheduledLeases read and returns -- the declared weight stays the
+/// upper bound, the repo's convention. RE-FIT from the first Benchmarks
+/// CI run including this change (named in the PR; the lease benchmark
+/// seeds a scheduled record with the flag on, so the measured terminal
+/// path carries the fourth effect).
 pub struct LeaseWeightInfo;
 
 impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
@@ -1142,14 +1505,16 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
         // + issue #229 slice 2 (ADR-045 §4): the hook's third effect --
         // the DeliveryLocators removal -- adds ONE unconditional storage
         // kill (FRAME's map removal does not check existence first:
-        // +1 write, +0 reads). DERIVED until the suite's next measurement
-        // lands (the lease benchmark now seeds a max-shape delivery, so
-        // the measured terminal path carries the removal; named in the
-        // PR). ref_time/proof unchanged pending that re-fit.
+        // +1 write, +0 reads). + issue #230 (ADR-046 §3/§4): the hook's
+        // fourth effect (release_scheduling: the deposit release +
+        // pending-slot removal) -- see the struct doc's derivation
+        // (+9 reads, +6 writes worst case). DERIVED until the suite's
+        // next measurement lands (named in the PR). ref_time/proof
+        // unchanged pending that re-fit.
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         Weight::from_parts(35_087_000, 618)
-            .saturating_add(db.reads(8))
-            .saturating_add(db.writes(6))
+            .saturating_add(db.reads(17))
+            .saturating_add(db.writes(12))
     }
 
     fn request_completion() -> Weight {
@@ -1158,24 +1523,26 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
         // terminal arm as update_lease_state's Active -> Completed
         // transition -- the identical #252 hook (scheduled_reservation
         // read, Committed read+write, TerminalLeaseBlocks read+write,
-        // and since slice 2 the DeliveryLocators removal) plus the lease
-        // record's own read+write -- so the measured sibling's
-        // terminal-path figures (CI run 48224883320: ref_time
-        // 35_087_000 ps, reads 8, writes 5, proof_size 618) are the
-        // honest anchor until the suite's own measurement lands. Issue
-        // #229 slice 2 (ADR-045 §4) raises the anchor's write term 5 -> 6
-        // for the hook's new third effect (the unconditional
-        // DeliveryLocators removal: +1 write, +0 reads), matching
-        // update_lease_state's derived term above. The
-        // pallet-scheduling-benchmarks lease suite measures it directly
-        // (the Benchmarks CI job runs pallet_openinfra_lease with
-        // --extrinsic='*'); replace these with that run's numbers when
-        // it lands (named in the PR). The consumer check adds no storage
-        // read (the consumer rides in the same Leases record).
+        // the DeliveryLocators removal, and since #230 the
+        // release_scheduling effect) plus the lease record's own
+        // read+write -- so the measured sibling's terminal-path figures
+        // (CI run 48224883320: ref_time 35_087_000 ps, reads 8, writes
+        // 5, proof_size 618) are the honest anchor until the suite's own
+        // measurement lands. Issue #229 slice 2 (ADR-045 §4) raised the
+        // anchor's write term 5 -> 6 for the hook's third effect; issue
+        // #230 (ADR-046 §3/§4) raises it again (reads 8 -> 17, writes
+        // 6 -> 12) for the hook's fourth effect -- matching
+        // update_lease_state's derived terms above (see the struct
+        // doc's derivation). The pallet-scheduling-benchmarks lease
+        // suite measures it directly (the Benchmarks CI job runs
+        // pallet_openinfra_lease with --extrinsic='*'); replace these
+        // with that run's numbers when it lands (named in the PR). The
+        // consumer check adds no storage read (the consumer rides in
+        // the same Leases record).
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         Weight::from_parts(35_087_000, 618)
-            .saturating_add(db.reads(8))
-            .saturating_add(db.writes(6))
+            .saturating_add(db.reads(17))
+            .saturating_add(db.writes(12))
     }
 }
 
@@ -1196,6 +1563,17 @@ impl pallet_scheduling::Config for Runtime {
     type MaxSchedulableProviders = MaxSchedulableProviders;
     type MaxZoneLen = MaxZoneLen;
     type DeploymentTimeout = DeploymentTimeout;
+    // ADR-046 §3/§4 (issue #230): the deposit's tagged holds and the
+    // per-consumer pending bound. Currency = the same pallet-balances
+    // instance every other economic path uses; the MutateHold half is
+    // what the deposit moves funds through (never `reserve` -- the ADR's
+    // rule; the reserve-based role guards read bookkeeping maps and
+    // ignore holds, confirmed for this wiring).
+    type Currency = Balances;
+    type RuntimeHoldReason = RuntimeHoldReason;
+    type SchedulingDeposit = SchedulingDeposit;
+    type SchedulingDepositPerHundredBytes = SchedulingDepositPerHundredBytes;
+    type MaxPendingPerConsumer = MaxPendingPerConsumer;
     // ADR-038 §3's "benchmarked O(N)" weight, wired MEASURED (issue
     // #253): SchedulingWeightInfo above carries the frame_benchmarking
     // suite's fitted constants (CI run 48224883320 -- base + N x
@@ -1296,6 +1674,8 @@ impl pallet_availability::Config for Runtime {
     type MaxPendingChallenges = MaxPendingChallenges;
     type MaxChallengeLifetime = MaxChallengeLifetime;
     type MaxProofAge = MaxProofAge;
+    // ADR-046 §2 (issue #230): the heartbeat duty-refund window.
+    type HeartbeatRefundInterval = HeartbeatRefundInterval;
     type MaxProofSamples = frame::traits::ConstU32<10_000>;
     type WeightInfo = ();
 }
@@ -1611,9 +1991,23 @@ type RuntimeExecutive =
 // ---------------------------------------------------------------------------
 
 /// The suite's superset config: `Runtime` already satisfies every
-/// supertrait (each pallet's own Config impl above), so the body is empty.
+/// supertrait (each pallet's own Config impl above), so the body only
+/// adds the funding seam ADR-046 §3 (issue #230) needs: the benchmark
+/// setups' Exact deposit holds require endowed callers, and "mint" is
+/// not generically expressible through pallet-scheduling's MutateHold-
+/// only Currency bound -- the runtime implements it over its own
+/// pallet-balances wiring.
 #[cfg(feature = "runtime-benchmarks")]
-impl pallet_scheduling_benchmarks::Config for Runtime {}
+impl pallet_scheduling_benchmarks::Config for Runtime {
+    fn endow_account(who: &Self::AccountId, amount: u64) {
+        // Fully qualified: the trait name is not otherwise in scope here,
+        // and `use ... as _` would not bind it for the qualified path.
+        <Balances as frame_support::traits::fungible::Mutate<interface::AccountId>>::mint_into(
+            who, amount,
+        )
+        .expect("the benchmark setup endows its accounts");
+    }
+}
 
 #[cfg(feature = "runtime-benchmarks")]
 mod benches {
@@ -2853,19 +3247,29 @@ mod tests {
     /// formula the Go bridge's `signCall` and agent-chain's
     /// `extrinsic_signing_payload` implement (all three verified against
     /// each other): `call ++ extra ++ spec_version(u32 LE) ++
-    /// transaction_version(u32 LE) ++ genesis ++ genesis`, blake2_256-
-    /// hashed when longer than 256 bytes. The two genesis slots are the
-    /// implicits of CheckGenesis and CheckEra (an Immortal era's birth
-    /// block is 0, so both read `block_hash(0)`); `extra` is
-    /// `[Immortal era, compact(nonce), compact(tip)]` -- the other eight
-    /// TxExtension elements encode to zero bytes.
-    fn signing_payload_for(call: &RuntimeCall, genesis: &[u8; 32]) -> Vec<u8> {
+    /// transaction_version(u32 LE) ++ genesis ++ era_implicit`,
+    /// blake2_256-hashed when longer than 256 bytes. Since ADR-046/#230
+    /// the era is MORTAL: `era_implicit` is CheckMortality's implicit --
+    /// the hash of the era's birth block -- and for an era anchored at
+    /// `anchor` the birth block IS `anchor` for every validation block in
+    /// [anchor, anchor+64), so the client signs the anchor's own hash
+    /// (an Immortal era's birth block was 0, so the pre-#230 payload
+    /// ended in the genesis hash twice). `extra` is
+    /// `[mortal era (2 bytes), compact(nonce), compact(tip)]` -- the
+    /// other eight TxExtension elements encode to zero bytes.
+    fn signing_payload_for(
+        call: &RuntimeCall,
+        genesis: &[u8; 32],
+        anchor: u64,
+        anchor_hash: &[u8; 32],
+    ) -> Vec<u8> {
         let mut payload = call.encode();
-        payload.extend_from_slice(&[0u8, 0u8, 0u8]); // era(Immortal), nonce 0, tip 0
+        payload.extend_from_slice(&sp_runtime::generic::Era::mortal(64, anchor).encode());
+        payload.extend_from_slice(&[0u8, 0u8]); // nonce 0, tip 0
         payload.extend_from_slice(&VERSION.spec_version.to_le_bytes());
         payload.extend_from_slice(&VERSION.transaction_version.to_le_bytes());
         payload.extend_from_slice(genesis);
-        payload.extend_from_slice(genesis);
+        payload.extend_from_slice(anchor_hash);
         if payload.len() > 256 {
             payload = sp_io::hashing::blake2_256(&payload).to_vec();
         }
@@ -2876,19 +3280,23 @@ mod tests {
     /// signature: `compact(len) ++ [0x80 | 4, MultiAddress::Id(account),
     /// MultiSignature variant, signature(64), extra, call]` -- the exact
     /// layout agent-chain's `build_signed_extrinsic` pins (its golden
-    /// fixture verifies the bytes against the Go bridge's output).
+    /// fixture verifies the bytes against the Go bridge's output). The
+    /// era is MORTAL, anchored at `anchor` (ADR-046/#230 -- the runtime
+    /// refuses Immortal).
     fn assemble_extrinsic(
         account: &[u8; 32],
         sig_type: u8,
         signature: &[u8; 64],
         call: &RuntimeCall,
+        anchor: u64,
     ) -> Vec<u8> {
         let mut body = vec![0x80u8 | 4]; // signed, extrinsic format version 4
         body.push(0x00); // MultiAddress::Id
         body.extend_from_slice(account);
         body.push(sig_type);
         body.extend_from_slice(signature);
-        body.extend_from_slice(&[0u8, 0u8, 0u8]); // era(Immortal), nonce 0, tip 0
+        body.extend_from_slice(&sp_runtime::generic::Era::mortal(64, anchor).encode());
+        body.extend_from_slice(&[0u8, 0u8]); // nonce 0, tip 0
         body.extend_from_slice(&call.encode());
         let mut extrinsic = codec::Compact(body.len() as u32).encode();
         extrinsic.extend_from_slice(&body);
@@ -3021,6 +3429,16 @@ mod tests {
             let genesis_hash: <Runtime as frame_system::Config>::Hash = genesis.into();
             frame_system::BlockHash::<Runtime>::insert(0, genesis_hash);
 
+            // ADR-046/#230: the mortal era, anchored at block 1 (the
+            // block the extrinsics are applied at): valid for inclusion
+            // at [1, 65), and the signature payload binds the birth
+            // block's hash -- planted in storage like the genesis
+            // implicit above.
+            let anchor: u64 = 1;
+            let anchor_hash: [u8; 32] = [0xDD; 32];
+            let anchor_hash_typed: <Runtime as frame_system::Config>::Hash = anchor_hash.into();
+            frame_system::BlockHash::<Runtime>::insert(1u32, anchor_hash_typed);
+
             let provider = setup_provider(true);
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
@@ -3031,9 +3449,9 @@ mod tests {
 
             // --- The Ed25519 tenant -------------------------------------
             let ed_call = tenant_schedule_call([0xC1_u8; 32], pallet_scheduling::SPEC_VERSION_V2);
-            let ed_payload = signing_payload_for(&ed_call, &genesis);
+            let ed_payload = signing_payload_for(&ed_call, &genesis, anchor, &anchor_hash);
             let ed_sig: [u8; 64] = ed_pair.sign(&ed_payload).into();
-            let ed_bytes = assemble_extrinsic(&ed_public, 0x00, &ed_sig, &ed_call);
+            let ed_bytes = assemble_extrinsic(&ed_public, 0x00, &ed_sig, &ed_call, anchor);
             let ed_xt =
                 <Block as frame::traits::Block>::Extrinsic::decode(&mut ed_bytes.as_slice())
                     .expect("the assembled extrinsic decodes");
@@ -3041,9 +3459,9 @@ mod tests {
 
             // --- The Sr25519 tenant -------------------------------------
             let sr_call = tenant_schedule_call([0xC2_u8; 32], pallet_scheduling::SPEC_VERSION_V2);
-            let sr_payload = signing_payload_for(&sr_call, &genesis);
+            let sr_payload = signing_payload_for(&sr_call, &genesis, anchor, &anchor_hash);
             let sr_sig: [u8; 64] = sr_pair.sign(&sr_payload).into();
-            let sr_bytes = assemble_extrinsic(&sr_public, 0x01, &sr_sig, &sr_call);
+            let sr_bytes = assemble_extrinsic(&sr_public, 0x01, &sr_sig, &sr_call, anchor);
             let sr_xt =
                 <Block as frame::traits::Block>::Extrinsic::decode(&mut sr_bytes.as_slice())
                     .expect("the assembled extrinsic decodes");
@@ -3072,7 +3490,7 @@ mod tests {
             // signature and re-apply.
             let mut bad_sig = ed_sig;
             bad_sig[0] ^= 0x01;
-            let bad_bytes = assemble_extrinsic(&ed_public, 0x00, &bad_sig, &ed_call);
+            let bad_bytes = assemble_extrinsic(&ed_public, 0x00, &bad_sig, &ed_call, anchor);
             let bad_xt =
                 <Block as frame::traits::Block>::Extrinsic::decode(&mut bad_bytes.as_slice())
                     .expect("the assembled extrinsic decodes");
@@ -3368,11 +3786,19 @@ mod tests {
         // an empty argument saves the write, the declared weight stays
         // the upper bound); re-fit from the first Benchmarks run
         // including the change (named in the PR).
+        // BASE_READS is 18, not the fit run's 9, and BASE_WRITES is 14,
+        // not slice 2's 8: issue #230 (ADR-046 §3/§4) added the
+        // scheduling deposit's hold (pallet-balances' MutateHold path:
+        // 7R + 3W), the PendingLeases cap-check get + commit-phase
+        // mutate (2R + 1W), the SchedulingDeposits insert (1W), and the
+        // Held event (~1W) -- DERIVED, counted from the implementation
+        // (see SchedulingWeightInfo's doc); re-fit from the first
+        // Benchmarks run including the change (named in the PR).
         const BASE_REF: u64 = 60_995_000;
         const PER_CAND_REF: u64 = 18_353_448;
-        const BASE_READS: u64 = 9;
+        const BASE_READS: u64 = 18;
         const PER_CAND_READS: u64 = 5;
-        const BASE_WRITES: u64 = 8;
+        const BASE_WRITES: u64 = 14;
         const BASE_PROOF: u64 = 351;
         const PER_CAND_PROOF: u64 = 385;
         let n = u64::from(MaxSchedulableProviders::get());
@@ -3775,95 +4201,86 @@ mod tests {
         assert_eq!(&sudo.encode()[..4], &[2, 0, 10, 2]);
     }
 
-    /// A ChargeTip-shaped `register_provider_for` call, origin, and
-    /// `DispatchInfo` -- shared by the ADR-032 tests below since none of
-    /// them care which call ChargeTip is wrapping (it never inspects the
-    /// call at all).
-    fn charge_tip_test_fixture(
-        seed: u8,
-    ) -> (
-        RuntimeCall,
-        RuntimeOrigin,
-        frame_support::dispatch::DispatchInfo,
-    ) {
-        let provider = interface::AccountId::from([seed; 32]);
-        let call =
-            RuntimeCall::ProviderRegistry(pallet_provider_registry::Call::register_provider_for {
-                provider: provider.clone(),
-                public_key: [seed; 32],
-            });
-        let origin = RuntimeOrigin::signed(provider);
-        let info = frame_support::dispatch::DispatchInfo::default();
-        (call, origin, info)
+    /// ADR-046 §1 (issue #230) test 1 -- wire compatibility: the tip's
+    /// encoding did NOT move. ChargeTransactionPayment carries one
+    /// `Compact<Balance>` tip (Balance = u64) -- the same bytes ADR-032's
+    /// ChargeTip encoded -- so the Go bridge's `signCall` and the Agent's
+    /// codec keep producing the same `extra` tip bytes; the extension's
+    /// identity (and with it transaction_version) is what changed, not
+    /// the wire.
+    #[test]
+    fn charge_transaction_payment_keeps_chargetips_wire_format() {
+        use codec::Encode;
+        // Compact<u64>(50) = 50 << 2 = 0xC8 -- one byte, the ChargeTip
+        // encoding verbatim.
+        assert_eq!(
+            pallet_transaction_payment::ChargeTransactionPayment::<Runtime>::from(50).encode(),
+            vec![0xC8u8],
+        );
+        // Compact<u64>(64) = (64 << 2) | 1 = 0x0101 -- two-byte mode LE.
+        assert_eq!(
+            pallet_transaction_payment::ChargeTransactionPayment::<Runtime>::from(64).encode(),
+            vec![0x01u8, 0x01u8],
+        );
     }
 
-    /// ADR-032 Sec2: `priority = tip + 1` is the entire mechanism, for any
-    /// tip value -- including the saturating edge at `u64::MAX`, which must
-    /// not panic or wrap.
+    /// ADR-046 §1 test 3, first half: an UNFUNDED account's extrinsic is
+    /// rejected at validation. The fixed 1-unit floor in WeightToFee
+    /// (FeeWeightToFee's degree-0 term) is what makes this universal:
+    /// every extrinsic's fee is at least 1, so `can_withdraw_fee` fails
+    /// for a zero-balance signer -- no extrinsic is free, and the
+    /// anti-spam gate (fees price block space) holds from unit one.
     #[test]
-    fn charge_tip_sets_priority_to_tip_plus_one_for_a_range_of_values() {
-        let (call, origin, info) = charge_tip_test_fixture(1);
+    fn unfunded_account_is_rejected_at_validation() {
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        use sp_runtime::transaction_validity::InvalidTransaction;
 
-        for tip in [0_u64, 1, 5, 42, 100, u64::MAX - 1, u64::MAX] {
-            let (validity, _, _) = ChargeTip(tip)
+        let storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            // An account genesis never funded: no balance record at all.
+            let account = interface::AccountId::from([9_u8; 32]);
+            let call = RuntimeCall::ProviderRegistry(
+                pallet_provider_registry::Call::register_provider_for {
+                    provider: account.clone(),
+                    public_key: [9_u8; 32],
+                },
+            );
+            let info = frame_support::dispatch::DispatchInfo::default();
+            let result = pallet_transaction_payment::ChargeTransactionPayment::<Runtime>::from(0)
                 .validate(
-                    origin.clone(),
+                    RuntimeOrigin::signed(account),
                     &call,
                     &info,
                     0,
                     (),
                     &TxBaseImplication(&call),
                     TransactionSource::External,
-                )
-                .expect("ChargeTip::validate must never itself reject a transaction");
-            let expected_priority = tip.saturating_add(1);
-            assert_eq!(
-                validity.priority, expected_priority,
-                "tip {tip} should produce priority {expected_priority}, got {}",
-                validity.priority
-            );
-        }
+                );
+            match result {
+                Err(polkadot_sdk::sp_runtime::transaction_validity::TransactionValidityError::Invalid(
+                    InvalidTransaction::Payment,
+                )) => {}
+                other => panic!("an unfunded signer must be refused with Payment, got {other:?}"),
+            }
+        });
     }
 
-    /// No regression for the common case (ADR-032 non-goals): a zero tip
-    /// -- what every call site used before this ADR, and every call site
-    /// except a bounded 1014 retry uses after it -- must validate exactly
-    /// like `ValidTransaction::default()` in every field except `priority`
-    /// (1, not 0): unbounded longevity, empty requires/provides, and
-    /// `propagate: true` are all untouched by ChargeTip.
+    /// ADR-046 §1 test 3, second half: a funded account pays
+    /// base + length + weight, and the fee (tip included) is BURNED --
+    /// total issuance decreases by exactly the fee. The full money path
+    /// is exercised: validate -> prepare (the withdrawal, into the
+    /// pallet's TxPaymentCredit) -> correct_and_deposit_fee (the
+    /// post-dispatch step the executive runs), with the runtime's real
+    /// FungibleAdapter<Balances, ()> wiring -- `()`'s OnUnbalanced drops
+    /// the imbalance, which is the burn (ADR-046 §1: fees go to no
+    /// account).
     #[test]
-    fn charge_tip_zero_matches_the_pre_adr_032_default_case_except_priority() {
-        let (call, origin, info) = charge_tip_test_fixture(2);
-
-        let (validity, _, _) = ChargeTip(0)
-            .validate(
-                origin,
-                &call,
-                &info,
-                0,
-                (),
-                &TxBaseImplication(&call),
-                TransactionSource::External,
-            )
-            .expect("ChargeTip::validate must never itself reject a transaction");
-
-        let expected = ValidTransaction {
-            priority: 1,
-            ..Default::default()
-        };
-        assert_eq!(validity, expected);
-    }
-
-    /// ADR-032 Sec1/non-goals' central guarantee, verified end to end
-    /// against the real runtime wiring (not a mock): `ChargeTip` never
-    /// withdraws, reserves, or otherwise touches any account's balance --
-    /// this chain has no fee mechanism, and this extension does not
-    /// introduce one. Both `validate` and `prepare` are exercised (the two
-    /// pipeline stages that run before/at dispatch), with a nonzero tip
-    /// specifically, since a zero tip touching no balance would be the
-    /// least interesting case to prove.
-    #[test]
-    fn charge_tip_never_touches_any_balance() {
+    fn funded_account_pays_and_the_fee_is_burned() {
+        use frame_support::dispatch::{Pays, PostDispatchInfo};
         use polkadot_sdk::sp_runtime::BuildStorage;
 
         let account = interface::AccountId::from([3_u8; 32]);
@@ -3877,43 +4294,512 @@ mod tests {
         .assimilate_storage(&mut storage)
         .unwrap();
         let mut ext: sp_io::TestExternalities = storage.into();
-
         ext.execute_with(|| {
             System::set_block_number(1);
 
-            let free_before = Balances::free_balance(&account);
-            let reserved_before = Balances::reserved_balance(&account);
-            assert_eq!(free_before, 1_000_000);
-            assert_eq!(reserved_before, 0);
+            let call = RuntimeCall::ProviderRegistry(
+                pallet_provider_registry::Call::register_provider_for {
+                    provider: account.clone(),
+                    public_key: [3_u8; 32],
+                },
+            );
+            let info = frame_support::dispatch::DispatchInfo::default();
+            let len = 0usize;
+            let tip = 5u64;
 
-            let (call, origin, info) = charge_tip_test_fixture(3);
-            let tip = ChargeTip(50);
-
-            let (_, val, origin) = tip
-                .clone()
+            let fee_ext = pallet_transaction_payment::ChargeTransactionPayment::<Runtime>::from(tip);
+            let (_validity, val, origin) = fee_ext
                 .validate(
-                    origin,
+                    RuntimeOrigin::signed(account.clone()),
                     &call,
                     &info,
-                    0,
+                    len,
                     (),
                     &TxBaseImplication(&call),
                     TransactionSource::External,
                 )
-                .expect("ChargeTip::validate must never itself reject a transaction");
-            tip.prepare(val, &origin, &call, &info, 0)
-                .expect("ChargeTip::prepare must never itself reject a transaction");
+                .expect("a funded signer validates");
 
+            // The fee the runtime's own formula predicts (base + length +
+            // weight, constant multiplier): strictly positive thanks to
+            // the fixed floor -- no extrinsic is free.
+            let expected = pallet_transaction_payment::Pallet::<Runtime>::compute_fee(
+                len as u32, &info, tip,
+            );
+            assert!(expected > tip, "the inclusion fee must be positive (the floor)");
+
+            let free_before = Balances::free_balance(&account);
+            let issuance_before = Balances::total_issuance();
+
+            // prepare: the withdrawal (fee + tip) leaves the account into
+            // the pallet's TxPaymentCredit (inclusion part) and the tip
+            // credit (returned as the liquidity info).
+            let pre = fee_ext
+                .prepare(val, &origin, &call, &info, len)
+                .expect("prepare withdraws for a funded signer");
+            let withdrawn = free_before.saturating_sub(Balances::free_balance(&account));
+            assert_eq!(withdrawn, expected, "the account pays exactly the computed fee");
+            // The withdrawal does NOT burn yet -- the fee sits in
+            // TxPaymentCredit until the post-dispatch step.
+            assert_eq!(Balances::total_issuance(), issuance_before);
+
+            // The executive's post-dispatch step: the actual weight equals
+            // the declared weight (no post-info correction), Pays::Yes.
+            let post_info = PostDispatchInfo {
+                actual_weight: None,
+                pays_fee: Pays::Yes,
+            };
+            let actual = pallet_transaction_payment::Pallet::<Runtime>::compute_actual_fee(
+                len as u32,
+                &info,
+                &post_info,
+                tip,
+            );
+            match pre {
+                pallet_transaction_payment::Pre::Charge {
+                    tip,
+                    who,
+                    liquidity_info,
+                } => {
+                    <pallet_transaction_payment::FungibleAdapter<
+                        Balances,
+                        (),
+                    > as pallet_transaction_payment::OnChargeTransaction<Runtime>>::correct_and_deposit_fee(
+                        &who, &info, &post_info, actual, tip, liquidity_info,
+                    )
+                    .expect("the post-dispatch correction completes");
+                }
+                pallet_transaction_payment::Pre::NoCharge { .. } => {
+                    panic!("a signed origin must take the Charge path")
+                }
+            }
+
+            // BURNED: issuance decreased by exactly the actual fee (tip
+            // included) -- the imbalance was dropped, paid to nobody.
             assert_eq!(
-                Balances::free_balance(&account),
-                free_before,
-                "ChargeTip must never change free_balance"
+                Balances::total_issuance(),
+                issuance_before.saturating_sub(actual),
+                "fees and tips are burned (ADR-046 §1): issuance decreases by the fee"
+            );
+            assert_eq!(Balances::free_balance(&account), free_before - withdrawn);
+        });
+    }
+
+    /// ADR-046 §1 ("Priority keeps working") + ADR-032 §2's preserved
+    /// behaviour: priority is derived from tip AND fee, a zero tip still
+    /// beats the bare default (+1 tie-break), and a higher tip wins the
+    /// pool's strict-greater-than displacement -- the resubmission
+    /// mechanism ADR-032 exists for keeps working under the fee extension.
+    #[test]
+    fn priority_is_derived_from_tip_and_fee() {
+        use frame_support::dispatch::DispatchInfo;
+        let info = DispatchInfo::default();
+        let zero = pallet_transaction_payment::ChargeTransactionPayment::<Runtime>::get_priority(
+            &info, 0, 0, 1,
+        );
+        let tipped = pallet_transaction_payment::ChargeTransactionPayment::<Runtime>::get_priority(
+            &info, 0, 10, 11,
+        );
+        assert!(
+            zero > 0,
+            "a zero-tip transaction still beats the bare default"
+        );
+        assert!(
+            tipped > zero,
+            "a higher tip wins the pool's strict-greater-than comparison"
+        );
+    }
+
+    /// The #277 review note's replay bound, enforced at the runtime:
+    /// CheckMortalEra refuses Immortal eras at the earliest pipeline
+    /// point (implicit() -- so an Immortal extrinsic can never build a
+    /// signing payload, and pre-#230 Immortal extrinsics die with this
+    /// runtime), and binds a mortal era's signature to its birth block's
+    /// hash -- the mechanism that makes the [H, H+64) window airtight.
+    #[test]
+    fn mortal_era_extension_refuses_immortal_and_binds_the_birth_block() {
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        use sp_runtime::{
+            generic::Era,
+            transaction_validity::{InvalidTransaction, TransactionValidityError},
+        };
+
+        let storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(100);
+
+            // Immortal: refused -- this runtime's first Custom code (1).
+            let immortal = CheckMortalEra::<Runtime>(Era::Immortal, core::marker::PhantomData);
+            assert!(matches!(
+                immortal.implicit(),
+                Err(TransactionValidityError::Invalid(
+                    InvalidTransaction::Custom(1)
+                ))
+            ));
+
+            // Mortal anchored at 100 (phase 36, window [100, 164)): the
+            // implicit is the birth block's hash -- what the signature
+            // payload binds.
+            let hash = <Runtime as frame_system::Config>::Hash::from([0xccu8; 32]);
+            frame_system::BlockHash::<Runtime>::insert(100u32, hash);
+            let mortal = CheckMortalEra::<Runtime>(Era::mortal(64, 100), PhantomData);
+            assert_eq!(mortal.implicit().expect("the birth block exists"), hash);
+
+            // Inside the window (block 130): the birth is still 100.
+            System::set_block_number(130);
+            assert_eq!(mortal.implicit().expect("inside the window"), hash);
+
+            // Outside it (block 164): the birth moved to 164 -- a hash
+            // that was never signed binds a DIFFERENT value, so the
+            // signature no longer verifies (BadProof at check time); with
+            // the block pruned/absent the extension refuses even earlier
+            // (AncientBirthBlock). Either way the extrinsic is dead --
+            // the bounded replay window the note exists for.
+            System::set_block_number(164);
+            assert!(matches!(
+                mortal.implicit(),
+                Err(TransactionValidityError::Invalid(
+                    InvalidTransaction::AncientBirthBlock
+                ))
+            ));
+        });
+    }
+
+    /// ADR-046 §3/§4 (issue #230) on the REAL runtime wiring: the
+    /// scheduling deposit is held under its dedicated reason at
+    /// schedule_workload and released at BOTH scheduling-side ends
+    /// (terminalization through the #252 hook, abandonment); the
+    /// per-consumer pending bound refuses the 17th unconfirmed lease and
+    /// leaves another account unaffected; an under-funded caller is
+    /// refused (the hold is Exact).
+    #[test]
+    fn scheduling_deposit_and_pending_bound_on_the_real_wiring() {
+        use frame_support::{assert_noop, assert_ok, traits::fungible::InspectHold, BoundedVec};
+        use polkadot_sdk::sp_runtime::BuildStorage;
+
+        let provider = interface::AccountId::from([3_u8; 32]);
+        let caller = interface::AccountId::from([1_u8; 32]);
+        let other = interface::AccountId::from([2_u8; 32]);
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![
+                (provider.clone(), 1_000_000),
+                (caller.clone(), 1_000_000),
+                (other.clone(), 1_000_000),
+                // The under-funded caller: above nothing, below the
+                // 10-unit deposit floor + a fee's worth of headroom.
+                (interface::AccountId::from([8_u8; 32]), 3),
+            ],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+
+            // The standard setup: register, bond, activate, announce (a
+            // big offer so 16 leases fit), flag on.
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::register_provider(
+                RuntimeOrigin::signed(provider.clone()),
+                [3_u8; 32]
+            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::bond_stake(
+                RuntimeOrigin::signed(provider.clone()),
+                1_000
+            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Verified
+            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Active
+            ));
+            assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
+                RuntimeOrigin::signed(provider.clone()),
+                100_000, // cpu millicores -- room for the 16-lease cap test
+                4_096,
+                512,
+                BoundedVec::try_from(vec![1_u8]).unwrap()
+            ));
+            assert_ok!(pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
+                RuntimeOrigin::root(),
+                true
+            ));
+
+            let schedule = |who: interface::AccountId, seed: u8| {
+                pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                    RuntimeOrigin::signed(who),
+                    [seed; 32],
+                    pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                    pallet_scheduling::BoundedRequirements {
+                        cpu_millicores: 1_000,
+                        ram_mb: 100,
+                        storage_gb: 10,
+                    },
+                    pallet_scheduling::BoundedConstraints {
+                        required_zone: BoundedVec::default(),
+                        min_reputation_bps: 0,
+                        requires_vm: false,
+                    },
+                    100,
+                    pallet_scheduling::SPEC_VERSION_V1,
+                    pallet_scheduling::BoundedDelivery::default(),
+                )
+            };
+
+            // --- the deposit: held at schedule, under its reason -------
+            let free_before = Balances::free_balance(&caller);
+            let hold_reason: RuntimeHoldReason =
+                pallet_scheduling::HoldReason::SchedulingDeposit.into();
+            assert_ok!(schedule(caller.clone(), 42));
+            let lease_id = pallet_scheduling::ScheduledWorkloads::<Runtime>::get([42_u8; 32])
+                .map(|w| w.lease_id)
+                .expect("the decision is recorded");
+            assert_eq!(
+                pallet_scheduling::SchedulingDeposits::<Runtime>::get(lease_id),
+                Some(SchedulingDeposit::get()),
+                "the per-lease deposit amount is recorded"
             );
             assert_eq!(
-                Balances::reserved_balance(&account),
-                reserved_before,
-                "ChargeTip must never change reserved_balance"
+                Balances::balance_on_hold(&hold_reason, &caller),
+                SchedulingDeposit::get(),
+                "the deposit is held under its dedicated reason"
             );
+            assert_eq!(
+                Balances::free_balance(&caller),
+                free_before - SchedulingDeposit::get(),
+                "the hold moved free balance"
+            );
+            // The pending set holds the lease.
+            assert_eq!(
+                pallet_scheduling::PendingLeases::<Runtime>::get(&caller).as_slice(),
+                &[lease_id][..]
+            );
+
+            // --- the cap: 16 total, the 17th refused, another account
+            // unaffected (ADR-046 §4 test 6) ---------------------------
+            // (seed 42 already holds one slot; 15 more fill it.)
+            for seed in 43..=57u8 {
+                assert_ok!(schedule(caller.clone(), seed));
+            }
+            assert_eq!(
+                pallet_scheduling::PendingLeases::<Runtime>::get(&caller).len(),
+                16,
+                "the bound is 16 unconfirmed leases"
+            );
+            assert_noop!(
+                schedule(caller.clone(), 59),
+                pallet_scheduling::Error::<Runtime>::TooManyPendingLeases
+            );
+            // Another funded account is unaffected by the first one's cap.
+            assert_ok!(schedule(other.clone(), 60));
+            assert_eq!(
+                pallet_scheduling::PendingLeases::<Runtime>::get(&other).len(),
+                1
+            );
+
+            // --- an under-funded caller is refused (Exact hold) --------
+            let poor = interface::AccountId::from([8_u8; 32]);
+            assert_noop!(
+                schedule(poor, 61),
+                pallet_scheduling::Error::<Runtime>::InsufficientDepositFunds
+            );
+
+            // --- confirmation frees the pending slot, NOT the deposit --
+            // (the lease's state outlives the confirmation; ADR-046 §3's
+            // release list is terminal/completed/abandoned).
+            let confirmed_lease =
+                pallet_scheduling::ScheduledWorkloads::<Runtime>::get([43_u8; 32])
+                    .map(|w| w.lease_id)
+                    .expect("recorded");
+            assert_ok!(pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
+                RuntimeOrigin::signed(provider.clone()),
+                confirmed_lease
+            ));
+            assert!(!pallet_scheduling::PendingLeases::<Runtime>::get(&caller)
+                .contains(&confirmed_lease));
+            assert_eq!(
+                Balances::balance_on_hold(&hold_reason, &caller),
+                SchedulingDeposit::get() * 16,
+                "confirmation does not release deposits"
+            );
+            // The freed slot admits a new schedule.
+            assert_ok!(schedule(caller.clone(), 62));
+
+            // --- terminalization releases the deposit (the hook's fourth
+            // effect) ----------------------------------------------------
+            let terminal_lease =
+                pallet_scheduling::ScheduledWorkloads::<Runtime>::get([44_u8; 32])
+                    .map(|w| w.lease_id)
+                    .expect("recorded");
+            assert_ok!(pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                RuntimeOrigin::root(),
+                terminal_lease,
+                pallet_openinfra_lease::LeaseState::Active
+            ));
+            let end = pallet_openinfra_lease::Leases::<Runtime>::get(terminal_lease)
+                .expect("the lease exists")
+                .end;
+            System::set_block_number(end);
+            assert_ok!(pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                RuntimeOrigin::root(),
+                terminal_lease,
+                pallet_openinfra_lease::LeaseState::Expired
+            ));
+            assert_eq!(
+                pallet_scheduling::SchedulingDeposits::<Runtime>::get(terminal_lease),
+                None,
+                "terminalization released the deposit record"
+            );
+            assert_eq!(
+                Balances::balance_on_hold(&hold_reason, &caller),
+                SchedulingDeposit::get() * 16,
+                "one of the 17 held deposits came back"
+            );
+
+            // --- abandonment releases the deposit too ------------------
+            let abandoned_lease =
+                pallet_scheduling::ScheduledWorkloads::<Runtime>::get([45_u8; 32])
+                    .map(|w| w.lease_id)
+                    .expect("recorded");
+            System::set_block_number(end + DeploymentTimeout::get() + 1);
+            let abandoned = pallet_scheduling::Pallet::<Runtime>::abandon_unstarted_lease(
+                RuntimeOrigin::signed(other.clone()),
+                abandoned_lease,
+            )
+            .expect("the abandonment succeeds");
+            assert_eq!(
+                abandoned.pays_fee,
+                frame_support::dispatch::Pays::No,
+                "ADR-046 §2: the Phase B failure report (abandonment's release path) is a refunded duty on its first success"
+            );
+            assert_eq!(
+                pallet_scheduling::SchedulingDeposits::<Runtime>::get(abandoned_lease),
+                None,
+                "abandonment released the deposit record"
+            );
+        });
+    }
+
+    /// ADR-046 §2 (issue #230) test 4, on the real wiring: the provider's
+    /// FIRST confirmation is a duty -- refunded (`Pays::No` in the
+    /// post-dispatch info); a replay of an already-recorded confirmation
+    /// keeps its fee (the default post-dispatch info); a confirmation by
+    /// the wrong account fails and keeps its fee.
+    #[test]
+    fn the_providers_first_confirmation_is_a_refunded_duty() {
+        use frame_support::{assert_ok, BoundedVec};
+        use polkadot_sdk::sp_runtime::BuildStorage;
+
+        let provider = interface::AccountId::from([3_u8; 32]);
+        let caller = interface::AccountId::from([1_u8; 32]);
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![(provider.clone(), 1_000_000), (caller.clone(), 1_000_000)],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            assert_ok!(
+                pallet_provider_registry::Pallet::<Runtime>::register_provider(
+                    RuntimeOrigin::signed(provider.clone()),
+                    [3_u8; 32]
+                )
+            );
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::bond_stake(
+                RuntimeOrigin::signed(provider.clone()),
+                1_000
+            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Verified
+            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Active
+            ));
+            assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
+                RuntimeOrigin::signed(provider.clone()),
+                4_000,
+                4_096,
+                512,
+                BoundedVec::try_from(vec![1_u8]).unwrap()
+            ));
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
+                    RuntimeOrigin::root(),
+                    true
+                )
+            );
+            assert_ok!(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                RuntimeOrigin::signed(caller.clone()),
+                [42_u8; 32],
+                pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                pallet_scheduling::BoundedRequirements {
+                    cpu_millicores: 1_000,
+                    ram_mb: 100,
+                    storage_gb: 10,
+                },
+                pallet_scheduling::BoundedConstraints {
+                    required_zone: BoundedVec::default(),
+                    min_reputation_bps: 0,
+                    requires_vm: false,
+                },
+                100,
+                pallet_scheduling::SPEC_VERSION_V1,
+                pallet_scheduling::BoundedDelivery::default(),
+            ));
+            let lease_id = pallet_scheduling::ScheduledWorkloads::<Runtime>::get([42_u8; 32])
+                .map(|w| w.lease_id)
+                .expect("recorded");
+
+            // The first confirmation: the duty refund.
+            let first = pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
+                RuntimeOrigin::signed(provider.clone()),
+                lease_id,
+            )
+            .expect("the first confirmation succeeds");
+            assert_eq!(
+                first.pays_fee,
+                frame_support::dispatch::Pays::No,
+                "ADR-046 §2: the first confirmation is free for the provider"
+            );
+
+            // The replay: Ok, but it KEEPS its fee.
+            let replay = pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
+                RuntimeOrigin::signed(provider.clone()),
+                lease_id,
+            )
+            .expect("the replay is an Ok no-op");
+            assert_eq!(
+                replay.pays_fee,
+                frame_support::dispatch::Pays::Yes,
+                "ADR-046 §2: a repeat keeps its fee"
+            );
+
+            // The wrong signer: refused, and the fee stays with the
+            // failed attempt (the error path carries no refund).
+            let wrong = pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
+                RuntimeOrigin::signed(caller.clone()),
+                lease_id + 1,
+            );
+            assert!(wrong.is_err());
         });
     }
 }

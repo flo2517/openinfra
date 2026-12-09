@@ -8648,6 +8648,7 @@ dependencies = [
  "pallet-resource-market",
  "pallet-scheduling",
  "pallet-scheduling-benchmarks",
+ "pallet-transaction-payment",
  "parity-scale-codec",
  "polkadot-sdk",
  "scale-info",

@@ -63,6 +63,20 @@ pub trait OnLeaseTerminal<AccountId, BlockNumber> {
     /// documented no-ops, and the hook stays uniform (one insertion
     /// point, three effects, no per-lease branching in the caller).
     fn clear_delivery(lease_id: u64);
+
+    /// ADR-046 §3/§4 (issue #230): releases the lease's scheduling-side
+    /// resources at terminalization -- its scheduling deposit (the hold
+    /// pallet-scheduling placed on its consumer at schedule_workload)
+    /// and its slot in the consumer's unconfirmed-lease set. Through the
+    /// runtime bridge (the entry is pallet-scheduling's
+    /// release_scheduling). Called on EVERY terminal transition, exactly
+    /// like `clear_delivery`: leases with no scheduling record (the
+    /// custodial-bridge path) and re-fires are documented no-ops, and
+    /// the hook stays uniform (one insertion point, four effects, no
+    /// per-lease branching in the caller). Abandonment covers the other
+    /// scheduling-side end inside pallet-scheduling itself -- an
+    /// abandoned lease never reaches a terminal arm here.
+    fn release_scheduling(lease_id: u64);
 }
 
 pub trait WeightInfo {
@@ -249,8 +263,10 @@ pub mod pallet {
 
         /// ADR-038 §4's release hook + ADR-047 §4's terminal-block
         /// registration + ADR-045 §4's delivery-locator removal (issue
-        /// #229 slice 2): the effects every transition into a terminal
-        /// state (Completed or Expired) carries. Within the current
+        /// #229 slice 2) + ADR-046 §3/§4's scheduling-deposit and
+        /// pending-slot release (issue #230): the effects every
+        /// transition into a terminal state (Completed or Expired)
+        /// carries. Within the current
         /// transition table those are exactly the
         /// Active -> Completed, Active -> Expired, and Disputed ->
         /// Completed arms; the hook keys on the NEW state being terminal
@@ -291,11 +307,21 @@ pub mod pallet {
         ///    (abandon_unstarted_lease) removes them directly in
         ///    pallet-scheduling, since an abandoned lease never reaches
         ///    a terminal arm here.
+        /// 4. Release the lease's ADR-046 §3 scheduling deposit and its
+        ///    ADR-046 §4 pending slot (issue #230), on EVERY terminal
+        ///    transition and uniformly -- the ADR's "released when the
+        ///    lease reaches a terminal state, is completed, or is
+        ///    abandoned" covers this arm for the terminal/completed
+        ///    cases; abandonment covers the third in pallet-scheduling
+        ///    itself. Record-less leases and re-fires are documented
+        ///    no-ops (pallet-scheduling's release_scheduling is an
+        ///    idempotent release-by-record-lookup).
         ///
-        /// All three effects are individually idempotent (saturating
-        /// release, first-write-wins record, unconditional removal), so
-        /// even a hypothetical re-fire of this entry cannot corrupt the
-        /// ledger, move a recorded block, or resurrect a locator.
+        /// All four effects are individually idempotent (saturating
+        /// release, first-write-wins record, unconditional removal,
+        /// release-by-record-lookup), so even a hypothetical re-fire of
+        /// this entry cannot corrupt the ledger, move a recorded block,
+        /// resurrect a locator, or release a deposit twice.
         pub fn apply_terminal_effects(lease_id: LeaseId) {
             let at = frame_system::Pallet::<T>::block_number();
             if let Some((provider, cpu, ram, storage)) =
@@ -310,6 +336,13 @@ pub mod pallet {
             // lease. Infallible by construction (unconditional removal);
             // no result to ignore.
             T::OnLeaseTerminal::clear_delivery(lease_id);
+            // ADR-046 §3/§4 (issue #230): the deposit and the pending
+            // slot die with the lease's scheduling-side life. Infallible
+            // by construction (release-by-record-lookup, BestEffort
+            // unhold -- see pallet-scheduling's release_deposit for why
+            // BestEffort is the honest precision on a lifecycle path);
+            // no result to ignore.
+            T::OnLeaseTerminal::release_scheduling(lease_id);
         }
     }
 

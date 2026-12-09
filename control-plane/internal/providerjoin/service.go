@@ -312,6 +312,14 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 		if err != nil {
 			return nil, repositoryError(err)
 		}
+		// The join does NOT fund the provider's account: ADR-044
+		// Amendment 1 rule 5 (owner decision 2026-12-09, option 1) -- "No
+		// Control Plane code path ever transfers funds to a provider".
+		// The ADR-046 §2 operational float comes from the explicit dev
+		// funding script (deployments/scripts/fund-dev-providers.sh) in
+		// dev/E2E, and from the operator in production; the Agent's own
+		// below-threshold degraded report (agent-cli's float monitor)
+		// announces an unfunded account instead of failing silently.
 	}
 	response := &controlplanev1.CompleteJoinResponse{
 		ProviderId:               completed.ProviderID,

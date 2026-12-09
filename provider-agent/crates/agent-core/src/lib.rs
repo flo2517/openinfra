@@ -1,5 +1,6 @@
 pub mod disconnect;
 pub mod errors;
+pub mod float;
 pub mod identity;
 pub mod local_state;
 
@@ -122,6 +123,21 @@ pub const DEFAULT_MAX_FINALITY_STALE_SECS: u64 = 60;
 /// under one timeout, well inside the handler's 60 s deploy budget).
 pub const DEFAULT_VERIFICATION_TIMEOUT_SECS: u64 = 10;
 
+/// ADR-046 §2 (issue #230)'s operational-float threshold: the Agent reports
+/// a degraded state when its free balance falls STRICTLY below this many
+/// Balance units. 20 = two of the runtime's flat deposits (`SchedulingDeposit`
+/// / `EncryptionKeyDeposit`, 10 each) -- the point at which the next
+/// deposit-paying action (an encryption-key rotation) or a duty's up-front
+/// charge would be refused, i.e. the earliest honest warning line. It sits
+/// far below the dev funding script's fee float
+/// (`deployments/scripts/fund-dev-providers.sh`'s `FEE_FLOAT` = 100 = 10% of
+/// MinProviderStake), so a freshly funded Agent never starts degraded, and
+/// far above the existential dust (1), so a reading near zero is still a
+/// healthy-vs-degraded distinction, not an underflow. Configurable per
+/// ADR-046 §2's "a configured threshold"; like the lag bounds below it is an
+/// operational bound, not an encoding contract.
+pub const DEFAULT_FLOAT_THRESHOLD: u64 = 20;
+
 /// Issue #228 Phase A chain access settings (design §3.5). Every field is
 /// `#[serde(default)]` so configs predating the field load unchanged with
 /// `chain_mode = off` behaviour.
@@ -173,6 +189,13 @@ pub struct ChainSettings {
     /// Bounded sub-budget for one verification, seconds (design §3.4).
     #[serde(default = "default_verification_timeout_secs")]
     pub verification_timeout_secs: u64,
+    /// ADR-046 §2 (issue #230): the operational-float threshold -- the
+    /// Agent's float monitor (agent-cli) reports a degraded state when its
+    /// free balance falls strictly below this many Balance units, instead of
+    /// its provider-signed writes failing at validation silently. Default
+    /// [`DEFAULT_FLOAT_THRESHOLD`] (20).
+    #[serde(default = "default_float_threshold")]
+    pub float_threshold: u64,
     /// ADR-045 §4's operator-configured mailboxes (issue #229 slice 2):
     /// base URLs (`http://host[:port]`) the pull watcher polls IN ADDITION
     /// to the lease's own on-chain `delivery` locators. Empty (the default)
@@ -230,12 +253,15 @@ pub struct ChainSettings {
     /// pays its fee like any signed call). The runtime is feeless until
     /// #230 wires `pallet-transaction-payment` (ADR-046 §7), so today this
     /// is a forward-looking guard; default 100 = 10% of MinProviderStake,
-    /// the same fraction the Control Plane's join float already uses
-    /// (providerjoin's `joinFloatAmount`). Re-evaluate when #230 sets the
-    /// fee parameters. NOTE: PR #298 (in review) adds `float_threshold` --
-    /// the same ADR-046 §2 concept applied to duty submissions; the two
-    /// fields are deliberately separate until #298's shape settles, and the
-    /// reporting should be unified after it merges (named in the PR body).
+    /// the same fraction `deployments/scripts/fund-dev-providers.sh`'s
+    /// `FEE_FLOAT` uses (the join-time Control Plane float was removed by
+    /// the owner's 2026-12-09 B2 decision -- rule 5: the Control Plane
+    /// never funds a provider). Re-evaluate when #230 sets the fee
+    /// parameters. NOTE: PR #298 adds `float_threshold` (agent-cli's float
+    /// monitor) -- the same ADR-046 §2 concept applied to duty submissions;
+    /// the two fields stay deliberately separate (one is the bond
+    /// precondition's float, the other the degraded-report line) and
+    /// unifying the reporting after #298 merges is the named follow-up.
     #[serde(default = "default_bond_fee_float")]
     pub bond_fee_float: u64,
 }
@@ -245,8 +271,9 @@ fn default_encryption_key_path() -> PathBuf {
 }
 
 /// ADR-044 Amendment 1 rule 2's fee float default: 100 = 10% of
-/// MinProviderStake (1_000), the same fraction providerjoin's
-/// `joinFloatAmount` already uses. See `ChainSettings::bond_fee_float`.
+/// MinProviderStake (1_000), the same fraction
+/// `deployments/scripts/fund-dev-providers.sh`'s `FEE_FLOAT` uses. See
+/// `ChainSettings::bond_fee_float`.
 fn default_bond_fee_float() -> u64 {
     100
 }
@@ -263,6 +290,10 @@ fn default_verification_timeout_secs() -> u64 {
     DEFAULT_VERIFICATION_TIMEOUT_SECS
 }
 
+fn default_float_threshold() -> u64 {
+    DEFAULT_FLOAT_THRESHOLD
+}
+
 impl Default for ChainSettings {
     fn default() -> Self {
         Self {
@@ -274,6 +305,7 @@ impl Default for ChainSettings {
             max_finality_lag: default_max_finality_lag(),
             max_finality_stale_secs: default_max_finality_stale_secs(),
             verification_timeout_secs: default_verification_timeout_secs(),
+            float_threshold: default_float_threshold(),
             mailboxes: Vec::new(),
             allow_non_public_locators_dev: false,
             encryption_key_path: default_encryption_key_path(),

@@ -33,11 +33,13 @@
 // 6): `SupportedSpecVersion`/`SupportedTransactionVersion` pin the call
 // vocabulary, and this client refuses any other chain BY NAME -- the same
 // exact-match posture the bridge and the Agent carry. The pins track main at
-// merge time: THIS branch (#295) renumbers the runtime to 14/7 and resyncs
-// the pair here in the same change -- the fifth aligned location (runtime
-// lib.rs, blockchainbridge/registrar.go, the networkvalidator fake chain,
-// agent-chain's EXPECTED_*, and this one). drift_test.go is the drift
-// detector so the next bump cannot forget the tenant client.
+// merge time: THIS branch (#298, #230's fees) renumbers the runtime to 15/8
+// and resyncs the pair here in the same change -- the fifth aligned location
+// (runtime lib.rs, blockchainbridge/registrar.go, the networkvalidator fake
+// chain, agent-chain's EXPECTED_*, and this one); #295 (the escrow legacy
+// quarantine) landed the 13/6 -> 14/7 resync first, so this PR takes
+// main+1. drift_test.go is the drift detector so the next bump cannot forget
+// the tenant client.
 //
 // # What the tenant key is
 //
@@ -85,14 +87,14 @@ const (
 )
 
 // SupportedSpecVersion / SupportedTransactionVersion pin the call vocabulary
-// this client encodes against: #295's runtime (main at the time of writing,
-// after #295 merges). The pins track main at merge time -- see the package
-// doc's runtime pin and drift_test.go (the fifth aligned location; the drift
-// detector fails the build when the runtime renumbers and this pair does not
-// follow).
+// this client encodes against: #298's runtime (#230's ADR-046 fees; main at
+// the time of writing, after #295's 14/7 landed first). The pins track main
+// at merge time -- see the package doc's runtime pin and drift_test.go (the
+// fifth aligned location; the drift detector fails the build when the
+// runtime renumbers and this pair does not follow).
 const (
-	SupportedSpecVersion        = 14
-	SupportedTransactionVersion = 7
+	SupportedSpecVersion        = 15
+	SupportedTransactionVersion = 8
 )
 
 // Errors, all named refusals.
@@ -133,17 +135,36 @@ type Client struct {
 // Ed25519 seed. The account IS the seed's public key (the runtime's
 // AccountId32 over MultiSignature::Ed25519 -- ADR-045 §1).
 func NewClient(endpoint string, seed []byte, httpClient *http.Client) (*Client, error) {
-	if len(seed) != ed25519.SeedSize {
-		return nil, ErrBadSeed
+	account, err := AccountFromSeed(seed)
+	if err != nil {
+		return nil, err
 	}
 	rpc, err := blockchainbridge.NewRPCClient(endpoint, httpClient)
 	if err != nil {
 		return nil, fmt.Errorf("chain RPC client: %w", err)
 	}
 	privateKey := ed25519.NewKeyFromSeed(seed)
+	return &Client{rpc: rpc, privateKey: privateKey, account: account}, nil
+}
+
+// AccountFromSeed derives the tenant's on-chain account from the 32-byte
+// Ed25519 seed: the account IS the seed's public key (the runtime's
+// AccountId32 over MultiSignature::Ed25519 -- ADR-045 §1). Standalone (the
+// derivation NewClient rides) so tooling can derive the account WITHOUT a
+// chain endpoint: `tenantctl account --wallet <seed>` feeds
+// deployments/scripts/fund-dev-providers.sh (ADR-044 Amendment 1 rule 5's
+// dev funding path), which funds the tenant's ADR-046 §2 operational float
+// (fees + schedule_workload's deposit) before `submit` -- a tenant has no
+// join flow, and the Control Plane never funds it (rule 5; owner decision
+// 2026-12-09, option 1).
+func AccountFromSeed(seed []byte) ([32]byte, error) {
+	if len(seed) != ed25519.SeedSize {
+		return [32]byte{}, ErrBadSeed
+	}
+	privateKey := ed25519.NewKeyFromSeed(seed)
 	var account [32]byte
 	copy(account[:], privateKey.Public().(ed25519.PublicKey))
-	return &Client{rpc: rpc, privateKey: privateKey, account: account}, nil
+	return account, nil
 }
 
 // Account is the tenant's on-chain account (the seed's public key).
@@ -299,15 +320,60 @@ func EncodeScheduleWorkloadCall(p ScheduleParams) ([]byte, error) {
 	return call, nil
 }
 
+// mortalExtra is the mortal-era `extra`, exactly the bridge's signCall
+// shape: Era (2 bytes, period 64 anchored at the verified finalized head)
+// ++ compact(nonce) ++ compact(tip 0). The era bytes come from the bridge's
+// OWN EncodeMortalEra (owner directive 2026-12-09 pass 2: "tenantctl doit
+// passer en ère mortelle ... MIRROR exactement le chemin bridge Go" --
+// reuse of the bridge's mechanism, not a second copy to drift).
+func mortalExtra(nonce uint64, anchor blockchainbridge.EraAnchor) []byte {
+	extra := blockchainbridge.EncodeMortalEra(anchor.Number)
+	extra = append(extra, blockchainbridge.CompactUint(nonce)...)
+	extra = append(extra, blockchainbridge.CompactUint(0)...)
+	return extra
+}
+
+// signingPayload is the shared payload construction (SignAndSubmit signs
+// it; SigningPayload exposes it for the vector tests): payload = call ++
+// extra ++ spec_version ++ transaction_version ++ genesis ++ anchor.Hash,
+// blake2b-256-hashed above 256 bytes. The trailing implicit is the hash of
+// the era's BIRTH block (the runtime's CheckMortality): an era anchored at
+// H has birth == H for every validation block in [H, H+64), so the client
+// signs the anchor's own hash -- an Immortal era's birth block was 0 (the
+// genesis), which is why the pre-#230 payload ended in genesis twice, and
+// why the runtime refuses that shape outright (CheckMortalEra).
+func signingPayload(
+	call []byte,
+	nonce uint64,
+	version blockchainbridge.RuntimeVersion,
+	genesis [32]byte,
+	anchor blockchainbridge.EraAnchor,
+) []byte {
+	extra := mortalExtra(nonce, anchor)
+	payload := append(append([]byte{}, call...), extra...)
+	implicit := make([]byte, 8, 8+64)
+	binary.LittleEndian.PutUint32(implicit[0:4], version.SpecVersion)
+	binary.LittleEndian.PutUint32(implicit[4:8], version.TransactionVersion)
+	implicit = append(implicit, genesis[:]...)
+	implicit = append(implicit, anchor.Hash[:]...)
+	payload = append(payload, implicit...)
+	if len(payload) > 256 {
+		digest := blake2b.Sum256(payload)
+		payload = digest[:]
+	}
+	return payload
+}
+
 // SignAndSubmit signs `call` for the given nonce/version/genesis with the
-// tenant's Ed25519 key and submits it, returning the extrinsic hash. The
-// construction mirrors the bridge's signCall byte-for-byte (the Agent's
-// agent-chain codec pins the same construction with the same committed
-// vectors -- tenantclient_test.go reproduces them): extra = Immortal era ++
-// compact(nonce) ++ compact(tip 0); payload = call ++ extra ++ spec_version
-// ++ transaction_version ++ genesis ++ genesis, blake2b-256-hashed above
-// 256 bytes; body = [0x80|ext_version, era, account, sig-type 0, signature,
-// extra, call]; extrinsic = compact(len) ++ body.
+// tenant's Ed25519 key and submits it, returning the extrinsic hash. Since
+// #230/ADR-046 the era is MORTAL: the anchor is read at signing time from
+// the chain's verified finalized head (blockchainbridge.FinalizedEraAnchor
+// -- the bridge's own function: same head, same EncodeMortalEra encoder,
+// same payload shape as the bridge's signCall; the committed cross-language
+// vectors pin identical bytes on all three stacks -- this client's
+// client_test.go, the bridge's registrar_mortal_test.go, and the Agent's
+// codec.rs). The runtime refuses Immortal eras (CheckMortalEra), so this
+// is the only shape the client produces.
 func (c *Client) SignAndSubmit(
 	ctx context.Context,
 	call []byte,
@@ -315,28 +381,13 @@ func (c *Client) SignAndSubmit(
 	version blockchainbridge.RuntimeVersion,
 	genesis [32]byte,
 ) (string, error) {
-	extra := []byte{0}
-	extra = append(extra, blockchainbridge.CompactUint(nonce)...)
-	extra = append(extra, blockchainbridge.CompactUint(0)...)
-	payload := append(append([]byte{}, call...), extra...)
-	implicit := make([]byte, 8, 8+64)
-	binary.LittleEndian.PutUint32(implicit[0:4], version.SpecVersion)
-	binary.LittleEndian.PutUint32(implicit[4:8], version.TransactionVersion)
-	implicit = append(implicit, genesis[:]...)
-	implicit = append(implicit, genesis[:]...)
-	payload = append(payload, implicit...)
-	if len(payload) > 256 {
-		digest := blake2b.Sum256(payload)
-		payload = digest[:]
+	anchor, err := blockchainbridge.FinalizedEraAnchor(ctx, c.rpc)
+	if err != nil {
+		return "", fmt.Errorf("mortal era anchor: %w", err)
 	}
+	payload := signingPayload(call, nonce, version, genesis, anchor)
 	signature := ed25519.Sign(c.privateKey, payload)
-	body := []byte{0x80 | RuntimeExtrinsicVersion, 0}
-	body = append(body, c.account[:]...)
-	body = append(body, 0) // MultiSignature::Ed25519
-	body = append(body, signature...)
-	body = append(body, extra...)
-	body = append(body, call...)
-	extrinsic := append(blockchainbridge.CompactUint(uint64(len(body))), body...)
+	extrinsic := BuildSignedExtrinsic(c.account, call, nonce, signature, anchor)
 	return c.rpc.SubmitExtrinsic(ctx, "0x"+hex.EncodeToString(extrinsic))
 }
 
@@ -347,30 +398,18 @@ func (c *Client) SigningPayload(
 	nonce uint64,
 	version blockchainbridge.RuntimeVersion,
 	genesis [32]byte,
+	anchor blockchainbridge.EraAnchor,
 ) []byte {
-	extra := []byte{0}
-	extra = append(extra, blockchainbridge.CompactUint(nonce)...)
-	extra = append(extra, blockchainbridge.CompactUint(0)...)
-	payload := append(append([]byte{}, call...), extra...)
-	implicit := make([]byte, 8, 8+64)
-	binary.LittleEndian.PutUint32(implicit[0:4], version.SpecVersion)
-	binary.LittleEndian.PutUint32(implicit[4:8], version.TransactionVersion)
-	implicit = append(implicit, genesis[:]...)
-	implicit = append(implicit, genesis[:]...)
-	payload = append(payload, implicit...)
-	if len(payload) > 256 {
-		digest := blake2b.Sum256(payload)
-		payload = digest[:]
-	}
-	return payload
+	return signingPayload(call, nonce, version, genesis, anchor)
 }
 
 // BuildSignedExtrinsic assembles the extrinsic around a signature (the same
-// vector-test seam SignAndSubmit uses internally).
-func BuildSignedExtrinsic(account [32]byte, call []byte, nonce uint64, signature []byte) []byte {
-	extra := []byte{0}
-	extra = append(extra, blockchainbridge.CompactUint(nonce)...)
-	extra = append(extra, blockchainbridge.CompactUint(0)...)
+// vector-test seam SignAndSubmit uses internally): body = [0x80|ext_version,
+// MultiAddress::Id tag, account, sig-type 0, signature, extra (mortal era ++
+// nonce ++ tip), call]; extrinsic = compact(len) ++ body. The era travels
+// in `extra`, not in the body's second byte (the MultiAddress tag).
+func BuildSignedExtrinsic(account [32]byte, call []byte, nonce uint64, signature []byte, anchor blockchainbridge.EraAnchor) []byte {
+	extra := mortalExtra(nonce, anchor)
 	body := []byte{0x80 | RuntimeExtrinsicVersion, 0}
 	body = append(body, account[:]...)
 	body = append(body, 0)

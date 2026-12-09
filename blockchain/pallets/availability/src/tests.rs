@@ -2,7 +2,7 @@ use crate as pallet_availability;
 use crate::{EnsureActiveValidator, NetworkValidatorInspector};
 use frame_support::{
     assert_noop, assert_ok, derive_impl, parameter_types,
-    traits::{ConstU32, EnsureOrigin},
+    traits::{ConstU32, ConstU64, EnsureOrigin},
 };
 use sp_runtime::{BuildStorage, DispatchError};
 
@@ -33,6 +33,10 @@ impl crate::Config for Test {
     type MaxPendingChallenges = ConstU32<1>;
     type MaxChallengeLifetime = MaxLifetime;
     type MaxProofAge = MaxLifetime;
+    // ADR-046 §2 (issue #230): the heartbeat duty-refund window. The
+    // runtime wires 5; the mock keeps it small so the window's edges are
+    // cheap to test.
+    type HeartbeatRefundInterval = ConstU64<2>;
     type MaxProofSamples = ConstU32<100>;
     type WeightInfo = ();
 }
@@ -238,4 +242,104 @@ fn availability_summary_encoding_is_stable_for_the_control_plane_decoder() {
 
     assert_eq!(summary.encode(), expected);
     assert_eq!(summary.encode().len(), 120);
+}
+
+// --- ADR-046 §2 (issue #230): the duty refunds ---------------------------
+//
+// The three availability duties -- submit_heartbeat, submit_response,
+// submit_proof -- are refunded (`Pays::No` in the post-dispatch info)
+// exactly when the ADR's column names: an honest heartbeat inside the
+// refund window, an answer to an open challenge addressed to the signer,
+// an accepted proof. Every refusal and every repeat keeps its fee (the
+// default post-dispatch info), which is the ADR's "a duty that fails, or
+// repeats one already recorded, keeps its fee".
+
+#[test]
+fn heartbeat_refund_is_at_most_one_per_interval() {
+    new_test_ext().execute_with(|| {
+        use frame_support::dispatch::Pays;
+
+        // The first heartbeat ever: refunded, and it anchors the window.
+        System::set_block_number(3);
+        let first = Availability::submit_heartbeat(RuntimeOrigin::signed(1)).expect("ok");
+        assert_eq!(first.pays_fee, Pays::No, "the first heartbeat is free");
+        assert_eq!(crate::LastRefundedHeartbeat::<Test>::get(1), Some(3));
+
+        // Inside the window (the mock's interval is 2): pays, and does
+        // NOT move the anchor -- paying can never extend a spammer's
+        // free window.
+        System::set_block_number(4);
+        let second = Availability::submit_heartbeat(RuntimeOrigin::signed(1)).expect("ok");
+        assert_eq!(second.pays_fee, Pays::Yes, "inside the window: pays");
+        assert_eq!(
+            crate::LastRefundedHeartbeat::<Test>::get(1),
+            Some(3),
+            "a paying heartbeat does not move the anchor"
+        );
+
+        // The window re-opens at anchor + interval: refunded again.
+        System::set_block_number(5);
+        let third = Availability::submit_heartbeat(RuntimeOrigin::signed(1)).expect("ok");
+        assert_eq!(third.pays_fee, Pays::No, "the next window's beat is free");
+        assert_eq!(crate::LastRefundedHeartbeat::<Test>::get(1), Some(5));
+
+        // (The mock's ProviderInspector is the permissive `()` -- every
+        // account is "registered" -- so this pallet's heartbeat has no
+        // reachable refusal to pin here; the refusal path's no-refund
+        // property is the error-return shape itself, which carries no
+        // post-dispatch refund by construction.)
+    });
+}
+
+#[test]
+fn submit_response_success_is_a_refunded_duty() {
+    new_test_ext().execute_with(|| {
+        use frame_support::dispatch::Pays;
+
+        System::set_block_number(1);
+        assert_ok!(Availability::issue_challenge(
+            RuntimeOrigin::root(),
+            1,
+            [7; 32],
+            2
+        ));
+
+        // A wrong response: refused, keeps its fee.
+        assert_noop!(
+            Availability::submit_response(RuntimeOrigin::signed(1), 0, [8; 32]),
+            crate::Error::<Test>::InvalidResponse
+        );
+
+        // The correct answer to the open challenge addressed to the
+        // signer: refunded.
+        let ok = Availability::submit_response(RuntimeOrigin::signed(1), 0, [7; 32]).expect("ok");
+        assert_eq!(ok.pays_fee, Pays::No, "answering the challenge is free");
+
+        // The replay: the challenge is gone -- refused, keeps its fee
+        // ("repeats one already recorded, keeps its fee").
+        assert_noop!(
+            Availability::submit_response(RuntimeOrigin::signed(1), 0, [7; 32]),
+            crate::Error::<Test>::ChallengeNotFound
+        );
+    });
+}
+
+#[test]
+fn submit_proof_acceptance_is_a_refunded_duty() {
+    new_test_ext().execute_with(|| {
+        use frame_support::dispatch::Pays;
+
+        System::set_block_number(5);
+        // An accepted proof: refunded.
+        let ok =
+            Availability::submit_proof(RuntimeOrigin::root(), 1, 1, 4, 9, 10, [3; 32], vec![7; 64])
+                .expect("ok");
+        assert_eq!(ok.pays_fee, Pays::No, "an accepted proof is free");
+
+        // The replayed sequence: refused, keeps its fee.
+        assert_noop!(
+            Availability::submit_proof(RuntimeOrigin::root(), 1, 1, 5, 1, 1, [4; 32], vec![7]),
+            crate::Error::<Test>::ProofSequenceReplay
+        );
+    });
 }

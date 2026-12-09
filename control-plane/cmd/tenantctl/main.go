@@ -56,12 +56,16 @@ func main() {
 }
 
 func run(args []string) error {
+	if len(args) > 0 && args[0] == "account" {
+		return runAccount(args[1:])
+	}
 	if len(args) == 0 || args[0] != "submit" {
 		fmt.Fprintln(os.Stderr, `usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]`)
+		fmt.Fprintln(os.Stderr, "   or: tenantctl account --wallet <seed-file>   (prints the tenant's chain account -- fund it first: deployments/scripts/fund-dev-providers.sh)")
 		if len(args) > 0 {
-			return fmt.Errorf("unknown subcommand %q (only `submit` exists)", args[0])
+			return fmt.Errorf("unknown subcommand %q (only `submit` and `account` exist)", args[0])
 		}
-		return errors.New("a subcommand is required (`submit`)")
+		return errors.New("a subcommand is required (`submit` or `account`)")
 	}
 
 	flags := flag.NewFlagSet("tenantctl submit", flag.ExitOnError)
@@ -218,6 +222,40 @@ func run(args []string) error {
 		return fmt.Errorf("the lease is scheduled but delivery is incomplete: re-run with the SAME --salt-hex to retry (the mailbox holds one envelope per lease; a 409 on re-PUT means already delivered)")
 	}
 	fmt.Printf("delivered:    %d envelope(s), %d bytes each\n", len(result.Locators), len(result.Envelope))
+	return nil
+}
+
+// runAccount implements `tenantctl account --wallet <seed-file>`: it prints
+// the tenant's 64-hex-char chain account (the public half of the wallet seed)
+// and exits -- it never touches the chain. The same contract as
+// `agent-cli account` (suite 80's shape): the dev funding script
+// (deployments/scripts/fund-dev-providers.sh -- ADR-044 Amendment 1 rule 5's
+// dev funding path) funds the tenant's ADR-046 §2 operational float (fees +
+// schedule_workload's deposit) BEFORE `tenantctl submit`. A tenant has no
+// join flow to fund at, and the Control Plane never funds it (rule 5; the
+// owner's 2026-12-09 B2 decision, option 1).
+func runAccount(args []string) error {
+	flags := flag.NewFlagSet("tenantctl account", flag.ExitOnError)
+	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file")
+	flags.Usage = func() {
+		fmt.Fprintln(os.Stderr, "usage: tenantctl account --wallet <seed-file>")
+		flags.PrintDefaults()
+	}
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if *walletPath == "" {
+		return errors.New("missing required flag: --wallet")
+	}
+	seed, err := os.ReadFile(*walletPath)
+	if err != nil {
+		return fmt.Errorf("read the wallet seed: %w", err)
+	}
+	account, err := tenantclient.AccountFromSeed(seed)
+	if err != nil {
+		return err
+	}
+	fmt.Println(hex.EncodeToString(account[:]))
 	return nil
 }
 

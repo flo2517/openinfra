@@ -24,11 +24,15 @@ impl frame_system::Config for Test {
 impl pallet_balances::Config for Test {
     type ExistentialDeposit = ConstU64<1>;
     type AccountStore = System;
+    // ADR-046 §3 (issue #230): the encryption-key deposit's tagged holds.
+    type RuntimeHoldReason = RuntimeHoldReason;
 }
 
 parameter_types! {
     pub const MinStake: u64 = 100;
     pub const UnbondingPeriod: u64 = 5;
+    // ADR-046 §3 (issue #230): the mock mirrors the runtime's wiring.
+    pub const EncryptionKeyDeposit: u64 = 10;
 }
 
 // Mocks for the reserve-contamination guard's forward direction
@@ -102,6 +106,9 @@ impl crate::Config for Test {
     type StatusOrigin = frame_system::EnsureRoot<u64>;
     type SchedulableMirror = ();
     type Currency = Balances;
+    // ADR-046 §3 (issue #230): the deposit's tagged hold + amount.
+    type RuntimeHoldReason = RuntimeHoldReason;
+    type EncryptionKeyDeposit = EncryptionKeyDeposit;
     type EscrowInspector = TestEscrowInspector;
     type ValidatorInspector = TestValidatorInspector;
     type SlashInspector = TestSlashInspector;
@@ -815,5 +822,78 @@ fn two_providers_may_publish_the_same_encryption_key() {
             ProviderRegistry::encryption_key(PROVIDER),
             ProviderRegistry::encryption_key(OTHER_PROVIDER)
         );
+    });
+}
+
+// --- ADR-046 §3 (issue #230): the encryption-key deposit -----------------
+
+#[test]
+fn the_encryption_key_deposit_is_held_once_and_idempotent_on_rotation() {
+    new_test_ext().execute_with(|| {
+        use frame_support::traits::fungible::InspectHold;
+
+        register(PROVIDER, 1);
+        let reason: RuntimeHoldReason = crate::HoldReason::EncryptionKeyDeposit.into();
+        let free_before = Balances::free_balance(PROVIDER);
+
+        // The first publish: the deposit is held under its dedicated
+        // reason (never a plain reserve -- ADR-046 §3).
+        assert_ok!(ProviderRegistry::set_encryption_key(
+            RuntimeOrigin::signed(PROVIDER),
+            Box::new(encryption_key(7))
+        ));
+        assert_eq!(
+            Balances::balance_on_hold(&reason, &PROVIDER),
+            EncryptionKeyDeposit::get(),
+            "the first publish holds the deposit"
+        );
+        assert_eq!(
+            Balances::free_balance(PROVIDER),
+            free_before - EncryptionKeyDeposit::get(),
+            "the hold moved free balance"
+        );
+
+        // Rotation: the hold is per-(reason, account) -- re-holding the
+        // fixed amount would double it, so the idempotency check skips
+        // it. The deposit prices the state's EXISTENCE, which rotation
+        // does not end.
+        assert_ok!(ProviderRegistry::set_encryption_key(
+            RuntimeOrigin::signed(PROVIDER),
+            Box::new(encryption_key(8))
+        ));
+        assert_eq!(
+            Balances::balance_on_hold(&reason, &PROVIDER),
+            EncryptionKeyDeposit::get(),
+            "rotation does not double the hold"
+        );
+        assert_eq!(
+            Balances::free_balance(PROVIDER),
+            free_before - EncryptionKeyDeposit::get(),
+            "rotation moves no additional funds"
+        );
+        assert_eq!(
+            ProviderRegistry::encryption_key(PROVIDER),
+            Some(encryption_key(8)),
+            "the rotation committed"
+        );
+    });
+}
+
+#[test]
+fn an_under_funded_provider_cannot_publish_its_key() {
+    new_test_ext().execute_with(|| {
+        // Account 8: registered (the call's gate) but never endowed --
+        // the Exact hold refuses it (the deposit is the anti-spam price
+        // of the EncryptionKeys state; fees alone, charged per call,
+        // would not bound it).
+        register(8, 8);
+        assert_noop!(
+            ProviderRegistry::set_encryption_key(
+                RuntimeOrigin::signed(8),
+                Box::new(encryption_key(7))
+            ),
+            Error::<Test>::InsufficientKeyDepositFunds
+        );
+        assert!(ProviderRegistry::encryption_key(8).is_none());
     });
 }

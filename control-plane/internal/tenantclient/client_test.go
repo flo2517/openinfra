@@ -24,13 +24,19 @@ import (
 )
 
 // --- the signing construction, pinned to the SAME committed vectors the
-// Rust agent-chain codec verifies (codec.rs's GO_SIGNING_PAYLOAD_HEX /
-// GO_SIGNED_EXTRINSIC_HEX: call = pallet 19 call 4 with lease_id 1, nonce
-// 7, tip 0, spec_version 7, transaction_version 4, genesis 0xaa..aa, key
-// seed 0x01..0x20). A drift in this client's signer fails here first.
+// bridge (registrar_mortal_test.go) and the Rust agent-chain codec
+// (codec.rs's GO_SIGNING_PAYLOAD_HEX / GO_SIGNED_EXTRINSIC_HEX) verify:
+// call = pallet 19 call 4 with lease_id 1, nonce 7, tip 0, spec_version 7,
+// transaction_version 4, genesis 0xaa..aa, MORTAL era anchored at number
+// 1000 with anchor hash 0xbb..bb, key seed 0x01..0x20. Since #230/ADR-046
+// the era is mortal (the runtime refuses Immortal -- CheckMortalEra) and
+// this client REUSES the bridge's own encoder (blockchainbridge.
+// EncodeMortalEra) + anchor reader (FinalizedEraAnchor), so all three
+// stacks pin identical bytes by construction. A drift in this client's
+// signer fails here first.
 
-const goSigningPayloadHex = "13040100000000000000001c000700000004000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-const goSignedExtrinsicHex = "c10184000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20001d8ff8f33efc9e1dd98c62c38ae80979a34a93693d66a93310b457931c0139c4fc711cd0ecf77a165569543bc4135e6d59f09bd4ddff8e9592684e7a76e51507001c0013040100000000000000"
+const goSigningPayloadHex = "1304010000000000000085021c000700000004000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const goSignedExtrinsicHex = "c50184000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20004d4a108976676687a8af50d7dbb2c34dd9ae3b079ba6689da35d3e18c0f17405106fed1929788999203e3c7bf2e953fa257695914315dab30abe89841393cb0585021c0013040100000000000000"
 
 func TestSigningPayloadMatchesTheCommittedCrossStackVector(t *testing.T) {
 	var seed [32]byte
@@ -46,8 +52,13 @@ func TestSigningPayloadMatchesTheCommittedCrossStackVector(t *testing.T) {
 	for i := range genesis {
 		genesis[i] = 0xaa
 	}
+	var anchorHash [32]byte
+	for i := range anchorHash {
+		anchorHash[i] = 0xbb
+	}
+	anchor := blockchainbridge.EraAnchor{Number: 1000, Hash: anchorHash}
 	payload := client.SigningPayload(call, 7,
-		blockchainbridge.RuntimeVersion{SpecVersion: 7, TransactionVersion: 4}, genesis)
+		blockchainbridge.RuntimeVersion{SpecVersion: 7, TransactionVersion: 4}, genesis, anchor)
 	if got := hex.EncodeToString(payload); got != goSigningPayloadHex {
 		t.Fatalf("signing payload drifted from the committed vector:\ngot  %s\nwant %s", got, goSigningPayloadHex)
 	}
@@ -59,9 +70,56 @@ func TestSigningPayloadMatchesTheCommittedCrossStackVector(t *testing.T) {
 	for i := range account {
 		account[i] = byte(i + 1)
 	}
-	extrinsic := BuildSignedExtrinsic(account, call, 7, signature)
+	extrinsic := BuildSignedExtrinsic(account, call, 7, signature, anchor)
 	if got := hex.EncodeToString(extrinsic); got != goSignedExtrinsicHex {
 		t.Fatalf("signed extrinsic drifted from the committed vector:\ngot  %s\nwant %s", got, goSignedExtrinsicHex)
+	}
+}
+
+// --- the account derivation (tenantctl account --wallet) --------------------
+
+// The account IS the seed's public key (ADR-045 §1). Pinned for two fixed
+// seeds so a derivation drift fails here: `tenantctl account --wallet` feeds
+// deployments/scripts/fund-dev-providers.sh the tenant's account (the dev
+// funding path before `submit` -- the Control Plane never funds a tenant,
+// ADR-044 Amendment 1 rule 5).
+func TestAccountFromSeedPinsTheDerivation(t *testing.T) {
+	cases := []struct {
+		name string
+		seed []byte
+		want string
+	}{
+		{
+			"seed 0x01..0x20 (the committed vector's seed)",
+			[]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32},
+			"79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664",
+		},
+		{
+			"the all-zero seed",
+			make([]byte, 32),
+			"3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			account, err := AccountFromSeed(c.seed)
+			if err != nil {
+				t.Fatalf("AccountFromSeed: %v", err)
+			}
+			if got := hex.EncodeToString(account[:]); got != c.want {
+				t.Fatalf("AccountFromSeed = %s, want %s", got, c.want)
+			}
+		})
+	}
+}
+
+// A seed that is not 32 bytes is refused by name (the same ErrBadSeed
+// NewClient has always returned -- the derivation now lives in one place).
+func TestAccountFromSeedRefusesAWrongLength(t *testing.T) {
+	for _, seed := range [][]byte{nil, {1}, make([]byte, 31), make([]byte, 33)} {
+		if _, err := AccountFromSeed(seed); !errors.Is(err, ErrBadSeed) {
+			t.Fatalf("AccountFromSeed(len=%d) error = %v, want ErrBadSeed", len(seed), err)
+		}
 	}
 }
 
@@ -245,6 +303,17 @@ func (f *fakeChain) handler() http.HandlerFunc {
 		switch request.Method {
 		case "chain_getFinalizedHead":
 			result = "0x" + strings.Repeat("07", 32)
+		case "chain_getHeader":
+			// The mortal-era anchor read (SignAndSubmit -> FinalizedEraAnchor):
+			// the header AT the finalized head, its number setting the era's
+			// phase. A fixed number is enough for the fake chain's flows --
+			// the era only needs a stable, parseable anchor.
+			result = map[string]any{
+				"parentHash":     "0x" + strings.Repeat("07", 32),
+				"number":         "0x64",
+				"stateRoot":      "0x" + strings.Repeat("07", 32),
+				"extrinsicsRoot": "0x" + strings.Repeat("07", 32),
+			}
 		case "state_getRuntimeVersion":
 			result = map[string]any{
 				"specVersion":        f.specVersion,

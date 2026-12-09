@@ -1,3 +1,4 @@
+mod float;
 mod mtls;
 mod pki;
 
@@ -314,6 +315,24 @@ async fn handle_start(dev: bool) -> Result<()> {
     } else {
         None
     };
+    // ADR-046 §2 (issue #230, owner directive 2026-12-09): the
+    // operational-float monitor. Fees are charged up front on every
+    // extrinsic and refunded on a duty's first success; an Agent whose free
+    // balance falls below the configured threshold must REPORT that state,
+    // never let its provider-signed writes (confirmations, abandonment, key
+    // publication) fail at validation silently. The monitor reads the
+    // balance from finalized state through the verifier's existing seam --
+    // frame_system::Account (the runtime wires pallet_balances' AccountStore
+    // = System; the free balance sits at offset 16 of the 56-byte AccountInfo,
+    // empirically verified -- see float.rs) -- and logs the named transitions;
+    // see agent-cli/src/float.rs and agent-core/src/float.rs for the placement
+    // rationale (in-process state + logs -- not LocalState, not the frozen
+    // heartbeat wire) and for the FLOAT-vs-BOND boundary (bonding is decided:
+    // ADR-044 Amendment 1 has the Agent place its OWN bond -- #306, merged,
+    // implements it; this monitor watches the float, never the bond).
+    if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+        float::spawn_monitor(Arc::clone(verifier), account, config.chain.float_threshold);
+    }
     // design §4.1/§4.4: the confirmation queue (single-flight per lease,
     // sequential nonces, bounded finality wait, restart rescan). Submissions
     // ride the configured source's OWN channel (light_client: smoldot-light's
