@@ -43,10 +43,11 @@
 # or newer -- the typed ErrActivationBondRequired / FailedPrecondition the
 # join flow keys on is #303's; against an older Control Plane the join
 # fails with the pre-#303 unbounded-wait shape (a timeout, not the bond
-# precondition) and this suite cannot prove anything. As of this PR's
-# authoring environment the reachable stack predates #303, so row 2 is
-# WRITTEN AND GATED, not run here; row 1 and the script's local refusal
-# proof run anywhere. CI's e2e-migrations job runs only suite 30; the full
+# precondition) and this suite cannot prove anything. Row 2 was WRITTEN
+# AND GATED in #306; issue #305 ran it for real against a current stack
+# (main at #306 + the dev-up funding wiring) -- the captured rows are in
+# that PR's body. Row 1 and the script's local refusal proof run anywhere.
+# CI's e2e-migrations job runs only suite 30; the full
 # matrix, suite 80 included, runs locally against a live, current stack --
 # the same posture as every other suite here.
 set -euo pipefail
