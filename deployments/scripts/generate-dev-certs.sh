@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# generate-dev-certs.sh -- (re)generates the development mTLS PKI and the
+# blockchain bridge/validator identities under deployments/local/.
+# Convergence contract (issue #260 item 4, review #258 S5): every run
+# leaves the directory in a state the Compose stack can use -- a fresh
+# tree is generated whole; an all-Ed25519, current, mutually-consistent
+# PKI is a no-op; and any mixed/inconsistent state (stale, expired, RSA
+# or key-mismatched certificates) regenerates either the affected
+# certificate alone (agent-server) or the whole PKI.
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -128,6 +136,59 @@ cert_key_is_ed25519() {
   openssl x509 -in "$1" -noout -text 2>/dev/null | grep -qE 'Public Key Algorithm:.*(ED25519|id-Ed25519)'
 }
 
+# Issue #260 item 4 (review #258 S5) -- the two consistency primitives
+# the convergence gate below is built from.
+cert_chains_to_ca() {
+  openssl verify -CAfile "$cert_dir/ca.crt" "$1" >/dev/null 2>&1
+}
+
+# key_matches_cert <cert> <key>: the private key's public key is the
+# certificate's public key -- a hand-swapped or half-regenerated pair
+# (new key, old certificate or vice versa) fails here even though both
+# files parse cleanly on their own.
+key_matches_cert() {
+  local cert_pem key_pem
+  cert_pem=$(openssl x509 -in "$1" -noout -pubkey 2>/dev/null) || return 1
+  key_pem=$(openssl pkey -in "$2" -pubout 2>/dev/null) || return 1
+  [[ -n "$cert_pem" && "$cert_pem" == "$key_pem" ]]
+}
+
+# dev_pki_is_consistent reports (via exit status) whether the existing
+# CA, Control Plane server and client identities form ONE current PKI:
+# each key/cert pair matches, every certificate is Ed25519 (ADR-048 §2),
+# and each certificate is unexpired and chains to the current ca.crt.
+# This is the convergence gate for issue #260 item 4 (review #258 S5):
+# the manual mixed state (stale certificates + partial regeneration --
+# e.g. an RSA or expired server.crt left over from a pre-#242 stack, a
+# certificate signed by a since-deleted CA, or a key regenerated without
+# its certificate) used to sail past the "all four files exist" check and
+# the script would exit 0 on a PKI no Compose service could use. Any
+# inconsistency prints its reason to stderr and makes the caller
+# regenerate the whole PKI, which is the one action that provably
+# converges.
+dev_pki_is_consistent() {
+  local pair crt key
+  for pair in "ca.crt:ca.key" "server.crt:server.key" "client.crt:client.key"; do
+    crt=${pair%%:*}
+    key=${pair##*:}
+    if ! key_matches_cert "$cert_dir/$crt" "$cert_dir/$key"; then
+      echo "generate-dev-certs: $crt does not match $key (a partially regenerated pair)" >&2
+      return 1
+    fi
+  done
+  for crt in server.crt client.crt; do
+    if ! cert_key_is_ed25519 "$cert_dir/$crt"; then
+      echo "generate-dev-certs: $crt is not Ed25519 (ADR-048 §2 -- a pre-#242 or hand-placed certificate)" >&2
+      return 1
+    fi
+    if ! cert_chains_to_ca "$cert_dir/$crt"; then
+      echo "generate-dev-certs: $crt is expired or does not chain to the current ca.crt (a stale certificate from another CA)" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
 # agent_server_san_is_current reports (via exit status) whether
 # agent-server.crt already exists and its SAN already covers every
 # hostname $agent_server_san currently requires. This is what lets the
@@ -145,13 +206,18 @@ agent_server_san_is_current() {
   grep -qE 'IP Address:127\.0\.0\.1(,|$)' <<<"$existing"
 }
 
-# agent_server_cert_is_current: exists, SAN-current, and Ed25519 per
+# agent_server_cert_is_current: exists, SAN-current, Ed25519 per
 # ADR-048 §2 -- a pre-#242 stack's RSA agent-server.crt converges through
-# the same path a stale-SAN one does.
+# the same path a stale-SAN one does -- AND paired with a matching
+# agent-server.key (issue #260 item 4: a missing or half-regenerated key
+# is the same mixed-state family; regenerating the pair below fixes it
+# without touching the rest of the PKI).
 agent_server_cert_is_current() {
   [[ -f "$cert_dir/agent-server.crt" ]] || return 1
   agent_server_san_is_current || return 1
-  cert_key_is_ed25519 "$cert_dir/agent-server.crt"
+  cert_key_is_ed25519 "$cert_dir/agent-server.crt" || return 1
+  [[ -f "$cert_dir/agent-server.key" ]] || return 1
+  key_matches_cert "$cert_dir/agent-server.crt" "$cert_dir/agent-server.key"
 }
 
 if [[ -f "$cert_dir/ca.crt" && -f "$cert_dir/ca.key" && -f "$cert_dir/server.crt" && -f "$cert_dir/client.crt" ]]; then
@@ -165,8 +231,17 @@ if [[ -f "$cert_dir/ca.crt" && -f "$cert_dir/ca.key" && -f "$cert_dir/server.crt
     # dev-clean` first, per the issue's rollout note) picks the new PKI
     # up.
     echo "generate-dev-certs: the existing development CA is not Ed25519 (a pre-ADR-048 stack) -- regenerating the whole development PKI as Ed25519; restart the Compose stack to pick up the new certificates" >&2
+  elif ! dev_pki_is_consistent; then
+    # Issue #260 item 4 (review #258 S5): the manual mixed state -- a
+    # stale/expired/RSA certificate, a certificate signed by a
+    # since-deleted CA, or a key/cert pair regenerated only halfway --
+    # used to pass this gate (all four files exist, CA Ed25519) and the
+    # script would exit 0 on a PKI no service could use. The reason
+    # printed above to stderr says which file broke; the whole-PKI
+    # regeneration below is the one action that provably converges.
+    echo "generate-dev-certs: the existing development PKI is inconsistent -- regenerating the whole development PKI; restart the Compose stack (make dev-down && make dev-up) to pick up the new certificates" >&2
   elif ! agent_server_cert_is_current; then
-    echo "generate-dev-certs: agent-server.crt is missing, its SAN doesn't cover the current provider-agent hostnames, or it is not Ed25519 (ADR-048 §2) -- regenerating it from the existing development CA"
+    echo "generate-dev-certs: agent-server.crt is missing, its SAN doesn't cover the current provider-agent hostnames, it is not Ed25519 (ADR-048 §2), or agent-server.key is missing or does not match it -- regenerating it from the existing development CA"
     generate_agent_server_cert
     echo "Development certificates and blockchain bridge identity exist in $cert_dir"
     exit 0
