@@ -1,9 +1,11 @@
 package pki
 
-// ADR-048 (issue #242) tests: the CurvePreferences helper carries no NIST
-// curve, every tls.Config literal in the repository sets it through the
-// helper, the client-side leaf verifier refuses non-Ed25519 peers, and
-// every production server-side literal that requests client certificates
+// ADR-048 (issue #242, widened by issue #260 item 1) tests: the
+// CurvePreferences helper carries no NIST curve, every tls.Config literal
+// in the repository sets it through the helper, the VerifyConnection
+// callback refuses a peer whose presented chain carries any non-Ed25519
+// key (leaf OR intermediate -- whole-chain, not leaf-only), and every
+// production server-side literal that requests client certificates
 // enforces the Ed25519 leaf on its clients.
 
 import (
@@ -12,11 +14,13 @@ import (
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -178,10 +182,17 @@ func checkCurvePreferencesField(fset *token.FileSet, literal *ast.CompositeLit, 
 
 // TestRequireEd25519Leaf covers the client-side VerifyConnection callback
 // issue #242 step 1 adds: a peer whose leaf key is not Ed25519 is
-// rejected even when its chain would verify. The rsa and ecdsa cases
-// fabricate certificate structs directly (no handshake, no key
-// generation), so the test needs no prohibited-curve material at all.
+// rejected even when its chain would verify. Issue #260 item 1 (review
+// #258 follow-up) widened the check from the leaf to EVERY certificate the
+// peer presents: a P-256 intermediate signing an Ed25519 leaf must be
+// refused too (the intermediate's own key is the P-256 material), so the
+// table below carries whole-chain cases as well as leaf cases. The rsa and
+// ecdsa cases fabricate certificate structs directly (no handshake, no key
+// generation), so the test needs no prohibited-curve material at all; the
+// real-fixture counterpart is
+// TestRequireEd25519LeafRejectsP256IntermediateUnderEd25519Leaf.
 func TestRequireEd25519Leaf(t *testing.T) {
+	ed25519Leaf := &x509.Certificate{PublicKey: ed25519.PublicKey(make([]byte, ed25519.PublicKeySize))}
 	cases := []struct {
 		name             string
 		peerCertificates []*x509.Certificate
@@ -189,7 +200,7 @@ func TestRequireEd25519Leaf(t *testing.T) {
 	}{
 		{
 			name:             "Ed25519 leaf accepted",
-			peerCertificates: []*x509.Certificate{{PublicKey: ed25519.PublicKey(make([]byte, ed25519.PublicKeySize))}},
+			peerCertificates: []*x509.Certificate{ed25519Leaf},
 		},
 		{
 			name:             "peer with no certificate rejected",
@@ -206,6 +217,20 @@ func TestRequireEd25519Leaf(t *testing.T) {
 			peerCertificates: []*x509.Certificate{{PublicKey: &ecdsa.PublicKey{}}},
 			wantRejected:     true,
 		},
+		{
+			name:             "whole Ed25519 chain accepted -- Ed25519 leaf under an Ed25519 intermediate (issue #260 item 1 non-regression)",
+			peerCertificates: []*x509.Certificate{ed25519Leaf, {PublicKey: ed25519.PublicKey(make([]byte, ed25519.PublicKeySize))}},
+		},
+		{
+			name:             "ECDSA intermediate under an Ed25519 leaf rejected -- the chain walk, not a leaf-only check (issue #260 item 1)",
+			peerCertificates: []*x509.Certificate{ed25519Leaf, {PublicKey: &ecdsa.PublicKey{}}},
+			wantRejected:     true,
+		},
+		{
+			name:             "RSA intermediate under an Ed25519 leaf rejected -- ADR-048 §1's RSA allowance is browser-facing certificates only",
+			peerCertificates: []*x509.Certificate{ed25519Leaf, {PublicKey: &rsa.PublicKey{}}},
+			wantRejected:     true,
+		},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -217,6 +242,81 @@ func TestRequireEd25519Leaf(t *testing.T) {
 				t.Errorf("RequireEd25519Leaf rejected a valid Ed25519 peer: %v", err)
 			}
 		})
+	}
+}
+
+// parseCertificatePEM decodes one PEM certificate block.
+func parseCertificatePEM(t *testing.T, pemData []byte) *x509.Certificate {
+	t.Helper()
+	block, _ := pem.Decode(pemData)
+	if block == nil {
+		t.Fatal("certificate PEM did not decode")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatalf("parse certificate: %v", err)
+	}
+	return cert
+}
+
+// TestRequireEd25519LeafRejectsP256IntermediateUnderEd25519Leaf is the
+// real-material counterpart of the fabricated "ECDSA intermediate" table
+// case: issue #260 item 1 (review #258 follow-up) -- a P-256 INTERMEDIATE
+// CA signing an Ed25519 leaf must be refused, because ADR-048 §1 prohibits
+// NIST curves in every certificate an OpenInfra component "accepts or
+// verifies", not only in the leaf. The fixture chain is generated with
+// openssl and committed to testdata/ (never built in code: the ADR-048 §5
+// denylist and TestEveryTLSConfigLiteralUsesCurvePreferences' comment both
+// route prohibited-curve material to testdata/) -- intermediate-p256.crt
+// is a self-signed P-256 CA, leaf-under-p256-intermediate.crt is an
+// Ed25519 leaf signed by it (ecdsa-with-SHA256). The test first asserts
+// the fixture still IS that chain -- leaf key Ed25519, intermediate key
+// ECDSA, intermediate cryptographically signs the leaf -- so the rejection
+// below can only be the chain walk, never a silently broken fixture.
+func TestRequireEd25519LeafRejectsP256IntermediateUnderEd25519Leaf(t *testing.T) {
+	leaf, err := os.ReadFile(filepath.Join("testdata", "leaf-under-p256-intermediate.crt"))
+	if err != nil {
+		t.Fatalf("read leaf fixture: %v", err)
+	}
+	intermediatePEM, err := os.ReadFile(filepath.Join("testdata", "intermediate-p256.crt"))
+	if err != nil {
+		t.Fatalf("read intermediate fixture: %v", err)
+	}
+	leafCert := parseCertificatePEM(t, leaf)
+	intermediate := parseCertificatePEM(t, intermediatePEM)
+
+	if _, ok := leafCert.PublicKey.(ed25519.PublicKey); !ok {
+		t.Fatalf("fixture leaf key is %T, want Ed25519 -- the fixture stopped being the chain it must prove", leafCert.PublicKey)
+	}
+	if _, ok := intermediate.PublicKey.(*ecdsa.PublicKey); !ok {
+		t.Fatalf("fixture intermediate key is %T, want ECDSA (the P-256 fixture material) -- the fixture stopped being the chain it must prove", intermediate.PublicKey)
+	}
+	if err := leafCert.CheckSignatureFrom(intermediate); err != nil {
+		t.Fatalf("fixture leaf is no longer signed by the fixture intermediate (%v) -- the fixture stopped being the chain it must prove", err)
+	}
+
+	if err := RequireEd25519Leaf(tls.ConnectionState{PeerCertificates: []*x509.Certificate{leafCert, intermediate}}); err == nil {
+		t.Fatal("RequireEd25519Leaf accepted a P-256 intermediate signing an Ed25519 leaf (ADR-048 §1/§2, issue #260 item 1: verify the whole chain, not just the leaf)")
+	}
+}
+
+// TestRequireEd25519LeafAcceptsWholeEd25519Chain is the non-regression
+// counterpart: a complete Ed25519 chain -- the test CA's self-signed root
+// over an IssueLeaf-issued leaf, the shape the bootstrap and CA-chained
+// handshake tests exercise end-to-end -- passes the whole-chain walk. The
+// root is included in the presented chain deliberately: the walk must
+// accept every Ed25519 link at any depth, not just leaf+one.
+func TestRequireEd25519LeafAcceptsWholeEd25519Chain(t *testing.T) {
+	fixture := newTestCA(t)
+	leafTLS, _ := leafClientCert(t, fixture.ca, "provider-a")
+	leaf, err := x509.ParseCertificate(leafTLS.Certificate[0])
+	if err != nil {
+		t.Fatalf("parse issued leaf: %v", err)
+	}
+	caCert := parseCertificatePEM(t, fixture.certPEM)
+
+	if err := RequireEd25519Leaf(tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf, caCert}}); err != nil {
+		t.Fatalf("RequireEd25519Leaf rejected a whole-Ed25519 chain (CA root over an IssueLeaf-issued leaf): %v", err)
 	}
 }
 
