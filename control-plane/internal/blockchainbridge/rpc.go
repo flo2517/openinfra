@@ -162,23 +162,6 @@ func (c *RPCClient) FinalizedHead(ctx context.Context) (string, error) {
 	return hash, nil
 }
 
-// SystemChain returns the chain's spec NAME via the system_chain RPC --
-// the chain spec's `name`, not its `id` (the id is not exposed over
-// JSON-RPC; the name<->id table is blockchain/node/src/chain_spec.rs, and
-// both dev specs' names are unique to their id there). ADR-044 Amendment 1
-// rule 5's dev gate keys on it: the two dev names ("OpenInfra Development"
-// = openinfra-dev, "OpenInfra Local Testnet" = openinfra-local) are the
-// only chains on which the Control Plane may move funds toward a provider
-// (providerjoin's join float; deployments' fund-dev-providers.sh guards the
-// same two names with the same RPC).
-func (c *RPCClient) SystemChain(ctx context.Context) (string, error) {
-	var name string
-	if err := c.call(ctx, "system_chain", []any{}, &name); err != nil {
-		return "", err
-	}
-	return name, nil
-}
-
 func (c *RPCClient) HeaderAt(ctx context.Context, hash string) (Header, error) {
 	var header Header
 	if err := c.call(ctx, "chain_getHeader", []any{hash}, &header); err != nil {

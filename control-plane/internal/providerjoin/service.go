@@ -33,40 +33,6 @@ const (
 	defaultHeartbeatInterval = 15 * time.Second
 	defaultHeartbeatTTL      = 45 * time.Second
 	maxHeartbeatClockSkew    = 2 * time.Minute
-
-	// joinFloatAmount is the minimal OPERATIONAL FLOAT (ADR-046 §2, issue
-	// #230, owner directive 2026-12-09) the Control Plane transfers from
-	// its own bridge account to a provider's account right after the join
-	// registration finalizes. ADR-046 put fees on every extrinsic, and the
-	// dev genesis endows only the sudo/bridge account
-	// (blockchain/node/src/chain_spec.rs): without float, the Agent's own
-	// provider-signed writes (confirm_deployed_by_provider,
-	// abandon_unstarted_lease, set_encryption_key) are refused at validation
-	// (Payment / InsufficientDepositFunds) -- verify and pull modes and the
-	// E2E suites break on a fresh stack. 100 = 10% of MinProviderStake
-	// (1_000): it covers the persistent EncryptionKeyDeposit (10, held under
-	// its hold reason, ADR-046 §3) plus the up-front charges of many duty
-	// submissions whose fees ADR-046 §2 REFUNDS on success (refunds keep the
-	// float stable in normal operation), with headroom for failed attempts
-	// (which keep their fees) until the Agent's own below-threshold degraded
-	// report (agent-core's float threshold) takes over. The bridge account
-	// carries 1_000_000 at genesis, so the cost per join is negligible.
-	//
-	// This is FLOAT, not BOND: it prices block space and state (ADR-046),
-	// it is not the ADR-036 §1 collateral that gates Verified -> Active.
-	// Bonding is DECIDED (ADR-044 Amendment 1, #304): the Agent places its
-	// own bond with its own key (the implementation rides #306) -- this
-	// constant never touches that path, and a funded Agent is still not
-	// Active-bondable until it bonds (the gate refuses with a named typed
-	// error before this float is ever reached).
-	//
-	// The transfer is GATED to the two dev specs (JoinFloatPermitted,
-	// system_chain name check): ADR-044 Amendment 1 rule 5 places provider
-	// funding in deployments/scripts/fund-dev-providers.sh, "never in a
-	// Control Plane binary", so on any other chain the join skips it (the
-	// rule-5 tension + the owner's merge-time options are named in the PR
-	// body).
-	joinFloatAmount uint64 = 100
 )
 
 var (
@@ -121,19 +87,6 @@ type Repository interface {
 
 type ProviderRegistrar interface {
 	EnsureActive(context.Context, [ed25519.PublicKeySize]byte) ([]byte, []byte, uint64, error)
-	// FundAccount transfers amount (the runtime's u64 Balance unit) from
-	// the Control Plane's own bridge account to dest -- the same plain
-	// pallet_balances::transfer_allow_death blockchainbridge's FundAccount
-	// submits (deployments' validator bootstrap uses it too). CompleteJoin
-	// calls it right after a join registration finalizes, to give the new
-	// provider the ADR-046 §2 operational float (see joinFloatAmount) --
-	// but only where JoinFloatPermitted allows it (the dev-spec gate).
-	FundAccount(context.Context, [ed25519.PublicKeySize]byte, uint64) error
-	// JoinFloatPermitted is the ADR-044 Amendment 1 rule-5 gate: may the
-	// Control Plane transfer funds toward a provider on the chain it is
-	// connected to? blockchainbridge answers from the system_chain RPC
-	// (only the two dev specs); an error is fail-closed (never a "yes").
-	JoinFloatPermitted(context.Context) (bool, error)
 }
 
 type HeartbeatStore interface {
@@ -359,42 +312,14 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 		if err != nil {
 			return nil, repositoryError(err)
 		}
-		// ADR-046 §2 (issue #230, owner directive 2026-12-09): the
-		// operational float. Registration is finalized and the provider is
-		// ACTIVE; now the provider's account gets the minimal free balance
-		// its own provider-signed writes need (fees up front, duty refunds
-		// on success -- see joinFloatAmount). Deliberately AFTER
-		// ActivateProvider and best-effort: a transfer failure must not
-		// fail a join whose registration already finalized (the provider
-		// IS active off-chain; failing here would desync the Agent from
-		// the repository), so it is logged LOUDLY instead -- and the
-		// Agent's own below-threshold degraded report (agent-core float
-		// threshold, ADR-046 §2's "never failing silently") announces the
-		// consequence until an operator tops up (controlplane-admin
-		// fund-account). One shot per provider by construction: a retried
-		// join finds the provider ACTIVE and skips this whole branch, so
-		// the non-idempotent transfer is never sent twice.
-		//
-		// GATED to the dev specs (ADR-044 Amendment 1 rule 5, review B2):
-		// the Amendment places provider funding in
-		// deployments/scripts/fund-dev-providers.sh, "never in a Control
-		// Plane binary"; the owner's task-2 directive ordered this float
-		// into the join flow anyway. The gate is the reconciliation: the
-		// transfer only happens on the two dev chains (system_chain name
-		// check, fail-closed -- an unverifiable chain is never funded),
-		// and the rule-5 tension is named in the PR body for the owner's
-		// merge-time decision.
-		permitted, gateErr := s.registrar.JoinFloatPermitted(ctx)
-		if gateErr != nil {
-			slog.Warn("join float gate could not verify the chain spec; skipping the float transfer (fail-closed: the Control Plane never funds an unverified chain)",
-				"provider_id", completed.ProviderID, "error", gateErr)
-		} else if !permitted {
-			slog.Debug("join float skipped: the chain is not a dev spec (ADR-044 Amendment 1 rule 5 -- dev/E2E provider funding lives in deployments/scripts/fund-dev-providers.sh, never in the Control Plane binary on production chains)",
-				"provider_id", completed.ProviderID)
-		} else if err := s.registrar.FundAccount(ctx, publicKey, joinFloatAmount); err != nil {
-			slog.Error("provider join float transfer failed -- the provider is ACTIVE but unfunded; its provider-signed writes will be refused until an operator tops it up (controlplane-admin fund-account)",
-				"provider_id", completed.ProviderID, "amount", joinFloatAmount, "error", err)
-		}
+		// The join does NOT fund the provider's account: ADR-044
+		// Amendment 1 rule 5 (owner decision 2026-12-09, option 1) -- "No
+		// Control Plane code path ever transfers funds to a provider".
+		// The ADR-046 §2 operational float comes from the explicit dev
+		// funding script (deployments/scripts/fund-dev-providers.sh) in
+		// dev/E2E, and from the operator in production; the Agent's own
+		// below-threshold degraded report (agent-cli's float monitor)
+		// announces an unfunded account instead of failing silently.
 	}
 	response := &controlplanev1.CompleteJoinResponse{
 		ProviderId:               completed.ProviderID,

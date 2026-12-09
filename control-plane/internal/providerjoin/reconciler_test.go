@@ -106,19 +106,6 @@ func (r *fakeRegistrar) EnsureActive(_ context.Context, provider [ed25519.Public
 	return r.behavior(r.calls[key])
 }
 
-// FundAccount satisfies the extended ProviderRegistrar interface; the
-// Reconciler only ever calls EnsureActive (the join float is CompleteJoin's
-// one-shot responsibility), so this is never exercised here.
-func (r *fakeRegistrar) FundAccount(context.Context, [ed25519.PublicKeySize]byte, uint64) error {
-	return nil
-}
-
-// JoinFloatPermitted satisfies the extended ProviderRegistrar interface
-// (the rule-5 gate); the Reconciler never funds, so it is never consulted.
-func (r *fakeRegistrar) JoinFloatPermitted(context.Context) (bool, error) {
-	return false, nil
-}
-
 func testPublicKey(seed byte) []byte {
 	key := make([]byte, ed25519.PublicKeySize)
 	for i := range key {
@@ -475,18 +462,6 @@ func (r *stallingRegistrar) EnsureActive(ctx context.Context, _ [ed25519.PublicK
 	<-ctx.Done()
 	r.lastErr = ctx.Err()
 	return nil, nil, 0, ctx.Err()
-}
-
-// FundAccount/JoinFloatPermitted satisfy the ProviderRegistrar interface
-// (#298's join-float additions, review B1); the Reconciler only ever calls
-// EnsureActive, and this test's EnsureActive stalls until the context is
-// done anyway -- the stubs keep the merge ref compiling.
-func (r *stallingRegistrar) FundAccount(context.Context, [ed25519.PublicKeySize]byte, uint64) error {
-	return nil
-}
-
-func (r *stallingRegistrar) JoinFloatPermitted(context.Context) (bool, error) {
-	return false, nil
 }
 
 // TestReconcileOnceRecordsBondRequiredVisibly is the "subsequent attempts

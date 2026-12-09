@@ -129,13 +129,13 @@ pub const DEFAULT_VERIFICATION_TIMEOUT_SECS: u64 = 10;
 /// / `EncryptionKeyDeposit`, 10 each) -- the point at which the next
 /// deposit-paying action (an encryption-key rotation) or a duty's up-front
 /// charge would be refused, i.e. the earliest honest warning line. It sits
-/// far below the Control Plane's join float (providerjoin's
-/// `joinFloatAmount` = 100 = 10% of MinProviderStake), so a freshly joined,
-/// funded Agent never starts degraded, and far above the existential dust
-/// (1), so a reading near zero is still a healthy-vs-degraded distinction,
-/// not an underflow. Configurable per ADR-046 §2's "a configured threshold";
-/// like the lag bounds below it is an operational bound, not an encoding
-/// contract.
+/// far below the dev funding script's fee float
+/// (`deployments/scripts/fund-dev-providers.sh`'s `FEE_FLOAT` = 100 = 10% of
+/// MinProviderStake), so a freshly funded Agent never starts degraded, and
+/// far above the existential dust (1), so a reading near zero is still a
+/// healthy-vs-degraded distinction, not an underflow. Configurable per
+/// ADR-046 §2's "a configured threshold"; like the lag bounds below it is an
+/// operational bound, not an encoding contract.
 pub const DEFAULT_FLOAT_THRESHOLD: u64 = 20;
 
 /// Issue #228 Phase A chain access settings (design §3.5). Every field is
@@ -253,12 +253,15 @@ pub struct ChainSettings {
     /// pays its fee like any signed call). The runtime is feeless until
     /// #230 wires `pallet-transaction-payment` (ADR-046 §7), so today this
     /// is a forward-looking guard; default 100 = 10% of MinProviderStake,
-    /// the same fraction the Control Plane's join float already uses
-    /// (providerjoin's `joinFloatAmount`). Re-evaluate when #230 sets the
-    /// fee parameters. NOTE: PR #298 (in review) adds `float_threshold` --
-    /// the same ADR-046 §2 concept applied to duty submissions; the two
-    /// fields are deliberately separate until #298's shape settles, and the
-    /// reporting should be unified after it merges (named in the PR body).
+    /// the same fraction `deployments/scripts/fund-dev-providers.sh`'s
+    /// `FEE_FLOAT` uses (the join-time Control Plane float was removed by
+    /// the owner's 2026-12-09 B2 decision -- rule 5: the Control Plane
+    /// never funds a provider). Re-evaluate when #230 sets the fee
+    /// parameters. NOTE: PR #298 adds `float_threshold` (agent-cli's float
+    /// monitor) -- the same ADR-046 §2 concept applied to duty submissions;
+    /// the two fields stay deliberately separate (one is the bond
+    /// precondition's float, the other the degraded-report line) and
+    /// unifying the reporting after #298 merges is the named follow-up.
     #[serde(default = "default_bond_fee_float")]
     pub bond_fee_float: u64,
 }
@@ -268,8 +271,9 @@ fn default_encryption_key_path() -> PathBuf {
 }
 
 /// ADR-044 Amendment 1 rule 2's fee float default: 100 = 10% of
-/// MinProviderStake (1_000), the same fraction providerjoin's
-/// `joinFloatAmount` already uses. See `ChainSettings::bond_fee_float`.
+/// MinProviderStake (1_000), the same fraction
+/// `deployments/scripts/fund-dev-providers.sh`'s `FEE_FLOAT` uses. See
+/// `ChainSettings::bond_fee_float`.
 fn default_bond_fee_float() -> u64 {
     100
 }

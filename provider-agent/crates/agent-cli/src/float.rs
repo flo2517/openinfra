@@ -30,8 +30,8 @@
 //! first version of this monitor read a `Balances`-prefixed key: every read
 //! came back empty (ValueQuery -> 0), which would have held every Agent in
 //! a perpetual false DEGRADED state. The correct location was verified
-//! EMPIRICALLY against the live dev chain (review + owner probe, and the
-//! bond agent's decoder on PR #306's branch, which mirrors it):
+//! EMPIRICALLY against the live dev chain (review + owner probe, and #306's
+//! merged bond-agent decoder, which mirrors it):
 //! `System::Account[sudo]` is 56 bytes with `free` at offset 16 (= the
 //! 1,000,000 genesis balance), nonce at offset 0; `Balances::Account` is
 //! null. The value's SCALE layout is `frame_system::AccountInfo`: the
@@ -42,9 +42,10 @@
 //! the key with the same `map_storage_key` helper every other storage read
 //! uses. A layout-pinning unit test below holds the decoder to a real
 //! 56-byte AccountInfo fixture -- not just a mock -- so a runtime layout
-//! change fails a test, not a live Agent. When PR #306 (the Agent-side
-//! bond) merges, its `bond.rs` decoder is the same function and the two
-//! should unify (named coordination, not duplicated knowledge silently).
+//! change fails a test, not a live Agent. #306 (the Agent-side bond) has
+//! MERGED: its `bond.rs` decoder is the same function; unifying this copy
+//! with it is a named follow-up -- until then neither copy is silent
+//! duplicated knowledge (both are layout-pinned by their own tests).
 //!
 //! The state itself lives in [`agent_core::float::FloatState`] (the
 //! [`agent_core::disconnect::DisconnectState`] shape: in-process, atomic,
@@ -55,9 +56,15 @@
 //! and state (ADR-046). The ADR-036 §1 collateral gating Verified -> Active
 //! (`MinProviderStake`) is a different thing -- and it is DECIDED, not
 //! pending: ADR-044 Amendment 1 (#304, accepted + merged) has the Agent
-//! place its OWN bond with its own key (the implementation rides #306). A
+//! place its OWN bond with its own key (#306, merged, implements it). A
 //! funded Agent is still not Active-bondable until it bonds; this monitor
 //! says nothing about that and must not grow into it.
+//!
+//! Funding is never the Control Plane's job (ADR-044 Amendment 1 rule 5;
+//! the owner's 2026-12-09 B2 decision, option 1, removed the join-time
+//! transfer): the DEGRADED report points at the explicit dev funding script
+//! (`deployments/scripts/fund-dev-providers.sh`) in dev/E2E and at the
+//! operator in production.
 
 use agent_chain::verifier::{ChainError, ChainVerifier};
 use agent_core::float::{FloatState, FloatTransition};
@@ -102,7 +109,7 @@ const FREE_OFFSET: usize = 16;
 /// Balance is not compact in AccountData) sits at [`FREE_OFFSET`];
 /// `reserved`/`frozen`/`flags` follow and are not needed here. A value
 /// shorter than `FREE_OFFSET + 8` is a malformed read, refused loudly --
-/// never decoded as zero. (Mirrors PR #306's bond-agent decoder; a missing
+/// never decoded as zero. (Mirrors #306's merged bond-agent decoder; a missing
 /// storage entry is a zero balance -- the `ValueQuery` semantic -- handled
 /// by the caller, not here.)
 pub fn decode_free_balance(value: &[u8]) -> Result<u64, ChainError> {
@@ -163,8 +170,12 @@ pub fn spawn_monitor(
                                 "DEGRADED (ADR-046 §2): the Agent's operational float fell below \
                                  the configured threshold -- provider-signed writes (deploy \
                                  confirmations, lease abandonment, encryption-key publication) \
-                                 may be refused at validation for lack of up-front float until \
-                                 the account is topped up"
+                                 may be refused at validation for lack of up-front float. Top it \
+                                 up: in dev/E2E run \
+                                 deployments/scripts/fund-dev-providers.sh <account> (ADR-044 \
+                                 Amendment 1 rule 5's dev funding path -- the Control Plane never \
+                                 transfers funds to a provider); in production the operator \
+                                 funds the account"
                             ),
                             FloatTransition::Recovered => info!(
                                 free_balance = free,

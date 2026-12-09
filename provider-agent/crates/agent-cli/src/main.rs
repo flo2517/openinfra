@@ -328,8 +328,8 @@ async fn handle_start(dev: bool) -> Result<()> {
     // see agent-cli/src/float.rs and agent-core/src/float.rs for the placement
     // rationale (in-process state + logs -- not LocalState, not the frozen
     // heartbeat wire) and for the FLOAT-vs-BOND boundary (bonding is decided:
-    // ADR-044 Amendment 1 has the Agent place its OWN bond -- #306 implements
-    // it; this monitor watches the float, never the bond).
+    // ADR-044 Amendment 1 has the Agent place its OWN bond -- #306, merged,
+    // implements it; this monitor watches the float, never the bond).
     if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
         float::spawn_monitor(Arc::clone(verifier), account, config.chain.float_threshold);
     }

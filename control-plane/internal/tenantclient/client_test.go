@@ -76,6 +76,53 @@ func TestSigningPayloadMatchesTheCommittedCrossStackVector(t *testing.T) {
 	}
 }
 
+// --- the account derivation (tenantctl account --wallet) --------------------
+
+// The account IS the seed's public key (ADR-045 §1). Pinned for two fixed
+// seeds so a derivation drift fails here: `tenantctl account --wallet` feeds
+// deployments/scripts/fund-dev-providers.sh the tenant's account (the dev
+// funding path before `submit` -- the Control Plane never funds a tenant,
+// ADR-044 Amendment 1 rule 5).
+func TestAccountFromSeedPinsTheDerivation(t *testing.T) {
+	cases := []struct {
+		name string
+		seed []byte
+		want string
+	}{
+		{
+			"seed 0x01..0x20 (the committed vector's seed)",
+			[]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32},
+			"79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664",
+		},
+		{
+			"the all-zero seed",
+			make([]byte, 32),
+			"3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			account, err := AccountFromSeed(c.seed)
+			if err != nil {
+				t.Fatalf("AccountFromSeed: %v", err)
+			}
+			if got := hex.EncodeToString(account[:]); got != c.want {
+				t.Fatalf("AccountFromSeed = %s, want %s", got, c.want)
+			}
+		})
+	}
+}
+
+// A seed that is not 32 bytes is refused by name (the same ErrBadSeed
+// NewClient has always returned -- the derivation now lives in one place).
+func TestAccountFromSeedRefusesAWrongLength(t *testing.T) {
+	for _, seed := range [][]byte{nil, {1}, make([]byte, 31), make([]byte, 33)} {
+		if _, err := AccountFromSeed(seed); !errors.Is(err, ErrBadSeed) {
+			t.Fatalf("AccountFromSeed(len=%d) error = %v, want ErrBadSeed", len(seed), err)
+		}
+	}
+}
+
 // --- the call encoding ----------------------------------------------------
 
 func TestEncodeScheduleWorkloadCallGoldenBytes(t *testing.T) {

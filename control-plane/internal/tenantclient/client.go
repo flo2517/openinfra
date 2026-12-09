@@ -135,17 +135,36 @@ type Client struct {
 // Ed25519 seed. The account IS the seed's public key (the runtime's
 // AccountId32 over MultiSignature::Ed25519 -- ADR-045 §1).
 func NewClient(endpoint string, seed []byte, httpClient *http.Client) (*Client, error) {
-	if len(seed) != ed25519.SeedSize {
-		return nil, ErrBadSeed
+	account, err := AccountFromSeed(seed)
+	if err != nil {
+		return nil, err
 	}
 	rpc, err := blockchainbridge.NewRPCClient(endpoint, httpClient)
 	if err != nil {
 		return nil, fmt.Errorf("chain RPC client: %w", err)
 	}
 	privateKey := ed25519.NewKeyFromSeed(seed)
+	return &Client{rpc: rpc, privateKey: privateKey, account: account}, nil
+}
+
+// AccountFromSeed derives the tenant's on-chain account from the 32-byte
+// Ed25519 seed: the account IS the seed's public key (the runtime's
+// AccountId32 over MultiSignature::Ed25519 -- ADR-045 §1). Standalone (the
+// derivation NewClient rides) so tooling can derive the account WITHOUT a
+// chain endpoint: `tenantctl account --wallet <seed>` feeds
+// deployments/scripts/fund-dev-providers.sh (ADR-044 Amendment 1 rule 5's
+// dev funding path), which funds the tenant's ADR-046 §2 operational float
+// (fees + schedule_workload's deposit) before `submit` -- a tenant has no
+// join flow, and the Control Plane never funds it (rule 5; owner decision
+// 2026-12-09, option 1).
+func AccountFromSeed(seed []byte) ([32]byte, error) {
+	if len(seed) != ed25519.SeedSize {
+		return [32]byte{}, ErrBadSeed
+	}
+	privateKey := ed25519.NewKeyFromSeed(seed)
 	var account [32]byte
 	copy(account[:], privateKey.Public().(ed25519.PublicKey))
-	return &Client{rpc: rpc, privateKey: privateKey, account: account}, nil
+	return account, nil
 }
 
 // Account is the tenant's on-chain account (the seed's public key).
