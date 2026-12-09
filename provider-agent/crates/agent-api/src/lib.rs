@@ -26,6 +26,8 @@ pub mod openinfra {
     }
 }
 
+pub mod specdelivery;
+
 pub use openinfra::agent::v1 as proto;
 
 use crate::openinfra::shared::v1::MeteringSummary;

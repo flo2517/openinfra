@@ -15,10 +15,14 @@
 //   - AEAD: 0x0003 — ChaCha20-Poly1305 (RFC 9180)
 //
 // The HPKE info parameter binds the envelope to its context (RFC 9180 §4 key
-// schedule): per ADR-045 §3 the caller (issue #229) composes
+// schedule): per ADR-045 §3 the composition is
 // "openinfra-spec-envelope-v2\0" || genesis_hash || lease_id, so an envelope
-// encrypted for one lease cannot be replayed into another lease or chain. This
-// package does not compose the info; it binds whatever it is given.
+// encrypted for one lease cannot be replayed into another lease or chain.
+// Seal/Open themselves bind whatever info they are given; the repository's
+// single pinned composition of that info is EnvelopeInfo (crosslang_test.go)
+// -- the tenant client (issue #229 slice 2) and the Agent's Rust mirror
+// (provider-agent's agent-chain hybridkem module) both use it, and the
+// committed cross-language vectors pin the two together.
 //
 // # Library choice (required by ADR-050 §2)
 //

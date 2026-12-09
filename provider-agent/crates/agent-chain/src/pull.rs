@@ -43,16 +43,19 @@
 //! golden vectors (cross-language, slice 1) + the runtime-version exact-match
 //! gate + the atomic-dispatch equivalence above.
 //!
-//! **The spec source stays untrusted, and undeliverable.** A discovered
-//! lease commits only to `resource_hash` (definition + image). The spec
-//! body's delivery channel -- tenant, Portal, CAS, the push -- is #229's
-//! decision (ADR-044 §4: "Phase B for workloads that need secrets starts
-//! when #229 lands"). Until it lands, the deploy trigger remains the
-//! verified push path (checks 0-4, merged in slice 2): the watcher tracks
-//! discovered leases as awaiting-spec, and the push path's deploy consumes
-//! them (the dedupe above makes push+pull converge on one deployment). When
-//! #229 lands, a fetched spec feeds the SAME verified checks -- the seam is
-//! the discovered-lease record this module already produces.
+//! **The spec source stays untrusted -- and now it arrives.** A discovered
+//! lease commits only to `resource_hash` (the spec's v2 commitment). The
+//! delivery channel is ADR-045 §4's (issue #229 slice 2): the lease's
+//! on-chain `delivery` locators (plus operator-configured mailboxes) are
+//! polled by [`crate::delivery::SpecDelivery`], the HPKE envelope is opened
+//! under the lease- and chain-bound `info`, and the spec is verified against
+//! the finalized commitment before ANY deploy decision -- a mismatched spec
+//! is a named refusal, and an undelivered one still fails closed through
+//! this module's abandonment path below. The verified push path remains the
+//! deploy trigger for the custodial (off-chain-path) leases; for the
+//! on-chain-scheduled leases the delivery component's
+//! [`crate::delivery::VerifiedSpecHandler`] hook is the trigger, and the
+//! dedupe above makes push+pull converge on one deployment either way.
 //!
 //! **J3's activation question (docs/228-phase-a-design.md §8), stated
 //! honestly.** The push path's check 1 requires `Active` (J3's strictness).
@@ -62,10 +65,13 @@
 //! does NOT require `Active` for its own actions: abandonment works on a
 //! `Created` lease (the runtime's `abandon_unstarted_lease` checks no lease
 //! state), and an awaiting-spec `Created` lease is tracked, not refused.
-//! The pull path's future DEPLOY trigger (when #229's spec lands) must
-//! settle J3 -- activation at creation, or a provider/consumer-signed
-//! transition -- before it ships; this module names that boundary rather
-//! than papering over it.
+//! The pull path's DEPLOY trigger settles J3 for the on-chain path in
+//! [`crate::delivery`]'s module doc: the chain's own finalized
+//! `schedule_workload` decision -- atomic capacity reservation + lease
+//! creation, read at the verified finalized head -- IS the authorization a
+//! `Created`-state on-chain lease carries; requiring a CP-signed activation
+//! would re-introduce the authority this path exists to remove. The runtime
+//! agrees (OQ6's confirmation gate: `Created` is confirmable).
 //!
 //! **Gates.** Slice 1's readiness gate (spec-version exact match + lag +
 //! wall-clock staleness) is applied to the pull path: a cycle runs only on
@@ -91,6 +97,7 @@ use tracing::{info, warn};
 
 use crate::abandon::AbandonSubmitter;
 use crate::codec::{self, LeaseState, SchedulingRecord};
+use crate::delivery::{DeliveryOutcome, SpecDelivery};
 use crate::verifier::{ChainError, ChainVerifier};
 
 /// The watch cadence: the testnet's block time (3 s, worker.go:197). Polling
@@ -140,6 +147,14 @@ pub struct ScanOutcome {
     pub newly_awaiting_spec: usize,
     /// Abandonments enqueued this cycle.
     pub abandon_enqueued: usize,
+    /// Specs delivered AND verified this cycle (ADR-045 §3/§4: the envelope
+    /// opened under the bound `info` and the v2 commitment matched; the
+    /// deploy hook ran).
+    pub specs_delivered: usize,
+    /// Deliveries refused by name this cycle (hash mismatch, terminal
+    /// lease, hook refusal): the lease stays tracked until the timeout
+    /// abandons it.
+    pub delivery_refused: usize,
     /// The enumeration hit the page bound on at least one map (incomplete
     /// discovery -- logged loudly, never silent).
     pub truncated: bool,
@@ -177,6 +192,13 @@ struct WatcherState {
     non_abandonable: HashSet<u64>,
     /// Off-chain leases logged once as past-end/terminal (no future).
     offchain_expired: HashSet<u64>,
+    /// On-chain leases logged once as delivery-refused (named refusal:
+    /// hash mismatch, terminal lease, hook refusal).
+    delivery_refused: HashSet<u64>,
+    /// On-chain leases logged once as delivery-attempt-failed (a chain read
+    /// or decode error inside the delivery component: transient-looking,
+    /// retried every cycle, logged once per lease per process lifetime).
+    delivery_failed: HashSet<u64>,
     /// Successful abandon enqueues per lease (capped at
     /// [`ABANDON_ENQUEUE_LIMIT`]).
     abandon_enqueues: HashMap<u64, u32>,
@@ -201,11 +223,19 @@ enum LocalRecordState {
 /// path uses, the Agent's 32-byte chain account, its durable
 /// [`LocalState`], and the [`AbandonSubmitter`] the fail-closed path drives.
 /// [`PullWatcher::spawn`] runs the watch loop for the process's lifetime.
+///
+/// `spawn_with_delivery` adds ADR-045 §4's delivery component (issue #229
+/// slice 2): awaiting-spec on-chain-scheduled leases are polled for their
+/// envelope, and a verified spec drives the [`SpecDelivery`]'s deploy hook
+/// instead of waiting for the push path. Without it (the plain `spawn`),
+/// the watcher behaves exactly as Phase B merged: track + fail-closed
+/// abandon, the push path the only deploy trigger.
 pub struct PullWatcher {
     verifier: Arc<dyn ChainVerifier>,
     account: [u8; 32],
     local_state: Arc<LocalState>,
     abandon: Arc<AbandonSubmitter>,
+    delivery: Option<Arc<SpecDelivery>>,
     state: Mutex<WatcherState>,
 }
 
@@ -219,11 +249,25 @@ impl PullWatcher {
         local_state: Arc<LocalState>,
         abandon: Arc<AbandonSubmitter>,
     ) -> tokio::task::JoinHandle<()> {
+        Self::spawn_with_delivery(verifier, account, local_state, abandon, None)
+    }
+
+    /// [`spawn`](Self::spawn) with ADR-045 §4's delivery component (issue
+    /// #229 slice 2): awaiting-spec on-chain leases are polled for their
+    /// spec envelope; a verified spec deploys through the component's hook.
+    pub fn spawn_with_delivery(
+        verifier: Arc<dyn ChainVerifier>,
+        account: [u8; 32],
+        local_state: Arc<LocalState>,
+        abandon: Arc<AbandonSubmitter>,
+        delivery: Option<Arc<SpecDelivery>>,
+    ) -> tokio::task::JoinHandle<()> {
         let watcher = Self {
             verifier,
             account,
             local_state,
             abandon,
+            delivery,
             state: Mutex::new(WatcherState::default()),
         };
         tokio::spawn(async move { watcher.run().await })
@@ -253,6 +297,8 @@ impl PullWatcher {
                         deduped = outcome.deduped,
                         newly_awaiting_spec = outcome.newly_awaiting_spec,
                         abandon_enqueued = outcome.abandon_enqueued,
+                        specs_delivered = outcome.specs_delivered,
+                        delivery_refused = outcome.delivery_refused,
                         truncated = outcome.truncated,
                         "pull watcher: scan cycle complete"
                     );
@@ -504,9 +550,60 @@ impl PullWatcher {
         // -- Awaiting spec vs fail-closed abandon (ADR-044 §4).
         let abandon_at = u64::from(record.scheduled_at) + u64::from(DEPLOYMENT_TIMEOUT_BLOCKS);
         if head_number >= abandon_at {
+            // The timeout check stays FIRST on purpose: a lease past its
+            // DeploymentTimeout is abandoned, never deployed -- delivering
+            // after the timeout fired would run a workload whose capacity
+            // the chain already released (and the runtime would refuse the
+            // confirmation of an abandoned lease: its ScheduledLeases
+            // record is gone).
             self.maybe_enqueue_abandon(lease_id, outcome);
             return Ok(());
         }
+
+        // -- ADR-045 §4's delivery (issue #229 slice 2): before settling
+        // into "awaiting spec", poll the lease's on-chain delivery
+        // locators (+ the operator-configured mailboxes) for the tenant's
+        // envelope. Open + commitment-verified specs deploy through the
+        // component's hook; a named refusal keeps the lease tracked (the
+        // timeout remains the fail-closed path's owner); "nothing yet"
+        // falls through to the awaiting-spec tracking below.
+        if let Some(delivery) = self.delivery.as_ref() {
+            match delivery.try_deliver(lease_id).await {
+                Ok(DeliveryOutcome::Handled) => {
+                    outcome.specs_delivered += 1;
+                    return Ok(());
+                }
+                Ok(DeliveryOutcome::Refused(reason)) => {
+                    outcome.delivery_refused += 1;
+                    if self.mark_once(&WatcherSetsRef::DeliveryRefused, lease_id) {
+                        warn!(
+                            lease_id,
+                            %reason,
+                            "pull watcher: spec delivery refused -- the lease stays tracked; \
+                             the DeploymentTimeout abandons it if no valid spec ever arrives"
+                        );
+                    }
+                }
+                Ok(DeliveryOutcome::Nothing) => {}
+                Err(error) => {
+                    // A chain read/decode failure inside the delivery
+                    // component: retried every cycle (the next cycle's
+                    // read is a fresh finalized view), logged once per
+                    // lease per process lifetime -- never silent, never
+                    // fatal to the cycle (the abandonment path below is
+                    // unaffected).
+                    if self.mark_once(&WatcherSetsRef::DeliveryFailed, lease_id) {
+                        warn!(
+                            lease_id,
+                            %error,
+                            "pull watcher: spec delivery attempt failed; retrying on the \
+                             next cycle"
+                        );
+                    }
+                }
+            }
+        }
+
         // "Newly" means newly: the counter increments only on the cycle
         // that FIRST observes the lease (mark_once's insert), so a re-scan
         // of the same awaiting lease does not inflate it.
@@ -515,9 +612,11 @@ impl PullWatcher {
                 lease_id,
                 scheduled_at = record.scheduled_at,
                 abandon_at,
+                delivery = self.delivery.is_some(),
                 "pull watcher: discovered finalized on-chain-scheduled lease naming this Agent \
-                 -- awaiting spec (the spec-delivery channel is #229-gated, ADR-044 §4; the \
-                 verified push path remains the deploy trigger until it lands)"
+                 -- awaiting spec (ADR-045 §4: polled from the lease's delivery locators and \
+                 the operator-configured mailboxes when a delivery component is configured; \
+                 the verified push path remains the deploy trigger for off-chain-path leases)"
             );
             outcome.newly_awaiting_spec += 1;
         }
@@ -655,6 +754,8 @@ impl PullWatcher {
             WatcherSetsRef::ConfirmedNoRecord => state.confirmed_no_record.insert(lease_id),
             WatcherSetsRef::NonAbandonable => state.non_abandonable.insert(lease_id),
             WatcherSetsRef::OffchainExpired => state.offchain_expired.insert(lease_id),
+            WatcherSetsRef::DeliveryRefused => state.delivery_refused.insert(lease_id),
+            WatcherSetsRef::DeliveryFailed => state.delivery_failed.insert(lease_id),
         }
     }
 }
@@ -667,6 +768,8 @@ enum WatcherSetsRef {
     ConfirmedNoRecord,
     NonAbandonable,
     OffchainExpired,
+    DeliveryRefused,
+    DeliveryFailed,
 }
 
 /// Enumerates every key under a map prefix, bounded by
@@ -752,6 +855,7 @@ mod tests {
             account,
             local_state: Arc::clone(&local_state),
             abandon: Arc::clone(&abandon),
+            delivery: None,
             state: Mutex::new(WatcherState::default()),
         };
         Fixture {
@@ -1176,5 +1280,528 @@ mod tests {
             .expect("paged");
         assert!(resumed.iter().all(|key| key.as_slice() > all[3].as_slice()));
         assert_eq!(resumed.len(), all.len() - 4);
+    }
+
+    // --- ADR-045 §4 delivery (issue #229 slice 2) --------------------------
+    //
+    // The delivery component over a REAL loopback mailbox (a minimal HTTP/1.1
+    // responder), REAL TestChain storage (the codec's own keys/decoders), and
+    // REAL HPKE envelopes (the committed vectors' construction): the whole
+    // poll → open → verify → hook path, with the deploy hook recorded.
+
+    /// The mailbox's answer mode for a test.
+    #[derive(Clone)]
+    enum MailboxMode {
+        Envelope(Vec<u8>),
+        NotFound,
+        Gone,
+    }
+
+    /// Records every VerifiedSpec the hook receives (and optionally fails,
+    /// via the flag a test flips after the fixture is built).
+    struct RecordingHandler {
+        specs: Mutex<Vec<crate::delivery::VerifiedSpec>>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::delivery::VerifiedSpecHandler for RecordingHandler {
+        async fn on_verified_spec(
+            &self,
+            verified: crate::delivery::VerifiedSpec,
+        ) -> Result<(), String> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("hook refusal (test)".to_string());
+            }
+            self.specs.lock().unwrap().push(verified);
+            Ok(())
+        }
+    }
+
+    struct DeliveryFixture {
+        chain: Arc<TestChain>,
+        watcher: PullWatcher,
+        handler: Arc<RecordingHandler>,
+        /// The Agent's X-Wing seed (the "tenant" seals to its public half).
+        seed: [u8; 32],
+        _mailbox: tokio::task::JoinHandle<()>,
+        _dirs: (tempfile::TempDir, tempfile::TempDir),
+    }
+
+    /// Builds a watcher WITH a delivery component over a loopback mailbox
+    /// answering per `mode`, a scheduled on-chain lease (id 7) naming the
+    /// Agent, the lease's on-chain delivery locator pointing at the mailbox,
+    /// and the chain clock set. Returns the fixture (the mailbox task runs
+    /// until the channel drops; the returned mode setter steers it).
+    async fn delivery_fixture(
+        seed_byte: u8,
+        modes: Vec<MailboxMode>,
+    ) -> (
+        DeliveryFixture,
+        Vec<tokio::sync::watch::Sender<MailboxMode>>,
+    ) {
+        let (identity, account, identity_dir) = test_identity(seed_byte);
+        let chain = Arc::new(TestChain::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_state = Arc::new(LocalState::open(dir.path()).expect("open state"));
+        let abandon = Arc::new(AbandonSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            crate::submit::SubmitTiming {
+                finality_wait: Duration::from_millis(120),
+                poll_interval: Duration::from_millis(10),
+                max_attempts: 2,
+                retry_backoff: Duration::from_millis(5),
+            },
+        ));
+
+        // The Agent's X-Wing key pair (fixed seed: deterministic envelopes;
+        // the tests seal to its public half via seal_for_fixture).
+        let seed = [seed_byte; 32];
+        let private = crate::hybridkem::PrivateKey::from_seed(&seed).expect("test seed parses");
+
+        // One loopback mailbox per mode: a minimal HTTP/1.1 responder (the
+        // request line's path decides nothing -- the mode does). Each mailbox
+        // has its own mode channel, so a test can steer them independently
+        // (the owner review's DoS tests: one mailbox mismatches or 410s while
+        // another holds the correct envelope).
+        assert!(
+            !modes.is_empty() && modes.len() <= 2,
+            "the on-chain DeliveryLocators bound is 2 (the codec refuses more)"
+        );
+        let mut mode_senders = Vec::with_capacity(modes.len());
+        let mut mailbox_urls = Vec::with_capacity(modes.len());
+        let mut mailbox_handles = Vec::with_capacity(modes.len());
+        for mode in modes {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mailbox");
+            let addr = listener.local_addr().expect("mailbox addr");
+            mailbox_urls.push(format!("http://{addr}"));
+            let (mode_tx, mode_rx) = tokio::sync::watch::channel(mode);
+            mode_senders.push(mode_tx);
+            let handle = tokio::spawn(async move {
+                let mut mode_rx = mode_rx;
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let mode = mode_rx.borrow_and_update().clone();
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                        let mut buf = vec![0u8; 4096];
+                        let read = socket.read(&mut buf).await.unwrap_or(0);
+                        let request = String::from_utf8_lossy(&buf[..read]).to_string();
+                        let (status, body): (&str, Vec<u8>) = match mode {
+                            MailboxMode::Envelope(envelope) => ("200 OK", envelope),
+                            MailboxMode::NotFound => ("404 Not Found", Vec::new()),
+                            MailboxMode::Gone => ("410 Gone", Vec::new()),
+                        };
+                        let mut response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        response.extend_from_slice(&body);
+                        let _ = socket.write_all(&response).await;
+                        let _ = socket.shutdown().await;
+                        tracing::debug!(%request, "loopback mailbox answered");
+                    });
+                }
+            });
+            mailbox_handles.push(handle);
+        }
+        let mailbox = tokio::spawn(async move {
+            for handle in mailbox_handles {
+                let _ = handle.await;
+            }
+        });
+
+        // The lease + its scheduled record + the chain clock + the on-chain
+        // delivery locator pointing at the mailbox.
+        let lease_id = 7u64;
+        let spec = {
+            // The pinned serialization's payload is opaque to the delivery
+            // component (the hook decodes it): any bytes whose v2 hash the
+            // lease commits to will do -- the commitment check is the point.
+            let mut spec = vec![0xa5u8; 32];
+            spec.extend_from_slice(b"payload-bytes-for-the-delivery-test");
+            spec
+        };
+        let mut lease = active_lease(account);
+        lease.resource_hash = codec::spec_hash_v2(&spec);
+        chain.with_lease(lease_id, &lease);
+        chain.with_scheduled(lease_id, &scheduled_record(account, 90));
+        chain.storage.lock().unwrap().insert(
+            codec::timestamp_now_storage_key(),
+            1_700_000_000_000u64.to_le_bytes().to_vec(),
+        );
+        // Every mailbox is an on-chain delivery locator (the tenant named
+        // them in schedule_workload; the codec's bound is 2).
+        let mut locator_value = codec::compact_encode(mailbox_urls.len() as u64);
+        for url in &mailbox_urls {
+            let mut locator = [0u8; 128];
+            locator[..url.len()].copy_from_slice(url.as_bytes());
+            locator_value.extend_from_slice(&locator);
+        }
+        chain.storage.lock().unwrap().insert(
+            codec::delivery_locators_storage_key(lease_id),
+            locator_value,
+        );
+
+        // The delivery component + the watcher wired to it.
+        let handler = Arc::new(RecordingHandler {
+            specs: Mutex::new(Vec::new()),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let delivery = Arc::new(
+            crate::delivery::SpecDelivery::new(
+                Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+                private.clone(),
+                Vec::new(),
+                Arc::clone(&handler) as Arc<dyn crate::delivery::VerifiedSpecHandler>,
+            )
+            .expect("delivery builds"),
+        );
+        let watcher = PullWatcher {
+            verifier: Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            account,
+            local_state: Arc::clone(&local_state),
+            abandon: Arc::clone(&abandon),
+            delivery: Some(delivery),
+            state: Mutex::new(WatcherState::default()),
+        };
+        (
+            DeliveryFixture {
+                chain,
+                watcher,
+                handler,
+                seed,
+                _mailbox: mailbox,
+                _dirs: (dir, identity_dir),
+            },
+            mode_senders,
+        )
+    }
+
+    /// Seals `spec` to the fixture's Agent key under the chain's genesis
+    /// (TestChain binds [0xaa; 32]) and the lease id -- the tenant's side of
+    /// the flow, with the committed construction.
+    #[allow(dead_code)]
+    fn seal_for_fixture(fx: &DeliveryFixture, lease_id: u64, spec: &[u8]) -> Vec<u8> {
+        let private = crate::hybridkem::PrivateKey::from_seed(&fx.seed).expect("test seed parses");
+        let info = crate::hybridkem::envelope_info(&[0xaa; 32], lease_id);
+        crate::hybridkem::seal(&private.public_key(), &info, spec).expect("seal with the test key")
+    }
+
+    fn delivery_spec_bytes() -> Vec<u8> {
+        let mut spec = vec![0xa5u8; 32];
+        spec.extend_from_slice(b"payload-bytes-for-the-delivery-test");
+        spec
+    }
+
+    #[tokio::test]
+    async fn a_delivered_and_verified_spec_deploys_through_the_hook() {
+        let spec = delivery_spec_bytes();
+        let envelope = {
+            // Seal BEFORE the fixture exists: the fixture's seed is 0x11.
+            let private = crate::hybridkem::PrivateKey::from_seed(&[0x11; 32]).expect("test seed");
+            let info = crate::hybridkem::envelope_info(&[0xaa; 32], 7);
+            crate::hybridkem::seal(&private.public_key(), &info, &spec).expect("seal")
+        };
+        let (fx, _senders) = delivery_fixture(0x11, vec![MailboxMode::Envelope(envelope)]).await;
+
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.scheduled_seen, 1);
+        assert_eq!(
+            outcome.specs_delivered, 1,
+            "the verified spec reached the hook"
+        );
+        assert_eq!(outcome.delivery_refused, 0);
+        assert_eq!(
+            outcome.abandon_enqueued, 0,
+            "a delivered lease is never abandoned"
+        );
+
+        let specs = fx.handler.specs.lock().unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].lease_id, 7);
+        assert_eq!(
+            specs[0].spec_bytes, spec,
+            "the hook receives the exact committed bytes"
+        );
+        assert_eq!(specs[0].chain_now_ms, 1_700_000_000_000);
+        assert_eq!(
+            specs[0].head_number,
+            fx.chain
+                .finalized_number
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert_eq!(specs[0].scheduled.cpu, 1000);
+    }
+
+    #[tokio::test]
+    async fn a_mismatched_spec_is_refused_by_name_and_never_deployed() {
+        // The AC's "mismatched spec refused": the envelope opens (right key,
+        // right info) but its bytes' v2 hash does NOT match the finalized
+        // lease's resource_hash -- the delivery component refuses it by name
+        // and the hook never runs. The lease stays tracked; the timeout
+        // remains the fail-closed path's owner.
+        let wrong_spec = b"a spec that does not match the commitment".to_vec();
+        let private = crate::hybridkem::PrivateKey::from_seed(&[0x22; 32]).expect("test seed");
+        let info = crate::hybridkem::envelope_info(&[0xaa; 32], 7);
+        let envelope =
+            crate::hybridkem::seal(&private.public_key(), &info, &wrong_spec).expect("seal");
+        let (fx, _senders) = delivery_fixture(0x22, vec![MailboxMode::Envelope(envelope)]).await;
+
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(
+            outcome.specs_delivered, 0,
+            "a mismatched spec never deploys"
+        );
+        assert_eq!(
+            outcome.delivery_refused, 1,
+            "the refusal is named + counted"
+        );
+        assert_eq!(outcome.newly_awaiting_spec, 1, "the lease stays tracked");
+        assert!(
+            fx.handler.specs.lock().unwrap().is_empty(),
+            "the hook never ran"
+        );
+
+        // And the fail-closed path still owns the timeout: past
+        // DeploymentTimeout with no valid spec, the lease is abandoned.
+        fx.chain.finalized_number.store(
+            90 + u64::from(DEPLOYMENT_TIMEOUT_BLOCKS),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.abandon_enqueued, 1, "the timeout still abandons");
+    }
+
+    #[tokio::test]
+    async fn a_withheld_spec_is_awaited_and_the_timeout_still_abandons() {
+        // The AC's "withheld spec releases capacity": the mailbox 404s, the
+        // watcher keeps awaiting, and past the DeploymentTimeout the
+        // fail-closed abandonment fires exactly as Phase B merged.
+        let (fx, _senders) = delivery_fixture(0x33, vec![MailboxMode::NotFound]).await;
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.specs_delivered, 0);
+        assert_eq!(outcome.newly_awaiting_spec, 1, "still awaiting");
+        assert_eq!(outcome.abandon_enqueued, 0, "too early to abandon");
+
+        fx.chain.finalized_number.store(
+            90 + u64::from(DEPLOYMENT_TIMEOUT_BLOCKS),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(
+            outcome.abandon_enqueued, 1,
+            "the withheld spec fails closed"
+        );
+        assert!(fx.handler.specs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_envelope_for_another_lease_or_chain_is_refused_not_deployed() {
+        // The replay protection, end to end through the watcher: an envelope
+        // sealed for ANOTHER lease (different info) does not open under this
+        // lease's info -- the delivery component logs the open failure, tries
+        // the next locator (none), and nothing deploys.
+        let spec = delivery_spec_bytes();
+        let private = crate::hybridkem::PrivateKey::from_seed(&[0x44; 32]).expect("test seed");
+        let wrong_info = crate::hybridkem::envelope_info(&[0xaa; 32], 8); // lease 8, not 7
+        let envelope =
+            crate::hybridkem::seal(&private.public_key(), &wrong_info, &spec).expect("seal");
+        let (fx, _senders) = delivery_fixture(0x44, vec![MailboxMode::Envelope(envelope)]).await;
+
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.specs_delivered, 0);
+        assert!(fx.handler.specs.lock().unwrap().is_empty());
+        // The lease is still tracked as awaiting (the open failure is not a
+        // named refusal class -- it is "nothing usable at any locator").
+        assert_eq!(outcome.newly_awaiting_spec, 1);
+    }
+
+    #[tokio::test]
+    async fn a_hook_refusal_is_reported_and_the_lease_stays_tracked() {
+        // The deploy-side refusal class (executor error, over-commitment,
+        // check 4 …): the delivery component reports it as a named refusal,
+        // the hook's own record stays empty, and the lease stays tracked --
+        // the timeout remains the fail-closed path's owner.
+        let spec = delivery_spec_bytes();
+        let private = crate::hybridkem::PrivateKey::from_seed(&[0x55; 32]).expect("test seed");
+        let info = crate::hybridkem::envelope_info(&[0xaa; 32], 7);
+        let envelope = crate::hybridkem::seal(&private.public_key(), &info, &spec).expect("seal");
+        let (fx, _senders) = delivery_fixture(0x55, vec![MailboxMode::Envelope(envelope)]).await;
+        fx.handler
+            .fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(
+            outcome.specs_delivered, 0,
+            "a refused hook is not a delivery"
+        );
+        assert_eq!(outcome.delivery_refused, 1);
+        assert!(fx.handler.specs.lock().unwrap().is_empty());
+
+        // The hook recovering makes the next cycle deliver (the refusal is
+        // per-attempt, not a latched state).
+        fx.handler
+            .fail
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        fx.chain
+            .finalized_number
+            .store(101, std::sync::atomic::Ordering::SeqCst);
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.specs_delivered, 1, "the next cycle delivers");
+        assert_eq!(fx.handler.specs.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_gone_mailbox_is_a_per_mailbox_nothing_not_a_lease_wide_stop() {
+        // ADR-045 §4/§6: the mailbox deletes the envelope when the lease is
+        // confirmed or terminal; its 410 answer is a PER-MAILBOX "nothing
+        // here" (the owner review's second veto): with no other candidate,
+        // the attempt is `Nothing` (the withholding state the timeout owns)
+        // and nothing deploys. The lease-LEVEL decision (confirmed/terminal)
+        // belongs to the chain, read by the watcher's state guard -- not to
+        // any mailbox's answer.
+        let (fx, senders) = delivery_fixture(0x66, vec![MailboxMode::NotFound]).await;
+        senders[0]
+            .send(MailboxMode::Gone)
+            .expect("mailbox mode channel live");
+
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.specs_delivered, 0);
+        assert!(fx.handler.specs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_attacker_sealed_envelope_at_one_locator_does_not_veto_the_next() {
+        // The owner review's blocking DoS, test (a): HPKE base mode is
+        // unauthenticated -- anyone can seal ANY spec_bytes to the
+        // provider's on-chain key under the public info, and the mailbox
+        // accepts first-write-wins from anyone. Locator 1 holds an
+        // attacker-sealed envelope (valid HPKE under the correct key + info,
+        // WRONG spec bytes -> the commitment check mismatches); locator 2
+        // holds the tenant's correct envelope. The mismatch must NOT veto
+        // locator 2: the spec is DELIVERED (the loop moves to the next
+        // candidate, the correct envelope opens + matches, the hook runs).
+        let spec = delivery_spec_bytes();
+        let attacker_spec = b"an attacker-chosen spec, sealed under the public info".to_vec();
+        let (fx, senders) =
+            delivery_fixture(0x77, vec![MailboxMode::NotFound, MailboxMode::NotFound]).await;
+        // Locator 1 (senders[0]): the attacker's envelope -- sealed by the
+        // ATTACKER (anyone with the public key + info), valid HPKE, wrong
+        // spec. Locator 2 (senders[1]): the tenant's correct envelope.
+        let attacker_private =
+            crate::hybridkem::PrivateKey::from_seed(&[0x77; 32]).expect("test seed parses");
+        let info = crate::hybridkem::envelope_info(&[0xaa; 32], 7);
+        let attacker_envelope =
+            crate::hybridkem::seal(&attacker_private.public_key(), &info, &attacker_spec)
+                .expect("attacker seal");
+        let correct_envelope = seal_for_fixture(&fx, 7, &spec);
+        senders[0]
+            .send(MailboxMode::Envelope(attacker_envelope))
+            .expect("mailbox 1 mode channel live");
+        senders[1]
+            .send(MailboxMode::Envelope(correct_envelope))
+            .expect("mailbox 2 mode channel live");
+
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(
+            outcome.specs_delivered, 1,
+            "the correct envelope at locator 2 must still be read despite locator 1's \
+             attacker-sealed mismatch (the no-veto loop)"
+        );
+        assert_eq!(
+            outcome.delivery_refused, 0,
+            "a mismatch at one candidate is not a refusal"
+        );
+        let specs = fx.handler.specs.lock().unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(
+            specs[0].spec_bytes, spec,
+            "the hook must receive the CORRECT spec (locator 2's), never the attacker's"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gone_mailbox_does_not_veto_another_that_holds_the_envelope() {
+        // The owner review's blocking DoS, test (b): one mailbox answers 410
+        // (hostile or buggy), another holds the correct envelope -- the spec
+        // is DELIVERED (the 410 is a per-mailbox "nothing here", never a
+        // lease-wide stop).
+        let spec = delivery_spec_bytes();
+        let (fx, senders) =
+            delivery_fixture(0x88, vec![MailboxMode::Gone, MailboxMode::NotFound]).await;
+        let correct_envelope = seal_for_fixture(&fx, 7, &spec);
+        senders[1]
+            .send(MailboxMode::Envelope(correct_envelope))
+            .expect("mailbox 2 mode channel live");
+        // Mailbox 1 stays Gone (its constructor mode).
+
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(
+            outcome.specs_delivered, 1,
+            "the 410 at mailbox 1 must not suppress mailbox 2's correct envelope"
+        );
+        let specs = fx.handler.specs.lock().unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].spec_bytes, spec);
+    }
+
+    #[tokio::test]
+    async fn a_mismatch_everywhere_refuses_with_the_per_candidate_list() {
+        // The owner review's audit requirement: when NO candidate delivers a
+        // matching spec and at least one mismatched, the outcome is a named
+        // Refused listing EVERY candidate's failure. Here: locator 1 holds
+        // an attacker-sealed mismatch, locator 2 holds a foreign envelope
+        // that fails to open (sealed to another key) -- both failures are
+        // listed, nothing deploys, and the lease stays tracked (the timeout
+        // still abandons it).
+        let (fx, senders) =
+            delivery_fixture(0x99, vec![MailboxMode::NotFound, MailboxMode::NotFound]).await;
+        let attacker_private =
+            crate::hybridkem::PrivateKey::from_seed(&[0x99; 32]).expect("test seed parses");
+        let info = crate::hybridkem::envelope_info(&[0xaa; 32], 7);
+        let attacker_envelope = crate::hybridkem::seal(
+            &attacker_private.public_key(),
+            &info,
+            b"attacker spec, wrong hash",
+        )
+        .expect("attacker seal");
+        // A foreign envelope: sealed to ANOTHER key under the same info --
+        // it fails to open at this locator.
+        let foreign_private =
+            crate::hybridkem::PrivateKey::from_seed(&[0x9a; 32]).expect("foreign seed");
+        let foreign_envelope =
+            crate::hybridkem::seal(&foreign_private.public_key(), &info, b"foreign spec")
+                .expect("foreign seal");
+        senders[0]
+            .send(MailboxMode::Envelope(attacker_envelope))
+            .expect("mailbox 1 mode channel live");
+        senders[1]
+            .send(MailboxMode::Envelope(foreign_envelope))
+            .expect("mailbox 2 mode channel live");
+
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.specs_delivered, 0);
+        // The refusal is named + enumerated (the watcher counts it; the hook
+        // never runs).
+        assert_eq!(outcome.delivery_refused, 1);
+        assert!(fx.handler.specs.lock().unwrap().is_empty());
+
+        // The lease stays tracked: past the DeploymentTimeout the timeout
+        // still abandons it (fail closed, unchanged).
+        fx.chain.finalized_number.store(
+            90 + u64::from(DEPLOYMENT_TIMEOUT_BLOCKS),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.abandon_enqueued, 1, "the timeout still abandons");
     }
 }

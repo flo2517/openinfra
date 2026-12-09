@@ -173,6 +173,31 @@ pub struct ChainSettings {
     /// Bounded sub-budget for one verification, seconds (design §3.4).
     #[serde(default = "default_verification_timeout_secs")]
     pub verification_timeout_secs: u64,
+    /// ADR-045 §4's operator-configured mailboxes (issue #229 slice 2):
+    /// base URLs (`http://host[:port]`) the pull watcher polls IN ADDITION
+    /// to the lease's own on-chain `delivery` locators. Empty (the default)
+    /// = poll only the locators the tenant named in `schedule_workload`.
+    /// Validated at construction (agent-chain's `SpecDelivery::new`): a
+    /// malformed entry is a startup refusal, never a silently-skipped
+    /// mailbox. This Agent dials `http://` only (the envelope's security
+    /// does not ride the transport; an `https://` locator is refused loudly
+    /// -- ADR-048's no-implicit-transport-default posture).
+    #[serde(default)]
+    pub mailboxes: Vec<String>,
+    /// The Agent's X-Wing encryption-key seed file (ADR-045 §3, issue #229
+    /// slice 2): the 32-byte decapsulation seed whose public half is
+    /// published on chain through `set_encryption_key` and to which tenants
+    /// seal workload-spec envelopes. Default `encryption.key` -- next to
+    /// `identity.key` in the Agent's working directory. Generated once on
+    /// first start in a chain mode; a present file of the wrong length is a
+    /// loud refusal (never an overwrite -- an accidental truncation must not
+    /// silently rotate the key and orphan every sealed envelope).
+    #[serde(default = "default_encryption_key_path")]
+    pub encryption_key_path: PathBuf,
+}
+
+fn default_encryption_key_path() -> PathBuf {
+    PathBuf::from("encryption.key")
 }
 
 fn default_max_finality_lag() -> u64 {
@@ -198,6 +223,8 @@ impl Default for ChainSettings {
             max_finality_lag: default_max_finality_lag(),
             max_finality_stale_secs: default_max_finality_stale_secs(),
             verification_timeout_secs: default_verification_timeout_secs(),
+            mailboxes: Vec::new(),
+            encryption_key_path: default_encryption_key_path(),
         }
     }
 }

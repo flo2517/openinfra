@@ -1,0 +1,247 @@
+// Command tenantctl is the TENANT-side client of ADR-045 §3-§4 (issue
+// #229 slice 2): it submits a workload-spec request the tenant signs
+// THEMSELVES -- no Control Plane anywhere in the path ("a Portal never
+// signs for the tenant", ADR-045 §1). The flow (ADR-045 §3's steps 1-4):
+//
+//  1. build the spec (salt ‖ DeployRequest payload), compute the v2
+//     commitment, sign+submit schedule_workload(spec_hash, …, delivery)
+//     with the tenant's Ed25519 wallet key;
+//  2. wait for the finalized decision (the lease id);
+//  3. read the chosen provider's published encryption key;
+//  4. seal the spec envelope (HPKE, the lease- and chain-bound info) and
+//     PUT it to every delivery locator (the mailbox, ADR-045 §4).
+//
+// The Agent then polls the locators, opens the envelope, verifies the
+// commitment, and deploys (provider-agent's ADR-045 §4 delivery path).
+//
+//	tenantctl submit --wallet tenant.key --chain http://127.0.0.1:9944 \
+//	    --mailboxes http://127.0.0.1:8081[,http://backup.example:8081] \
+//	    --image docker.io/library/busybox:1.36 \
+//	    --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+//	    --duration-blocks 5000 [--profile 1] [--zone eu] [--workload-id ID] \
+//	    [--salt-hex HEX] [--wait-secs 120]
+//
+// RETRY: the submission is idempotent on the SPEC BYTES (ADR-038 §2). A
+// random salt makes every run a NEW workload -- so a retry after a partial
+// delivery MUST pass the original --salt-hex: the same bytes hash to the
+// same commitment, schedule_workload returns the same decision, and the
+// re-PUT finds the first locator's copy already held (409 = delivered).
+// Without --salt-hex a re-run submits a different workload.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
+
+	"github.com/openinfra/network/internal/tenantclient"
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "tenantctl:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) == 0 || args[0] != "submit" {
+		fmt.Fprintln(os.Stderr, `usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]`)
+		if len(args) > 0 {
+			return fmt.Errorf("unknown subcommand %q (only `submit` exists)", args[0])
+		}
+		return errors.New("a subcommand is required (`submit`)")
+	}
+
+	flags := flag.NewFlagSet("tenantctl submit", flag.ExitOnError)
+	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file (the wallet that signs the request and becomes the lease's consumer)")
+	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint")
+	mailboxesRaw := flags.String("mailboxes", "", "comma-separated mailbox locators (at most two, ADR-045 §4): the delivery argument AND the PUT targets")
+	image := flags.String("image", "", "the workload image (OCI reference)")
+	workloadID := flags.String("workload-id", "", "the workload id (default: a random uuid)")
+	cpuMillicores := flags.Uint("cpu-millicores", 0, "the declared CPU requirement in millicores (bounds the Agent's enforcement -- check 3)")
+	ramMB := flags.Uint64("ram-mb", 0, "the declared RAM requirement in MB")
+	storageGB := flags.Uint64("storage-gb", 0, "the declared storage requirement in GB")
+	durationBlocks := flags.Uint("duration-blocks", 0, "the lease term in blocks")
+	profile := flags.Uint("profile", 1, "the scheduling profile (shared.proto's WorkloadProfile values)")
+	zone := flags.String("zone", "", "the required zone (\"\" = no zone constraint)")
+	minReputation := flags.Uint("min-reputation-bps", 0, "the reputation floor in basis points (0 = none)")
+	requiresVM := flags.Bool("requires-vm", false, "require a VM-capable provider (fail-closed candidate set)")
+	egressMbps := flags.Int("egress-mbps", 0, "the egress limit the Agent enforces (Mbps)")
+	saltHex := flags.String("salt-hex", "", "the spec's 32-byte salt in hex (default: generated; PASS THE ORIGINAL ON RETRY -- the same bytes are the same request)")
+	waitSeconds := flags.Int("wait-secs", 120, "how long to wait for the finalized scheduling decision")
+	noDeliver := flags.Bool("no-deliver", false, "schedule + wait + seal, but skip the mailbox PUTs (test/tooling mode: the envelope is printed; result.Locators stays empty)")
+	flags.Usage = func() {
+		fmt.Fprintln(os.Stderr, "usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]")
+		flags.PrintDefaults()
+	}
+	if err := flags.Parse(args[1:]); err != nil {
+		return err
+	}
+
+	// Required inputs, checked before anything is dialled.
+	var missing []string
+	if *walletPath == "" {
+		missing = append(missing, "--wallet")
+	}
+	if *chainRPC == "" {
+		missing = append(missing, "--chain")
+	}
+	if *mailboxesRaw == "" {
+		missing = append(missing, "--mailboxes")
+	}
+	if *image == "" {
+		missing = append(missing, "--image")
+	}
+	if *cpuMillicores == 0 {
+		missing = append(missing, "--cpu-millicores")
+	}
+	if *ramMB == 0 {
+		missing = append(missing, "--ram-mb")
+	}
+	if *storageGB == 0 {
+		missing = append(missing, "--storage-gb")
+	}
+	if *durationBlocks == 0 {
+		missing = append(missing, "--duration-blocks")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("missing required flags: %s", strings.Join(missing, ", "))
+	}
+
+	seed, err := os.ReadFile(*walletPath)
+	if err != nil {
+		return fmt.Errorf("read the wallet seed: %w", err)
+	}
+
+	locators := splitLocators(*mailboxesRaw)
+	if len(locators) == 0 || len(locators) > tenantclient.MaxDeliveryLocators {
+		return fmt.Errorf("--mailboxes needs between 1 and %d locators (ADR-045 §4), got %d",
+			tenantclient.MaxDeliveryLocators, len(locators))
+	}
+
+	var salt []byte
+	if *saltHex != "" {
+		salt, err = hex.DecodeString(*saltHex)
+		if err != nil {
+			return fmt.Errorf("--salt-hex is not hex: %w", err)
+		}
+		if len(salt) != tenantclient.SaltLen {
+			return fmt.Errorf("--salt-hex must be %d bytes, got %d", tenantclient.SaltLen, len(salt))
+		}
+	} else {
+		salt = make([]byte, tenantclient.SaltLen)
+		if _, err := rand.Read(salt); err != nil {
+			return fmt.Errorf("generate the spec salt: %w", err)
+		}
+		fmt.Printf("spec salt (hex -- SAVE IT: a retry needs the SAME bytes): %s\n", hex.EncodeToString(salt))
+	}
+
+	workload := *workloadID
+	if workload == "" {
+		workload = newWorkloadID()
+	}
+
+	client, err := tenantclient.NewClient(*chainRPC, seed, &http.Client{Timeout: 15 * time.Second})
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
+		Spec: tenantclient.SpecInputs{
+			WorkloadID: workload,
+			Image:      *image,
+			CPUCores:   float32(*cpuMillicores) / 1000.0,
+			MemoryMB:   int64(*ramMB),
+			EgressMbps: int32(*egressMbps),
+			Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
+		},
+		Salt: salt,
+		Params: tenantclient.ScheduleParams{
+			Profile:          uint8(*profile),
+			CPUMillicores:    uint32(*cpuMillicores),
+			RAMMB:            *ramMB,
+			StorageGB:        *storageGB,
+			Zone:             *zone,
+			MinReputationBps: uint16(*minReputation),
+			RequiresVM:       *requiresVM,
+			DurationBlocks:   uint32(*durationBlocks),
+			DeliveryLocators: locators,
+		},
+		WaitTimeout:  time.Duration(*waitSeconds) * time.Second,
+		PollInterval: time.Second,
+		NoDeliver:    *noDeliver,
+	})
+
+	// Report what landed, whatever the outcome (a scheduling decision that
+	// exists but a delivery that failed is reported as such -- never a
+	// silent partial success).
+	if result.LeaseID != 0 {
+		fmt.Printf("lease:        %d\n", result.LeaseID)
+		fmt.Printf("provider:     %x\n", result.Provider)
+	}
+	if result.SpecHash != ([32]byte{}) {
+		fmt.Printf("spec_hash:    %x\n", result.SpecHash)
+	}
+	if err != nil {
+		return err
+	}
+	for _, locator := range result.Locators {
+		if locator.Err != nil {
+			fmt.Printf("delivery:     %s -> FAILED (%v)\n", locator.Locator, locator.Err)
+		} else {
+			fmt.Printf("delivery:     %s -> HTTP %d\n", locator.Locator, locator.StatusCode)
+		}
+	}
+	if *noDeliver {
+		// The test/tooling mode: the sealed envelope, printed for the
+		// caller (the E2E mismatch row PUTs a DIFFERENT envelope -- this one
+		// stays in hand).
+		fmt.Printf("envelope:     %s\n", hex.EncodeToString(result.Envelope))
+		return nil
+	}
+	if !result.DeliveryComplete() {
+		return fmt.Errorf("the lease is scheduled but delivery is incomplete: re-run with the SAME --salt-hex to retry (the mailbox holds one envelope per lease; a 409 on re-PUT means already delivered)")
+	}
+	fmt.Printf("delivered:    %d envelope(s), %d bytes each\n", len(result.Locators), len(result.Envelope))
+	return nil
+}
+
+func splitLocators(raw string) []string {
+	var locators []string
+	for _, part := range strings.Split(raw, ",") {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" {
+			locators = append(locators, trimmed)
+		}
+	}
+	return locators
+}
+
+// newWorkloadID mints a uuid-v4-shaped workload id (no uuid dependency:
+// the id only needs to be unique per tenant workload and human-quotable).
+func newWorkloadID() string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		// crypto/rand does not fail in practice; a deterministic fallback
+		// would collide -- panic loudly rather than mint a duplicate.
+		panic(fmt.Sprintf("tenantctl: generate the workload id: %v", err))
+	}
+	raw[6] = (raw[6] & 0x0f) | 0x40 // version 4
+	raw[8] = (raw[8] & 0x3f) | 0x80 // variant
+	return fmt.Sprintf("%x-%x-%x-%x-%x", raw[0:4], raw[4:6], raw[6:8], raw[8:10], raw[10:16])
+}

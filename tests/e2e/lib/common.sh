@@ -524,15 +524,22 @@ start_chain_verify_agent() {
   start_chain_mode_agent "$1" "$2" "$3" "$4" "verify"
 }
 
-# start_chain_mode_agent <work_dir> <listen_port> <chain_spec_path> <pid_file> <mode>
+# start_chain_mode_agent <work_dir> <listen_port> <chain_spec_path> <pid_file> <mode> [mailboxes_url]
 # start_chain_verify_agent's shape, parameterized by chain mode (Phase B,
 # issue #228 / ADR-044 §4): <mode> is `verify` (Phase A) or `pull` (Phase B
 # -- the watch loop + fail-closed abandon on top of verify's checks). Same
 # config-flip discipline: every sed is verified by a grep, so a config format
-# drift fails loudly here, never starts an agent on the wrong mode. Echoes
-# the provider_id on success, non-zero on failure.
+# drift fails loudly here, never starts an agent on the wrong mode.
+#
+# [mailboxes_url] (optional, issue #229 slice 2 / ADR-045 §4): an
+# operator-configured mailbox base URL (http://host:port) the pull agent
+# polls IN ADDITION to each lease's on-chain delivery locators. Written into
+# the config's `mailboxes` list (the init default `mailboxes: []` is flipped
+# by the same grep-verified sed discipline); empty = the default (no
+# operator-configured mailbox). Echoes the provider_id on success, non-zero
+# on failure.
 start_chain_mode_agent() {
-  local work_dir="$1" listen_port="$2" chain_spec_path="$3" pid_file="$4" mode="$5"
+  local work_dir="$1" listen_port="$2" chain_spec_path="$3" pid_file="$4" mode="$5" mailboxes_url="${6:-}"
   [[ "$mode" == "verify" || "$mode" == "pull" ]] || {
     log "start_chain_mode_agent: unknown chain mode '$mode' (verify|pull)"
     return 1
@@ -553,6 +560,13 @@ start_chain_mode_agent() {
     grep -q "^  chain_mode: ${mode}$" config.yaml || { echo "config.yaml: chain_mode was not flipped to ${mode}" >&2; exit 1; }
     grep -q "^  chain_spec_path: '${chain_spec_path}'\$" config.yaml || { echo "config.yaml: chain_spec_path was not set" >&2; exit 1; }
     grep -q '^  source: light_client$' config.yaml || { echo "config.yaml: unexpected chain source (expected the light_client default)" >&2; exit 1; }
+    if [[ -n "$mailboxes_url" ]]; then
+      # ADR-045 §4's operator-configured mailbox: flip the init default's
+      # empty `mailboxes: []` to the one URL (YAML flow style -- serde_yaml
+      # parses it; the agent's SpecDelivery validates it at construction).
+      sed -i "s|^  mailboxes: \[\]$|  mailboxes: [${mailboxes_url}]|" config.yaml
+      grep -q "^  mailboxes: \[${mailboxes_url}\]$" config.yaml || { echo "config.yaml: mailboxes was not set to ${mailboxes_url}" >&2; exit 1; }
+    fi
   )
 
   local join_output provider_id

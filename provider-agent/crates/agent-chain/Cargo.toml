@@ -30,6 +30,48 @@ blake2-rfc = "0.2"
 # agent-core's identity manager uses.
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 
+# ADR-045 §3 / ADR-050 §2 stage 0 (issue #229 slice 2): the hybrid HPKE
+# spec envelope (hybridkem.rs). ADR-050 §2 requires the implementing PR to
+# NAME the library when no audited one offers the hybrid HPKE KEM -- this is
+# that naming: `hpke` 0.15.2 (rozbb/rust-hpke, dual Apache-2.0/MIT), a pure
+# Rust RFC 9180 implementation whose X-Wing KEM (MLKEM768-X25519, HPKE KEM
+# id 0x647a) follows draft-ietf-hpke-pq / draft-connolly-cfrg-xwing-kem and
+# is built on the RustCrypto `ml-kem` (FIPS 203) + `x-wing` + `x25519-dalek`
+# crates. None of these has undergone an independent audit (RustCrypto's own
+# README says so), which is exactly ADR-050 §2's "no audited library" case:
+# the construction is pinned instead by cross-language known-answer vectors
+# against the Go standard library's crypto/hpke MLKEM768X25519 (the same
+# implementation control-plane/internal/hybridkem wraps and Go's CI checks
+# against the official draft vectors) -- see hybridkem.rs's vector tests and
+# testdata/spec-envelope-crosslang.json.
+#
+# Features: default-features OFF (no implicit TLS/native-tls); `alloc` for
+# the sealing/opening buffers, `getrandom` for key generation, `chacha` for
+# the ChaCha20-Poly1305 AEAD (0x0003), `x25519` + `mlkem` for the X-Wing KEM
+# (0x647a) and the HKDF-SHA256 KDF (0x0001). ADR-048: the `nistp` feature is
+# deliberately NOT enabled -- no P-256/P-384/P-521 code path exists in this
+# crate's HPKE usage; ML-KEM is a lattice scheme (ADR-048/ADR-050 allow it).
+hpke = { version = "0.15.2", default-features = false, features = [
+    "alloc",
+    "getrandom",
+    "chacha",
+    "x25519",
+    "mlkem",
+] }
+
+# ADR-045 §2's spec_hash v2 (sha256("openinfra-spec-v2\0" || spec_bytes),
+# delivery.rs): the same sha2 major agent-api already resolves for its v1
+# canonical hash -- no new lockfile package.
+sha2 = "0.10"
+
+# ADR-045 §4's mailbox delivery channel (delivery.rs): the SAME reqwest edge
+# agent-executor already carries (default-features off + rustls-tls), so this
+# adds no package the workspace lockfile does not already resolve. The
+# mailbox client itself dials http:// only (delivery.rs names the boundary);
+# the envelope's confidentiality does not depend on the transport (ADR-045
+# §4: the channel needs no trust).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+
 # ADR-044 §1 source 1 (default chain source): the embedded light client.
 # Pinned as an UNMODIFIED, EXACTLY-PINNED crates.io dependency per the ADR-044
 # Status-section licence amendment (owner: « Yes, accept GPL+CE », 2026-12-08,
