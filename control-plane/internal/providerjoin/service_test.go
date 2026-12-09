@@ -8,10 +8,12 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/openinfra/network/internal/blockchainbridge"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 	"google.golang.org/grpc/codes"
@@ -219,6 +221,122 @@ func TestCompleteJoinRejectsInvalidSignature(t *testing.T) {
 	})
 	if status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("code = %s, want Unauthenticated", status.Code(err))
+	}
+}
+
+// newSignedCompleteJoinRequest runs the BeginJoin half of a join and returns
+// the correctly signed CompleteJoinRequest, so the CompleteJoin behavior
+// tests below focus on the registration path instead of repeating the
+// challenge/signature dance.
+func newSignedCompleteJoinRequest(t *testing.T, service *Service) (*controlplanev1.CompleteJoinRequest, []byte) {
+	t.Helper()
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate identity: %v", err)
+	}
+	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
+		RequestId:       uuid.NewString(),
+		PublicKey:       publicKey,
+		ProtocolVersion: "1",
+		AgentVersion:    "0.1.0",
+	})
+	if err != nil {
+		t.Fatalf("begin join: %v", err)
+	}
+	signature := ed25519.Sign(privateKey, append([]byte(joinDomain), begin.ChallengeNonce...))
+	return &controlplanev1.CompleteJoinRequest{
+		RequestId:          uuid.NewString(),
+		ChallengeId:        begin.ChallengeId,
+		ChallengeSignature: signature,
+		Capabilities:       &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
+	}, publicKey
+}
+
+// TestCompleteJoinMapsBondRequiredToFailedPrecondition pins the dev-stack
+// fix's user-visible contract: when the on-chain registration cannot proceed
+// because ADR-036 §1's self-service bond is missing, CompleteJoin must
+// answer with a distinct FailedPrecondition naming the bond -- not the
+// generic Unavailable the Agent could only read as "the chain is slow" (the
+// misdiagnosis that produced the "Timeout expired" crash loop). The
+// provider row must still be persisted: registration is recorded, only
+// activation is precondition-blocked, so a later bonded retry converges.
+func TestCompleteJoinMapsBondRequiredToFailedPrecondition(t *testing.T) {
+	repository := newMemoryRepository()
+	registrar := &memoryRegistrar{err: fmt.Errorf("read finalized bond: %w", blockchainbridge.ErrActivationBondRequired)}
+	service := NewService(repository, newMemoryHeartbeatStore(), registrar)
+	service.now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
+	request, _ := newSignedCompleteJoinRequest(t, service)
+
+	_, err := service.CompleteJoin(context.Background(), request)
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("code = %s, want FailedPrecondition (err: %v)", status.Code(err), err)
+	}
+	if !strings.Contains(err.Error(), "bond") {
+		t.Fatalf("error message %q does not name the bond prerequisite", err.Error())
+	}
+	if len(repository.completion) != 1 {
+		t.Fatalf("completion rows = %d, want 1: the registration must be recorded even when activation is bond-blocked", len(repository.completion))
+	}
+}
+
+// blockingRegistrar stalls until the request context is done, then returns
+// ctx.Err() -- the shape of a registration waiting on a finality that never
+// arrives (the dev-stack bug's inline half).
+type blockingRegistrar struct {
+	calls int
+}
+
+func (r *blockingRegistrar) EnsureActive(ctx context.Context, _ [ed25519.PublicKeySize]byte) ([]byte, []byte, uint64, error) {
+	r.calls++
+	<-ctx.Done()
+	return nil, nil, 0, ctx.Err()
+}
+
+// TestCompleteJoinReturnsWithinRequestBoundsWhenRegistrationStalls
+// reproduces the owner's reported timeout at the service level: a stalled
+// registration must not hang CompleteJoin past the request's own deadline --
+// the handler's context reaches the registrar (the wait is cancellable), and
+// every attempt after the first still reaches the registrar and leaves its
+// trace instead of being silently swallowed (the mutex-parking failure mode
+// this fix removes at the blockchainbridge layer).
+func TestCompleteJoinReturnsWithinRequestBoundsWhenRegistrationStalls(t *testing.T) {
+	repository := newMemoryRepository()
+	registrar := &blockingRegistrar{}
+	service := NewService(repository, newMemoryHeartbeatStore(), registrar)
+	service.now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
+	request, _ := newSignedCompleteJoinRequest(t, service)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := service.CompleteJoin(ctx, request)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected the stalled registration to fail the join")
+	}
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("code = %s, want Unavailable (err: %v)", status.Code(err), err)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("CompleteJoin waited %v on a stalled registration -- the wait must be bounded by the request context", elapsed)
+	}
+	if registrar.calls != 1 {
+		t.Fatalf("registrar calls = %d, want 1", registrar.calls)
+	}
+
+	// A later attempt (a new join after the Agent's restart) must reach the
+	// registrar again and be recorded -- no attempt may vanish silently.
+	second, _ := newSignedCompleteJoinRequest(t, service)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel2()
+	if _, err := service.CompleteJoin(ctx2, second); err == nil {
+		t.Fatal("expected the second stalled attempt to fail as well")
+	}
+	if registrar.calls != 2 {
+		t.Fatalf("registrar calls after retry = %d, want 2: a retried join must not be silently dropped", registrar.calls)
+	}
+	if len(repository.completion) != 2 {
+		t.Fatalf("completion rows = %d, want 2: every attempt leaves persisted state", len(repository.completion))
 	}
 }
 

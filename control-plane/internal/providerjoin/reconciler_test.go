@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -406,5 +408,98 @@ func TestRunStopsWhenContextIsCancelled(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return after context cancellation")
+	}
+}
+
+// TestReconcileOnceBoundsASlowRegistrationAttempt is the dev-stack fix's
+// bound on the background path: the Reconciler runs on the server lifetime
+// context (never cancelled), so a registration waiting on a finality that
+// never arrives used to pin the registrar mutex and the whole reconciliation
+// pass forever. AttemptTimeout makes the attempt fail through the normal
+// visible path instead: a RETRY row with the deadline recorded as
+// last_error, and ReconcileOnce returning.
+func TestReconcileOnceBoundsASlowRegistrationAttempt(t *testing.T) {
+	store := newFakeChainStore()
+	store.addReady("provider-1", testPublicKey(1))
+	// fakeRegistrar's behavior cannot see the context, so use a registrar
+	// that stalls until its (bounded) context is done.
+	stalling := &stallingRegistrar{}
+	cfg := DefaultReconcilerConfig()
+	cfg.AttemptTimeout = 100 * time.Millisecond
+	reconciler := NewReconciler(store, store, stalling, cfg)
+
+	start := time.Now()
+	reconciler.ReconcileOnce(context.Background())
+	elapsed := time.Since(start)
+
+	if elapsed > 10*time.Second {
+		t.Fatalf("ReconcileOnce waited %v on a stalled registration -- AttemptTimeout must bound it", elapsed)
+	}
+	row := store.rows["provider-1"]
+	if row.state != "RETRY" {
+		t.Fatalf("state = %s, want RETRY", row.state)
+	}
+	if row.attemptCount != 1 {
+		t.Fatalf("attemptCount = %d, want 1", row.attemptCount)
+	}
+	if row.lastError == "" {
+		t.Fatal("last_error is empty: the stalled attempt left no trace")
+	}
+	if !errors.Is(stalling.lastErr, context.DeadlineExceeded) {
+		t.Fatalf("recorded error %v does not wrap the attempt deadline", stalling.lastErr)
+	}
+}
+
+// stallingRegistrar blocks every EnsureActive until its context is done and
+// returns ctx.Err(), recording the error for assertions.
+type stallingRegistrar struct {
+	calls   int
+	lastErr error
+}
+
+func (r *stallingRegistrar) EnsureActive(ctx context.Context, _ [ed25519.PublicKeySize]byte) ([]byte, []byte, uint64, error) {
+	r.calls++
+	<-ctx.Done()
+	r.lastErr = ctx.Err()
+	return nil, nil, 0, ctx.Err()
+}
+
+// TestReconcileOnceRecordsBondRequiredVisibly is the "subsequent attempts
+// leave no trace" fix on the background path: an ADR-036 bond-blocked
+// registration must record its actionable error on the outbox row (visible
+// to operators and to the Agent's next CompleteJoin) and keep the bounded
+// retry schedule, rather than silently re-parking.
+func TestReconcileOnceRecordsBondRequiredVisibly(t *testing.T) {
+	store := newFakeChainStore()
+	store.addReady("provider-1", testPublicKey(1))
+	registrar := newFakeRegistrar(func(int) ([]byte, []byte, uint64, error) {
+		return nil, nil, 0, fmt.Errorf("read finalized bond: %w", blockchainbridge.ErrActivationBondRequired)
+	})
+	reconciler := NewReconciler(store, store, registrar, DefaultReconcilerConfig())
+
+	reconciler.ReconcileOnce(context.Background())
+
+	row := store.rows["provider-1"]
+	if row.state != "RETRY" {
+		t.Fatalf("state = %s, want RETRY (a bond may appear out-of-band; the retry stays bounded)", row.state)
+	}
+	if row.attemptCount != 1 {
+		t.Fatalf("attemptCount = %d, want 1", row.attemptCount)
+	}
+	if !strings.Contains(row.lastError, "bond") {
+		t.Fatalf("last_error %q does not name the bond prerequisite", row.lastError)
+	}
+}
+
+// TestDefaultReconcilerConfigBoundsAttemptTimeout pins the new bound's
+// default so a zero-value config cannot silently reintroduce the unbounded
+// wait.
+func TestDefaultReconcilerConfigBoundsAttemptTimeout(t *testing.T) {
+	if got := DefaultReconcilerConfig().AttemptTimeout; got <= 0 || got > 5*time.Minute {
+		t.Fatalf("default AttemptTimeout = %v, want a sane positive bound", got)
+	}
+	zero := ReconcilerConfig{}
+	if got := zero.withDefaults().AttemptTimeout; got != DefaultReconcilerConfig().AttemptTimeout {
+		t.Fatalf("withDefaults AttemptTimeout = %v, want the default %v", got, DefaultReconcilerConfig().AttemptTimeout)
 	}
 }

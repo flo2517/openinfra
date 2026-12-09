@@ -49,18 +49,32 @@ type ReconcilerConfig struct {
 	MaxAttempts int
 	BaseBackoff time.Duration
 	MaxBackoff  time.Duration
+	// AttemptTimeout bounds a single EnsureActive call. The Reconciler's
+	// context is the server lifetime context -- it is never cancelled --
+	// so without this bound one registration waiting on chain finality
+	// that never arrives (a stalled chain, or a prerequisite no retry can
+	// supply) would hold the registrar's mutex and the whole reconciliation
+	// pass indefinitely. On expiry the attempt fails through the normal
+	// path: a visible last_error on the outbox row plus the bounded
+	// backoff/retry schedule below.
+	AttemptTimeout time.Duration
 }
 
 // DefaultReconcilerConfig returns production-sane bounds: poll every 15s,
 // up to 20 providers per pass, exponential backoff from 5s capped at 10m,
-// and a registration is declared FAILED (terminal) after 10 attempts.
+// a registration is declared FAILED (terminal) after 10 attempts, and a
+// single registration attempt may not exceed 60s -- generous over the
+// ~10-20s a healthy three-extrinsic registration plus GRANDPA finality
+// needs on the dev chain, short enough that a stalled chain cannot pin the
+// registrar mutex or the reconciliation pass.
 func DefaultReconcilerConfig() ReconcilerConfig {
 	return ReconcilerConfig{
-		Interval:    15 * time.Second,
-		BatchSize:   20,
-		MaxAttempts: 10,
-		BaseBackoff: 5 * time.Second,
-		MaxBackoff:  10 * time.Minute,
+		Interval:       15 * time.Second,
+		BatchSize:      20,
+		MaxAttempts:    10,
+		BaseBackoff:    5 * time.Second,
+		MaxBackoff:     10 * time.Minute,
+		AttemptTimeout: 60 * time.Second,
 	}
 }
 
@@ -80,6 +94,9 @@ func (c ReconcilerConfig) withDefaults() ReconcilerConfig {
 	}
 	if c.MaxBackoff <= 0 {
 		c.MaxBackoff = defaults.MaxBackoff
+	}
+	if c.AttemptTimeout <= 0 {
+		c.AttemptTimeout = defaults.AttemptTimeout
 	}
 	return c
 }
@@ -155,7 +172,17 @@ func (r *Reconciler) reconcileOne(ctx context.Context, registration PendingChain
 	var publicKey [ed25519.PublicKeySize]byte
 	copy(publicKey[:], registration.PublicKey)
 
-	extrinsicHash, blockHash, blockNumber, err := r.registrar.EnsureActive(ctx, publicKey)
+	// Bound this attempt: r's context is the server lifetime context, so
+	// an EnsureActive waiting on finality that never arrives would
+	// otherwise pin the registrar mutex and this pass forever. Expiry
+	// lands in the same visible failure path as any other error below.
+	attemptCtx := ctx
+	if r.cfg.AttemptTimeout > 0 {
+		var cancel context.CancelFunc
+		attemptCtx, cancel = context.WithTimeout(ctx, r.cfg.AttemptTimeout)
+		defer cancel()
+	}
+	extrinsicHash, blockHash, blockNumber, err := r.registrar.EnsureActive(attemptCtx, publicKey)
 	if err != nil {
 		nextAttemptNumber := registration.AttemptCount + 1
 		r.fail(ctx, registration.ProviderID, err, nextAttemptNumber, nextAttemptNumber >= r.cfg.MaxAttempts)

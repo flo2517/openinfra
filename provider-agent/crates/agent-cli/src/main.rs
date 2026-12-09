@@ -1051,9 +1051,19 @@ async fn connect_control_plane_with_identity(
     dev: bool,
     identity_override: Option<(String, String)>,
 ) -> Result<Channel> {
-    let mut connection = Endpoint::from_shared(endpoint.to_string())?
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10));
+    // No channel-level `.timeout()` here on purpose. tonic 0.12 applies
+    // the SHORTER of the channel timeout and each request's `grpc-timeout`
+    // (GrpcTimeout takes the min of the two), so a 10s channel cap used to
+    // silently truncate CompleteJoin's deliberate 30s deadline -- on-chain
+    // registration spans several blocks plus GRANDPA finality, so every
+    // join died at exactly 10s with a transport "Timeout expired" while the
+    // Control Plane kept waiting, and the Agent crash-looped. Every request
+    // this channel makes sets its own explicit per-request timeout instead
+    // (BeginJoin 10s, CompleteJoin 30s, ReportHeartbeat 10s,
+    // RenewCertificate 15s); connect_timeout below still bounds establishing
+    // the connection.
+    let mut connection =
+        Endpoint::from_shared(endpoint.to_string())?.connect_timeout(Duration::from_secs(5));
 
     if endpoint.starts_with("https://") {
         let (certificate, private_key) = match identity_override {

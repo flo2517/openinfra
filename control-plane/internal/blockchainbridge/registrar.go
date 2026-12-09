@@ -312,6 +312,35 @@ const (
 	statusVerified              = 1
 	statusActive                = 2
 
+	// minProviderStake mirrors the runtime's pallet-provider-registry
+	// MinStake (= MinProviderStake, blockchain/runtime/src/lib.rs).
+	// ADR-036 §1 gates the Verified -> Active edge on
+	// ProviderBonds[provider].stake >= MinStake, and bonding is
+	// deliberately SELF-SERVICE (the provider's own key signs
+	// bond_stake; the bridge account must never front provider
+	// collateral -- ADR-036 §1 "Why decoupled from registration").
+	// EnsureActive reads the finalized bond before submitting the
+	// Active transition so an unbonded provider fails loudly and
+	// immediately with ErrActivationBondRequired instead of
+	// submitting a set_status(Active) extrinsic the runtime can only
+	// reject (InsufficientBondForActive) and then waiting for a
+	// finality that can never arrive. This is a mirror, not a source
+	// of truth: if the runtime's MinProviderStake ever changes, the
+	// drift guard (issue #122's discipline, extended to spec_version)
+	// must sync this constant -- a stale value here can only make the
+	// check conservative (refuse a transition the runtime would allow)
+	// or surface a stale number in the error message; the runtime's
+	// own gate remains authoritative.
+	minProviderStake = uint64(1_000)
+
+	// lockPollInterval bounds how often the context-aware registrar
+	// lock re-checks r.mu while another registration holds it. The
+	// lock is held for seconds at a time (submission + finality
+	// polling), so a 25ms poll is negligible overhead; it exists only
+	// so a cancelled request can stop waiting instead of parking on
+	// sync.Mutex.Lock() forever.
+	lockPollInterval = 25 * time.Millisecond
+
 	// maxTipBumpAttempts and maxTip bound ADR-032 Sec4's tip-bump retry
 	// policy inside submitSigned: on a confirmed 1014 ("Priority is too
 	// low") rejection, retry the same logical call with a strictly
@@ -334,12 +363,49 @@ const (
 	maxTip             = uint64(100)
 )
 
+// ErrActivationBondRequired reports that a provider cannot complete the
+// Verified -> Active on-chain transition because ADR-036 §1's bond gate is
+// not satisfied: the provider has no finalized ProviderBonds record, or its
+// bonded stake is below minProviderStake. Bonding is self-service by design
+// (the provider's own key signs bond_stake; the bridge never fronts the
+// collateral), so this is an operator/agent-side prerequisite, not something
+// a retry of the registration alone can fix. Callers should surface it as a
+// distinct, actionable state rather than a generic registration failure --
+// providerjoin maps it to a FailedPrecondition gRPC status, and the
+// Reconciler records it as the outbox row's visible last_error.
+var ErrActivationBondRequired = errors.New("provider activation requires an on-chain bond")
+
 type Registrar struct {
 	rpc          *RPCClient
 	privateKey   ed25519.PrivateKey
 	account      [ed25519.PublicKeySize]byte
 	pollInterval time.Duration
 	mu           sync.Mutex
+}
+
+// lock acquires r.mu, giving up with ctx.Err() if ctx is done first.
+//
+// A plain r.mu.Lock() has no context-aware form, and that turned out to be
+// load-bearing for a real failure mode: one registration stuck waiting on
+// chain finality (a dead client's request context cancels, but the holder
+// keeps the mutex until its own wait ends) made every LATER registration
+// block on the mutex with no cancellation point at all -- an Agent retry
+// loop whose requests each died on their client-side deadline while their
+// server-side handlers parked forever on Lock(), leaving no log line and no
+// state change to explain why (the "subsequent attempts leave no trace"
+// bug). TryLock + a short poll keeps sync.Mutex's semantics (and the
+// zero-value Registrar working) while letting a cancelled caller leave.
+func (r *Registrar) lock(ctx context.Context) error {
+	for {
+		if r.mu.TryLock() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(lockPollInterval):
+		}
+	}
 }
 
 type FinalizedLease struct {
@@ -356,7 +422,9 @@ type FinalizedLease struct {
 // EnsureLeaseCompleted returns only after the lease is Completed in finalized
 // storage. Repeating the call for an already completed lease is a no-op.
 func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64) (FinalizedLease, error) {
-	r.mu.Lock()
+	if err := r.lock(ctx); err != nil {
+		return FinalizedLease{}, err
+	}
 	defer r.mu.Unlock()
 
 	version, err := r.rpc.RuntimeVersion(ctx)
@@ -443,7 +511,9 @@ func (r *Registrar) EnsureLeaseActive(ctx context.Context, leaseID uint64, provi
 	if duration == 0 || duration > 1_000_000 {
 		return FinalizedLease{}, errors.New("lease duration must be between 1 and 1000000 blocks")
 	}
-	r.mu.Lock()
+	if err := r.lock(ctx); err != nil {
+		return FinalizedLease{}, err
+	}
 	defer r.mu.Unlock()
 	version, err := r.rpc.RuntimeVersion(ctx)
 	if err != nil {
@@ -632,8 +702,19 @@ func NewRegistrarFromPKCS8File(rpc *RPCClient, path string) (*Registrar, error) 
 
 // EnsureActive serializes nonce use for the bridge account and returns only
 // after the provider's Active state is visible at a finalized block.
+//
+// The Verified -> Active step is ADR-036 §1's bond-gated edge: when the
+// provider's finalized bond is absent or below minProviderStake, this
+// submits only the prerequisite steps (registration and/or verification, so
+// the provider exists on-chain for the self-service bond_stake that follows)
+// and returns ErrActivationBondRequired instead of submitting a set_status
+// (Active) extrinsic the runtime can only reject -- waiting for that
+// rejection to surface through finality is what used to pin the registrar
+// mutex (and every later join attempt) indefinitely.
 func (r *Registrar) EnsureActive(ctx context.Context, provider [ed25519.PublicKeySize]byte) ([]byte, []byte, uint64, error) {
-	r.mu.Lock()
+	if err := r.lock(ctx); err != nil {
+		return nil, nil, 0, err
+	}
 	defer r.mu.Unlock()
 
 	version, err := r.rpc.RuntimeVersion(ctx)
@@ -661,6 +742,7 @@ func (r *Registrar) EnsureActive(ctx context.Context, provider [ed25519.PublicKe
 	}
 	var lastExtrinsicHash []byte
 	steps := make([][]byte, 0, 3)
+	activatesProvider := false
 	if !found {
 		inner := []byte{providerRegistryPalletIndex, registerForCallIndex}
 		inner = append(inner, provider[:]...)
@@ -674,16 +756,43 @@ func (r *Registrar) EnsureActive(ctx context.Context, provider [ed25519.PublicKe
 	}
 	if status == statusVerified {
 		steps = append(steps, statusCall(provider, statusActive))
+		activatesProvider = true
 	}
 	if len(steps) == 0 {
 		return nil, nil, 0, fmt.Errorf("provider has unsupported on-chain status %d", status)
+	}
+
+	// ADR-036 §1's bond gate: the last step above is the Verified -> Active
+	// transition, which the runtime refuses (InsufficientBondForActive)
+	// unless the provider has self-bonded at least MinStake. Read the
+	// finalized bond BEFORE submitting anything so an unbonded provider
+	// fails immediately with an actionable, typed error instead of
+	// submitting a doomed extrinsic and waiting out finality for a
+	// transition that can never land.
+	bondShort := false
+	var bondStake uint64
+	var bondFound bool
+	if activatesProvider {
+		bondStake, bondFound, err = r.finalizedProviderBond(ctx, provider)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		bondShort = !bondFound || bondStake < minProviderStake
 	}
 
 	nonce, err := r.finalizedAccountNonce(ctx)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	for _, inner := range steps {
+	for i, inner := range steps {
+		if bondShort && i == len(steps)-1 {
+			// Prerequisite steps (registration/verification) were
+			// submitted above -- keep them: the provider must exist
+			// on-chain before bond_stake can be called for it. Stop
+			// before the doomed Active transition.
+			return nil, nil, 0, fmt.Errorf("%w: provider %s has bonded stake %d (bond record present: %t), need at least %d -- the provider must bond with its own key (bond_stake, ADR-036 §1 self-service), then retry",
+				ErrActivationBondRequired, hex.EncodeToString(provider[:]), bondStake, bondFound, minProviderStake)
+		}
 		hash, err := r.submitSigned(ctx, append([]byte{sudoPalletIndex, sudoCallIndex}, inner...), nonce, version, genesis)
 		if err != nil {
 			return nil, nil, 0, err
@@ -816,6 +925,33 @@ func (r *Registrar) finalizedProvider(ctx context.Context, provider [32]byte) (b
 
 func providerStorageKey(provider [32]byte) string {
 	return mapStorageKey("ProviderRegistry", "Providers", provider)
+}
+
+// finalizedProviderBond reads the provider's finalized
+// pallet-provider-registry::ProviderBonds record and returns its bonded
+// stake. BondRecord<Balance, BlockNumber> SCALE-encodes as the stake
+// (u64 little-endian -- the runtime's balances Balance is u64) followed by
+// the BondStatus enum (one discriminant byte: Active, or Exiting plus the
+// available-at block number). ADR-036 §1's gate compares only the stake
+// against MinStake regardless of the bond's status, so this parses only the
+// stake and requires the 9-byte minimum shape.
+func (r *Registrar) finalizedProviderBond(ctx context.Context, provider [32]byte) (uint64, bool, error) {
+	head, err := r.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	value, found, err := r.rpc.Storage(ctx, providerBondStorageKey(provider), head)
+	if err != nil || !found {
+		return 0, found, err
+	}
+	if len(value) < 9 {
+		return 0, false, fmt.Errorf("provider bond storage has an unexpected length %d", len(value))
+	}
+	return binary.LittleEndian.Uint64(value[:8]), true, nil
+}
+
+func providerBondStorageKey(provider [32]byte) string {
+	return mapStorageKey("ProviderRegistry", "ProviderBonds", provider)
 }
 
 func accountStorageKey(account [32]byte) string {
