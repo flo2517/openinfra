@@ -8,8 +8,10 @@
 //     with the tenant's Ed25519 wallet key;
 //  2. wait for the finalized decision (the lease id);
 //  3. read the chosen provider's published encryption key;
-//  4. seal the spec envelope (HPKE, the lease- and chain-bound info) and
-//     PUT it to every delivery locator (the mailbox, ADR-045 §4).
+//  4. seal the spec envelope (HPKE, the lease- and chain-bound info), sign
+//     it for PutEnvelope with the same key (ADR-045 Amendment 1: the
+//     mailbox accepts only a signature by the lease's `consumer`), and PUT
+//     it to every delivery locator (the mailbox, ADR-045 §4).
 //
 // The Agent then polls the locators, opens the envelope, verifies the
 // commitment, and deploys (provider-agent's ADR-045 §4 delivery path).
@@ -20,6 +22,14 @@
 //	    --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
 //	    --duration-blocks 5000 [--profile 1] [--zone eu] [--workload-id ID] \
 //	    [--salt-hex HEX] [--wait-secs 120]
+//
+//	tenantctl put-envelope --wallet tenant.key --chain http://127.0.0.1:9944 \
+//	    --mailbox http://127.0.0.1:8081 --lease-id 42 --envelope sealed.bin
+//
+// `put-envelope` signs + PUTs an ALREADY-SEALED envelope (the E2E suite's
+// mismatch row uses it: an envelope whose spec is not the committed one --
+// the consumer's signature authorizes delivery of the bytes, never the
+// spec's contents; the Agent's hash check refuses them).
 //
 // RETRY: the submission is idempotent on the SPEC BYTES (ADR-038 §2). A
 // random salt makes every run a NEW workload -- so a retry after a partial
@@ -59,13 +69,17 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "account" {
 		return runAccount(args[1:])
 	}
+	if len(args) > 0 && args[0] == "put-envelope" {
+		return runPutEnvelope(args[1:])
+	}
 	if len(args) == 0 || args[0] != "submit" {
 		fmt.Fprintln(os.Stderr, `usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]`)
 		fmt.Fprintln(os.Stderr, "   or: tenantctl account --wallet <seed-file>   (prints the tenant's chain account -- fund it first: deployments/scripts/fund-dev-providers.sh)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl put-envelope --wallet <seed-file> --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file>   (signs + PUTs an already-sealed envelope -- ADR-045 Amendment 1)")
 		if len(args) > 0 {
-			return fmt.Errorf("unknown subcommand %q (only `submit` and `account` exist)", args[0])
+			return fmt.Errorf("unknown subcommand %q (only `submit`, `account` and `put-envelope` exist)", args[0])
 		}
-		return errors.New("a subcommand is required (`submit` or `account`)")
+		return errors.New("a subcommand is required (`submit`, `account` or `put-envelope`)")
 	}
 
 	flags := flag.NewFlagSet("tenantctl submit", flag.ExitOnError)
@@ -256,6 +270,88 @@ func runAccount(args []string) error {
 		return err
 	}
 	fmt.Println(hex.EncodeToString(account[:]))
+	return nil
+}
+
+// runPutEnvelope implements `tenantctl put-envelope --wallet <seed-file>
+// --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file>`: it
+// signs an ALREADY-SEALED envelope with the tenant's key and PUTs it to one
+// mailbox (ADR-045 Amendment 1: every PutEnvelope carries the lease
+// consumer's signature -- the mailbox refuses any envelope the consumer has
+// not signed). It exists for the envelopes `submit` does not deliver itself
+// -- above all suite 70's mismatch row, where specseal builds an envelope
+// whose spec is NOT the committed one: the consumer still signs it (the
+// signature authorizes delivery of THESE bytes, it says nothing about the
+// spec's contents), the mailbox accepts it, and the Agent's hash check is
+// what refuses it. The genesis comes from the chain (the signature binds
+// it), the lease id from the flag (the signature binds that too).
+//
+// Prints the mailbox's HTTP status ("HTTP <code>"); exits 0 only on a 2xx.
+func runPutEnvelope(args []string) error {
+	flags := flag.NewFlagSet("tenantctl put-envelope", flag.ExitOnError)
+	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file (the lease's consumer -- the signer)")
+	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint (the signature binds its genesis)")
+	mailboxURL := flags.String("mailbox", "", "the mailbox locator to PUT to (the base URL; the path is the mailbox's fixed surface)")
+	leaseID := flags.Uint64("lease-id", 0, "the lease id the envelope binds to (the signature binds it)")
+	envelopePath := flags.String("envelope", "", "the sealed envelope file (raw bytes -- exactly what gets signed and PUT)")
+	flags.Usage = func() {
+		fmt.Fprintln(os.Stderr, "usage: tenantctl put-envelope --wallet <seed-file> --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file>")
+		flags.PrintDefaults()
+	}
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	var missing []string
+	if *walletPath == "" {
+		missing = append(missing, "--wallet")
+	}
+	if *chainRPC == "" {
+		missing = append(missing, "--chain")
+	}
+	if *mailboxURL == "" {
+		missing = append(missing, "--mailbox")
+	}
+	if *leaseID == 0 {
+		missing = append(missing, "--lease-id")
+	}
+	if *envelopePath == "" {
+		missing = append(missing, "--envelope")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("missing required flags: %s", strings.Join(missing, ", "))
+	}
+	seed, err := os.ReadFile(*walletPath)
+	if err != nil {
+		return fmt.Errorf("read the wallet seed: %w", err)
+	}
+	envelope, err := os.ReadFile(*envelopePath)
+	if err != nil {
+		return fmt.Errorf("read the envelope file: %w", err)
+	}
+	if len(envelope) == 0 {
+		return errors.New("the envelope file is empty")
+	}
+
+	client, err := tenantclient.NewClient(*chainRPC, seed, &http.Client{Timeout: 15 * time.Second})
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	genesis, err := client.GenesisHash(ctx)
+	if err != nil {
+		return fmt.Errorf("read the chain's genesis (the signature binds it): %w", err)
+	}
+	signature := client.SignEnvelope(genesis, *leaseID, envelope)
+	statusCode, err := tenantclient.PutEnvelope(ctx, client.HTTPClient(), *mailboxURL, *leaseID, envelope, signature)
+	if err != nil {
+		return fmt.Errorf("put the envelope: %w", err)
+	}
+	fmt.Printf("HTTP %d\n", statusCode)
+	if statusCode < 200 || statusCode >= 300 {
+		return fmt.Errorf("the mailbox refused the signed envelope (HTTP %d)", statusCode)
+	}
 	return nil
 }
 

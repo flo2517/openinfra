@@ -1,8 +1,9 @@
 // Package mailbox implements ADR-045 §4's delivery channel (issue #229
-// slice 2): the untrusted mailbox that carries workload-spec envelopes
+// slice 2) with ADR-045 Amendment 1's consumer-signed PutEnvelope (issue
+// #300 item 1): the untrusted mailbox that carries workload-spec envelopes
 // between a tenant and the chosen Provider Agent.
 //
-// # Why the channel needs no trust (ADR-045 §4)
+// # Why the channel needs no trust (ADR-045 §4, Amendment 1)
 //
 // The envelope is sealed to the provider's HPKE key with the lease- and
 // chain-bound `info` (control-plane/internal/hybridkem), and the Agent
@@ -10,16 +11,42 @@
 // on it. A mailbox therefore can read nothing (ciphertext only), alter
 // nothing undetected (AEAD + commitment check refuse any tampering), and
 // its only power is to WITHHOLD -- which ADR-038's DeploymentTimeout
-// already covers (the Agent's fail-closed abandonment). This package
-// implements exactly the two operations the ADR names, with the ADR's
-// bounds, and nothing else:
+// already covers (the Agent's fail-closed abandonment). Amendment 1 closes
+// the last hole in that posture -- mailbox SQUATTING at the source: before
+// it, PutEnvelope was first-write-wins from anyone over an unauthenticated
+// HPKE base mode, so a stranger could race the tenant and plant a
+// mismatching envelope at every locator the tenant named. A Put is now
+// accepted only with a signature by the finalized lease's `consumer` over
+// the envelope's digest (internal/envelopesig: the chain's own
+// MultiSignature semantics, reused from ADR-014's wallet login -- no new
+// crypto), verified at the mailbox's own finalized head. First-write-wins
+// from anyone became consumer-signed only. This package implements exactly
+// the two operations the ADR names, with the ADR's bounds, and nothing
+// else:
 //
 //   - PutEnvelope(lease_id, envelope): accepted only for a lease that
 //     exists in finalized state, is not confirmed, is not terminal, and
-//     has no envelope yet; bounded to 256 KiB (the ADR's bound).
+//     has no envelope yet; bounded to 256 KiB (the ADR's bound); AND
+//     carrying the lease `consumer`'s signature (the X-OpenInfra-Consumer-
+//     Signature header: the runtime's MultiSignature shape -- scheme tag ++
+//     64 bytes -- over sha256(domain || genesis || lease_id ||
+//     sha256(envelope))). The consumer is read from the SAME finalized
+//     Leases read acceptance already performs (bytes 32..64 of the value --
+//     the layout the runtime's golden fixtures pin; see
+//     lease_fixture_test.go); the check adds no new chain storage read.
+//     The genesis hash is the chain's own (chain_getBlockHash(0), node
+//     metadata like the finalized head every read already comes from), read
+//     per Put like every other fact here -- an unverifiable lease or an
+//     unknown genesis is a refused Put (fail closed, as ever).
 //   - GetEnvelope(lease_id): returns the envelope (200), reports nothing
 //     held (404), or reports the envelope deleted at confirmation/terminal
 //     (410).
+//
+// The custodial path is unaffected by construction: a custodial lease's
+// consumer is the bridge account and its delivery is the push path (ADR-045
+// §4 -- the bridge never names mailboxes). If a custodial lease ever did use
+// a mailbox, the rule is uniform -- the consumer (the bridge) signs; there
+// is no special path here and none is needed.
 //
 // # The deletion mechanism, stated honestly
 //
@@ -59,6 +86,7 @@ package mailbox
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -70,6 +98,8 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/envelopesig"
+	"github.com/openinfra/network/internal/walletlogin"
 )
 
 // MaxEnvelopeBytes is ADR-045 §4's size bound on an envelope (256 KiB).
@@ -96,6 +126,28 @@ const (
 // the Rust agent-chain codec pins and registrar.go's finalizedLease reads).
 const LeaseEncodedLen = 105
 
+// The consumer's offset inside the finalized Leases value: bytes 32..64
+// (after the provider's 32 bytes). ADR-045 Amendment 1's verifier reads the
+// lease's `consumer` here -- the same read acceptance already performs, one
+// wider decode. The offset (and LeaseEncodedLen itself) is pinned against
+// the runtime's golden fixture (lease.bin) by lease_fixture_test.go: a
+// future Lease layout change must fail that test, never silently
+// mis-attribute the consumer.
+const (
+	leaseConsumerStart = 32
+	leaseConsumerEnd   = 64
+)
+
+// SignatureHeader is the PUT header carrying the consumer's signature
+// (ADR-045 Amendment 1): the hex of the runtime's MultiSignature shape --
+// one scheme tag byte (0 = Ed25519, 1 = Sr25519) ++ the 64-byte signature,
+// envelopesig.SignatureLen bytes total. The mailbox is the only consumer of
+// its own PUT shape (the ADR: the contract change is additive on the wire);
+// the name lives in envelopesig (the shared signature contract -- the
+// signing side and this verifying side cannot drift on it) and is
+// re-exported here as the HTTP surface's own definition point.
+const SignatureHeader = envelopesig.SignatureHeader
+
 // Errors the Server maps to HTTP statuses. Every one is a refusal, named.
 var (
 	// ErrBadLeaseID reports a lease id that is not a decimal u64.
@@ -118,6 +170,25 @@ var (
 	// (a Put is refused -- validation is the gate; a Get still serves, see
 	// the package doc).
 	ErrChainUnavailable = errors.New("mailbox: the chain validation read failed")
+	// ErrMissingSignature reports a Put without the consumer's signature
+	// header (ADR-045 Amendment 1: first-write-wins from anyone became
+	// consumer-signed only).
+	ErrMissingSignature = errors.New("mailbox: PutEnvelope requires the lease consumer's signature (the " + SignatureHeader + " header, ADR-045 Amendment 1)")
+	// ErrBadSignature reports a signature header that is not the wire shape:
+	// hex of exactly envelopesig.SignatureLen bytes (scheme tag ++ 64-byte
+	// signature).
+	ErrBadSignature = errors.New("mailbox: the consumer signature is malformed (hex of " +
+		strconv.Itoa(envelopesig.SignatureLen) + " bytes: scheme tag ++ 64-byte signature, ADR-045 Amendment 1)")
+	// ErrSchemeNotSupported reports a signature whose scheme tag is neither
+	// Ed25519 (0) nor Sr25519 (1) -- the two schemes the runtime's
+	// MultiSignature carries for AccountId32 and ADR-014's wallet login
+	// accepts (ADR-048: no other scheme ever verifies here).
+	ErrSchemeNotSupported = errors.New("mailbox: the signature's scheme tag is not Ed25519 (0) or Sr25519 (1)")
+	// ErrSignatureInvalid reports a well-formed signature that does not
+	// verify against the lease's consumer over the envelope's digest (a
+	// non-consumer's signature, a signature over another lease/genesis, or
+	// tampered envelope bytes -- every one a refusal).
+	ErrSignatureInvalid = errors.New("mailbox: the signature does not verify against the lease's consumer (ADR-045 Amendment 1)")
 )
 
 // Store is the mailbox's in-memory envelope store: at most one envelope per
@@ -193,16 +264,30 @@ func (s *Store) Len() int {
 	return len(s.envelopes)
 }
 
+// LeaseFacts is what the mailbox needs from a finalized Leases value: the
+// state discriminant (acceptance refuses terminal leases; the deletion rule
+// uses it) and the `consumer` (ADR-045 Amendment 1's signature verifier --
+// bytes 32..64 of the value, the layout the runtime's golden fixtures pin).
+type LeaseFacts struct {
+	State    byte
+	Consumer [32]byte
+}
+
 // ChainValidator is the finalized-chain fact surface the mailbox validates
 // against (the blockchainbridge RPCClient's shape, narrowed to what this
 // package reads -- a test double stands in for the chain in unit tests).
 type ChainValidator interface {
-	// LeaseState returns the lease's state discriminant and whether the
-	// lease exists at the finalized head.
-	LeaseState(ctx context.Context, leaseID uint64) (state byte, exists bool, err error)
+	// Lease returns the lease's facts and whether the lease exists at the
+	// finalized head. The consumer comes from the SAME value read (no second
+	// chain read: Amendment 1's check reuses acceptance's own read).
+	Lease(ctx context.Context, leaseID uint64) (LeaseFacts, bool, error)
 	// Confirmed reports whether DeployConfirmations[leaseID] carries a
 	// non-zero confirmation block.
 	Confirmed(ctx context.Context, leaseID uint64) (bool, error)
+	// Genesis returns the chain's genesis block hash -- Amendment 1's
+	// signed message's cross-chain-replay binding (the node's own metadata,
+	// chain_getBlockHash(0), not a storage read).
+	Genesis(ctx context.Context) ([32]byte, error)
 }
 
 // RPCValidator validates against a real chain over JSON-RPC (the same
@@ -217,26 +302,33 @@ func NewRPCValidator(rpc *blockchainbridge.RPCClient) *RPCValidator {
 	return &RPCValidator{rpc: rpc}
 }
 
-// LeaseState reads pallet_lease::Leases[lease_id] at the finalized head.
-func (v *RPCValidator) LeaseState(ctx context.Context, leaseID uint64) (byte, bool, error) {
+// Lease reads pallet_lease::Leases[lease_id] at the finalized head and
+// decodes the state (the value's last byte) and the consumer (bytes 32..64)
+// from the one value -- the layout LeaseEncodedLen + the consumer offsets
+// name, pinned against the runtime's golden fixtures by
+// lease_fixture_test.go.
+func (v *RPCValidator) Lease(ctx context.Context, leaseID uint64) (LeaseFacts, bool, error) {
 	head, err := v.rpc.FinalizedHead(ctx)
 	if err != nil {
-		return 0, false, fmt.Errorf("%w: finalized head: %v", ErrChainUnavailable, err)
+		return LeaseFacts{}, false, fmt.Errorf("%w: finalized head: %v", ErrChainUnavailable, err)
 	}
 	value, found, err := v.rpc.Storage(ctx, blockchainbridge.LeaseStorageKey(leaseID), head)
 	if err != nil {
-		return 0, false, fmt.Errorf("%w: Leases read: %v", ErrChainUnavailable, err)
+		return LeaseFacts{}, false, fmt.Errorf("%w: Leases read: %v", ErrChainUnavailable, err)
 	}
 	if !found {
-		return 0, false, nil
+		return LeaseFacts{}, false, nil
 	}
 	if len(value) != LeaseEncodedLen {
-		return 0, false, fmt.Errorf("%w: Leases[%d] is %d bytes, expected exactly %d",
+		return LeaseFacts{}, false, fmt.Errorf("%w: Leases[%d] is %d bytes, expected exactly %d",
 			ErrChainUnavailable, leaseID, len(value), LeaseEncodedLen)
 	}
-	// The state discriminant is the value's last byte (the layout's fixed
-	// tail: provider 32 + consumer 32 + resource_hash 32 + start 4 + end 4 + state 1).
-	return value[LeaseEncodedLen-1], true, nil
+	// provider 32 + consumer 32 + resource_hash 32 + start 4 + end 4 + state 1:
+	// the consumer is the value's second field; the state its fixed tail.
+	var facts LeaseFacts
+	copy(facts.Consumer[:], value[leaseConsumerStart:leaseConsumerEnd])
+	facts.State = value[LeaseEncodedLen-1]
+	return facts, true, nil
 }
 
 // Confirmed reads pallet_scheduling::DeployConfirmations[lease_id]: absent
@@ -258,6 +350,26 @@ func (v *RPCValidator) Confirmed(ctx context.Context, leaseID uint64) (bool, err
 			ErrChainUnavailable, leaseID, len(value))
 	}
 	return binary.LittleEndian.Uint32(value) != 0, nil
+}
+
+// Genesis reads the chain's genesis block hash (chain_getBlockHash(0) -- the
+// node's own metadata, not a storage read; the same read tenantclient's
+// GenesisHash performs for the envelope info's chain binding). Amendment 1's
+// signed message binds it, so a Put cannot be verified without it: a node
+// that cannot answer is a refused Put (fail closed, like every other chain
+// failure on the acceptance path).
+func (v *RPCValidator) Genesis(ctx context.Context) ([32]byte, error) {
+	var genesis [32]byte
+	genesisHex, err := v.rpc.BlockHash(ctx, 0)
+	if err != nil {
+		return genesis, fmt.Errorf("%w: genesis block hash: %v", ErrChainUnavailable, err)
+	}
+	decoded, err := hex.DecodeString(strings.TrimPrefix(genesisHex, "0x"))
+	if err != nil || len(decoded) != len(genesis) {
+		return genesis, fmt.Errorf("%w: the genesis hash is not 32 bytes of hex", ErrChainUnavailable)
+	}
+	copy(genesis[:], decoded)
+	return genesis, nil
 }
 
 // Logger is the minimal logging surface (slog.Logger satisfies it; tests
@@ -319,12 +431,26 @@ func leaseIDFromPath(path string) (uint64, error) {
 	return value, nil
 }
 
-// putEnvelope implements PutEnvelope's acceptance rules (ADR-045 §4): the
-// lease exists in finalized state, is not confirmed, is not terminal, has
-// no envelope yet, and the body is within the size bound. A chain read that
-// cannot complete refuses the Put (validation is the gate -- fail closed);
-// a Get is not blocked by the same failure (the package doc's deletion note).
+// putEnvelope implements PutEnvelope's acceptance rules (ADR-045 §4 as
+// amended by Amendment 1): the lease exists in finalized state, is not
+// confirmed, is not terminal, has no envelope yet, the body is within the
+// size bound -- AND the PUT carries the lease's `consumer`'s signature over
+// the envelope's digest (the X-OpenInfra-Consumer-Signature header). A
+// chain read that cannot complete refuses the Put (validation is the gate --
+// fail closed); a Get is not blocked by the same failure (the package doc's
+// deletion note). The signature check runs LAST among the acceptance
+// conditions (the ADR's own order): every existing refusal keeps its status,
+// and a bad signature is a named 403 only where the Put would otherwise have
+// been accepted.
 func (s *Server) putEnvelope(w http.ResponseWriter, r *http.Request, leaseID uint64) {
+	// The signature's wire shape is parsed first -- a PUT without it is
+	// malformed whatever the lease says (the cheapest refusal, no chain
+	// work; Amendment 1: consumer-signed only).
+	signature, err := parseSignatureHeader(r.Header.Get(SignatureHeader))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	body, err := readBoundedBody(r, MaxEnvelopeBytes)
 	if err != nil {
 		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
@@ -334,7 +460,7 @@ func (s *Server) putEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 		writeError(w, http.StatusBadRequest, ErrTooSmall.Error())
 		return
 	}
-	state, exists, err := s.validator.LeaseState(r.Context(), leaseID)
+	facts, exists, err := s.validator.Lease(r.Context(), leaseID)
 	if err != nil {
 		s.log.Warn("PutEnvelope validation failed (chain unavailable); refusing",
 			"lease_id", leaseID, "err", err)
@@ -345,7 +471,7 @@ func (s *Server) putEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 		writeError(w, http.StatusNotFound, ErrUnknownLease.Error())
 		return
 	}
-	if state == LeaseStateCompleted || state == LeaseStateExpired {
+	if facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
 		writeError(w, http.StatusConflict, ErrLeaseTerminal.Error())
 		return
 	}
@@ -360,6 +486,25 @@ func (s *Server) putEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 		writeError(w, http.StatusConflict, ErrLeaseConfirmed.Error())
 		return
 	}
+	// Amendment 1's condition, last: the signature must verify against the
+	// lease's consumer over sha256(domain || genesis || lease_id ||
+	// sha256(envelope)) -- the consumer from the SAME Leases read above
+	// (no new chain storage read), the genesis from the node's own
+	// metadata. Fail closed: an unverifiable lease or an unreachable genesis
+	// is a refused Put.
+	genesis, err := s.validator.Genesis(r.Context())
+	if err != nil {
+		s.log.Warn("PutEnvelope validation failed (genesis unavailable); refusing",
+			"lease_id", leaseID, "err", err)
+		writeError(w, http.StatusServiceUnavailable, ErrChainUnavailable.Error())
+		return
+	}
+	if !envelopesig.Verify(genesis, leaseID, body, facts.Consumer, signature) {
+		s.log.Warn("PutEnvelope refused: the signature does not verify against the lease's consumer",
+			"lease_id", leaseID)
+		writeError(w, http.StatusForbidden, ErrSignatureInvalid.Error())
+		return
+	}
 	if err := s.store.Put(leaseID, body); err != nil {
 		status := http.StatusConflict
 		if errors.Is(err, ErrStoreFull) {
@@ -370,8 +515,30 @@ func (s *Server) putEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 	}
 	s.log.Info("PutEnvelope accepted",
 		"lease_id", leaseID, "bytes", len(body),
-		"lease_state", state, "held", s.store.Len())
+		"lease_state", facts.State, "held", s.store.Len())
 	w.WriteHeader(http.StatusOK)
+}
+
+// parseSignatureHeader decodes the X-OpenInfra-Consumer-Signature header:
+// hex of exactly envelopesig.SignatureLen bytes (the runtime's
+// MultiSignature shape -- scheme tag ++ 64-byte signature). The scheme tag
+// is checked here (a named 400 for an unsupported scheme, ADR-048's
+// Ed25519/Sr25519-only posture); the cryptographic verification is
+// envelopesig.Verify's.
+func parseSignatureHeader(header string) ([]byte, error) {
+	if header == "" {
+		return nil, ErrMissingSignature
+	}
+	decoded, err := hex.DecodeString(strings.TrimPrefix(header, "0x"))
+	if err != nil || len(decoded) != envelopesig.SignatureLen {
+		return nil, ErrBadSignature
+	}
+	switch walletlogin.Scheme(decoded[0]) {
+	case walletlogin.SchemeEd25519, walletlogin.SchemeSr25519:
+		return decoded, nil
+	default:
+		return nil, ErrSchemeNotSupported
+	}
 }
 
 // getEnvelope implements GetEnvelope: the held envelope (200), nothing held
@@ -407,11 +574,11 @@ func (s *Server) getEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 // chain says the lease is confirmed or terminal (or gone -- an abandoned
 // lease has nothing to hold for); returns whether it deleted.
 func (s *Server) deleteIfDone(ctx context.Context, leaseID uint64) (bool, error) {
-	state, exists, err := s.validator.LeaseState(ctx, leaseID)
+	facts, exists, err := s.validator.Lease(ctx, leaseID)
 	if err != nil {
 		return false, err
 	}
-	if !exists || state == LeaseStateCompleted || state == LeaseStateExpired {
+	if !exists || facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
 		s.store.Delete(leaseID)
 		return true, nil
 	}

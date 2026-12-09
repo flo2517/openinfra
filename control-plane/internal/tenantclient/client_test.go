@@ -20,6 +20,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/envelopesig"
 	"github.com/openinfra/network/internal/hybridkem"
 )
 
@@ -383,13 +384,17 @@ func TestFlowEndToEndOverFakeChainAndFakeMailboxes(t *testing.T) {
 	var provider [32]byte
 	provider[0] = 0x99
 
-	// The fake mailbox: records every PUT (method + path + body hex).
+	// The fake mailbox: records every PUT (method + path + body hex + the
+	// consumer signature header -- ADR-045 Amendment 1: every PUT must
+	// carry it).
 	var mailboxHits []string
+	var mailboxSignatures []string
 	var mailboxMu sync.Mutex
 	mailbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		mailboxMu.Lock()
 		mailboxHits = append(mailboxHits, r.Method+" "+r.URL.Path+"|"+hex.EncodeToString(body))
+		mailboxSignatures = append(mailboxSignatures, r.Header.Get(envelopesig.SignatureHeader))
 		mailboxMu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -467,12 +472,17 @@ func TestFlowEndToEndOverFakeChainAndFakeMailboxes(t *testing.T) {
 	mailboxMu.Lock()
 	hits := len(mailboxHits)
 	hit := ""
+	signatureHeader := ""
 	if hits > 0 {
 		hit = mailboxHits[0]
+		signatureHeader = mailboxSignatures[0]
 	}
 	mailboxMu.Unlock()
 	if hits != 1 || !strings.HasPrefix(hit, "PUT /envelopes/4294967305|") {
 		t.Fatalf("the mailbox must receive exactly one PUT for the lease: %+v", mailboxHits)
+	}
+	if signatureHeader == "" {
+		t.Fatal("the PUT must carry the consumer signature (ADR-045 Amendment 1: consumer-signed only)")
 	}
 
 	// The envelope the mailbox received opens with the provider's key under
@@ -481,6 +491,21 @@ func TestFlowEndToEndOverFakeChainAndFakeMailboxes(t *testing.T) {
 	sentEnvelope, err := hex.DecodeString(strings.TrimPrefix(hit, "PUT /envelopes/4294967305|"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Amendment 1's verification, end to end on the tenant's own output: the
+	// header is the wire shape, and it verifies against the lease's consumer
+	// (this client's account -- the flow checked the decision names it) over
+	// the delivered envelope's digest.
+	wireSignature, err := hex.DecodeString(signatureHeader)
+	if err != nil {
+		t.Fatalf("the signature header is not hex: %v", err)
+	}
+	if !envelopesig.Verify(chain.genesis, result.LeaseID, sentEnvelope, account, wireSignature) {
+		t.Fatal("the delivered PUT's signature must verify against the lease's consumer")
+	}
+	if len(wireSignature) != envelopesig.SignatureLen || wireSignature[0] != 0 {
+		t.Fatalf("the signature must be the Ed25519 wire shape (%d bytes, tag 0), got %d bytes tag %d",
+			envelopesig.SignatureLen, len(wireSignature), wireSignature[0])
 	}
 	info := hybridkem.EnvelopeInfo(chain.genesis, result.LeaseID)
 	plaintext, err := hybridkem.Open(providerPrivate, info, sentEnvelope)

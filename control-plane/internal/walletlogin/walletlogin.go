@@ -38,10 +38,21 @@ const (
 	SchemeSr25519 Scheme = 1
 )
 
-// verifySignature dispatches to the scheme-appropriate verification.
-// Login has already rejected anything other than SchemeEd25519/
-// SchemeSr25519 before this is called.
-func verifySignature(scheme Scheme, account [32]byte, message, signature []byte) bool {
+// VerifySignature dispatches to the scheme-appropriate verification: the
+// runtime's MultiSignature semantics over AccountId32 (the account IS the
+// 32-byte public key for both schemes), Ed25519 via Go's standard library,
+// Sr25519 via Schnorrkel with Substrate's standard signing context (see
+// sr25519.go). Anything other than SchemeEd25519/SchemeSr25519 does not
+// verify -- callers that answer the wire must reject unknown scheme tags
+// before this is called (Login does; the mailbox's PutEnvelope verification
+// does, mapping an unknown tag to a named 400).
+//
+// Two callers today, one semantics: ADR-014's wallet login (below) and
+// ADR-045 Amendment 1's consumer-signed PutEnvelope (via
+// internal/envelopesig -- the mailbox verifies the lease's `consumer`'s
+// signature with exactly the chain's own signature semantics; the ADR's
+// "no new crypto" is this reuse).
+func VerifySignature(scheme Scheme, account [32]byte, message, signature []byte) bool {
 	switch scheme {
 	case SchemeEd25519:
 		return ed25519.Verify(account[:], message, signature)
@@ -138,7 +149,7 @@ func (s *Service) Login(ctx context.Context, challengeID string, account [32]byt
 		return Session{}, err
 	}
 	message := append([]byte(loginDomain), nonce[:]...)
-	if !verifySignature(scheme, account, message, signature) {
+	if !VerifySignature(scheme, account, message, signature) {
 		return Session{}, ErrInvalidSignature
 	}
 	if err := s.repository.ConsumeChallenge(ctx, challengeID); err != nil {

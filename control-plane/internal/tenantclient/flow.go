@@ -9,6 +9,7 @@ package tenantclient
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/openinfra/network/internal/envelopesig"
 	"github.com/openinfra/network/internal/hybridkem"
 )
 
@@ -67,6 +69,12 @@ type SubmitResult struct {
 	Provider  [32]byte
 	// Envelope is the sealed spec envelope (what the mailboxes hold).
 	Envelope []byte
+	// Signature is the consumer's PutEnvelope signature for the envelope
+	// (ADR-045 Amendment 1's wire shape: scheme tag ++ 64 bytes) -- the
+	// same signature rides every locator's PUT (one signing, many
+	// locators). Set even in NoDeliver mode (the envelope is signed
+	// whatever happens to the PUTs).
+	Signature []byte
 	// Locators are the per-locator delivery outcomes, in the request order.
 	Locators []LocatorResult
 }
@@ -180,13 +188,18 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 		return result, fmt.Errorf("the provider's published encryption key is malformed: %w", err)
 	}
 
-	// -- Step 4: seal under the bound info, deliver to every locator.
+	// -- Step 4: seal under the bound info, sign for PutEnvelope (ADR-045
+	// Amendment 1: the mailbox accepts only a signature by the lease's
+	// `consumer` -- this client's account IS the consumer, checked above),
+	// deliver to every locator with the SAME signature (the message binds
+	// genesis + lease_id + the envelope's hash; one signing, many locators).
 	info := hybridkem.EnvelopeInfo(genesis, leaseID)
 	envelope, err := hybridkem.Seal(publicKey, info, specBytes)
 	if err != nil {
 		return result, fmt.Errorf("seal the spec envelope: %w", err)
 	}
 	result.Envelope = envelope
+	result.Signature = c.SignEnvelope(genesis, leaseID, envelope)
 
 	if opts.NoDeliver {
 		return result, nil
@@ -197,23 +210,29 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 	}
 	for _, locator := range opts.Params.DeliveryLocators {
 		locatorResult := LocatorResult{Locator: locator}
-		locatorResult.StatusCode, locatorResult.Err = putEnvelope(httpClient, locator, leaseID, envelope)
+		locatorResult.StatusCode, locatorResult.Err = PutEnvelope(ctx, httpClient, locator, leaseID, envelope, result.Signature)
 		result.Locators = append(result.Locators, locatorResult)
 	}
 	return result, nil
 }
 
-// putEnvelope PUTs the envelope to one mailbox locator (ADR-045 §4's
-// PutEnvelope). The locator is the base URL the tenant named; the path is
-// the mailbox's fixed surface.
-func putEnvelope(client *http.Client, locator string, leaseID uint64, envelope []byte) (int, error) {
+// PutEnvelope PUTs an envelope to one mailbox locator (ADR-045 §4's
+// PutEnvelope), carrying the consumer's signature in the
+// X-OpenInfra-Consumer-Signature header (ADR-045 Amendment 1: the mailbox
+// refuses any envelope the lease's consumer has not signed). The locator is
+// the base URL the tenant named; the path is the mailbox's fixed surface.
+// Returns the mailbox's HTTP status (the caller decides what each means --
+// Submit treats 200 and 409 as delivered; cmd/tenantctl's put-envelope
+// reports it).
+func PutEnvelope(ctx context.Context, client *http.Client, locator string, leaseID uint64, envelope, signature []byte) (int, error) {
 	base := strings.TrimRight(locator, "/")
 	url := fmt.Sprintf("%s/envelopes/%d", base, leaseID)
-	request, err := http.NewRequest(http.MethodPut, url, bytes.NewReader(envelope))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(envelope))
 	if err != nil {
 		return 0, err
 	}
 	request.Header.Set("Content-Type", "application/octet-stream")
+	request.Header.Set(envelopesig.SignatureHeader, hex.EncodeToString(signature))
 	response, err := client.Do(request)
 	if err != nil {
 		return 0, err
