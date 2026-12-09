@@ -439,3 +439,174 @@ start_extra_controlplane_worker() {
 
   echo "$worker_pid"
 }
+
+# --- issue #228 Phase A chain-verification helpers (suite 60) ---------------
+# Everything below exists for tests/e2e/suites/60-agent-chain-verify.sh and
+# is deliberately NOT folded into the helpers the other suites share: those
+# suites run chain_mode=off agents against the untouched default stack, and
+# none of this may add cost or behaviour to their runs.
+
+ensure_chainverify_tool() {
+  # Builds tests/e2e/tools/chainverify (the forged-push + confirmation-marker
+  # E2E helper) into $E2E_BIN_DIR, same lazy idiom as ensure_shared_binaries:
+  # idempotent, and only suites that need it pay the build. run.sh's pre-build
+  # only greps for ensure_shared_binaries, so a matrix run builds this when
+  # suite 60 itself gets there -- seconds with a warm module cache.
+  if [[ -x "${E2E_BIN_DIR:-}/chainverify" ]]; then
+    return 0
+  fi
+  if [[ -z "${E2E_BIN_DIR:-}" ]]; then
+    E2E_BIN_DIR="$(mktemp -d)"
+    export E2E_BIN_DIR
+    register_cleanup "rm -rf \"$E2E_BIN_DIR\""
+  fi
+  log "building the chainverify E2E tool into $E2E_BIN_DIR"
+  ( cd "$repo_root/tests/e2e/tools/chainverify" && go build -o "$E2E_BIN_DIR/chainverify" . )
+}
+
+blockchain_node_peer_id() {
+  # The dev stack's chain node p2p peer id. The node service does not pin
+  # --node-key (its identity lives in the substrate-data volume), so the id
+  # is discovered from the node's own startup log -- sc-network logs
+  # "Local node identity is: <peer-id>" at info level, which the node's
+  # default log filter shows (verified against sc-network 0.58.0's
+  # service.rs). The Agent's chain spec needs it as the boot-node trust
+  # anchor (ADR-044 §1 / design §6): a spec whose boot list is empty or
+  # wrong is refused by the Agent at config load, never silently worked
+  # around. Echoes the peer id; non-zero exit when the log line is absent
+  # (the node is not running, or the log filter hid it -- both are honest
+  # failures here, not something to guess around).
+  local peer_id
+  peer_id="$("${compose[@]}" logs blockchain-node 2>/dev/null \
+    | sed -n 's/.*Local node identity is: //p' \
+    | sed 's/[[:space:]]*$//' \
+    | tail -1)"
+  # Base58btc peer ids: no 0OIl, start with the multihash prefix digit.
+  [[ "$peer_id" =~ ^1[A-HJ-NP-Za-km-z1-9]{44,53}$ ]] || {
+    log "blockchain-node's p2p peer id was not found in its logs (is the node running with default logging?)"
+    return 1
+  }
+  echo "$peer_id"
+}
+
+export_dev_chain_spec() {
+  # export_dev_chain_spec <out_path> <boot_multiaddr>
+  # Exports the Agent's chain spec for the dev stack's chain (openinfra-dev
+  # -- the chain the Compose control-plane writes its leases to, which is
+  # what a verify-mode Agent must see) via the repo's export script, using
+  # the running stack's own node image so the spec's embedded runtime WASM
+  # matches the chain exactly. RAW genesis export (no --rpc-endpoint state-
+  # root injection): smoldot computes the state root from genesis.raw itself
+  # -- the mode slice 1's live integration ran on. The checkpoint warp-sync
+  # mode is residual #274 (node-side gap), named here and in
+  # deployments/provider-agent.md.
+  local out="$1" boot_node="$2" node_image
+  node_image="$(docker inspect --format '{{.Config.Image}}' "$("${compose[@]}" ps -q blockchain-node)" 2>/dev/null)"
+  [[ -n "$node_image" ]] || { log "cannot determine the running blockchain-node image"; return 1; }
+  "$repo_root/deployments/scripts/export-agent-chain-spec.sh" \
+    --chain openinfra-dev \
+    --node-image "$node_image" \
+    --boot-node "$boot_node" \
+    --out "$out"
+}
+
+# start_chain_verify_agent <work_dir> <listen_port> <chain_spec_path> <pid_file>
+# start_provider_agent's shape, with the Phase A chain verification switched
+# on: the agent-cli init config's chain section is flipped to
+# `chain_mode: verify` + `source: light_client` + the exported dev-chain spec
+# (design §7.4 / OQ5 -- the dev stack's Agent uses the light_client source
+# against the chain's peers; there is no separate submit endpoint, the
+# confirmation rides the same smoldot p2p channel as the reads). The daemon's
+# PID is written to <pid_file> so a suite can kill/restart it literally
+# (suite 60's restart row -- ADR-044 required test 7's E2E half). Echoes the
+# provider_id on success, non-zero on failure.
+start_chain_verify_agent() {
+  local work_dir="$1" listen_port="$2" chain_spec_path="$3" pid_file="$4"
+  mkdir -p "$work_dir"
+  register_cleanup "rm -rf \"$work_dir\""
+  (
+    cd "$work_dir"
+    "$E2E_BIN_DIR/agent-cli" init >/dev/null
+    sed -i "s/^  listen_address: .*/  listen_address: 0.0.0.0:${listen_port}/" config.yaml
+    sed -i "s#^  advertised_endpoint: ''#  advertised_endpoint: https://host.docker.internal:${listen_port}#" config.yaml
+    # The chain section agent-cli init wrote with defaults (chain_mode: off,
+    # empty chain_spec_path): flip exactly those two lines. Every sed is
+    # verified by a grep below -- a config format drift fails loudly here,
+    # never starts an agent on the wrong mode.
+    sed -i "s/^  chain_mode: off$/  chain_mode: verify/" config.yaml
+    sed -i "s|^  chain_spec_path: ''$|  chain_spec_path: '${chain_spec_path}'|" config.yaml
+    grep -q '^  chain_mode: verify$' config.yaml || { echo "config.yaml: chain_mode was not flipped to verify" >&2; exit 1; }
+    grep -q "^  chain_spec_path: '${chain_spec_path}'\$" config.yaml || { echo "config.yaml: chain_spec_path was not set" >&2; exit 1; }
+    grep -q '^  source: light_client$' config.yaml || { echo "config.yaml: unexpected chain source (expected the light_client default)" >&2; exit 1; }
+  )
+
+  local join_output provider_id
+  eval "$(agent_client_tls_env)"
+  if ! join_output="$(agent_join_with_retry "$work_dir")"; then
+    log "verify agent join in $work_dir did not succeed after 5 attempts"
+    return 1
+  fi
+  provider_id="$(sed -n 's/^Provider ACTIVE: //p' <<<"$join_output")"
+  if [[ ! "$provider_id" =~ ^[0-9a-f]{64}$ ]]; then
+    log "verify agent in $work_dir did not report a valid provider_id"
+    return 1
+  fi
+  register_cleanup "redis_exec DEL \"openinfra:heartbeat:$provider_id\" >/dev/null 2>&1 || true"
+  register_cleanup "psql_exec \"DELETE FROM provider_chain_registrations WHERE provider_id='$provider_id'; DELETE FROM provider_join_completions WHERE provider_id='$provider_id'; DELETE FROM provider_join_challenges WHERE provider_id='$provider_id'; DELETE FROM providers WHERE provider_id='$provider_id';\" >/dev/null 2>&1 || true"
+
+  eval "$(agent_server_tls_env)"
+  # `exec` for the same reason start_provider_agent's does: $! must be
+  # agent-cli's real pid so the suite's kill and the cleanup trap reach it.
+  ( cd "$work_dir" || exit 1
+    exec "$E2E_BIN_DIR/agent-cli" start >"$work_dir/start.log" 2>&1
+  ) &
+  local agent_pid=$!
+  echo "$agent_pid" >"$pid_file"
+  register_cleanup "kill $agent_pid >/dev/null 2>&1 || true; wait $agent_pid 2>/dev/null || true"
+
+  if ! wait_until 15 1 "heartbeat TTL for $provider_id" heartbeat_ttl_positive "$provider_id"; then
+    log "verify agent in $work_dir never reported a live heartbeat"
+    return 1
+  fi
+
+  echo "$provider_id"
+}
+
+# forge_deploy_push <listen_port> <workload_id> <lease_id> [image]
+# Sends a DeployRequest straight to a host-process Agent's mTLS gRPC endpoint
+# via the chainverify tool -- the forged push of ADR-044's threat table, which
+# no Control Plane path produces. Prints the tool's verdict line
+# (DEPLOY_REFUSED <code> <message> / DEPLOY_OK ... / DEPLOY_TRANSPORT_ERROR
+# ...); the caller branches on the exit code (2 = transport, retry/wait) and
+# greps the verdict.
+forge_deploy_push() {
+  local port="$1" workload_id="$2" lease_id="$3" image="${4:-}"
+  local -a extra=()
+  [[ -n "$image" ]] && extra=(--image "$image")
+  "$E2E_BIN_DIR/chainverify" deploy-push \
+    --agent "127.0.0.1:${port}" \
+    --workload-id "$workload_id" \
+    --lease-id "$lease_id" \
+    "${extra[@]}" \
+    --tls-cert "$repo_root/deployments/local/certs/client.crt" \
+    --tls-key "$repo_root/deployments/local/certs/client.key" \
+    --tls-ca "$repo_root/deployments/local/certs/ca.crt" \
+    --tls-server-name localhost
+}
+
+# deploy_confirmation_block <lease_id>
+# Echoes the DeployConfirmations[lease_id] block number read at the chain's
+# finalized head via the chainverify tool (0 = unconfirmed). Non-zero exit =
+# the read itself failed (the suite retries through wait_until); the tool's
+# malformed-value refusal (exit 3) propagates as a failure, never a 0.
+deploy_confirmation_block() {
+  local lease_id="$1" output
+  output="$("$E2E_BIN_DIR/chainverify" confirmation --lease-id "$lease_id" \
+    --rpc "${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}")" || return 1
+  case "$output" in
+    CONFIRMATION_BLOCK\ *) echo "${output#CONFIRMATION_BLOCK }" ;;
+    CONFIRMATION_UNCONFIRMED) echo 0 ;;
+    *) log "unexpected chainverify confirmation output: $output"; return 1 ;;
+  esac
+}
+

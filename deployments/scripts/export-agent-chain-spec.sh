@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Exports the Provider Agent's chain spec for the `openinfra-local` testnet
-# (issue #228 Phase A, design §2.1 "chain spec management" / §7.2).
+# Exports the Provider Agent's chain spec for a local chain (issue #228 Phase
+# A, design §2.1 "chain spec management" / §7.2): `openinfra-local` (the
+# standalone blockchain-testnet, the default) or `openinfra-dev` (the Compose
+# dev stack's chain -- slice 3's dev-stack verify rollout, design §7.4).
 #
 # The Agent's light-client source is configured with a chain spec JSON
-# exported from the node's `local_testnet_chain_spec` (id `openinfra-local`,
-# blockchain/node/src/chain_spec.rs). Two facts make this a script rather
+# exported from the node's chain spec of the target chain (`openinfra-local`
+# from `local_testnet_chain_spec`, `openinfra-dev` from `development_chain_spec`
+# -- blockchain/node/src/chain_spec.rs). Two facts make this a script rather
 # than a committed file:
 #
 #   1. The export needs the node binary (`export-chain-spec --chain
@@ -29,9 +32,18 @@
 # Usage:
 #   deployments/scripts/export-agent-chain-spec.sh \
 #     --boot-node /dns4/alice/tcp/30333/p2p/12D3KooW... \
+#     [--chain openinfra-local|openinfra-dev] \
 #     [--boot-node ...] [--out deployments/local/blockchain-testnet/chain-spec-agent.json] \
 #     [--node-bin PATH | --node-image IMAGE] [--rpc-endpoint http://127.0.0.1:9954]
 #
+#   --chain         the chain to export: `openinfra-local` (the standalone
+#                   blockchain-testnet, the default) or `openinfra-dev` (the
+#                   Compose dev stack's own chain -- the one its Control
+#                   Plane writes leases to, which is what a verify-mode
+#                   Agent in the dev stack must see; issue #228 Phase A
+#                   slice 3). The spec is runtime-version-specific either
+#                   way, so export it from the same node build that runs the
+#                   chain.
 #   --node-bin      a built openinfra-node binary (defaults to
 #                   blockchain/target/debug/openinfra-node, then .../release/...)
 #   --node-image    a built container image carrying /usr/local/bin/openinfra-node
@@ -53,6 +65,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 out="$repo_root/deployments/local/blockchain-testnet/chain-spec-agent.json"
+chain="openinfra-local"
 node_bin=""
 node_image=""
 rpc_endpoint=""
@@ -61,6 +74,7 @@ boot_nodes=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --boot-node) boot_nodes+=("$2"); shift 2 ;;
+    --chain) chain="$2"; shift 2 ;;
     --out) out="$2"; shift 2 ;;
     --node-bin) node_bin="$2"; shift 2 ;;
     --node-image) node_image="$2"; shift 2 ;;
@@ -68,6 +82,11 @@ while [[ $# -gt 0 ]]; do
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+
+case "$chain" in
+  openinfra-local|openinfra-dev) ;;
+  *) echo "unknown --chain '$chain' (known local chains: openinfra-local, openinfra-dev)" >&2; exit 2 ;;
+esac
 
 if [[ ${#boot_nodes[@]} -eq 0 ]]; then
   echo "at least one --boot-node is required (the Agent's reachability trust anchor)" >&2
@@ -90,13 +109,13 @@ fi
 
 raw_spec=""
 if [[ -n "$node_bin" ]]; then
-  raw_spec="$(OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE="$sudo_key_file" "$node_bin" export-chain-spec --chain openinfra-local --raw)"
+  raw_spec="$(OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE="$sudo_key_file" "$node_bin" export-chain-spec --chain "$chain" --raw)"
 elif [[ -n "$node_image" ]]; then
   raw_spec="$(docker run --rm \
     -e OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE=/run/key.hex \
     -v "$sudo_key_file:/run/key.hex:ro" \
     --entrypoint openinfra-node "$node_image" \
-    export-chain-spec --chain openinfra-local --raw)"
+    export-chain-spec --chain "$chain" --raw)"
 else
   echo "no openinfra-node binary found -- build it (blockchain workspace, -p openinfra-node), or pass --node-bin/--node-image" >&2
   exit 1
@@ -110,11 +129,11 @@ tmp_raw="$(mktemp)"
 tmp_out="$(mktemp)"
 trap 'rm -f "$tmp_raw" "$tmp_out"' EXIT
 printf '%s' "$raw_spec" > "$tmp_raw"
-python3 - "$tmp_raw" "$tmp_out" "$rpc_endpoint" "${boot_nodes[@]}" <<'PY'
+python3 - "$tmp_raw" "$tmp_out" "$chain" "$rpc_endpoint" "${boot_nodes[@]}" <<'PY'
 import json, sys, urllib.request
 
-raw_path, out_path, rpc_endpoint = sys.argv[1], sys.argv[2], sys.argv[3]
-boot_nodes = sys.argv[4:]
+raw_path, out_path, chain, rpc_endpoint = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+boot_nodes = sys.argv[5:]
 
 with open(raw_path) as fh:
     spec = json.load(fh)
@@ -131,8 +150,8 @@ for multiaddr in boot_nodes:
     if not multiaddr.startswith("/"):
         sys.exit(f"boot node {multiaddr!r} is not a multiaddr")
 
-if spec.get("id") != "openinfra-local":
-    sys.exit(f"exported spec id is {spec.get('id')!r}, expected 'openinfra-local'")
+if spec.get("id") != chain:
+    sys.exit(f"exported spec id is {spec.get('id')!r}, expected {chain!r}")
 
 existing = spec.get("bootNodes") or []
 for multiaddr in boot_nodes:
@@ -194,4 +213,6 @@ echo "Point the Agent at it with (config.yaml):"
 echo "  chain:"
 echo "    source: light_client"
 echo "    chain_spec_path: $out"
-echo "    # chain_mode stays 'off' until Phase A slice 2 wires deploy-path enforcement."
+echo "    # chain_mode stays 'off' until you opt in (deployments/scripts/"
+echo "    # enable-agent-chain-verify.sh for the dev stack; issue #228 Phase A,"
+echo "    # ADR-044 §8's rollout posture: off by default, verify is opt-in)."
