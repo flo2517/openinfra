@@ -366,6 +366,7 @@ fn schedule_selects_the_highest_scorer_and_commits_atomically() {
             no_constraints(),
             100,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
 
         let (lease_id, provider, total_bps) = last_scheduled(&hash);
@@ -418,6 +419,7 @@ fn tied_scores_break_lexicographically_on_the_account_encoding() {
             no_constraints(),
             10,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         let (_, provider, _) = last_scheduled(&hash);
         assert_eq!(
@@ -443,6 +445,7 @@ fn replay_of_a_scheduled_workload_is_an_idempotent_noop() {
             no_constraints(),
             10,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         let (lease_id, provider, _) = last_scheduled(&hash);
         // The SAME consumer replaying the same workload_id_hash gets Ok
@@ -457,6 +460,7 @@ fn replay_of_a_scheduled_workload_is_an_idempotent_noop() {
             no_constraints(),
             10,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         assert_eq!(
             Scheduling::scheduled_workload(hash).map(|w| w.lease_id),
@@ -503,6 +507,7 @@ fn a_different_consumer_cannot_replay_another_callers_workload_id() {
             no_constraints(),
             10,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         let (lease_id, provider, _) = last_scheduled(&hash);
         // B resubmits A's hash: refused -- and nothing changes for A.
@@ -515,6 +520,7 @@ fn a_different_consumer_cannot_replay_another_callers_workload_id() {
                 no_constraints(),
                 10,
                 SPEC_VERSION_V1,
+                BoundedDelivery::default(),
             ),
             pallet_scheduling::Error::<Test>::WorkloadIdTaken
         );
@@ -533,6 +539,7 @@ fn a_different_consumer_cannot_replay_another_callers_workload_id() {
             no_constraints(),
             10,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         assert_eq!(
             Scheduling::scheduled_workload(hash).map(|w| w.lease_id),
@@ -569,6 +576,7 @@ fn capacity_exhaustion_fails_loudly_and_commits_nothing() {
                 no_constraints(),
                 10,
                 SPEC_VERSION_V1,
+                BoundedDelivery::default(),
             ),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
@@ -584,6 +592,7 @@ fn capacity_exhaustion_fails_loudly_and_commits_nothing() {
             no_constraints(),
             10,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
     });
 }
@@ -636,6 +645,7 @@ fn required_zone_excludes_undeclared_and_mismatched_providers() {
             constraints,
             10,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         assert_eq!(last_scheduled(&[20u8; 32]).1, 1);
     });
@@ -665,6 +675,7 @@ fn required_zone_excludes_undeclared_and_mismatched_providers() {
                 constraints,
                 10,
                 SPEC_VERSION_V1,
+                BoundedDelivery::default(),
             ),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
@@ -699,6 +710,7 @@ fn requires_vm_excludes_every_incapable_candidate() {
                 vm_constraints,
                 10,
                 SPEC_VERSION_V1,
+                BoundedDelivery::default(),
             ),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
@@ -732,6 +744,7 @@ fn min_reputation_floor_excludes_below_and_passes_above() {
             floor.clone(),
             10,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         assert_eq!(last_scheduled(&[22u8; 32]).1, 1);
     });
@@ -751,6 +764,7 @@ fn min_reputation_floor_excludes_below_and_passes_above() {
                 floor,
                 10,
                 SPEC_VERSION_V1,
+                BoundedDelivery::default(),
             ),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
@@ -774,6 +788,7 @@ fn min_reputation_above_the_bps_ceiling_is_caller_error() {
                 bad,
                 10,
                 SPEC_VERSION_V1,
+                BoundedDelivery::default(),
             ),
             pallet_scheduling::Error::<Test>::InvalidMinReputationBps
         );
@@ -796,6 +811,7 @@ fn the_rollback_flag_gates_scheduling_and_root_controls_it() {
                 no_constraints(),
                 10,
                 SPEC_VERSION_V1,
+                BoundedDelivery::default(),
             ),
             pallet_scheduling::Error::<Test>::OnChainSchedulingDisabled
         );
@@ -814,6 +830,7 @@ fn the_rollback_flag_gates_scheduling_and_root_controls_it() {
             no_constraints(),
             10,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         // And back off again.
         assert_ok!(Scheduling::set_on_chain_scheduling(
@@ -829,6 +846,7 @@ fn the_rollback_flag_gates_scheduling_and_root_controls_it() {
                 no_constraints(),
                 10,
                 SPEC_VERSION_V1,
+                BoundedDelivery::default(),
             ),
             pallet_scheduling::Error::<Test>::OnChainSchedulingDisabled
         );
@@ -859,6 +877,7 @@ fn any_signed_caller_gets_the_identical_decision() {
             no_constraints(),
             10,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         assert_ok!(Scheduling::schedule_workload(
             RuntimeOrigin::signed(22),
@@ -868,6 +887,7 @@ fn any_signed_caller_gets_the_identical_decision() {
             no_constraints(),
             10,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         assert_eq!(last_scheduled(&[50u8; 32]).1, 1);
         assert_eq!(last_scheduled(&[51u8; 32]).1, 1);
@@ -915,6 +935,7 @@ fn profile_weights_change_the_winner() {
             no_constraints(),
             10,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         assert_eq!(last_scheduled(&[60u8; 32]).1, 1);
         assert_ok!(Scheduling::schedule_workload(
@@ -925,6 +946,7 @@ fn profile_weights_change_the_winner() {
             no_constraints(),
             10,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         assert_eq!(last_scheduled(&[61u8; 32]).1, 2);
         // An unknown profile value falls back (rank.go's convention), never
@@ -937,6 +959,7 @@ fn profile_weights_change_the_winner() {
             no_constraints(),
             10,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
     });
 }
@@ -958,6 +981,7 @@ fn abandon_releases_capacity_only_after_timeout_and_unconfirmed() {
             no_constraints(),
             100,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         let lease_id = Scheduling::scheduled_workload(hash).unwrap().lease_id;
         assert_eq!(committed(1), (1000, 100, 10));
@@ -1007,6 +1031,7 @@ fn a_confirmed_deployment_is_never_abandonable() {
             no_constraints(),
             100,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         let lease_id = Scheduling::scheduled_workload(hash).unwrap().lease_id;
 
@@ -1120,6 +1145,7 @@ fn zero_requirements_are_always_satisfied_and_never_exclude() {
             no_constraints(),
             10,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         assert_eq!(last_scheduled(&[80u8; 32]).2, 8000);
     });
@@ -1162,6 +1188,7 @@ fn an_unknown_profile_scores_with_the_fallback_row_which_can_flip_the_winner() {
             no_constraints(),
             10,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         let (_, winner, total) = last_scheduled(&[93u8; 32]);
         assert_eq!(
@@ -1177,6 +1204,7 @@ fn an_unknown_profile_scores_with_the_fallback_row_which_can_flip_the_winner() {
             no_constraints(),
             10,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         let (_, winner, total) = last_scheduled(&[94u8; 32]);
         assert_eq!(
@@ -1217,6 +1245,7 @@ fn zero_duration_is_rejected_by_the_lease_seam_and_the_pallet_commits_nothing() 
                 no_constraints(),
                 0, // duration -> the lease seam rejects ZeroDuration
                 SPEC_VERSION_V1,
+                BoundedDelivery::default(),
             ),
             DispatchError::Other("zero duration")
         );
@@ -1255,6 +1284,7 @@ fn a_release_is_verified_by_a_workload_that_only_fits_because_of_it() {
             no_constraints(),
             100,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         // While it holds the reservation, an identical-demand workload has
         // no eligible provider.
@@ -1268,6 +1298,7 @@ fn a_release_is_verified_by_a_workload_that_only_fits_because_of_it() {
                 no_constraints(),
                 100,
                 SPEC_VERSION_V1,
+                BoundedDelivery::default(),
             ),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
@@ -1289,6 +1320,7 @@ fn a_release_is_verified_by_a_workload_that_only_fits_because_of_it() {
             no_constraints(),
             100,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         assert_eq!(
             last_scheduled(&blocked).1,
@@ -1313,6 +1345,7 @@ fn schedule_for_provider_1(hash: &[u8; 32]) -> u64 {
         no_constraints(),
         100,
         SPEC_VERSION_V1,
+        BoundedDelivery::default(),
     ));
     Scheduling::scheduled_workload(hash).unwrap().lease_id
 }
@@ -1706,6 +1739,7 @@ fn a_v2_workload_is_refused_when_no_candidate_has_an_encryption_key() {
                 no_constraints(),
                 100,
                 SPEC_VERSION_V2,
+                BoundedDelivery::default(),
             ),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
@@ -1722,6 +1756,7 @@ fn a_v2_workload_is_refused_when_no_candidate_has_an_encryption_key() {
             no_constraints(),
             100,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         assert!(Scheduling::scheduled_workload([111u8; 32]).is_some());
     });
@@ -1759,6 +1794,7 @@ fn a_v2_workload_selects_the_provider_that_published_its_key() {
             no_constraints(),
             100,
             SPEC_VERSION_V1,
+            BoundedDelivery::default(),
         ));
         assert_eq!(
             Scheduling::scheduled_lease(
@@ -1782,6 +1818,7 @@ fn a_v2_workload_selects_the_provider_that_published_its_key() {
             no_constraints(),
             100,
             SPEC_VERSION_V2,
+            BoundedDelivery::default(),
         ));
         assert_eq!(
             Scheduling::scheduled_lease(
@@ -1822,6 +1859,7 @@ fn an_unknown_spec_version_is_refused_fail_closed() {
                     no_constraints(),
                     100,
                     bad,
+                    BoundedDelivery::default(),
                 ),
                 pallet_scheduling::Error::<Test>::InvalidSpecVersion
             );
@@ -1837,7 +1875,372 @@ fn an_unknown_spec_version_is_refused_fail_closed() {
             no_constraints(),
             100,
             SPEC_VERSION_V2,
+            BoundedDelivery::default(),
         ));
+    });
+}
+
+// --- ADR-045 §4 (issue #229 slice 2): the bounded delivery argument --------
+//
+// schedule_workload's `delivery` argument: up to MAX_DELIVERY_LOCATORS
+// mailbox locators of MAX_DELIVERY_LOCATOR_LEN bytes each, stored per
+// lease in DeliveryLocators, absent for the empty (custodial v1) shape.
+// The terminal-removal side (the #252 hook's third effect) is the
+// runtime's end-to-end test's job -- these tests cover the scheduling
+// side: the store, the bound, the event, the replay contract, and the
+// abandonment removal + the idempotent clearing entry.
+
+/// The delivery shape helper: one locator per seed byte, each filled
+/// with the seed -- deterministic, distinct per locator, at the bound.
+fn delivery(locator_seeds: &[u8]) -> BoundedDelivery {
+    let mut locators: Vec<[u8; MAX_DELIVERY_LOCATOR_LEN]> = Vec::new();
+    for seed in locator_seeds {
+        locators.push([*seed; MAX_DELIVERY_LOCATOR_LEN]);
+    }
+    BoundedDelivery::try_from(locators).expect("within the ADR-045 §4 bound")
+}
+
+/// The WorkloadScheduled event's delivery field, for the hash given.
+fn scheduled_delivery(workload_hash: &[u8; 32]) -> BoundedDelivery {
+    System::events()
+        .into_iter()
+        .rev()
+        .find_map(|e| match e.event {
+            RuntimeEvent::Scheduling(pallet_scheduling::Event::WorkloadScheduled {
+                workload_id_hash,
+                delivery,
+                ..
+            }) if &workload_id_hash == workload_hash => Some(delivery),
+            _ => None,
+        })
+        .expect("a WorkloadScheduled event")
+}
+
+#[test]
+fn an_empty_delivery_is_the_v1_shape_and_writes_no_locator() {
+    // The custodial v1 path has no mailbox: the EMPTY argument is the
+    // "no delivery" value, and it writes NOTHING -- the v1 path's
+    // storage footprint is byte-identical to before the argument
+    // existed. The event still carries the (empty) delivery, so the
+    // decision stays self-describing.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+
+        let mut hash = [0u8; 32];
+        hash[0] = 0xF1;
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            hash,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+            BoundedDelivery::default(),
+        ));
+        let lease_id = Scheduling::scheduled_workload(hash).unwrap().lease_id;
+        assert_eq!(
+            Scheduling::delivery_locators(lease_id),
+            None,
+            "the empty argument stores no locator entry"
+        );
+        // The decision itself is untouched by the argument's emptiness.
+        assert!(Scheduling::scheduled_lease(lease_id).is_some());
+        assert_eq!(
+            scheduled_delivery(&hash),
+            BoundedDelivery::default(),
+            "the event carries the empty delivery"
+        );
+    });
+}
+
+#[test]
+fn delivery_locators_are_stored_per_lease_and_the_event_carries_them() {
+    // One locator and two locators both store; each lease's entry is its
+    // own (keyed by lease id), and the WorkloadScheduled event carries
+    // the argument as submitted (bounded, public-endpoint-only --
+    // ADR-012 §3's one-way rule keeps the CONTENT out of anyone's
+    // personal-data class; the chain validates no content beyond the
+    // bound).
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+
+        let mut one = [0u8; 32];
+        one[0] = 0xF2;
+        let one_locator = delivery(&[0xA1]);
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            one,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+            one_locator.clone(),
+        ));
+        let lease_one = Scheduling::scheduled_workload(one).unwrap().lease_id;
+        assert_eq!(
+            Scheduling::delivery_locators(lease_one),
+            Some(one_locator.clone()),
+            "one locator stores as submitted"
+        );
+        assert_eq!(scheduled_delivery(&one), one_locator);
+
+        let mut two = [0u8; 32];
+        two[0] = 0xF3;
+        let two_locators = delivery(&[0xA1, 0xB2]);
+        // v2 + delivery: the argument is ORTHOGONAL to the commitment
+        // version (ADR-045 §4 ties delivery to the mailbox channel, not
+        // to the version) -- the v2 request carries the key gate as
+        // usual, and the locators store like any other.
+        seed_encryption_key(1);
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            two,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V2,
+            two_locators.clone(),
+        ));
+        let lease_two = Scheduling::scheduled_workload(two).unwrap().lease_id;
+        assert_eq!(
+            Scheduling::delivery_locators(lease_two),
+            Some(two_locators.clone()),
+            "two locators (the bound) store as submitted"
+        );
+        assert_ne!(lease_one, lease_two, "each lease keys its own entry");
+        assert_eq!(
+            Scheduling::delivery_locators(lease_one),
+            Some(delivery(&[0xA1])),
+            "the first lease's entry is untouched by the second"
+        );
+    });
+}
+
+#[test]
+fn the_delivery_bound_is_enforced_at_construction_and_on_the_wire() {
+    // ADR-045 §4's bound, both ends:
+    //
+    // - The locator COUNT (at most 2) is BoundedVec's: a third locator
+    //   cannot be constructed (try_from fails) and a wire-level
+    //   three-locator argument fails SCALE decoding BEFORE dispatch --
+    //   so there is no dispatchable error for it, the same convention
+    //   every bounded call argument in the repo uses.
+    // - The locator LENGTH (128 bytes) is structural: the element is a
+    //   fixed [u8; 128], so a locator longer than the bound is
+    //   UNREPRESENTABLE -- a 129-byte buffer cannot become a locator at
+    //   all (the slice-to-array conversion refuses it), and the chain
+    //   never sees an over-length locator. Shorter locators are
+    //   zero-padded by the CALLER (the documented convention: the wire
+    //   element is exactly 128 bytes).
+    use codec::{Decode, Encode};
+
+    // Construction: three locators fail the bound.
+    let three: Vec<[u8; MAX_DELIVERY_LOCATOR_LEN]> = vec![[1u8; MAX_DELIVERY_LOCATOR_LEN]; 3];
+    assert!(
+        BoundedDelivery::try_from(three).is_err(),
+        "a third locator fails the construction bound"
+    );
+    // The bound itself is accepted at exactly two.
+    assert!(BoundedDelivery::try_from(vec![
+        [1u8; MAX_DELIVERY_LOCATOR_LEN],
+        [2u8; MAX_DELIVERY_LOCATOR_LEN],
+    ])
+    .is_ok());
+
+    // The wire: compact(3) ++ three 128-byte locators fails decoding.
+    let mut over = vec![0x0Cu8]; // SCALE compact(3) -- single-byte mode
+    for i in 1u8..=3 {
+        over.extend_from_slice(&[i; MAX_DELIVERY_LOCATOR_LEN]);
+    }
+    assert!(
+        BoundedDelivery::decode(&mut over.as_slice()).is_err(),
+        "a three-locator argument fails SCALE decoding before dispatch"
+    );
+
+    // The wire round-trip at the bound: compact(2) ++ two 128-byte
+    // locators decodes to exactly what was submitted (257 bytes on the
+    // wire -- the shape the Agent's decoder and the Go bridge mirror).
+    let at_bound = delivery(&[0xA1, 0xB2]);
+    let encoded = at_bound.encode();
+    assert_eq!(
+        encoded.len(),
+        1 + 2 * MAX_DELIVERY_LOCATOR_LEN,
+        "compact length prefix + two fixed 128-byte locators"
+    );
+    assert_eq!(
+        BoundedDelivery::decode(&mut encoded.as_slice()).unwrap(),
+        at_bound,
+        "the wire round-trip is exact"
+    );
+
+    // The structural length bound: a 129-byte buffer is not a locator.
+    let too_long: Vec<u8> = vec![0u8; MAX_DELIVERY_LOCATOR_LEN + 1];
+    assert!(
+        <[u8; MAX_DELIVERY_LOCATOR_LEN]>::try_from(too_long).is_err(),
+        "an over-length locator is unrepresentable"
+    );
+}
+
+#[test]
+fn a_replay_ignores_a_changed_delivery_argument() {
+    // ADR-038 §2's idempotency contract covers the delivery argument
+    // like every other argument: a replay by the SAME consumer returns
+    // Ok with NO state change -- the FIRST submission's delivery is the
+    // one on record, and a different delivery on the replay is ignored
+    // (the replay check returns before any argument is read).
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+
+        let mut hash = [0u8; 32];
+        hash[0] = 0xF4;
+        let first = delivery(&[0xA1, 0xB2]);
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            hash,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+            first.clone(),
+        ));
+        let lease_id = Scheduling::scheduled_workload(hash).unwrap().lease_id;
+
+        // The replay: same consumer, DIFFERENT delivery (and different
+        // everything else that could differ) -- Ok, no state change.
+        let events_before = System::events().len();
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            hash,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+            delivery(&[0xC3]),
+        ));
+        assert_eq!(
+            Scheduling::delivery_locators(lease_id),
+            Some(first),
+            "the first submission's delivery is the one on record"
+        );
+        assert_eq!(
+            System::events().len(),
+            events_before,
+            "the replay emitted no event"
+        );
+    });
+}
+
+#[test]
+fn abandonment_removes_the_delivery_locators_with_the_record() {
+    // ADR-045 §4's "removed when the lease ends" covers the
+    // scheduling-side end too: an abandoned lease stays Created forever
+    // (pallet-lease's transition table has no terminal arm out of
+    // Created), so the #252 hook can never fire for it -- abandonment
+    // removes the locators together with the scheduling record, or they
+    // would be orphaned permanently.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+
+        let mut hash = [0u8; 32];
+        hash[0] = 0xF5;
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            hash,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+            delivery(&[0xA1, 0xB2]),
+        ));
+        let lease_id = Scheduling::scheduled_workload(hash).unwrap().lease_id;
+        assert!(Scheduling::delivery_locators(lease_id).is_some());
+
+        // Past the deployment window, unconfirmed: abandon.
+        System::set_block_number(11); // scheduled at 1 + DeploymentTimeout(10)
+        assert_ok!(Scheduling::abandon_unstarted_lease(
+            RuntimeOrigin::signed(42),
+            lease_id
+        ));
+        assert!(Scheduling::scheduled_lease(lease_id).is_none());
+        assert_eq!(
+            Scheduling::delivery_locators(lease_id),
+            None,
+            "abandonment removed the delivery locators with the record"
+        );
+    });
+}
+
+#[test]
+fn the_clear_entry_is_idempotent_and_inert_without_a_record() {
+    // The hook-facing entry (the runtime bridge calls it at every
+    // terminal transition): an unconditional idempotent removal. A lease
+    // that never scheduled, one that scheduled without delivery (the v1
+    // shape), and a re-fire after the removal are all no-ops -- never
+    // errors, never panics.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+
+        // Inert without a record.
+        Scheduling::clear_delivery_locators(9999);
+
+        // A lease scheduled WITHOUT delivery (the v1 shape): the entry
+        // is inert for it -- and stays inert for the rest of the test.
+        let mut v1_hash = [0u8; 32];
+        v1_hash[0] = 0xF6;
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            v1_hash,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+            BoundedDelivery::default(),
+        ));
+        let v1_lease = Scheduling::scheduled_workload(v1_hash).unwrap().lease_id;
+        Scheduling::clear_delivery_locators(v1_lease);
+        assert!(Scheduling::scheduled_lease(v1_lease).is_some());
+
+        // A lease WITH locators: removes them, and the re-fire is inert.
+        let mut hash = [0u8; 32];
+        hash[0] = 0xF7;
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            hash,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+            delivery(&[0xA1]),
+        ));
+        let with_locators = Scheduling::scheduled_workload(hash).unwrap().lease_id;
+        assert!(Scheduling::delivery_locators(with_locators).is_some());
+        Scheduling::clear_delivery_locators(with_locators);
+        assert_eq!(Scheduling::delivery_locators(with_locators), None);
+        Scheduling::clear_delivery_locators(with_locators); // re-fire: inert
+        assert_eq!(Scheduling::delivery_locators(with_locators), None);
     });
 }
 

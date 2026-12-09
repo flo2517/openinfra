@@ -101,6 +101,26 @@ const OFFER_CPU: u32 = 1_000_000;
 const OFFER_RAM: u64 = 100_000;
 const OFFER_STORAGE: u64 = 10_000;
 
+/// ADR-045 §4's max-shape `delivery` argument (issue #229 slice 2): two
+/// mailbox locators at the full 128-byte bound -- the heaviest
+/// `schedule_workload` path (the DeliveryLocators insert), and the shape
+/// the measured run carries so the fitted weight prices it. Deterministic
+/// content: the chain stores opaque bounded bytes.
+pub fn delivery() -> pallet_scheduling::BoundedDelivery {
+    pallet_scheduling::BoundedDelivery::try_from(alloc::vec![
+        [0x42u8; pallet_scheduling::MAX_DELIVERY_LOCATOR_LEN],
+        [0x43u8; pallet_scheduling::MAX_DELIVERY_LOCATOR_LEN],
+    ])
+    .expect("two locators at the bound")
+}
+
+/// The empty (custodial v1) `delivery` argument (ADR-045 §4, issue #229
+/// slice 2): no mailbox, no DeliveryLocators write -- the setup shape for
+/// the benchmarks whose measured dispatch does not touch delivery.
+pub fn no_delivery() -> pallet_scheduling::BoundedDelivery {
+    pallet_scheduling::BoundedDelivery::default()
+}
+
 /// Seeds `provider` with all candidate facts (registry status, offer,
 /// committed ledger, reputation vector, and -- issue #229 slice 1 --
 /// ADR-045 §3's encryption key) through the real pallets' storage, so

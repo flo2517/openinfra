@@ -198,7 +198,7 @@ pub mod pallet {
         ensure,
         pallet_prelude::*,
         sp_runtime::traits::Saturating,
-        traits::{EnsureOrigin, Get},
+        traits::{ConstU32, EnsureOrigin, Get},
     };
     use frame_system::pallet_prelude::*;
 
@@ -332,6 +332,40 @@ pub mod pallet {
     /// requirement, not the on-chain signal that carries it).
     pub const SPEC_VERSION_V1: u8 = 1;
     pub const SPEC_VERSION_V2: u8 = 2;
+
+    /// ADR-045 §4's delivery bounds (issue #229 slice 2), settled by the
+    /// ADR's acceptance: "`delivery` holds at most two locators of 128
+    /// bytes". Crate-level constants, NOT Config knobs -- the same judgment
+    /// [`PROFILE_WEIGHTS`] makes: an ADR-settled bound is strictly stronger
+    /// than a runtime-tunable one, and growing it is an ADR change, not a
+    /// governance flip.
+    pub const MAX_DELIVERY_LOCATORS: u32 = 2;
+    pub const MAX_DELIVERY_LOCATOR_LEN: usize = 128;
+
+    /// schedule_workload's bounded `delivery` argument (ADR-045 §4, issue
+    /// #229 slice 2): up to [`MAX_DELIVERY_LOCATORS`] mailbox locators,
+    /// each exactly [`MAX_DELIVERY_LOCATOR_LEN`] bytes.
+    ///
+    /// A locator names a PUBLIC service endpoint (a mailbox, ADR-045 §4)
+    /// -- never a person or a home address (ADR-012 §3's one-way rule);
+    /// the chain stores it as opaque bounded bytes and validates no
+    /// content beyond the bound. Locators shorter than the bound are
+    /// zero-padded by the caller: the fixed-array element makes ">128
+    /// bytes" unrepresentable at the type level (a wire-level bound
+    /// violation fails SCALE decoding before dispatch, so there is no
+    /// dispatchable error for it -- the same convention the call's
+    /// argument bounds use repo-wide).
+    ///
+    /// OPTIONAL in substance, PRESENT in shape: the custodial v1 path
+    /// has no mailbox, so an EMPTY argument is the "no delivery" value
+    /// (v1 intact -- an empty argument writes nothing, see
+    /// [`DeliveryLocators`]). No `Option` wrapper: the empty vector IS
+    /// the None case, one less encoding layer and one less ambiguous
+    /// state. Judgment call, named in the PR (ADR-045 §4 says the call
+    /// "gains a bounded delivery argument" without prescribing the
+    /// empty encoding).
+    pub type BoundedDelivery =
+        BoundedVec<[u8; MAX_DELIVERY_LOCATOR_LEN], ConstU32<MAX_DELIVERY_LOCATORS>>;
 
     /// The scoring table, indexed by the profile u8 above -- an exact port of
     /// rank.go's DefaultProfileWeights plus its fallbackWeights, values
@@ -498,6 +532,37 @@ pub mod pallet {
     pub type ScheduledLeases<T: Config> =
         StorageMap<_, Blake2_128Concat, u64, SchedulingRecord<T>, OptionQuery>;
 
+    /// ADR-045 §4's per-lease delivery locators (issue #229 slice 2):
+    /// schedule_workload's `delivery` argument, stored per lease and
+    /// removed when the workload ends.
+    ///
+    /// A SEPARATE map, not a [`SchedulingRecord`] field: (a) no stored
+    /// record changes shape, so no storage migration rides this addition
+    /// (the #248/#249 lesson -- a widened record without a version gate
+    /// decodes unsafely); (b) the record must SURVIVE terminalization
+    /// (settle_provider_reward reads it -- terminalization releases the
+    /// hook's effects but never removes the record), so a locator stored
+    /// inside it could not be "removed when the lease ends" without
+    /// rewriting a record settlement reads; (c) the Agent's poll surface
+    /// (ADR-044 Phase B) is one dedicated map lookup, keyed exactly like
+    /// the sibling lease maps.
+    ///
+    /// ABSENT = no delivery: an empty `delivery` argument (the custodial
+    /// v1 shape) writes NOTHING -- the v1 path's storage footprint is
+    /// byte-identical to before this argument existed. Removal happens
+    /// at BOTH ends of a workload's on-chain life: issue #252's terminal
+    /// hook (Completed/Expired -- the ADR's "removed when the lease
+    /// ends", via the runtime's LeaseTerminalBridge) and
+    /// abandon_unstarted_lease (the scheduling-side end: an abandoned
+    /// lease is `Created` forever -- the transition table has no terminal
+    /// arm out of Created -- so a hook-only removal would orphan its
+    /// locators permanently). Both paths go through
+    /// [`Pallet::clear_delivery_locators`], which is idempotent.
+    #[pallet::storage]
+    #[pallet::getter(fn delivery_locators)]
+    pub type DeliveryLocators<T: Config> =
+        StorageMap<_, Blake2_128Concat, u64, BoundedDelivery, OptionQuery>;
+
     /// ADR-038 §3's bounded, enumerable mirror of the eligible-provider
     /// set -- the O(N) scan surface schedule_workload iterates. Maintained
     /// on every offer announce/remove and eligibility status change via
@@ -594,12 +659,26 @@ pub mod pallet {
         /// recomputing the pure function against this block's finalized
         /// state derives the identical figure (ADR-038 §2's
         /// reproducibility claim, made auditable).
+        ///
+        /// `delivery` (ADR-045 §4, issue #229 slice 2) is the bounded
+        /// mailbox-locator argument as submitted -- empty for the
+        /// custodial v1 shape. Carrying it keeps the scheduling decision
+        /// self-describing on-chain (an observer sees what delivery was
+        /// committed without a storage read). Bounded by the type (at
+        /// most 2 x 128 bytes + prefix) and public-endpoint-only by
+        /// construction: a locator names a public service, never a
+        /// person (ADR-012 §3's one-way rule). No decoder exists
+        /// anywhere in the repository today (the Agent's pull watcher
+        /// discovers the decision through the ScheduledLeases STORAGE
+        /// map, deliberately not by walking events -- pull.rs's module
+        /// doc), so the field addition breaks no consumer.
         WorkloadScheduled {
             who: T::AccountId,
             workload_id_hash: [u8; 32],
             lease_id: u64,
             provider: T::AccountId,
             total_bps: u32,
+            delivery: BoundedDelivery,
         },
         /// An unconfirmed lease past DeploymentTimeout had its committed
         /// capacity released (the orchestrator's MarkFailed path is the
@@ -736,6 +815,23 @@ pub mod pallet {
         /// resource_hash (ADR-045 §2: no new storage field, and ADR-038
         /// §2's idempotency key keeps working -- a retry with the same
         /// bytes is the same request).
+        ///
+        /// ADR-045 §4 (issue #229 slice 2): the trailing `delivery`
+        /// argument is the workload's bounded mailbox delivery -- up to
+        /// [`MAX_DELIVERY_LOCATORS`] locators of [`MAX_DELIVERY_LOCATOR_LEN`]
+        /// bytes each (see [`BoundedDelivery`]). An EMPTY argument is the
+        /// custodial v1 shape: no mailbox, nothing stored, the v1 path's
+        /// storage footprint byte-identical to before the argument
+        /// existed. A non-empty argument is stored per lease in
+        /// [`DeliveryLocators`] and removed when the workload ends (the
+        /// #252 terminal hook and abandon_unstarted_lease -- see that
+        /// map's doc). The argument is ORTHOGONAL to spec_version: the
+        /// ADR ties delivery to the mailbox channel, not to the
+        /// commitment version, and a v1 request carrying locators is
+        /// stored exactly like a v2 one (judgment call, named in the
+        /// PR). Idempotent replays ignore it (the replay check returns
+        /// before any argument is read -- the FIRST submission's delivery
+        /// is the one on record).
         #[pallet::call_index(0)]
         #[pallet::weight(T::WeightInfo::schedule_workload())]
         #[allow(clippy::too_many_arguments)]
@@ -747,6 +843,7 @@ pub mod pallet {
             constraints: BoundedConstraints<T>,
             duration: BlockNumberFor<T>,
             spec_version: u8,
+            delivery: BoundedDelivery,
         ) -> DispatchResult {
             let caller = ensure_signed(origin)?;
             ensure!(
@@ -875,6 +972,17 @@ pub mod pallet {
                     scheduled_at: frame_system::Pallet::<T>::block_number(),
                 },
             );
+            // ADR-045 §4 (issue #229 slice 2): the bounded delivery
+            // argument, stored per lease -- same atomic dispatch as the
+            // decision itself (reserve + lease + records + locators
+            // commit or revert together). An EMPTY argument writes
+            // nothing: the custodial v1 shape keeps its exact pre-
+            // delivery storage footprint, and the Agent's poll surface
+            // (absence of the map entry) says "no mailbox" without a
+            // second read.
+            if !delivery.is_empty() {
+                DeliveryLocators::<T>::insert(lease_id, delivery.clone());
+            }
             NextLeaseId::<T>::put(lease_id.saturating_add(1));
 
             Self::deposit_event(Event::WorkloadScheduled {
@@ -883,6 +991,7 @@ pub mod pallet {
                 lease_id,
                 provider,
                 total_bps,
+                delivery,
             });
             Ok(())
         }
@@ -917,6 +1026,16 @@ pub mod pallet {
 
             T::CapacityLedger::release(&record.provider, record.cpu, record.ram, record.storage);
             ScheduledLeases::<T>::remove(lease_id);
+            // ADR-045 §4 (issue #229 slice 2): the delivery locators die
+            // with the workload's scheduling record. Abandonment IS an
+            // end for the workload -- and the ONLY end a record-less
+            // start ever gets: an abandoned lease stays `Created` in
+            // pallet-lease forever (the transition table has no terminal
+            // arm out of Created), so the #252 hook can never fire for
+            // it and a hook-only removal would orphan the locators
+            // permanently. Idempotent like every removal here (an
+            // unconditional kill; absent = no-op).
+            DeliveryLocators::<T>::remove(lease_id);
             Self::deposit_event(Event::LeaseAbandoned {
                 lease_id,
                 provider: record.provider,
@@ -1125,6 +1244,29 @@ pub mod pallet {
             }
             TerminalLeaseBlocks::<T>::insert(lease_id, at);
             Ok(())
+        }
+
+        /// ADR-045 §4's delivery-locator removal (issue #229 slice 2):
+        /// deletes `lease_id`'s [`DeliveryLocators`] entry. The writer is
+        /// issue #252's hook like the entry above -- the runtime's
+        /// LeaseTerminalBridge calls it from pallet-lease's
+        /// `apply_terminal_effects` at every terminal transition, the
+        /// ONE insertion point where a scheduled lease's locators die
+        /// with the lease. (abandon_unstarted_lease removes them on the
+        /// scheduling side directly -- the ADR's "removed when the lease
+        /// ends" covers both ends of a workload's on-chain life; see the
+        /// map's doc.)
+        ///
+        /// Idempotent by construction: an unconditional storage kill, so
+        /// a re-fire, a lease that never had locators (the custodial v1
+        /// shape -- absent = no delivery), or a lease with no scheduling
+        /// record at all are all no-ops, never errors. Trust: like
+        /// record_terminal_lease_block above, this is a runtime-wiring
+        /// entry point, not an extrinsic -- no permissionless caller
+        /// exists; the hook asserts the transition inside pallet-lease's
+        /// validated transition.
+        pub fn clear_delivery_locators(lease_id: u64) {
+            DeliveryLocators::<T>::remove(lease_id);
         }
 
         /// The bounded-mirror maintenance entry point (ADR-038 §3: "kept

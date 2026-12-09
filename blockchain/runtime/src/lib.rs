@@ -170,7 +170,27 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // OnRuntimeUpgrade migration: no existing record changes shape.
     // transaction_version moves alongside (below) for the new call
     // encodings + the re-encoded schedule_workload.
-    spec_version: 12,
+    //
+    // Issue #229 slice 2 (ADR-045 §4, mailbox delivery -- the on-chain
+    // half of #229's second slice): bumped 12 -> 13. Renumbered at
+    // integration if another bump merges first (the branch carried 13
+    // before the rebase; main+1 at push time is the target -- the same
+    // convention #291's renumber note established). TWO changes ride
+    // together, both in pallet-scheduling: (a) schedule_workload gains
+    // the trailing `delivery` argument -- ADR-045 §4's bounded mailbox
+    // locators (up to two, 128 bytes each) -- and the WorkloadScheduled
+    // event carries it (bounded, public-endpoint-only, ADR-012 §3);
+    // (b) the new DeliveryLocators storage map (per-lease locators,
+    // removed at terminalization through issue #252's hook's new third
+    // effect and by abandon_unstarted_lease). #255's working rule bumps
+    // spec_version whenever calls or storage change; both do. No
+    // OnRuntimeUpgrade migration: no existing record changes shape (the
+    // locators are a NEW map, a deliberate choice over a
+    // SchedulingRecord field -- the #248/#249 lesson -- and the map
+    // starts empty). transaction_version moves alongside (below): the
+    // schedule_workload call is RE-ENCODED (a new argument), the
+    // 4 -> 5 / 5 -> 6 precedent verbatim.
+    spec_version: 13,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -224,7 +244,24 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // owner's review on this PR directed the sync (the drift test
     // parses this literal; a mismatch fails the Provider Agent job,
     // whose path guard now also fires on blockchain/runtime/ changes).
-    transaction_version: 5,
+    //
+    // Issue #229 slice 2 (ADR-045 §4): bumped 5 -> 6. Same #255-rule
+    // reasoning as 4 -> 5, ONE call-encoding change: pallet-scheduling's
+    // schedule_workload is re-encoded -- the trailing `delivery`
+    // argument (ADR-045 §4's bounded mailbox locators) joins the call.
+    // No NEW call indexes join the chain's call space (the hook's
+    // delivery removal is an internal effect, not an extrinsic), so
+    // this is the re-encoding half of the rule only. The registrar's
+    // exact-match gate exists precisely to refuse a runtime whose call
+    // vocabulary the bridge does not speak, so registrar.go's
+    // supportedTransactionVersion (and the networkvalidator fake
+    // chain's values) move in lockstep -- the drift tests catch a
+    // one-sided bump. The extrinsic ENVELOPE (TxExtension/ChargeTip,
+    // signer/era/signature layout) is unchanged, so the bridge's
+    // runtimeExtrinsicVersion stays 4. The agent-chain build constants
+    // (EXPECTED_SPEC_VERSION / EXPECTED_TRANSACTION_VERSION, issue
+    // #276's drift guard) are synced to 13/6 in this same PR.
+    transaction_version: 6,
     system_version: 1,
 };
 
@@ -849,13 +886,15 @@ impl pallet_scheduling::LeaseCreator<interface::AccountId, BlockNumberFor<Runtim
 }
 
 /// ADR-038 §4's terminal-transition hook (issue #252) + ADR-047 §4's
-/// terminal-block registration, resolved for pallet-lease: the three
-/// methods forward to the pallets that own the facts -- the scheduling
-/// record read (the committed amounts and the provider they were
-/// reserved against), the saturating capacity release
-/// (pallet-resource-market), and the first-write-wins terminal-block
-/// entry (pallet-scheduling). Same direction as the five bridges above:
-/// the runtime owns the wiring, and pallet-lease holds no compile
+/// terminal-block registration + ADR-045 §4's delivery-locator removal
+/// (issue #229 slice 2), resolved for pallet-lease: the four methods
+/// forward to the pallets that own the facts -- the scheduling record
+/// read (the committed amounts and the provider they were reserved
+/// against), the saturating capacity release (pallet-resource-market),
+/// the first-write-wins terminal-block entry (pallet-scheduling), and
+/// the delivery-locator removal (pallet-scheduling's
+/// DeliveryLocators). Same direction as the five bridges above: the
+/// runtime owns the wiring, and pallet-lease holds no compile
 /// dependency on pallet-scheduling or pallet-resource-market (the trait
 /// is pallet-lease's own; the dependency graph stays acyclic, since
 /// pallet-scheduling already depends on pallet-lease's LeaseState).
@@ -881,6 +920,13 @@ impl pallet_openinfra_lease::OnLeaseTerminal<interface::AccountId, BlockNumberFo
         // pallet's hook ignores the result deliberately.
         pallet_scheduling::Pallet::<Runtime>::record_terminal_lease_block(lease_id, at)
     }
+    fn clear_delivery(lease_id: u64) {
+        // ADR-045 §4 (issue #229 slice 2): the third effect at the ONE
+        // terminal insertion point -- the lease's mailbox locators die
+        // with the lease. Idempotent unconditional removal; leases
+        // without locators (the custodial v1 shape) are no-ops.
+        pallet_scheduling::Pallet::<Runtime>::clear_delivery_locators(lease_id);
+    }
 }
 
 /// ADR-038 §3's O(N) weight for pallet-scheduling, MEASURED (issue #253):
@@ -904,6 +950,18 @@ impl pallet_openinfra_lease::OnLeaseTerminal<interface::AccountId, BlockNumberFo
 /// (v1 carries the upper bound -- the conservative direction). The
 /// ref_time constants above are still the v1-path fit; the re-fit from
 /// the first Benchmarks CI run including this change is named in the PR.
+///
+/// Issue #229 slice 2 (ADR-045 §4) moves schedule_workload's DERIVED
+/// write term 7 -> 8: the bounded `delivery` argument's DeliveryLocators
+/// insert (the benchmark suite now measures the max-shape delivery --
+/// two 128-byte locators -- so the fitted shape carries the write; an
+/// empty delivery -- the custodial v1 argument -- saves the write, and
+/// the declared weight stays the upper bound, FRAME charging one weight
+/// per call regardless of arguments). PER_CAND is unchanged (the
+/// delivery write is O(1), outside the scan). DERIVED, not measured:
+/// the ref_time/proof constants are still CI run 48224883320's fit; the
+/// re-fit from the first Benchmarks CI run including this change is
+/// named in the PR (the #291 precedent for a same-PR derived bump).
 ///
 /// The fit's validity range is [1, MaxSchedulableProviders] (= the suite's
 /// `MAX_CANDIDATES` = 1024): the weight is evaluated at the runtime's bound
@@ -940,21 +998,40 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
         // Benchmarks CI run that includes this change (named in the PR);
         // until then the DbWeight term is the honest carrier of the extra
         // read's production price.
+        //
+        // Issue #229 slice 2 (ADR-045 §4): the writes term is raised
+        // 7 -> 8 -- DERIVED (see the struct doc): the delivery argument's
+        // DeliveryLocators insert, O(1), measured at the suite's max-shape
+        // delivery (two 128-byte locators); the ref_time/proof constants
+        // get re-fitted from the first Benchmarks CI run including this
+        // change (named in the PR). An empty delivery (the custodial v1
+        // argument) writes nothing -- the declared weight stays the upper
+        // bound.
         let n = u64::from(MaxSchedulableProviders::get());
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         Weight::from_parts(60_995_000, 351)
             .saturating_add(Weight::from_parts(18_353_448, 385).saturating_mul(n))
             .saturating_add(db.reads(9u64.saturating_add(5u64.saturating_mul(n))))
-            .saturating_add(db.writes(7))
+            .saturating_add(db.writes(8))
     }
 
     fn abandon_unstarted_lease() -> Weight {
         // Measured (same run; median of samples -- no components):
         // ref_time 29_195_000 ps, reads 7, writes 4, proof_size 457.
+        //
+        // Issue #229 slice 2 (ADR-045 §4): the writes term is raised
+        // 4 -> 5 -- DERIVED: the DeliveryLocators removal rides the
+        // abandonment (the locators die with the scheduling record; an
+        // abandoned lease never reaches a terminal arm, so this is the
+        // only end that removes them for an un-started workload). The
+        // removal is an unconditional storage kill -- +1 write, +0 reads
+        // (FRAME's map removal does not check existence first), so the
+        // read term is unchanged. ref_time/proof re-fit from the first
+        // Benchmarks CI run including this change (named in the PR).
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         Weight::from_parts(29_195_000, 457)
             .saturating_add(db.reads(7))
-            .saturating_add(db.writes(4))
+            .saturating_add(db.writes(5))
     }
 
     fn confirm_deployed() -> Weight {
@@ -999,6 +1076,13 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
 /// stub: ADR-038 §3 already names the sibling pallets' stubbed weights as
 /// a known pre-existing gap out of scope here, and #253's boundary for
 /// pallet-lease is `update_lease_state`'s weight only.
+///
+/// Issue #229 slice 2 (ADR-045 §4) raises the wired terminal-path write
+/// term 5 -> 6 (DERIVED -- the hook's new DeliveryLocators-removal
+/// effect, an unconditional kill: +1 write, +0 reads) for both
+/// `update_lease_state` and `request_completion`; the ref_time/proof
+/// constants stay the run's fit until the suite's next measurement (the
+/// lease benchmark now seeds a max-shape delivery) -- named in the PR.
 pub struct LeaseWeightInfo;
 
 impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
@@ -1009,10 +1093,18 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
     }
 
     fn update_lease_state() -> Weight {
+        // Measured terminal path (CI run 48224883320: reads 8, writes 5)
+        // + issue #229 slice 2 (ADR-045 §4): the hook's third effect --
+        // the DeliveryLocators removal -- adds ONE unconditional storage
+        // kill (FRAME's map removal does not check existence first:
+        // +1 write, +0 reads). DERIVED until the suite's next measurement
+        // lands (the lease benchmark now seeds a max-shape delivery, so
+        // the measured terminal path carries the removal; named in the
+        // PR). ref_time/proof unchanged pending that re-fit.
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         Weight::from_parts(35_087_000, 618)
             .saturating_add(db.reads(8))
-            .saturating_add(db.writes(5))
+            .saturating_add(db.writes(6))
     }
 
     fn request_completion() -> Weight {
@@ -1020,11 +1112,16 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
         // slice 1: ADR-045 §5's consumer-signed stop runs the SAME
         // terminal arm as update_lease_state's Active -> Completed
         // transition -- the identical #252 hook (scheduled_reservation
-        // read, Committed read+write, TerminalLeaseBlocks read+write)
-        // plus the lease record's own read+write -- so the measured
-        // sibling's terminal-path figures (CI run 48224883320: ref_time
+        // read, Committed read+write, TerminalLeaseBlocks read+write,
+        // and since slice 2 the DeliveryLocators removal) plus the lease
+        // record's own read+write -- so the measured sibling's
+        // terminal-path figures (CI run 48224883320: ref_time
         // 35_087_000 ps, reads 8, writes 5, proof_size 618) are the
-        // honest anchor until the suite's own measurement lands. The
+        // honest anchor until the suite's own measurement lands. Issue
+        // #229 slice 2 (ADR-045 §4) raises the anchor's write term 5 -> 6
+        // for the hook's new third effect (the unconditional
+        // DeliveryLocators removal: +1 write, +0 reads), matching
+        // update_lease_state's derived term above. The
         // pallet-scheduling-benchmarks lease suite measures it directly
         // (the Benchmarks CI job runs pallet_openinfra_lease with
         // --extrinsic='*'); replace these with that run's numbers when
@@ -1033,7 +1130,7 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         Weight::from_parts(35_087_000, 618)
             .saturating_add(db.reads(8))
-            .saturating_add(db.writes(5))
+            .saturating_add(db.writes(6))
     }
 }
 
@@ -1750,6 +1847,7 @@ mod tests {
                     },
                     0, // duration -> pallet-lease's ZeroDuration
                     pallet_scheduling::SPEC_VERSION_V1,
+                    pallet_scheduling::BoundedDelivery::default(),
                 ),
                 pallet_openinfra_lease::Error::<Runtime>::ZeroDuration
             );
@@ -1778,6 +1876,7 @@ mod tests {
                 },
                 100,
                 pallet_scheduling::SPEC_VERSION_V1,
+                pallet_scheduling::BoundedDelivery::default(),
             ));
 
             // Decision, lease, and reservation committed together.
@@ -1826,6 +1925,7 @@ mod tests {
                 },
                 100,
                 pallet_scheduling::SPEC_VERSION_V1,
+                pallet_scheduling::BoundedDelivery::default(),
             ));
             assert_eq!(
                 pallet_scheduling::ScheduledWorkloads::<Runtime>::get(hash).map(|w| w.lease_id),
@@ -1862,6 +1962,7 @@ mod tests {
                     },
                     100,
                     pallet_scheduling::SPEC_VERSION_V1,
+                    pallet_scheduling::BoundedDelivery::default(),
                 ),
                 pallet_scheduling::Error::<Runtime>::WorkloadIdTaken
             );
@@ -1971,6 +2072,7 @@ mod tests {
                 },
                 100,
                 pallet_scheduling::SPEC_VERSION_V1,
+                pallet_scheduling::BoundedDelivery::default(),
             ));
             let lease_id2 = pallet_scheduling::ScheduledWorkloads::<Runtime>::get(hash2)
                 .map(|w| w.lease_id)
@@ -2114,6 +2216,7 @@ mod tests {
                     },
                     100,
                     pallet_scheduling::SPEC_VERSION_V1,
+                    pallet_scheduling::BoundedDelivery::default(),
                 ));
                 lease_ids[i] = pallet_scheduling::ScheduledWorkloads::<Runtime>::get([seed; 32])
                     .expect("the decision is recorded")
@@ -2277,6 +2380,428 @@ mod tests {
         });
     }
 
+    // --- ADR-045 §4 (issue #229 slice 2): bounded mailbox delivery -------
+
+    /// The two locators at the bound -- the max-shape `delivery`
+    /// argument (two 128-byte mailbox locators, ADR-045 §4). Deterministic
+    /// content: the chain stores opaque bounded bytes.
+    fn delivery_two_locators() -> pallet_scheduling::BoundedDelivery {
+        frame_support::BoundedVec::try_from(vec![
+            [0xA1u8; pallet_scheduling::MAX_DELIVERY_LOCATOR_LEN],
+            [0xB2u8; pallet_scheduling::MAX_DELIVERY_LOCATOR_LEN],
+        ])
+        .expect("two locators at the bound")
+    }
+
+    /// ADR-045 §4 end to end on the REAL ledger (the #291/#272 idiom):
+    /// schedule_workload's `delivery` argument is stored per lease in
+    /// DeliveryLocators (max shape: two 128-byte locators), the
+    /// WorkloadScheduled event carries it, and EVERY terminal arm of the
+    /// #252 hook removes it -- Active -> Completed, Disputed ->
+    /// Completed (and NOT at the non-terminal Active -> Disputed step),
+    /// Active -> Expired -- plus the consumer-signed request_completion
+    /// (ADR-045 §5, the same terminal arm). The empty (custodial v1)
+    /// argument writes NOTHING: the v1 path's storage footprint is
+    /// byte-identical to before the argument existed, and terminalizing
+    /// such a lease is uniformly inert.
+    #[test]
+    fn delivery_locators_are_stored_per_lease_and_removed_at_terminalization() {
+        use frame_support::{assert_ok, BoundedVec};
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let provider = interface::AccountId::from([3_u8; 32]);
+        let caller = interface::AccountId::from([1_u8; 32]);
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![(provider.clone(), 1_000_000), (caller.clone(), 1_000_000)],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+
+            // The same setup as on_chain_scheduling_end_to_end.
+            assert_ok!(
+                pallet_provider_registry::Pallet::<Runtime>::register_provider(
+                    RuntimeOrigin::signed(provider.clone()),
+                    [3_u8; 32]
+                )
+            );
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::bond_stake(
+                RuntimeOrigin::signed(provider.clone()),
+                1_000
+            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Verified
+            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Active
+            ));
+            assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
+                RuntimeOrigin::signed(provider.clone()),
+                4_000, // cpu millicores
+                4_096, // ram mb
+                512,   // storage gb
+                BoundedVec::try_from(vec![1_u8]).unwrap()
+            ));
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
+                    RuntimeOrigin::root(),
+                    true
+                )
+            );
+
+            let delivery = delivery_two_locators();
+            let sched = |seed: u8| {
+                assert_ok!(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                    RuntimeOrigin::signed(caller.clone()),
+                    [seed; 32],
+                    pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                    pallet_scheduling::BoundedRequirements {
+                        cpu_millicores: 1_000,
+                        ram_mb: 100,
+                        storage_gb: 10,
+                    },
+                    pallet_scheduling::BoundedConstraints {
+                        required_zone: BoundedVec::default(),
+                        min_reputation_bps: 0,
+                        requires_vm: false,
+                    },
+                    100,
+                    pallet_scheduling::SPEC_VERSION_V1,
+                    delivery.clone(),
+                ));
+                pallet_scheduling::ScheduledWorkloads::<Runtime>::get([seed; 32])
+                    .expect("the decision is recorded")
+                    .lease_id
+            };
+
+            // Lease 1: the locators are stored per lease, atomically with
+            // the decision, and the event carries them.
+            let lease_1 = sched(0xD2);
+            assert_eq!(
+                pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_1),
+                Some(delivery.clone()),
+                "the max-shape delivery is stored per lease"
+            );
+            assert!(
+                System::events().iter().any(|e| matches!(
+                    &e.event,
+                    RuntimeEvent::Scheduling(pallet_scheduling::Event::WorkloadScheduled {
+                        lease_id,
+                        delivery: d,
+                        ..
+                    }) if *lease_id == lease_1 && d == &delivery
+                )),
+                "the WorkloadScheduled event carries the delivery"
+            );
+
+            // Lease 2: the empty (custodial v1) argument writes NOTHING.
+            let lease_2 = {
+                assert_ok!(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                    RuntimeOrigin::signed(caller.clone()),
+                    [0xD3; 32],
+                    pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                    pallet_scheduling::BoundedRequirements {
+                        cpu_millicores: 1_000,
+                        ram_mb: 100,
+                        storage_gb: 10,
+                    },
+                    pallet_scheduling::BoundedConstraints {
+                        required_zone: BoundedVec::default(),
+                        min_reputation_bps: 0,
+                        requires_vm: false,
+                    },
+                    100,
+                    pallet_scheduling::SPEC_VERSION_V1,
+                    pallet_scheduling::BoundedDelivery::default(),
+                ));
+                pallet_scheduling::ScheduledWorkloads::<Runtime>::get([0xD3; 32])
+                    .expect("the decision is recorded")
+                    .lease_id
+            };
+            assert_eq!(
+                pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_2),
+                None,
+                "the empty delivery argument is the v1 shape: no entry, no write"
+            );
+
+            // Arm 1 -- Active -> Completed removes the locators.
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_1,
+                    pallet_openinfra_lease::LeaseState::Active
+                )
+            );
+            System::set_block_number(10);
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_1,
+                    pallet_openinfra_lease::LeaseState::Completed
+                )
+            );
+            assert_eq!(
+                pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_1),
+                None,
+                "Active -> Completed removed the delivery locators (ADR-045 §4)"
+            );
+
+            // Arm 2 -- Disputed -> Completed: NOT removed at the
+            // non-terminal Active -> Disputed step, removed at the exit.
+            let lease_3 = sched(0xD4);
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_3,
+                    pallet_openinfra_lease::LeaseState::Active
+                )
+            );
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_3,
+                    pallet_openinfra_lease::LeaseState::Disputed
+                )
+            );
+            assert_eq!(
+                pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_3),
+                Some(delivery.clone()),
+                "Active -> Disputed is not terminal: the locators stay"
+            );
+            System::set_block_number(20);
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_3,
+                    pallet_openinfra_lease::LeaseState::Completed
+                )
+            );
+            assert_eq!(
+                pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_3),
+                None,
+                "Disputed -> Completed removed the delivery locators"
+            );
+
+            // Arm 3 -- Active -> Expired removes the locators.
+            let lease_4 = sched(0xD5);
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_4,
+                    pallet_openinfra_lease::LeaseState::Active
+                )
+            );
+            let end = pallet_openinfra_lease::Leases::<Runtime>::get(lease_4)
+                .expect("the fourth lease exists")
+                .end;
+            System::set_block_number(end);
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_4,
+                    pallet_openinfra_lease::LeaseState::Expired
+                )
+            );
+            assert_eq!(
+                pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_4),
+                None,
+                "Active -> Expired removed the delivery locators"
+            );
+
+            // ADR-045 §5's consumer-signed stop: the same terminal arm,
+            // the same removal. request_completion is Active-only
+            // (ADR-045 §5's strict transition), so activate first.
+            let lease_5 = sched(0xD6);
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_5,
+                    pallet_openinfra_lease::LeaseState::Active
+                )
+            );
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::request_completion(
+                    RuntimeOrigin::signed(caller.clone()),
+                    lease_5
+                )
+            );
+            assert_eq!(
+                pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_5),
+                None,
+                "request_completion removed the delivery locators"
+            );
+
+            // The empty-delivery (custodial v1) lease terminalizes
+            // uniformly inert: the hook's third effect is an idempotent
+            // no-op where there are no locators.
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_2,
+                    pallet_openinfra_lease::LeaseState::Active
+                )
+            );
+            System::set_block_number(130);
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_2,
+                    pallet_openinfra_lease::LeaseState::Completed
+                )
+            );
+            assert_eq!(
+                pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_2),
+                None,
+                "the empty-delivery lease is inert through terminalization"
+            );
+        });
+    }
+
+    /// ADR-045 §4's removal covers BOTH ends of a workload's on-chain
+    /// life: a refused scheduling attempt commits nothing (atomicity --
+    /// the locators ride the same dispatch as the decision), and
+    /// abandon_unstarted_lease -- the scheduling-side end, the only end
+    /// an un-started lease ever gets (Created has no terminal arm) --
+    /// removes them together with the scheduling record.
+    #[test]
+    fn delivery_locators_follow_the_workload_through_refusal_and_abandonment() {
+        use frame_support::{assert_noop, assert_ok, BoundedVec};
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let provider = interface::AccountId::from([3_u8; 32]);
+        let caller = interface::AccountId::from([1_u8; 32]);
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![(provider.clone(), 1_000_000), (caller.clone(), 1_000_000)],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+
+            // The refusal: NO candidates at all -- schedule_workload with
+            // a delivery argument fails closed (NoEligibleProvider) and
+            // commits nothing: no locator, no record, no reservation.
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
+                    RuntimeOrigin::root(),
+                    true
+                )
+            );
+            assert_noop!(
+                pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                    RuntimeOrigin::signed(caller.clone()),
+                    [0xE1; 32],
+                    pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                    pallet_scheduling::BoundedRequirements {
+                        cpu_millicores: 1_000,
+                        ram_mb: 100,
+                        storage_gb: 10,
+                    },
+                    pallet_scheduling::BoundedConstraints {
+                        required_zone: BoundedVec::default(),
+                        min_reputation_bps: 0,
+                        requires_vm: false,
+                    },
+                    100,
+                    pallet_scheduling::SPEC_VERSION_V1,
+                    delivery_two_locators(),
+                ),
+                pallet_scheduling::Error::<Runtime>::NoEligibleProvider
+            );
+            assert!(
+                pallet_scheduling::DeliveryLocators::<Runtime>::iter()
+                    .next()
+                    .is_none(),
+                "a refused decision committed no locator"
+            );
+
+            // The abandonment: a real scheduled lease with locators,
+            // unconfirmed, past the deployment window.
+            assert_ok!(
+                pallet_provider_registry::Pallet::<Runtime>::register_provider(
+                    RuntimeOrigin::signed(provider.clone()),
+                    [3_u8; 32]
+                )
+            );
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::bond_stake(
+                RuntimeOrigin::signed(provider.clone()),
+                1_000
+            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Verified
+            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Active
+            ));
+            assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
+                RuntimeOrigin::signed(provider.clone()),
+                4_000,
+                4_096,
+                512,
+                BoundedVec::try_from(vec![1_u8]).unwrap()
+            ));
+            assert_ok!(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                RuntimeOrigin::signed(caller.clone()),
+                [0xE2; 32],
+                pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                pallet_scheduling::BoundedRequirements {
+                    cpu_millicores: 1_000,
+                    ram_mb: 100,
+                    storage_gb: 10,
+                },
+                pallet_scheduling::BoundedConstraints {
+                    required_zone: BoundedVec::default(),
+                    min_reputation_bps: 0,
+                    requires_vm: false,
+                },
+                100,
+                pallet_scheduling::SPEC_VERSION_V1,
+                delivery_two_locators(),
+            ));
+            let lease_id = pallet_scheduling::ScheduledWorkloads::<Runtime>::get([0xE2; 32])
+                .expect("the decision is recorded")
+                .lease_id;
+            assert!(
+                pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_id).is_some(),
+                "the scheduled lease holds its locators"
+            );
+            let now = System::block_number();
+            System::set_block_number(now.saturating_add(DeploymentTimeout::get()));
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::abandon_unstarted_lease(
+                    RuntimeOrigin::signed(caller.clone()),
+                    lease_id
+                )
+            );
+            assert!(
+                pallet_scheduling::ScheduledLeases::<Runtime>::get(lease_id).is_none(),
+                "the scheduling record is gone"
+            );
+            assert_eq!(
+                pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_id),
+                None,
+                "abandonment removed the delivery locators with the record"
+            );
+        });
+    }
+
     // --- ADR-045 (issue #229 slice 1): tenant on-chain identity -----------
 
     /// The canonical signing payload of a signed extrinsic, the same
@@ -2343,6 +2868,7 @@ mod tests {
             },
             duration: 100,
             spec_version,
+            delivery: pallet_scheduling::BoundedDelivery::default(),
         })
     }
 
@@ -2566,6 +3092,7 @@ mod tests {
                     },
                     100,
                     pallet_scheduling::SPEC_VERSION_V2,
+                    pallet_scheduling::BoundedDelivery::default(),
                 ),
                 pallet_scheduling::Error::<Runtime>::NoEligibleProvider
             );
@@ -2594,6 +3121,7 @@ mod tests {
                 },
                 100,
                 pallet_scheduling::SPEC_VERSION_V1,
+                pallet_scheduling::BoundedDelivery::default(),
             ));
 
             // The provider publishes its key (the real extrinsic), and a
@@ -2625,6 +3153,7 @@ mod tests {
                 },
                 100,
                 pallet_scheduling::SPEC_VERSION_V2,
+                pallet_scheduling::BoundedDelivery::default(),
             ));
             let lease_id = pallet_scheduling::ScheduledWorkloads::<Runtime>::get([0xD3_u8; 32])
                 .expect("the v2 decision committed")
@@ -2687,6 +3216,7 @@ mod tests {
                 },
                 100,
                 pallet_scheduling::SPEC_VERSION_V1,
+                pallet_scheduling::BoundedDelivery::default(),
             ));
             let lease_id = pallet_scheduling::ScheduledWorkloads::<Runtime>::get(hash)
                 .unwrap()
@@ -2787,11 +3317,17 @@ mod tests {
         // it at the production rate; the ref_time constants are re-fit
         // from the first Benchmarks run including the change (named in
         // the PR). See SchedulingWeightInfo's doc.
+        // BASE_WRITES is 8, not the fit run's 7: issue #229 slice 2
+        // (ADR-045 §4) added the delivery argument's DeliveryLocators
+        // insert -- DERIVED (the suite measures the max-shape delivery;
+        // an empty argument saves the write, the declared weight stays
+        // the upper bound); re-fit from the first Benchmarks run
+        // including the change (named in the PR).
         const BASE_REF: u64 = 60_995_000;
         const PER_CAND_REF: u64 = 18_353_448;
         const BASE_READS: u64 = 9;
         const PER_CAND_READS: u64 = 5;
-        const BASE_WRITES: u64 = 7;
+        const BASE_WRITES: u64 = 8;
         const BASE_PROOF: u64 = 351;
         const PER_CAND_PROOF: u64 = 385;
         let n = u64::from(MaxSchedulableProviders::get());
