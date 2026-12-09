@@ -708,39 +708,65 @@ jobs:
           # a different set from the dev/test artifacts the other job keeps.
           prefix-key: v1-bench-rust
           workspaces: blockchain -> target
-      - name: Build the benchmarking node
+      - name: Build the benchmarking WASM blob
         if: steps.guard.outputs.run == 'true'
         working-directory: blockchain
-        # Release build (the profile substrate's weight runs use) WITH
-        # runtime-benchmarks: the Benchmark runtime API + the suite's
-        # dispatch code compile into the WASM the subcommand drives. The
-        # WASM blob is built here (no SKIP_* on this job -- the benchmark
-        # run needs the real blob).
-        run: cargo build --release --features runtime-benchmarks -p openinfra-node --locked
+        # Step 1 of 2 (issue #253): the benchmarking runtime WASM -- the
+        # runtime built WITH runtime-benchmarks, so the Benchmark runtime
+        # API + the suite's dispatch code compile into the blob (the
+        # no_std wasm build needs frame-system's benchmarking feature for
+        # set_block_number -- the runtime's narrow feature path; see its
+        # Cargo.toml). The blob is what the node's `benchmark pallet`
+        # subcommand drives via `--runtime`. Built SEPARATELY from the node
+        # because the node's graph (the CLI's transitive test-runtime chain,
+        # ~350 crates) is incompatible with frame-support's runtime-
+        # benchmarks feature in SDK 2606 -- the node's Cargo.toml comment
+        # names the failures; the runtime's own graph carries no such
+        # chain, so this build is clean.
+        run: cargo build -p openinfra-runtime --features runtime-benchmarks --locked
+      - name: Build the node
+        if: steps.guard.outputs.run == 'true'
+        working-directory: blockchain
+        # Step 2 of 2: the node -- WITHOUT runtime-benchmarks (it needs
+        # none: the CLI it carries drives the blob from step 1). The WASM
+        # blob embedded in the node itself is NOT the benchmarking one (the
+        # subcommand is fed step 1's blob explicitly); the node's own blob
+        # is built here as part of its normal build (no SKIP_* -- the dev
+        # chain spec needs the real blob).
+        run: cargo build --release -p openinfra-node --locked
       - name: Run the pallet benchmarks
         if: steps.guard.outputs.run == 'true'
         working-directory: blockchain
         env:
-          # The dev chain spec requires a sudo public key file (the dev
-          # stack mounts one -- deployments/docker-compose.yml). The
-          # benchmark run never exercises sudo or consensus; a fixed
-          # well-formed dev key (the all-zero account) stands in:
-          # deterministic, no secret involved, nothing to provision.
+          # The node's Configuration always loads a chain spec (even with
+          # `--runtime`, whose genesis comes from the blob's own
+          # BuildGenesisConfig API instead) -- and the dev chain spec
+          # requires a sudo public key file (the dev stack mounts one --
+          # deployments/docker-compose.yml). The benchmark run never
+          # exercises sudo or consensus; a fixed well-formed dev key (the
+          # all-zero account) stands in: deterministic, no secret involved.
           OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE: ${{ runner.temp }}/bench-sudo-pub.hex
-        # --pallet names the two suites as the runtime registers them
-        # (define_benchmarks!): pallet_scheduling (the five extrinsics,
-        # schedule_workload fitted base + N x per_candidate over
-        # Linear<1, 1024>) and pallet_openinfra_lease (update_lease_state's
-        # terminal path, PR #272 review O-2). --steps/--repeat size the
-        # component sweep and the per-benchmark sample floor; the CLI's
-        # verify pass runs every benchmark before measuring (a benchmark
-        # whose setup/verification is wrong fails this step, loudly).
+        # `--runtime <blob>`: the CLI loads the benchmarking WASM from step
+        # 1 and builds the genesis state through the blob's own
+        # BuildGenesisConfig runtime API (dev preset). --pallet names the
+        # two suites as the runtime registers them (define_benchmarks!):
+        # pallet_scheduling (the five extrinsics, schedule_workload fitted
+        # base + N x per_candidate over Linear<1, 1024>) and
+        # pallet_openinfra_lease (update_lease_state's terminal path, PR
+        # #272 review O-2). --steps/--repeat size the component sweep and
+        # the per-benchmark sample floor; the CLI's verify pass runs every
+        # benchmark before measuring (a benchmark whose setup/verification
+        # is wrong fails this step, loudly).
         run: |
           printf '0000000000000000000000000000000000000000000000000000000000000000' \
             > "${OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE}"
+          BLOB=$(find target/debug/wbuild/openinfra-runtime -maxdepth 1 -name '*.wasm' | head -1)
+          test -n "$BLOB" || { echo "benchmarking blob not found"; exit 1; }
+          echo "benchmarking blob: $BLOB"
           ./target/release/openinfra-node benchmark pallet \
-            --chain dev \
+            --runtime "$BLOB" \
             --pallet=pallet_scheduling,pallet_openinfra_lease \
+            --extrinsic='*' \
             --steps=10 \
             --repeat=20 \
             --json-file=bench-weights.json

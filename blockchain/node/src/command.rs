@@ -106,28 +106,32 @@ pub fn run() -> sc_cli::Result<()> {
             runner.sync_run(|config| cmd.run::<openinfra_runtime::interface::OpaqueBlock>(&config))
         }
         Some(Subcommand::Benchmark(cmd)) => {
-            // Issue #253: the benchmarking entry point. The runtime's
-            // Benchmark runtime API (and the suite's dispatch code in the
-            // WASM) only exists in the `runtime-benchmarks` build -- the
-            // same guard the substrate node and polkadot-cli carry, so a
-            // production-built binary fails loudly instead of silently
-            // running nothing.
+            // Issue #253: the benchmarking entry point. The node carries NO
+            // runtime-benchmarks feature of its own (see its Cargo.toml
+            // comment for the SDK 2606 graph reason): the benchmarking WASM
+            // blob is built separately and fed in via the CLI's
+            // `--runtime <blob>` option; the genesis state then comes from
+            // the blob's own BuildGenesisConfig runtime API (the CLI's
+            // `--genesis-builder` default, dev preset). Without `--runtime`
+            // the chain-spec path is used as usual.
             let runner = cli.create_runner(cmd)?;
             runner.sync_run(|config| {
                 match cmd {
                     polkadot_sdk::frame_benchmarking_cli::BenchmarkCmd::Pallet(cmd) => {
-                        if !cfg!(feature = "runtime-benchmarks") {
-                            return Err(sc_cli::Error::Input(
-                                "Runtime benchmarking wasn't enabled when building the node. \
-                                 You can enable it with `--features runtime-benchmarks`."
-                                    .into(),
-                            ));
-                        }
+                        // `--runtime` takes precedence over the chain spec:
+                        // pass None so the CLI's state handler falls through
+                        // to the blob (it checks an API-passed chain spec
+                        // first, then `--chain`, then `--runtime`).
+                        let chain_spec = if cmd.runtime.is_some() {
+                            None
+                        } else {
+                            Some(config.chain_spec)
+                        };
                         // BlakeTwo256: the runtime's Hashing (the
                         // SolochainDefaultConfig prelude); () extra host
                         // functions -- the same pairing polkadot-cli uses.
                         cmd.run_with_spec::<polkadot_sdk::sp_runtime::traits::BlakeTwo256, ()>(
-                            Some(config.chain_spec),
+                            chain_spec,
                         )
                     }
                     _ => Err(sc_cli::Error::Input(

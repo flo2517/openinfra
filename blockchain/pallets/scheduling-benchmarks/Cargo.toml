@@ -50,14 +50,15 @@ default = ["std", "runtime-benchmarks"]
 # `try_successful_origin` a REQUIRED EnsureOrigin method whose impls in
 # pallet-availability/pallet-reputation are gated on THOSE crates' own
 # same-named features -- a lockstep this crate (which depends on neither)
-# cannot complete. The benchmarking build gets frame-support's feature from
-# the runtime's `polkadot-sdk/runtime-benchmarks` instead, and the runtime's
-# feature completes the lockstep (it enables availability's and
-# reputation's features alongside). Default-on: this crate IS benchmark
-# code -- a direct build of it (workspace clippy/tests) means "build the
-# suite". The runtime opts the crate in explicitly under its own
-# `runtime-benchmarks` feature (with default-features = false), so the
-# production runtime graph never carries it.
+# cannot complete. The runtime's narrow feature path (its Cargo.toml
+# comment names the whole story: why the polkadot-sdk umbrella is not used,
+# and why frame-system's benchmarking feature arrives through an optional
+# direct dep instead) keeps this crate's own feature empty and correct.
+# Default-on: this crate IS benchmark code -- a direct build of it
+# (workspace clippy/tests) means "build the suite". The runtime opts the
+# crate in explicitly under its own `runtime-benchmarks` feature (with
+# default-features = false), so the production runtime graph never carries
+# it.
 runtime-benchmarks = []
 std = [
     "frame-benchmarking/std",

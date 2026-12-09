@@ -21,11 +21,20 @@ pub enum Subcommand {
     PurgeChain(sc_cli::PurgeChainCmd),
     Revert(sc_cli::RevertCmd),
     ChainInfo(sc_cli::ChainInfoCmd),
-    /// Issue #253: the benchmarking subcommand (frame-benchmarking-cli),
-    /// available in the `runtime-benchmarks` node build. Only the
+    /// Issue #253: the benchmarking subcommand (frame-benchmarking-cli,
+    /// carried by the metacrate's "node" feature). It drives a runtime
+    /// blob through the CLI's `--runtime <blob>` option -- the benchmarking
+    /// WASM is built separately (`cargo build -p openinfra-runtime --features
+    /// runtime-benchmarks`; see the node Cargo.toml comment for why the
+    /// node itself carries no runtime-benchmarks feature). Only the
     /// `pallet` sub-command is wired -- the CI benchmarking job runs
-    /// `benchmark pallet` against the runtime's Benchmark API; the
-    /// overhead/block/machine/extrinsic variants need inherent-data
-    /// builders this development node does not provide.
+    /// `benchmark pallet`; the overhead/block/machine/extrinsic variants
+    /// need inherent-data builders this development node does not provide.
+    /// `#[command(subcommand)]`: BenchmarkCmd is itself a subcommand enum
+    /// (Pallet/Storage/Overhead/Block/Machine/Extrinsic); without the
+    /// attribute clap's derive treats the payload as flattened arguments
+    /// (`BenchmarkCmd: clap::Args` -- the bound the first CI run of PR
+    /// #275 reported missing; the polkadot-cli declares it the same way).
+    #[command(subcommand)]
     Benchmark(polkadot_sdk::frame_benchmarking_cli::BenchmarkCmd),
 }
