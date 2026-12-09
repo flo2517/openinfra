@@ -1,6 +1,7 @@
 package pki
 
 import (
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
@@ -9,6 +10,8 @@ import (
 	"encoding/pem"
 	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -102,6 +105,43 @@ func leafClientCert(t *testing.T, ca *CA, providerID string) (tls.Certificate, e
 	return tls.Certificate{Certificate: [][]byte{block.Bytes}, PrivateKey: priv}, pub
 }
 
+// loadTestCertificate reads a PEM cert+key pair from a testdata file into a
+// tls.Certificate. The testdata directory is the repository's sanctioned
+// home for deliberately non-compliant curve material (the ADR-048 §5 CI
+// denylist excludes testdata/ from its scan, and this repository's rule has
+// no test exemption for generating such material in code -- see
+// TestEveryTLSConfigLiteralUsesCurvePreferences' comment); the P-256 client
+// certificate below is exactly that: prohibited NIST-curve material, kept
+// out of compiled code on purpose.
+func loadTestCertificate(t *testing.T, certPath, keyPath string) tls.Certificate {
+	t.Helper()
+	certPEM, err := os.ReadFile(certPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", certPath, err)
+	}
+	keyPEM, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", keyPath, err)
+	}
+	certBlock, _ := pem.Decode(certPEM)
+	if certBlock == nil {
+		t.Fatalf("%s did not decode as PEM", certPath)
+	}
+	keyBlock, _ := pem.Decode(keyPEM)
+	if keyBlock == nil {
+		t.Fatalf("%s did not decode as PEM", keyPath)
+	}
+	key, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
+	if err != nil {
+		t.Fatalf("parse %s: %v", keyPath, err)
+	}
+	signer, ok := key.(crypto.Signer)
+	if !ok {
+		t.Fatalf("%s is not a crypto.Signer", keyPath)
+	}
+	return tls.Certificate{Certificate: [][]byte{certBlock.Bytes}, PrivateKey: signer}
+}
+
 func TestFullHandshakeAcceptsCAChainedLeafCertificate(t *testing.T) {
 	fixture := newTestCA(t)
 	serverConfig := ServerTLSConfig(serverIdentity(t), fixture.ca, alwaysNotRevoked{})
@@ -134,6 +174,31 @@ func TestFullHandshakeAcceptsBootstrapSelfSignedCertificate(t *testing.T) {
 
 	if err := dial(t, serverConfig, clientCert); err != nil {
 		t.Fatalf("expected a well-formed self-signed bootstrap certificate to complete the handshake: %v", err)
+	}
+}
+
+// TestFullHandshakeRejectsSelfSignedP256ClientCertificate is the ADR-048 §1
+// counterpart of TestFullHandshakeAcceptsBootstrapSelfSignedCertificate: the
+// bootstrap trust class accepts the *shape* of any well-formed self-signed
+// certificate (ADR-027 §2), but never a prohibited NIST-curve key. A joining
+// client presenting a self-signed P-256 certificate must fail the handshake
+// -- before this enforcement existed, ClientCertVerifier's IsSelfSigned
+// branch admitted it and Go then verified its P-256 CertificateVerify, which
+// is exactly the "accepts or verifies" a NIST key ADR-048 §1 prohibits. The
+// Ed25519-keyed certificate in the test above still passes the same
+// bootstrap path, so the rejection below is the key type, not the shape.
+//
+// The P-256 material is a committed testdata fixture (see
+// loadTestCertificate's comment for why it cannot be generated in code).
+func TestFullHandshakeRejectsSelfSignedP256ClientCertificate(t *testing.T) {
+	fixture := newTestCA(t)
+	serverConfig := ServerTLSConfig(serverIdentity(t), fixture.ca, alwaysNotRevoked{})
+	clientCert := loadTestCertificate(t,
+		filepath.Join("testdata", "bootstrap-client-p256.crt"),
+		filepath.Join("testdata", "bootstrap-client-p256.key"))
+
+	if err := dial(t, serverConfig, clientCert); err == nil {
+		t.Fatal("expected a self-signed P-256 client certificate to be rejected (ADR-048 §1/§2: VerifyConnection must enforce an Ed25519 leaf on both server configs)")
 	}
 }
 

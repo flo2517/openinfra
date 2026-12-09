@@ -2,7 +2,9 @@ package pki
 
 // ADR-048 (issue #242) tests: the CurvePreferences helper carries no NIST
 // curve, every tls.Config literal in the repository sets it through the
-// helper, and the client-side leaf verifier refuses non-Ed25519 peers.
+// helper, the client-side leaf verifier refuses non-Ed25519 peers, and
+// every production server-side literal that requests client certificates
+// enforces the Ed25519 leaf on its clients.
 
 import (
 	"crypto/ecdsa"
@@ -16,6 +18,7 @@ import (
 	"go/token"
 	"io/fs"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -215,4 +218,152 @@ func TestRequireEd25519Leaf(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestEveryClientAuthTLSConfigEnforcesEd25519Leaf extends the AST scan (the
+// PR #258 owner review requested it to lock the server side in for the
+// future) to ADR-048's other direction: every production tls.Config literal
+// that requests client certificates (ClientAuth at or above
+// RequestClientCert) must also set VerifyConnection to the
+// pki.RequireEd25519Leaf callback. Chain verification alone does not check
+// the client leaf's key type, so without it a joining client's P-256
+// certificate can complete the handshake -- the exact gap both Control
+// Plane server configs had before the owner-review fix (ServerTLSConfig's
+// IsSelfSigned bootstrap branch admitted any well-formed self-signed
+// certificate; the cmd/controlplane fallback's RequireAndVerifyClientCert +
+// ClientCAs checked the chain but nothing else).
+//
+// Test files are exempt, deliberately: this repository's harnesses simulate
+// peers on purpose -- networkvalidator's fake Agent server runs
+// `ClientAuth: tls.RequireAnyClientCert` without enforcing an Ed25519
+// client leaf because the rule under test there is the ChallengeClient's,
+// not the harness's -- and a harness that must admit a non-Ed25519 client
+// cannot add the callback without breaking its own scenario. The production
+// (non-test) literals that ship are what this rule locks down; the
+// CurvePreferences rule above still covers test files, because curve
+// preferences have no legitimate test-only exception.
+func TestEveryClientAuthTLSConfigEnforcesEd25519Leaf(t *testing.T) {
+	root := filepath.Clean(filepath.Join("..", ".."))
+	var files []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "node_modules" {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, "_test.go") {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	if len(files) == 0 {
+		t.Fatalf("no .go files found under %s -- the scan would pass vacuously", root)
+	}
+
+	fset := token.NewFileSet()
+	var violations []string
+	for _, file := range files {
+		parsed, err := parser.ParseFile(fset, file, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", file, err)
+		}
+		ast.Inspect(parsed, func(n ast.Node) bool {
+			literal, ok := n.(*ast.CompositeLit)
+			if !ok || !isTLSConfigLiteral(literal) {
+				return true
+			}
+			checkClientAuthEnforcesEd25519Leaf(fset, literal, &violations)
+			return true
+		})
+	}
+	if len(violations) > 0 {
+		t.Errorf("tls.Config literals requesting client certificates without VerifyConnection: pki.RequireEd25519Leaf (ADR-048 §1/§2):\n  %s",
+			strings.Join(violations, "\n  "))
+	}
+}
+
+// checkClientAuthEnforcesEd25519Leaf appends one violation when a
+// tls.Config literal requests client certificates but does not set
+// VerifyConnection to the RequireEd25519Leaf leaf verifier.
+func checkClientAuthEnforcesEd25519Leaf(fset *token.FileSet, literal *ast.CompositeLit, violations *[]string) {
+	var clientAuth, verifyConnection ast.Expr
+	// CompositeLit elements are Elts (not StructType.Fields); a keyed
+	// element like `ClientAuth: ...` is an *ast.KeyValueExpr.
+	for _, element := range literal.Elts {
+		keyed, ok := element.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		key, ok := keyed.Key.(*ast.Ident)
+		if !ok {
+			continue
+		}
+		switch key.Name {
+		case "ClientAuth":
+			clientAuth = keyed.Value
+		case "VerifyConnection":
+			verifyConnection = keyed.Value
+		}
+	}
+	if !requestsClientCertificates(clientAuth) {
+		return
+	}
+	if isRequireEd25519Leaf(verifyConnection) {
+		return
+	}
+	*violations = append(*violations, fmt.Sprintf(
+		"%s: tls.Config literal requests client certificates but VerifyConnection is not pki.RequireEd25519Leaf (ADR-048 §1/§2: chain verification does not check the client leaf key type)", fset.Position(literal.Pos())))
+}
+
+// requestsClientCertificates reports whether a ClientAuth field value asks
+// for client certificates: one of the four tls.ClientAuthType constants at
+// or above RequestClientCert -- spelled by selector (tls.RequireAnyClientCert
+// and friends), by bare identifier under an import alias, or as a raw
+// ordinal ≥ 1 (RequestClientCert's value). A value the scan cannot resolve
+// (a variable) is not flagged: the rule proves compliance for literal
+// constants only, and no repository code sets ClientAuth from a variable.
+func requestsClientCertificates(value ast.Expr) bool {
+	switch typed := value.(type) {
+	case *ast.SelectorExpr:
+		return isClientAuthConstantAtLeastRequest(typed.Sel.Name)
+	case *ast.Ident:
+		return isClientAuthConstantAtLeastRequest(typed.Name)
+	case *ast.BasicLit:
+		if typed.Kind == token.INT {
+			ordinal, err := strconv.Atoi(typed.Value)
+			return err == nil && ordinal >= 1
+		}
+	}
+	return false
+}
+
+func isClientAuthConstantAtLeastRequest(name string) bool {
+	switch name {
+	case "RequestClientCert", "RequireAnyClientCert", "VerifyClientCertIfGiven", "RequireAndVerifyClientCert":
+		return true
+	}
+	return false
+}
+
+// isRequireEd25519Leaf reports whether a VerifyConnection field value is
+// the RequireEd25519Leaf callback (bare identifier inside package pki,
+// qualified selector elsewhere). Matching the name -- rather than merely
+// "any non-nil callback" -- is the point: an arbitrary verifier proves
+// nothing about the leaf key type, and a future server config that needs a
+// different verifier must update this rule deliberately, not slip past it.
+func isRequireEd25519Leaf(value ast.Expr) bool {
+	switch typed := value.(type) {
+	case *ast.Ident:
+		return typed.Name == "RequireEd25519Leaf"
+	case *ast.SelectorExpr:
+		return typed.Sel.Name == "RequireEd25519Leaf"
+	}
+	return false
 }
