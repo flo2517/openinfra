@@ -13,6 +13,12 @@ pub struct AgentConfig {
     pub control_plane: ControlPlaneSettings,
     #[serde(default)]
     pub executor: ExecutorSettings,
+    /// Issue #228 Phase A (ADR-044 §8): the chain access settings. `#[serde(default)]`
+    /// so every config written before this field existed keeps loading with
+    /// today's behaviour -- `chain_mode` defaults to `off`, the only mode that
+    /// changes nothing observable (design §7.2's boundary).
+    #[serde(default)]
+    pub chain: ChainSettings,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -58,6 +64,145 @@ pub struct SecuritySettings {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ControlPlaneSettings {
     pub endpoint: String,
+}
+
+/// Issue #228 Phase A (ADR-044 §8, design §3.5): the Agent's chain access
+/// mode. `off` is today's behaviour and the default; `verify` is Phase A's
+/// verified-push mode (slice 2 wires it into the deploy path); `pull` is
+/// Phase B (ADR-044 §4) and is refused explicitly wherever it is validated,
+/// never silently treated as `verify`.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainMode {
+    #[default]
+    Off,
+    Verify,
+    Pull,
+}
+
+/// Which ADR-044 §1-allowed chain source reads finalized state: the default
+/// embedded light client (source 1 -- verifies GRANDPA finality itself) or the
+/// operator's own full node (source 2 -- fenced to loopback/local sockets in
+/// `agent-chain::source_operator`).
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainSource {
+    #[default]
+    LightClient,
+    OperatorNode,
+}
+
+/// The runtime versions this Agent build expects the finalized chain to
+/// report (design §3.5's `supported_spec_versions`): the exact-match gate's
+/// expected side. They live in CONFIG, never in gate code, so a runtime bump
+/// (e.g. #264 moving the runtime to spec 7 / transaction 4) is a config
+/// change -- and the gate exists precisely to refuse a chain whose versions
+/// drifted from what this build speaks (ADR-044 §1's runtime-compatibility
+/// rule, the Control Plane bridge's `supportedSpecVersion` rule extended to
+/// the Agent).
+pub const DEFAULT_SUPPORTED_SPEC_VERSION: u32 = 7;
+pub const DEFAULT_SUPPORTED_TRANSACTION_VERSION: u32 = 4;
+
+/// ADR-044 §5's `MaxFinalityLag`: refuse new work while the finalized head
+/// is more than this many blocks behind what peers announce (design §4.3,
+/// J8: 20 blocks ≈ 1 minute at the testnet's 3 s block time).
+pub const DEFAULT_MAX_FINALITY_LAG: u64 = 20;
+
+/// The wall-clock half of ADR-044 §5's gate ("or older than a wall-clock
+/// bound"): the finalized head must have advanced within this window. 60 s =
+/// `DEFAULT_MAX_FINALITY_LAG` × the testnet's 3 s block time (worker.go:197),
+/// the same two-minute-class bound the ADR proposes, corrected for the real
+/// block time (design §8 J8).
+pub const DEFAULT_MAX_FINALITY_STALE_SECS: u64 = 60;
+
+/// Bounded sub-budget for one whole verification (design §3.4: checks 0–4
+/// under one timeout, well inside the handler's 60 s deploy budget).
+pub const DEFAULT_VERIFICATION_TIMEOUT_SECS: u64 = 10;
+
+/// Issue #228 Phase A chain access settings (design §3.5). Every field is
+/// `#[serde(default)]` so configs predating the field load unchanged with
+/// `chain_mode = off` behaviour.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ChainSettings {
+    /// `off` (default, today's behaviour) / `verify` (Phase A) / `pull`
+    /// (Phase B -- refused explicitly, never silently treated as `verify`).
+    #[serde(default)]
+    pub chain_mode: ChainMode,
+    /// ADR-044 §1 source selection: `light_client` (default) or
+    /// `operator_node`.
+    #[serde(default)]
+    pub source: ChainSource,
+    /// `source = light_client`: path to the chain spec JSON (exported from
+    /// the node's `local_testnet_chain_spec`, id `openinfra-local`; see
+    /// deployments/scripts/export-agent-chain-spec.sh). Loaded and validated
+    /// (including ADR-048 §3 boot-node filtering) at config load.
+    #[serde(default)]
+    pub chain_spec_path: PathBuf,
+    /// `source = operator_node`: the operator's own node's JSON-RPC endpoint.
+    /// Fenced at config load to loopback or a local socket (ADR-044 §1
+    /// source 2's wording -- "over loopback or a local socket"; a remote
+    /// endpoint is refused, never dialled). Empty = not configured.
+    #[serde(default)]
+    pub operator_node_endpoint: String,
+    /// `source = operator_node` over `https://`/`wss://`: PEM root(s) used to
+    /// verify the operator node's certificate (ADR-048 §2's explicit rustls
+    /// configuration -- never library defaults). Empty + a TLS endpoint =
+    /// refused fail-closed (no insecure fallback exists).
+    #[serde(default)]
+    pub operator_node_tls_ca_path: PathBuf,
+    /// The runtime spec_version this build expects (exact match; see
+    /// [`DEFAULT_SUPPORTED_SPEC_VERSION`]).
+    #[serde(default = "default_supported_spec_version")]
+    pub supported_spec_version: u32,
+    /// The runtime transaction_version this build expects (exact match).
+    #[serde(default = "default_supported_transaction_version")]
+    pub supported_transaction_version: u32,
+    /// ADR-044 §5's `MaxFinalityLag` in blocks (default 20).
+    #[serde(default = "default_max_finality_lag")]
+    pub max_finality_lag: u64,
+    /// The wall-clock half of the lag gate, seconds (default 60).
+    #[serde(default = "default_max_finality_stale_secs")]
+    pub max_finality_stale_secs: u64,
+    /// Bounded sub-budget for one verification, seconds (design §3.4).
+    #[serde(default = "default_verification_timeout_secs")]
+    pub verification_timeout_secs: u64,
+}
+
+fn default_supported_spec_version() -> u32 {
+    DEFAULT_SUPPORTED_SPEC_VERSION
+}
+
+fn default_supported_transaction_version() -> u32 {
+    DEFAULT_SUPPORTED_TRANSACTION_VERSION
+}
+
+fn default_max_finality_lag() -> u64 {
+    DEFAULT_MAX_FINALITY_LAG
+}
+
+fn default_max_finality_stale_secs() -> u64 {
+    DEFAULT_MAX_FINALITY_STALE_SECS
+}
+
+fn default_verification_timeout_secs() -> u64 {
+    DEFAULT_VERIFICATION_TIMEOUT_SECS
+}
+
+impl Default for ChainSettings {
+    fn default() -> Self {
+        Self {
+            chain_mode: ChainMode::default(),
+            source: ChainSource::default(),
+            chain_spec_path: PathBuf::new(),
+            operator_node_endpoint: String::new(),
+            operator_node_tls_ca_path: PathBuf::new(),
+            supported_spec_version: default_supported_spec_version(),
+            supported_transaction_version: default_supported_transaction_version(),
+            max_finality_lag: default_max_finality_lag(),
+            max_finality_stale_secs: default_max_finality_stale_secs(),
+            verification_timeout_secs: default_verification_timeout_secs(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -224,6 +369,7 @@ impl Default for AgentConfig {
                 endpoint: "https://127.0.0.1:50051".to_string(),
             },
             executor: ExecutorSettings::default(),
+            chain: ChainSettings::default(),
         }
     }
 }

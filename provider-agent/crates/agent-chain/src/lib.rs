@@ -1,0 +1,485 @@
+//! `agent-chain` -- the Provider Agent's chain access layer.
+//!
+//! Issue #228 Phase A, slice 1 (docs/228-phase-a-design.md §7.2): the
+//! [`ChainVerifier`] seam (verifier.rs) with its two ADR-044 §1-allowed
+//! transports -- the embedded smoldot-light client (source_light.rs, the
+//! default, the only source that verifies GRANDPA finality itself) and the
+//! operator's own full node (source_operator.rs, fenced to loopback/local
+//! sockets) -- plus the hand-rolled SCALE codec and storage-key derivations
+//! (codec.rs), cross-checked against the Go bridge's encoders.
+//!
+//! **This slice changes no deploy behaviour.** `chain_mode` defaults to
+//! `off` and stays the only mode the deploy path knows; the verifier is
+//! constructed from config and nothing else. The four pre-deploy checks and
+//! the confirmation flow land in slice 2 against this seam.
+//!
+//! Licence note (ADR-044 Status-section licence amendment, J11): smoldot and
+//! smoldot-light are `GPL-3.0-or-later WITH Classpath-exception-2.0`, accepted
+//! by the repository owner as unmodified, pinned crates.io dependencies. The
+//! Classpath exception keeps this crate's own code under its own licence when
+//! linked. Any distributed Agent binary must ship the GPL-3.0 text with the
+//! exception and name the exact smoldot/smoldot-light versions (GPL-3.0 §6) --
+//! that distribution obligation is recorded against the Agent's packaging, not
+//! this crate's code.
+
+pub mod codec;
+pub mod source_light;
+pub mod source_operator;
+pub mod verifier;
+
+use std::sync::Arc;
+
+use agent_core::ChainSettings;
+
+pub use verifier::{ChainError, ChainVerifier, FinalizedHead, LagStatus, RuntimeVersionInfo};
+
+/// ADR-048 §3 (docs/adr/048-no-nist-p256.md): the chain transports the Agent
+/// may dial are TCP and WebSocket with Noise. libp2p's QUIC and WebRTC
+/// transports authenticate with ECDSA P-256 certificates -- a NIST curve
+/// ADR-048 §1 prohibits -- so a boot-node multiaddr carrying any `/quic*` or
+/// `/webrtc*` protocol is never dialled: it is dropped at chain-spec load
+/// (with a warning), and a spec whose boot list would be emptied by that
+/// filter is refused outright (fail-closed: an Agent with no reachable
+/// ADR-048-compliant peer must not silently start with none).
+///
+/// Required test: docs/228-phase-a-design.md §6/§7.2 ("a chain spec whose
+/// boot-node list carries a `/webrtc-direct` or `/quic-v1` multiaddr is
+/// ignored or refused at config load").
+pub fn multiaddr_is_adr048_compliant(multiaddr: &str) -> bool {
+    // Multiaddr protocol names are lowercase and appear as "/name" or
+    // "/name/code" segments; a substring match on the transport names is
+    // deliberately broad (covers /quic-v1, future /quic-v2, /webrtc,
+    // /webrtc-direct, /certhash variants) -- over-filtering a legitimate
+    // TCP/WS multiaddr is impossible because neither "quic" nor "webrtc"
+    // appears in any TCP/WebSockets/DNS/IP/p2p protocol name.
+    let lowered = multiaddr.to_ascii_lowercase();
+    !(lowered.contains("/quic") || lowered.contains("/webrtc"))
+}
+
+/// The chain spec the Agent connects with: the exported `openinfra-local`
+/// (or production) spec JSON, loaded and validated at config load.
+///
+/// Genesis binding (docs/228-phase-a-design.md §2.1 "chain spec management",
+/// §7.2): the spec's `genesis.stateRootHash` is parsed here and exposed via
+/// [`ChainSpecDocument::state_root_hash`] -- the value smoldot verifies the
+/// synced chain against (the spec-level binding; smoldot will not sync a
+/// chain whose genesis differs from the spec it was given). Slice 2's
+/// extrinsic signing binds the genesis BLOCK hash instead (ADR-044 §7) -- a
+/// different value the sources bind themselves: the operator-node source
+/// reads it at construction (`chain_getBlockHash(0)`, fail-closed), the light
+/// source reads it post-sync. The integration test exercises both bindings,
+/// so a spec from another network can never become this Agent's trust anchor
+/// undetected.
+#[derive(Debug, Clone)]
+pub struct ChainSpecDocument {
+    /// The spec's `name` field (e.g. "OpenInfra Local Testnet").
+    pub name: String,
+    /// The spec's `id` field (e.g. "openinfra-local").
+    pub id: String,
+    /// The spec's `genesis.stateRootHash`, when the export carries one. The
+    /// node's current `export-chain-spec --raw` emits `genesis.raw` WITHOUT
+    /// a precomputed hash (the legacy `build-spec --raw` emitted
+    /// `genesis.hash`); smoldot computes the genesis state root from
+    /// `genesis.raw` itself, so a missing value is not an error --
+    /// `deployments/scripts/export-agent-chain-spec.sh --rpc-endpoint`
+    /// injects it from a running node's `chain_getHeader(0).stateRoot`.
+    ///
+    /// NOTE this is the state ROOT, not the genesis BLOCK hash: slice 2's
+    /// extrinsic signing binds the block hash (`chain_getBlockHash(0)`), a
+    /// different value the sources bind themselves (the operator source at
+    /// construction; the light source post-sync). The state root is what
+    /// smoldot verifies the synced chain against -- the spec-level binding.
+    state_root_hash: Option<[u8; 32]>,
+    /// The boot-node multiaddrs as they appear in the source spec (before
+    /// ADR-048 filtering) -- kept for logging/diagnostics only.
+    original_boot_nodes: Vec<String>,
+    /// The sanitized spec JSON handed to smoldot: identical to the loaded
+    /// document except `bootNodes` carries only ADR-048 §3-compliant
+    /// (TCP/WebSocket + Noise) multiaddrs.
+    sanitized_json: String,
+}
+
+impl ChainSpecDocument {
+    /// Loads and validates a chain spec from a JSON file (the
+    /// `chain_spec_path` config field).
+    pub fn load(path: &std::path::Path) -> Result<Self, ChainError> {
+        let contents = std::fs::read_to_string(path).map_err(|error| {
+            ChainError::ChainSpec(format!("read chain spec {}: {error}", path.display()))
+        })?;
+        Self::parse(&contents)
+    }
+
+    /// Parses and validates chain spec JSON. Refuses (fail-closed) a spec
+    /// that: is not valid JSON; lacks `name`/`id`; carries a `genesis` with
+    /// neither `stateRootHash` nor `raw`; has a `genesis.stateRootHash` that
+    /// is not 32 bytes of hex; or whose entire boot-node list would be
+    /// removed by the ADR-048 §3 filter.
+    pub fn parse(spec_json: &str) -> Result<Self, ChainError> {
+        let mut value: serde_json::Value = serde_json::from_str(spec_json).map_err(|error| {
+            ChainError::ChainSpec(format!("chain spec is not valid JSON: {error}"))
+        })?;
+
+        let name = value
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| ChainError::ChainSpec("chain spec has no \"name\"".into()))?
+            .to_string();
+        let id = value
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| ChainError::ChainSpec("chain spec has no \"id\"".into()))?
+            .to_string();
+
+        // genesis.stateRootHash is OPTIONAL: the node's current
+        // `export-chain-spec --raw` emits `genesis.raw` without it (smoldot
+        // computes the state root itself); a present value must still be a
+        // valid 32-byte hex -- a malformed one is refused, never ignored.
+        let state_root_hash = match value
+            .get("genesis")
+            .and_then(|genesis| genesis.get("stateRootHash"))
+        {
+            None | Some(serde_json::Value::Null) => None,
+            Some(hash) => {
+                let state_root_hex = hash.as_str().ok_or_else(|| {
+                    ChainError::ChainSpec("chain spec genesis.stateRootHash is not a string".into())
+                })?;
+                Some(parse_hash32(state_root_hex).map_err(|error| {
+                    ChainError::ChainSpec(format!("chain spec genesis.stateRootHash: {error}"))
+                })?)
+            }
+        };
+        if state_root_hash.is_none()
+            && value
+                .get("genesis")
+                .and_then(|genesis| genesis.get("raw"))
+                .is_none()
+        {
+            return Err(ChainError::ChainSpec(
+                "chain spec has neither genesis.stateRootHash nor genesis.raw (raw export required)"
+                    .into(),
+            ));
+        }
+
+        // ADR-048 §3: filter the boot-node list. smoldot dials exactly what
+        // the spec's bootNodes say, so the filter is applied to the JSON
+        // itself (the sanitized copy), not merely reported.
+        let original_boot_nodes: Vec<String> = value
+            .get("bootNodes")
+            .and_then(serde_json::Value::as_array)
+            .map(|nodes| {
+                nodes
+                    .iter()
+                    .filter_map(|node| node.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let kept: Vec<String> = original_boot_nodes
+            .iter()
+            .filter(|node| multiaddr_is_adr048_compliant(node))
+            .cloned()
+            .collect();
+        for dropped in original_boot_nodes
+            .iter()
+            .filter(|node| !multiaddr_is_adr048_compliant(node))
+        {
+            tracing::warn!(
+                multiaddr = %dropped,
+                "chain spec boot node dropped: QUIC/WebRTC transports use P-256 \
+                 certificates, prohibited by ADR-048 §3 (TCP/WebSocket + Noise only)"
+            );
+        }
+        if !original_boot_nodes.is_empty() && kept.is_empty() {
+            return Err(ChainError::ChainSpec(format!(
+                "chain spec \"{id}\" has no ADR-048 §3-compliant boot node: every boot \
+                 multiaddr uses a prohibited QUIC/WebRTC transport"
+            )));
+        }
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "bootNodes".to_string(),
+                serde_json::Value::Array(
+                    kept.iter()
+                        .map(|node| serde_json::Value::String(node.clone()))
+                        .collect(),
+                ),
+            );
+        }
+        let sanitized_json = serde_json::to_string(&value)
+            .map_err(|error| ChainError::ChainSpec(format!("re-serialize chain spec: {error}")))?;
+
+        Ok(Self {
+            name,
+            id,
+            state_root_hash,
+            original_boot_nodes,
+            sanitized_json,
+        })
+    }
+
+    /// The spec's genesis state root when the export carries one (see the
+    /// field's doc for the state-root-vs-block-hash distinction and how the
+    /// script injects it).
+    pub fn state_root_hash(&self) -> Option<[u8; 32]> {
+        self.state_root_hash
+    }
+
+    /// The spec JSON with ADR-048 §3-filtered boot nodes -- what the light
+    /// client is configured with.
+    pub fn sanitized_spec_json(&self) -> &str {
+        &self.sanitized_json
+    }
+
+    /// Boot nodes as loaded, before filtering (diagnostics/logging).
+    pub fn original_boot_nodes(&self) -> &[String] {
+        &self.original_boot_nodes
+    }
+}
+
+/// Parses a `0x`-prefixed (or bare) 32-byte hex hash.
+fn parse_hash32(hex_value: &str) -> Result<[u8; 32], String> {
+    let trimmed = hex_value.strip_prefix("0x").unwrap_or(hex_value);
+    let bytes = hex::decode(trimmed).map_err(|error| format!("not hex: {error}"))?;
+    bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("expected 32 bytes, got {}", bytes.len()))
+}
+
+/// Builds the [`ChainVerifier`] this Agent's config selects (design §3.5's
+/// dependency direction: agent-cli constructs, agent-chain implements).
+///
+/// - `chain_mode = off` (the default, and the only mode slice 1 ships):
+///   `Ok(None)` -- no chain connection, no behaviour change (ADR-044 §8's
+///   release-N posture).
+/// - `chain_mode = verify`: the configured source is constructed and its
+///   config validated end-to-end (chain spec parsed and ADR-048-filtered, or
+///   the operator endpoint fenced). Enforcement in the deploy path lands in
+///   slice 2; until then agent-cli logs this loudly rather than letting a
+///   `verify` config pass silently unverified.
+/// - `chain_mode = pull`: refused -- Phase B, not implemented (design §3.5:
+///   "rejected explicitly if set", never silently treated as `verify`).
+pub async fn build_verifier(
+    settings: &ChainSettings,
+) -> Result<Option<Arc<dyn ChainVerifier>>, ChainError> {
+    match settings.chain_mode {
+        agent_core::ChainMode::Off => Ok(None),
+        agent_core::ChainMode::Verify => {
+            let verifier: Arc<dyn ChainVerifier> = match settings.source {
+                agent_core::ChainSource::LightClient => {
+                    let spec = ChainSpecDocument::load(&settings.chain_spec_path)?;
+                    tracing::info!(
+                        chain = %spec.name,
+                        id = %spec.id,
+                        boot_nodes = spec.original_boot_nodes().len(),
+                        "loaded chain spec for the light-client source"
+                    );
+                    Arc::new(
+                        source_light::LightClientSource::connect(spec)
+                            .await
+                            .map_err(|error| {
+                                ChainError::Source(format!("light client: {error}"))
+                            })?,
+                    )
+                }
+                agent_core::ChainSource::OperatorNode => {
+                    Arc::new(source_operator::OperatorNodeSource::connect(settings).await?)
+                }
+            };
+            Ok(Some(verifier))
+        }
+        agent_core::ChainMode::Pull => Err(ChainError::UnsupportedMode(
+            "chain_mode = pull is Phase B (ADR-044 §4) and is not implemented; it is \
+             refused here explicitly, never silently treated as verify"
+                .to_string(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec_json(boot_nodes: Vec<&str>) -> String {
+        serde_json::json!({
+            "name": "OpenInfra Local Testnet",
+            "id": "openinfra-local",
+            "genesis": { "stateRootHash": format!("0x{}", "ab".repeat(32)) },
+            "bootNodes": boot_nodes,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn adr048_multiaddr_filter_keeps_tcp_and_websocket_drops_quic_and_webrtc() {
+        // The transports ADR-048 §3 allows.
+        assert!(multiaddr_is_adr048_compliant(
+            "/dns4/alice/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp"
+        ));
+        assert!(multiaddr_is_adr048_compliant(
+            "/ip4/127.0.0.1/tcp/9944/ws/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp"
+        ));
+        assert!(multiaddr_is_adr048_compliant(
+            "/ip6/::1/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp"
+        ));
+        // The transports ADR-048 §3 refuses (P-256 certificate auth).
+        assert!(!multiaddr_is_adr048_compliant(
+            "/ip4/1.2.3.4/udp/1234/quic-v1/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp"
+        ));
+        assert!(!multiaddr_is_adr048_compliant(
+            "/ip4/1.2.3.4/udp/1234/quic-v1/webtransport/certhash/uEiD/p2p/12D3KooW"
+        ));
+        assert!(!multiaddr_is_adr048_compliant(
+            "/ip4/1.2.3.4/tcp/443/webrtc-direct/p2p/12D3KooW"
+        ));
+        assert!(!multiaddr_is_adr048_compliant(
+            "/ip4/1.2.3.4/udp/1234/webrtc/p2p/12D3KooW"
+        ));
+    }
+
+    #[test]
+    fn chain_spec_with_webrtc_boot_node_is_dropped_and_survivors_kept() {
+        let spec = ChainSpecDocument::parse(&spec_json(vec![
+            "/dns4/alice/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp",
+            "/ip4/1.2.3.4/udp/1234/quic-v1/p2p/12D3KooWRejected",
+            "/ip4/1.2.3.5/tcp/443/webrtc-direct/p2p/12D3KooWRejected",
+        ]))
+        .expect("spec with one compliant boot node must load");
+        assert_eq!(spec.original_boot_nodes().len(), 3);
+        let sanitized: serde_json::Value =
+            serde_json::from_str(spec.sanitized_spec_json()).unwrap();
+        let kept = sanitized["bootNodes"].as_array().unwrap();
+        assert_eq!(kept.len(), 1, "only the TCP multiaddr survives: {kept:?}");
+        assert!(kept[0].as_str().unwrap().contains("/tcp/30333"));
+    }
+
+    #[test]
+    fn chain_spec_whose_boot_list_is_all_prohibited_is_refused() {
+        let error = ChainSpecDocument::parse(&spec_json(vec![
+            "/ip4/1.2.3.4/udp/1234/quic-v1/p2p/12D3KooWRejected",
+            "/ip4/1.2.3.5/tcp/443/webrtc-direct/p2p/12D3KooWRejected",
+        ]))
+        .expect_err("a spec with no compliant boot node must be refused");
+        assert!(
+            error.to_string().contains("ADR-048"),
+            "refusal must name the rule: {error}"
+        );
+    }
+
+    #[test]
+    fn chain_spec_without_boot_nodes_loads() {
+        // An empty boot list is not an ADR-048 violation (the spec may rely
+        // on reserved peers added at runtime); only a list that the filter
+        // EMPTIES is refused.
+        let spec = ChainSpecDocument::parse(&spec_json(vec![])).expect("empty boot list must load");
+        assert!(spec.original_boot_nodes().is_empty());
+    }
+
+    #[test]
+    fn state_root_hash_is_parsed_and_bound() {
+        let spec = ChainSpecDocument::parse(&spec_json(vec![])).expect("load");
+        assert_eq!(spec.state_root_hash(), Some([0xabu8; 32]));
+        assert_eq!(spec.name, "OpenInfra Local Testnet");
+        assert_eq!(spec.id, "openinfra-local");
+    }
+
+    #[test]
+    fn raw_genesis_without_a_precomputed_hash_is_accepted() {
+        // The node's current `export-chain-spec --raw` emits genesis.raw with
+        // no precomputed stateRootHash (smoldot computes the state root
+        // itself): accepted, state_root_hash() = None.
+        let spec = ChainSpecDocument::parse(
+            r#"{"name":"x","id":"openinfra-local","genesis":{"raw":{"top":{}}},"bootNodes":[]}"#,
+        )
+        .expect("raw genesis without hash must load");
+        assert_eq!(spec.state_root_hash(), None);
+    }
+
+    #[test]
+    fn genesis_with_neither_hash_nor_raw_is_refused() {
+        assert!(ChainSpecDocument::parse(r#"{"name":"x","id":"y","genesis":{}}"#).is_err());
+        assert!(ChainSpecDocument::parse(r#"{"name":"x","id":"y"}"#).is_err());
+    }
+
+    #[test]
+    fn malformed_chain_specs_are_refused() {
+        assert!(ChainSpecDocument::parse("not json").is_err());
+        assert!(ChainSpecDocument::parse(r#"{"name":"x","id":"y"}"#).is_err()); // no genesis
+        assert!(ChainSpecDocument::parse(
+            r#"{"name":"x","id":"y","genesis":{"hash":"0x00"},"bootNodes":[]}"#
+        )
+        .is_err()); // genesis hash not 32 bytes
+    }
+
+    // --- build_verifier mode handling (design §3.5, ADR-044 §8) ------------
+
+    #[tokio::test]
+    async fn build_verifier_off_builds_nothing_and_changes_nothing() {
+        // The default config: no chain connection, no behaviour change --
+        // slice 1's guarantee (design §7.2's boundary).
+        let settings = ChainSettings::default();
+        assert_eq!(settings.chain_mode, agent_core::ChainMode::Off);
+        let verifier = build_verifier(&settings).await.expect("off must not fail");
+        assert!(verifier.is_none());
+    }
+
+    #[tokio::test]
+    async fn build_verifier_pull_is_refused_explicitly() {
+        // Phase B is not implemented: refused by name, never silently
+        // treated as verify (design §3.5).
+        let settings = ChainSettings {
+            chain_mode: agent_core::ChainMode::Pull,
+            ..ChainSettings::default()
+        };
+        let result = build_verifier(&settings).await;
+        assert!(result.is_err(), "pull must be refused, not built");
+        if let Err(error) = result {
+            assert!(
+                matches!(error, ChainError::UnsupportedMode(_)),
+                "refusal must be the explicit mode error, got {error}"
+            );
+            assert!(error.to_string().contains("pull"));
+        }
+    }
+
+    #[tokio::test]
+    async fn build_verifier_light_client_without_a_spec_path_fails_closed() {
+        // verify + light_client but no configured spec: a config error,
+        // refused at construction -- never a silent no-op verifier.
+        let settings = ChainSettings {
+            chain_mode: agent_core::ChainMode::Verify,
+            source: agent_core::ChainSource::LightClient,
+            ..ChainSettings::default()
+        };
+        let result = build_verifier(&settings).await;
+        assert!(result.is_err(), "a missing chain spec must be refused");
+        if let Err(error) = result {
+            assert!(
+                matches!(error, ChainError::ChainSpec(_)),
+                "refusal must name the chain spec problem, got {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn build_verifier_operator_node_refuses_remote_endpoints() {
+        // verify + operator_node with a remote endpoint: the ADR-044 §1
+        // fencing fires at construction (config-load time), never at runtime.
+        let settings = ChainSettings {
+            chain_mode: agent_core::ChainMode::Verify,
+            source: agent_core::ChainSource::OperatorNode,
+            operator_node_endpoint: "http://192.0.2.10:9944".to_string(),
+            ..ChainSettings::default()
+        };
+        let result = build_verifier(&settings).await;
+        assert!(
+            result.is_err(),
+            "a remote operator endpoint must be refused"
+        );
+        if let Err(error) = result {
+            assert!(
+                matches!(error, ChainError::EndpointRefused(_)),
+                "refusal must be the endpoint fencing, got {error}"
+            );
+        }
+    }
+}
