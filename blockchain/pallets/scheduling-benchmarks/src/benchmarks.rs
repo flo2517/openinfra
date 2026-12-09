@@ -26,8 +26,8 @@ use frame_benchmarking::v2::*;
 #[benchmarks]
 mod scheduling {
     use crate::{
-        constraints, requirements, setup_candidates, workload_id_hash, Config,
-        SchedulingBench as Pallet, MAX_CANDIDATES, REQ_CPU, REQ_RAM, REQ_STORAGE,
+        constraints, delivery, no_delivery, requirements, setup_candidates, workload_id_hash,
+        Config, SchedulingBench as Pallet, MAX_CANDIDATES, REQ_CPU, REQ_RAM, REQ_STORAGE,
     };
     use frame_benchmarking::v2::*;
     use frame_support::{assert_ok, traits::Get};
@@ -48,6 +48,12 @@ mod scheduling {
     /// providers from tenant-signed requests (5 reads/candidate vs v1's
     /// 4). One weight covers both versions (FRAME charges one weight per
     /// call), so v1 carries the upper bound -- the conservative direction.
+    ///
+    /// Issue #229 slice 2 (ADR-045 §4): the measured run carries the
+    /// max-shape `delivery` argument (two 128-byte locators) -- the
+    /// heaviest argument shape, so the DeliveryLocators insert is inside
+    /// the measured write set (an empty argument -- the custodial v1
+    /// shape -- saves the write; the fitted weight stays the upper bound).
     #[benchmark]
     fn schedule_workload(n: Linear<1, MAX_CANDIDATES>) {
         setup_candidates::<T>(n);
@@ -68,14 +74,22 @@ mod scheduling {
             // ADR-045 §3: the v2 path -- the heavier per-candidate read
             // set (the encryption-key lookup), measured per candidate.
             pallet_scheduling::SPEC_VERSION_V2,
+            // ADR-045 §4: the max-shape delivery -- the DeliveryLocators
+            // insert is measured (see the doc above).
+            delivery(),
         );
 
-        // The decision, the reverse index, and the winner's reservation
-        // all committed in the one dispatch.
+        // The decision, the reverse index, the delivery locators, and the
+        // winner's reservation all committed in the one dispatch.
         let scheduled =
             pallet_scheduling::ScheduledWorkloads::<T>::get(hash).expect("decision committed");
         let record = pallet_scheduling::ScheduledLeases::<T>::get(scheduled.lease_id)
             .expect("reverse index committed");
+        assert_eq!(
+            pallet_scheduling::DeliveryLocators::<T>::get(scheduled.lease_id),
+            Some(delivery()),
+            "the max-shape delivery was stored per lease"
+        );
         assert_eq!(
             pallet_resource_market::Committed::<T>::get(&record.provider),
             pallet_resource_market::CapacityCommitment {
@@ -89,7 +103,11 @@ mod scheduling {
 
     /// ADR-038 §2's capacity-release path: a real scheduled lease (the
     /// full `schedule_workload` decision, unmeasured), the block number
-    /// advanced past `DeploymentTimeout`, then the measured abandon.
+    /// advanced past `DeploymentTimeout`, then the measured abandon. The
+    /// setup carries the max-shape delivery (ADR-045 §4, issue #229
+    /// slice 2) so the measured abandon includes the DeliveryLocators
+    /// removal with a PRESENT key -- the worst case of the unconditional
+    /// kill -- and the assertion pins it.
     #[benchmark]
     fn abandon_unstarted_lease() {
         setup_candidates::<T>(1);
@@ -103,6 +121,7 @@ mod scheduling {
             constraints::<T>(),
             T::MaxDuration::get(),
             pallet_scheduling::SPEC_VERSION_V1,
+            delivery(),
         ));
         let lease_id = pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
             .expect("setup scheduled")
@@ -122,6 +141,11 @@ mod scheduling {
         assert!(
             pallet_scheduling::ScheduledLeases::<T>::get(lease_id).is_none(),
             "the reverse index entry was removed"
+        );
+        assert_eq!(
+            pallet_scheduling::DeliveryLocators::<T>::get(lease_id),
+            None,
+            "the delivery locators were removed with the record (ADR-045 §4)"
         );
         assert_eq!(
             pallet_resource_market::Committed::<T>::get(&provider),
@@ -186,7 +210,9 @@ mod scheduling {
     }
 
     /// Shared setup for the confirmation benchmarks: one candidate + a
-    /// real `schedule_workload` decision; returns the lease id.
+    /// real `schedule_workload` decision; returns the lease id. The
+    /// delivery argument is the empty v1 shape -- the measured
+    /// confirmation dispatches do not touch delivery.
     fn scheduled_lease<T: Config>(hash: [u8; 32]) -> u64 {
         let caller = whitelisted_caller::<T::AccountId>();
         assert_ok!(pallet_scheduling::Pallet::<T>::schedule_workload(
@@ -199,6 +225,7 @@ mod scheduling {
             // Unmeasured setup call: the v1 (custodial) path -- the
             // measured run above is the v2 one.
             pallet_scheduling::SPEC_VERSION_V1,
+            no_delivery(),
         ));
         pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
             .expect("setup scheduled")
@@ -211,8 +238,11 @@ mod scheduling {
 /// scheduling record behind it, so the measured dispatch carries the hook's
 /// full work -- `scheduled_reservation` (the ScheduledLeases read),
 /// `release_capacity` (the Committed read + write), `record_terminal_block`
-/// (the TerminalLeaseBlocks read + write) -- through the runtime's REAL
-/// `OnLeaseTerminal` bridge (T = Runtime: no mirror, no mock).
+/// (the TerminalLeaseBlocks read + write), and `clear_delivery` (the
+/// DeliveryLocators removal, ADR-045 §4 / issue #229 slice 2 -- the setup
+/// seeds the max-shape delivery so the removal runs against a PRESENT key)
+/// -- through the runtime's REAL `OnLeaseTerminal` bridge (T = Runtime: no
+/// mirror, no mock).
 ///
 /// One weight covers every transition of the extrinsic (FRAME charges one
 /// weight per call): the terminal arm is the heaviest (the hook fires), so
@@ -228,7 +258,8 @@ mod scheduling {
 #[benchmarks]
 mod lease {
     use crate::{
-        constraints, requirements, setup_candidates, workload_id_hash, Config, LeaseBench as Pallet,
+        constraints, delivery, requirements, setup_candidates, workload_id_hash, Config,
+        LeaseBench as Pallet,
     };
     use frame_benchmarking::v2::*;
     use frame_support::{assert_ok, traits::Get};
@@ -238,8 +269,11 @@ mod lease {
     #[benchmark]
     fn update_lease_state() {
         // A real scheduled lease: the full schedule_workload decision
-        // (record + committed capacity), moved to Active so the measured
-        // transition is the terminal Active -> Completed arm.
+        // (record + committed capacity + the max-shape ADR-045 §4
+        // delivery locators, so the measured terminal dispatch carries
+        // the hook's locator removal with a PRESENT key -- the worst
+        // case), moved to Active so the measured transition is the
+        // terminal Active -> Completed arm.
         setup_candidates::<T>(1);
         let hash = workload_id_hash(5);
         let caller = whitelisted_caller::<T::AccountId>();
@@ -251,6 +285,7 @@ mod lease {
             constraints::<T>(),
             T::MaxDuration::get(),
             pallet_scheduling::SPEC_VERSION_V1,
+            delivery(),
         ));
         let lease_id = pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
             .expect("setup scheduled")
@@ -268,8 +303,9 @@ mod lease {
         _(RawOrigin::Root, lease_id, LeaseState::Completed);
 
         // The hook's real effects, on the real ledgers: the lease is
-        // terminal, the record's committed amounts are released, and the
-        // transition's block is recorded.
+        // terminal, the record's committed amounts are released, the
+        // transition's block is recorded, and the ADR-045 §4 delivery
+        // locators are removed.
         assert_eq!(
             pallet_openinfra_lease::Leases::<T>::get(lease_id)
                 .expect("lease exists")
@@ -287,14 +323,21 @@ mod lease {
             Some(frame_system::Pallet::<T>::block_number()),
             "the hook recorded the terminal block"
         );
+        assert_eq!(
+            pallet_scheduling::DeliveryLocators::<T>::get(lease_id),
+            None,
+            "the hook removed the delivery locators (ADR-045 §4)"
+        );
     }
 
     /// ADR-045 §5's consumer-signed stop (issue #229 slice 1): the
     /// measured dispatch is the lease's own `consumer` completing its
     /// `Active` lease -- the same terminal arm `update_lease_state` runs
-    /// (the #252 hook fires: capacity released, terminal block recorded),
-    /// so the measured read/write set is the terminal path's, through the
-    /// runtime's REAL `OnLeaseTerminal` bridge at T = Runtime.
+    /// (the #252 hook fires: capacity released, terminal block recorded,
+    /// ADR-045 §4 delivery locators removed -- the setup seeds the
+    /// max-shape delivery), so the measured read/write set is the
+    /// terminal path's, through the runtime's REAL `OnLeaseTerminal`
+    /// bridge at T = Runtime.
     #[benchmark]
     fn request_completion() {
         setup_candidates::<T>(1);
@@ -308,6 +351,7 @@ mod lease {
             constraints::<T>(),
             T::MaxDuration::get(),
             pallet_scheduling::SPEC_VERSION_V1,
+            delivery(),
         ));
         let lease_id = pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
             .expect("setup scheduled")
@@ -343,6 +387,11 @@ mod lease {
             pallet_scheduling::TerminalLeaseBlocks::<T>::get(lease_id),
             Some(frame_system::Pallet::<T>::block_number()),
             "the hook recorded the terminal block"
+        );
+        assert_eq!(
+            pallet_scheduling::DeliveryLocators::<T>::get(lease_id),
+            None,
+            "the hook removed the delivery locators (ADR-045 §4)"
         );
     }
 }

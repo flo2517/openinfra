@@ -9,9 +9,10 @@ pub trait ProviderLookup<AccountId> {
 }
 
 /// ADR-038 §4's terminal-transition hook (issue #252) + ADR-047 §4's
-/// terminal-block registration: what pallet-lease calls when a lease
-/// enters a terminal state (Completed or Expired). The runtime bridges
-/// the three methods to the pallets that own the facts -- the same
+/// terminal-block registration + ADR-045 §4's delivery-locator removal
+/// (issue #229 slice 2): what pallet-lease calls when a lease enters a
+/// terminal state (Completed or Expired). The runtime bridges the four
+/// methods to the pallets that own the facts -- the same
 /// narrow-trait-per-concern discipline every other cross-pallet seam in
 /// this codebase uses (pallet-scheduling's CapacityLedger/LeaseCreator,
 /// pallet-escrow's LeaseExists): pallet-lease holds NO compile
@@ -50,6 +51,18 @@ pub trait OnLeaseTerminal<AccountId, BlockNumber> {
     /// returned for fidelity to the entry it forwards to and ignored by
     /// the caller.
     fn record_terminal_block(lease_id: u64, at: BlockNumber) -> DispatchResult;
+
+    /// ADR-045 §4's delivery-locator removal (issue #229 slice 2):
+    /// deletes the lease's mailbox locators from pallet-scheduling's
+    /// DeliveryLocators map, through the runtime bridge (the entry is
+    /// pallet-scheduling's clear_delivery_locators). Called on EVERY
+    /// terminal transition -- the ADR's "removed when the lease ends" --
+    /// including for leases with no scheduling record and for leases
+    /// scheduled without a delivery argument (the custodial v1 shape):
+    /// the entry is an unconditional idempotent removal, so those are
+    /// documented no-ops, and the hook stays uniform (one insertion
+    /// point, three effects, no per-lease branching in the caller).
+    fn clear_delivery(lease_id: u64);
 }
 
 pub trait WeightInfo {
@@ -235,9 +248,10 @@ pub mod pallet {
         }
 
         /// ADR-038 §4's release hook + ADR-047 §4's terminal-block
-        /// registration (issue #252): the effects every transition into
-        /// a terminal state (Completed or Expired) carries. Within the
-        /// current transition table those are exactly the
+        /// registration + ADR-045 §4's delivery-locator removal (issue
+        /// #229 slice 2): the effects every transition into a terminal
+        /// state (Completed or Expired) carries. Within the current
+        /// transition table those are exactly the
         /// Active -> Completed, Active -> Expired, and Disputed ->
         /// Completed arms; the hook keys on the NEW state being terminal
         /// rather than on the (old, new) pair, so any future arm added
@@ -266,10 +280,22 @@ pub mod pallet {
         ///    the terminal block is a property of the lease, the entry
         ///    is first-write-wins and infallible, and the write is
         ///    inert-but-uniform for leases no settlement will ever read.
+        /// 3. Remove the lease's ADR-045 §4 delivery locators (mailbox
+        ///    endpoints schedule_workload stored per lease), on EVERY
+        ///    terminal transition and uniformly -- including for
+        ///    record-less leases and for leases scheduled with the empty
+        ///    (custodial v1) delivery argument: the removal is an
+        ///    idempotent unconditional kill, so those are documented
+        ///    no-ops and the caller stays branch-free. The ADR's
+        ///    "removed when the lease ends"; the scheduling-side end
+        ///    (abandon_unstarted_lease) removes them directly in
+        ///    pallet-scheduling, since an abandoned lease never reaches
+        ///    a terminal arm here.
         ///
-        /// Both effects are individually idempotent (saturating release,
-        /// first-write-wins record), so even a hypothetical re-fire of
-        /// this entry cannot corrupt the ledger or move a recorded block.
+        /// All three effects are individually idempotent (saturating
+        /// release, first-write-wins record, unconditional removal), so
+        /// even a hypothetical re-fire of this entry cannot corrupt the
+        /// ledger, move a recorded block, or resurrect a locator.
         pub fn apply_terminal_effects(lease_id: LeaseId) {
             let at = frame_system::Pallet::<T>::block_number();
             if let Some((provider, cpu, ram, storage)) =
@@ -280,6 +306,10 @@ pub mod pallet {
             // Infallible by construction (first-write-wins insert); the
             // DispatchResult is deliberately ignored.
             let _ = T::OnLeaseTerminal::record_terminal_block(lease_id, at);
+            // ADR-045 §4 (issue #229 slice 2): the locators die with the
+            // lease. Infallible by construction (unconditional removal);
+            // no result to ignore.
+            T::OnLeaseTerminal::clear_delivery(lease_id);
         }
     }
 
@@ -329,12 +359,14 @@ pub mod pallet {
                 lease.state = new_state;
                 // ADR-038 §4's hook (issue #252): every transition into
                 // a terminal state releases the lease's committed
-                // capacity and records its terminal block (ADR-047 §4).
-                // Keyed on the new state being terminal -- within this
-                // table exactly the Active -> Completed, Active ->
-                // Expired, and Disputed -> Completed arms; Created ->
-                // Active and Active -> Disputed are not terminal and
-                // fire nothing. The table itself above is unchanged.
+                // capacity, records its terminal block (ADR-047 §4), and
+                // removes its ADR-045 §4 delivery locators (issue #229
+                // slice 2). Keyed on the new state being terminal --
+                // within this table exactly the Active -> Completed,
+                // Active -> Expired, and Disputed -> Completed arms;
+                // Created -> Active and Active -> Disputed are not
+                // terminal and fire nothing. The table itself above is
+                // unchanged.
                 if matches!(new_state, LeaseState::Completed | LeaseState::Expired) {
                     Self::apply_terminal_effects(lease_id);
                 }
@@ -360,10 +392,11 @@ pub mod pallet {
         /// SAME terminal arm as `update_lease_state`'s (ADR-045 §5: "it
         /// moves an `Active` lease to `Completed`"), firing issue #252's
         /// `apply_terminal_effects` -- the lease's committed capacity is
-        /// released and its terminal block recorded (ADR-047 §4) -- and
-        /// emitting the SAME `LeaseStateChanged` event, so every reader
-        /// (indexers, the Agent's ADR-044 §6 terminal-state watch) keeps
-        /// working unchanged: the stop reaches the provider with no
+        /// released, its terminal block recorded (ADR-047 §4), and its
+        /// ADR-045 §4 delivery locators removed (issue #229 slice 2) --
+        /// and emitting the SAME `LeaseStateChanged` event, so every
+        /// reader (indexers, the Agent's ADR-044 §6 terminal-state watch)
+        /// keeps working unchanged: the stop reaches the provider with no
         /// Control Plane involved.
         ///
         /// Judgment calls, named in the PR:
@@ -398,7 +431,9 @@ pub mod pallet {
                 lease.state = LeaseState::Completed;
                 // The same terminal arm update_lease_state runs: release
                 // the committed capacity + record the terminal block
-                // (issue #252's hook, ADR-047 §4's duration input).
+                // (issue #252's hook, ADR-047 §4's duration input) +
+                // remove the ADR-045 §4 delivery locators (issue #229
+                // slice 2).
                 Self::apply_terminal_effects(lease_id);
                 Self::deposit_event(Event::LeaseStateChanged {
                     lease_id,

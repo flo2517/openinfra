@@ -18,12 +18,16 @@ import (
 )
 
 const (
-	// supportedSpecVersion is 12, not 11, and supportedTransactionVersion
-	// is 5, not 4: issue #229 slice 1 (ADR-045, tenant on-chain identity
-	// + workload-spec delivery) added two extrinsics and re-encoded one,
-	// renumbered at integration after #294 (#285) took 11 -- full
-	// rationale in the "spec_version 11 -> 12" paragraph below. Before
-	// that: issue #285 -- #275 changed runtime code (DbWeight =
+	// supportedSpecVersion is 13, not 12, and supportedTransactionVersion
+	// is 6, not 5: issue #229 slice 2 (ADR-045 §4, the bounded mailbox
+	// delivery argument) re-encoded schedule_workload (a new `delivery`
+	// argument) and added the DeliveryLocators storage + the #252 hook's
+	// third effect -- full rationale in the "spec_version 12 -> 13"
+	// paragraph below. Before that: issue #229 slice 1 (ADR-045, tenant
+	// on-chain identity + workload-spec delivery) added two extrinsics and
+	// re-encoded one, renumbered at integration after #294 (#285) took 11
+	// -- full rationale in the "spec_version 11 -> 12" paragraph below.
+	// Before that: issue #285 -- #275 changed runtime code (DbWeight =
 	// RocksDbWeight + the measured WeightInfo) but landed under spec 10,
 	// leaving two runtime WASMs sharing one spec_version, which
 	// frame-system's can_set_code refuses to upgrade across -- full
@@ -228,8 +232,37 @@ const (
 	// (the drift test parses the runtime literal; a mismatch fails the
 	// Provider Agent job, whose path guard now also fires on
 	// blockchain/runtime/ changes).
-	supportedSpecVersion        = 12
-	supportedTransactionVersion = 5
+	//
+	// spec_version 12 -> 13, transaction_version 5 -> 6 (issue #229
+	// slice 2, ADR-045 §4 -- the bounded mailbox delivery argument, the
+	// on-chain half of #229's second slice): renumbered at integration
+	// if another bump merges first (PR #295 -- the escrow legacy
+	// quarantine -- carries the same 13/6 from spec 12/5; whichever
+	// merges second takes main+1 and renumbers, the convention #291's
+	// renumber note established). TWO pallet-scheduling changes ride
+	// together. (a) schedule_workload gains the trailing `delivery`
+	// argument -- up to two mailbox locators of 128 bytes each (ADR-045
+	// §4), stored per lease and removed when the workload ends -- and
+	// the WorkloadScheduled event carries it (bounded, public-endpoint
+	// only, ADR-012 §3): ONE EXISTING call is re-encoded, the 4 -> 5 /
+	// 5 -> 6 precedent verbatim; no NEW call index joins the call space
+	// (the hook's locator removal is an internal effect, not an
+	// extrinsic). (b) pallet-scheduling gains the DeliveryLocators
+	// storage map -- a SEPARATE map, so no stored record changes shape
+	// (no migration; the #248/#249 lesson) -- and pallet-lease's
+	// OnLeaseTerminal hook gains its third effect (the locators die with
+	// the lease at every terminal transition). #255's working rule bumps
+	// spec_version whenever calls or storage change (both do) AND
+	// transaction_version when the call encoding changes (it does).
+	// runtimeExtrinsicVersion stays 4 -- the extrinsic ENVELOPE
+	// (TxExtension/ChargeTip, signer/era/signature layout) is unchanged;
+	// only the call argument encoding moved. The agent-chain build
+	// constants (EXPECTED_SPEC_VERSION / EXPECTED_TRANSACTION_VERSION,
+	// issue #276's drift guard) are synced to 13/6 in this same PR --
+	// the drift test parses the runtime literal; a mismatch fails the
+	// Provider Agent job.
+	supportedSpecVersion        = 13
+	supportedTransactionVersion = 6
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0

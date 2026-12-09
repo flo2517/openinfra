@@ -56,6 +56,12 @@ struct HookState {
     /// Hook call counts, for fires / does-not-fire assertions.
     releases: usize,
     terminal_records: usize,
+    /// ADR-045 §4 (issue #229 slice 2): the lease ids the seam's
+    /// clear_delivery was called with -- the fake mirrors the real
+    /// entry's unconditional-removal shape by simply recording the call
+    /// (there is no DeliveryLocators map to mutate here; the real
+    /// removal semantics are pallet-scheduling's own job to verify).
+    delivery_clears: std::collections::HashSet<u64>,
 }
 
 thread_local! {
@@ -101,6 +107,9 @@ impl OnLeaseTerminal<AccountId, u64> for FakeOnLeaseTerminal {
             st.terminal_blocks.entry(lease_id).or_insert(at);
         });
         Ok(())
+    }
+    fn clear_delivery(lease_id: u64) {
+        HOOK_STATE.with(|s| s.borrow_mut().delivery_clears.insert(lease_id));
     }
 }
 
@@ -232,8 +241,9 @@ fn checked_end_rejects_overflow() {
 /// Active -> Completed, Active -> Expired, and Disputed -> Completed (the
 /// third terminal path PR #264's review O-1 added; without it that arm
 /// leaks capacity and records no terminal block) -- releasing exactly the
-/// scheduling record's amounts against the record's provider, and
-/// recording the transition's block (ADR-047 §4).
+/// scheduling record's amounts against the record's provider, recording
+/// the transition's block (ADR-047 §4), and removing the lease's ADR-045
+/// §4 delivery locators (issue #229 slice 2).
 #[test]
 fn each_terminal_transition_releases_the_record_and_records_the_block() {
     // Act 1 -- Active -> Completed.
@@ -266,6 +276,10 @@ fn each_terminal_transition_releases_the_record_and_records_the_block() {
                 Some(&30),
                 "the recorded block is the transition's block"
             );
+            assert!(
+                st.delivery_clears.contains(&7),
+                "ADR-045 §4: the terminal transition removed the delivery locators"
+            );
         });
     });
 
@@ -291,6 +305,7 @@ fn each_terminal_transition_releases_the_record_and_records_the_block() {
             assert_eq!(st.releases, 1);
             assert_eq!(st.committed.get(&2), Some(&(0, 0, 0)));
             assert_eq!(st.terminal_blocks.get(&7), Some(&30));
+            assert!(st.delivery_clears.contains(&7));
         });
     });
 
@@ -315,6 +330,10 @@ fn each_terminal_transition_releases_the_record_and_records_the_block() {
             let st = s.borrow();
             assert_eq!(st.releases, 0, "Active -> Disputed is not terminal");
             assert_eq!(st.terminal_records, 0);
+            assert!(
+                st.delivery_clears.is_empty(),
+                "Active -> Disputed is not terminal: the locators stay"
+            );
         });
         System::set_block_number(42);
         assert_ok!(Lease::update_lease_state(
@@ -327,6 +346,7 @@ fn each_terminal_transition_releases_the_record_and_records_the_block() {
             assert_eq!(st.releases, 1, "Disputed -> Completed fires the hook");
             assert_eq!(st.committed.get(&2), Some(&(0, 0, 0)));
             assert_eq!(st.terminal_blocks.get(&7), Some(&42));
+            assert!(st.delivery_clears.contains(&7));
         });
     });
 }
@@ -355,6 +375,7 @@ fn non_terminal_transitions_do_not_fire_the_hook() {
             assert_eq!(st.releases, 0);
             assert_eq!(st.terminal_records, 0);
             assert!(st.terminal_blocks.is_empty());
+            assert!(st.delivery_clears.is_empty());
             assert_eq!(
                 st.committed.get(&2),
                 Some(&(1_000, 100, 10)),
@@ -404,6 +425,7 @@ fn transitions_into_terminal_states_from_other_states_are_rejected_without_firin
             assert_eq!(st.releases, 0);
             assert_eq!(st.terminal_records, 0);
             assert!(st.terminal_blocks.is_empty());
+            assert!(st.delivery_clears.is_empty());
         });
         assert_eq!(
             Lease::leases(7).unwrap().state,
@@ -421,7 +443,10 @@ fn transitions_into_terminal_states_from_other_states_are_rejected_without_firin
 /// still recorded: it is a property of the lease, not of the scheduling
 /// path (ADR-047 §4), the entry is first-write-wins and infallible, and
 /// the write is inert-but-uniform for leases no settlement will ever
-/// read.
+/// read. The ADR-045 §4 locator removal (issue #229 slice 2) is uniform
+/// the same way: the entry runs for the record-less lease too (a
+/// documented no-op -- there are no locators to remove), keeping the
+/// hook branch-free.
 #[test]
 fn a_lease_without_a_scheduling_record_releases_nothing_but_still_records_the_terminal_block() {
     reset_hooks();
@@ -447,6 +472,10 @@ fn a_lease_without_a_scheduling_record_releases_nothing_but_still_records_the_te
                 st.terminal_blocks.get(&7),
                 Some(&30),
                 "the terminal block is recorded regardless"
+            );
+            assert!(
+                st.delivery_clears.contains(&7),
+                "the locator removal runs uniformly (a no-op without locators)"
             );
         });
     });
@@ -537,13 +566,15 @@ fn the_consumer_stops_its_own_active_lease_and_the_hook_fires() {
         }));
 
         // The SAME terminal arm update_lease_state runs: issue #252's
-        // hook fired once -- capacity released, terminal block recorded.
+        // hook fired once -- capacity released, terminal block recorded,
+        // ADR-045 §4 delivery locators removed (issue #229 slice 2).
         HOOK_STATE.with(|s| {
             let st = s.borrow();
             assert_eq!(st.releases, 1, "the hook released exactly once");
             assert_eq!(st.committed.get(&2), Some(&(0, 0, 0)));
             assert_eq!(st.terminal_blocks.get(&7), Some(&10));
             assert_eq!(st.terminal_records, 1);
+            assert!(st.delivery_clears.contains(&7));
         });
     });
 }

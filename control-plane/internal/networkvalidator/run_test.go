@@ -78,28 +78,27 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 	defer f.mu.Unlock()
 	switch method {
 	case "state_getRuntimeVersion":
-		// specVersion 12, transactionVersion 5, not 11/4: issue #229
-		// slice 1 (ADR-045, tenant on-chain identity + workload-spec
-		// delivery) added pallet-provider-registry's set_encryption_key
-		// and pallet-lease's request_completion, and re-encoded
-		// pallet-scheduling's schedule_workload (the trailing
-		// spec_version argument) -- new call encodings move
+		// specVersion 13, transactionVersion 6, not 12/5: issue #229
+		// slice 2 (ADR-045 §4, the bounded mailbox delivery argument)
+		// re-encoded pallet-scheduling's schedule_workload (the trailing
+		// `delivery` argument) and added the DeliveryLocators storage +
+		// the #252 hook's third effect -- the call re-encoding moves
 		// transaction_version under #255's rule, the call/storage
-		// changes move spec_version. Renumbered at integration: #294
-		// (#285) took 11 first (its rationale: every runtime code
-		// change bumps -- two runtimes must never share a spec_version);
-		// this bump supersedes it. Full rationale in
-		// blockchainbridge/registrar.go's supportedSpecVersion comment.
-		// blockchainbridge's supportedSpecVersion/supportedTransactionVersion
-		// guards were updated in the same change, and this fake chain's
-		// values need to stay in sync with those guards for the fake to
-		// model a real, accepted chain response rather than a rejected
-		// one -- exactly the same reasoning that already applied to the
+		// changes move spec_version. Renumbered at integration if
+		// another bump merges first (PR #295 carries the same 13/6 from
+		// spec 12/5; full rationale in blockchainbridge/registrar.go's
+		// supportedSpecVersion comment). blockchainbridge's
+		// supportedSpecVersion/supportedTransactionVersion guards were
+		// updated in the same change, and this fake chain's values need
+		// to stay in sync with those guards for the fake to model a
+		// real, accepted chain response rather than a rejected one --
+		// exactly the same reasoning that already applied to the
 		// specVersion-3-not-2 fix for #37, the 5/2 sync for #218, the
 		// 6/3 sync for #248/#263, the 7/4 sync for #255, the 8/4 sync
 		// for #240, the 9/4 sync for #249, the 10/4 sync for #252, the
-		// 11/4 sync for #285, and the 12/5 sync for #229.
-		return map[string]any{"specVersion": 12, "transactionVersion": 5}, nil
+		// 11/4 sync for #285, the 12/5 sync for #229 slice 1, and the
+		// 13/6 sync for #229 slice 2.
+		return map[string]any{"specVersion": 13, "transactionVersion": 6}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":
