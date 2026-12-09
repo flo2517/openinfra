@@ -1,7 +1,9 @@
-//! The suite itself. Two `#[benchmarks]` modules: the five
-//! `pallet-scheduling` extrinsics (ADR-038 §3's hard requirement), and
-//! `pallet-lease::update_lease_state`'s terminal path (PR #272 review O-2,
-//! issue #253 item 2).
+//! The suite itself. Three `#[benchmarks]` modules: the five
+//! `pallet-scheduling` extrinsics (ADR-038 §3's hard requirement), the
+//! `pallet-lease` terminal path (PR #272 review O-2, issue #253 item 2)
+//! with `request_completion` (ADR-045 §5, issue #229 slice 1), and
+//! `pallet-provider-registry::set_encryption_key` (ADR-045 §3, issue
+//! #229 slice 1).
 //!
 //! Every measured dispatch runs at `T = Runtime` (the runtime's
 //! `Benchmark` impl), so the seams resolve to the production wiring:
@@ -36,9 +38,16 @@ mod scheduling {
     /// ADR-038 §3's O(N) decision extrinsic, benchmarked in the shape the
     /// ADR names: `base_weight + N * per_candidate_weight`. The `n`
     /// component drives the bounded mirror's fill level; every candidate
-    /// carries all four candidate facts (see `seed_candidate`), so the
-    /// fitted per-candidate term is the production worst case -- the full
-    /// 4-read scan + scoring path -- not an eligibility-miss shortcut.
+    /// carries all candidate facts (see `seed_candidate`), so the fitted
+    /// per-candidate term is the production worst case -- the full scan +
+    /// scoring path -- not an eligibility-miss shortcut.
+    ///
+    /// Issue #229 slice 1 (ADR-045 §3): the measured run is the V2 path
+    /// (`SPEC_VERSION_V2`), the heavier of the two -- its per-candidate
+    /// read set includes the encryption-key lookup that excludes key-less
+    /// providers from tenant-signed requests (5 reads/candidate vs v1's
+    /// 4). One weight covers both versions (FRAME charges one weight per
+    /// call), so v1 carries the upper bound -- the conservative direction.
     #[benchmark]
     fn schedule_workload(n: Linear<1, MAX_CANDIDATES>) {
         setup_candidates::<T>(n);
@@ -56,6 +65,9 @@ mod scheduling {
             // MaxLeaseDuration): non-zero, in range, and its value does
             // not change the measured read/write set.
             T::MaxDuration::get(),
+            // ADR-045 §3: the v2 path -- the heavier per-candidate read
+            // set (the encryption-key lookup), measured per candidate.
+            pallet_scheduling::SPEC_VERSION_V2,
         );
 
         // The decision, the reverse index, and the winner's reservation
@@ -90,6 +102,7 @@ mod scheduling {
             requirements(),
             constraints::<T>(),
             T::MaxDuration::get(),
+            pallet_scheduling::SPEC_VERSION_V1,
         ));
         let lease_id = pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
             .expect("setup scheduled")
@@ -183,6 +196,9 @@ mod scheduling {
             requirements(),
             constraints::<T>(),
             T::MaxDuration::get(),
+            // Unmeasured setup call: the v1 (custodial) path -- the
+            // measured run above is the v2 one.
+            pallet_scheduling::SPEC_VERSION_V1,
         ));
         pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
             .expect("setup scheduled")
@@ -234,6 +250,7 @@ mod lease {
             requirements(),
             constraints::<T>(),
             T::MaxDuration::get(),
+            pallet_scheduling::SPEC_VERSION_V1,
         ));
         let lease_id = pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
             .expect("setup scheduled")
@@ -269,6 +286,117 @@ mod lease {
             pallet_scheduling::TerminalLeaseBlocks::<T>::get(lease_id),
             Some(frame_system::Pallet::<T>::block_number()),
             "the hook recorded the terminal block"
+        );
+    }
+
+    /// ADR-045 §5's consumer-signed stop (issue #229 slice 1): the
+    /// measured dispatch is the lease's own `consumer` completing its
+    /// `Active` lease -- the same terminal arm `update_lease_state` runs
+    /// (the #252 hook fires: capacity released, terminal block recorded),
+    /// so the measured read/write set is the terminal path's, through the
+    /// runtime's REAL `OnLeaseTerminal` bridge at T = Runtime.
+    #[benchmark]
+    fn request_completion() {
+        setup_candidates::<T>(1);
+        let hash = workload_id_hash(6);
+        let caller = whitelisted_caller::<T::AccountId>();
+        assert_ok!(pallet_scheduling::Pallet::<T>::schedule_workload(
+            RawOrigin::Signed(caller.clone()).into(),
+            hash,
+            pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+            requirements(),
+            constraints::<T>(),
+            T::MaxDuration::get(),
+            pallet_scheduling::SPEC_VERSION_V1,
+        ));
+        let lease_id = pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
+            .expect("setup scheduled")
+            .lease_id;
+        let provider = pallet_scheduling::ScheduledLeases::<T>::get(lease_id)
+            .expect("setup recorded")
+            .provider;
+        assert_ok!(pallet_openinfra_lease::Pallet::<T>::update_lease_state(
+            RawOrigin::Root.into(),
+            lease_id,
+            LeaseState::Active
+        ));
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(caller), lease_id);
+
+        // The consumer's stop committed the terminal transition, and the
+        // hook's effects ran on the real ledgers exactly as the root
+        // path's.
+        assert_eq!(
+            pallet_openinfra_lease::Leases::<T>::get(lease_id)
+                .expect("lease exists")
+                .state,
+            LeaseState::Completed,
+            "the consumer's stop committed"
+        );
+        assert_eq!(
+            pallet_resource_market::Committed::<T>::get(&provider),
+            pallet_resource_market::CapacityCommitment::default(),
+            "the hook released the record's committed amounts"
+        );
+        assert_eq!(
+            pallet_scheduling::TerminalLeaseBlocks::<T>::get(lease_id),
+            Some(frame_system::Pallet::<T>::block_number()),
+            "the hook recorded the terminal block"
+        );
+    }
+}
+
+/// `pallet-provider-registry::set_encryption_key` (ADR-045 §3, issue
+/// #229 slice 1): ADR-045 §3's dedicated hybrid encryption key is a NEW
+/// permissionless extrinsic, so per the #253/ADR-038 §3 discipline it is
+/// benchmarked, not stubbed. Registered by the runtime under the pallet's
+/// own name (`define_benchmarks!` entry
+/// `[pallet_provider_registry, ProviderRegistryBench::<Runtime>]`), so
+/// the CLI surface is `benchmark pallet --pallet=pallet_provider_registry`
+/// -- the Benchmarks CI job's `--pallet` list must gain that name for the
+/// job to measure it (named follow-up in the PR; .github is out of this
+/// slice's authorized surface).
+///
+/// The measured dispatch is the FIRST publish (no prior key): the
+/// Providers registration read (the call's own gate) + the EncryptionKeys
+/// insert + the event. Rotation (overwrite) has the identical read/write
+/// set -- one weight covers both.
+#[benchmarks]
+mod provider_registry {
+    use crate::{Config, ProviderRegistryBench as Pallet};
+    use frame_system::RawOrigin;
+    use pallet_provider_registry::Call;
+
+    #[benchmark]
+    fn set_encryption_key() {
+        // A registered provider: the call's only gate before the write.
+        // The explicit type: `frame_benchmarking::account`'s generic does
+        // not infer from the storage writes below (E0282 otherwise); the
+        // AccountId resolves through T's frame_system bound (the crate's
+        // Config superset trait declares no AccountId of its own).
+        let provider: T::AccountId = frame_benchmarking::account("provider", 0, 0);
+        pallet_provider_registry::Providers::<T>::insert(
+            &provider,
+            pallet_provider_registry::Provider {
+                owner: provider.clone(),
+                public_key: [0u8; 32],
+                status: pallet_provider_registry::ProviderStatus::Registered,
+            },
+        );
+
+        #[extrinsic_call]
+        _(
+            RawOrigin::Signed(provider.clone()),
+            alloc::boxed::Box::new([0x07u8; pallet_provider_registry::ENCRYPTION_KEY_LEN]),
+        );
+
+        // The key committed: readable back, exactly as published.
+        assert_eq!(
+            pallet_provider_registry::EncryptionKeys::<T>::get(&provider)
+                .expect("the key was stored"),
+            [0x07u8; pallet_provider_registry::ENCRYPTION_KEY_LEN],
+            "the published key is the one stored"
         );
     }
 }

@@ -228,7 +228,15 @@ jobs:
           #     ../../../protocol/proto/*.proto via tonic_build at build
           #     time, so any .proto change rebuilds -- and can break --
           #     this job.
-          if grep -qE "^(provider-agent|protocol)/" "${CHANGED_FILE}"; then
+          #   - blockchain/runtime/**: the #284 lockstep -- agent-chain's
+          #     build-constant drift tests (verifier.rs) and the golden
+          #     fixtures PARSE blockchain/runtime/src/lib.rs and pin its
+          #     encodings, so a runtime-only PR that bumps the version
+          #     (or changes a pinned layout) MUST exercise them here.
+          #     Without this path, the drift guard is only checked by
+          #     chance -- the next unrelated provider-agent PR would go
+          #     red on main (issue #291's review, 2026-12-09).
+          if grep -qE "^(provider-agent|protocol|blockchain/runtime)/" "${CHANGED_FILE}"; then
             echo "Relevant paths changed: running in full."
             echo "run=true" >> "${GITHUB_OUTPUT}"
             exit 0
@@ -569,8 +577,13 @@ jobs:
           # self-contained (every path dependency inside blockchain/ stays
           # there, and fmt/test/check all run inside blockchain/), so
           # blockchain/** -- Cargo.lock and all -- is the whole input
-          # surface.
-          if grep -qE "^blockchain/" "${CHANGED_FILE}"; then
+          # surface. PLUS provider-agent/crates/agent-chain/testdata/**:
+          # the golden-byte fixtures are the two-sided encoding contract
+          # (#284 lockstep) -- this runtime's golden_fixtures test
+          # regenerates and compares THOSE committed bytes, so a change
+          # to them must exercise this job too (issue #291's review,
+          # 2026-12-09: otherwise the lockstep is only checked by chance).
+          if grep -qE "^(blockchain|provider-agent/crates/agent-chain/testdata)/" "${CHANGED_FILE}"; then
             echo "Relevant paths changed: running in full."
             echo "run=true" >> "${GITHUB_OUTPUT}"
             exit 0

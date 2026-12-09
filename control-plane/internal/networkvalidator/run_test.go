@@ -78,14 +78,17 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 	defer f.mu.Unlock()
 	switch method {
 	case "state_getRuntimeVersion":
-		// specVersion 11, transactionVersion 4, not 10/4: issue #285 --
-		// #275 changed runtime code (DbWeight = RocksDbWeight + the
-		// measured WeightInfo) under spec 10, and frame-system's
-		// can_set_code refuses a set_code whose spec_version does not
-		// strictly increase, so EVERY runtime code change bumps
-		// (#255's rule, restated in #285): two runtimes must never share
-		// a spec_version. No call re-encoded, so transaction_version
-		// stays 4. Full rationale in
+		// specVersion 12, transactionVersion 5, not 11/4: issue #229
+		// slice 1 (ADR-045, tenant on-chain identity + workload-spec
+		// delivery) added pallet-provider-registry's set_encryption_key
+		// and pallet-lease's request_completion, and re-encoded
+		// pallet-scheduling's schedule_workload (the trailing
+		// spec_version argument) -- new call encodings move
+		// transaction_version under #255's rule, the call/storage
+		// changes move spec_version. Renumbered at integration: #294
+		// (#285) took 11 first (its rationale: every runtime code
+		// change bumps -- two runtimes must never share a spec_version);
+		// this bump supersedes it. Full rationale in
 		// blockchainbridge/registrar.go's supportedSpecVersion comment.
 		// blockchainbridge's supportedSpecVersion/supportedTransactionVersion
 		// guards were updated in the same change, and this fake chain's
@@ -94,9 +97,9 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		// one -- exactly the same reasoning that already applied to the
 		// specVersion-3-not-2 fix for #37, the 5/2 sync for #218, the
 		// 6/3 sync for #248/#263, the 7/4 sync for #255, the 8/4 sync
-		// for #240, the 9/4 sync for #249, the 10/4 sync for #252, and
-		// the 11/4 sync for #285.
-		return map[string]any{"specVersion": 11, "transactionVersion": 4}, nil
+		// for #240, the 9/4 sync for #249, the 10/4 sync for #252, the
+		// 11/4 sync for #285, and the 12/5 sync for #229.
+		return map[string]any{"specVersion": 12, "transactionVersion": 5}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":

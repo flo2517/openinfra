@@ -18,21 +18,26 @@ import (
 )
 
 const (
-	// supportedSpecVersion is 11, not 10, and supportedTransactionVersion is
-	// 4: issue #285 -- #275 changed runtime code (DbWeight = RocksDbWeight +
-	// the measured WeightInfo) but landed under spec 10, leaving two runtime
-	// WASMs sharing one spec_version, which frame-system's can_set_code
-	// refuses to upgrade across -- full rationale in the "spec_version 10 ->
-	// 11" paragraph below. Before that: issue #252 (ADR-038 §4's release
-	// hook, ADR-047 §4's terminal block) made pallet-lease's terminal
-	// transitions write the capacity ledger and the terminal-block map --
-	// full rationale in the "spec_version 9 -> 10" paragraph below. Before
-	// that: issue #249's pallet-escrow storage-version gate rides the spec 8
-	// -> 9 bump (the executive runs SingleBlockMigrations only when
-	// runtime_upgraded() sees a version change) -- full rationale in the
-	// "spec_version 8 -> 9" paragraph below. Before that: issue #240
-	// (ADR-047 §1) made pallet-network-validator's rounds runtime-defined
-	// (RoundLength constant + the round-window enforcement in
+	// supportedSpecVersion is 12, not 11, and supportedTransactionVersion
+	// is 5, not 4: issue #229 slice 1 (ADR-045, tenant on-chain identity
+	// + workload-spec delivery) added two extrinsics and re-encoded one,
+	// renumbered at integration after #294 (#285) took 11 -- full
+	// rationale in the "spec_version 11 -> 12" paragraph below. Before
+	// that: issue #285 -- #275 changed runtime code (DbWeight =
+	// RocksDbWeight + the measured WeightInfo) but landed under spec 10,
+	// leaving two runtime WASMs sharing one spec_version, which
+	// frame-system's can_set_code refuses to upgrade across -- full
+	// rationale in the "spec_version 10 -> 11" paragraph below. Before
+	// that: issue #252 (ADR-038 §4's release hook, ADR-047 §4's terminal
+	// block) made pallet-lease's terminal transitions write the capacity
+	// ledger and the terminal-block map -- full rationale in the
+	// "spec_version 9 -> 10" paragraph below. Before that: issue #249's
+	// pallet-escrow storage-version gate rides the spec 8 -> 9 bump (the
+	// executive runs SingleBlockMigrations only when runtime_upgraded()
+	// sees a version change) -- full rationale in the "spec_version 8 ->
+	// 9" paragraph below. Before that: issue #240 (ADR-047 §1) made
+	// pallet-network-validator's rounds runtime-defined (RoundLength
+	// constant + the round-window enforcement in
 	// submit_evidence/close_round) -- full rationale in the
 	// "spec_version 7 -> 8" paragraph below. Before that: issue #255's
 	// branch A1 (issue #228 Phase A) added pallet-scheduling's
@@ -193,8 +198,38 @@ const (
 	// constants or logic: two runtimes must never share a spec_version.
 	// No call encoding changed, so transaction_version stays 4; no
 	// stored shape changed, so no migration rides this bump.
-	supportedSpecVersion        = 11
-	supportedTransactionVersion = 4
+	//
+	// spec_version 11 -> 12, transaction_version 4 -> 5 (issue #229
+	// slice 1, ADR-045 -- tenant on-chain identity + workload-spec
+	// delivery, ADR-043 §5's Stage 1 gate): renumbered at integration
+	// -- #294 (#285) took 11 first, and this bump SUPERSEDES it (12 >
+	// 11, so set_code from either the spec-10 or the spec-11 runtime is
+	// accepted; the owner's review on this PR, 2026-12-09, sets the
+	// post-rebase target at main+1 = 12). Three call/storage changes
+	// ride together. (a) pallet-provider-registry gains
+	// set_encryption_key (call_index 6) + its EncryptionKeys map --
+	// ADR-045 §3's dedicated hybrid X-Wing encryption key (ADR-050 §2
+	// stage 0: never X25519-only); a SEPARATE map, so no stored record
+	// changes shape (no migration). (b) pallet-lease gains
+	// request_completion (call_index 2) -- ADR-045 §5's consumer-signed
+	// stop. (c) pallet-scheduling's schedule_workload gains the trailing
+	// spec_version: u8 argument (the declared commitment version selects
+	// the eligibility rule -- v2 requires the chosen provider's
+	// encryption key). #255's working rule bumps spec_version whenever
+	// calls or storage change (all three do) AND transaction_version
+	// when the call encoding changes: two NEW call encodings join the
+	// chain's call space and one EXISTING call is re-encoded -- the
+	// 3 -> 4 precedent (#255 branch A1) verbatim. runtimeExtrinsicVersion
+	// stays 4 -- the extrinsic ENVELOPE (TxExtension/ChargeTip,
+	// signer/era/signature layout) is unchanged; only call encodings
+	// moved. The agent-chain build constants (EXPECTED_SPEC_VERSION /
+	// EXPECTED_TRANSACTION_VERSION, issue #276's drift guard) are synced
+	// to 12/5 in this same PR -- the owner's review directed the sync
+	// (the drift test parses the runtime literal; a mismatch fails the
+	// Provider Agent job, whose path guard now also fires on
+	// blockchain/runtime/ changes).
+	supportedSpecVersion        = 12
+	supportedTransactionVersion = 5
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0

@@ -46,10 +46,12 @@ impl TestChain {
             not_ready: AtomicBool::new(false),
             // The chain this mock models is main's current runtime: the
             // pair the build constants name (#285 moved it 10 -> 11 for
-            // #275's runtime-code change). The signature-reconstruction
-            // tests (submit.rs, abandon.rs) hard-code the same pair this
-            // mock reports, so the two sides move together.
-            spec_version: 11,
+            // #275's runtime-code change; #229 slice 1 moved it to 12/5
+            // -- two new call encodings plus a re-encoded
+            // schedule_workload). The signature-reconstruction tests
+            // (submit.rs, abandon.rs) hard-code the same pair this mock
+            // reports, so the two sides move together.
+            spec_version: 12,
         }
     }
 
@@ -146,7 +148,7 @@ impl ChainVerifier for TestChain {
     async fn runtime_version(&self) -> Result<RuntimeVersionInfo, ChainError> {
         Ok(RuntimeVersionInfo {
             spec_version: self.spec_version,
-            transaction_version: 4,
+            transaction_version: 5,
         })
     }
 
@@ -222,7 +224,7 @@ impl ChainVerifier for TestChain {
     fn expected_runtime_version(&self) -> ExpectedRuntimeVersion {
         ExpectedRuntimeVersion {
             spec_version: self.spec_version,
-            transaction_version: 4,
+            transaction_version: 5,
         }
     }
 

@@ -19,6 +19,13 @@ pallet-openinfra-lease = { path = "../lease", default-features = false }
 pallet-balances = { version = "=50.0.0" }
 sp-io = "48.0.0"
 sp-runtime = "48.0.0"
+# Issue #229 slice 1 (ADR-045 §2): the cross-language spec-hash v2
+# golden vectors live as JSON under
+# control-plane/internal/blockchainbridge/testdata/ (the Go bridge's
+# testdata -- the same cross-tree fixture idiom the runtime's golden
+# fixtures use). TEST-ONLY dependency: the wasm runtime graph never
+# carries it.
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
 
 [features]
 default = ["std"]

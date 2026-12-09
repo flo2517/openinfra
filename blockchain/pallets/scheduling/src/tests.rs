@@ -38,6 +38,10 @@ struct FakeState {
     offers: std::collections::HashMap<u64, (u32, u64, u64)>,
     committed: std::collections::HashMap<u64, (u32, u64, u64)>,
     reputation: std::collections::HashMap<u64, [u32; 5]>,
+    /// ADR-045 §3's v2 eligibility fact: the providers that published an
+    /// encryption key (the runtime bridge reads pallet-provider-registry's
+    /// EncryptionKeys map; the fake is the same set-membership shape).
+    encryption_keys: std::collections::HashSet<u64>,
     leases: std::collections::HashMap<u64, (u64, u64, [u8; 32])>,
     /// OQ6's gate input: the lease states the fake reports through the
     /// seam. create_lease inserts Created, mirroring the real
@@ -59,6 +63,16 @@ pub struct FakeEligibility;
 impl EligibilitySource<u64> for FakeEligibility {
     fn is_active(provider: &u64) -> bool {
         STATE.with(|s| s.borrow().active.contains(provider))
+    }
+}
+
+/// ADR-045 §3's v2 eligibility fact: the set of providers that published
+/// an encryption key. Mirrors the real runtime bridge (a storage
+/// contains-check against pallet-provider-registry's EncryptionKeys map).
+pub struct FakeEncryptionKey;
+impl EncryptionKeySource<u64> for FakeEncryptionKey {
+    fn has_encryption_key(provider: &u64) -> bool {
+        STATE.with(|s| s.borrow().encryption_keys.contains(provider))
     }
 }
 
@@ -182,6 +196,7 @@ impl LeaseCreator<u64, u64> for FakeLease {
 
 impl pallet_scheduling::Config for Test {
     type Eligibility = FakeEligibility;
+    type EncryptionKey = FakeEncryptionKey;
     type CandidateSource = FakeCandidate;
     type CapacityLedger = FakeLedger;
     type Reputation = FakeReputation;
@@ -257,6 +272,13 @@ fn seed_provider(
         }
     });
     assert_ok!(Scheduling::on_eligibility_changed(&id));
+}
+
+/// ADR-045 §3: marks `id` as having published an encryption key, making
+/// it eligible for tenant-signed (v2) workloads. Providers seeded WITHOUT
+/// this call stay v1-only -- the custodial path's shape.
+fn seed_encryption_key(id: u64) {
+    STATE.with(|s| s.borrow_mut().encryption_keys.insert(id));
 }
 
 fn enable_scheduling() {
@@ -342,7 +364,8 @@ fn schedule_selects_the_highest_scorer_and_commits_atomically() {
             PROFILE_COMPUTE_INTENSIVE,
             req(1000, 100, 10),
             no_constraints(),
-            100
+            100,
+            SPEC_VERSION_V1,
         ));
 
         let (lease_id, provider, total_bps) = last_scheduled(&hash);
@@ -393,7 +416,8 @@ fn tied_scores_break_lexicographically_on_the_account_encoding() {
             PROFILE_COMPUTE_INTENSIVE,
             req(100, 10, 1),
             no_constraints(),
-            10
+            10,
+            SPEC_VERSION_V1,
         ));
         let (_, provider, _) = last_scheduled(&hash);
         assert_eq!(
@@ -417,7 +441,8 @@ fn replay_of_a_scheduled_workload_is_an_idempotent_noop() {
             PROFILE_COMPUTE_INTENSIVE,
             req(100, 10, 1),
             no_constraints(),
-            10
+            10,
+            SPEC_VERSION_V1,
         ));
         let (lease_id, provider, _) = last_scheduled(&hash);
         // The SAME consumer replaying the same workload_id_hash gets Ok
@@ -430,7 +455,8 @@ fn replay_of_a_scheduled_workload_is_an_idempotent_noop() {
             PROFILE_COMPUTE_INTENSIVE,
             req(100, 10, 1),
             no_constraints(),
-            10
+            10,
+            SPEC_VERSION_V1,
         ));
         assert_eq!(
             Scheduling::scheduled_workload(hash).map(|w| w.lease_id),
@@ -475,7 +501,8 @@ fn a_different_consumer_cannot_replay_another_callers_workload_id() {
             PROFILE_COMPUTE_INTENSIVE,
             req(100, 10, 1),
             no_constraints(),
-            10
+            10,
+            SPEC_VERSION_V1,
         ));
         let (lease_id, provider, _) = last_scheduled(&hash);
         // B resubmits A's hash: refused -- and nothing changes for A.
@@ -486,7 +513,8 @@ fn a_different_consumer_cannot_replay_another_callers_workload_id() {
                 PROFILE_COMPUTE_INTENSIVE,
                 req(100, 10, 1),
                 no_constraints(),
-                10
+                10,
+                SPEC_VERSION_V1,
             ),
             pallet_scheduling::Error::<Test>::WorkloadIdTaken
         );
@@ -503,7 +531,8 @@ fn a_different_consumer_cannot_replay_another_callers_workload_id() {
             PROFILE_COMPUTE_INTENSIVE,
             req(100, 10, 1),
             no_constraints(),
-            10
+            10,
+            SPEC_VERSION_V1,
         ));
         assert_eq!(
             Scheduling::scheduled_workload(hash).map(|w| w.lease_id),
@@ -538,7 +567,8 @@ fn capacity_exhaustion_fails_loudly_and_commits_nothing() {
                 PROFILE_COMPUTE_INTENSIVE,
                 req(1000, 100, 10), // CPU exceeds the only offer
                 no_constraints(),
-                10
+                10,
+                SPEC_VERSION_V1,
             ),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
@@ -552,7 +582,8 @@ fn capacity_exhaustion_fails_loudly_and_commits_nothing() {
             PROFILE_COMPUTE_INTENSIVE,
             req(400, 100, 10),
             no_constraints(),
-            10
+            10,
+            SPEC_VERSION_V1,
         ));
     });
 }
@@ -603,7 +634,8 @@ fn required_zone_excludes_undeclared_and_mismatched_providers() {
             PROFILE_COMPUTE_INTENSIVE,
             req(100, 10, 1),
             constraints,
-            10
+            10,
+            SPEC_VERSION_V1,
         ));
         assert_eq!(last_scheduled(&[20u8; 32]).1, 1);
     });
@@ -631,7 +663,8 @@ fn required_zone_excludes_undeclared_and_mismatched_providers() {
                 PROFILE_COMPUTE_INTENSIVE,
                 req(100, 10, 1),
                 constraints,
-                10
+                10,
+                SPEC_VERSION_V1,
             ),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
@@ -664,7 +697,8 @@ fn requires_vm_excludes_every_incapable_candidate() {
                 PROFILE_COMPUTE_INTENSIVE,
                 req(100, 10, 1),
                 vm_constraints,
-                10
+                10,
+                SPEC_VERSION_V1,
             ),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
@@ -696,7 +730,8 @@ fn min_reputation_floor_excludes_below_and_passes_above() {
             PROFILE_COMPUTE_INTENSIVE,
             req(100, 10, 1),
             floor.clone(),
-            10
+            10,
+            SPEC_VERSION_V1,
         ));
         assert_eq!(last_scheduled(&[22u8; 32]).1, 1);
     });
@@ -714,7 +749,8 @@ fn min_reputation_floor_excludes_below_and_passes_above() {
                 PROFILE_COMPUTE_INTENSIVE,
                 req(100, 10, 1),
                 floor,
-                10
+                10,
+                SPEC_VERSION_V1,
             ),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
@@ -736,7 +772,8 @@ fn min_reputation_above_the_bps_ceiling_is_caller_error() {
                 PROFILE_COMPUTE_INTENSIVE,
                 req(100, 10, 1),
                 bad,
-                10
+                10,
+                SPEC_VERSION_V1,
             ),
             pallet_scheduling::Error::<Test>::InvalidMinReputationBps
         );
@@ -757,7 +794,8 @@ fn the_rollback_flag_gates_scheduling_and_root_controls_it() {
                 PROFILE_COMPUTE_INTENSIVE,
                 req(100, 10, 1),
                 no_constraints(),
-                10
+                10,
+                SPEC_VERSION_V1,
             ),
             pallet_scheduling::Error::<Test>::OnChainSchedulingDisabled
         );
@@ -774,7 +812,8 @@ fn the_rollback_flag_gates_scheduling_and_root_controls_it() {
             PROFILE_COMPUTE_INTENSIVE,
             req(100, 10, 1),
             no_constraints(),
-            10
+            10,
+            SPEC_VERSION_V1,
         ));
         // And back off again.
         assert_ok!(Scheduling::set_on_chain_scheduling(
@@ -788,7 +827,8 @@ fn the_rollback_flag_gates_scheduling_and_root_controls_it() {
                 PROFILE_COMPUTE_INTENSIVE,
                 req(100, 10, 1),
                 no_constraints(),
-                10
+                10,
+                SPEC_VERSION_V1,
             ),
             pallet_scheduling::Error::<Test>::OnChainSchedulingDisabled
         );
@@ -817,7 +857,8 @@ fn any_signed_caller_gets_the_identical_decision() {
             PROFILE_COMPUTE_INTENSIVE,
             req(100, 10, 1),
             no_constraints(),
-            10
+            10,
+            SPEC_VERSION_V1,
         ));
         assert_ok!(Scheduling::schedule_workload(
             RuntimeOrigin::signed(22),
@@ -825,7 +866,8 @@ fn any_signed_caller_gets_the_identical_decision() {
             PROFILE_COMPUTE_INTENSIVE,
             req(100, 10, 1),
             no_constraints(),
-            10
+            10,
+            SPEC_VERSION_V1,
         ));
         assert_eq!(last_scheduled(&[50u8; 32]).1, 1);
         assert_eq!(last_scheduled(&[51u8; 32]).1, 1);
@@ -871,7 +913,8 @@ fn profile_weights_change_the_winner() {
             PROFILE_COMPUTE_INTENSIVE,
             req(100, 10, 1),
             no_constraints(),
-            10
+            10,
+            SPEC_VERSION_V1,
         ));
         assert_eq!(last_scheduled(&[60u8; 32]).1, 1);
         assert_ok!(Scheduling::schedule_workload(
@@ -880,7 +923,8 @@ fn profile_weights_change_the_winner() {
             PROFILE_STORAGE_INTENSIVE,
             req(100, 10, 1),
             no_constraints(),
-            10
+            10,
+            SPEC_VERSION_V1,
         ));
         assert_eq!(last_scheduled(&[61u8; 32]).1, 2);
         // An unknown profile value falls back (rank.go's convention), never
@@ -891,7 +935,8 @@ fn profile_weights_change_the_winner() {
             99,
             req(100, 10, 1),
             no_constraints(),
-            10
+            10,
+            SPEC_VERSION_V1,
         ));
     });
 }
@@ -911,7 +956,8 @@ fn abandon_releases_capacity_only_after_timeout_and_unconfirmed() {
             PROFILE_COMPUTE_INTENSIVE,
             req(1000, 100, 10),
             no_constraints(),
-            100
+            100,
+            SPEC_VERSION_V1,
         ));
         let lease_id = Scheduling::scheduled_workload(hash).unwrap().lease_id;
         assert_eq!(committed(1), (1000, 100, 10));
@@ -959,7 +1005,8 @@ fn a_confirmed_deployment_is_never_abandonable() {
             PROFILE_COMPUTE_INTENSIVE,
             req(1000, 100, 10),
             no_constraints(),
-            100
+            100,
+            SPEC_VERSION_V1,
         ));
         let lease_id = Scheduling::scheduled_workload(hash).unwrap().lease_id;
 
@@ -1071,7 +1118,8 @@ fn zero_requirements_are_always_satisfied_and_never_exclude() {
             PROFILE_COMPUTE_INTENSIVE,
             req(0, 0, 0),
             no_constraints(),
-            10
+            10,
+            SPEC_VERSION_V1,
         ));
         assert_eq!(last_scheduled(&[80u8; 32]).2, 8000);
     });
@@ -1112,7 +1160,8 @@ fn an_unknown_profile_scores_with_the_fallback_row_which_can_flip_the_winner() {
             PROFILE_COMPUTE_INTENSIVE,
             req(100, 10, 1),
             no_constraints(),
-            10
+            10,
+            SPEC_VERSION_V1,
         ));
         let (_, winner, total) = last_scheduled(&[93u8; 32]);
         assert_eq!(
@@ -1126,7 +1175,8 @@ fn an_unknown_profile_scores_with_the_fallback_row_which_can_flip_the_winner() {
             99, // unknown profile -> rank.go's fallbackWeights row
             req(100, 10, 1),
             no_constraints(),
-            10
+            10,
+            SPEC_VERSION_V1,
         ));
         let (_, winner, total) = last_scheduled(&[94u8; 32]);
         assert_eq!(
@@ -1165,7 +1215,8 @@ fn zero_duration_is_rejected_by_the_lease_seam_and_the_pallet_commits_nothing() 
                 PROFILE_COMPUTE_INTENSIVE,
                 req(100, 10, 1),
                 no_constraints(),
-                0 // duration -> the lease seam rejects ZeroDuration
+                0, // duration -> the lease seam rejects ZeroDuration
+                SPEC_VERSION_V1,
             ),
             DispatchError::Other("zero duration")
         );
@@ -1202,7 +1253,8 @@ fn a_release_is_verified_by_a_workload_that_only_fits_because_of_it() {
             PROFILE_COMPUTE_INTENSIVE,
             req(1000, 100, 10),
             no_constraints(),
-            100
+            100,
+            SPEC_VERSION_V1,
         ));
         // While it holds the reservation, an identical-demand workload has
         // no eligible provider.
@@ -1214,7 +1266,8 @@ fn a_release_is_verified_by_a_workload_that_only_fits_because_of_it() {
                 PROFILE_COMPUTE_INTENSIVE,
                 req(1000, 100, 10),
                 no_constraints(),
-                100
+                100,
+                SPEC_VERSION_V1,
             ),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
@@ -1234,7 +1287,8 @@ fn a_release_is_verified_by_a_workload_that_only_fits_because_of_it() {
             PROFILE_COMPUTE_INTENSIVE,
             req(1000, 100, 10),
             no_constraints(),
-            100
+            100,
+            SPEC_VERSION_V1,
         ));
         assert_eq!(
             last_scheduled(&blocked).1,
@@ -1257,7 +1311,8 @@ fn schedule_for_provider_1(hash: &[u8; 32]) -> u64 {
         PROFILE_COMPUTE_INTENSIVE,
         req(1000, 100, 10),
         no_constraints(),
-        100
+        100,
+        SPEC_VERSION_V1,
     ));
     Scheduling::scheduled_workload(hash).unwrap().lease_id
 }
@@ -1624,4 +1679,356 @@ fn the_terminal_block_entry_writes_once_and_keeps_the_first_block() {
         assert_eq!(Scheduling::terminal_lease_block(lease_id + 1), Some(7));
         assert_eq!(Scheduling::terminal_lease_block(lease_id), Some(42));
     });
+}
+
+// --- ADR-045 §2/§3 (issue #229 slice 1): tenant-signed v2 path ------------
+
+#[test]
+fn a_v2_workload_is_refused_when_no_candidate_has_an_encryption_key() {
+    // ADR-045 §3: "A provider without an encryption key is not eligible
+    // for tenant-signed (v2) workloads; the custodial v1 path is
+    // unaffected." Both halves, one setup: the SAME key-less provider
+    // refuses a v2 request (NoEligibleProvider -- the scan excludes it,
+    // nothing committed) and accepts a v1 one.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        // No seed_encryption_key(1): the provider is v1-only.
+
+        assert_noop!(
+            Scheduling::schedule_workload(
+                RuntimeOrigin::signed(42),
+                [110u8; 32],
+                PROFILE_COMPUTE_INTENSIVE,
+                req(1000, 100, 10),
+                no_constraints(),
+                100,
+                SPEC_VERSION_V2,
+            ),
+            pallet_scheduling::Error::<Test>::NoEligibleProvider
+        );
+        // The refusal committed nothing (the scan found no candidate --
+        // no reservation, no lease, no idempotency entry).
+        assert!(Scheduling::scheduled_workload([110u8; 32]).is_none());
+
+        // The custodial v1 path is unaffected by the missing key.
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            [111u8; 32],
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+        ));
+        assert!(Scheduling::scheduled_workload([111u8; 32]).is_some());
+    });
+}
+
+#[test]
+fn a_v2_workload_selects_the_provider_that_published_its_key() {
+    // The key gate is a HARD exclusion, not a scoring preference: the
+    // key-less provider wins on score (higher reputation) for v1, but a
+    // v2 request skips it entirely and lands on the keyed provider --
+    // even when that provider scores lower.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        // Provider 1: high reputation, NO key. Provider 2: default
+        // reputation, key published.
+        seed_provider(
+            1,
+            (4000, 4096, 512),
+            (4000, 4096, 512),
+            b"",
+            false,
+            Some([900; 5]),
+        );
+        seed_provider(2, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        seed_encryption_key(2);
+
+        // v1 (custodial): the higher-reputation provider 1 wins.
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            [120u8; 32],
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+        ));
+        assert_eq!(
+            Scheduling::scheduled_lease(
+                Scheduling::scheduled_workload([120u8; 32])
+                    .unwrap()
+                    .lease_id
+            )
+            .unwrap()
+            .provider,
+            1,
+            "v1 scores purely: the key-less provider wins on reputation"
+        );
+
+        // v2 (tenant-signed): provider 1 is excluded (no key); the
+        // decision lands on the keyed provider 2.
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(43),
+            [121u8; 32],
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V2,
+        ));
+        assert_eq!(
+            Scheduling::scheduled_lease(
+                Scheduling::scheduled_workload([121u8; 32])
+                    .unwrap()
+                    .lease_id
+            )
+            .unwrap()
+            .provider,
+            2,
+            "v2 excludes the key-less provider regardless of score"
+        );
+    });
+}
+
+#[test]
+fn an_unknown_spec_version_is_refused_fail_closed() {
+    // The declared version selects the eligibility rule; an undeclared
+    // one is caller error (InvalidSpecVersion), never a silently
+    // downgraded path -- unlike the `profile` argument's rank.go
+    // fallback row, eligibility is a safety property.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        seed_encryption_key(1);
+
+        for bad in [0u8, 3, 255] {
+            let mut hash = [0u8; 32];
+            hash[0] = bad;
+            assert_noop!(
+                Scheduling::schedule_workload(
+                    RuntimeOrigin::signed(42),
+                    hash,
+                    PROFILE_COMPUTE_INTENSIVE,
+                    req(1000, 100, 10),
+                    no_constraints(),
+                    100,
+                    bad,
+                ),
+                pallet_scheduling::Error::<Test>::InvalidSpecVersion
+            );
+        }
+        // The refusals committed nothing.
+        assert!(Scheduling::schedulable_providers().contains(&1));
+        // Both declared versions are accepted (the v2 one schedules).
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            [140u8; 32],
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V2,
+        ));
+    });
+}
+
+// --- ADR-045 §2: the spec_hash v2 cross-language golden vectors ------------
+//
+// The commitment formula is:
+//
+//   spec_hash = sha256("openinfra-spec-v2\0" || spec_bytes)
+//
+// where spec_bytes is the EXACT encoded WorkloadSpec the tenant produced
+// (no canonical encoding needed -- whoever verifies hashes the bytes it
+// received). The chain never computes it: the tenant passes the 32-byte
+// result as schedule_workload's workload_id_hash and it flows unchanged
+// into the lease's resource_hash. This test pins the FORMULA on the Rust
+// side against the committed vectors file, the Go side's
+// spec_hash_test.go pins the same bytes against the same file, and the
+// v1-domain rows pin the domain separation (a v1 hash can never verify
+// as v2, or the reverse).
+//
+// PROVENANCE / regeneration: the vectors file is GENERATED BY THIS TEST
+// (the runtime-side implementation of the formula) and committed; both
+// suites independently verify against it. After an intentional change:
+//
+//   OPENINFRA_REGENERATE_SPEC_HASH_VECTORS=1 cargo test -p pallet-scheduling spec_hash_v2
+//
+// rewrites the committed file; review the diff and commit it together
+// with the Go-side update. CI never sets the variable -- the default mode
+// is pure comparison. (Same mechanism as the runtime's golden_fixtures.)
+//
+// The spec bytes are hand-crafted placeholders until slice 2's
+// WorkloadSpec proto lands (protocol/proto is out of this slice's
+// surface): the formula-level parity is what slice 1 pins; when
+// WorkloadSpec exists, regenerate with real proto-encoded specs -- the
+// file format does not change.
+
+/// ADR-045 §2's v2 domain prefix and worker.go's v1 prefix, with their
+/// NUL separators -- the exact bytes both languages hash.
+const SPEC_V2_DOMAIN: &[u8] = b"openinfra-spec-v2\0";
+const RESOURCE_V1_DOMAIN: &[u8] = b"openinfra-resource-v1\0";
+
+/// The vector definitions: (name, spec_bytes). Deterministic,
+/// hand-crafted; see the section doc for the WorkloadSpec follow-up.
+fn spec_hash_vectors() -> Vec<(&'static str, Vec<u8>)> {
+    let mut salted = vec![0xA5u8; 32]; // ADR-045 §2's 32-byte random salt
+    salted.extend_from_slice(&[0x0A, 0x1E]); // proto field 1, len 30:
+    salted.extend_from_slice(b"docker.io/library/nginx:latest");
+    let mut larger = Vec::new();
+    for i in 0u16..512 {
+        larger.extend_from_slice(&i.to_le_bytes());
+    }
+    vec![
+        ("empty-spec", Vec::new()),
+        ("minimal-image-only", {
+            let mut b = vec![0x0A, 0x1E];
+            b.extend_from_slice(b"docker.io/library/nginx:latest");
+            b
+        }),
+        ("spec-with-32-byte-salt", salted),
+        ("larger-spec-1024-bytes", larger),
+    ]
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut prefixed = Vec::with_capacity(SPEC_V2_DOMAIN.len() + data.len());
+    prefixed.extend_from_slice(SPEC_V2_DOMAIN);
+    prefixed.extend_from_slice(data);
+    sp_io::hashing::sha2_256(&prefixed)
+}
+
+fn sha256_v1(data: &[u8]) -> [u8; 32] {
+    let mut prefixed = Vec::with_capacity(RESOURCE_V1_DOMAIN.len() + data.len());
+    prefixed.extend_from_slice(RESOURCE_V1_DOMAIN);
+    prefixed.extend_from_slice(data);
+    sp_io::hashing::sha2_256(&prefixed)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(hex: &str) -> Vec<u8> {
+    assert!(
+        hex.len().is_multiple_of(2),
+        "odd-length hex in the vectors file"
+    );
+    (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("valid hex byte"))
+        .collect()
+}
+
+/// The committed vectors file: the Go bridge's testdata directory (the
+/// cross-tree fixture idiom -- the same shape control-plane's drift test
+/// uses to read the runtime source, and the runtime's golden_fixtures to
+/// write the Agent's testdata).
+fn spec_hash_vectors_path() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../control-plane/internal/blockchainbridge/testdata/spec-hash-v2.json")
+}
+
+#[test]
+fn spec_hash_v2_cross_language_vectors() {
+    let path = spec_hash_vectors_path();
+    let regenerate = std::env::var("OPENINFRA_REGENERATE_SPEC_HASH_VECTORS").is_ok();
+
+    if regenerate {
+        // Generation mode: rebuild the file from the definitions above,
+        // computing every hash with THIS side's implementation of the
+        // formula. The Go test verifies the same bytes independently.
+        let mut vectors = Vec::new();
+        for (name, spec_bytes) in spec_hash_vectors() {
+            vectors.push(serde_json::json!({
+                "name": name,
+                "spec_bytes_hex": hex_encode(&spec_bytes),
+                "spec_hash_v2_hex": hex_encode(&sha256(&spec_bytes)),
+                "resource_hash_v1_same_bytes_hex": hex_encode(&sha256_v1(&spec_bytes)),
+            }));
+        }
+        let document = serde_json::json!({
+            "description": "ADR-045 §2's spec_hash v2 cross-language golden vectors (issue #229 slice 1). spec_hash = sha256(\"openinfra-spec-v2\\0\" || spec_bytes); spec_bytes is the exact encoded WorkloadSpec the tenant produced. The v1 column hashes the SAME bytes under the v1 domain prefix (worker.go's openinfra-resource-v1 commitment) and exists to pin the domain separation: a v1 hash can never verify as v2, or the reverse. The spec bytes are hand-crafted placeholders until slice 2's WorkloadSpec proto lands -- regenerate with real proto-encoded specs then; the file format does not change. GENERATED BY: OPENINFRA_REGENERATE_SPEC_HASH_VECTORS=1 cargo test -p pallet-scheduling spec_hash_v2 (blockchain/pallets/scheduling/src/tests.rs); verified independently by control-plane/internal/blockchainbridge/spec_hash_test.go.",
+            "v2_formula": "sha256(\"openinfra-spec-v2\" || 0x00 || spec_bytes)",
+            "v1_formula_cross_check": "sha256(\"openinfra-resource-v1\" || 0x00 || same_bytes)",
+            "vectors": vectors,
+        });
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&document).expect("serde_json serialization is infallible"),
+        )
+        .unwrap_or_else(|e| panic!("could not write {}: {e}", path.display()));
+        return;
+    }
+
+    // Comparison mode (the default; what CI runs): every committed
+    // vector must equal THIS side's computation, and the v1 cross-check
+    // column must differ from the v2 hash on every row (the domain
+    // separation, pinned).
+    let contents = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "could not read the committed vectors file {} ({e}) -- it is a committed \
+         contract file (generated by this test in regeneration mode); if it is missing, \
+         run: OPENINFRA_REGENERATE_SPEC_HASH_VECTORS=1 cargo test -p pallet-scheduling \
+         spec_hash_v2 (from blockchain/) and commit the result",
+            path.display()
+        )
+    });
+    let document: serde_json::Value =
+        serde_json::from_str(&contents).expect("the vectors file is valid JSON");
+    let vectors = document["vectors"]
+        .as_array()
+        .expect("the vectors array is present");
+    assert!(
+        !vectors.is_empty(),
+        "the vectors file must not be empty -- an empty contract verifies nothing"
+    );
+
+    // The committed file's vector SET must match the definitions (a
+    // definition added without regeneration fails here, loudly).
+    let definitions = spec_hash_vectors();
+    assert_eq!(
+        vectors.len(),
+        definitions.len(),
+        "the committed vectors file and the test's definitions disagree on \
+         the vector count -- regenerate (OPENINFRA_REGENERATE_SPEC_HASH_VECTORS=1)"
+    );
+    for (entry, (name, spec_bytes)) in vectors.iter().zip(definitions.iter()) {
+        assert_eq!(entry["name"].as_str().expect("name"), *name);
+        assert_eq!(
+            hex_decode(entry["spec_bytes_hex"].as_str().expect("spec_bytes_hex")),
+            *spec_bytes,
+            "vector {name}: the committed spec bytes differ from the definition"
+        );
+        let v2 = sha256(spec_bytes);
+        assert_eq!(
+            hex_encode(&v2),
+            entry["spec_hash_v2_hex"]
+                .as_str()
+                .expect("spec_hash_v2_hex"),
+            "vector {name}: the committed v2 hash does not match this side's \
+             computation -- the formula drifted on one side"
+        );
+        let v1 = sha256_v1(spec_bytes);
+        assert_eq!(
+            hex_encode(&v1),
+            entry["resource_hash_v1_same_bytes_hex"]
+                .as_str()
+                .expect("resource_hash_v1_same_bytes_hex"),
+            "vector {name}: the committed v1 cross-check does not match"
+        );
+        assert_ne!(
+            v2, v1,
+            "vector {name}: the v1 and v2 domains must never produce the same \
+             commitment for the same bytes"
+        );
+    }
 }

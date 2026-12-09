@@ -898,8 +898,8 @@ mod tests {
             tls_ca_path: PathBuf::new(),
             genesis_hash: [0u8; 32],
             expected: ExpectedRuntimeVersion {
-                spec_version: 11,
-                transaction_version: 4,
+                spec_version: 12,
+                transaction_version: 5,
             },
             max_finality_lag: 20,
             max_finality_stale: Duration::from_secs(60),
@@ -958,8 +958,8 @@ mod tests {
             tls_ca_path: PathBuf::new(),
             genesis_hash: [0u8; 32],
             expected: ExpectedRuntimeVersion {
-                spec_version: 11,
-                transaction_version: 4,
+                spec_version: 12,
+                transaction_version: 5,
             },
             max_finality_lag: 20,
             max_finality_stale: Duration::from_secs(60),
