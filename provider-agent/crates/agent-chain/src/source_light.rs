@@ -24,10 +24,12 @@ use std::num::NonZero;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use agent_core::ChainSettings;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::verifier::{
-    ChainError, ChainVerifier, ExpectedRuntimeVersion, FinalizedHead, LagStatus, RuntimeVersionInfo,
+    ChainError, ChainVerifier, ExpectedRuntimeVersion, FinalityTracker, FinalizedHead, LagStatus,
+    RuntimeVersionInfo,
 };
 use crate::ChainSpecDocument;
 
@@ -38,6 +40,12 @@ use crate::ChainSpecDocument;
 /// a refusal, never a hang and never a pass).
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Bound on the best-effort "announced best block" measurement in
+/// `lag_status`: a peer-less chain may never answer it (smoldot waits for a
+/// peer announcement), and an optional measurement must not inherit the full
+/// RPC_TIMEOUT -- the gate's wall-clock half covers the stall instead.
+const ANNOUNCED_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The client name/version smoldot reports in `system_name`/`system_version`
 /// and uses in its p2p handshake.
 const CLIENT_NAME: &str = "openinfra-agent";
@@ -46,31 +54,6 @@ struct RpcCommand {
     request: String,
     id: u64,
     responder: oneshot::Sender<Result<String, ChainError>>,
-}
-
-/// Finality-tracking state, updated on every finalized-head observation:
-/// when the finalized head's number last advanced. The wall-clock half of
-/// ADR-044 §5's lag gate (design §4.3 concept 1).
-struct FinalityTracker {
-    last_number: u64,
-    last_advance: Instant,
-    initialized: bool,
-}
-
-impl FinalityTracker {
-    fn observe(&mut self, number: u64, now: Instant) -> Duration {
-        if !self.initialized || number > self.last_number {
-            self.last_number = number;
-            self.last_advance = now;
-            self.initialized = true;
-        }
-        now.saturating_duration_since(self.last_advance)
-    }
-
-    fn staleness(&self, now: Instant) -> Option<Duration> {
-        self.initialized
-            .then(|| now.saturating_duration_since(self.last_advance))
-    }
 }
 
 /// The embedded light-client chain source.
@@ -88,32 +71,35 @@ pub struct LightClientSource {
 }
 
 impl LightClientSource {
-    /// Connects the light client to the chain the spec describes: validates
-    /// and ADR-048 §3-filters the spec's boot nodes (crate-level
-    /// [`ChainSpecDocument::parse`]), then spawns the smoldot task. Returns
-    /// as soon as the client is queued for sync -- syncing continues in the
-    /// background; reads before the first finalized head are explicit
-    /// `NotSynced` refusals, never hangs (design §3.2).
-    ///
-    /// Gate values default to [`agent_core`]'s constants (the same defaults
-    /// `ChainSettings` carries); the production path uses
-    /// [`LightClientSource::connect_with_gates`] with the configured values.
-    pub async fn connect(spec: ChainSpecDocument) -> Result<Self, ChainError> {
-        Self::connect_with_gates(
-            spec,
+    /// The gate values this source runs with, extracted from the CONFIGURED
+    /// [`ChainSettings`] -- never hard-coded (verifier.rs's config-driven
+    /// contract; PR #273 review R2): the expected runtime versions,
+    /// `MaxFinalityLag`, and the wall-clock staleness bound.
+    pub fn gates_from_settings(
+        settings: &ChainSettings,
+    ) -> (ExpectedRuntimeVersion, u64, Duration) {
+        (
             ExpectedRuntimeVersion {
-                spec_version: agent_core::DEFAULT_SUPPORTED_SPEC_VERSION,
-                transaction_version: agent_core::DEFAULT_SUPPORTED_TRANSACTION_VERSION,
+                spec_version: settings.supported_spec_version,
+                transaction_version: settings.supported_transaction_version,
             },
-            agent_core::DEFAULT_MAX_FINALITY_LAG,
-            std::time::Duration::from_secs(agent_core::DEFAULT_MAX_FINALITY_STALE_SECS),
+            settings.max_finality_lag,
+            Duration::from_secs(settings.max_finality_stale_secs),
         )
-        .await
     }
 
-    /// [`LightClientSource::connect`] with explicit gate configuration (the
-    /// config-driven path: `ChainSettings`' expected versions and lag bounds
-    /// -- never hard-coded, design §3.5).
+    /// Connects the light client to the chain the spec describes with
+    /// explicit gate configuration: the spec is validated and ADR-048 §3
+    /// boot-node filtered (crate-level [`ChainSpecDocument::parse`]), then
+    /// the smoldot task is spawned. Returns as soon as the client is queued
+    /// for sync -- syncing continues in the background; reads before the
+    /// first finalized head are explicit `NotSynced` refusals, never hangs
+    /// (design §3.2).
+    ///
+    /// This is the ONLY constructor: the gate values are always passed
+    /// explicitly (production: [`LightClientSource::gates_from_settings`]
+    /// from the configured `ChainSettings` -- PR #273 review R2 removed the
+    /// defaults-taking convenience that silently ignored them).
     pub async fn connect_with_gates(
         spec: ChainSpecDocument,
         expected: ExpectedRuntimeVersion,
@@ -156,11 +142,7 @@ impl LightClientSource {
         })?;
 
         let (commands_tx, mut commands_rx) = mpsc::unbounded_channel();
-        let tracker = Arc::new(Mutex::new(FinalityTracker {
-            last_number: 0,
-            last_advance: Instant::now(),
-            initialized: false,
-        }));
+        let tracker = Arc::new(Mutex::new(FinalityTracker::new()));
         tokio::spawn(async move {
             // Owns the Client for the source's lifetime; every command is
             // one JSON-RPC request whose response is matched by id and
@@ -337,7 +319,17 @@ impl ChainVerifier for LightClientSource {
         // target). Absent/unparseable => no announcement measured; the gate
         // then relies on the wall-clock bound alone (verifier.rs documents
         // this).
-        let announced = async {
+        //
+        // Bounded separately from RPC_TIMEOUT: a chain with no reachable
+        // peer may never answer `chain_getBlockHash(None)` (smoldot waits
+        // for a peer announcement that cannot come), and an OPTIONAL
+        // measurement must not inherit the full RPC timeout -- the gate's
+        // wall-clock half is the mechanism designed for exactly this
+        // peer-less stall. (Nuance for slice 2: the smoldot task stays
+        // occupied by the abandoned request until its own RPC_TIMEOUT
+        // expires; request cancellation belongs with slice 2's submit
+        // queue, named there.)
+        let announced = tokio::time::timeout(ANNOUNCED_QUERY_TIMEOUT, async {
             let hash = self
                 .rpc("chain_getBlockHash", serde_json::json!([]))
                 .await
@@ -352,8 +344,10 @@ impl ChainVerifier for LightClientSource {
                 hash: parse_hash32(hash_hex).ok()?,
                 number,
             })
-        }
-        .await;
+        })
+        .await
+        .ok()
+        .flatten();
         let staleness = self
             .tracker
             .lock()
@@ -508,43 +502,20 @@ mod tests {
         );
     }
 
-    #[test]
-    fn finality_tracker_resets_on_advance_and_holds_on_stall() {
-        let mut tracker = FinalityTracker {
-            last_number: 0,
-            last_advance: Instant::now(),
-            initialized: false,
-        };
-        let now = Instant::now();
-        let stale = tracker.observe(100, now);
-        assert_eq!(stale, Duration::ZERO, "first observation is fresh");
-        // Same number later: staleness grows.
-        let later = now + Duration::from_secs(30);
-        let stale = tracker.observe(100, later);
-        assert_eq!(stale, Duration::from_secs(30));
-        // A higher number: fresh again.
-        let stale = tracker.observe(101, later + Duration::from_secs(1));
-        assert_eq!(stale, Duration::ZERO);
-        // A lower number (a reorg below the finalized head cannot happen,
-        // but the tracker must not go negative or reset spuriously): keeps
-        // the newer head's clock.
-        let stale = tracker.observe(50, later + Duration::from_secs(2));
-        assert_eq!(stale, Duration::from_secs(1));
-    }
-
     /// Pins this slice's chain-spec pipeline up to smoldot's parser boundary
     /// -- the part of the light-client path that does NOT need a running
-    /// testnet. The spec below (stateRootHash variant, ADR-048-compliant
+    /// testnet. The spec below (stateRootHash-only variant, ADR-048-compliant
     /// boot nodes) is serialized by [`ChainSpecDocument`] and handed to
     /// smoldot; smoldot's parser accepts it and refuses only for the
-    /// MISSING `light_sync_state` checkpoint -- the node-side gap named in
-    /// tests/light_client_testnet.rs's module doc (the openinfra node does
-    /// not generate one; producing it is `blockchain/` work outside this
-    /// slice). A malformed serialization from THIS crate would surface here
-    /// as a Serde parse error instead -- so this test guards the sanitizing
-    /// re-serialization end to end. If smoldot ever accepts genesis-only
-    /// specs (or the node grows the checkpoint), this test's expectation
-    /// changes with it -- deliberately, so the real testnet test un-gates.
+    /// MISSING genesis storage AND checkpoint -- a stateRootHash-only spec
+    /// carries neither (smoldot computes the state root from `genesis.raw`
+    /// storage, which this variant omits; the node-side checkpoint gap is
+    /// named in tests/light_client_testnet.rs's module doc). A malformed
+    /// serialization from THIS crate would surface here as a Serde parse
+    /// error instead -- so this test guards the sanitizing re-serialization
+    /// end to end. The real testnet test runs with the RAW genesis export,
+    /// which smoldot accepts (module doc, "sync mode" paragraph); this
+    /// fixture pins the stateRootHash-only variant's behaviour specifically.
     #[tokio::test]
     async fn light_client_spec_reaches_smoldot_parser() {
         let spec = crate::ChainSpecDocument::parse(
@@ -556,10 +527,21 @@ mod tests {
             }"#,
         )
         .expect("the fixture spec parses");
-        let error = match LightClientSource::connect(spec).await {
+        let error = match LightClientSource::connect_with_gates(
+            spec,
+            ExpectedRuntimeVersion {
+                spec_version: agent_core::DEFAULT_SUPPORTED_SPEC_VERSION,
+                transaction_version: agent_core::DEFAULT_SUPPORTED_TRANSACTION_VERSION,
+            },
+            agent_core::DEFAULT_MAX_FINALITY_LAG,
+            Duration::from_secs(agent_core::DEFAULT_MAX_FINALITY_STALE_SECS),
+        )
+        .await
+        {
             Ok(_) => panic!(
-                "smoldot accepted a spec without a light_sync_state checkpoint -- \
-                 update this test: the node-side gap it pinned is closed"
+                "smoldot accepted a stateRootHash-only spec (neither genesis \
+                 storage nor a checkpoint) -- update this test: the behaviour \
+                 it pinned has moved"
             ),
             Err(error) => error,
         };

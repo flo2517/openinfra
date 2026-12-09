@@ -21,14 +21,16 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use agent_core::ChainSettings;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
 
 use crate::verifier::{
-    ChainError, ChainVerifier, ExpectedRuntimeVersion, FinalizedHead, LagStatus, RuntimeVersionInfo,
+    ChainError, ChainVerifier, ExpectedRuntimeVersion, FinalityTracker, FinalizedHead, LagStatus,
+    RuntimeVersionInfo,
 };
 
 /// Per-RPC bound (design §3.4: expiry is a refusal, never a hang).
@@ -255,6 +257,12 @@ pub struct OperatorNodeSource {
     max_finality_lag: u64,
     max_finality_stale: Duration,
     next_id: AtomicU64,
+    /// D1 (PR #273 review): the wall-clock half of ADR-044 §5's gate on this
+    /// source too -- design §4.3 describes the operator source measuring
+    /// "finalized-head age vs chain_getHeader height + wall-clock bound".
+    /// Without it, a frozen node (best == finalized, both old) passes a
+    /// block-count-only gate and slice 2 would act on a stale view.
+    tracker: Arc<Mutex<FinalityTracker>>,
 }
 
 impl OperatorNodeSource {
@@ -280,6 +288,7 @@ impl OperatorNodeSource {
             max_finality_lag: settings.max_finality_lag,
             max_finality_stale: Duration::from_secs(settings.max_finality_stale_secs),
             next_id: AtomicU64::new(1),
+            tracker: Arc::new(Mutex::new(FinalityTracker::new())),
         };
         let genesis = source
             .rpc("chain_getBlockHash", serde_json::json!([0]))
@@ -561,11 +570,19 @@ impl ChainVerifier for OperatorNodeSource {
     async fn lag_status(&self) -> Result<LagStatus, ChainError> {
         // Design §4.3 concept 1, operator-node form: the finalized head's age
         // vs the node's own best-block height. The node's `chain_getHeader`
-        // height is the announcement; the wall-clock half is not measurable
-        // from a stateless per-call read, so this source reports staleness as
-        // None and the gate's block-count half carries the refusal (the
-        // light-client source measures staleness natively).
+        // height is the announcement; the wall-clock half is this source's
+        // own finality tracker (D1, PR #273 review): how long the finalized
+        // head has not advanced as observed through this source's reads. A
+        // frozen node (best == finalized, both old) is caught by the
+        // staleness bound even though its block-count lag stays 0.
         let finalized = self.finalized_head().await?;
+        {
+            let mut tracker = self
+                .tracker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tracker.observe(finalized.number, Instant::now());
+        }
         let best = self
             .rpc("chain_getHeader", serde_json::json!([]))
             .await
@@ -579,10 +596,15 @@ impl ChainVerifier for OperatorNodeSource {
             hash: [0u8; 32], // the announcement is used for its height only
             number,
         });
+        let staleness = self
+            .tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .staleness(Instant::now());
         Ok(LagStatus {
             finalized,
             announced,
-            finalized_head_stale: None,
+            finalized_head_stale: staleness,
         })
     }
 
@@ -837,16 +859,84 @@ mod tests {
             tls_ca_path: PathBuf::new(),
             genesis_hash: [0u8; 32],
             expected: ExpectedRuntimeVersion {
-                spec_version: 7,
+                spec_version: 10,
                 transaction_version: 4,
             },
             max_finality_lag: 20,
             max_finality_stale: Duration::from_secs(60),
             next_id: AtomicU64::new(1),
+            tracker: Arc::new(Mutex::new(FinalityTracker::new())),
         };
         let head = source.finalized_head().await.expect("finalized head");
         assert_eq!(head.hash[0], 0x01);
         assert_eq!(head.hash[31], 0x20);
+    }
+
+    /// D1 (PR #273 review): the operator source measures the wall-clock half
+    /// of ADR-044 §5's gate too -- `lag_status` reports a staleness `Some`
+    /// (fresh right after the first observation), not the old hard `None`.
+    /// The growth/reset semantics themselves are pinned by FinalityTracker's
+    /// own tests in verifier.rs.
+    #[tokio::test]
+    async fn operator_lag_status_reports_wall_clock_staleness() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake node");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let Ok(read) = socket.read(&mut buf).await else {
+                    break;
+                };
+                let request = String::from_utf8_lossy(&buf[..read]).to_string();
+                let body = if request.contains("chain_getFinalizedHead") {
+                    r#"{"jsonrpc":"2.0","id":1,"result":"0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"}"#
+                        .to_string()
+                } else if request.contains("chain_getHeader") {
+                    r#"{"jsonrpc":"2.0","id":2,"result":{"number":"0x2a","hash":"0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20","parentHash":"0x00","stateRoot":"0x00","extrinsicsRoot":"0x00"}}"#
+                        .to_string()
+                } else {
+                    break;
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let endpoint = fence_operator_endpoint(&format!("http://{addr}"), Path::new("")).unwrap();
+        let source = OperatorNodeSource {
+            endpoint,
+            tls_ca_path: PathBuf::new(),
+            genesis_hash: [0u8; 32],
+            expected: ExpectedRuntimeVersion {
+                spec_version: 10,
+                transaction_version: 4,
+            },
+            max_finality_lag: 20,
+            max_finality_stale: Duration::from_secs(60),
+            next_id: AtomicU64::new(1),
+            tracker: Arc::new(Mutex::new(FinalityTracker::new())),
+        };
+        let lag = source.lag_status().await.expect("lag status");
+        assert_eq!(lag.finalized.number, 42, "the finalized head's number");
+        assert_eq!(lag.announced.map(|head| head.number), Some(42));
+        let staleness = lag
+            .finalized_head_stale
+            .expect("D1: the operator source must report wall-clock staleness, not None");
+        assert!(
+            staleness < Duration::from_secs(5),
+            "a fresh observation must report a fresh head: {staleness:?}"
+        );
     }
 
     #[test]

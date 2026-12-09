@@ -11,7 +11,7 @@
 //! finalized head (ADR-044 §2's rule): a reorg can never invalidate a
 //! decision already made against a finalized head.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
@@ -44,6 +44,46 @@ pub struct LagStatus {
     pub finalized: FinalizedHead,
     pub announced: Option<FinalizedHead>,
     pub finalized_head_stale: Option<Duration>,
+}
+
+/// Finality-tracking state shared by both sources (design §4.3 concept 1,
+/// D1 of PR #273's review: the operator source measures the wall-clock half
+/// too -- a frozen node whose best == finalized but whose head is old passes
+/// a block-count-only gate). Updated on every finalized-head observation:
+/// records when the finalized head's number last advanced.
+#[derive(Debug)]
+pub(crate) struct FinalityTracker {
+    last_number: u64,
+    last_advance: Instant,
+    initialized: bool,
+}
+
+impl FinalityTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            last_number: 0,
+            last_advance: Instant::now(),
+            initialized: false,
+        }
+    }
+
+    /// Records an observation of the finalized head's number; returns how
+    /// long ago the head last advanced (zero right after an advance).
+    pub(crate) fn observe(&mut self, number: u64, now: Instant) -> Duration {
+        if !self.initialized || number > self.last_number {
+            self.last_number = number;
+            self.last_advance = now;
+            self.initialized = true;
+        }
+        now.saturating_duration_since(self.last_advance)
+    }
+
+    /// The staleness since the finalized head last advanced, `None` before
+    /// the first observation.
+    pub(crate) fn staleness(&self, now: Instant) -> Option<Duration> {
+        self.initialized
+            .then(|| now.saturating_duration_since(self.last_advance))
+    }
 }
 
 /// The runtime versions this Agent build was compiled for (design §3.5's
@@ -271,8 +311,12 @@ mod tests {
     }
 
     fn expected() -> ExpectedRuntimeVersion {
+        // Mirrors the shipped defaults (agent-core's DEFAULT_SUPPORTED_*):
+        // origin/main's runtime as of this slice's rebase (spec 10 / tx 4).
+        // The gate itself is config-driven -- these fixtures only stand in
+        // for "what a real config would carry".
         ExpectedRuntimeVersion {
-            spec_version: 7,
+            spec_version: 10,
             transaction_version: 4,
         }
     }
@@ -289,7 +333,7 @@ mod tests {
     #[test]
     fn matching_runtime_version_passes() {
         let result = check_readiness(
-            &version(7, 4),
+            &version(10, 4),
             &expected(),
             &lag_status(100, Some(105), Some(Duration::from_secs(5))),
             20,
@@ -309,11 +353,11 @@ mod tests {
             20,
             Duration::from_secs(60),
         )
-        .expect_err("spec 6 against expected 7 must refuse");
+        .expect_err("spec 6 against expected 10 must refuse");
         assert!(matches!(
             error,
             ReadinessRefusal::SpecVersionMismatch {
-                expected: 7,
+                expected: 10,
                 actual: 6
             }
         ));
@@ -335,7 +379,7 @@ mod tests {
     #[test]
     fn transaction_version_mismatch_is_refused() {
         let error = check_readiness(
-            &version(7, 3),
+            &version(10, 3),
             &expected(),
             &lag_status(100, Some(100), None),
             20,
@@ -359,7 +403,7 @@ mod tests {
         let max = 20;
         // Lag exactly at the bound: still ready (refuse only when > max).
         assert!(check_readiness(
-            &version(7, 4),
+            &version(10, 4),
             &expected(),
             &lag_status(100, Some(120), None),
             max,
@@ -368,7 +412,7 @@ mod tests {
         .is_ok());
         // One block over: refused.
         let error = check_readiness(
-            &version(7, 4),
+            &version(10, 4),
             &expected(),
             &lag_status(100, Some(121), None),
             max,
@@ -382,7 +426,7 @@ mod tests {
         // Finality resumes: the same gate call passes again (the gate is
         // re-evaluated per call, never latched).
         assert!(check_readiness(
-            &version(7, 4),
+            &version(10, 4),
             &expected(),
             &lag_status(121, Some(125), Some(Duration::from_secs(2))),
             max,
@@ -397,7 +441,7 @@ mod tests {
         // block-count lag stays 0, and only the wall-clock bound catches it
         // (ADR-044 §5's "or older than a wall-clock bound").
         let error = check_readiness(
-            &version(7, 4),
+            &version(10, 4),
             &expected(),
             &lag_status(100, Some(100), Some(Duration::from_secs(61))),
             20,
@@ -413,7 +457,7 @@ mod tests {
         ));
         // It lifts when the head advances (staleness resets).
         assert!(check_readiness(
-            &version(7, 4),
+            &version(10, 4),
             &expected(),
             &lag_status(101, Some(101), Some(Duration::from_secs(1))),
             20,
@@ -428,12 +472,41 @@ mod tests {
         // the gate must not fabricate one (the caller's sync check covers
         // "not synced yet" -- design §3.2 item 1).
         assert!(check_readiness(
-            &version(7, 4),
+            &version(10, 4),
             &expected(),
             &lag_status(0, None, None),
             20,
             Duration::from_secs(60),
         )
         .is_ok());
+    }
+
+    // --- FinalityTracker (shared by both sources; D1 of PR #273's review
+    // made the operator source measure the wall-clock half too) -------------
+
+    #[test]
+    fn finality_tracker_resets_on_advance_and_holds_on_stall() {
+        let mut tracker = FinalityTracker::new();
+        let now = Instant::now();
+        let stale = tracker.observe(100, now);
+        assert_eq!(stale, Duration::ZERO, "first observation is fresh");
+        // Same number later: staleness grows.
+        let later = now + Duration::from_secs(30);
+        let stale = tracker.observe(100, later);
+        assert_eq!(stale, Duration::from_secs(30));
+        // A higher number: fresh again.
+        let stale = tracker.observe(101, later + Duration::from_secs(1));
+        assert_eq!(stale, Duration::ZERO);
+        // A lower number (a reorg below the finalized head cannot happen,
+        // but the tracker must not go negative or reset spuriously): keeps
+        // the newer head's clock.
+        let stale = tracker.observe(50, later + Duration::from_secs(2));
+        assert_eq!(stale, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn finality_tracker_staleness_is_none_before_the_first_observation() {
+        let tracker = FinalityTracker::new();
+        assert_eq!(tracker.staleness(Instant::now()), None);
     }
 }

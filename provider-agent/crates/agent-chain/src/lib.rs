@@ -273,12 +273,25 @@ pub async fn build_verifier(
                         boot_nodes = spec.original_boot_nodes().len(),
                         "loaded chain spec for the light-client source"
                     );
+                    // R2 (PR #273 review): the gate values come from the
+                    // CONFIGURED settings -- never from the DEFAULT_*
+                    // constants. The bare `connect()` convenience that
+                    // hard-coded the defaults was removed for exactly this
+                    // reason: an operator who configures max_finality_lag=50
+                    // or custom expected versions must get them on the
+                    // default source, not the defaults (verifier.rs's
+                    // config-driven contract).
+                    let (expected, max_finality_lag, max_finality_stale) =
+                        source_light::LightClientSource::gates_from_settings(settings);
                     Arc::new(
-                        source_light::LightClientSource::connect(spec)
-                            .await
-                            .map_err(|error| {
-                                ChainError::Source(format!("light client: {error}"))
-                            })?,
+                        source_light::LightClientSource::connect_with_gates(
+                            spec,
+                            expected,
+                            max_finality_lag,
+                            max_finality_stale,
+                        )
+                        .await
+                        .map_err(|error| ChainError::Source(format!("light client: {error}")))?,
                     )
                 }
                 agent_core::ChainSource::OperatorNode => {
@@ -481,5 +494,111 @@ mod tests {
                 "refusal must be the endpoint fencing, got {error}"
             );
         }
+    }
+
+    // --- R2 (PR #273 review): configured gates reach the constructed source
+
+    #[test]
+    fn gates_from_settings_extracts_the_configured_values() {
+        // The light-client source's gates come from the CONFIGURED settings,
+        // never from the DEFAULT_* constants: a non-default config must
+        // surface non-default gates. (R2's root cause was a convenience
+        // constructor that hard-coded the defaults; it is gone, and this
+        // pins the extraction contract.)
+        let settings = ChainSettings {
+            supported_spec_version: 11,
+            supported_transaction_version: 5,
+            max_finality_lag: 5,
+            max_finality_stale_secs: 7,
+            ..ChainSettings::default()
+        };
+        let (expected, max_finality_lag, max_finality_stale) =
+            source_light::LightClientSource::gates_from_settings(&settings);
+        assert_eq!(expected.spec_version, 11);
+        assert_eq!(expected.transaction_version, 5);
+        assert_eq!(max_finality_lag, 5);
+        assert_eq!(max_finality_stale, std::time::Duration::from_secs(7));
+    }
+
+    #[tokio::test]
+    async fn build_verifier_exposes_the_configured_gates_on_the_constructed_source() {
+        // R2's end-to-end proof at the level a non-gated test can reach:
+        // build_verifier(verify + a source + NON-DEFAULT gate config) must
+        // expose exactly the configured values on the constructed verifier
+        // -- not the defaults. The operator source is exercised over a real
+        // loopback connection (a fake JSON-RPC node answering the single
+        // chain_getBlockHash(0) that construction makes); the light-client
+        // branch uses the same gates_from_settings extraction (pinned above)
+        // and its end-to-end proof rides with the gated testnet test --
+        // smoldot only accepts a spec carrying a real genesis/checkpoint,
+        // which no non-gated fixture can carry (the named node-side gap).
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let genesis_hex = format!("0x{}", "cd".repeat(32));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake operator node");
+        let addr = listener.local_addr().expect("fake operator node addr");
+        let response_genesis = genesis_hex.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 8192];
+            let read = socket.read(&mut buf).await.expect("read request");
+            let request = String::from_utf8_lossy(&buf[..read]).to_string();
+            assert!(
+                request.contains("chain_getBlockHash"),
+                "construction must bind the genesis: {request}"
+            );
+            let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{response_genesis}"}}"#);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+            socket.shutdown().await.ok();
+        });
+
+        let settings = ChainSettings {
+            chain_mode: agent_core::ChainMode::Verify,
+            source: agent_core::ChainSource::OperatorNode,
+            operator_node_endpoint: format!("http://{addr}"),
+            // Non-default on purpose: the constructed source must expose
+            // exactly these, never the shipped defaults.
+            supported_spec_version: 11,
+            supported_transaction_version: 5,
+            max_finality_lag: 5,
+            max_finality_stale_secs: 7,
+            ..ChainSettings::default()
+        };
+        let verifier = build_verifier(&settings)
+            .await
+            .expect("a reachable loopback operator node must build")
+            .expect("chain_mode=verify builds a verifier");
+        assert_eq!(
+            verifier.expected_runtime_version(),
+            crate::verifier::ExpectedRuntimeVersion {
+                spec_version: 11,
+                transaction_version: 5,
+            },
+            "the configured expected versions must reach the source"
+        );
+        assert_eq!(
+            verifier.max_finality_lag(),
+            5,
+            "the configured MaxFinalityLag must reach the source"
+        );
+        assert_eq!(
+            verifier.max_finality_stale(),
+            std::time::Duration::from_secs(7),
+            "the configured wall-clock bound must reach the source"
+        );
+        assert_eq!(
+            verifier.genesis_hash(),
+            Some([0xcdu8; 32]),
+            "the genesis binding must come from the chain, not the config"
+        );
     }
 }

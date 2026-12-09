@@ -95,12 +95,17 @@ pub enum ChainSource {
 /// The runtime versions this Agent build expects the finalized chain to
 /// report (design §3.5's `supported_spec_versions`): the exact-match gate's
 /// expected side. They live in CONFIG, never in gate code, so a runtime bump
-/// (e.g. #264 moving the runtime to spec 7 / transaction 4) is a config
-/// change -- and the gate exists precisely to refuse a chain whose versions
-/// drifted from what this build speaks (ADR-044 §1's runtime-compatibility
-/// rule, the Control Plane bridge's `supportedSpecVersion` rule extended to
-/// the Agent).
-pub const DEFAULT_SUPPORTED_SPEC_VERSION: u32 = 7;
+/// is a config change -- and the gate exists precisely to refuse a chain
+/// whose versions drifted from what this build speaks (ADR-044 §1's
+/// runtime-compatibility rule, the Control Plane bridge's
+/// `supportedSpecVersion` rule extended to the Agent).
+///
+/// The defaults track `origin/main`'s runtime as of this slice's rebase:
+/// spec 10 / transaction 4 (the #264 bump to 7/4 plus the #268/#269/#272
+/// bumps that followed it on main). When the runtime moves again, update
+/// these defaults AND the deployed config -- the gate refuses anything else
+/// until then, which is the point.
+pub const DEFAULT_SUPPORTED_SPEC_VERSION: u32 = 10;
 pub const DEFAULT_SUPPORTED_TRANSACTION_VERSION: u32 = 4;
 
 /// ADR-044 §5's `MaxFinalityLag`: refuse new work while the finalized head
