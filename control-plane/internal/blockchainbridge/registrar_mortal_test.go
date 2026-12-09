@@ -42,7 +42,7 @@ func vectorKeyAndAccount() (ed25519.PrivateKey, [32]byte) {
 	return privateKey, account
 }
 
-// TestMortalEraEncodingMatchesSpRuntimeArithmetic pins encodeMortalEra
+// TestMortalEraEncodingMatchesSpRuntimeArithmetic pins EncodeMortalEra
 // against sp-runtime-48's Era::mortal + Encode arithmetic (the values
 // codec.rs's mortal_era_encoding test pins independently): period 64,
 // quantize factor 1, low nibble = trailing_zeros(64) - 1 = 5, phase =
@@ -61,9 +61,9 @@ func TestMortalEraEncodingMatchesSpRuntimeArithmetic(t *testing.T) {
 		{65535, "f503"},
 	}
 	for _, c := range cases {
-		got := hex.EncodeToString(encodeMortalEra(c.anchor))
+		got := hex.EncodeToString(EncodeMortalEra(c.anchor))
 		if got != c.want {
-			t.Fatalf("encodeMortalEra(%d) = %s, want %s", c.anchor, got, c.want)
+			t.Fatalf("EncodeMortalEra(%d) = %s, want %s", c.anchor, got, c.want)
 		}
 	}
 }
@@ -94,7 +94,7 @@ func TestSignCallMatchesTheCrossLanguageGoldenVectors(t *testing.T) {
 	for i := range anchorHash {
 		anchorHash[i] = 0xbb
 	}
-	anchor := eraAnchor{number: 1000, hash: anchorHash}
+	anchor := EraAnchor{Number: 1000, Hash: anchorHash}
 	version := RuntimeVersion{SpecVersion: 7, TransactionVersion: 4}
 
 	extrinsic, hash, err := r.signCall(call, 7, 0, version, genesis, anchor)
@@ -112,7 +112,7 @@ func TestSignCallMatchesTheCrossLanguageGoldenVectors(t *testing.T) {
 	// (SignedPayload = call ++ tx-extension extra ++ the extensions'
 	// implicits) and verify the extrinsic's signature against it. If the
 	// payload bytes drift in either stack, this verification fails.
-	extra := encodeMortalEra(anchor.number)
+	extra := EncodeMortalEra(anchor.Number)
 	extra = append(extra, compactUint(7)...)
 	extra = append(extra, compactUint(0)...)
 	payload := append(append([]byte{}, call...), extra...)

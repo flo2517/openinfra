@@ -900,7 +900,7 @@ func statusCall(provider [32]byte, status byte) []byte {
 // TxExtension), so every extrinsic this bridge signs must carry one.
 const mortalEraPeriod = 64
 
-// eraAnchor is the block an extrinsic's mortal era is anchored at: the
+// EraAnchor is the block an extrinsic's mortal era is anchored at: the
 // VERIFIED FINALIZED HEAD at signing time (the #277 note's "anchored at
 // the verified finalized head"). Both halves matter: the number sets the
 // era's phase (the validity window's start), the hash is what the
@@ -908,49 +908,61 @@ const mortalEraPeriod = 64
 // hash of the era's birth block -- for an era anchored at H and a
 // validation block in [H, H+64), the birth block IS H, so the client
 // signs block_hash(H)).
-type eraAnchor struct {
-	number uint64
-	hash   [32]byte
+type EraAnchor struct {
+	Number uint64
+	Hash   [32]byte
 }
 
 // finalizedEraAnchor reads the chain's finalized head -- hash AND number
-// -- as the era anchor. The same head the nonce is read from
+// -- as the era anchor (delegates to FinalizedEraAnchor; kept as a method
+// so the bridge's own call sites read unchanged).
+func (r *Registrar) finalizedEraAnchor(ctx context.Context) (EraAnchor, error) {
+	return FinalizedEraAnchor(ctx, r.rpc)
+}
+
+// FinalizedEraAnchor reads a chain's finalized head -- hash AND number --
+// as the mortal-era anchor. The same head the nonce is read from
 // (finalizedAccountNonce), so the era window and the nonce describe the
-// same finalized state.
-func (r *Registrar) finalizedEraAnchor(ctx context.Context) (eraAnchor, error) {
-	head, err := r.rpc.FinalizedHead(ctx)
+// same finalized state. Exported (owner directive 2026-12-09, pass 2):
+// tenantclient's signer anchors its mortal eras at the SAME head with the
+// SAME encoder -- the directive's "mirror exactly the bridge's path" is
+// reuse of this function, not a second copy of the mechanism.
+func FinalizedEraAnchor(ctx context.Context, rpc *RPCClient) (EraAnchor, error) {
+	head, err := rpc.FinalizedHead(ctx)
 	if err != nil {
-		return eraAnchor{}, err
+		return EraAnchor{}, err
 	}
-	header, err := r.rpc.HeaderAt(ctx, head)
+	header, err := rpc.HeaderAt(ctx, head)
 	if err != nil {
-		return eraAnchor{}, err
+		return EraAnchor{}, err
 	}
 	number, err := header.BlockNumber()
 	if err != nil {
-		return eraAnchor{}, err
+		return EraAnchor{}, err
 	}
 	hash, err := fixedHash(head)
 	if err != nil {
-		return eraAnchor{}, err
+		return EraAnchor{}, err
 	}
-	return eraAnchor{number: number, hash: hash}, nil
+	return EraAnchor{Number: number, Hash: hash}, nil
 }
 
-// encodeMortalEra SCALE-encodes Era::Mortal(mortalEraPeriod,
-// anchor.number) byte-for-byte as sp-runtime does (sp-runtime-48's
-// src/generic/era.rs -- Era::mortal + Encode): period 64 is a power of
-// two in [4, 65536], so Era::mortal's clamp is the identity; the
-// quantize factor is max(period>>12, 1) = 1; the phase is
-// anchor.number % 64; and the encoding is a little-endian u16
+// EncodeMortalEra SCALE-encodes Era::Mortal(mortalEraPeriod, anchor)
+// byte-for-byte as sp-runtime does (sp-runtime-48's src/generic/era.rs --
+// Era::mortal + Encode): period 64 is a power of two in [4, 65536], so
+// Era::mortal's clamp is the identity; the quantize factor is
+// max(period>>12, 1) = 1; the phase is anchor % 64; and the encoding is a
+// little-endian u16
 //
 //	(period.trailing_zeros() - 1).clamp(1, 15) | (phase << 4)
 //
 // The runtime's decode (Era::decode) inverts exactly this, so the two
 // stacks can never drift silently -- the cross-language golden vectors
 // (agent-chain's codec.rs GO_* constants, regenerated from this very
-// function) pin the bytes on both sides.
-func encodeMortalEra(anchor uint64) []byte {
+// function) pin the bytes on both sides. Exported (owner directive
+// 2026-12-09, pass 2): tenantclient's signer encodes its mortal eras with
+// THIS function -- one encoder, no second copy to drift.
+func EncodeMortalEra(anchor uint64) []byte {
 	phase := anchor % mortalEraPeriod
 	// (period.trailing_zeros() - 1).clamp(1, 15): for period 64 that is
 	// 6 - 1 = 5, computed rather than hardcoded so a period change moves
@@ -979,8 +991,8 @@ func encodeMortalEra(anchor uint64) []byte {
 // the genesis hash an Immortal era contributed. The runtime refuses
 // Immortal eras (CheckMortalEra), so this is the only shape the bridge
 // produces.
-func (r *Registrar) signCall(call []byte, nonce uint64, tip uint64, version RuntimeVersion, genesis [32]byte, anchor eraAnchor) ([]byte, [32]byte, error) {
-	extra := encodeMortalEra(anchor.number)
+func (r *Registrar) signCall(call []byte, nonce uint64, tip uint64, version RuntimeVersion, genesis [32]byte, anchor EraAnchor) ([]byte, [32]byte, error) {
+	extra := EncodeMortalEra(anchor.Number)
 	extra = append(extra, compactUint(nonce)...)
 	extra = append(extra, compactUint(tip)...)
 	payload := append(append([]byte{}, call...), extra...)
@@ -993,7 +1005,7 @@ func (r *Registrar) signCall(call []byte, nonce uint64, tip uint64, version Runt
 	// block in [anchor, anchor+64), so the client signs the anchor's own
 	// hash -- an Immortal era's birth block was 0 (the genesis), which is
 	// why the pre-#230 payload ended in genesis twice.
-	implicit = append(implicit, anchor.hash[:]...)
+	implicit = append(implicit, anchor.Hash[:]...)
 	payload = append(payload, implicit...)
 	if len(payload) > 256 {
 		digest := blake2b.Sum256(payload)

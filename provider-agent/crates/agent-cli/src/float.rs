@@ -8,12 +8,8 @@
 //! This module is the Agent's half of that report:
 //!
 //! - [`read_free_balance`] reads the Agent's own account free balance from
-//!   FINALIZED chain state -- `pallet_balances::Account[account]`
-//!   (`Blake2_128Concat`, value `AccountData<u64>` whose first field is
-//!   `free`), through the verifier's existing finalized-read seam. No new
-//!   chain-source capability: `read_storage_finalized` is every source's
-//!   existing method, and the storage key is built from the same
-//!   `twox128`/`blake2_128` helpers every other storage read here uses.
+//!   FINALIZED chain state through the verifier's existing
+//!   `read_storage_finalized` seam -- no new chain-source capability.
 //! - [`spawn_monitor`] runs the reading loop: every
 //!   [`FLOAT_CHECK_INTERVAL`], read -> compare against the configured
 //!   threshold ([`agent_core::DEFAULT_FLOAT_THRESHOLD`],
@@ -25,6 +21,31 @@
 //!   chain must not flip the float flag, and the failure is visible either
 //!   way).
 //!
+//! # Where the balance lives (owner fix 2, 2026-12-09 -- a proven bug fix)
+//!
+//! The runtime wires `pallet_balances::Config::AccountStore = System`
+//! (`blockchain/runtime/src/lib.rs`), so the balances `AccountData` lives
+//! INSIDE frame_system's account record, under the `System` prefix -- NOT
+//! under a `Balances`-prefixed map, which this runtime NEVER WRITES. The
+//! first version of this monitor read a `Balances`-prefixed key: every read
+//! came back empty (ValueQuery -> 0), which would have held every Agent in
+//! a perpetual false DEGRADED state. The correct location was verified
+//! EMPIRICALLY against the live dev chain (review + owner probe, and the
+//! bond agent's decoder on PR #306's branch, which mirrors it):
+//! `System::Account[sudo]` is 56 bytes with `free` at offset 16 (= the
+//! 1,000,000 genesis balance), nonce at offset 0; `Balances::Account` is
+//! null. The value's SCALE layout is `frame_system::AccountInfo`: the
+//! `AccountInfo` prefix (nonce + the RefCount fields -- 16 bytes in
+//! frame-system 48) then `pallet_balances::AccountData<u64>` (free,
+//! reserved, frozen, flags), so `free` is the u64 LE at byte offset 16.
+//! [`decode_free_balance`] is the decoder; [`account_storage_key`] builds
+//! the key with the same `map_storage_key` helper every other storage read
+//! uses. A layout-pinning unit test below holds the decoder to a real
+//! 56-byte AccountInfo fixture -- not just a mock -- so a runtime layout
+//! change fails a test, not a live Agent. When PR #306 (the Agent-side
+//! bond) merges, its `bond.rs` decoder is the same function and the two
+//! should unify (named coordination, not duplicated knowledge silently).
+//!
 //! The state itself lives in [`agent_core::float::FloatState`] (the
 //! [`agent_core::disconnect::DisconnectState`] shape: in-process, atomic,
 //! transition-reporting) -- see that module's doc for why not `LocalState`
@@ -32,9 +53,11 @@
 //!
 //! FLOAT, not BOND: this monitors the free balance that prices block space
 //! and state (ADR-046). The ADR-036 §1 collateral gating Verified -> Active
-//! (`MinProviderStake`, self-service bond -- owner decision pending) is a
-//! different thing; a funded Agent is still not bond-Active until that
-//! decision lands, and this monitor must not grow into it.
+//! (`MinProviderStake`) is a different thing -- and it is DECIDED, not
+//! pending: ADR-044 Amendment 1 (#304, accepted + merged) has the Agent
+//! place its OWN bond with its own key (the implementation rides #306). A
+//! funded Agent is still not Active-bondable until it bonds; this monitor
+//! says nothing about that and must not grow into it.
 
 use agent_chain::verifier::{ChainError, ChainVerifier};
 use agent_core::float::{FloatState, FloatTransition};
@@ -48,39 +71,51 @@ use tracing::{error, info, warn};
 /// (one finalized storage read per interval, on the source's own channel).
 const FLOAT_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
-/// The runtime's pallet-balances instance name as it appears in
-/// `twox128` (the runtime's `construct_runtime` declares `Balances` at
-/// pallet index 3, `blockchain/runtime/src/lib.rs`) -- the storage-prefix
-/// half of every `pallet_balances::Account` key.
-const BALANCES_PALLET: &[u8] = b"Balances";
+/// The runtime's frame_system pallet name as it appears in `twox128` -- the
+/// storage prefix of the account record that carries the balances data
+/// (`pallet_balances::Config::AccountStore = System`,
+/// `blockchain/runtime/src/lib.rs`). NOT "Balances": that map is never
+/// written on this runtime (see the module doc's empirical proof).
+const SYSTEM_PALLET: &str = "System";
 
-/// The `pallet_balances::Account` storage key for `account`:
-/// `twox128("Balances") ++ blake2_128(account) ++ account` -- the
-/// `Blake2_128Concat` hasher's layout (the map's value type is
-/// `AccountData<Balance>`, `ValueQuery`: a missing entry is a zero balance,
-/// never an error).
-pub fn balances_account_key(account: &[u8; 32]) -> Vec<u8> {
-    let mut key = Vec::with_capacity(16 + 16 + 32);
-    key.extend_from_slice(&agent_chain::codec::twox128(BALANCES_PALLET));
-    key.extend_from_slice(&agent_chain::codec::blake2_128(account));
-    key.extend_from_slice(account);
-    key
+/// The `frame_system::Account` storage item name (the account record:
+/// nonce + RefCounts + the `AccountData` holding the free balance).
+const ACCOUNT_ITEM: &str = "Account";
+
+/// The `frame_system::Account[account]` storage key -- the `Blake2_128Concat`
+/// layout (`twox128(pallet) ++ twox128(item) ++ blake2_128(key) ++ key`)
+/// built by the same `map_storage_key` helper every other storage read uses.
+pub fn account_storage_key(account: &[u8; 32]) -> Vec<u8> {
+    agent_chain::codec::map_storage_key(SYSTEM_PALLET, ACCOUNT_ITEM, account)
 }
 
-/// Decodes the `free` balance out of a `pallet_balances::AccountData<u64>`
-/// SCALE encoding: `free` (u64 LE, fixed-width -- Balance is not compact in
-/// AccountData) is the first field; `reserved`, `frozen` and `flags` follow
-/// and are not needed here. A value shorter than the three Balance fields
-/// is a malformed read, refused loudly -- never decoded as zero.
+/// The byte offset of `AccountData.free` inside a `frame_system::Account`
+/// value: the `AccountInfo` prefix (nonce + the three RefCount u32s in
+/// frame-system 48) is 16 bytes. Verified empirically against the live dev
+/// chain's sudo account (56 bytes total, `free` = the 1,000,000 genesis
+/// balance at 16, nonce at 0) -- see the module doc.
+const FREE_OFFSET: usize = 16;
+
+/// Decodes the `free` balance out of a `frame_system::Account` value: the
+/// `AccountInfo` prefix is 16 bytes (nonce + RefCounts), then
+/// `pallet_balances::AccountData<u64>`'s `free` (u64 LE, fixed-width --
+/// Balance is not compact in AccountData) sits at [`FREE_OFFSET`];
+/// `reserved`/`frozen`/`flags` follow and are not needed here. A value
+/// shorter than `FREE_OFFSET + 8` is a malformed read, refused loudly --
+/// never decoded as zero. (Mirrors PR #306's bond-agent decoder; a missing
+/// storage entry is a zero balance -- the `ValueQuery` semantic -- handled
+/// by the caller, not here.)
 pub fn decode_free_balance(value: &[u8]) -> Result<u64, ChainError> {
-    if value.len() < 24 {
+    if value.len() < FREE_OFFSET + 8 {
         return Err(ChainError::MalformedResponse(format!(
-            "pallet-balances AccountData is {} bytes, expected at least 24 (free + reserved + frozen)",
-            value.len()
+            "frame_system Account value is {} bytes, expected at least {} \
+             (AccountInfo prefix + AccountData.free)",
+            value.len(),
+            FREE_OFFSET + 8
         )));
     }
     let mut free = [0u8; 8];
-    free.copy_from_slice(&value[..8]);
+    free.copy_from_slice(&value[FREE_OFFSET..FREE_OFFSET + 8]);
     Ok(u64::from_le_bytes(free))
 }
 
@@ -93,7 +128,7 @@ pub async fn read_free_balance(
     verifier: &dyn ChainVerifier,
     account: &[u8; 32],
 ) -> Result<u64, ChainError> {
-    let key = balances_account_key(account);
+    let key = account_storage_key(account);
     match verifier.read_storage_finalized(&key).await? {
         None => Ok(0),
         Some(value) => decode_free_balance(&value),
@@ -163,48 +198,79 @@ mod tests {
         ExpectedRuntimeVersion, FinalizedHead, LagStatus, RuntimeVersionInfo,
     };
 
+    /// A real-shape 56-byte `frame_system::Account` value (the layout the
+    /// live dev chain's sudo account carries -- review probe: 56 bytes,
+    /// nonce at 0, free = the 1,000,000 genesis balance at 16): AccountInfo
+    /// prefix (nonce u32 + three RefCount u32s = 16 bytes) + AccountData
+    /// (free u64 + reserved u64 + frozen u64 + flags u128 = 40 bytes).
+    fn account_info_fixture(nonce: u32, free: u64, reserved: u64, frozen: u64) -> Vec<u8> {
+        let mut value = Vec::new();
+        value.extend_from_slice(&nonce.to_le_bytes()); // AccountInfo.nonce @0
+        value.extend_from_slice(&1u32.to_le_bytes()); // consumers RefCount
+        value.extend_from_slice(&1u32.to_le_bytes()); // providers RefCount
+        value.extend_from_slice(&0u32.to_le_bytes()); // sufficients RefCount
+        debug_assert_eq!(value.len(), FREE_OFFSET);
+        value.extend_from_slice(&free.to_le_bytes()); // AccountData.free @16
+        value.extend_from_slice(&reserved.to_le_bytes()); // AccountData.reserved
+        value.extend_from_slice(&frozen.to_le_bytes()); // AccountData.frozen
+        value.extend_from_slice(&0x8000_0000_0000_0000_u128.to_le_bytes()); // flags
+        debug_assert_eq!(value.len(), 56);
+        value
+    }
+
     #[test]
-    fn the_account_key_is_the_blake2_128_concat_layout() {
+    fn the_account_key_is_the_system_account_map_key() {
+        // The layout-pinning key test: System/Account (NOT Balances -- a
+        // Balances-prefixed key reads an empty map on this runtime and
+        // would hold every Agent perpetually DEGRADED, the bug owner fix 2
+        // corrects), Blake2_128Concat layout, built by the shared helper.
         let account = [0xabu8; 32];
-        let key = balances_account_key(&account);
-        assert_eq!(key.len(), 64, "16 prefix ++ 16 hash ++ 32 account");
+        let key = account_storage_key(&account);
+        assert_eq!(key.len(), 80, "16 pallet ++ 16 item ++ 16 hash ++ 32 key");
         assert_eq!(
             &key[..16],
-            &codec::twox128(BALANCES_PALLET),
-            "the pallet-name prefix"
+            &codec::twox128(SYSTEM_PALLET.as_bytes()),
+            "the frame_system prefix"
         );
         assert_eq!(
             &key[16..32],
+            &codec::twox128(ACCOUNT_ITEM.as_bytes()),
+            "the Account item name"
+        );
+        assert_eq!(
+            &key[32..48],
             &codec::blake2_128(&account),
             "the key's blake2_128 half"
         );
-        assert_eq!(&key[32..], &account, "the key's concat half");
+        assert_eq!(&key[48..], &account, "the key's concat half");
+        assert_eq!(key, codec::map_storage_key("System", "Account", &account));
     }
 
     #[test]
-    fn the_free_balance_is_the_first_fixed_width_field() {
-        // AccountData<u64> = free ++ reserved ++ frozen ++ flags(u128):
-        // 40 bytes total; `free` is the leading u64 LE.
-        let mut value = Vec::new();
-        value.extend_from_slice(&123_456_789_012_u64.to_le_bytes()); // free
-        value.extend_from_slice(&7u64.to_le_bytes()); // reserved
-        value.extend_from_slice(&0u64.to_le_bytes()); // frozen
-        value.extend_from_slice(&0x8000_0000_0000_0000_u128.to_le_bytes()); // flags
-        assert_eq!(value.len(), 40);
+    fn the_decoder_reads_free_at_offset_16_of_a_real_account_info() {
+        // The layout-pinning decode test: a real-shape 56-byte AccountInfo
+        // with known values -- the decoder must land `free` at offset 16,
+        // not at 0 (the pre-fix decoder read the prefix) and not past it.
+        let value = account_info_fixture(7, 1_000_000, 250, 0);
+        assert_eq!(value.len(), 56, "the live chain's AccountInfo size");
         assert_eq!(
             decode_free_balance(&value).expect("decode"),
-            123_456_789_012
+            1_000_000,
+            "free sits at offset 16 (the genesis-scale value the live probe measured)"
         );
-        // The three Balance fields alone (24 bytes) still decode `free`.
+        // A different known value decodes too (not a coincidence of the
+        // fixture's zeros): nonce and RefCounts sit BEFORE free, reserved
+        // and frozen AFTER -- none of them may leak into the reading.
+        let value = account_info_fixture(0xdead_beef, 42, 7, 3);
+        assert_eq!(decode_free_balance(&value).expect("decode"), 42);
+        // The three Balance fields alone (24 bytes = prefix + free) still
+        // decode; anything shorter is refused, never read as zero.
         assert_eq!(
             decode_free_balance(&value[..24]).expect("decode"),
-            123_456_789_012
+            42,
+            "prefix + free alone is a decodable minimum"
         );
-    }
-
-    #[test]
-    fn a_short_value_is_refused_not_read_as_zero() {
-        let err = decode_free_balance(&[1, 2, 3]).expect_err("a 3-byte value is malformed");
+        let err = decode_free_balance(&value[..23]).expect_err("23 bytes cannot hold free");
         assert!(matches!(err, ChainError::MalformedResponse(_)), "{err:?}");
     }
 
@@ -217,11 +283,8 @@ mod tests {
             0,
             "ValueQuery: no entry = zero balance"
         );
-        let mut value = Vec::new();
-        value.extend_from_slice(&42u64.to_le_bytes());
-        value.extend_from_slice(&[0u8; 32]); // reserved + frozen + flags (padded)
         let present = FakeVerifier {
-            storage: Some(value),
+            storage: Some(account_info_fixture(0, 42, 0, 0)),
         };
         assert_eq!(
             read_free_balance(&present, &account).await.expect("read"),
@@ -232,14 +295,11 @@ mod tests {
     #[tokio::test]
     async fn the_monitor_reads_through_the_verifiers_own_seam() {
         // The monitor's reading path, end to end minus the timer: a verifier
-        // holding a 40-byte AccountData answers the exact key the layout
+        // holding a real-shape AccountInfo answers the exact key the layout
         // builds, and the decode lands the free balance.
         let account = [0xefu8; 32];
-        let mut value = Vec::new();
-        value.extend_from_slice(&99u64.to_le_bytes());
-        value.extend_from_slice(&[0u8; 32]);
         let verifier = FakeVerifier {
-            storage: Some(value),
+            storage: Some(account_info_fixture(3, 99, 0, 0)),
         };
         assert_eq!(
             read_free_balance(&verifier, &account).await.expect("read"),

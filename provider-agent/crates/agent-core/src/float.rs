@@ -24,9 +24,10 @@
 //!
 //! FLOAT, not BOND: this tracks the free balance that prices block space
 //! and state (ADR-046). The ADR-036 §1 collateral that gates Verified ->
-//! Active (`MinProviderStake`, bonded by the provider's own key) is a
-//! different thing with a pending owner decision -- this state says nothing
-//! about it and must not grow into it.
+//! Active (`MinProviderStake`) is a different thing -- and it is DECIDED,
+//! not pending: ADR-044 Amendment 1 (#304, accepted + merged) has the
+//! Agent place its OWN bond with its own key (#306 implements it). This
+//! state says nothing about the bond and must not grow into it.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;

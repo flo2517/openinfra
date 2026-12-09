@@ -24,13 +24,19 @@ import (
 )
 
 // --- the signing construction, pinned to the SAME committed vectors the
-// Rust agent-chain codec verifies (codec.rs's GO_SIGNING_PAYLOAD_HEX /
-// GO_SIGNED_EXTRINSIC_HEX: call = pallet 19 call 4 with lease_id 1, nonce
-// 7, tip 0, spec_version 7, transaction_version 4, genesis 0xaa..aa, key
-// seed 0x01..0x20). A drift in this client's signer fails here first.
+// bridge (registrar_mortal_test.go) and the Rust agent-chain codec
+// (codec.rs's GO_SIGNING_PAYLOAD_HEX / GO_SIGNED_EXTRINSIC_HEX) verify:
+// call = pallet 19 call 4 with lease_id 1, nonce 7, tip 0, spec_version 7,
+// transaction_version 4, genesis 0xaa..aa, MORTAL era anchored at number
+// 1000 with anchor hash 0xbb..bb, key seed 0x01..0x20. Since #230/ADR-046
+// the era is mortal (the runtime refuses Immortal -- CheckMortalEra) and
+// this client REUSES the bridge's own encoder (blockchainbridge.
+// EncodeMortalEra) + anchor reader (FinalizedEraAnchor), so all three
+// stacks pin identical bytes by construction. A drift in this client's
+// signer fails here first.
 
-const goSigningPayloadHex = "13040100000000000000001c000700000004000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-const goSignedExtrinsicHex = "c10184000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20001d8ff8f33efc9e1dd98c62c38ae80979a34a93693d66a93310b457931c0139c4fc711cd0ecf77a165569543bc4135e6d59f09bd4ddff8e9592684e7a76e51507001c0013040100000000000000"
+const goSigningPayloadHex = "1304010000000000000085021c000700000004000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const goSignedExtrinsicHex = "c50184000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20004d4a108976676687a8af50d7dbb2c34dd9ae3b079ba6689da35d3e18c0f17405106fed1929788999203e3c7bf2e953fa257695914315dab30abe89841393cb0585021c0013040100000000000000"
 
 func TestSigningPayloadMatchesTheCommittedCrossStackVector(t *testing.T) {
 	var seed [32]byte
@@ -46,8 +52,13 @@ func TestSigningPayloadMatchesTheCommittedCrossStackVector(t *testing.T) {
 	for i := range genesis {
 		genesis[i] = 0xaa
 	}
+	var anchorHash [32]byte
+	for i := range anchorHash {
+		anchorHash[i] = 0xbb
+	}
+	anchor := blockchainbridge.EraAnchor{Number: 1000, Hash: anchorHash}
 	payload := client.SigningPayload(call, 7,
-		blockchainbridge.RuntimeVersion{SpecVersion: 7, TransactionVersion: 4}, genesis)
+		blockchainbridge.RuntimeVersion{SpecVersion: 7, TransactionVersion: 4}, genesis, anchor)
 	if got := hex.EncodeToString(payload); got != goSigningPayloadHex {
 		t.Fatalf("signing payload drifted from the committed vector:\ngot  %s\nwant %s", got, goSigningPayloadHex)
 	}
@@ -59,7 +70,7 @@ func TestSigningPayloadMatchesTheCommittedCrossStackVector(t *testing.T) {
 	for i := range account {
 		account[i] = byte(i + 1)
 	}
-	extrinsic := BuildSignedExtrinsic(account, call, 7, signature)
+	extrinsic := BuildSignedExtrinsic(account, call, 7, signature, anchor)
 	if got := hex.EncodeToString(extrinsic); got != goSignedExtrinsicHex {
 		t.Fatalf("signed extrinsic drifted from the committed vector:\ngot  %s\nwant %s", got, goSignedExtrinsicHex)
 	}
@@ -245,6 +256,17 @@ func (f *fakeChain) handler() http.HandlerFunc {
 		switch request.Method {
 		case "chain_getFinalizedHead":
 			result = "0x" + strings.Repeat("07", 32)
+		case "chain_getHeader":
+			// The mortal-era anchor read (SignAndSubmit -> FinalizedEraAnchor):
+			// the header AT the finalized head, its number setting the era's
+			// phase. A fixed number is enough for the fake chain's flows --
+			// the era only needs a stable, parseable anchor.
+			result = map[string]any{
+				"parentHash":     "0x" + strings.Repeat("07", 32),
+				"number":         "0x64",
+				"stateRoot":      "0x" + strings.Repeat("07", 32),
+				"extrinsicsRoot": "0x" + strings.Repeat("07", 32),
+			}
 		case "state_getRuntimeVersion":
 			result = map[string]any{
 				"specVersion":        f.specVersion,

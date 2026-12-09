@@ -53,11 +53,19 @@ const (
 	// carries 1_000_000 at genesis, so the cost per join is negligible.
 	//
 	// This is FLOAT, not BOND: it prices block space and state (ADR-046),
-	// it is not the ADR-036 §1 collateral that gates Verified -> Active
-	// (MinProviderStake, bonded by the provider's OWN key -- the bonding
-	// path decision is pending with the owner and deliberately untouched
-	// here). A funded Agent is still not Active-bondable until that decision
-	// lands.
+	// it is not the ADR-036 §1 collateral that gates Verified -> Active.
+	// Bonding is DECIDED (ADR-044 Amendment 1, #304): the Agent places its
+	// own bond with its own key (the implementation rides #306) -- this
+	// constant never touches that path, and a funded Agent is still not
+	// Active-bondable until it bonds (the gate refuses with a named typed
+	// error before this float is ever reached).
+	//
+	// The transfer is GATED to the two dev specs (JoinFloatPermitted,
+	// system_chain name check): ADR-044 Amendment 1 rule 5 places provider
+	// funding in deployments/scripts/fund-dev-providers.sh, "never in a
+	// Control Plane binary", so on any other chain the join skips it (the
+	// rule-5 tension + the owner's merge-time options are named in the PR
+	// body).
 	joinFloatAmount uint64 = 100
 )
 
@@ -118,8 +126,14 @@ type ProviderRegistrar interface {
 	// pallet_balances::transfer_allow_death blockchainbridge's FundAccount
 	// submits (deployments' validator bootstrap uses it too). CompleteJoin
 	// calls it right after a join registration finalizes, to give the new
-	// provider the ADR-046 §2 operational float (see joinFloatAmount).
+	// provider the ADR-046 §2 operational float (see joinFloatAmount) --
+	// but only where JoinFloatPermitted allows it (the dev-spec gate).
 	FundAccount(context.Context, [ed25519.PublicKeySize]byte, uint64) error
+	// JoinFloatPermitted is the ADR-044 Amendment 1 rule-5 gate: may the
+	// Control Plane transfer funds toward a provider on the chain it is
+	// connected to? blockchainbridge answers from the system_chain RPC
+	// (only the two dev specs); an error is fail-closed (never a "yes").
+	JoinFloatPermitted(context.Context) (bool, error)
 }
 
 type HeartbeatStore interface {
@@ -360,7 +374,24 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 		// fund-account). One shot per provider by construction: a retried
 		// join finds the provider ACTIVE and skips this whole branch, so
 		// the non-idempotent transfer is never sent twice.
-		if err := s.registrar.FundAccount(ctx, publicKey, joinFloatAmount); err != nil {
+		//
+		// GATED to the dev specs (ADR-044 Amendment 1 rule 5, review B2):
+		// the Amendment places provider funding in
+		// deployments/scripts/fund-dev-providers.sh, "never in a Control
+		// Plane binary"; the owner's task-2 directive ordered this float
+		// into the join flow anyway. The gate is the reconciliation: the
+		// transfer only happens on the two dev chains (system_chain name
+		// check, fail-closed -- an unverifiable chain is never funded),
+		// and the rule-5 tension is named in the PR body for the owner's
+		// merge-time decision.
+		permitted, gateErr := s.registrar.JoinFloatPermitted(ctx)
+		if gateErr != nil {
+			slog.Warn("join float gate could not verify the chain spec; skipping the float transfer (fail-closed: the Control Plane never funds an unverified chain)",
+				"provider_id", completed.ProviderID, "error", gateErr)
+		} else if !permitted {
+			slog.Debug("join float skipped: the chain is not a dev spec (ADR-044 Amendment 1 rule 5 -- dev/E2E provider funding lives in deployments/scripts/fund-dev-providers.sh, never in the Control Plane binary on production chains)",
+				"provider_id", completed.ProviderID)
+		} else if err := s.registrar.FundAccount(ctx, publicKey, joinFloatAmount); err != nil {
 			slog.Error("provider join float transfer failed -- the provider is ACTIVE but unfunded; its provider-signed writes will be refused until an operator tops it up (controlplane-admin fund-account)",
 				"provider_id", completed.ProviderID, "amount", joinFloatAmount, "error", err)
 		}

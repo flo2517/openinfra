@@ -53,12 +53,19 @@ type memoryRegistrar struct {
 	calls int
 	// fundCalls/fundErr/fundDest/fundAmount track the ADR-046 §2 join-float
 	// transfer (CompleteJoin calls FundAccount right after a registration
-	// finalizes): fundErr injects a transfer failure, the rest record what
-	// was sent.
+	// finalizes, behind the JoinFloatPermitted gate): fundErr injects a
+	// transfer failure, the rest record what was sent.
 	fundCalls  int
 	fundErr    error
 	fundDest   [ed25519.PublicKeySize]byte
 	fundAmount uint64
+	// gateCalls/gatePermitted/gateErr model the ADR-044 Amendment 1 rule-5
+	// dev-spec gate JoinFloatPermitted: gatePermitted is what the chain
+	// answers (tests that fund the float set it), gateErr injects the
+	// fail-closed path (an unverifiable chain is never funded).
+	gateCalls     int
+	gatePermitted bool
+	gateErr       error
 }
 
 func (r *memoryRegistrar) EnsureActive(_ context.Context, _ [ed25519.PublicKeySize]byte) ([]byte, []byte, uint64, error) {
@@ -71,6 +78,11 @@ func (r *memoryRegistrar) FundAccount(_ context.Context, dest [ed25519.PublicKey
 	r.fundDest = dest
 	r.fundAmount = amount
 	return r.fundErr
+}
+
+func (r *memoryRegistrar) JoinFloatPermitted(context.Context) (bool, error) {
+	r.gateCalls++
+	return r.gatePermitted, r.gateErr
 }
 
 // memoryValidatorSource stubs blockchainbridge's LatestActiveNetworkValidators
@@ -219,7 +231,7 @@ func TestCompleteJoinFundsTheProvidersOperationalFloat(t *testing.T) {
 		t.Fatalf("generate identity: %v", err)
 	}
 	repository := newMemoryRepository()
-	registrar := &memoryRegistrar{}
+	registrar := &memoryRegistrar{gatePermitted: true}
 	service := NewService(repository, newMemoryHeartbeatStore(), registrar)
 	service.now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
 
@@ -245,6 +257,9 @@ func TestCompleteJoinFundsTheProvidersOperationalFloat(t *testing.T) {
 	}
 	if completed.Status != sharedv1.NodeStatus_NODE_STATUS_ACTIVE {
 		t.Fatalf("status = %s, want ACTIVE", completed.Status)
+	}
+	if registrar.gateCalls != 1 {
+		t.Fatalf("gate calls = %d, want exactly 1 (the dev-spec check precedes the transfer)", registrar.gateCalls)
 	}
 	if registrar.fundCalls != 1 {
 		t.Fatalf("fund calls = %d, want exactly 1 (the join float)", registrar.fundCalls)
@@ -282,7 +297,7 @@ func TestCompleteJoinSucceedsWhenTheFloatTransferFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate identity: %v", err)
 	}
-	registrar := &memoryRegistrar{fundErr: errors.New("chain refused the transfer")}
+	registrar := &memoryRegistrar{gatePermitted: true, fundErr: errors.New("chain refused the transfer")}
 	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), registrar)
 	service.now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
 
@@ -310,6 +325,90 @@ func TestCompleteJoinSucceedsWhenTheFloatTransferFails(t *testing.T) {
 	}
 	if registrar.fundCalls != 1 {
 		t.Fatalf("fund calls = %d, want the one attempted transfer", registrar.fundCalls)
+	}
+}
+
+// ADR-044 Amendment 1 rule 5 (review B2): on a chain that is NOT one of the
+// two dev specs, the join float is skipped -- the Control Plane binary
+// never moves funds toward a provider off the dev specs. The join itself
+// completes normally (the float is an operational convenience, not a
+// registration prerequisite).
+func TestCompleteJoinSkipsTheFloatOnANonDevChain(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate identity: %v", err)
+	}
+	registrar := &memoryRegistrar{gatePermitted: false}
+	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), registrar)
+	service.now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
+
+	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
+		RequestId:       uuid.NewString(),
+		PublicKey:       publicKey,
+		ProtocolVersion: "1",
+		AgentVersion:    "0.1.0",
+	})
+	if err != nil {
+		t.Fatalf("begin join: %v", err)
+	}
+	signature := ed25519.Sign(privateKey, append([]byte(joinDomain), begin.ChallengeNonce...))
+	completed, err := service.CompleteJoin(context.Background(), &controlplanev1.CompleteJoinRequest{
+		RequestId:          uuid.NewString(),
+		ChallengeId:        begin.ChallengeId,
+		ChallengeSignature: signature,
+		Capabilities:       &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
+	})
+	if err != nil {
+		t.Fatalf("complete join must succeed on a non-dev chain: %v", err)
+	}
+	if completed.Status != sharedv1.NodeStatus_NODE_STATUS_ACTIVE {
+		t.Fatalf("status = %s, want ACTIVE", completed.Status)
+	}
+	if registrar.gateCalls != 1 {
+		t.Fatalf("gate calls = %d, want exactly 1", registrar.gateCalls)
+	}
+	if registrar.fundCalls != 0 {
+		t.Fatalf("fund calls = %d, want 0 (rule 5: no CP funds flow on non-dev chains)", registrar.fundCalls)
+	}
+}
+
+// The gate is FAIL-CLOSED: when the chain spec cannot be verified (RPC
+// error), the float is skipped and the join still completes -- an
+// unverifiable chain is never funded, and registration must not be held
+// hostage to the gate's own reachability.
+func TestCompleteJoinSkipsTheFloatWhenTheGateCannotVerifyTheChain(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate identity: %v", err)
+	}
+	registrar := &memoryRegistrar{gateErr: errors.New("system_chain: chain unreachable")}
+	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), registrar)
+	service.now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
+
+	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
+		RequestId:       uuid.NewString(),
+		PublicKey:       publicKey,
+		ProtocolVersion: "1",
+		AgentVersion:    "0.1.0",
+	})
+	if err != nil {
+		t.Fatalf("begin join: %v", err)
+	}
+	signature := ed25519.Sign(privateKey, append([]byte(joinDomain), begin.ChallengeNonce...))
+	completed, err := service.CompleteJoin(context.Background(), &controlplanev1.CompleteJoinRequest{
+		RequestId:          uuid.NewString(),
+		ChallengeId:        begin.ChallengeId,
+		ChallengeSignature: signature,
+		Capabilities:       &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
+	})
+	if err != nil {
+		t.Fatalf("complete join must succeed when the gate cannot verify: %v", err)
+	}
+	if completed.Status != sharedv1.NodeStatus_NODE_STATUS_ACTIVE {
+		t.Fatalf("status = %s, want ACTIVE", completed.Status)
+	}
+	if registrar.fundCalls != 0 {
+		t.Fatalf("fund calls = %d, want 0 (fail-closed: an unverifiable chain is never funded)", registrar.fundCalls)
 	}
 }
 
@@ -410,6 +509,18 @@ func (r *blockingRegistrar) EnsureActive(ctx context.Context, _ [ed25519.PublicK
 	r.calls++
 	<-ctx.Done()
 	return nil, nil, 0, ctx.Err()
+}
+
+// FundAccount/JoinFloatPermitted satisfy the ProviderRegistrar interface
+// (#298's join-float additions, review B1); this test never reaches them --
+// EnsureActive stalls until the context is done, so CompleteJoin returns
+// before the float branch. The stubs keep the merge ref compiling.
+func (r *blockingRegistrar) FundAccount(context.Context, [ed25519.PublicKeySize]byte, uint64) error {
+	return nil
+}
+
+func (r *blockingRegistrar) JoinFloatPermitted(context.Context) (bool, error) {
+	return false, nil
 }
 
 // TestCompleteJoinReturnsWithinRequestBoundsWhenRegistrationStalls

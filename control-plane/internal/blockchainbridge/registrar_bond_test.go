@@ -220,10 +220,17 @@ func decodeBondTestCall(t *testing.T, raw []byte) bondTestCall {
 		t.Fatalf("extrinsic body shorter than its fixed-size prefix: %d bytes", len(body))
 	}
 	extra := body[fixedPrefix:]
-	if len(extra) < 1 {
+	if len(extra) < 2 {
 		t.Fatal("extrinsic body has no extra field")
 	}
-	afterEra := extra[1:]
+	// The era is MORTAL: 2 bytes (period/phase u16 LE), not the 1-byte
+	// Immortal era this parser was written against on main -- #230/ADR-046
+	// replaced CheckEra with CheckMortalEra (Immortal refused), so every
+	// extrinsic the bridge signs carries the 2-byte era (the tip-bump
+	// parser's era width, updated in the same PR). The rebased merge of
+	// #303's test with the mortal signCall is exactly the "textually
+	// clean != semantically clean" class the review's B1 named.
+	afterEra := extra[2:]
 	_, nonceLen, err := decodeCompactUint(afterEra)
 	if err != nil {
 		t.Fatalf("decode nonce from extra: %v", err)
@@ -232,7 +239,7 @@ func decodeBondTestCall(t *testing.T, raw []byte) bondTestCall {
 	if err != nil {
 		t.Fatalf("decode tip from extra: %v", err)
 	}
-	call := body[fixedPrefix+1+nonceLen+tipLen:]
+	call := body[fixedPrefix+2+nonceLen+tipLen:]
 	var decoded bondTestCall
 	if len(call) < 2 || call[0] != sudoPalletIndex || call[1] != sudoCallIndex {
 		t.Fatalf("expected a sudo extrinsic, got call bytes %x", call)

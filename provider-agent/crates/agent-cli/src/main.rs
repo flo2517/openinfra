@@ -321,12 +321,15 @@ async fn handle_start(dev: bool) -> Result<()> {
     // balance falls below the configured threshold must REPORT that state,
     // never let its provider-signed writes (confirmations, abandonment, key
     // publication) fail at validation silently. The monitor reads the
-    // balance from finalized state through the verifier's existing seam and
-    // logs the named transitions; see agent-cli/src/float.rs and
-    // agent-core/src/float.rs for the placement rationale (in-process state
-    // + logs -- not LocalState, not the frozen heartbeat wire) and for the
-    // FLOAT-vs-BOND boundary (the ADR-036 §1 collateral decision is pending
-    // with the owner and deliberately untouched here).
+    // balance from finalized state through the verifier's existing seam --
+    // frame_system::Account (the runtime wires pallet_balances' AccountStore
+    // = System; the free balance sits at offset 16 of the 56-byte AccountInfo,
+    // empirically verified -- see float.rs) -- and logs the named transitions;
+    // see agent-cli/src/float.rs and agent-core/src/float.rs for the placement
+    // rationale (in-process state + logs -- not LocalState, not the frozen
+    // heartbeat wire) and for the FLOAT-vs-BOND boundary (bonding is decided:
+    // ADR-044 Amendment 1 has the Agent place its OWN bond -- #306 implements
+    // it; this monitor watches the float, never the bond).
     if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
         float::spawn_monitor(Arc::clone(verifier), account, config.chain.float_threshold);
     }
