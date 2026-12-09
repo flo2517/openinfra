@@ -44,7 +44,8 @@ pub enum OperatorEndpoint {
     /// `http://<loopback>:<port>` -- plaintext is acceptable here because the
     /// connection never leaves the machine (loopback-fenced by construction).
     Http(SocketAddr),
-    /// `https://<loopback>:<port>` -- TLS with [`openinfra_operator_crypto_provider`].
+    /// `https://<loopback>:<port>` -- TLS with the shared
+    /// [`agent_tls::openinfra_crypto_provider`] (ADR-048 §2).
     Https(SocketAddr),
     /// `unix://<path>` -- a local socket (ADR-044 §1's "or a local socket").
     Unix(PathBuf),
@@ -161,70 +162,21 @@ fn endpoint_refused(endpoint: &str, reason: &str) -> ChainError {
 }
 
 /// ADR-048 §2 (docs/adr/048-no-nist-p256.md): the Agent's operator-node TLS
-/// uses an EXPLICIT rustls `CryptoProvider`, never library defaults:
+/// uses the SHARED explicit rustls `CryptoProvider` -- `agent_tls::
+/// openinfra_crypto_provider()`, the Agent's single source of truth for its
+/// TLS crypto policy (PR #273 review N2 convergence: this crate's former
+/// local copy and #258's agent-cli one are now that one helper, carrying the
+/// strictest of the two profiles -- X25519MLKEM768/X25519 key exchange,
+/// ED25519-only signature verification, TLS 1.3 AEAD cipher suites, and the
+/// client config below offers TLS 1.3 only). "CA required" is this call
+/// site's contract: an `https://` endpoint without a configured root bundle
+/// is refused by the fencing above -- no insecure fallback exists.
 ///
-/// - key-exchange groups limited to `X25519MLKEM768` (where the backend
-///   offers it) and `X25519` -- the NIST P-256/P-384 groups aws-lc-rs's
-///   defaults carry are removed (ADR-048 §1 prohibits them);
-/// - signature verification limited to `ED25519` -- webpki's default set
-///   (which includes `ECDSA_NISTP256_SHA256` and the RSA schemes) is replaced;
-/// - cipher suites limited to the three TLS 1.3 AEAD suites, and the client
-///   config offers TLS 1.3 only -- TLS 1.2's handshake-signature surface
-///   adds nothing the Agent needs and one more drift axis.
-///
-/// Convergence note (design §6): PR #258 builds the same-shape helper
-/// (`openinfra_crypto_provider()`) for agent-cli's mTLS stack. #258 is not
-/// merged on this branch's base, so this crate carries its own copy rather
-/// than importing an unmerged one; when #258 lands, the two should converge
-/// on one shared helper (named in the PR, not silently left duplicated).
-/// The ED25519-only verification-algorithm set ADR-048 §2 requires: `static`
-/// items because `WebPkiSupportedAlgorithms`' fields are `&'static` (rustls
-/// consults them for every certificate-chain and handshake signature).
-static ED25519_ONLY_ALGORITHMS: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm] =
-    &[webpki::aws_lc_rs::ED25519];
-static ED25519_ONLY_MAPPING: &[(
-    rustls::SignatureScheme,
-    &[&dyn rustls::pki_types::SignatureVerificationAlgorithm],
-)] = &[(rustls::SignatureScheme::ED25519, ED25519_ONLY_ALGORITHMS)];
-
-pub fn openinfra_operator_crypto_provider() -> rustls::crypto::CryptoProvider {
-    use rustls::crypto::aws_lc_rs;
-    use rustls::NamedGroup;
-
-    let mut provider = aws_lc_rs::default_provider();
-    provider.kx_groups.retain(|group| {
-        matches!(
-            group.name(),
-            NamedGroup::X25519 | NamedGroup::X25519MLKEM768
-        )
-    });
-    provider.cipher_suites.retain(|suite| {
-        matches!(
-            suite.suite(),
-            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
-                | rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
-                | rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
-        )
-    });
-    provider.signature_verification_algorithms = rustls::crypto::WebPkiSupportedAlgorithms {
-        all: ED25519_ONLY_ALGORITHMS,
-        mapping: ED25519_ONLY_MAPPING,
-    };
-    // The retain() calls above can only shrink the lists; an empty kx list
-    // would mean the backend offers none of the allowed groups -- a build
-    // misconfiguration, refused loudly rather than handshaking with nothing.
-    assert!(
-        !provider.kx_groups.is_empty(),
-        "the TLS backend offers no ADR-048 §2 key-exchange group"
-    );
-    provider
-}
-
 /// The rustls [`rustls::ClientConfig`] for `https://` operator endpoints:
-/// [`openinfra_operator_crypto_provider`]'s explicit provider, TLS 1.3 only,
-/// and the operator-configured PEM roots.
+/// [`agent_tls::openinfra_crypto_provider`]'s explicit provider, TLS 1.3
+/// only, and the operator-configured PEM roots.
 fn operator_tls_config(ca_path: &Path) -> Result<rustls::ClientConfig, ChainError> {
-    let provider = openinfra_operator_crypto_provider();
+    let provider = agent_tls::openinfra_crypto_provider();
     let ca_pem = std::fs::read(ca_path).map_err(|error| {
         ChainError::EndpointRefused(format!("read operator_node_tls_ca_path: {error}"))
     })?;
@@ -752,7 +704,7 @@ mod tests {
     #[test]
     fn operator_tls_provider_limits_key_exchange_to_adr048_groups() {
         use rustls::NamedGroup;
-        let provider = openinfra_operator_crypto_provider();
+        let provider = agent_tls::openinfra_crypto_provider();
         let groups: Vec<NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
         assert!(
             groups.contains(&NamedGroup::X25519),
@@ -781,7 +733,7 @@ mod tests {
     #[test]
     fn operator_tls_provider_verifies_ed25519_only() {
         use rustls::SignatureScheme;
-        let provider = openinfra_operator_crypto_provider();
+        let provider = agent_tls::openinfra_crypto_provider();
         // The mapping is what rustls consults for certificate-chain and
         // handshake signature verification: ED25519 and nothing else -- no
         // ECDSA_NISTP256_SHA256 (webpki's default, and a NIST-curve
@@ -795,7 +747,7 @@ mod tests {
 
     #[test]
     fn operator_tls_provider_offers_tls13_aead_suites_only() {
-        let provider = openinfra_operator_crypto_provider();
+        let provider = agent_tls::openinfra_crypto_provider();
         assert!(!provider.cipher_suites.is_empty());
         for suite in &provider.cipher_suites {
             assert!(

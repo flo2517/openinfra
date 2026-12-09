@@ -76,9 +76,7 @@ use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::WebPkiClientVerifier;
-use rustls::{
-    DigitallySignedStruct, DistinguishedName, NamedGroup, RootCertStore, SignatureScheme,
-};
+use rustls::{DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme};
 use std::collections::HashSet;
 use std::io::Cursor;
 use std::net::SocketAddr;
@@ -301,97 +299,21 @@ pub fn build_server_config(
     Ok(config)
 }
 
-/// The ED25519-only verification-algorithm set ADR-048 §2 requires
-/// (issue #242 owner review, #260 item 2): `static` items because
-/// `WebPkiSupportedAlgorithms`' fields are `&'static` (rustls consults
-/// them for every certificate-chain and handshake signature). Same pattern
-/// as #273's agent-chain `source_operator.rs`; `webpki::aws_lc_rs::ED25519`
-/// is the aws-lc-rs-backed implementation of the trait rustls's
-/// `WebPkiSupportedAlgorithms` expects.
-static ED25519_ONLY_ALGORITHMS: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm] =
-    &[webpki::aws_lc_rs::ED25519];
-static ED25519_ONLY_MAPPING: &[(
-    rustls::SignatureScheme,
-    &[&dyn rustls::pki_types::SignatureVerificationAlgorithm],
-)] = &[(rustls::SignatureScheme::ED25519, ED25519_ONLY_ALGORITHMS)];
-
-/// The `CryptoProvider` every Agent TLS endpoint uses: aws-lc-rs's
-/// default backend with ADR-048 §2's restrictions applied.
-///
-/// aws-lc-rs's `DEFAULT_KX_GROUPS` is `[X25519, SECP256R1, SECP384R1,
-/// X25519MLKEM768]` -- the two SECP entries are the NIST P-256/P-384
-/// curves ADR-048 §1 prohibits, which rustls would negotiate whenever a
-/// peer offered only those. Filtering the list down to X25519 and
-/// X25519MLKEM768 (the hybrid post-quantum group, kept "where the
-/// provider offers it" per ADR-048 §2 -- aws-lc-rs does, last in default
-/// preference order, which `retain` preserves) closes that gap for every
-/// endpoint resolving through this provider: this module's mTLS
-/// `ServerConfig`, tonic's `ClientTlsConfig` (the Agent's outbound
-/// connection to the Control Plane), and `reqwest`'s qcow2 image fetches.
-///
-/// ADR-048 §1/§2 (issue #242 owner review, #260 item 2) restricts
-/// signature verification the same way: webpki's default set -- what
-/// aws-lc-rs's provider carries -- accepts ECDSA_NISTP256_SHA256 (and the
-/// other NIST-curve schemes) plus the RSA schemes, so a client resolving
-/// through the process default would verify an ECDSA P-256 or RSA server
-/// handshake signature and certificate chain. Replacing
-/// `signature_verification_algorithms` with the ED25519-only set below
-/// makes every rustls client using this provider -- tonic's included --
-/// refuse those server handshake signatures with no tonic hook: the
-/// client offers the peer only ED25519 in `signature_algorithms`, and the
-/// same set backs every WebPki certificate-chain check.
-///
-/// A pure function -- no global state -- so the restriction is
-/// unit-testable without installing anything process-wide.
-pub fn openinfra_crypto_provider() -> rustls::crypto::CryptoProvider {
-    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    provider.kx_groups.retain(|group| {
-        matches!(
-            group.name(),
-            NamedGroup::X25519 | NamedGroup::X25519MLKEM768
-        )
-    });
-    provider.signature_verification_algorithms = rustls::crypto::WebPkiSupportedAlgorithms {
-        all: ED25519_ONLY_ALGORITHMS,
-        mapping: ED25519_ONLY_MAPPING,
-    };
-    provider
-}
-
-/// Installs [`openinfra_crypto_provider`] as the process-wide rustls
-/// `CryptoProvider`, once.
-///
-/// Both this module's `ServerConfig`/`WebPkiClientVerifier` construction
-/// above and tonic's own internal TLS config building (`main.rs`'s
-/// `connect_control_plane_with_identity`, via `ClientTlsConfig`) resolve
-/// their cryptography through rustls's *process-default* `CryptoProvider`
-/// rather than one threaded through explicitly. Relying on rustls's
-/// automatic "exactly one of the ring/aws-lc-rs crate features is enabled"
-/// resolution is not safe in this workspace: `agent-executor` also depends
-/// on `reqwest` (for qcow2 boot-image fetches), whose `rustls-tls` feature
-/// pulls in rustls's `ring` feature alongside the `aws_lc_rs` feature
-/// tonic/tokio-rustls's own "tls" feature already enables. With both crate
-/// features compiled into the same binary, automatic resolution is
-/// ambiguous and panics the first time any code builds a rustls config
-/// without an explicit provider (`CryptoProvider::
-/// get_default_or_install_from_crate_features`'s own panic message).
-/// Installing explicitly, once, before any TLS code path runs removes that
-/// ambiguity: aws-lc-rs is the same backend tokio-rustls already defaults
-/// to, so which cryptography actually verifies certificates and handshakes
-/// is unchanged -- with two deliberate ADR-048 §2 (issue #242) additions:
-/// the installed provider is `openinfra_crypto_provider()`, whose
-/// key-exchange groups are filtered to X25519 and X25519MLKEM768 and whose
-/// signature verification is restricted to ED25519, so no rustls endpoint
-/// in this process can negotiate the NIST P-256/P-384 groups aws-lc-rs's
-/// defaults carry, and no client of this process accepts an ECDSA or RSA
-/// server handshake signature.
-///
-/// Idempotent: `install_default` only ever takes effect on the first call
-/// in a process; every later call (multiple tests sharing one test
-/// binary, or an accidental second call from `main`) is a harmless no-op.
-pub fn install_default_crypto_provider() {
-    let _ = openinfra_crypto_provider().install_default();
-}
+// ADR-048 §2 / PR #273 review N2 (convergence): the Agent's TLS crypto
+// policy -- the ED25519-only verification statics, `openinfra_crypto_provider`
+// and `install_default_crypto_provider` -- lives in the shared `agent-tls`
+// crate (the strictest of the two former copies: #258's here and
+// agent-chain's operator-source copy, converged). `main.rs`'s call site keeps
+// working through the re-export below; #258's tests (which exercise
+// `openinfra_crypto_provider` directly) import it from `agent_tls` in the test
+// module. The direct `rustls-webpki` edge this crate carried for the statics
+// is gone with them. #258's merged behaviour is preserved identically: the
+// key-exchange and ED25519-verification restrictions are exactly what this
+// provider applies (its tests pass against the shared helper), and the
+// convergence's added cipher-suite restriction (TLS 1.3 AEAD only) only
+// narrows -- see agent-tls's module doc for why that is safe for every peer
+// in this repository.
+pub use agent_tls::install_default_crypto_provider;
 
 /// Binds `addr` and returns a stream of TLS-terminated connections ready
 /// for `tonic::transport::Server::serve_with_incoming`. Each accepted TCP
@@ -451,7 +373,14 @@ pub async fn serve_incoming(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // PR #273 review N2 (convergence): the provider itself lives in the
+    // shared agent-tls crate; #258's tests below exercise it directly, so
+    // they import it here (the bin target no longer references it --
+    // main.rs goes through the file-level install_default_crypto_provider
+    // re-export). NamedGroup likewise: only these tests name it now.
+    use agent_tls::openinfra_crypto_provider;
     use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ED25519};
+    use rustls::NamedGroup;
 
     fn empty_params() -> CertificateParams {
         CertificateParams::new(Vec::<String>::new()).unwrap()

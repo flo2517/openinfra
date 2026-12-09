@@ -50,6 +50,7 @@ name = "agent-chain"
 version = "0.1.0"
 dependencies = [
  "agent-core",
+ "agent-tls",
  "anyhow",
  "async-trait",
  "blake2-rfc",
@@ -57,7 +58,6 @@ dependencies = [
  "hex",
  "rustls",
  "rustls-pemfile",
- "rustls-webpki",
  "serde",
  "serde_json",
  "smoldot-light",
@@ -78,6 +78,7 @@ dependencies = [
  "agent-core",
  "agent-executor",
  "agent-inventory",
+ "agent-tls",
  "anyhow",
  "clap",
  "hex",
@@ -87,7 +88,6 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-pemfile",
- "rustls-webpki",
  "serde_yaml",
  "tempfile",
  "tokio",
@@ -152,6 +152,14 @@ dependencies = [
  "libc",
  "sysinfo",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "agent-tls"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "rustls-webpki",
 ]
 
 [[package]]

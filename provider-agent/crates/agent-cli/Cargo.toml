@@ -31,15 +31,13 @@ prost-types = "0.13"
 # removed -- the danger APIs are always present, just namespaced under
 # `rustls::server::danger`/`rustls::client::danger` as a naming signal).
 rustls = "0.23"
-# ADR-048 §2 (issue #242 owner review, #260 item 2): rustls-webpki exposes
-# the aws_lc_rs signature-verification algorithm constants (ED25519) that
-# openinfra_crypto_provider()'s ED25519-only WebPkiSupportedAlgorithms set
-# needs -- so every rustls client resolving through the process-default
-# provider (tonic's outbound Control-Plane connection included) refuses
-# ECDSA/RSA server handshake signatures. Version matches what rustls 0.23
-# already resolves (Cargo.lock unifies them to one rustls-webpki); same
-# declaration as #273's agent-chain crate.
-webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "aws-lc-rs"] }
+# ADR-048 §2 / PR #273 review N2 (convergence): the Agent's TLS crypto policy
+# (openinfra_crypto_provider + install_default_crypto_provider, the ED25519-only
+# WebPkiSupportedAlgorithms statics) lives in the shared agent-tls crate --
+# mtls.rs re-exports it, so main.rs's call site and #258's tests are unchanged.
+# The direct rustls-webpki edge this crate used to carry for the statics is
+# gone with them (rustls itself still resolves rustls-webpki in the lockfile).
+agent-tls = { path = "../agent-tls" }
 rustls-pemfile = "2"
 tokio-rustls = "0.26"
 tokio-stream = "0.1"

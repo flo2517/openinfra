@@ -53,14 +53,17 @@ smoldot-light = "0.17.2"
 
 # ADR-048 §2 (operator-node source TLS): an EXPLICIT rustls CryptoProvider --
 # key exchange limited to X25519MLKEM768/X25519, ED25519-only verify schemes,
-# never rustls defaults. Same rustls/tokio-rustls major versions the workspace
-# already resolves via agent-cli. The `webpki` (rustls-webpki) edge exposes the
-# `aws_lc_rs::ED25519` verification algorithm needed to build the
-# ED25519-only WebPkiSupportedAlgorithms set.
+# TLS 1.3 AEAD cipher suites, never rustls defaults. PR #273 review N2
+# (convergence): the provider itself is the shared `agent-tls` crate (the
+# strictest of the two former copies -- this crate's and #258's agent-cli
+# one); the direct `rustls-webpki` edge this crate carried for the ED25519
+# statics is gone with them. rustls/tokio-rustls/rustls-pemfile stay: this
+# crate still builds the ClientConfig (connector + CA roots) around the
+# shared provider. Same major versions the workspace already resolves.
+agent-tls = { path = "../agent-tls" }
 rustls = "0.23"
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
-webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "aws-lc-rs"] }
 
 [dev-dependencies]
 tokio = { version = "1.0", features = ["full", "test-util"] }

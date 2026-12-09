@@ -5,6 +5,7 @@ members = [
     "crates/agent-chain",
     "crates/agent-executor",
     "crates/agent-inventory",
+    "crates/agent-tls",
     "crates/agent-cli",
 ]
 resolver = "2"

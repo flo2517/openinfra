@@ -1,0 +1,22 @@
+[package]
+name = "agent-tls"
+version = "0.1.0"
+edition = "2021"
+
+# The Agent's single source of truth for its TLS crypto policy (ADR-048 §2).
+# A dedicated crate -- NOT a module in agent-core -- on the dependency-graph
+# argument (PR #273 review, N2 convergence): agent-core is the base crate every
+# agent-* crate depends on, so a rustls/webpki dependency there would spread
+# TLS into the graphs of agent-api, agent-executor and agent-inventory, which
+# terminate no TLS at all. Only the two crates that actually do TLS -- agent-cli
+# (the mTLS gRPC server + tonic's outbound Control-Plane connection) and
+# agent-chain (the operator-node source) -- depend on agent-tls. Both rustls
+# and rustls-webpki are already resolved in the workspace lockfile (agent-cli /
+# agent-chain used them), so this crate adds dependency EDGES only: no new
+# packages, no marginal build cost.
+[dependencies]
+rustls = "0.23"
+# ADR-048 §2 (issue #242 owner review, #260 item 2): rustls-webpki exposes the
+# aws-lc-rs-backed `ED25519` verification algorithm -- the same crate rustls
+# itself resolves (the lockfile unifies them to one rustls-webpki).
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "aws-lc-rs"] }
