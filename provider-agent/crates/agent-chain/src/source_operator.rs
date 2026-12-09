@@ -488,6 +488,26 @@ fn parse_block_number(value: &serde_json::Value) -> Result<u64, ChainError> {
     }
 }
 
+/// Parses a `system_accountNextIndex` result: a JSON number or a hex
+/// quantity string (the two shapes Substrate-family nodes answer across
+/// versions). Refuses anything else -- a nonce is never guessed.
+fn parse_account_index(value: &serde_json::Value) -> Result<u64, ChainError> {
+    match value {
+        serde_json::Value::Number(number) => number
+            .as_u64()
+            .ok_or_else(|| ChainError::MalformedResponse("account nonce out of u64 range".into())),
+        serde_json::Value::String(text) => {
+            let trimmed = text.strip_prefix("0x").unwrap_or(text);
+            u64::from_str_radix(trimmed, 16).map_err(|error| {
+                ChainError::MalformedResponse(format!("account nonce {text:?}: {error}"))
+            })
+        }
+        other => Err(ChainError::MalformedResponse(format!(
+            "account nonce: unexpected JSON shape {other}"
+        ))),
+    }
+}
+
 #[async_trait::async_trait]
 impl ChainVerifier for OperatorNodeSource {
     fn source_name(&self) -> &'static str {
@@ -590,6 +610,43 @@ impl ChainVerifier for OperatorNodeSource {
         // The operator source binds the genesis at construction (fail-closed:
         // an unbindable node is a construction error), so this is always Some.
         Some(self.genesis_hash)
+    }
+
+    async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
+        // Bound at construction from the node's own chain_getBlockHash(0)
+        // (fail-closed): always available here (design §4.2).
+        Ok(self.genesis_hash)
+    }
+
+    async fn account_nonce(&self, account: &[u8; 32]) -> Result<u64, ChainError> {
+        let value = self
+            .rpc(
+                "system_accountNextIndex",
+                serde_json::json!([format!("0x{}", hex::encode(account))]),
+            )
+            .await?;
+        parse_account_index(&value)
+    }
+
+    async fn submit_extrinsic(&self, extrinsic: &[u8]) -> Result<(), ChainError> {
+        // ADR-044 §1 source 2: JSON-RPC author_submitExtrinsic to the
+        // operator's OWN node (the fenced loopback/local-socket endpoint --
+        // design §4.2: the node only relays; the extrinsic is signed by the
+        // provider key). The JSON-RPC reply is an acceptance acknowledgement,
+        // never the evidence: the submitter verifies the effect by re-reading
+        // finalized state through this source (design §4.4).
+        let value = self
+            .rpc(
+                "author_submitExtrinsic",
+                serde_json::json!([format!("0x{}", hex::encode(extrinsic))]),
+            )
+            .await?;
+        if value.is_null() {
+            return Err(ChainError::MalformedResponse(
+                "author_submitExtrinsic: null result".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn expected_runtime_version(&self) -> ExpectedRuntimeVersion {
@@ -901,5 +958,13 @@ mod tests {
         assert!(parse_http_body(chunked).is_err());
         let no_terminator = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n";
         assert!(parse_http_body(no_terminator).is_err());
+    }
+
+    #[test]
+    fn parse_account_index_accepts_numbers_and_hex_strings() {
+        assert_eq!(parse_account_index(&serde_json::json!(7)).unwrap(), 7);
+        assert_eq!(parse_account_index(&serde_json::json!("0x1a")).unwrap(), 26);
+        assert!(parse_account_index(&serde_json::json!(null)).is_err());
+        assert!(parse_account_index(&serde_json::json!("not-a-number")).is_err());
     }
 }

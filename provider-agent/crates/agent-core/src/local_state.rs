@@ -553,6 +553,23 @@ impl LocalState {
             })
             .collect()
     }
+
+    /// Issue #228 Phase A slice 2 (design §3.3 check 4): a READ-ONLY scan of
+    /// the workload records bound to one `lease_id` (the decimal-string form
+    /// `DeployRequest`/`WorkloadRecord` carry). No schema change, no new sled
+    /// structure -- the same `workloads-v1` tree [`LocalState::workloads`]
+    /// already scans; the filter lives here so check 4's "one lease <-> one
+    /// workload" lookup has one implementation.
+    pub fn workloads_for_lease(
+        &self,
+        lease_id: &str,
+    ) -> Result<Vec<WorkloadRecord>, LocalStateError> {
+        Ok(self
+            .workloads()?
+            .into_iter()
+            .filter(|record| record.lease_id == lease_id)
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -689,6 +706,51 @@ mod tests {
             state.reserve_workload(&conflicting, 1),
             Err(LocalStateError::WorkloadConflict(_))
         ));
+    }
+
+    #[test]
+    fn workloads_for_lease_scans_read_only_by_lease_id() {
+        // Issue #228 Phase A slice 2 (design §3.3 check 4): the read-only
+        // lease-keyed scan over the same workloads-v1 tree -- no schema
+        // change, no new structure.
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open state");
+        let record = |workload_id: &str, lease_id: &str| WorkloadRecord {
+            workload_id: workload_id.to_string(),
+            lease_id: lease_id.to_string(),
+            image: "example@sha256:digest".to_string(),
+            spec_hash: [7; 32],
+            container_id: Some(format!("container-{workload_id}")),
+            vm_handle: None,
+            runtime: WorkloadRuntime::Container,
+            phase: WorkloadPhase::Running,
+            egress_mbps: 0,
+            rate_limited: false,
+            lease_end: Some(1_700_000_000),
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            security_groups_applied: false,
+        };
+        state
+            .reserve_workload(&record("w1", "42"), 8)
+            .expect("reserve w1");
+        state
+            .reserve_workload(&record("w2", "43"), 8)
+            .expect("reserve w2");
+        state
+            .reserve_workload(&record("w3", "42"), 8)
+            .expect("reserve w3");
+
+        let bound_to_42 = state.workloads_for_lease("42").expect("scan");
+        let mut workload_ids: Vec<&str> = bound_to_42
+            .iter()
+            .map(|record| record.workload_id.as_str())
+            .collect();
+        workload_ids.sort();
+        assert_eq!(workload_ids, vec!["w1", "w3"]);
+        assert!(state.workloads_for_lease("99").expect("scan").is_empty());
+        // The scan does not mutate: a second read sees the same records.
+        assert_eq!(state.workloads_for_lease("42").expect("rescan").len(), 2);
     }
 
     #[test]
