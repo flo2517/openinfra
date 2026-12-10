@@ -31,11 +31,21 @@
 //! Before this, `round` was a plain caller-supplied number the runtime
 //! never tied to the block, so a cartel could search round numbers
 //! offline for one whose committee favoured it and close it with chosen
-//! scores. The per-round seed that makes future committees
-//! unpredictable is a separate follow-up (ADR-047 §2).
+//! scores.
 //!
-//! Still open per ADR-011: unpredictable (VRF-backed) committee entropy --
-//! see [`Pallet::committee`] for why assignment is currently predictable.
+//! **Committees are unpredictable until their round starts** (ADR-047
+//! §2, issue #231): at the first block of each round the pallet's
+//! `on_initialize` hook stores [`RoundSeed`] -- that round's committee
+//! seed, the block's `parent_hash` -- one bounded write per round,
+//! pruned once the closing window has passed, and [`Pallet::committee`]
+//! folds the seed into its draw:
+//! `blake2_256((provider, round, nth, RoundSeed[round]))`. A round's
+//! committee therefore cannot be computed before that round begins.
+//! The residual the ADR names honestly: the Aura block author of a
+//! round's first block can influence `parent_hash` slightly, which
+//! takes Chain-Authority/validator collusion; removing that bias needs
+//! a VRF (BABE) or a validator commit-reveal scheme -- named follow-up
+//! work (ADR-047 §2), not this mechanism.
 //!
 //! **Reserve-balance contamination guard.** [`Pallet::register_validator`]
 //! refuses to bond stake for an account that currently has funds locked in
@@ -53,7 +63,7 @@ extern crate alloc;
 use frame_support::{
     pallet_prelude::*,
     sp_runtime::traits::{Saturating, UniqueSaturatedInto, Zero},
-    traits::{Currency, EnsureOrigin, Get, ReservableCurrency},
+    traits::{Currency, EnsureOrigin, Get, Hooks, ReservableCurrency},
     weights::Weight,
     Hashable,
 };
@@ -75,10 +85,12 @@ pub use pallet::*;
 /// boundary; k = 2 would leave nothing for a daemon that restarted
 /// mid-window. Three rounds (~15 minutes at the runtime's 100-block
 /// rounds and ~3s block time) covers both with margin, while keeping the
-/// stale-close surface small: ADR-047 §2 will prune its per-round seeds
-/// after this same window, and a longer window would extend both that
-/// state's lifetime and how long a round's aggregate can be contested
-/// after the fact. It is a plain constant, deliberately not a `Config`
+/// stale-close surface small: ADR-047 §2 prunes its per-round seeds
+/// after this same window (the `on_initialize` hook removes exactly one
+/// seed per round -- the one whose window has just closed), and a longer
+/// window would extend both that state's lifetime and how long a round's
+/// aggregate can be contested after the fact. It is a plain constant,
+/// deliberately not a `Config`
 /// item: this is a security bound chosen with the ADR, not a per-chain
 /// deployment knob, and a runtime misconfiguring it to 0 would silently
 /// disable closing entirely.
@@ -449,6 +461,95 @@ pub mod pallet {
         BoundedVec<T::AccountId, T::MaxSubmissionsPerRound>,
         ValueQuery,
     >;
+
+    /// ADR-047 §2 (issue #231): the per-round committee seed.
+    ///
+    /// Written by the pallet's `on_initialize` hook at the first block of
+    /// each round -- `RoundSeed[round] = parent_hash`, one bounded write
+    /// per round -- and read by [`Pallet::committee`], which folds it
+    /// into the committee draw so a round's committee is unpredictable
+    /// until that round starts. Without the seed the draw would be
+    /// `blake2_256((provider, round, nth))`, a pure function of public
+    /// inputs that anyone can compute for any round number ahead of time
+    /// -- the "committees known in advance" threat ADR-047 §2 closes.
+    ///
+    /// **Lifetime (the bound).** A seed for round `r` is needed while
+    /// round `r` can still take evidence (rounds `r` and `r + 1`, the
+    /// one-round grace) or still be closed (rounds `r + 1` through
+    /// `r + ROUND_CLOSE_WINDOW_ROUNDS`). The hook prunes it at the first
+    /// block of round `r + ROUND_CLOSE_WINDOW_ROUNDS + 1` -- once the
+    /// closing window has passed -- so the map holds exactly
+    /// `ROUND_CLOSE_WINDOW_ROUNDS + 1` entries in steady state: one
+    /// insert and one removal per round, no unbounded growth.
+    ///
+    /// **Absent = the pre-§2 draw.** [`Pallet::committee`] falls back to
+    /// the original `blake2_256((provider, round, nth))` selection for a
+    /// round with no stored seed. That covers exactly two cases, both
+    /// outside the mechanism's reach: round 0 (its first block is
+    /// genesis, and genesis storage is built without executing the
+    /// block, so no `on_initialize` ever runs for it), and the round in
+    /// progress when a runtime upgrade installs this mechanism --
+    /// ADR-047 §7 step 2's "committees change only for rounds that start
+    /// after the upgrade" is that fallback made literal: an in-flight
+    /// round keeps the committee it already had.
+    #[pallet::storage]
+    pub type RoundSeed<T: Config> =
+        StorageMap<_, Twox64Concat, u64, <T as frame_system::Config>::Hash, OptionQuery>;
+
+    /// ADR-047 §2 (issue #231): the per-round seed writer.
+    ///
+    /// At the first block of each round (`block_number % RoundLength ==
+    /// 0`), store that round's committee seed = the block's
+    /// `parent_hash`, and prune the seed whose closing window has just
+    /// passed (see [`RoundSeed`]'s doc for the exact lifetime). The
+    /// hook is deterministic by construction: no clock, no network, no
+    /// external state -- `n` is the block the executive is initializing
+    /// (frame_system has already recorded it, and the parent hash,
+    /// before any pallet hook runs), and the round derivation is the
+    /// same `block_number / RoundLength` [`Pallet::current_round`] uses.
+    #[pallet::hooks]
+    impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+        fn on_initialize(n: BlockNumberFor<T>) -> Weight {
+            // Fail closed on a misconfigured runtime: RoundLength = 0
+            // makes rounds undefined, and the modulo below would trap
+            // the block. Writing nothing leaves committee() on its
+            // pre-seed fallback, exactly as for any unseeded round --
+            // an on_initialize hook must never halt the chain.
+            let round_length = T::RoundLength::get();
+            if round_length == 0 {
+                return Weight::zero();
+            }
+            let block: u64 = n.unique_saturated_into();
+            if !block.is_multiple_of(round_length) {
+                // Not a round's first block: no write, no prune. The
+                // overwhelming majority of blocks take this path.
+                return Weight::zero();
+            }
+            let round = block / round_length;
+            RoundSeed::<T>::insert(round, frame_system::Pallet::<T>::parent_hash());
+            // Prune the seed whose closing window has passed: round
+            // `round` is starting, so round `round - (k + 1)` can no
+            // longer be closed (close_round admits at most k =
+            // ROUND_CLOSE_WINDOW_ROUNDS rounds past a round's end) and
+            // its seed is dead weight. checked_sub: rounds 0..=k have
+            // nothing to prune yet. One removal per round pairs with
+            // the one insert above, keeping the map bounded.
+            if let Some(expired) = round.checked_sub(ROUND_CLOSE_WINDOW_ROUNDS + 1) {
+                RoundSeed::<T>::remove(expired);
+            }
+            // Weight (owner review, 2026-12-10): the boundary work is
+            // charged, not free -- `reads_writes(1, 2)` covers exactly
+            // what this path touches: ONE read (frame_system's
+            // ParentHash, which the executive recorded before this hook
+            // runs) and TWO writes (the RoundSeed insert, plus the prune
+            // removal -- a removal is charged as a write even when the
+            // key is already absent, as it is for rounds 0..=k). The
+            // non-boundary and misconfigured paths above do no storage
+            // work at all and stay at Weight::zero(), like the SDK's own
+            // light periodic hooks (pallet-authorship's on_initialize).
+            T::DbWeight::get().reads_writes(1, 2)
+        }
+    }
 
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
@@ -1100,26 +1201,48 @@ pub mod pallet {
         /// deterministically from [`ActiveValidatorSet`] and never
         /// including the provider itself.
         ///
-        /// Selection is `blake2_256((provider, round, nth))` reduced modulo
-        /// the remaining candidates, drawing without replacement. It is a
-        /// pure function of committed state, so every node derives the same
-        /// committee without extra storage.
+        /// Selection is `blake2_256((provider, round, nth,
+        /// RoundSeed[round]))` reduced modulo the remaining candidates,
+        /// drawing without replacement. It is a pure function of
+        /// committed state (the active set and the round's seed), so
+        /// every node derives the same committee without extra
+        /// coordination.
         ///
-        /// **Known limitation (ADR-011 §1):** the dev chain runs Aura, which
-        /// offers no VRF, so this assignment is publicly computable ahead of
-        /// time -- a validator can predict which providers it will score.
-        /// Security therefore rests on quorum, outlier trimming, and bonded
-        /// stake rather than on assignment secrecy. Moving to unpredictable
-        /// per-round entropy is tracked as follow-up work.
+        /// **Unpredictable until the round starts (ADR-047 §2, issue
+        /// #231).** The fourth tuple element -- [`RoundSeed`] -- is
+        /// written by the `on_initialize` hook at the round's first
+        /// block, so the committee for round `r` cannot be computed
+        /// before round `r` begins: an attacker who knows the provider,
+        /// the round number, and the active set still does not know the
+        /// seed until the block whose parent hash it is. The residual
+        /// the ADR names honestly: the Aura block author of that first
+        /// block can influence `parent_hash` slightly, which takes
+        /// Chain-Authority/validator collusion; removing that bias needs
+        /// a VRF (BABE) or a validator commit-reveal scheme -- named
+        /// follow-up, not this mechanism.
+        ///
+        /// **No seed = the pre-§2 draw.** Rounds with no stored seed
+        /// (round 0, and the round in progress when the mechanism's
+        /// runtime upgrade lands) keep the original
+        /// `blake2_256((provider, round, nth))` selection -- see
+        /// [`RoundSeed`]'s doc for why that is exactly ADR-047 §7 step
+        /// 2's "committees change only for rounds that start after the
+        /// upgrade".
         pub fn committee(provider: &T::AccountId, round: u64) -> alloc::vec::Vec<T::AccountId> {
             let mut candidates: alloc::vec::Vec<T::AccountId> = ActiveValidatorSet::<T>::get()
                 .into_iter()
                 .filter(|candidate| candidate != provider)
                 .collect();
             let wanted = (T::TargetCommitteeSize::get() as usize).min(candidates.len());
+            // Read once per call, not per draw: the seed is fixed for
+            // the round. None (unseeded rounds) keeps the original draw.
+            let round_seed = RoundSeed::<T>::get(round);
             let mut committee = alloc::vec::Vec::with_capacity(wanted);
             for nth in 0..wanted {
-                let seed = (provider.clone(), round, nth as u32).blake2_256();
+                let seed = match round_seed {
+                    Some(seed) => (provider.clone(), round, nth as u32, seed).blake2_256(),
+                    None => (provider.clone(), round, nth as u32).blake2_256(),
+                };
                 // Fold the first 8 bytes into an index over what's left;
                 // drawing without replacement keeps members distinct.
                 let mut raw = [0u8; 8];

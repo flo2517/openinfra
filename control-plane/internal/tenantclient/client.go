@@ -91,13 +91,15 @@ const (
 )
 
 // SupportedSpecVersion / SupportedTransactionVersion pin the call vocabulary
-// this client encodes against: #298's runtime (#230's ADR-046 fees; main at
-// the time of writing, after #295's 14/7 landed first). The pins track main
+// this client encodes against: the runtime as of #231 (ADR-047 §2 --
+// RoundSeed: pallet-network-validator's per-round committee seed; a storage
+// + logic change with NO call-encoding change, so SupportedTransactionVersion
+// stays 8). The pins track main
 // at merge time -- see the package doc's runtime pin and drift_test.go (the
 // fifth aligned location; the drift detector fails the build when the
 // runtime renumbers and this pair does not follow).
 const (
-	SupportedSpecVersion        = 15
+	SupportedSpecVersion        = 16
 	SupportedTransactionVersion = 8
 )
 

@@ -106,17 +106,25 @@ impl FinalityTracker {
 /// when these constants fall behind `blockchain/runtime/src/lib.rs` -- the
 /// Rust mirror of control-plane's `TestSupportedSpecVersionMatchesRuntime`.
 ///
-/// The values track `origin/main`'s runtime: spec 15 / transaction 8
-/// (#230's ADR-046: the fee mechanism -- ChargeTransactionPayment replaces
-/// ChargeTip, the tip's wire format kept, the extension's identity changed,
-/// which is what transaction_version signals -- the MORTAL-only era
-/// (CheckMortalEra refuses Immortal; the signature payload binds the anchor
-/// block's hash instead of the genesis an Immortal era contributed -- this
-/// Agent's codec signs that shape), the §3 deposits + §4 pending bound,
-/// and the §2 duty refunds. Renumbered at integration per the owner's
-/// 2026-12-09 directive: #295 (the escrow legacy quarantine) landed the
-/// 13/6 -> 14/7 bump first, so this PR takes main+1 = 15/8 (the convention
-/// #291's renumber note established). Before that: #229 slice 2's
+/// The values track `origin/main`'s runtime: spec 16 / transaction 8
+/// (#231, ADR-047 §2 -- RoundSeed: pallet-network-validator's per-round
+/// committee seed -- the RoundSeed storage map, the on_initialize hook
+/// that writes parent_hash at each round's first block, and
+/// committee()'s draw folding the seed in. A storage + logic change with
+/// NO call-encoding change, so transaction_version stays 8 and the
+/// golden-byte fixtures do not move -- none of the layouts this Agent
+/// decodes or signs changed). Before that: #230's ADR-046 (the fee
+/// mechanism -- ChargeTransactionPayment replaces ChargeTip, the tip's
+/// wire format kept, the extension's identity changed, which is what
+/// transaction_version signals -- the MORTAL-only era
+/// (CheckMortalEra refuses Immortal; the signature payload binds the
+/// anchor block's hash instead of the genesis an Immortal era
+/// contributed -- this Agent's codec signs that shape), the §3
+/// deposits + §4 pending bound, and the §2 duty refunds; renumbered at
+/// integration per the owner's 2026-12-09 directive: #295 (the escrow
+/// legacy quarantine) landed the 13/6 -> 14/7 bump first, so that PR
+/// took main+1 = 15/8 (the convention #291's renumber note
+/// established)). Before that: #229 slice 2's
 /// 12 -> 13 / 5 -> 6: schedule_workload re-encoded with ADR-045 §4's
 /// bounded `delivery` argument plus the DeliveryLocators storage and the
 /// #252 hook's third effect; #229 slice 1's 11 -> 12 / 4 -> 5 -- two new
@@ -124,7 +132,7 @@ impl FinalityTracker {
 /// integration after #294 merged first; #285's 10 -> 11 for #275's
 /// runtime-code change that had landed under spec 10; and the #264 bump
 /// to 7/4 plus the #268/#269/#272 bumps that followed it on main.
-pub const EXPECTED_SPEC_VERSION: u32 = 15;
+pub const EXPECTED_SPEC_VERSION: u32 = 16;
 pub const EXPECTED_TRANSACTION_VERSION: u32 = 8;
 
 /// The runtime version pair an Agent build was compiled for (see

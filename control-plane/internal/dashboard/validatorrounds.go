@@ -47,10 +47,11 @@ type ValidatorSubmission struct {
 // enough for close_round to succeed.
 type OpenRound struct {
 	Round uint64 `json:"round"`
-	// Committee is recomputed from *today's* active validator set, so
-	// for an older round whose set has since changed it is an
-	// approximation of who was assigned at submission time -- see
-	// CommitteeStale.
+	// Committee is recomputed from *today's* active validator set and
+	// the round's ADR-047 §2 seed (nil = the pre-§2 draw for rounds
+	// that never got one), so for an older round whose set has since
+	// changed it is an approximation of who was assigned at submission
+	// time -- see CommitteeStale.
 	Committee   []string              `json:"committee"`
 	Submissions []ValidatorSubmission `json:"submissions"`
 	// AwaitingResponse is the committee members with no submission yet:
@@ -126,13 +127,37 @@ func (s *Server) validatorRounds(w http.ResponseWriter, r *http.Request) {
 	}
 	result.ActiveValidators = len(activeValidators)
 
+	// ADR-047 §2 (owner review, PR #308): each round in the lookback
+	// window carries its OWN committee seed -- read them once, at one
+	// finalized head, for the same reason the active set is read once.
+	// An ABSENT seed (round 0, or the round in progress when the seed
+	// mechanism landed) is the chain's own pre-§2 fallback: a nil seed
+	// and the legacy draw, exactly what the chain computes. A FAILED
+	// read is an unknown seed, not an absent one: degrade to a partial
+	// answer with the legacy draw rather than failing the whole view,
+	// matching how the active set read above degrades.
+	roundSeeds := make(map[uint64]*[32]byte, validatorOpenRoundLookback+1)
+	if head, headErr := s.chain.FinalizedHead(ctx); headErr != nil {
+		result.Partial = true
+	} else {
+		for offset := uint64(0); offset <= validatorOpenRoundLookback && offset <= currentRound; offset++ {
+			round := currentRound - offset
+			seed, seedErr := s.chain.RoundSeedAt(ctx, head, round)
+			if seedErr != nil {
+				result.Partial = true
+				continue
+			}
+			roundSeeds[round] = seed
+		}
+	}
+
 	var partial sync.Mutex
 	var wg sync.WaitGroup
 	for index, dimension := range validatorScoreDimensions {
 		wg.Add(1)
 		go func(index int, dimension blockchainbridge.ScoreDimension) {
 			defer wg.Done()
-			rounds, sawError := s.dimensionOpenRounds(ctx, account, currentRound, dimension, activeValidators)
+			rounds, sawError := s.dimensionOpenRounds(ctx, account, currentRound, dimension, activeValidators, roundSeeds)
 			result.Dimensions[index] = rounds
 			if sawError {
 				partial.Lock()
@@ -146,7 +171,7 @@ func (s *Server) validatorRounds(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
-func (s *Server) dimensionOpenRounds(ctx context.Context, account [32]byte, currentRound uint64, dimension blockchainbridge.ScoreDimension, activeValidators [][32]byte) (DimensionOpenRounds, bool) {
+func (s *Server) dimensionOpenRounds(ctx context.Context, account [32]byte, currentRound uint64, dimension blockchainbridge.ScoreDimension, activeValidators [][32]byte, roundSeeds map[uint64]*[32]byte) (DimensionOpenRounds, bool) {
 	open := DimensionOpenRounds{Dimension: dimension.String(), Rounds: []OpenRound{}}
 	sawError := false
 	for offset := uint64(0); offset <= validatorOpenRoundLookback && offset <= currentRound; offset++ {
@@ -173,7 +198,7 @@ func (s *Server) dimensionOpenRounds(ctx context.Context, account [32]byte, curr
 				continue
 			}
 		}
-		entry := buildOpenRound(account, round, submissions, activeValidators)
+		entry := buildOpenRound(account, round, submissions, activeValidators, roundSeeds[round])
 		if !openRoundIsInformative(entry) {
 			continue
 		}
@@ -200,8 +225,10 @@ func openRoundIsInformative(entry OpenRound) bool {
 }
 
 // buildOpenRound joins the submissions actually on-chain with the
-// committee that assignment says should have produced them.
-func buildOpenRound(account [32]byte, round uint64, submissions []blockchainbridge.Submission, activeValidators [][32]byte) OpenRound {
+// committee that assignment says should have produced them. roundSeed is
+// the round's ADR-047 §2 committee seed (nil = the round has no stored
+// seed -- the chain's own pre-§2 fallback, which Committee mirrors).
+func buildOpenRound(account [32]byte, round uint64, submissions []blockchainbridge.Submission, activeValidators [][32]byte, roundSeed *[32]byte) OpenRound {
 	entry := OpenRound{
 		Round:            round,
 		Committee:        []string{},
@@ -226,7 +253,7 @@ func buildOpenRound(account [32]byte, round uint64, submissions []blockchainbrid
 		return entry
 	}
 	assigned := make(map[[32]byte]bool)
-	for _, member := range blockchainbridge.Committee(account, round, activeValidators, blockchainbridge.NetworkValidatorTargetCommitteeSize) {
+	for _, member := range blockchainbridge.Committee(account, round, activeValidators, blockchainbridge.NetworkValidatorTargetCommitteeSize, roundSeed) {
 		assigned[member] = true
 		entry.Committee = append(entry.Committee, accountHex(member))
 		if !submitted[member] {
