@@ -354,10 +354,16 @@ but permissionless extrinsic from being a free spam surface.
 The non-zero rule and the end-point clip apply **only to streaming escrows**, which is how
 Amendment 1's paragraph ("For a streaming escrow, …") reads. A one-shot escrow that reached
 `Completed` through `complete_and_payout` without streaming is already full payment for the
-lease. Its `cumulative_charged` stays at zero by construction (the field's own doc: "a
-non-streamed escrow … never moves it off zero"), so applying the rule to it would make every
-one-shot lease ineligible. For a one-shot escrow, the duration is §4's full confirmed-to-terminal
-span. The other Amendment 1 conditions (payer is consumer, settled in the provider's favour,
+lease. Its `cumulative_charged` is not a reliable eligibility signal: `complete_and_payout` adds
+the final `charged_amount` to it, so it is zero only when the lease completed at zero charge, and
+for a one-shot escrow that says nothing about whether the provider was paid as agreed. Applying
+the rule would therefore refuse a legitimately completed zero-charge lease and add nothing for the
+others. For a one-shot escrow, the duration is §4's full confirmed-to-terminal span.
+
+*Correction (2026-12-10, found in review of PR #323):* this paragraph first claimed that a one-shot
+escrow's `cumulative_charged` "stays at zero by construction", quoting the field's doc comment.
+That is wrong against the code (`complete_and_payout` adds `charged_amount`). The owner's decision,
+streaming only, is unchanged; only its justification is corrected. The other Amendment 1 conditions (payer is consumer, settled in the provider's favour,
 dispute window closed, dispute resolved) apply to both kinds.
 
 ### Effect on the rest of this ADR (applied at acceptance)
