@@ -79,6 +79,57 @@
 #   3. The full stack (make dev-up) -- require_stack_up fails fast like
 #      every suite here.
 #
+# CHAIN-STATE REQUIREMENT (issue #320, filed from #314's review of #281's
+# fresh-stack runs): THIS SUITE REQUIRES A FRESH CHAIN -- or at least a
+# chain no previous suite-70 run has left an on-chain offer on. It is stated
+# here as a requirement on the operator, NOT gated in the script: no tool in
+# the repo enumerates pallet-resource-market's Offers (chainverify reads one
+# named account's offer; nothing lists them all), so a tainted chain is not
+# detectable from inside the suite. On a reused chain the result is a coin
+# toss on account ordering: row 1 can burn its whole budget on a previous
+# run's dead Agent (the submission scheduled there, the envelope never
+# opened), or pass anyway when the tie-break happens to favor the live one.
+# A fresh chain (make dev-clean + make dev-up) is the only reliable starting
+# point -- which is why issue #320 records that the evidence run requires
+# one today.
+#
+# Why the requirement exists -- the disposable Agent's on-chain offer
+# outlives the suite. The Agent joins through the Control Plane, whose
+# resourcemarket reconciler announces its offer on chain (announce_offer_for)
+# while it is schedulable; the ONLY production actor that ever withdraws an
+# offer is that same reconciler (remove_offer_for, the sole caller of
+# blockchainbridge Registrar.RemoveOfferFor), and its withdrawal tracking is
+# an in-memory map (control-plane/internal/resourcemarket/reconciler.go's
+# `offering`) -- empty after the Control Plane restart this suite's cleanup
+# performs, and the dead Agent never re-enters it (its provider row is
+# deleted and its heartbeat is gone, so it is no longer in the schedulable
+# directory the reconciler lists). The pallet has no offer expiry. So every
+# run leaves its dead Agent's account behind as a fully eligible v2 scheduling
+# candidate (the offer is the candidate fact; the published encryption key is
+# inert without it), and the NEXT run's submission can be scheduled to THAT
+# dead Agent instead of the current run's -- seen live through the
+# lexicographic tie-break (#281's runs). Confirmed on the dev chain
+# 2026-12-10: the previous run's Agent -- long dead, its Postgres row gone --
+# still read OFFER_PRESENT via `chainverify offer`.
+#
+# The rejected alternative (named, issue #320's first option): withdraw the
+# offer at exit, from this suite's teardown (the register_cleanup stack it
+# already uses for the Agent, the mailbox and the Control Plane). The pallet
+# call exists and IS self-service -- `remove_offer`, provider-signed
+# (blockchain/pallets/resource-market/src/lib.rs) -- but nothing reachable
+# from this suite can submit it: agent-cli has no such command (its on-chain
+# write set is bounded by ADR-044 §2 to confirm_deployed_by_provider and a
+# failure report on leases naming the provider; any other Agent chain write
+# needs a further ADR), controlplane-admin has no offer command (its
+# revoke-provider is a direct Postgres write, never a chain write), and
+# chainverify is read-only. The bridge-signed `remove_offer_for` needs
+# AnnounceOrigin = EnsureRoot and is reachable only through the running
+# Control Plane's reconciler -- which cannot see a provider it never tracked,
+# exactly this suite's dead-Agent case. A one-shot offer-withdrawal command
+# for the Agent's own key (plus the ADR amendment covering it) is the real
+# follow-up; until it lands, a teardown step here would be a withdrawal that
+# silently cannot run -- this documented requirement is the honest fix.
+#
 # Infra gating: this suite needs the FULL stack; CI's e2e-migrations job
 # runs only suite 30 -- the full matrix, suite 70 included, runs locally
 # against a live stack, the same posture as suites 00/60.
