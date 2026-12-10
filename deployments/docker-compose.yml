@@ -156,6 +156,15 @@ services:
       - --prometheus-external
     environment:
       OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE: /run/openinfra-chain/bridge-public.hex
+      # Issue #312 (bridge-signer nonce contention): the dev funding
+      # tooling's own genesis-endowed account -- separate from the
+      # bridge/sudo key above, so funding transfers no longer race the
+      # Control Plane's bridge-key submissions for one account's nonce
+      # sequence. chain_spec.rs endows this account at genesis when the
+      # variable is set (unset => the bridge-only genesis of before);
+      # generate-dev-certs.sh generates the pair and copies the public
+      # half into ./local/chain, which this read-only mount sees.
+      OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE: /run/openinfra-chain/funder-public.hex
       # Consumed by docker/authority-entrypoint.sh (this image's
       # ENTRYPOINT), not by openinfra-node directly. //Alice is the
       # well-known dev SURI matching openinfra-dev's genesis authority

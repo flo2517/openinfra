@@ -29,14 +29,19 @@
 //     rejected mTLS connectivity. Same break-glass trust boundary as
 //     grant-role: there is no self-service or automated way for a
 //     provider to be revoked or to un-revoke itself.
-//   - fund-account (local dev bootstrap only): the Control Plane's own
-//     bridge/sudo account is the sole account endowed at genesis
-//     (blockchain/node/src/chain_spec.rs); a freshly generated Network
-//     Validator signing key starts at zero balance and cannot satisfy
-//     register_validator's stake reservation without first receiving a
-//     transfer from that endowed account. Used by
-//     deployments/scripts/bootstrap-network-validators.sh, never by
-//     cmd/networkvalidator itself, which deliberately only ever signs
+//   - fund-account (local dev bootstrap only): a freshly generated
+//     Network Validator signing key (or a dev provider account) starts
+//     at zero balance and cannot satisfy register_validator's stake
+//     reservation (or a dev provider's bond) without first receiving a
+//     transfer from one of the accounts endowed at genesis
+//     (blockchain/node/src/chain_spec.rs): the Control Plane's own
+//     bridge/sudo account and, since issue #312, the dedicated funder
+//     account. The dev funding scripts
+//     (deployments/scripts/bootstrap-network-validators.sh and
+//     fund-dev-providers.sh) run this with SUBSTRATE_SIGNER_KEY_FILE set
+//     to the funder key -- never the bridge key, whose submissions
+//     belong to the Control Plane alone (#312's nonce contention). Never
+//     by cmd/networkvalidator itself, which deliberately only ever signs
 //     with an ordinary validator's own account.
 //   - set-on-chain-scheduling (issue #281, owner decision 2026-12-10):
 //     flips pallet-scheduling's OnChainSchedulingEnabled flag --
@@ -353,12 +358,16 @@ func runResolveDispute(ctx context.Context, args []string) error {
 	return nil
 }
 
-// runFundAccount submits a plain balances transfer from the Control
-// Plane's own bridge/sudo account -- the only account endowed at
-// genesis -- to dest. Local dev bootstrap only (see the package doc
-// comment): gives a freshly generated Network Validator signing key
-// enough free balance for it to later call register_validator itself
-// with its own key, never sudo-wrapped or run on the validator's behalf.
+// runFundAccount submits a plain balances transfer from whichever
+// genesis-endowed account SUBSTRATE_SIGNER_KEY_FILE names -- the dev
+// funding scripts pass the dedicated funder key (issue #312; the
+// Control Plane's bridge/sudo key is never used for this, its
+// submissions belong to the Control Plane alone) -- to dest. Local dev
+// bootstrap only (see the package doc comment): gives a freshly
+// generated Network Validator signing key (or a dev provider account)
+// enough free balance for it to later call register_validator (or bond)
+// itself with its own key, never sudo-wrapped or run on the recipient's
+// behalf.
 func runFundAccount(ctx context.Context, args []string) error {
 	if len(args) != 3 {
 		return errors.New("usage: controlplane-admin fund-account <account-hex> <amount>")
@@ -369,7 +378,7 @@ func runFundAccount(ctx context.Context, args []string) error {
 	}
 	signerKeyFile := os.Getenv("SUBSTRATE_SIGNER_KEY_FILE")
 	if signerKeyFile == "" {
-		return errors.New("SUBSTRATE_SIGNER_KEY_FILE is required (the Control Plane's own bridge/sudo key -- the only account endowed at genesis)")
+		return errors.New("SUBSTRATE_SIGNER_KEY_FILE is required (the genesis-endowed account funding this transfer -- the dev funding scripts pass the dedicated funder key, issue #312)")
 	}
 	dest, err := parseAccountHex(args[1])
 	if err != nil {
