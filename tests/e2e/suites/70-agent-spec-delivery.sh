@@ -455,8 +455,17 @@ log "row 3: lease $row3_lease scheduled; delivery withheld (dead locator ${dead_
 
 # Within the suite's budget: the Agent keeps the lease AWAITING (its log
 # names abandon_at), deploys NOTHING, and releases NOTHING early.
+# The watcher's awaiting-spec line names the lease in a tracing FIELD --
+# and tracing renders fields with ANSI escapes, so a contiguous
+# "lease_id=X" grep never matches the rendered form (found by #281's
+# fresh-stack re-run: row 3's lease WAS tracked and the line WAS logged,
+# the grep just could not see it through the escapes). Strip the escapes
+# first, then match the field.
+agent_logs_lease() {
+  sed 's/\x1b\[[0-9;]*m//g' "$agent_dir/start.log" | grep -q "lease_id=$1"
+}
 wait_until 60 3 "the Agent to track the withheld lease (start.log)" \
-  grep -q "lease_id: ${row3_lease}\|lease_id=${row3_lease}" "$agent_dir/start.log" \
+  agent_logs_lease "$row3_lease" \
   || { tail -50 "$agent_dir/start.log" >&2; fail "row 3: the Agent never tracked the withheld lease (see $agent_dir/start.log)"; }
 sleep 10
 container_count_row3="$(docker ps -a --filter "name=openinfra-${row3_workload}" --format '{{.ID}}' | wc -l)"
