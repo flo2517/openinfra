@@ -31,12 +31,37 @@ const NetworkValidatorTargetCommitteeSize uint32 = 5
 const NetworkValidatorMinQuorum uint32 = 3
 
 // Committee replicates pallet-network-validator::Pallet::committee's
-// selection bit-for-bit (blockchain/pallets/network-validator/src/lib.rs).
-// It is a pure function of public inputs -- ADR-011 §1's explicit design:
-// assignment is publicly computable once the active validator set and
-// round number are known, not secret -- so this Go port needs no chain
-// call beyond having already read activeValidators (e.g. via
-// LatestActiveNetworkValidators) at some finalized block.
+// selection bit-for-bit (blockchain/pallets/network-validator/src/lib.rs,
+// ADR-047 §2). It is a pure function of public inputs -- assignment is
+// publicly computable once the active validator set, the round number,
+// and (since ADR-047 §2) the round's seed are known -- so this Go port
+// needs no chain call beyond having already read those inputs (e.g. via
+// LatestActiveNetworkValidators / RoundSeedAt) at some finalized block.
+//
+// seed is the round's committee seed (ADR-047 §2's RoundSeed[round]):
+//
+//   - nil -- the round has no stored seed (round 0, or the round in
+//     progress when the seed mechanism's runtime upgrade landed): the
+//     pre-§2 draw blake2_256(provider ++ round ++ nth), byte-identical
+//     to the vectors this port pinned before the seed existed
+//     (TestCommitteeMatchesRustGoldenVector) and to the pallet's own
+//     fallback for unseeded rounds.
+//   - present -- blake2_256(provider ++ round ++ nth ++ seed), so the
+//     committee for a round cannot be computed before that round
+//     starts (the seed is the parent hash of its first block, written
+//     on-chain by the pallet's on_initialize hook).
+//
+// The byte layout is confirmed against the pallet's committee() itself:
+// the draw hashes the SCALE encoding of the tuple
+// (provider: AccountId32, round: u64, nth: u32, seed: H256) -- SCALE
+// tuples concatenate their fields, so provider (32 raw bytes) ++ round
+// (u64 little-endian) ++ nth (u32 little-endian) ++ seed (32 raw bytes),
+// blake2_256 of that; the first 8 bytes read little-endian are the index
+// into the remaining candidates. The reference vectors pinned by
+// blockchain/runtime/src/lib.rs's round_seed_committee_reference_vectors
+// (captured from the REAL pallet with 32-byte accounts) and by
+// TestCommitteeSeededFormulaMatchesPalletReferenceVectors below cover
+// both forms.
 //
 // activeValidators must be in the exact order ActiveValidatorSet's
 // on-chain BoundedVec holds them (insertion order, order-preserving
@@ -47,18 +72,18 @@ const NetworkValidatorMinQuorum uint32 = 3
 // LatestActiveNetworkValidators already provide it, see networkvalidator.go).
 //
 // Algorithm (verified byte-for-byte against a real 32-byte-AccountId32
-// pallet run -- see this PR's description for how the golden vectors
-// below were captured):
+// pallet run -- see committee_test.go's doc comment for how the golden
+// vectors were captured):
 //
 //  1. candidates := activeValidators with provider filtered out.
 //  2. wanted := min(targetCommitteeSize, len(candidates)).
 //  3. for nth in 0..wanted:
-//     seed := blake2_256(provider ++ le_u64(round) ++ le_u32(nth))
+//     seed := blake2_256(provider ++ le_u64(round) ++ le_u32(nth) ++ seed_bytes_if_present)
 //     index := le_u64(seed[0:8]) % len(candidates)
 //     committee = append(committee, candidates[index])
 //     candidates = candidates with index removed (order-preserving,
 //     i.e. Vec::remove semantics -- draw without replacement)
-func Committee(provider [32]byte, round uint64, activeValidators [][32]byte, targetCommitteeSize uint32) [][32]byte {
+func Committee(provider [32]byte, round uint64, activeValidators [][32]byte, targetCommitteeSize uint32, seed *[32]byte) [][32]byte {
 	candidates := make([][32]byte, 0, len(activeValidators))
 	for _, candidate := range activeValidators {
 		if candidate != provider {
@@ -71,8 +96,8 @@ func Committee(provider [32]byte, round uint64, activeValidators [][32]byte, tar
 	}
 	committee := make([][32]byte, 0, wanted)
 	for nth := 0; nth < wanted; nth++ {
-		seed := committeeSeed(provider, round, uint32(nth))
-		index := binary.LittleEndian.Uint64(seed[:8]) % uint64(len(candidates))
+		seedDigest := committeeSeed(provider, round, uint32(nth), seed)
+		index := binary.LittleEndian.Uint64(seedDigest[:8]) % uint64(len(candidates))
 		committee = append(committee, candidates[index])
 		// Vec::remove(index): shift everything after index down by one,
 		// preserving the relative order of what remains -- not a
@@ -85,10 +110,12 @@ func Committee(provider [32]byte, round uint64, activeValidators [][32]byte, tar
 // IsAssigned reports whether validator holds a committee slot for
 // (provider, round) under the same committee() computation, mirroring the
 // pallet's own is_assigned helper -- used by the challenge loop to decide
-// locally, with no extra chain call, whether this validator process
-// should challenge a given provider this round.
-func IsAssigned(validator, provider [32]byte, round uint64, activeValidators [][32]byte, targetCommitteeSize uint32) bool {
-	for _, member := range Committee(provider, round, activeValidators, targetCommitteeSize) {
+// locally, with no extra chain call beyond the round's seed read, whether
+// this validator process should challenge a given provider this round.
+// seed follows Committee's: nil = the pre-§2 draw, present = ADR-047 §2's
+// seeded draw.
+func IsAssigned(validator, provider [32]byte, round uint64, activeValidators [][32]byte, targetCommitteeSize uint32, seed *[32]byte) bool {
+	for _, member := range Committee(provider, round, activeValidators, targetCommitteeSize, seed) {
 		if member == validator {
 			return true
 		}
@@ -97,15 +124,21 @@ func IsAssigned(validator, provider [32]byte, round uint64, activeValidators [][
 }
 
 // committeeSeed reproduces blake2_256(SCALE_encode((provider: AccountId32,
-// round: u64, nth: u32))). SCALE-encoding a tuple is just the
+// round: u64, nth: u32, seed: H256))). SCALE-encoding a tuple is just the
 // concatenation of each field's own encoding: AccountId32 is 32 raw
 // bytes, u64/u32 are fixed-width little-endian -- no compact encoding,
-// no length prefix (this isn't a Vec/BoundedVec). blake2_256 is
-// Substrate's name for blake2b with a 32-byte (256-bit) digest.
-func committeeSeed(provider [32]byte, round uint64, nth uint32) [32]byte {
-	input := make([]byte, 0, 32+8+4)
+// no length prefix (this isn't a Vec/BoundedVec) -- and H256 is 32 raw
+// bytes. A nil seed reproduces the pre-§2 tuple (provider, round, nth)
+// exactly: the 32 seed bytes are simply absent, byte-for-byte the old
+// formula. blake2_256 is Substrate's name for blake2b with a 32-byte
+// (256-bit) digest.
+func committeeSeed(provider [32]byte, round uint64, nth uint32, seed *[32]byte) [32]byte {
+	input := make([]byte, 0, 32+8+4+32)
 	input = append(input, provider[:]...)
 	input = binary.LittleEndian.AppendUint64(input, round)
 	input = binary.LittleEndian.AppendUint32(input, nth)
+	if seed != nil {
+		input = append(input, seed[:]...)
+	}
 	return blake2b.Sum256(input)
 }

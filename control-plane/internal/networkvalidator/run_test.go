@@ -46,6 +46,12 @@ type fakeChain struct {
 	blockNumber    uint64
 	activeSetSCALE []byte
 	providerKeys   []string
+	// roundSeedHex is the value state_getStorage answers with for the
+	// RoundSeed key (ADR-047 §2's per-round committee seed, owner review
+	// PR #308): empty = an unseeded round -- the chain's own pre-§2
+	// fallback state (round 0; the round in progress at the mechanism's
+	// upgrade), which the daemon mirrors by passing Committee a nil seed.
+	roundSeedHex   string
 	submittedCalls [][]byte // decoded call bytes (pallet_index, call_index, ...) per accepted extrinsic
 }
 
@@ -145,6 +151,11 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		switch len(decoded) {
 		case 32: // ActiveValidatorSet: twox128(pallet)+twox128(item), no map key
 			return "0x" + hex.EncodeToString(f.activeSetSCALE), nil
+		case 48: // RoundSeed (ADR-047 §2): twox128(pallet)+twox128(item)+twox64(round)+round -- the only 48-byte key this loop reads; empty roundSeedHex = an unseeded round (null = absent slot)
+			if f.roundSeedHex == "" {
+				return nil, nil
+			}
+			return f.roundSeedHex, nil
 		case 80: // System::Account map entry: prefix(32)+hash(16)+account(32)
 			return "0x00000000", nil // 4-byte nonce = 0
 		default:
