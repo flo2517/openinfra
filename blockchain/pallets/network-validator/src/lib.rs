@@ -537,16 +537,17 @@ pub mod pallet {
             if let Some(expired) = round.checked_sub(ROUND_CLOSE_WINDOW_ROUNDS + 1) {
                 RoundSeed::<T>::remove(expired);
             }
-            // Weight: the boundary work is one storage insert and (from
-            // round k + 1 on) one removal -- O(1), bounded, and every
-            // non-boundary block (the overwhelming majority) does
-            // nothing at all. Returned unweighted like the SDK's own
-            // light periodic hooks (pallet-authorship's on_initialize
-            // does the same); no benchmark-derived weight is shipped
-            // because none exists for hooks, and one write per
-            // RoundLength blocks is below any block budget's noise
-            // floor.
-            Weight::zero()
+            // Weight (owner review, 2026-12-10): the boundary work is
+            // charged, not free -- `reads_writes(1, 2)` covers exactly
+            // what this path touches: ONE read (frame_system's
+            // ParentHash, which the executive recorded before this hook
+            // runs) and TWO writes (the RoundSeed insert, plus the prune
+            // removal -- a removal is charged as a write even when the
+            // key is already absent, as it is for rounds 0..=k). The
+            // non-boundary and misconfigured paths above do no storage
+            // work at all and stay at Weight::zero(), like the SDK's own
+            // light periodic hooks (pallet-authorship's on_initialize).
+            T::DbWeight::get().reads_writes(1, 2)
         }
     }
 

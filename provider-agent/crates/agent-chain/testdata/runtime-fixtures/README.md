@@ -17,6 +17,7 @@ workspaces cannot share Rust types, so the fixture files are the contract.
 | `map_prefix_leases.bin`                 | 32    | `twox_128("Lease") ++ twox_128("Leases")`                              |
 | `map_prefix_scheduled_leases.bin`       | 32    | `twox_128("Scheduling") ++ twox_128("ScheduledLeases")`                |
 | `map_prefix_deploy_confirmations.bin`   | 32    | `twox_128("Scheduling") ++ twox_128("DeployConfirmations")`            |
+| `round_seed_storage_key.bin`            | 48    | `twox_128("NetworkValidator") ++ twox_128("RoundSeed") ++ twox_64(le64(7)) ++ le64(7)` -- the RoundSeed map key at the fixture round (ADR-047 §2, owner review PR #308); the Go bridge's `roundSeedStorageKey` is pinned to these bytes |
 
 ## Anti-drift mechanism
 

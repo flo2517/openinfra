@@ -16,6 +16,13 @@ frame_support::construct_runtime!(
 impl frame_system::Config for Test {
     type Block = Block;
     type AccountData = pallet_balances::AccountData<u64>;
+    // The SDK mock prelude's DbWeight default is `()` -- 0/0, which made
+    // every DbWeight-computed weight zero (issue #217's runtime-side
+    // finding, same fix): wire the SDK's own benchmarked RocksDB
+    // constants so the RoundSeed hook's charged weight is real and the
+    // weight test below can assert it is not zero. The runtime wires the
+    // same constant (blockchain/runtime/src/lib.rs's frame_system impl).
+    type DbWeight = frame_support::weights::constants::RocksDbWeight;
 }
 
 #[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
@@ -2016,6 +2023,85 @@ fn round_boundary_block_seeds_the_new_round_and_keeps_the_grace() {
             RuntimeOrigin::signed(member),
             PROVIDER,
             2,
+            ScoreDimension::Compute,
+            5_000,
+            10,
+            payload_hash_for(member),
+        ));
+    });
+}
+
+// ---------------------------------------------------------------------
+// Owner review, 2026-12-10 (PR #308): the hook's charged weight and the
+// upgrade-scenario test.
+// ---------------------------------------------------------------------
+
+#[test]
+fn on_initialize_charges_reads_and_writes_at_round_boundaries() {
+    new_test_ext().execute_with(|| {
+        // The boundary path CHARGES -- reads_writes(1, 2): one read
+        // (frame_system's ParentHash) + two writes (the RoundSeed insert
+        // + the prune removal) -- and stays free everywhere else. The
+        // mock's DbWeight is the SDK's RocksDB constants (the prelude
+        // default `()` would compute 0/0 -- issue #217's finding).
+        System::set_block_number(100);
+        frame_system::Pallet::<Test>::set_parent_hash([0xAAu8; 32].into());
+        let boundary = <NetworkValidator as frame_support::traits::Hooks<u64>>::on_initialize(100);
+        assert_ne!(
+            boundary,
+            frame_support::weights::Weight::zero(),
+            "the boundary path writes RoundSeed and must not return a zero weight"
+        );
+        assert_eq!(
+            boundary,
+            frame_support::weights::constants::RocksDbWeight::get().reads_writes(1, 2)
+        );
+
+        // Mid-round: no storage work, zero weight.
+        System::set_block_number(150);
+        let mid = <NetworkValidator as frame_support::traits::Hooks<u64>>::on_initialize(150);
+        assert_eq!(mid, frame_support::weights::Weight::zero());
+    });
+}
+
+#[test]
+fn round_in_progress_at_upgrade_keeps_its_committee() {
+    new_test_ext().execute_with(|| {
+        // The owner's optional test, stated as the upgrade scenario it
+        // shows: the chain is mid-round 1 when the RoundSeed mechanism's
+        // runtime upgrade lands. Round 1's first block (100) ran under
+        // the OLD runtime, so no seed exists for it -- round 1 keeps the
+        // committee it already had (the pre-§2 draw), exactly as ADR-047
+        // §7 step 2 promises ("committees change only for rounds that
+        // start after the upgrade").
+        let validators = register_validators(7);
+        System::set_block_number(150);
+        let round1_before = NetworkValidator::committee(&PROVIDER, 1);
+        assert_eq!(
+            round1_before,
+            expected_committee(PROVIDER, 1, &validators, None)
+        );
+
+        // The upgraded mechanism is live from round 2's first block on:
+        // round 2 gets seeded -- and, the point of the test, round 1
+        // STILL has the same committee afterwards (its seed was never
+        // written and cannot appear retroactively).
+        run_on_initialize(2 * RoundLength::get(), [0x22; 32]);
+        assert!(pallet_network_validator::RoundSeed::<Test>::get(1).is_none());
+        assert_eq!(NetworkValidator::committee(&PROVIDER, 1), round1_before);
+        assert_eq!(
+            NetworkValidator::committee(&PROVIDER, 2),
+            expected_committee(PROVIDER, 2, &validators, Some([0x22; 32]))
+        );
+
+        // And the in-flight round's evidence flow is untouched: from
+        // round 2, the one-round grace still admits round-1 evidence
+        // from the round-1 committee the chain already had.
+        let member = round1_before[0];
+        assert_ok!(NetworkValidator::submit_evidence(
+            RuntimeOrigin::signed(member),
+            PROVIDER,
+            1,
             ScoreDimension::Compute,
             5_000,
             10,

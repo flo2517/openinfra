@@ -4120,6 +4120,122 @@ mod tests {
         });
     }
 
+    /// The cross-language reference vectors (owner review, PR #308):
+    /// the committee bytes the Go validator daemon's mirror
+    /// (control-plane/internal/blockchainbridge/committee.go) must
+    /// produce for the same inputs, captured from the REAL pallet with
+    /// 32-byte AccountIds. The scenario inputs mirror committee_test's
+    /// two golden scenarios exactly, so the nil-seed assertions double
+    /// as the non-regression proof: nil reproduces the vectors captured
+    /// from the pallet BEFORE the seed existed (the pre-§2 draw). The
+    /// seed is the byte sequence 0x00..0x1F -- non-uniform, so a wrong
+    /// field order or endianness in any language's encoder changes the
+    /// result.
+    ///
+    /// Scenario 1 is the discriminating vector (6 candidates, 5 seats:
+    /// the seeded draw differs from the unseeded one). Scenario 2's
+    /// committee is set-forced (the provider is excluded from the
+    /// candidates, leaving 2 candidates for 2 seats -- seeded and
+    /// unseeded draws hold the same members); its role is the
+    /// provider-present-in-candidates exclusion branch.
+    #[test]
+    fn round_seed_committee_reference_vectors() {
+        use frame_support::assert_ok;
+        use polkadot_sdk::sp_runtime::BuildStorage;
+
+        // The reference seed: bytes 0x00..0x1F, in order.
+        let seed_bytes: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let fill = |b: u8| interface::AccountId::from([b; 32]);
+
+        // Scenario 1: provider 0xAA*32, round 42, candidates
+        // 0x01..0x06*32 (six candidates, five seats).
+        {
+            let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+                .build_storage()
+                .unwrap();
+            let provider = fill(0xAA);
+            let validators: Vec<interface::AccountId> = (1..=6u8).map(fill).collect();
+            let mut balances = vec![(provider.clone(), 1_000_000)];
+            balances.extend(validators.iter().cloned().map(|v| (v, 100_000)));
+            pallet_balances::GenesisConfig::<Runtime> {
+                balances,
+                ..Default::default()
+            }
+            .assimilate_storage(&mut storage)
+            .unwrap();
+            let mut ext: sp_io::TestExternalities = storage.into();
+            ext.execute_with(|| {
+                System::set_block_number(1);
+                for validator in &validators {
+                    assert_ok!(NetworkValidator::register_validator(
+                        RuntimeOrigin::signed(validator.clone()),
+                        MinValidatorStake::get(),
+                    ));
+                }
+                // nil seed: the pre-§2 draw -- the vector committee_test
+                // has pinned since before the seed existed.
+                assert_eq!(
+                    NetworkValidator::committee(&provider, 42),
+                    vec![fill(6), fill(3), fill(2), fill(1), fill(5)]
+                );
+                // Seeded: the vector the Go mirror must match.
+                let seed_hash: <Runtime as frame_system::Config>::Hash = seed_bytes.into();
+                pallet_network_validator::RoundSeed::<Runtime>::insert(42_u64, seed_hash);
+                assert_eq!(
+                    NetworkValidator::committee(&provider, 42),
+                    vec![fill(1), fill(6), fill(5), fill(3), fill(4)]
+                );
+            });
+        }
+
+        // Scenario 2: provider 0x02*32 (itself a registered validator),
+        // round 7, candidates 0x01..0x03*32.
+        {
+            let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+                .build_storage()
+                .unwrap();
+            let provider = fill(0x02);
+            let validators: Vec<interface::AccountId> = (1..=3u8).map(fill).collect();
+            // The provider IS one of the validators here -- fund it
+            // once, not twice (duplicate genesis balances panic).
+            let mut balances: Vec<(interface::AccountId, u64)> =
+                validators.iter().cloned().map(|v| (v, 100_000)).collect();
+            if !balances.iter().any(|(account, _)| *account == provider) {
+                balances.push((provider.clone(), 1_000_000));
+            }
+            pallet_balances::GenesisConfig::<Runtime> {
+                balances,
+                ..Default::default()
+            }
+            .assimilate_storage(&mut storage)
+            .unwrap();
+            let mut ext: sp_io::TestExternalities = storage.into();
+            ext.execute_with(|| {
+                System::set_block_number(1);
+                for validator in &validators {
+                    assert_ok!(NetworkValidator::register_validator(
+                        RuntimeOrigin::signed(validator.clone()),
+                        MinValidatorStake::get(),
+                    ));
+                }
+                // nil seed: the pre-§2 draw -- committee_test's second
+                // old vector.
+                assert_eq!(
+                    NetworkValidator::committee(&provider, 7),
+                    vec![fill(3), fill(1)]
+                );
+                // Seeded: set-forced (2 candidates, 2 seats) -- the
+                // exclusion branch's vector.
+                let seed_hash: <Runtime as frame_system::Config>::Hash = seed_bytes.into();
+                pallet_network_validator::RoundSeed::<Runtime>::insert(7_u64, seed_hash);
+                assert_eq!(
+                    NetworkValidator::committee(&provider, 7),
+                    vec![fill(3), fill(1)]
+                );
+            });
+        }
+    }
+
     /// End-to-end reproduction of the reserve-balance contamination
     /// finding's exact attack shape, exercised against the real runtime
     /// wiring (not a pallet-level mock): register an account as a Network
