@@ -14,6 +14,12 @@ Points for leases not scheduled on-chain (§4). Nothing here is implemented by t
 in-session on 2026-12-08: *« OK for the amendment »*. Its effects are folded into §4, the threat
 model and the required tests.
 
+**Amendment 2 (Accepted, 2026-12-10).** Four questions blocking §4's implementation (slice 3 of
+#231, named in PR #321) are settled by Amendment 2 below. The repository owner chose explicitly,
+in-session on 2026-12-10, one option for each question: *« Permissionless, no Agent »*, *« Add a
+block field »*, *« Normal fee »* and *« Streaming only »*. They clarify §4 and Amendment 1 without
+changing the eligibility rule.
+
 This is the ADR that ADR-043 §5 names as the Stage 1 gate **"Validator-driven challenges and derived
 rewards"** (kill-test row K6). ADR-043 preferred settling it as an amendment to ADR-041; ADR-041 is
 still Proposed in another contributor's PR (#219), so this gate is a separate document. **If ADR-041
@@ -291,6 +297,86 @@ for a lease it paid for in full.
 - **Dependency.** Provider Reward Points flow only once ADR-045's tenant-signed scheduling and
   ADR-029's escrow funding by the tenant exist. Today no provider Reward Points flow at all (see
   Context), so nothing is taken away.
+
+## Amendment 2 — settling `settle_provider_reward`'s open points (Accepted, 2026-12-10)
+
+Preparing slice 3 of #231 (§4 together with Amendment 1) surfaced four points the text left open
+or got wrong against the code. Each was put to the owner as a choice between named options; the
+owner's choice is quoted with each decision.
+
+### 1. Caller: permissionless, and not the Agent (owner: *« Permissionless, no Agent »*)
+
+`settle_provider_reward(lease_id)` stays exactly as §4 says: `ensure_signed`, callable by anyone,
+once per lease. **The Provider Agent does not call it.** ADR-044 Amendment 1 rule 1 limits the
+Agent's signed writes to `bond_stake`, and this amendment does not widen that set. In practice the
+provider, an operator script, or any third party settles. That is safe because every input is
+derived from finalized state and the reward always goes to the lease's provider, whoever submits.
+Automatic settlement by the Agent is a possible later amendment to ADR-044, not a dependency of
+slice 3.
+
+### 2. Clip unit: escrow records a block number (owner: *« Add a block field »*)
+
+Amendment 1 says the rewarded end point is "clipped to the escrow's `last_period_end`, a block
+number". **The code disagrees.** `EscrowRecord::last_period_end` is a `u64` in **Unix seconds**
+(`pallet-escrow`, #234), because the overlap check compares signed `MeteringSummary` endpoints,
+which live in the signed time domain. §4's duration is counted in **blocks** (deploy-confirmation
+block to terminal block), so comparing the two directly is a unit error.
+
+Decision: `pallet-escrow` gains a block-number counterpart, written wherever `last_period_end` is
+written today (`stream_settle` and `complete_and_payout`). It records the block at which the
+escrow accepted its most recent charged period. `settle_provider_reward` clips the duration's end
+point to that block. `last_period_end` keeps its seconds unit and its overlap-check role,
+unchanged.
+
+- **Why not reuse an existing field.**
+  - `last_streamed_at` is only set by `stream_settle`; a final period charged through
+    `complete_and_payout` would be missed.
+  - `settled_at` is reset to the resolution block by every `resolve_dispute`.
+- **Why not convert seconds to blocks.** The owner declined that option: dividing by a nominal
+  block time drifts with real block production, and the clip would no longer be exact.
+- **Known bound.** The acceptance block comes at or after the period's real end, by the metering
+  submission delay. The clip can therefore credit at most that delay beyond the charged periods,
+  never a period that was not charged.
+- **Storage.** Adding the field changes the `EscrowRecord` layout. It ships with a versioned,
+  panic-free migration (the #218 / #271 discipline). For existing entries, the new field is
+  initialised from `settled_at` where the escrow is settled and never disputed, and left unset
+  otherwise. An escrow without the field is not eligible until its next charge writes it.
+
+### 3. Fees: a normal, paid call (owner: *« Normal fee »*)
+
+`settle_provider_reward` pays the ordinary ADR-046 fee, which is burned, and is **not** a refunded
+duty. ADR-046 §2 refunds obligations the protocol needs fulfilled, such as heartbeats and proofs.
+Settling is a claim that benefits the caller's provider. A paid call also keeps a once-per-lease
+but permissionless extrinsic from being a free spam surface.
+
+### 4. Scope of "`cumulative_charged` must be non-zero" (owner: *« Streaming only »*)
+
+The non-zero rule and the end-point clip apply **only to streaming escrows**, which is how
+Amendment 1's paragraph ("For a streaming escrow, …") reads. A one-shot escrow that reached
+`Completed` through `complete_and_payout` without streaming is already full payment for the
+lease. Its `cumulative_charged` stays at zero by construction (the field's own doc: "a
+non-streamed escrow … never moves it off zero"), so applying the rule to it would make every
+one-shot lease ineligible. For a one-shot escrow, the duration is §4's full confirmed-to-terminal
+span. The other Amendment 1 conditions (payer is consumer, settled in the provider's favour,
+dispute window closed, dispute resolved) apply to both kinds.
+
+### Effect on the rest of this ADR (applied at acceptance)
+
+- **§4, duration row:** "clipped to the escrow's last charged-period block (Amendment 2 §2), for
+  streaming escrows only".
+- **Tests required**, additions to Amendment 1's list:
+  8. A non-Agent third party settles a lease, and the points go to the lease's provider, not to
+     the caller.
+  9. The call pays its fee: `Pays::Yes`, with no refund on success.
+  10. A one-shot `Completed` escrow with `cumulative_charged = 0` is eligible and rewarded for the
+      full span. A streaming escrow with `cumulative_charged = 0` is refused.
+  11. The streaming clip uses the new block field. A final period charged through
+      `complete_and_payout` moves it, and a `resolve_dispute` does not.
+  12. The escrow migration is versioned and panic-free, and initialises the field as described in
+      §2.
+- **Dependency:** slice 3 now includes the `pallet-escrow` field and its migration. That raises
+  the runtime spec version and, because the stored layout changes but no call encoding does, the
+  `transaction_version` stays as is, unless the slice also changes a call.
 
 ## Verification
 
