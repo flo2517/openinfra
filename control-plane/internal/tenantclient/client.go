@@ -91,17 +91,19 @@ const (
 )
 
 // SupportedSpecVersion / SupportedTransactionVersion pin the call vocabulary
-// this client encodes against: the runtime as of #231 slice 2/6 (ADR-047 §3
-// -- remove root-issued challenges: pallet-availability loses
-// issue_challenge/submit_response and their storage; the call REMOVALS
-// change the call encoding, so both pins move -- #255's rule; submit_proof
-// keeps call_index 3, the hole is not a renumbering). The pins track main
+// this client encodes against: the runtime as of #231 slice 3/6 (ADR-047 §4
+// + Amendment 1 + Amendment 2 -- settle_provider_reward: pallet-rewards gains
+// the permissionless settle_provider_reward, a NEW call encoding joins the
+// chain's call space, so both pins move -- #255's rule; pallet-escrow's
+// EscrowRecord gains last_period_end_block, a storage-layout change behind
+// the versioned MigrateEscrowPeriodBlock -- no encoding this client signs
+// changes). The pins track main
 // at merge time -- see the package doc's runtime pin and drift_test.go (the
 // fifth aligned location; the drift detector fails the build when the
 // runtime renumbers and this pair does not follow).
 const (
-	SupportedSpecVersion        = 17
-	SupportedTransactionVersion = 9
+	SupportedSpecVersion        = 18
+	SupportedTransactionVersion = 10
 )
 
 // Errors, all named refusals.

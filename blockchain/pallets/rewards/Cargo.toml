@@ -9,6 +9,11 @@ codec = { workspace = true }
 frame-support = { version = "48.0.0", default-features = false }
 frame-system = { version = "48.0.0", default-features = false }
 scale-info = { workspace = true }
+# ADR-047 §4 (issue #231 slice 3): `settle_provider_reward` does
+# BlockNumber arithmetic (the confirmed-to-terminal span and its clip) --
+# the same `Saturating` import every other pallet's block arithmetic uses
+# (pallet-escrow, pallet-lease). Real no_std dependency, not dev-only.
+sp-runtime = { version = "48.0.0", default-features = false }
 
 [dev-dependencies]
 sp-io = { version = "48.0.0" }
@@ -17,4 +22,4 @@ sp-runtime = { version = "48.0.0" }
 [features]
 default = ["std"]
 runtime-benchmarks = []
-std = ["codec/std", "frame-support/std", "frame-system/std", "scale-info/std"]
+std = ["codec/std", "frame-support/std", "frame-system/std", "scale-info/std", "sp-runtime/std"]

@@ -781,6 +781,192 @@ pub type MigrateValidatorChallenges = frame_support::migrations::VersionedMigrat
     <crate::Runtime as frame_system::Config>::DbWeight,
 >;
 
+// ---------------------------------------------------------------------------
+// pallet-escrow: the version-1 -> version-2 period-block backfill
+// (ADR-047 Amendment 2 §2, issue #231 slice 3)
+// ---------------------------------------------------------------------------
+//
+// Amendment 2 §2 ("Add a block field") adds `last_period_end_block` --
+// the BLOCK-NUMBER counterpart of `last_period_end` (which keeps its Unix
+// seconds unit and its overlap-check role, unchanged) -- to
+// `EscrowRecord`, written by `complete_and_payout` and `stream_settle`
+// wherever the seconds field is written. That changes the record's stored
+// layout, so it ships with a versioned, panic-free migration behind the
+// same discipline #218/#271 established: bump the pallet's declared
+// storage version AND register the migration together, never change a
+// layout under a fixed version.
+//
+// Mechanism: a STRICT decode of the version-1 shape (the fourteen
+// post-#248 fields, no block field) over every raw `Escrows` value, then
+// a collect-then-write rewrite of every entry that decodes -- the #271
+// sweep's iteration order, because the rewrite writes into the very map
+// the scan walks. Entries that do NOT decode strictly as version 1
+// (out-of-band garbage, or an entry already in the version-2 shape) are
+// counted as scanned and LEFT untouched: the migration never panics and
+// never guesses. A leftover non-V1 entry is inert-by-construction after
+// the upgrade -- the live version-2 decode fails on it (a truncated or
+// mis-shaped record), so every settlement path fails `EscrowNotFound`
+// on it, exactly the fail-closed residue #271's over-cap run leaves.
+//
+// Initialization rule (Amendment 2 §2, verbatim): the new field is
+// initialised from `settled_at` where the escrow is settled and never
+// disputed, and left unset (`None`) otherwise. For a settled, undisputed
+// escrow this is EXACT, not approximate: every path that writes a
+// terminal state also writes `settled_at` at the acceptance block of the
+// last charged period (`complete_and_payout`, `stream_settle`'s
+// exhausted/capped arms), and `resolve_dispute`'s reset of `settled_at`
+// only ever runs on a `disputed_once` record -- which the rule leaves
+// unset. An escrow without the field is not eligible for streaming
+// settlement until its next charge writes it (Amendment 2 §2); a
+// terminal escrow can never be charged again, so a disputed-settled
+// entry is permanently ineligible for the clip -- the amendment's own
+// named consequence, not a gap this migration papered over.
+//
+// Weight: one read per scanned entry (the honest count #271's owner
+// review demanded -- every value the backend reads is priced, not just
+// the migrated ones), one write per rewritten entry, plus one read/write
+// for the upgrade bookkeeping. No cap: unlike #271's quarantine (which
+// wrote a NEW map plus an event per entry and so needed the bounded
+// sweep), this migration rewrites in place -- the #218 full-map-rewrite
+// precedent ("runtime-upgrade migrations iterating full maps is the
+// established pattern -- the weight below reflects the real count"). The
+// `Escrows` map is bounded in practice by the funded-lease count of a
+// dev-chain prototype; if a chain ever grows it past a comfortable
+// upgrade block, the capped-resume variant (#271's shape, with the
+// version stamp waiting on completion) is the named follow-up.
+
+/// The version-1 (post-#248, pre-Amendment-2) shape of
+/// `pallet_escrow::EscrowRecord`, defined here SOLELY so the backfill
+/// below can decode existing on-chain values. SCALE structs are field
+/// concatenations, so a version-1 record is the version-2 record's bytes
+/// minus the one appended field's encoding; every other field is
+/// byte-identical to the live layout, and the pallet's own public types
+/// (`LeaseId`, `BalanceOf`, `PriceSchedule`, `EscrowState`) are reused so
+/// this shim cannot drift from the live record in any field the
+/// migration does NOT mean to differ in (the `LegacyEscrowRecord`
+/// pattern above, one field narrower).
+#[derive(Decode, Encode)]
+struct EscrowRecordV1 {
+    payer: <crate::Runtime as frame_system::Config>::AccountId,
+    provider: <crate::Runtime as frame_system::Config>::AccountId,
+    lease_id: pallet_escrow::LeaseId,
+    max_charge: pallet_escrow::BalanceOf<crate::Runtime>,
+    price: pallet_escrow::PriceSchedule,
+    metering_schema_version: u16,
+    last_evidence_sequence: u64,
+    state: pallet_escrow::EscrowState,
+    funded_at: frame_system::pallet_prelude::BlockNumberFor<crate::Runtime>,
+    settled_at: Option<frame_system::pallet_prelude::BlockNumberFor<crate::Runtime>>,
+    disputed_once: bool,
+    cumulative_charged: pallet_escrow::BalanceOf<crate::Runtime>,
+    last_period_end: u64,
+    last_streamed_at: Option<frame_system::pallet_prelude::BlockNumberFor<crate::Runtime>>,
+}
+
+/// The backfill's actual work (ADR-047 Amendment 2 §2). Unchecked by
+/// design: the registered migration below wraps this in a
+/// `VersionedMigration<1, 2>` so the pallet's on-chain storage version --
+/// not this type -- decides whether it runs (the #218 precedent).
+pub struct EscrowPeriodBlockBackfill;
+
+impl UncheckedOnRuntimeUpgrade for EscrowPeriodBlockBackfill {
+    fn on_runtime_upgrade() -> Weight {
+        let db_weight = <crate::Runtime as frame_system::Config>::DbWeight::get();
+        // The storage module name as registered in construct_runtime
+        // ("Escrow") -- read through PalletInfoAccess rather than
+        // hardcoded so the migration can never drift from the runtime's
+        // own registration.
+        let module = <pallet_escrow::Pallet<crate::Runtime> as PalletInfoAccess>::name();
+
+        // Phase 1: ONE pass over the RAW values (the #271 sweep's
+        // iteration shape), counting every entry the backend reads and
+        // strict-decoding the version-1 shape. Collect-then-write: the
+        // rewrite below writes into the very prefix this iterator walks.
+        // Blake2_128Concat raw key = 16-byte hash ++ raw LeaseId;
+        // PrefixIterator skips an undecodable key (corrupt state -- never
+        // panics, #271's whole point).
+        let prefix = frame_support::storage::storage_prefix(module.as_bytes(), b"Escrows").to_vec();
+        let iter = frame_support::storage::PrefixIterator::<(pallet_escrow::LeaseId, Vec<u8>)>::new(
+            prefix.clone(),
+            prefix,
+            |key, value| {
+                let id = pallet_escrow::LeaseId::decode(&mut &key[16..])?;
+                Ok((id, value.to_vec()))
+            },
+        );
+        let mut scanned = 0u64;
+        let mut batch: Vec<(pallet_escrow::LeaseId, EscrowRecordV1)> = Vec::new();
+        for (lease_id, raw) in iter {
+            scanned = scanned.saturating_add(1);
+            // `decode_all` IS the strictness guarantee: trailing bytes
+            // (a version-2 record, or garbage that happens to start with
+            // fourteen decodable fields) fail the decode and the entry is
+            // left untouched.
+            let Ok(record) = EscrowRecordV1::decode_all(&mut &raw[..]) else {
+                continue;
+            };
+            batch.push((lease_id, record));
+        }
+
+        // Phase 2: rewrite every version-1 entry with the new field per
+        // Amendment 2 §2's initialization rule (see the section header).
+        let mut migrated = 0u64;
+        for (lease_id, v1) in batch {
+            let anchor = if v1.settled_at.is_some() && !v1.disputed_once {
+                v1.settled_at
+            } else {
+                None
+            };
+            pallet_escrow::Escrows::<crate::Runtime>::insert(
+                lease_id,
+                pallet_escrow::EscrowRecord::<crate::Runtime> {
+                    payer: v1.payer,
+                    provider: v1.provider,
+                    lease_id: v1.lease_id,
+                    max_charge: v1.max_charge,
+                    price: v1.price,
+                    metering_schema_version: v1.metering_schema_version,
+                    last_evidence_sequence: v1.last_evidence_sequence,
+                    state: v1.state,
+                    funded_at: v1.funded_at,
+                    settled_at: v1.settled_at,
+                    disputed_once: v1.disputed_once,
+                    cumulative_charged: v1.cumulative_charged,
+                    last_period_end: v1.last_period_end,
+                    last_period_end_block: anchor,
+                    last_streamed_at: v1.last_streamed_at,
+                },
+            );
+            migrated = migrated.saturating_add(1);
+        }
+
+        // Honest accounting (the #271 owner-review standard): `scanned`
+        // counts EVERY Escrows value the backend read this run, including
+        // the skipped non-V1 entries; one write per rewritten entry, plus
+        // one read/write for the upgrade bookkeeping around us.
+        db_weight.reads_writes(scanned.saturating_add(1), migrated.saturating_add(1))
+    }
+}
+
+/// The registered migration: pallet-escrow storage version 1 (the
+/// post-#248 layout every chain that ran #271's sweep stamps) -> 2 (the
+/// Amendment-2 layout: `EscrowRecord` gains `last_period_end_block`).
+/// The version gate makes the backfill run EXACTLY once per chain: a
+/// later runtime upgrade reads on-chain = 2, no-ops, and can never
+/// touch state written in between. A chain still at 0 (never ran #271's
+/// sweep) does NOT run this: `MigrateEscrowStorageVersion` precedes it
+/// in `SingleBlockMigrations` and stamps 1 first (completing the
+/// quarantine), and an over-cap quarantine run leaves the version at 0,
+/// which this gate correctly reads as "not yet" -- the next upgrade
+/// resumes both in order.
+pub type MigrateEscrowPeriodBlock = frame_support::migrations::VersionedMigration<
+    1,
+    2,
+    EscrowPeriodBlockBackfill,
+    pallet_escrow::Pallet<crate::Runtime>,
+    <crate::Runtime as frame_system::Config>::DbWeight,
+>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1071,6 +1257,7 @@ mod tests {
                 disputed_once: false,
                 cumulative_charged: pallet_escrow::BalanceOf::<crate::Runtime>::from(250u64),
                 last_period_end,
+                last_period_end_block: None,
                 last_streamed_at,
             },
         );
@@ -1689,6 +1876,316 @@ mod tests {
             assert_eq!(count_availability_prefix(b"Challenges"), 0);
             assert_eq!(count_availability_prefix(b"PendingChallenges"), 0);
             assert_eq!(count_availability_prefix(b"NextChallengeId"), 0);
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // pallet-escrow: the version-1 -> version-2 period-block backfill
+    // (ADR-047 Amendment 2 §2, issue #231 slice 3)
+    // -----------------------------------------------------------------------
+
+    /// Plants a version-1 (post-#248, pre-Amendment-2) `Escrows` entry by
+    /// writing the V1 shim's encoding through the raw storage helpers --
+    /// exactly the shape a spec-7..17 chain's `Escrows` map holds after
+    /// #271's sweep stamped version 1.
+    fn plant_v1_escrow(
+        lease_id: u64,
+        state: pallet_escrow::EscrowState,
+        settled_at: Option<u32>,
+        disputed_once: bool,
+        last_period_end: u64,
+        last_streamed_at: Option<u32>,
+    ) {
+        use frame_support::storage::migration::put_storage_value;
+        use frame_support::StorageHasher;
+        let module = <pallet_escrow::Pallet<crate::Runtime> as PalletInfoAccess>::name();
+        let key_scale = codec::Encode::encode(&lease_id);
+        let key_material = frame_support::Blake2_128Concat::hash(&key_scale);
+        let v1 = EscrowRecordV1 {
+            payer: account(1),
+            provider: account(2),
+            lease_id,
+            max_charge: pallet_escrow::BalanceOf::<crate::Runtime>::from(1_000u64),
+            price: pallet_escrow::PriceSchedule {
+                cpu_core_second: 1,
+                ram_mb_second: 2,
+                storage_gb_second: 3,
+                network_mb: 4,
+            },
+            metering_schema_version: 1,
+            last_evidence_sequence: 7,
+            state,
+            funded_at: 100,
+            settled_at,
+            disputed_once,
+            cumulative_charged: pallet_escrow::BalanceOf::<crate::Runtime>::from(250u64),
+            last_period_end,
+            last_streamed_at,
+        };
+        put_storage_value(module.as_bytes(), b"Escrows", &key_material, v1);
+    }
+
+    /// The full raw storage key of one `Escrows` entry, for reading the
+    /// stored bytes back directly (the "left untouched" assertions).
+    fn escrows_raw_key(lease_id: u64) -> Vec<u8> {
+        use frame_support::StorageHasher;
+        let module = <pallet_escrow::Pallet<crate::Runtime> as PalletInfoAccess>::name();
+        let mut key =
+            frame_support::storage::storage_prefix(module.as_bytes(), b"Escrows").to_vec();
+        let key_scale = codec::Encode::encode(&lease_id);
+        key.extend_from_slice(&frame_support::Blake2_128Concat::hash(&key_scale));
+        key
+    }
+
+    #[test]
+    fn period_block_backfill_initializes_settled_never_disputed_from_settled_at() {
+        // Amendment 2 §2's rule, first arm: settled AND never disputed ->
+        // the anchor is `settled_at` (EXACT for these entries: every
+        // path that writes a terminal state also writes `settled_at` at
+        // the last charged period's acceptance block).
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            plant_v1_escrow(
+                ESCROW_LEASE_A,
+                pallet_escrow::EscrowState::Completed,
+                Some(50),
+                false,
+                1_700_003_600,
+                Some(40),
+            );
+            let weight = EscrowPeriodBlockBackfill::on_runtime_upgrade();
+            assert!(
+                weight.ref_time() > 0,
+                "migration must report a real, nonzero weight"
+            );
+            let record = pallet_escrow::Escrows::<crate::Runtime>::get(ESCROW_LEASE_A)
+                .expect("the migrated record must be readable through the new typed API");
+            assert_eq!(record.last_period_end_block, Some(50));
+            // Every other field survived the rewrite byte-for-byte.
+            assert_eq!(record.state, pallet_escrow::EscrowState::Completed);
+            assert_eq!(record.settled_at, Some(50));
+            assert!(!record.disputed_once);
+            assert_eq!(record.last_period_end, 1_700_003_600);
+            assert_eq!(record.last_streamed_at, Some(40));
+            assert_eq!(record.cumulative_charged, 250u64);
+            assert_eq!(record.payer, account(1));
+            assert_eq!(record.provider, account(2));
+        });
+    }
+
+    #[test]
+    fn period_block_backfill_leaves_disputed_and_unsettled_unset() {
+        // Amendment 2 §2's rule, second arm: settled but disputed_once,
+        // or never settled -> `None`. An escrow without the field is not
+        // eligible for streaming settlement until its next charge writes
+        // it (a terminal escrow can never be charged again -- the
+        // amendment's own named consequence).
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            // Settled (by a resolution) but disputed once.
+            plant_v1_escrow(
+                ESCROW_LEASE_A,
+                pallet_escrow::EscrowState::Completed,
+                Some(80),
+                true,
+                1_700_003_600,
+                Some(70),
+            );
+            // Never settled (Funded mid-stream).
+            plant_v1_escrow(
+                ESCROW_LEASE_B,
+                pallet_escrow::EscrowState::Funded,
+                None,
+                false,
+                1_700_000_000,
+                Some(10),
+            );
+            EscrowPeriodBlockBackfill::on_runtime_upgrade();
+            let disputed = pallet_escrow::Escrows::<crate::Runtime>::get(ESCROW_LEASE_A).unwrap();
+            assert_eq!(
+                disputed.last_period_end_block, None,
+                "a disputed escrow must be left unset, NOT initialised from settled_at"
+            );
+            assert_eq!(disputed.settled_at, Some(80));
+            let unsettled = pallet_escrow::Escrows::<crate::Runtime>::get(ESCROW_LEASE_B).unwrap();
+            assert_eq!(unsettled.last_period_end_block, None);
+            assert_eq!(unsettled.settled_at, None);
+        });
+    }
+
+    #[test]
+    fn period_block_backfill_skips_garbage_and_new_shape_without_panicking() {
+        // The #218/#271 garbage-value discipline: entries that do NOT
+        // strict-decode as version 1 are counted and LEFT untouched --
+        // no panic, no rewrite, no delete. After the upgrade the live
+        // version-2 decode fails on them (fail-closed `EscrowNotFound`),
+        // the same inert residue #271's over-cap run leaves. A version-2
+        // entry (written through the typed API, as post-upgrade code
+        // would) keeps its OWN anchor -- the migration never overwrites
+        // one. Neighbouring state (a LegacyQuarantine entry) survives.
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            // Garbage: bytes that are not any layout's encoding.
+            let garbage_key = escrows_raw_key(99);
+            let garbage = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11, 0x22, 0x33];
+            polkadot_sdk::sp_io::storage::set(&garbage_key, &garbage);
+            // A version-1 entry with TRAILING bytes: the strict decode
+            // must reject it (decode_all), so it stays as it is.
+            let trailing_key = escrows_raw_key(98);
+            let mut trailing = codec::Encode::encode(&EscrowRecordV1 {
+                payer: account(1),
+                provider: account(2),
+                lease_id: 98,
+                max_charge: pallet_escrow::BalanceOf::<crate::Runtime>::from(1_000u64),
+                price: pallet_escrow::PriceSchedule {
+                    cpu_core_second: 1,
+                    ram_mb_second: 2,
+                    storage_gb_second: 3,
+                    network_mb: 4,
+                },
+                metering_schema_version: 1,
+                last_evidence_sequence: 0,
+                state: pallet_escrow::EscrowState::Funded,
+                funded_at: 100,
+                settled_at: Some(10),
+                disputed_once: false,
+                cumulative_charged: pallet_escrow::BalanceOf::<crate::Runtime>::from(0u64),
+                last_period_end: 0,
+                last_streamed_at: None,
+            });
+            trailing.push(0xFF);
+            polkadot_sdk::sp_io::storage::set(&trailing_key, &trailing);
+            // A version-2 entry with an anchor already set.
+            pallet_escrow::Escrows::<crate::Runtime>::insert(
+                97,
+                pallet_escrow::EscrowRecord::<crate::Runtime> {
+                    payer: account(1),
+                    provider: account(2),
+                    lease_id: 97,
+                    max_charge: pallet_escrow::BalanceOf::<crate::Runtime>::from(1_000u64),
+                    price: pallet_escrow::PriceSchedule {
+                        cpu_core_second: 1,
+                        ram_mb_second: 2,
+                        storage_gb_second: 3,
+                        network_mb: 4,
+                    },
+                    metering_schema_version: 1,
+                    last_evidence_sequence: 0,
+                    state: pallet_escrow::EscrowState::Completed,
+                    funded_at: 100,
+                    settled_at: Some(20),
+                    disputed_once: false,
+                    cumulative_charged: pallet_escrow::BalanceOf::<crate::Runtime>::from(100u64),
+                    last_period_end: 5,
+                    last_period_end_block: Some(20),
+                    last_streamed_at: Some(15),
+                },
+            );
+            // A neighbouring quarantined entry (a different map).
+            pallet_escrow::LegacyQuarantine::<crate::Runtime>::insert(
+                96,
+                pallet_escrow::QuarantinedEscrow::<crate::Runtime> {
+                    raw: BoundedVec::try_from(vec![1u8; 8]).unwrap(),
+                    payer: account(1),
+                    provider: account(2),
+                    max_charge: 1_000u64,
+                    cumulative_charged: 0u64,
+                    state: pallet_escrow::EscrowState::Funded,
+                    settled_at: None,
+                    quarantined_at: 5,
+                },
+            );
+
+            let _weight = EscrowPeriodBlockBackfill::on_runtime_upgrade();
+
+            // The garbage and the trailing-byte entry are untouched,
+            // byte for byte, and unreadable through the live layout.
+            assert_eq!(
+                polkadot_sdk::sp_io::storage::get(&garbage_key).as_deref(),
+                Some(&garbage[..]),
+                "garbage must be left exactly as planted"
+            );
+            assert_eq!(
+                polkadot_sdk::sp_io::storage::get(&trailing_key).as_deref(),
+                Some(&trailing[..]),
+                "a V1-shaped entry with trailing bytes must be left untouched"
+            );
+            assert!(pallet_escrow::Escrows::<crate::Runtime>::get(99).is_none());
+            assert!(pallet_escrow::Escrows::<crate::Runtime>::get(98).is_none());
+            // The version-2 entry kept its OWN anchor.
+            let v2 = pallet_escrow::Escrows::<crate::Runtime>::get(97).unwrap();
+            assert_eq!(v2.last_period_end_block, Some(20));
+            // The neighbouring map survived.
+            assert!(pallet_escrow::LegacyQuarantine::<crate::Runtime>::get(96).is_some());
+        });
+    }
+
+    #[test]
+    fn versioned_period_block_migration_runs_once_then_noops() {
+        // The registered (version-gated) migration: on storage version 1
+        // (what #271's sweep stamps) it backfills and stamps 2; a second
+        // run reads 2 and no-ops -- state written in between survives,
+        // the #218 gate semantics.
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            // Model the on-chain state of a chain that ran #271's sweep:
+            // version 1, with one V1-shaped entry.
+            frame_support::traits::StorageVersion::new(1)
+                .put::<pallet_escrow::Pallet<crate::Runtime>>();
+            plant_v1_escrow(
+                ESCROW_LEASE_A,
+                pallet_escrow::EscrowState::Completed,
+                Some(50),
+                false,
+                1_700_003_600,
+                None,
+            );
+            assert_eq!(
+                escrow_on_chain_storage_version(),
+                frame_support::traits::StorageVersion::new(1)
+            );
+
+            MigrateEscrowPeriodBlock::on_runtime_upgrade();
+
+            let record = pallet_escrow::Escrows::<crate::Runtime>::get(ESCROW_LEASE_A).unwrap();
+            assert_eq!(record.last_period_end_block, Some(50));
+            assert_eq!(
+                escrow_on_chain_storage_version(),
+                frame_support::traits::StorageVersion::new(2),
+                "the migration must stamp version 2"
+            );
+
+            // A second upgrade cycle: the gate sees 2 and skips the
+            // backfill. Write an anchor in between (as post-upgrade code
+            // would), then re-run: it must survive.
+            pallet_escrow::Escrows::<crate::Runtime>::try_mutate(
+                ESCROW_LEASE_A,
+                |maybe| -> Result<(), ()> {
+                    if let Some(record) = maybe.as_mut() {
+                        record.last_period_end_block = Some(77);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            MigrateEscrowPeriodBlock::on_runtime_upgrade();
+            let kept = pallet_escrow::Escrows::<crate::Runtime>::get(ESCROW_LEASE_A).unwrap();
+            assert_eq!(
+                kept.last_period_end_block,
+                Some(77),
+                "the version gate must prevent a post-migration overwrite"
+            );
+        });
+    }
+
+    #[test]
+    fn period_block_backfill_over_empty_storage_is_a_noop() {
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            let _weight = EscrowPeriodBlockBackfill::on_runtime_upgrade();
+            assert!(pallet_escrow::Escrows::<crate::Runtime>::iter()
+                .next()
+                .is_none());
         });
     }
 }

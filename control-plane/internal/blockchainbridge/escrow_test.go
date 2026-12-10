@@ -112,6 +112,8 @@ func encodeTestEscrowRecord(t *testing.T, mutate func(*[]byte)) []byte {
 	record = append(record, 0x00) // disputed_once false
 	u64(500)                      // cumulative_charged
 	u64(456)                      // last_period_end (Unix seconds since #234)
+	record = append(record, 0x01) // last_period_end_block Some (ADR-047 Am.2 §2)
+	u32(455)
 	record = append(record, 0x01) // last_streamed_at Some
 	u32(789)
 	if mutate != nil {
@@ -144,6 +146,12 @@ func TestDecodeEscrowRecord(t *testing.T) {
 	}
 	if escrow.CumulativeCharged != 500 || escrow.LastPeriodEnd != 456 {
 		t.Fatalf("cumulative/last_period_end = %d/%d", escrow.CumulativeCharged, escrow.LastPeriodEnd)
+	}
+	// ADR-047 Amendment 2 §2 (issue #231 slice 3): the block-number
+	// counterpart, read between last_period_end and last_streamed_at --
+	// exactly where the Rust struct declares it.
+	if escrow.LastPeriodEndBlock == nil || *escrow.LastPeriodEndBlock != 455 {
+		t.Fatalf("last_period_end_block = %v", escrow.LastPeriodEndBlock)
 	}
 	if escrow.LastStreamedAt == nil || *escrow.LastStreamedAt != 789 {
 		t.Fatalf("last_streamed_at = %v", escrow.LastStreamedAt)

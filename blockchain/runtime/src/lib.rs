@@ -316,7 +316,30 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // fake chain, agent-chain's verifier.rs, tenantclient's client.go)
     // move in lockstep, and transaction_version moves 8 -> 9 with them
     // -- the call-space change: see its own note below.
-    spec_version: 17,
+    //
+    // Issue #231 slice 3/6 (ADR-047 §4 + Amendment 1 + Amendment 2 --
+    // settle_provider_reward): bumped 17 -> 18. pallet-rewards gains the
+    // permissionless `settle_provider_reward` (call_index 2): every reward
+    // input is read from finalized state (the lease, the deploy
+    // confirmation, the terminal block, the scheduling record, the escrow,
+    // the reputation dimensions) instead of asserted by the root caller,
+    // and the points always go to the lease's provider, never to the
+    // caller (Amendment 2 §1). pallet-escrow's `EscrowRecord` gains the
+    // block-number field `last_period_end_block` (Amendment 2 §2:
+    // settle_provider_reward's streaming clip anchor; `last_period_end`
+    // keeps its Unix-seconds unit and its overlap-check role, unchanged),
+    // written by `complete_and_payout` and `stream_settle` -- a layout
+    // change, shipped with the versioned `MigrateEscrowPeriodBlock`
+    // (VersionedMigration<1, 2>) behind pallet-escrow's declared storage
+    // version bump 1 -> 2: the #218/#271 discipline (bump the version AND
+    // register the migration together). #255's rule bumps spec_version on
+    // EVERY runtime code change; here CALLS, STORAGE, EVENTS, ERRORS,
+    // CONFIG, WEIGHTS and the migration all change. The five aligned
+    // version locations (this literal, registrar.go, the networkvalidator
+    // fake chain, agent-chain's verifier.rs, tenantclient's client.go)
+    // move in lockstep, and transaction_version moves 9 -> 10 with them
+    // -- the new call's encoding: see its own note below.
+    spec_version: 18,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -447,7 +470,27 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // unchanged. The agent-chain build constants (EXPECTED_SPEC_VERSION /
     // EXPECTED_TRANSACTION_VERSION, issue #276's drift guard) are synced
     // to 17/9 in this same PR.
-    transaction_version: 9,
+    //
+    // Issue #231 slice 3/6 (ADR-047 §4 + Amendment 2): bumped 9 -> 10.
+    // Amendment 2's dependency note left this one conditional --
+    // "transaction_version stays as is, unless the slice also changes a
+    // call" -- and the ruling is: THIS SLICE ADDS A CALL. Verified at
+    // branch time (359f4a0): `settle_provider_reward` existed nowhere in
+    // the runtime (only §4's prose named it); slice 3 adds it as
+    // pallet-rewards' call_index 2. A new call encoding joins the chain's
+    // call space -- the same #255-rule reasoning that moved 3 -> 4 for
+    // confirm_deployed_by_provider's ADDITION and 6 -> 7 for
+    // release_quarantined_escrow's -- and the registrar's exact-match gate
+    // exists precisely to refuse a runtime whose call vocabulary the bridge
+    // does not speak, so the constant and registrar.go's
+    // supportedTransactionVersion move in lockstep (the drift tests catch
+    // a one-sided bump). No EXISTING call is re-encoded: the escrow layout
+    // change is storage, not call encoding, and the surviving rewards
+    // calls keep indices 0/1. The extrinsic ENVELOPE (runtimeExtrinsicVersion
+    // = 4: the TxExtension layout's version) is unchanged. The agent-chain
+    // build constants (EXPECTED_SPEC_VERSION / EXPECTED_TRANSACTION_VERSION,
+    // issue #276's drift guard) are synced to 18/10 in this same PR.
+    transaction_version: 10,
     system_version: 1,
 };
 
@@ -862,11 +905,20 @@ impl frame_system::Config for Runtime {
     // (Challenges/PendingChallenges/NextChallengeId) by RAW KEY -- no
     // value decode, no operator gate (nothing to quarantine: the calls
     // that owned the state are gone, and the bound is structural --
-    // <= 33 keys per ever-challenged provider).
+    // <= 33 keys per ever-challenged provider). Issue #231 slice 3/6
+    // (ADR-047 Amendment 2 §2) added the fourth: a VersionedMigration<1,2>
+    // that backfills `EscrowRecord`'s new `last_period_end_block` field on
+    // every existing entry -- from `settled_at` where the escrow is
+    // settled and never disputed, `None` otherwise -- behind pallet-
+    // escrow's declared storage version 1 -> 2. It MUST stay after
+    // `MigrateEscrowStorageVersion` in this tuple: a chain still at
+    // version 0 (quarantine incomplete) is correctly read as "not yet"
+    // by the 1 -> 2 gate, and the next upgrade runs both in order.
     type SingleBlockMigrations = (
         migrations::MigrateResourceOfferAttributes,
         migrations::MigrateEscrowStorageVersion,
         migrations::MigrateValidatorChallenges,
+        migrations::MigrateEscrowPeriodBlock,
     );
 }
 
@@ -1744,11 +1796,145 @@ impl pallet_reputation::Config for Runtime {
     type WeightInfo = ();
 }
 
+/// ADR-047 §4's read-only seams for `settle_provider_reward` (issue #231
+/// slice 3): the four fact-owning pallets, bridged the same narrow-trait
+/// way every other cross-pallet seam here is (pallet-lease holds no
+/// compile dependency on pallet-scheduling; pallet-escrow redeclares
+/// `LeaseExists`; ...). pallet-rewards stays the only writer of
+/// `RewardBalances`; these bridges only ever READ, and the runtime owns
+/// the wiring so the dependency graph stays acyclic.
+///
+/// §4's lease facts: the reward goes to the lease's provider; the
+/// consumer is the escrow-payer identity Amendment 1 checks; `terminal`
+/// maps pallet-lease's transition table's terminal arms (Completed /
+/// Expired -- a `Disputed` lease is NOT terminal, its only exit is
+/// root-gated).
+pub struct RewardsLeaseBridge;
+impl pallet_openinfra_rewards::LeaseInspector<interface::AccountId> for RewardsLeaseBridge {
+    fn lease(lease_id: u64) -> Option<pallet_openinfra_rewards::LeaseView<interface::AccountId>> {
+        pallet_openinfra_lease::Leases::<Runtime>::get(lease_id).map(|lease| {
+            pallet_openinfra_rewards::LeaseView {
+                provider: lease.provider,
+                consumer: lease.consumer,
+                terminal: matches!(
+                    lease.state,
+                    pallet_openinfra_lease::LeaseState::Completed
+                        | pallet_openinfra_lease::LeaseState::Expired
+                ),
+            }
+        })
+    }
+}
+
+/// §4's duration + resource-units inputs: the scheduling record's
+/// committed amounts (absent = the custodial path's shape, which §4's
+/// scope refuses), the deploy-confirmation block (the map's 0 default is
+/// the unconfirmed signal -- turned into `None` here so the pallet never
+/// has to know it), and the terminal block (recorded by issue #252's
+/// hook on every terminal transition).
+pub struct RewardsSchedulingBridge;
+impl pallet_openinfra_rewards::SchedulingInspector<BlockNumberFor<Runtime>>
+    for RewardsSchedulingBridge
+{
+    fn scheduled_resources(lease_id: u64) -> Option<(u32, u64, u64)> {
+        pallet_scheduling::ScheduledLeases::<Runtime>::get(lease_id)
+            .map(|record| (record.cpu, record.ram, record.storage))
+    }
+    fn deploy_confirmation(lease_id: u64) -> Option<BlockNumberFor<Runtime>> {
+        let at = pallet_scheduling::DeployConfirmations::<Runtime>::get(lease_id);
+        if at.is_zero() {
+            None
+        } else {
+            Some(at)
+        }
+    }
+    fn terminal_block(lease_id: u64) -> Option<BlockNumberFor<Runtime>> {
+        pallet_scheduling::TerminalLeaseBlocks::<Runtime>::get(lease_id)
+    }
+}
+
+/// Amendment 1's payment-condition facts. `streamed` is
+/// `last_streamed_at.is_some()` (Amendment 2 §4's streaming-vs-one-shot
+/// signal -- `complete_and_payout` never sets it), `charged_nonzero` is
+/// `cumulative_charged != 0`, and `last_period_end_block` is Amendment 2
+/// §2's clip anchor. The state enum is mapped variant for variant onto
+/// the pallet's own mirror (the runtime owns the mapping, so neither
+/// pallet depends on the other's types).
+pub struct RewardsEscrowBridge;
+impl pallet_openinfra_rewards::EscrowInspector<interface::AccountId, BlockNumberFor<Runtime>>
+    for RewardsEscrowBridge
+{
+    fn escrow(
+        lease_id: u64,
+    ) -> Option<pallet_openinfra_rewards::EscrowView<interface::AccountId, BlockNumberFor<Runtime>>>
+    {
+        pallet_escrow::Escrows::<Runtime>::get(lease_id).map(|escrow| {
+            let state = match escrow.state {
+                pallet_escrow::EscrowState::Funded => {
+                    pallet_openinfra_rewards::EscrowStateView::Funded
+                }
+                pallet_escrow::EscrowState::Completed => {
+                    pallet_openinfra_rewards::EscrowStateView::Completed
+                }
+                pallet_escrow::EscrowState::Refunded => {
+                    pallet_openinfra_rewards::EscrowStateView::Refunded
+                }
+                pallet_escrow::EscrowState::Disputed => {
+                    pallet_openinfra_rewards::EscrowStateView::Disputed
+                }
+                pallet_escrow::EscrowState::Degraded => {
+                    pallet_openinfra_rewards::EscrowStateView::Degraded
+                }
+            };
+            pallet_openinfra_rewards::EscrowView {
+                payer: escrow.payer,
+                provider: escrow.provider,
+                state,
+                settled_at: escrow.settled_at,
+                charged_nonzero: !escrow.cumulative_charged.is_zero(),
+                streamed: escrow.last_streamed_at.is_some(),
+                last_period_end_block: escrow.last_period_end_block,
+            }
+        })
+    }
+}
+
+/// §4's reputation + availability inputs: the stored scalar score (the
+/// legacy `ReputationScores` map -- `None` when the provider has no
+/// stored score, which the settlement reads as no multiplier) and the
+/// availability dimension from validator rounds, in basis points
+/// (pallet-reputation's own public reader, which inverts the
+/// round-aggregation scaling and defaults a never-scored provider to the
+/// runtime's `DefaultReputation` vector).
+pub struct RewardsReputationBridge;
+impl pallet_openinfra_rewards::ReputationInspector<interface::AccountId>
+    for RewardsReputationBridge
+{
+    fn stored_score(provider: &interface::AccountId) -> Option<u32> {
+        pallet_reputation::ReputationScores::<Runtime>::get(provider)
+    }
+    fn availability_bps(provider: &interface::AccountId) -> u16 {
+        pallet_reputation::Pallet::<Runtime>::dimension_score_bps(
+            provider,
+            pallet_reputation::pallet::VectorDimension::Availability,
+        )
+    }
+}
+
 impl pallet_openinfra_rewards::Config for Runtime {
     type RewardOrigin = frame_system::EnsureRoot<Self::AccountId>;
     type MaxResourceUnits = MaxRewardResourceUnits;
     type MaxDuration = MaxRewardDuration;
     type MaxReputation = MaxReputation;
+    // ADR-047 Amendment 1: the SAME constant pallet-escrow's
+    // `dispute_escrow` measures against (ADR-029 §4.4), so a settlement
+    // can never wait on a different window than the dispute it waits out.
+    type DisputeWindow = EscrowDisputeWindow;
+    // ADR-047 §4's read-only seams (the bridges above).
+    type LeaseInspector = RewardsLeaseBridge;
+    type SchedulingInspector = RewardsSchedulingBridge;
+    type EscrowInspector = RewardsEscrowBridge;
+    type ReputationInspector = RewardsReputationBridge;
     type WeightInfo = ();
 }
 
@@ -2904,6 +3090,365 @@ mod tests {
                 pallet_scheduling::TerminalLeaseBlocks::<Runtime>::get(recordless),
                 Some(160),
                 "the terminal block is a property of the lease, recorded regardless"
+            );
+        });
+    }
+
+    // --- ADR-047 §4 (issue #231 slice 3): settle_provider_reward -------
+
+    /// The accounts + lease of a fully eligible `settle_provider_reward`
+    /// scenario on the REAL ledger (see [`settle_eligible_lease`]).
+    struct SettleFixture {
+        lease_id: u64,
+        provider: interface::AccountId,
+        third_party: interface::AccountId,
+    }
+
+    /// Builds the fully eligible one-shot scenario end to end on the real
+    /// pallets -- the wiring test ADR-047 §4's inputs need: a registered,
+    /// bonded, Active provider with its REAL Ed25519 key (the escrow
+    /// verifies evidence signatures against it), an announced offer, §8's
+    /// flag flipped, a treasury configured (ADR-030's fee split fails
+    /// closed without one), and then the whole lifecycle: tenant-signed
+    /// `schedule_workload` -> Created -> Active -> the provider's own
+    /// `confirm_deployed_by_provider` (ADR-044 §2/§3) -> the tenant funds
+    /// the escrow (ADR-029/045) -> `complete_and_payout` at block 10 with
+    /// provider-signed evidence (charge 20 at the 2/cpu rate) -> the
+    /// tenant's own `request_completion` at block 20 (ADR-045 §5, firing
+    /// #252's hook: the terminal block is recorded). Returns the ext and
+    /// the fixture; the caller advances the block past the dispute window
+    /// (settled at 10 + `EscrowDisputeWindow` 300) and settles.
+    fn settle_eligible_lease() -> (sp_io::TestExternalities, SettleFixture) {
+        use frame_support::{assert_ok, BoundedVec};
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        use sp_core::crypto::Pair as _;
+
+        let provider = interface::AccountId::from([3_u8; 32]);
+        let tenant = interface::AccountId::from([1_u8; 32]);
+        let third_party = interface::AccountId::from([4_u8; 32]);
+        let treasury = interface::AccountId::from([5_u8; 32]);
+        let provider_pair = sp_core::ed25519::Pair::from_seed(&[0x47_u8; 32]);
+        let provider_key: [u8; 32] = provider_pair.public().into();
+
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![
+                (provider.clone(), 1_000_000),
+                (tenant.clone(), 1_000_000),
+                (third_party.clone(), 1_000_000),
+                (treasury.clone(), 1_000),
+            ],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        let fixture = ext.execute_with(|| {
+            System::set_block_number(1);
+            assert_ok!(
+                pallet_provider_registry::Pallet::<Runtime>::register_provider(
+                    RuntimeOrigin::signed(provider.clone()),
+                    provider_key
+                )
+            );
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::bond_stake(
+                RuntimeOrigin::signed(provider.clone()),
+                1_000
+            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Verified
+            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Active
+            ));
+            assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
+                RuntimeOrigin::signed(provider.clone()),
+                4_000, // cpu millicores
+                4_096, // ram mb
+                512,   // storage gb
+                BoundedVec::try_from(vec![1_u8]).unwrap()
+            ));
+            // ADR-030: the fee split fails closed without a treasury --
+            // configure it the way governance would.
+            assert_ok!(pallet_escrow::Pallet::<Runtime>::set_treasury_account(
+                RuntimeOrigin::root(),
+                treasury.clone()
+            ));
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
+                    RuntimeOrigin::root(),
+                    true
+                )
+            );
+            // The tenant signs schedule_workload itself (ADR-045 §1: the
+            // signer IS the identity) -- the lease's consumer is the
+            // tenant, and the scheduling record carries the committed
+            // amounts §4's resource-units input reads.
+            assert_ok!(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                RuntimeOrigin::signed(tenant.clone()),
+                [0x47_u8; 32],
+                pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                pallet_scheduling::BoundedRequirements {
+                    cpu_millicores: 1_000,
+                    ram_mb: 100,
+                    storage_gb: 10,
+                },
+                pallet_scheduling::BoundedConstraints {
+                    required_zone: BoundedVec::default(),
+                    min_reputation_bps: 0,
+                    requires_vm: false,
+                },
+                100,
+                pallet_scheduling::SPEC_VERSION_V1,
+                pallet_scheduling::BoundedDelivery::default(),
+            ));
+            let lease_id = pallet_scheduling::ScheduledWorkloads::<Runtime>::get([0x47_u8; 32])
+                .expect("the decision is recorded")
+                .lease_id;
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
+                    RuntimeOrigin::root(),
+                    lease_id,
+                    pallet_openinfra_lease::LeaseState::Active
+                )
+            );
+            // The provider confirms its own deployment (the marker is
+            // written at block 1 -- §4's duration starts here).
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
+                    RuntimeOrigin::signed(provider.clone()),
+                    lease_id
+                )
+            );
+            // The tenant funds the escrow for the lease's provider.
+            assert_ok!(pallet_escrow::Pallet::<Runtime>::fund_escrow(
+                RuntimeOrigin::signed(tenant.clone()),
+                lease_id,
+                provider.clone(),
+                1_000,
+                pallet_escrow::PriceSchedule {
+                    cpu_core_second: 2,
+                    ram_mb_second: 1,
+                    storage_gb_second: 3,
+                    network_mb: 5,
+                },
+                1,
+            ));
+            // Block 10: the (only) period settles through
+            // complete_and_payout -- 10 cpu core-seconds at 2 = 20.
+            System::set_block_number(10);
+            let mut evidence = pallet_escrow::MeteringSummary {
+                workload_id: BoundedVec::try_from(b"settle-fixture".to_vec()).unwrap(),
+                lease_id,
+                sequence: 1,
+                period_start: 1_700_000_000,
+                period_end: 1_700_000_010,
+                metering_schema_version: 1,
+                cpu_core_seconds: 10,
+                ram_mb_seconds: 0,
+                storage_gb_seconds: 0,
+                network_egress_mb: 0,
+                network_ingress_mb: 0,
+                gpu_seconds: 0,
+                signature: [0u8; 64],
+            };
+            let payload = pallet_escrow::Pallet::<Runtime>::metering_signing_payload(&evidence);
+            evidence.signature = provider_pair.sign(&payload).0;
+            assert_ok!(pallet_escrow::Pallet::<Runtime>::complete_and_payout(
+                RuntimeOrigin::signed(third_party.clone()),
+                lease_id,
+                evidence
+            ));
+            // Block 20: the tenant stops its OWN workload (ADR-045 §5) --
+            // the terminal arm records the terminal block (#252's hook,
+            // §4's duration end point).
+            System::set_block_number(20);
+            assert_ok!(
+                pallet_openinfra_lease::Pallet::<Runtime>::request_completion(
+                    RuntimeOrigin::signed(tenant.clone()),
+                    lease_id
+                )
+            );
+            SettleFixture {
+                lease_id,
+                provider,
+                third_party,
+            }
+        });
+        (ext, fixture)
+    }
+
+    /// ADR-047 §4 + Amendment 2 test 8, end to end on the REAL ledger: a
+    /// NON-Agent third party settles the eligible lease, and the points
+    /// go to the lease's provider -- not to the caller. This is also the
+    /// wiring test for §4's four read-only bridges: every input (the
+    /// lease, the deploy confirmation, the terminal block, the scheduling
+    /// record, the escrow, the reputation dimensions) is read through
+    /// them from the real pallets' storage, and the escrow's new
+    /// `last_period_end_block` field is asserted written by the real
+    /// `complete_and_payout`.
+    ///
+    /// The expected points, from the fixture's inputs: resource units
+    /// 1_000 + 100 + 10 = 1_110; duration = terminal (20) - confirmed
+    /// (1) = 19 (one-shot: no clip); reputation = no stored score -> 0
+    /// (the neutral 1.0x); availability = the default vector's 500 ->
+    /// 5_000 bps -> 50 percent. 1_110 * 19 * 1_000 * 50 / 100_000 =
+    /// 10_545.
+    #[test]
+    fn settle_provider_reward_settles_a_real_lease_for_the_provider_not_the_caller() {
+        use frame_support::{assert_noop, assert_ok};
+        let (mut ext, fixture) = settle_eligible_lease();
+        ext.execute_with(|| {
+            // Past the dispute window: settled at 10 + 300.
+            System::set_block_number(311);
+
+            // The escrow's block field, written by the real ledger's
+            // complete_and_payout (Amendment 2 §2's writer).
+            let escrow = pallet_escrow::Escrows::<Runtime>::get(fixture.lease_id).unwrap();
+            assert_eq!(escrow.last_period_end_block, Some(10));
+
+            // A third party -- no role in the lease -- settles.
+            assert_ok!(
+                pallet_openinfra_rewards::Pallet::<Runtime>::settle_provider_reward(
+                    RuntimeOrigin::signed(fixture.third_party.clone()),
+                    fixture.lease_id
+                )
+            );
+            assert_eq!(
+                pallet_openinfra_rewards::RewardBalances::<Runtime>::get(&fixture.provider),
+                10_545
+            );
+            assert_eq!(
+                pallet_openinfra_rewards::RewardBalances::<Runtime>::get(&fixture.third_party),
+                0,
+                "the caller earns nothing from settling someone else's lease"
+            );
+            assert_eq!(
+                pallet_openinfra_rewards::ProcessedLeases::<Runtime>::get(fixture.lease_id),
+                Some(10_545)
+            );
+            let found = System::events().into_iter().any(|record| {
+                matches!(
+                    record.event,
+                    RuntimeEvent::Rewards(pallet_openinfra_rewards::Event::RewardSettled {
+                        lease_id,
+                        provider,
+                        points: 10_545,
+                    }) if lease_id == fixture.lease_id && provider == fixture.provider
+                )
+            });
+            assert!(
+                found,
+                "RewardSettled was not emitted with the expected fields"
+            );
+
+            // Once per lease: a second call -- from anyone -- is refused.
+            assert_noop!(
+                pallet_openinfra_rewards::Pallet::<Runtime>::settle_provider_reward(
+                    RuntimeOrigin::signed(fixture.provider.clone()),
+                    fixture.lease_id
+                ),
+                pallet_openinfra_rewards::Error::<Runtime>::LeaseAlreadyRewarded
+            );
+        });
+    }
+
+    /// Amendment 2 test 9: `settle_provider_reward` pays its fee --
+    /// `Pays::Yes`, with no refund on success. The call's dispatch returns
+    /// the post-dispatch info the executive derives from its return shape
+    /// (a plain `DispatchResult` == `Pays::Yes`; no `PostDispatchInfo`
+    /// duty refund exists on this path), and the fee machinery then
+    /// charges and BURNS it exactly as it does for every other non-duty
+    /// call (ADR-046 §1). The recipe mirrors the runtime's existing
+    /// fee-burn test.
+    #[test]
+    fn settle_provider_reward_pays_its_fee_and_the_fee_is_burned() {
+        use frame_support::dispatch::{DispatchInfo, Pays};
+        use polkadot_sdk::sp_runtime::traits::Dispatchable;
+
+        let (mut ext, fixture) = settle_eligible_lease();
+        ext.execute_with(|| {
+            System::set_block_number(311);
+            let call =
+                RuntimeCall::Rewards(pallet_openinfra_rewards::Call::settle_provider_reward {
+                    lease_id: fixture.lease_id,
+                });
+            let info = DispatchInfo::default();
+            let len = call.encode().len();
+            let tip = 5u64;
+
+            let fee_ext = pallet_transaction_payment::ChargeTransactionPayment::<Runtime>::from(tip);
+            let (_validity, val, origin) = fee_ext
+                .validate(
+                    RuntimeOrigin::signed(fixture.third_party.clone()),
+                    &call,
+                    &info,
+                    len,
+                    (),
+                    &TxBaseImplication(&call),
+                    TransactionSource::External,
+                )
+                .expect("a funded signer validates");
+            let free_before = Balances::free_balance(&fixture.third_party);
+            let issuance_before = Balances::total_issuance();
+            let pre = fee_ext
+                .prepare(val, &origin, &call, &info, len)
+                .expect("prepare withdraws for a funded signer");
+
+            // The real dispatch: the post-dispatch info is what the
+            // executive would carry -- Pays::Yes is Amendment 2 §3's
+            // "Normal fee", asserted, not assumed.
+            let post_info = call
+                .dispatch(RuntimeOrigin::signed(fixture.third_party.clone()))
+                .unwrap_or_else(|e| panic!("the settle dispatch must succeed: {e:?}"));
+            assert_eq!(
+                post_info.pays_fee,
+                Pays::Yes,
+                "settle_provider_reward is a paid call, not a refunded duty"
+            );
+
+            let actual = pallet_transaction_payment::Pallet::<Runtime>::compute_actual_fee(
+                len as u32,
+                &info,
+                &post_info,
+                tip,
+            );
+            assert!(
+                actual > tip,
+                "the inclusion fee must be positive (the floor)"
+            );
+            let withdrawn = free_before.saturating_sub(Balances::free_balance(&fixture.third_party));
+            assert_eq!(withdrawn, actual, "the caller pays exactly the computed fee");
+            match pre {
+                pallet_transaction_payment::Pre::Charge {
+                    tip,
+                    who,
+                    liquidity_info,
+                } => {
+                    <pallet_transaction_payment::FungibleAdapter<
+                        Balances,
+                        (),
+                    > as pallet_transaction_payment::OnChargeTransaction<Runtime>>::correct_and_deposit_fee(
+                        &who, &info, &post_info, actual, tip, liquidity_info,
+                    )
+                    .expect("the post-dispatch correction completes");
+                }
+                pallet_transaction_payment::Pre::NoCharge { .. } => {
+                    panic!("a signed origin must take the Charge path")
+                }
+            }
+            // BURNED: issuance decreased by exactly the actual fee --
+            // ADR-046 §1, and no duty refund undid any of it.
+            assert_eq!(
+                Balances::total_issuance(),
+                issuance_before.saturating_sub(actual),
+                "the fee is burned (ADR-046 §1)"
             );
         });
     }

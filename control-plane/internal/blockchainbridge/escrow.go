@@ -269,7 +269,16 @@ type onchainEscrow struct {
 	DisputedOnce          bool
 	CumulativeCharged     uint64
 	LastPeriodEnd         uint64
-	LastStreamedAt        *uint32
+	// LastPeriodEndBlock is ADR-047 Amendment 2 §2's block-number
+	// counterpart of LastPeriodEnd (issue #231 slice 3): the block at
+	// which the escrow accepted its most recent charged period, written
+	// by complete_and_payout and stream_settle. Present from storage
+	// version 2 (spec 18) onward; the migration backfilled it from
+	// settled_at for settled-never-disputed escrows. The relay does not
+	// read it today (settle_provider_reward reads it on-chain); it is
+	// decoded so the strict layout check stays exact.
+	LastPeriodEndBlock *uint32
+	LastStreamedAt     *uint32
 }
 
 func (e onchainEscrow) stateName() string {
@@ -295,8 +304,10 @@ func (e onchainEscrow) stateName() string {
 // last_evidence_sequence u64, state (one-byte enum), funded_at u32,
 // settled_at Option<u32>, disputed_once bool, cumulative_charged u64,
 // last_period_end u64 (Unix seconds since #234 -- the evidence period's
-// own unit), last_streamed_at Option<u32>. Every read is bounds-checked
-// and the buffer must be consumed exactly.
+// own unit), last_period_end_block Option<u32> (ADR-047 Amendment 2 §2's
+// block-number counterpart, issue #231 slice 3 -- the block of the last
+// charged period's acceptance), last_streamed_at Option<u32>. Every read
+// is bounds-checked and the buffer must be consumed exactly.
 //
 // Transition-window note (issue #249): this decoder reads
 // last_period_end at the post-#248 width (u64). Against a pre-#248
@@ -430,6 +441,13 @@ func decodeEscrowRecord(value []byte) (onchainEscrow, error) {
 		return onchainEscrow{}, err
 	}
 	if err := readUint(&escrow.LastPeriodEnd, 8, "last_period_end"); err != nil {
+		return onchainEscrow{}, err
+	}
+	// ADR-047 Amendment 2 §2 (issue #231 slice 3): the block-number
+	// counterpart of last_period_end, declared immediately after it in
+	// the Rust struct -- read in the same position. Option<u32> like
+	// settled_at/last_streamed_at.
+	if err := readOptionUint32(&escrow.LastPeriodEndBlock, "last_period_end_block"); err != nil {
 		return onchainEscrow{}, err
 	}
 	if err := readOptionUint32(&escrow.LastStreamedAt, "last_streamed_at"); err != nil {

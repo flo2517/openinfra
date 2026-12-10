@@ -638,6 +638,15 @@ func encodeMockEscrow(leaseID uint64, escrow *mockEscrow) []byte {
 	record = append(record, 0x00) // disputed_once
 	u64(0)                        // cumulative_charged
 	u64(0)                        // last_period_end (Unix seconds since #234)
+	// ADR-047 Amendment 2 §2 (issue #231 slice 3): the block-number
+	// counterpart -- written wherever a period was accepted (the mock's
+	// signal: evidence submitted or a terminal state), None otherwise.
+	if escrow.lastSequence > 0 || escrow.state != escrowStateFunded {
+		record = append(record, 0x01) // last_period_end_block Some
+		u32(250)
+	} else {
+		record = append(record, 0x00) // last_period_end_block None
+	}
 	if escrow.lastSequence == 0 {
 		record = append(record, 0x00) // last_streamed_at None
 	} else {
