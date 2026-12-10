@@ -55,6 +55,11 @@ thread_local! {
         RefCell::new(HashMap::new());
     static SCORES: RefCell<HashMap<AccountId, u32>> = RefCell::new(HashMap::new());
     static AVAILABILITY_BPS: RefCell<HashMap<AccountId, u16>> = RefCell::new(HashMap::new());
+    /// Owner fix 2026-12-10 (PR #323 review): every seam read the fixture
+    /// inspectors perform, counted live -- the weight test pins the success
+    /// path's seam enumeration against the hand-written bound's R term, so
+    /// a seam read added without bumping the bound fails the suite.
+    static SEAM_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn reset_fixtures() {
@@ -65,11 +70,19 @@ fn reset_fixtures() {
     ESCROWS.with(|m| m.borrow_mut().clear());
     SCORES.with(|m| m.borrow_mut().clear());
     AVAILABILITY_BPS.with(|m| m.borrow_mut().clear());
+    SEAM_READS.with(|c| c.set(0));
+}
+
+/// The seam reads the fixture inspectors have performed since the last
+/// reset (see [`SEAM_READS`]).
+fn seam_read_count() -> u64 {
+    SEAM_READS.with(|c| c.get())
 }
 
 pub struct FixtureLeaseInspector;
 impl LeaseInspector<AccountId> for FixtureLeaseInspector {
     fn lease(lease_id: u64) -> Option<LeaseView<AccountId>> {
+        SEAM_READS.with(|c| c.set(c.get() + 1));
         LEASES.with(|m| m.borrow().get(&lease_id).copied())
     }
 }
@@ -77,12 +90,15 @@ impl LeaseInspector<AccountId> for FixtureLeaseInspector {
 pub struct FixtureSchedulingInspector;
 impl SchedulingInspector<BlockNumber> for FixtureSchedulingInspector {
     fn scheduled_resources(lease_id: u64) -> Option<(u32, u64, u64)> {
+        SEAM_READS.with(|c| c.set(c.get() + 1));
         SCHEDULED.with(|m| m.borrow().get(&lease_id).copied())
     }
     fn deploy_confirmation(lease_id: u64) -> Option<BlockNumber> {
+        SEAM_READS.with(|c| c.set(c.get() + 1));
         CONFIRMED.with(|m| m.borrow().get(&lease_id).copied())
     }
     fn terminal_block(lease_id: u64) -> Option<BlockNumber> {
+        SEAM_READS.with(|c| c.set(c.get() + 1));
         TERMINAL.with(|m| m.borrow().get(&lease_id).copied())
     }
 }
@@ -90,6 +106,7 @@ impl SchedulingInspector<BlockNumber> for FixtureSchedulingInspector {
 pub struct FixtureEscrowInspector;
 impl EscrowInspector<AccountId, BlockNumber> for FixtureEscrowInspector {
     fn escrow(lease_id: u64) -> Option<EscrowView<AccountId, BlockNumber>> {
+        SEAM_READS.with(|c| c.set(c.get() + 1));
         ESCROWS.with(|m| m.borrow().get(&lease_id).copied())
     }
 }
@@ -97,9 +114,11 @@ impl EscrowInspector<AccountId, BlockNumber> for FixtureEscrowInspector {
 pub struct FixtureReputationInspector;
 impl ReputationInspector<AccountId> for FixtureReputationInspector {
     fn stored_score(provider: &AccountId) -> Option<u32> {
+        SEAM_READS.with(|c| c.set(c.get() + 1));
         SCORES.with(|m| m.borrow().get(provider).copied())
     }
     fn availability_bps(provider: &AccountId) -> u16 {
+        SEAM_READS.with(|c| c.set(c.get() + 1));
         AVAILABILITY_BPS.with(|m| m.borrow().get(provider).copied().unwrap_or(0))
     }
 }
@@ -877,4 +896,98 @@ fn settle_refuses_a_zero_availability_score() {
             Error::<Test>::ZeroReward
         );
     });
+}
+
+// ---------------------------------------------------------------------
+// Owner fix 2026-12-10 (PR #323 review): the hand-written weight bounds
+// ---------------------------------------------------------------------
+//
+// The blocking point: `settle_provider_reward` is permissionless and reads
+// ~ten storage entries before it can fail -- a zero weight lets invalid,
+// nearly-free calls fill blocks. The bound lives in `WeightInfo for ()`
+// (the shape the runtime wires): `RocksDbWeight::reads_writes(R, W)` + the
+// repo's 10 µs hand-written base. These tests pin the arithmetic AND count
+// the success path's seam reads live, so a read added without bumping R
+// fails the suite (the seam enumeration below is the countable part; the
+// pallet's own three reads -- ProcessedLeases, RewardBalances, the
+// frame_system block number -- are documented in the constant's
+// enumeration comment and pinned by the totals).
+
+/// The bound itself: non-zero (the blocking point), and exactly the
+/// audited `reads_writes(R, W)` + base term -- the arithmetic is pinned,
+/// so changing R or W without re-deriving the bound fails here, and the
+/// constants' pinned values force a conscious re-audit of the enumeration
+/// in `WeightInfo`'s doc comment.
+#[test]
+fn settle_provider_reward_weight_is_a_nonzero_bound_pinned_to_the_audit() {
+    let bound = <() as WeightInfo>::settle_provider_reward();
+    assert!(
+        bound.ref_time() > 0,
+        "the permissionless settle call must carry a non-zero bound (PR #323 owner fix)"
+    );
+    let expected = frame_support::weights::constants::RocksDbWeight::get()
+        .reads_writes(
+            SETTLE_PROVIDER_REWARD_SUCCESS_READS,
+            SETTLE_PROVIDER_REWARD_SUCCESS_WRITES,
+        )
+        .saturating_add(Weight::from_parts(BASE_REF_TIME, 0));
+    assert_eq!(
+        bound, expected,
+        "the bound's arithmetic drifted from the audit"
+    );
+    // The pinned audit totals: 10 reads (the enumeration in WeightInfo's
+    // doc comment), 3 writes. A change to either constant is a change to
+    // the bound -- it must come with a re-audit of the enumeration.
+    assert_eq!(SETTLE_PROVIDER_REWARD_SUCCESS_READS, 10);
+    assert_eq!(SETTLE_PROVIDER_REWARD_SUCCESS_WRITES, 3);
+}
+
+/// The live half of the audit: a fully successful settle performs exactly
+/// the seven seam reads the enumeration lists (lease, deploy confirmation,
+/// terminal block, scheduled record, escrow, stored score, availability),
+/// and the bound's R term covers those plus the pallet's own three reads.
+/// A seam read added to the success path without bumping R fails this test.
+#[test]
+fn settle_success_path_performs_the_audited_seam_reads() {
+    new_test_ext().execute_with(|| {
+        eligible_oneshot();
+        assert_ok!(Rewards::settle_provider_reward(
+            RuntimeOrigin::signed(PROVIDER),
+            LEASE_ID
+        ));
+        // The success path walked every seam exactly once -- the pinned
+        // enumeration (7 seam reads).
+        assert_eq!(
+            seam_read_count(),
+            7,
+            "the success path's seam reads drifted from the audited enumeration"
+        );
+        // The bound covers the live-counted seams plus the pallet's own
+        // three reads (ProcessedLeases contains_key, RewardBalances get,
+        // the frame_system block number -- enumerated in the constant's
+        // doc comment).
+        assert_eq!(
+            SETTLE_PROVIDER_REWARD_SUCCESS_READS,
+            seam_read_count() + 3,
+            "the bound's R term must equal the audited enumeration"
+        );
+    });
+}
+
+/// The same treatment for `claim_reward` (owner's optional item: it IS
+/// `ensure_signed`) -- bound non-zero and pinned to its own audit (1 read,
+/// 2 writes).
+#[test]
+fn claim_reward_weight_is_a_nonzero_bound_pinned_to_the_audit() {
+    let bound = <() as WeightInfo>::claim_reward();
+    assert!(
+        bound.ref_time() > 0,
+        "claim_reward is ensure_signed -- it carries a bound too (PR #323 owner fix)"
+    );
+    let expected = frame_support::weights::constants::RocksDbWeight::get()
+        .reads_writes(CLAIM_REWARD_SUCCESS_READS, CLAIM_REWARD_SUCCESS_WRITES)
+        .saturating_add(Weight::from_parts(BASE_REF_TIME, 0));
+    assert_eq!(bound, expected);
+    assert_eq!(CLAIM_REWARD_SUCCESS_READS, 1);
+    assert_eq!(CLAIM_REWARD_SUCCESS_WRITES, 2);
 }

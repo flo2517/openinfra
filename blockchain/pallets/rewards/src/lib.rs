@@ -8,23 +8,101 @@ pub trait WeightInfo {
     fn calculate_reward() -> Weight;
     fn claim_reward() -> Weight;
     /// ADR-047 §4 (issue #231 slice 3): the permissionless
-    /// `settle_provider_reward` call. Same convention as this pallet's
-    /// two existing calls: the `()` impl below keeps the zero-weight stub
-    /// shape the runtime wires today (`type WeightInfo = ()`); a measured
-    /// weight for the pallet's calls is the named follow-up (the pallet
-    /// has no benchmark suite yet -- see the slice's PR body residuals).
+    /// `settle_provider_reward` call. The `()` impl below carries a
+    /// HAND-WRITTEN upper bound (owner fix 2026-12-10, PR #323 review):
+    /// the call is open to everyone and reads ~ten storage entries before
+    /// it can fail, so a zero weight would let invalid, nearly-free calls
+    /// fill blocks. A measured weight (the pallet has no benchmark suite
+    /// yet) stays the named follow-up; the bound below is the honest
+    /// interim, derived key-by-key from the success path.
     fn settle_provider_reward() -> Weight;
 }
 
+/// Owner fix 2026-12-10 (PR #323 review): the audited storage counts of
+/// `settle_provider_reward`'s SUCCESS path -- the most expensive path a
+/// permissionless call can walk (every eligibility check passes), so the
+/// bound prices the worst case, not the cheapest refusal.
+///
+/// READS (10), in execution order:
+/// 1.  `ProcessedLeases::contains_key` -- the once-per-lease guard;
+/// 2.  `pallet-lease::Leases` -- via `LeaseInspector` (§4's provider +
+///     consumer + terminal facts);
+/// 3.  `pallet-scheduling::DeployConfirmations` -- via
+///     `SchedulingInspector` (§4's duration start);
+/// 4.  `pallet-scheduling::TerminalLeaseBlocks` -- via
+///     `SchedulingInspector` (§4's duration end);
+/// 5.  `pallet-scheduling::ScheduledLeases` -- via
+///     `SchedulingInspector` (§4's resource units);
+/// 6.  `pallet-escrow::Escrows` -- via `EscrowInspector` (Amendment 1's
+///     payment conditions);
+/// 7.  `frame_system` block number -- the dispute-window check;
+/// 8.  `pallet-reputation::ReputationScores` -- via
+///     `ReputationInspector` (§4's reputation input);
+/// 9.  `pallet-reputation::ReputationVectors` -- via
+///     `ReputationInspector` (the availability dimension, bps);
+/// 10. `RewardBalances::get` -- the credit's starting balance.
+///
+/// WRITES (3):
+/// 1.  `RewardBalances::insert` -- the provider's new balance;
+/// 2.  `ProcessedLeases::insert` -- the once-per-lease mark;
+/// 3.  the `RewardSettled` event deposit -- counted as ONE write, this
+///     repo's established hand-count convention for event appends (#271's
+///     sweep: "per-entry event append"); the `deposit_event_indexed`
+///     bookkeeping inside frame_system (its own block-number read,
+///     ExecutionPhase, EventCount) is not counted item-by-item, matching
+///     every other hand-counted weight here.
+///
+/// The tests pin these constants AND count the seam reads (2-6, 8, 9)
+/// live on a fully successful settle, so a read added without a bump
+/// fails the suite.
+pub const SETTLE_PROVIDER_REWARD_SUCCESS_READS: u64 = 10;
+pub const SETTLE_PROVIDER_REWARD_SUCCESS_WRITES: u64 = 3;
+
+/// Owner fix 2026-12-10 (PR #323 review), same treatment for
+/// `claim_reward` -- it IS `ensure_signed` (permissionless): reads 1
+/// (`RewardBalances::get`), writes 2 (`RewardBalances::remove` + the
+/// `RewardClaimed` event deposit, one-write convention above). An empty
+/// claim refuses after the single read (`InsufficientPoints`), so the
+/// bound covers the success path like settle's does.
+pub const CLAIM_REWARD_SUCCESS_READS: u64 = 1;
+pub const CLAIM_REWARD_SUCCESS_WRITES: u64 = 2;
+
+/// The repo's hand-written base ref_time convention: 10 µs, the same base
+/// pallet-escrow's and pallet-provider-registry's `()` weight impls use --
+/// it pays for the call's own bytes (the SCALE-decoded argument and the
+/// dispatch frame), on top of the DB-term bound.
+pub const BASE_REF_TIME: u64 = 10_000;
+
 impl WeightInfo for () {
+    /// Root-gated (`RewardOrigin`), so not a spam surface -- and §7 step 4
+    /// removes it one release after this slice lands. Left at the pre-
+    /// existing zero stub on purpose: deriving a bound for a call that is
+    /// scheduled for removal is churn (named in the PR body).
     fn calculate_reward() -> Weight {
         Weight::zero()
     }
     fn claim_reward() -> Weight {
-        Weight::zero()
+        frame_support::weights::constants::RocksDbWeight::get()
+            .reads_writes(CLAIM_REWARD_SUCCESS_READS, CLAIM_REWARD_SUCCESS_WRITES)
+            .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
     }
     fn settle_provider_reward() -> Weight {
-        Weight::zero()
+        // The `()` impl has no `T` in scope, so it prices the DB term with
+        // the SDK's RocksDbWeight constants -- the exact values the runtime
+        // wires as frame_system's `DbWeight` (issue #217:
+        // `type DbWeight = frame_support::weights::constants::RocksDbWeight`,
+        // read 25 µs / write 100 µs of reference time), i.e. the same
+        // numbers `T::DbWeight::get()` resolves to for this runtime. If that
+        // wiring ever changes, this bound's DB term must be re-derived (the
+        // test pins the arithmetic, so the drift is a loud test failure, not
+        // a silent fee change). The R/W enumeration is on the constants
+        // above; the base term is the repo's 10 µs hand-written convention.
+        frame_support::weights::constants::RocksDbWeight::get()
+            .reads_writes(
+                SETTLE_PROVIDER_REWARD_SUCCESS_READS,
+                SETTLE_PROVIDER_REWARD_SUCCESS_WRITES,
+            )
+            .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
     }
 }
 

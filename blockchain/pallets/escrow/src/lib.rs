@@ -670,10 +670,26 @@ pub mod pallet {
         /// time. `max_charge - cumulative_charged` is always the amount
         /// still genuinely reserved for this escrow specifically -- every
         /// cap check and remainder computation in this pallet is expressed
-        /// relative to this field so a non-streamed escrow (which never
-        /// moves it off zero) sees byte-for-byte the same arithmetic this
-        /// pallet always used. See the module doc comment's "Streaming
-        /// settlement" section for the full design.
+        /// relative to this field, and for an escrow that has never streamed
+        /// the field still reads zero AT CHECK TIME, so every formula
+        /// reduces byte-for-byte to the pre-streaming arithmetic this pallet
+        /// always used (only the settlement/stream calls themselves ever add
+        /// to it, and they check before adding).
+        ///
+        /// Correction (ADR-047 Amendment 2 §4 as corrected by #324, found
+        /// in review of PR #323): this comment used to claim a non-streamed
+        /// escrow "never moves it off zero" -- wrong against the code.
+        /// `complete_and_payout` ADDS the final `charged_amount` to the
+        /// field (and `resolve_dispute` sets it to `max_charge`), so a
+        /// one-shot escrow ends its life at its own charged total -- zero
+        /// only when the lease completed at zero charge. That is exactly why
+        /// ADR-047 Amendment 2 §4's "cumulative_charged must be non-zero"
+        /// rule and duration clip apply to STREAMING escrows only: for a
+        /// one-shot escrow the field says nothing about whether the provider
+        /// was paid as agreed, and applying the rule would refuse a
+        /// legitimately completed zero-charge lease while adding nothing for
+        /// the others. See the module doc comment's "Streaming settlement"
+        /// section for the full design.
         pub cumulative_charged: BalanceOf<T>,
         /// Streaming settlement: the `period_end` of the last evidence
         /// record this escrow has accepted (via `stream_settle` or
