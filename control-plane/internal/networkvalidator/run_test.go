@@ -84,6 +84,17 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 	defer f.mu.Unlock()
 	switch method {
 	case "state_getRuntimeVersion":
+		// specVersion 18, transactionVersion 10, not 17/9: issue #231
+		// (ADR-047 §4 + Amendment 1 + Amendment 2 -- settle_provider_reward,
+		// slice 3/6 of #231's plan) gives pallet-rewards the permissionless
+		// settle_provider_reward (a NEW call encoding joins the chain's call
+		// space, so transaction_version moves 9 -> 10 under #255's rule) and
+		// pallet-escrow's EscrowRecord the last_period_end_block field (a
+		// storage-layout change shipped with the versioned
+		// MigrateEscrowPeriodBlock, VersionedMigration<1,2>), so spec_version
+		// moves 17 -> 18. Full rationale in blockchainbridge/registrar.go's
+		// supportedSpecVersion comment.
+		//
 		// specVersion 17, transactionVersion 9, not 16/8: issue #231
 		// (ADR-047 §3 -- remove root-issued challenges, slice 2/6 of
 		// #231's plan) removes pallet-availability's issue_challenge
@@ -140,9 +151,10 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		// for #240, the 9/4 sync for #249, the 10/4 sync for #252, the
 		// 11/4 sync for #285, the 12/5 sync for #229 slice 1, the 13/6
 		// sync for #229 slice 2, the 14/7 sync for #271, the 15/8 sync
-		// for #230, the 16/8 sync for #231 slice 1, and the 17/9 sync for
-		// #231 slice 2 (ADR-047 §3).
-		return map[string]any{"specVersion": 17, "transactionVersion": 9}, nil
+		// for #230, the 16/8 sync for #231 slice 1, the 17/9 sync for
+		// #231 slice 2 (ADR-047 §3), and the 18/10 sync for #231 slice 3
+		// (ADR-047 §4 -- settle_provider_reward).
+		return map[string]any{"specVersion": 18, "transactionVersion": 10}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":

@@ -106,8 +106,16 @@ impl FinalityTracker {
 /// when these constants fall behind `blockchain/runtime/src/lib.rs` -- the
 /// Rust mirror of control-plane's `TestSupportedSpecVersionMatchesRuntime`.
 ///
-/// The values track `origin/main`'s runtime: spec 17 / transaction 9
-/// (#231 slice 2/6, ADR-047 §3 -- remove root-issued challenges:
+/// The values track `origin/main`'s runtime: spec 18 / transaction 10
+/// (#231 slice 3/6, ADR-047 §4 + Amendment 1 + Amendment 2 --
+/// settle_provider_reward: pallet-rewards gains the permissionless
+/// settle_provider_reward (call_index 2), a NEW call encoding joins the
+/// chain's call space, so transaction_version moves 9 -> 10 under #255's
+/// rule; pallet-escrow's EscrowRecord gains the block-number field
+/// last_period_end_block (a storage-layout change behind the versioned
+/// MigrateEscrowPeriodBlock) -- no layout this Agent decodes or signs
+/// changed, so the golden-byte fixtures do not move. Before that:
+/// #231 slice 2/6, ADR-047 §3 -- remove root-issued challenges:
 /// pallet-availability loses `issue_challenge` (call_index 1) and
 /// `submit_response` (call_index 2) and their storage; the call REMOVALS
 /// change the chain's call encoding, so transaction_version moves 8 -> 9
@@ -138,8 +146,8 @@ impl FinalityTracker {
 /// integration after #294 merged first; #285's 10 -> 11 for #275's
 /// runtime-code change that had landed under spec 10; and the #264 bump
 /// to 7/4 plus the #268/#269/#272 bumps that followed it on main.
-pub const EXPECTED_SPEC_VERSION: u32 = 17;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 9;
+pub const EXPECTED_SPEC_VERSION: u32 = 18;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 10;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source

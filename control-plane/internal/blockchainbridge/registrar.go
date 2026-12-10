@@ -19,17 +19,28 @@ import (
 )
 
 const (
-	// supportedSpecVersion is 16, not 15, and supportedTransactionVersion
-	// is 8, not 7: issue #231 (ADR-047 §2 -- RoundSeed, the validator-
-	// challenge slice of Stage 1's last gate) gives pallet-network-
-	// validator the per-round committee seed: the RoundSeed storage map,
-	// the on_initialize hook that writes parent_hash at each round's
-	// first block and prunes it after the closing window, and
+	// supportedSpecVersion is 18, not 17, and supportedTransactionVersion
+	// is 10, not 9: issue #231 (ADR-047 §4 + Amendment 1 + Amendment 2 --
+	// settle_provider_reward, slice 3/6 of #231's plan) gives pallet-
+	// rewards the permissionless settle_provider_reward (a NEW call
+	// encoding joins the chain's call space, so transaction_version moves
+	// under #255's rule) and pallet-escrow's EscrowRecord the
+	// last_period_end_block field (a storage-layout change shipped with
+	// the versioned MigrateEscrowPeriodBlock). STORAGE, CALLS, EVENTS,
+	// ERRORS, CONFIG and WEIGHTS change -- full rationale in the
+	// "spec_version 17 -> 18" paragraph below. Before that: issue #231
+	// slice 2 (ADR-047 §3 -- remove root-issued challenges) took 17/9 --
+	// full rationale in the "spec_version 16 -> 17" paragraph below.
+	// Before that: issue #231 slice 1 (ADR-047 §2 -- RoundSeed, the
+	// validator-challenge slice of Stage 1's last gate) gave pallet-
+	// network-validator the per-round committee seed: the RoundSeed
+	// storage map, the on_initialize hook that writes parent_hash at each
+	// round's first block and prunes it after the closing window, and
 	// committee()'s draw folding the seed in
 	// (blake2_256((provider, round, nth, RoundSeed[round]))) so a
 	// round's committee is unpredictable until that round starts.
 	// STORAGE and LOGIC change (#255's rule); no call encoding changes,
-	// so transaction_version stays 8 -- full rationale in the
+	// so transaction_version stayed 8 -- full rationale in the
 	// "spec_version 15 -> 16" paragraph below. Before that: issue #230
 	// (ADR-046 -- transaction fees and anti-spam) took 15/8 --
 	// full rationale in the "spec_version 14 -> 15"
@@ -398,8 +409,43 @@ const (
 	// is unchanged. The agent-chain build constants (EXPECTED_SPEC_VERSION
 	// / EXPECTED_TRANSACTION_VERSION) are synced to 17/9 in this same PR;
 	// the networkvalidator fake chain's values move with them.
-	supportedSpecVersion        = 17
-	supportedTransactionVersion = 9
+	//
+	// spec_version 17 -> 18, transaction_version 9 -> 10 (issue #231,
+	// ADR-047 §4 + Amendment 1 + Amendment 2 -- settle_provider_reward,
+	// slice 3/6 of #231's plan): pallet-rewards gains the permissionless
+	// settle_provider_reward (call_index 2) -- every reward input is read
+	// from finalized state instead of asserted by the root caller, and the
+	// points always go to the lease's provider, never to the caller
+	// (Amendment 2 §1: « Permissionless, no Agent »). transaction_version
+	// MOVES with this bump because the slice ADDS a call (Amendment 2's
+	// dependency note left it conditional -- "stays as is, unless the
+	// slice also changes a call"; verified at branch time: the call
+	// existed nowhere, only §4's prose named it): a new call encoding
+	// joins the chain's call space, the same #255-rule reasoning that
+	// moved 3 -> 4 for confirm_deployed_by_provider's ADDITION, and this
+	// gate's exact-match exists precisely to refuse a runtime whose call
+	// vocabulary this bridge does not speak, so both constants move in
+	// lockstep (the drift tests catch a one-sided bump). No EXISTING call
+	// is re-encoded: settle_provider_reward is pallet-rewards' call_index
+	// 2 (0/1 keep their indices), and runtimeExtrinsicVersion stays 4
+	// -- the extrinsic ENVELOPE (TxExtension layout, signer/era/signature)
+	// is unchanged. pallet-escrow's EscrowRecord gains the block-number
+	// field last_period_end_block (Amendment 2 §2: settle_provider_reward's
+	// streaming clip anchor; last_period_end keeps its Unix-seconds unit
+	// and its overlap-check role, unchanged), written by
+	// complete_and_payout and stream_settle -- a STORAGE-layout change,
+	// shipped with the versioned MigrateEscrowPeriodBlock
+	// (VersionedMigration<1,2>) behind pallet-escrow's declared storage
+	// version 1 -> 2 (the #218/#271 discipline). This bridge's
+	// decodeEscrowRecord reads the new field in lockstep -- it decodes the
+	// record strictly, so a layout change is a loud error, not a silent
+	// misread, and the exact-match spec gate means no spec-17 bridge ever
+	// talks to a spec-18 chain (or vice versa). The agent-chain build
+	// constants (EXPECTED_SPEC_VERSION / EXPECTED_TRANSACTION_VERSION) are
+	// synced to 18/10 in this same PR; the networkvalidator fake chain's
+	// values move with them.
+	supportedSpecVersion        = 18
+	supportedTransactionVersion = 10
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0

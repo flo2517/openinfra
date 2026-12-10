@@ -54,7 +54,7 @@ The index is the `#[runtime::pallet_index]` in `construct_runtime`. It is part o
 | 11 | `pallet-resource-market` | Provider offers, zone/VM attributes and the committed-capacity ledger ([ADR-038 §4](docs/adr/038-on-chain-workload-orchestration.md)) | `announce_offer`, `remove_offer`, `declare_offer_attributes` |
 | 12 | `pallet-openinfra-lease` | Lease records and their state machine (`Created → Active → Completed / Expired / Disputed`); terminal transitions release capacity | `create_lease`, `update_lease_state` |
 | 13 | `pallet-reputation` | Per-provider reputation vectors and scores | `submit_score`, `update_vector`, `record_availability` |
-| 14 | `pallet-openinfra-rewards` | Reward Points accounting | `calculate_reward`, `claim_reward` |
+| 14 | `pallet-openinfra-rewards` | Reward Points accounting | `calculate_reward` (root-gated, removed after one release per ADR-047 §7 step 4), `claim_reward`, `settle_provider_reward` (ADR-047 §4) |
 | 15 | `pallet-availability` | Heartbeats and availability proofs ([ADR-047 §3](docs/adr/047-validator-driven-challenges-and-derived-rewards.md): root-issued challenges removed — validator rounds are the challenge mechanism) | `submit_heartbeat`, `submit_proof` |
 | 16 | `pallet-network-validator` | Validator identity, stake, evidence rounds (`MinQuorum` 3) and disputes ([ADR-011](docs/adr/011-network-validator-protocol.md)) | `register_validator`, `submit_evidence`, `close_round`, `dispute_round` |
 | 17 | `pallet-escrow` | Lease payments: escrow, metering-gated payout, streaming settlement, disputes ([ADR-029](docs/adr/029-metering-billing-escrow-settlement.md)) | `fund_escrow`, `complete_and_payout`, `stream_settle`, `dispute_escrow` |

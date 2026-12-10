@@ -473,7 +473,18 @@ pub mod pallet {
     /// AND register a matching migration -- never change the layout under a
     /// fixed version: that is exactly the #248 failure mode this gate
     /// exists to prevent.
-    const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
+    ///
+    /// 2 = ADR-047 Amendment 2 §2 (issue #231 slice 3): `EscrowRecord`
+    /// gains the block-number field `last_period_end_block` (written by
+    /// `complete_and_payout` and `stream_settle` wherever
+    /// `last_period_end` is written). The runtime's
+    /// `MigrateEscrowPeriodBlock` (a `VersionedMigration<1, 2>`) backfills
+    /// the field on every existing entry -- from `settled_at` where the
+    /// escrow is settled and never disputed, `None` otherwise -- so a
+    /// version-1 entry is never read by version-2 code (the #248 failure
+    /// mode this comment has warned about since #271, closed by the same
+    /// discipline: bump the version AND register the migration together).
+    const STORAGE_VERSION: StorageVersion = StorageVersion::new(2);
 
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
@@ -659,10 +670,26 @@ pub mod pallet {
         /// time. `max_charge - cumulative_charged` is always the amount
         /// still genuinely reserved for this escrow specifically -- every
         /// cap check and remainder computation in this pallet is expressed
-        /// relative to this field so a non-streamed escrow (which never
-        /// moves it off zero) sees byte-for-byte the same arithmetic this
-        /// pallet always used. See the module doc comment's "Streaming
-        /// settlement" section for the full design.
+        /// relative to this field, and for an escrow that has never streamed
+        /// the field still reads zero AT CHECK TIME, so every formula
+        /// reduces byte-for-byte to the pre-streaming arithmetic this pallet
+        /// always used (only the settlement/stream calls themselves ever add
+        /// to it, and they check before adding).
+        ///
+        /// Correction (ADR-047 Amendment 2 §4 as corrected by #324, found
+        /// in review of PR #323): this comment used to claim a non-streamed
+        /// escrow "never moves it off zero" -- wrong against the code.
+        /// `complete_and_payout` ADDS the final `charged_amount` to the
+        /// field (and `resolve_dispute` sets it to `max_charge`), so a
+        /// one-shot escrow ends its life at its own charged total -- zero
+        /// only when the lease completed at zero charge. That is exactly why
+        /// ADR-047 Amendment 2 §4's "cumulative_charged must be non-zero"
+        /// rule and duration clip apply to STREAMING escrows only: for a
+        /// one-shot escrow the field says nothing about whether the provider
+        /// was paid as agreed, and applying the rule would refuse a
+        /// legitimately completed zero-charge lease while adding nothing for
+        /// the others. See the module doc comment's "Streaming settlement"
+        /// section for the full design.
         pub cumulative_charged: BalanceOf<T>,
         /// Streaming settlement: the `period_end` of the last evidence
         /// record this escrow has accepted (via `stream_settle` or
@@ -683,13 +710,43 @@ pub mod pallet {
         /// has no persisted state to migrate, and the Control Plane's
         /// `decodeEscrowRecord` reads the new width).
         pub last_period_end: u64,
+        /// ADR-047 Amendment 2 §2 (issue #231 slice 3): the BLOCK-NUMBER
+        /// counterpart of [`Self::last_period_end`] -- the block at which
+        /// this escrow accepted its most recent charged period, written
+        /// wherever `last_period_end` is written (`complete_and_payout`
+        /// and `stream_settle`, and nothing else: `resolve_dispute` and
+        /// `refund_escrow` never move it). `settle_provider_reward` clips
+        /// a streaming escrow's rewarded duration to this block; the
+        /// seconds field keeps its unit and its overlap-check role
+        /// unchanged, because §4's duration is counted in blocks and the
+        /// overlap check compares signed period endpoints (Amendment 2's
+        /// "add a block field" decision -- converting seconds to blocks
+        /// was declined: a nominal block time drifts with real production).
+        ///
+        /// Known bound (Amendment 2): the acceptance block comes at or
+        /// after the period's real end, by the metering submission delay,
+        /// so the clip can credit at most that delay beyond the charged
+        /// periods -- never a period that was not charged.
+        ///
+        /// Storage-layout note: this field is ADDITIVE to the version-1
+        /// `EscrowRecord` layout; the runtime's `MigrateEscrowPeriodBlock`
+        /// (versioned, panic-free) initialises it from `settled_at` where
+        /// the escrow is settled and never disputed, and leaves it `None`
+        /// otherwise -- an escrow without the field is not eligible for
+        /// streaming settlement until its next charge writes it. The
+        /// Control Plane's `decodeEscrowRecord` reads the new width in
+        /// lockstep.
+        pub last_period_end_block: Option<BlockNumberFor<T>>,
         /// Streaming settlement: the block of the most recent successful
         /// `stream_settle` call, if any. `None` means streaming has never
         /// been used for this escrow. Backs `refund_escrow`'s liveness
         /// window: an actively-streamed escrow resets its own refund
         /// eligibility clock with every accepted period, so a payer cannot
         /// self-refund out from under a provider who is verifiably still
-        /// delivering service (see the module doc comment).
+        /// delivering service (see the module doc comment). Also the
+        /// streaming-vs-one-shot signal `settle_provider_reward` reads
+        /// (ADR-047 Amendment 2 §4: the non-zero `cumulative_charged` rule
+        /// and the end-point clip apply to streaming escrows only).
         pub last_streamed_at: Option<BlockNumberFor<T>>,
     }
 
@@ -1260,6 +1317,7 @@ pub mod pallet {
                     disputed_once: false,
                     cumulative_charged: Zero::zero(),
                     last_period_end: 0,
+                    last_period_end_block: None,
                     last_streamed_at: None,
                 },
             );
@@ -1368,6 +1426,11 @@ pub mod pallet {
             escrow.last_period_end = evidence.period_end;
             escrow.cumulative_charged = escrow.cumulative_charged.saturating_add(charged_amount);
             let now = frame_system::Pallet::<T>::block_number();
+            // ADR-047 Am.2 §2: the block-number counterpart of
+            // `last_period_end`, written here exactly where the seconds
+            // field is written (settle_provider_reward's streaming clip
+            // anchor). Same acceptance block as `settled_at` below.
+            escrow.last_period_end_block = Some(now);
             escrow.settled_at = Some(now);
             let provider = escrow.provider.clone();
             Self::decrement_payer_open_count(&escrow.payer);
@@ -1912,6 +1975,11 @@ pub mod pallet {
             escrow.cumulative_charged = escrow.cumulative_charged.saturating_add(this_charge);
             escrow.last_evidence_sequence = evidence.sequence;
             escrow.last_period_end = evidence.period_end;
+            // ADR-047 Am.2 §2: the block-number counterpart of
+            // `last_period_end`, written here exactly where the seconds
+            // field is written (settle_provider_reward's streaming clip
+            // anchor). Same acceptance block as `last_streamed_at` below.
+            escrow.last_period_end_block = Some(now);
             escrow.last_streamed_at = Some(now);
             let provider = escrow.provider.clone();
             let cumulative_charged = escrow.cumulative_charged;

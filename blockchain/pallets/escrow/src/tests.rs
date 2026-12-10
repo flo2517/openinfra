@@ -3669,22 +3669,26 @@ fn rejects_a_workload_id_swapped_after_signing() {
     });
 }
 
-/// Issue #271: the pallet declares storage_version 1 = the post-#248
-/// `EscrowRecord` layout (`last_period_end` u64 Unix seconds). The
-/// runtime's `MigrateEscrowStorageVersion` (blockchain/runtime/src/
-/// migrations.rs) keys off this declaration: it stamps 1 once every
-/// pre-#248 record has been moved into `LegacyQuarantine` (it no longer
-/// panics -- #269's gate did, and a panic halts the chain). Any future
-/// `EscrowRecord` layout change must bump this constant AND register a
-/// matching migration -- never change the layout under a fixed version
-/// (the #248 failure mode this exists to prevent). This test is the
-/// pallet-side drift guard for that declaration.
+/// The pallet declares storage_version 2 = ADR-047 Amendment 2 §2's
+/// `EscrowRecord` layout (the block-number field `last_period_end_block`
+/// added next to `last_period_end`, which keeps its Unix-seconds unit).
+/// History the declaration carries: 0 = pre-#248 (never stamped -- the
+/// pallet predates the convention), 1 = the post-#248 layout (#271's
+/// `MigrateEscrowStorageVersion` stamps 1 once every pre-#248 record has
+/// been moved into `LegacyQuarantine`; it no longer panics -- #269's gate
+/// did, and a panic halts the chain), 2 = Amendment 2's added field
+/// (issue #231 slice 3's `MigrateEscrowPeriodBlock`, a
+/// VersionedMigration<1, 2>, backfills it on every existing entry). Any
+/// future `EscrowRecord` layout change must bump this constant AND
+/// register a matching migration -- never change the layout under a fixed
+/// version (the #248 failure mode this exists to prevent). This test is
+/// the pallet-side drift guard for that declaration.
 #[test]
-fn storage_version_is_one_for_the_post_248_layout() {
+fn storage_version_is_two_for_the_amendment_2_layout() {
     use frame_support::traits::GetStorageVersion;
     assert_eq!(
         <crate::Pallet<Test> as GetStorageVersion>::in_code_storage_version(),
-        frame_support::traits::StorageVersion::new(1)
+        frame_support::traits::StorageVersion::new(2)
     );
 }
 
@@ -4145,5 +4149,194 @@ fn release_quarantined_escrow_fails_closed_on_reserve_shortfall() {
         assert_eq!(Balances::reserved_balance(PAYER), 600);
         assert_eq!(Balances::free_balance(PAYER), 1_000_000 - 1_500 + 900);
         assert!(crate::LegacyQuarantine::<Test>::get(LEASE).is_some());
+    });
+}
+
+// ---------------------------------------------------------------------
+// last_period_end_block (ADR-047 Amendment 2 §2, issue #231 slice 3)
+// ---------------------------------------------------------------------
+//
+// The block-number counterpart of `last_period_end`: written wherever the
+// seconds field is written (`complete_and_payout`, `stream_settle`), and
+// by NOTHING else -- `resolve_dispute` resetting `settled_at` and
+// `refund_escrow` closing the escrow are not period acceptances, so
+// neither moves it (Amendment 2 §2's named rejection of `settled_at` as
+// the clip anchor: every resolution resets it). `settle_provider_reward`
+// clips a streaming escrow's rewarded duration to this block.
+
+#[test]
+fn fund_escrow_initializes_last_period_end_block_to_none() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        let escrow = Escrow::escrows(LEASE).unwrap();
+        assert_eq!(escrow.last_period_end_block, None);
+        // The seconds field keeps its own initialization, unchanged.
+        assert_eq!(escrow.last_period_end, 0);
+    });
+}
+
+#[test]
+fn complete_and_payout_moves_last_period_end_block_to_the_acceptance_block() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        System::set_block_number(5);
+        // normal_evidence: period [0, 10) -- the seconds field records
+        // the evidence's own period_end (10), the block field the block
+        // of the acceptance (5). The two units never mix.
+        assert_ok!(Escrow::complete_and_payout(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            normal_evidence()
+        ));
+        let escrow = Escrow::escrows(LEASE).unwrap();
+        assert_eq!(escrow.last_period_end_block, Some(5));
+        assert_eq!(escrow.last_period_end, 10);
+        // settled_at records the same acceptance block (both written by
+        // the same call at the same block).
+        assert_eq!(escrow.settled_at, Some(5));
+    });
+}
+
+#[test]
+fn stream_settle_moves_last_period_end_block_to_the_acceptance_block() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        System::set_block_number(7);
+        assert_ok!(Escrow::stream_settle(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            stream_evidence(LEASE, 1, 0, 10, 10) // charge 20
+        ));
+        let escrow = Escrow::escrows(LEASE).unwrap();
+        assert_eq!(escrow.last_period_end_block, Some(7));
+        assert_eq!(escrow.last_period_end, 10);
+        assert_eq!(escrow.last_streamed_at, Some(7));
+    });
+}
+
+#[test]
+fn final_period_via_complete_and_payout_moves_the_block_field() {
+    // Amendment 2 test 11, first half: a streaming escrow whose FINAL
+    // period is charged through `complete_and_payout` (the cumulative-
+    // aware completion path) moves the field to the completion's block --
+    // the reason the field exists next to `last_streamed_at`, which
+    // `complete_and_payout` never sets.
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        System::set_block_number(3);
+        assert_ok!(Escrow::stream_settle(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            stream_evidence(LEASE, 1, 0, 10, 10) // charge 20
+        ));
+        assert_eq!(
+            Escrow::escrows(LEASE).unwrap().last_period_end_block,
+            Some(3)
+        );
+        System::set_block_number(9);
+        // A larger charge than the streamed one: the final period.
+        assert_ok!(Escrow::complete_and_payout(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            signed_evidence(&provider_pair(), LEASE, 2, 10, 30, 30, 0, 0, 0, 0, 0, 1)
+        ));
+        let escrow = Escrow::escrows(LEASE).unwrap();
+        assert_eq!(
+            escrow.last_period_end_block,
+            Some(9),
+            "the completion moved the anchor"
+        );
+        assert_eq!(escrow.last_period_end, 30);
+        assert_eq!(escrow.state, EscrowState::Completed);
+    });
+}
+
+#[test]
+fn resolve_dispute_does_not_move_last_period_end_block() {
+    // Amendment 2 test 11, second half: a `resolve_dispute` is NOT a
+    // period acceptance -- it resets `settled_at` (the signal
+    // Amendment 2 §2 explicitly rejected as the clip anchor) but must
+    // leave the block field on the block that actually accepted the last
+    // charged period.
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        System::set_block_number(3);
+        assert_ok!(Escrow::stream_settle(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            stream_evidence(LEASE, 1, 0, 10, 10) // charge 20
+        ));
+        System::set_block_number(4);
+        assert_ok!(Escrow::dispute_escrow(
+            RuntimeOrigin::signed(PAYER),
+            LEASE,
+            [1u8; 32]
+        ));
+        System::set_block_number(20);
+        assert_ok!(Escrow::resolve_dispute(
+            RuntimeOrigin::root(),
+            LEASE,
+            DisputeOutcome::PayProvider(80)
+        ));
+        let escrow = Escrow::escrows(LEASE).unwrap();
+        assert_eq!(
+            escrow.last_period_end_block,
+            Some(3),
+            "resolve_dispute must NOT move the clip anchor"
+        );
+        // settled_at DID move to the resolution block -- the exact
+        // divergence Amendment 2 §2 names.
+        assert_eq!(escrow.settled_at, Some(20));
+        assert_eq!(escrow.state, EscrowState::Completed);
+    });
+}
+
+#[test]
+fn resolve_dispute_refund_payer_does_not_move_last_period_end_block() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        System::set_block_number(3);
+        assert_ok!(Escrow::stream_settle(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            stream_evidence(LEASE, 1, 0, 10, 10) // charge 20
+        ));
+        System::set_block_number(4);
+        assert_ok!(Escrow::dispute_escrow(
+            RuntimeOrigin::signed(PAYER),
+            LEASE,
+            [1u8; 32]
+        ));
+        System::set_block_number(20);
+        assert_ok!(Escrow::resolve_dispute(
+            RuntimeOrigin::root(),
+            LEASE,
+            DisputeOutcome::RefundPayer
+        ));
+        let escrow = Escrow::escrows(LEASE).unwrap();
+        assert_eq!(escrow.last_period_end_block, Some(3));
+        assert_eq!(escrow.state, EscrowState::Refunded);
+    });
+}
+
+#[test]
+fn refund_escrow_does_not_move_last_period_end_block() {
+    // A refund closes the escrow; it accepts no period, so the field
+    // keeps the block of the last acceptance (None when nothing ever
+    // streamed).
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        System::set_block_number(3);
+        assert_ok!(Escrow::stream_settle(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            stream_evidence(LEASE, 1, 0, 10, 10) // charge 20
+        ));
+        // RefundWindow (10 blocks) since last_streamed_at (3).
+        System::set_block_number(13);
+        assert_ok!(Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE));
+        let escrow = Escrow::escrows(LEASE).unwrap();
+        assert_eq!(escrow.last_period_end_block, Some(3));
+        assert_eq!(escrow.state, EscrowState::Refunded);
     });
 }
