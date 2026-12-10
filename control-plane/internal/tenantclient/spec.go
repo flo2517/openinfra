@@ -38,6 +38,7 @@ import (
 	"crypto/rand"
 	"fmt"
 
+	"github.com/google/uuid"
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 	"google.golang.org/protobuf/proto"
 
@@ -68,6 +69,26 @@ type SpecInputs struct {
 	Runtime agentv1.Runtime
 }
 
+// ValidateWorkloadID checks a workload id against the system-wide UUID
+// contract (#319): google/uuid's Parse -- the very call internal/workloadapi's
+// submit path makes ("workload_id must be a UUID", service.go) and the form
+// the Agent executor's deploy gate accepts (agent-executor's Uuid::parse_str,
+// lib.rs's deployment gate and vm/mod.rs's validate). The accepted forms are
+// Parse's: hyphenated 8-4-4-4-12, simple (32 hex chars), urn:uuid: and
+// braced -- case-insensitive, and NEITHER gate enforces a version (v1, v4,
+// the nil UUID all parse). A non-UUID id must be refused here, before
+// signing schedule_workload: the chain hashes the spec and schedules
+// regardless, so a non-UUID id would otherwise reach the Agent only to be
+// refused at its deploy gate -- after scheduling + delivery (#319, found in
+// #314's #281 fresh-stack runs).
+func ValidateWorkloadID(id string) error {
+	if _, err := uuid.Parse(id); err != nil {
+		return fmt.Errorf("%w (the contract internal/workloadapi enforces and the Agent executor's deploy gate checks), got %q",
+			ErrWorkloadIDNotUUID, id)
+	}
+	return nil
+}
+
 // BuildSpecBytes returns the tenant's spec_bytes: the 32-byte salt ‖ the
 // proto3 encoding of the DeployRequest payload. The salt is generated from
 // crypto/rand unless `salt` is supplied (tests + the deterministic-retry
@@ -75,6 +96,9 @@ type SpecInputs struct {
 func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 	if inputs.WorkloadID == "" {
 		return nil, fmt.Errorf("tenantclient: the spec needs a workload_id (one lease binds one named workload)")
+	}
+	if err := ValidateWorkloadID(inputs.WorkloadID); err != nil {
+		return nil, err
 	}
 	if inputs.Image == "" {
 		return nil, fmt.Errorf("tenantclient: the spec needs an image")
