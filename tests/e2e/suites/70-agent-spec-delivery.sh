@@ -316,11 +316,26 @@ wait_until 180 3 "the Agent to deploy the delivered spec (start.log)" \
 log "row 1: the Agent deployed the verified spec (pull-path deploy succeeded)"
 
 # The on-chain confirmation marker (common.sh's chainverify-backed helper --
-# the chain, not the Agent's log, is the evidence).
-confirm_block="$(deploy_confirmation_block "$row1_lease")" \
-  || fail "row 1: the confirmation read failed"
+# the chain, not the Agent's log, is the evidence). The confirmation is
+# ENQUEUED by the deploy hook and submitted asynchronously by the Agent's
+# confirmation submitter (light client: submission + GRANDPA finality take
+# seconds AFTER the deploy log line above), so the marker is WAITED for,
+# not read immediately -- an immediate read races the submission and reads
+# 0. Found by #281's fresh-stack re-run: the deploy succeeded
+# ("pull-path deploy succeeded"), the marker was still 0 seconds later, and
+# the immediate read failed the row (the Agent then died in cleanup with
+# the submission still in flight). Bounded at 120 s: submitter cadence +
+# tx propagation + finality, with margin; a timeout dumps the Agent's log
+# (the submission's own errors name themselves there).
+confirm_block=0
+for _ in $(seq 1 24); do
+  confirm_block="$(deploy_confirmation_block "$row1_lease")" || confirm_block=0
+  [[ "$confirm_block" != "0" ]] && break
+  sleep 5
+done
 if [[ "$confirm_block" == "0" ]]; then
-  fail "row 1: the lease is not deploy-confirmed on chain (marker=0)"
+  tail -30 "$agent_dir/start.log" >&2 || true
+  fail "row 1: the lease is not deploy-confirmed on chain within 120s (marker=0 -- the Agent's light-client confirmation submission did not land; see $agent_dir/start.log)"
 fi
 log "row 1: deploy confirmed on chain (DeployConfirmations[$row1_lease] = block $confirm_block)"
 
