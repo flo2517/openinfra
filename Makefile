@@ -51,23 +51,154 @@ dev-up:
 	test -x deployments/scripts/generate-dev-certs.sh
 	deployments/scripts/generate-dev-certs.sh
 	docker compose --env-file .env -f deployments/docker-compose.yml config --quiet
-	docker compose --env-file .env -f deployments/docker-compose.yml up -d --build --wait
+	# Two-phase start (issue #305): the core services are waited on; the
+	# Provider Agent(s) start afterwards, WITHOUT --wait. On a fresh stack
+	# the Agent's first join can only end in ADR-036 §1's activation bond
+	# precondition -- a fresh chain carries no bond and only the Agent's own
+	# key places one (ADR-044 Amendment 1) -- so the Agent's healthcheck
+	# (its gRPC port, open only once a join succeeded) cannot pass until the
+	# funding + chain-source steps below run. Waiting on it here would fail
+	# `up --wait` (docker marks the container unhealthy) and deadlock dev-up
+	# before the funding step ever runs. The Agent starts anyway: it writes
+	# deployments/local/agent/{identity.key,config.yaml} on first start and
+	# crash-loops its bounded join retries in the background (harmless); the
+	# steps below fund it, give it a chain source, and wait for the stack's
+	# promise -- an ACTIVE provider, no manual step (issue #305's test 8).
+	@core_services=$$(docker compose --env-file .env -f deployments/docker-compose.yml config --services | grep -v '^provider-agent' | tr '\n' ' '); \
+	agent_services=$$(docker compose --env-file .env -f deployments/docker-compose.yml config --services | grep '^provider-agent' | tr '\n' ' ' || true); \
+	docker compose --env-file .env -f deployments/docker-compose.yml up -d --build --wait $$core_services; \
+	if [ -n "$$agent_services" ]; then \
+		docker compose --env-file .env -f deployments/docker-compose.yml up -d --build $$agent_services; \
+	fi
 	test -x deployments/scripts/bootstrap-network-validators.sh
-	# Runs after `up --wait` has already succeeded, so a failure here is
-	# not "nothing came up" -- postgres/redis/blockchain-node/
-	# control-plane/every provider-agent are already healthy and usable.
-	# It means a Network Validator didn't finish registering in time,
-	# which only matters for round-closing/quorum, not for the rest of
-	# the stack. Said explicitly on failure (found in review: a bare
-	# `make: *** Error 1` here reads as total failure, prompting an
-	# unnecessary `make dev-clean`) -- bootstrap-network-validators.sh is
-	# itself idempotent (is_registered short-circuits already-registered
-	# validators), so `make dev-up` again retries only what's left.
+	# Runs after the core services are up and healthy, so a failure here is
+	# not "nothing came up" -- postgres/redis/blockchain-node/control-plane
+	# are healthy and usable (the Provider Agent(s) start unwaited on
+	# purpose, see above). It means a Network Validator didn't finish
+	# registering in time, which only matters for round-closing/quorum, not
+	# for the rest of the stack. Said explicitly on failure (found in
+	# review: a bare `make: *** Error 1` here reads as total failure,
+	# prompting an unnecessary `make dev-clean`) --
+	# bootstrap-network-validators.sh is itself idempotent
+	# (is_registered short-circuits already-registered validators), so
+	# `make dev-up` again retries only what's left.
 	GO=$(GO) deployments/scripts/bootstrap-network-validators.sh || { \
 		echo "dev-up: the core stack is up and healthy -- this failure is only in Network Validator bootstrap (see the errors above)." >&2; \
 		echo "dev-up: rerun \`make dev-up\` to retry just the unregistered validator(s); no need to \`make dev-clean\` first." >&2; \
 		exit 1; \
 	}
+	# Dev funding (issue #305, ADR-044 Amendment 1 rule 5's dev funding
+	# path, wired in after the validator bootstrap per the owner's
+	# directive): fund the compose Provider Agent's chain account --
+	# obtained with `agent-cli account` run INSIDE the Agent's own
+	# container, so the address is byte-identical to the identity key the
+	# container bonds with (the exec retries cover the Agent's crash-loop
+	# restart gaps until the steps below settle it) -- and the dev
+	# tenant's wallet (--tenant: the seed is generated once under
+	# deployments/local/tenant/, funded ahead of ADR-046 fees +
+	# SchedulingDeposit, #230/#298). The script's chain-spec guard
+	# (openinfra-dev / openinfra-local only) applies unchanged. Idempotent:
+	# a rerun costs the genesis account one more transfer per account
+	# (negligible against its 1,000,000-unit balance).
+	@agent_account=""; \
+	for _ in 1 2 3 4 5 6 7 8 9 10; do \
+		agent_account=$$(docker compose --env-file .env -f deployments/docker-compose.yml exec -T provider-agent /usr/local/bin/openinfra-agent account 2>/dev/null | tr -d '[:space:]'); \
+		if [ -n "$$agent_account" ]; then break; fi; \
+		sleep 3; \
+	done; \
+	if [ -z "$$agent_account" ]; then \
+		echo "dev-up: could not read the compose Provider Agent's chain account with 'agent-cli account' (run inside its container) -- is the provider-agent service running?" >&2; \
+		echo "dev-up: the core stack is up and healthy -- this failure is only in dev account funding (see the errors above)." >&2; \
+		exit 1; \
+	fi; \
+	GO=$(GO) deployments/scripts/fund-dev-providers.sh "$$agent_account:compose-provider-agent" --tenant || { \
+		echo "dev-up: the core stack is up and healthy -- this failure is only in dev account funding (see the errors above)." >&2; \
+		echo "dev-up: rerun \`make dev-up\` to retry funding; no need to \`make dev-clean\` first." >&2; \
+		exit 1; \
+	}
+	# The compose Provider Agent's bond + activation wait (issue #305's test 8
+	# -- a fresh `make dev-up` reaches an ACTIVE provider with no manual step):
+	# the Agent's own bond step inside the container is currently blocked by an
+	# upstream bug -- the light-client source passes the account as hex to
+	# `system_accountNextIndex`, but smoldot 0.19's JSON-RPC accepts ONLY SS58
+	# (smoldot's json_rpc AccountId deserializer), so every light-client nonce
+	# read fails ("Invalid method parameter(s)") and the Agent's bond step
+	# stays DEGRADED (named, bounded retries). Until that is fixed upstream,
+	# dev-up places the bond the way the Agent's own degraded message and the
+	# README prescribe: `agent-cli bond` -- the Agent's ONE-SHOT bond (ADR-044
+	# Amendment 1 rule 3) -- run here with the compose Agent's OWN identity
+	# (deployments/local/agent/identity.key: self-service holds -- the Agent's
+	# key places the bond, the funds are the Agent's, no Control Plane code
+	# path touches collateral, rule 5), over the operator_node source on the
+	# host's loopback (the node's published port; the service container cannot
+	# reach it -- the operator_node fence accepts only literal loopback --
+	# hence a one-shot container of the Agent's OWN image on the host network,
+	# the README's documented Provider Join development convention). The bond
+	# rides the mortal submitter (#298) under the runtime's CheckMortalEra and
+	# pays its ADR-046 fee from the funded float. Idempotent: a re-run finds
+	# AlreadyBonded and places nothing. The Control Plane's Reconciler (#303)
+	# completes activation from the outbox row the Agent's earlier CompleteJoin
+	# committed; a restart (only when the Agent is not already healthy) makes
+	# its next join land on Active -- persisting the provider id and opening
+	# its gRPC port (the healthcheck) -- and the bounded wait proves the
+	# promise: the Agent healthy AND a provider ACTIVE in Postgres (the
+	# authoritative store -- NODE_STATUS_ACTIVE = 2).
+	@identity_file="$(CURDIR)/deployments/local/agent/identity.key"; \
+	i=0; \
+	while [ ! -s "$$identity_file" ] && [ $$i -lt 30 ]; do sleep 2; i=$$((i + 1)); done; \
+	if [ ! -s "$$identity_file" ]; then \
+		echo "dev-up: $$identity_file was never written -- the provider-agent entrypoint did not run (is the service up?)." >&2; \
+		exit 1; \
+	fi; \
+	bond_work="$$(mktemp -d)"; \
+	trap 'rm -rf "$$bond_work"' EXIT; \
+	printf 'agent:\n  id: null\n  protocol_version: "1"\n  agent_version: "0.1.0"\nsecurity:\n  key_path: /work/identity.key\ncontrol_plane:\n  endpoint: https://control-plane:50051\nexecutor:\n  state_path: /work/state\n  max_workloads: 8\n  max_cpu_cores: 8.0\n  max_memory_mb: 16384\n  pids_limit: 128\n  max_egress_mbps: 10000\nchain:\n  source: operator_node\n  operator_node_endpoint: %s\n' \
+		"$${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}" \
+		>"$$bond_work/config.yaml"; \
+	agent_image=$$(docker inspect --format '{{.Image}}' "$$(docker compose --env-file .env -f deployments/docker-compose.yml ps -q provider-agent)"); \
+	echo "dev-up: placing the compose Provider Agent's own bond (one-shot container of the Agent's own image: agent-cli bond, the Agent's identity, operator_node on the host loopback)..."; \
+	bond_output=$$(docker run --rm --network host --user "$$(id -u):$$(id -g)" \
+		-v "$$bond_work:/work" \
+		-v "$$identity_file:/work/identity.key:ro" \
+		-v "$(CURDIR)/deployments/local/agent/.openinfra-state:/work/state" \
+		-w /work \
+		--entrypoint /usr/local/bin/openinfra-agent \
+		"$$agent_image" bond 2>&1); \
+	bond_rc=$$?; \
+	printf '%s\n' "$$bond_output"; \
+	if [ "$$bond_rc" -ne 0 ]; then \
+		echo "dev-up: the one-shot bond failed (see the output above)." >&2; \
+		echo "dev-up: the core stack is up and healthy -- this failure is only in the compose Provider Agent's activation." >&2; \
+		echo "dev-up: rerun \`make dev-up\` once the cause is addressed; no need to \`make dev-clean\` first." >&2; \
+		exit 1; \
+	fi; \
+	container_id=$$(docker compose --env-file .env -f deployments/docker-compose.yml ps -q provider-agent); \
+	health=$$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$$container_id" 2>/dev/null || true); \
+	if [ "$$health" != "healthy" ]; then \
+		echo "dev-up: restarting provider-agent so its join completes against the placed bond..."; \
+		docker compose --env-file .env -f deployments/docker-compose.yml restart provider-agent || { \
+			echo "dev-up: could not restart provider-agent (see above)." >&2; \
+			exit 1; \
+		}; \
+	fi; \
+	echo "dev-up: waiting for the compose Provider Agent to reach an ACTIVE provider (bounded, 300s)..."; \
+	i=0; \
+	active=0; \
+	while [ $$i -lt 60 ]; do \
+		container_id=$$(docker compose --env-file .env -f deployments/docker-compose.yml ps -q provider-agent); \
+		health=$$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$$container_id" 2>/dev/null || true); \
+		active_count=$$(docker compose --env-file .env -f deployments/docker-compose.yml exec -T postgres sh -c 'psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -tAc "SELECT count(*) FROM providers WHERE status=2"' 2>/dev/null || true); \
+		if [ "$$health" = "healthy" ] && [ "$$active_count" -ge 1 ] 2>/dev/null; then active=1; break; fi; \
+		sleep 5; \
+		i=$$((i + 1)); \
+	done; \
+	if [ "$$active" -ne 1 ]; then \
+		echo "dev-up: the compose Provider Agent did not reach an ACTIVE provider within 300s." >&2; \
+		echo "dev-up: the core stack is up and healthy -- check \`docker compose logs provider-agent\` (the join's bond step names every degraded state)." >&2; \
+		echo "dev-up: rerun \`make dev-up\` once the cause is addressed; no need to \`make dev-clean\` first." >&2; \
+		exit 1; \
+	fi; \
+	echo "dev-up: the compose Provider Agent is ACTIVE -- a fresh stack reached it with no manual step (issue #305's test 8)"
 
 dev-down:
 	docker compose --env-file .env -f deployments/docker-compose.yml down

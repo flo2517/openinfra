@@ -6,7 +6,8 @@ set -euo pipefail
 # Transfers MinProviderStake plus the ADR-046 §2 fee float from the dev
 # genesis account (the Control Plane's bridge/sudo account -- the only
 # account endowed at genesis, blockchain/node/src/chain_spec.rs) to each dev
-# provider account named on the command line. This is NOT custody: the
+# provider account named on the command line -- and, under --tenant, to the
+# dev tenant's account (see below). This is NOT custody: the
 # genesis account transfers its OWN funds, and the provider still bonds with
 # its OWN key (pallet-provider-registry's bond_stake is ensure_signed --
 # ADR-036 §1's self-service rule holds; no Control Plane code path ever
@@ -24,12 +25,29 @@ set -euo pipefail
 # refusal, never a warning.
 #
 # Usage:
-#   deployments/scripts/fund-dev-providers.sh <account-hex>[:label] [<account-hex>[:label] ...]
+#   deployments/scripts/fund-dev-providers.sh [--tenant] <account-hex>[:label] [<account-hex>[:label] ...]
 #
 # Each <account-hex> is a 32-byte (64 hex char) chain account -- the
 # provider Agent's identity public key. Get one with:
 #   (cd <agent work dir> && cargo run -p agent-cli -- account)   # or the built binary
 # <label> is optional and only names the account in the log lines.
+#
+# --tenant (issue #305's scope-widening comment): also funds the DEV TENANT's
+# account -- the wallet `control-plane/cmd/tenantctl` signs schedule_workload
+# with (ADR-045 §1: the tenant's own Ed25519 seed, never the bridge's). The
+# seed lives at deployments/local/tenant/tenant.key and is generated there on
+# first use (32 bytes from /dev/urandom, mode 0600 -- the entrypoint's
+# identity-key idiom); the funded account IS the seed's public key, derived
+# with `tenantctl account` (#298's canonical tool -- the very derivation
+# tenantctl submit signs with), the same contract as `agent-cli account` for
+# a provider. The amount is the same dev float as a provider's: ADR-046
+# fees (#298, merged) are charged up front on every extrinsic and
+# schedule_workload holds its SchedulingDeposit, so this float is what the
+# tenant pays them from -- re-running the script tops it up. The chain-spec
+# guard, the health wait, and the finality wait apply unchanged. `make
+# dev-up` calls the script with the compose Provider Agent's account AND
+# --tenant (issue #305's wiring); --tenant may also be combined with
+# positional accounts by hand.
 #
 # Environment overrides (the bootstrap-network-validators.sh idiom):
 #   SUBSTRATE_RPC_URL  default http://127.0.0.1:9944 (the Compose stack's
@@ -38,9 +56,11 @@ set -euo pipefail
 #                      MinProviderStake (blockchain/runtime/src/lib.rs);
 #                      the amount the provider must be able to bond
 #   FEE_FLOAT          default 100 -- ADR-046 §2's operational float on top
-#                      of the bond (Amendment 1 rule 2's third condition;
-#                      the runtime is feeless until #230, so today this is a
-#                      forward-looking guard)
+#                      of the bond (Amendment 1 rule 2's third condition).
+#                      #298 (ADR-046) is merged: fees are charged up front on
+#                      every extrinsic, so this float is what the bond's fee
+#                      -- and the dev tenant's schedule_workload fee +
+#                      SchedulingDeposit (10, --tenant mode) -- is paid from.
 #
 # Idempotent in the bootstrap script's sense: re-running costs the genesis
 # account one more transfer per provider (negligible against its 1,000,000
@@ -72,18 +92,25 @@ bridge_key="$repo_root/deployments/local/certs/bridge-key.pem"
 dev_chain_names=("OpenInfra Development" "OpenInfra Local Testnet")
 
 usage() {
-  echo "usage: fund-dev-providers.sh <account-hex>[:label] [<account-hex>[:label] ...]" >&2
+  echo "usage: fund-dev-providers.sh [--tenant] <account-hex>[:label] [<account-hex>[:label] ...]" >&2
   echo "  dev/E2E-only (ADR-044 Amendment 1 rule 5): funds each provider account with" >&2
-  echo "  MinProviderStake + fee float from the dev genesis account. Refuses any chain" >&2
-  echo "  whose spec is not openinfra-dev / openinfra-local." >&2
+  echo "  MinProviderStake + fee float from the dev genesis account. --tenant also funds" >&2
+  echo "  the dev tenant's account (seed generated at deployments/local/tenant/tenant.key" >&2
+  echo "  on first use). Refuses any chain whose spec is not openinfra-dev / openinfra-local." >&2
   exit 2
 }
 
-# --- arguments: at least one account, each a 32-byte hex (optional :label) --
+# --- arguments: --tenant flag plus at least one account (or --tenant alone),
+# each account a 32-byte hex (optional :label) --------------------------------
 [[ $# -ge 1 ]] || usage
+tenant_mode=0
 accounts=()
 labels=()
 for arg in "$@"; do
+  if [[ "$arg" == "--tenant" ]]; then
+    tenant_mode=1
+    continue
+  fi
   account="${arg%%:*}"
   label="${arg#*:}"
   [[ "$label" == "$arg" ]] && label="$account"
@@ -100,6 +127,44 @@ for arg in "$@"; do
   accounts+=("$(tr '[:upper:]' '[:lower:]' <<<"$account")")
   labels+=("$label")
 done
+
+# --- --tenant: the dev tenant's wallet seed and its account ------------------
+if [[ "$tenant_mode" -eq 1 ]]; then
+  tenant_seed="$repo_root/deployments/local/tenant/tenant.key"
+  if [[ ! -f "$tenant_seed" ]]; then
+    echo "fund-dev-providers: generating the dev tenant seed at $tenant_seed (first --tenant run)"
+    mkdir -p "$(dirname "$tenant_seed")"
+    temporary_seed="$tenant_seed.tmp"
+    ( umask 077; head -c 32 /dev/urandom >"$temporary_seed" )
+    chmod 600 "$temporary_seed"
+    mv "$temporary_seed" "$tenant_seed"
+  fi
+  seed_bytes="$(stat -c %s "$tenant_seed")"
+  if [[ "$seed_bytes" -ne 32 ]]; then
+    echo "fund-dev-providers: $tenant_seed is $seed_bytes bytes -- the tenant wallet seed must be exactly 32 (Ed25519); refusing to fund an account derived from a corrupt seed" >&2
+    exit 1
+  fi
+  # The account IS the seed's public key -- derived with `tenantctl account`
+  # (#298's canonical tool: the very derivation tenantctl submit signs with,
+  # tenantclient.AccountFromSeed over ed25519.NewKeyFromSeed), the same
+  # contract as `agent-cli account` for a provider. One tool, one
+  # derivation, no drift -- and the funded account is byte-identical to the
+  # wallet tenantctl will sign with.
+  if ! tenant_account="$(
+    cd "$repo_root/control-plane"
+    "$GO" run ./cmd/tenantctl account --wallet "$tenant_seed"
+  )"; then
+    echo "fund-dev-providers: deriving the dev tenant account from $tenant_seed failed (tenantctl account)" >&2
+    exit 1
+  fi
+  if [[ ! "$tenant_account" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "fund-dev-providers: the seed derivation did not print a 64-hex account: '$tenant_account'" >&2
+    exit 1
+  fi
+  echo "fund-dev-providers: dev tenant account derived from $tenant_seed: $tenant_account"
+  accounts+=("$tenant_account")
+  labels+=("dev-tenant")
+fi
 
 if [[ ! -f "$bridge_key" ]]; then
   echo "fund-dev-providers: $bridge_key does not exist -- the dev stack's genesis account key is generated with the stack (run 'make dev-up' once, or generate-dev-certs.sh)" >&2
@@ -154,22 +219,25 @@ if [[ "$spec_ok" -ne 1 ]]; then
 fi
 echo "fund-dev-providers: chain spec guard passed ('$chain_name' is a dev spec)"
 
-# --- fund each account from the genesis account (bootstrap idiom) -----------
+# --- fund one account from the genesis account (bootstrap idiom) -------------
 # `go run ./cmd/controlplane-admin` resolves against the control-plane
-# module, so the funding loop runs from there (the bootstrap script's exact
+# module, so the funding runs from there (the bootstrap script's exact
 # shape: cd into control-plane/, SUBSTRATE_RPC_URL + SUBSTRATE_SIGNER_KEY_FILE
-# from the environment).
-for i in "${!accounts[@]}"; do
-  account="${accounts[$i]}"
-  label="${labels[$i]}"
+# from the environment). Retried and failure-tolerant for the same reason
+# bootstrap-network-validators.sh is (PR #135 review): a bare, unretried call
+# would let a single transient chain-RPC hiccup abort the whole script under
+# `set -e`. fund_output is kept so the LAST attempt's output can be surfaced
+# if funding never succeeds -- distinguishing a permanent misconfiguration
+# (wrong signer key, wrong RPC endpoint) from a transient one.
+#
+# NOTE: a zero exit status proves the TRANSACTION POOL accepted the
+# extrinsic -- controlplane-admin's submitSigned returns on pool acceptance,
+# not inclusion -- NOT that the transfer landed. verify_landed below is what
+# makes "funded" an honest claim.
+fund_one() {
+  local account="$1" label="$2"
   echo "fund-dev-providers: funding $label (account=$account, amount=$FUND_AMOUNT = MinProviderStake $PROVIDER_STAKE + fee float $FEE_FLOAT)"
-  # Retried and failure-tolerant for the same reason bootstrap-network-
-  # validators.sh is (PR #135 review): a bare, unretried call would let a
-  # single transient chain-RPC hiccup abort the whole script under `set -e`.
-  # fund_output is kept so the LAST attempt's output can be surfaced if
-  # funding never succeeds -- distinguishing a permanent misconfiguration
-  # (wrong signer key, wrong RPC endpoint) from a transient one.
-  fund_output=""; attempt=0; funded=0
+  local fund_output="" attempt=0 funded=0
   for attempt in $(seq 1 10); do
     if fund_output=$(
       cd "$repo_root/control-plane"
@@ -186,15 +254,96 @@ for i in "${!accounts[@]}"; do
     echo "$fund_output" >&2
     exit 1
   fi
-  echo "fund-dev-providers: $label funded"
+  echo "fund-dev-providers: $label funded (pool-accepted; landing verified below)"
+}
+
+# --- the account's free balance in FINALIZED state ----------------------------
+# System::Account's storage key: twox128("System") ++ twox128("Account") ++
+# blake2b-128(account) ++ account -- the twox128 halves are universal
+# Substrate constants (xxhash64 of the fixed pallet/item names; identical on
+# every chain -- that is the point of the storage layout), and the blake2b +
+# raw tail is exactly control-plane's blockchainbridge MapStorageKey
+# construction. The free balance is the u64 LE at offset 16 of the AccountInfo
+# (#298's empirical note -- the same offset agent-cli's float monitor reads).
+# Prints the balance, or -1 on any read/parse error (never a silent 0).
+free_balance() {
+  python3 - "$SUBSTRATE_RPC_URL" "$1" <<'PY'
+import hashlib, json, sys, urllib.request
+
+rpc, account = sys.argv[1], sys.argv[2]
+key = (
+    "0x26aa394eea5630e07c48ae0c9558cef7"  # twox128("System")
+    "b99d880ec681799c0cf30e8886371da9"    # twox128("Account")
+    + hashlib.blake2b(bytes.fromhex(account), digest_size=16).hexdigest()
+    + account
+)
+request = urllib.request.Request(
+    rpc,
+    data=json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": "state_getStorage", "params": [key]}
+    ).encode(),
+    headers={"Content-Type": "application/json"},
+)
+try:
+    with urllib.request.urlopen(request, timeout=10) as response:
+        result = json.loads(response.read()).get("result")
+except Exception:
+    result = None
+if not result:
+    print(-1)
+else:
+    print(int.from_bytes(bytes.fromhex(result[2:])[16:24], "little"))
+PY
+}
+
+# --- fund every account -------------------------------------------------------
+for i in "${!accounts[@]}"; do
+  fund_one "${accounts[$i]}" "${labels[$i]}"
 done
 
-# Wait for the transfers to finalize before exiting (the bootstrap
-# precedent's 15 s): the next step -- the provider Agent's bond decision --
-# reads FINALIZED state, and a balance read that races the transfer's
-# finality sees the pre-funding balance (a named shortfall, retried -- never
-# wrong, but pointlessly degraded for one tick).
+# Wait for the transfers to finalize before verifying (the bootstrap
+# precedent's 15 s): the verification reads FINALIZED state, and a balance
+# read that races the transfer's finality sees the pre-funding balance.
 echo "fund-dev-providers: waiting 15s for the transfers to finalize..."
 sleep 15
+
+# --- verify the transfers LANDED, re-funding whatever is short (bounded) -----
+# A pool-accepted transfer can still be dropped before inclusion -- seen live
+# in #305's first run: the genesis account's other submissions (the Control
+# Plane re-submits a provider registration while that provider sits unbonded)
+# raced the funding submission for the same sequential nonce, the funding
+# extrinsic was lost from the pool, and the Agent's bond step then reported a
+# shortfall on a balance the script had already "funded". "funded" must mean
+# landed, so every account's free balance is read back from finalized state
+# and any shortfall is re-funded, bounded (3 rounds).
+verify_round=0
+while true; do
+  short_indices=()
+  for i in "${!accounts[@]}"; do
+    balance="$(free_balance "${accounts[$i]}")"
+    if [[ "$balance" -lt "$FUND_AMOUNT" ]]; then
+      short_indices+=("$i")
+    fi
+  done
+  if [[ ${#short_indices[@]} -eq 0 ]]; then
+    break
+  fi
+  verify_round=$((verify_round + 1))
+  if [[ "$verify_round" -gt 3 ]]; then
+    echo "fund-dev-providers: REFUSING to report success -- after 3 verification rounds these accounts' finalized free balances still do not cover $FUND_AMOUNT:" >&2
+    for i in "${short_indices[@]}"; do
+      echo "fund-dev-providers:   ${labels[$i]} (${accounts[$i]}): balance $(free_balance "${accounts[$i]}")" >&2
+    done
+    echo "fund-dev-providers: the chain at $SUBSTRATE_RPC_URL is not accepting the funding transfers -- investigate before bonding (the Agent's bond step stays DEGRADED on a shortfall)." >&2
+    exit 1
+  fi
+  echo "fund-dev-providers: verification round $verify_round: ${#short_indices[@]} account(s) short of $FUND_AMOUNT in finalized state -- re-funding"
+  for i in "${short_indices[@]}"; do
+    fund_one "${accounts[$i]}" "${labels[$i]}"
+  done
+  echo "fund-dev-providers: waiting 15s for the re-funds to finalize..."
+  sleep 15
+done
+echo "fund-dev-providers: verification passed -- every funded account's finalized free balance covers $FUND_AMOUNT"
 
 echo "fund-dev-providers: done -- each provider now bonds with its OWN key (bond_stake, ADR-036 §1 self-service); the Control Plane never fronts collateral"

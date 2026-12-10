@@ -468,10 +468,15 @@ impl ChainVerifier for LightClientSource {
     }
 
     async fn account_nonce(&self, account: &[u8; 32]) -> Result<u64, ChainError> {
+        // smoldot's JSON-RPC takes the account as an SS58 address ONLY
+        // (its AccountId deserializer runs ss58::decode -- no hex
+        // fallback): the hex form fails with "Invalid method parameter(s)"
+        // (-32602), which killed every light-client provider-signed write
+        // in #305's first live run. See the ss58 module's doc.
         let value = self
             .rpc(
                 "system_accountNextIndex",
-                serde_json::json!([format!("0x{}", hex::encode(account))]),
+                serde_json::json!([crate::ss58::ss58_address(account)]),
             )
             .await?;
         parse_account_index(&value)
