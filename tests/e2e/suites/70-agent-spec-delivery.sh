@@ -69,11 +69,13 @@
 #      resync them again if it merges first; see
 #      internal/tenantclient/client.go). The gate reads
 #      state_getRuntimeVersion and fails with both pairs named.
-#   2. OnChainSchedulingEnabled is ON (the root flip -- ADR-038 §8; it is
-#      not wired into the dev stack's up path today, same sequencing note
-#      as suite 60's row 4 / issue #281). Row 1's submission fails loudly
-#      with the runtime's OnChainSchedulingDisabled error when it is off;
-#      the header names it so the failure is not mistaken for a regression.
+#   2. OnChainSchedulingEnabled is ON (the root flip -- ADR-038 §8; since
+#      issue #281's tool, `make dev-up` enables it -- idempotently, after
+#      the funding step -- via
+#      `controlplane-admin set-on-chain-scheduling --enable`). Row 1's
+#      submission fails loudly with the runtime's OnChainSchedulingDisabled
+#      error when it is off; the header names it so the failure is not
+#      mistaken for a regression.
 #   3. The full stack (make dev-up) -- require_stack_up fails fast like
 #      every suite here.
 #

@@ -116,6 +116,29 @@ dev-up:
 		echo "dev-up: rerun \`make dev-up\` to retry funding; no need to \`make dev-clean\` first." >&2; \
 		exit 1; \
 	}
+	# On-chain scheduling flag (issue #281, owner decision 2026-12-10):
+	# enable OnChainSchedulingEnabled AFTER the funding step -- the flip is
+	# ADR-038 §8's root act (sudo-wrapped set_on_chain_scheduling) and signs
+	# with the SAME bridge key the funding script just used, so it runs
+	# after that script's own finalized-nonce reads and landing verification
+	# (the #311 review's nonce-contention note). The tool itself makes the
+	# step idempotent and contention-safe: it re-reads the flag from
+	# finalized storage before submitting (already ON => no-op, nothing
+	# submitted), retries the submission on transient failures, waits for
+	# finalization, and reports the READ-BACK value -- never an assumed
+	# success. The tool refuses any chain that is not a dev spec; this
+	# stack's chain is openinfra-dev. A failure here does NOT mean the
+	# stack is down -- same framing as the funding step: rerun `make
+	# dev-up` to retry just the flag.
+	@echo "dev-up: enabling the on-chain scheduling flag (issue #281, idempotent)..." && \
+	cd control-plane && \
+	SUBSTRATE_RPC_URL="$${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}" \
+	SUBSTRATE_SIGNER_KEY_FILE="$(CURDIR)/deployments/local/certs/bridge-key.pem" \
+	$(GO) run ./cmd/controlplane-admin set-on-chain-scheduling --enable || { \
+		echo "dev-up: the core stack is up and healthy -- this failure is only in the on-chain scheduling flag (issue #281)." >&2; \
+		echo "dev-up: rerun \`make dev-up\` to retry the flag; no need to \`make dev-clean\` first." >&2; \
+		exit 1; \
+	}
 	# The compose Provider Agent's bond + activation wait (issue #305's test 8
 	# -- a fresh `make dev-up` reaches an ACTIVE provider with no manual step):
 	# the Agent's own bond step inside the container is currently blocked by an
