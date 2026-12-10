@@ -84,7 +84,18 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 	defer f.mu.Unlock()
 	switch method {
 	case "state_getRuntimeVersion":
-		// specVersion 16, transactionVersion 8, not 15/8: issue #231
+		// specVersion 17, transactionVersion 9, not 16/8: issue #231
+		// (ADR-047 §3 -- remove root-issued challenges, slice 2/6 of
+		// #231's plan) removes pallet-availability's issue_challenge
+		// (call_index 1) and submit_response (call_index 2) calls and
+		// their storage -- the call REMOVALS change the chain's call
+		// encoding, so transaction_version moves 8 -> 9 under #255's
+		// rule (submit_proof keeps call_index 3: the hole is not a
+		// renumbering), and the storage/call/event/error/config change
+		// moves spec_version 16 -> 17. Full rationale in
+		// blockchainbridge/registrar.go's supportedSpecVersion comment.
+		//
+		// Now specVersion 16, transactionVersion 8, not 15/8: issue #231
 		// (ADR-047 §2 -- RoundSeed, slice 1/6 of #231's plan) gives
 		// pallet-network-validator the per-round committee seed (the
 		// RoundSeed storage map, the on_initialize hook that writes
@@ -129,8 +140,9 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		// for #240, the 9/4 sync for #249, the 10/4 sync for #252, the
 		// 11/4 sync for #285, the 12/5 sync for #229 slice 1, the 13/6
 		// sync for #229 slice 2, the 14/7 sync for #271, the 15/8 sync
-		// for #230, and the 16/8 sync for #231.
-		return map[string]any{"specVersion": 16, "transactionVersion": 8}, nil
+		// for #230, the 16/8 sync for #231 slice 1, and the 17/9 sync for
+		// #231 slice 2 (ADR-047 §3).
+		return map[string]any{"specVersion": 17, "transactionVersion": 9}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":

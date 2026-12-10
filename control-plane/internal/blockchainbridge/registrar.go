@@ -369,8 +369,37 @@ const (
 	// agent-chain build constants (EXPECTED_SPEC_VERSION /
 	// EXPECTED_TRANSACTION_VERSION) are synced to 16/8 in this same PR;
 	// the networkvalidator fake chain's values move with them.
-	supportedSpecVersion        = 16
-	supportedTransactionVersion = 8
+	//
+	// spec_version 16 -> 17, transaction_version 8 -> 9 (issue #231,
+	// ADR-047 §3 -- remove root-issued challenges, slice 2/6 of #231's
+	// plan): pallet-availability loses its root-issued challenge
+	// mechanism -- the issue_challenge (call_index 1) and submit_response
+	// (call_index 2) calls, the Challenge struct, the
+	// Challenges/PendingChallenges/NextChallengeId storage, the two
+	// challenge events, the seven challenge errors, and the
+	// ChallengeOrigin/MaxPendingChallenges/MaxChallengeLifetime config
+	// items are REMOVED; validator rounds (ADR-011) are the challenge
+	// mechanism. No caller existed (re-verified at branch time: no Go,
+	// Agent, proto, or e2e reference). Call indices 1/2 are a deliberate
+	// HOLE -- submit_proof keeps call_index 3 and FRAME gives every call
+	// variant an explicit codec index, so every surviving call's SCALE
+	// encoding is byte-identical. transaction_version MOVES with this
+	// bump (#255's rule: the call REMOVALS change the chain's call
+	// encoding -- a client still speaking the old vocabulary can send
+	// encodings this runtime no longer decodes), and this gate's
+	// exact-match exists precisely to refuse a runtime whose call
+	// vocabulary this bridge does not speak, so both constants move in
+	// lockstep (the drift tests catch a one-sided bump). The runtime
+	// registers MigrateValidatorChallenges, a VersionedMigration<0,1>
+	// that clears the removed challenge storage by RAW KEY (no value
+	// decode); the spec_version bump is load-bearing for it exactly as
+	// 4 -> 5 was for #218's migration. runtimeExtrinsicVersion stays 4
+	// -- the extrinsic ENVELOPE (TxExtension layout, signer/era/signature)
+	// is unchanged. The agent-chain build constants (EXPECTED_SPEC_VERSION
+	// / EXPECTED_TRANSACTION_VERSION) are synced to 17/9 in this same PR;
+	// the networkvalidator fake chain's values move with them.
+	supportedSpecVersion        = 17
+	supportedTransactionVersion = 9
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0

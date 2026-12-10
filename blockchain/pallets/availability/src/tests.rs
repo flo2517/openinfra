@@ -26,12 +26,9 @@ impl NetworkValidatorInspector<u64> for OnlyAccountSeven {
 
 parameter_types! { pub const MaxLifetime: u64 = 10; }
 impl crate::Config for Test {
-    type ChallengeOrigin = frame_system::EnsureRoot<u64>;
     type ProofOrigin = frame_system::EnsureRoot<u64>;
     type ProviderInspector = ();
     type ValidatorInspector = OnlyAccountSeven;
-    type MaxPendingChallenges = ConstU32<1>;
-    type MaxChallengeLifetime = MaxLifetime;
     type MaxProofAge = MaxLifetime;
     // ADR-046 §2 (issue #230): the heartbeat duty-refund window. The
     // runtime wires 5; the mock keeps it small so the window's edges are
@@ -57,65 +54,51 @@ fn heartbeat_records_block() {
     });
 }
 
+/// ADR-047 §3 (issue #231, slice 2/6): the surviving calls keep their
+/// exact on-wire call indices -- `submit_heartbeat` at 0, `submit_proof`
+/// at 3 -- and the indices the removed `issue_challenge`/`submit_response`
+/// used (1 and 2) are a hole no call can ever claim again. FRAME gives
+/// each call variant an explicit `#[codec(index = N)]`, so the gap is
+/// legal and every surviving call's SCALE encoding is byte-identical to
+/// before the removal; renumbering `submit_proof` down would have
+/// silently re-encoded it. This test pins both halves: the surviving
+/// indices, and the decode-time refusal of the removed ones.
 #[test]
-fn challenge_origin_and_pending_bound_are_enforced() {
-    new_test_ext().execute_with(|| {
-        assert_noop!(
-            Availability::issue_challenge(RuntimeOrigin::signed(9), 1, [1; 32], 2),
-            DispatchError::BadOrigin
-        );
-        assert_ok!(Availability::issue_challenge(
-            RuntimeOrigin::root(),
-            1,
-            [1; 32],
-            2
-        ));
-        assert_noop!(
-            Availability::issue_challenge(RuntimeOrigin::root(), 1, [2; 32], 2),
-            crate::Error::<Test>::TooManyPendingChallenges
-        );
-    });
-}
+fn surviving_call_indices_are_pinned_and_removed_ones_are_a_hole() {
+    use codec::{Decode, Encode};
 
-#[test]
-fn response_is_checked_for_owner_expiry_and_replay() {
-    new_test_ext().execute_with(|| {
-        System::set_block_number(1);
-        assert_ok!(Availability::issue_challenge(
-            RuntimeOrigin::root(),
-            1,
-            [7; 32],
-            2
-        ));
-        assert_noop!(
-            Availability::submit_response(RuntimeOrigin::signed(2), 0, [7; 32]),
-            crate::Error::<Test>::ChallengeNotFound
+    // submit_heartbeat: call index 0, no arguments.
+    let heartbeat = crate::Call::<Test>::submit_heartbeat {};
+    assert_eq!(heartbeat.encode(), vec![0u8]);
+
+    // submit_proof: call index 3 -- NOT renumbered down after the
+    // removal, so its wire encoding is unchanged.
+    let proof = crate::Call::<Test>::submit_proof {
+        provider: 1,
+        sequence: 2,
+        observed_at: 3,
+        successful_samples: 4,
+        total_samples: 5,
+        payload_hash: [6; 32],
+        signature: vec![7; 64],
+    };
+    assert_eq!(
+        proof.encode()[0],
+        3u8,
+        "submit_proof must keep call index 3 (the ADR-047 §3 gap is not a renumbering)"
+    );
+
+    // The removed calls' indices no longer decode: a stale client (or a
+    // signed transaction replayed from before the upgrade) carrying call
+    // index 1 or 2 is refused at decode time, before any dispatch.
+    for removed_index in [1u8, 2u8] {
+        let bytes = [removed_index; 9];
+        assert!(
+            crate::Call::<Test>::decode(&mut &bytes[..]).is_err(),
+            "call index {removed_index} died with issue_challenge/submit_response \
+             (ADR-047 §3) and must not decode"
         );
-        assert_noop!(
-            Availability::submit_response(RuntimeOrigin::signed(1), 0, [8; 32]),
-            crate::Error::<Test>::InvalidResponse
-        );
-        assert_ok!(Availability::submit_response(
-            RuntimeOrigin::signed(1),
-            0,
-            [7; 32]
-        ));
-        assert_noop!(
-            Availability::submit_response(RuntimeOrigin::signed(1), 0, [7; 32]),
-            crate::Error::<Test>::ChallengeNotFound
-        );
-        assert_ok!(Availability::issue_challenge(
-            RuntimeOrigin::root(),
-            1,
-            [9; 32],
-            1
-        ));
-        System::set_block_number(3);
-        assert_noop!(
-            Availability::submit_response(RuntimeOrigin::signed(1), 1, [9; 32]),
-            crate::Error::<Test>::ChallengeTimeout
-        );
-    });
+    }
 }
 
 #[test]
@@ -246,13 +229,15 @@ fn availability_summary_encoding_is_stable_for_the_control_plane_decoder() {
 
 // --- ADR-046 §2 (issue #230): the duty refunds ---------------------------
 //
-// The three availability duties -- submit_heartbeat, submit_response,
-// submit_proof -- are refunded (`Pays::No` in the post-dispatch info)
-// exactly when the ADR's column names: an honest heartbeat inside the
-// refund window, an answer to an open challenge addressed to the signer,
-// an accepted proof. Every refusal and every repeat keeps its fee (the
-// default post-dispatch info), which is the ADR's "a duty that fails, or
-// repeats one already recorded, keeps its fee".
+// The availability duties -- submit_heartbeat and submit_proof -- are
+// refunded (`Pays::No` in the post-dispatch info) exactly when the ADR's
+// column names: an honest heartbeat inside the refund window, an accepted
+// proof. Every refusal and every repeat keeps its fee (the default
+// post-dispatch info), which is the ADR's "a duty that fails, or repeats
+// one already recorded, keeps its fee". (The ADR's third availability row,
+// `submit_response` -- "it answers an open challenge addressed to it" --
+// died with ADR-047 §3's removal of the root-issued challenge path; the
+// refund mechanisms around it live on.)
 
 #[test]
 fn heartbeat_refund_is_at_most_one_per_interval() {
@@ -288,39 +273,6 @@ fn heartbeat_refund_is_at_most_one_per_interval() {
         // reachable refusal to pin here; the refusal path's no-refund
         // property is the error-return shape itself, which carries no
         // post-dispatch refund by construction.)
-    });
-}
-
-#[test]
-fn submit_response_success_is_a_refunded_duty() {
-    new_test_ext().execute_with(|| {
-        use frame_support::dispatch::Pays;
-
-        System::set_block_number(1);
-        assert_ok!(Availability::issue_challenge(
-            RuntimeOrigin::root(),
-            1,
-            [7; 32],
-            2
-        ));
-
-        // A wrong response: refused, keeps its fee.
-        assert_noop!(
-            Availability::submit_response(RuntimeOrigin::signed(1), 0, [8; 32]),
-            crate::Error::<Test>::InvalidResponse
-        );
-
-        // The correct answer to the open challenge addressed to the
-        // signer: refunded.
-        let ok = Availability::submit_response(RuntimeOrigin::signed(1), 0, [7; 32]).expect("ok");
-        assert_eq!(ok.pays_fee, Pays::No, "answering the challenge is free");
-
-        // The replay: the challenge is gone -- refused, keeps its fee
-        // ("repeats one already recorded, keeps its fee").
-        assert_noop!(
-            Availability::submit_response(RuntimeOrigin::signed(1), 0, [7; 32]),
-            crate::Error::<Test>::ChallengeNotFound
-        );
     });
 }
 

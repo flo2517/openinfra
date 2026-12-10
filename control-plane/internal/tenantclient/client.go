@@ -91,16 +91,17 @@ const (
 )
 
 // SupportedSpecVersion / SupportedTransactionVersion pin the call vocabulary
-// this client encodes against: the runtime as of #231 (ADR-047 §2 --
-// RoundSeed: pallet-network-validator's per-round committee seed; a storage
-// + logic change with NO call-encoding change, so SupportedTransactionVersion
-// stays 8). The pins track main
+// this client encodes against: the runtime as of #231 slice 2/6 (ADR-047 §3
+// -- remove root-issued challenges: pallet-availability loses
+// issue_challenge/submit_response and their storage; the call REMOVALS
+// change the call encoding, so both pins move -- #255's rule; submit_proof
+// keeps call_index 3, the hole is not a renumbering). The pins track main
 // at merge time -- see the package doc's runtime pin and drift_test.go (the
 // fifth aligned location; the drift detector fails the build when the
 // runtime renumbers and this pair does not follow).
 const (
-	SupportedSpecVersion        = 16
-	SupportedTransactionVersion = 8
+	SupportedSpecVersion        = 17
+	SupportedTransactionVersion = 9
 )
 
 // Errors, all named refusals.
