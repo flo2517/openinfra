@@ -81,6 +81,12 @@ mod fixture_values {
     pub const CONFIRMATION_BLOCK: u32 = 1234;
     /// The lease id both call fixtures encode.
     pub const FIXTURE_LEASE_ID: u64 = 1;
+    /// The round the RoundSeed storage-key fixture encodes (owner
+    /// review, PR #308): the Go bridge reads RoundSeed with
+    /// twox128("NetworkValidator") ++ twox128("RoundSeed") ++
+    /// Twox64Concat(le64(round)) -- this fixture pins those exact bytes
+    /// at this fixed round.
+    pub const ROUND_SEED_FIXTURE_ROUND: u64 = 7;
     // The tenant-signed schedule_workload fixture's inputs (#296's re-encoded
     // call + ADR-045 §4's delivery argument). The Go tenant client's test
     // (control-plane/internal/tenantclient/golden_fixture_test.go) MIRRORS
@@ -219,6 +225,21 @@ fn regenerate_fixtures() -> Vec<(&'static str, Vec<u8>)> {
             "map_prefix_deploy_confirmations.bin",
             map_prefix(b"Scheduling", b"DeployConfirmations").to_vec(),
         ),
+        // 7. The RoundSeed storage key at the fixture round (owner
+        //    review, PR #308): the exact key the Go bridge reads with --
+        //    twox128("NetworkValidator") ++ twox128("RoundSeed") ++ the
+        //    u64 key's own Twox64Concat hasher output ++ its raw SCALE
+        //    encoding. The pallet/item names are tied to the runtime's
+        //    own declarations by the line-scan below; the Go side pins
+        //    the same bytes in blockchainbridge's roundseed_test.go.
+        ("round_seed_storage_key.bin", {
+            let mut round_encoded = [0u8; 8];
+            round_encoded.copy_from_slice(&ROUND_SEED_FIXTURE_ROUND.to_le_bytes());
+            let mut key = map_prefix(b"NetworkValidator", b"RoundSeed").to_vec();
+            key.extend_from_slice(&polkadot_sdk::sp_crypto_hashing::twox_64(&round_encoded));
+            key.extend_from_slice(&round_encoded);
+            key
+        }),
     ]
 }
 
@@ -308,6 +329,10 @@ fn map_prefix_names_match_the_runtime_declarations() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../pallets/scheduling/src/lib.rs"),
     )
     .expect("pallet-scheduling's source (sibling path dependency)");
+    let network_validator_pallet = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../pallets/network-validator/src/lib.rs"),
+    )
+    .expect("pallet-network-validator's source (sibling path dependency)");
 
     // Whitespace-collapsed containment checks: the declarations may wrap
     // across lines; the names, the hasher, and the value types may not move.
@@ -315,6 +340,7 @@ fn map_prefix_names_match_the_runtime_declarations() {
     let runtime_lib = collapse(&runtime_lib);
     let lease_pallet = collapse(&lease_pallet);
     let scheduling_pallet = collapse(&scheduling_pallet);
+    let network_validator_pallet = collapse(&network_validator_pallet);
 
     for (source, declaration, what) in [
         (
@@ -326,6 +352,12 @@ fn map_prefix_names_match_the_runtime_declarations() {
             &runtime_lib,
             "pub type Scheduling = pallet_scheduling::Pallet<Runtime>;",
             "the Scheduling pallet name in construct_runtime (the storage-key segment)",
+        ),
+        (
+            &runtime_lib,
+            "pub type NetworkValidator = pallet_network_validator::Pallet<Runtime>;",
+            "the NetworkValidator pallet name in construct_runtime (the RoundSeed \
+             storage-key segment -- the Go bridge's roundSeedStorageKey hashes it)",
         ),
         (
             &lease_pallet,
@@ -341,6 +373,12 @@ fn map_prefix_names_match_the_runtime_declarations() {
             &scheduling_pallet,
             "pub type DeployConfirmations<T: Config> = StorageMap<_, Blake2_128Concat, u64, BlockNumberFor<T>, ValueQuery>;",
             "pallet-scheduling's DeployConfirmations map name and hasher",
+        ),
+        (
+            &network_validator_pallet,
+            "pub type RoundSeed<T: Config> = StorageMap<_, Twox64Concat, u64, <T as frame_system::Config>::Hash, OptionQuery>;",
+            "pallet-network-validator's RoundSeed map name, hasher, and key type -- \
+             the key recipe the Go bridge's roundSeedStorageKey mirrors",
         ),
     ] {
         assert!(

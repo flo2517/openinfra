@@ -36,7 +36,7 @@ func TestBuildOpenRoundSeparatesAnsweredFromAwaitedCommitteeMembers(t *testing.T
 	var provider [32]byte
 	active := activeSetForTest(8)
 	const round = uint64(4)
-	committee := blockchainbridge.Committee(provider, round, active, blockchainbridge.NetworkValidatorTargetCommitteeSize)
+	committee := blockchainbridge.Committee(provider, round, active, blockchainbridge.NetworkValidatorTargetCommitteeSize, nil)
 	if len(committee) != int(blockchainbridge.NetworkValidatorTargetCommitteeSize) {
 		t.Fatalf("expected a full committee from 8 candidates, got %d", len(committee))
 	}
@@ -45,7 +45,7 @@ func TestBuildOpenRoundSeparatesAnsweredFromAwaitedCommitteeMembers(t *testing.T
 		submissionFrom(committee[0], 9_000),
 		submissionFrom(committee[2], 8_000),
 	}
-	got := buildOpenRound(provider, round, submissions, active)
+	got := buildOpenRound(provider, round, submissions, active, nil)
 
 	if len(got.Committee) != len(committee) {
 		t.Fatalf("committee = %d entries, want %d", len(got.Committee), len(committee))
@@ -76,12 +76,12 @@ func TestBuildOpenRoundReportsQuorumAgainstMinQuorumNotCommitteeSize(t *testing.
 	var provider [32]byte
 	active := activeSetForTest(8)
 	const round = uint64(11)
-	committee := blockchainbridge.Committee(provider, round, active, blockchainbridge.NetworkValidatorTargetCommitteeSize)
+	committee := blockchainbridge.Committee(provider, round, active, blockchainbridge.NetworkValidatorTargetCommitteeSize, nil)
 
 	below := buildOpenRound(provider, round, []blockchainbridge.Submission{
 		submissionFrom(committee[0], 1),
 		submissionFrom(committee[1], 2),
-	}, active)
+	}, active, nil)
 	if below.QuorumReached {
 		t.Fatal("2 submissions must not reach a quorum of 3")
 	}
@@ -93,7 +93,7 @@ func TestBuildOpenRoundReportsQuorumAgainstMinQuorumNotCommitteeSize(t *testing.
 		submissionFrom(committee[0], 1),
 		submissionFrom(committee[1], 2),
 		submissionFrom(committee[2], 3),
-	}, active)
+	}, active, nil)
 	if !atQuorum.QuorumReached {
 		t.Fatal("exactly MinQuorum submissions must count as reaching quorum, as close_round's >= check does")
 	}
@@ -113,7 +113,7 @@ func TestBuildOpenRoundFlagsAStaleCommitteeWhenASubmitterIsNoLongerAssigned(t *t
 	active := activeSetForTest(8)
 	const round = uint64(2)
 
-	got := buildOpenRound(provider, round, []blockchainbridge.Submission{submissionFrom(departed, 5_000)}, active)
+	got := buildOpenRound(provider, round, []blockchainbridge.Submission{submissionFrom(departed, 5_000)}, active, nil)
 	if !got.CommitteeStale {
 		t.Fatal("a submission from an account outside the recomputed committee must set committee_stale")
 	}
@@ -129,7 +129,7 @@ func TestBuildOpenRoundStillReportsSubmissionsWithoutAnActiveSet(t *testing.T) {
 	var provider, validator [32]byte
 	validator[0] = 3
 
-	got := buildOpenRound(provider, 1, []blockchainbridge.Submission{submissionFrom(validator, 7_000)}, nil)
+	got := buildOpenRound(provider, 1, []blockchainbridge.Submission{submissionFrom(validator, 7_000)}, nil, nil)
 	if len(got.Submissions) != 1 {
 		t.Fatalf("submissions = %d, want 1", len(got.Submissions))
 	}
@@ -154,7 +154,7 @@ func TestBuildOpenRoundEncodesAccountsInFullAndHashesAsHex(t *testing.T) {
 
 	got := buildOpenRound(provider, 1, []blockchainbridge.Submission{{
 		Validator: validator, ScoreBps: 1, SampleCount: 1, PayloadHash: payload,
-	}}, nil)
+	}}, nil, nil)
 
 	submission := got.Submissions[0]
 	if !strings.HasPrefix(submission.Validator, "0x") || len(submission.Validator) != 66 {
@@ -177,13 +177,13 @@ func TestOpenRoundIsInformativeDropsRoundsNobodyWasAssignedTo(t *testing.T) {
 	validator[0] = 4
 	active := activeSetForTest(8)
 
-	if openRoundIsInformative(buildOpenRound(provider, 1, nil, nil)) {
+	if openRoundIsInformative(buildOpenRound(provider, 1, nil, nil, nil)) {
 		t.Fatal("a round with no submissions and no committee has nothing to report and must be dropped")
 	}
-	if !openRoundIsInformative(buildOpenRound(provider, 1, nil, active)) {
+	if !openRoundIsInformative(buildOpenRound(provider, 1, nil, active, nil)) {
 		t.Fatal("a round whose committee owes an answer is the queue itself and must be kept")
 	}
-	if !openRoundIsInformative(buildOpenRound(provider, 1, []blockchainbridge.Submission{submissionFrom(validator, 1)}, nil)) {
+	if !openRoundIsInformative(buildOpenRound(provider, 1, []blockchainbridge.Submission{submissionFrom(validator, 1)}, nil, nil)) {
 		t.Fatal("a round with a submission must be kept even when the committee cannot be computed")
 	}
 }
@@ -236,5 +236,56 @@ func TestValidatorHealthReturnsTheActiveSetAgainstALiveChain(t *testing.T) {
 		if !strings.HasPrefix(validator.Validator, "0x") || len(validator.Validator) != 66 {
 			t.Fatalf("validator = %q, want a 0x-prefixed 32-byte hex account", validator.Validator)
 		}
+	}
+}
+
+// TestBuildOpenRoundFollowsTheRoundSeed pins the seed pass-through for
+// the dashboard consumer (ADR-047 §2, owner review PR #308): the
+// committee shown for a round is the SEEDED draw whenever the round has
+// a seed -- the same pallet-captured reference vectors the bridge pins
+// (provider 0xAA*32, round 42, six candidates, sequence seed 0x00..0x1F:
+// legacy draw [6,3,2,1,5], seeded draw [1,6,5,3,4]). A buildOpenRound
+// that dropped the seed would render the legacy committee and fail here.
+func TestBuildOpenRoundFollowsTheRoundSeed(t *testing.T) {
+	// All-bytes-equal accounts, exactly like the captured vectors'
+	// fill32 (blockchainbridge's committee_test.go): the vectors below
+	// only hold for those account encodings.
+	fill := func(b byte) [32]byte {
+		var out [32]byte
+		for i := range out {
+			out[i] = b
+		}
+		return out
+	}
+	provider := fill(0xAA)
+	active := [][32]byte{fill(1), fill(2), fill(3), fill(4), fill(5), fill(6)}
+	var seed [32]byte
+	for i := range seed {
+		seed[i] = byte(i)
+	}
+	// One submission from a seeded-committee member: it must count as
+	// answered, and the queue must be the seeded committee's remainder.
+	got := buildOpenRound(provider, 42, []blockchainbridge.Submission{submissionFrom(fill(1), 5_000)}, active, &seed)
+
+	wantCommittee := []string{accountHex(fill(1)), accountHex(fill(6)), accountHex(fill(5)), accountHex(fill(3)), accountHex(fill(4))}
+	if len(got.Committee) != len(wantCommittee) {
+		t.Fatalf("committee = %v, want the seeded draw %v", got.Committee, wantCommittee)
+	}
+	for i, want := range wantCommittee {
+		if got.Committee[i] != want {
+			t.Fatalf("committee[%d] = %s, want %s (full got %v)", i, got.Committee[i], want, got.Committee)
+		}
+	}
+	wantAwaiting := []string{accountHex(fill(6)), accountHex(fill(5)), accountHex(fill(3)), accountHex(fill(4))}
+	if len(got.AwaitingResponse) != len(wantAwaiting) {
+		t.Fatalf("awaiting_response = %v, want %v", got.AwaitingResponse, wantAwaiting)
+	}
+	for i, want := range wantAwaiting {
+		if got.AwaitingResponse[i] != want {
+			t.Fatalf("awaiting_response[%d] = %s, want %s", i, got.AwaitingResponse[i], want)
+		}
+	}
+	if got.CommitteeStale {
+		t.Fatal("a seeded-committee member's submission must not flag the committee stale")
 	}
 }
