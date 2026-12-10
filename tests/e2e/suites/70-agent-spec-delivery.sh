@@ -261,7 +261,19 @@ grep -q "funded" <<<"$tenant_fund_output" || fail "the funding script did not re
 log "tenant funded ($tenant_account) via fund-dev-providers.sh"
 
 # --- row 1: submission with no Control Plane ---------------------------------
-row1_workload="e2e-70-row1-$(unique_suffix)"
+# The workload id is a UUID: the system-wide workload-id contract both the
+# Control Plane's own submit path (internal/workloadapi's uuid.Parse) and
+# the executor's deploy gate (agent-executor's Uuid::parse_str -- "workload_id
+# must be a UUID") enforce. The tenant-signed path picks its own workload id
+# (it bypasses the CP's submit API), so it must honor the same contract --
+# found by #281's fresh-stack re-run: the suite's human-readable
+# "e2e-70-row1-…" id reached the executor and was refused there
+# ("deploy hook refused: executor refused the deploy: invalid deployment
+# request: workload_id must be a UUID"), row 1 never deployed. (Named
+# follow-up, not this suite's to make: tenantctl could refuse a non-UUID
+# --workload-id at submit time instead of failing at the Agent's deploy
+# gate -- internal/tenantclient is another flow's territory.)
+row1_workload="$(uuidgen)"
 row1_image="docker.io/library/busybox:1.36"
 tenant_out="$test_dir/tenant-row1.out"
 set +e
@@ -326,8 +338,8 @@ echo "row 1  submission with no Control Plane: PASS (tenant-signed schedule_work
 # PUT), then PUT spec B's envelope (specseal -- a DIFFERENT image => a
 # different commitment) to the same mailbox. The Agent must OPEN B (the AEAD
 # passes: right key, right lease/chain info) and REFUSE it by hash.
-row2_workload="e2e-70-row2-$(unique_suffix)"
-row2_mismatch_workload="e2e-70-row2-mismatch-$(unique_suffix)"
+row2_workload="$(uuidgen)"
+row2_mismatch_workload="$(uuidgen)"
 row2_out="$test_dir/tenant-row2.out"
 set +e
 "$E2E_BIN_DIR/tenantctl" submit \
@@ -401,7 +413,7 @@ log "row 2: the Agent refused the mismatched spec by hash (SPEC HASH MISMATCH); 
 echo "row 2  mismatched spec refused: PASS (envelope opened under the bound info, spec_hash_v2 != resource_hash -> named refusal, no deploy)"
 
 # --- row 3: withheld spec fails closed (the honest split, header's residual) --
-row3_workload="e2e-70-row3-$(unique_suffix)"
+row3_workload="$(uuidgen)"
 row3_out="$test_dir/tenant-row3.out"
 dead_mailbox="http://127.0.0.1:1"
 set +e
