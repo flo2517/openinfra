@@ -610,23 +610,45 @@ jobs:
           # own reviewed commit, when there's a reason to.
           toolchain: "1.98.0"
           target: wasm32-unknown-unknown
-          components: rustfmt, rust-src
+          components: rustfmt, rust-src, clippy
       # Swatinem/rust-cache keys on blockchain/Cargo.lock, the toolchain and
       # CARGO_* env, and only saves on a key miss. prefix-key is bumped
       # whenever the set of artifacts a run produces changes (here: the
-      # wasm32 no_std check and the line-tables-only debuginfo), so the
-      # next push to main saves a cache that actually contains them --
-      # otherwise an exact-key hit would keep serving the old contents.
+      # wasm32 no_std check, the line-tables-only debuginfo, and the clippy
+      # lint step's per-crate artifacts), so the next push to main saves a
+      # cache that actually contains them -- otherwise an exact-key hit
+      # would keep serving the old contents.
       - name: Cache Rust build
         if: steps.guard.outputs.run == 'true'
         uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
         with:
-          prefix-key: v1-rust
+          prefix-key: v2-rust
           workspaces: blockchain -> target
       - name: Check formatting
         if: steps.guard.outputs.run == 'true'
         working-directory: blockchain
         run: cargo fmt --all -- --check
+      - name: Lint
+        if: steps.guard.outputs.run == 'true'
+        working-directory: blockchain
+        # Whole-workspace clippy INCLUDING openinfra-node -- the review of
+        # #308 found this job had no clippy step at all, so the node's lint
+        # debt (pre-existing result_large_err / large_enum_variant under
+        # the clippy 1.98.0 tightening documented in the Provider Agent
+        # job's toolchain pin) was never seen by CI. Same per-crate
+        # WASM-blob skip as "Check node compilation" below: on pull
+        # requests the runtime's release-mode blob (nested target dir the
+        # cache does not keep) is pure overhead. The global SKIP_WASM_BUILD
+        # cannot be used here: polkadot-sdk test fixtures in the node's
+        # graph include_bytes! their own blobs (#42).
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            export SKIP_OPENINFRA_RUNTIME_WASM_BUILD=1
+            echo "pull_request: skipping openinfra-runtime's WASM blob (built on push to main)."
+          fi
+          cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test pallets and runtime
         if: steps.guard.outputs.run == 'true'
         working-directory: blockchain

@@ -30,10 +30,14 @@ type roundKey struct {
 // to challenge for round, among providers, skipping anything already
 // present in done. No chain call happens inside this function -- it is
 // the local, ADR-011-§1-endorsed replacement for asking the chain "am I
-// assigned," built entirely on blockchainbridge.Committee. Kept separate
-// from the I/O-driving loop in run.go so the assignment-selection logic
-// itself is directly unit-testable without a mock RPC server.
-func AssignedWork(self [32]byte, providers [][32]byte, round uint64, activeValidators [][32]byte, targetCommitteeSize uint32, done map[roundKey]bool) []roundKey {
+// assigned," built entirely on blockchainbridge.Committee. roundSeed is
+// the round's ADR-047 §2 committee seed (RoundSeedAt at the finalized
+// head the caller already resolved); nil means the round has no stored
+// seed and Committee falls back to the pre-§2 draw, exactly as the chain
+// does. Kept separate from the I/O-driving loop in run.go so the
+// assignment-selection logic itself is directly unit-testable without a
+// mock RPC server.
+func AssignedWork(self [32]byte, providers [][32]byte, round uint64, activeValidators [][32]byte, targetCommitteeSize uint32, roundSeed *[32]byte, done map[roundKey]bool) []roundKey {
 	var assigned []roundKey
 	for _, provider := range providers {
 		// A validator is never assigned to score itself -- committee()
@@ -44,7 +48,7 @@ func AssignedWork(self [32]byte, providers [][32]byte, round uint64, activeValid
 		if provider == self {
 			continue
 		}
-		committee := blockchainbridge.Committee(provider, round, activeValidators, targetCommitteeSize)
+		committee := blockchainbridge.Committee(provider, round, activeValidators, targetCommitteeSize, roundSeed)
 		inCommittee := false
 		for _, member := range committee {
 			if member == self {

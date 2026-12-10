@@ -178,12 +178,22 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 	if err != nil {
 		return err
 	}
+	// ADR-047 §2 (owner review, PR #308): the round's committee seed,
+	// read at the same finalized head. An ABSENT seed (nil) is the
+	// chain's own pre-§2 fallback for unseeded rounds; an RPC FAILURE is
+	// an unknown seed, not an absent one -- fail the tick (the loop
+	// retries) rather than compute assignments against a committee the
+	// chain will not honor.
+	roundSeed, err := cfg.Chain.RoundSeedAt(ctx, head, round)
+	if err != nil {
+		return err
+	}
 	providers, err := cfg.Chain.FinalizedProviderAccounts(ctx)
 	if err != nil {
 		return err
 	}
 
-	assignments := AssignedWork(self, providers, round, activeValidators, cfg.TargetCommitteeSize, done)
+	assignments := AssignedWork(self, providers, round, activeValidators, cfg.TargetCommitteeSize, roundSeed, done)
 	for _, key := range assignments {
 		challengeAndSubmit(ctx, cfg, key, done, pending, lastUnscored)
 	}

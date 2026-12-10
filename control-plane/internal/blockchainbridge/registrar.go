@@ -19,16 +19,20 @@ import (
 )
 
 const (
-	// supportedSpecVersion is 15, not 14, and supportedTransactionVersion
-	// is 8, not 7: issue #230 (ADR-046 -- transaction fees and anti-spam)
-	// wired pallet-transaction-payment (ChargeTransactionPayment replaces
-	// ADR-032's ChargeTip at the same tuple position; fees and tips are
-	// burned), made the era MORTAL-only (CheckMortalEra refuses Immortal
-	// -- the #277 review note's replay bound), added ADR-046 §3's deposits
-	// + §4's pending bound, and the §2 duty refunds -- renumbered at
-	// integration per the owner's 2026-12-09 directive: #295 (#271, the
-	// escrow legacy quarantine) took 14/7 first, so this PR takes
-	// main+1 = 15/8 -- full rationale in the "spec_version 14 -> 15"
+	// supportedSpecVersion is 16, not 15, and supportedTransactionVersion
+	// is 8, not 7: issue #231 (ADR-047 §2 -- RoundSeed, the validator-
+	// challenge slice of Stage 1's last gate) gives pallet-network-
+	// validator the per-round committee seed: the RoundSeed storage map,
+	// the on_initialize hook that writes parent_hash at each round's
+	// first block and prunes it after the closing window, and
+	// committee()'s draw folding the seed in
+	// (blake2_256((provider, round, nth, RoundSeed[round]))) so a
+	// round's committee is unpredictable until that round starts.
+	// STORAGE and LOGIC change (#255's rule); no call encoding changes,
+	// so transaction_version stays 8 -- full rationale in the
+	// "spec_version 15 -> 16" paragraph below. Before that: issue #230
+	// (ADR-046 -- transaction fees and anti-spam) took 15/8 --
+	// full rationale in the "spec_version 14 -> 15"
 	// paragraph below. Before that: issue #271 (escrow legacy quarantine
 	// replacing the panic-gate) moves pre-#248 escrow records into a
 	// quarantine map and adds one DisputeOrigin-gated release extrinsic --
@@ -339,7 +343,33 @@ const (
 	// agent-chain build constants (EXPECTED_SPEC_VERSION /
 	// EXPECTED_TRANSACTION_VERSION) are synced to 15/8 in this same PR;
 	// the networkvalidator fake chain's values move with them.
-	supportedSpecVersion        = 15
+	//
+	// spec_version 15 -> 16, transaction_version stays 8 (issue #231,
+	// ADR-047 §2 -- RoundSeed, slice 1/6 of #231's plan): pallet-network-
+	// validator gains the per-round committee seed. (a) The RoundSeed
+	// storage map (round -> parent_hash): written by the on_initialize
+	// hook at each round's first block and pruned after the closing
+	// window (ROUND_CLOSE_WINDOW_ROUNDS) -- one insert and one removal
+	// per round, bounded at ROUND_CLOSE_WINDOW_ROUNDS + 1 entries.
+	// (b) committee()'s draw folds the seed in:
+	// blake2_256((provider, round, nth, RoundSeed[round])), so a round's
+	// committee is unpredictable until that round starts (ADR-047 §2's
+	// named residual: the Aura block author can nudge parent_hash
+	// slightly; VRF/commit-reveal is the follow-up). Rounds with no
+	// stored seed -- round 0 (its first block is genesis, never
+	// executed) and the round in progress when the upgrade lands -- keep
+	// the pre-§2 draw: ADR-047 §7 step 2's "committees change only for
+	// rounds that start after the upgrade" made literal. #255's rule
+	// bumps spec_version on EVERY runtime code change; here STORAGE (a
+	// new map) and LOGIC (the hook + the draw) change. transaction_version
+	// stays 8: no call is added, removed, or re-encoded -- the seed is an
+	// internal on_initialize mechanism, and every extrinsic keeps its
+	// exact SCALE call encoding. No OnRuntimeUpgrade migration: the new
+	// map starts empty, no existing record changes shape. The
+	// agent-chain build constants (EXPECTED_SPEC_VERSION /
+	// EXPECTED_TRANSACTION_VERSION) are synced to 16/8 in this same PR;
+	// the networkvalidator fake chain's values move with them.
+	supportedSpecVersion        = 16
 	supportedTransactionVersion = 8
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
