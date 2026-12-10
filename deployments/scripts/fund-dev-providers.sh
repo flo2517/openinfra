@@ -4,11 +4,18 @@ set -euo pipefail
 # ADR-044 Amendment 1 rule 5 -- DEV/E2E-ONLY provider funding.
 #
 # Transfers MinProviderStake plus the ADR-046 §2 fee float from the dev
-# genesis account (the Control Plane's bridge/sudo account -- the only
-# account endowed at genesis, blockchain/node/src/chain_spec.rs) to each dev
-# provider account named on the command line -- and, under --tenant, to the
-# dev tenant's account (see below). This is NOT custody: the
-# genesis account transfers its OWN funds, and the provider still bonds with
+# FUNDER account to each dev provider account named on the command line
+# -- and, under --tenant, to the dev tenant's account (see below). The
+# funder is the dedicated genesis-endowed account this script signs with
+# (issue #312: funding used to sign with the Control Plane's
+# bridge/sudo key, the other genesis-endowed account, and raced the
+# Control Plane's own bridge-key submissions for that one account's
+# nonce sequence -- a lost transfer per collision; the funder is an
+# ordinary account, no sudo and no pallet origin, endowed at genesis
+# alongside the bridge/sudo account, blockchain/node/src/chain_spec.rs,
+# from the funder-public.hex generate-dev-certs.sh generates next to the
+# bridge key). This is NOT custody: the funder account transfers its OWN
+# funds, and the provider still bonds with
 # its OWN key (pallet-provider-registry's bond_stake is ensure_signed --
 # ADR-036 §1's self-service rule holds; no Control Plane code path ever
 # transfers funds to a provider, Amendment 1 rule 5). The script lives in
@@ -62,7 +69,7 @@ set -euo pipefail
 #                      -- and the dev tenant's schedule_workload fee +
 #                      SchedulingDeposit (10, --tenant mode) -- is paid from.
 #
-# Idempotent in the bootstrap script's sense: re-running costs the genesis
+# Idempotent in the bootstrap script's sense: re-running costs the funder
 # account one more transfer per provider (negligible against its 1,000,000
 # genesis balance) and is always safe -- the provider's bond decision reads
 # the finalized state first and never bonds an already-bonded provider.
@@ -84,7 +91,13 @@ PROVIDER_STAKE=${PROVIDER_STAKE:-1000}
 FEE_FLOAT=${FEE_FLOAT:-100}
 FUND_AMOUNT=$((PROVIDER_STAKE + FEE_FLOAT))
 
-bridge_key="$repo_root/deployments/local/certs/bridge-key.pem"
+# The dev FUNDER key (issue #312): this script's own signing identity for
+# the funding transfers -- never the bridge/sudo key (the Control Plane's;
+# sharing it is what made funding and CP submissions race on one nonce
+# sequence). generate-dev-certs.sh generates the pair; the chain spec
+# endows the public half at genesis (OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE).
+funder_key="$repo_root/deployments/local/certs/funder-key.pem"
+funder_public="$repo_root/deployments/local/certs/funder-public.hex"
 
 # The two dev chain specs' names, the live signal for the chain-spec guard
 # (system_chain returns the spec's `name`; the id is not exposed over RPC).
@@ -94,7 +107,7 @@ dev_chain_names=("OpenInfra Development" "OpenInfra Local Testnet")
 usage() {
   echo "usage: fund-dev-providers.sh [--tenant] <account-hex>[:label] [<account-hex>[:label] ...]" >&2
   echo "  dev/E2E-only (ADR-044 Amendment 1 rule 5): funds each provider account with" >&2
-  echo "  MinProviderStake + fee float from the dev genesis account. --tenant also funds" >&2
+  echo "  MinProviderStake + fee float from the dev funder account. --tenant also funds" >&2
   echo "  the dev tenant's account (seed generated at deployments/local/tenant/tenant.key" >&2
   echo "  on first use). Refuses any chain whose spec is not openinfra-dev / openinfra-local." >&2
   exit 2
@@ -166,8 +179,8 @@ if [[ "$tenant_mode" -eq 1 ]]; then
   labels+=("dev-tenant")
 fi
 
-if [[ ! -f "$bridge_key" ]]; then
-  echo "fund-dev-providers: $bridge_key does not exist -- the dev stack's genesis account key is generated with the stack (run 'make dev-up' once, or generate-dev-certs.sh)" >&2
+if [[ ! -f "$funder_key" || ! -f "$funder_public" ]]; then
+  echo "fund-dev-providers: $funder_key/$funder_public do not both exist -- the dev funder keypair (issue #312's dedicated funding signer) is generated with the stack (run 'make dev-up' once, or generate-dev-certs.sh)" >&2
   exit 1
 fi
 
@@ -219,7 +232,7 @@ if [[ "$spec_ok" -ne 1 ]]; then
 fi
 echo "fund-dev-providers: chain spec guard passed ('$chain_name' is a dev spec)"
 
-# --- fund one account from the genesis account (bootstrap idiom) -------------
+# --- fund one account from the dev funder account (bootstrap idiom) ----------
 # `go run ./cmd/controlplane-admin` resolves against the control-plane
 # module, so the funding runs from there (the bootstrap script's exact
 # shape: cd into control-plane/, SUBSTRATE_RPC_URL + SUBSTRATE_SIGNER_KEY_FILE
@@ -241,7 +254,7 @@ fund_one() {
   for attempt in $(seq 1 10); do
     if fund_output=$(
       cd "$repo_root/control-plane"
-      SUBSTRATE_RPC_URL="$SUBSTRATE_RPC_URL" SUBSTRATE_SIGNER_KEY_FILE="$bridge_key" \
+      SUBSTRATE_RPC_URL="$SUBSTRATE_RPC_URL" SUBSTRATE_SIGNER_KEY_FILE="$funder_key" \
         "$GO" run ./cmd/controlplane-admin fund-account "$account" "$FUND_AMOUNT" 2>&1
     ); then
       funded=1
@@ -296,6 +309,48 @@ else:
 PY
 }
 
+# --- the funder account must actually be endowed on this chain ----------------
+# Issue #312 gave the dev funding path its own genesis-endowed account.
+# Substrate writes a chain spec's genesis only into an EMPTY database (the
+# genesis builder is skipped once the database carries finalized state),
+# so a stack whose substrate-data volume predates this change still runs
+# the bridge-only genesis: no funder account exists there, and every
+# funding transfer from it would be refused by the transaction pool (a
+# zero balance cannot pay) only after fund_one's bounded attempts -- loud,
+# but after ~30s and naming a pool error rather than the cause. Read the
+# funder's own balance first and refuse up front with the actual remedy.
+# Bounded reads (3, 2s apart): a transient state_getStorage failure must
+# not be mistaken for "not endowed" -- only three consecutive no-data reads
+# refuse. An account that EXISTS but holds less than FUND_AMOUNT is not
+# refused here: that is a drained funder, and the bounded verify/re-fund
+# loop below is the honest arbiter of it.
+funder_account="$(tr -d '[:space:]' < "$funder_public")"
+if [[ ! "$funder_account" =~ ^[0-9a-fA-F]{64}$ ]]; then
+  echo "fund-dev-providers: $funder_public is not a 64-hex-char (32-byte) account: '$funder_account'" >&2
+  exit 1
+fi
+funder_endowed=0
+funder_balance=-1
+for _ in $(seq 1 3); do
+  funder_balance="$(free_balance "$funder_account")"
+  if [[ "$funder_balance" -ge 0 ]]; then
+    funder_endowed=1
+    break
+  fi
+  sleep 2
+done
+if [[ "$funder_endowed" -ne 1 ]]; then
+  echo "fund-dev-providers: REFUSING to run -- the funder account ($funder_account) has no data on the chain at $SUBSTRATE_RPC_URL:" >&2
+  echo "fund-dev-providers: its genesis does not endow it. Either the chain's data predates issue #312's funder" >&2
+  echo "fund-dev-providers: endowment (Substrate only writes a chain spec's genesis into an empty database, so" >&2
+  echo "fund-dev-providers: an existing substrate-data volume keeps the old bridge-only genesis), or that chain's" >&2
+  echo "fund-dev-providers: spec was built without OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE. No funds were moved." >&2
+  echo "fund-dev-providers: for the Compose dev stack: 'make dev-clean && make dev-up' rebuilds the chain once" >&2
+  echo "fund-dev-providers: with the funder endowed; after that this script runs unchanged." >&2
+  exit 1
+fi
+echo "fund-dev-providers: funder account $funder_account is endowed (balance $funder_balance)"
+
 # --- fund every account -------------------------------------------------------
 for i in "${!accounts[@]}"; do
   fund_one "${accounts[$i]}" "${labels[$i]}"
@@ -309,13 +364,16 @@ sleep 15
 
 # --- verify the transfers LANDED, re-funding whatever is short (bounded) -----
 # A pool-accepted transfer can still be dropped before inclusion -- seen live
-# in #305's first run: the genesis account's other submissions (the Control
-# Plane re-submits a provider registration while that provider sits unbonded)
-# raced the funding submission for the same sequential nonce, the funding
-# extrinsic was lost from the pool, and the Agent's bond step then reported a
-# shortfall on a balance the script had already "funded". "funded" must mean
-# landed, so every account's free balance is read back from finalized state
-# and any shortfall is re-funded, bounded (3 rounds).
+# in #305's first run: the funding submission then raced the Control Plane's
+# own bridge-key submissions for the genesis account's same sequential nonce
+# (issue #312 -- the dedicated funder key this script signs with since #312
+# removes that known contention source), the funding extrinsic was lost from
+# the pool, and the Agent's bond step then reported a shortfall on a balance
+# the script had already "funded". The loop stays regardless: "funded" must
+# mean landed, so every account's free balance is read back from finalized
+# state and any shortfall is re-funded, bounded (3 rounds) -- the bounded
+# self-heal for whatever pool drop a run finds, not just the one #312
+# removed.
 verify_round=0
 while true; do
   short_indices=()

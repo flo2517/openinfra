@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # generate-dev-certs.sh -- (re)generates the development mTLS PKI and the
-# blockchain bridge/validator identities under deployments/local/.
+# blockchain bridge/funder/validator identities under deployments/local/.
 # Convergence contract (issue #260 item 4, review #258 S5): every run
 # leaves the directory in a state the Compose stack can use -- a fresh
 # tree is generated whole; an all-Ed25519, current, mutually-consistent
@@ -50,6 +50,32 @@ if [[ ! -f "$cert_dir/bridge-key.pem" || ! -f "$cert_dir/bridge-public.hex" ]]; 
 fi
 cp "$cert_dir/bridge-public.hex" "$chain_dir/bridge-public.hex"
 chmod 644 "$chain_dir/bridge-public.hex"
+
+# Issue #312 (bridge-signer nonce contention): the dev funding tooling
+# (fund-dev-providers.sh, bootstrap-network-validators.sh -- both via
+# `controlplane-admin fund-account`) signs with THIS dedicated funder
+# key instead of the bridge/sudo key above, so funding transfers no
+# longer race the Control Plane's bridge-key submissions for one
+# account's nonce sequence. The chain spec endows the funder's public
+# key at genesis (blockchain/node/src/chain_spec.rs, via
+# OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE -- docker-compose.yml mounts the
+# copy below from ./local/chain) with the same 1,000,000-unit float the
+# bridge key carries. The funder is an ordinary account -- no sudo, no
+# pallet origin; it exists solely to hold the dev funding float. Same
+# generate-if-missing idiom as the bridge key above (and like it, this
+# runs before the "certificates already exist" short-circuit further
+# down, so the pair survives every re-run); the public half is copied
+# into the chain dir unconditionally, exactly like the bridge's, so the
+# node's read-only mount always sees the current one.
+if [[ ! -f "$cert_dir/funder-key.pem" || ! -f "$cert_dir/funder-public.hex" ]]; then
+  openssl genpkey -algorithm ED25519 -out "$cert_dir/funder-key.pem"
+  openssl pkey -in "$cert_dir/funder-key.pem" -pubout -outform DER \
+    | tail -c 32 | xxd -p -c 64 > "$cert_dir/funder-public.hex"
+  chmod 600 "$cert_dir/funder-key.pem"
+  chmod 644 "$cert_dir/funder-public.hex"
+fi
+cp "$cert_dir/funder-public.hex" "$chain_dir/funder-public.hex"
+chmod 644 "$chain_dir/funder-public.hex"
 
 # Network Validator signing keys (ADR-011/013): one Ed25519 PKCS#8 key
 # per validator instance the Compose file can start (the default
