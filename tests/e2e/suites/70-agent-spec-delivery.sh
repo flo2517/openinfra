@@ -294,7 +294,13 @@ log "row 1: tenant submitted + delivered (lease $row1_lease, provider $row1_prov
 # chain's evidence.
 wait_until 180 3 "the Agent to deploy the delivered spec (start.log)" \
   grep -q "pull-path deploy succeeded from a verified tenant-signed spec" "$agent_dir/start.log" \
-  || { tail -50 "$agent_dir/start.log" >&2; fail "row 1: the Agent never deployed the delivered spec (see $agent_dir/start.log)"; }
+  || {
+    # The refusal reason is logged ONCE per lease (mark_once) and would
+    # scroll out of a plain tail -- surface it explicitly before the dump.
+    grep -E "delivery refused|deploy hook refused|executor refused|SPEC HASH MISMATCH|failed to open" "$agent_dir/start.log" | head -5 >&2 || true
+    tail -50 "$agent_dir/start.log" >&2
+    fail "row 1: the Agent never deployed the delivered spec (see $agent_dir/start.log)"
+  }
 log "row 1: the Agent deployed the verified spec (pull-path deploy succeeded)"
 
 # The on-chain confirmation marker (common.sh's chainverify-backed helper --
