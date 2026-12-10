@@ -83,10 +83,22 @@ make dev-up
 docker compose --env-file .env -f deployments/docker-compose.yml ps provider-agent
 docker compose --env-file .env -f deployments/docker-compose.yml logs provider-agent
 make dev-down       # preserves local Agent identity/state
-make dev-clean      # removes named volumes; deployments/local remains explicit local state
+make dev-clean      # removes named volumes AND the generated Agent config.yaml(s)
+                    # (issue #316: the config carries the previous stack's provider
+                    # id; the entrypoint only rejoins on a null id -- a fresh stack
+                    # needs the generated config reset)
 ```
 
-To deliberately reset only the development Agent identity, stop the stack and remove `deployments/local/agent/`. This is destructive and registers a new on-chain provider on the next start. Never commit that directory or the generated certificates.
+`make dev-clean` keeps `deployments/local`'s durable state: the Agent
+identity (`identity.key`), the development certificates and `.env`. The
+next `make dev-up` regenerates `config.yaml` (null id) and the Agent
+joins fresh with the SAME identity -- the same chain account re-registers
+on the fresh chain (ADR-044 §1.2), so no manual step is needed (issue
+#316). To deliberately reset the Agent identity itself (a NEW chain
+account, a NEW on-chain provider), stop the stack and remove
+`deployments/local/agent/` -- that is destructive and registers a new
+on-chain provider on the next start. Never commit that directory or the
+generated certificates.
 
 ## Multiple instances (`multi-node` profile)
 
