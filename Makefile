@@ -228,6 +228,24 @@ dev-down:
 
 dev-clean:
 	docker compose --env-file .env -f deployments/docker-compose.yml down --volumes --remove-orphans
+	# issue #316 (the stale-agent-id wall): the Agent state directories
+	# (deployments/local/agent{,-2,-3}/) are bind mounts -- `down
+	# --volumes` removes the named volumes (Postgres, Redis, chain data)
+	# but never a host directory, so the config.yaml the Agent's
+	# entrypoint generated on the previous stack's FIRST start -- carrying
+	# that stack's provider id -- survived every dev-clean. The
+	# entrypoint only runs `join` while the id is null, so the next fresh
+	# stack's Agent skipped join, heartbeat-looped "provider not found"
+	# against the fresh Control Plane, and dev-up's bond step failed
+	# ("this account is not a registered provider on chain" --
+	# registration only ever happens through CompleteJoin, which never
+	# ran). Reset the generated config(s) here so the next dev-up joins
+	# fresh: the IDENTITY is durable (identity.key is kept -- the same
+	# key re-registers the same chain account, ADR-044 §1.2), the
+	# REGISTRATION is per-stack. The script's --self-test proves the
+	# contract in both directions (stale config removed; identity.key and
+	# the rest of the state directory never touched).
+	deployments/scripts/reset-generated-agent-config.sh
 
 e2e:
 	test -x tests/e2e/run.sh
