@@ -91,6 +91,12 @@ export E2E_REPO_ROOT="$repo_root"
 # Gating first, building second: a run without the stack pays nothing.
 require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy provider-agent
 ensure_shared_binaries
+# chainverify backs the confirmation-marker read (deploy_confirmation_block
+# in row 1) -- built here so a STANDALONE suite-70 run is self-contained. A
+# matrix run masked the gap: suite 60 (which runs earlier) builds the tool
+# into the shared E2E_BIN_DIR, so suite 70 only ever met a missing chainverify
+# when run alone -- exactly how #281's fresh-stack re-run runs it.
+ensure_chainverify_tool
 
 chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
 
@@ -189,6 +195,31 @@ wait_until 120 2 "the Agent's encryption key publication (start.log)" \
   grep -qE "encryption key published on chain|already carries this Agent's encryption key" "$agent_dir/start.log" \
   || fail "the Agent never published its encryption key (see $agent_dir/start.log) -- without it the chain will not schedule v2 workloads to it (ADR-045 §3 eligibility)"
 log "the Agent's encryption key is published (set_encryption_key, ADR-045 §3)"
+
+# --- the Agent's on-chain resource offer (row 1's candidate prerequisite) ----
+# The on-chain scheduling path's candidate set is pallet-scheduling's
+# SchedulableProviders mirror scored through the runtime's
+# SchedulingCandidateBridge, which reads pallet-resource-market's Offers: a
+# provider WITHOUT an on-chain offer is not a candidate at all (and a v2
+# workload additionally skips providers without a published encryption key
+# -- the always-on compose Agent's chain_mode is off, so it is exactly that
+# provider). The Control Plane's resourcemarket reconciler announces each
+# schedulable provider's offer on its 30s tick -- so the offer must be
+# allowed to LAND before the Control Plane stops: the first live run of this
+# suite after the #281 flag wiring submitted into that window and row 1
+# reverted NoEligibleProvider (the decision never finalized; tenantctl's
+# wait timed out). The wait reads the chain directly (chainverify offer) --
+# the offer, like the registration and the bond, is one of "the chain's
+# eligibility facts" this suite's header names; no Control Plane behaviour
+# is mocked or altered, and the submission that follows still runs with the
+# Control Plane STOPPED (row 1's AC, below).
+agent_chain_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account)" \
+  || fail "could not derive the pull agent's chain account (agent-cli account in $agent_dir)"
+[[ "$agent_chain_account" =~ ^[0-9a-f]{64}$ ]] || fail "the pull agent's chain account is not 64-hex: '$agent_chain_account'"
+wait_until 180 5 "the pull agent's on-chain resource offer (the Control Plane's resourcemarket reconciler announces it on its 30s tick -- without it the agent is not a scheduling candidate and row 1 reverts NoEligibleProvider)" \
+  "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_chain_account" \
+  || fail "the pull agent's on-chain resource offer never landed within 180s (account $agent_chain_account) -- check the Control Plane's resourcemarket reconciler (docker compose logs control-plane); row 1's submission would revert NoEligibleProvider without it"
+log "the pull agent's on-chain resource offer is present (the candidate fact row 1's submission needs)"
 
 # --- THE AC: stop the Control Plane ------------------------------------------
 # From here on, NOTHING in the flow touches the Control Plane: the tenant
