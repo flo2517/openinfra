@@ -114,7 +114,7 @@ It also generates development certificates and keys, and registers the validator
 | Dashboard (read-only): providers, heartbeats, finalized chain progress | <http://127.0.0.1:8080/dashboard/> |
 | Chain health | `curl -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}' http://127.0.0.1:9944/` |
 | Stop, keeping data | `make dev-down` |
-| Stop and wipe PostgreSQL, Redis and chain data | `make dev-clean` |
+| Stop and wipe PostgreSQL, Redis, chain data and the generated Agent config | `make dev-clean` |
 
 `agent-cli` subcommands: `init`, `doctor`, `join`, `start`, `heartbeat`. `status` is not implemented yet. To run an Agent that serves on a reachable address, see [`deployments/provider-agent.md`](deployments/provider-agent.md).
 
