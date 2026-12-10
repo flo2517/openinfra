@@ -30,10 +30,22 @@
 //	               never a path the Agent itself trusts (the Agent's own
 //	               evidence is its light client's verified re-read).
 //
+//	offer          Read pallet_resource_market::Offers[account] at the
+//	               chain's finalized head and report whether the provider
+//	               holds an on-chain offer (exit 0 = present, 4 = absent --
+//	               a retryable state, never an error). Suite 70's
+//	               candidate-set prerequisite: the on-chain scheduling path
+//	               scores providers through a bridge that reads Offers, so a
+//	               provider without an on-chain offer is not a candidate at
+//	               all; the suite waits for the Control Plane's reconciler
+//	               to announce the disposable Agent's offer before it stops
+//	               the Control Plane. Issue #281's re-run added it.
+//
 // Exit codes (the suite branches on them): 0 = the operation completed (the
 // printed line says what it concluded), 1 = usage error, 2 = transport/
 // connectivity error (the suite retries or waits), 3 = a malformed value
-// (refused loudly, never guessed -- AGENTS.md).
+// (refused loudly, never guessed -- AGENTS.md), 4 = offer absent at the
+// finalized head (retryable; only the offer subcommand produces it).
 package main
 
 import (
@@ -58,9 +70,13 @@ import (
 )
 
 const (
-	exitUsage         = 1
-	exitTransport     = 2
-	exitMalformed     = 3
+	exitUsage     = 1
+	exitTransport = 2
+	exitMalformed = 3
+	// exitAbsent is the offer subcommand's "not present at the finalized
+	// head yet" state -- a retryable state a waiting suite polls on, never
+	// an error (the reconciler has simply not announced yet).
+	exitAbsent        = 4
 	defaultPushBudget = 45 * time.Second
 )
 
@@ -74,6 +90,8 @@ func main() {
 		err = runDeployPush(os.Args[2:])
 	case "confirmation":
 		err = runConfirmation(os.Args[2:])
+	case "offer":
+		err = runOffer(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "chainverify: unknown subcommand %q\n", os.Args[1])
 		usage()
@@ -90,6 +108,7 @@ func usage() {
                           [--image DIGEST] [--tls-cert F] [--tls-key F]
                           [--tls-ca F] [--tls-server-name N] [--timeout D]
   chainverify confirmation --lease-id ID [--rpc URL] [--timeout D]
+  chainverify offer --account HEX64 [--rpc URL] [--timeout D]
 `)
 	os.Exit(exitUsage)
 }
@@ -245,6 +264,151 @@ func runConfirmation(args []string) error {
 	}
 	fmt.Printf("CONFIRMATION_BLOCK %d\n", block)
 	return nil
+}
+
+// ---------------------------------------------------------------------------
+// offer
+// ---------------------------------------------------------------------------
+
+// runOffer reads pallet_resource_market::Offers[account] at the chain's
+// FINALIZED head and reports whether the provider holds an on-chain offer.
+//
+// Issue #281's suite-70 re-run needs it: the on-chain scheduling path's
+// candidate set (pallet-scheduling's SchedulableProviders mirror, scored
+// through the runtime's SchedulingCandidateBridge) reads Offers -- a provider
+// without an on-chain offer is not a candidate at all, and a v2 workload
+// additionally skips providers without a published encryption key. The
+// Control Plane's resourcemarket reconciler announces each schedulable
+// provider's offer on its 30s tick, so suite 70 waits for the disposable
+// Agent's offer to LAND before stopping the Control Plane -- this subcommand
+// is that wait's chain-side read (the offer, like the registration and the
+// bond, is one of "the chain's eligibility facts" the suite names; the read
+// is the chain's, never the Control Plane's).
+//
+// Exit codes: 0 = present (the printed line carries the offer's cpu/ram/
+// storage), 4 = absent at the finalized head (a retryable state, never an
+// error), 2 = transport, 3 = a value that does not decode as the runtime's
+// ResourceOffer shape (refused loudly, never guessed -- AGENTS.md).
+func runOffer(args []string) error {
+	fs := flag.NewFlagSet("offer", flag.ContinueOnError)
+	accountFlag := fs.String("account", "", "the provider's 64-hex chain account whose Offers entry to read")
+	rpc := fs.String("rpc", "http://127.0.0.1:9944", "the chain node's JSON-RPC endpoint (loopback; test-side reference read)")
+	timeout := fs.Duration("timeout", 30*time.Second, "per-RPC deadline")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *accountFlag == "" {
+		return fmt.Errorf("offer requires --account")
+	}
+	decodedAccount, err := hex.DecodeString(*accountFlag)
+	if err != nil || len(decodedAccount) != 32 {
+		return fmt.Errorf("--account must be 64 hex characters (a 32-byte chain account): %w", err)
+	}
+	var account [32]byte
+	copy(account[:], decodedAccount)
+
+	head, err := rpcCall(*rpc, *timeout, "chain_getFinalizedHead", nil)
+	if err != nil {
+		fmt.Printf("OFFER_TRANSPORT_ERROR chain_getFinalizedHead: %v\n", err)
+		os.Exit(exitTransport)
+	}
+	headHash, err := jsonString(head)
+	if err != nil || !strings.HasPrefix(headHash, "0x") || len(headHash) != 66 {
+		fmt.Printf("OFFER_TRANSPORT_ERROR unexpected finalized head: %v\n", err)
+		os.Exit(exitTransport)
+	}
+
+	key := "0x" + hex.EncodeToString(offersStorageKey(account))
+	value, err := rpcCall(*rpc, *timeout, "state_getStorage", []json.RawMessage{mustJSON(key), mustJSON(headHash)})
+	if err != nil {
+		fmt.Printf("OFFER_TRANSPORT_ERROR state_getStorage: %v\n", err)
+		os.Exit(exitTransport)
+	}
+	if string(value) == "null" {
+		fmt.Println("OFFER_ABSENT")
+		os.Exit(exitAbsent)
+	}
+	valueHex, err := jsonString(value)
+	if err != nil {
+		fmt.Printf("OFFER_TRANSPORT_ERROR state_getStorage result: %v\n", err)
+		os.Exit(exitTransport)
+	}
+	decodedValue, err := hex.DecodeString(strings.TrimPrefix(valueHex, "0x"))
+	if err != nil {
+		fmt.Printf("OFFER_MALFORMED storage value is not hex: %v\n", err)
+		os.Exit(exitMalformed)
+	}
+	cpu, ram, storageGB, err := decodeResourceOfferShape(decodedValue)
+	if err != nil {
+		fmt.Printf("OFFER_MALFORMED %v\n", err)
+		os.Exit(exitMalformed)
+	}
+	fmt.Printf("OFFER_PRESENT cpu=%d ram=%d storage=%d\n", cpu, ram, storageGB)
+	return nil
+}
+
+// decodeResourceOfferShape decodes the runtime's ResourceOffer storage shape
+// -- cpu(u32 LE) + ram(u64 LE) + storage(u64 LE) + capabilities(compact
+// length + bytes) + zone(compact length + bytes) + virtualization_capable
+// (one byte) -- with a bounds check on every field and an exact-length tail
+// check. NOTE: the stored shape carries zone + virtualization_capable even
+// when announce_offer_for's call arguments (which the Control Plane's bridge
+// encodes) do not: the pallet's do_announce stores the full struct with
+// those fields defaulted. Any deviation from this shape is a malformed value
+// (the runtime's layout drifted), never a guessed decode.
+func decodeResourceOfferShape(data []byte) (cpu uint32, ram uint64, storageGB uint64, err error) {
+	if len(data) < 21 {
+		return 0, 0, 0, fmt.Errorf("ResourceOffer is %d bytes, shorter than its 20-byte fixed prefix + the virtualization flag", len(data))
+	}
+	cpu = binary.LittleEndian.Uint32(data[0:4])
+	ram = binary.LittleEndian.Uint64(data[4:12])
+	storageGB = binary.LittleEndian.Uint64(data[12:20])
+	pos := 20
+	for _, field := range [2]string{"capabilities", "zone"} {
+		size, length, ok := decodeCompactBounded(data[pos:])
+		if !ok {
+			return 0, 0, 0, fmt.Errorf("ResourceOffer %s length is not a valid compact encoding", field)
+		}
+		pos += size
+		if pos+length > len(data)-1 {
+			return 0, 0, 0, fmt.Errorf("ResourceOffer %s length %d exceeds the encoded value", field, length)
+		}
+		pos += length
+	}
+	if pos != len(data)-1 {
+		return 0, 0, 0, fmt.Errorf("ResourceOffer has %d bytes past zone that are not the virtualization flag", len(data)-1-pos)
+	}
+	if data[pos] > 1 {
+		return 0, 0, 0, fmt.Errorf("ResourceOffer virtualization_capable is 0x%02x, not a SCALE bool", data[pos])
+	}
+	return cpu, ram, storageGB, nil
+}
+
+// decodeCompactBounded decodes a SCALE compact-unsigned length for a bounded
+// field (modes 0-2; mode 3's big-integer form cannot encode a length these
+// bounded fields -- MaxCapabilitiesLen 256, MaxZoneLen 64 -- can hold).
+// Returns the encoding's width, the decoded value, and whether the bytes were
+// a valid compact encoding.
+func decodeCompactBounded(data []byte) (size int, value int, ok bool) {
+	if len(data) == 0 {
+		return 0, 0, false
+	}
+	switch data[0] & 0x03 {
+	case 0:
+		return 1, int(data[0] >> 2), true
+	case 1:
+		if len(data) < 2 {
+			return 0, 0, false
+		}
+		return 2, int(binary.LittleEndian.Uint16(data[0:2]) >> 2), true
+	case 2:
+		if len(data) < 4 {
+			return 0, 0, false
+		}
+		return 4, int(binary.LittleEndian.Uint32(data[0:4]) >> 2), true
+	default:
+		return 0, 0, false
+	}
 }
 
 // rpcCall is a minimal JSON-RPC 2.0 over HTTP POST client -- the same shape

@@ -38,6 +38,17 @@
 //     deployments/scripts/bootstrap-network-validators.sh, never by
 //     cmd/networkvalidator itself, which deliberately only ever signs
 //     with an ordinary validator's own account.
+//   - set-on-chain-scheduling (issue #281, owner decision 2026-12-10):
+//     flips pallet-scheduling's OnChainSchedulingEnabled flag --
+//     ADR-038 §8's root act, SchedulingModeOrigin-gated (EnsureRoot in
+//     this runtime), so it is reachable over RPC only sudo-wrapped
+//     through the same bridge/sudo key fund-account uses. Refuses any
+//     chain whose system_chain is not a dev spec unless
+//     --i-know-this-is-not-dev is passed (on a real network the flip is
+//     governance's call); waits for finalization and reports the
+//     read-back value from finalized storage, never an assumed success.
+//     make dev-up wires `--enable` in after the dev funding step,
+//     idempotently.
 //
 // Each subcommand only connects to the credential store it actually
 // needs -- user/API-key/role commands never touch the chain,
@@ -52,6 +63,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/openinfra/network/internal/blockchainbridge"
@@ -85,6 +97,8 @@ func run(args []string) error {
 		return runResolveDispute(ctx, args)
 	case "fund-account":
 		return runFundAccount(ctx, args)
+	case "set-on-chain-scheduling":
+		return runSetOnChainScheduling(ctx, args)
 	default:
 		return usageError()
 	}
@@ -381,6 +395,145 @@ func runFundAccount(ctx context.Context, args []string) error {
 	return nil
 }
 
+// runSetOnChainScheduling flips pallet-scheduling's OnChainSchedulingEnabled
+// flag -- issue #281's tool, owner decision 2026-12-10. The flip is
+// ADR-038 §8's root act: set_on_chain_scheduling's origin is
+// SchedulingModeOrigin (EnsureRoot in this runtime), reachable over RPC
+// only sudo-wrapped, signed by the bridge/sudo key (on the dev chain the
+// sudo key IS the bridge key -- chain_spec.rs endows sudo.key from the
+// same public half the Compose stack mounts; see
+// internal/blockchainbridge/onchainscheduling.go's header for the full
+// verified mechanism).
+//
+// The tool's contract, per the owner's decision: wait for finalization,
+// then read OnChainSchedulingEnabled back from FINALIZED storage and
+// report the actual value -- never an assumed success. It refuses any
+// chain whose system_chain is not a dev spec (openinfra-dev /
+// openinfra-local) unless --i-know-this-is-not-dev is passed: on a real
+// network this flip is governance's call. make dev-up runs
+// `--enable` after the dev funding step (the flip signs with the same
+// bridge key the funding script just used -- the #311 review's
+// nonce-contention note), and the already-in-target-state path is a
+// no-op, so reruns are idempotent.
+func runSetOnChainScheduling(ctx context.Context, args []string) error {
+	var (
+		enable               bool
+		enableOrDisableGiven bool
+		notDevAcknowledged   bool
+	)
+	for _, arg := range args[1:] {
+		switch arg {
+		case "--enable":
+			if enableOrDisableGiven {
+				return errors.New("set-on-chain-scheduling takes exactly one of --enable or --disable")
+			}
+			enable = true
+			enableOrDisableGiven = true
+		case "--disable":
+			if enableOrDisableGiven {
+				return errors.New("set-on-chain-scheduling takes exactly one of --enable or --disable")
+			}
+			enable = false
+			enableOrDisableGiven = true
+		case "--i-know-this-is-not-dev":
+			notDevAcknowledged = true
+		default:
+			return fmt.Errorf("unknown argument %q -- usage: controlplane-admin set-on-chain-scheduling --enable|--disable [--i-know-this-is-not-dev]", arg)
+		}
+	}
+	if !enableOrDisableGiven {
+		return errors.New("usage: controlplane-admin set-on-chain-scheduling --enable|--disable [--i-know-this-is-not-dev]")
+	}
+	rpcURL := os.Getenv("SUBSTRATE_RPC_URL")
+	if rpcURL == "" {
+		return errors.New("SUBSTRATE_RPC_URL is required")
+	}
+	signerKeyFile := os.Getenv("SUBSTRATE_SIGNER_KEY_FILE")
+	if signerKeyFile == "" {
+		return errors.New("SUBSTRATE_SIGNER_KEY_FILE is required (the Control Plane's own bridge/sudo key -- set_on_chain_scheduling is EnsureRoot-gated, reachable over RPC only sudo-wrapped, and the dev chain's sudo key IS the bridge key)")
+	}
+
+	chain, err := blockchainbridge.NewRPCClient(rpcURL, &http.Client{})
+	if err != nil {
+		return fmt.Errorf("configure Substrate RPC client: %w", err)
+	}
+
+	// The chain-spec guard (fund-dev-providers.sh's required-test-7 idiom,
+	// applied to a root act): system_chain must name one of the two dev
+	// specs, or the operator must have explicitly acknowledged that this
+	// is not a production chain. The check runs BEFORE anything is signed.
+	chainName, err := chain.SystemChain(ctx)
+	if err != nil {
+		return fmt.Errorf("read the chain spec name (system_chain): %w", err)
+	}
+	if !blockchainbridge.IsDevChainSpecName(chainName) {
+		if !notDevAcknowledged {
+			return fmt.Errorf("REFUSING to flip the flag: the chain at %s reports spec name %q, which is neither dev spec (openinfra-dev / openinfra-local -- blockchain/node/src/chain_spec.rs); on a real network this flip is governance's call (ADR-038 §8) -- pass --i-know-this-is-not-dev ONLY if you are certain this is not a production chain", rpcURL, chainName)
+		}
+		fmt.Fprintf(os.Stderr, "controlplane-admin: WARNING -- the chain at %s reports spec name %q, which is not a dev spec; proceeding only because --i-know-this-is-not-dev was passed (on a real network this flip is governance's call, ADR-038 §8)\n", rpcURL, chainName)
+	}
+
+	registrar, err := blockchainbridge.NewRegistrarFromPKCS8File(chain, signerKeyFile)
+	if err != nil {
+		return fmt.Errorf("configure bridge signer: %w", err)
+	}
+
+	state, err := blockchainbridge.ReadOnChainSchedulingEnabled(ctx, chain)
+	if err != nil {
+		return fmt.Errorf("read OnChainSchedulingEnabled: %w", err)
+	}
+	presentNote := ""
+	if !state.Present {
+		presentNote = " (no storage entry -- the ValueQuery default)"
+	}
+	fmt.Printf("OnChainSchedulingEnabled (finalized head %s): %t%s\n", state.Head, state.Enabled, presentNote)
+
+	// Bounded retries for the bridge key's nonce contention with the
+	// Control Plane's own submissions (the #311 review's note -- the same
+	// discipline fund-dev-providers.sh carries): every attempt re-reads
+	// finalized state first, so a flip that landed between attempts turns
+	// the next attempt into the idempotent no-op instead of a duplicate
+	// submission -- and set_on_chain_scheduling is an idempotent boolean
+	// set, so a duplicate would be harmless anyway.
+	const maxAttempts = 5
+	const attemptTimeout = 60 * time.Second
+	var (
+		already  bool
+		verified blockchainbridge.OnChainSchedulingState
+	)
+	for attempt := 1; ; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		already, verified, err = registrar.EnsureOnChainScheduling(attemptCtx, enable)
+		cancel()
+		if err == nil {
+			break
+		}
+		if attempt >= maxAttempts {
+			return fmt.Errorf("set_on_chain_scheduling(%t) failed after %d attempts: %w", enable, maxAttempts, err)
+		}
+		fmt.Fprintf(os.Stderr, "controlplane-admin: attempt %d failed (%v) -- retrying in 3s\n", attempt, err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(3 * time.Second):
+		}
+	}
+	// The read-back IS the evidence: never report the requested value,
+	// only the one finalized storage carries. (EnsureOnChainScheduling
+	// already guarantees this; the check makes the guarantee explicit
+	// rather than implied.)
+	if verified.Enabled != enable {
+		return fmt.Errorf("internal inconsistency: the flag read back as %t but %t was requested", verified.Enabled, enable)
+	}
+	if already {
+		fmt.Printf("OnChainSchedulingEnabled is already %t -- nothing submitted (idempotent no-op)\n", enable)
+	} else {
+		fmt.Printf("submitted sudo(Scheduling.set_on_chain_scheduling(%t)) via the bridge/sudo key\n", enable)
+	}
+	fmt.Printf("OnChainSchedulingEnabled = %t (read back from finalized storage, head %s)\n", verified.Enabled, verified.Head)
+	return nil
+}
+
 func parseAccountHex(value string) ([32]byte, error) {
 	var account [32]byte
 	decoded, err := hex.DecodeString(value)
@@ -406,5 +559,5 @@ func parseUpholdOrReject(value string) (bool, error) {
 }
 
 func usageError() error {
-	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> | fund-account <account-hex> <amount>>")
+	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> | fund-account <account-hex> <amount> | set-on-chain-scheduling --enable|--disable [--i-know-this-is-not-dev]>")
 }

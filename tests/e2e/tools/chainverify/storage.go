@@ -47,3 +47,23 @@ func deployConfirmationsStorageKey(leaseID uint64) []byte {
 	key = append(key, encoded...)
 	return key
 }
+
+// offersStorageKey is `pallet_resource_market::Offers[provider]`'s storage
+// key: twox128("ResourceMarket") ++ twox128("Offers") ++ blake2_128(account)
+// ++ account -- the same Blake2_128Concat construction as
+// deployConfirmationsStorageKey over a 32-byte account key. Pinned by
+// storage_test.go's golden vector against the Go bridge's MapStorageKey
+// construction, whose output found the compose agent's offer on the live dev
+// chain (the derivation is the bridge's, verified against a real record).
+func offersStorageKey(account [32]byte) []byte {
+	key := append(twox128([]byte("ResourceMarket")), twox128([]byte("Offers"))...)
+	digest, err := blake2b.New(16, nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "chainverify: blake2b-128 constructor failed: %v\n", err)
+		os.Exit(1)
+	}
+	_, _ = digest.Write(account[:])
+	key = append(key, digest.Sum(nil)...)
+	key = append(key, account[:]...)
+	return key
+}

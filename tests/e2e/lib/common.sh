@@ -551,6 +551,24 @@ start_chain_mode_agent() {
     "$E2E_BIN_DIR/agent-cli" init >/dev/null
     sed -i "s/^  listen_address: .*/  listen_address: 0.0.0.0:${listen_port}/" config.yaml
     sed -i "s#^  advertised_endpoint: ''#  advertised_endpoint: https://host.docker.internal:${listen_port}#" config.yaml
+    # executor.state_path as an ABSOLUTE path -- the compose Agent's
+    # entrypoint convention, and load-bearing beyond the executor: the
+    # heartbeat's resource capabilities come from the inventory, which
+    # resolves the provider's storage total by matching state_path against
+    # the disk mount points (agent-inventory's disk_for_path). A RELATIVE
+    # state_path (agent-cli init's default) matches no mount point, and the
+    # inventory silently reports 0 GB storage -- which the Control Plane's
+    # reconciler then announces verbatim, and the runtime refuses
+    # (do_announce's storage > 0 guard, InvalidResources): the provider's
+    # on-chain offer never lands, it is never a scheduling candidate, and
+    # every on-chain scheduling submission reverts NoEligibleProvider.
+    # Found by #281's fresh-stack suite-70 re-run (block-level evidence: the
+    # announce extrinsic carried storage=0). The executor itself is
+    # unaffected -- the daemon runs with this work dir as CWD, so the
+    # absolute path names the very same .openinfra-state directory the
+    # relative one did.
+    sed -i "s|^  state_path: .*|  state_path: ${work_dir}/.openinfra-state|" config.yaml
+    grep -q "^  state_path: ${work_dir}/.openinfra-state$" config.yaml || { echo "config.yaml: state_path was not set to the absolute work-dir path" >&2; exit 1; }
     # The chain section agent-cli init wrote with defaults (chain_mode: off,
     # empty chain_spec_path): flip exactly those two lines. Every sed is
     # verified by a grep below -- a config format drift fails loudly here,

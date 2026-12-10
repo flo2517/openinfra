@@ -69,11 +69,13 @@
 #      resync them again if it merges first; see
 #      internal/tenantclient/client.go). The gate reads
 #      state_getRuntimeVersion and fails with both pairs named.
-#   2. OnChainSchedulingEnabled is ON (the root flip -- ADR-038 §8; it is
-#      not wired into the dev stack's up path today, same sequencing note
-#      as suite 60's row 4 / issue #281). Row 1's submission fails loudly
-#      with the runtime's OnChainSchedulingDisabled error when it is off;
-#      the header names it so the failure is not mistaken for a regression.
+#   2. OnChainSchedulingEnabled is ON (the root flip -- ADR-038 §8; since
+#      issue #281's tool, `make dev-up` enables it -- idempotently, after
+#      the funding step -- via
+#      `controlplane-admin set-on-chain-scheduling --enable`). Row 1's
+#      submission fails loudly with the runtime's OnChainSchedulingDisabled
+#      error when it is off; the header names it so the failure is not
+#      mistaken for a regression.
 #   3. The full stack (make dev-up) -- require_stack_up fails fast like
 #      every suite here.
 #
@@ -89,6 +91,12 @@ export E2E_REPO_ROOT="$repo_root"
 # Gating first, building second: a run without the stack pays nothing.
 require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy provider-agent
 ensure_shared_binaries
+# chainverify backs the confirmation-marker read (deploy_confirmation_block
+# in row 1) -- built here so a STANDALONE suite-70 run is self-contained. A
+# matrix run masked the gap: suite 60 (which runs earlier) builds the tool
+# into the shared E2E_BIN_DIR, so suite 70 only ever met a missing chainverify
+# when run alone -- exactly how #281's fresh-stack re-run runs it.
+ensure_chainverify_tool
 
 chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
 
@@ -188,6 +196,31 @@ wait_until 120 2 "the Agent's encryption key publication (start.log)" \
   || fail "the Agent never published its encryption key (see $agent_dir/start.log) -- without it the chain will not schedule v2 workloads to it (ADR-045 §3 eligibility)"
 log "the Agent's encryption key is published (set_encryption_key, ADR-045 §3)"
 
+# --- the Agent's on-chain resource offer (row 1's candidate prerequisite) ----
+# The on-chain scheduling path's candidate set is pallet-scheduling's
+# SchedulableProviders mirror scored through the runtime's
+# SchedulingCandidateBridge, which reads pallet-resource-market's Offers: a
+# provider WITHOUT an on-chain offer is not a candidate at all (and a v2
+# workload additionally skips providers without a published encryption key
+# -- the always-on compose Agent's chain_mode is off, so it is exactly that
+# provider). The Control Plane's resourcemarket reconciler announces each
+# schedulable provider's offer on its 30s tick -- so the offer must be
+# allowed to LAND before the Control Plane stops: the first live run of this
+# suite after the #281 flag wiring submitted into that window and row 1
+# reverted NoEligibleProvider (the decision never finalized; tenantctl's
+# wait timed out). The wait reads the chain directly (chainverify offer) --
+# the offer, like the registration and the bond, is one of "the chain's
+# eligibility facts" this suite's header names; no Control Plane behaviour
+# is mocked or altered, and the submission that follows still runs with the
+# Control Plane STOPPED (row 1's AC, below).
+agent_chain_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account)" \
+  || fail "could not derive the pull agent's chain account (agent-cli account in $agent_dir)"
+[[ "$agent_chain_account" =~ ^[0-9a-f]{64}$ ]] || fail "the pull agent's chain account is not 64-hex: '$agent_chain_account'"
+wait_until 180 5 "the pull agent's on-chain resource offer (the Control Plane's resourcemarket reconciler announces it on its 30s tick -- without it the agent is not a scheduling candidate and row 1 reverts NoEligibleProvider)" \
+  "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_chain_account" \
+  || fail "the pull agent's on-chain resource offer never landed within 180s (account $agent_chain_account) -- check the Control Plane's resourcemarket reconciler (docker compose logs control-plane); row 1's submission would revert NoEligibleProvider without it"
+log "the pull agent's on-chain resource offer is present (the candidate fact row 1's submission needs)"
+
 # --- THE AC: stop the Control Plane ------------------------------------------
 # From here on, NOTHING in the flow touches the Control Plane: the tenant
 # signs schedule_workload themselves (they become the lease's consumer),
@@ -228,7 +261,19 @@ grep -q "funded" <<<"$tenant_fund_output" || fail "the funding script did not re
 log "tenant funded ($tenant_account) via fund-dev-providers.sh"
 
 # --- row 1: submission with no Control Plane ---------------------------------
-row1_workload="e2e-70-row1-$(unique_suffix)"
+# The workload id is a UUID: the system-wide workload-id contract both the
+# Control Plane's own submit path (internal/workloadapi's uuid.Parse) and
+# the executor's deploy gate (agent-executor's Uuid::parse_str -- "workload_id
+# must be a UUID") enforce. The tenant-signed path picks its own workload id
+# (it bypasses the CP's submit API), so it must honor the same contract --
+# found by #281's fresh-stack re-run: the suite's human-readable
+# "e2e-70-row1-…" id reached the executor and was refused there
+# ("deploy hook refused: executor refused the deploy: invalid deployment
+# request: workload_id must be a UUID"), row 1 never deployed. (Named
+# follow-up, not this suite's to make: tenantctl could refuse a non-UUID
+# --workload-id at submit time instead of failing at the Agent's deploy
+# gate -- internal/tenantclient is another flow's territory.)
+row1_workload="$(uuidgen)"
 row1_image="docker.io/library/busybox:1.36"
 tenant_out="$test_dir/tenant-row1.out"
 set +e
@@ -261,15 +306,36 @@ log "row 1: tenant submitted + delivered (lease $row1_lease, provider $row1_prov
 # chain's evidence.
 wait_until 180 3 "the Agent to deploy the delivered spec (start.log)" \
   grep -q "pull-path deploy succeeded from a verified tenant-signed spec" "$agent_dir/start.log" \
-  || { tail -50 "$agent_dir/start.log" >&2; fail "row 1: the Agent never deployed the delivered spec (see $agent_dir/start.log)"; }
+  || {
+    # The refusal reason is logged ONCE per lease (mark_once) and would
+    # scroll out of a plain tail -- surface it explicitly before the dump.
+    grep -E "delivery refused|deploy hook refused|executor refused|SPEC HASH MISMATCH|failed to open" "$agent_dir/start.log" | head -5 >&2 || true
+    tail -50 "$agent_dir/start.log" >&2
+    fail "row 1: the Agent never deployed the delivered spec (see $agent_dir/start.log)"
+  }
 log "row 1: the Agent deployed the verified spec (pull-path deploy succeeded)"
 
 # The on-chain confirmation marker (common.sh's chainverify-backed helper --
-# the chain, not the Agent's log, is the evidence).
-confirm_block="$(deploy_confirmation_block "$row1_lease")" \
-  || fail "row 1: the confirmation read failed"
+# the chain, not the Agent's log, is the evidence). The confirmation is
+# ENQUEUED by the deploy hook and submitted asynchronously by the Agent's
+# confirmation submitter (light client: submission + GRANDPA finality take
+# seconds AFTER the deploy log line above), so the marker is WAITED for,
+# not read immediately -- an immediate read races the submission and reads
+# 0. Found by #281's fresh-stack re-run: the deploy succeeded
+# ("pull-path deploy succeeded"), the marker was still 0 seconds later, and
+# the immediate read failed the row (the Agent then died in cleanup with
+# the submission still in flight). Bounded at 120 s: submitter cadence +
+# tx propagation + finality, with margin; a timeout dumps the Agent's log
+# (the submission's own errors name themselves there).
+confirm_block=0
+for _ in $(seq 1 24); do
+  confirm_block="$(deploy_confirmation_block "$row1_lease")" || confirm_block=0
+  [[ "$confirm_block" != "0" ]] && break
+  sleep 5
+done
 if [[ "$confirm_block" == "0" ]]; then
-  fail "row 1: the lease is not deploy-confirmed on chain (marker=0)"
+  tail -30 "$agent_dir/start.log" >&2 || true
+  fail "row 1: the lease is not deploy-confirmed on chain within 120s (marker=0 -- the Agent's light-client confirmation submission did not land; see $agent_dir/start.log)"
 fi
 log "row 1: deploy confirmed on chain (DeployConfirmations[$row1_lease] = block $confirm_block)"
 
@@ -287,8 +353,8 @@ echo "row 1  submission with no Control Plane: PASS (tenant-signed schedule_work
 # PUT), then PUT spec B's envelope (specseal -- a DIFFERENT image => a
 # different commitment) to the same mailbox. The Agent must OPEN B (the AEAD
 # passes: right key, right lease/chain info) and REFUSE it by hash.
-row2_workload="e2e-70-row2-$(unique_suffix)"
-row2_mismatch_workload="e2e-70-row2-mismatch-$(unique_suffix)"
+row2_workload="$(uuidgen)"
+row2_mismatch_workload="$(uuidgen)"
 row2_out="$test_dir/tenant-row2.out"
 set +e
 "$E2E_BIN_DIR/tenantctl" submit \
@@ -362,7 +428,7 @@ log "row 2: the Agent refused the mismatched spec by hash (SPEC HASH MISMATCH); 
 echo "row 2  mismatched spec refused: PASS (envelope opened under the bound info, spec_hash_v2 != resource_hash -> named refusal, no deploy)"
 
 # --- row 3: withheld spec fails closed (the honest split, header's residual) --
-row3_workload="e2e-70-row3-$(unique_suffix)"
+row3_workload="$(uuidgen)"
 row3_out="$test_dir/tenant-row3.out"
 dead_mailbox="http://127.0.0.1:1"
 set +e
@@ -389,8 +455,17 @@ log "row 3: lease $row3_lease scheduled; delivery withheld (dead locator ${dead_
 
 # Within the suite's budget: the Agent keeps the lease AWAITING (its log
 # names abandon_at), deploys NOTHING, and releases NOTHING early.
+# The watcher's awaiting-spec line names the lease in a tracing FIELD --
+# and tracing renders fields with ANSI escapes, so a contiguous
+# "lease_id=X" grep never matches the rendered form (found by #281's
+# fresh-stack re-run: row 3's lease WAS tracked and the line WAS logged,
+# the grep just could not see it through the escapes). Strip the escapes
+# first, then match the field.
+agent_logs_lease() {
+  sed 's/\x1b\[[0-9;]*m//g' "$agent_dir/start.log" | grep -q "lease_id=$1"
+}
 wait_until 60 3 "the Agent to track the withheld lease (start.log)" \
-  grep -q "lease_id: ${row3_lease}\|lease_id=${row3_lease}" "$agent_dir/start.log" \
+  agent_logs_lease "$row3_lease" \
   || { tail -50 "$agent_dir/start.log" >&2; fail "row 3: the Agent never tracked the withheld lease (see $agent_dir/start.log)"; }
 sleep 10
 container_count_row3="$(docker ps -a --filter "name=openinfra-${row3_workload}" --format '{{.ID}}' | wc -l)"
