@@ -87,7 +87,7 @@ func run(args []string) error {
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint")
 	mailboxesRaw := flags.String("mailboxes", "", "comma-separated mailbox locators (at most two, ADR-045 §4): the delivery argument AND the PUT targets")
 	image := flags.String("image", "", "the workload image (OCI reference)")
-	workloadID := flags.String("workload-id", "", "the workload id (default: a random uuid)")
+	workloadID := flags.String("workload-id", "", "the workload id (a UUID -- the contract internal/workloadapi enforces and the Agent's deploy gate checks; default: a random uuid)")
 	cpuMillicores := flags.Uint("cpu-millicores", 0, "the declared CPU requirement in millicores (bounds the Agent's enforcement -- check 3)")
 	ramMB := flags.Uint64("ram-mb", 0, "the declared RAM requirement in MB")
 	storageGB := flags.Uint64("storage-gb", 0, "the declared storage requirement in GB")
@@ -136,6 +136,19 @@ func run(args []string) error {
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required flags: %s", strings.Join(missing, ", "))
+	}
+
+	// #319: --workload-id must be a UUID, checked before the wallet is read
+	// and anything is dialled -- the system-wide contract (internal/
+	// workloadapi's uuid.Parse; the Agent executor's deploy gate) refuses
+	// any other form, and submitting one would only be refused at the
+	// Agent's deploy gate after scheduling + delivery. An EMPTY flag is
+	// not refused here: it means "generate a random uuid-v4-shaped id"
+	// (newWorkloadID), which satisfies the contract by construction.
+	if *workloadID != "" {
+		if err := tenantclient.ValidateWorkloadID(*workloadID); err != nil {
+			return err
+		}
 	}
 
 	seed, err := os.ReadFile(*walletPath)

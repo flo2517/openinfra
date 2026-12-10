@@ -199,8 +199,10 @@ func TestBuildSpecBytesIsSaltPlusPayload(t *testing.T) {
 	for i := range salt {
 		salt[i] = byte(i)
 	}
+	// The workload id is a UUID: #319's contract -- the spec build refuses
+	// any other form (the Agent executor's deploy gate would too).
 	inputs := SpecInputs{
-		WorkloadID: "wl-1",
+		WorkloadID: "67e55044-10b1-426f-9247-bb680e5fe0c8",
 		Image:      "docker.io/library/nginx:latest",
 		CPUCores:   1.5,
 		MemoryMB:   256,
@@ -221,7 +223,7 @@ func TestBuildSpecBytesIsSaltPlusPayload(t *testing.T) {
 	if err := proto.Unmarshal(specBytes[SaltLen:], &request); err != nil {
 		t.Fatal(err)
 	}
-	if request.WorkloadId != "wl-1" || request.Image != "docker.io/library/nginx:latest" {
+	if request.WorkloadId != "67e55044-10b1-426f-9247-bb680e5fe0c8" || request.Image != "docker.io/library/nginx:latest" {
 		t.Fatalf("payload mismatch: %+v", &request)
 	}
 	if request.Limits == nil || request.Limits.CpuCores != 1.5 || request.Limits.MemoryMb != 256 {
@@ -268,14 +270,76 @@ func TestSpecHashIsTheV2Formula(t *testing.T) {
 	}
 }
 
+// --- the workload-id UUID contract (#319) ------------------------------------
+
+func TestValidateWorkloadIDAcceptsTheContractForms(t *testing.T) {
+	// The forms google/uuid's Parse accepts -- the contract internal/
+	// workloadapi enforces and the Agent executor's Uuid::parse_str matches
+	// (both gates are case-insensitive and enforce NO version): hyphenated,
+	// simple, urn:uuid:, braced; v4 and v1 alike.
+	cases := []string{
+		"67e55044-10b1-426f-9247-bb680e5fe0c8", // hyphenated v4 (uuidgen's shape)
+		"67E55044-10B1-426F-9247-BB680E5FE0C8", // the same, uppercased
+		"67e5504410b1426f9247bb680e5fe0c8",     // simple (no hyphens)
+		"urn:uuid:67e55044-10b1-426f-9247-bb680e5fe0c8",
+		"{67e55044-10b1-426f-9247-bb680e5fe0c8}",
+		"67e55044-10b1-126f-9247-bb680e5fe0c8", // v1: the contract enforces no version
+	}
+	for _, id := range cases {
+		if err := ValidateWorkloadID(id); err != nil {
+			t.Errorf("ValidateWorkloadID(%q) = %v, want accepted", id, err)
+		}
+	}
+}
+
+func TestValidateWorkloadIDRefusesNonUUIDs(t *testing.T) {
+	cases := []string{
+		"e2e-70-row1", // #281's fresh-stack id: human-readable, never a UUID
+		"",
+		"wl-1",
+		"67e55044-10b1-426f-9247-bb680e5fe0c",   // 35 chars
+		"67e55044-10b1-426f-9247-bb680e5fe0c88", // 37 chars
+		"67e55044-10b1-426f-9247-bb680e5fe0cG",  // non-hex character
+		"67e55044-10b1-426f-9247-bb680e5fe0c8 ", // trailing space
+	}
+	for _, id := range cases {
+		err := ValidateWorkloadID(id)
+		if !errors.Is(err, ErrWorkloadIDNotUUID) {
+			t.Errorf("ValidateWorkloadID(%q) = %v, want ErrWorkloadIDNotUUID", id, err)
+			continue
+		}
+		if id != "" && !strings.Contains(err.Error(), id) {
+			t.Errorf("the refusal must name the value it got: %v", err)
+		}
+	}
+}
+
+func TestBuildSpecBytesRefusesANonUUIDWorkloadID(t *testing.T) {
+	// #319: the spec build refuses a non-UUID workload id by name -- the
+	// refusal names the contract and the value it got.
+	_, err := BuildSpecBytes(SpecInputs{
+		WorkloadID: "e2e-70-row1",
+		Image:      "docker.io/library/busybox:1.36",
+	}, nil)
+	if !errors.Is(err, ErrWorkloadIDNotUUID) {
+		t.Fatalf("a non-UUID workload_id must refuse with ErrWorkloadIDNotUUID: %v", err)
+	}
+	if !strings.Contains(err.Error(), "e2e-70-row1") {
+		t.Fatalf("the refusal must name the value it got: %v", err)
+	}
+}
+
 // --- the chain reads + the full flow over a fake chain + fake mailboxes ----
 
 // fakeChain is a minimal JSON-RPC double: finalized head, runtime version,
-// genesis, storage reads, submission recording.
+// genesis, storage reads, submission recording. methods records every RPC
+// method seen (the refusal tests assert which steps -- signing, submitting
+// -- the flow reached before refusing).
 type fakeChain struct {
 	mu          sync.Mutex
 	storage     map[string][]byte
 	submitted   []string
+	methods     []string
 	specVersion uint32
 	txVersion   uint32
 	genesis     [32]byte
@@ -300,6 +364,9 @@ func (f *fakeChain) handler() http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		f.mu.Lock()
+		f.methods = append(f.methods, request.Method)
+		f.mu.Unlock()
 		var result any
 		switch request.Method {
 		case "chain_getFinalizedHead":
@@ -407,7 +474,7 @@ func TestFlowEndToEndOverFakeChainAndFakeMailboxes(t *testing.T) {
 		salt[i] = 0x5a
 	}
 	specBytes, err := BuildSpecBytes(SpecInputs{
-		WorkloadID: "tenant-wl-e2e",
+		WorkloadID: "e2e00000-0000-4000-8000-000000000001",
 		Image:      "docker.io/library/busybox:1.36",
 		CPUCores:   0.5,
 		MemoryMB:   128,
@@ -439,7 +506,7 @@ func TestFlowEndToEndOverFakeChainAndFakeMailboxes(t *testing.T) {
 
 	result, err := Submit(ctx, client, SubmitOptions{
 		Spec: SpecInputs{
-			WorkloadID: "tenant-wl-e2e",
+			WorkloadID: "e2e00000-0000-4000-8000-000000000001",
 			Image:      "docker.io/library/busybox:1.36",
 			CPUCores:   0.5,
 			MemoryMB:   128,
@@ -552,7 +619,7 @@ func TestFlowRefusesAMismatchedLeaseHash(t *testing.T) {
 
 	salt := make([]byte, SaltLen)
 	specBytes, err := BuildSpecBytes(SpecInputs{
-		WorkloadID: "wl-mismatch",
+		WorkloadID: "e2e00000-0000-4000-8000-000000000002",
 		Image:      "busybox:1.36",
 		CPUCores:   0.5,
 		MemoryMB:   128,
@@ -587,7 +654,7 @@ func TestFlowRefusesAMismatchedLeaseHash(t *testing.T) {
 
 	_, err = Submit(ctx, client, SubmitOptions{
 		Spec: SpecInputs{
-			WorkloadID: "wl-mismatch",
+			WorkloadID: "e2e00000-0000-4000-8000-000000000002",
 			Image:      "busybox:1.36",
 			CPUCores:   0.5,
 			MemoryMB:   128,
@@ -633,7 +700,7 @@ func TestFlowRefusesAProviderWithoutAnEncryptionKey(t *testing.T) {
 
 	salt := make([]byte, SaltLen)
 	specBytes, err := BuildSpecBytes(SpecInputs{
-		WorkloadID: "wl-nokey",
+		WorkloadID: "e2e00000-0000-4000-8000-000000000003",
 		Image:      "busybox:1.36",
 		CPUCores:   0.5,
 		MemoryMB:   128,
@@ -665,7 +732,7 @@ func TestFlowRefusesAProviderWithoutAnEncryptionKey(t *testing.T) {
 
 	_, err = Submit(ctx, client, SubmitOptions{
 		Spec: SpecInputs{
-			WorkloadID: "wl-nokey",
+			WorkloadID: "e2e00000-0000-4000-8000-000000000003",
 			Image:      "busybox:1.36",
 			CPUCores:   0.5,
 			MemoryMB:   128,
@@ -699,10 +766,77 @@ func TestFlowRefusesAWrongRuntimeVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = Submit(ctx, client, SubmitOptions{
-		Spec:   SpecInputs{WorkloadID: "wl", Image: "busybox:1.36", CPUCores: 0.5, MemoryMB: 128},
+		Spec:   SpecInputs{WorkloadID: "e2e00000-0000-4000-8000-000000000004", Image: "busybox:1.36", CPUCores: 0.5, MemoryMB: 128},
 		Params: ScheduleParams{DurationBlocks: 10, DeliveryLocators: []string{"http://mb"}},
 	})
 	if !errors.Is(err, ErrVersionMismatch) {
 		t.Fatalf("a bumped runtime must refuse: %v", err)
+	}
+}
+
+func TestSubmitRefusesANonUUIDWorkloadIDBeforeSigning(t *testing.T) {
+	// #319's core assertion: a non-UUID workload id is refused BEFORE
+	// schedule_workload is signed or submitted -- zero extrinsics reach the
+	// chain, the signing step never starts (the mortal-era anchor read is
+	// the first thing SignAndSubmit does; chain_getHeader never arrives),
+	// and the refusal is the named UUID one -- never a signature error.
+	ctx := context.Background()
+	chain := newFakeChain()
+	chainServer := httptest.NewServer(chain.handler())
+	defer chainServer.Close()
+
+	var seed [32]byte
+	seed[0] = 0x45
+	client, err := NewClient(chainServer.URL, seed[:], http.DefaultClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mailbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("the mailbox must not receive a PUT for a non-UUID workload id")
+	}))
+	defer mailbox.Close()
+
+	_, err = Submit(ctx, client, SubmitOptions{
+		Spec: SpecInputs{
+			WorkloadID: "e2e-70-row1",
+			Image:      "docker.io/library/busybox:1.36",
+			CPUCores:   0.5,
+			MemoryMB:   128,
+			Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
+		},
+		Salt: make([]byte, SaltLen),
+		Params: ScheduleParams{
+			CPUMillicores: 500, RAMMB: 128, StorageGB: 1, DurationBlocks: 5000,
+			DeliveryLocators: []string{mailbox.URL},
+		},
+		WaitTimeout:  2 * time.Second,
+		PollInterval: 10 * time.Millisecond,
+	})
+	if !errors.Is(err, ErrWorkloadIDNotUUID) {
+		t.Fatalf("a non-UUID workload id must refuse with ErrWorkloadIDNotUUID before signing: %v", err)
+	}
+
+	chain.mu.Lock()
+	submitted := len(chain.submitted)
+	methods := append([]string{}, chain.methods...)
+	chain.mu.Unlock()
+	if submitted != 0 {
+		t.Fatalf("zero extrinsics must be submitted, got %d", submitted)
+	}
+	sawVersionRead := false
+	for _, method := range methods {
+		switch method {
+		case "author_submitExtrinsic":
+			t.Fatal("author_submitExtrinsic must never be called for a non-UUID workload id")
+		case "chain_getHeader":
+			// The mortal-era anchor read: the signing step never started.
+			t.Fatal("the signing step must never start for a non-UUID workload id")
+		case "state_getRuntimeVersion":
+			sawVersionRead = true
+		}
+	}
+	if !sawVersionRead {
+		t.Fatal("the flow must have started (the runtime-version read) before refusing the id")
 	}
 }
