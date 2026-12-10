@@ -23,17 +23,21 @@ const multiAddressIdTag = 0
 // signed directly by this Registrar's own account and never sudo-wrapped
 // -- an ordinary balance transfer needs no elevated origin.
 //
-// This exists for deployments/scripts/bootstrap-network-validators.sh:
-// pallet-network-validator's register_validator (see RegisterValidator's
-// doc comment) reserves its stake out of the caller's own free balance,
-// but a freshly generated Network Validator signing key starts with zero
-// balance. The Control Plane's own bridge/sudo account is the only
-// account endowed at genesis (blockchain/node/src/chain_spec.rs), so
-// bootstrapping a new validator's stake runs this method with a
-// Registrar built from that same bridge key, then a second, separate
-// Registrar built from the validator's own key calls RegisterValidator --
-// the same two-account split ADR-011 §2 requires everywhere else
-// (validators never sign with, or share state with, the bridge account).
+// This exists for deployments/scripts/bootstrap-network-validators.sh
+// (and fund-dev-providers.sh): pallet-network-validator's
+// register_validator (see RegisterValidator's doc comment) reserves its
+// stake out of the caller's own free balance, but a freshly generated
+// Network Validator signing key starts with zero balance. The dev chain
+// endows two accounts at genesis (blockchain/node/src/chain_spec.rs):
+// the Control Plane's bridge/sudo account and -- since issue #312 -- a
+// dedicated funder account holding exactly this funding float, so the
+// dev funding tooling runs this method with a Registrar built from the
+// FUNDER key, never the bridge key (sharing it made the funding
+// transfers race the Control Plane's own bridge-key submissions for one
+// account's nonce sequence), then a second, separate Registrar built
+// from the validator's own key calls RegisterValidator -- the same
+// two-account split ADR-011 §2 requires everywhere else (validators
+// never sign with, or share state with, the bridge account).
 func (r *Registrar) FundAccount(ctx context.Context, dest [32]byte, amount uint64) error {
 	return r.SubmitDirect(ctx, encodeTransferAllowDeathCall(dest, amount))
 }

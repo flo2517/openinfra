@@ -130,6 +130,14 @@ var (
 	ErrLocatorTooLong = errors.New("tenantclient: a delivery locator exceeds 128 bytes (ADR-045 §4)")
 	// ErrTimedOut reports the scheduling decision not finalizing in time.
 	ErrTimedOut = errors.New("tenantclient: the scheduling decision did not finalize in time")
+	// ErrWorkloadIDNotUUID reports a workload id that is not a UUID: the
+	// system-wide workload-id contract -- internal/workloadapi's uuid.Parse
+	// on the Control Plane's submit path, the Agent executor's deploy gate
+	// (Uuid::parse_str, "workload_id must be a UUID") -- refuses any other
+	// form (#319). A non-UUID id would otherwise be scheduled + delivered
+	// and refused only at the Agent; the client refuses it before signing
+	// schedule_workload instead.
+	ErrWorkloadIDNotUUID = errors.New("tenantclient: the workload id must be a UUID")
 )
 
 // Client is the tenant's chain client: reads, the schedule_workload call

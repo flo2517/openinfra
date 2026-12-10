@@ -34,12 +34,19 @@ SUBSTRATE_RPC_URL=${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}
 VALIDATOR_STAKE=${VALIDATOR_STAKE:-2000}
 FUND_AMOUNT=$((VALIDATOR_STAKE + 50))
 
-bridge_key="$repo_root/deployments/local/certs/bridge-key.pem"
+# Issue #312 (bridge-signer nonce contention): the funding transfers below
+# sign with the dev FUNDER key -- the dedicated genesis-endowed account
+# generate-dev-certs.sh generates next to the bridge key -- not with the
+# bridge/sudo key, so funding no longer races the Control Plane's own
+# bridge-key submissions for one account's nonce sequence. The funder is
+# an ordinary account (no sudo, no pallet origin); the chain spec endows
+# its public half at genesis (OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE).
+funder_key="$repo_root/deployments/local/certs/funder-key.pem"
 validator_dir="$repo_root/deployments/local/validators"
 compose_args=(--env-file "$repo_root/.env" -f "$repo_root/deployments/docker-compose.yml")
 
-if [[ ! -f "$bridge_key" ]]; then
-  echo "bootstrap-network-validators: $bridge_key does not exist -- run generate-dev-certs.sh (or make dev-up) first" >&2
+if [[ ! -f "$funder_key" ]]; then
+  echo "bootstrap-network-validators: $funder_key does not exist -- run generate-dev-certs.sh (or make dev-up) first" >&2
   exit 1
 fi
 
@@ -79,7 +86,7 @@ go_status() {
 # hiccup, not just "not registered yet") as "not registered": the safe
 # direction to be wrong in is under-reporting registration and re-
 # attempting funding/registration (harmless -- a repeat transfer costs
-# the bridge account a negligible amount of its 1,000,000-unit genesis
+# the funder account a negligible amount of its 1,000,000-unit genesis
 # balance, and a repeat register_validator fails harmlessly as
 # AlreadyRegistered, see pallet-network-validator's register_validator),
 # never over-reporting it and silently skipping a validator that in fact
@@ -122,7 +129,7 @@ bootstrap_one() {
     # identical the way a fully discarded/never-retried failure would.
     local fund_output="" attempt funded=0
     for attempt in $(seq 1 10); do
-      if fund_output=$(SUBSTRATE_RPC_URL="$SUBSTRATE_RPC_URL" SUBSTRATE_SIGNER_KEY_FILE="$bridge_key" \
+      if fund_output=$(SUBSTRATE_RPC_URL="$SUBSTRATE_RPC_URL" SUBSTRATE_SIGNER_KEY_FILE="$funder_key" \
           "$GO" run ./cmd/controlplane-admin fund-account "$account" "$FUND_AMOUNT" 2>&1); then
         funded=1
         break

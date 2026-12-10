@@ -44,7 +44,7 @@ deployments/scripts/enable-agent-chain-verify.sh   # export the spec + flip the 
 docker compose --env-file .env -f deployments/docker-compose.yml restart provider-agent
 ```
 
-The script (1) discovers the chain node's p2p identity from its logs, (2) exports the Agent's chain spec for the dev stack's chain (`openinfra-dev` — the chain the Compose control-plane writes its leases to) from the running stack's own node image, via `deployments/scripts/export-agent-chain-spec.sh --chain openinfra-dev`, and (3) flips `deployments/local/agent/config.yaml` to `chain_mode: verify` with `source: light_client`. The Compose agent service mounts `./local/chain` read-only at `/run/openinfra-chain` (the same directory `blockchain-node` already uses for the dev sudo key); the mount is inert until the opt-in runs. Rollback: set `chain_mode: off` back in that config and restart. The spec is environment-specific (embedded runtime WASM + the dev sudo key's genesis) and is never committed; regenerate it whenever the runtime changes.
+The script (1) discovers the chain node's p2p identity from its logs, (2) exports the Agent's chain spec for the dev stack's chain (`openinfra-dev` — the chain the Compose control-plane writes its leases to) from the running stack's own node image, via `deployments/scripts/export-agent-chain-spec.sh --chain openinfra-dev`, and (3) flips `deployments/local/agent/config.yaml` to `chain_mode: verify` with `source: light_client`. The Compose agent service mounts `./local/chain` read-only at `/run/openinfra-chain` (the same directory `blockchain-node` already uses for the dev sudo key); the mount is inert until the opt-in runs. Rollback: set `chain_mode: off` back in that config and restart. The spec is environment-specific (embedded runtime WASM + the dev sudo key's genesis, and since issue #312 the dev funder key's genesis endowment for `openinfra-dev`) and is never committed; regenerate it whenever the runtime changes.
 
 **Sync mode, stated precisely:** the exported spec carries RAW genesis storage — smoldot computes the genesis state root itself and walks the chain from genesis via the boot peers (the mode slice 1's live integration ran on). On a long chain, smoldot does not replay every block: it **warp-syncs over GRANDPA** using the proofs the node already serves (`WarpSyncConfig::WithProvider`, `blockchain/node/src/service.rs`). No spec-embedded checkpoint is needed, and none can be produced: smoldot's `lightSyncState` format is BABE-only and this chain is Aura + GRANDPA ([#274](https://github.com/flo2517/openinfra/issues/274), closed by #292; pinned by `provider-agent/crates/agent-chain/tests/light_sync_state_checkpoint.rs`). Do not use `export-agent-chain-spec.sh --rpc-endpoint` for the Agent: it replaces `genesis.raw` with `stateRootHash`, which smoldot refuses without a checkpoint.
 
@@ -83,10 +83,22 @@ make dev-up
 docker compose --env-file .env -f deployments/docker-compose.yml ps provider-agent
 docker compose --env-file .env -f deployments/docker-compose.yml logs provider-agent
 make dev-down       # preserves local Agent identity/state
-make dev-clean      # removes named volumes; deployments/local remains explicit local state
+make dev-clean      # removes named volumes AND the generated Agent config.yaml(s)
+                    # (issue #316: the config carries the previous stack's provider
+                    # id; the entrypoint only rejoins on a null id -- a fresh stack
+                    # needs the generated config reset)
 ```
 
-To deliberately reset only the development Agent identity, stop the stack and remove `deployments/local/agent/`. This is destructive and registers a new on-chain provider on the next start. Never commit that directory or the generated certificates.
+`make dev-clean` keeps `deployments/local`'s durable state: the Agent
+identity (`identity.key`), the development certificates and `.env`. The
+next `make dev-up` regenerates `config.yaml` (null id) and the Agent
+joins fresh with the SAME identity -- the same chain account re-registers
+on the fresh chain (ADR-044 §1.2), so no manual step is needed (issue
+#316). To deliberately reset the Agent identity itself (a NEW chain
+account, a NEW on-chain provider), stop the stack and remove
+`deployments/local/agent/` -- that is destructive and registers a new
+on-chain provider on the next start. Never commit that directory or the
+generated certificates.
 
 ## Multiple instances (`multi-node` profile)
 

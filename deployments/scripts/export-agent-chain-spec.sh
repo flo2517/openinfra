@@ -14,9 +14,11 @@
 #      openinfra-local --raw`) -- the runtime WASM is embedded in it, so the
 #      spec is runtime-version-specific and must be regenerated whenever the
 #      runtime changes.
-#   2. The genesis depends on the dev sudo key
-#      (OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE, generated per-environment by
-#      deployments/scripts/generate-dev-certs.sh), so the exported spec is
+#   2. The genesis depends on the dev sudo key (OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE)
+#      and, for openinfra-dev, on the issue #312 funder key
+#      (OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE -- the Compose stack endows it
+#      at genesis), all generated per-environment by
+#      deployments/scripts/generate-dev-certs.sh, so the exported spec is
 #      environment-specific and must not be committed.
 #
 # The node's own spec carries NO boot nodes (the compose stack passes them
@@ -75,6 +77,22 @@
 #   OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE  the dev sudo public key (hex file);
 #                                       defaults to
 #                                       deployments/local/chain/bridge-public.hex
+#   OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE  the dev funder public key (hex
+#                                       file; issue #312); defaults to
+#                                       deployments/local/chain/funder-public.hex.
+#                                       Passed to the export only for
+#                                       --chain openinfra-dev (the Compose
+#                                       dev stack's chain spec endows the
+#                                       funder at genesis -- docker-compose.yml
+#                                       sets the variable); --chain openinfra-
+#                                       local (the standalone blockchain-testnet)
+#                                       runs without it and exports the
+#                                       bridge-only genesis of before, matching
+#                                       that stack. An export whose genesis does
+#                                       not match the chain it points at is a
+#                                       different genesis state root -- the spec
+#                                       the Agent's light client would sync with
+#                                       must carry the same endowments.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -113,6 +131,33 @@ if [[ ! -f "$sudo_key_file" ]]; then
   exit 1
 fi
 
+# Issue #312: the Compose dev stack's chain (openinfra-dev) endows the
+# dedicated funder account at genesis (deployments/docker-compose.yml sets
+# OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE); an exported spec must carry the
+# same endowment or its genesis state root will not match the chain the
+# Agent's light client syncs against. The standalone openinfra-local
+# testnet (deployments/local/blockchain-testnet) runs without the variable
+# -- its genesis, and so its export, stays bridge-only.
+funder_key_file=""
+if [[ "$chain" == "openinfra-dev" ]]; then
+  funder_key_file="${OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE:-$repo_root/deployments/local/chain/funder-public.hex}"
+  if [[ ! -f "$funder_key_file" ]]; then
+    echo "funder public key file not found: $funder_key_file (run deployments/scripts/generate-dev-certs.sh first, or set OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE)" >&2
+    exit 1
+  fi
+fi
+
+# The spec-building environment and the container-image equivalents, built
+# once so the --node-bin and --node-image forms below cannot drift apart.
+spec_env=(OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE="$sudo_key_file")
+docker_env=(-e OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE=/run/key.hex)
+docker_mounts=(-v "$sudo_key_file:/run/key.hex:ro")
+if [[ -n "$funder_key_file" ]]; then
+  spec_env+=(OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE="$funder_key_file")
+  docker_env+=(-e OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE=/run/funder-key.hex)
+  docker_mounts+=(-v "$funder_key_file:/run/funder-key.hex:ro")
+fi
+
 if [[ -z "$node_bin" && -z "$node_image" ]]; then
   for candidate in \
     "$repo_root/blockchain/target/debug/openinfra-node" \
@@ -123,11 +168,9 @@ fi
 
 raw_spec=""
 if [[ -n "$node_bin" ]]; then
-  raw_spec="$(OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE="$sudo_key_file" "$node_bin" export-chain-spec --chain "$chain" --raw)"
+  raw_spec="$(env "${spec_env[@]}" "$node_bin" export-chain-spec --chain "$chain" --raw)"
 elif [[ -n "$node_image" ]]; then
-  raw_spec="$(docker run --rm \
-    -e OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE=/run/key.hex \
-    -v "$sudo_key_file:/run/key.hex:ro" \
+  raw_spec="$(docker run --rm "${docker_env[@]}" "${docker_mounts[@]}" \
     --entrypoint openinfra-node "$node_image" \
     export-chain-spec --chain "$chain" --raw)"
 else

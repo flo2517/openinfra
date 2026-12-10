@@ -54,6 +54,16 @@
 //! `TestSupportedSpecVersionMatchesRuntime` uses: a pallet or storage-map
 //! rename without a fixture regeneration fails loudly instead of silently
 //! re-hashing a stale name.
+//!
+//! One fixture family lives OUTSIDE the agent-chain directory: the Go
+//! Control Plane's blockchainbridge decodes the runtime's stored values
+//! with its own hand-rolled SCALE reader, so `offer.bin`
+//! (pallet-resource-market's six-field `ResourceOffer`, issue #315) is
+//! committed under `control-plane/internal/blockchainbridge/testdata/`
+//! next to that package's other runtime-generated fixtures (the
+//! metadata blobs, spec-hash-v2.json). Same mechanism, same env var,
+//! same both-sides pinning -- the Go half is blockchainbridge's
+//! resourcemarket golden test.
 
 use super::*;
 use codec::Encode;
@@ -98,6 +108,22 @@ mod fixture_values {
     pub const SCHED_DURATION_BLOCKS: u32 = 1000;
     pub const SCHED_LOCATOR_1: &[u8] = b"http://mailbox-1.example";
     pub const SCHED_LOCATOR_2: &[u8] = b"http://mailbox-2.example";
+    /// The `Offers` value fixture's inputs (issue #315): the six fields
+    /// `pallet_resource_market::ResourceOffer` has carried since
+    /// ADR-038 §4 / ADR-033 §7 added `zone` + `virtualization_capable`.
+    /// The capacity values mirror the existing golden-vector inputs in
+    /// blockchainbridge's resourcemarket_test.go (same "gpu,fast-nvme"
+    /// capabilities sample) and the zone reuses the scheduling fixture's
+    /// zone -- one mental model across the whole contract.
+    pub const OFFER_CPU_MILLICORES: u32 = 2000;
+    pub const OFFER_RAM_MB: u64 = 4096;
+    pub const OFFER_STORAGE_GB: u64 = 100;
+    pub const OFFER_CAPABILITIES: &[u8] = b"gpu,fast-nvme";
+    pub const OFFER_ZONE: &[u8] = b"eu-west-1";
+    /// true on purpose: it pins the bool's 0x01 byte -- a fixture pinned
+    /// at false could not tell a real 0x00 from a decoder that ignores
+    /// the field and reads whatever byte follows.
+    pub const OFFER_VIRTUALIZATION_CAPABLE: bool = true;
 }
 
 /// The committed fixture directory: `provider-agent/crates/agent-chain/
@@ -108,6 +134,39 @@ mod fixture_values {
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../provider-agent/crates/agent-chain/testdata/runtime-fixtures")
+}
+
+/// The Control Plane's committed fixture directory:
+/// `control-plane/internal/blockchainbridge/testdata/` -- the same
+/// sibling-directory assumption as `fixture_dir` (a checkout without the
+/// sibling fails loudly, never skips silently). The Go bridge's golden
+/// tests read from there with the package-relative `testdata/` path.
+fn control_plane_fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../control-plane/internal/blockchainbridge/testdata")
+}
+
+/// The `Offers` value fixture (issue #315): the actual
+/// `pallet_resource_market::ResourceOffer::<Runtime>` -- the real
+/// six-field struct (cpu, ram, storage, capabilities, zone,
+/// virtualization_capable, in the pallet's declaration order) SCALE
+/// encoded by the real derive. The Go bridge's `decodeResourceOffer`
+/// must decode these exact bytes field for field; a field added,
+/// reordered, or retyped runtime-side changes these bytes and fails the
+/// comparison test below AND the Go side's pin of them.
+fn offer_fixture() -> Vec<u8> {
+    use fixture_values::*;
+    pallet_resource_market::ResourceOffer::<Runtime> {
+        cpu: OFFER_CPU_MILLICORES,
+        ram: OFFER_RAM_MB,
+        storage: OFFER_STORAGE_GB,
+        capabilities: frame_support::BoundedVec::try_from(OFFER_CAPABILITIES.to_vec())
+            .expect("the fixture capabilities fit MaxCapabilitiesLen"),
+        zone: frame_support::BoundedVec::try_from(OFFER_ZONE.to_vec())
+            .expect("the fixture zone fits MaxZoneLen"),
+        virtualization_capable: OFFER_VIRTUALIZATION_CAPABLE,
+    }
+    .encode()
 }
 
 /// `twox_128(a) ++ twox_128(b)` -- the 32-byte enumeration prefix of a
@@ -309,6 +368,64 @@ fn golden_fixtures_match_the_committed_files() {
     }
 }
 
+/// offer.bin must equal the bytes the REAL `ResourceOffer` type encodes
+/// (issue #315's runtime half -- the Go half is blockchainbridge's
+/// resourcemarket golden test, which pins the same committed bytes from
+/// the decoder side). Same regenerate+compare mechanism and same env var
+/// as the agent-chain fixtures above: one command rewrites BOTH
+/// directories, and the default mode is pure comparison.
+#[test]
+fn offer_fixture_matches_the_committed_file() {
+    let dir = control_plane_fixture_dir();
+    assert!(
+        dir.is_dir(),
+        "the Control Plane fixture directory {} does not exist -- this test assumes \
+         control-plane/ and blockchain/ are sibling directories checked out from the \
+         same repo (see the module doc)",
+        dir.display()
+    );
+
+    let generated = offer_fixture();
+    let path = dir.join("offer.bin");
+    if std::env::var("OPENINFRA_REGENERATE_RUNTIME_FIXTURES").is_ok() {
+        std::fs::write(&path, &generated).unwrap_or_else(|error| {
+            panic!(
+                "OPENINFRA_REGENERATE_RUNTIME_FIXTURES is set but writing {} failed: {error}",
+                path.display()
+            )
+        });
+        println!(
+            "regenerated fixture offer.bin ({} bytes) -- review the diff and commit it \
+             together with the blockchainbridge decodeResourceOffer update",
+            generated.len()
+        );
+        return;
+    }
+
+    let committed = std::fs::read(&path).unwrap_or_else(|error| {
+        panic!(
+            "could not read the committed fixture {} ({error}) -- the fixture files are \
+             part of the repository; if they are missing, regenerate them with \
+             OPENINFRA_REGENERATE_RUNTIME_FIXTURES=1 cargo test -p openinfra-runtime \
+             golden_fixtures and commit the result",
+            path.display()
+        )
+    });
+    assert_eq!(
+        committed,
+        generated,
+        "the golden fixture offer.bin does not match the bytes the REAL \
+         pallet_resource_market::ResourceOffer encodes -- the six-field layout drifted \
+         (a field added, reordered, or retyped, a BoundedVec bound changed) or the \
+         committed file was edited by hand. If this change is intentional, regenerate \
+         (OPENINFRA_REGENERATE_RUNTIME_FIXTURES=1 cargo test -p openinfra-runtime \
+         golden_fixtures) and update blockchainbridge's decodeResourceOffer in the same \
+         change; if it is not, fix the encoding. committed: {} generated: {}",
+        hex(&committed),
+        hex(&generated),
+    );
+}
+
 /// The map-prefix names must be the runtime's own: the pallet names as
 /// `construct_runtime` declares them, the storage-map names as the pallets
 /// declare them, with the `Blake2_128Concat` hasher the prefix construction
@@ -333,6 +450,10 @@ fn map_prefix_names_match_the_runtime_declarations() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../pallets/network-validator/src/lib.rs"),
     )
     .expect("pallet-network-validator's source (sibling path dependency)");
+    let resource_market_pallet = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../pallets/resource-market/src/lib.rs"),
+    )
+    .expect("pallet-resource-market's source (sibling path dependency)");
 
     // Whitespace-collapsed containment checks: the declarations may wrap
     // across lines; the names, the hasher, and the value types may not move.
@@ -341,6 +462,7 @@ fn map_prefix_names_match_the_runtime_declarations() {
     let lease_pallet = collapse(&lease_pallet);
     let scheduling_pallet = collapse(&scheduling_pallet);
     let network_validator_pallet = collapse(&network_validator_pallet);
+    let resource_market_pallet = collapse(&resource_market_pallet);
 
     for (source, declaration, what) in [
         (
@@ -379,6 +501,19 @@ fn map_prefix_names_match_the_runtime_declarations() {
             "pub type RoundSeed<T: Config> = StorageMap<_, Twox64Concat, u64, <T as frame_system::Config>::Hash, OptionQuery>;",
             "pallet-network-validator's RoundSeed map name, hasher, and key type -- \
              the key recipe the Go bridge's roundSeedStorageKey mirrors",
+        ),
+        (
+            &runtime_lib,
+            "pub type ResourceMarket = pallet_resource_market::Pallet<Runtime>;",
+            "the ResourceMarket pallet name in construct_runtime (the Offers \
+              storage-key segment the Go bridge's resourceMarketOfferStorageKey hashes)",
+        ),
+        (
+            &resource_market_pallet,
+            "pub type Offers<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, ResourceOffer<T>, OptionQuery>;",
+            "pallet-resource-market's Offers map name, hasher, key type, and value type -- \
+              the map the offer.bin fixture encodes and the Go bridge reads back after \
+              announce_offer_for (#318's confirmation read)",
         ),
     ] {
         assert!(
