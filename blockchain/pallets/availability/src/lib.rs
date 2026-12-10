@@ -7,7 +7,7 @@ pub use pallet::*;
 use frame_support::{
     dispatch::{DispatchResultWithPostInfo, Pays, PostDispatchInfo},
     pallet_prelude::*,
-    traits::{EnsureOrigin, Get, OriginTrait},
+    traits::{EnsureOrigin, Get, OriginTrait, StorageVersion},
     weights::Weight,
 };
 use frame_system::{pallet_prelude::*, RawOrigin};
@@ -72,19 +72,11 @@ where
 
 pub trait WeightInfo {
     fn submit_heartbeat() -> Weight;
-    fn issue_challenge() -> Weight;
-    fn submit_response() -> Weight;
     fn submit_proof() -> Weight;
 }
 
 impl WeightInfo for () {
     fn submit_heartbeat() -> Weight {
-        Weight::zero()
-    }
-    fn issue_challenge() -> Weight {
-        Weight::zero()
-    }
-    fn submit_response() -> Weight {
         Weight::zero()
     }
     fn submit_proof() -> Weight {
@@ -97,17 +89,8 @@ pub mod pallet {
     use super::*;
     use alloc::vec::Vec;
 
-    #[derive(
-        Clone, Encode, Decode, DecodeWithMemTracking, Eq, MaxEncodedLen, PartialEq, Debug, TypeInfo,
-    )]
-    pub struct Challenge<BlockNumber> {
-        pub expected_response: [u8; 32],
-        pub deadline: BlockNumber,
-    }
-
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
-        type ChallengeOrigin: EnsureOrigin<Self::RuntimeOrigin>;
         /// Origin used by the validator set/control-plane bridge after it has
         /// verified the provider's signature off-chain.  The runtime stores
         /// only a bounded summary, never the raw metrics payload.
@@ -116,10 +99,6 @@ pub mod pallet {
         /// Backs [`EnsureActiveValidator`]; the runtime wires this to
         /// `pallet-network-validator`'s registry (ADR-011).
         type ValidatorInspector: NetworkValidatorInspector<Self::AccountId>;
-        #[pallet::constant]
-        type MaxPendingChallenges: Get<u32>;
-        #[pallet::constant]
-        type MaxChallengeLifetime: Get<BlockNumberFor<Self>>;
         #[pallet::constant]
         type MaxProofAge: Get<BlockNumberFor<Self>>;
         /// ADR-046 §2 (issue #230): the heartbeat refund window -- at
@@ -140,7 +119,18 @@ pub mod pallet {
     }
 
     #[pallet::pallet]
+    #[pallet::storage_version(STORAGE_VERSION)]
     pub struct Pallet<T>(_);
+
+    /// The pallet's on-chain storage version. 1 = the ADR-047 §3 state:
+    /// the root-issued challenge calls (`issue_challenge`,
+    /// `submit_response`) and their storage (`Challenges`,
+    /// `PendingChallenges`, `NextChallengeId`) are gone. The runtime's
+    /// `MigrateValidatorChallenges` (a `VersionedMigration<0,1>`) gates on
+    /// this so the challenge-clearing sweep runs exactly once per chain
+    /// and can never re-run over state written in between -- the #218
+    /// (resource-market) precedent.
+    const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
 
     #[pallet::storage]
     pub type LastHeartbeat<T: Config> =
@@ -160,29 +150,15 @@ pub mod pallet {
     pub type LastRefundedHeartbeat<T: Config> =
         StorageMap<_, Blake2_128Concat, T::AccountId, BlockNumberFor<T>, OptionQuery>;
 
-    #[pallet::storage]
-    pub type NextChallengeId<T: Config> =
-        StorageMap<_, Blake2_128Concat, T::AccountId, u64, ValueQuery>;
-
-    #[pallet::storage]
-    pub type Challenges<T: Config> = StorageDoubleMap<
-        _,
-        Blake2_128Concat,
-        T::AccountId,
-        Twox64Concat,
-        u64,
-        Challenge<BlockNumberFor<T>>,
-        OptionQuery,
-    >;
-
-    #[pallet::storage]
-    pub type PendingChallenges<T: Config> = StorageMap<
-        _,
-        Blake2_128Concat,
-        T::AccountId,
-        BoundedVec<u64, T::MaxPendingChallenges>,
-        ValueQuery,
-    >;
+    // ADR-047 §3 (issue #231, slice 2/6): this pallet's root-issued
+    // challenge storage is gone. `Challenges` (provider -> challenge_id ->
+    // Challenge) and `PendingChallenges` (provider -> bounded id list) were
+    // removed with `issue_challenge`/`submit_response`, and the runtime's
+    // `MigrateValidatorChallenges` clears every key they ever held (plus
+    // `NextChallengeId`, the per-provider id counter, which would otherwise
+    // be orphaned storage no call could ever read or write). What remains
+    // is the provider-signed, validator-verified path below -- validator
+    // rounds (ADR-011) are the challenge mechanism.
 
     /// Monotonic sequence accepted for each provider.  A sequence can never
     /// be submitted twice, which makes relaying a proof idempotent and
@@ -221,15 +197,6 @@ pub mod pallet {
             provider: T::AccountId,
             block: BlockNumberFor<T>,
         },
-        ChallengeIssued {
-            provider: T::AccountId,
-            challenge_id: u64,
-            deadline: BlockNumberFor<T>,
-        },
-        ChallengeValidated {
-            provider: T::AccountId,
-            challenge_id: u64,
-        },
         ProofAccepted {
             provider: T::AccountId,
             sequence: u64,
@@ -242,13 +209,6 @@ pub mod pallet {
     #[pallet::error]
     pub enum Error<T> {
         ProviderNotRegistered,
-        InvalidChallengeLifetime,
-        TooManyPendingChallenges,
-        ChallengeIdOverflow,
-        ChallengeDeadlineOverflow,
-        ChallengeNotFound,
-        ChallengeTimeout,
-        InvalidResponse,
         ProofSequenceReplay,
         ProofTooOld,
         InvalidProofSamples,
@@ -296,94 +256,19 @@ pub mod pallet {
             }
         }
 
-        #[pallet::call_index(1)]
-        #[pallet::weight(T::WeightInfo::issue_challenge())]
-        pub fn issue_challenge(
-            origin: OriginFor<T>,
-            provider: T::AccountId,
-            expected_response: [u8; 32],
-            lifetime: BlockNumberFor<T>,
-        ) -> DispatchResult {
-            T::ChallengeOrigin::ensure_origin(origin)?;
-            ensure!(
-                T::ProviderInspector::is_registered(&provider),
-                Error::<T>::ProviderNotRegistered
-            );
-            ensure!(
-                !lifetime.is_zero() && lifetime <= T::MaxChallengeLifetime::get(),
-                Error::<T>::InvalidChallengeLifetime
-            );
-            let now = frame_system::Pallet::<T>::block_number();
-            let deadline = now
-                .checked_add(&lifetime)
-                .ok_or(Error::<T>::ChallengeDeadlineOverflow)?;
-            let challenge_id = NextChallengeId::<T>::get(&provider);
-            let next_id = challenge_id
-                .checked_add(1)
-                .ok_or(Error::<T>::ChallengeIdOverflow)?;
-            PendingChallenges::<T>::try_mutate(&provider, |pending| {
-                pending
-                    .try_push(challenge_id)
-                    .map_err(|_| Error::<T>::TooManyPendingChallenges)
-            })?;
-            Challenges::<T>::insert(
-                &provider,
-                challenge_id,
-                Challenge {
-                    expected_response,
-                    deadline,
-                },
-            );
-            NextChallengeId::<T>::insert(&provider, next_id);
-            Self::deposit_event(Event::ChallengeIssued {
-                provider,
-                challenge_id,
-                deadline,
-            });
-            Ok(())
-        }
-
-        #[pallet::call_index(2)]
-        #[pallet::weight(T::WeightInfo::submit_response())]
-        pub fn submit_response(
-            origin: OriginFor<T>,
-            challenge_id: u64,
-            response: [u8; 32],
-        ) -> DispatchResultWithPostInfo {
-            let provider = ensure_signed(origin)?;
-            let challenge = Challenges::<T>::get(&provider, challenge_id)
-                .ok_or(Error::<T>::ChallengeNotFound)?;
-            ensure!(
-                frame_system::Pallet::<T>::block_number() <= challenge.deadline,
-                Error::<T>::ChallengeTimeout
-            );
-            ensure!(
-                response == challenge.expected_response,
-                Error::<T>::InvalidResponse
-            );
-            Challenges::<T>::remove(&provider, challenge_id);
-            PendingChallenges::<T>::mutate(&provider, |pending| {
-                if let Some(index) = pending.iter().position(|id| *id == challenge_id) {
-                    pending.swap_remove(index);
-                }
-            });
-            Self::deposit_event(Event::ChallengeValidated {
-                provider,
-                challenge_id,
-            });
-            // ADR-046 §2 (issue #230): submit_response is a duty -- "it
-            // answers an open challenge addressed to it". The challenge
-            // lookup is keyed by the SIGNER's own account, so only the
-            // addressed provider can ever reach this success path; a
-            // failed answer (not found, timed out, wrong response) keeps
-            // its fee, and so does a replay (the challenge is gone --
-            // ChallengeNotFound: "repeats one already recorded, keeps
-            // its fee").
-            Ok(PostDispatchInfo {
-                actual_weight: None,
-                pays_fee: Pays::No,
-            })
-        }
+        // ADR-047 §3 (issue #231, slice 2/6): `issue_challenge` (call_index
+        // 1) and `submit_response` (call_index 2) are REMOVED -- validator
+        // rounds (ADR-011) are the challenge mechanism, and the root-issued
+        // challenge path let the caller both issue a challenge and choose
+        // its answer. Call indices 1 and 2 are a deliberate HOLE, not a
+        // renumbering: `submit_proof` keeps call_index 3, so every
+        // remaining call's on-wire SCALE encoding (pallet index ++ call
+        // index ++ args -- FRAME gives each call variant an explicit
+        // `#[codec(index = N)]`) is byte-identical to before. Renumbering
+        // submit_proof down to 1 would have silently re-encoded a surviving
+        // call; the gap costs nothing and keeps the wire stable. The
+        // runtime's `MigrateValidatorChallenges` clears the challenge
+        // state these two calls owned.
 
         /// Commit a validator-verified, provider-signed availability summary.
         /// Signature verification is deliberately performed by the validator

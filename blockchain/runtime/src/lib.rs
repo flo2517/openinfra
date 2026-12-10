@@ -250,8 +250,12 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     //     HeartbeatRefundInterval), submit_response, submit_proof, and
     //     submit_score return DispatchResultWithPostInfo with Pays::No on
     //     their first success; failures and repeats keep their fee.
-    // No OnRuntimeUpgrade migration: no existing record changes shape (the
-    // new maps start empty; the hold machinery is pallet-balances').
+    // No OnRuntimeUpgrade migration for THIS bump: no existing record
+    // changes shape (the new maps start empty; the hold machinery is
+    // pallet-balances'). [Historical note, added by the 16 -> 17 bump
+    // below: the runtime has since gained its third registered migration
+    // -- ADR-047 §3's challenge-clearing sweep. This line described the
+    // 14 -> 15 bump only.]
     //
     // Issue #231 (ADR-047 §2 -- RoundSeed, the validator-challenge slice
     // of Stage 1's last gate): bumped 15 -> 16. pallet-network-validator
@@ -280,7 +284,39 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // validation-only change). The drift tests on both sides (blockchain-
     // bridge's supportedSpecVersion, tenantclient's, and agent-chain's
     // EXPECTED_SPEC_VERSION) move in lockstep.
-    spec_version: 16,
+    //
+    // Issue #231 slice 2/6 (ADR-047 §3 -- remove root-issued challenges):
+    // bumped 16 -> 17. pallet-availability loses its root-issued
+    // challenge mechanism: the `issue_challenge` (call_index 1) and
+    // `submit_response` (call_index 2) calls, the `Challenge` struct, the
+    // `Challenges`/`PendingChallenges`/`NextChallengeId` storage, the
+    // ChallengeIssued/ChallengeValidated events, the seven challenge
+    // errors, and the ChallengeOrigin/MaxPendingChallenges/MaxChallenge-
+    // Lifetime config items are REMOVED -- validator rounds (ADR-011)
+    // are the challenge mechanism, and the provider-signed
+    // `submit_response` path only ever answered root-issued challenges
+    // (ADR-047 §3: "No caller exists in the codebase, so nothing breaks"
+    // -- re-verified at branch time: no Go, Agent, proto, or e2e caller).
+    // Call indices 1/2 are a deliberate HOLE, not a renumbering:
+    // `submit_proof` keeps call_index 3, and FRAME gives every call
+    // variant an explicit `#[codec(index = N)]`, so each surviving
+    // call's SCALE encoding is byte-identical to before. The pallet
+    // declares storage version 1 and the runtime registers
+    // `MigrateValidatorChallenges`, a VersionedMigration<0,1> that clears
+    // every Challenges/PendingChallenges/NextChallengeId key by RAW KEY
+    // (no value decode -- the struct they would decode through is gone;
+    // NextChallengeId is the named minimal extension of the ADR's text:
+    // orphaned the moment the calls die, so the sweep purges it too).
+    // The bump is load-bearing for the migration exactly as 4 -> 5 was
+    // for #218's: the executive only runs SingleBlockMigrations when
+    // runtime_upgraded() sees a version change. #255's rule bumps
+    // spec_version on EVERY runtime code change; here CALLS, STORAGE,
+    // EVENTS, ERRORS, CONFIG and WEIGHTS all change. The five aligned
+    // version locations (this literal, registrar.go, the networkvalidator
+    // fake chain, agent-chain's verifier.rs, tenantclient's client.go)
+    // move in lockstep, and transaction_version moves 8 -> 9 with them
+    // -- the call-space change: see its own note below.
+    spec_version: 17,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -391,7 +427,27 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // (runtimeExtrinsicVersion = 4: the TxExtension layout's version) is
     // unchanged -- the extension swap kept the wire, and the era is a
     // per-extrinsic VALUE the signer chooses, not a format change.
-    transaction_version: 8,
+    //
+    // Issue #231 slice 2/6 (ADR-047 §3): bumped 8 -> 9. The call
+    // REMOVALS change the chain's call encoding: pallet-availability's
+    // call space loses call_index 1 (issue_challenge) and 2
+    // (submit_response), so a client still speaking the old vocabulary
+    // can send encodings this runtime no longer decodes. #255's working
+    // rule moves transaction_version when the call encoding changes --
+    // the same reasoning that moved 3 -> 4 for
+    // confirm_deployed_by_provider's ADDITION and 6 -> 7 for
+    // release_quarantined_escrow's -- and the registrar's exact-match
+    // gate exists precisely to refuse a runtime whose call vocabulary the
+    // bridge does not speak, so the constant and registrar.go's
+    // supportedTransactionVersion move in lockstep (the drift tests catch
+    // a one-sided bump). The surviving calls keep their exact indices --
+    // submit_heartbeat 0, submit_proof 3; the hole is NOT a renumbering
+    // -- so no surviving call's encoding moves. The extrinsic ENVELOPE
+    // (runtimeExtrinsicVersion = 4: the TxExtension layout's version) is
+    // unchanged. The agent-chain build constants (EXPECTED_SPEC_VERSION /
+    // EXPECTED_TRANSACTION_VERSION, issue #276's drift guard) are synced
+    // to 17/9 in this same PR.
+    transaction_version: 9,
     system_version: 1,
 };
 
@@ -629,8 +685,6 @@ parameter_types! {
     pub const DefaultReputation: u32 = 500;
     pub const MaxReputation: u32 = 1_000;
     pub const MaxReputationDelta: u32 = 250;
-    pub const MaxPendingChallenges: u32 = 16;
-    pub const MaxChallengeLifetime: u32 = 1_000;
     pub const MaxProofAge: u32 = 1_000;
     pub const MaxRewardResourceUnits: u64 = 1_000_000_000;
     pub const MaxRewardDuration: u64 = 10_000_000;
@@ -802,10 +856,17 @@ impl frame_system::Config for Runtime {
     // bytes, into pallet-escrow's LegacyQuarantine and every settlement
     // path fails EscrowNotFound on them -- the chain keeps producing
     // blocks, and the operator's refusal lives off-chain, in the
-    // migration's try-runtime pre_upgrade hook.
+    // migration's try-runtime pre_upgrade hook. Issue #231 slice 2/6
+    // (ADR-047 §3) added the third: a VersionedMigration<0,1> that clears
+    // pallet-availability's removed root-issued challenge storage
+    // (Challenges/PendingChallenges/NextChallengeId) by RAW KEY -- no
+    // value decode, no operator gate (nothing to quarantine: the calls
+    // that owned the state are gone, and the bound is structural --
+    // <= 33 keys per ever-challenged provider).
     type SingleBlockMigrations = (
         migrations::MigrateResourceOfferAttributes,
         migrations::MigrateEscrowStorageVersion,
+        migrations::MigrateValidatorChallenges,
     );
 }
 
@@ -1692,15 +1753,15 @@ impl pallet_openinfra_rewards::Config for Runtime {
 }
 
 impl pallet_availability::Config for Runtime {
-    // Unchanged: the Control Plane still issues on-chain challenges.
-    type ChallengeOrigin = frame_system::EnsureRoot<Self::AccountId>;
+    // ADR-047 §3 (issue #231 slice 2/6): ChallengeOrigin is GONE with
+    // issue_challenge -- root no longer issues on-chain challenges;
+    // validator rounds (ADR-011) are the challenge mechanism. (Was
+    // EnsureRoot: the Control Plane bridge acting alone.)
     // Was EnsureRoot; ADR-011 moves proof submission to signed,
     // registry-checked Network Validator accounts.
     type ProofOrigin = pallet_availability::EnsureActiveValidator<Runtime>;
     type ProviderInspector = RegisteredProviderInspector;
     type ValidatorInspector = ActiveValidatorLookup;
-    type MaxPendingChallenges = MaxPendingChallenges;
-    type MaxChallengeLifetime = MaxChallengeLifetime;
     type MaxProofAge = MaxProofAge;
     // ADR-046 §2 (issue #230): the heartbeat duty-refund window.
     type HeartbeatRefundInterval = HeartbeatRefundInterval;

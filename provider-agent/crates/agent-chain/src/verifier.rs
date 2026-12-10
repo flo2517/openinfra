@@ -106,14 +106,20 @@ impl FinalityTracker {
 /// when these constants fall behind `blockchain/runtime/src/lib.rs` -- the
 /// Rust mirror of control-plane's `TestSupportedSpecVersionMatchesRuntime`.
 ///
-/// The values track `origin/main`'s runtime: spec 16 / transaction 8
-/// (#231, ADR-047 §2 -- RoundSeed: pallet-network-validator's per-round
-/// committee seed -- the RoundSeed storage map, the on_initialize hook
-/// that writes parent_hash at each round's first block, and
-/// committee()'s draw folding the seed in. A storage + logic change with
-/// NO call-encoding change, so transaction_version stays 8 and the
-/// golden-byte fixtures do not move -- none of the layouts this Agent
-/// decodes or signs changed). Before that: #230's ADR-046 (the fee
+/// The values track `origin/main`'s runtime: spec 17 / transaction 9
+/// (#231 slice 2/6, ADR-047 §3 -- remove root-issued challenges:
+/// pallet-availability loses `issue_challenge` (call_index 1) and
+/// `submit_response` (call_index 2) and their storage; the call REMOVALS
+/// change the chain's call encoding, so transaction_version moves 8 -> 9
+/// under #255's rule. `submit_proof` keeps call_index 3 -- the hole is
+/// not a renumbering -- and none of the layouts this Agent decodes or
+/// signs changed, so the golden-byte fixtures do not move. Before that:
+/// #231 slice 1, ADR-047 §2 -- RoundSeed: pallet-network-validator's
+/// per-round committee seed -- the RoundSeed storage map, the
+/// on_initialize hook that writes parent_hash at each round's first
+/// block, and committee()'s draw folding the seed in. A storage + logic
+/// change with NO call-encoding change, so transaction_version stayed 8
+/// and the golden-byte fixtures did not move. Before that: #230's ADR-046 (the fee
 /// mechanism -- ChargeTransactionPayment replaces ChargeTip, the tip's
 /// wire format kept, the extension's identity changed, which is what
 /// transaction_version signals -- the MORTAL-only era
@@ -132,8 +138,8 @@ impl FinalityTracker {
 /// integration after #294 merged first; #285's 10 -> 11 for #275's
 /// runtime-code change that had landed under spec 10; and the #264 bump
 /// to 7/4 plus the #268/#269/#272 bumps that followed it on main.
-pub const EXPECTED_SPEC_VERSION: u32 = 16;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 8;
+pub const EXPECTED_SPEC_VERSION: u32 = 17;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 9;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source

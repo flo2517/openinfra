@@ -683,6 +683,104 @@ impl frame_support::traits::OnRuntimeUpgrade for MigrateEscrowStorageVersion {
     }
 }
 
+// ---------------------------------------------------------------------------
+// pallet-availability: clearing the root-issued challenge state (ADR-047 §3)
+// ---------------------------------------------------------------------------
+//
+// ADR-047 §3 (issue #231, slice 2/6) removes `issue_challenge` and
+// `submit_response` -- validator rounds (ADR-011) are the challenge
+// mechanism now. This migration clears the state those two calls owned:
+// every `Challenges` key, every `PendingChallenges` key, and every
+// `NextChallengeId` key. `NextChallengeId` (the per-provider id counter)
+// is not named in the ADR's text -- the ADR names the two challenge maps
+// -- but it is part of the same removal: with the calls gone, no call can
+// ever read or write it again, so leaving it behind would be orphaned
+// storage leaking forever. The PR body names this minimal extension.
+//
+// Mechanism: remove BY KEY, never decode a value. Each map is drained
+// with `PrefixIterator::<()>::new(prefix, prefix, ...).drain()`, which
+// kills every raw key under the prefix (`unhashed::kill`) without ever
+// decoding the value bytes -- the `Challenge` struct they would decode
+// through no longer exists, and a decode shim (the #218
+// `StrictLegacyOffer` pattern above) exists for REWRITES, not for a
+// clear: there is nothing left to rewrite the values INTO. Keys are
+// located through the runtime's own registered pallet name
+// (`PalletInfoAccess`), never a hardcoded string, so the migration can
+// never drift from the runtime's registration.
+//
+// Structural bound (why the upgrade block is safe): the removed
+// `issue_challenge` pushed each new challenge id into `PendingChallenges`
+// (bounded at the runtime's old MaxPendingChallenges = 16 per provider)
+// BEFORE inserting into `Challenges`, and `submit_response` removed from
+// both -- so at any block, per provider: |Challenges| <= 16,
+// |PendingChallenges| <= 16, |NextChallengeId| <= 1. The whole sweep is
+// therefore bounded by 33 keys per provider that was ever challenged,
+// each costing one scan read + one kill write -- the same order as the
+// escrow sweep's per-entry cost, with no cap needed (the bound is
+// structural, not a policy limit).
+
+/// The challenge-clearing sweep's actual work (ADR-047 §3): drain the
+/// three maps' keys, counting what was removed. Unchecked by design: the
+/// registered migration below wraps this in a `VersionedMigration<0, 1>`
+/// so the pallet's on-chain storage version -- not this type -- decides
+/// whether it runs (the #218 precedent).
+pub struct ValidatorChallengeClearance;
+
+impl UncheckedOnRuntimeUpgrade for ValidatorChallengeClearance {
+    fn on_runtime_upgrade() -> Weight {
+        let db_weight = <crate::Runtime as frame_system::Config>::DbWeight::get();
+        // The storage module name as registered in construct_runtime
+        // ("Availability") -- read through PalletInfoAccess rather than
+        // hardcoded so the migration can never drift from the runtime's
+        // own registration.
+        let module = <pallet_availability::Pallet<crate::Runtime> as PalletInfoAccess>::name();
+
+        // One bounded drain per map: every raw key under each map's
+        // prefix, killed without decoding its value (see the section
+        // header). `drain()` removes each key as the iterator yields it
+        // -- safe here because PrefixIterator tracks the last key itself
+        // (`next_key` walks forward from it), unlike the collect-then-
+        // write order the rewrite migrations above need.
+        let mut removed = 0u64;
+        let items: [&[u8]; 3] = [b"Challenges", b"PendingChallenges", b"NextChallengeId"];
+        for item in items {
+            let prefix = frame_support::storage::storage_prefix(module.as_bytes(), item).to_vec();
+            removed = removed.saturating_add(
+                frame_support::storage::PrefixIterator::<()>::new(
+                    prefix.clone(),
+                    prefix,
+                    |_key, _value| Ok(()),
+                )
+                .drain()
+                .count() as u64,
+            );
+        }
+
+        // Honest accounting: one scan read per iterated key (the drain
+        // pass), one kill write per removed key, plus one read/write for
+        // the upgrade bookkeeping around us -- the same shape as the
+        // resource-market migration above.
+        db_weight.reads_writes(removed.saturating_add(1), removed.saturating_add(1))
+    }
+}
+
+/// The registered migration: pallet-availability storage version 0 (never
+/// set -- the pallet predates the `#[pallet::storage_version]`
+/// convention, so every existing chain reads as 0) -> 1 (the version the
+/// pallet now declares in code: the post-ADR-047 §3 state, challenge
+/// storage gone). The version gate makes the sweep run EXACTLY once per
+/// chain: a later runtime upgrade reads on-chain = 1, no-ops, and can
+/// never touch state written in between. (Drain is idempotent anyway --
+/// a second pass over empty prefixes removes nothing -- the gate keeps
+/// the weight honest.)
+pub type MigrateValidatorChallenges = frame_support::migrations::VersionedMigration<
+    0,
+    1,
+    ValidatorChallengeClearance,
+    pallet_availability::Pallet<crate::Runtime>,
+    <crate::Runtime as frame_system::Config>::DbWeight,
+>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1422,6 +1520,175 @@ mod tests {
                 message.contains("pre-#248-shaped"),
                 "the refusal must name the legacy shape, got: {message}"
             );
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // pallet-availability: the ADR-047 §3 challenge clearance (issue #231
+    // slice 2/6)
+    // -----------------------------------------------------------------------
+
+    /// The count of raw keys under one storage map's prefix (read-only --
+    /// the same idiom as `count_total_escrows` above).
+    fn count_availability_prefix(item: &[u8]) -> u64 {
+        let module = <pallet_availability::Pallet<crate::Runtime> as PalletInfoAccess>::name();
+        let prefix = frame_support::storage::storage_prefix(module.as_bytes(), item).to_vec();
+        frame_support::storage::PrefixIterator::<()>::new(prefix.clone(), prefix, |_key, _value| {
+            Ok(())
+        })
+        .count() as u64
+    }
+
+    /// Plants one pre-migration challenge key under a map's prefix with
+    /// ARBITRARY value bytes -- the migration removes by key and must
+    /// never decode a value (the `Challenge` struct it would decode
+    /// through no longer exists), so the planted bytes are deliberately
+    /// not any old layout's encoding.
+    fn plant_challenge_key(item: &[u8], acct: &AccountId32, challenge_id: Option<u64>) {
+        use frame_support::storage::migration::put_storage_value;
+        use frame_support::StorageHasher;
+        let module = <pallet_availability::Pallet<crate::Runtime> as PalletInfoAccess>::name();
+        let key_scale = codec::Encode::encode(acct);
+        let mut key_material = frame_support::Blake2_128Concat::hash(&key_scale).to_vec();
+        if let Some(id) = challenge_id {
+            // The double map's second segment: Twox64Concat over the u64.
+            let id_scale = codec::Encode::encode(&id);
+            key_material.extend_from_slice(&frame_support::Twox64Concat::hash(&id_scale));
+        }
+        put_storage_value(
+            module.as_bytes(),
+            item,
+            &key_material,
+            vec![0xDE, 0xAD, 0xBE, 0xEF],
+        );
+    }
+
+    #[test]
+    fn challenge_clearance_empties_every_challenge_map_without_decoding() {
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            let a = account(1);
+            let b = account(2);
+
+            // Pre-migration state: two providers with open challenges
+            // (two ids each for `a`, one for `b`), pending lists, and id
+            // counters -- plus the KEEPER state (last heartbeat, refund
+            // anchor, proof sequence, latest proof) the sweep must not
+            // touch.
+            plant_challenge_key(b"Challenges", &a, Some(0));
+            plant_challenge_key(b"Challenges", &a, Some(1));
+            plant_challenge_key(b"Challenges", &b, Some(0));
+            plant_challenge_key(b"PendingChallenges", &a, None);
+            plant_challenge_key(b"PendingChallenges", &b, None);
+            plant_challenge_key(b"NextChallengeId", &a, None);
+            plant_challenge_key(b"NextChallengeId", &b, None);
+            pallet_availability::LastHeartbeat::<crate::Runtime>::insert(&a, 7u32);
+            pallet_availability::LastRefundedHeartbeat::<crate::Runtime>::insert(&a, 5u32);
+            pallet_availability::LastProofSequence::<crate::Runtime>::insert(&a, 9u64);
+            pallet_availability::LastHeartbeat::<crate::Runtime>::insert(&b, 3u32);
+            pallet_availability::LatestProof::<crate::Runtime>::insert(
+                &a,
+                pallet_availability::AvailabilitySummary::<u32> {
+                    sequence: 9,
+                    observed_at: 7,
+                    successful_samples: 95,
+                    total_samples: 100,
+                    availability_bps: 9_500,
+                    payload_hash: [0xAB; 32],
+                    signature: frame_support::BoundedVec::truncate_from(vec![0xCD; 64]),
+                },
+            );
+
+            assert_eq!(count_availability_prefix(b"Challenges"), 3);
+            assert_eq!(count_availability_prefix(b"PendingChallenges"), 2);
+            assert_eq!(count_availability_prefix(b"NextChallengeId"), 2);
+
+            let weight = ValidatorChallengeClearance::on_runtime_upgrade();
+            assert!(
+                weight.ref_time() > 0,
+                "migration must report a real, nonzero weight"
+            );
+
+            // Every challenge key is gone -- the maps are empty.
+            assert_eq!(count_availability_prefix(b"Challenges"), 0);
+            assert_eq!(count_availability_prefix(b"PendingChallenges"), 0);
+            assert_eq!(count_availability_prefix(b"NextChallengeId"), 0);
+
+            // Non-regression: the keeper state survived untouched.
+            assert_eq!(
+                pallet_availability::LastHeartbeat::<crate::Runtime>::get(&a),
+                Some(7u32)
+            );
+            assert_eq!(
+                pallet_availability::LastRefundedHeartbeat::<crate::Runtime>::get(&a),
+                Some(5u32)
+            );
+            assert_eq!(
+                pallet_availability::LastProofSequence::<crate::Runtime>::get(&a),
+                9u64
+            );
+            assert!(pallet_availability::LatestProof::<crate::Runtime>::get(&a).is_some());
+            // The second provider's keeper state is untouched too.
+            assert_eq!(
+                pallet_availability::LastHeartbeat::<crate::Runtime>::get(&b),
+                Some(3u32)
+            );
+        });
+    }
+
+    #[test]
+    fn versioned_challenge_migration_runs_once_then_noops() {
+        // The registered (version-gated) migration: on an unset (= 0)
+        // storage version it clears the maps and stamps 1; a second run
+        // reads 1 and no-ops -- state written in between survives, the
+        // #218 gate semantics.
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            let a = account(3);
+            plant_challenge_key(b"Challenges", &a, Some(0));
+            plant_challenge_key(b"NextChallengeId", &a, None);
+
+            let on_chain =
+                <pallet_availability::Pallet<crate::Runtime> as frame_support::traits::GetStorageVersion>::on_chain_storage_version();
+            assert_eq!(
+                on_chain,
+                frame_support::traits::StorageVersion::new(0),
+                "unset storage version reads as 0 on an existing chain"
+            );
+
+            MigrateValidatorChallenges::on_runtime_upgrade();
+
+            assert_eq!(count_availability_prefix(b"Challenges"), 0);
+            assert_eq!(count_availability_prefix(b"NextChallengeId"), 0);
+            let after =
+                <pallet_availability::Pallet<crate::Runtime> as frame_support::traits::GetStorageVersion>::on_chain_storage_version();
+            assert_eq!(
+                after,
+                frame_support::traits::StorageVersion::new(1),
+                "the migration must stamp version 1"
+            );
+
+            // A second upgrade cycle: the gate sees 1 and skips the
+            // sweep. Plant a key first (as state written in between
+            // would), then re-run: it must survive.
+            plant_challenge_key(b"Challenges", &a, Some(1));
+            MigrateValidatorChallenges::on_runtime_upgrade();
+            assert_eq!(
+                count_availability_prefix(b"Challenges"),
+                1,
+                "the version gate must prevent a post-migration sweep"
+            );
+        });
+    }
+
+    #[test]
+    fn challenge_clearance_over_empty_storage_is_a_noop() {
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            let _weight = ValidatorChallengeClearance::on_runtime_upgrade();
+            assert_eq!(count_availability_prefix(b"Challenges"), 0);
+            assert_eq!(count_availability_prefix(b"PendingChallenges"), 0);
+            assert_eq!(count_availability_prefix(b"NextChallengeId"), 0);
         });
     }
 }
