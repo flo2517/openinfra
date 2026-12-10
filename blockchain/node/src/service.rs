@@ -34,6 +34,10 @@ pub type Service = sc_service::PartialComponents<
     ),
 >;
 
+// clippy::result_large_err: the Err type (sc_service::error::Error, 176
+// bytes) is an SDK type -- see command.rs's run() for the full
+// justification.
+#[allow(clippy::result_large_err)]
 pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
     let telemetry = config
         .telemetry_endpoints
@@ -116,6 +120,11 @@ pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
     })
 }
 
+// clippy::result_large_err: the Err type (sc_service::error::Error, 176
+// bytes) is an SDK type -- see command.rs's run() for the full
+// justification. Also covers the rpc_builder closure below (its inferred
+// Result<_, ServiceError> comes from spawn_tasks's field type).
+#[allow(clippy::result_large_err)]
 pub fn new_full<Network: sc_network::NetworkBackend<Block, <Block as BlockT>::Hash>>(
     config: Configuration,
 ) -> Result<TaskManager, ServiceError> {

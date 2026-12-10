@@ -34,6 +34,20 @@ impl SubstrateCli for Cli {
     }
 }
 
+// clippy::result_large_err fires on run() itself and on the eight
+// closures below (their inferred Result<_, sc_cli::Error> is fixed by
+// sc-cli's Runner::async_run/sync_run bounds). The Err type
+// (polkadot_cli::Error, 176 bytes) is an SDK type: the signatures are
+// dictated by the substrate CLI API, and boxing them would change the
+// error mapping at every call site -- the `?` operators here convert
+// into sc_cli::Error, which has no From<Box<dyn Error>>, and routing
+// through its Application variant would change the displayed errors --
+// i.e. an observable behavior change. Same external-type justification
+// as provider-agent's agent-api crate (see its lib.rs header). The lint
+// newly fires here under the clippy 1.98.0 tightening documented in
+// .github/workflows/ci.yml; this job had no clippy step until the
+// review of #308, so the debt was never seen by CI.
+#[allow(clippy::result_large_err)]
 pub fn run() -> sc_cli::Result<()> {
     let cli = Cli::from_args();
     match &cli.subcommand {
@@ -114,6 +128,11 @@ pub fn run() -> sc_cli::Result<()> {
             // the blob's own BuildGenesisConfig runtime API (the CLI's
             // `--genesis-builder` default, dev preset). Without `--runtime`
             // the chain-spec path is used as usual.
+            // The variant is boxed (clippy::large_enum_variant, see
+            // cli.rs); deref once so create_runner and the inner match
+            // see the BenchmarkCmd itself (CliConfiguration is not
+            // implemented for Box<BenchmarkCmd>).
+            let cmd = &**cmd;
             let runner = cli.create_runner(cmd)?;
             runner.sync_run(|config| {
                 match cmd {

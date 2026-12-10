@@ -35,6 +35,11 @@ pub enum Subcommand {
     /// attribute clap's derive treats the payload as flattened arguments
     /// (`BenchmarkCmd: clap::Args` -- the bound the first CI run of PR
     /// #275 reported missing; the polkadot-cli declares it the same way).
+    // Boxed: clippy::large_enum_variant -- BenchmarkCmd is 680 bytes vs
+    // 240 for the next-largest variant (Key). clap implements Subcommand
+    // and FromArgMatches for Box<T> transparently (delegating to T), so
+    // CLI parsing and help output are unchanged; command.rs derefs the
+    // one use site.
     #[command(subcommand)]
-    Benchmark(polkadot_sdk::frame_benchmarking_cli::BenchmarkCmd),
+    Benchmark(Box<polkadot_sdk::frame_benchmarking_cli::BenchmarkCmd>),
 }
