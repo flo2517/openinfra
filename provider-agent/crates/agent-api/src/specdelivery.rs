@@ -138,6 +138,22 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             )
         })?;
 
+        // -- ADR-051 §3: the sealed spec's secret section. The set is checked
+        // against the accepted limits first. This Agent cannot mount secrets
+        // yet (ADR-051 Stage 1, next slice): rather than start the workload
+        // WITHOUT the secrets the tenant sealed for it -- a silent partial
+        // success -- it refuses by name. The refusal carries no value.
+        if !request.secrets.is_empty() {
+            crate::secrets::validate_secrets(&request.secrets)
+                .map_err(|reason| format!("the spec's secrets are refused: {reason}"))?;
+            return Err(format!(
+                "the spec carries {} secret(s) but this Agent cannot mount them yet \
+                 (ADR-051 Stage 1: secret mount not implemented): refusing instead of \
+                 running the workload without them",
+                request.secrets.len()
+            ));
+        }
+
         // -- The chain fills the lease-sourced fields (module doc): the
         // spec body's own lease_id/lease_end are overwritten, never trusted.
         if request.workload_id.is_empty() {
@@ -271,6 +287,7 @@ fn estimates_lease_end(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::SecretFile;
     use agent_chain::codec::{Lease, LeaseState, SchedulingRecord};
 
     /// A recording executor double: captures every DeployRequest, returns a
@@ -485,6 +502,48 @@ mod tests {
             lease_end.seconds as u64 * 1000 + (lease_end.nanos as u64) / 1_000_000,
             expected_ms
         );
+    }
+
+    #[tokio::test]
+    async fn a_spec_with_secrets_is_refused_until_the_mount_exists() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let with_secrets = |secrets: Vec<SecretFile>| {
+            let request = DeployRequest {
+                workload_id: "tenant-wl-s".to_string(),
+                image: "docker.io/library/nginx:latest".to_string(),
+                secrets,
+                ..Default::default()
+            };
+            let mut out = vec![0xa5u8; SPEC_SALT_LEN];
+            out.extend_from_slice(&request.encode_to_vec());
+            out
+        };
+        let canary = b"CANARY-VALUE-123".to_vec();
+
+        // A valid set: refused by name (cannot mount yet), never deployed.
+        let error = handler
+            .on_verified_spec(verified(with_secrets(vec![SecretFile {
+                name: "db-password".into(),
+                value: canary.clone(),
+            }])))
+            .await
+            .expect_err("no silent partial success");
+        assert!(error.contains("cannot mount"), "got: {error}");
+        // An invalid set is refused for its own reason.
+        let error = handler
+            .on_verified_spec(verified(with_secrets(vec![SecretFile {
+                name: "../x".into(),
+                value: canary,
+            }])))
+            .await
+            .expect_err("a bad name must refuse");
+        assert!(error.contains("secrets are refused"), "got: {error}");
+        assert!(!error.contains("CANARY-VALUE-123"));
+        assert!(executor.deploys.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
