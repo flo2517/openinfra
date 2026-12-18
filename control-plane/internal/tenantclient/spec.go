@@ -36,6 +36,7 @@ package tenantclient
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -43,6 +44,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/hybridkem"
+	"github.com/openinfra/network/internal/tenantsecrets"
 )
 
 // SaltLen is ADR-045 §2's salt size (32 bytes).
@@ -67,7 +70,19 @@ type SpecInputs struct {
 	// security_context fields ride the same serialization whenever a
 	// producer fills them).
 	Runtime agentv1.Runtime
+	// Secrets are the deploy-time secrets of ADR-051 §3: named values the
+	// Agent writes into the workload's secret mount. They ride in the sealed
+	// spec only (the same envelope and the same salted commitment as every
+	// other field), never in a custodial request and never on chain. The set
+	// is checked against ADR-051's limits (tenantsecrets.ValidateSet) and,
+	// because the whole sealed spec must fit one mailbox envelope, against the
+	// room the envelope's own overhead leaves (ErrSpecTooLarge).
+	Secrets []tenantsecrets.Secret
 }
+
+// ErrSpecTooLarge is returned when a spec carrying secrets would not fit one
+// sealed mailbox envelope (tenantsecrets.MaxEnvelopeBytes, 256 KiB).
+var ErrSpecTooLarge = errors.New("tenantclient: the spec does not fit one sealed mailbox envelope")
 
 // ValidateWorkloadID checks a workload id against the system-wide UUID
 // contract (#319): google/uuid's Parse -- the very call internal/workloadapi's
@@ -125,9 +140,28 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 		// -- the Agent overwrites them from the finalized chain (the module
 		// doc's chain-fills-the-lease-sourced-fields rule).
 	}
+	if len(inputs.Secrets) > 0 {
+		if err := tenantsecrets.ValidateSet(inputs.Secrets); err != nil {
+			return nil, err
+		}
+		for _, secret := range inputs.Secrets {
+			request.Secrets = append(request.Secrets, &agentv1.SecretFile{
+				Name:  secret.Name,
+				Value: secret.Value,
+			})
+		}
+	}
 	payload, err := proto.Marshal(request)
 	if err != nil {
 		return nil, fmt.Errorf("tenantclient: encode the spec payload: %w", err)
+	}
+	if len(inputs.Secrets) > 0 {
+		// The sealed envelope is the encapsulation (1120) plus the AEAD tag
+		// (16) plus the plaintext -- the spec bytes.
+		sealed := hybridkem.EncapsulationSize + hybridkem.TagSize + SaltLen + len(payload)
+		if sealed > tenantsecrets.MaxEnvelopeBytes {
+			return nil, fmt.Errorf("%w: %d bytes sealed, the bound is %d", ErrSpecTooLarge, sealed, tenantsecrets.MaxEnvelopeBytes)
+		}
 	}
 	specBytes := make([]byte, 0, SaltLen+len(payload))
 	specBytes = append(specBytes, salt...)
