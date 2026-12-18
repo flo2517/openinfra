@@ -1,0 +1,524 @@
+# ADR-057: Portable snapshots and backups of volumes across providers (EBS Snapshots and AWS Backup equivalent)
+
+## Status
+
+Proposed. Not accepted. This document authorizes no implementation and changes no code. It is written
+for the accepting reviewer to decide the open questions below. Refs #349.
+
+Issue #349 is a P4 roadmap item under #255. It asks for volume and VM snapshots encrypted with a tenant
+key, stored in the decentralized object storage of #58, restorable on another provider, with
+tenant-side backup schedules, retention and billing, and an on-chain commitment per snapshot. Its two
+acceptance criteria are: (1) a volume backed up at provider A is restored at provider B with an identical
+hash; (2) total loss of provider A loses only the writes made after the last snapshot.
+
+This ADR is not a gate named in ADR-012 §6 or ADR-043 §5. It is the design that sits on top of the
+gates it depends on (§Context, "Dependencies"). It does not lift any `AGENTS.md` prohibition itself.
+
+**Numbering note.** `docs/adr/` on `main` ends at `051`. `052`–`056` exist only on open proposal branches
+(ADR-055 on `claude/adr-055-object-and-block-storage`, not yet on `main`). This document takes `057` as the
+number the request assigned. Open pull requests were not checked for competing numbers.
+
+## Context
+
+### Dependencies (read from their branches or from `main`)
+
+| Dependency | Where | State | What this ADR takes from it |
+|---|---|---|---|
+| ADR-055 object and block storage (#58, #59) | `origin/claude/adr-055-object-and-block-storage`, `docs/adr/055-object-and-block-storage.md` | Proposed, not on `main` | Snapshot payloads are ciphertext chunks in the content-addressed class (§2); `r = 3`, `w = 2` (§5.2); the tenant signs the manifest pointer (§5.3); replicated volumes (§6). **Main dependency.** |
+| ADR-034 cinder block storage | `docs/adr/034-cinder-block-storage.md` on `main` | Accepted, implemented | The volume being protected: a host-local Docker named volume bound to one provider (§1), with snapshots explicitly deferred (§8) |
+| ADR-051 tenant secrets and key management | `docs/adr/051-tenant-secrets-and-key-management.md` on `main` | Proposed | Tenant secrets root (TSR), tenant secrets identity (TSI, composite), per-version random DEKs wrapped under TSR (§2). Snapshot keys come from this hierarchy. |
+| ADR-050 post-quantum hybrid signatures | `docs/adr/050-post-quantum-hybrid-signatures.md` on `main` | Accepted | Composite Ed25519 + ML-DSA signatures; hybrid X-Wing for stored encryption |
+| ADR-045 tenant identity and spec delivery | `docs/adr/045-tenant-identity-and-spec-delivery.md` on `main` | Accepted | Sealed envelopes to the provider's X25519 + ML-KEM key; mailboxes; salted `spec_hash` commitments |
+| ADR-044 Agent chain access | `docs/adr/044-agent-chain-access-and-pull-dispatch.md` on `main` | Accepted | Agent reads finalized state; the Agent's own signed extrinsics are limited to the list in its §2 |
+
+The number "ADR-018" in the issue text is not used. ADR-012 §6 assigns the storage gate to ADR-021 and
+ADR-055 claims that gate for #58 and #59.
+
+### Today's state, checked against source
+
+**1. Volumes are host-local Docker named volumes, bound to one provider.**
+
+- `provider-agent/crates/agent-executor/src/lib.rs:187` names the volume `openinfra-volume-{volume_id}`.
+- `provider-agent/crates/agent-executor/src/lib.rs:665` is `ensure_volume` (`bollard` `create_volume`).
+- `provider-agent/crates/agent-executor/src/lib.rs:707` is `remove_volume_securely`, which calls
+  `overwrite_directory_contents` (`:749`) on the mountpoint, then removes the volume.
+- `control-plane/internal/openstackapi/cinder/postgres.go:155` is `AttachVolume`. Its `UPDATE` sets
+  `provider_id` at first attach and matches `provider_id IS NULL OR provider_id = $3`, so a volume never
+  moves between providers.
+- ADR-034 §1 states the same binding in prose.
+
+**Consequence for this design.** A Docker named volume is a directory tree, not a block device. The
+snapshot unit for host-local volumes is therefore a deterministic archive of the mountpoint (§3.1), not raw
+blocks. Block-level snapshots become possible only with replicated volumes (ADR-055 §6, gates G4 and G5).
+
+**2. The schema has no snapshot concept and no encryption.**
+
+- `control-plane/migrations/000021_cinder_volumes.sql` has no snapshot table. Its `encrypted` column
+  defaults to `false` (line 72), and the migration's own comment (lines 67–71) states encryption at rest
+  is an MVP non-goal.
+- The highest migration is `000024_event_log.sql`. The `SNAPSHOT` event name in
+  `control-plane/internal/workloadapi/postgres.go:178` is ADR-039 §8's event-log checkpoint for workload
+  state. It is not a volume snapshot.
+
+**3. The proto contract has no snapshot RPC.**
+
+- `protocol/proto/openinfra/agent/v1/agent.proto` has no snapshot, backup or restore rpc. The volume-related
+  surface is `rpc DeleteVolume` (line 44), `DeployRequest.volumes` (line 135) and `message VolumeAttachment`
+  (line 202). `DeleteVolumeRequest` is at line 363.
+- A search of `protocol/`, `control-plane/`, `provider-agent/` and `blockchain/` for `snapshot` and `backup`
+  finds only comments and ADR-039 event names. The one design statement is
+  `control-plane/internal/openstackapi/cinder/cinder.go:14`, which lists snapshots as out of scope for
+  ADR-034 §8.
+
+**4. The Control Plane is in the volume's delete and attach path today.**
+
+- `control-plane/internal/openstackapi/cinder/cinder.go:418` calls the Agent's `DeleteVolume` through
+  `VolumeDeleteDispatcher` (`control-plane/internal/agentmanager/client.go:145`). The Control Plane's
+  Postgres row is authoritative for host-local volume state (migration 000021 header).
+- A snapshot that must work with the Control Plane down cannot depend on `cinder_volumes`. §5 uses the
+  tenant's signed description of the volume instead.
+
+**5. Encryption primitives that exist.**
+
+- `control-plane/internal/hybridkem/` provides the X-Wing hybrid KEM (ADR-055 cites `Encapsulate` and `Seal`).
+  Its Rust mirror is `provider-agent/crates/agent-chain/src/hybridkem.rs`.
+- `control-plane/internal/eventlog/encryption.go:62` (`EncryptPayload`) is X25519-only. It must not be used
+  for new stored encryption (ADR-050 §2, `AGENTS.md`).
+- The Agent's local state is `sled` (`provider-agent/crates/agent-core/src/local_state.rs:315–323`). It
+  stores operational state, never tenant values (ADR-051 P1, ADR-034 §3).
+
+## Decision
+
+### 1. The judging standard
+
+Every choice is judged against the Control-Plane-kill test of ADR-043 §2 and against ADR-043 §1: a Portal
+may never hold an origin, sign for a tenant, or be the sole source of a fact. **Snapshot create, restore and
+retention must work with the Control Plane down.** This ADR adds no Control Plane authority, not even
+transitionally. Where a row cannot pass on the current host-local volume model, this ADR says so in §8.
+
+### 2. Placement and confidentiality (ADR-012 §3)
+
+| Data | Class | Where |
+|---|---|---|
+| Snapshot payload chunks (ciphertext only) | content-addressed (ADR-055 §2) | Storage nodes, identity = SHA-256 of the ciphertext chunk |
+| Manifest (ciphertext, encrypted to the tenant) | encrypted | Storage nodes, referenced by a tenant-signed pointer (ADR-055 §5.3) |
+| Snapshot DEK (per snapshot) | secret | Only wrapped under the tenant's TSR; in the sealed order to the Agent for the duration of one operation |
+| Commitment (salted hash) | on-chain | `pallet-*` extrinsic, gated (§9 stage 2) |
+| Volume plaintext | tenant-private | Only at the tenant client and inside the Agent that hosts the volume |
+
+- **Encryption.** Every snapshot payload is encrypted under a fresh random 256-bit DEK, generated by the
+  tenant's client and sealed to the Agent in the order (§4.1). The Agent uses it with ChaCha20-Poly1305 per
+  4 KiB block (§3.2). The DEK is wrapped to the tenant's TSR with HPKE in the X-Wing
+  hybrid (X25519 + ML-KEM-768), info `openinfra-snapshot-wrap-v1\0 ‖ genesis ‖ snapshot_id` (ADR-051 §2
+  pattern). X25519-only wrapping is forbidden (ADR-050 §2). No NIST curve is used (ADR-048).
+- **No convergent encryption.** The DEK is random per snapshot, so two tenants (or two snapshots of one
+  tenant) produce unrelated ciphertext digests. This is the ADR-055 §3 rule.
+- **The one-way rule.** The chain holds only a salted commitment and the tenant account, sequence number and
+  commitment fields of §4.3. No volume name, size, block count, digest list, key or plaintext goes on chain
+  (ADR-012 §3). The salt makes the commitment hiding (ADR-045 §2 pattern), so a low-entropy volume cannot be
+  guessed by hashing candidates.
+- **Honest limit.** Provider A, which hosts the workload, sees the plaintext while the volume is mounted and
+  while the archive is produced. Snapshot encryption protects the payload at rest, at storage nodes and at
+  the restore destination, not from the source provider. This is the same residual as ADR-045's "spec
+  confidentiality from the chosen provider" row.
+
+### 3. The snapshot format (portable across providers)
+
+Portability means a snapshot taken on provider A can be verified and restored by any provider that
+implements this format, with no state from A. Three objects make up the format.
+
+#### 3.1 The serialization (what is hashed)
+
+The serialization is a deterministic archive stream of the volume's mountpoint, named `ARCHIVE_V1`:
+
+- Entries sorted by byte-wise path. Owner and group as numeric IDs. Mode, size, and mtime (seconds) recorded.
+  Access times and inode numbers are not recorded.
+- Regular files and directories are included. Symbolic links are recorded as link text and must not resolve
+  outside the volume. **Hard links, device nodes, FIFOs and sockets make the snapshot fail closed** in v1
+  (refused with an explicit error, never silently flattened).
+- Sparse files are materialized: holes become zero bytes, so the stream does not depend on the host filesystem.
+- Extended attributes are out of v1 scope. A volume that uses them fails closed.
+- The stream is cut into 4 KiB blocks (the ADR-055 §6.1 block size). The last block is zero-padded and the
+  logical stream length is recorded in the manifest.
+
+**Why this matters for the acceptance criterion.** Restore on provider B extracts the stream, then re-archives
+the restored volume with the same rules. The hash comparison is valid only if both providers produce the
+same stream for the same tree. The `ARCHIVE_V1` rules make that a testable property (§7, test 1).
+
+#### 3.2 The content hash and the block encryption
+
+- **Leaf:** `leaf_i = SHA-256("openinfra-snapshot-leaf-v1\0" ‖ u64_le(i) ‖ block_i)`.
+- **Node:** `node = SHA-256("openinfra-snapshot-node-v1\0" ‖ left ‖ right)`. An odd node is promoted unchanged.
+- **Content root:** `content_root = SHA-256("openinfra-snapshot-root-v1\0" ‖ tree_root ‖ u64_le(stream_len))`.
+  This is the "hash" of acceptance criterion 1. It is computed over plaintext, so it is never published in the
+  clear; it is carried only in the manifest.
+- **Block encryption:** ChaCha20-Poly1305 under the snapshot DEK. The nonce is `u64_le(block_index)` padded
+  to 96 bits. This is safe only because the DEK is used once (one snapshot, one key). The AAD is
+  `"openinfra-snapshot-block-v1\0" ‖ snapshot_id ‖ u64_le(block_index)`, so a block cannot move to another
+  position or snapshot.
+- **Chunks:** 256 blocks (1 MiB) per chunk for storage. The ciphertext digest of each chunk is SHA-256 over
+  its ciphertext. This digest is the content address used by ADR-055 storage nodes.
+
+#### 3.3 The manifest and its integrity check
+
+The manifest is a protobuf message (`SnapshotManifestV1`). Its shape is fixed here, and the byte encoding is
+the exact protobuf encoding the tenant produced, so no canonical encoding is needed (the ADR-045 §2
+convention). The implementing change adds the message under `protocol/proto/` with full consumer analysis
+(ADR-055 G8).
+
+| Field | Meaning |
+|---|---|
+| `format_version` | `1`. Verifiers refuse any other value. |
+| `snapshot_id` | 32 random bytes, unique per snapshot |
+| `chain_genesis` | The genesis hash, which binds the snapshot to one chain |
+| `tenant_key_id` | `blake2_256` of the tenant's TSI composite public key (ADR-050 §1 short id) |
+| `tenant_tsi_public_key` | The composite public key. Its `blake2_256` must equal `tenant_key_id`. |
+| `serialization` | `ARCHIVE_V1` or `BLOCK_V1` (the latter reserved for ADR-055 replicated volumes) |
+| `stream_len`, `block_size` | The logical length of the serialized stream; 4096 |
+| `content_root` | §3.2 |
+| `chunks[]` | For each chunk: `index`, `ciphertext_digest`, `ciphertext_len` |
+| `parent_snapshot_id` | Empty in v1. Reserved for incremental snapshots (open question 5). |
+| `salt` | 32 random bytes, used only for the commitment (§4.3) |
+| `created_at_block` | The finalized block height the tenant observed when it sealed the snapshot. Informational, not an ordering key. |
+| `consistency` | `CRASH_CONSISTENT` or `QUIESCED` (§6) |
+
+**Signature.** The tenant signs the manifest with its TSI composite key (ADR-051 §2; ADR-050 §1):
+
+```
+signed_message = SHA-256("openinfra-snapshot-sig-v1\0" ‖ chain_genesis ‖ snapshot_id ‖ manifest_hash)
+manifest_hash  = SHA-256(manifest_bytes)
+signature      = Ed25519(signed_message) ‖ ML-DSA-65(composite_domain ‖ signed_message)
+```
+
+The Ed25519 component is the classical half. The ML-DSA-65 component is added because the TSI is a long-lived
+key, and a manifest is evidence that must stay unforgeable for the whole retention period (ADR-050 §1). A
+signature is valid **only if both components verify**. A stripped or Ed25519-only signature is refused. No
+Ed25519-only snapshot manifest ever ships (ADR-051 §7 stage 2 rule, applied from stage 1 of this ADR).
+
+**Verification by any provider, in this order:**
+
+1. Decode, check `format_version`, `serialization` and the `block_size`.
+2. Check `blake2_256(tenant_tsi_public_key) == tenant_key_id`.
+3. Verify the composite signature over `signed_message`.
+4. Recompute the salted commitment (§4.3) and compare it with the finalized on-chain commitment. A mismatch
+   is a refusal.
+5. Fetch each chunk by `ciphertext_digest`. Reject any chunk whose digest differs (an explicit error, never a
+   substitute, ADR-055 §5.4).
+6. Decrypt each block, verifying the AEAD tag and AAD. Recompute the tree and compare `content_root`.
+
+Steps 1–6 run before the restored volume is marked ready.
+
+### 4. Create, commit, and retention
+
+#### 4.1 Create (tenant-signed, no Control Plane)
+
+1. The tenant's client builds a `SnapshotOrder` (`snapshot_id`, target lease, consistency mode, the sealed
+   DEK wrapper for the Agent). It signs the order with its TSI composite key.
+2. The order reaches the Agent through the lease's mailbox locators (ADR-045 §4), the same channel used by
+   ADR-051 §4's `SecretUpdate`. A mailbox never sees the plaintext and cannot alter the order.
+3. The Agent verifies the order's signature and its `(snapshot_id, sequence)` against replay (ADR-012 §4).
+   It then streams the `ARCHIVE_V1` stream through the encryptor into storage (§3). The archive is never written
+   to a plaintext file, to `sled`, or to any log.
+4. The Agent uploads chunks to storage nodes under ADR-055 §5.2 (`w = 2` acknowledgements). It then returns
+   the **unsigned** manifest and chunk list to the tenant's client, through the mailbox return path and not
+   through the Control Plane. The Agent never holds a TSI signing key. The tenant's client checks the chunk
+   digests against storage, re-verifies §3.3 steps 1–2 and a sample of chunks, then signs the manifest with
+   its TSI (§3.3). Only the tenant's signature makes a snapshot valid, so the Agent cannot publish a manifest
+   on the tenant's behalf.
+5. The tenant's client commits the signed manifest (§4.3). It then reports the snapshot as `PENDING_FINALITY`
+   until the commitment is finalized.
+
+**The snapshot is reported complete only after the commitment is finalized** (the RUNNING rule of ADR-012 §4).
+Before finality the client reports `PENDING_FINALITY`, never `COMPLETE`.
+
+#### 4.2 Retention and deletion
+
+- Retention is the tenant's policy. It runs in the tenant's client, which holds the order and the manifests.
+- **Deletion is key destruction.** The tenant destroys the DEK's TSR wrapper (ADR-051 §5). The ciphertext
+  remains at storage nodes, and this residual is documented to the tenant before first use (ADR-055 §5.5).
+- The on-chain commitment cannot be deleted (ADR-012 §3). It holds no tenant data, so this is compliant.
+
+#### 4.3 The commitment (on chain, gated)
+
+```
+commitment = SHA-256("openinfra-snapshot-commit-v1\0" ‖ chain_genesis ‖ salt ‖ manifest_bytes)
+```
+
+The commitment is written by a **tenant-signed** extrinsic (`commit_snapshot(tenant_account, sequence,
+commitment)`). The Agent does not sign it, so this ADR adds no Agent-signed extrinsic beyond ADR-044 §2.
+The tenant's wallet key signs the extrinsic, which is classical until ADR-050 stage 2. The commitment itself is
+a SHA-256 hash, and the manifest carries its own composite signature, so the integrity of the snapshot does
+not depend on the extrinsic signature.
+
+The new pallet storage and extrinsic are a runtime change. They fall under ADR-055 G1 and need the ADR-046
+deposit model. This ADR does not design the pallet.
+
+#### 4.4 Scheduled policies
+
+Schedules run in the tenant's client, which signs each order when it fires. A Portal may run a scheduler only
+by holding pre-signed orders, which is an opt-in delegation with bounded validity (open question 8). A Portal
+must never sign an order for a tenant without that opt-in.
+
+### 5. Restore (cross-provider)
+
+Restore is a new volume, not an overwrite of an old one.
+
+1. The tenant selects a snapshot explicitly by `snapshot_id`. A Portal may not pick "latest" silently. The
+   sequence of the tenant's commitments is checked against the finalized chain (ADR-055 §5.3 pattern).
+2. The tenant schedules a workload with a volume-from-snapshot reference, through the normal tenant-signed
+   `schedule_workload` (ADR-045, ADR-038). The destination provider B is chosen by pallet-scheduling, or
+   constrained by the tenant to a provider other than A (open question 3).
+3. The restore order is sealed to B's provider encryption key (ADR-045 §3 envelope, hybrid per ADR-050 §2).
+   It carries the manifest, the snapshot DEK, and the tenant's TSI public key. It is delivered through the
+   lease's mailbox, as in §4.1.
+4. B verifies per §3.3 and refuses on any failure. It fetches chunks, decrypts, extracts the stream into a new
+   named volume (`openinfra-volume-{new_id}`, `agent-executor:187`), then re-archives it under `ARCHIVE_V1` and
+   recomputes `content_root`.
+5. **The restore reports success only if the recomputed `content_root` equals the manifest's.** On mismatch B
+   reports an explicit failure and leaves the volume unmarked. It never reports `RUNNING` for the workload
+   before this check (`AGENTS.md`).
+
+The restored volume is a new volume on B. It is not added to `cinder_volumes` in v1 (open question 9).
+
+### 6. Consistency
+
+- **Default: `CRASH_CONSISTENT`.** The archive is taken from the running volume. The manifest records that, and
+  the tenant client shows it.
+- **`QUIESCED`** pauses the container for the archive pass. It is optional and is a separate rollout step
+  (§9 stage 3). The Docker pause path must not weaken the container baseline (`cap_drop: ALL`,
+  `no-new-privileges`, AGENTS.md).
+- Application-consistent snapshots (database flush hooks) are out of scope.
+
+### 7. Failure rules (explicit errors, ADR-012 §4)
+
+- Fewer than `w` storage acknowledgements is an explicit error. Nothing is committed.
+- A chunk whose digest does not match is an error, not a silent substitute.
+- A restore whose recomputed `content_root` does not match is a failure. The volume is not marked ready.
+- Unsupported volume features (hard links, device nodes, FIFOs, sockets, extended attributes) fail the
+  snapshot closed with a named error.
+- A snapshot of a volume whose provider has no active lease is refused. Its bytes are at provider A, and no
+  one can make progress without a lease.
+
+### 8. Scope of v1 and what it covers in the kill test
+
+v1 covers **host-local Docker named volumes** (ADR-034) with `ARCHIVE_V1`. It does not cover replicated
+volumes, VMs, incremental snapshots, or retention enforced by validators.
+
+| Row (ADR-043 §2) | v1 requirement | Status on paper |
+|---|---|---|
+| K1 provider join | Unchanged. A storage node is not created here. | Not affected |
+| K2 tenant submission | Tenant signs orders, commitments and restore requests without a Portal | Passes on paper |
+| K3 scheduling | Restore is placed by `pallet-scheduling` (ADR-038) | Passes on paper, with ADR-038 |
+| K4 deployment | Agent acts on the tenant's sealed order, not on a Control Plane push | Passes on paper, with ADR-044 pull |
+| K5 running and stop | Tenant cancels or deletes its own snapshots by key destruction (§4.2) | Passes on paper |
+| K6 availability and rewards | Storage possession challenges (ADR-055 G2) | Depends on ADR-055 G2 |
+| K7 settlement | Snapshot storage fees from escrow (ADR-055 G7, ADR-029) | Depends on ADR-055 G7 |
+| K8 private networking | Not needed: restore uses mailboxes | Not applicable |
+| K9 observation | Any party with the chain and the tenant's manifests can reconstruct the snapshot list | Passes on paper |
+
+**Limit, stated honestly.** The **source volume** is still a host-local volume whose existence record lives in
+`cinder_volumes`. The snapshot path does not write that table and does not need it. But the volume's own
+lifecycle (create, attach, delete) is Control-Plane-dependent today (ADR-034, ADR-055 §8). A host-local
+volume is therefore not counted as passing K9 for its own state. Snapshot and restore work with the Control
+Plane down **for a volume the tenant and the Agent know about**, which is the case the issue's criteria
+describe.
+
+### 9. Staged rollout and rollback (ADR-012 §7)
+
+| Stage | Scope | Gate | Rollback |
+|---|---|---|---|
+| 0 | This ADR, accepted. No code. | Owner acceptance; ADR-055 and ADR-051 accepted | n/a |
+| 1 | Local snapshots: `ARCHIVE_V1`, encrypted to the tenant, uploaded to ADR-055 storage with `w = 2`, manifest signed (composite). Restore on the **same** provider with the `content_root` check. No on-chain commitment. | ADR-055 storage slice; ADR-050 stage 0 (hybrid KEM) and stage 1 (composite signatures); ADR-051 stage 1 (TSR and TSI) | Disable new orders. Existing snapshots stay readable; no data is deleted. |
+| 2 | On-chain commitment (§4.3) and tenant-side schedules (§4.4) | ADR-055 G1 (runtime change), ADR-046 deposit model | Stop submitting commitments. Uncommitted snapshots stay valid off chain but are not finalized. |
+| 3 | Cross-provider restore (§5), the issue's criterion 1 and 2 tests, and `QUIESCED` consistency (§6) | ADR-044 pull dispatch, ADR-045 sealed spec delivery, ADR-038 scheduling | Refuse cross-provider restores. Same-provider restore keeps working. |
+| 4 | Retention enforcement tooling and the restore-test control (open question 10). Incremental snapshots and replicated-volume snapshots need their own ADRs (see Out of scope). | Owner decision for each; ADR-055 G4 and G5 for replicated volumes | Disable the tooling. Snapshots already taken are unchanged. |
+
+Each stage keeps its predecessor operable for one release. A stage that cannot roll back has not met its exit
+criteria (ADR-012 §7). **No stage deletes a snapshot.** Deletion is only a tenant key-destruction act (§4.2).
+
+## Threat model
+
+New exposure beyond ADR-012 §2, ADR-043 and ADR-055:
+
+| Threat | Effect | Mitigation direction |
+|---|---|---|
+| Provider A is lost entirely | Writes after the last snapshot are lost (issue criterion 2) | Snapshots durable at storage nodes (`r = 3`, `w = 2`, ADR-055 §5.2). The loss is bounded by the snapshot interval, which the tenant sets (open question 4). |
+| Source provider A produces a self-consistent but false snapshot | Restored data differs from what the workload wrote | Not preventable by this ADR. Detected only if the stored bytes disagree with the committed root (§5, step 5). Periodic restore tests to a third provider, compared with the workload's own checksums, are the recommended control (open question 10). |
+| Storage node serves altered ciphertext | Corrupted restore | Chunk digest check and AEAD tag (§3.2, §3.3 step 5). Explicit error. |
+| Storage node withholds chunks | Restore unavailable | Explicit error; other replicas (`r`); possession challenges (ADR-055 G2) |
+| Portal or mailbox substitutes a manifest | Wrong data restored | Composite signature by the tenant and the salted commitment (§3.3 steps 3–4) |
+| Portal serves an older snapshot as "latest" | Stale restore | Restore requires an explicit `snapshot_id`; sequence check against finality (§5, step 1) |
+| Replayed order or restore order | Duplicate or unintended operation | `(snapshot_id, sequence)` replay check (ADR-012 §4), and the envelope `info` binds genesis and snapshot (§2) |
+| Plaintext left on disk at A | Confidentiality loss | Streamed archive, no temp file, no `sled` value, no log. Byte-scan test (test 10). |
+| Provider B or A keeps the plaintext after restore | Confidentiality loss against the hosting provider | Same residual as ADR-045 (the provider runs the workload). Closed only by Stage 4 TEE work (ADR-012 §2). |
+| Harvest-now, decrypt-later | Stored snapshot ciphertext is read later | Hybrid X-Wing wrap of the DEK; no X25519-only wrap (ADR-050 §2) |
+| Long-lived forgery of the manifest | Forged evidence of a snapshot | Composite ML-DSA-65 component (§3.3) |
+| Cross-tenant correlation | Linking tenants by identical content | Random DEK per snapshot; no convergent encryption (§2) |
+| Size and timing leakage | Volume size visible to storage nodes | Chunk and block counts are visible. Padding is open (open question 11). Named residual. |
+| Tenant key loss | Snapshots unreadable | Unrecoverable by design (ADR-012 §4). Documented to the tenant. |
+| Erasure residual | Ciphertext kept after DEK destruction | Key destruction is the erasure (§4.2). Residual documented (ADR-055 §5.5). |
+| Order spam | Storage and fee exhaustion | Per-tenant bound on pending orders (ADR-046 §4 pattern) and deposits (ADR-046 §3) |
+| Same operator runs A and B | Replica independence is illusory for the restore | Accepted gap (ADR-012 §2). The tenant-held manifest still detects altered bytes. |
+| Source provider stops after the commitment but before upload | Commitment without data | The client refuses to mark `COMPLETE` until `w` acknowledgements exist. The commitment is only made after step 4 of §4.1. |
+
+## Tests required
+
+A future implementation must pass the following before any stage exit. Each name is a requirement.
+
+**Format and portability (issue criterion 1).**
+
+1. `archive_v1_determinism`: the same tree produces the same stream on two different hosts.
+2. `cross_provider_identical_hash`: a volume backed up at A is restored at B. The re-archived `content_root`
+   at B equals the manifest's `content_root` at A.
+3. `restore_hash_mismatch_is_failure`: a manifest whose root does not match the stored bytes makes B report a
+   failure, and the volume is not marked ready.
+4. `unsupported_entries_fail_closed`: a hard link, device node, FIFO, socket, or extended attribute makes the
+   snapshot fail with a named error.
+
+**Availability (issue criterion 2).**
+
+5. `source_loss_bounded_by_interval`: snapshot N is taken, writes W are made, then provider A is destroyed.
+   Restoring N at B contains every write made before N and none made after.
+
+**Integrity and authenticity.**
+
+6. `manifest_tamper_refused`: a flipped byte in the manifest is refused at step 3.
+7. `composite_requires_both_components`: an Ed25519-only signature, and an ML-DSA-only signature, are each
+   refused.
+8. `commitment_mismatch_refused`: a finalized commitment that does not match the salted hash refuses the restore.
+9. `chunk_digest_mismatch_explicit_error`: a storage node serving altered ciphertext returns an explicit error,
+   never a substituted chunk.
+10. `no_plaintext_on_disk`: during create and restore, a byte scan of the Agent's state directory, `sled`,
+    logs and temp files finds no volume plaintext.
+11. `chunk_swap_refused`: a chunk moved to another index, or from another snapshot, fails AEAD (AAD check).
+
+**Confidentiality and cryptography.**
+
+12. `no_convergent_encryption`: two tenants with identical content, and two snapshots of one tenant, produce
+    unrelated ciphertext digests.
+13. `hybrid_wrap_rejects_tampered_share`: altering the X25519 or the ML-KEM-768 share makes unwrap fail
+    (ADR-050 test 3 pattern).
+14. `no_x25519_only_stored_encryption`: a test enumerates stored-encryption constructors, and rejects
+    `eventlog.EncryptPayload` for this path.
+15. `no_nist_curve`: no P-256, P-384 or P-521 use in the snapshot path (ADR-048).
+16. `erasure_by_key_destruction`: after the TSR wrapper is destroyed, restore fails with an explicit error.
+
+**Protocol and replay.**
+
+17. `replayed_order_rejected`: an order replayed after its sequence was used is refused.
+18. `latest_not_silent`: a Portal serving an older pointer as "latest" is refused by the sequence check.
+19. `complete_only_after_finality`: a snapshot not yet finalized reports `PENDING_FINALITY`, never `COMPLETE`.
+
+**Control Plane down (ADR-043 K9 and §8).**
+
+20. `control_plane_down`: with the Control Plane process stopped, create, restore (same and cross provider),
+    list, and delete all work through the mailbox and the chain.
+
+**Operational.**
+
+21. `bounded_pending_orders`: a tenant over its pending-order bound is refused (ADR-046 §4).
+22. `host_local_volumes_unchanged`: the ADR-034 tests pass unmodified, and the snapshot path writes no
+    `cinder_volumes` row.
+23. `container_baseline_intact`: `cap_drop: ALL` and `no-new-privileges` remain set for the restored workload.
+    Extraction runs inside the Agent with no added capability.
+24. `no_database_added`: no new database engine or catalogue service is introduced (ADR-024, ADR-039 rules).
+25. `tenant_key_is_composite`: the TSI used for manifest signatures is the composite key of ADR-050 §1.
+
+## Out of scope
+
+- Any implementation, code, proto file, migration, pallet, or compose change. This ADR is documentation only.
+- **Any new storage layer or database** (a snapshot catalogue, a backup index, a Portal database). Each needs
+  its own accepted ADR under ADR-012 §6 before it is built. This ADR adds none.
+- The object storage mechanics (ADR-055), the key hierarchy (ADR-051), and the signature migration (ADR-050).
+  This ADR consumes them and does not restate them.
+- Replicated volume snapshots (ADR-055 §6, gates G4 and G5).
+- VM snapshots. ADR-034 §5 keeps VM boot disks as a separate mechanism, and the VM backend is ADR-033.
+- Incremental snapshots and block deduplication (open question 5).
+- Application-consistent snapshots, live migration (#62), and cross-project sharing of snapshots.
+- Validator-enforced retention, pricing, the payment asset, and the fee model (ADR-046, ADR-055 G7).
+- Changes to `cinder_volumes` or to the Control Plane's Cinder API (ADR-034, ADR-031).
+- Erasure of ciphertext already held by storage nodes (ADR-037 §7, ADR-055 §5.5 residual).
+
+## Consequences
+
+- The volume snapshot path depends on ADR-055 for storage, on ADR-051 for keys, on ADR-050 for composite
+  signatures, and on ADR-045 and ADR-044 for delivery and chain reads. **Nothing in this ADR can be implemented
+  before those are accepted.** ADR-055 is the most consequential dependency. It is still Proposed.
+- A new **tenant-side** backup client becomes the owner of schedules, retention and manifests. It holds keys,
+  which fits the non-custodial model (ADR-043 §8).
+- The host-local format, `ARCHIVE_V1`, is a deliberate limit. It keeps the hash meaningful across providers and
+  rejects inputs it cannot reproduce, which is the explicit-error rule applied to data.
+- Restores create new volumes. There is no in-place rollback of a live volume in v1. That keeps every restore
+  verifiable and every old snapshot intact.
+- Snapshot payloads add ciphertext cost at `r = 3`, multiplying storage cost by the replication factor
+  (ADR-012 §7). Classes stay off chain by default; the on-chain commitment is the only new chain write.
+- Snapshots of a host-local volume cannot make it CP-independent. That is stated in §8, not hidden.
+
+## Open questions for the accepting reviewer
+
+Each product or economic choice has a recommendation.
+
+1. **Retention periods.** Recommendation: tenant-defined, with no protocol minimum or maximum. The client
+   offers defaults only (for example 7 daily, 4 weekly and 12 monthly), and the defaults are a product decision
+   for the owner. Retention is enforced by key destruction, not by any validator.
+2. **Pricing.** Recommendation: per GB-month of stored ciphertext after the replication factor, plus a small
+   per-snapshot deposit under ADR-046 §3. No number is chosen here (ADR-055 G7).
+3. **Cross-provider placement.** Recommendation: the tenant chooses a constraint (a provider other than the
+   source, a minimum availability zone) and `pallet-scheduling` enforces it. No Control Plane chooses the
+   destination.
+4. **Snapshot interval and RPO.** Recommendation: the tenant sets the interval. The protocol states the RPO as
+   the interval, with no default number, and the owner may set a minimum interval to bound cost.
+5. **Incremental snapshots.** Recommendation: defer. A block-level incremental scheme needs deterministic
+   encryption across snapshots, which leaks block equality to storage nodes. It needs its own ADR under
+   ADR-012 §6 and a residual statement. v1 is full snapshots only.
+6. **Consistency default.** Recommendation: `CRASH_CONSISTENT` by default, with `QUIESCED` opt-in. The tenant
+   sees which one a snapshot used.
+7. **Detached volumes.** Recommendation: refuse a snapshot of a volume whose provider has no active lease
+   in v1. Its bytes are at a provider that can no longer act on the order.
+8. **Scheduled orders while the tenant is offline.** Recommendation: none in v1. Schedules run in the tenant's
+   client. A Portal scheduler, if ever offered, uses pre-signed orders with a bounded window and an explicit
+   opt-in, and is labelled custodial in its API (ADR-045 §1 pattern).
+9. **Visibility of restored volumes in the Cinder API.** Recommendation: no registration in `cinder_volumes`
+   in v1. A Portal may project the restored volume from the chain and the Agent. Registering it through the
+   Control Plane would add a writer.
+10. **Verification of a provider's snapshot truth.** Recommendation: periodic restore tests to a third provider,
+    compared with the workload's own checksums, performed by the tenant. This is a process control, not a
+    cryptographic guarantee.
+11. **Size padding.** Recommendation: pad the stream to the next power of two in chunks, to hide the exact size
+    from storage nodes. The cost is storage overhead, which the owner should accept or refuse.
+12. **Hash for the content root.** Recommendation: SHA-256, to match ADR-045 and ADR-055. BLAKE3 would be faster
+    but adds a new primitive to the stored-data path.
+13. **Replicated-volume snapshots.** Recommendation: a separate follow-up once ADR-055 G4 and G5 are accepted,
+    with `serialization = BLOCK_V1`. Cross-serialization restore (archive to block or back) is refused in v1.
+
+## Verification
+
+Read in full for this document: `AGENTS.md`; `docs/adr/012-decentralization-roadmap-and-trust-boundaries.md`
+(§3 classification, §4 guarantees, §6 gates, §7 rollback); `docs/adr/043-control-plane-optional-end-state.md`
+(§1 Portal vocabulary, §2 kill test K1–K9, §3 role table, §8 bounds); `docs/adr/045-tenant-identity-and-spec-delivery.md`
+(§§1–4, §6); `docs/adr/050-post-quantum-hybrid-signatures.md` (§§1–3, §7); `docs/adr/051-tenant-secrets-and-key-management.md`
+(§§1–5, §7); `docs/adr/048-no-nist-p256.md` (status and scope); `docs/adr/034-cinder-block-storage.md` (§§1, 3, 5,
+6, 8); `docs/adr/055-object-and-block-storage.md` from `origin/claude/adr-055-object-and-block-storage` (§§2–6, §8,
+§5.3 tenant-signed pointer, §5.4 gateway trust, §6.1 block size); read in part: ADR-046 and ADR-044 headings only.
+
+Checked against source on `origin/main` at `d194556`:
+
+- `provider-agent/crates/agent-executor/src/lib.rs:187` (volume name), `:665` (`ensure_volume`), `:707`
+  (`remove_volume_securely`), `:749` (`overwrite_directory_contents`).
+- `control-plane/internal/openstackapi/cinder/postgres.go:155` (`AttachVolume`).
+- `control-plane/migrations/000021_cinder_volumes.sql` lines 1–8, 67–72 (`encrypted boolean NOT NULL DEFAULT false`).
+- `control-plane/migrations/000024_event_log.sql` exists as the highest migration.
+- `control-plane/internal/openstackapi/cinder/cinder.go:14` (snapshots out of scope), `:418` (`DeleteVolume` dispatch).
+- `control-plane/internal/agentmanager/client.go:145` (`DeleteVolume`).
+- `protocol/proto/openinfra/agent/v1/agent.proto:44` (`rpc DeleteVolume`), `:82` (`DeployRequest`), `:135`
+  (`volumes`), `:202` (`VolumeAttachment`), `:363` (`DeleteVolumeRequest`). No snapshot rpc.
+- `control-plane/internal/workloadapi/postgres.go:178` (ADR-039 `SNAPSHOT` event, not a volume snapshot).
+- `provider-agent/crates/agent-core/src/local_state.rs:315–323` (`sled` database).
+- `control-plane/internal/hybridkem/` and `control-plane/internal/eventlog/encryption.go:62`.
+
+**Not verified.** (a) Whether the ADR-055 branch has an open pull request; the GitHub GraphQL call was refused
+from this session, and the REST route was not tried for this check. (b) Whether `docker pause` is reachable
+through the existing `docker-socket-proxy` allow-list (ADR-034 security notes), needed for `QUIESCED`.
+(c) The exact deterministic archive behaviour of the Rust and Go tar libraries on the target providers. (d) The
+first Go release with `crypto/mldsa` (ADR-050 §Context, unconfirmed there). (e) The exact ADR-055 open questions
+3–10, which were read only in part. No code was built or run. This ADR changes documentation only.
