@@ -5,7 +5,6 @@ pub use pallet::*;
 use frame_support::weights::Weight;
 
 pub trait WeightInfo {
-    fn calculate_reward() -> Weight;
     fn claim_reward() -> Weight;
     /// ADR-047 §4 (issue #231 slice 3): the permissionless
     /// `settle_provider_reward` call. The `()` impl below carries a
@@ -74,13 +73,6 @@ pub const CLAIM_REWARD_SUCCESS_WRITES: u64 = 2;
 pub const BASE_REF_TIME: u64 = 10_000;
 
 impl WeightInfo for () {
-    /// Root-gated (`RewardOrigin`), so not a spam surface -- and §7 step 4
-    /// removes it one release after this slice lands. Left at the pre-
-    /// existing zero stub on purpose: deriving a bound for a call that is
-    /// scheduled for removal is churn (named in the PR body).
-    fn calculate_reward() -> Weight {
-        Weight::zero()
-    }
     fn claim_reward() -> Weight {
         frame_support::weights::constants::RocksDbWeight::get()
             .reads_writes(CLAIM_REWARD_SUCCESS_READS, CLAIM_REWARD_SUCCESS_WRITES)
@@ -220,11 +212,7 @@ pub mod pallet {
         EscrowInspector, EscrowStateView, LeaseInspector, ReputationInspector, SchedulingInspector,
         WeightInfo,
     };
-    use frame_support::{
-        ensure,
-        pallet_prelude::*,
-        traits::{EnsureOrigin, Get},
-    };
+    use frame_support::{ensure, pallet_prelude::*, traits::Get};
     use frame_system::pallet_prelude::*;
     use sp_runtime::traits::{SaturatedConversion, Saturating};
 
@@ -233,7 +221,6 @@ pub mod pallet {
 
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
-        type RewardOrigin: EnsureOrigin<Self::RuntimeOrigin>;
         #[pallet::constant]
         type MaxResourceUnits: Get<u64>;
         #[pallet::constant]
@@ -272,23 +259,17 @@ pub mod pallet {
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
-        RewardCalculated {
-            lease_id: LeaseId,
-            provider: T::AccountId,
-            points: RewardPoints,
-        },
         RewardClaimed {
             provider: T::AccountId,
             points: RewardPoints,
         },
         /// ADR-047 §4 (issue #231 slice 3): one lease's provider Reward
         /// Points settled by the permissionless `settle_provider_reward`
-        /// call -- every input read from finalized state. A dedicated
-        /// event (not a reuse of [`Event::RewardCalculated`]) so an
-        /// indexer can tell the two crediting paths apart while the
-        /// root-gated `calculate_reward` coexists for one release (§7
-        /// step 4). The points go to the LEASE'S provider, never to the
-        /// caller (Amendment 2 §1).
+        /// call -- every input read from finalized state. This is the
+        /// only crediting path: the root-gated `calculate_reward` and its
+        /// `RewardCalculated` event were removed (ADR-047 §7 step 4,
+        /// issue #231 slice 6). The points go to the LEASE'S provider,
+        /// never to the caller (Amendment 2 §1).
         RewardSettled {
             lease_id: LeaseId,
             provider: T::AccountId,
@@ -384,66 +365,6 @@ pub mod pallet {
 
     #[pallet::call]
     impl<T: Config> Pallet<T> {
-        #[pallet::call_index(0)]
-        #[pallet::weight(T::WeightInfo::calculate_reward())]
-        pub fn calculate_reward(
-            origin: OriginFor<T>,
-            lease_id: LeaseId,
-            provider: T::AccountId,
-            resource_units: u64,
-            duration: u64,
-            reputation: u32,
-            availability_percent: u32,
-        ) -> DispatchResult {
-            T::RewardOrigin::ensure_origin(origin)?;
-            ensure!(
-                !ProcessedLeases::<T>::contains_key(lease_id),
-                Error::<T>::LeaseAlreadyRewarded
-            );
-            ensure!(
-                resource_units > 0 && resource_units <= T::MaxResourceUnits::get(),
-                Error::<T>::InvalidResourceUnits
-            );
-            ensure!(
-                duration > 0 && duration <= T::MaxDuration::get(),
-                Error::<T>::InvalidDuration
-            );
-            ensure!(
-                reputation <= T::MaxReputation::get(),
-                Error::<T>::ReputationOutOfBounds
-            );
-            ensure!(
-                availability_percent <= 100,
-                Error::<T>::AvailabilityOutOfBounds
-            );
-
-            let base = resource_units
-                .checked_mul(duration)
-                .ok_or(Error::<T>::ArithmeticOverflow)?;
-            let reputation_multiplier = 1_000_u64
-                .checked_add(reputation.into())
-                .ok_or(Error::<T>::ArithmeticOverflow)?;
-            let scaled = base
-                .checked_mul(reputation_multiplier)
-                .and_then(|value| value.checked_mul(availability_percent.into()))
-                .ok_or(Error::<T>::ArithmeticOverflow)?;
-            let points = scaled / 100_000;
-            ensure!(points > 0, Error::<T>::ZeroReward);
-
-            let balance = RewardBalances::<T>::get(&provider);
-            let new_balance = balance
-                .checked_add(points)
-                .ok_or(Error::<T>::ArithmeticOverflow)?;
-            RewardBalances::<T>::insert(&provider, new_balance);
-            ProcessedLeases::<T>::insert(lease_id, points);
-            Self::deposit_event(Event::RewardCalculated {
-                lease_id,
-                provider,
-                points,
-            });
-            Ok(())
-        }
-
         /// Claim the caller's accrued Reward Points. Providers and Network
         /// Validators share this path -- both accrue into
         /// [`RewardBalances`] keyed by their own account.
@@ -482,7 +403,7 @@ pub mod pallet {
         /// Eligibility, in order (§4's row + Amendment 1's conditions +
         /// Amendment 2's scope):
         /// 1. once per lease (`ProcessedLeases`, the same guard
-        ///    `calculate_reward` uses -- §4's "once per lease");
+        ///    the guard `calculate_reward` used -- §4's "once per lease");
         /// 2. the lease exists and is terminal;
         /// 3. a deploy confirmation exists (`DeployConfirmations`,
         ///    ADR-044) and a terminal block was recorded
@@ -517,8 +438,8 @@ pub mod pallet {
         /// that delay beyond the charged periods -- never a period that
         /// was not charged.
         ///
-        /// The arithmetic is `calculate_reward`'s, kept exactly (§4:
-        /// "The existing arithmetic in `calculate_reward` ... is kept.
+        /// The arithmetic is the one `calculate_reward` used, kept exactly
+        /// (§4: "The existing arithmetic in `calculate_reward` ... is kept.
         /// Only where its inputs come from changes."): checked
         /// multiplication, integer division, the `ZeroReward` guard.
         #[pallet::call_index(2)]
@@ -596,8 +517,8 @@ pub mod pallet {
             // implementation -- the plain sum of the three committed
             // dimensions in their native units (cpu millicores, ram MB,
             // storage GB). No new tunable constant: the existing
-            // MaxResourceUnits bound is the range guard, exactly as
-            // `calculate_reward`'s argument bound already is.
+            // MaxResourceUnits bound is the range guard, exactly as the
+            // removed `calculate_reward`'s argument bound was.
             let resource_units = u64::from(scheduled.0)
                 .checked_add(scheduled.1)
                 .and_then(|value| value.checked_add(scheduled.2))
@@ -628,7 +549,7 @@ pub mod pallet {
                 Error::<T>::AvailabilityOutOfBounds
             );
 
-            // calculate_reward's arithmetic, kept exactly (§4).
+            // The pre-slice-6 `calculate_reward` arithmetic, kept exactly (§4).
             let base = resource_units
                 .checked_mul(duration)
                 .ok_or(Error::<T>::ArithmeticOverflow)?;
