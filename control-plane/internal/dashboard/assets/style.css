@@ -30,4 +30,4 @@ button:disabled{opacity:.45;cursor:not-allowed}
    and a tinted background rather than colour alone, so it survives
    WCAG 1.4.1 (Use of Colour) and a monochrome or colour-blind reading. */
 tr.row-alert td{background:#352b15}tr.row-alert td:first-child{box-shadow:inset 3px 0 0 var(--amber)}
-.legacy-key{border:2px solid var(--amber);border-left-width:8px;padding:16px 18px;margin:0 0 18px;font-size:1.05rem}.legacy-key h3{margin:0 0 .6rem;font-size:1.25rem;color:var(--amber)}.legacy-key button{font-size:1.05rem;padding:14px 20px;background:var(--amber)}
+.legacy-key{border:2px solid var(--amber);border-left-width:8px;padding:16px 18px;margin:0 0 18px;font-size:1.05rem}.legacy-key h3{margin:0 0 .6rem;font-size:1.25rem;color:var(--amber)}.legacy-key button{margin-right:10px;font-size:1.05rem;padding:14px 20px;background:var(--amber)}

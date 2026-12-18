@@ -44,8 +44,9 @@ func TestDashboardAssetsLoadInABrowser(t *testing.T) {
 
 // TestDashboardKeepsNoSigningKeyInBrowserStorage is ADR-063's test 1 for
 // the existing dashboard (ADR-014 Amendment 1): auth.js must remove the
-// legacy `openinfra_wallet_key` JWK from localStorage, write nothing key-
-// shaped to any storage during a login, and never touch crypto.subtle.
+// legacy `openinfra_wallet_key` JWK from localStorage once the person has
+// saved or discarded it (and an unreadable entry at once), write nothing
+// key-shaped to any storage during a login, and never touch crypto.subtle.
 // Like the load test above it runs under node and is not skipped without it.
 func TestDashboardKeepsNoSigningKeyInBrowserStorage(t *testing.T) {
 	node, err := exec.LookPath("node")

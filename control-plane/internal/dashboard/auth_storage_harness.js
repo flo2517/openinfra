@@ -2,12 +2,14 @@
 // browser storage. This runs auth.js against a recording fake DOM and fake
 // Web Storage and asserts, from what auth.js actually does:
 //
-//   1. a legacy `openinfra_wallet_key` JWK in localStorage is REMOVED on load
-//      (the migration), and nothing is ever written back to localStorage;
+//   1. a legacy `openinfra_wallet_key` JWK in localStorage is kept until the
+//      person saves it as a seed file or discards it, and is then REMOVED;
+//      an unreadable entry is removed at once; nothing is ever written to
+//      localStorage;
 //   2. a full challenge + login flow writes only the session key, its expiry
 //      and the PUBLIC account to sessionStorage -- nothing key-shaped;
 //   3. the page generates no key (crypto.subtle is never called);
-//   4. the legacy seed is offered for a one-time download, once.
+//   4. the legacy seed is offered for a one-time download.
 const vm = require('vm');
 const fs = require('fs');
 const path = require('path');
@@ -64,10 +66,10 @@ async function settle() {
   for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
 }
 
-async function run({ legacy }) {
+async function run({ legacy, malformed = false, action = 'download' }) {
   const seed = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 1));
   const pub = Buffer.from(Array.from({ length: 32 }, (_, i) => 0xa0 + i));
-  const localStorage = makeStorage(legacy ? {
+  const localStorage = makeStorage(malformed ? { openinfra_wallet_key: '{not json' } : legacy ? {
     openinfra_wallet_key: JSON.stringify({ kty: 'OKP', crv: 'Ed25519', d: b64url(seed), x: b64url(pub), key_ops: ['sign'] }),
   } : {});
   const sessionStorage = makeStorage();
@@ -85,10 +87,7 @@ async function run({ legacy }) {
     return { ok: true, status: 200, json: async () => ({ session_key: 'sess-key', expires_at: '2099-01-01T00:00:00Z' }) };
   };
 
-  const unloadListeners = new Set();
   const window = {
-    addEventListener: (type, fn) => { if (type === 'beforeunload') unloadListeners.add(fn); },
-    removeEventListener: (type, fn) => { if (type === 'beforeunload') unloadListeners.delete(fn); },
     openinfraApiUrl: p => 'http://api.test' + p,
     crypto: { subtle },
   };
@@ -105,21 +104,29 @@ async function run({ legacy }) {
   await settle();
 
   // --- migration ---------------------------------------------------------
-  assert.strictEqual(localStorage.getItem('openinfra_wallet_key'), null, 'the legacy key must be removed from localStorage');
   assert.deepStrictEqual(localStorage.writes, [], 'nothing may ever be written to localStorage');
-  assert.strictEqual(document.get('auth-legacy').hidden, !legacy, 'the migration notice shows exactly when a legacy key existed');
-  if (legacy) {
+  assert.strictEqual(document.get('auth-legacy').hidden, !(legacy || malformed), 'the migration notice shows exactly when a legacy entry existed');
+  if (malformed) {
+    assert.strictEqual(localStorage.getItem('openinfra_wallet_key'), null, 'an unreadable entry is removed at once');
+  } else if (legacy) {
+    assert.notStrictEqual(localStorage.getItem('openinfra_wallet_key'), null, 'the legacy key is kept until the person chooses');
     assert.strictEqual(document.get('auth-legacy-account').textContent, pub.toString('hex'));
-    assert.strictEqual(unloadListeners.size, 1, 'leaving the page is guarded while the seed is unsaved');
-    assert.ok(/perdue/.test(document.get('auth-legacy-detail').textContent) || document.get('auth-legacy-detail').textContent === '', 'the loss warning is in the page');
-    document.get('auth-legacy-download').click();
-    await settle();
-    assert.strictEqual(blobs.length, 1, 'the legacy seed is offered for download once');
-    assert.strictEqual(unloadListeners.size, 0, 'the leave guard is lifted once the seed is saved');
-    assert.deepStrictEqual(Buffer.from(blobs[0][0]), seed, 'the downloaded file is the 32-byte seed');
-    document.get('auth-legacy-download').click();
-    await settle();
-    assert.strictEqual(blobs.length, 1, 'a second click must not re-export the key');
+    assert.ok(/perdue d\u00e9finitivement/.test(fs.readFileSync(path.join(assetsDir, 'index.html'), 'utf8')), 'the page tells the person discarding loses the key');
+    assert.strictEqual(blobs.length, 0, 'nothing is exported before the person asks');
+    if (action === 'download') {
+      document.get('auth-legacy-download').click();
+      await settle();
+      assert.strictEqual(blobs.length, 1, 'the legacy seed is offered for download');
+      assert.deepStrictEqual(Buffer.from(blobs[0][0]), seed, 'the downloaded file is the 32-byte seed');
+      document.get('auth-legacy-download').click();
+      await settle();
+      assert.strictEqual(blobs.length, 1, 'a second click must not re-export the key');
+    } else {
+      document.get('auth-legacy-discard').click();
+      await settle();
+      assert.strictEqual(blobs.length, 0, 'discarding exports nothing');
+    }
+    assert.strictEqual(localStorage.getItem('openinfra_wallet_key'), null, 'the key is removed once the person has chosen');
   }
 
   // --- login flow --------------------------------------------------------
@@ -158,9 +165,11 @@ async function run({ legacy }) {
 }
 
 (async () => {
-  await run({ legacy: true });
+  await run({ legacy: true, action: 'download' });
+  await run({ legacy: true, action: 'discard' });
   await run({ legacy: false });
-  console.log('ok: no signing key in browser storage; legacy key migrated out');
+  await run({ legacy: false, malformed: true });
+  console.log('ok: no signing key written to browser storage; legacy key removed on save or discard');
 })().catch(error => {
   console.error(error && error.stack ? error.stack : error);
   process.exit(1);

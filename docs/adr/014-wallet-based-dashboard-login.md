@@ -243,18 +243,22 @@ credential). None of them can sign. A long-lived hybrid key (Ed25519 plus
 ML-DSA, ADR-050) is not held in the browser at all until WebCrypto supports
 ML-DSA (ADR-063 §8); a non-extractable in-page key stays an opt-in for later.
 
-**Migration of existing users.** On first load, `auth.js` removes
-`openinfra_wallet_key` from `localStorage` before doing anything else, and
-never writes it back. Removal alone would orphan the account, so the old
-key's 32-byte seed is kept in memory for that page view only and offered once
-as a file download, the same seed format `tenantctl --wallet` reads. A reload
-before saving loses it, and the page says so. Re-authentication after that is
-the normal flow above; a person who did not save the seed gets a new
-auto-provisioned account on their next login (§5), and the old one keeps its
-workloads but can no longer be logged into from the dashboard.
+**Migration of existing users.** The old key is the person's identity, so it
+is not destroyed behind their back. On first load `auth.js` stops using
+`openinfra_wallet_key`, never writes it again, and shows a prominent notice
+with two choices: save the key as a 32-byte seed file (the format
+`tenantctl --wallet` reads), after which it is removed from the browser, or
+discard it without a backup, after which it is lost and the next login
+creates a new auto-provisioned account (§5; the old account keeps its
+workloads but cannot be logged into from the dashboard). The key stays
+readable by scripts in the page origin until the person chooses, and the
+notice says so. An entry that cannot be parsed as a key is removed at once,
+since there is nothing in it to save. The decision was first to delete on
+load, and was reversed on review: deleting an identity without the person's
+say-so is the worse failure.
 
 **Tests.** `TestDashboardKeepsNoSigningKeyInBrowserStorage` runs `auth.js`
-against a fake DOM and storage and fails if a legacy key survives, if
+against a fake DOM and storage and fails if a legacy key survives saving or discarding, if
 anything is written to `localStorage`, if key material reaches
 `sessionStorage`, or if `crypto.subtle` is touched.
 `TestDashboardAssetsDoNotPersistKeys` is the static backstop. This is

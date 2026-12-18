@@ -14,11 +14,14 @@
 // the PUBLIC account it belongs to. Neither can sign anything.
 //
 // Migration: earlier versions generated an extractable Ed25519 key and
-// wrote it to localStorage as a JWK. initialise() removes that entry on
-// first load. The person's identity is not silently destroyed: the old key
-// is held in memory for this page view only, with a one-time download as a
-// 32-byte seed file that `tenantctl --wallet` reads, so the same account
-// can keep logging in from outside the browser.
+// wrote it to localStorage as a JWK. That entry is the person's identity, so
+// initialise() does not destroy it silently: it stays until the person
+// either saves it as a 32-byte seed file (the format `tenantctl --wallet`
+// reads) or explicitly discards it, and is removed the moment they do either.
+// Until then it is still readable by scripts in this origin, which the notice
+// says. The page never writes a key to storage, only deletes this one. An
+// entry that cannot be read as a key is removed immediately: there is
+// nothing in it to save.
 //
 // Everything below is wrapped in an IIFE because classic <script>s share
 // one global lexical environment: a top-level `const` here collides with
@@ -56,28 +59,35 @@ function fromBase64Url(value) {
   return out;
 }
 
-// takeLegacyKey removes the pre-Amendment-1 private key from localStorage
-// and returns its 32-byte seed and public account, or null if there was
-// none. The removal happens BEFORE anything is parsed, so a malformed
-// entry is cleared too. Returns the seed only so the person can save it
-// once; the caller must not store it anywhere.
-function takeLegacyKey() {
+// readLegacyKey returns the pre-Amendment-1 key still sitting in localStorage
+// as { seed, accountHex }, or null if there is none (or it is unreadable, in
+// which case the entry is removed here: nothing in it is worth keeping).
+// It never writes. The seed is returned only for the one-time save.
+function readLegacyKey() {
   let stored;
   try {
     stored = localStorage.getItem(LEGACY_KEY_STORAGE);
-    localStorage.removeItem(LEGACY_KEY_STORAGE);
   } catch (error) {
-    return null; // storage blocked: nothing was written by us either
+    return null; // storage blocked
   }
   if (!stored) return null;
   try {
     const jwk = JSON.parse(stored);
     const seed = fromBase64Url(jwk.d);
     const publicKey = fromBase64Url(jwk.x);
-    if (seed.length !== 32 || publicKey.length !== 32) return { seed: null, accountHex: null };
-    return { seed, accountHex: toHex(publicKey) };
+    if (seed.length === 32 && publicKey.length === 32) return { seed, accountHex: toHex(publicKey) };
   } catch (error) {
-    return { seed: null, accountHex: null };
+    // fall through: unreadable
+  }
+  removeLegacyKey();
+  return { seed: null, accountHex: null };
+}
+
+function removeLegacyKey() {
+  try {
+    localStorage.removeItem(LEGACY_KEY_STORAGE);
+  } catch (error) {
+    // nothing more we can do
   }
 }
 
@@ -251,49 +261,51 @@ async function issueAPIKey() {
   showAuthMessage('Nouvelle clé API (affichée une seule fois -- copiez-la maintenant) : ' + issued.api_key);
 }
 
-// offerLegacySeed shows the one-time migration notice for a person whose
-// browser still held the old key. The seed lives only in this closure; the
-// download button writes it to a file the person keeps (it is the same
-// 32-byte seed file `tenantctl --wallet` reads) and then forgets it.
+// offerLegacySeed shows the migration notice for a person whose browser
+// still holds the old key. Nothing is deleted until they choose: saving the
+// seed to a file removes the key from the browser, and so does discarding.
 function offerLegacySeed(legacy) {
   $('auth-legacy').hidden = false;
   if (!legacy.seed) {
     $('auth-legacy-detail').textContent =
       'Une ancienne cl\u00e9 illisible a \u00e9t\u00e9 supprim\u00e9e de ce navigateur et ne peut pas \u00eatre r\u00e9cup\u00e9r\u00e9e. Reconnectez-vous avec une cl\u00e9 g\u00e9r\u00e9e hors du navigateur.';
     $('auth-legacy-download').hidden = true;
+    $('auth-legacy-discard').hidden = true;
     return;
   }
-  let seed = legacy.seed;
   $('auth-legacy-account').textContent = legacy.accountHex;
-  // While the seed is only in memory, leaving the page loses it for good:
-  // ask the browser to confirm before a reload or close. Cleared as soon as
-  // the seed has been saved and forgotten.
-  const warnBeforeLeaving = event => {
-    event.preventDefault();
-    event.returnValue = '';
-  };
-  window.addEventListener('beforeunload', warnBeforeLeaving);
   if (typeof $('auth-legacy').scrollIntoView === 'function') $('auth-legacy').scrollIntoView({ block: 'start' });
+
   $('auth-legacy-download').addEventListener('click', () => {
-    if (!seed) return;
-    const url = URL.createObjectURL(new Blob([seed], { type: 'application/octet-stream' }));
+    // Re-read at click time so the seed is not held in a closure while the
+    // notice sits on screen.
+    const current = readLegacyKey();
+    if (!current || !current.seed) return;
+    const url = URL.createObjectURL(new Blob([current.seed], { type: 'application/octet-stream' }));
     const link = document.createElement('a');
     link.href = url;
-    link.download = 'openinfra-account-' + legacy.accountHex.slice(0, 8) + '.seed';
+    link.download = 'openinfra-account-' + current.accountHex.slice(0, 8) + '.seed';
     document.body.append(link);
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
-    seed = null;
-    window.removeEventListener('beforeunload', warnBeforeLeaving);
-    $('auth-legacy-download').hidden = true;
-    $('auth-legacy-detail').textContent =
-      'Cl\u00e9 enregistr\u00e9e dans votre fichier et oubli\u00e9e par cette page. Gardez ce fichier hors du navigateur.';
+    removeLegacyKey();
+    finishLegacyNotice('Cl\u00e9 enregistr\u00e9e dans votre fichier et supprim\u00e9e de ce navigateur. Gardez ce fichier hors du navigateur.');
+  });
+  $('auth-legacy-discard').addEventListener('click', () => {
+    removeLegacyKey();
+    finishLegacyNotice('Ancienne cl\u00e9 supprim\u00e9e de ce navigateur sans sauvegarde.');
   });
 }
 
+function finishLegacyNotice(message) {
+  $('auth-legacy-download').hidden = true;
+  $('auth-legacy-discard').hidden = true;
+  $('auth-legacy-detail').textContent = message;
+}
+
 function init() {
-  const legacy = takeLegacyKey();
+  const legacy = readLegacyKey();
   if (legacy) offerLegacySeed(legacy);
 
   const existingSession = sessionStorage.getItem(SESSION_KEY_STORAGE);
