@@ -67,7 +67,9 @@ Line numbers below were read on `main` at `17412b0`.
 - **Tenant state and delivery already have ADRs.** ADR-045 gives a tenant an on-chain `AccountId` that
   becomes the lease's `consumer` (§1), commits a salted spec hash (§2), encrypts the spec to the
   provider's X25519 key with HPKE and a `lease_id`-bound `info` (§3), and delivers it through untrusted
-  mailboxes (§4). ADR-045 §7 defines the `off` / `verify` / `pull` modes that ADR-044 introduced. ADR-044
+  mailboxes (§4). ADR-045 §3 still says X25519-only, but the code already uses the hybrid X-Wing KEM
+  (`provider-agent/crates/agent-chain/src/hybridkem.rs`, `control-plane/internal/hybridkem/hybridkem.go`).
+  This ADR treats the envelope as hybrid and records the stale ADR-045 text as open question 10. ADR-045 §7 defines the `off` / `verify` / `pull` modes that ADR-044 introduced. ADR-044
   gives the Agent finalized chain reads, including the lease state the Agent already uses to stop
   containers (ADR-044 §6, as cited by ADR-045 §5).
 
@@ -282,7 +284,8 @@ check:
 14. **Chain boundary.** A test asserts that no log line, alarm value or per-container metric value is
     written to any extrinsic or chain storage item. Only a digest may appear, and only where §5 allows it.
 15. **Hybrid primitives only.** A test asserts that the observation encryption uses the hybrid KEM and
-    that the signature uses the composite form once ADR-050 stage 1 is live. It also asserts that no
+    that the signature uses the composite form once ADR-050 stage 1 is live. The KEM part depends on
+    ADR-050 stage 0 (hybrid KEM) being in place. It also asserts that no
     NIST curve is accepted (ADR-048).
 16. **Metric honesty.** While #146 is open, the tenant-facing metrics path reports "not available"
     rather than zero counters.
@@ -342,6 +345,9 @@ check:
    tenant only? Any hosted store needs its own ADR (§9).
 9. **Alarm actions.** Are notifications only tenant-side (as this ADR states), or should a sink be able to
    send an alarm to a webhook? A webhook would expose alarm values outside the encrypted path.
+10. **Stale ADR-045 §3.** ADR-045 §3 says the envelope KEM is X25519-only, but the code uses X-Wing.
+    Should ADR-045 get an amendment that matches the code, or should the code be reverted to X25519?
+    This ADR assumes the former and does not amend ADR-045.
 
 ## Verification
 
