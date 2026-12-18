@@ -6,8 +6,10 @@ name: Nightly kill-Control-Plane
 # does not fit the PR runners (see tests/e2e/AGENTS.md).
 
 on:
-  schedule:
-    - cron: "17 2 * * *"
+  # Schedule disabled until the first live run from main is checked (issue
+  # #338 review). Re-enable with: schedule: - cron: "17 2 * * *"
+  # schedule:
+  #   - cron: "17 2 * * *"
   workflow_dispatch:
 
 permissions:
