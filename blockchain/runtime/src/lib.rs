@@ -3373,8 +3373,9 @@ mod tests {
     /// Asserted, in order:
     /// 1. Rounds advance on their own. Blocks 0..=450 are driven through
     ///    `NetworkValidator`'s hook, and `current_round()` follows the
-    ///    block number. The round seed is written at each round's first
-    ///    block (100, 200, 300, 400), and at no other block.
+    ///    block number. The round seed is absent before a round's first
+    ///    block and present at every block from it on, checked before and
+    ///    after the hook at each block.
     /// 2. Rewards settle with no operator. Past the dispute window, a
     ///    third party with no role in the lease calls
     ///    `settle_provider_reward`. The points (10_545, the same
