@@ -767,17 +767,34 @@ pub async fn bond_auto_tick(
     timing: &SubmitTiming,
     local_state: &agent_core::local_state::LocalState,
 ) -> BondTick {
-    let satisfied_bond_observed = match local_state.bond_satisfied_observed() {
-        Ok(value) => value,
+    // The marker is keyed by the chain's genesis (issue #331): a marker from
+    // another chain never speaks for this one. An unknown genesis (the chain
+    // has not synced yet) fails open -- the bond cannot be signed then anyway.
+    let genesis = match verifier.signing_genesis_hash().await {
+        Ok(genesis) => Some(genesis),
         Err(error) => {
             warn!(
                 %error,
-                "could not read the durable bond-satisfied marker; treating it as ABSENT \
-                 (fail-open, loud -- a local-state problem must not silently become a \
-                 \"released\" verdict that blocks bonding)"
+                "could not read the genesis hash; the durable bond-satisfied marker is \
+                 treated as ABSENT and not recorded this tick (fail-open, loud)"
             );
-            false
+            None
         }
+    };
+    let satisfied_bond_observed = match genesis {
+        Some(genesis) => match local_state.bond_satisfied_observed(&genesis) {
+            Ok(value) => value,
+            Err(error) => {
+                warn!(
+                    %error,
+                    "could not read the durable bond-satisfied marker; treating it as ABSENT \
+                     (fail-open, loud -- a local-state problem must not silently become a \
+                     \"released\" verdict that blocks bonding)"
+                );
+                false
+            }
+        },
+        None => false,
     };
     let tick = bond_tick(
         verifier,
@@ -800,9 +817,9 @@ pub async fn bond_auto_tick(
         BondTick::AlreadyBonded { stake } => Some(*stake),
         _ => None,
     };
-    if let Some(stake) = observed_stake {
+    if let (Some(stake), Some(genesis)) = (observed_stake, genesis) {
         if stake >= MIN_PROVIDER_STAKE {
-            if let Err(error) = local_state.record_bond_satisfied_observed() {
+            if let Err(error) = local_state.record_bond_satisfied_observed(&genesis) {
                 warn!(
                     %error,
                     "the bond is on chain, but the durable bond-satisfied marker could \
@@ -1001,6 +1018,8 @@ pub fn resolve_bond_amount(configured: Option<u64>) -> Result<u64, BondConfigErr
 
 #[cfg(test)]
 mod tests {
+    /// The default mock chain's genesis (issue #331: the marker is keyed by it).
+    const TEST_GENESIS: [u8; 32] = [0xaa; 32];
     use super::*;
     use crate::codec;
     use agent_core::identity::Ed25519IdentityManager;
@@ -1034,6 +1053,8 @@ mod tests {
         /// (the mock's "inclusion"); when false, submissions are recorded but
         /// never land (the bounded-retry / shortfall shapes).
         bond_on_submit: bool,
+        /// The chain's genesis hash (issue #331): the marker is keyed by it.
+        genesis: [u8; 32],
     }
 
     impl BondMockChain {
@@ -1043,7 +1064,15 @@ mod tests {
                 nonce: std::sync::atomic::AtomicU64::new(0),
                 submissions: Mutex::new(Vec::new()),
                 bond_on_submit: true,
+                genesis: TEST_GENESIS,
             }
+        }
+
+        /// Points the mock at another chain (a different genesis) -- the
+        /// dev-clean-then-fresh-chain shape of issue #331.
+        fn with_genesis(&mut self, genesis: [u8; 32]) -> &mut Self {
+            self.genesis = genesis;
+            self
         }
 
         fn with_registered(&self, account: &[u8; 32]) -> &Self {
@@ -1166,11 +1195,11 @@ mod tests {
         }
 
         fn genesis_hash(&self) -> Option<[u8; 32]> {
-            Some([0xaa; 32])
+            Some(self.genesis)
         }
 
         async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
-            Ok([0xaa; 32])
+            Ok(self.genesis)
         }
 
         async fn account_nonce(&self, _account: &[u8; 32]) -> Result<u64, ChainError> {
@@ -2026,7 +2055,7 @@ mod tests {
         // The durable marker: a satisfied bond WAS observed (the loop's
         // bond_auto_tick records it the moment it sees stake >= min).
         local_state
-            .record_bond_satisfied_observed()
+            .record_bond_satisfied_observed(&TEST_GENESIS)
             .expect("record marker");
 
         // The automatic tick: named degraded state, ZERO submissions -- and
@@ -2091,14 +2120,16 @@ mod tests {
             let local_state =
                 agent_core::local_state::LocalState::open(state_dir.path()).expect("open state");
             local_state
-                .record_bond_satisfied_observed()
+                .record_bond_satisfied_observed(&TEST_GENESIS)
                 .expect("record marker");
             // The first daemon generation ends here (its LocalState drops).
         }
         // The RESTARTED daemon: a fresh LocalState over the same directory.
         let local_state = open_local_state_bounded(state_dir.path());
         assert!(
-            local_state.bond_satisfied_observed().expect("read marker"),
+            local_state
+                .bond_satisfied_observed(&TEST_GENESIS)
+                .expect("read marker"),
             "the marker survived the restart (sled, durable)"
         );
 
@@ -2133,7 +2164,9 @@ mod tests {
         let state_dir = tempfile::tempdir().expect("tempdir");
         let local_state =
             agent_core::local_state::LocalState::open(state_dir.path()).expect("open state");
-        assert!(!local_state.bond_satisfied_observed().expect("read"));
+        assert!(!local_state
+            .bond_satisfied_observed(&TEST_GENESIS)
+            .expect("read"));
 
         let tick = bond_auto_tick(
             &chain,
@@ -2151,7 +2184,9 @@ mod tests {
         );
         assert_eq!(chain.submission_count(), 1, "exactly one bond_stake");
         assert!(
-            local_state.bond_satisfied_observed().expect("read"),
+            local_state
+                .bond_satisfied_observed(&TEST_GENESIS)
+                .expect("read"),
             "the automatic tick recorded the durable marker when the bond landed"
         );
     }
@@ -2172,9 +2207,11 @@ mod tests {
         let local_state =
             agent_core::local_state::LocalState::open(state_dir.path()).expect("open state");
         local_state
-            .record_bond_satisfied_observed()
+            .record_bond_satisfied_observed(&TEST_GENESIS)
             .expect("record marker");
-        assert!(local_state.bond_satisfied_observed().expect("read"));
+        assert!(local_state
+            .bond_satisfied_observed(&TEST_GENESIS)
+            .expect("read"));
 
         let outcome = bond_once(
             &chain,
@@ -2229,7 +2266,55 @@ mod tests {
         assert_eq!(chain.submission_count(), 0, "no submission");
         // The tick also (re-)records the marker: observing a satisfied bond
         // is exactly the directive's "observed at least once".
-        assert!(local_state.bond_satisfied_observed().expect("read"));
+        assert!(local_state
+            .bond_satisfied_observed(&TEST_GENESIS)
+            .expect("read"));
+    }
+
+    /// Issue #331: a durable marker recorded on genesis A (the previous
+    /// chain, its state directory preserved by `make dev-clean`) must NOT
+    /// suppress auto-bond on a FRESH genesis B. Without the genesis scoping,
+    /// the B chain would stay unbonded.
+    #[tokio::test]
+    async fn a_marker_from_another_genesis_does_not_suppress_auto_bond() {
+        let (identity, account, _dir) = test_identity(0xcc);
+        let genesis_a = [0xa1u8; 32];
+        let genesis_b = [0xb2u8; 32];
+        let state_dir = tempfile::tempdir().expect("tempdir");
+        let local_state =
+            agent_core::local_state::LocalState::open(state_dir.path()).expect("open state");
+        // The previous chain (genesis A) observed a satisfied bond.
+        local_state
+            .record_bond_satisfied_observed(&genesis_a)
+            .expect("record marker on genesis A");
+
+        // The fresh chain (genesis B): registered, funded, no bond record.
+        let mut chain = BondMockChain::new();
+        chain.with_genesis(genesis_b);
+        chain.with_registered(&account);
+        chain.with_free_balance(&account, MIN_PROVIDER_STAKE + 100);
+
+        let tick = bond_auto_tick(
+            &chain,
+            &*identity,
+            &account,
+            MIN_PROVIDER_STAKE,
+            100,
+            &fast_timing(),
+            &local_state,
+        )
+        .await;
+        assert!(
+            matches!(tick, BondTick::Bonded { requested, stake } if requested == MIN_PROVIDER_STAKE && stake == MIN_PROVIDER_STAKE),
+            "a genesis-A marker must not block auto-bond on genesis B: {tick:?}"
+        );
+        assert_eq!(chain.submission_count(), 1, "exactly one bond_stake on B");
+        assert!(
+            local_state
+                .bond_satisfied_observed(&genesis_b)
+                .expect("read B"),
+            "the bond landed on B, so the marker is now recorded for B"
+        );
     }
 
     // --- the storage decoders' fail-closed shapes --------------------------
