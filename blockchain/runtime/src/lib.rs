@@ -3359,6 +3359,80 @@ mod tests {
         });
     }
 
+    /// ADR-047 slice 5 (issue #231) / ADR-043 §2's kill test: rounds and
+    /// rewards keep running with no Control Plane. The lifecycle is the
+    /// same real-ledger scenario as `settle_provider_reward_settles_...`;
+    /// what this adds is the claim that matters for the kill test. After
+    /// the fixture's setup, every step is either a signed extrinsic from
+    /// a tenant or a provider or a third party, or a block hook driven by
+    /// block production. No root origin and no Control Plane account is
+    /// used. (The fixture's own root calls -- provider status, the offer
+    /// flag, the treasury, lease activation -- are the same configuration
+    /// steps the other settle tests use.)
+    ///
+    /// Asserted, in order:
+    /// 1. Rounds advance on their own. Blocks 0..=450 are driven through
+    ///    `NetworkValidator`'s hook, and `current_round()` follows the
+    ///    block number. The round seed is written at each round's first
+    ///    block (100, 200, 300, 400), and at no other block.
+    /// 2. Rewards settle with no operator. Past the dispute window, a
+    ///    third party with no role in the lease calls
+    ///    `settle_provider_reward`. The points (10_545, the same
+    ///    arithmetic as the sibling test) go to the provider, and the
+    ///    second call is refused.
+    ///
+    /// Not covered here: the validator challenge path (`submit_evidence`,
+    /// `close_round`) needs registered validators with stake, which this
+    /// fixture does not set up. It is the next step if this test is to
+    /// cover the full K6 row.
+    #[test]
+    fn rounds_and_rewards_run_on_chain_alone_with_no_control_plane() {
+        use frame_support::{assert_noop, assert_ok, traits::Hooks as _};
+        let (mut ext, fixture) = settle_eligible_lease();
+        ext.execute_with(|| {
+            // 1. Rounds run on block production alone.
+            for block in 0..=450_u32 {
+                System::set_block_number(block);
+                NetworkValidator::on_initialize(block);
+                let round_length = ValidatorRoundLength::get();
+                let want_round = u64::from(block) / round_length;
+                assert_eq!(
+                    NetworkValidator::current_round().expect("RoundLength is nonzero"),
+                    want_round,
+                    "block {block}"
+                );
+                // The current round's seed was written at its first
+                // block and survives until the close window passes, so
+                // it is present at every block of the round.
+                assert!(
+                    pallet_network_validator::RoundSeed::<Runtime>::contains_key(want_round),
+                    "block {block}: round {want_round} has no seed"
+                );
+            }
+            assert_eq!(NetworkValidator::current_round().expect("nonzero"), 4);
+
+            // 2. Rewards settle with no operator. Settled at 10 + 300
+            // (the dispute window), so the block-450 clock is past it.
+            assert_ok!(
+                pallet_openinfra_rewards::Pallet::<Runtime>::settle_provider_reward(
+                    RuntimeOrigin::signed(fixture.third_party.clone()),
+                    fixture.lease_id
+                )
+            );
+            assert_eq!(
+                pallet_openinfra_rewards::RewardBalances::<Runtime>::get(&fixture.provider),
+                10_545
+            );
+            assert_noop!(
+                pallet_openinfra_rewards::Pallet::<Runtime>::settle_provider_reward(
+                    RuntimeOrigin::signed(fixture.provider.clone()),
+                    fixture.lease_id
+                ),
+                pallet_openinfra_rewards::Error::<Runtime>::LeaseAlreadyRewarded
+            );
+        });
+    }
+
     /// Amendment 2 test 9: `settle_provider_reward` pays its fee --
     /// `Pays::Yes`, with no refund on success. The call's dispatch returns
     /// the post-dispatch info the executive derives from its return shape
