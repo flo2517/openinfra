@@ -3393,20 +3393,28 @@ mod tests {
             // 1. Rounds run on block production alone.
             for block in 0..=450_u32 {
                 System::set_block_number(block);
-                NetworkValidator::on_initialize(block);
                 let round_length = ValidatorRoundLength::get();
                 let want_round = u64::from(block) / round_length;
+                let is_round_start = u64::from(block) % round_length == 0;
+                // Before the hook: a round's seed is absent at its first
+                // block (not yet written) and present at every later
+                // block of that round (written at the start).
+                assert_eq!(
+                    pallet_network_validator::RoundSeed::<Runtime>::contains_key(want_round),
+                    !is_round_start,
+                    "block {block}: before the hook, round {want_round} seed presence"
+                );
+                NetworkValidator::on_initialize(block);
                 assert_eq!(
                     NetworkValidator::current_round().expect("RoundLength is nonzero"),
                     want_round,
                     "block {block}"
                 );
-                // The current round's seed was written at its first
-                // block and survives until the close window passes, so
-                // it is present at every block of the round.
+                // After the hook: the seed is present at every block of
+                // the round, and the hook wrote it only at round starts.
                 assert!(
                     pallet_network_validator::RoundSeed::<Runtime>::contains_key(want_round),
-                    "block {block}: round {want_round} has no seed"
+                    "block {block}: round {want_round} has no seed after the hook"
                 );
             }
             assert_eq!(NetworkValidator::current_round().expect("nonzero"), 4);
