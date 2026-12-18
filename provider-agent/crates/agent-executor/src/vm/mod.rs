@@ -1228,6 +1228,7 @@ mod tests {
             security_context: None,
             workload_definition: Vec::new(),
             scheduling_block_hash: Vec::new(),
+            secrets: Vec::new(),
         }
     }
 
