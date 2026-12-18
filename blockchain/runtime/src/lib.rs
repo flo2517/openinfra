@@ -3411,7 +3411,8 @@ mod tests {
                     "block {block}"
                 );
                 // After the hook: the seed is present at every block of
-                // the round, and the hook wrote it only at round starts.
+                // the round. (This test does not assert that the hook
+                // skips non-start blocks; it checks presence only.)
                 assert!(
                     pallet_network_validator::RoundSeed::<Runtime>::contains_key(want_round),
                     "block {block}: round {want_round} has no seed after the hook"
