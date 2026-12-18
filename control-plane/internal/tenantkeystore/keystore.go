@@ -4,6 +4,14 @@
 // parameters and the salt and nonce are stored beside the ciphertext, so a
 // keystore can be opened on any machine with the passphrase.
 //
+// This is password-based symmetric encryption of the tenant's own seed, at
+// rest, on the tenant's machine. It is not a key encapsulation: no KEM
+// (X25519, ML-KEM or hybrid) is involved, and the seed is never sent to one.
+// The ADR-050 §2 hybrid-KEM rule covers transport and recipient encryption
+// (for example the envelope to a provider), not this local keystore. The
+// at-rest choice is decided in ADR-062 §3.2 and the tenant secrets root in
+// ADR-051.
+//
 // Nothing in this package prints, logs or includes in an error the seed or
 // the passphrase.
 package tenantkeystore
