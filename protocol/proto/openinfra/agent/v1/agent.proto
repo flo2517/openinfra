@@ -184,6 +184,31 @@ message DeployRequest {
   // at this stage, ADR-038 §6.2 / ADR-020); it reads and records it for
   // the audit surface.
   bytes scheduling_block_hash = 11;
+  // ADR-051 §3 (tenant secrets, Stage 1): secret files the Agent writes into
+  // this workload's read-only, memory-backed secret mount. They exist ONLY in
+  // a spec the tenant sealed to the provider (ADR-045): the sealed WorkloadSpec
+  // payload is this message, so the values reach the Agent inside the envelope
+  // and are committed through the salted spec_hash, never on chain.
+  //
+  // The Control Plane never carries secret material (ADR-051 P2, "custodial
+  // requests refuse secrets"): a DeployRequest that arrives over the Agent's
+  // push-path Deploy RPC with any `secrets` is refused with
+  // INVALID_ARGUMENT, and nothing is stored. Limits (ADR-051 Q2): at most 16
+  // entries, 64 KiB per value, names matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}
+  // and unique.
+  //
+  // Additive and wire-compatible: an older Agent ignores unknown field 12, so
+  // a tenant must not rely on a secret reaching an Agent that predates this
+  // field -- the Agent's own spec-delivery gate refuses a spec carrying
+  // secrets it cannot yet mount rather than running the workload without them.
+  repeated SecretFile secrets = 12;
+}
+
+// ADR-051 §3: one named secret value. `name` becomes a file name in the
+// workload's secret mount, so it is a single plain path component.
+message SecretFile {
+  string name = 1;
+  bytes value = 2;
 }
 
 enum Runtime {
