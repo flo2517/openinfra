@@ -1,0 +1,446 @@
+# ADR-058: Replicated managed databases (RDS equivalent)
+
+## Status
+
+Accepted (by the repository owner, 2026-12-18, via the project's decision card: the recommended
+answers to the questions in the Decisions section were accepted, except the economy questions,
+which stay open). This acceptance does not authorize implementation: the new ADR-012 §6 gate for a
+tenant-facing database still has to be accepted separately, and so do ADR-055 and ADR-057. This
+document authorizes no implementation, changes no code, adds no database, and adds no Control Plane
+authority. Refs #350.
+
+A tenant-facing managed database is a new database offered to tenants. `AGENTS.md` prohibits
+introducing another database until the ADR-012 §6 gate is accepted, and ADR-039 (which accepted
+the ADR-024 gate) covers only the Control Plane's own replicated off-chain data plane. **This ADR
+names the gate that a managed database needs and does not satisfy it.** That gate is a new
+ADR-012 §6 gate, "tenant-facing managed database (replicated lease group)", to be numbered when it
+is submitted, under ADR-012's numbering policy. No code, schema, Compose service, protocol
+surface or runtime change for a managed database may land before that gate is accepted.
+
+Dependencies, with their status at the time of writing:
+
+- **ADR-055** (object and block storage): Proposed, on branch `claude/adr-055-object-and-block-storage`,
+  not on `main`. Its replicated-volume fencing (§6.2–§6.3) and its object storage (§5) are the
+  mechanisms this ADR reuses. This ADR depends on it.
+- **ADR-057** (snapshots and backups): no branch exists on `origin` at the time of writing
+  (`git ls-remote origin 'refs/heads/claude/adr-057*'` returns nothing). This ADR does **not**
+  depend on it. Its backup design (§7) is self-contained apart from ADR-055's object store. If
+  ADR-057 is later accepted, the reviewer should check its §7 against it.
+- **ADR-051** (tenant secrets and key management): Proposed, on `main`. Its key hierarchy is the
+  tenant key custody this ADR needs (gate G3 in ADR-055 §7). This ADR depends on it; it is not
+  accepted.
+- **ADR-039** (replicated off-chain data plane, accepted): on `main`. It is the precedent for the
+  event log and witness model. It does not authorize a tenant-facing database.
+
+## Context
+
+### What #350 asks
+
+Issue #350 is part of the roadmap toward a fully decentralized AWS-equivalent (tracked in #255,
+section P4). Its equivalent is RDS and Aurora. It asks for:
+
+1. an ADR in which a managed database is a **lease group**: one primary and replicas on distinct
+   providers and distinct zones, with synchronous or semi-synchronous replication and automatic
+   failover;
+2. data encrypted at rest with a key the tenant holds (#344, which is ADR-051);
+3. encrypted backups to object storage (#58) and point-in-time restore;
+4. an operator on the tenant side, not on the Control Plane, that drives replication and failover.
+
+Its acceptance criteria are: killing the primary provider lets the database fail over **without
+losing validated transactions**, and a restore to a given instant works from a backup.
+
+### What exists today (checked against source)
+
+- **The Control Plane has one PostgreSQL, opened from one URL.** `control-plane/cmd/controlplane/main.go:61-65`
+  reads `DATABASE_URL` and calls `pgxpool.New`. There is one pool and no replica or read-routing
+  configuration in that file.
+- **The local stack runs one PostgreSQL service.** `deployments/docker-compose.yml:4-5` defines a
+  single `postgres` service, pinned to `postgres:17.6-alpine3.22`, with one data volume
+  (`postgres-data`, line 13). The Compose services listed in the file (`postgres`, `redis`,
+  `toxiproxy`, `ipfs`, `blockchain-node`, `control-plane`, `docker-socket-proxy`, `provider-agent`,
+  `networkvalidator`, `docker-executor`) include no second PostgreSQL and no standby.
+- **No failover, standby or promotion code exists for any database.** A search of non-test Go and
+  Rust code under `control-plane/` and `provider-agent/` for `failover`, `standby` and `promot`
+  matches only comments (for example `control-plane/cmd/eventwitness/main.go:24`, a comment about
+  ADR-039 §9's witnesses, and `provider-agent/crates/agent-core/src/local_state.rs:685`).
+- **The Control Plane's replicated log is the only replication code.** `control-plane/internal/eventlog/`
+  implements ADR-039's append-only, hash-chained log. It is not a database service and is not
+  offered to tenants.
+- **The Agent's state is local.** `provider-agent/crates/agent-core/src/local_state.rs:315-323`
+  opens a `sled` database at a local path. It is never replicated and never leaves the node.
+- **Redis is cache only.** `control-plane/cmd/controlplane/main.go:78-79` reads `REDIS_URL`.
+- **The existing event-log encryption is X25519-only.** `control-plane/internal/eventlog/encryption.go:62`
+  (`EncryptPayload`) uses `ecdh.X25519()`. ADR-050 §2 forbids new X25519-only stored encryption.
+  This ADR does not change that code. It is recorded here so the reviewer can decide whether the
+  existing use must move to the hybrid KEM.
+- **Control Plane PostgreSQL is not affected by this ADR.** Its role stays as ADR-039 §10 and
+  ADR-043 §7 describe it.
+
+### Why a managed database is a gate, not an implementation task
+
+AGENTS.md: "Do not introduce another database (ADR-024 — accepted as ADR-039 for issue #33's
+replicated off-chain data plane; ADR-021, see below)." ADR-039 §10 says its own work "does not add a
+new database engine". It adds an insert-only table to the Control Plane's existing PostgreSQL, and
+an export protocol. A tenant-facing database is different in kind. It holds tenant-private data
+(ADR-012 §3), its failover decisions move authority away from the Control Plane, and it needs the
+storage, identity, fee and private-network gates that ADR-012 §5 places in Stages 1–3. The stage
+order is therefore:
+
+- Stage 1 gates: tenant identity and spec delivery (ADR-045, accepted), fees and anti-spam (ADR-046,
+  accepted), Agent chain access (ADR-044, accepted for its §2 scope only).
+- Stage 2–3 gates: the P2P mesh (ADR-020, not written), which the replication network needs.
+- Storage gate: ADR-055 (Proposed), for object backups and the fencing primitive.
+- Key gate: ADR-051 (Proposed), for tenant key custody.
+
+## Decision
+
+This ADR decides the **design envelope** that the managed-database gate must satisfy. It does not
+choose the engine, the SLOs, or the prices. Those are product choices and go to the open questions,
+each with a recommendation.
+
+### 1. Scope
+
+- **In scope:** a tenant-facing relational database, provisioned as a lease group (§2). It is
+  offered as a service; the tenant owns its data and keys.
+- **Out of scope:** the Control Plane's database, the event log (ADR-039), the Agent's `sled` state,
+  Redis, and the chain. None of these changes.
+- **The engine is not chosen here.** The recommendation (open question 1) is PostgreSQL 17, matching
+  the pinned image in `deployments/docker-compose.yml:5`, so that tenants use the tooling they know.
+  Choosing it still falls under the gate in "Why a managed database is a gate" above.
+
+### 2. The lease group
+
+- A managed database is a **lease group** of `r` leases. Each lease is a normal lease (ADR-045
+  §1): its consumer is the tenant's own account, and it is scheduled by the tenant's signed choice
+  of providers, not by a Control Plane.
+- Recommended size: `r = 3` (one writer and two standbys). Each member is on a **distinct on-chain
+  `provider_id`**, enforced at placement as a hard rule (the same rule ADR-055 §6.7(a) gives
+  replicated volumes). Where a provider declares an availability zone (ADR-026), members should be
+  in distinct zones. The zone claim is checked by validators (ADR-011) and is not trusted from the
+  declaration.
+- The tenant signs the group definition (members, roles, engine version, epoch 1). Only its hash is
+  committed on chain. The definition itself is tenant-private and travels in the sealed spec
+  envelope (ADR-045 §3).
+- If fewer than `r` distinct providers are available, group creation **fails with an explicit
+  error**. It never runs with fewer members and reports success.
+
+### 3. Placement of data (ADR-012 §3)
+
+| Data | Placement | Why |
+|---|---|---|
+| Rows, indexes, WAL, temporary files | Encrypted at rest under a tenant-held key; replicated to the group's members | Tenant-private (ADR-012 §3) |
+| Base backups and archived WAL | Encrypted client-side, stored as content-addressed ciphertext (ADR-055 §5) | Tenant-private, erasable by key destruction |
+| Group definition (members, roles, engine version) | Sealed spec envelope (ADR-045 §3) | Tenant-private |
+| Group definition hash, epoch records, backup manifest roots, checkpoint roots | On chain, as hashes or small integers only | ADR-012 §3's one-way rule |
+| Member health and replication lag | Local to the group; any attestation by validators is hashes or outcomes only | Metrics never go on chain (AGENTS.md) |
+
+No row, WAL byte, backup byte, plaintext key, or table or column name goes on chain.
+
+### 4. Replication mode
+
+- **Default: synchronous quorum.** A commit is acknowledged to the client only when `w = 2` of
+  the `r = 3` members, including the writer, hold the log record. This is the mode that can meet
+  the acceptance criterion "no loss of validated transactions".
+- **Asynchronous mode is opt-in, never silent.** A tenant may choose it. The group then reports its
+  recovery point objective as non-zero, and the reported value is the measured replication lag.
+  Asynchronous mode must not be presented as zero-loss.
+- **Refuse, do not degrade silently.** If fewer than `w` members are reachable, the group enters an
+  explicit **read-only** state and refuses writes with an error (the same rule as ADR-055 §6.5). It
+  does not acknowledge a commit it cannot make durable.
+- **Latency budget.** The gate must state the added commit latency that synchronous replication
+  costs, measured on the group's own links, and the ceiling it accepts (ADR-012 §7). This ADR gives
+  no number.
+
+### 5. Failover: who decides, and how it is fenced
+
+This is the part that must be right. The rules below combine ADR-055 §6.2–§6.3 (epoch fencing for
+replicated volumes) with quorum intersection.
+
+**5.1 The decider.** A managed database has no Control Plane decider. The decider is a
+**tenant-side operator**: a process the tenant runs, or runs as a workload in a lease it owns. It
+signs with a key the tenant controls, or with a key the tenant has delegated under a signed
+failover policy. The policy names the candidate members, the conditions for promotion, and the
+latest epoch allowed. Members verify the policy's hash against the on-chain group definition. No
+Portal and no Control Plane signs or relays a promotion as an authority. A Portal may relay a
+signed record; it cannot create one.
+
+**5.2 The epoch record.** Each group has a monotonic **epoch** `e`, starting at 1. Each epoch has
+exactly one writer. A promotion to epoch `e+1` is a tenant-signed record, finalized on chain, that
+names the new writer and the new epoch. The record is a new on-chain item and needs the gate that
+covers it (see §10 and open question 3). Two writers cannot hold the same epoch, because epoch
+assignment is a finalized event.
+
+**5.3 The member accept rule.** A member accepts log records only for the epoch it has most
+recently **verified as current against finalized chain state**. It refuses records for any lower
+epoch. A member that cannot verify finalized state refuses new epochs and refuses writes (fail
+closed). Wall-clock time is never used to order epochs or records. Local timers may only trigger a
+*proposal* to promote. They never decide one.
+
+**5.4 Why split-brain cannot acknowledge a write.** Let `w = 2` be the commit quorum and `w' = 2` the
+number of members that must accept epoch `e+1` before it takes effect. With `r = 3`:
+
+- Once `w'` members have accepted `e+1`, they refuse epoch-`e` records. At most `r − w' = 1` member
+  can still accept epoch-`e` records. That is the old writer, at most.
+- The old writer needs `w = 2` members to acknowledge a commit. It has at most 1. So **no commit in
+  epoch `e` can be acknowledged after `e+1` has been accepted by `w'` members.** Its later local
+  transactions are never acknowledged, and clients see an error.
+- The new writer is chosen from the `w'` members that accepted `e+1`. Since `w + w' = 4 > r = 3`,
+  every commit acknowledged in epoch `e` is held by at least one member that accepted `e+1` (the
+  two quorums intersect). The new writer takes the most advanced log among those members, so it
+  holds every acknowledged commit. Unacknowledged commits may survive or be discarded; clients must
+  treat them as **indeterminate** and use idempotency keys to retry.
+
+This is the quorum-intersection argument, not a claim that the chain alone prevents split-brain. The
+chain provides the single ordering of epochs; the quorum overlap gives the no-loss property.
+
+**5.5 Accepted residuals.**
+
+- An isolated old writer can keep executing transactions locally. It cannot make them durable or
+  acknowledge them. The design accepts this and makes it observable: the old writer must stop
+  serving once it cannot verify its epoch.
+- **Liveness is traded for safety.** If the tenant's operator is down, or the group has fewer than
+  `w'` reachable members, no promotion happens and the database is unavailable for writes. It does
+  not split. The gate must report this as unavailability.
+- Storage fencing is by protocol, not by hardware. A provider that keeps a stale disk image cannot
+  make it durable under a newer epoch, because members refuse it. The provider can still read what
+  it holds (§6).
+
+**5.6 Chain halt.** Epoch records need finality. If the chain stops finalizing, no promotion can
+complete, and members refuse writes under §5.3's fail-closed rule. **A database write therefore
+depends on chain finality.** That is a real cost. Reads during a chain halt are an open question
+(question 5).
+
+**5.7 Failover time.** The time to fail over is bounded below by the finality time of the epoch
+record and by the failure detector's timeout. The gate must measure and state both. This ADR gives no
+number.
+
+### 6. Encryption and keys
+
+- **Encryption at rest, with a tenant-held key.** Each group has a random 256-bit **data-encryption
+  key** (DEK) for its data files and WAL, wrapped to the tenant's own X-Wing public key (X25519 plus
+  ML-KEM-768, ADR-050 §2). The key hierarchy is ADR-051's (Proposed), and this ADR does not invent a
+  different one. Destroying the DEK is the erasure of the group (ADR-012 §4).
+- **Each member receives the DEK sealed to its own provider encryption key** (hybrid X-Wing, the
+  ADR-045 §3 envelope as moved to the hybrid KEM by ADR-050 §2), so that members can decrypt in memory. The Agent keeps the unwrapped key in memory or tmpfs only,
+  never on disk (the rule ADR-051 §5 sets for secrets).
+- **Confidentiality from the provider is not provided by this ADR.** The writer and the standbys
+  process plaintext in memory, so the providers that run them can read tenant data. This is
+  inherent in any database a provider runs. The stated mitigation is encryption at rest, scoped
+  placement, and short leases. Confidentiality from the provider needs TEEs (ADR-022, #60), and this
+  ADR says so rather than claiming it.
+- **Transport.** Replication and client traffic use TLS 1.3 with hybrid `X25519MLKEM768` key
+  exchange. Plain X25519 is allowed only where AGENTS.md permits it. No NIST curve may be offered,
+  including as a default (ADR-048 §2). Member peers authenticate with keys registered on chain (ADR-043 §3,
+  transport row).
+- **Key loss.** Loss of the tenant's key before rotation makes the data unrecoverable, and the gate
+  must document it as such (ADR-012 §4). There is no escrow.
+
+### 7. Backups and point-in-time restore
+
+- **Base backups and WAL archive.** The tenant operator takes periodic base backups and archives WAL
+  continuously. The backup producer should be a standby, not the writer (open question 6).
+- **Encryption.** Each backup set has its own random DEK, wrapped to the tenant's X-Wing key. The
+  object payloads are ciphertext only. They go to the object store of ADR-055 §5, which replicates
+  them with `r = 3`, `w = 2` (recommended there).
+- **Manifest.** Each backup set has a manifest listing its ciphertext digests and the WAL range it
+  covers. The manifest is encrypted to the tenant. Its **root is committed on chain** at a stated
+  interval, as a hash only. The tenant signs a monotonic manifest sequence number. A restore
+  rejects a manifest whose sequence is older than the last one seen, which rules out rollback to a
+  superseded backup.
+- **Point-in-time restore.** The restore target is a **WAL position (LSN)**, selected by the
+  tenant's signed manifest checkpoints. "Restore to time T" means the last WAL position covered by a
+  checkpoint whose tenant-signed timestamp is at or before T. Wall-clock time is a selector, not an
+  ordering. Granularity is therefore one archived WAL segment, and the archive lag bounds the most
+  recent restorable point.
+- **A restore creates a new group.** A restored group starts at epoch 1 with new members. It never
+  resumes an old epoch, so a restore cannot revive a fenced writer.
+- **Verification.** Every backup set must be restored to a scratch group on a schedule, and the
+  restore compared against the manifest. An unverified backup is reported as unverified.
+
+### 8. Acceptance against the kill test (ADR-043 §2)
+
+| Row | Requirement for a managed database |
+|---|---|
+| K1 provider join | A provider joins through its own Agent; no Control Plane registration |
+| K2 tenant submission | A tenant with a wallet and a chain node creates and funds a group without a Portal |
+| K3 scheduling | The tenant's signed choice of providers, committed by hash; no Control Plane choice |
+| K4 deployment | Members act on their finalized leases, not on a Control Plane push |
+| K5 running and stop | The tenant stops or deletes the group by a signed record |
+| K6 availability | Failover is decided by the tenant operator and fenced by epoch records (§5). Validators may attest member health; the group does not depend on it |
+| K7 settlement | Payment settles from escrow (ADR-029), under ADR-046's fee model |
+| K8 private networking | Replication runs over peer keys registered on chain. Until the ADR-020 mesh gate is accepted, K8 is **failing**, and the gate must report it as failing (ADR-043 §8) |
+| K9 observation | Any party can rebuild the group's epoch, membership and backup manifest roots from chain and from the replicas |
+
+The managed database passes the kill test only when K8 passes, which needs ADR-020. Until then, a
+test that kills the Control Plane must report K8 as failing, not as passing with a fallback.
+
+### 9. Staged rollout and rollback (ADR-012 §7)
+
+| Stage | Scope | Gate | Rollback |
+|---|---|---|---|
+| 0 | This ADR, accepted as a design envelope. No code. | Owner acceptance | n/a |
+| 1 | The managed-database gate ADR, accepted. Single-member group, no replication, encrypted at rest, sealed spec, explicit export by logical dump to the tenant | Stage 1 gates; ADR-051 accepted | Stop creating groups; existing groups keep serving; export stays available |
+| 2 | Three-member synchronous group, manual promotion signed by the tenant | ADR-055 fencing primitive accepted; ADR-044 scope amended for the epoch read; ADR-020 for K8 | Switch to single-member groups; no data deleted |
+| 3 | Automatic promotion under a tenant-signed failover policy | Stage 2 measured against §4's latency budget and §5.7's failover budget | Disable automatic promotion; manual promotion stays |
+| 4 | Continuous WAL archive with signed manifests and PITR (§7) | ADR-055 §5 accepted; ADR-057 if it is accepted and applies | Disable new archives; restore of existing archives stays available |
+| 5 | Opt-in TEE for the writer and members | ADR-022 (#60) | Non-TEE groups keep running; TEE is never network-wide (ADR-012 §7) |
+
+Every stage keeps its predecessor operable for one release. The **export path** (a logical dump
+from any group to the tenant, §9 Stage 1) must exist before any group can be created, so that a
+tenant can always leave. A stage that cannot roll back has not met its exit criteria.
+
+### 10. What this ADR does not lift, and what it names
+
+- **It lifts no prohibition.** `AGENTS.md`'s database prohibition stays in force until the managed-database
+  gate is accepted.
+- **It names new on-chain state.** The epoch record, the group-definition hash and the manifest root
+  are new on-chain items. They need a runtime change, a pallet or an extension, and their own accepted
+  gate. This ADR recommends one shared fencing primitive for replicated volumes (ADR-055 G4) and
+  managed databases, so the epoch mechanism is designed once. That is open question 3.
+- **It needs an ADR-044 scope change.** ADR-044 §2 lists the storage the Agent may read through its
+  light client. Members must verify the epoch record, so the list must grow. AGENTS.md requires a
+  further ADR for any other chain read by the Agent.
+- **It needs ADR-051 accepted** for key custody (ADR-055 G3), and **ADR-020 accepted** for the
+  replication network (K8).
+
+## Threat model
+
+| Threat | Effect | Mitigation |
+|---|---|---|
+| Primary provider dies or is cut off | Writes stop; promotion needed | Failover by tenant operator and epoch record (§5); `w = 2` acknowledgements mean no acknowledged commit is lost (§5.4) |
+| Network partition between writer and standbys | Old writer keeps running locally | It cannot acknowledge a commit once `w'` members accept the new epoch (§5.4); its transactions are indeterminate to clients |
+| Two operators promote at once | Two writers | Epoch assignment is a single finalized event; only one `e+1` can be finalized (§5.2) |
+| Stale or replayed epoch record | Old writer revived | Members refuse lower epochs (§5.3); the record is signed and finalized |
+| Stale standby promoted | Acknowledged commits lost | Promotion needs `w'` members; quorum intersection gives the most advanced log (§5.4) |
+| Tenant operator key stolen | Attacker promotes a member it controls and reads data | Failover policy names candidate members in advance, verified by members; key rotation per ADR-012 §4; a stolen key is a stated residual |
+| Chain halt | Writes stop | Fail closed (§5.6); reads are an open question |
+| Provider reads plaintext | Data disclosed to the provider | Inherent. Mitigated by encryption at rest, scoped placement, short leases. Only TEEs (ADR-022, #60) address it. Stated, not solved |
+| Two members run by one operator | Quorum counts one party twice | Accepted gap (ADR-012 §2). Mitigated by distinct providers and zones; not solved |
+| Backup tampered or rolled back | Wrong data restored | AEAD on ciphertext; manifest root on chain; monotonic tenant-signed sequence (§7) |
+| Control Plane compromised | Could misdirect groups | No authority: it holds no key or origin and is not on the required path (ADR-043 §1) |
+| Erasure requested | Ciphertext still held by members and object store | Key destruction is the erasure (ADR-012 §4); ciphertext is documented as retained |
+| Size and timing of WAL and backups | Access pattern leaked | Residual. Padding is an open question |
+| Failover flapping | Epoch churn and fee cost | Each promotion is a finalized, fee-bearing record (ADR-046); the failover policy bounds promotions per period |
+| Logs leak plaintext or key material | Disclosure | Only error codes and hashes in logs; canary test (Tests required, item 9) |
+
+## Tests required
+
+A future implementation must pass these. Each runs without the Control Plane process, and each
+reports its result separately.
+
+1. **Kill the primary, zero acknowledged loss.** Kill the writer during a write load in synchronous
+   mode. After promotion, every acknowledged commit is present. Unacknowledged commits are reported
+   as indeterminate, and idempotency-key retries are applied once.
+2. **Partition the writer from `w` members.** The writer cannot acknowledge a commit. Its local
+   transactions are never reported as committed.
+3. **Race two promotions.** Two `e+1` records are submitted. Exactly one finalizes. The other is
+   refused.
+4. **Stale and replayed epoch.** A record for an epoch below the verified current epoch is refused
+   by every member.
+5. **Fail closed without finality.** With chain finality stopped, members refuse writes and report
+   the cause. No write is acknowledged.
+6. **Quorum intersection property, randomized.** Randomized failure schedules over `r = 3`, `w = 2`
+   never acknowledge a commit that the new writer lacks.
+7. **Async mode reports its RPO.** Asynchronous mode reports a non-zero recovery point objective equal
+   to the measured lag. It is never reported as zero.
+8. **Placement.** Two members on one `provider_id` are refused at placement. Creation with fewer than
+   `r` distinct providers fails with an explicit error.
+9. **Canary and key handling.** A canary value never appears in logs, on disk outside encrypted
+   files, or in an error. The DEK is never written unwrapped to disk.
+10. **Encryption uses the hybrid KEM.** A group's DEK wrap uses X-Wing (X25519 plus ML-KEM-768). A test
+    fails on any X25519-only wrap for new stored data, and on any NIST curve.
+11. **Transport offers no NIST curve.** TLS configuration for replication and client connections
+    lists no P-256, P-384 or P-521 (ADR-048 §2).
+12. **PITR to a given LSN.** A restore to a checkpointed LSN equals the state recorded at that point
+    in a reference run.
+13. **Backup integrity.** Tampered ciphertext is rejected. A manifest older than the last seen sequence
+    is rejected. A backup that has not been restored is reported as unverified.
+14. **Erasure.** After DEK destruction, backup ciphertext held by the object store is unreadable.
+15. **Control-Plane-down run.** Every flow in §8's rows K1–K9 runs with the Control Plane stopped.
+    K8 is reported as failing until ADR-020 is accepted.
+16. **Docker baseline.** Member containers keep the CPU, memory and PID quotas, `no-new-privileges`, and
+    the workload-count limit that AGENTS.md requires.
+
+## Out of scope
+
+- The engine choice, the SLO numbers, the prices, the fee model, and the failover-time budget. These
+  are product or economic decisions (open questions).
+- Connection pooling, client libraries, endpoint naming and DNS (ADR-012 §5, ADR-020).
+- Multi-region groups, cross-provider load balancing, and read replicas for tenants.
+- Snapshots (ADR-057, not on `origin`) and object-store mechanics (ADR-055 §5).
+- Key custody (ADR-051) and TEEs (ADR-022).
+- Any `protocol/proto` change. This ADR changes no proto file. A later change needs consumer analysis
+  (AGENTS.md).
+- Any change to the Control Plane's own database, the event log, or the Agent's `sled` state.
+
+## Consequences
+
+- A tenant database becomes a lease group, with a named failover decider and a named fencing rule.
+  Issue #350 becomes plannable: it names the gate it waits on instead of being silently blocked.
+- Writes depend on chain finality (§5.6). That is a real availability cost, and it is accepted only
+  if the gate says so and reports it.
+- The database depends on three unaccepted gates (ADR-051, ADR-055, ADR-020) and on one that does not
+  exist yet (the managed-database gate). It cannot ship before those are accepted, and the
+  rollout in §9 orders them.
+- The epoch mechanism is shared with replicated volumes (ADR-055 G4). Designing it once is cheaper,
+  and it keeps one fencing rule for both.
+- A new on-chain item and an ADR-044 scope change are required. Each is a gate of its own.
+- `AGENTS.md`'s prohibition list does not change.
+
+## Decisions (accepted 2026-12-18)
+
+- Q1 (engine): PostgreSQL 17, matching the pinned image. Reason: its replication has no fencing, which §5 supplies. A second consensus database is prohibited.
+- Q2 (replication default): synchronous `w = 2` of `r = 3` by default. Asynchronous only as an explicit tenant choice that reports its RPO. Reason: no silent data loss by default.
+- Q7 (failover): manual by default. Automatic promotion is opt-in under a tenant-signed policy, after the Stage 2 measurements. Reason: no automatic promotion before it is measured.
+- Q10 (interim network): no automatic failover before ADR-020 is accepted. Reason: the replication path would otherwise depend on the Control Plane.
+- Q11 (key custody): accept ADR-051 first. No second key path. Reason: a second key hierarchy would be a second source of risk.
+- Q12 (minimum group size): `r = 3`. Reason: with `r = 2` and `w = 2` there is no tolerance for a member loss.
+- Q13 (event-log encryption): moving `control-plane/internal/eventlog/encryption.go` to the hybrid KEM is a separate change, outside this ADR. Reason: ADR-050 requires it, and it is not part of the database design.
+- Provider plaintext visibility (provider can read database plaintext): the provider can see the plaintext of database data during the lease until Stage 4 TEE work (ADR-022, #60). Accepted, and to be stated in user-facing documentation. Reason: no current design can prevent it.
+
+## Open questions for the accepting reviewer
+
+3. **Where the epoch record lives.** A new pallet, an extension of an existing one, or the shared
+   fencing primitive of ADR-055 G4? **Recommendation:** one shared primitive, settled once in the
+   ADR-055 G4 gate, and used by volumes and databases alike.
+4. **Who decides promotion.** A tenant-signed operator with a pre-signed failover policy, or members
+   acting on their own? **Recommendation:** the tenant operator under a policy the tenant signed.
+   Members verify and never choose. No Control Plane decides.
+5. **Reads during a chain halt.** Refuse them as well, or serve reads from the last verified epoch?
+   **Recommendation:** serve reads from the last verified epoch and label them stale. Writes stay
+   refused (§5.6).
+6. **Backup cadence, RPO and retention.** **Recommendation:** a base backup daily, continuous WAL
+   archive with a stated maximum archive lag (the reviewer sets it after measuring; this ADR does not
+   guess), backups produced by a standby, and 7 days of retention by default. These are product
+   choices, not decided here.
+8. **Pricing.** Not decided here. **Recommendation:** per member-hour, plus storage, plus backup
+   storage, plus egress, settled from escrow under ADR-029 and ADR-046. The reviewer sets the numbers.
+9. **SLOs.** **Recommendation:** publish availability and RPO as measured values for two release
+   cycles before promising any target. Do not promise a number that has not been measured.
+
+## Verification
+
+Checked in this session, against the sources named:
+
+- Read in full: `AGENTS.md`; `docs/adr/012-decentralization-roadmap-and-trust-boundaries.md` (§§1–8 and the
+  Consequences policy); `docs/adr/043-control-plane-optional-end-state.md` (§§1–8, the K1–K9 table, and
+  the open questions); `docs/adr/039-replicated-off-chain-data-plane.md` (Status, §§7–8, §10, §12); issue
+  #350 (`gh api repos/flo2517/openinfra/issues/350`).
+- Read in part: `docs/adr/045-tenant-identity-and-spec-delivery.md` (headings, §§1, 3, 4), `docs/adr/046-transaction-fees-and-anti-spam.md`
+  (Status), `docs/adr/048-no-nist-p256.md` (Status), `docs/adr/050-post-quantum-hybrid-signatures.md` (§§1–2),
+  `docs/adr/051-tenant-secrets-and-key-management.md` (Status, §§2, 5, 7, threat model).
+- Read from branch `origin/claude/adr-055-object-and-block-storage`, file `docs/adr/055-object-and-block-storage.md`:
+  §§1–8, threat model, and gates G1–G8. Status there is Proposed.
+- `docs/adr/057-snapshots-and-backups.md`: no branch on `origin` at the time of writing. Not read, not depended on.
+- Not read in full: `docs/adr/046`, `docs/adr/048` and `docs/adr/045` bodies beyond the parts named above.
+  `docs/adr/024` does not exist (grep of `docs/adr` for "024" found only references in ADR-012, 027,
+  028, 030, 038 and 039).
+- Code, by grep and direct read: `control-plane/cmd/controlplane/main.go:61-65,78-79`;
+  `deployments/docker-compose.yml:4-5,13` and the service list; `control-plane/migrations/` (25 `.sql`
+  files); `control-plane/internal/eventlog/encryption.go:1-12,55-64`;
+  `provider-agent/crates/agent-core/src/local_state.rs:315-323`. Search for failover, standby and
+  promotion in non-test code: comments only.
+- Facts I could not check: the engine's replication and fencing behaviour, the chain's finality time
+  on any network, and whether ADR-055's branch changes before its PR merges. The design makes no claim
+  about any of them beyond what this document states.
+- No build or test was run: this is a docs-only change (`git diff --stat` shows only this file).
