@@ -2,8 +2,7 @@
 
 ## Status
 
-Proposed. Not accepted. This document authorizes no implementation and changes no code. It is written
-for the accepting reviewer to settle the open questions below. Refs #351.
+Accepted (by the repository owner, 2026-12-18, via the project's decision card: the recommended answers to the questions in the Decisions section were accepted, except the economy questions, which stay open). This acceptance does not authorize implementation: the queue store still needs its own gate ADR under ADR-012 §6. Refs #351.
 
 It is not one of the gates named in ADR-012 §6 or ADR-043 §5. It answers issue #351, which asks for an
 ADR covering a message queue replicated across several providers with at-least-once delivery, a
@@ -350,27 +349,20 @@ A future implementation must pass these. Each is a separate test, not a combined
 - The Control Plane gains no authority. A queue node carries no Control Plane credential.
 - Per-message billing and a queue registry on chain each need their own decisions.
 
+## Decisions (accepted 2026-12-18)
+
+- Q1 (delivery semantics): at-least-once, with idempotent consumers. Reason: exactly-once needs coordination across replicas during partitions.
+- Q2 (ordering): FIFO per message group only. Reason: a total order per queue needs a leader, which is a new authority.
+- Q3 (retention): 14-day default and 14-day maximum in stage 1. Reason: a longer maximum needs a storage-cost decision and an erasure review first.
+- Q4 (dead letters): 5 receives, then the dead-letter queue, with the same retention as the source queue. Reason: the recommended default bounds poison-message retries without a new retention rule.
+- Q6 (replication): R=5 and W=3, across at least three independent operators. A queue refuses to start below three and reports the degraded state. Reason: the recommended defaults give survival of two replica losses with explicit degraded reporting.
+- Q7 (appends): leaderless quorum, with no queue leader. Reason: a leader is a single point of authority under ADR-043.
+
 ## Open questions for the accepting reviewer
 
-1. **Delivery semantics.** Is at-least-once with idempotent consumers acceptable, or is exactly-once required?
-   *Recommendation:* at-least-once. Exactly-once requires coordination across replicas during partitions, which
-   this design avoids. Document duplicates clearly.
-2. **Ordering.** FIFO per message group only, or total order per queue?
-   *Recommendation:* FIFO per group only (§2). Total order per queue forces a leader or a global sequencer, which is
-   a new authority.
-3. **Retention.** What is the default and the maximum retention window?
-   *Recommendation:* a default of 14 days, with a hard maximum of 14 days in the first stage. A longer maximum needs
-   a storage-cost decision (ADR-012 §7) and an erasure review.
-4. **Dead letters.** What is the default `max_receives`?
-   *Recommendation:* 5 receives, then the dead-letter queue, with the same retention as the source queue.
 5. **Metadata.** Does padding or size bucketing of messages and queue names belong in this ADR?
    *Recommendation:* no for the first stage. State the leakage in the threat model, and revisit with a dedicated ADR
    if tenants need it.
-6. **Replication.** Are `R = 5` and `W = 3` across three or more operators the right defaults?
-   *Recommendation:* yes, and a queue must refuse to start below three independent operators, reporting the degraded
-   state explicitly (T2).
-7. **Leader or leaderless.** Should appends use a queue leader or a leaderless quorum?
-   *Recommendation:* leaderless (§4). A leader is a new single point of authority under ADR-043.
 8. **Signature cost.** Is per-message composite ML-DSA-65 acceptable, given its signature size?
    *Recommendation:* sign a batch Merkle root per window with the composite key, and keep per-message Ed25519 for
    the fast path where the producer's key is available. The batched form needs its own test vectors (T17).
