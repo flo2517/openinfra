@@ -187,7 +187,7 @@ async fn run_bond_once(
     .await
     {
         Ok(BondOutcome::Bonded { requested, stake }) => {
-            record_bond_marker_best_effort(config, stake);
+            record_bond_marker_best_effort(config, verifier, stake).await;
             println!(
                 "Bonded {requested}: the finalized chain now carries this provider's bond \
                  (stake {stake} >= MinProviderStake {}); the Control Plane activates once it \
@@ -197,7 +197,7 @@ async fn run_bond_once(
             Ok(())
         }
         Ok(BondOutcome::AlreadyBonded { stake }) => {
-            record_bond_marker_best_effort(config, stake);
+            record_bond_marker_best_effort(config, verifier, stake).await;
             println!(
                 "Already bonded: the finalized chain carries stake {stake} >= MinProviderStake \
                  {}; nothing submitted (ADR-044 Amendment 1 rule 2: never a top-up beyond the \
@@ -249,13 +249,31 @@ async fn run_bond_once(
 /// at startup already proves the store healthy in practice. A stake below
 /// the minimum is never recorded (the marker means "a SATISFIED bond was
 /// observed").
-fn record_bond_marker_best_effort(config: &AgentConfig, stake: u64) {
+///
+/// Issue #331: the marker is keyed by the chain's genesis hash, so it is
+/// read from the verifier (the chain the bond landed on).
+async fn record_bond_marker_best_effort(
+    config: &AgentConfig,
+    verifier: &dyn agent_chain::ChainVerifier,
+    stake: u64,
+) {
     if stake < agent_chain::bond::MIN_PROVIDER_STAKE {
         return;
     }
+    let genesis = match verifier.signing_genesis_hash().await {
+        Ok(genesis) => genesis,
+        Err(error) => {
+            warn!(
+                %error,
+                "the bond is on chain, but the bond-satisfied marker could not be recorded: \
+                 the chain's genesis hash is unavailable (issue #331)"
+            );
+            return;
+        }
+    };
     match LocalState::open(&config.executor.state_path) {
         Ok(state) => {
-            if let Err(error) = state.record_bond_satisfied_observed() {
+            if let Err(error) = state.record_bond_satisfied_observed(&genesis) {
                 warn!(
                     %error,
                     "the bond is on chain, but the durable bond-satisfied marker could not \
@@ -921,7 +939,7 @@ async fn handle_join(dev: bool) -> Result<()> {
                                         *stake
                                     }
                                 };
-                                record_bond_marker_best_effort(&config, stake);
+                                record_bond_marker_best_effort(&config, &**verifier, stake).await;
                                 info!(
                                     ?outcome,
                                     "join bond step: the Agent placed its own bond (ADR-044 \
@@ -2064,7 +2082,9 @@ mod tests {
             }
         };
         assert!(
-            state.bond_satisfied_observed().expect("read marker"),
+            state
+                .bond_satisfied_observed(&[0xbbu8; 32])
+                .expect("read marker"),
             "the one-shot recorded the durable bond-satisfied marker"
         );
     }
