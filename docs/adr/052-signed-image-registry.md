@@ -2,7 +2,10 @@
 
 ## Status
 
-Proposed. Written in response to issue #345 (Refs #345). Nothing here is accepted, implemented, or
+Accepted (by the repository owner, 2026-12-18, via the project's decision card: the recommended
+answers to the questions in the Decisions section were accepted, except the economy questions, which
+stay open). This acceptance does not authorize implementation: every gate named in the Decision
+section still applies. Written in response to issue #345 (Refs #345). Nothing here is implemented or
 enforced by this document. Issue #345 names this ADR as its first deliverable; the implementation
 is tracked separately and must not start before the accepting reviewer decides the open questions
 at the end of this document.
@@ -357,27 +360,24 @@ written as a behaviour, not as a mock.
   bounded only by the open size limit (open question 6).
 - Future image-related decisions have a documented shape: digest, verify, source-independent.
 
+## Decisions (accepted 2026-12-18)
+
+- Q2 (who may publish): tenant-only at start. No public image directory until a governance allowlist exists under ADR-049. Reason: an open directory needs a trust root first.
+- Q3 (trust roots): none at start, the tenant signs only. Named publishers or a governance-maintained list come later, under ADR-049. Reason: no trust root has been decided.
+- Q7 (publisher signature algorithm): ML-DSA-65 per ADR-050 §1, not ML-DSA-87. Reason: ML-DSA-87 is reserved for validator, governance and CA keys.
+- Q8 (tag references): refused on the Agent path. `tenantctl` does not resolve a tag before signing. Reason: a tag can move, so only digests are signed.
+
 ## Open questions for the accepting reviewer
 
 1. **Who pays for storage?** The tenant, through escrow (ADR-029), the provider as a cost of
    participating, or the publisher pinning its own images. This decides the pinning and retention
    cost model and must be settled before any public publication.
-2. **Who may publish?** Any account, only accounts on an allowlist, or only the tenant's own source.
-   This decides whether a public image directory exists at all.
-3. **Are third-party publisher signatures recognized, and by what trust roots?** Options: none (the
-   tenant signs only), named publishers in the spec, or a governance-maintained list (ADR-049).
 4. **Revocation.** How are revoked publisher keys distributed to Agents, and what is the lag the
    design accepts?
 5. **Private image layers.** Are layers encrypted at rest and in transit beyond the authenticated
    pull, and if so, with per-recipient OCI layer encryption or with a provider-keyed scheme?
 6. **Maximum image size and cache bound.** What size limit applies per image, and what total cache
    size may an Agent use before it evicts unreferenced digests?
-7. **Signature algorithm for publishers.** ML-DSA-65 by default (ADR-050 §1) or stronger? ADR-050
-   allows ML-DSA-87 only for validator, governance, and CA keys; the reviewer should confirm that
-   publishers are not in that group.
-8. **Tag references at all?** This document refuses tag references on the Agent path. The reviewer
-   should confirm that no tooling-level convenience (for example, `tenantctl` resolving a tag before
-   signing) is wanted.
 9. **Stage 3 transport.** Which peer-to-peer transport is acceptable, and does it require a new
    storage ADR? Answering this is a precondition for the P2P part of issue #345 to move forward.
 
