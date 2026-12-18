@@ -58,7 +58,7 @@ make dev-up            # builds + waits on healthchecks: postgres, redis, blockc
 (set -a; . ./.env; set +a; cd provider-agent && cargo run -p agent-cli -- join)
 ```
 
-- Dashboard (read-only, registered providers / heartbeats / finalized-chain progress):
+- Dashboard (ops view: registered providers / heartbeats / finalized-chain progress, plus tenant POST routes for submit and stop; not read-only):
   `http://127.0.0.1:8080/dashboard/`
 - Chain RPC health: `curl -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}' http://127.0.0.1:9944/`
 - `make dev-down` keeps volumes; `make dev-clean` wipes postgres/redis/substrate data.
@@ -119,7 +119,7 @@ Docker execution), `agent-inventory` (sysinfo-based hardware inventory), `agent-
 - `orchestrator` — drives workload deploy lifecycle against the Agent
 - `workloadapi` — user-facing workload submission/status API
 - `wireguard` — lease-gated overlay networking (added post-MVP-baseline)
-- `dashboard` — the read-only ops dashboard served at `/dashboard/`
+- `dashboard` — the ops dashboard served at `/dashboard/`, with tenant POST routes (submit, stop) as well as read routes
 - `protocolcontract` — contract-conformance tests against the generated proto types, not a
   runtime package
 - `migrations/` — 7 sequential SQL files (Postgres is authoritative off-chain state)
