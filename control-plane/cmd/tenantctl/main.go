@@ -69,6 +69,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "account" {
 		return runAccount(args[1:])
 	}
+	if len(args) > 0 && args[0] == "secrets" {
+		return runSecrets(args[1:], os.Stdin, os.Stdout, os.Stderr)
+	}
 	if len(args) > 0 && args[0] == "put-envelope" {
 		return runPutEnvelope(args[1:])
 	}
@@ -76,10 +79,11 @@ func run(args []string) error {
 		fmt.Fprintln(os.Stderr, `usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]`)
 		fmt.Fprintln(os.Stderr, "   or: tenantctl account --wallet <seed-file>   (prints the tenant's chain account -- fund it first: deployments/scripts/fund-dev-providers.sh)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl put-envelope --wallet <seed-file> --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file>   (signs + PUTs an already-sealed envelope -- ADR-045 Amendment 1)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl secrets init|phrase|recover --root <seed-file>   (the tenant secrets root of ADR-051: create it, show its recovery phrase, or rebuild it from the phrase)")
 		if len(args) > 0 {
-			return fmt.Errorf("unknown subcommand %q (only `submit`, `account` and `put-envelope` exist)", args[0])
+			return fmt.Errorf("unknown subcommand %q (only `submit`, `account`, `put-envelope` and `secrets` exist)", args[0])
 		}
-		return errors.New("a subcommand is required (`submit`, `account` or `put-envelope`)")
+		return errors.New("a subcommand is required (`submit`, `account`, `put-envelope` or `secrets`)")
 	}
 
 	flags := flag.NewFlagSet("tenantctl submit", flag.ExitOnError)
