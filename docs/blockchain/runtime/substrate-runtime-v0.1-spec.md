@@ -48,10 +48,9 @@ Moteur de scoring basé sur les performances.
 Calcul et attribution des points de récompense.
 - **Storage :**
     - `RewardBalances`: `StorageMap<AccountId, u64>`
-- **Extrinsics :**
-    - `calculate_reward(lease_id)` : Calcule les points suite à la fin d'un lease.
+- **Extrinsics :** *(superseded by ADR-047: `calculate_reward` was removed in slice 6/6; `settle_provider_reward(lease_id)` replaces it)*
     - `claim_reward()` : Transfère les points vers le wallet de l'utilisateur.
-- **Events :** `RewardCalculated`, `RewardClaimed`.
+- **Events :** `RewardSettled`, `RewardClaimed` (`RewardCalculated` was removed with `calculate_reward`).
 - **Errors :** `InsufficientPoints`.
 
 ### `pallet-availability`

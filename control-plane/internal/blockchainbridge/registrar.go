@@ -19,8 +19,14 @@ import (
 )
 
 const (
-	// supportedSpecVersion is 18, not 17, and supportedTransactionVersion
-	// is 10, not 9: issue #231 (ADR-047 §4 + Amendment 1 + Amendment 2 --
+	// supportedSpecVersion is 19, not 18, and supportedTransactionVersion
+	// is 11, not 10: issue #231 slice 6/6 (ADR-047 §7 step 4) removes
+	// pallet-rewards' root-gated calculate_reward (call_index 0, a hole the
+	// surviving calls keep) and its RewardOrigin config and RewardCalculated
+	// event. A call REMOVAL changes the chain's call vocabulary, so
+	// transaction_version moves under #255's rule, and the bridge's exact-match
+	// gate refuses a runtime whose vocabulary it does not speak. Before that:
+	// issue #231 slice 3 took 18/10 -- the notes below. Before that: issue #231 (ADR-047 §4 + Amendment 1 + Amendment 2 --
 	// settle_provider_reward, slice 3/6 of #231's plan) gives pallet-
 	// rewards the permissionless settle_provider_reward (a NEW call
 	// encoding joins the chain's call space, so transaction_version moves

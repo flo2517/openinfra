@@ -84,11 +84,13 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 	defer f.mu.Unlock()
 	switch method {
 	case "state_getRuntimeVersion":
-		// specVersion 20, transactionVersion 12, not 18/10: issue #333
+		// specVersion 20, transactionVersion 12, not 19/11: issue #333
 		// (ADR-049 §1/§8 stage A) adds the inert pallet-governance at pallet
-		// index 21 (new calls, so transaction_version moves 10 -> 12 on top
-		// of PR #354's 19/11, and spec_version 18 -> 20). Before that,
-		// 18/10 was issue #231
+		// index 21 (new calls, so transaction_version moves 11 -> 12, and
+		// spec_version 19 -> 20). Before that, specVersion 19, transactionVersion 11,
+		// not 18/10: issue #231 slice 6/6 (calculate_reward and RewardOrigin removed;
+		// a call removal moves transaction_version). Before that, specVersion 18,
+		// transactionVersion 10, not 17/9: issue #231
 		// (ADR-047 §4 + Amendment 1 + Amendment 2 -- settle_provider_reward,
 		// slice 3/6 of #231's plan) gives pallet-rewards the permissionless
 		// settle_provider_reward (a NEW call encoding joins the chain's call

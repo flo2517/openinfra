@@ -107,7 +107,12 @@ impl FinalityTracker {
 /// Rust mirror of control-plane's `TestSupportedSpecVersionMatchesRuntime`.
 ///
 /// The values track `origin/main`'s runtime: spec 20 / transaction 12
-/// (#231 slice 3/6, ADR-047 §4 + Amendment 1 + Amendment 2 --
+/// (#333, below). Before that: spec 19 / transaction 11
+/// (#231 slice 6/6, ADR-047 §7 step 4: pallet-rewards loses calculate_reward
+/// (call_index 0, a hole) and RewardOrigin -- a call REMOVAL moves
+/// transaction_version 10 -> 11 under #255's rule; no layout this Agent
+/// decodes or signs changed, so the golden-byte fixtures do not move.
+/// Before that: spec 18 / transaction 10 (#231 slice 3/6, ADR-047 §4 + Amendment 1 + Amendment 2 --
 /// settle_provider_reward: pallet-rewards gains the permissionless
 /// settle_provider_reward (call_index 2), a NEW call encoding joins the
 /// chain's call space, so transaction_version moves 9 -> 10 under #255's

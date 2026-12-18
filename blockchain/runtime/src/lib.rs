@@ -339,6 +339,21 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // fake chain, agent-chain's verifier.rs, tenantclient's client.go)
     // move in lockstep, and transaction_version moves 9 -> 10 with them
     // -- the new call's encoding: see its own note below.
+    // spec_version 18 -> 19, transaction_version 10 -> 11 (issue #231,
+    // ADR-047 §7 step 4 -- slice 6/6: remove calculate_reward and
+    // RewardOrigin). pallet-rewards loses the root-gated calculate_reward
+    // (call_index 0) and its RewardCalculated event, and the RewardOrigin
+    // config item goes with them. Call index 0 is a deliberate HOLE:
+    // claim_reward keeps call_index 1 and settle_provider_reward keeps
+    // call_index 2, so every surviving call's SCALE encoding is unchanged.
+    // The call REMOVAL still changes the chain's call vocabulary, so
+    // transaction_version moves under #255's rule, the same reasoning that
+    // moved 8 -> 9 for slice 2's removals. The RewardCalculated variant's
+    // removal shifts the later rewards event indices down by one; no Go or
+    // Agent code decodes those indices (the bridge reads RewardBalances
+    // only). The extrinsic ENVELOPE is unchanged (runtimeExtrinsicVersion
+    // stays 4). The agent-chain build constants and registrar.go's
+    // supported versions are synced to 19/11 in this same PR.
     // Issue #333 (ADR-049 §1/§8 stage A): bumped 18 -> 20 (19 is PR #354's,
     // ADR-047 slice 6: this change is rebased on it). #255's rule bumps
     // spec_version on EVERY runtime code change; here a PALLET, its
@@ -1948,7 +1963,6 @@ impl pallet_openinfra_rewards::ReputationInspector<interface::AccountId>
 }
 
 impl pallet_openinfra_rewards::Config for Runtime {
-    type RewardOrigin = frame_system::EnsureRoot<Self::AccountId>;
     type MaxResourceUnits = MaxRewardResourceUnits;
     type MaxDuration = MaxRewardDuration;
     type MaxReputation = MaxReputation;

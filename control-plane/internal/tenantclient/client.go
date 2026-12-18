@@ -103,6 +103,8 @@ const (
 // at merge time -- see the package doc's runtime pin and drift_test.go (the
 // fifth aligned location; the drift detector fails the build when the
 // runtime renumbers and this pair does not follow).
+// 19/11 after ADR-047 slice 6/6 removed calculate_reward and RewardOrigin:
+// a call removal moves transaction_version, so this pair moves with it.
 const (
 	SupportedSpecVersion        = 20
 	SupportedTransactionVersion = 12
