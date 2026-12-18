@@ -1,0 +1,392 @@
+# ADR-060: Decentralized message queues and pub/sub (SQS and SNS equivalent)
+
+## Status
+
+Accepted (by the repository owner, 2026-12-18, via the project's decision card: the recommended answers to the questions in the Decisions section were accepted, except the economy questions, which stay open). This acceptance does not authorize implementation: the queue store still needs its own gate ADR under ADR-012 §6. Refs #351.
+
+It is not one of the gates named in ADR-012 §6 or ADR-043 §5. It answers issue #351, which asks for an
+ADR covering a message queue replicated across several providers with at-least-once delivery, a
+visibility timeout, dead-letter queues, pub/sub with HTTP subscriptions, producer and consumer
+authentication with tenant keys, and per-message billing through escrow or streaming (#51). Issue #351
+sits under the P4 AWS-equivalent track (#255).
+
+**Numbering note.** `060` follows ADR-051 (Proposed) in the requester's assignment. ADR-052 through
+ADR-059 are not on `origin/main` (checked in the worktree at `645b49f`). Whether any of them is claimed
+by an open pull request was not verified (`gh pr list` returned no output in this session).
+
+## Context
+
+### What #351 asks
+
+The issue lists four items under "À faire" and two acceptance criteria:
+
+1. An ADR for a message queue replicated across providers (a replicated log), at-least-once delivery,
+   a visibility timeout and dead-letter queues.
+2. Pub/sub with HTTP subscriptions and a queue.
+3. Producer and consumer authentication with the tenant's keys.
+4. Per-message billing through escrow or streaming (#51).
+
+Acceptance criteria: (a) no validated message is lost when a queue provider is killed; (b) throughput
+and latency are measured and documented.
+
+### What exists today, read from source
+
+Every reference below was checked in the worktree at `645b49f`.
+
+- **No message queue or pub/sub exists.** There is no Redis Pub/Sub, Redis Streams or Redis list usage
+  in `control-plane/`: `grep` for `.Publish(`, `XADD`, `XRead`, `.Subscribe(` and `PSubscribe` returns
+  only unrelated `repository.Publish` calls (for example `control-plane/cmd/frontendrelease/main.go:357`).
+  Redis holds only reconstructible heartbeat and cache state (ADR-005; `control-plane/internal/providerjoin/redis.go`,
+  `control-plane/internal/agentmanager/directory.go`).
+- **The only durable work queue is PostgreSQL.** The workload orchestrator claims rows with
+  `FOR UPDATE SKIP LOCKED` in `control-plane/internal/workloadapi/postgres.go:377-387` (`ClaimNext`). This is
+  an internal job queue of the authoritative Control Plane database, not a tenant-facing queue, and it is
+  not replicated across operators.
+- **The Provider Agent has no durable queue.** `provider-agent/crates/agent-chain/src/source_light.rs:154`
+  uses an in-memory `mpsc::unbounded_channel` for smoldot commands. No durable message structure was found
+  in `provider-agent/crates/`.
+- **A mailbox service already exists** (ADR-045 §4, Amendment 1). Its package doc is
+  `control-plane/internal/mailbox/mailbox.go:1-68`. It offers `PutEnvelope` and `GetEnvelope` only; a Put
+  needs the finalized lease consumer's signature (`mailbox.go:19-22`, `:27-36`, `control-plane/internal/envelopesig`);
+  a message is capped at `MaxEnvelopeBytes = 256 * 1024` (`mailbox.go:106`); and the store is in memory:
+  `type Store struct { envelopes map[uint64][]byte }` (`mailbox.go:196-198`, `NewStore` at `:203`). A held
+  envelope is deleted on chain observation, not on consumption (`mailbox.go:61-66`, `SweepOnce` at `:606`).
+  The command is `control-plane/cmd/mailbox/main.go`, with a 30 s sweep default (`:65`).
+- **An append-only signed log exists** (ADR-039). `control-plane/internal/eventlog/eventlog.go`:
+  `Entry` at `:62`, `CoreBytes` (domain-separated canonical bytes) at `:98`, `EventID` at `:113`,
+  `Signer` at `:180`, `Sign` at `:189`, `VerifyChain` at `:250`. The table is
+  `control-plane/migrations/000024_event_log.sql:43` (`event_log`), with `:102` (`event_log_rejections`)
+  and `:130` (`event_log_witness_acks`). `control-plane/internal/eventlog/postgres.go` appends and exports
+  rows (`:84`, `:112`, `:257`), and `Prune` is at `:377`. This log is stored in the Control Plane's
+  PostgreSQL, which is the authority ADR-043 removes.
+- **A hybrid KEM exists, unused by queues.** `control-plane/internal/hybridkem/doc.go` documents HPKE base
+  mode over X-Wing (ML-KEM-768 + X25519, KEM id `0x647a`, ChaCha20-Poly1305), with a Rust mirror at
+  `provider-agent/crates/agent-chain/src/hybridkem.rs`. This is the ADR-050 §2 construction.
+- **A non-hybrid envelope encryption helper exists, not wired.** `control-plane/internal/eventlog/encryption.go:15-24`
+  uses X25519 + AES-256-GCM. Its own doc says no real write path calls it (`:31-39`). It does not satisfy
+  ADR-050 §2, which forbids new stored encryption that is X25519-only.
+- **The wire contract has a dormant envelope.** `protocol/proto/openinfra/shared/v1/shared.proto:196`
+  defines `EventEnvelope`, with no real consumer. `SubscribeEvents` exists as a Control Plane gRPC streaming
+  export (`protocol/proto/openinfra/controlplane/v1/control_plane.proto:56`, implemented at
+  `control-plane/internal/providerjoin/subscribeevents.go:26`). It is a witness export, not a tenant pub/sub.
+- **Redis is not a durable store.** ADR-005 and ADR-039 keep Redis reconstructible only.
+
+### What the kill test requires (ADR-043 §2)
+
+ADR-043 §2 defines K1–K9 as the definition of done for a Control-Plane-optional network: a flow passes
+only if it works with no Control Plane or Portal process running. A message queue is a new tenant-facing
+flow that does not exist yet, so ADR-043 does not list it. This ADR must be judged against the same
+test. The ADR adds two candidate rows for the accepting reviewer (see Decision §9), without amending ADR-043.
+
+### Why a naive design fails
+
+- **Queue through the Control Plane**: the Control Plane becomes a required party for every send and
+  receive. That violates ADR-043 §1 ("not on any required path") and ADR-043 §2 (K1–K9).
+- **Queue as the existing mailbox service**: the mailbox is in memory (`mailbox.go:196-198`), so it loses
+  every message on restart, and it deletes on chain observation rather than on consumption. Neither
+  property matches a queue, and one operator running it is a single point of loss, which breaks
+  acceptance criterion (a).
+- **Queue in a new database**: `AGENTS.md` prohibits another database until its ADR-012 §6 gate is
+  accepted, and ADR-039 §10 shows the pattern for a single additive table. A queue replicated across
+  providers is not an additive table on one Control Plane instance. Its store is gated (Out of scope).
+
+## Decision
+
+### 1. Vocabulary
+
+| Term | Meaning in this ADR |
+|---|---|
+| **Queue** | A named, append-only, replicated log of tenant-signed, tenant-encrypted messages, with consumer leases (visibility timeouts). |
+| **Topic** | A named fan-out point: a producer appends once, and each subscription receives the messages through its own cursor on that topic's log. |
+| **Queue node** | An independently operated process that stores replicas of queue logs. It is a new role; see §8 and Open question 9. It is not the Control Plane, not the mailbox command, and not a Portal. |
+| **Subscription** | A consumer's named cursor on a topic, plus an optional HTTP push target. |
+| **Push relay** | An optional, untrusted process that forwards ciphertext to an HTTP endpoint. It holds no keys and has no authority (§6). |
+
+### 2. Queue model: a replicated, signed, hash-chained log
+
+The queue reuses the ADR-039 event-log discipline. It does not invent a new replay or ordering scheme
+(ADR-012 §4, "replay protection").
+
+- **Entry.** Each message is an entry of the form `QueueEntry { queue_id, producer_key, sequence,
+  prev_entry_hash, ciphertext, payload_hash, deadline, signature }`. `sequence` is monotonic per
+  `(queue_id, producer_key)`. `prev_entry_hash` hash-chains that producer's entries so a replica can prove
+  it holds a complete, unmodified run. The canonical bytes follow the domain-separated encoding of
+  `control-plane/internal/eventlog/eventlog.go:98-113`, with a new domain string. They are not a protobuf
+  marshal, so Go and Rust agree byte for byte.
+- **Deterministic message id.** `message_id = sha256(domain || queue_id || producer_key || sequence ||
+  payload_hash)`. Two replicas that received the same message compute the same id without coordination.
+  Duplicates are rejected, never merged.
+- **Plaintext is never seen by a queue node.** `ciphertext` is an HPKE (X-Wing, ADR-050 §2) seal to the
+  consumer's published hybrid key, with `info` bound to `queue_id` and `message_id`, following the
+  `EnvelopeInfo` pattern (`control-plane/internal/hybridkem/envelope_info.go`). `payload_hash` commits to
+  the plaintext, as ADR-012 §3 requires.
+- **Ordering.** FIFO only within a message group, which is `(queue_id, producer_key, group)`. There is no
+  global order across queues or producers. Cross-subject causality is expressed by a chain anchor where
+  one exists (§4), never by wall-clock time (ADR-012 §4).
+- **Deadlines are block-based.** `deadline` and every visibility timeout are expressed in finalized block
+  numbers, not wall-clock time, to follow ADR-012 §4's "deadline" rule. The concrete unit is an open question.
+
+### 3. Producers and consumers authenticate with tenant keys
+
+- **Producers.** Each append is signed by the producer's long-lived tenant key. Per ADR-050 §1 and §3, a
+  long-lived tenant identity signs with the composite Ed25519 + ML-DSA-65 signature, and both components
+  must verify. Ed25519 alone is not accepted for a tenant's long-lived key. Batching (Open question 8)
+  keeps the ML-DSA signature cost off the per-message path.
+- **Consumers.** A consumer's receive, acknowledge, extend-lease and subscribe requests are signed by its
+  own tenant key, with `(subject, nonce, deadline)`, the replay shape required by ADR-012 §4. A queue node
+  refuses any unsigned or stale request.
+- **Producer squatting is refused.** An append is accepted only with a valid producer signature, as the
+  consumer-signed PutEnvelope rule of ADR-045 Amendment 1 does for the mailbox. First-write-wins from any
+  unauthenticated party is not allowed.
+- **Chain-verified identity where a chain fact exists.** A tenant's public key is checked against the
+  finalized account that owns the queue, where the queue is bound to one. Queue ownership metadata goes
+  on chain only as a commitment (§5).
+- **Transport.** Client-to-node connections use TLS 1.3 with the X25519MLKEM768 hybrid group and no NIST
+  curve (ADR-048 §2). A node never accepts P-256 or P-384 key agreement, signature or certificate (ADR-048 §5).
+
+### 4. Replication, durability and the "no loss on kill" criterion
+
+- **Replica set.** A queue is stored on `R` queue nodes operated by at least three independent operators.
+  The default is `R = 5` and a write quorum of `W = 3` (Open question 6). A message is acknowledged to the
+  producer only after `W` replicas have durably stored it.
+- **Survival.** A queue survives the loss of any `R − W` replicas (two of five by default). Acceptance
+  criterion (a) is tested by killing replicas (Tests required, row T1). If fewer than `W` replicas answer,
+  the operation returns an explicit `degraded-quorum` error. It never reports success. This is the
+  degraded-reporting rule of ADR-012 §2 and `AGENTS.md`.
+- **Leaderless append (recommended).** Appends are leaderless quorum writes, not writes through a queue
+  leader, because a leader is a new single point of authority. Whether to use a leader is open (Open
+  question 7).
+- **Anchoring.** A queue node may publish a signed Merkle root of a window of entries as an on-chain
+  commitment (hash only, ADR-012 §3). This is optional, cost-bearing (ADR-046), and not needed for delivery.
+- **Storage.** Queue nodes keep their log as local append-only files on the node. They do not use
+  PostgreSQL. A queue store is a new storage mechanism, so it is gated (Out of scope).
+
+### 5. What may go on chain
+
+Only hashes and commitments (ADR-012 §3). The only permitted on-chain items are:
+
+- the queue commitment: `hash(queue_id || owner_account || replica_set_commitment || policy_hash)`;
+- optional window Merkle roots (§4).
+
+Messages, consumer identities beyond the account already on chain, subscriber endpoints, and any metadata
+that identifies a tenant never go on chain. Endpoints are not stored on chain (ADR-045 §4 rejects
+on-chain provider addresses). Replica discovery reuses provider public keys already in
+`pallet-provider-registry`, and endpoints travel as bounded locators, as ADR-045 §4 does for mailboxes.
+Any pallet storage for queues needs its own runtime gate (Open question 10).
+
+### 6. Pub/sub with HTTP subscriptions
+
+- **Pull is the primary path.** A subscriber pulls from the topic log with its own signed cursor (§3). Pull
+  needs no inbound connectivity and no HTTP endpoint, which avoids a push fan-out.
+- **HTTP push is an optional relay.** A subscription may name an HTTP endpoint. A push relay (any operator
+  may run one) forwards ciphertext only. It holds no keys, cannot decrypt, and cannot forge: the subscriber
+  verifies every message itself. The relay's only power is to withhold, which the visibility timeout covers.
+- **Endpoint validation.** A push target must be `https`, must not resolve to a private, loopback,
+  link-local or metadata address, and must be re-validated on every connection to block DNS rebinding.
+  An endpoint that fails this check is refused at subscribe time and again at push time.
+- **Fan-out cost.** Each subscription receives its own ciphertext under its own key, so fan-out cost is
+  linear in the number of subscriptions. Pricing and bounds for fan-out are open (Open question 9).
+
+### 7. Consumption, visibility timeout and dead letters
+
+- **Receive** sets a consumer lease on a message until a block deadline. The lease is a signed consumer
+  entry appended to the log (§2 shape), not a lock held by a node.
+- **Acknowledge** appends a signed acknowledgement that the consumer observed the message.
+- **Redelivery.** An unacknowledged message becomes visible again when its lease deadline passes.
+  Redelivery is by design, and it is the cause of duplicates.
+- **At-least-once** (recommended). Every consumer must be idempotent on `message_id` (§2). Exactly-once
+  is not promised, because removing duplicates during a replica partition needs coordination the design
+  avoids (Open question 1).
+- **Dead letters.** After `max_receives` deliveries (default 5, Open question 4), the message is moved to a
+  dead-letter queue (a normal queue with its own id and retention). The move is a signed log entry, not a
+  deletion.
+- **Retention.** Messages expire after a bounded retention window (Open question 3). Expiry and erasure
+  are described in §10.
+
+### 8. Where queue nodes run
+
+Queue nodes are a new, separately deployed role, not the Provider Agent's workload-execution role and not
+the mailbox command. Each node is an independent operator's process, holds its own long-lived identity
+(composite, ADR-050 §1), and has no Control Plane credential, origin or dependency. A provider may run a
+queue node alongside its Agent. The two processes share no authority. Whether this role belongs in a
+separate binary or in the Agent is Open question 9.
+
+### 9. Kill-test rows (proposal; ADR-043 unchanged)
+
+This ADR proposes two rows for ADR-043 §2, to be adopted or rejected by the accepting reviewer:
+
+| # | Flow | Passes when |
+|---|---|---|
+| K10 | Queue send and receive | A tenant sends a message, a consumer receives, processes and acknowledges it, with no Control Plane or Portal process running, and survives the loss of `R − W` queue nodes |
+| K11 | Pub/sub fan-out | A topic delivers the same message to two subscriptions, one pull and one HTTP push via a relay, with no Control Plane or Portal process running |
+
+Queues and pub/sub pass the kill test only when they carry no Control Plane credential and do not depend
+on the mailbox command, which is a Portal-style deployment.
+
+### 10. Erasure and privacy
+
+- Message payloads are tenant data (ADR-012 §3, "encrypted, tenant-scoped, erasable"). They are sealed
+  end to end to the consumer's hybrid key, so a queue node holds ciphertext it cannot read.
+- Erasure is by key destruction where possible: a consumer that destroys its HPKE private key makes every
+  replica's ciphertext unreadable (ADR-012 §4). Replicas that still hold ciphertext after retention expiry
+  must delete it, but deletion cannot be proved and the design does not rely on it.
+- Queue names, sizes, timing and the number of messages are metadata visible to queue nodes. Padding and
+  size bucketing are out of scope here and listed in Open question 5.
+
+### 11. Staged rollout and rollback (ADR-012 §7)
+
+- **Stage Q0 (no service).** Canonical encoding, test vectors shared by Go and Rust, and a specification
+  of the signed request and lease shapes. No node runs.
+- **Stage Q1 (single operator, testnet).** One queue node, one replica, a fixed `W = R = 1`. It proves
+  the protocol, not durability. Clearly labelled as non-durable in its docs and dashboard, per the
+  degraded-reporting rule.
+- **Stage Q2 (three or more operators, testnet).** `R = 5, W = 3`, with replica kill tests (T1–T3).
+  Acceptance criterion (a) must pass here.
+- **Stage Q3 (pub/sub and push relay).** Adds topics, subscriptions and the optional HTTP push relay.
+- **Stage Q4 (billing).** Adds per-message metering through escrow (ADR-029), with streaming (#51) later.
+- **Rollback.** Each stage keeps its predecessor operable for one release. A queue can be drained (no new
+  appends, existing messages delivered until retention expires) and retired without touching chain state.
+  No message acknowledged at quorum is lost by a rollback. Disabling a queue must not change any on-chain
+  fact, because queues add none beyond §5.
+
+## Threat model
+
+New exposure a queue creates, beyond ADR-012 §2:
+
+| Threat | Effect | Mitigation direction |
+|---|---|---|
+| Queue node withholds or drops a message | Message never delivered | Quorum acknowledgement (`W`); visibility timeout; consumer retry; detection by hash-chain gap (§2) |
+| Queue node reads or alters payloads | Tenant data exposed or changed | End-to-end HPKE seal; `payload_hash` commitment; signature verification by the consumer |
+| Producer squatting (a stranger appends to a tenant's queue) | Planted or conflicting messages | Append requires the producer's signature (§3); ADR-045 Amendment 1 rule |
+| Replay of a producer append or consumer request | Duplicate or stale effect | Per-producer monotonic sequence; `(subject, nonce, deadline)` on consumer requests (ADR-012 §4) |
+| Duplicate delivery after redelivery or partition | Double processing | At-least-once is documented; consumers are idempotent on `message_id` |
+| Message reordering across replicas | Wrong processing order | FIFO only per message group; hash-chain per producer; no wall-clock ordering |
+| Poison message retried forever | Consumer capacity exhausted | `max_receives` and dead-letter queue (§7) |
+| Consumer acknowledges without processing | Message lost to the application | Acknowledgement is the consumer's own signed claim; the tenant owns the failure of its own consumer |
+| Push relay forges or reads a message | Subscriber misled or exposed | Relay holds no keys; subscriber verifies signature and hash; relay may only withhold |
+| SSRF through an HTTP subscription | Relay reaches internal services or cloud metadata | `https` only; private, loopback, link-local and metadata ranges refused; re-validated per connection |
+| Queue or subscription flooding (spam) | Storage and fan-out exhaustion | Deposits and per-account bounds from ADR-046 §3–§4; retention bound; per-queue quotas |
+| Metadata leakage (sizes, timing, queue names) | Tenant activity correlated by any queue node | Stated, not solved; Open question 5 |
+| Operator collusion across replicas | Coordinated withholding or rewriting of a queue's log | Independent operators (`R` replicas across three or more operators); detection by witnesses (ADR-039 §9); not fully solved (ADR-012 §2) |
+| Quantum harvest of ciphertext | Later decryption of stored messages | Hybrid X-Wing HPKE from day one (ADR-050 §2); no X25519-only path |
+| Replica keeps ciphertext after retention | Data outlives its retention | Key destruction is the erasure mechanism (§10); deletion is best effort and not relied on |
+| Control Plane reintroduced as required relay | Violates ADR-043 | Kill-test rows K10 and K11 (§9) forbid it; no Control Plane credential is granted to a queue node |
+
+## Tests required
+
+A future implementation must pass these. Each is a separate test, not a combined check.
+
+1. **T1 — no loss on kill (acceptance (a)).** With `R = 5, W = 3` across three operators, kill any two
+   replicas after a quorum ack. Every acknowledged message is delivered exactly once or more, and none is lost.
+2. **T2 — degraded quorum is explicit.** With three or more replicas unavailable, a send returns
+   `degraded-quorum` and never success. A test asserts the error and the absence of a partial ack.
+3. **T3 — kill-test K10 without a Control Plane.** Start no Control Plane process and no Portal. A tenant
+   sends, a consumer receives, processes and acknowledges. The test fails if any Control Plane address is
+   contacted.
+4. **T4 — node cannot read payloads.** A queue node's stored bytes contain no plaintext. The test seals a
+   known plaintext and greps the node's files and logs for it.
+5. **T5 — composite signature requires both components.** A producer signature with the Ed25519 component
+   stripped, or with the ML-DSA component stripped, is refused. Both components individually replayed as
+   stand-alone signatures are refused.
+6. **T6 — producer squatting refused.** An append without a valid producer signature, or signed by another
+   key, is refused and recorded in a rejection log, not silently dropped.
+7. **T7 — replay and duplicate.** A replayed producer append is refused by sequence. A consumer request
+   with a stale deadline or a reused nonce is refused.
+8. **T8 — block-deadline visibility timeout.** A received but unacknowledged message becomes visible again
+   exactly when its block deadline passes, and not earlier. The test uses block numbers, not wall time.
+9. **T9 — dead letter after `max_receives`.** A message that is never acknowledged moves to the dead-letter
+   queue after the configured count, as a signed log entry, and is not deleted.
+10. **T10 — FIFO per group.** Two messages in one group are delivered in sequence order; no order is promised
+    across groups or queues.
+11. **T11 — hash-chain gap detection.** A replica missing an entry in a producer's chain is detected, and a
+    reordered chain is rejected by `VerifyChain`-style verification.
+12. **T12 — retention and erasure.** After the retention window, the replica deletes the ciphertext. After
+    key destruction, the remaining ciphertext is unreadable.
+13. **T13 — on-chain content is hashes only.** The chain-facing write for a queue carries only the commitment
+    of §5, never a message, a subscriber endpoint or a tenant identifier.
+14. **T14 — no NIST curve.** The transport and the signatures reject P-256 and P-384 key agreement,
+    signature and certificate (ADR-048 §5), and a dependency check fails if one is added.
+15. **T15 — SSRF refusal.** A subscription to a private, loopback, link-local or metadata address is refused
+    at subscribe time, and again when the target re-resolves to such an address at push time (DNS rebinding).
+16. **T16 — push relay is ciphertext-only.** A relay that alters a message is detected by the subscriber's
+    signature and hash check, and the relay cannot decrypt.
+17. **T17 — cross-language vectors.** Go and Rust produce byte-identical canonical entry bytes and
+    `message_id`, pinned by committed vectors, as `control-plane/internal/hybridkem/vectors_test.go` does
+    for the envelope.
+18. **T18 — throughput and latency measured.** Acceptance (b): a benchmark records send and receive throughput
+    and p50/p99 latency for a stated message size and replica count, and the result is committed as
+    documentation. A missing measurement fails the test.
+19. **T19 — rollback keeps acknowledged messages.** Drain and retire a queue; every message acknowledged at
+    quorum before the rollback is still delivered until retention expires.
+
+## Out of scope
+
+- **The queue store.** Storing a replicated log on queue nodes is a new storage mechanism. It is gated by
+  the ADR-012 §6 storage gate (ADR-021's remaining scope for #58 and #59, not yet accepted) and must not use
+  PostgreSQL (ADR-024 / ADR-039) unless it is a new gate ADR. Any new queue store needs its own gate ADR under
+  ADR-012 §6 before any code, per `AGENTS.md`. This ADR does not authorize it.
+- **The consensus or quorum protocol** beyond the recommendation in §4 (leaderless quorum append). It needs its
+  own ADR, which is the replication gate for a multi-operator log.
+- **A queue or pub/sub runtime pallet** and any on-chain queue registry. New runtime storage needs its own gate.
+- **Fees, pricing and token economics.** Per-message billing is a product choice (Open question 11). It runs
+  through ADR-029 escrow and ADR-046 fees, and needs its own decision.
+- **Streaming payments** (#51), which is gated by #19 metering and settlement.
+- **An SQS- or SNS-compatible API surface.** A translating Portal is allowed by ADR-043 §3, and it is not a
+  queue node. Its design is out of scope.
+- **Cross-region placement, exactly-once delivery, and global ordering.**
+- **Size padding and metadata hiding** (Open question 5).
+- **Changing the mailbox service or ADR-045.** The mailbox stays as it is. This ADR only says it must not be reused as
+  the queue store.
+- **Amending ADR-043 or ADR-012.** Kill-test rows K10 and K11 are proposals only.
+
+## Consequences
+
+- Queues and pub/sub get a documented, testable destination: the kill-test rows K10 and K11, and tests T1–T19.
+- The mailbox remains a delivery channel for workload specs. This ADR keeps it apart from the queue, so a
+  queue is not built on an in-memory, single-operator service.
+- Queue implementation is blocked on a new storage gate. Until that gate is accepted, only the canonical
+  encoding and test vectors (Stage Q0) can proceed.
+- The Control Plane gains no authority. A queue node carries no Control Plane credential.
+- Per-message billing and a queue registry on chain each need their own decisions.
+
+## Decisions (accepted 2026-12-18)
+
+- Q1 (delivery semantics): at-least-once, with idempotent consumers. Reason: exactly-once needs coordination across replicas during partitions.
+- Q2 (ordering): FIFO per message group only. Reason: a total order per queue needs a leader, which is a new authority.
+- Q3 (retention): 14-day default and 14-day maximum in stage 1. Reason: a longer maximum needs a storage-cost decision and an erasure review first.
+- Q4 (dead letters): 5 receives, then the dead-letter queue, with the same retention as the source queue. Reason: the recommended default bounds poison-message retries without a new retention rule.
+- Q6 (replication): R=5 and W=3, across at least three independent operators. A queue refuses to start below three and reports the degraded state. Reason: the recommended defaults give survival of two replica losses with explicit degraded reporting.
+- Q7 (appends): leaderless quorum, with no queue leader. Reason: a leader is a single point of authority under ADR-043.
+
+## Open questions for the accepting reviewer
+
+5. **Metadata.** Does padding or size bucketing of messages and queue names belong in this ADR?
+   *Recommendation:* no for the first stage. State the leakage in the threat model, and revisit with a dedicated ADR
+   if tenants need it.
+8. **Signature cost.** Is per-message composite ML-DSA-65 acceptable, given its signature size?
+   *Recommendation:* sign a batch Merkle root per window with the composite key, and keep per-message Ed25519 for
+   the fast path where the producer's key is available. The batched form needs its own test vectors (T17).
+9. **Queue node role.** A separate binary, or a mode of the Provider Agent?
+   *Recommendation:* a separate binary (§8). It keeps the Agent's workload-execution role unchanged and avoids
+   mixing storage duty with workload duty on one process.
+10. **On-chain metadata.** Does the queue commitment need a runtime pallet?
+    *Recommendation:* not in the first stage. Use provider keys already on chain and bounded locators. A pallet
+    needs its own gate under ADR-012 §6.
+11. **Pricing.** How is a message billed?
+    *Recommendation:* a per-request charge plus a per-GB-month retention charge, settled through ADR-029 escrow, with
+    usage reported by queue nodes and checked by validators as ADR-029 §6 describes. The numbers are a product
+    decision and are not set here. Streaming (#51) comes later.
+12. **Kill-test rows.** Should K10 and K11 be added to ADR-043 §2?
+    *Recommendation:* yes. Without them ADR-043 does not cover queues, and a queue could be built on the Control Plane
+    without failing any row.
+13. **Mailbox reuse.** Should the queue reuse the mailbox command?
+    *Recommendation:* no. Reuse only the consumer-signature check (`control-plane/internal/envelopesig`), not the
+    in-memory store (`mailbox.go:196-198`) or the chain-observation deletion (`mailbox.go:61-66`).
+
+## Verification
+
+Docs only. This change adds one file, `docs/adr/060-queues-and-pubsub.md`. No build, test or lint was run,
+because no code changed (`make fmt`, `make lint` and `make test` are not affected by a Markdown file). The
+file references were checked against the worktree at `645b49f` as listed in Context. ADR-055 was not found:
+`origin/claude/adr-055-object-and-block-storage` does not exist on the remote (`git ls-remote` returned no
+refs), and ADR-055 is not on `main`. This ADR does not depend on its content.
