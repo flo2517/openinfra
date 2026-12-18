@@ -844,7 +844,7 @@ jobs:
           echo "benchmarking blob: $BLOB"
           ./target/release/openinfra-node benchmark pallet \
             --runtime "$BLOB" \
-            --pallet=pallet_scheduling,pallet_openinfra_lease \
+            --pallet=pallet_scheduling,pallet_openinfra_lease,pallet_governance \
             --extrinsic='*' \
             --steps=10 \
             --repeat=20 \

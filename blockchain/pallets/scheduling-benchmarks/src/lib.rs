@@ -61,7 +61,8 @@ pub const MAX_CANDIDATES: u32 = 1024;
 /// `endow_account`); at `T = Runtime` the extrinsics dispatch through the
 /// real pallets with the real runtime wiring.
 pub trait Config:
-    pallet_openinfra_lease::Config
+    pallet_governance::Config
+    + pallet_openinfra_lease::Config
     + pallet_provider_registry::Config
     + pallet_reputation::Config
     + pallet_resource_market::Config
@@ -76,6 +77,16 @@ pub trait Config:
     /// MutateHold-only), so the runtime implements this over its own
     /// Currency wiring (pallet-balances' mint).
     fn endow_account(who: &Self::AccountId, amount: u64);
+
+    /// ADR-049 stage A (issue #333): makes exactly `validators` the
+    /// runtime's active bonded validator set (the governance body), through
+    /// the real `pallet-network-validator` storage -- the runtime
+    /// implements it (this crate does not depend on that pallet).
+    fn seed_active_validators(validators: &[Self::AccountId]);
+
+    /// A governance proposal call of `len` remark bytes, as the runtime's
+    /// call type (the SCALE-encoded size is what the suite varies).
+    fn remark_proposal(len: u32) -> <Self as pallet_governance::Config>::Proposal;
 }
 
 /// ADR-046 §3 (issue #230): the benchmark endowment -- far above the
@@ -104,6 +115,12 @@ pub struct LeaseBench<T: Config>(pallet_openinfra_lease::Pallet<T>);
 /// one-line list extension (named follow-up in issue #229's PR -- the
 /// .github surface is out of that slice's authorized scope).
 pub struct ProviderRegistryBench<T: Config>(pallet_provider_registry::Pallet<T>);
+
+/// The `#[benchmarks]`-generated `Benchmarking` impl target for the
+/// governance suite (ADR-049 §1 / §8 stage A, issue #333): the four
+/// `pallet-governance` extrinsics. Registered by the runtime under the
+/// pallet's own name (`pallet_governance`).
+pub struct GovernanceBench<T: Config>(pallet_governance::Pallet<T>);
 
 /// The workload requirements every benchmark asks for (1 core / 100 MB /
 /// 10 GB -- the same figures `pallet-lease`'s hook tests seed), against an
