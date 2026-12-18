@@ -72,14 +72,18 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "put-envelope" {
 		return runPutEnvelope(args[1:])
 	}
+	if len(args) > 0 && args[0] == "keystore" {
+		return runKeystore(args[1:])
+	}
 	if len(args) == 0 || args[0] != "submit" {
 		fmt.Fprintln(os.Stderr, `usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]`)
 		fmt.Fprintln(os.Stderr, "   or: tenantctl account --wallet <seed-file>   (prints the tenant's chain account -- fund it first: deployments/scripts/fund-dev-providers.sh)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl put-envelope --wallet <seed-file> --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file>   (signs + PUTs an already-sealed envelope -- ADR-045 Amendment 1)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl keystore new --out <file> | tenantctl keystore migrate --wallet <seed-file>   (encrypted wallet keystore, ADR-062 §3.2)")
 		if len(args) > 0 {
-			return fmt.Errorf("unknown subcommand %q (only `submit`, `account` and `put-envelope` exist)", args[0])
+			return fmt.Errorf("unknown subcommand %q (only `submit`, `account`, `put-envelope` and `keystore` exist)", args[0])
 		}
-		return errors.New("a subcommand is required (`submit`, `account` or `put-envelope`)")
+		return errors.New("a subcommand is required (`submit`, `account`, `put-envelope` or `keystore`)")
 	}
 
 	flags := flag.NewFlagSet("tenantctl submit", flag.ExitOnError)
@@ -151,10 +155,11 @@ func run(args []string) error {
 		}
 	}
 
-	seed, err := os.ReadFile(*walletPath)
+	seed, err := loadWalletSeed(*walletPath)
 	if err != nil {
-		return fmt.Errorf("read the wallet seed: %w", err)
+		return err
 	}
+	defer zeroBytes(seed)
 
 	locators := splitLocators(*mailboxesRaw)
 	if len(locators) == 0 || len(locators) > tenantclient.MaxDeliveryLocators {
@@ -274,10 +279,11 @@ func runAccount(args []string) error {
 	if *walletPath == "" {
 		return errors.New("missing required flag: --wallet")
 	}
-	seed, err := os.ReadFile(*walletPath)
+	seed, err := loadWalletSeed(*walletPath)
 	if err != nil {
-		return fmt.Errorf("read the wallet seed: %w", err)
+		return err
 	}
+	defer zeroBytes(seed)
 	account, err := tenantclient.AccountFromSeed(seed)
 	if err != nil {
 		return err
@@ -333,10 +339,11 @@ func runPutEnvelope(args []string) error {
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required flags: %s", strings.Join(missing, ", "))
 	}
-	seed, err := os.ReadFile(*walletPath)
+	seed, err := loadWalletSeed(*walletPath)
 	if err != nil {
-		return fmt.Errorf("read the wallet seed: %w", err)
+		return err
 	}
+	defer zeroBytes(seed)
 	envelope, err := os.ReadFile(*envelopePath)
 	if err != nil {
 		return fmt.Errorf("read the envelope file: %w", err)
