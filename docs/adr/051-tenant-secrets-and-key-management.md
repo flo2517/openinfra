@@ -2,8 +2,7 @@
 
 ## Status
 
-Proposed. Not accepted. This document authorizes no implementation and changes no code. It is
-written for the repository owner to review and, if accepted, to settle the open questions below.
+Accepted (by the repository owner, 2026-12-18, via the project's decision card: the recommended answers to the questions in the Decisions section were accepted, except the economy questions, which stay open). This acceptance does not authorize implementation: every gate named in the Decision section still applies. This document changes no code.
 Refs #344.
 
 It is not one of the gates named in ADR-012 §6 or ADR-043 §5. It answers issue #344, which asks for
@@ -312,20 +311,21 @@ A future implementation must pass all of these before it ships.
   it waits on ADR-050 stage 1.
 - No new on-chain state, no new extrinsic, and no new Control Plane authority.
 
+## Decisions (accepted 2026-12-18)
+
+- Q1 (rotation UX): file-mounted live rotation only, no environment variables with restart. Reason: it is the only form that meets the no-restart criterion.
+- Q2 (limits): 16 secrets per lease, 64 KiB each, inside the 256 KiB envelope bound. Reason: bounded and simple to test.
+- Q5 (tenant root backup): keep both a seed file and a recovery phrase, with no escrow. Loss of the root means loss of the secrets history. Reason: no third party may hold the key.
+- Q6 (Portal custody): no Portal holds the tenant secrets root in v1. Reason: a Portal holding it would be an authority that ADR-043 forbids.
+- Q12 (ADR-045 wording): align ADR-045 §3 to the X-Wing code in a separate amendment, which this ADR does not make. Reason: the code is the fact, and the text is stale.
+- Provider plaintext visibility (not a numbered question): the provider can see the plaintext of secrets during the lease until Stage 4 TEE work (ADR-022, #60). Accepted, and to be stated in user-facing documentation. Reason: no current design can prevent it.
+
 ## Open questions for the accepting reviewer
 
 Product and economic choices. The design above is a recommendation for each.
 
-1. **Rotation UX.** Accept file-mounted live rotation only (recommended, the only form that meets the
-   no-restart criterion), or also environment variables with a restart?
-2. **Limits.** Maximum secrets per lease and maximum size per secret. Proposed: 16 secrets, 64 KiB each,
-   inside the 256 KiB envelope bound.
 3. **Who pays for update traffic and mailbox storage**, and whether updates carry a deposit (ADR-046).
 4. **Padding.** Pad envelopes to fixed size buckets to hide secret size, at the cost of bandwidth?
-5. **Tenant root backup.** A seed file, a recovery phrase, or both? Accept that loss of TSR is loss of
-   the secrets history, with no escrow?
-6. **Portal custody.** May a Portal hold TSR for tenants who opt in (ADR-043 open question 4)? Recommended:
-   not for secrets in v1.
 7. **Threshold.** Wanted at all? If so, k-of-n across the tenant's own devices first, and provider shares
    only after ADR-020.
 8. **Retention after stop.** How long may a provider keep plaintext after lease end? Recommended: zero at stop.
@@ -335,7 +335,6 @@ Product and economic choices. The design above is a recommendation for each.
     temporary measure, is rejected here.
 11. **Volume keys.** Accept that the provider sees a volume key for the life of the lease, as it does a
     secret? Or require a volume key that only the tenant holds, which would need a different storage design?
-12. **ADR-045 wording.** Should ADR-045's X25519 text be aligned to the X-Wing code, as a separate amendment?
 
 ## Verification
 
