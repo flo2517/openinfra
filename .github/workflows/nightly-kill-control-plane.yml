@@ -1,0 +1,61 @@
+name: Nightly kill-Control-Plane
+
+# Issue #338: runs tests/e2e/suites/90-kill-control-plane.sh (ADR-043 §2
+# K1-K9) on the full Compose stack, once a night and on demand. It is NOT a
+# required PR check: a full stack needs a from-source Substrate build, which
+# does not fit the PR runners (see tests/e2e/AGENTS.md).
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  kill-control-plane:
+    name: K1-K9 kill-Control-Plane report
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Prepare environment file
+        run: cp .env.example .env
+
+      - name: Bring up the dev stack
+        run: make dev-up
+
+      - name: Run suite 90 (K1-K9, row by row)
+        run: |
+          set -o pipefail
+          E2E_REPORT_DIR="$RUNNER_TEMP/kill-cp-reports" tests/e2e/run.sh 90-kill-control-plane
+
+      - name: Copy the report into the workspace
+        if: always()
+        run: |
+          mkdir -p tests/e2e/reports
+          cp "$RUNNER_TEMP"/kill-cp-reports/*.md tests/e2e/reports/ 2>/dev/null || true
+
+      - name: Upload the K1-K9 report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kill-control-plane-report-${{ github.run_id }}
+          path: tests/e2e/reports/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Dump compose logs on failure
+        if: failure()
+        run: docker compose --env-file .env -f deployments/docker-compose.yml logs --no-color --tail=500 || true
+
+      - name: Tear the stack down
+        if: always()
+        run: docker compose --env-file .env -f deployments/docker-compose.yml down -v || true
