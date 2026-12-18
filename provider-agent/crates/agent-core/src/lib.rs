@@ -329,6 +329,14 @@ pub struct ExecutorSettings {
     /// one of the four quotas with no local check before being handed to
     /// `tc`.
     pub max_egress_mbps: i32,
+    /// ADR-051 §3/§5: the host directory under which each workload's secrets
+    /// are written (one `<workload_id>/` subdirectory each) and bind-mounted
+    /// read-only into its container. It MUST be on a memory-backed filesystem
+    /// (tmpfs or ramfs): the Agent refuses to write a secret anywhere else. It
+    /// is a path as the Docker daemon sees it (the bind mount's source), so an
+    /// Agent running in a container needs the same host path mounted into it.
+    #[serde(default = "default_secrets_dir")]
+    pub secrets_dir: PathBuf,
     /// ADR-033 §6/§7: the VM-workload ceiling, independent of
     /// `max_workloads` -- VMs carry meaningfully heavier per-instance
     /// overhead (a full guest kernel and its own memory footprint before
@@ -423,6 +431,10 @@ fn default_setpriv_binary() -> PathBuf {
     PathBuf::from("setpriv")
 }
 
+fn default_secrets_dir() -> PathBuf {
+    PathBuf::from("/run/openinfra/secrets")
+}
+
 fn default_vmm_account() -> String {
     "openinfra-vmm".to_string()
 }
@@ -440,6 +452,7 @@ impl Default for ExecutorSettings {
             max_memory_mb: 16_384,
             pids_limit: 128,
             max_egress_mbps: 10_000,
+            secrets_dir: default_secrets_dir(),
             // ADR-033 §7: VM support is off by default, full stop --
             // even on hardware that would otherwise pass the KVM probe.
             max_vm_workloads: 0,

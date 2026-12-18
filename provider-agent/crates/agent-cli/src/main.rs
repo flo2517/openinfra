@@ -1444,6 +1444,10 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     if let Some(value) = parse_env("OPENINFRA_AGENT_MAX_EGRESS_MBPS")? {
         config.executor.max_egress_mbps = value;
     }
+    // ADR-051 §3/§5: where workload secrets are materialized (must be tmpfs).
+    if let Some(value) = parse_env::<std::path::PathBuf>("OPENINFRA_AGENT_SECRETS_DIR")? {
+        config.executor.secrets_dir = value;
+    }
     // ADR-033 §7 / issue #168 point 4: the operator's explicit,
     // separate-from-hardware-capability opt-in to running VM workloads at
     // all -- see ExecutorSettings::vm_enabled's own doc comment for why
