@@ -41,11 +41,13 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -56,6 +58,7 @@ import (
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 
 	"github.com/openinfra/network/internal/tenantclient"
+	"github.com/openinfra/network/internal/walletlogin"
 )
 
 func main() {
@@ -69,17 +72,21 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "account" {
 		return runAccount(args[1:])
 	}
+	if len(args) > 0 && args[0] == "login-sign" {
+		return runLoginSign(args[1:], os.Stdout)
+	}
 	if len(args) > 0 && args[0] == "put-envelope" {
 		return runPutEnvelope(args[1:])
 	}
 	if len(args) == 0 || args[0] != "submit" {
 		fmt.Fprintln(os.Stderr, `usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]`)
 		fmt.Fprintln(os.Stderr, "   or: tenantctl account --wallet <seed-file>   (prints the tenant's chain account -- fund it first: deployments/scripts/fund-dev-providers.sh)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl login-sign --wallet <seed-file> --nonce <hex>   (signs a dashboard login challenge -- ADR-014 Amendment 1)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl put-envelope --wallet <seed-file> --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file>   (signs + PUTs an already-sealed envelope -- ADR-045 Amendment 1)")
 		if len(args) > 0 {
-			return fmt.Errorf("unknown subcommand %q (only `submit`, `account` and `put-envelope` exist)", args[0])
+			return fmt.Errorf("unknown subcommand %q (only `submit`, `account`, `login-sign` and `put-envelope` exist)", args[0])
 		}
-		return errors.New("a subcommand is required (`submit`, `account` or `put-envelope`)")
+		return errors.New("a subcommand is required (`submit`, `account`, `login-sign` or `put-envelope`)")
 	}
 
 	flags := flag.NewFlagSet("tenantctl submit", flag.ExitOnError)
@@ -283,6 +290,48 @@ func runAccount(args []string) error {
 		return err
 	}
 	fmt.Println(hex.EncodeToString(account[:]))
+	return nil
+}
+
+// runLoginSign implements `tenantctl login-sign --wallet <seed-file> --nonce
+// <hex>`: it signs a dashboard login challenge (ADR-014 Amendment 1). The
+// dashboard no longer keeps a key in the browser, so the person asks the
+// console for a challenge, runs this against the same wallet seed `submit`
+// uses (the dashboard account is therefore the tenant's chain account), and
+// pastes the printed account and signature back. The seed is read here and
+// never leaves the machine; only the public account and the signature are
+// printed. Output is two `key: value` lines so the person can copy each.
+func runLoginSign(args []string, out io.Writer) error {
+	flags := flag.NewFlagSet("tenantctl login-sign", flag.ContinueOnError)
+	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file")
+	nonceHex := flags.String("nonce", "", "the challenge nonce shown by the console, in hex")
+	flags.Usage = func() {
+		fmt.Fprintln(os.Stderr, "usage: tenantctl login-sign --wallet <seed-file> --nonce <hex>")
+		flags.PrintDefaults()
+	}
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if *walletPath == "" {
+		return errors.New("missing required flag: --wallet")
+	}
+	if *nonceHex == "" {
+		return errors.New("missing required flag: --nonce")
+	}
+	nonce, err := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(*nonceHex), "0x"))
+	if err != nil || len(nonce) == 0 {
+		return errors.New("--nonce must be the challenge nonce in hex, exactly as the console shows it")
+	}
+	seed, err := os.ReadFile(*walletPath)
+	if err != nil {
+		return fmt.Errorf("read the wallet seed: %w", err)
+	}
+	account, err := tenantclient.AccountFromSeed(seed)
+	if err != nil {
+		return err
+	}
+	signature := ed25519.Sign(ed25519.NewKeyFromSeed(seed), walletlogin.LoginMessage(nonce))
+	fmt.Fprintf(out, "account: %s\nscheme: 0 (Ed25519)\nsignature: %s\n", hex.EncodeToString(account[:]), hex.EncodeToString(signature))
 	return nil
 }
 

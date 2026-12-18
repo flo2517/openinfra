@@ -29,11 +29,25 @@
   <main id="main">
     <section class="panel" id="auth-panel">
       <div class="panel-head"><div><span class="eyebrow">COMPTE</span><h2>Connexion par portefeuille</h2></div></div>
-      <div id="auth-unsupported" class="warning" role="alert" hidden>Ce navigateur ne prend pas en charge Ed25519 via WebCrypto — la connexion par portefeuille n'est pas disponible ici.</div>
+      <div id="auth-legacy" class="warning" role="alert" hidden>
+        <p><strong>Ancienne clé supprimée de ce navigateur.</strong> Les versions précédentes de cette page gardaient votre clé privée dans le stockage du navigateur, où un script malveillant pouvait la lire. Elle vient d'en être retirée.</p>
+        <p>Compte concerné : <code id="auth-legacy-account"></code></p>
+        <p id="auth-legacy-detail">Pour continuer à utiliser ce compte, enregistrez la clé maintenant dans un fichier (sous forme de graine de 32 octets, lisible par <code>tenantctl --wallet</code>). Elle n'est conservée qu'en mémoire jusqu'au rechargement de cette page : après, elle est perdue.</p>
+        <button id="auth-legacy-download" type="button">Enregistrer la clé dans un fichier</button>
+      </div>
       <div id="auth-logged-out">
-        <p class="muted">Une clé locale (Ed25519, générée dans ce navigateur) sert d'identité — voir ADR-014. Aucune extension de portefeuille requise pour cette première version.</p>
-        <p class="account-line">Compte local : <code id="auth-account">—</code></p>
-        <button id="auth-connect" type="button">Se connecter</button>
+        <p class="muted">Cette page ne garde aucune clé de signature (ADR-014, amendement 1). Demandez un défi, signez-le avec une clé que vous gardez hors du navigateur, puis collez le compte et la signature ci-dessous.</p>
+        <button id="auth-request-challenge" type="button">Demander un défi</button>
+        <div id="auth-sign-step" hidden>
+          <p class="muted">Défi (valable jusqu'à <span id="auth-expires"></span>) :</p>
+          <p><code id="auth-nonce"></code></p>
+          <p class="muted">Signez-le avec : <code>tenantctl login-sign --wallet &lt;fichier-graine&gt; --nonce &lt;défi&gt;</code></p>
+          <p><label>Compte (hex, 64 caractères) <input id="auth-account-input" type="text" autocomplete="off" spellcheck="false" size="66"></label></p>
+          <p><label>Schéma <select id="auth-scheme"><option value="0">Ed25519</option><option value="1">Sr25519</option></select></label></p>
+          <p><label>Signature (hex, 128 caractères) <input id="auth-signature" type="text" autocomplete="off" spellcheck="false" size="130"></label></p>
+          <button id="auth-connect" type="button">Se connecter</button>
+        </div>
+        <p id="auth-login-message" class="warning" role="status" hidden></p>
       </div>
       <div id="auth-logged-in" hidden>
         <p class="muted">Connecté en tant que <code id="auth-connected-account"></code>. Session valable jusqu'à <span id="auth-session-expiry"></span>.</p>

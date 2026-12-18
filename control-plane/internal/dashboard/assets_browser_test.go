@@ -1,7 +1,9 @@
 package dashboard
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -38,4 +40,49 @@ func TestDashboardAssetsLoadInABrowser(t *testing.T) {
 		t.Fatalf("dashboard assets failed to load the way a browser loads them:\n%s", strings.TrimSpace(string(output)))
 	}
 	t.Log(strings.TrimSpace(string(output)))
+}
+
+// TestDashboardKeepsNoSigningKeyInBrowserStorage is ADR-063's test 1 for
+// the existing dashboard (ADR-014 Amendment 1): auth.js must remove the
+// legacy `openinfra_wallet_key` JWK from localStorage, write nothing key-
+// shaped to any storage during a login, and never touch crypto.subtle.
+// Like the load test above it runs under node and is not skipped without it.
+func TestDashboardKeepsNoSigningKeyInBrowserStorage(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node is required to run the dashboard auth storage harness and was not found on PATH: %v", err)
+	}
+	output, err := exec.Command(node, "auth_storage_harness.js", "assets").CombinedOutput()
+	if err != nil {
+		t.Fatalf("auth.js broke the no-key-in-browser-storage contract:\n%s", strings.TrimSpace(string(output)))
+	}
+	t.Log(strings.TrimSpace(string(output)))
+}
+
+// TestDashboardAssetsDoNotPersistKeys is a static backstop for the harness
+// above: no asset may write to localStorage at all, or touch the key-
+// management half of WebCrypto. A page that never stores anything long-lived
+// has nothing for an XSS to read (ADR-063 §3).
+func TestDashboardAssetsDoNotPersistKeys(t *testing.T) {
+	files, err := filepath.Glob("assets/*.js")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no dashboard assets found: %v", err)
+	}
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for lineNumber, line := range strings.Split(string(data), "\n") {
+			code := line
+			if i := strings.Index(code, "//"); i >= 0 {
+				code = code[:i]
+			}
+			for _, forbidden := range []string{"localStorage.setItem", "indexedDB", "generateKey", "exportKey", "crypto.subtle.sign"} {
+				if strings.Contains(code, forbidden) {
+					t.Errorf("%s:%d uses %q: the dashboard must not generate, hold or export a signing key (ADR-014 Amendment 1)", file, lineNumber+1, forbidden)
+				}
+			}
+		}
+	}
 }
