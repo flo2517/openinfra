@@ -29,10 +29,11 @@
   <main id="main">
     <section class="panel" id="auth-panel">
       <div class="panel-head"><div><span class="eyebrow">COMPTE</span><h2>Connexion par portefeuille</h2></div></div>
-      <div id="auth-legacy" class="warning" role="alert" hidden>
-        <p><strong>Ancienne clé supprimée de ce navigateur.</strong> Les versions précédentes de cette page gardaient votre clé privée dans le stockage du navigateur, où un script malveillant pouvait la lire. Elle vient d'en être retirée.</p>
+      <div id="auth-legacy" class="warning legacy-key" role="alert" hidden>
+        <h3>Action requise : enregistrez votre ancienne clé maintenant</h3>
+        <p>Les versions précédentes de cette page gardaient votre clé privée dans le stockage du navigateur, où un script malveillant pouvait la lire. <strong>Elle vient d'en être supprimée.</strong></p>
+        <p id="auth-legacy-detail"><strong>Cette clé sera perdue définitivement si vous rechargez ou fermez cette page.</strong> Sans elle, vous ne pourrez plus vous connecter à ce compte depuis le tableau de bord ; la prochaine connexion créera un nouveau compte. Enregistrez-la maintenant dans un fichier (graine de 32 octets, lisible par <code>tenantctl --wallet</code>) et gardez ce fichier hors du navigateur.</p>
         <p>Compte concerné : <code id="auth-legacy-account"></code></p>
-        <p id="auth-legacy-detail">Pour continuer à utiliser ce compte, enregistrez la clé maintenant dans un fichier (sous forme de graine de 32 octets, lisible par <code>tenantctl --wallet</code>). Elle n'est conservée qu'en mémoire jusqu'au rechargement de cette page : après, elle est perdue.</p>
         <button id="auth-legacy-download" type="button">Enregistrer la clé dans un fichier</button>
       </div>
       <div id="auth-logged-out">

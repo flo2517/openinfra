@@ -259,12 +259,21 @@ function offerLegacySeed(legacy) {
   $('auth-legacy').hidden = false;
   if (!legacy.seed) {
     $('auth-legacy-detail').textContent =
-      'Une ancienne cl\u00e9 illisible a \u00e9t\u00e9 supprim\u00e9e de ce navigateur. Reconnectez-vous avec une cl\u00e9 g\u00e9r\u00e9e hors du navigateur.';
+      'Une ancienne cl\u00e9 illisible a \u00e9t\u00e9 supprim\u00e9e de ce navigateur et ne peut pas \u00eatre r\u00e9cup\u00e9r\u00e9e. Reconnectez-vous avec une cl\u00e9 g\u00e9r\u00e9e hors du navigateur.';
     $('auth-legacy-download').hidden = true;
     return;
   }
   let seed = legacy.seed;
   $('auth-legacy-account').textContent = legacy.accountHex;
+  // While the seed is only in memory, leaving the page loses it for good:
+  // ask the browser to confirm before a reload or close. Cleared as soon as
+  // the seed has been saved and forgotten.
+  const warnBeforeLeaving = event => {
+    event.preventDefault();
+    event.returnValue = '';
+  };
+  window.addEventListener('beforeunload', warnBeforeLeaving);
+  if (typeof $('auth-legacy').scrollIntoView === 'function') $('auth-legacy').scrollIntoView({ block: 'start' });
   $('auth-legacy-download').addEventListener('click', () => {
     if (!seed) return;
     const url = URL.createObjectURL(new Blob([seed], { type: 'application/octet-stream' }));
@@ -276,6 +285,7 @@ function offerLegacySeed(legacy) {
     link.remove();
     URL.revokeObjectURL(url);
     seed = null;
+    window.removeEventListener('beforeunload', warnBeforeLeaving);
     $('auth-legacy-download').hidden = true;
     $('auth-legacy-detail').textContent =
       'Cl\u00e9 enregistr\u00e9e dans votre fichier et oubli\u00e9e par cette page. Gardez ce fichier hors du navigateur.';

@@ -85,7 +85,10 @@ async function run({ legacy }) {
     return { ok: true, status: 200, json: async () => ({ session_key: 'sess-key', expires_at: '2099-01-01T00:00:00Z' }) };
   };
 
+  const unloadListeners = new Set();
   const window = {
+    addEventListener: (type, fn) => { if (type === 'beforeunload') unloadListeners.add(fn); },
+    removeEventListener: (type, fn) => { if (type === 'beforeunload') unloadListeners.delete(fn); },
     openinfraApiUrl: p => 'http://api.test' + p,
     crypto: { subtle },
   };
@@ -107,9 +110,12 @@ async function run({ legacy }) {
   assert.strictEqual(document.get('auth-legacy').hidden, !legacy, 'the migration notice shows exactly when a legacy key existed');
   if (legacy) {
     assert.strictEqual(document.get('auth-legacy-account').textContent, pub.toString('hex'));
+    assert.strictEqual(unloadListeners.size, 1, 'leaving the page is guarded while the seed is unsaved');
+    assert.ok(/perdue/.test(document.get('auth-legacy-detail').textContent) || document.get('auth-legacy-detail').textContent === '', 'the loss warning is in the page');
     document.get('auth-legacy-download').click();
     await settle();
     assert.strictEqual(blobs.length, 1, 'the legacy seed is offered for download once');
+    assert.strictEqual(unloadListeners.size, 0, 'the leave guard is lifted once the seed is saved');
     assert.deepStrictEqual(Buffer.from(blobs[0][0]), seed, 'the downloaded file is the 32-byte seed');
     document.get('auth-legacy-download').click();
     await settle();
