@@ -3381,10 +3381,16 @@ mod tests {
     ///    arithmetic as the sibling test) go to the provider, and the
     ///    second call is refused.
     ///
-    /// Not covered here: the validator challenge path (`submit_evidence`,
-    /// `close_round`) needs registered validators with stake, which this
-    /// fixture does not set up. It is the next step if this test is to
-    /// cover the full K6 row.
+    /// 3. The validator challenge path runs with no operator. Six fresh
+    ///    accounts register as Network Validators with the minimum stake.
+    ///    For the ended round 3 (inside the closing window), the committee
+    ///    of five draws from them, and the sixth is the outsider. Evidence
+    ///    is admitted only from assigned members, once per validator, and
+    ///    never with a copied payload hash. `close_round` is refused
+    ///    before quorum and for an open or out-of-window round, then
+    ///    commits the trimmed mean (7_000) to reputation, and accrues
+    ///    points only to the three submissions that survived trimming.
+    ///    The round cannot be closed twice or re-submitted.
     #[test]
     fn rounds_and_rewards_run_on_chain_alone_with_no_control_plane() {
         use frame_support::{assert_noop, assert_ok, traits::Hooks as _};
@@ -3438,6 +3444,160 @@ mod tests {
                     fixture.lease_id
                 ),
                 pallet_openinfra_rewards::Error::<Runtime>::LeaseAlreadyRewarded
+            );
+
+            // 3. The validator challenge path, with no operator. Six
+            // fresh accounts fund themselves through `Currency` (not a
+            // root call) and register with the minimum stake. None of
+            // them is a bonded provider or an escrow payer.
+            use frame_support::traits::Currency as _;
+            let validators: Vec<interface::AccountId> = (10_u8..16)
+                .map(|n| interface::AccountId::from([n; 32]))
+                .collect();
+            for validator in &validators {
+                let _ = pallet_balances::Pallet::<Runtime>::deposit_creating(validator, 10_000);
+                assert_ok!(NetworkValidator::register_validator(
+                    RuntimeOrigin::signed(validator.clone()),
+                    MinValidatorStake::get()
+                ));
+            }
+            let provider = fixture.provider.clone();
+            // Round 3 ended at block 300 and is inside the closing
+            // window at block 450 (current round 4).
+            let round = 3_u64;
+            let dimension = pallet_network_validator::ScoreDimension::Reliability;
+            let committee = NetworkValidator::committee(&provider, round);
+            assert_eq!(committee.len(), 5, "target committee of five");
+            let outsider = validators
+                .iter()
+                .find(|validator| !committee.contains(validator))
+                .expect("six validators, five on the committee")
+                .clone();
+            let submit = |who: &interface::AccountId, round: u64, score: u16, hash: u8| {
+                NetworkValidator::submit_evidence(
+                    RuntimeOrigin::signed(who.clone()),
+                    provider.clone(),
+                    round,
+                    dimension,
+                    score,
+                    10,
+                    [hash; 32],
+                )
+            };
+
+            // Refusals on the submission path.
+            assert_noop!(
+                submit(&outsider, round, 6_000, 0xA0),
+                pallet_network_validator::Error::<Runtime>::NotAssignedToRound
+            );
+            assert_noop!(
+                submit(&provider, round, 6_000, 0xA1),
+                pallet_network_validator::Error::<Runtime>::NotAnActiveValidator
+            );
+            assert_noop!(
+                submit(&committee[0], 2, 6_000, 0xA2),
+                pallet_network_validator::Error::<Runtime>::RoundNotOpen
+            );
+            assert_noop!(
+                submit(&committee[0], round, 10_001, 0xA3),
+                pallet_network_validator::Error::<Runtime>::ScoreOutOfBounds
+            );
+
+            // First submission, then the refusals that depend on it.
+            assert_ok!(submit(&committee[0], round, 5_000, 0x01));
+            assert_noop!(
+                submit(&committee[0], round, 6_000, 0x02),
+                pallet_network_validator::Error::<Runtime>::DuplicateSubmission
+            );
+            assert_noop!(
+                submit(&committee[1], round, 6_000, 0x01),
+                pallet_network_validator::Error::<Runtime>::CopiedEvidence
+            );
+            assert_ok!(submit(&committee[1], round, 6_000, 0x02));
+
+            // Two submissions is below MinQuorum (3): closing is refused,
+            // and so is closing a round that has not ended yet.
+            assert_noop!(
+                NetworkValidator::close_round(
+                    RuntimeOrigin::signed(outsider.clone()),
+                    provider.clone(),
+                    round,
+                    dimension
+                ),
+                pallet_network_validator::Error::<Runtime>::QuorumNotReached
+            );
+            assert_noop!(
+                NetworkValidator::close_round(
+                    RuntimeOrigin::signed(outsider.clone()),
+                    provider.clone(),
+                    4,
+                    dimension
+                ),
+                pallet_network_validator::Error::<Runtime>::RoundNotEnded
+            );
+            assert_noop!(
+                NetworkValidator::close_round(
+                    RuntimeOrigin::signed(outsider.clone()),
+                    provider.clone(),
+                    0,
+                    dimension
+                ),
+                pallet_network_validator::Error::<Runtime>::RoundOutsideClosingWindow
+            );
+
+            // The remaining three committee members complete the round.
+            assert_ok!(submit(&committee[2], round, 7_000, 0x03));
+            assert_ok!(submit(&committee[3], round, 8_000, 0x04));
+            assert_ok!(submit(&committee[4], round, 9_000, 0x05));
+
+            // Any active validator may close, including one off the
+            // committee. Scores 5_000..9_000 trim to 6_000..8_000: mean
+            // 7_000. Only the three survivors earn points.
+            assert_ok!(NetworkValidator::close_round(
+                RuntimeOrigin::signed(outsider.clone()),
+                provider.clone(),
+                round,
+                dimension
+            ));
+            assert_eq!(
+                pallet_reputation::Pallet::<Runtime>::dimension_score_bps(
+                    &provider,
+                    pallet_reputation::pallet::VectorDimension::Reliability
+                ),
+                7_000
+            );
+            let points = ValidatorPointsPerAcceptedSubmission::get();
+            assert_eq!(
+                pallet_openinfra_rewards::RewardBalances::<Runtime>::get(&committee[0]),
+                0,
+                "the lowest score is trimmed"
+            );
+            for survivor in &committee[1..4] {
+                assert_eq!(
+                    pallet_openinfra_rewards::RewardBalances::<Runtime>::get(survivor),
+                    points
+                );
+            }
+            assert_eq!(
+                pallet_openinfra_rewards::RewardBalances::<Runtime>::get(&committee[4]),
+                0,
+                "the highest score is trimmed"
+            );
+
+            // A closed round is closed for good: no second close, and no
+            // late evidence for it.
+            assert_noop!(
+                NetworkValidator::close_round(
+                    RuntimeOrigin::signed(outsider.clone()),
+                    provider.clone(),
+                    round,
+                    dimension
+                ),
+                pallet_network_validator::Error::<Runtime>::RoundAlreadyClosed
+            );
+            assert_noop!(
+                submit(&committee[0], round, 5_000, 0x06),
+                pallet_network_validator::Error::<Runtime>::RoundAlreadyClosed
             );
         });
     }
