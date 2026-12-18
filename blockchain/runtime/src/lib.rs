@@ -339,7 +339,22 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // fake chain, agent-chain's verifier.rs, tenantclient's client.go)
     // move in lockstep, and transaction_version moves 9 -> 10 with them
     // -- the new call's encoding: see its own note below.
-    spec_version: 18,
+    // spec_version 18 -> 19, transaction_version 10 -> 11 (issue #231,
+    // ADR-047 §7 step 4 -- slice 6/6: remove calculate_reward and
+    // RewardOrigin). pallet-rewards loses the root-gated calculate_reward
+    // (call_index 0) and its RewardCalculated event, and the RewardOrigin
+    // config item goes with them. Call index 0 is a deliberate HOLE:
+    // claim_reward keeps call_index 1 and settle_provider_reward keeps
+    // call_index 2, so every surviving call's SCALE encoding is unchanged.
+    // The call REMOVAL still changes the chain's call vocabulary, so
+    // transaction_version moves under #255's rule, the same reasoning that
+    // moved 8 -> 9 for slice 2's removals. The RewardCalculated variant's
+    // removal shifts the later rewards event indices down by one; no Go or
+    // Agent code decodes those indices (the bridge reads RewardBalances
+    // only). The extrinsic ENVELOPE is unchanged (runtimeExtrinsicVersion
+    // stays 4). The agent-chain build constants and registrar.go's
+    // supported versions are synced to 19/11 in this same PR.
+    spec_version: 19,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -490,7 +505,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // = 4: the TxExtension layout's version) is unchanged. The agent-chain
     // build constants (EXPECTED_SPEC_VERSION / EXPECTED_TRANSACTION_VERSION,
     // issue #276's drift guard) are synced to 18/10 in this same PR.
-    transaction_version: 10,
+    transaction_version: 11,
     system_version: 1,
 };
 
@@ -1922,7 +1937,6 @@ impl pallet_openinfra_rewards::ReputationInspector<interface::AccountId>
 }
 
 impl pallet_openinfra_rewards::Config for Runtime {
-    type RewardOrigin = frame_system::EnsureRoot<Self::AccountId>;
     type MaxResourceUnits = MaxRewardResourceUnits;
     type MaxDuration = MaxRewardDuration;
     type MaxReputation = MaxReputation;
