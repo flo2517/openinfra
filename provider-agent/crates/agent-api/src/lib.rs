@@ -26,6 +26,7 @@ pub mod openinfra {
     }
 }
 
+pub mod secrets;
 pub mod specdelivery;
 
 pub use openinfra::agent::v1 as proto;
@@ -532,6 +533,18 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             "gRPC: DeployRequest received for workload {}",
             req.workload_id
         );
+
+        // ADR-051 P2 / §3: the Control Plane's push path never carries secret
+        // material. Refused before any chain check or event, and the value is
+        // neither logged nor stored.
+        if let Err(message) = secrets::refuse_custodial_secrets(&req.secrets) {
+            warn!(
+                workload_id = %req.workload_id,
+                secret_count = req.secrets.len(),
+                "deploy refused: secrets on the push path"
+            );
+            return Err(Status::invalid_argument(message));
+        }
 
         // Issue #228 Phase A slice 2 (ADR-044 §3, design §3.1): the chain
         // verification runs strictly AFTER the disconnect gate above and
@@ -1612,6 +1625,28 @@ mod tests {
             .expect_err("Deploy must be refused while disconnected");
         assert_eq!(status.code(), tonic::Code::FailedPrecondition);
         assert!(status.message().contains("disconnected"));
+    }
+
+    #[tokio::test]
+    async fn deploy_over_the_push_path_refuses_secrets_and_never_reaches_the_executor() {
+        let (identity, _dir) = test_identity();
+        let (server, _dir) = test_server(identity);
+        let status = server
+            .deploy(Request::new(DeployRequest {
+                workload_id: "11111111-1111-1111-1111-111111111111".to_string(),
+                lease_id: "1".to_string(),
+                image: "busybox:1.36".to_string(),
+                secrets: vec![SecretFile {
+                    name: "db-password".to_string(),
+                    value: b"CANARY-VALUE-123".to_vec(),
+                }],
+                ..Default::default()
+            }))
+            .await
+            .expect_err("a push carrying secrets must be refused");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains("ADR-051"), "{}", status.message());
+        assert!(!status.message().contains("CANARY-VALUE-123"));
     }
 
     #[tokio::test]
