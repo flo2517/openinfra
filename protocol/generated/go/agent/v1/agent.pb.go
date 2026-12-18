@@ -195,7 +195,7 @@ func (x GetWorkloadStatusResponse_State) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use GetWorkloadStatusResponse_State.Descriptor instead.
 func (GetWorkloadStatusResponse_State) EnumDescriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{13, 0}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{14, 0}
 }
 
 type GetAgentInfoResponse struct {
@@ -524,8 +524,26 @@ type DeployRequest struct {
 	// at this stage, ADR-038 §6.2 / ADR-020); it reads and records it for
 	// the audit surface.
 	SchedulingBlockHash []byte `protobuf:"bytes,11,opt,name=scheduling_block_hash,json=schedulingBlockHash,proto3" json:"scheduling_block_hash,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// ADR-051 §3 (tenant secrets, Stage 1): secret files the Agent writes into
+	// this workload's read-only, memory-backed secret mount. They exist ONLY in
+	// a spec the tenant sealed to the provider (ADR-045): the sealed WorkloadSpec
+	// payload is this message, so the values reach the Agent inside the envelope
+	// and are committed through the salted spec_hash, never on chain.
+	//
+	// The Control Plane never carries secret material (ADR-051 P2, "custodial
+	// requests refuse secrets"): a DeployRequest that arrives over the Agent's
+	// push-path Deploy RPC with any `secrets` is refused with
+	// INVALID_ARGUMENT, and nothing is stored. Limits (ADR-051 Q2): at most 16
+	// entries, 64 KiB per value, names matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}
+	// and unique.
+	//
+	// Additive and wire-compatible: an older Agent ignores unknown field 12, so
+	// a tenant must not rely on a secret reaching an Agent that predates this
+	// field -- the Agent's own spec-delivery gate refuses a spec carrying
+	// secrets it cannot yet mount rather than running the workload without them.
+	Secrets       []*SecretFile `protobuf:"bytes,12,rep,name=secrets,proto3" json:"secrets,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *DeployRequest) Reset() {
@@ -635,6 +653,67 @@ func (x *DeployRequest) GetSchedulingBlockHash() []byte {
 	return nil
 }
 
+func (x *DeployRequest) GetSecrets() []*SecretFile {
+	if x != nil {
+		return x.Secrets
+	}
+	return nil
+}
+
+// ADR-051 §3: one named secret value. `name` becomes a file name in the
+// workload's secret mount, so it is a single plain path component.
+type SecretFile struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Value         []byte                 `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SecretFile) Reset() {
+	*x = SecretFile{}
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SecretFile) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SecretFile) ProtoMessage() {}
+
+func (x *SecretFile) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SecretFile.ProtoReflect.Descriptor instead.
+func (*SecretFile) Descriptor() ([]byte, []int) {
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *SecretFile) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *SecretFile) GetValue() []byte {
+	if x != nil {
+		return x.Value
+	}
+	return nil
+}
+
 // ADR-034 §1/§7: one Cinder volume attached into this container. volume_id
 // is the Docker named volume's own name (agent-executor mints it
 // deterministically from the Cinder volume_id, see agent-executor's own
@@ -653,7 +732,7 @@ type VolumeAttachment struct {
 
 func (x *VolumeAttachment) Reset() {
 	*x = VolumeAttachment{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[4]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -665,7 +744,7 @@ func (x *VolumeAttachment) String() string {
 func (*VolumeAttachment) ProtoMessage() {}
 
 func (x *VolumeAttachment) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[4]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -678,7 +757,7 @@ func (x *VolumeAttachment) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VolumeAttachment.ProtoReflect.Descriptor instead.
 func (*VolumeAttachment) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{4}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *VolumeAttachment) GetVolumeId() string {
@@ -717,7 +796,7 @@ type PortSecurityContext struct {
 
 func (x *PortSecurityContext) Reset() {
 	*x = PortSecurityContext{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[5]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -729,7 +808,7 @@ func (x *PortSecurityContext) String() string {
 func (*PortSecurityContext) ProtoMessage() {}
 
 func (x *PortSecurityContext) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[5]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -742,7 +821,7 @@ func (x *PortSecurityContext) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PortSecurityContext.ProtoReflect.Descriptor instead.
 func (*PortSecurityContext) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{5}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *PortSecurityContext) GetRules() []*SecurityGroupRule {
@@ -774,7 +853,7 @@ type SecurityGroupRule struct {
 
 func (x *SecurityGroupRule) Reset() {
 	*x = SecurityGroupRule{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[6]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -786,7 +865,7 @@ func (x *SecurityGroupRule) String() string {
 func (*SecurityGroupRule) ProtoMessage() {}
 
 func (x *SecurityGroupRule) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[6]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -799,7 +878,7 @@ func (x *SecurityGroupRule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SecurityGroupRule.ProtoReflect.Descriptor instead.
 func (*SecurityGroupRule) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{6}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *SecurityGroupRule) GetDirection() string {
@@ -853,7 +932,7 @@ type VmSpec struct {
 
 func (x *VmSpec) Reset() {
 	*x = VmSpec{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[7]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -865,7 +944,7 @@ func (x *VmSpec) String() string {
 func (*VmSpec) ProtoMessage() {}
 
 func (x *VmSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[7]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -878,7 +957,7 @@ func (x *VmSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VmSpec.ProtoReflect.Descriptor instead.
 func (*VmSpec) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{7}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *VmSpec) GetVmImageUrl() string {
@@ -917,7 +996,7 @@ type ResourceLimits struct {
 
 func (x *ResourceLimits) Reset() {
 	*x = ResourceLimits{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[8]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -929,7 +1008,7 @@ func (x *ResourceLimits) String() string {
 func (*ResourceLimits) ProtoMessage() {}
 
 func (x *ResourceLimits) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[8]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -942,7 +1021,7 @@ func (x *ResourceLimits) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResourceLimits.ProtoReflect.Descriptor instead.
 func (*ResourceLimits) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{8}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ResourceLimits) GetCpuCores() float32 {
@@ -977,7 +1056,7 @@ type DeployResponse struct {
 
 func (x *DeployResponse) Reset() {
 	*x = DeployResponse{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[9]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -989,7 +1068,7 @@ func (x *DeployResponse) String() string {
 func (*DeployResponse) ProtoMessage() {}
 
 func (x *DeployResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[9]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1002,7 +1081,7 @@ func (x *DeployResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeployResponse.ProtoReflect.Descriptor instead.
 func (*DeployResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{9}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *DeployResponse) GetSuccess() bool {
@@ -1035,7 +1114,7 @@ type StopRequest struct {
 
 func (x *StopRequest) Reset() {
 	*x = StopRequest{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[10]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1047,7 +1126,7 @@ func (x *StopRequest) String() string {
 func (*StopRequest) ProtoMessage() {}
 
 func (x *StopRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[10]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1060,7 +1139,7 @@ func (x *StopRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopRequest.ProtoReflect.Descriptor instead.
 func (*StopRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{10}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *StopRequest) GetWorkloadId() string {
@@ -1080,7 +1159,7 @@ type StopResponse struct {
 
 func (x *StopResponse) Reset() {
 	*x = StopResponse{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[11]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1092,7 +1171,7 @@ func (x *StopResponse) String() string {
 func (*StopResponse) ProtoMessage() {}
 
 func (x *StopResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[11]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1105,7 +1184,7 @@ func (x *StopResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopResponse.ProtoReflect.Descriptor instead.
 func (*StopResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{11}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *StopResponse) GetSuccess() bool {
@@ -1131,7 +1210,7 @@ type GetWorkloadStatusRequest struct {
 
 func (x *GetWorkloadStatusRequest) Reset() {
 	*x = GetWorkloadStatusRequest{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[12]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1143,7 +1222,7 @@ func (x *GetWorkloadStatusRequest) String() string {
 func (*GetWorkloadStatusRequest) ProtoMessage() {}
 
 func (x *GetWorkloadStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[12]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1156,7 +1235,7 @@ func (x *GetWorkloadStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetWorkloadStatusRequest.ProtoReflect.Descriptor instead.
 func (*GetWorkloadStatusRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{12}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *GetWorkloadStatusRequest) GetWorkloadId() string {
@@ -1177,7 +1256,7 @@ type GetWorkloadStatusResponse struct {
 
 func (x *GetWorkloadStatusResponse) Reset() {
 	*x = GetWorkloadStatusResponse{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[13]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1189,7 +1268,7 @@ func (x *GetWorkloadStatusResponse) String() string {
 func (*GetWorkloadStatusResponse) ProtoMessage() {}
 
 func (x *GetWorkloadStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[13]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1202,7 +1281,7 @@ func (x *GetWorkloadStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetWorkloadStatusResponse.ProtoReflect.Descriptor instead.
 func (*GetWorkloadStatusResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{13}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *GetWorkloadStatusResponse) GetWorkloadId() string {
@@ -1234,7 +1313,7 @@ type GetInventoryRequest struct {
 
 func (x *GetInventoryRequest) Reset() {
 	*x = GetInventoryRequest{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[14]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1246,7 +1325,7 @@ func (x *GetInventoryRequest) String() string {
 func (*GetInventoryRequest) ProtoMessage() {}
 
 func (x *GetInventoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[14]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1259,7 +1338,7 @@ func (x *GetInventoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetInventoryRequest.ProtoReflect.Descriptor instead.
 func (*GetInventoryRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{14}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{15}
 }
 
 type GetInventoryResponse struct {
@@ -1273,7 +1352,7 @@ type GetInventoryResponse struct {
 
 func (x *GetInventoryResponse) Reset() {
 	*x = GetInventoryResponse{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[15]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1285,7 +1364,7 @@ func (x *GetInventoryResponse) String() string {
 func (*GetInventoryResponse) ProtoMessage() {}
 
 func (x *GetInventoryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[15]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1298,7 +1377,7 @@ func (x *GetInventoryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetInventoryResponse.ProtoReflect.Descriptor instead.
 func (*GetInventoryResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{15}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *GetInventoryResponse) GetCpuCores() float32 {
@@ -1330,7 +1409,7 @@ type StreamMetricsRequest struct {
 
 func (x *StreamMetricsRequest) Reset() {
 	*x = StreamMetricsRequest{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[16]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1342,7 +1421,7 @@ func (x *StreamMetricsRequest) String() string {
 func (*StreamMetricsRequest) ProtoMessage() {}
 
 func (x *StreamMetricsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[16]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1355,7 +1434,7 @@ func (x *StreamMetricsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamMetricsRequest.ProtoReflect.Descriptor instead.
 func (*StreamMetricsRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{16}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{17}
 }
 
 type StreamMetricsResponse struct {
@@ -1369,7 +1448,7 @@ type StreamMetricsResponse struct {
 
 func (x *StreamMetricsResponse) Reset() {
 	*x = StreamMetricsResponse{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[17]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1381,7 +1460,7 @@ func (x *StreamMetricsResponse) String() string {
 func (*StreamMetricsResponse) ProtoMessage() {}
 
 func (x *StreamMetricsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[17]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1394,7 +1473,7 @@ func (x *StreamMetricsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamMetricsResponse.ProtoReflect.Descriptor instead.
 func (*StreamMetricsResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{17}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *StreamMetricsResponse) GetMetricName() string {
@@ -1439,7 +1518,7 @@ type MeasureBandwidthRequest struct {
 
 func (x *MeasureBandwidthRequest) Reset() {
 	*x = MeasureBandwidthRequest{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[18]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1451,7 +1530,7 @@ func (x *MeasureBandwidthRequest) String() string {
 func (*MeasureBandwidthRequest) ProtoMessage() {}
 
 func (x *MeasureBandwidthRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[18]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1464,7 +1543,7 @@ func (x *MeasureBandwidthRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MeasureBandwidthRequest.ProtoReflect.Descriptor instead.
 func (*MeasureBandwidthRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{18}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *MeasureBandwidthRequest) GetProbeId() string {
@@ -1501,7 +1580,7 @@ type MeasureBandwidthResponse struct {
 
 func (x *MeasureBandwidthResponse) Reset() {
 	*x = MeasureBandwidthResponse{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[19]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1513,7 +1592,7 @@ func (x *MeasureBandwidthResponse) String() string {
 func (*MeasureBandwidthResponse) ProtoMessage() {}
 
 func (x *MeasureBandwidthResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[19]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1526,7 +1605,7 @@ func (x *MeasureBandwidthResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MeasureBandwidthResponse.ProtoReflect.Descriptor instead.
 func (*MeasureBandwidthResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{19}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *MeasureBandwidthResponse) GetProbeId() string {
@@ -1572,7 +1651,7 @@ type HealthCheckRequest struct {
 
 func (x *HealthCheckRequest) Reset() {
 	*x = HealthCheckRequest{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[20]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1584,7 +1663,7 @@ func (x *HealthCheckRequest) String() string {
 func (*HealthCheckRequest) ProtoMessage() {}
 
 func (x *HealthCheckRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[20]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1597,7 +1676,7 @@ func (x *HealthCheckRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthCheckRequest.ProtoReflect.Descriptor instead.
 func (*HealthCheckRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{20}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{21}
 }
 
 type HealthCheckResponse struct {
@@ -1610,7 +1689,7 @@ type HealthCheckResponse struct {
 
 func (x *HealthCheckResponse) Reset() {
 	*x = HealthCheckResponse{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[21]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1622,7 +1701,7 @@ func (x *HealthCheckResponse) String() string {
 func (*HealthCheckResponse) ProtoMessage() {}
 
 func (x *HealthCheckResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[21]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1635,7 +1714,7 @@ func (x *HealthCheckResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthCheckResponse.ProtoReflect.Descriptor instead.
 func (*HealthCheckResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{21}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *HealthCheckResponse) GetHealthy() bool {
@@ -1660,7 +1739,7 @@ type GetAgentInfoRequest struct {
 
 func (x *GetAgentInfoRequest) Reset() {
 	*x = GetAgentInfoRequest{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[22]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1672,7 +1751,7 @@ func (x *GetAgentInfoRequest) String() string {
 func (*GetAgentInfoRequest) ProtoMessage() {}
 
 func (x *GetAgentInfoRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[22]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1685,7 +1764,7 @@ func (x *GetAgentInfoRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetAgentInfoRequest.ProtoReflect.Descriptor instead.
 func (*GetAgentInfoRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{22}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{23}
 }
 
 type GetUsageSummaryRequest struct {
@@ -1697,7 +1776,7 @@ type GetUsageSummaryRequest struct {
 
 func (x *GetUsageSummaryRequest) Reset() {
 	*x = GetUsageSummaryRequest{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[23]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1709,7 +1788,7 @@ func (x *GetUsageSummaryRequest) String() string {
 func (*GetUsageSummaryRequest) ProtoMessage() {}
 
 func (x *GetUsageSummaryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[23]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1722,7 +1801,7 @@ func (x *GetUsageSummaryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetUsageSummaryRequest.ProtoReflect.Descriptor instead.
 func (*GetUsageSummaryRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{23}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *GetUsageSummaryRequest) GetWorkloadId() string {
@@ -1750,7 +1829,7 @@ type GetUsageSummaryResponse struct {
 
 func (x *GetUsageSummaryResponse) Reset() {
 	*x = GetUsageSummaryResponse{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[24]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1762,7 +1841,7 @@ func (x *GetUsageSummaryResponse) String() string {
 func (*GetUsageSummaryResponse) ProtoMessage() {}
 
 func (x *GetUsageSummaryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[24]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1775,7 +1854,7 @@ func (x *GetUsageSummaryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetUsageSummaryResponse.ProtoReflect.Descriptor instead.
 func (*GetUsageSummaryResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{24}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *GetUsageSummaryResponse) GetSummary() *v1.MeteringSummary {
@@ -1814,7 +1893,7 @@ type DeleteVolumeRequest struct {
 
 func (x *DeleteVolumeRequest) Reset() {
 	*x = DeleteVolumeRequest{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[25]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1826,7 +1905,7 @@ func (x *DeleteVolumeRequest) String() string {
 func (*DeleteVolumeRequest) ProtoMessage() {}
 
 func (x *DeleteVolumeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[25]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1839,7 +1918,7 @@ func (x *DeleteVolumeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteVolumeRequest.ProtoReflect.Descriptor instead.
 func (*DeleteVolumeRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{25}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *DeleteVolumeRequest) GetVolumeId() string {
@@ -1859,7 +1938,7 @@ type DeleteVolumeResponse struct {
 
 func (x *DeleteVolumeResponse) Reset() {
 	*x = DeleteVolumeResponse{}
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[26]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1871,7 +1950,7 @@ func (x *DeleteVolumeResponse) String() string {
 func (*DeleteVolumeResponse) ProtoMessage() {}
 
 func (x *DeleteVolumeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[26]
+	mi := &file_openinfra_agent_v1_agent_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1884,7 +1963,7 @@ func (x *DeleteVolumeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteVolumeResponse.ProtoReflect.Descriptor instead.
 func (*DeleteVolumeResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{26}
+	return file_openinfra_agent_v1_agent_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *DeleteVolumeResponse) GetSuccess() bool {
@@ -1931,7 +2010,7 @@ const file_openinfra_agent_v1_agent_proto_rawDesc = "" +
 	"\x06result\x18\x03 \x01(\fR\x06result\x12\x1f\n" +
 	"\vduration_ms\x18\x04 \x01(\rR\n" +
 	"durationMs\x12\x1c\n" +
-	"\tsignature\x18\x05 \x01(\fR\tsignature\"\xb2\x04\n" +
+	"\tsignature\x18\x05 \x01(\fR\tsignature\"\xec\x04\n" +
 	"\rDeployRequest\x12\x1f\n" +
 	"\vworkload_id\x18\x01 \x01(\tR\n" +
 	"workloadId\x12\x19\n" +
@@ -1945,7 +2024,12 @@ const file_openinfra_agent_v1_agent_proto_rawDesc = "" +
 	"\x10security_context\x18\t \x01(\v2'.openinfra.agent.v1.PortSecurityContextR\x0fsecurityContext\x12/\n" +
 	"\x13workload_definition\x18\n" +
 	" \x01(\fR\x12workloadDefinition\x122\n" +
-	"\x15scheduling_block_hash\x18\v \x01(\fR\x13schedulingBlockHash\"k\n" +
+	"\x15scheduling_block_hash\x18\v \x01(\fR\x13schedulingBlockHash\x128\n" +
+	"\asecrets\x18\f \x03(\v2\x1e.openinfra.agent.v1.SecretFileR\asecrets\"6\n" +
+	"\n" +
+	"SecretFile\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value\"k\n" +
 	"\x10VolumeAttachment\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x1d\n" +
 	"\n" +
@@ -2064,7 +2148,7 @@ func file_openinfra_agent_v1_agent_proto_rawDescGZIP() []byte {
 }
 
 var file_openinfra_agent_v1_agent_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_openinfra_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
+var file_openinfra_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 28)
 var file_openinfra_agent_v1_agent_proto_goTypes = []any{
 	(Runtime)(0),                         // 0: openinfra.agent.v1.Runtime
 	(SolveChallengeRequest_Type)(0),      // 1: openinfra.agent.v1.SolveChallengeRequest.Type
@@ -2073,70 +2157,72 @@ var file_openinfra_agent_v1_agent_proto_goTypes = []any{
 	(*SolveChallengeRequest)(nil),        // 4: openinfra.agent.v1.SolveChallengeRequest
 	(*SolveChallengeResponse)(nil),       // 5: openinfra.agent.v1.SolveChallengeResponse
 	(*DeployRequest)(nil),                // 6: openinfra.agent.v1.DeployRequest
-	(*VolumeAttachment)(nil),             // 7: openinfra.agent.v1.VolumeAttachment
-	(*PortSecurityContext)(nil),          // 8: openinfra.agent.v1.PortSecurityContext
-	(*SecurityGroupRule)(nil),            // 9: openinfra.agent.v1.SecurityGroupRule
-	(*VmSpec)(nil),                       // 10: openinfra.agent.v1.VmSpec
-	(*ResourceLimits)(nil),               // 11: openinfra.agent.v1.ResourceLimits
-	(*DeployResponse)(nil),               // 12: openinfra.agent.v1.DeployResponse
-	(*StopRequest)(nil),                  // 13: openinfra.agent.v1.StopRequest
-	(*StopResponse)(nil),                 // 14: openinfra.agent.v1.StopResponse
-	(*GetWorkloadStatusRequest)(nil),     // 15: openinfra.agent.v1.GetWorkloadStatusRequest
-	(*GetWorkloadStatusResponse)(nil),    // 16: openinfra.agent.v1.GetWorkloadStatusResponse
-	(*GetInventoryRequest)(nil),          // 17: openinfra.agent.v1.GetInventoryRequest
-	(*GetInventoryResponse)(nil),         // 18: openinfra.agent.v1.GetInventoryResponse
-	(*StreamMetricsRequest)(nil),         // 19: openinfra.agent.v1.StreamMetricsRequest
-	(*StreamMetricsResponse)(nil),        // 20: openinfra.agent.v1.StreamMetricsResponse
-	(*MeasureBandwidthRequest)(nil),      // 21: openinfra.agent.v1.MeasureBandwidthRequest
-	(*MeasureBandwidthResponse)(nil),     // 22: openinfra.agent.v1.MeasureBandwidthResponse
-	(*HealthCheckRequest)(nil),           // 23: openinfra.agent.v1.HealthCheckRequest
-	(*HealthCheckResponse)(nil),          // 24: openinfra.agent.v1.HealthCheckResponse
-	(*GetAgentInfoRequest)(nil),          // 25: openinfra.agent.v1.GetAgentInfoRequest
-	(*GetUsageSummaryRequest)(nil),       // 26: openinfra.agent.v1.GetUsageSummaryRequest
-	(*GetUsageSummaryResponse)(nil),      // 27: openinfra.agent.v1.GetUsageSummaryResponse
-	(*DeleteVolumeRequest)(nil),          // 28: openinfra.agent.v1.DeleteVolumeRequest
-	(*DeleteVolumeResponse)(nil),         // 29: openinfra.agent.v1.DeleteVolumeResponse
-	(*timestamppb.Timestamp)(nil),        // 30: google.protobuf.Timestamp
-	(*v1.MeteringSummary)(nil),           // 31: openinfra.shared.v1.MeteringSummary
+	(*SecretFile)(nil),                   // 7: openinfra.agent.v1.SecretFile
+	(*VolumeAttachment)(nil),             // 8: openinfra.agent.v1.VolumeAttachment
+	(*PortSecurityContext)(nil),          // 9: openinfra.agent.v1.PortSecurityContext
+	(*SecurityGroupRule)(nil),            // 10: openinfra.agent.v1.SecurityGroupRule
+	(*VmSpec)(nil),                       // 11: openinfra.agent.v1.VmSpec
+	(*ResourceLimits)(nil),               // 12: openinfra.agent.v1.ResourceLimits
+	(*DeployResponse)(nil),               // 13: openinfra.agent.v1.DeployResponse
+	(*StopRequest)(nil),                  // 14: openinfra.agent.v1.StopRequest
+	(*StopResponse)(nil),                 // 15: openinfra.agent.v1.StopResponse
+	(*GetWorkloadStatusRequest)(nil),     // 16: openinfra.agent.v1.GetWorkloadStatusRequest
+	(*GetWorkloadStatusResponse)(nil),    // 17: openinfra.agent.v1.GetWorkloadStatusResponse
+	(*GetInventoryRequest)(nil),          // 18: openinfra.agent.v1.GetInventoryRequest
+	(*GetInventoryResponse)(nil),         // 19: openinfra.agent.v1.GetInventoryResponse
+	(*StreamMetricsRequest)(nil),         // 20: openinfra.agent.v1.StreamMetricsRequest
+	(*StreamMetricsResponse)(nil),        // 21: openinfra.agent.v1.StreamMetricsResponse
+	(*MeasureBandwidthRequest)(nil),      // 22: openinfra.agent.v1.MeasureBandwidthRequest
+	(*MeasureBandwidthResponse)(nil),     // 23: openinfra.agent.v1.MeasureBandwidthResponse
+	(*HealthCheckRequest)(nil),           // 24: openinfra.agent.v1.HealthCheckRequest
+	(*HealthCheckResponse)(nil),          // 25: openinfra.agent.v1.HealthCheckResponse
+	(*GetAgentInfoRequest)(nil),          // 26: openinfra.agent.v1.GetAgentInfoRequest
+	(*GetUsageSummaryRequest)(nil),       // 27: openinfra.agent.v1.GetUsageSummaryRequest
+	(*GetUsageSummaryResponse)(nil),      // 28: openinfra.agent.v1.GetUsageSummaryResponse
+	(*DeleteVolumeRequest)(nil),          // 29: openinfra.agent.v1.DeleteVolumeRequest
+	(*DeleteVolumeResponse)(nil),         // 30: openinfra.agent.v1.DeleteVolumeResponse
+	(*timestamppb.Timestamp)(nil),        // 31: google.protobuf.Timestamp
+	(*v1.MeteringSummary)(nil),           // 32: openinfra.shared.v1.MeteringSummary
 }
 var file_openinfra_agent_v1_agent_proto_depIdxs = []int32{
 	1,  // 0: openinfra.agent.v1.SolveChallengeRequest.type:type_name -> openinfra.agent.v1.SolveChallengeRequest.Type
-	11, // 1: openinfra.agent.v1.DeployRequest.limits:type_name -> openinfra.agent.v1.ResourceLimits
-	30, // 2: openinfra.agent.v1.DeployRequest.lease_end:type_name -> google.protobuf.Timestamp
+	12, // 1: openinfra.agent.v1.DeployRequest.limits:type_name -> openinfra.agent.v1.ResourceLimits
+	31, // 2: openinfra.agent.v1.DeployRequest.lease_end:type_name -> google.protobuf.Timestamp
 	0,  // 3: openinfra.agent.v1.DeployRequest.runtime:type_name -> openinfra.agent.v1.Runtime
-	10, // 4: openinfra.agent.v1.DeployRequest.vm:type_name -> openinfra.agent.v1.VmSpec
-	7,  // 5: openinfra.agent.v1.DeployRequest.volumes:type_name -> openinfra.agent.v1.VolumeAttachment
-	8,  // 6: openinfra.agent.v1.DeployRequest.security_context:type_name -> openinfra.agent.v1.PortSecurityContext
-	9,  // 7: openinfra.agent.v1.PortSecurityContext.rules:type_name -> openinfra.agent.v1.SecurityGroupRule
-	2,  // 8: openinfra.agent.v1.GetWorkloadStatusResponse.state:type_name -> openinfra.agent.v1.GetWorkloadStatusResponse.State
-	31, // 9: openinfra.agent.v1.GetUsageSummaryResponse.summary:type_name -> openinfra.shared.v1.MeteringSummary
-	25, // 10: openinfra.agent.v1.ProviderAgentService.GetAgentInfo:input_type -> openinfra.agent.v1.GetAgentInfoRequest
-	23, // 11: openinfra.agent.v1.ProviderAgentService.HealthCheck:input_type -> openinfra.agent.v1.HealthCheckRequest
-	17, // 12: openinfra.agent.v1.ProviderAgentService.GetInventory:input_type -> openinfra.agent.v1.GetInventoryRequest
-	4,  // 13: openinfra.agent.v1.ProviderAgentService.SolveChallenge:input_type -> openinfra.agent.v1.SolveChallengeRequest
-	6,  // 14: openinfra.agent.v1.ProviderAgentService.Deploy:input_type -> openinfra.agent.v1.DeployRequest
-	13, // 15: openinfra.agent.v1.ProviderAgentService.Stop:input_type -> openinfra.agent.v1.StopRequest
-	15, // 16: openinfra.agent.v1.ProviderAgentService.GetWorkloadStatus:input_type -> openinfra.agent.v1.GetWorkloadStatusRequest
-	19, // 17: openinfra.agent.v1.ProviderAgentService.StreamMetrics:input_type -> openinfra.agent.v1.StreamMetricsRequest
-	21, // 18: openinfra.agent.v1.ProviderAgentService.MeasureBandwidth:input_type -> openinfra.agent.v1.MeasureBandwidthRequest
-	26, // 19: openinfra.agent.v1.ProviderAgentService.GetUsageSummary:input_type -> openinfra.agent.v1.GetUsageSummaryRequest
-	28, // 20: openinfra.agent.v1.ProviderAgentService.DeleteVolume:input_type -> openinfra.agent.v1.DeleteVolumeRequest
-	3,  // 21: openinfra.agent.v1.ProviderAgentService.GetAgentInfo:output_type -> openinfra.agent.v1.GetAgentInfoResponse
-	24, // 22: openinfra.agent.v1.ProviderAgentService.HealthCheck:output_type -> openinfra.agent.v1.HealthCheckResponse
-	18, // 23: openinfra.agent.v1.ProviderAgentService.GetInventory:output_type -> openinfra.agent.v1.GetInventoryResponse
-	5,  // 24: openinfra.agent.v1.ProviderAgentService.SolveChallenge:output_type -> openinfra.agent.v1.SolveChallengeResponse
-	12, // 25: openinfra.agent.v1.ProviderAgentService.Deploy:output_type -> openinfra.agent.v1.DeployResponse
-	14, // 26: openinfra.agent.v1.ProviderAgentService.Stop:output_type -> openinfra.agent.v1.StopResponse
-	16, // 27: openinfra.agent.v1.ProviderAgentService.GetWorkloadStatus:output_type -> openinfra.agent.v1.GetWorkloadStatusResponse
-	20, // 28: openinfra.agent.v1.ProviderAgentService.StreamMetrics:output_type -> openinfra.agent.v1.StreamMetricsResponse
-	22, // 29: openinfra.agent.v1.ProviderAgentService.MeasureBandwidth:output_type -> openinfra.agent.v1.MeasureBandwidthResponse
-	27, // 30: openinfra.agent.v1.ProviderAgentService.GetUsageSummary:output_type -> openinfra.agent.v1.GetUsageSummaryResponse
-	29, // 31: openinfra.agent.v1.ProviderAgentService.DeleteVolume:output_type -> openinfra.agent.v1.DeleteVolumeResponse
-	21, // [21:32] is the sub-list for method output_type
-	10, // [10:21] is the sub-list for method input_type
-	10, // [10:10] is the sub-list for extension type_name
-	10, // [10:10] is the sub-list for extension extendee
-	0,  // [0:10] is the sub-list for field type_name
+	11, // 4: openinfra.agent.v1.DeployRequest.vm:type_name -> openinfra.agent.v1.VmSpec
+	8,  // 5: openinfra.agent.v1.DeployRequest.volumes:type_name -> openinfra.agent.v1.VolumeAttachment
+	9,  // 6: openinfra.agent.v1.DeployRequest.security_context:type_name -> openinfra.agent.v1.PortSecurityContext
+	7,  // 7: openinfra.agent.v1.DeployRequest.secrets:type_name -> openinfra.agent.v1.SecretFile
+	10, // 8: openinfra.agent.v1.PortSecurityContext.rules:type_name -> openinfra.agent.v1.SecurityGroupRule
+	2,  // 9: openinfra.agent.v1.GetWorkloadStatusResponse.state:type_name -> openinfra.agent.v1.GetWorkloadStatusResponse.State
+	32, // 10: openinfra.agent.v1.GetUsageSummaryResponse.summary:type_name -> openinfra.shared.v1.MeteringSummary
+	26, // 11: openinfra.agent.v1.ProviderAgentService.GetAgentInfo:input_type -> openinfra.agent.v1.GetAgentInfoRequest
+	24, // 12: openinfra.agent.v1.ProviderAgentService.HealthCheck:input_type -> openinfra.agent.v1.HealthCheckRequest
+	18, // 13: openinfra.agent.v1.ProviderAgentService.GetInventory:input_type -> openinfra.agent.v1.GetInventoryRequest
+	4,  // 14: openinfra.agent.v1.ProviderAgentService.SolveChallenge:input_type -> openinfra.agent.v1.SolveChallengeRequest
+	6,  // 15: openinfra.agent.v1.ProviderAgentService.Deploy:input_type -> openinfra.agent.v1.DeployRequest
+	14, // 16: openinfra.agent.v1.ProviderAgentService.Stop:input_type -> openinfra.agent.v1.StopRequest
+	16, // 17: openinfra.agent.v1.ProviderAgentService.GetWorkloadStatus:input_type -> openinfra.agent.v1.GetWorkloadStatusRequest
+	20, // 18: openinfra.agent.v1.ProviderAgentService.StreamMetrics:input_type -> openinfra.agent.v1.StreamMetricsRequest
+	22, // 19: openinfra.agent.v1.ProviderAgentService.MeasureBandwidth:input_type -> openinfra.agent.v1.MeasureBandwidthRequest
+	27, // 20: openinfra.agent.v1.ProviderAgentService.GetUsageSummary:input_type -> openinfra.agent.v1.GetUsageSummaryRequest
+	29, // 21: openinfra.agent.v1.ProviderAgentService.DeleteVolume:input_type -> openinfra.agent.v1.DeleteVolumeRequest
+	3,  // 22: openinfra.agent.v1.ProviderAgentService.GetAgentInfo:output_type -> openinfra.agent.v1.GetAgentInfoResponse
+	25, // 23: openinfra.agent.v1.ProviderAgentService.HealthCheck:output_type -> openinfra.agent.v1.HealthCheckResponse
+	19, // 24: openinfra.agent.v1.ProviderAgentService.GetInventory:output_type -> openinfra.agent.v1.GetInventoryResponse
+	5,  // 25: openinfra.agent.v1.ProviderAgentService.SolveChallenge:output_type -> openinfra.agent.v1.SolveChallengeResponse
+	13, // 26: openinfra.agent.v1.ProviderAgentService.Deploy:output_type -> openinfra.agent.v1.DeployResponse
+	15, // 27: openinfra.agent.v1.ProviderAgentService.Stop:output_type -> openinfra.agent.v1.StopResponse
+	17, // 28: openinfra.agent.v1.ProviderAgentService.GetWorkloadStatus:output_type -> openinfra.agent.v1.GetWorkloadStatusResponse
+	21, // 29: openinfra.agent.v1.ProviderAgentService.StreamMetrics:output_type -> openinfra.agent.v1.StreamMetricsResponse
+	23, // 30: openinfra.agent.v1.ProviderAgentService.MeasureBandwidth:output_type -> openinfra.agent.v1.MeasureBandwidthResponse
+	28, // 31: openinfra.agent.v1.ProviderAgentService.GetUsageSummary:output_type -> openinfra.agent.v1.GetUsageSummaryResponse
+	30, // 32: openinfra.agent.v1.ProviderAgentService.DeleteVolume:output_type -> openinfra.agent.v1.DeleteVolumeResponse
+	22, // [22:33] is the sub-list for method output_type
+	11, // [11:22] is the sub-list for method input_type
+	11, // [11:11] is the sub-list for extension type_name
+	11, // [11:11] is the sub-list for extension extendee
+	0,  // [0:11] is the sub-list for field type_name
 }
 
 func init() { file_openinfra_agent_v1_agent_proto_init() }
@@ -2150,7 +2236,7 @@ func file_openinfra_agent_v1_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_openinfra_agent_v1_agent_proto_rawDesc), len(file_openinfra_agent_v1_agent_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   27,
+			NumMessages:   28,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
