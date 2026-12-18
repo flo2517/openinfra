@@ -2125,48 +2125,52 @@ parameter_types! {
     pub const GovernanceMaxCallSize: u32 = 4_096;
 }
 
-/// `pallet-governance`'s weights: DERIVED (the pre-measurement pattern of
-/// `ProviderRegistryWeightInfo`) from each extrinsic's read/write set. The
-/// benchmark suite exists (`pallet-scheduling-benchmarks`' `GovernanceBench`,
-/// registered under `pallet_governance` in `define_benchmarks!`); replace
-/// with the measured figures from the Benchmarks CI run.
+/// `pallet-governance`'s weights: MEASURED (issue #333; the Benchmarks CI
+/// job on PR #393's head, `GovernanceBench` registered as
+/// `pallet_governance`, 256 bonded validators and a max-size stored call):
+///
+/// | extrinsic | time | reads | writes | proof size |
+/// |---|---|---|---|---|
+/// | `propose` | 35.6 us | 8 | 5 | 9 153 |
+/// | `vote` | 611.7 us | 177 | 3 | 35 098 |
+/// | `execute` | 610.3 us | 178 | 4 | 32 413 |
+/// | `expire` | 20.98 us | 6 | 4 | 4 414 |
+///
+/// `vote` and `execute` measure the tally at the exact two-thirds crossing
+/// (171 approvals of 256 -> 171 `is_active` reads). The vote list can hold
+/// up to `MaxNetworkValidators` (256) approvals (validators leaving the set
+/// shrinks the denominator), so both add the 85 extra reads of a full list
+/// -- 85 x (measured ~3.4 us and ~200 proof bytes per read) -- on top of the
+/// measured figures: the declared weight stays an upper bound. The
+/// dispatched call's own weight is added by `execute`'s `call_weight_bound`.
 pub struct GovernanceWeightInfo;
 impl pallet_governance::WeightInfo for GovernanceWeightInfo {
     fn propose() -> Weight {
-        // Reads: Validators, ActiveValidatorSet length, ActiveProposals,
-        // NextProposalId. Writes: NextProposalId, ActiveProposals,
-        // Proposals, plus the event.
         let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(25_000_000, 0)
-            .saturating_add(db.reads(4))
-            .saturating_add(db.writes(3))
+        Weight::from_parts(35_600_000, 9_153)
+            .saturating_add(db.reads(8))
+            .saturating_add(db.writes(5))
     }
 
     fn vote() -> Weight {
-        // Worst case: the approving vote re-tallies, one `Validators` read
-        // per stored vote (bounded by MaxNetworkValidators) on top of the
-        // caller's own checks and the proposal read.
         let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(25_000_000, 0)
-            .saturating_add(db.reads(4 + MaxNetworkValidators::get() as u64))
-            .saturating_add(db.writes(1))
+        Weight::from_parts(611_700_000 + 289_000_000, 35_098 + 17_000)
+            .saturating_add(db.reads(177 + 85))
+            .saturating_add(db.writes(3))
     }
 
     fn execute() -> Weight {
-        // Same bounded re-tally as `vote`, plus the proposal removal and
-        // the ActiveProposals slot release. The dispatched call's own
-        // weight is added by the extrinsic's `call_weight_bound`.
         let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(30_000_000, 0)
-            .saturating_add(db.reads(3 + MaxNetworkValidators::get() as u64))
-            .saturating_add(db.writes(2))
+        Weight::from_parts(610_300_000 + 289_000_000, 32_413 + 17_000)
+            .saturating_add(db.reads(178 + 85))
+            .saturating_add(db.writes(4))
     }
 
     fn expire() -> Weight {
         let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(15_000_000, 0)
-            .saturating_add(db.reads(2))
-            .saturating_add(db.writes(2))
+        Weight::from_parts(20_980_000, 4_414)
+            .saturating_add(db.reads(6))
+            .saturating_add(db.writes(4))
     }
 }
 
