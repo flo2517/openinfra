@@ -76,3 +76,33 @@ func TestSecretsRefusals(t *testing.T) {
 		t.Error("no subcommand must error")
 	}
 }
+
+func TestReadSecretFlags(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "pw")
+	if err := os.WriteFile(file, []byte("hunter2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readSecretFlags([]string{"db-password=" + file})
+	if err != nil || len(got) != 1 || got[0].Name != "db-password" || string(got[0].Value) != "hunter2\n" {
+		t.Fatalf("readSecretFlags = %v, %v", got, err)
+	}
+	for name, spec := range map[string]string{
+		"no equals":    "db-password",
+		"empty name":   "=" + file,
+		"empty path":   "x=",
+		"bad name":     "../x=" + file,
+		"missing file": "x=" + filepath.Join(dir, "nope"),
+	} {
+		if _, err := readSecretFlags([]string{spec}); err == nil {
+			t.Errorf("%s: want an error", name)
+		}
+	}
+	if _, err := readSecretFlags([]string{"a=" + file, "a=" + file}); !errors.Is(err, tenantsecrets.ErrDuplicateName) {
+		t.Errorf("duplicate names: err = %v", err)
+	}
+	// An error must never echo the value.
+	if _, err := readSecretFlags([]string{"x=" + filepath.Join(dir, "nope")}); err != nil && strings.Contains(err.Error(), "hunter2") {
+		t.Error("an error leaked a secret value")
+	}
+}

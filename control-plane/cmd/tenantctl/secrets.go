@@ -17,6 +17,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"strings"
 
 	"github.com/openinfra/network/internal/tenantsecrets"
 )
@@ -93,4 +95,36 @@ func printPhrase(root *tenantsecrets.Root, stdout, stderr io.Writer, headline st
 	fmt.Fprintln(stderr, "if you lose both the seed file and the phrase, your secrets history is unrecoverable (no escrow).")
 	fmt.Fprintln(stdout, phrase)
 	return nil
+}
+
+// repeatedFlag collects every occurrence of a repeatable string flag.
+type repeatedFlag []string
+
+func (f *repeatedFlag) String() string     { return strings.Join(*f, ",") }
+func (f *repeatedFlag) Set(v string) error { *f = append(*f, v); return nil }
+
+// readSecretFlags turns `--secret NAME=FILE` values into a validated secret
+// set. The file is read as bytes (a trailing newline is part of the secret).
+// The values stay in memory only; nothing here prints them, and an error names
+// the secret's NAME and the file path, never its contents.
+func readSecretFlags(specs []string) ([]tenantsecrets.Secret, error) {
+	secrets := make([]tenantsecrets.Secret, 0, len(specs))
+	for _, spec := range specs {
+		name, path, ok := strings.Cut(spec, "=")
+		if !ok || name == "" || path == "" {
+			return nil, fmt.Errorf("--secret %q: want NAME=FILE", name)
+		}
+		if err := tenantsecrets.ValidateName(name); err != nil {
+			return nil, err
+		}
+		value, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("--secret %s: read %s: %w", name, path, err)
+		}
+		secrets = append(secrets, tenantsecrets.Secret{Name: name, Value: value})
+	}
+	if err := tenantsecrets.ValidateSet(secrets); err != nil {
+		return nil, err
+	}
+	return secrets, nil
 }

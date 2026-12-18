@@ -104,6 +104,8 @@ func run(args []string) error {
 	saltHex := flags.String("salt-hex", "", "the spec's 32-byte salt in hex (default: generated; PASS THE ORIGINAL ON RETRY -- the same bytes are the same request)")
 	waitSeconds := flags.Int("wait-secs", 120, "how long to wait for the finalized scheduling decision")
 	noDeliver := flags.Bool("no-deliver", false, "schedule + wait + seal, but skip the mailbox PUTs (test/tooling mode: the envelope is printed; result.Locators stays empty)")
+	var secretFlags repeatedFlag
+	flags.Var(&secretFlags, "secret", "a deploy-time secret NAME=FILE (repeatable, ADR-051): the file's bytes are written to the workload's read-only secret mount; at most 16, 64 KiB each, and the sealed spec must fit one 256 KiB envelope")
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]")
 		flags.PrintDefaults()
@@ -183,6 +185,11 @@ func run(args []string) error {
 		fmt.Printf("spec salt (hex -- SAVE IT: a retry needs the SAME bytes): %s\n", hex.EncodeToString(salt))
 	}
 
+	secrets, err := readSecretFlags(secretFlags)
+	if err != nil {
+		return err
+	}
+
 	workload := *workloadID
 	if workload == "" {
 		workload = newWorkloadID()
@@ -204,6 +211,7 @@ func run(args []string) error {
 			MemoryMB:   int64(*ramMB),
 			EgressMbps: int32(*egressMbps),
 			Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
+			Secrets:    secrets,
 		},
 		Salt: salt,
 		Params: tenantclient.ScheduleParams{
