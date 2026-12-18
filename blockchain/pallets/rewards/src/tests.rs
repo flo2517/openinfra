@@ -136,8 +136,12 @@ parameter_types! {
 }
 
 impl Config for Test {
-    type MaxResourceUnits = ConstU64<1_000_000>;
-    type MaxDuration = ConstU64<1_000_000>;
+    // The mock lifts both input bounds to u64::MAX so the formula's own
+    // checked multiplication is reachable (a resource sum of u64::MAX times
+    // a duration overflows). The bound-refusal tests below use zero values,
+    // so they do not depend on the bound's size.
+    type MaxResourceUnits = ConstU64<{ u64::MAX }>;
+    type MaxDuration = ConstU64<{ u64::MAX }>;
     type MaxReputation = ConstU32<1_000>;
     type DisputeWindow = DisputeWindow;
     type LeaseInspector = FixtureLeaseInspector;
@@ -796,6 +800,78 @@ fn settle_refuses_a_zero_availability_score() {
             Rewards::settle_provider_reward(RuntimeOrigin::signed(PROVIDER), LEASE_ID),
             Error::<Test>::ZeroReward
         );
+    });
+}
+
+#[test]
+fn settle_refuses_a_reputation_above_the_configured_maximum() {
+    // ADR-047 §4: a stored score above MaxReputation is refused before any
+    // arithmetic runs. The fixture's MaxReputation is 1_000.
+    new_test_ext().execute_with(|| {
+        eligible_oneshot();
+        SCORES.with(|m| {
+            m.borrow_mut().insert(PROVIDER, 1_001);
+        });
+        assert_noop!(
+            Rewards::settle_provider_reward(RuntimeOrigin::signed(PROVIDER), LEASE_ID),
+            Error::<Test>::ReputationOutOfBounds
+        );
+    });
+}
+
+#[test]
+fn settle_refuses_an_availability_above_one_hundred_percent() {
+    // 10_100 bps is 101 percent after the bps -> percent division, so the
+    // availability guard refuses it and the lease stays unsettled.
+    new_test_ext().execute_with(|| {
+        eligible_oneshot();
+        AVAILABILITY_BPS.with(|m| {
+            m.borrow_mut().insert(PROVIDER, 10_100);
+        });
+        assert_noop!(
+            Rewards::settle_provider_reward(RuntimeOrigin::signed(PROVIDER), LEASE_ID),
+            Error::<Test>::AvailabilityOutOfBounds
+        );
+    });
+}
+
+#[test]
+fn settle_refuses_a_formula_overflow_without_marking_the_lease() {
+    // The first checked multiplication in the formula: a resource sum of
+    // u64::MAX times a duration of 100 overflows u64. The scheduled ram
+    // figure is chosen so the three-dimension sum lands exactly on u64::MAX
+    // (cpu u32::MAX + ram + storage 10 = u64::MAX).
+    new_test_ext().execute_with(|| {
+        eligible_oneshot();
+        SCHEDULED.with(|m| {
+            m.borrow_mut().insert(
+                LEASE_ID,
+                (u32::MAX, u64::MAX - u64::from(u32::MAX) - 10, 10),
+            );
+        });
+        assert_noop!(
+            Rewards::settle_provider_reward(RuntimeOrigin::signed(PROVIDER), LEASE_ID),
+            Error::<Test>::ArithmeticOverflow
+        );
+        assert_eq!(Rewards::processed_reward(LEASE_ID), None);
+        assert_eq!(Rewards::reward_balance(PROVIDER), 0);
+    });
+}
+
+#[test]
+fn settle_refuses_a_credit_that_overflows_the_provider_balance() {
+    // The final checked addition onto the provider's existing balance. The
+    // points are valid (166_500), so only the credit overflows; the lease
+    // must stay unmarked and the balance untouched.
+    new_test_ext().execute_with(|| {
+        eligible_oneshot();
+        RewardBalances::<Test>::insert(PROVIDER, u64::MAX);
+        assert_noop!(
+            Rewards::settle_provider_reward(RuntimeOrigin::signed(PROVIDER), LEASE_ID),
+            Error::<Test>::ArithmeticOverflow
+        );
+        assert_eq!(Rewards::processed_reward(LEASE_ID), None);
+        assert_eq!(Rewards::reward_balance(PROVIDER), u64::MAX);
     });
 }
 
