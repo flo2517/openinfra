@@ -23,7 +23,13 @@ const LEAF_CERTIFICATE_KEY: &[u8] = b"leaf_certificate";
 // Its PRESENCE is the fact (the value is a placeholder) -- see
 // LocalState::bond_satisfied_observed for the semantics and why the marker
 // must survive restarts (sled, durable, like every other key here).
-const BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
+// Issue #331: the marker is keyed by the chain's GENESIS hash (prefix ++
+// 32-byte genesis). `make dev-clean` wipes the chain but preserves
+// `.openinfra-state/` (#330), so an unkeyed marker would carry from one chain
+// onto the next and suppress auto-bond there. A marker recorded on genesis A
+// is invisible on genesis B. The pre-#331 unkeyed key is never read: it does
+// not say which chain it was observed on.
+const BOND_SATISFIED_KEY_PREFIX: &[u8] = b"bond_satisfied_observed/genesis/";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const METERING_TREE: &str = "metering-cursors-v1";
 
@@ -604,8 +610,18 @@ impl LocalState {
     /// record -- a release completing entirely outside every observation
     /// window of this Agent is indistinguishable from a fresh chain on-chain
     /// (named residual in the PR body).
-    pub fn bond_satisfied_observed(&self) -> Result<bool, LocalStateError> {
-        Ok(self.database.contains_key(BOND_SATISFIED_KEY)?)
+    ///
+    /// Keyed by the chain's genesis hash (issue #331): the marker only ever
+    /// speaks for the chain it was observed on. A marker recorded on another
+    /// genesis is ABSENT here -- a fresh chain is never suppressed by a
+    /// previous chain's satisfied bond.
+    pub fn bond_satisfied_observed(
+        &self,
+        genesis_hash: &[u8; 32],
+    ) -> Result<bool, LocalStateError> {
+        Ok(self
+            .database
+            .contains_key(bond_satisfied_key(genesis_hash))?)
     }
 
     /// Records the durable bond-satisfied marker (see
@@ -614,11 +630,23 @@ impl LocalState {
     /// it would re-arm automatic re-bonding after a release -- exactly what
     /// the directive forbids; only an operator wiping the Agent's state
     /// directory resets it, a deliberate act).
-    pub fn record_bond_satisfied_observed(&self) -> Result<(), LocalStateError> {
-        self.database.insert(BOND_SATISFIED_KEY, &[1u8])?;
+    pub fn record_bond_satisfied_observed(
+        &self,
+        genesis_hash: &[u8; 32],
+    ) -> Result<(), LocalStateError> {
+        self.database
+            .insert(bond_satisfied_key(genesis_hash), &[1u8])?;
         self.database.flush()?;
         Ok(())
     }
+}
+
+/// The genesis-keyed marker key (issue #331): `prefix ++ genesis_hash`.
+fn bond_satisfied_key(genesis_hash: &[u8; 32]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(BOND_SATISFIED_KEY_PREFIX.len() + 32);
+    key.extend_from_slice(BOND_SATISFIED_KEY_PREFIX);
+    key.extend_from_slice(genesis_hash);
+    key
 }
 
 #[cfg(test)]
@@ -807,33 +835,69 @@ mod tests {
     }
 
     #[test]
+    fn bond_satisfied_marker_is_scoped_to_its_genesis() {
+        // Issue #331: a marker recorded on genesis A must not be visible on
+        // genesis B (the dev-clean-preserved state directory case), while
+        // each genesis keeps its own marker across a reopen.
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let genesis_a = [0xa1u8; 32];
+        let genesis_b = [0xb2u8; 32];
+        {
+            let state = LocalState::open(directory.path()).expect("open state");
+            state
+                .record_bond_satisfied_observed(&genesis_a)
+                .expect("record on genesis A");
+            assert!(state.bond_satisfied_observed(&genesis_a).expect("read A"));
+            assert!(
+                !state.bond_satisfied_observed(&genesis_b).expect("read B"),
+                "a marker for genesis A is ABSENT on genesis B"
+            );
+        }
+        let state = open_local_state(directory.path());
+        assert!(
+            state
+                .bond_satisfied_observed(&genesis_a)
+                .expect("A after reopen"),
+            "the genesis-A marker survives a restart"
+        );
+        assert!(!state
+            .bond_satisfied_observed(&genesis_b)
+            .expect("B after reopen"));
+    }
+
+    #[test]
     fn bond_satisfied_marker_is_absent_then_recorded_and_survives_reopen() {
         // Owner directive 2026-12-09 (ADR-044 Amendment 1): the durable
         // "a satisfied bond was observed" marker -- absent on a fresh Agent,
         // recorded once, and DURABLE across a restart (the directive's "must
         // not re-place after the release" includes a daemon restart after an
         // unbond).
+        const GENESIS: [u8; 32] = [0xccu8; 32];
         let directory = tempfile::tempdir().expect("temporary directory");
         {
             let state = LocalState::open(directory.path()).expect("open state");
             assert!(
-                !state.bond_satisfied_observed().expect("read"),
+                !state.bond_satisfied_observed(&GENESIS).expect("read"),
                 "a fresh Agent has never observed a satisfied bond"
             );
             state
-                .record_bond_satisfied_observed()
+                .record_bond_satisfied_observed(&GENESIS)
                 .expect("record marker");
-            assert!(state.bond_satisfied_observed().expect("read after record"));
+            assert!(state
+                .bond_satisfied_observed(&GENESIS)
+                .expect("read after record"));
             // Idempotent: recording again changes nothing.
             state
-                .record_bond_satisfied_observed()
+                .record_bond_satisfied_observed(&GENESIS)
                 .expect("record twice");
-            assert!(state.bond_satisfied_observed().expect("read"));
+            assert!(state.bond_satisfied_observed(&GENESIS).expect("read"));
         }
         // The restart-shaped reopen: the marker must still be there.
         let state = open_local_state(directory.path());
         assert!(
-            state.bond_satisfied_observed().expect("read after reopen"),
+            state
+                .bond_satisfied_observed(&GENESIS)
+                .expect("read after reopen"),
             "the marker survives a daemon restart (sled, durable)"
         );
     }
