@@ -353,7 +353,12 @@ func (w *Worker) processOne(ctx context.Context) error {
 		// so the two "when does this workload's authorization end"
 		// values can never independently drift.
 		definitionExpiry := time.Now().UTC().Add(time.Duration(definition.DurationSeconds) * time.Second)
-		request := &agentv1.DeployRequest{WorkloadId: item.WorkloadID, LeaseId: item.LeaseID, Image: item.Image, Limits: &agentv1.ResourceLimits{CpuCores: definition.Requirements.Cpu, MemoryMb: definition.Requirements.RamMb, EgressMbps: workloadEgressMbps(definition)}, LeaseEnd: timestamppb.New(definitionExpiry)}
+		// ADR-044 §3 check 2: the EXACT definition bytes hashed into the lease's
+		// resource_hash (canonicalResourceHash in LEASE_PENDING). A verify-mode
+		// Agent re-derives the hash from this field and refuses the push as
+		// workload_definition_missing when it is empty, so it must travel with
+		// every push, not only for Agents that skip verification.
+		request := &agentv1.DeployRequest{WorkloadId: item.WorkloadID, LeaseId: item.LeaseID, Image: item.Image, WorkloadDefinition: item.Definition, Limits: &agentv1.ResourceLimits{CpuCores: definition.Requirements.Cpu, MemoryMb: definition.Requirements.RamMb, EgressMbps: workloadEgressMbps(definition)}, LeaseEnd: timestamppb.New(definitionExpiry)}
 		// ADR-033 §9 / issues #166/#168: a VM-flavored workload carries its
 		// qcow2 reference via a sibling VmSpec message, not `Image` (which
 		// the Agent's Docker path would otherwise misinterpret as an OCI
