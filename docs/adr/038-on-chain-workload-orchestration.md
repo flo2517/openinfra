@@ -7,6 +7,21 @@ of this ADR's decisions and their reasoning, then confirming to proceed with imp
 Nothing here is implemented yet by this ADR itself; issue #50 (and #62's provider-reselection slice)
 is unblocked by this acceptance and now carries the implementation work.
 
+## Implementation status
+
+Updated 2026-12-19 (issue #50). Nothing in this section changes a decision above; it records what
+the code now does so the remaining work is explicit.
+
+| Piece | State |
+|---|---|
+| `pallet-scheduling` (`schedule_workload`, `abandon_unstarted_lease`, `OnChainSchedulingEnabled`, bounded mirror, benchmarked weights) | Merged (#218, #250, #253, #275) |
+| Capacity ledger and release hook on lease terminal states (§4) | Merged (#252/#272) |
+| Rollback flag, chain side (§8) and the `controlplane-admin set-on-chain-scheduling` tool | Merged (#281/#314) |
+| Agent-side check of the chain-named provider (closes §6's dispatch gap) | Merged (ADR-044 Phase A, #277) |
+| Scoring-parity contract test, Go `rank.go` vs. the runtime (§7) | Done: `control-plane/internal/scheduler/testdata/scoring-parity.json`, verified by both `parity_test.go` and `pallet-scheduling`'s `scoring_parity_cross_language_vectors` |
+| Orchestrator `SCHEDULING` on-chain path and the Control-Plane-side flag (§7, §8) | Not started |
+| `scheduling_block_hash` audit field and the dashboard divergence view (§6.2, §6.3) | Not started |
+
 **Numbering note.** ADR-012 §6's gate table reserves this design as "ADR-019 — on-chain
 orchestration," unblocking #50 and #62. `038` is the actual next-free ADR number at the time this
 draft was written (`git ls-tree` against fresh `origin/main` shows `037` as the highest existing
