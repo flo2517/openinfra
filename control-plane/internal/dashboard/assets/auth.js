@@ -1,14 +1,27 @@
-// ADR-014: wallet-based dashboard login, local-key fallback (slice 1 --
-// no browser wallet extension integration yet, see the ADR's "Client-side
-// signing" decision). The "wallet" here is an Ed25519 keypair generated
-// and held entirely in this browser via the native WebCrypto API -- no
-// vendored crypto library, consistent with this dashboard's
-// self-hosted-only, no-CDN asset pattern (script-src 'self').
+// ADR-014 (Amendment 1): wallet-based dashboard login, signed OUTSIDE the
+// browser. This page holds no signing key: not in localStorage, not in
+// sessionStorage, not in IndexedDB, not in memory beyond a single login.
+// A script running in this origin (an XSS, a malicious dependency) must
+// find nothing it can sign with (ADR-063 §2-§3, ADR-043's threat model).
 //
-// Key custody note, matching the ADR: a browser-local key has no hardware
-// backing and is only as safe as this browser profile. It proves the
-// same protocol end to end; it is not presented as equivalent to a real
-// wallet extension or hardware key.
+// The flow: ask the Control Plane for a challenge, sign the displayed
+// message with a key the person controls (tenantctl login-sign today; a
+// wallet extension later), paste the account and signature back. The page
+// only relays the signature -- it never produces one.
+//
+// What it does keep, on purpose: the short-lived session key the login
+// returns (sessionStorage, cleared with the tab, expires on its own) and
+// the PUBLIC account it belongs to. Neither can sign anything.
+//
+// Migration: earlier versions generated an extractable Ed25519 key and
+// wrote it to localStorage as a JWK. That entry is the person's identity, so
+// initialise() does not destroy it silently: it stays until the person
+// either saves it as a 32-byte seed file (the format `tenantctl --wallet`
+// reads) or explicitly discards it, and is removed the moment they do either.
+// Until then it is still readable by scripts in this origin, which the notice
+// says. The page never writes a key to storage, only deletes this one. An
+// entry that cannot be read as a key is removed immediately: there is
+// nothing in it to save.
 //
 // Everything below is wrapped in an IIFE because classic <script>s share
 // one global lexical environment: a top-level `const` here collides with
@@ -20,9 +33,13 @@
 (() => {
 const $ = id => document.getElementById(id);
 
-const LOCAL_KEY_STORAGE = 'openinfra_wallet_key';
+// The pre-Amendment-1 private-key entry. Only ever READ and REMOVED here.
+const LEGACY_KEY_STORAGE = 'openinfra_wallet_key';
 const SESSION_KEY_STORAGE = 'openinfra_session_key';
 const SESSION_EXPIRY_STORAGE = 'openinfra_session_expiry';
+const SESSION_ACCOUNT_STORAGE = 'openinfra_session_account'; // public key only
+const HEX_ACCOUNT = /^[0-9a-f]{64}$/;
+const HEX_SIGNATURE = /^[0-9a-f]{128}$/;
 const LOGIN_DOMAIN = new TextEncoder().encode('openinfra-dashboard-login-v1\0');
 
 function toHex(bytes) {
@@ -34,27 +51,44 @@ function fromHex(hexString) {
   return out;
 }
 
-// getOrCreateLocalKey persists the private key as a JWK in localStorage
-// (survives across sessions -- this key *is* the user's identity, not a
-// transient credential like the session key below) and derives the
-// public key fresh each time rather than also storing it, so there is
-// only one source of truth for what the key actually is.
-async function getOrCreateLocalKey() {
-  const stored = localStorage.getItem(LOCAL_KEY_STORAGE);
-  if (stored) {
-    const jwk = JSON.parse(stored);
-    const privateKey = await crypto.subtle.importKey('jwk', jwk, { name: 'Ed25519' }, true, ['sign']);
-    const publicJwk = { ...jwk, key_ops: ['verify'] };
-    delete publicJwk.d;
-    const publicKey = await crypto.subtle.importKey('jwk', publicJwk, { name: 'Ed25519' }, true, ['verify']);
-    const rawPublic = await crypto.subtle.exportKey('raw', publicKey);
-    return { privateKey, publicKeyHex: toHex(rawPublic) };
+function fromBase64Url(value) {
+  const padded = value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (value.length % 4)) % 4);
+  const binary = atob(padded);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < out.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+// readLegacyKey returns the pre-Amendment-1 key still sitting in localStorage
+// as { seed, accountHex }, or null if there is none (or it is unreadable, in
+// which case the entry is removed here: nothing in it is worth keeping).
+// It never writes. The seed is returned only for the one-time save.
+function readLegacyKey() {
+  let stored;
+  try {
+    stored = localStorage.getItem(LEGACY_KEY_STORAGE);
+  } catch (error) {
+    return null; // storage blocked
   }
-  const pair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
-  const jwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
-  localStorage.setItem(LOCAL_KEY_STORAGE, JSON.stringify(jwk));
-  const rawPublic = await crypto.subtle.exportKey('raw', pair.publicKey);
-  return { privateKey: pair.privateKey, publicKeyHex: toHex(rawPublic) };
+  if (!stored) return null;
+  try {
+    const jwk = JSON.parse(stored);
+    const seed = fromBase64Url(jwk.d);
+    const publicKey = fromBase64Url(jwk.x);
+    if (seed.length === 32 && publicKey.length === 32) return { seed, accountHex: toHex(publicKey) };
+  } catch (error) {
+    // fall through: unreadable
+  }
+  removeLegacyKey();
+  return { seed: null, accountHex: null };
+}
+
+function removeLegacyKey() {
+  try {
+    localStorage.removeItem(LEGACY_KEY_STORAGE);
+  } catch (error) {
+    // nothing more we can do
+  }
 }
 
 // Tiny render helpers every panel script needs (tenant.js, operator.js).
@@ -130,11 +164,18 @@ function renderLoggedIn(account, expiresAt) {
   $('auth-connected-account').textContent = account;
   $('auth-session-expiry').textContent = new Date(expiresAt).toLocaleString();
   $('auth-issued-key').hidden = true;
+  showLoginMessage('');
 }
 
 function renderLoggedOut() {
   $('auth-logged-out').hidden = false;
   $('auth-logged-in').hidden = true;
+}
+
+function showLoginMessage(text) {
+  const el = $('auth-login-message');
+  el.hidden = !text;
+  el.textContent = text || '';
 }
 
 function showAuthMessage(text) {
@@ -143,42 +184,64 @@ function showAuthMessage(text) {
   el.textContent = text;
 }
 
-async function login() {
-  const key = await getOrCreateLocalKey();
+// The challenge currently on screen. Public data only (the server's own
+// nonce); the signature that answers it is made elsewhere.
+let pendingChallenge = null;
 
+async function requestChallenge() {
   // ADR-037 §2: routed through openinfraApiUrl (config.js) so a
   // gateway-served copy of this bundle calls the real, canonical API
   // origin instead of whatever gateway happens to be serving it.
-  const challengeResponse = await fetch(window.openinfraApiUrl('/api/v1/auth/challenge'), { method: 'POST' });
-  if (!challengeResponse.ok) throw new Error(`challenge request failed: HTTP ${challengeResponse.status}`);
-  const challenge = await challengeResponse.json();
-  const nonce = fromHex(challenge.nonce);
-  const message = new Uint8Array(LOGIN_DOMAIN.length + nonce.length);
-  message.set(LOGIN_DOMAIN, 0);
-  message.set(nonce, LOGIN_DOMAIN.length);
-  const signature = await crypto.subtle.sign({ name: 'Ed25519' }, key.privateKey, message);
+  const response = await fetch(window.openinfraApiUrl('/api/v1/auth/challenge'), { method: 'POST' });
+  if (!response.ok) throw new Error(`challenge request failed: HTTP ${response.status}`);
+  const challenge = await response.json();
+  if (!/^[0-9a-f]+$/.test(challenge.nonce || '')) throw new Error('the challenge nonce is not hex');
+  pendingChallenge = challenge;
+  showLoginMessage('');
+  $('auth-nonce').textContent = challenge.nonce;
+  $('auth-expires').textContent = new Date(challenge.expires_at).toLocaleTimeString();
+  $('auth-sign-step').hidden = false;
+  $('auth-signature').value = '';
+}
+
+async function submitSignature() {
+  if (!pendingChallenge) throw new Error('demandez d\u2019abord un d\u00e9fi');
+  const account = $('auth-account-input').value.trim().toLowerCase();
+  const signature = $('auth-signature').value.trim().toLowerCase().replace(/^0x/, '');
+  const scheme = Number($('auth-scheme').value);
+  if (!HEX_ACCOUNT.test(account.replace(/^0x/, ''))) throw new Error('le compte doit \u00eatre une cl\u00e9 publique de 32 octets en hexad\u00e9cimal (64 caract\u00e8res)');
+  if (!HEX_SIGNATURE.test(signature)) throw new Error('la signature doit faire 64 octets en hexad\u00e9cimal (128 caract\u00e8res)');
+  if (scheme !== 0 && scheme !== 1) throw new Error('sch\u00e9ma de signature inconnu');
+  const accountHex = account.replace(/^0x/, '');
 
   const loginResponse = await fetch(window.openinfraApiUrl('/api/v1/auth/login'), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      challenge_id: challenge.challenge_id,
-      account: key.publicKeyHex,
-      scheme: 0, // Ed25519 -- Sr25519 (1) is not yet supported client- or server-side
-      signature: toHex(signature),
+      challenge_id: pendingChallenge.challenge_id,
+      account: accountHex,
+      scheme, // 0 = Ed25519, 1 = Sr25519 (both verified server-side, ADR-014 §3)
+      signature,
     }),
   });
+  // A challenge is single-use whatever the outcome: drop it either way so
+  // the next attempt starts from a fresh one.
+  pendingChallenge = null;
+  $('auth-sign-step').hidden = true;
   if (!loginResponse.ok) throw new Error(`login failed: HTTP ${loginResponse.status}`);
   const session = await loginResponse.json();
   sessionStorage.setItem(SESSION_KEY_STORAGE, session.session_key);
   sessionStorage.setItem(SESSION_EXPIRY_STORAGE, session.expires_at);
-  renderLoggedIn(key.publicKeyHex, session.expires_at);
+  sessionStorage.setItem(SESSION_ACCOUNT_STORAGE, accountHex);
+  $('auth-signature').value = '';
+  renderLoggedIn(accountHex, session.expires_at);
   announceSession();
 }
 
 function logout() {
   sessionStorage.removeItem(SESSION_KEY_STORAGE);
   sessionStorage.removeItem(SESSION_EXPIRY_STORAGE);
+  sessionStorage.removeItem(SESSION_ACCOUNT_STORAGE);
   renderLoggedOut();
   announceSession();
 }
@@ -198,33 +261,65 @@ async function issueAPIKey() {
   showAuthMessage('Nouvelle clé API (affichée une seule fois -- copiez-la maintenant) : ' + issued.api_key);
 }
 
-async function init() {
-  if (!(window.crypto && crypto.subtle && crypto.subtle.generateKey)) {
-    $('auth-unsupported').hidden = false;
-    $('auth-logged-out').hidden = true;
+// offerLegacySeed shows the migration notice for a person whose browser
+// still holds the old key. Nothing is deleted until they choose: saving the
+// seed to a file removes the key from the browser, and so does discarding.
+function offerLegacySeed(legacy) {
+  $('auth-legacy').hidden = false;
+  if (!legacy.seed) {
+    $('auth-legacy-detail').textContent =
+      'Une ancienne cl\u00e9 illisible a \u00e9t\u00e9 supprim\u00e9e de ce navigateur et ne peut pas \u00eatre r\u00e9cup\u00e9r\u00e9e. Reconnectez-vous avec une cl\u00e9 g\u00e9r\u00e9e hors du navigateur.';
+    $('auth-legacy-download').hidden = true;
+    $('auth-legacy-discard').hidden = true;
     return;
   }
-  let key;
-  try {
-    key = await getOrCreateLocalKey();
-  } catch (error) {
-    // A browser that exposes crypto.subtle but not the Ed25519 algorithm
-    // (an older shipped version) fails here, not at the feature-detect
-    // check above -- same fallback UI either way.
-    $('auth-unsupported').hidden = false;
-    $('auth-logged-out').hidden = true;
-    return;
-  }
-  $('auth-account').textContent = key.publicKeyHex;
+  $('auth-legacy-account').textContent = legacy.accountHex;
+  if (typeof $('auth-legacy').scrollIntoView === 'function') $('auth-legacy').scrollIntoView({ block: 'start' });
+
+  $('auth-legacy-download').addEventListener('click', () => {
+    // Re-read at click time so the seed is not held in a closure while the
+    // notice sits on screen.
+    const current = readLegacyKey();
+    if (!current || !current.seed) return;
+    const url = URL.createObjectURL(new Blob([current.seed], { type: 'application/octet-stream' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'openinfra-account-' + current.accountHex.slice(0, 8) + '.seed';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    removeLegacyKey();
+    finishLegacyNotice('Cl\u00e9 enregistr\u00e9e dans votre fichier et supprim\u00e9e de ce navigateur. Gardez ce fichier hors du navigateur.');
+  });
+  $('auth-legacy-discard').addEventListener('click', () => {
+    removeLegacyKey();
+    finishLegacyNotice('Ancienne cl\u00e9 supprim\u00e9e de ce navigateur sans sauvegarde.');
+  });
+}
+
+function finishLegacyNotice(message) {
+  $('auth-legacy-download').hidden = true;
+  $('auth-legacy-discard').hidden = true;
+  $('auth-legacy-detail').textContent = message;
+}
+
+function init() {
+  const legacy = readLegacyKey();
+  if (legacy) offerLegacySeed(legacy);
 
   const existingSession = sessionStorage.getItem(SESSION_KEY_STORAGE);
   const existingExpiry = sessionStorage.getItem(SESSION_EXPIRY_STORAGE);
-  if (existingSession && existingExpiry && new Date(existingExpiry) > new Date()) {
-    renderLoggedIn(key.publicKeyHex, existingExpiry);
+  const existingAccount = sessionStorage.getItem(SESSION_ACCOUNT_STORAGE);
+  if (existingSession && existingExpiry && existingAccount && new Date(existingExpiry) > new Date()) {
+    renderLoggedIn(existingAccount, existingExpiry);
   }
 
+  $('auth-request-challenge').addEventListener('click', () => {
+    requestChallenge().catch(error => showLoginMessage('La demande de d\u00e9fi a \u00e9chou\u00e9 : ' + error.message));
+  });
   $('auth-connect').addEventListener('click', () => {
-    login().catch(error => showAuthMessage('La connexion a échoué : ' + error.message));
+    submitSignature().catch(error => showLoginMessage('La connexion a \u00e9chou\u00e9 : ' + error.message));
   });
   $('auth-logout').addEventListener('click', logout);
   $('auth-issue-key').addEventListener('click', () => {

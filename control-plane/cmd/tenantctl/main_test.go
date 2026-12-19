@@ -1,11 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/hex"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/openinfra/network/internal/tenantclient"
+	"github.com/openinfra/network/internal/walletlogin"
 )
 
 // The #319 gate: `submit` refuses a non-UUID --workload-id before the
@@ -66,5 +72,60 @@ func TestRunDefaultsAnEmptyWorkloadID(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "read the wallet seed") {
 		t.Fatalf("after defaulting the id the flow must proceed to the wallet read, got: %v", err)
+	}
+}
+
+// ADR-014 Amendment 1: login-sign produces exactly what the server's
+// walletlogin.Login verifies, for the account `tenantctl account` prints.
+func TestLoginSignProducesASignatureTheServerVerifies(t *testing.T) {
+	seed := bytes.Repeat([]byte{7}, ed25519.SeedSize)
+	wallet := filepath.Join(t.TempDir(), "seed")
+	if err := os.WriteFile(wallet, seed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nonce := bytes.Repeat([]byte{0xab}, 32)
+
+	var out bytes.Buffer
+	if err := runLoginSign([]string{"--wallet", wallet, "--nonce", hex.EncodeToString(nonce)}, &out); err != nil {
+		t.Fatalf("login-sign: %v", err)
+	}
+	fields := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		key, value, _ := strings.Cut(line, ": ")
+		fields[key] = value
+	}
+	account, err := hex.DecodeString(fields["account"])
+	if err != nil || len(account) != 32 {
+		t.Fatalf("account = %q, want 64 hex chars", fields["account"])
+	}
+	signature, err := hex.DecodeString(fields["signature"])
+	if err != nil {
+		t.Fatalf("signature is not hex: %v", err)
+	}
+	var key [32]byte
+	copy(key[:], account)
+	if !walletlogin.VerifySignature(walletlogin.SchemeEd25519, key, walletlogin.LoginMessage(nonce), signature) {
+		t.Fatal("the server's verification refused login-sign's signature")
+	}
+	want, _ := tenantclient.AccountFromSeed(seed)
+	if hex.EncodeToString(want[:]) != fields["account"] {
+		t.Fatalf("login-sign account %s differs from tenantctl account %x", fields["account"], want)
+	}
+}
+
+func TestLoginSignRefusesMissingOrMalformedInput(t *testing.T) {
+	var out bytes.Buffer
+	for name, args := range map[string][]string{
+		"no wallet":    {"--nonce", "ab"},
+		"no nonce":     {"--wallet", "/nonexistent"},
+		"non-hex":      {"--wallet", "/nonexistent", "--nonce", "zz"},
+		"missing seed": {"--wallet", "/nonexistent", "--nonce", "ab"},
+	} {
+		if err := runLoginSign(args, &out); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+	if out.Len() != 0 {
+		t.Fatalf("a refused login-sign printed %q", out.String())
 	}
 }
