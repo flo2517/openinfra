@@ -562,6 +562,14 @@ const (
 // Reconciler records it as the outbox row's visible last_error.
 var ErrActivationBondRequired = errors.New("provider activation requires an on-chain bond")
 
+// ErrActivationSelfService reports that a provider is registered, verified and
+// bonded, and only its OWN `activate()` (provider-registry call_index 7, signed
+// by the Agent's key) can make it Active. ADR-049 stage C (issue #401) removed
+// the Control Plane's sudo-wrapped set_status(Active): the bridge can no longer
+// activate a provider by itself. Callers surface this as a waiting state, not a
+// failure of the chain.
+var ErrActivationSelfService = errors.New("provider activation requires the provider's own activate")
+
 type Registrar struct {
 	rpc          *RPCClient
 	privateKey   ed25519.PrivateKey
@@ -940,9 +948,7 @@ func (r *Registrar) EnsureActive(ctx context.Context, provider [ed25519.PublicKe
 	if found && status == statusActive {
 		return nil, headHash, headNumber, nil
 	}
-	var lastExtrinsicHash []byte
-	steps := make([][]byte, 0, 3)
-	activatesProvider := false
+	steps := make([][]byte, 0, 2)
 	if !found {
 		inner := []byte{providerRegistryPalletIndex, registerForCallIndex}
 		inner = append(inner, provider[:]...)
@@ -954,57 +960,42 @@ func (r *Registrar) EnsureActive(ctx context.Context, provider [ed25519.PublicKe
 		steps = append(steps, statusCall(provider, statusVerified))
 		status = statusVerified
 	}
-	if status == statusVerified {
-		steps = append(steps, statusCall(provider, statusActive))
-		activatesProvider = true
-	}
-	if len(steps) == 0 {
+	if status != statusVerified {
+		// Suspended / Removed are adjudicated states: the bridge neither
+		// reinstates nor re-registers.
 		return nil, nil, 0, fmt.Errorf("provider has unsupported on-chain status %d", status)
 	}
 
-	// ADR-036 §1's bond gate: the last step above is the Verified -> Active
-	// transition, which the runtime refuses (InsufficientBondForActive)
-	// unless the provider has self-bonded at least MinStake. Read the
-	// finalized bond BEFORE submitting anything so an unbonded provider
-	// fails immediately with an actionable, typed error instead of
-	// submitting a doomed extrinsic and waiting out finality for a
-	// transition that can never land.
-	bondShort := false
-	var bondStake uint64
-	var bondFound bool
-	if activatesProvider {
-		bondStake, bondFound, err = r.finalizedProviderBond(ctx, provider)
-		if err != nil {
-			return nil, nil, 0, err
-		}
-		bondShort = !bondFound || bondStake < minProviderStake
-	}
-
-	nonce, err := r.finalizedAccountNonce(ctx)
+	// ADR-049 stage C (issue #401): the Verified -> Active edge is the
+	// PROVIDER's own `activate()` (signed by the Agent's key, bond-gated by the
+	// runtime). The Control Plane no longer submits it -- it cannot make a
+	// provider Active on its own -- so the only steps it ever submits are the
+	// transitional registration and verification, and it then reports what the
+	// provider itself still has to do.
+	bondStake, bondFound, err := r.finalizedProviderBond(ctx, provider)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	for i, inner := range steps {
-		if bondShort && i == len(steps)-1 {
-			// Prerequisite steps (registration/verification) were
-			// submitted above -- keep them: the provider must exist
-			// on-chain before bond_stake can be called for it. Stop
-			// before the doomed Active transition.
-			return nil, nil, 0, fmt.Errorf("%w: provider %s has bonded stake %d (bond record present: %t), need at least %d -- the provider must bond with its own key (bond_stake, ADR-036 §1 self-service), then retry",
-				ErrActivationBondRequired, hex.EncodeToString(provider[:]), bondStake, bondFound, minProviderStake)
-		}
-		hash, err := r.submitSigned(ctx, append([]byte{sudoPalletIndex, sudoCallIndex}, inner...), nonce, version, genesis)
+	if len(steps) > 0 {
+		nonce, err := r.finalizedAccountNonce(ctx)
 		if err != nil {
 			return nil, nil, 0, err
 		}
-		lastExtrinsicHash = append(lastExtrinsicHash[:0], hash[:]...)
-		nonce++
+		for _, inner := range steps {
+			if _, err := r.submitSigned(ctx, append([]byte{sudoPalletIndex, sudoCallIndex}, inner...), nonce, version, genesis); err != nil {
+				return nil, nil, 0, err
+			}
+			nonce++
+		}
 	}
-	if err := r.waitForFinalizedStatus(ctx, provider, statusActive); err != nil {
-		return nil, nil, 0, err
+	// Prerequisite steps, if any, were submitted above and are kept: the
+	// provider must exist on-chain before its own bond_stake and activate().
+	if !bondFound || bondStake < minProviderStake {
+		return nil, nil, 0, fmt.Errorf("%w: provider %s has bonded stake %d (bond record present: %t), need at least %d -- the provider must bond with its own key (bond_stake, ADR-036 §1 self-service), then activate with its own key",
+			ErrActivationBondRequired, hex.EncodeToString(provider[:]), bondStake, bondFound, minProviderStake)
 	}
-	_, _, headHash, headNumber, err = r.finalizedProvider(ctx, provider)
-	return lastExtrinsicHash, headHash, headNumber, err
+	return nil, nil, 0, fmt.Errorf("%w: provider %s is bonded and (being) Verified; its own key must call activate (ADR-049 stage C, issue #401)",
+		ErrActivationSelfService, hex.EncodeToString(provider[:]))
 }
 
 func (r *Registrar) finalizedAccountNonce(ctx context.Context) (uint64, error) {

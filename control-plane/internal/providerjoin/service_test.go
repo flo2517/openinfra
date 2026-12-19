@@ -646,3 +646,28 @@ func TestHeartbeatRejectsMalformedWorkloadStatusWorkloadID(t *testing.T) {
 		t.Fatalf("code = %s, want InvalidArgument", status.Code(err))
 	}
 }
+
+// TestCompleteJoinMapsSelfServiceActivationToFailedPrecondition pins ADR-049
+// stage C (issue #401): when the provider is Verified and bonded, only its OWN
+// activate() can make it Active, so CompleteJoin answers FailedPrecondition
+// naming "own activate" -- the signal agent-cli's join flow matches -- and NOT
+// the word "bond", which would send the Agent down the bond branch instead.
+func TestCompleteJoinMapsSelfServiceActivationToFailedPrecondition(t *testing.T) {
+	repository := newMemoryRepository()
+	registrar := &memoryRegistrar{err: fmt.Errorf("provider is bonded: %w", blockchainbridge.ErrActivationSelfService)}
+	service := NewService(repository, newMemoryHeartbeatStore(), registrar)
+	service.now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
+	request, _ := newSignedCompleteJoinRequest(t, service)
+
+	_, err := service.CompleteJoin(context.Background(), request)
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("code = %s, want FailedPrecondition (err: %v)", status.Code(err), err)
+	}
+	message := strings.ToLower(status.Convert(err).Message())
+	if !strings.Contains(message, "own activate") {
+		t.Fatalf("error message %q does not name the provider's own activate", message)
+	}
+	if strings.Contains(message, "bond") {
+		t.Fatalf("error message %q must not contain \"bond\": the Agent would take the bond branch", message)
+	}
+}

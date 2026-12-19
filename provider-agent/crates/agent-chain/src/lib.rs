@@ -35,6 +35,7 @@
 //! this crate's code.
 
 pub mod abandon;
+pub mod activate;
 pub mod bond;
 pub mod codec;
 pub mod delivery;
