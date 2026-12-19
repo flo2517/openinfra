@@ -106,7 +106,8 @@ impl FinalityTracker {
 /// when these constants fall behind `blockchain/runtime/src/lib.rs` -- the
 /// Rust mirror of control-plane's `TestSupportedSpecVersionMatchesRuntime`.
 ///
-/// The values track `origin/main`'s runtime: spec 19 / transaction 11
+/// The values track `origin/main`'s runtime: spec 20 / transaction 12
+/// (#333, below). Before that: spec 19 / transaction 11
 /// (#231 slice 6/6, ADR-047 §7 step 4: pallet-rewards loses calculate_reward
 /// (call_index 0, a hole) and RewardOrigin -- a call REMOVAL moves
 /// transaction_version 10 -> 11 under #255's rule; no layout this Agent
@@ -150,8 +151,13 @@ impl FinalityTracker {
 /// integration after #294 merged first; #285's 10 -> 11 for #275's
 /// runtime-code change that had landed under spec 10; and the #264 bump
 /// to 7/4 plus the #268/#269/#272 bumps that followed it on main.
-pub const EXPECTED_SPEC_VERSION: u32 = 19;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 11;
+///
+/// Issue #333 (ADR-049 stage A): 18/10 -> 20/12 -- the inert
+/// pallet-governance joins the runtime at pallet index 21 (new calls, so
+/// transaction_version moves; 19/11 is PR #354's, this change is numbered on
+/// top of it). No call this Agent signs changes.
+pub const EXPECTED_SPEC_VERSION: u32 = 20;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 12;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source

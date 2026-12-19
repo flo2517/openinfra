@@ -1,0 +1,642 @@
+#![cfg_attr(not(feature = "std"), no_std)]
+
+//! Validator-quorum governance (ADR-049 §1, rollout stage A, issue #333).
+//!
+//! A proposal is a runtime call put forward by an active, bonded Network
+//! Validator and approved by **two thirds of the current active validator
+//! set** (`approvals * 3 >= 2 * active_validators`, integer arithmetic only).
+//! Approval starts a timelock ([`Config::ExecutionDelay`]); once it has run
+//! out anyone may [`Pallet::execute`] the call, which is dispatched with the
+//! pallet's own [`Origin::Governance`] -- never with `Root`. The membership is
+//! the existing `ActiveValidatorSet` (reached through [`ValidatorSet`]), not a
+//! separate council: ADR-049 §1 rejects `pallet-collective` for four grounded
+//! reasons, the first being that the bonded set already exists.
+//!
+//! # Stage A: the pallet is inert
+//!
+//! ADR-049 §8 stage A ships the machinery with **no runtime origin changed**:
+//! nothing in the runtime accepts [`Origin::Governance`] yet (stage B wires
+//! it to the adjudication origins through [`EnsureGovernance`]), so a
+//! proposal that reaches execution dispatches its call with an origin every
+//! existing `EnsureRoot` gate refuses -- the call fails with `BadOrigin`, is
+//! reported in [`Event::Executed`], and changes nothing. The sudo key keeps
+//! every power it has today.
+//!
+//! # Lifecycle
+//!
+//! `propose` -> `vote` (until `VotingPeriod` blocks after the proposal) ->
+//! on the vote that reaches the threshold the proposal is **approved** and
+//! the timelock starts -> `execute` (after `ExecutionDelay` blocks, within
+//! `ExecutionWindow` blocks) or `expire` (permissionless cleanup once a
+//! window has closed). Every transition emits a public event; events carry
+//! the call hash and account ids, never anything else (ADR-049 §9).
+//!
+//! # Bounds
+//!
+//! - Only an active validator may propose or vote (the stake-bonded set is
+//!   the Sybil barrier; no new admission).
+//! - At most [`Config::MaxActiveProposalsPerValidator`] proposals per
+//!   proposer are active (voting or approved-but-unexecuted) at once; no
+//!   deposit (the owner's 2026-12-08 decision).
+//! - The proposed call is stored SCALE-encoded, bounded by
+//!   [`Config::MaxCallSize`], so voters can read exactly what they approve.
+//! - Votes live inside the proposal, bounded by [`Config::MaxVotes`]. The
+//!   tally counts a vote only while its voter is **still** an active
+//!   validator, and the denominator is the **current** set size: a validator
+//!   removed mid-vote stops counting, and the threshold is re-checked when
+//!   the proposal is executed.
+//! - Below [`Config::MinActiveValidators`] active validators governance is
+//!   inert (ADR-049 §1's bootstrap floor): the bounded emergency root path,
+//!   not a 1-of-1 "quorum", operates there.
+
+extern crate alloc;
+
+pub use pallet::*;
+
+use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
+use frame_support::{pallet_prelude::*, traits::EnsureOrigin, weights::Weight};
+use scale_info::TypeInfo;
+use sp_runtime::traits::Saturating;
+
+/// Narrow view of the bonded validator set that backs governance
+/// membership. The runtime bridges it onto `pallet-network-validator`
+/// (`NetworkValidatorInspector::is_active` and `ActiveValidatorSet`), the
+/// same inspector-trait pattern every cross-pallet read in this workspace
+/// uses -- this crate has no dependency on that pallet.
+pub trait ValidatorSet<AccountId> {
+    /// Whether `who` is currently an active, bonded validator.
+    fn is_active(who: &AccountId) -> bool;
+
+    /// How many validators are currently active (the quorum denominator).
+    /// Bounded by the runtime's `MaxValidators`.
+    fn active_count() -> u32;
+}
+
+/// Inert implementation: nobody is a validator, so nobody can propose or
+/// vote.
+impl<AccountId> ValidatorSet<AccountId> for () {
+    fn is_active(_: &AccountId) -> bool {
+        false
+    }
+    fn active_count() -> u32 {
+        0
+    }
+}
+
+/// Weight of each extrinsic. `execute` additionally pays for the dispatched
+/// call (its caller-supplied weight bound), see [`Pallet::execute`].
+pub trait WeightInfo {
+    fn propose() -> Weight;
+    fn vote() -> Weight;
+    fn execute() -> Weight;
+    fn expire() -> Weight;
+}
+
+impl WeightInfo for () {
+    fn propose() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+    fn vote() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+    fn execute() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+    fn expire() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+}
+
+/// The origin an executed governance proposal is dispatched with. Distinct
+/// from `Root`: nothing that is satisfied by the sudo key is satisfied by
+/// this, and (stage A) nothing in the runtime is satisfied by this at all.
+#[derive(
+    PartialEq,
+    Eq,
+    Clone,
+    Copy,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    Debug,
+)]
+pub enum GovernanceOrigin {
+    /// A proposal approved by two thirds of the active validator set whose
+    /// timelock has run out.
+    Governance,
+}
+
+/// `EnsureOrigin` satisfied only by [`GovernanceOrigin::Governance`] -- the
+/// type later stages (ADR-049 §8 B-D) plug into the migrated origins. Unused
+/// by the runtime in stage A.
+pub struct EnsureGovernance;
+
+impl<O> EnsureOrigin<O> for EnsureGovernance
+where
+    O: Into<Result<GovernanceOrigin, O>> + From<GovernanceOrigin>,
+{
+    type Success = ();
+
+    fn try_origin(o: O) -> Result<Self::Success, O> {
+        o.into().map(|_| ())
+    }
+
+    #[cfg(feature = "runtime-benchmarks")]
+    fn try_successful_origin() -> Result<O, ()> {
+        Ok(O::from(GovernanceOrigin::Governance))
+    }
+}
+
+/// Where a proposal is in its lifecycle.
+#[derive(
+    Clone,
+    Copy,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    Eq,
+    MaxEncodedLen,
+    PartialEq,
+    Debug,
+    TypeInfo,
+)]
+pub enum ProposalStatus<BlockNumber> {
+    /// Collecting votes until the voting deadline.
+    Voting,
+    /// Two-thirds threshold reached; executable from `executable_at` until
+    /// `expires_at` (exclusive).
+    Approved {
+        executable_at: BlockNumber,
+        expires_at: BlockNumber,
+    },
+}
+
+/// A governance proposal.
+#[derive(
+    Clone, Encode, Decode, DecodeWithMemTracking, Eq, MaxEncodedLen, PartialEq, Debug, TypeInfo,
+)]
+#[scale_info(skip_type_params(MaxCall, MaxVotes))]
+pub struct Proposal<AccountId, BlockNumber, Hash, MaxCall: Get<u32>, MaxVotes: Get<u32>> {
+    /// The validator that put the proposal forward (its active-proposal slot
+    /// is released when the proposal is executed or expires).
+    pub proposer: AccountId,
+    /// The SCALE-encoded call, exactly what [`Pallet::execute`] dispatches.
+    pub call: BoundedVec<u8, MaxCall>,
+    /// Hash of `call`, the identifier events carry.
+    pub call_hash: Hash,
+    /// Block in which the proposal was created; the voting deadline is
+    /// `created_at + VotingPeriod`.
+    pub created_at: BlockNumber,
+    pub status: ProposalStatus<BlockNumber>,
+    /// `(voter, approve)`, one entry per voter.
+    pub votes: BoundedVec<(AccountId, bool), MaxVotes>,
+}
+
+#[frame_support::pallet]
+pub mod pallet {
+    use super::*;
+    use alloc::boxed::Box;
+    use frame_support::{
+        dispatch::{DispatchResultWithPostInfo, GetDispatchInfo, PostDispatchInfo},
+        traits::{Get, StorageVersion},
+    };
+    use frame_system::pallet_prelude::*;
+    use sp_runtime::traits::{Dispatchable, Hash};
+
+    const STORAGE_VERSION: StorageVersion = StorageVersion::new(0);
+
+    #[pallet::pallet]
+    #[pallet::storage_version(STORAGE_VERSION)]
+    pub struct Pallet<T>(_);
+
+    /// The pallet's origin, [`GovernanceOrigin`].
+    #[pallet::origin]
+    pub type Origin = GovernanceOrigin;
+
+    #[pallet::config]
+    pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
+        /// The runtime call a proposal carries, dispatched with
+        /// [`Config::CallOrigin`].
+        type Proposal: Parameter
+            + Dispatchable<RuntimeOrigin = Self::CallOrigin, PostInfo = PostDispatchInfo>
+            + GetDispatchInfo;
+
+        /// The runtime's origin type, convertible from [`GovernanceOrigin`]
+        /// (the runtime's `RuntimeOrigin`). Named apart from
+        /// `frame_system::Config::RuntimeOrigin` so paths stay unambiguous.
+        type CallOrigin: From<GovernanceOrigin>;
+
+        /// The bonded validator set that forms the governance body.
+        type Validators: ValidatorSet<Self::AccountId>;
+
+        /// Blocks after a proposal is created during which it can collect
+        /// votes (ADR-049 §1: 1 800, ~3 h at 6 s blocks).
+        #[pallet::constant]
+        type VotingPeriod: Get<BlockNumberFor<Self>>;
+
+        /// Blocks between approval and the first block the call is
+        /// executable (ADR-049 §1: 14 400, ~1 day at 6 s blocks).
+        #[pallet::constant]
+        type ExecutionDelay: Get<BlockNumberFor<Self>>;
+
+        /// Blocks, after the timelock, during which an approved proposal can
+        /// still be executed. An approval is never a standing licence: past
+        /// this window the proposal can only be expired. Not an owner-set
+        /// value in ADR-049 -- an implementation bound, see the PR notes.
+        #[pallet::constant]
+        type ExecutionWindow: Get<BlockNumberFor<Self>>;
+
+        /// Active (voting or approved-but-unexecuted) proposals one
+        /// validator may have at once (ADR-049 §1: 4, no deposit).
+        #[pallet::constant]
+        type MaxActiveProposalsPerValidator: Get<u32>;
+
+        /// Governance is inert while fewer validators than this are active
+        /// (ADR-049 §1 bootstrap floor: the runtime's `MinQuorum`, 3).
+        #[pallet::constant]
+        type MinActiveValidators: Get<u32>;
+
+        /// Bound on a proposal's SCALE-encoded call, in bytes.
+        #[pallet::constant]
+        type MaxCallSize: Get<u32>;
+
+        /// Bound on the votes one proposal stores (the runtime sets it to
+        /// `MaxValidators`).
+        #[pallet::constant]
+        type MaxVotes: Get<u32>;
+
+        type WeightInfo: WeightInfo;
+    }
+
+    pub type ProposalOf<T> = Proposal<
+        <T as frame_system::Config>::AccountId,
+        BlockNumberFor<T>,
+        <T as frame_system::Config>::Hash,
+        <T as Config>::MaxCallSize,
+        <T as Config>::MaxVotes,
+    >;
+
+    /// Id the next proposal will take.
+    #[pallet::storage]
+    pub type NextProposalId<T: Config> = StorageValue<_, u32, ValueQuery>;
+
+    /// Live proposals (voting, or approved and not yet executed/expired).
+    /// Executed and expired proposals are removed -- the events are the
+    /// permanent record.
+    #[pallet::storage]
+    pub type Proposals<T: Config> =
+        StorageMap<_, Blake2_128Concat, u32, ProposalOf<T>, OptionQuery>;
+
+    /// Number of live proposals per proposer
+    /// ([`Config::MaxActiveProposalsPerValidator`]). Entries at zero are
+    /// removed.
+    #[pallet::storage]
+    pub type ActiveProposals<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
+
+    #[pallet::event]
+    #[pallet::generate_deposit(pub(super) fn deposit_event)]
+    pub enum Event<T: Config> {
+        /// A validator put a call forward. `call_hash` is the hash of the
+        /// SCALE-encoded call stored under `proposal_id`.
+        Proposed {
+            proposal_id: u32,
+            proposer: T::AccountId,
+            call_hash: T::Hash,
+        },
+        /// A validator voted.
+        VoteCast {
+            proposal_id: u32,
+            voter: T::AccountId,
+            approve: bool,
+        },
+        /// The two-thirds threshold was reached; the call is executable from
+        /// `executable_at` until `expires_at` (exclusive).
+        Approved {
+            proposal_id: u32,
+            executable_at: BlockNumberFor<T>,
+            expires_at: BlockNumberFor<T>,
+        },
+        /// The call was dispatched with the governance origin. `result` is
+        /// the dispatch outcome (in stage A it is `BadOrigin` for any call
+        /// that needs `Root`: nothing accepts the governance origin yet).
+        Executed {
+            proposal_id: u32,
+            call_hash: T::Hash,
+            result: DispatchResult,
+        },
+        /// A proposal that missed its voting deadline or its execution
+        /// window was removed.
+        Expired { proposal_id: u32 },
+    }
+
+    #[pallet::error]
+    pub enum Error<T> {
+        /// The caller is not an active validator.
+        NotActiveValidator,
+        /// Fewer validators than `MinActiveValidators` are active:
+        /// governance is inert (ADR-049 §1 bootstrap floor).
+        BelowBootstrapFloor,
+        /// The proposer already has `MaxActiveProposalsPerValidator`
+        /// proposals live.
+        TooManyActiveProposals,
+        /// The encoded call exceeds `MaxCallSize`.
+        CallTooLarge,
+        /// No such live proposal.
+        UnknownProposal,
+        /// The proposal is not collecting votes (already approved).
+        NotVoting,
+        /// The voting deadline has passed; the proposal can only expire.
+        VotingClosed,
+        /// This validator already voted on the proposal.
+        AlreadyVoted,
+        /// The proposal's vote list is full.
+        TooManyVotes,
+        /// The proposal has not reached the two-thirds threshold.
+        NotApproved,
+        /// The timelock has not run out yet.
+        TimelockActive,
+        /// The execution window has closed; the proposal can only expire.
+        ExecutionWindowClosed,
+        /// Approvals from validators still active no longer meet two thirds
+        /// of the current set (validators were removed or added since).
+        ThresholdNoLongerMet,
+        /// The stored call no longer decodes (runtime upgraded under it).
+        CallUndecodable,
+        /// `call_weight_bound` is below the call's declared weight.
+        WrongCallWeight,
+        /// The proposal's deadline has not been reached.
+        NotExpired,
+        /// The proposal id counter overflowed.
+        ProposalIdOverflow,
+    }
+
+    #[pallet::hooks]
+    impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+        fn integrity_test() {
+            assert!(
+                !T::VotingPeriod::get().is_zero(),
+                "VotingPeriod must be non-zero"
+            );
+            assert!(
+                !T::ExecutionWindow::get().is_zero(),
+                "ExecutionWindow must be non-zero"
+            );
+            assert!(T::MaxActiveProposalsPerValidator::get() > 0);
+            assert!(
+                T::MinActiveValidators::get() > 0,
+                "a 0 floor would admit a 0-of-0 quorum"
+            );
+            assert!(T::MaxVotes::get() > 0);
+        }
+    }
+
+    #[pallet::call]
+    impl<T: Config> Pallet<T> {
+        /// Put `call` forward for a validator vote. Only an active
+        /// validator may propose; a proposal consumes one of the proposer's
+        /// `MaxActiveProposalsPerValidator` slots until it is executed or
+        /// expires. Proposing is not voting: the proposer votes like anyone
+        /// else.
+        #[pallet::call_index(0)]
+        #[pallet::weight(T::WeightInfo::propose())]
+        pub fn propose(origin: OriginFor<T>, call: Box<T::Proposal>) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            Self::ensure_operational_validator(&who)?;
+
+            let active = ActiveProposals::<T>::get(&who);
+            ensure!(
+                active < T::MaxActiveProposalsPerValidator::get(),
+                Error::<T>::TooManyActiveProposals
+            );
+
+            let encoded: BoundedVec<u8, T::MaxCallSize> = call
+                .encode()
+                .try_into()
+                .map_err(|_| Error::<T>::CallTooLarge)?;
+            let call_hash = <T as frame_system::Config>::Hashing::hash(&encoded);
+
+            let proposal_id = NextProposalId::<T>::get();
+            let next = proposal_id
+                .checked_add(1)
+                .ok_or(Error::<T>::ProposalIdOverflow)?;
+
+            NextProposalId::<T>::put(next);
+            // `active < Max` (a u32), so +1 cannot overflow.
+            ActiveProposals::<T>::insert(&who, active.saturating_add(1));
+            Proposals::<T>::insert(
+                proposal_id,
+                Proposal {
+                    proposer: who.clone(),
+                    call: encoded,
+                    call_hash,
+                    created_at: frame_system::Pallet::<T>::block_number(),
+                    status: ProposalStatus::Voting,
+                    votes: BoundedVec::default(),
+                },
+            );
+
+            Self::deposit_event(Event::Proposed {
+                proposal_id,
+                proposer: who,
+                call_hash,
+            });
+            Ok(())
+        }
+
+        /// Vote on a proposal that is still collecting votes. One vote per
+        /// validator, final. The vote that brings the approvals of
+        /// still-active validators to two thirds of the current set approves
+        /// the proposal and starts the timelock.
+        #[pallet::call_index(1)]
+        #[pallet::weight(T::WeightInfo::vote())]
+        pub fn vote(origin: OriginFor<T>, proposal_id: u32, approve: bool) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            Self::ensure_operational_validator(&who)?;
+
+            let mut proposal =
+                Proposals::<T>::get(proposal_id).ok_or(Error::<T>::UnknownProposal)?;
+            ensure!(
+                proposal.status == ProposalStatus::Voting,
+                Error::<T>::NotVoting
+            );
+
+            let now = frame_system::Pallet::<T>::block_number();
+            ensure!(
+                now < proposal.created_at.saturating_add(T::VotingPeriod::get()),
+                Error::<T>::VotingClosed
+            );
+            ensure!(
+                !proposal.votes.iter().any(|(voter, _)| voter == &who),
+                Error::<T>::AlreadyVoted
+            );
+            proposal
+                .votes
+                .try_push((who.clone(), approve))
+                .map_err(|_| Error::<T>::TooManyVotes)?;
+
+            Self::deposit_event(Event::VoteCast {
+                proposal_id,
+                voter: who,
+                approve,
+            });
+
+            if approve && Self::meets_threshold(&proposal) {
+                let executable_at = now.saturating_add(T::ExecutionDelay::get());
+                let expires_at = executable_at.saturating_add(T::ExecutionWindow::get());
+                proposal.status = ProposalStatus::Approved {
+                    executable_at,
+                    expires_at,
+                };
+                Self::deposit_event(Event::Approved {
+                    proposal_id,
+                    executable_at,
+                    expires_at,
+                });
+            }
+            Proposals::<T>::insert(proposal_id, proposal);
+            Ok(())
+        }
+
+        /// Dispatch an approved proposal's call with the governance origin,
+        /// once its timelock has run out and before its execution window
+        /// closes. Permissionless (the approval is the authorisation; the
+        /// same shape as `pallet-provider-slashing::execute_slash`). The
+        /// two-thirds threshold is re-checked against the validator set as
+        /// it is now.
+        ///
+        /// `call_weight_bound` must cover the call's declared weight; the
+        /// extrinsic is charged for it, and refunded down to the call's
+        /// actual weight. The proposal is consumed whatever the call's own
+        /// result is -- the outcome is in [`Event::Executed`].
+        #[pallet::call_index(2)]
+        #[pallet::weight(T::WeightInfo::execute().saturating_add(*call_weight_bound))]
+        pub fn execute(
+            origin: OriginFor<T>,
+            proposal_id: u32,
+            call_weight_bound: Weight,
+        ) -> DispatchResultWithPostInfo {
+            let _ = ensure_signed(origin)?;
+
+            let proposal = Proposals::<T>::get(proposal_id).ok_or(Error::<T>::UnknownProposal)?;
+            let ProposalStatus::Approved {
+                executable_at,
+                expires_at,
+            } = proposal.status
+            else {
+                return Err(Error::<T>::NotApproved.into());
+            };
+            let now = frame_system::Pallet::<T>::block_number();
+            ensure!(now >= executable_at, Error::<T>::TimelockActive);
+            ensure!(now < expires_at, Error::<T>::ExecutionWindowClosed);
+
+            // Approvals are re-counted against the set as it is now: a
+            // validator removed during the timelock no longer counts, and
+            // the floor still applies.
+            ensure!(
+                T::Validators::active_count() >= T::MinActiveValidators::get(),
+                Error::<T>::BelowBootstrapFloor
+            );
+            ensure!(
+                Self::meets_threshold(&proposal),
+                Error::<T>::ThresholdNoLongerMet
+            );
+
+            let call = <T::Proposal as Decode>::decode(&mut &proposal.call[..])
+                .map_err(|_| Error::<T>::CallUndecodable)?;
+            let info = call.get_dispatch_info();
+            ensure!(
+                info.call_weight.all_lte(call_weight_bound),
+                Error::<T>::WrongCallWeight
+            );
+
+            // Consume the proposal and release the slot BEFORE dispatching:
+            // the call cannot re-enter its own proposal.
+            Self::remove_proposal(proposal_id, &proposal.proposer);
+
+            let result = call.dispatch(T::CallOrigin::from(GovernanceOrigin::Governance));
+            Self::deposit_event(Event::Executed {
+                proposal_id,
+                call_hash: proposal.call_hash,
+                result: result.map(|_| ()).map_err(|e| e.error),
+            });
+
+            // Pay for this pallet's own work plus what the call actually
+            // used, not the caller's upper bound.
+            let actual = match result {
+                Ok(post) => post.actual_weight,
+                Err(e) => e.post_info.actual_weight,
+            }
+            .unwrap_or(info.call_weight);
+            Ok(Some(T::WeightInfo::execute().saturating_add(actual)).into())
+        }
+
+        /// Remove a proposal whose window has closed: a proposal still
+        /// collecting votes at its voting deadline, or an approved one at
+        /// the end of its execution window. Permissionless; frees the
+        /// proposer's slot.
+        #[pallet::call_index(3)]
+        #[pallet::weight(T::WeightInfo::expire())]
+        pub fn expire(origin: OriginFor<T>, proposal_id: u32) -> DispatchResult {
+            let _ = ensure_signed(origin)?;
+
+            let proposal = Proposals::<T>::get(proposal_id).ok_or(Error::<T>::UnknownProposal)?;
+            let deadline = match proposal.status {
+                ProposalStatus::Voting => {
+                    proposal.created_at.saturating_add(T::VotingPeriod::get())
+                }
+                ProposalStatus::Approved { expires_at, .. } => expires_at,
+            };
+            ensure!(
+                frame_system::Pallet::<T>::block_number() >= deadline,
+                Error::<T>::NotExpired
+            );
+
+            Self::remove_proposal(proposal_id, &proposal.proposer);
+            Self::deposit_event(Event::Expired { proposal_id });
+            Ok(())
+        }
+    }
+
+    impl<T: Config> Pallet<T> {
+        /// The caller must be an active validator and the active set must
+        /// be at or above the bootstrap floor.
+        fn ensure_operational_validator(who: &T::AccountId) -> DispatchResult {
+            ensure!(
+                T::Validators::is_active(who),
+                Error::<T>::NotActiveValidator
+            );
+            ensure!(
+                T::Validators::active_count() >= T::MinActiveValidators::get(),
+                Error::<T>::BelowBootstrapFloor
+            );
+            Ok(())
+        }
+
+        /// `approvals * 3 >= 2 * active`, counting only approvals from
+        /// validators that are still active, against the current set size.
+        /// Integer-only; the `u32` products cannot overflow `u64`.
+        pub fn meets_threshold(proposal: &ProposalOf<T>) -> bool {
+            let approvals = proposal
+                .votes
+                .iter()
+                .filter(|(voter, approve)| *approve && T::Validators::is_active(voter))
+                .count() as u64;
+            let active = T::Validators::active_count() as u64;
+            approvals > 0 && approvals.saturating_mul(3) >= active.saturating_mul(2)
+        }
+
+        fn remove_proposal(proposal_id: u32, proposer: &T::AccountId) {
+            Proposals::<T>::remove(proposal_id);
+            ActiveProposals::<T>::mutate_exists(proposer, |count| {
+                let left = count.unwrap_or(0).saturating_sub(1);
+                *count = if left == 0 { None } else { Some(left) };
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

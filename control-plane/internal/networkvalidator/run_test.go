@@ -84,10 +84,13 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 	defer f.mu.Unlock()
 	switch method {
 	case "state_getRuntimeVersion":
-		// specVersion 19, transactionVersion 11, not 18/10: issue #231 slice 6/6
-		// (calculate_reward and RewardOrigin removed; a call removal moves
-		// transaction_version). Before that, specVersion 18, transactionVersion 10,
-		// not 17/9: issue #231
+		// specVersion 20, transactionVersion 12, not 19/11: issue #333
+		// (ADR-049 §1/§8 stage A) adds the inert pallet-governance at pallet
+		// index 21 (new calls, so transaction_version moves 11 -> 12, and
+		// spec_version 19 -> 20). Before that, specVersion 19, transactionVersion 11,
+		// not 18/10: issue #231 slice 6/6 (calculate_reward and RewardOrigin removed;
+		// a call removal moves transaction_version). Before that, specVersion 18,
+		// transactionVersion 10, not 17/9: issue #231
 		// (ADR-047 §4 + Amendment 1 + Amendment 2 -- settle_provider_reward,
 		// slice 3/6 of #231's plan) gives pallet-rewards the permissionless
 		// settle_provider_reward (a NEW call encoding joins the chain's call
@@ -156,8 +159,9 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		// sync for #229 slice 2, the 14/7 sync for #271, the 15/8 sync
 		// for #230, the 16/8 sync for #231 slice 1, the 17/9 sync for
 		// #231 slice 2 (ADR-047 §3), and the 18/10 sync for #231 slice 3
-		// (ADR-047 §4 -- settle_provider_reward).
-		return map[string]any{"specVersion": 19, "transactionVersion": 11}, nil
+		// (ADR-047 §4 -- settle_provider_reward), and the 20/12 sync for #333
+		// (ADR-049 stage A -- the inert pallet-governance).
+		return map[string]any{"specVersion": 20, "transactionVersion": 12}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":

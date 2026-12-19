@@ -354,7 +354,17 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // only). The extrinsic ENVELOPE is unchanged (runtimeExtrinsicVersion
     // stays 4). The agent-chain build constants and registrar.go's
     // supported versions are synced to 19/11 in this same PR.
-    spec_version: 19,
+    // Issue #333 (ADR-049 §1/§8 stage A): bumped 18 -> 20 (19 is PR #354's,
+    // ADR-047 slice 6: this change is rebased on it). #255's rule bumps
+    // spec_version on EVERY runtime code change; here a PALLET, its
+    // calls, storage, events, errors, config and weights are ADDED
+    // (pallet-governance at index 21, APPENDED -- no existing index
+    // moves). Nothing existing changes behaviour: no origin accepts the
+    // new governance origin yet. transaction_version moves 11 -> 12 with
+    // it (see below). The five aligned version locations (this literal,
+    // registrar.go, the networkvalidator fake chain, agent-chain's
+    // verifier.rs, tenantclient's client.go) move in lockstep.
+    spec_version: 20,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -505,7 +515,18 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // = 4: the TxExtension layout's version) is unchanged. The agent-chain
     // build constants (EXPECTED_SPEC_VERSION / EXPECTED_TRANSACTION_VERSION,
     // issue #276's drift guard) are synced to 18/10 in this same PR.
-    transaction_version: 11,
+    //
+    // Issue #333 (ADR-049 stage A): bumped 11 -> 12 (11 is PR #354's). The
+    // change ADDS calls -- pallet-governance's propose/vote/execute/expire
+    // at pallet index 21 -- and the repo's rule (3 -> 4 for
+    // confirm_deployed_by_provider, 6 -> 7 for release_quarantined_escrow,
+    // 9 -> 10 for settle_provider_reward) moves transaction_version for
+    // every new call encoding joining the chain's call space, so the
+    // registrar's exact-match gate keeps refusing a runtime whose call
+    // vocabulary the bridge does not speak. No EXISTING call is
+    // re-encoded. The agent-chain build constants are synced to 20/12 in
+    // this same PR.
+    transaction_version: 12,
     system_version: 1,
 };
 
@@ -716,6 +737,11 @@ mod runtime {
     // a new pallet APPENDS, it never renumbers).
     #[runtime::pallet_index(20)]
     pub type TransactionPayment = pallet_transaction_payment::Pallet<Runtime>;
+    // ADR-049 §1 / §8 stage A (issue #333): validator-quorum governance.
+    // Index 21 -- appended, nothing renumbered. INERT: no origin in this
+    // runtime accepts its `Governance` origin yet (stage B wires it).
+    #[runtime::pallet_index(21)]
+    pub type Governance = pallet_governance::Pallet<Runtime>;
 }
 
 parameter_types! {
@@ -2073,6 +2099,109 @@ impl pallet_network_validator::Config for Runtime {
     type WeightInfo = ();
 }
 
+/// Bridges `pallet-network-validator`'s bonded set into
+/// `pallet-governance`'s narrow [`pallet_governance::ValidatorSet`] trait
+/// (ADR-049 §1: the governance body IS the `ActiveValidatorSet`, not a
+/// separate council).
+pub struct GovernanceValidatorSetBridge;
+impl pallet_governance::ValidatorSet<interface::AccountId> for GovernanceValidatorSetBridge {
+    fn is_active(who: &interface::AccountId) -> bool {
+        pallet_network_validator::Pallet::<Runtime>::is_active(who)
+    }
+
+    fn active_count() -> u32 {
+        // `decode_len` reads the vector's length prefix without decoding
+        // up to 256 account ids.
+        pallet_network_validator::ActiveValidatorSet::<Runtime>::decode_len()
+            .map_or(0, |len| len as u32)
+    }
+}
+
+parameter_types! {
+    // ADR-049 §1 (owner decision 2026-12-08): ~3 hours at 6 s blocks.
+    pub const GovernanceVotingPeriod: u32 = 1_800;
+    // ADR-049 §1 (owner decision 2026-12-08): ~1 day at 6 s blocks -- the
+    // repo's "~1 day" convention shared by ValidatorUnbondingPeriod,
+    // ProviderUnbondingPeriod and SlashAppealWindow.
+    pub const GovernanceExecutionDelay: u32 = 14_400;
+    // An implementation bound ADR-049 does not set (see the PR notes): an
+    // approval is executable for one more day after the timelock, then the
+    // proposal can only expire.
+    pub const GovernanceExecutionWindow: u32 = 14_400;
+    // ADR-049 §1 (owner decision 2026-12-08): the anti-spam bound, no deposit.
+    pub const GovernanceMaxActiveProposalsPerValidator: u32 = 4;
+    // ADR-049 §1 bootstrap floor: the validator MinQuorum.
+    pub const GovernanceMinActiveValidators: u32 = ValidatorMinQuorum::get();
+    // Bound on a proposal's SCALE-encoded call. Fits every adjudication /
+    // parameter call stages B-C migrate; a runtime upgrade (`set_code`,
+    // stage D) is far larger and needs its own preimage mechanism, which
+    // ADR-049 §7 leaves to that stage.
+    pub const GovernanceMaxCallSize: u32 = 4_096;
+}
+
+/// `pallet-governance`'s weights: MEASURED (issue #333; the Benchmarks CI
+/// job on PR #393's head, `GovernanceBench` registered as
+/// `pallet_governance`, 256 bonded validators and a max-size stored call):
+///
+/// | extrinsic | time | reads | writes | proof size |
+/// |---|---|---|---|---|
+/// | `propose` | 35.6 us | 8 | 5 | 9 153 |
+/// | `vote` | 611.7 us | 177 | 3 | 35 098 |
+/// | `execute` | 610.3 us | 178 | 4 | 32 413 |
+/// | `expire` | 20.98 us | 6 | 4 | 4 414 |
+///
+/// `vote` and `execute` measure the tally at the exact two-thirds crossing
+/// (171 approvals of 256 -> 171 `is_active` reads). The vote list can hold
+/// up to `MaxNetworkValidators` (256) approvals (validators leaving the set
+/// shrinks the denominator), so both add the 85 extra reads of a full list
+/// -- 85 x (measured ~3.4 us and ~200 proof bytes per read) -- on top of the
+/// measured figures: the declared weight stays an upper bound. The
+/// dispatched call's own weight is added by `execute`'s `call_weight_bound`.
+pub struct GovernanceWeightInfo;
+impl pallet_governance::WeightInfo for GovernanceWeightInfo {
+    fn propose() -> Weight {
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(35_600_000, 9_153)
+            .saturating_add(db.reads(8))
+            .saturating_add(db.writes(5))
+    }
+
+    fn vote() -> Weight {
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(611_700_000 + 289_000_000, 35_098 + 17_000)
+            .saturating_add(db.reads(177 + 85))
+            .saturating_add(db.writes(3))
+    }
+
+    fn execute() -> Weight {
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(610_300_000 + 289_000_000, 32_413 + 17_000)
+            .saturating_add(db.reads(178 + 85))
+            .saturating_add(db.writes(4))
+    }
+
+    fn expire() -> Weight {
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(20_980_000, 4_414)
+            .saturating_add(db.reads(6))
+            .saturating_add(db.writes(4))
+    }
+}
+
+impl pallet_governance::Config for Runtime {
+    type Proposal = RuntimeCall;
+    type CallOrigin = RuntimeOrigin;
+    type Validators = GovernanceValidatorSetBridge;
+    type VotingPeriod = GovernanceVotingPeriod;
+    type ExecutionDelay = GovernanceExecutionDelay;
+    type ExecutionWindow = GovernanceExecutionWindow;
+    type MaxActiveProposalsPerValidator = GovernanceMaxActiveProposalsPerValidator;
+    type MinActiveValidators = GovernanceMinActiveValidators;
+    type MaxCallSize = GovernanceMaxCallSize;
+    type MaxVotes = MaxNetworkValidators;
+    type WeightInfo = GovernanceWeightInfo;
+}
+
 /// Bridges `pallet-provider-registry`'s already-on-chain
 /// `Provider.public_key` into escrow's narrow `ProviderKeyLookup` trait
 /// (ADR-029 §3), so `pallet-escrow` carries no hard compile dependency on
@@ -2296,6 +2425,34 @@ impl pallet_scheduling_benchmarks::Config for Runtime {
         )
         .expect("the benchmark setup endows its accounts");
     }
+
+    fn seed_active_validators(validators: &[interface::AccountId]) {
+        // Real `pallet-network-validator` storage: the same two writes a
+        // registration leaves behind (the record `is_active` reads and the
+        // enumerable set `active_count` reads). The stake value does not
+        // change the measured read/write set.
+        for who in validators {
+            pallet_network_validator::Validators::<Runtime>::insert(
+                who,
+                pallet_network_validator::ValidatorRecord {
+                    status: pallet_network_validator::ValidatorStatus::Active,
+                    stake: MinValidatorStake::get(),
+                    registered_at: 0,
+                },
+            );
+        }
+        pallet_network_validator::ActiveValidatorSet::<Runtime>::put(
+            frame_support::BoundedVec::try_from(validators.to_vec())
+                .expect("the benchmark set fits MaxNetworkValidators"),
+        );
+    }
+
+    fn remark_proposal(len: u32) -> RuntimeCall {
+        frame_system::Call::<Runtime>::remark {
+            remark: alloc::vec![0u8; len as usize],
+        }
+        .into()
+    }
 }
 
 #[cfg(feature = "runtime-benchmarks")]
@@ -2313,6 +2470,8 @@ mod benches {
         // extension lands (named follow-up in the PR; .github is out of
         // this slice's authorized surface).
         [pallet_provider_registry, ProviderRegistryBench::<Runtime>]
+        // ADR-049 stage A (issue #333): pallet-governance's four extrinsics.
+        [pallet_governance, GovernanceBench::<Runtime>]
     );
 }
 
@@ -2403,7 +2562,9 @@ impl_runtime_apis! {
             Vec<frame_support::traits::StorageInfo>,
         ) {
             use frame_benchmarking::BenchmarkList;
-            use pallet_scheduling_benchmarks::{LeaseBench, ProviderRegistryBench, SchedulingBench};
+            use pallet_scheduling_benchmarks::{
+                GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
+            };
 
             let mut list = Vec::<BenchmarkList>::new();
             list_benchmarks!(list, extra);
@@ -2419,7 +2580,9 @@ impl_runtime_apis! {
             config: frame_benchmarking::BenchmarkConfig,
         ) -> Result<Vec<frame_benchmarking::BenchmarkBatch>, alloc::string::String> {
             use frame_benchmarking::BenchmarkBatch;
-            use pallet_scheduling_benchmarks::{LeaseBench, ProviderRegistryBench, SchedulingBench};
+            use pallet_scheduling_benchmarks::{
+                GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
+            };
             use sp_storage::TrackedStorageKey;
 
             // No pallet whitelists storage keys (see benchmark_metadata),
@@ -5973,6 +6136,153 @@ mod tests {
                 lease_id + 1,
             );
             assert!(wrong.is_err());
+        });
+    }
+
+    /// ADR-049 stage A (issue #333), end to end on the REAL runtime: the
+    /// governance pallet sits at index 21 (appended -- no existing index
+    /// moved), its membership is the real `ActiveValidatorSet`, and it is
+    /// INERT. Four active validators propose, approve at exactly two
+    /// thirds (3 of 4), wait out the real `ExecutionDelay`, and execute a
+    /// call gated on `EnsureRoot` (`ProviderRegistry::set_status`) -- which
+    /// the governance origin does NOT satisfy: the proposal is consumed,
+    /// `Executed` reports `BadOrigin`, and the provider's status is
+    /// untouched. The sudo key's `Root` is still what that call needs.
+    #[test]
+    fn governance_is_inert_on_the_real_runtime() {
+        use frame_support::{assert_noop, assert_ok, BoundedVec};
+        use polkadot_sdk::sp_runtime::BuildStorage;
+
+        // Index 21, appended: every earlier index is where the bridge and
+        // the Agent pin it.
+        assert_eq!(
+            <Governance as frame_support::traits::PalletInfoAccess>::index(),
+            21
+        );
+        assert_eq!(
+            <TransactionPayment as frame_support::traits::PalletInfoAccess>::index(),
+            20
+        );
+        assert_eq!(
+            <Scheduling as frame_support::traits::PalletInfoAccess>::index(),
+            19
+        );
+
+        let storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+
+            // Four bonded active validators, through the real storage.
+            let validators: Vec<interface::AccountId> = (1u8..=4)
+                .map(|i| interface::AccountId::from([i; 32]))
+                .collect();
+            for who in &validators {
+                pallet_network_validator::Validators::<Runtime>::insert(
+                    who,
+                    pallet_network_validator::ValidatorRecord {
+                        status: pallet_network_validator::ValidatorStatus::Active,
+                        stake: MinValidatorStake::get(),
+                        registered_at: 0,
+                    },
+                );
+            }
+            pallet_network_validator::ActiveValidatorSet::<Runtime>::put(
+                BoundedVec::try_from(validators.clone()).unwrap(),
+            );
+
+            // A registered provider whose status only `EnsureRoot` may move.
+            let provider = interface::AccountId::from([9u8; 32]);
+            assert_ok!(ProviderRegistry::register_provider_for(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                [9u8; 32],
+            ));
+            let status_before = pallet_provider_registry::Providers::<Runtime>::get(&provider)
+                .expect("registered")
+                .status;
+
+            // A non-validator cannot propose.
+            let call = RuntimeCall::ProviderRegistry(pallet_provider_registry::Call::set_status {
+                provider: provider.clone(),
+                status: pallet_provider_registry::ProviderStatus::Verified,
+            });
+            assert_noop!(
+                Governance::propose(
+                    RuntimeOrigin::signed(interface::AccountId::from([77u8; 32])),
+                    alloc::boxed::Box::new(call.clone()),
+                ),
+                pallet_governance::Error::<Runtime>::NotActiveValidator
+            );
+
+            assert_ok!(Governance::propose(
+                RuntimeOrigin::signed(validators[0].clone()),
+                alloc::boxed::Box::new(call),
+            ));
+            // 2 of 4 is below two thirds; the third approval is exactly 2/3 of 4
+            // rounded up (3 * 3 = 9 >= 8) and starts the timelock.
+            assert_ok!(Governance::vote(
+                RuntimeOrigin::signed(validators[0].clone()),
+                0,
+                true
+            ));
+            assert_ok!(Governance::vote(
+                RuntimeOrigin::signed(validators[1].clone()),
+                0,
+                true
+            ));
+            assert!(matches!(
+                pallet_governance::Proposals::<Runtime>::get(0)
+                    .unwrap()
+                    .status,
+                pallet_governance::ProposalStatus::Voting
+            ));
+            assert_ok!(Governance::vote(
+                RuntimeOrigin::signed(validators[2].clone()),
+                0,
+                true
+            ));
+            let pallet_governance::ProposalStatus::Approved { executable_at, .. } =
+                pallet_governance::Proposals::<Runtime>::get(0)
+                    .unwrap()
+                    .status
+            else {
+                panic!("three of four approvals must approve the proposal");
+            };
+            assert_eq!(executable_at, 1 + GovernanceExecutionDelay::get());
+
+            System::set_block_number(executable_at);
+            assert_ok!(Governance::execute(
+                RuntimeOrigin::signed(interface::AccountId::from([77u8; 32])),
+                0,
+                Weight::MAX,
+            ));
+
+            // The call ran with the governance origin and was refused.
+            assert!(System::events().iter().any(|record| matches!(
+                &record.event,
+                RuntimeEvent::Governance(pallet_governance::Event::Executed {
+                    result: Err(DispatchError::BadOrigin),
+                    ..
+                })
+            )));
+            assert_eq!(
+                pallet_provider_registry::Providers::<Runtime>::get(&provider)
+                    .expect("registered")
+                    .status,
+                status_before,
+                "stage A is inert: the governance origin moved nothing"
+            );
+            assert!(pallet_governance::Proposals::<Runtime>::get(0).is_none());
+
+            // Root is still the authority the call needs.
+            assert_ok!(ProviderRegistry::set_status(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Verified,
+            ));
         });
     }
 }

@@ -477,3 +477,194 @@ mod provider_registry {
         );
     }
 }
+
+/// `pallet-governance`'s four extrinsics (ADR-049 §1 / §8 stage A, issue
+/// #333). Registered by the runtime under the pallet's own name
+/// (`define_benchmarks!` entry `[pallet_governance, GovernanceBench::<Runtime>]`),
+/// so the CLI surface is `benchmark pallet --pallet=pallet_governance`.
+///
+/// Every setup runs against the PRODUCTION shape: the full
+/// `MaxValidators` (256) bonded set through the real
+/// `pallet-network-validator` storage, and a stored call at the full
+/// `MaxCallSize` -- the worst cases the declared weights must cover. `vote`
+/// and `execute` measure the full-tally path: the proposal holds
+/// `ceil(2n/3) - 1` approvals plus the rejections that fill the vote list
+/// to `n - 1`, so the measured vote is the last one and the tally pays one
+/// `is_active` read per approval.
+#[benchmarks]
+mod governance {
+    use crate::{Config, GovernanceBench as Pallet};
+    use alloc::{vec, vec::Vec};
+    use frame_support::{pallet_prelude::Encode, traits::Get, BoundedVec};
+    use frame_system::RawOrigin;
+    use pallet_governance::{Call, Proposal, ProposalStatus};
+    use sp_runtime::traits::Hash;
+
+    use frame_benchmarking::v2::*;
+
+    /// The validator accounts of the full bonded set.
+    fn validators<T: Config>() -> Vec<T::AccountId> {
+        let n = <T as pallet_governance::Config>::MaxVotes::get();
+        (0..n).map(|i| account("validator", i, 0)).collect()
+    }
+
+    /// Seeds the full set and returns it.
+    fn seed_validators<T: Config>() -> Vec<T::AccountId> {
+        let set = validators::<T>();
+        T::seed_active_validators(&set);
+        set
+    }
+
+    /// A max-size call: its SCALE encoding is exactly `MaxCallSize` bytes.
+    fn max_call<T: Config>() -> <T as pallet_governance::Config>::Proposal {
+        // runtime-call pallet index (1) + call index (1) + compact length
+        // prefix (2 bytes at this size) of `frame_system::remark`.
+        let max = <T as pallet_governance::Config>::MaxCallSize::get();
+        let call = T::remark_proposal(max - 4);
+        assert_eq!(
+            call.encode().len() as u32,
+            max,
+            "the benchmark call fills MaxCallSize exactly"
+        );
+        call
+    }
+
+    /// Stores a proposal by `proposer` holding the given votes, directly
+    /// through the pallet's own storage types.
+    fn store_proposal<T: Config>(
+        proposer: &T::AccountId,
+        status: ProposalStatus<frame_system::pallet_prelude::BlockNumberFor<T>>,
+        votes: Vec<(T::AccountId, bool)>,
+    ) -> u32 {
+        let encoded: BoundedVec<u8, <T as pallet_governance::Config>::MaxCallSize> =
+            max_call::<T>()
+                .encode()
+                .try_into()
+                .expect("the benchmark call fits MaxCallSize");
+        let call_hash = <T as frame_system::Config>::Hashing::hash(&encoded);
+        let id = pallet_governance::NextProposalId::<T>::get();
+        pallet_governance::NextProposalId::<T>::put(id + 1);
+        pallet_governance::ActiveProposals::<T>::insert(proposer, 1u32);
+        pallet_governance::Proposals::<T>::insert(
+            id,
+            Proposal {
+                proposer: proposer.clone(),
+                call: encoded,
+                call_hash,
+                created_at: frame_system::Pallet::<T>::block_number(),
+                status,
+                votes: votes.try_into().expect("within MaxVotes"),
+            },
+        );
+        id
+    }
+
+    /// `ceil(2n / 3)`: the approvals a full tally needs.
+    fn needed(n: u32) -> u32 {
+        (2 * n).div_ceil(3)
+    }
+
+    /// Votes for the worst-case tally: `needed - 1` approvals then rejections
+    /// up to `n - 1` entries, so the next approving vote crosses the
+    /// threshold with a full vote list.
+    fn near_threshold_votes<T: Config>(set: &[T::AccountId]) -> Vec<(T::AccountId, bool)> {
+        let n = set.len() as u32;
+        let approvals = needed(n) - 1;
+        set.iter()
+            .take((n - 1) as usize)
+            .enumerate()
+            .map(|(i, who)| (who.clone(), (i as u32) < approvals))
+            .collect()
+    }
+
+    #[benchmark]
+    fn propose() {
+        let set = seed_validators::<T>();
+        let proposer = set[0].clone();
+        let call = max_call::<T>();
+
+        #[extrinsic_call]
+        _(
+            RawOrigin::Signed(proposer.clone()),
+            alloc::boxed::Box::new(call),
+        );
+
+        assert_eq!(pallet_governance::ActiveProposals::<T>::get(&proposer), 1);
+        assert!(pallet_governance::Proposals::<T>::contains_key(0));
+    }
+
+    #[benchmark]
+    fn vote() {
+        let set = seed_validators::<T>();
+        let id = store_proposal::<T>(
+            &set[0],
+            ProposalStatus::Voting,
+            near_threshold_votes::<T>(&set),
+        );
+        // The last validator casts the approving vote: full tally, the
+        // approval event, the status write.
+        let voter = set[set.len() - 1].clone();
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(voter), id, true);
+
+        assert!(matches!(
+            pallet_governance::Proposals::<T>::get(id)
+                .expect("still live")
+                .status,
+            ProposalStatus::Approved { .. }
+        ));
+    }
+
+    #[benchmark]
+    fn execute() {
+        let set = seed_validators::<T>();
+        let n = set.len() as u32;
+        let votes: Vec<(T::AccountId, bool)> = set
+            .iter()
+            .take(needed(n) as usize)
+            .map(|who| (who.clone(), true))
+            .collect();
+        let executable_at = frame_system::Pallet::<T>::block_number();
+        let id = store_proposal::<T>(
+            &set[0],
+            ProposalStatus::Approved {
+                executable_at,
+                expires_at: executable_at
+                    + <T as pallet_governance::Config>::ExecutionWindow::get(),
+            },
+            votes,
+        );
+        let caller: T::AccountId = account("caller", 0, 0);
+
+        #[extrinsic_call]
+        _(
+            RawOrigin::Signed(caller),
+            id,
+            frame_support::weights::Weight::MAX,
+        );
+
+        assert!(pallet_governance::Proposals::<T>::get(id).is_none());
+        assert_eq!(pallet_governance::ActiveProposals::<T>::get(&set[0]), 0);
+    }
+
+    #[benchmark]
+    fn expire() {
+        let set = seed_validators::<T>();
+        let id = store_proposal::<T>(
+            &set[0],
+            ProposalStatus::Voting,
+            vec![(set[1].clone(), true)],
+        );
+        frame_system::Pallet::<T>::set_block_number(
+            frame_system::Pallet::<T>::block_number()
+                + <T as pallet_governance::Config>::VotingPeriod::get(),
+        );
+        let caller: T::AccountId = account("caller", 0, 0);
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(caller), id);
+
+        assert!(pallet_governance::Proposals::<T>::get(id).is_none());
+    }
+}

@@ -60,8 +60,9 @@ The index is the `#[runtime::pallet_index]` in `construct_runtime`. It is part o
 | 17 | `pallet-escrow` | Lease payments: escrow, metering-gated payout, streaming settlement, disputes ([ADR-029](docs/adr/029-metering-billing-escrow-settlement.md)) | `fund_escrow`, `complete_and_payout`, `stream_settle`, `dispute_escrow` |
 | 18 | `pallet-provider-slashing` | Slashing stake for missed availability, with appeal ([ADR-036](docs/adr/036-provider-slashing-economics.md)) | `record_breach`, `appeal_slash`, `execute_slash` |
 | 19 | `pallet-scheduling` | The on-chain scheduling decision and deploy confirmation ([ADR-038](docs/adr/038-on-chain-workload-orchestration.md)) | `schedule_workload`, `confirm_deployed_by_provider`, `abandon_unstarted_lease`, `set_on_chain_scheduling` |
+| 21 | `pallet-governance` | Validator-quorum governance, two thirds of the active validator set plus a timelock ([ADR-049](docs/adr/049-decentralized-identity-governance-validators.md) stage A: **inert**, no runtime origin accepts it yet) | `propose`, `vote`, `execute`, `expire` |
 
-`pallet-scheduling-benchmarks` is a separate crate holding the benchmark suite for `pallet-scheduling` and `update_lease_state`. It is separate because the pallets it seeds would otherwise create a dependency cycle.
+`pallet-scheduling-benchmarks` is a separate crate holding the benchmark suites for `pallet-scheduling`, `update_lease_state` and `pallet-governance`. It is separate because the pallets it seeds would otherwise create a dependency cycle.
 
 **On-chain scheduling is off by default.** `OnChainSchedulingEnabled` is a root-only switch. While it is off, the Control Plane schedules off chain and creates leases with `create_lease`. Turning it on makes `schedule_workload` the authoritative path, with capacity reserved in `pallet-resource-market` and released by the lease terminal hook.
 

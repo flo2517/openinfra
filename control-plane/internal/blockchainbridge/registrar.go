@@ -450,8 +450,23 @@ const (
 	// constants (EXPECTED_SPEC_VERSION / EXPECTED_TRANSACTION_VERSION) are
 	// synced to 18/10 in this same PR; the networkvalidator fake chain's
 	// values move with them.
-	supportedSpecVersion        = 19
-	supportedTransactionVersion = 11
+	//
+	// spec_version 18 -> 20, transaction_version 10 -> 12 (issue #333,
+	// ADR-049 §1/§8 stage A -- the inert governance pallet; 19/11 is PR
+	// #354's ADR-047 slice 6, this change is numbered on top of it):
+	// pallet-governance joins the runtime at pallet index 21 (APPENDED, no
+	// existing index moves) with propose/vote/execute/expire, so
+	// transaction_version MOVES -- a new call encoding joins the chain's
+	// call space, the same #255-rule reasoning as the 9 -> 10 paragraph
+	// above. No EXISTING call is re-encoded and no existing origin changes:
+	// the pallet is inert (nothing accepts its Governance origin yet), so
+	// the bridge's sudo-wrapped calls behave exactly as before.
+	// runtimeExtrinsicVersion stays 4. The agent-chain build constants
+	// (EXPECTED_SPEC_VERSION / EXPECTED_TRANSACTION_VERSION) are synced to
+	// 20/12 in this same PR; the networkvalidator fake chain's values move
+	// with them.
+	supportedSpecVersion        = 20
+	supportedTransactionVersion = 12
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0
