@@ -19,8 +19,14 @@ import (
 )
 
 const (
-	// supportedSpecVersion is 18, not 17, and supportedTransactionVersion
-	// is 10, not 9: issue #231 (ADR-047 §4 + Amendment 1 + Amendment 2 --
+	// supportedSpecVersion is 19, not 18, and supportedTransactionVersion
+	// is 11, not 10: issue #231 slice 6/6 (ADR-047 §7 step 4) removes
+	// pallet-rewards' root-gated calculate_reward (call_index 0, a hole the
+	// surviving calls keep) and its RewardOrigin config and RewardCalculated
+	// event. A call REMOVAL changes the chain's call vocabulary, so
+	// transaction_version moves under #255's rule, and the bridge's exact-match
+	// gate refuses a runtime whose vocabulary it does not speak. Before that:
+	// issue #231 slice 3 took 18/10 -- the notes below. Before that: issue #231 (ADR-047 §4 + Amendment 1 + Amendment 2 --
 	// settle_provider_reward, slice 3/6 of #231's plan) gives pallet-
 	// rewards the permissionless settle_provider_reward (a NEW call
 	// encoding joins the chain's call space, so transaction_version moves
@@ -444,8 +450,23 @@ const (
 	// constants (EXPECTED_SPEC_VERSION / EXPECTED_TRANSACTION_VERSION) are
 	// synced to 18/10 in this same PR; the networkvalidator fake chain's
 	// values move with them.
-	supportedSpecVersion        = 18
-	supportedTransactionVersion = 10
+	//
+	// spec_version 18 -> 20, transaction_version 10 -> 12 (issue #333,
+	// ADR-049 §1/§8 stage A -- the inert governance pallet; 19/11 is PR
+	// #354's ADR-047 slice 6, this change is numbered on top of it):
+	// pallet-governance joins the runtime at pallet index 21 (APPENDED, no
+	// existing index moves) with propose/vote/execute/expire, so
+	// transaction_version MOVES -- a new call encoding joins the chain's
+	// call space, the same #255-rule reasoning as the 9 -> 10 paragraph
+	// above. No EXISTING call is re-encoded and no existing origin changes:
+	// the pallet is inert (nothing accepts its Governance origin yet), so
+	// the bridge's sudo-wrapped calls behave exactly as before.
+	// runtimeExtrinsicVersion stays 4. The agent-chain build constants
+	// (EXPECTED_SPEC_VERSION / EXPECTED_TRANSACTION_VERSION) are synced to
+	// 20/12 in this same PR; the networkvalidator fake chain's values move
+	// with them.
+	supportedSpecVersion        = 20
+	supportedTransactionVersion = 12
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0

@@ -138,6 +138,16 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             )
         })?;
 
+        // -- ADR-051 §3: the sealed spec's secret section is checked against
+        // the accepted limits here, before any chain read; the executor then
+        // writes the values to the workload's memory-backed secret directory
+        // and mounts it read-only (agent-executor's SecretStore). A refusal
+        // names the secret, never its value.
+        if !request.secrets.is_empty() {
+            crate::secrets::validate_secrets(&request.secrets)
+                .map_err(|reason| format!("the spec's secrets are refused: {reason}"))?;
+        }
+
         // -- The chain fills the lease-sourced fields (module doc): the
         // spec body's own lease_id/lease_end are overwritten, never trusted.
         if request.workload_id.is_empty() {
@@ -271,6 +281,7 @@ fn estimates_lease_end(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::SecretFile;
     use agent_chain::codec::{Lease, LeaseState, SchedulingRecord};
 
     /// A recording executor double: captures every DeployRequest, returns a
@@ -485,6 +496,52 @@ mod tests {
             lease_end.seconds as u64 * 1000 + (lease_end.nanos as u64) / 1_000_000,
             expected_ms
         );
+    }
+
+    #[tokio::test]
+    async fn a_spec_with_secrets_reaches_the_executor_and_a_bad_set_does_not() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let with_secrets = |secrets: Vec<SecretFile>| {
+            let request = DeployRequest {
+                workload_id: "tenant-wl-s".to_string(),
+                image: "docker.io/library/nginx:latest".to_string(),
+                secrets,
+                ..Default::default()
+            };
+            let mut out = vec![0xa5u8; SPEC_SALT_LEN];
+            out.extend_from_slice(&request.encode_to_vec());
+            out
+        };
+        let canary = b"CANARY-VALUE-123".to_vec();
+
+        // A bad name is refused for its own reason and never deployed.
+        let error = handler
+            .on_verified_spec(verified(with_secrets(vec![SecretFile {
+                name: "../x".into(),
+                value: canary.clone(),
+            }])))
+            .await
+            .expect_err("a bad name must refuse");
+        assert!(error.contains("secrets are refused"), "got: {error}");
+        assert!(!error.contains("CANARY-VALUE-123"));
+        assert!(executor.deploys.lock().unwrap().is_empty());
+
+        // A valid set is handed to the executor with the request.
+        handler
+            .on_verified_spec(verified(with_secrets(vec![SecretFile {
+                name: "db-password".into(),
+                value: canary.clone(),
+            }])))
+            .await
+            .expect("a valid set deploys");
+        let deploys = executor.deploys.lock().unwrap();
+        assert_eq!(deploys.len(), 1);
+        assert_eq!(deploys[0].secrets.len(), 1);
+        assert_eq!(deploys[0].secrets[0].value, canary);
     }
 
     #[tokio::test]

@@ -585,6 +585,15 @@ impl VmExecutor {
 /// `DockerExecutor::deploy` does not.
 impl VmDeployRequest {
     fn try_from_proto(request: &DeployRequest) -> Result<Self, ExecutorError> {
+        // ADR-051 Stage 1 delivers secrets to container workloads only: a VM
+        // has no secret mount, and running it without the secrets the tenant
+        // sealed for it would be a silent partial success.
+        if !request.secrets.is_empty() {
+            return Err(ExecutorError::InvalidRequest(
+                "secrets are not supported for VM workloads (ADR-051 Stage 1 covers containers)"
+                    .to_string(),
+            ));
+        }
         let vm_spec = request.vm.as_ref().ok_or_else(|| {
             ExecutorError::InvalidRequest(
                 "vm spec is required for a VM-flavored DeployRequest".to_string(),
@@ -1228,7 +1237,19 @@ mod tests {
             security_context: None,
             workload_definition: Vec::new(),
             scheduling_block_hash: Vec::new(),
+            secrets: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_vm_request_with_secrets_is_refused() {
+        let mut request = proto_vm_deploy_request(&Uuid::new_v4().to_string(), "digest");
+        request.secrets = vec![agent_api::proto::SecretFile {
+            name: "a".to_string(),
+            value: b"v".to_vec(),
+        }];
+        let error = VmDeployRequest::try_from_proto(&request).expect_err("refused");
+        assert!(error.to_string().contains("secrets are not supported"));
     }
 
     #[tokio::test]

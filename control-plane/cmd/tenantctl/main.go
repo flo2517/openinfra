@@ -75,6 +75,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "login-sign" {
 		return runLoginSign(args[1:], os.Stdout)
 	}
+	if len(args) > 0 && args[0] == "secrets" {
+		return runSecrets(args[1:], os.Stdin, os.Stdout, os.Stderr)
+	}
 	if len(args) > 0 && args[0] == "put-envelope" {
 		return runPutEnvelope(args[1:])
 	}
@@ -83,10 +86,11 @@ func run(args []string) error {
 		fmt.Fprintln(os.Stderr, "   or: tenantctl account --wallet <seed-file>   (prints the tenant's chain account -- fund it first: deployments/scripts/fund-dev-providers.sh)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl login-sign --wallet <seed-file> --nonce <hex>   (signs a dashboard login challenge -- ADR-014 Amendment 1)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl put-envelope --wallet <seed-file> --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file>   (signs + PUTs an already-sealed envelope -- ADR-045 Amendment 1)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl secrets init|phrase|recover --root <seed-file>   (the tenant secrets root of ADR-051: create it, show its recovery phrase, or rebuild it from the phrase)")
 		if len(args) > 0 {
-			return fmt.Errorf("unknown subcommand %q (only `submit`, `account`, `login-sign` and `put-envelope` exist)", args[0])
+			return fmt.Errorf("unknown subcommand %q (only `submit`, `account`, `login-sign`, `put-envelope` and `secrets` exist)", args[0])
 		}
-		return errors.New("a subcommand is required (`submit`, `account`, `login-sign` or `put-envelope`)")
+		return errors.New("a subcommand is required (`submit`, `account`, `login-sign`, `put-envelope` or `secrets`)")
 	}
 
 	flags := flag.NewFlagSet("tenantctl submit", flag.ExitOnError)
@@ -107,6 +111,8 @@ func run(args []string) error {
 	saltHex := flags.String("salt-hex", "", "the spec's 32-byte salt in hex (default: generated; PASS THE ORIGINAL ON RETRY -- the same bytes are the same request)")
 	waitSeconds := flags.Int("wait-secs", 120, "how long to wait for the finalized scheduling decision")
 	noDeliver := flags.Bool("no-deliver", false, "schedule + wait + seal, but skip the mailbox PUTs (test/tooling mode: the envelope is printed; result.Locators stays empty)")
+	var secretFlags repeatedFlag
+	flags.Var(&secretFlags, "secret", "a deploy-time secret NAME=FILE (repeatable, ADR-051): the file's bytes are written to the workload's read-only secret mount; at most 16, 64 KiB each, and the sealed spec must fit one 256 KiB envelope")
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]")
 		flags.PrintDefaults()
@@ -186,6 +192,11 @@ func run(args []string) error {
 		fmt.Printf("spec salt (hex -- SAVE IT: a retry needs the SAME bytes): %s\n", hex.EncodeToString(salt))
 	}
 
+	secrets, err := readSecretFlags(secretFlags)
+	if err != nil {
+		return err
+	}
+
 	workload := *workloadID
 	if workload == "" {
 		workload = newWorkloadID()
@@ -207,6 +218,7 @@ func run(args []string) error {
 			MemoryMB:   int64(*ramMB),
 			EgressMbps: int32(*egressMbps),
 			Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
+			Secrets:    secrets,
 		},
 		Salt: salt,
 		Params: tenantclient.ScheduleParams{
