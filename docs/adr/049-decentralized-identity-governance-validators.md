@@ -860,3 +860,14 @@ default and dev deployments keep their place in the market. Only on-chain schedu
 publishes its offer once at the end of `join` (best effort, any `chain_mode`), and the daemon loop keeps it in sync in
 `verify` and `pull` modes. `RegistrationOrigin` (slice 2) and `LeaseOrigin` (slice 3, which needs a signed path for
 Created to Active, Expired and Disputed first) remain.
+
+### Amendment to the #401 note: a rollback fallback for Agents without a chain source
+
+The first version of #401 made the Agent's own `activate()` the only activation path. The default dev stack's
+Agent runs `chain_mode: off` (no chain source), so it could never activate and joins looped on the self-activation
+precondition. The runtime still carries the root arm on `StatusOrigin` for this edge (ADR-049 §8's rollback
+release), so the bridge keeps a named, opt-in convenience: `CONTROL_PLANE_ACTIVATE_ON_BEHALF=true` makes
+`EnsureActive` also submit `set_status(Active)` for a Verified, bonded provider, with a loud log line. It is off
+by default and set only in the dev compose stack; the bond gate is unchanged (an unbonded provider is still refused).
+It dies by itself when `StatusOrigin` drops its root arm (the extrinsic is then refused), which is the end state
+this ADR keeps as the goal: every production Agent has a chain source and activates itself.

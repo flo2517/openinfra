@@ -119,6 +119,15 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure Substrate registrar: %w", err)
 	}
+	// ADR-049 §8 rollback convenience: let the bridge activate a Verified, bonded
+	// provider whose Agent has no chain source (the dev stack's chain_mode: off
+	// Agent). Off by default; the production end state is the Agent's own
+	// activate(). Honoured by the runtime only while StatusOrigin keeps its root
+	// arm (issue #337 removes it, which makes this fail closed).
+	if os.Getenv("CONTROL_PLANE_ACTIVATE_ON_BEHALF") == "true" {
+		registrar.SetActivateOnBehalf(true)
+		slog.Warn("CONTROL_PLANE_ACTIVATE_ON_BEHALF is on: the Control Plane will activate bonded providers whose Agent cannot (ADR-049 §8 rollback convenience)")
+	}
 
 	address := envOrDefault("CONTROL_PLANE_GRPC_ADDR", "127.0.0.1:50051")
 	listener, err := net.Listen("tcp", address)

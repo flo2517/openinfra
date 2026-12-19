@@ -35,6 +35,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -440,6 +441,56 @@ func TestEnsureActiveNeverSubmitsActivationForBondedProvider(t *testing.T) {
 	}
 }
 
+// TestEnsureActiveRollbackFallbackActivatesABondedProvider pins the ADR-049 §8
+// rollback convenience: with SetActivateOnBehalf(true) -- what the dev stack's
+// chain_mode: off Agent needs, since it has no chain source to call activate()
+// -- a Verified, bonded provider IS activated by the bridge, and an unbonded
+// one is still refused (the runtime's bond gate, and the typed error, stay).
+func TestEnsureActiveRollbackFallbackActivatesABondedProvider(t *testing.T) {
+	chain := &bondTestChain{
+		t:                t,
+		bondStake:        func() *uint64 { v := minProviderStake; return &v }(),
+		activateOnSubmit: true,
+	}
+	verified := byte(statusVerified)
+	chain.providerStatus = &verified
+	registrar := newBondTestRegistrar(t, chain)
+	registrar.SetActivateOnBehalf(true)
+	provider := testBondProvider(12)
+
+	_, _, blockNumber, err := registrar.EnsureActive(context.Background(), provider)
+	if err != nil {
+		t.Fatalf("fallback activation of a bonded Verified provider: %v", err)
+	}
+	if blockNumber == 0 {
+		t.Fatal("expected a finalized block number")
+	}
+	chain.mu.Lock()
+	if len(chain.submissions) != 1 {
+		t.Fatalf("expected exactly 1 submission (set_status Active), got %d", len(chain.submissions))
+	}
+	call := decodeBondTestCall(t, chain.submissions[0])
+	chain.mu.Unlock()
+	if call.setStatus == nil || *call.setStatus != statusActive {
+		t.Fatalf("expected set_status(Active), got %+v", call)
+	}
+
+	// Unbonded: still refused with the typed bond error, nothing activated.
+	unbonded := newBondTestChain(t)
+	registrar2 := newBondTestRegistrar(t, unbonded)
+	registrar2.SetActivateOnBehalf(true)
+	if _, _, _, err := registrar2.EnsureActive(context.Background(), testBondProvider(13)); !errors.Is(err, ErrActivationBondRequired) {
+		t.Fatalf("fallback must not activate an unbonded provider, got %v", err)
+	}
+	unbonded.mu.Lock()
+	defer unbonded.mu.Unlock()
+	for i, raw := range unbonded.submissions {
+		if c := decodeBondTestCall(t, raw); c.setStatus != nil && *c.setStatus == statusActive {
+			t.Fatalf("submission %d activates an unbonded provider", i)
+		}
+	}
+}
+
 // TestJoinLifecycleActivationIsTheProvidersOwn drives the whole join against
 // the stateful fake chain (ADR-049 stage C, issue #401): the Control Plane
 // registers and verifies, the provider bonds with its own key, the Control
@@ -561,4 +612,28 @@ func TestRegistrarLockRespectsContext(t *testing.T) {
 		t.Fatalf("lock on a free mutex = %v, want nil", err)
 	}
 	registrar.mu.Unlock()
+}
+
+// TestDevStackEnablesTheActivationRollbackFallback is the regression guard for
+// the break PR #405 introduced: the default dev stack's Agent (chain_mode: off,
+// no chain source) cannot sign its own activate(), so the compose control-plane
+// service MUST turn the bridge's rollback fallback on, under the exact name the
+// Control Plane reads. Renaming either side alone fails here instead of
+// leaving every dev join looping on the self-activation precondition.
+func TestDevStackEnablesTheActivationRollbackFallback(t *testing.T) {
+	const name = "CONTROL_PLANE_ACTIVATE_ON_BEHALF"
+	compose, err := os.ReadFile("../../../deployments/docker-compose.yml")
+	if err != nil {
+		t.Fatalf("read docker-compose.yml: %v", err)
+	}
+	if !bytes.Contains(compose, []byte(name+`: "true"`)) {
+		t.Fatalf("deployments/docker-compose.yml must set %s: \"true\" on the control-plane service (ADR-049 §8 rollback convenience)", name)
+	}
+	mainGo, err := os.ReadFile("../../cmd/controlplane/main.go")
+	if err != nil {
+		t.Fatalf("read cmd/controlplane/main.go: %v", err)
+	}
+	if !bytes.Contains(mainGo, []byte(`os.Getenv("`+name+`")`)) {
+		t.Fatalf("cmd/controlplane/main.go no longer reads %s", name)
+	}
 }
