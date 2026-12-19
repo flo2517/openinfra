@@ -29,6 +29,7 @@ impl pallet_balances::Config for Test {
 impl pallet_provider_registry::Config for Test {
     type RegistrationOrigin = frame_system::EnsureRoot<u64>;
     type StatusOrigin = frame_system::EnsureRoot<u64>;
+    type AdjudicationOrigin = frame_system::EnsureRoot<u64>;
     type SchedulableMirror = ();
     type Currency = Balances;
     // ADR-046 §3 (issue #230): the encryption-key deposit's tagged hold

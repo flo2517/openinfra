@@ -469,8 +469,16 @@ const (
 	// origins become governance-OR-root; no call encoding changes, so
 	// transaction_version stays 12 and the bridge's sudo-wrapped calls still
 	// satisfy them (root stays for the rollback release).
-	supportedSpecVersion        = 21
-	supportedTransactionVersion = 12
+	// spec_version 21 -> 22, transaction_version 12 -> 13 (issue #335, ADR-049
+	// stage C): pallet-provider-registry gains the provider's self-service
+	// `activate` (call_index 7, a NEW call encoding, so transaction_version
+	// moves), set_status splits its origin per edge, and every edge into
+	// Active is bond-gated (#192). EnsureActive's sudo-wrapped steps still
+	// work during the rollback release (root satisfies every edge); the
+	// Verified -> Active step moves to the Agent's own `activate` before root
+	// is dropped.
+	supportedSpecVersion        = 22
+	supportedTransactionVersion = 13
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0

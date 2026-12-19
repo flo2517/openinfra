@@ -476,6 +476,42 @@ mod provider_registry {
             "the published key is the one stored"
         );
     }
+
+    /// ADR-049 §3 (stage C, issue #335): the provider's self-service,
+    /// bond-gated `Verified -> Active`. The measured dispatch reads the
+    /// provider record and its bond, writes the status, and fires the
+    /// runtime's real scheduling-mirror notification.
+    #[benchmark]
+    fn activate() {
+        use frame_support::traits::Get;
+        let provider: T::AccountId = frame_benchmarking::account("provider", 0, 0);
+        pallet_provider_registry::Providers::<T>::insert(
+            &provider,
+            pallet_provider_registry::Provider {
+                owner: provider.clone(),
+                public_key: [0u8; 32],
+                status: pallet_provider_registry::ProviderStatus::Verified,
+            },
+        );
+        pallet_provider_registry::ProviderBonds::<T>::insert(
+            &provider,
+            pallet_provider_registry::BondRecord {
+                stake: <T as pallet_provider_registry::Config>::MinStake::get(),
+                status: pallet_provider_registry::BondStatus::Active,
+            },
+        );
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(provider.clone()));
+
+        assert_eq!(
+            pallet_provider_registry::Providers::<T>::get(&provider)
+                .expect("registered")
+                .status,
+            pallet_provider_registry::ProviderStatus::Active,
+            "the provider activated itself"
+        );
+    }
 }
 
 /// `pallet-governance`'s four extrinsics (ADR-049 §1 / §8 stage A, issue

@@ -153,6 +153,8 @@ pub trait WeightInfo {
     /// the `pallet-scheduling-benchmarks` crate carries the benchmark
     /// suite (`ProviderRegistryBench`) that measures it.
     fn set_encryption_key() -> Weight;
+    /// ADR-049 §3's self-service, bond-gated `activate` (issue #335).
+    fn activate() -> Weight;
 }
 
 impl WeightInfo for () {
@@ -181,6 +183,10 @@ impl WeightInfo for () {
     }
 
     fn set_encryption_key() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+
+    fn activate() -> Weight {
         Weight::from_parts(10_000, 0)
     }
 }
@@ -230,7 +236,18 @@ pub mod pallet {
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
         type RegistrationOrigin: EnsureOrigin<Self::RuntimeOrigin>;
+        /// Origin for the CP-delegated lifecycle edges of
+        /// [`Pallet::set_status`]: `Registered -> Verified` (the Control
+        /// Plane attests its off-chain identity check; transitional,
+        /// ADR-049 §3) and, for the one-release rollback window only,
+        /// `Verified -> Active` (the provider's own [`Pallet::activate`] is
+        /// the intended path).
         type StatusOrigin: EnsureOrigin<Self::RuntimeOrigin>;
+        /// Origin for the adjudication edges of [`Pallet::set_status`]:
+        /// `Active -> Suspended`, `Suspended -> Active` and every
+        /// `-> Removed` (ADR-049 §3 stage C). The runtime wires
+        /// governance-or-root (root is the rollback arm, ADR-049 §8).
+        type AdjudicationOrigin: EnsureOrigin<Self::RuntimeOrigin>;
         /// ADR-038 §3's mirror-maintenance seam: every ProviderStatus
         /// change that can toggle Active (set_status, slash_bond's
         /// forced suspension) notifies pallet-scheduling to recompute the
@@ -483,38 +500,49 @@ pub mod pallet {
             provider: T::AccountId,
             status: ProviderStatus,
         ) -> DispatchResult {
-            T::StatusOrigin::ensure_origin(origin)?;
-            Providers::<T>::try_mutate(&provider, |entry| -> DispatchResult {
-                let record = entry.as_mut().ok_or(Error::<T>::ProviderNotFound)?;
-                ensure!(
-                    Self::valid_transition(record.status, status),
-                    Error::<T>::InvalidStatusTransition
-                );
-                // ADR-036 §1: gate only the Verified -> Active edge on a
-                // sufficient bond. A provider with no bond, or one that has
-                // fallen below MinStake (e.g. via a slash), cannot become
-                // Active and therefore cannot be scheduled a new lease.
-                if record.status == ProviderStatus::Verified && status == ProviderStatus::Active {
-                    let bonded = ProviderBonds::<T>::get(&provider)
-                        .map(|bond| bond.stake)
-                        .unwrap_or_default();
-                    ensure!(
-                        bonded >= T::MinStake::get(),
-                        Error::<T>::InsufficientBondForActive
-                    );
+            // ADR-049 §3 (stage C, issue #335): the origin depends on the
+            // edge. The transition is validated first, so a refused edge
+            // never reveals which origin it needed.
+            let current = Providers::<T>::get(&provider)
+                .ok_or(Error::<T>::ProviderNotFound)?
+                .status;
+            ensure!(
+                Self::valid_transition(current, status),
+                Error::<T>::InvalidStatusTransition
+            );
+            match (current, status) {
+                // CP-delegated, transitional edges.
+                (ProviderStatus::Registered, ProviderStatus::Verified)
+                | (ProviderStatus::Verified, ProviderStatus::Active) => {
+                    T::StatusOrigin::ensure_origin(origin)?;
                 }
-                record.status = status;
-                Ok(())
-            })?;
-            // ADR-038 §3: the status just written is an eligibility fact
-            // change -- notify the scheduling mirror (idempotent recompute
-            // of membership). A loud failure here (mirror at its bound,
-            // only reachable on a join) reverts the whole transition:
-            // committing an Active status nobody can schedule is the
-            // silent inconsistency this design refuses.
-            T::SchedulableMirror::on_eligibility_changed(&provider)?;
-            Self::deposit_event(Event::StatusChanged { provider, status });
+                // Adjudication: suspension, reinstatement, removal.
+                _ => {
+                    T::AdjudicationOrigin::ensure_origin(origin)?;
+                }
+            }
+            Self::apply_status(&provider, status)?;
             Ok(())
+        }
+
+        /// ADR-049 §3 (stage C, issue #335): the provider activates itself.
+        /// `Verified -> Active`, signed by the provider's own account (the
+        /// Agent key IS the account, owner decision 2026-12-08), gated on the
+        /// exact precondition ADR-036 §1 enforces -- a bond of at least
+        /// `MinStake`. No privileged origin is involved: once the Control
+        /// Plane's `StatusOrigin` arm for this edge is retired it can no
+        /// longer make a provider Active unilaterally. Reinstatement from
+        /// `Suspended` stays an adjudication edge ([`Pallet::set_status`]).
+        #[pallet::call_index(7)]
+        #[pallet::weight(T::WeightInfo::activate())]
+        pub fn activate(origin: OriginFor<T>) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            let record = Providers::<T>::get(&who).ok_or(Error::<T>::ProviderNotFound)?;
+            ensure!(
+                record.status == ProviderStatus::Verified,
+                Error::<T>::InvalidStatusTransition
+            );
+            Self::apply_status(&who, ProviderStatus::Active)
         }
 
         /// Register a provider account on behalf of an Agent after the configured
@@ -766,6 +794,38 @@ pub mod pallet {
             );
             ProviderByKey::<T>::insert(public_key, &owner);
             Self::deposit_event(Event::ProviderRegistered { provider: owner });
+            Ok(())
+        }
+
+        /// Writes a validated status change. ADR-036 §1 (and issue #192):
+        /// EVERY edge into `Active` -- `Verified -> Active` and
+        /// `Suspended -> Active` alike -- requires a bond of at least
+        /// `MinStake`, so a provider whose stake was slashed below the
+        /// minimum (or unbonded) cannot be reinstated into scheduling. Then
+        /// ADR-038 §3's mirror is notified: the status just written is an
+        /// eligibility fact change. A loud failure there (mirror at its
+        /// bound) reverts the whole transition -- committing an Active
+        /// status nobody can schedule is the silent inconsistency this
+        /// design refuses.
+        fn apply_status(provider: &T::AccountId, status: ProviderStatus) -> DispatchResult {
+            if status == ProviderStatus::Active {
+                let bonded = ProviderBonds::<T>::get(provider)
+                    .map(|bond| bond.stake)
+                    .unwrap_or_default();
+                ensure!(
+                    bonded >= T::MinStake::get(),
+                    Error::<T>::InsufficientBondForActive
+                );
+            }
+            Providers::<T>::try_mutate(provider, |entry| -> DispatchResult {
+                entry.as_mut().ok_or(Error::<T>::ProviderNotFound)?.status = status;
+                Ok(())
+            })?;
+            T::SchedulableMirror::on_eligibility_changed(provider)?;
+            Self::deposit_event(Event::StatusChanged {
+                provider: provider.clone(),
+                status,
+            });
             Ok(())
         }
 

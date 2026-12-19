@@ -373,7 +373,12 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // stays root-only). No call is added, removed or re-encoded, so
     // transaction_version stays 12. The five aligned version locations move
     // in lockstep.
-    spec_version: 21,
+    // Issue #335 (ADR-049 §3/§8 stage C): bumped 21 -> 22; transaction_version
+    // 12 -> 13. pallet-provider-registry gains `activate` (call_index 7, a NEW
+    // call encoding), `set_status` splits its origin by edge, and every edge
+    // into Active is bond-gated (issue #192). No existing call is re-encoded;
+    // the five aligned version locations move in lockstep.
+    spec_version: 22,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -535,7 +540,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // vocabulary the bridge does not speak. No EXISTING call is
     // re-encoded. The agent-chain build constants are synced to 20/12 in
     // this same PR.
-    transaction_version: 12,
+    transaction_version: 13,
     system_version: 1,
 };
 
@@ -1238,11 +1243,28 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
             .saturating_add(db.reads(10))
             .saturating_add(db.writes(6))
     }
+
+    fn activate() -> Weight {
+        // DERIVED until the Benchmarks CI run measures `ProviderRegistryBench`'s
+        // `activate` (issue #335): Providers read + write, ProviderBonds read,
+        // the scheduling-mirror notification (provider-registry, resource-market
+        // and reputation reads, a bounded mirror write) and the event.
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(20_000_000, 0)
+            .saturating_add(db.reads(8))
+            .saturating_add(db.writes(3))
+    }
 }
 
 impl pallet_provider_registry::Config for Runtime {
     type RegistrationOrigin = frame_system::EnsureRoot<Self::AccountId>;
+    // ADR-049 stage C (issue #335): the CP-delegated edges only --
+    // Registered -> Verified and (rollback release) Verified -> Active.
+    // The provider activates itself through `activate`.
     type StatusOrigin = frame_system::EnsureRoot<Self::AccountId>;
+    // ADR-049 stage C: Active -> Suspended, Suspended -> Active, -> Removed
+    // go to governance (root stays one release, the rollback arm).
+    type AdjudicationOrigin = GovernanceOrRoot;
     // ADR-038 §3: status changes that can toggle Active notify the
     // scheduling mirror (the pallet answers its own seam's notifications).
     type SchedulableMirror = Scheduling;
@@ -6490,6 +6512,99 @@ mod tests {
             assert!(
                 pallet_openinfra_rewards::RewardBalances::<Runtime>::get(&fixture.provider) > 0,
                 "the provider is paid once governance resolved the dispute"
+            );
+        });
+    }
+
+    /// ADR-049 stage C (issue #335) on the real runtime: a provider joins
+    /// with the Control Plane's Verified step and then ACTIVATES ITSELF
+    /// (bond-gated); punitive edges are refused to a plain signed account
+    /// and pass the governance origin; reinstatement is bond-gated (#192).
+    #[test]
+    fn stage_c_provider_activates_itself_and_adjudication_goes_through_governance() {
+        use frame_support::{assert_noop, assert_ok};
+        use polkadot_sdk::sp_runtime::BuildStorage;
+
+        let provider = interface::AccountId::from([3u8; 32]);
+        let outsider = interface::AccountId::from([4u8; 32]);
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![(provider.clone(), 1_000_000), (outsider.clone(), 1_000_000)],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            assert_ok!(ProviderRegistry::register_provider(
+                RuntimeOrigin::signed(provider.clone()),
+                [3u8; 32]
+            ));
+            // The CP-delegated edge stays on StatusOrigin (transitional).
+            assert_ok!(ProviderRegistry::set_status(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Verified
+            ));
+            // Unbonded: self-activation refused. Bonded: it works, signed by
+            // the provider alone -- no CP, no root.
+            assert_noop!(
+                ProviderRegistry::activate(RuntimeOrigin::signed(provider.clone())),
+                pallet_provider_registry::Error::<Runtime>::InsufficientBondForActive
+            );
+            assert_ok!(ProviderRegistry::bond_stake(
+                RuntimeOrigin::signed(provider.clone()),
+                MinProviderStake::get()
+            ));
+            assert_ok!(ProviderRegistry::activate(RuntimeOrigin::signed(
+                provider.clone()
+            )));
+
+            // Suspension: a plain signed account (even the provider) is
+            // refused; governance passes.
+            for who in [&provider, &outsider] {
+                assert_noop!(
+                    ProviderRegistry::set_status(
+                        RuntimeOrigin::signed(who.clone()),
+                        provider.clone(),
+                        pallet_provider_registry::ProviderStatus::Suspended
+                    ),
+                    sp_runtime::DispatchError::BadOrigin
+                );
+            }
+            assert_ok!(ProviderRegistry::set_status(
+                governance_origin(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Suspended
+            ));
+            // Reinstatement is bond-gated (#192): slashed below the minimum
+            // while suspended, governance cannot put the provider back.
+            let (_slashed, _forced) =
+                ProviderRegistry::slash_bond(&provider, MinProviderStake::get());
+            assert_noop!(
+                ProviderRegistry::set_status(
+                    governance_origin(),
+                    provider.clone(),
+                    pallet_provider_registry::ProviderStatus::Active
+                ),
+                pallet_provider_registry::Error::<Runtime>::InsufficientBondForActive
+            );
+
+            // Governance does not stand in for the CP's attestation edge.
+            assert_ok!(ProviderRegistry::register_provider(
+                RuntimeOrigin::signed(outsider.clone()),
+                [4u8; 32]
+            ));
+            assert_noop!(
+                ProviderRegistry::set_status(
+                    governance_origin(),
+                    outsider.clone(),
+                    pallet_provider_registry::ProviderStatus::Verified
+                ),
+                sp_runtime::DispatchError::BadOrigin
             );
         });
     }
