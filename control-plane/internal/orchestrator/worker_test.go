@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -420,6 +421,38 @@ func TestDeployingCarriesLeaseEndIntoTheDeployRequest(t *testing.T) {
 	leaseEnd := dispatcher.request.LeaseEnd.AsTime()
 	if leaseEnd.Before(before.Add(durationSeconds*time.Second)) || leaseEnd.After(after.Add(durationSeconds*time.Second)) {
 		t.Fatalf("LeaseEnd = %s, want within [%s, %s]", leaseEnd, before.Add(durationSeconds*time.Second), after.Add(durationSeconds*time.Second))
+	}
+}
+
+// TestDeployingCarriesTheHashedDefinitionIntoTheDeployRequest pins ADR-044 §3
+// check 2's Control Plane half: the pushed DeployRequest carries the exact
+// definition bytes the lease's resource_hash was computed over, so a
+// verify-mode Agent can re-derive that hash. Without it the Agent refuses
+// every push as workload_definition_missing.
+func TestDeployingCarriesTheHashedDefinitionIntoTheDeployRequest(t *testing.T) {
+	definition, err := proto.Marshal(&sharedv1.WorkloadDefinition{
+		Requirements:    &sharedv1.ResourceRequirements{Cpu: 1, RamMb: 256},
+		DurationSeconds: 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := workloadapi.Workload{WorkloadID: "workload", State: "DEPLOYING", Definition: definition, Image: "registry.example/app:1", ProviderID: "provider", LeaseID: "42", Version: 1}
+	store := &recordingStore{item: item}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052"}}
+	dispatcher := &capturingDispatcher{}
+	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
+	if err := worker.processOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if dispatcher.request == nil {
+		t.Fatal("no DeployRequest captured")
+	}
+	if !bytes.Equal(dispatcher.request.WorkloadDefinition, definition) {
+		t.Fatalf("WorkloadDefinition = %x, want the stored definition bytes %x", dispatcher.request.WorkloadDefinition, definition)
+	}
+	if got, want := canonicalResourceHash(dispatcher.request.WorkloadDefinition, dispatcher.request.Image), canonicalResourceHash(definition, item.Image); got != want {
+		t.Fatalf("the request's (definition, image) hash %x != the lease commitment %x", got, want)
 	}
 }
 
