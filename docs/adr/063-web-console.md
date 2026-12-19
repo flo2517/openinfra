@@ -2,8 +2,7 @@
 
 ## Status
 
-Proposed. Not accepted. This document authorizes no implementation and changes no code. It is written
-for the repository owner to review and, if accepted, to settle the open questions below. Refs #347.
+Accepted (by the repository owner, 2026-12-18, via the project's decision card: the recommended answers to the questions in the Decisions section were accepted, except the economy questions, which stay open). Billing views depend on ADR-059, which is still Proposed, so the billing parts stay gated on it. This acceptance authorizes no code change now: the first console slice removes the stored key as decided below. Refs #347.
 
 It is not one of the gates named in ADR-012 §6 or ADR-043 §5. It answers issue #347, which asks for the
 browser-based tenant and provider console of the AWS equivalent (tracking issue #255, section P4).
@@ -372,6 +371,17 @@ own.
 - Every console release carries a dependency inventory in its signed manifest. That raises the cost of a dependency
   change, on purpose.
 
+## Decisions (accepted 2026-12-18)
+
+- Q2 (localStorage key): retire the stored Ed25519 key in the first console slice, and migrate existing users to signing path A or B. Whether existing keys are rotated on migration stays open (ask the owner in that slice). Reason: an extractable key in localStorage is the central risk.
+- Q6 (smoldot in the browser): not decided here. Any smoldot modification is deferred to the owner's separate licence decision (ADR-050 Q3). Reason: this ADR must not decide it.
+- Q7 (long-lived keys in the browser): no long-lived tenant or provider key through path C until WebCrypto or an audited library provides ML-DSA-65 for the composite signature. Paths A and B support the composite first. Reason: no browser key path can carry ML-DSA today.
+- Q9 (provider slashing and bond view): not before ADR-041 is accepted. Reason: the view depends on a rule that is not yet decided.
+- Q10 (secret entry): not before ADR-051 is accepted. Reason: secret entry depends on that key hierarchy.
+- Q11 (stale ADR-045 §3): the console follows the code (X-Wing). ADR-045 §3 is amended in its own document, not here. Reason: the code is the fact.
+- Q12 (CLAUDE.md wording): the dashboard wording is corrected in a separate change, which is done in another PR. Reason: a documentation fix that does not belong in this ADR.
+- Provider plaintext visibility: not applicable to this ADR beyond the threat model already stated. Reason: none recorded; the threat model already stated covers it.
+
 ## Open questions for the accepting reviewer
 
 Each question has a recommendation. The owner decides.
@@ -379,9 +389,6 @@ Each question has a recommendation. The owner decides.
 1. **Which signing path is primary?** (§2.) *Recommendation:* path A (wallet extension) as primary, path B (local
    tool) as the always-available fallback, and path C only as an explicit opt-in for non-provider, non-long-lived
    keys until ML-DSA is available in the browser.
-2. **Retire the existing `localStorage` key** (`auth.js:23`, `:55`)? *Recommendation:* yes, in the first console slice.
-   Existing users are migrated to path A or B. The owner should decide whether existing keys are rotated on migration
-   (ADR-012 §4 rotation rule).
 3. **Which hosting tier may sign?** (§7.) *Recommendation:* the canonical DNSLink tier only, for any page that
    offers a signed action. Mirror tiers may serve read-only pages, and the page says which tier it came from.
 4. **Where do bills and invoices come from?** (§6.) *Recommendation:* bills are computed views from escrow events and
@@ -390,23 +397,8 @@ Each question has a recommendation. The owner decides.
 5. **Launch price and fee for billing views** depend on ADR-059 Open questions 1, 5 and 6. *Recommendation:* display
    `OINF` only (ADR-059 §1); launch with a zero protocol fee under governance (ADR-059 §5, Option B); providers post
    bounded integer prices per unit (ADR-059 §6). The console displays these, and does not set them.
-6. **Which browser light client?** (§4.) *Recommendation:* the same finality-verifying client choice that ADR-044 §2
-   makes for the Agent, if it compiles to WebAssembly. ADR-050 Open question 3 (smoldot licence, Stage 3) must not be
-   decided by this ADR, so any smoldot modification is deferred to its own owner decision.
-7. **Long-lived keys in the browser.** (§8.) *Recommendation:* no long-lived tenant or provider key is used through
-   path C until WebCrypto or an audited WASM library provides ML-DSA-65 for the composite signature (ADR-050 §1).
-   Path A and B support the composite first.
 8. **Is `require-trusted-types-for 'script'` mandatory**, or a recommendation? (§7.) *Recommendation:* mandatory on the
    canonical tier, since browser support is the only blocker, and the console has no third-party script to break.
-9. **Provider console scope.** Should the provider console show slashing and bond (ADR-036, ADR-041) before ADR-041 is
-   accepted? *Recommendation:* no. Stage C4 waits for it.
-10. **Secret entry in the console.** Should the console offer secret entry at all before ADR-051 is accepted?
-    *Recommendation:* no. Secret entry is in Stage C2.
-11. **Stale ADR-045 text.** ADR-045 §3 still says X25519-only, but the code uses the hybrid X-Wing KEM
-    (`provider-agent/crates/agent-chain/src/hybridkem.rs`). The console follows the code. *Recommendation:* amend
-    ADR-045 §3 in its own document, not here.
-12. **Does `CLAUDE.md` need correcting?** It calls the dashboard "read-only" while the tenant routes write
-    (`dashboard.go:304`, `:306`). *Recommendation:* correct the wording in a separate change.
 
 ## Verification
 
