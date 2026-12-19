@@ -330,3 +330,30 @@ frontend releases) and the TLS channel binding follow in their own PRs, each dua
   a Go signature (deterministic ML-DSA) and a Rust signature. Both suites verify both signatures, and
   the Go suite reproduces the Go signature byte for byte. Tests 1 and 2 of "Tests required" are covered
   here; tests 4 and 6 belong to the following slices, and 3 and 7 are outside stage 1.
+
+### Stage 1, slice 2: Agent identity and the CompleteJoin challenge
+
+- **Identity model.** The composite identity is built on the existing Ed25519 identity key: the
+  Ed25519 half of the composite public key **is** the Agent's identity key. The provider id
+  (`sha256` of that key) and the on-chain account therefore do not change, and no chain or Control
+  Plane record is re-keyed. §1's `blake2_256(ed ‖ mldsa)` short id is the composite key's own id and
+  becomes the account id at stage 2, with ADR-049's rotation link. The ML-DSA seed is a second file
+  next to the Ed25519 key (`<key_path>.mldsa`, mode 0600, created once, never overwritten).
+- **Protocol.** `BeginJoinRequest.composite_public_key` and `CompleteJoinRequest.composite_signature`
+  are additive optional fields. The Agent announces the 1984-byte Ed25519 + ML-DSA-65 key at
+  BeginJoin; at CompleteJoin it signs the same bytes as the legacy signature
+  (`"openinfra-join-v1\0" ‖ nonce`) under the context `openinfra/join/v1`. The legacy
+  `challenge_signature` stays required, so an Agent that rolls back, or a Control Plane that predates
+  this slice, keeps working in both directions.
+- **Control Plane rules.**
+  - A composite key must be ML-DSA-65 and start with the identity key.
+  - If one was announced, the composite signature is required and both halves must verify.
+  - A composite signature without an announced key is refused.
+  - The key is stored with the provider (migration 000026; the schema also refuses a key whose first
+    32 bytes are not the identity key).
+  - A later join cannot replace a registered composite key (`FailedPrecondition`): that is a
+    rotation, which belongs to ADR-049's signed old→new link. A legacy join keeps the registered key.
+- **Not in this slice.** Heartbeats and the other Agent↔Control-Plane messages are still Ed25519, and
+  downgrade protection (refusing a legacy join for a provider that already has a composite key) is a
+  stage 4 rule, since dual-accept must stay reversible until then. The RFC 9266 channel binding (test 4)
+  is the next slice.

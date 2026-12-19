@@ -76,6 +76,9 @@ func regenerate(t *testing.T, path string) {
 		{"composite65-short-message", Composite65, 0x10, "openinfra/vector/v1", []byte("openinfra composite signature vector")},
 		{"composite65-empty-message", Composite65, 0x40, "openinfra/vector/v1", nil},
 		{"composite87-binary-message", Composite87, 0x70, "openinfra/vector-87/v1", []byte{0x00, 0xff, 0x01, 0xfe, 0x02, 0xfd}},
+		// The Agent join challenge (ADR-050 stage 1): the exact context
+		// literal and signed bytes the Agent and the Control Plane share.
+		{"join-challenge", Composite65, 0xa0, "openinfra/join/v1", append([]byte("openinfra-join-v1\x00"), bytes.Repeat([]byte{0x5a}, 32)...)},
 	}
 	out := vectorFile{Comment: "ADR-050 stage 1 cross-language composite signature vectors; see compositesig vectors_test.go and agent-core composite.rs"}
 	for _, s := range specs {
@@ -120,8 +123,8 @@ func TestCrossLanguageVectors(t *testing.T) {
 	if err := json.Unmarshal(raw, &f); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.Rows) < 3 {
-		t.Fatalf("expected at least 3 vector rows, got %d", len(f.Rows))
+	if len(f.Rows) < 4 {
+		t.Fatalf("expected at least 4 vector rows, got %d", len(f.Rows))
 	}
 	for _, r := range f.Rows {
 		t.Run(r.Name, func(t *testing.T) {

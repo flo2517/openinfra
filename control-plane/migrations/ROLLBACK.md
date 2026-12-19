@@ -28,6 +28,16 @@ Run manually (against a real database, never against `$POSTGRES_DB` in the
 Compose dev stack unless you mean it) with `psql -f`, applying each block in
 the order below, top to bottom.
 
+## 000026_provider_composite_key.sql
+```sql
+ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS composite_public_key;
+ALTER TABLE providers DROP COLUMN IF EXISTS composite_public_key;
+```
+Rollback here loses the registered ML-DSA half of every upgraded provider
+identity; the Ed25519 identity, the provider id and the on-chain account
+are untouched, so providers keep working and re-register their composite
+key at their next join (dual-accept, ADR-050 stage 1).
+
 ## 000025_escrow_settlements.sql
 ```sql
 DROP INDEX IF EXISTS escrow_settlements_pending_idx;

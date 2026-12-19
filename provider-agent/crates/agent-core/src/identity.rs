@@ -1,3 +1,4 @@
+use crate::composite::{CompositeKeyPair, ParamSet, SEED_SIZE};
 use crate::errors::IdentityError;
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -20,6 +21,7 @@ pub trait IdentityManager: Send + Sync {
 
 pub struct Ed25519IdentityManager {
     signing_key: SigningKey,
+    key_path: PathBuf,
 }
 
 impl Ed25519IdentityManager {
@@ -32,7 +34,10 @@ impl Ed25519IdentityManager {
                     .try_into()
                     .map_err(|_| IdentityError::InvalidKey)?,
             );
-            Ok(Self { signing_key })
+            Ok(Self {
+                signing_key,
+                key_path,
+            })
         } else {
             Err(IdentityError::KeyNotFound)
         }
@@ -44,7 +49,54 @@ impl Ed25519IdentityManager {
         let bytes = signing_key.to_bytes();
         write_private_key(&key_path, &bytes)?;
 
-        Ok(Self { signing_key })
+        Ok(Self {
+            signing_key,
+            key_path,
+        })
+    }
+
+    /// Path of the ML-DSA seed that completes this identity into the
+    /// ADR-050 composite key: the Ed25519 key file's path plus `.mldsa`.
+    pub fn mldsa_seed_path(&self) -> PathBuf {
+        let mut path = self.key_path.clone().into_os_string();
+        path.push(".mldsa");
+        PathBuf::from(path)
+    }
+
+    /// The ADR-050 composite Ed25519 + ML-DSA-65 identity built on this
+    /// Ed25519 key. Its Ed25519 half IS this identity key, so the provider id
+    /// and the on-chain account do not change; the ML-DSA seed is created on
+    /// first use (mode 0600, never overwritten) and reused afterwards.
+    pub fn composite_identity(&self) -> Result<CompositeKeyPair, IdentityError> {
+        let ml_seed = self.load_or_create_mldsa_seed()?;
+        let mut seed = [0u8; SEED_SIZE];
+        seed[..32].copy_from_slice(&self.signing_key.to_bytes());
+        seed[32..].copy_from_slice(&ml_seed);
+        CompositeKeyPair::from_seed(ParamSet::Composite65, &seed)
+            .map_err(|_| IdentityError::InvalidKey)
+    }
+
+    fn load_or_create_mldsa_seed(&self) -> Result<[u8; 32], IdentityError> {
+        use rand::RngCore;
+        let path = self.mldsa_seed_path();
+        let read = |path: &PathBuf| -> Result<[u8; 32], IdentityError> {
+            let data = fs::read(path).map_err(|_| IdentityError::KeyNotFound)?;
+            data.as_slice()
+                .try_into()
+                .map_err(|_| IdentityError::InvalidKey)
+        };
+        if path.exists() {
+            return read(&path);
+        }
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        match write_private_key(&path, &seed) {
+            Ok(()) => Ok(seed),
+            // Another process created it between exists() and create_new():
+            // use theirs, never overwrite an existing identity.
+            Err(_) if path.exists() => read(&path),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -129,5 +181,45 @@ mod tests {
             )
             .await
             .expect("reject mismatched message"));
+    }
+
+    #[tokio::test]
+    async fn composite_identity_extends_the_ed25519_identity_and_is_stable() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let key_path = directory.path().join("identity.key");
+        let identity = Ed25519IdentityManager::generate(key_path.clone()).unwrap();
+        let composite = identity.composite_identity().unwrap();
+
+        // The Ed25519 half of the composite public key IS the identity key,
+        // so the provider id and the on-chain account do not change.
+        let identity_pk = hex::decode(identity.get_public_key().await.unwrap()).unwrap();
+        assert_eq!(&composite.public_key()[..32], identity_pk.as_slice());
+        assert_eq!(composite.public_key().len(), 32 + 1952);
+
+        // Reloading (a restart) yields the same composite key.
+        let reloaded = Ed25519IdentityManager::new(key_path)
+            .unwrap()
+            .composite_identity()
+            .unwrap();
+        assert_eq!(reloaded.public_key(), composite.public_key());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(identity.mldsa_seed_path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "ML-DSA seed must be private");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_mldsa_seed_is_an_error_not_a_silent_regeneration() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let key_path = directory.path().join("identity.key");
+        let identity = Ed25519IdentityManager::generate(key_path).unwrap();
+        fs::write(identity.mldsa_seed_path(), b"short").unwrap();
+        assert!(identity.composite_identity().is_err());
     }
 }
