@@ -35,6 +35,7 @@ import (
 	"github.com/openinfra/network/internal/ratelimit"
 	"github.com/openinfra/network/internal/resourcemarket"
 	"github.com/openinfra/network/internal/scheduler"
+	"github.com/openinfra/network/internal/singleton"
 	"github.com/openinfra/network/internal/userauth"
 	"github.com/openinfra/network/internal/walletlogin"
 	"github.com/openinfra/network/internal/wireguard"
@@ -72,6 +73,13 @@ func run() error {
 	defer cancel()
 	if err := pool.Ping(pingCtx); err != nil {
 		return fmt.Errorf("connect PostgreSQL: %w", err)
+	}
+	// ADR-064 §2: loops that sign from the shared bridge account, or must run
+	// once per fleet, run on one replica at a time. A lone Control Plane takes
+	// the locks immediately and behaves as before.
+	gate, err := singleton.NewGate(pool.Config().ConnConfig, singleton.Config{})
+	if err != nil {
+		return fmt.Errorf("configure singleton gate: %w", err)
 	}
 	if err := migrations.Apply(pingCtx, pool); err != nil {
 		return fmt.Errorf("migrate PostgreSQL: %w", err)
@@ -161,7 +169,7 @@ func run() error {
 	}
 	if ca != nil {
 		reconciler := pki.NewReconciler(providerjoin.NewPostgresRepository(pool), pki.NewRedisRevocationStore(redisClient), pki.DefaultReconcileInterval)
-		go reconciler.Run(ctx)
+		go gate.Run(ctx, "pki.reconciler", reconciler.Run)
 		slog.Info("mTLS PKI enrollment/renewal/revocation enabled (ADR-027)")
 	} else {
 		slog.Warn("CA_KEY_FILE not set; falling back to the pre-ADR-027 static development mTLS certificates -- see deployments/scripts/generate-dev-certs.sh")
@@ -293,7 +301,7 @@ func run() error {
 	// READY/RETRY (e.g. after a Control Plane or chain restart) to
 	// FINALIZED, without depending on the Agent retrying CompleteJoin.
 	reconciler := providerjoin.NewReconciler(providerRepository, providerRepository, registrar, providerjoin.DefaultReconcilerConfig())
-	go reconciler.Run(ctx)
+	go gate.Run(ctx, "providerjoin.reconciler", reconciler.Run)
 	directory := agentmanager.NewDirectory(agentmanager.NewPostgresRegistry(pool), agentmanager.NewRedisLivenessStore(redisClient))
 	agentClient, err := agentmanager.NewMTLSClient(os.Getenv("AGENT_CLIENT_TLS_CERT_FILE"), os.Getenv("AGENT_CLIENT_TLS_KEY_FILE"), os.Getenv("AGENT_CLIENT_TLS_CA_FILE"))
 	if err != nil {
@@ -302,7 +310,7 @@ func run() error {
 	// Keeps pallet-resource-market's on-chain Offers in sync with each
 	// schedulable provider's declared total capacity (issue #15).
 	marketReconciler := resourcemarket.NewReconciler(directory, marketBridge{registrar: registrar, chain: chainClient}, resourcemarket.DefaultReconcilerConfig())
-	go marketReconciler.Run(ctx)
+	go gate.Run(ctx, "resourcemarket.reconciler", marketReconciler.Run)
 	ranker := scheduler.NewRanker(scheduler.DefaultMaxReputationScore, scheduler.DefaultDefaultReputationScore)
 	worker := orchestrator.NewWorker(workloadRepository, directory, registrar, agentClient, ranker)
 	worker.SetReputationSource(chainClient)
