@@ -412,6 +412,28 @@ frontend releases) and the TLS channel binding follow in their own PRs, each dua
   cannot check a composite signature and drops it before insert rather than storing an unverified one.
   Composite provider-signed events need a registered composite key in that path and are a later slice.
 
+#### Slice 5: frontend releases
+
+- **What is signed.** The release manifest (ADR-037) gains an optional `composite_signature` (hex), over
+  the same `SigningMessage(manifest_sha256, cid)` as the Ed25519 `signature`, with context
+  `openinfra/frontendrelease/v1`. Like `signature` it is outside the content hash, so `manifest_sha256` and
+  `release_id` do not change. It lives in `manifest_json`; no migration is needed.
+- **Identity.** The release-signing key is a standalone Ed25519 key, not a provider or chain key. The
+  composite key is built on it, with a 32-byte ML-DSA-65 seed at `<key>.mldsa` (0600, never overwritten,
+  refused if group or other bits are set). `frontendrelease keygen` creates both and writes
+  `<key>.composite.pub.hex`. `sign` and `rollback` add the composite signature whenever the `.mldsa`
+  file exists, and `SignComposite` refuses a key whose Ed25519 half did not sign the manifest. The seed
+  file helpers moved to `compositesig` (`ReadSeedFile`, `LoadOrCreateSeedFile`, `CreateSeedFile`) and the
+  event-log registrar now uses them.
+- **Verification is opt-in per deployment, and then strict.** This is the one surface where the verifier
+  holds a deploy-time trust anchor instead of a key a peer registered. `FRONTEND_RELEASE_COMPOSITE_PUBLIC_KEY`
+  (hex, ML-DSA-65, Ed25519 half equal to `FRONTEND_RELEASE_PUBLIC_KEY`, otherwise startup fails) turns
+  `frontendrelease.VerifyWith` into "both signatures, or refuse", for `/.well-known/openinfra-frontend`,
+  the CORS allowlist and `Publish`; the CLI's `verify` and `publish` take `-composite-pubkey`. Because
+  the operator chose to set that key, a manifest with the composite signature stripped is refused rather
+  than downgraded: for this surface the downgrade window below is closed as soon as the operator sets the
+  key, and stays open (unchanged behaviour) where they have not.
+
 ### The downgrade window (all stage 1 surfaces)
 
 Stage 1 is dual-accept on purpose, so that every slice stays reversible: a verifier accepts the legacy
@@ -419,7 +441,8 @@ Ed25519-only form and the composite form. The consequence, stated explicitly: **
 registered a composite key can still produce, and a verifier will still accept, an Ed25519-only
 signature on every stage 1 surface** (join challenge, metering evidence, event-log entries, and the
 later surfaces). Anyone who can forge the Ed25519 key, which is the quantum threat this ADR exists for,
-can therefore present a legacy signature for an identity that has already upgraded. The composite
+can therefore present a legacy signature for an identity that has already upgraded (frontend releases are the exception once the
+operator configures `FRONTEND_RELEASE_COMPOSITE_PUBLIC_KEY`, see slice 5). The composite
 signatures stage 1 adds protect the evidence an honest upgraded signer produces (it stays checkable and
 unforgeable after the Ed25519 key falls), not against a downgrade.
 

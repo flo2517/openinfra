@@ -82,6 +82,12 @@ type Server struct {
 	// always 503s and corsAllowlist never trusts any release's origins,
 	// deliberately never treated as "everything verifies."
 	releaseTrustedKey ed25519.PublicKey
+	// releaseTrustedCompositeKey is the optional ADR-050 composite
+	// counterpart (FRONTEND_RELEASE_COMPOSITE_PUBLIC_KEY). When set, every
+	// release must also carry a composite signature under it, on top of the
+	// Ed25519 one (frontendrelease.VerifyWith); unset leaves the Ed25519-only
+	// behaviour unchanged.
+	releaseTrustedCompositeKey []byte
 
 	releaseOriginsMu    sync.Mutex
 	releaseOriginsAt    time.Time
@@ -267,6 +273,21 @@ func (s *Server) WithFrontendReleases(releases frontendrelease.Repository) *Serv
 func (s *Server) WithFrontendReleaseTrustKey(pub ed25519.PublicKey) *Server {
 	s.releaseTrustedKey = pub
 	return s
+}
+
+// WithFrontendReleaseCompositeTrustKey sets the optional ADR-050 composite
+// trust anchor, whose Ed25519 half must be the WithFrontendReleaseTrustKey key.
+// Setting it makes the composite signature required on every release the
+// trust root accepts. An empty key (the default) leaves it off.
+func (s *Server) WithFrontendReleaseCompositeTrustKey(pub []byte) *Server {
+	s.releaseTrustedCompositeKey = append([]byte(nil), pub...)
+	return s
+}
+
+// verifyRelease is frontendrelease.VerifyWith against the configured trust
+// anchors.
+func (s *Server) verifyRelease(m frontendrelease.Manifest) error {
+	return frontendrelease.VerifyWith(s.releaseTrustedKey, s.releaseTrustedCompositeKey, m)
 }
 
 // WithAllowedOrigins sets ADR-037 §4's static cross-origin allowlist for
