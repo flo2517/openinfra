@@ -157,9 +157,9 @@ implementation, per `AGENTS.md`.
 - `tests/e2e/` (dispatched by `tests/e2e/run.sh`, invoked via `make e2e`) is only partly in CI:
   `30-migrations-rollback` runs as its own job (`e2e-migrations`); `00-happy-path`,
   `10-multi-provider-concurrency`, `20-chaos-injection`, and `40-content-addressed-frontend` do not.
-- `internal/orchestrator/worker.go`'s retry path has no maximum-attempt cutoff: a workload whose
-  Agent has permanently died retries the same `DEPLOYING` state against the same dead provider
-  forever rather than eventually failing or rescheduling elsewhere (found while writing
-  `tests/e2e/suites/20-chaos-injection.sh`'s Agent-timeout scenario).
+- `internal/orchestrator/worker.go`'s retry path is capped by `RetryPolicy.MaxAttempts` (default 10,
+  issue #138): once the cap is reached the workload is marked `FAILED` rather than re-queued. The cap
+  does not reschedule the workload onto another provider, so a permanently dead provider still ends
+  the workload as failed instead of placing it elsewhere.
 - Treat `architecture.md` / `architecture_review.md` as the aspirational/vision layer, not proof of
   what's implemented — verify against the code above before relying on a claim from those files.
