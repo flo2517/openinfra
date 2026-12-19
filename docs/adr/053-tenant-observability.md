@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. Not accepted. Written in response to issue #343 (Refs #343); nothing here is implemented
+Accepted (by the repository owner, 2026-12-18, via the project's decision card: the recommended answers to the questions in the Decisions section were accepted, except the economy questions, which stay open). This acceptance does not authorize implementation: every gate named in the Decision section still applies. Written in response to issue #343 (Refs #343); nothing here is implemented
 by this document. Acceptance is the repository owner's decision, per the convention of ADR-043 to
 ADR-050. Implementation issues are not opened by this ADR.
 
@@ -324,6 +324,12 @@ check:
 - The one-way rule (ADR-012 §3) is kept: only digests cross the chain boundary, and no log line or
   metric value is on-chain.
 
+## Decisions (accepted 2026-12-18)
+
+- Q3 (custodial workloads): no observation output for custodial workloads, and no Portal holds an observation key for custody. Reason: a custodial Portal would be an authority that ADR-043 forbids.
+- Q10 (stale ADR-045 §3): amend ADR-045 §3 separately to match the X-Wing code. This ADR does not amend ADR-045. Reason: the code is the fact.
+- Provider plaintext visibility (no question number): the provider can see the plaintext of logs and metrics before encryption until Stage 4 TEE work (ADR-022, #60). Accepted, and to be stated in user-facing documentation. Reason: no current design can prevent it.
+
 ## Open questions for the accepting reviewer
 
 1. **Should K9 be extended** to cover logs, metrics and alarms, or should observation be a separate
@@ -331,8 +337,6 @@ check:
 2. **Which sink ships first**: the ADR-045 mailbox shape, which holds envelopes only transiently and so
    cannot serve a retention window, or a tenant-operated endpoint only, deferring any hosted store until
    its own ADR?
-3. **Custodial workloads.** Should a Portal be allowed to hold an observation key for a tenant that opts
-   into custody (ADR-043 open question 4), or should custodial workloads have no observation output?
 4. **Key rotation within a lease.** The observation key is fixed in the spec (§3). Is that acceptable, or
    should rotation within a lease be specified, which would need its own mechanism?
 5. **Digest posting.** Should batch digests ever be posted on-chain, and if so at what frequency and under
@@ -345,9 +349,6 @@ check:
    tenant only? Any hosted store needs its own ADR (§9).
 9. **Alarm actions.** Are notifications only tenant-side (as this ADR states), or should a sink be able to
    send an alarm to a webhook? A webhook would expose alarm values outside the encrypted path.
-10. **Stale ADR-045 §3.** ADR-045 §3 says the envelope KEM is X25519-only, but the code uses X-Wing.
-    Should ADR-045 get an amendment that matches the code, or should the code be reverted to X25519?
-    This ADR assumes the former and does not amend ADR-045.
 
 ## Verification
 
