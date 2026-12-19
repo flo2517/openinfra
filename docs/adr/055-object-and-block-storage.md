@@ -2,8 +2,7 @@
 
 ## Status
 
-Proposed. Not accepted. This document authorizes no implementation and changes no code. It is
-written for the accepting reviewer to decide the open questions below. Refs #58, Refs #59.
+Accepted (by the repository owner, 2026-12-18, via the project's decision card: the recommended answers to the questions in the Decisions section were accepted, except the economy questions, which stay open). Acceptance lifts the AGENTS.md storage prohibition for #58 and #59 only. It does not authorize implementation: gates G1 to G8 still apply before code. Refs #58, Refs #59.
 
 Written by Claude Code at the repository owner's request, as the gate ADR for issue #58 (S3-compatible
 object storage) and issue #59 (replicated block volumes). Both issues name the ADR gate as a blocker and
@@ -408,6 +407,13 @@ not a suggestion.
 - The design depends on a tenant key hierarchy that is not yet accepted (G3, question 8). That is the most
   consequential dependency.
 
+## Decisions (accepted 2026-12-18)
+
+- Q8 (tenant key custody): ADR-051 is accepted first, and the tenant key hierarchy it defines is used before any implementation of §3. Reason: without a custody design the encryption requirement has no key.
+- Q13 (order of #58 and #59): ship #58 (objects) first. #59 waits for the fencing design in gate G4. Reason: objects are immutable and simpler to verify.
+- Q14 (migration of ADR-034 volumes): no automatic migration. A tenant who wants replicated volumes creates a new one and copies the data. Reason: a migration path would need its own gate.
+- Provider plaintext visibility (not a numbered question): the provider can see the plaintext of this data during the lease until Stage 4 TEE work (ADR-022, #60). Accepted, and to be stated in user-facing documentation. Reason: no current design can prevent it.
+
 ## Open questions for the accepting reviewer
 
 1. **Replication factor and write quorum.** Recommendation: `r = 3`, `w = 2` for both objects and volumes.
@@ -431,9 +437,6 @@ not a suggestion.
 7. **Pinning redundancy.** Recommendation: no third-party pinning service is required for acceptance. Redundancy
    comes from `r` independent storage nodes, which is the decentralized answer. An external pinning service
    would be a new trusted party and should not be added to the acceptance path.
-8. **Tenant key custody and ADR-051.** Recommendation: accept ADR-051's tenant key hierarchy, or an equivalent,
-   before any implementation of §3. Without a custody design, the encryption requirement has no key to use,
-   and ADR-039 §7 leaves the same gap open. This is the largest dependency.
 9. **Padding.** Recommendation: pad object sizes to the next power of two, up to a stated maximum, so that
    storage nodes learn a size class rather than an exact size. Block-level access patterns (§6.1) stay
    visible; oblivious access is out of scope.
@@ -444,11 +447,6 @@ not a suggestion.
 12. **Replicated-volume presentation.** Recommendation: decide the mechanism in G5 before G4. Presenting a
     block device from a container is the riskiest change in this ADR and changes the Docker baseline, so it
     needs its own review.
-13. **Ordering of #58 and #59.** Recommendation: ship #58 first. Objects are immutable and content-addressed,
-    so their consistency story is simpler. #59's write protocol (G4) depends on a settled fencing design.
-14. **Migration of ADR-034 volumes.** Recommendation: no automatic migration. Host-local volumes stay on their
-    provider. A tenant who wants the replicated class creates a new volume and copies data. This avoids a
-    migration path that would itself need a gate.
 15. **Bucket manifest pointer on chain or in a mailbox.** Recommendation: the pointer's sequence and root hash
     go on chain, because the chain is the replay-safe tiebreaker (ADR-012 §4). The pointer body stays
     off chain. Confirm this against the ADR-046 cost of each update.
