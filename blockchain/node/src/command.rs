@@ -29,6 +29,9 @@ impl SubstrateCli for Cli {
         Ok(match id {
             "" | "dev" | "openinfra-dev" => Box::new(chain_spec::development_chain_spec()?),
             "local" | "openinfra-local" => Box::new(chain_spec::local_testnet_chain_spec()?),
+            "public-testnet" | "openinfra-testnet" => {
+                Box::new(chain_spec::public_testnet_chain_spec()?)
+            }
             path => Box::new(chain_spec::ChainSpec::from_json_file(path.into())?),
         })
     }
