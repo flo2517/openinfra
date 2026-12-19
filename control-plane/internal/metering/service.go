@@ -129,6 +129,9 @@ var ErrWorkloadNotFound = errors.New("metering: workload not found")
 // lock in the Postgres implementation).
 type Repository interface {
 	ProviderPublicKey(ctx context.Context, providerID string) (ed25519.PublicKey, error)
+	// ProviderCompositeKey returns the provider's registered ADR-050
+	// composite public key, or nil when it has none (a legacy provider).
+	ProviderCompositeKey(ctx context.Context, providerID string) ([]byte, error)
 	Workload(ctx context.Context, workloadID string) (WorkloadRef, error)
 	AcceptEvidence(ctx context.Context, request AcceptRequest) (Result, error)
 	RecordRejection(ctx context.Context, rejection Rejection) error
@@ -155,9 +158,13 @@ type AcceptRequest struct {
 	CPUCoreSeconds, RAMMBSeconds, StorageGBSeconds uint64
 	NetworkEgressMB, NetworkIngressMB, GPUSeconds  uint64
 	Signature                                      []byte
-	EvidenceHash                                   [32]byte
-	PriceVersion                                   uint32
-	Charge                                         Charge
+	// CompositeSignature is the VERIFIED ADR-050 composite signature, nil
+	// when the Agent sent none or the provider has no registered composite
+	// key to verify it against.
+	CompositeSignature []byte
+	EvidenceHash       [32]byte
+	PriceVersion       uint32
+	Charge             Charge
 }
 
 // Rejection is one quarantined/refused submission, written to
@@ -221,6 +228,26 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 	if !verifySignature(publicKey, summary, response.Signature) {
 		return s.reject(ctx, providerID, summary, summary.Sequence, OutcomeInvalidSignature, "signature does not verify against the provider's registered public key")
 	}
+	// ADR-050 stage 1, dual-accept: the Ed25519 signature above is still
+	// required (pallet-escrow verifies it on-chain). A composite signature,
+	// when present AND verifiable against the provider's registered composite
+	// key, must verify (both halves) or the evidence is refused; it is then
+	// stored for audit. One that cannot be checked (no registered key yet:
+	// the provider's next join registers it) is ignored, never stored, and
+	// never makes the evidence fail.
+	var compositeSignature []byte
+	if len(response.CompositeSignature) > 0 {
+		compositeKey, err := s.repository.ProviderCompositeKey(ctx, providerID)
+		if err != nil {
+			return Result{}, err
+		}
+		if len(compositeKey) > 0 {
+			if !verifyCompositeSignature(compositeKey, summary, response.CompositeSignature) {
+				return s.reject(ctx, providerID, summary, summary.Sequence, OutcomeInvalidSignature, "composite signature does not verify against the provider's registered composite key")
+			}
+			compositeSignature = response.CompositeSignature
+		}
+	}
 
 	workload, err := s.repository.Workload(ctx, summary.WorkloadId)
 	if err != nil {
@@ -255,24 +282,25 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 
 	hash := evidenceHash(signedBytes(summary))
 	result, err := s.repository.AcceptEvidence(ctx, AcceptRequest{
-		ProviderID:       providerID,
-		WorkloadID:       summary.WorkloadId,
-		LeaseID:          leaseID,
-		ConsumerID:       workload.ConsumerID,
-		Sequence:         summary.Sequence,
-		PeriodStart:      time.Unix(int64(summary.PeriodStart), 0).UTC(),
-		PeriodEnd:        periodEnd,
-		SchemaVersion:    summary.MeteringSchemaVersion,
-		CPUCoreSeconds:   summary.CpuCoreSeconds,
-		RAMMBSeconds:     summary.RamMbSeconds,
-		StorageGBSeconds: summary.StorageGbSeconds,
-		NetworkEgressMB:  summary.NetworkEgressMb,
-		NetworkIngressMB: summary.NetworkIngressMb,
-		GPUSeconds:       summary.GpuSeconds,
-		Signature:        response.Signature,
-		EvidenceHash:     hash,
-		PriceVersion:     CurrentPriceVersion,
-		Charge:           charge,
+		ProviderID:         providerID,
+		WorkloadID:         summary.WorkloadId,
+		LeaseID:            leaseID,
+		ConsumerID:         workload.ConsumerID,
+		Sequence:           summary.Sequence,
+		PeriodStart:        time.Unix(int64(summary.PeriodStart), 0).UTC(),
+		PeriodEnd:          periodEnd,
+		SchemaVersion:      summary.MeteringSchemaVersion,
+		CPUCoreSeconds:     summary.CpuCoreSeconds,
+		RAMMBSeconds:       summary.RamMbSeconds,
+		StorageGBSeconds:   summary.StorageGbSeconds,
+		NetworkEgressMB:    summary.NetworkEgressMb,
+		NetworkIngressMB:   summary.NetworkIngressMb,
+		GPUSeconds:         summary.GpuSeconds,
+		Signature:          response.Signature,
+		CompositeSignature: compositeSignature,
+		EvidenceHash:       hash,
+		PriceVersion:       CurrentPriceVersion,
+		Charge:             charge,
 	})
 	if err != nil {
 		return Result{}, err

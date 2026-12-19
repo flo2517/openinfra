@@ -17,11 +17,26 @@ pub trait IdentityManager: Send + Sync {
         signature: &[u8],
         public_key: &[u8],
     ) -> Result<bool, IdentityError>;
+
+    /// ADR-050 stage 1: a composite Ed25519 + ML-DSA-65 signature over
+    /// `message` under the surface context `ctx`, by the composite identity
+    /// built on this identity key. `Ok(None)` means this manager has no
+    /// composite identity (dual-accept: the caller then sends the legacy
+    /// signature alone).
+    async fn sign_composite(
+        &self,
+        _ctx: &str,
+        _message: &[u8],
+    ) -> Result<Option<Vec<u8>>, IdentityError> {
+        Ok(None)
+    }
 }
 
 pub struct Ed25519IdentityManager {
     signing_key: SigningKey,
     key_path: PathBuf,
+    /// The composite identity, loaded (or created) on first use.
+    composite: std::sync::OnceLock<CompositeKeyPair>,
 }
 
 impl Ed25519IdentityManager {
@@ -37,6 +52,7 @@ impl Ed25519IdentityManager {
             Ok(Self {
                 signing_key,
                 key_path,
+                composite: std::sync::OnceLock::new(),
             })
         } else {
             Err(IdentityError::KeyNotFound)
@@ -52,6 +68,7 @@ impl Ed25519IdentityManager {
         Ok(Self {
             signing_key,
             key_path,
+            composite: std::sync::OnceLock::new(),
         })
     }
 
@@ -129,6 +146,27 @@ impl IdentityManager for Ed25519IdentityManager {
     async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, IdentityError> {
         let signature = self.signing_key.sign(message);
         Ok(signature.to_bytes().to_vec())
+    }
+
+    async fn sign_composite(
+        &self,
+        ctx: &str,
+        message: &[u8],
+    ) -> Result<Option<Vec<u8>>, IdentityError> {
+        let composite = match self.composite.get() {
+            Some(composite) => composite,
+            None => {
+                let built = self.composite_identity()?;
+                // A concurrent first use may have set it already: keep theirs
+                // (same seed files, so the same key).
+                let _ = self.composite.set(built);
+                self.composite.get().ok_or(IdentityError::InvalidKey)?
+            }
+        };
+        composite
+            .sign(ctx, message)
+            .map(Some)
+            .map_err(|_| IdentityError::SigningFailure)
     }
 
     async fn verify(

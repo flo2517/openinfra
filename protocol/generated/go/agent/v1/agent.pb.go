@@ -1819,12 +1819,19 @@ func (x *GetUsageSummaryRequest) GetWorkloadId() string {
 // correlate this response with a stored evidence row. lowercase hex,
 // matching this protocol's existing provider_id convention.
 type GetUsageSummaryResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Summary       *v1.MeteringSummary    `protobuf:"bytes,1,opt,name=summary,proto3" json:"summary,omitempty"`
-	Signature     []byte                 `protobuf:"bytes,2,opt,name=signature,proto3" json:"signature,omitempty"`
-	EvidenceHash  string                 `protobuf:"bytes,3,opt,name=evidence_hash,json=evidenceHash,proto3" json:"evidence_hash,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Summary      *v1.MeteringSummary    `protobuf:"bytes,1,opt,name=summary,proto3" json:"summary,omitempty"`
+	Signature    []byte                 `protobuf:"bytes,2,opt,name=signature,proto3" json:"signature,omitempty"`
+	EvidenceHash string                 `protobuf:"bytes,3,opt,name=evidence_hash,json=evidenceHash,proto3" json:"evidence_hash,omitempty"`
+	// ADR-050 stage 1: optional composite Ed25519 + ML-DSA-65 signature
+	// (3373 bytes) by the Agent's registered composite identity key over the
+	// SAME canonical bytes as `signature`, under the composite context
+	// "openinfra/metering/v1". `signature` stays required and is still what
+	// pallet-escrow verifies on-chain (stage 2 moves that on-chain). Empty
+	// means an Agent that has not upgraded; accepted until ADR-050 stage 4.
+	CompositeSignature []byte `protobuf:"bytes,4,opt,name=composite_signature,json=compositeSignature,proto3" json:"composite_signature,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *GetUsageSummaryResponse) Reset() {
@@ -1876,6 +1883,13 @@ func (x *GetUsageSummaryResponse) GetEvidenceHash() string {
 		return x.EvidenceHash
 	}
 	return ""
+}
+
+func (x *GetUsageSummaryResponse) GetCompositeSignature() []byte {
+	if x != nil {
+		return x.CompositeSignature
+	}
+	return nil
 }
 
 // ADR-034 §6: volume_id is the same Docker volume name VolumeAttachment
@@ -2107,11 +2121,12 @@ const file_openinfra_agent_v1_agent_proto_rawDesc = "" +
 	"\x13GetAgentInfoRequest\"9\n" +
 	"\x16GetUsageSummaryRequest\x12\x1f\n" +
 	"\vworkload_id\x18\x01 \x01(\tR\n" +
-	"workloadId\"\x9c\x01\n" +
+	"workloadId\"\xcd\x01\n" +
 	"\x17GetUsageSummaryResponse\x12>\n" +
 	"\asummary\x18\x01 \x01(\v2$.openinfra.shared.v1.MeteringSummaryR\asummary\x12\x1c\n" +
 	"\tsignature\x18\x02 \x01(\fR\tsignature\x12#\n" +
-	"\revidence_hash\x18\x03 \x01(\tR\fevidenceHash\"2\n" +
+	"\revidence_hash\x18\x03 \x01(\tR\fevidenceHash\x12/\n" +
+	"\x13composite_signature\x18\x04 \x01(\fR\x12compositeSignature\"2\n" +
 	"\x13DeleteVolumeRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\"F\n" +
 	"\x14DeleteVolumeResponse\x12\x18\n" +

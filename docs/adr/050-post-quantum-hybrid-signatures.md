@@ -357,3 +357,23 @@ frontend releases) and the TLS channel binding follow in their own PRs, each dua
   downgrade protection (refusing a legacy join for a provider that already has a composite key) is a
   stage 4 rule, since dual-accept must stay reversible until then. The RFC 9266 channel binding (test 4)
   is the next slice.
+
+### Stage 1, slice 3: metering evidence
+
+- **Protocol.** `GetUsageSummaryResponse.composite_signature` is an additive optional field: the
+  Agent's composite signature over the same canonical bytes as `signature`, under the context
+  `openinfra/metering/v1`, by the composite identity registered at join (slice 2).
+- **The Ed25519 signature stays required.** pallet-escrow verifies it on-chain, and the chain only
+  moves to composite signatures at stage 2. Composite evidence therefore cannot weaken the settlement
+  path; it adds an off-chain audit trail that survives a forger of the Ed25519 key.
+- **Control Plane rules.**
+  - A composite signature, when the provider has a registered composite key, must verify on both
+    halves, or the evidence is refused (`invalid_signature`, recorded as a rejection).
+  - A verified composite signature is stored with the evidence (`metering_evidence.composite_signature`,
+    migration 000027).
+  - A composite signature that cannot be checked yet (the provider has not re-joined, so no key is
+    registered) is ignored and never stored; the evidence is accepted on its Ed25519 signature.
+  - Evidence with no composite signature is still accepted, even for an upgraded provider, so an
+    Agent rollback keeps billing.
+- **Idempotency.** The evidence hash covers the canonical bytes only, so a retry that differs only by
+  the composite signature is the same duplicate; the first stored copy wins.
