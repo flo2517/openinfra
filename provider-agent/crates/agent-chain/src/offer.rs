@@ -292,9 +292,15 @@ pub async fn offer_once(
     }
 }
 
-/// The loop's cadence: 60 s. The offer tracks the inventory, which changes
-/// rarely; a slow bounded cadence costs one finalized read pair per tick.
+/// The loop's steady-state cadence: 60 s once the offer is in sync. The offer
+/// tracks the inventory, which changes rarely; a slow bounded cadence costs one
+/// finalized read pair per tick.
 pub const OFFER_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+/// The cadence while the offer is NOT yet published: not Active, a chain that
+/// is still syncing, or a failed step. Short and bounded so a provider that
+/// just became Active (or whose light client just finished syncing) is a
+/// scheduling candidate within seconds, not a full steady-state interval.
+pub const OFFER_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The daemon's offer loop (`verify` and `pull` modes): runs for the life of
 /// the process. Waiting and in-sync states log on transition only; failures log
@@ -309,29 +315,36 @@ pub fn spawn_offer_loop(
         let timing = SubmitTiming::default();
         let mut last_quiet: Option<&'static str> = None;
         loop {
-            match offer_once(&*verifier, &*identity, &account, &desired, &timing).await {
+            // The next sleep: 1 s after a published step (announce is followed
+            // at once by declare_offer_attributes), the short retry interval
+            // while the offer is not yet published, the steady one when in sync.
+            let next = match offer_once(&*verifier, &*identity, &account, &desired, &timing).await {
                 Ok(OfferOutcome::NotActive) => {
                     if last_quiet != Some("not_active") {
                         info!("the provider is not Active yet; the offer is published once it is");
                         last_quiet = Some("not_active");
                     }
+                    OFFER_RETRY_INTERVAL
                 }
                 Ok(OfferOutcome::InSync) => {
                     if last_quiet != Some("in_sync") {
                         info!("the finalized offer matches this Agent's inventory");
                         last_quiet = Some("in_sync");
                     }
+                    OFFER_CHECK_INTERVAL
                 }
                 Ok(OfferOutcome::Published(step)) => {
                     info!(?step, "offer step landed in verified finalized state");
                     last_quiet = None;
+                    Duration::from_secs(1)
                 }
                 Err(error) => {
-                    warn!(%error, "offer publication failed; retrying on the bounded cadence");
+                    warn!(%error, "offer publication failed; retrying on the short bounded cadence");
                     last_quiet = None;
+                    OFFER_RETRY_INTERVAL
                 }
-            }
-            tokio::time::sleep(OFFER_CHECK_INTERVAL).await;
+            };
+            tokio::time::sleep(next).await;
         }
     });
 }
