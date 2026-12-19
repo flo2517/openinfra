@@ -454,6 +454,14 @@ async fn handle_start(dev: bool) -> Result<()> {
                 config.chain.bond_fee_float,
                 Arc::clone(&local_state),
             );
+            // ADR-049 stage C (issue #401): the provider's own `activate()`,
+            // submitted once Verified and bonded -- the Control Plane no
+            // longer makes a provider Active.
+            agent_chain::activate::spawn_activate_loop(
+                Arc::clone(verifier),
+                identity_manager.clone(),
+                account,
+            );
             info!(
                 bond_amount,
                 fee_float = config.chain.bond_fee_float,
@@ -898,23 +906,12 @@ async fn handle_join(dev: bool) -> Result<()> {
                 // Bond -- or report degraded. Never silent (rule 2's
                 // operational-float rule applied to the bond).
                 if !bond_verifier_unavailable {
-                    if bond_verifier.is_none() {
-                        match agent_chain::build_verifier_any_mode(&config.chain).await {
-                            Ok(verifier) => bond_verifier = Some(verifier),
-                            Err(error) => {
-                                bond_verifier_unavailable = true;
-                                warn!(
-                                    %error,
-                                    "DEGRADED: cannot build a chain source for the join's \
-                                     bond step; the provider stays Verified until the bond \
-                                     lands by any path -- fund the account (dev: \
-                                     deployments/scripts/fund-dev-providers.sh), then \
-                                     `openinfra-agent bond`, or run a verify/pull-mode \
-                                     daemon"
-                                );
-                            }
-                        }
-                    }
+                    ensure_join_verifier(
+                        &config,
+                        &mut bond_verifier,
+                        &mut bond_verifier_unavailable,
+                    )
+                    .await;
                     if let Some(verifier) = bond_verifier.as_ref() {
                         match agent_chain::bond::bond_once(
                             &**verifier,
@@ -977,6 +974,56 @@ async fn handle_join(dev: bool) -> Result<()> {
                 );
                 tokio::time::sleep(backoff).await;
             }
+            Err(status) if is_activation_self_service_precondition(&status) => {
+                // ADR-049 stage C (issue #401): the Control Plane registered,
+                // verified and saw the bond, but only the provider's OWN
+                // activate() can make it Active. Submit it with the Agent's
+                // key, then retry the join (which then sees Active).
+                warn!(
+                    attempt,
+                    %status,
+                    "join hit the self-activation precondition (ADR-049): submitting the \
+                     Agent's own activate, then retrying join on a bounded backoff"
+                );
+                if !bond_verifier_unavailable {
+                    ensure_join_verifier(
+                        &config,
+                        &mut bond_verifier,
+                        &mut bond_verifier_unavailable,
+                    )
+                    .await;
+                    if let Some(verifier) = bond_verifier.as_ref() {
+                        match agent_chain::activate::activate_once(
+                            &**verifier,
+                            &identity,
+                            &account,
+                            &agent_chain::submit::SubmitTiming::default(),
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                info!(?outcome, "join activation step: provider is Active")
+                            }
+                            Err(error) => warn!(
+                                %error,
+                                "DEGRADED: the join's activation step did not activate the \
+                                 provider (the reason is named above); retrying join"
+                            ),
+                        }
+                    }
+                }
+                if attempt == JOIN_MAX_ATTEMPTS {
+                    anyhow::bail!(
+                        "join did not complete after {JOIN_MAX_ATTEMPTS} attempts on the \
+                         self-activation precondition: the provider must call activate with \
+                         its own key (a verify/pull-mode daemon does it automatically) -- \
+                         re-run `openinfra-agent join` afterwards to persist the provider id"
+                    );
+                }
+                let backoff = (JOIN_RETRY_BASE_BACKOFF * 2u32.saturating_pow(attempt as u32 - 1))
+                    .min(JOIN_RETRY_MAX_BACKOFF);
+                tokio::time::sleep(backoff).await;
+            }
             Err(status) => return Err(status.into()),
         }
     }
@@ -1037,6 +1084,45 @@ async fn handle_join(dev: bool) -> Result<()> {
 fn is_activation_bond_precondition(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::FailedPrecondition
         && status.message().to_ascii_lowercase().contains("bond")
+}
+
+/// Whether a failed CompleteJoin is ADR-049 stage C's self-activation
+/// precondition: `FailedPrecondition` whose message names the provider's own
+/// `activate` (providerjoin's `ErrActivationSelfService` mapping). The message
+/// is the signal, same deliberate coupling as the bond precondition; a reworded
+/// Control Plane message degrades to a loud join failure, never a wrong call.
+fn is_activation_self_service_precondition(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::FailedPrecondition
+        && status
+            .message()
+            .to_ascii_lowercase()
+            .contains("own activate")
+}
+
+/// Builds the join flow's chain source at most once per run (shared by the bond
+/// and activation steps); a source that cannot be built is reported DEGRADED
+/// once and never rebuilt per retry.
+async fn ensure_join_verifier(
+    config: &AgentConfig,
+    verifier: &mut Option<Arc<dyn agent_chain::ChainVerifier>>,
+    unavailable: &mut bool,
+) {
+    if verifier.is_some() {
+        return;
+    }
+    match agent_chain::build_verifier_any_mode(&config.chain).await {
+        Ok(built) => *verifier = Some(built),
+        Err(error) => {
+            *unavailable = true;
+            warn!(
+                %error,
+                "DEGRADED: cannot build a chain source for the join's bond/activation \
+                 steps; the provider stays Verified until the bond and activation land by \
+                 any path -- fund the account (dev: deployments/scripts/fund-dev-providers.sh), \
+                 then `openinfra-agent bond`, or run a verify/pull-mode daemon"
+            );
+        }
+    }
 }
 
 async fn handle_heartbeat(dev: bool) -> Result<()> {
@@ -1580,6 +1666,28 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// The two join preconditions are told apart by the Control Plane's
+    /// message (providerjoin's CompleteJoin mapping); each must select exactly
+    /// its own branch, never the other's.
+    #[test]
+    fn join_preconditions_select_exactly_one_branch() {
+        let bond = tonic::Status::failed_precondition(
+            "provider activation requires a self-service on-chain bond (ADR-036); registration \
+             is recorded, bond the provider then retry",
+        );
+        let own_activate = tonic::Status::failed_precondition(
+            "provider activation requires the provider's own activate (ADR-049); the Agent \
+             submits it, then retry",
+        );
+        assert!(is_activation_bond_precondition(&bond));
+        assert!(!is_activation_self_service_precondition(&bond));
+        assert!(is_activation_self_service_precondition(&own_activate));
+        assert!(!is_activation_bond_precondition(&own_activate));
+        let other = tonic::Status::unavailable("provider registration is not finalized");
+        assert!(!is_activation_bond_precondition(&other));
+        assert!(!is_activation_self_service_precondition(&other));
+    }
 
     #[tokio::test]
     async fn plaintext_endpoint_requires_dev_mode() {

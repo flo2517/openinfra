@@ -1524,6 +1524,10 @@ mod tests {
                 crate::encryption::set_encryption_key_call(&encryption_key)[0],
                 crate::encryption::set_encryption_key_call(&encryption_key)[1],
             ),
+            (
+                crate::activate::activate_call()[0],
+                crate::activate::activate_call()[1],
+            ),
         ];
         for (pallet_index, call_index) in &registry_calls {
             assert_eq!(*pallet_index, codec::PROVIDER_REGISTRY_PALLET_INDEX);
@@ -1539,9 +1543,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 BOND_STAKE_CALL_INDEX,
-                crate::encryption::SET_ENCRYPTION_KEY_CALL_INDEX
+                crate::encryption::SET_ENCRYPTION_KEY_CALL_INDEX,
+                crate::activate::ACTIVATE_CALL_INDEX
             ],
-            "the Agent's ProviderRegistry write surface is exactly bond_stake + set_encryption_key"
+            "the Agent's ProviderRegistry write surface is exactly bond_stake + \
+             set_encryption_key + activate (ADR-049 stage C)"
         );
 
         // Layer 3: the source-scan backstop. Code position only -- strip

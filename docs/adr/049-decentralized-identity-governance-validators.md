@@ -825,3 +825,15 @@ onboarding. Governance can already rotate the key (item 3), so the move is an op
 those two are done. (b) *On-chain key rotation for providers and validators* (Decision §4): a
 separate design (a link from the old account to the new, with authority resolution in every pallet
 that keys records by `AccountId`) that deserves its own change and tests.
+
+### Implementation note: provider self-activation (issue #401)
+
+The Verified to Active edge is now the provider's own `activate()` (provider-registry call_index 7),
+submitted by the Agent through its existing signer once the provider is Verified and its finalized bond
+reaches `MinProviderStake` (`agent-chain/src/activate.rs`: a pure decision, one submission, a bounded
+wait for Active in verified finalized state, a 30 s loop in `verify` and `pull` modes, and a step in the
+join flow). `Registrar.EnsureActive` still submits the transitional registration and verification, then
+returns `ErrActivationSelfService` (or `ErrActivationBondRequired` while the bond is missing); it never
+submits `set_status(Active)`. The Control Plane therefore cannot make a provider Active on its own, which
+unblocks removing `EnsureRoot` from `StatusOrigin` and `AdjudicationOrigin` (issue #337). No runtime
+change: spec 23 and transaction 13 stay.

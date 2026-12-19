@@ -362,11 +362,11 @@ func TestEnsureActiveRefusesInsufficientBond(t *testing.T) {
 	}
 }
 
-// TestEnsureActiveActivatesBondedProvider is the happy-path non-regression:
-// with a sufficient finalized bond, the Verified -> Active transition is
-// submitted and EnsureActive returns once it is finalized -- the exact flow
-// that used to hang forever when the bond was missing.
-func TestEnsureActiveActivatesBondedProvider(t *testing.T) {
+// TestEnsureActiveNeverSubmitsActivationForBondedProvider pins ADR-049 stage C
+// (issue #401): a bonded, Verified provider is NOT activated by the Control
+// Plane. EnsureActive submits nothing and reports ErrActivationSelfService --
+// only the provider's own activate() (the Agent's key) can make it Active.
+func TestEnsureActiveNeverSubmitsActivationForBondedProvider(t *testing.T) {
 	chain := &bondTestChain{
 		t:                t,
 		bondStake:        func() *uint64 { v := minProviderStake; return &v }(),
@@ -377,21 +377,14 @@ func TestEnsureActiveActivatesBondedProvider(t *testing.T) {
 	registrar := newBondTestRegistrar(t, chain)
 	provider := testBondProvider(9)
 
-	_, _, blockNumber, err := registrar.EnsureActive(context.Background(), provider)
-	if err != nil {
-		t.Fatalf("EnsureActive for a bonded Verified provider: %v", err)
-	}
-	if blockNumber == 0 {
-		t.Fatal("expected a finalized block number")
+	_, _, _, err := registrar.EnsureActive(context.Background(), provider)
+	if !errors.Is(err, ErrActivationSelfService) {
+		t.Fatalf("expected ErrActivationSelfService for a bonded Verified provider, got %v", err)
 	}
 	chain.mu.Lock()
 	defer chain.mu.Unlock()
-	if len(chain.submissions) != 1 {
-		t.Fatalf("expected exactly 1 submission (set_status Active), got %d", len(chain.submissions))
-	}
-	call := decodeBondTestCall(t, chain.submissions[0])
-	if call.setStatus == nil || *call.setStatus != statusActive || call.setStatusProvider == nil || *call.setStatusProvider != provider {
-		t.Fatalf("expected set_status(provider, Active), got %+v", call)
+	if len(chain.submissions) != 0 {
+		t.Fatalf("the Control Plane must not submit the activation edge, got %d submissions", len(chain.submissions))
 	}
 }
 
