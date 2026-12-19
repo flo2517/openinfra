@@ -20,7 +20,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mtls::ValidatorAllowlist;
 use prost::Message;
-use std::{env, fs, net::SocketAddr, sync::Arc, time::Duration};
+use std::{env, fs, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -74,7 +74,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    Init,
+    /// Generate the Agent's identity and write `config.yaml`. With
+    /// `--chain-spec` the config is written in `chain_mode: pull` (ADR-044
+    /// Amendment 2: the Agent finds its work on the finalized chain, the
+    /// Control Plane's push is optional). Without it the config stays in
+    /// `off`, because `pull` cannot start without a chain spec to anchor
+    /// its light client.
+    Init {
+        /// Path to the chain spec JSON (see
+        /// deployments/scripts/export-agent-chain-spec.sh). Validated now,
+        /// including the ADR-048 boot-node filter, so a bad file fails at
+        /// init and not at the first start.
+        #[arg(long)]
+        chain_spec: Option<PathBuf>,
+    },
     Join,
     Heartbeat,
     Start,
@@ -103,8 +116,34 @@ enum Commands {
     Account,
 }
 
-async fn handle_init() -> Result<()> {
-    let config = AgentConfig::default();
+/// The config `init` writes (ADR-044 Amendment 2). `pull` is the default
+/// whenever the operator names a chain spec; the spec is loaded and validated
+/// here so a bad file fails at init. With no spec, `off` stays: a `pull`
+/// config with an empty `chain_spec_path` could never start its light client.
+fn initial_config(chain_spec: Option<&std::path::Path>) -> Result<AgentConfig> {
+    let mut config = AgentConfig::default();
+    match chain_spec {
+        Some(path) => {
+            agent_chain::ChainSpecDocument::load(path)
+                .map_err(|error| anyhow::anyhow!("--chain-spec {}: {error}", path.display()))?;
+            let path = std::fs::canonicalize(path)?;
+            config.chain.chain_mode = agent_core::ChainMode::Pull;
+            config.chain.chain_spec_path = path;
+        }
+        None => {
+            warn!(
+                "no --chain-spec given: config.yaml is written with chain_mode: off, so the \
+                 Control Plane's push is the only way work arrives. Re-run init with \
+                 --chain-spec <path> (or set chain.chain_mode: pull and chain.chain_spec_path) \
+                 to let this Agent find its work on the finalized chain (ADR-044 Amendment 2)."
+            );
+        }
+    }
+    Ok(config)
+}
+
+async fn handle_init(chain_spec: Option<PathBuf>) -> Result<()> {
+    let config = initial_config(chain_spec.as_deref())?;
     let key_path = config.security.key_path.clone();
     info!(?key_path, "generating agent identity");
     let _identity = Ed25519IdentityManager::generate(key_path)?;
@@ -1820,7 +1859,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Init => handle_init().await?,
+        Commands::Init { chain_spec } => handle_init(chain_spec).await?,
         Commands::Doctor => handle_doctor().await?,
         Commands::Start => handle_start(cli.dev).await?,
         Commands::Join => handle_join(cli.dev).await?,
@@ -1836,6 +1875,53 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    fn write_spec(dir: &std::path::Path) -> PathBuf {
+        let path = dir.join("spec.json");
+        let spec = format!(
+            r#"{{"name":"OpenInfra Local Testnet","id":"openinfra-local","genesis":{{"stateRootHash":"0x{}"}},"bootNodes":[]}}"#,
+            "ab".repeat(32)
+        );
+        std::fs::write(&path, spec).unwrap();
+        path
+    }
+
+    /// ADR-044 Amendment 2 test 1: a named chain spec yields `pull`, and the
+    /// written YAML round-trips to the same mode and an absolute spec path.
+    #[test]
+    fn init_with_a_chain_spec_writes_pull_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = write_spec(dir.path());
+        let config = initial_config(Some(&spec)).unwrap();
+        assert_eq!(config.chain.chain_mode, agent_core::ChainMode::Pull);
+        assert!(config.chain.chain_spec_path.is_absolute());
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        assert!(yaml.contains("chain_mode: pull"));
+        let reloaded: AgentConfig = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(reloaded.chain.chain_mode, agent_core::ChainMode::Pull);
+    }
+
+    /// Without a chain spec `pull` cannot start, so `init` keeps `off` (and
+    /// the suites' `sed s/chain_mode: off/...` helpers keep working).
+    #[test]
+    fn init_without_a_chain_spec_keeps_off_mode() {
+        let config = initial_config(None).unwrap();
+        assert_eq!(config.chain.chain_mode, agent_core::ChainMode::Off);
+        assert!(serde_yaml::to_string(&config)
+            .unwrap()
+            .contains("chain_mode: off"));
+    }
+
+    /// A missing or invalid chain spec fails at init, never at first start,
+    /// and never silently falls back to `off`.
+    #[test]
+    fn init_refuses_a_missing_or_invalid_chain_spec() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(initial_config(Some(&dir.path().join("absent.json"))).is_err());
+        let bad = dir.path().join("bad.json");
+        std::fs::write(&bad, "not json").unwrap();
+        assert!(initial_config(Some(&bad)).is_err());
+    }
 
     /// ADR-050 stage 1: the join challenge is signed under the literal context
     /// the Control Plane verifies (providerjoin.JoinCompositeContext), and the
