@@ -48,6 +48,15 @@ if [[ ! -f "$cert_dir/bridge-key.pem" || ! -f "$cert_dir/bridge-public.hex" ]]; 
   chmod 600 "$cert_dir/bridge-key.pem"
   chmod 644 "$cert_dir/bridge-public.hex"
 fi
+# ADR-050 stage 1: the bridge's event-log signer pairs its Ed25519 key with an
+# ML-DSA seed stored next to it (`<key>.mldsa`: exactly 32 random bytes, mode
+# 0600). The Control Plane mounts this directory read-only, so it cannot create
+# the seed itself and would fall back to Ed25519-only signatures with a
+# warning; generate it here, once, so the dev stack signs composite.
+if [[ ! -f "$cert_dir/bridge-key.pem.mldsa" ]]; then
+  head -c 32 /dev/urandom > "$cert_dir/bridge-key.pem.mldsa"
+  chmod 600 "$cert_dir/bridge-key.pem.mldsa"
+fi
 cp "$cert_dir/bridge-public.hex" "$chain_dir/bridge-public.hex"
 chmod 644 "$chain_dir/bridge-public.hex"
 
