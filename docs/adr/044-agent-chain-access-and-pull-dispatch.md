@@ -24,8 +24,9 @@ The obligations, stated so that implementations don't rediscover them:
 - Modifying smoldot itself, or adding another GPL dependency anywhere, needs a new owner decision.
   This acceptance does not extend to them.
 
-**Amendment 2 (Proposed, 2026-12-19)** sets the rollout end state, `pull` as the default, behind exit criteria
-(see "Amendment 2" below); it needs the owner's acceptance.
+**Amendment 2 (Accepted, 2026-12-19)** sets the rollout end state, `pull` as the default, behind exit criteria
+(see "Amendment 2" below). The repository owner accepted it explicitly, in-session on 2026-12-19: *« Oui »*, to the
+question whether Agents run in `pull` by default.
 
 **Amendment 1 (Accepted, 2026-12-09).** A fresh chain can never activate a provider: ADR-036 §1
 gates `Verified → Active` on a self-service bond, and nothing in the system ever placed one (found
@@ -339,7 +340,7 @@ signed call. The fee float in rule 2 covers it.
 8. E2E: a fresh `make dev-up` stack plus the funding script reaches an `ACTIVE` provider with no manual step.
 
 
-## Amendment 2 — rollout end state: `pull` as the default (Proposed, 2026-12-19)
+## Amendment 2 — rollout end state: `pull` as the default (Accepted, 2026-12-19)
 
 ### The gap
 
