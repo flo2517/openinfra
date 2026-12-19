@@ -63,6 +63,8 @@ The script (1) discovers the chain node's p2p identity from its logs, (2) export
 - **ADR-044 §5 amends ADR-028 §2 for this mode**: the deploy handler's Control Plane disconnect gate is **dropped** in `pull` mode — losing the Control Plane no longer stops a provider from taking work; the chain's readiness gate is what gates new work. `stop` stays exempt, as always. `off`/`verify` keep ADR-028's gate exactly.
 - **Fees (ADR-044 §7)**: the precondition named there is met. ADR-046 (#298) put fees, holds and `MaxPendingPerConsumer` on the Agent's and the tenant's extrinsics, so a pull-mode Agent needs a funded account (`deployments/scripts/fund-dev-providers.sh` on the dev stack). Whether `pull` may be the default on a public network is ADR-044 Amendment 2's exit criteria, not this document's.
 
+`agent-cli init --chain-spec <path>` (ADR-044 Amendment 2) writes `chain_mode: pull` with the spec's absolute path, after loading and validating the spec; without `--chain-spec` it keeps `off` and logs why, since `pull` cannot start without a chain spec. An existing `config.yaml` is never rewritten by a later release.
+
 Rollout: the same opt-in machinery as `verify` (the exported chain spec, the `light_client` source against the chain's peers, the `./local/chain` mount) — flip `chain_mode: pull` in `deployments/local/agent/config.yaml` instead of `verify` and restart the Agent service. The enable script (`enable-agent-chain-verify.sh`) flips `verify`; for `pull`, edit that one line by hand (or re-run the script and change `verify` → `pull`). Rollback: `chain_mode: off` + restart.
 
 ### Spec delivery — the tenant-signed path (ADR-045 §3-§4, issue #229 slice 2)
