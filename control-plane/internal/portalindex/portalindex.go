@@ -59,19 +59,19 @@ var (
 // Field semantics mirror the Control Plane's workload projection
 // (internal/workloadapi.Workload), restricted to what the event log records.
 type View struct {
-	WorkloadID  string
-	State       string
-	ProviderID  string
-	LeaseID     uint64 // 0 before a lease exists
-	ContainerID string
-	ErrorCode   string
+	WorkloadID  string `json:"workload_id"`
+	State       string `json:"state"`
+	ProviderID  string `json:"provider_id,omitempty"`
+	LeaseID     uint64 `json:"lease_id,omitempty"` // 0 before a lease exists
+	ContainerID string `json:"container_id,omitempty"`
+	ErrorCode   string `json:"error_code,omitempty"`
 	// RetryCode is the most recent RETRY:<code> marker. Retries do not
 	// change State, so this is informational only.
-	RetryCode string
+	RetryCode string `json:"retry_code,omitempty"`
 	// LastSequence and LastEventID identify the exact log position the view
 	// reflects, so two observers can confirm they agree on the same prefix.
-	LastSequence uint64
-	LastEventID  [32]byte
+	LastSequence uint64   `json:"last_sequence"`
+	LastEventID  [32]byte `json:"last_event_id"`
 }
 
 // Project verifies the log and folds it into a View. trustedSigners is the
