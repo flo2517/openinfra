@@ -41,6 +41,7 @@ pub mod codec;
 pub mod delivery;
 pub mod encryption;
 pub mod hybridkem;
+pub mod offer;
 pub mod pull;
 pub mod source_light;
 pub mod source_operator;

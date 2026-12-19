@@ -513,7 +513,7 @@ fn map_prefix_names_match_the_runtime_declarations() {
             "pub type Offers<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, ResourceOffer<T>, OptionQuery>;",
             "pallet-resource-market's Offers map name, hasher, key type, and value type -- \
               the map the offer.bin fixture encodes and the Go bridge reads back after \
-              announce_offer_for (#318's confirmation read)",
+              announce_offer (#318's confirmation read)",
         ),
     ] {
         assert!(

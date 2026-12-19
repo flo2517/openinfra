@@ -7,10 +7,7 @@ use frame_support::weights::Weight;
 pub trait WeightInfo {
     fn announce_offer() -> Weight;
     fn remove_offer() -> Weight;
-    fn announce_offer_for() -> Weight;
-    fn remove_offer_for() -> Weight;
     fn declare_offer_attributes() -> Weight;
-    fn declare_offer_attributes_for() -> Weight;
 }
 
 impl WeightInfo for () {
@@ -18,12 +15,6 @@ impl WeightInfo for () {
         Weight::from_parts(10_000, 0)
     }
     fn remove_offer() -> Weight {
-        Weight::from_parts(10_000, 0)
-    }
-    fn announce_offer_for() -> Weight {
-        Weight::from_parts(10_000, 0)
-    }
-    fn remove_offer_for() -> Weight {
         Weight::from_parts(10_000, 0)
     }
     // Flat stubs, matching this pallet's pre-existing WeightInfo-for-()
@@ -34,18 +25,12 @@ impl WeightInfo for () {
     fn declare_offer_attributes() -> Weight {
         Weight::from_parts(10_000, 0)
     }
-    fn declare_offer_attributes_for() -> Weight {
-        Weight::from_parts(10_000, 0)
-    }
 }
 
 #[frame_support::pallet]
 pub mod pallet {
     use super::WeightInfo;
-    use frame_support::{
-        pallet_prelude::*,
-        traits::{EnsureOrigin, StorageVersion},
-    };
+    use frame_support::{pallet_prelude::*, traits::StorageVersion};
     use frame_system::pallet_prelude::*;
     use pallet_provider_registry::ProviderInspector;
     use pallet_scheduling::SchedulableMirror;
@@ -53,14 +38,6 @@ pub mod pallet {
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
         type ProviderRegistry: ProviderInspector<Self::AccountId>;
-        /// Origin for announce_offer_for/remove_offer_for: the Control
-        /// Plane bridge publishing on a provider's behalf, since the
-        /// Provider Agent never talks to the chain directly (AGENTS.md).
-        /// Same delegation shape as pallet-provider-registry's
-        /// RegistrationOrigin/register_provider_for (ADR-009) -- self-
-        /// service announce_offer/remove_offer stay available for a
-        /// future provider that does hold its own chain key.
-        type AnnounceOrigin: EnsureOrigin<Self::RuntimeOrigin>;
         /// ADR-038 §3's mirror-maintenance seam: every announce/remove
         /// notifies pallet-scheduling to recompute the provider's
         /// membership in its bounded SchedulableProviders set. The `()`
@@ -222,6 +199,12 @@ pub mod pallet {
             Self::do_announce(provider, cpu, ram, storage, capabilities)
         }
 
+        // call_index 2, 3 and 5 are RETIRED (ADR-049 §2, issue #337):
+        // `announce_offer_for`, `remove_offer_for` and
+        // `declare_offer_attributes_for` were the Control Plane's root-gated
+        // delegations (AnnounceOrigin). A provider publishes its own offer;
+        // the indices stay unused so no later call can be decoded as a
+        // removed one.
         #[pallet::call_index(1)]
         #[pallet::weight(T::WeightInfo::remove_offer())]
         pub fn remove_offer(origin: OriginFor<T>) -> DispatchResult {
@@ -229,42 +212,11 @@ pub mod pallet {
             Self::do_remove(provider)
         }
 
-        /// Publish or replace `provider`'s offer on its behalf. See
-        /// Config::AnnounceOrigin's doc comment for why this exists
-        /// alongside the self-service call above.
-        #[pallet::call_index(2)]
-        #[pallet::weight(T::WeightInfo::announce_offer_for())]
-        #[allow(clippy::too_many_arguments)]
-        pub fn announce_offer_for(
-            origin: OriginFor<T>,
-            provider: T::AccountId,
-            cpu: u32,
-            ram: u64,
-            storage: u64,
-            capabilities: BoundedVec<u8, T::MaxCapabilitiesLen>,
-        ) -> DispatchResult {
-            T::AnnounceOrigin::ensure_origin(origin)?;
-            Self::do_announce(provider, cpu, ram, storage, capabilities)
-        }
-
-        /// Withdraw `provider`'s offer on its behalf (e.g. the provider
-        /// went stale/inactive or deregistered).
-        #[pallet::call_index(3)]
-        #[pallet::weight(T::WeightInfo::remove_offer_for())]
-        pub fn remove_offer_for(origin: OriginFor<T>, provider: T::AccountId) -> DispatchResult {
-            T::AnnounceOrigin::ensure_origin(origin)?;
-            Self::do_remove(provider)
-        }
-
         /// Declare this offer's availability zone (ADR-026) and VM
         /// capability (ADR-033 §7) on-chain, per ADR-038 §4: both facts
         /// must be finalized-state-readable for on-chain scheduling to be
         /// reproducible by any observer, so they move from
-        /// heartbeat-only to here. Self-service variant for a provider
-        /// that holds its own chain key; the Control Plane bridge uses
-        /// declare_offer_attributes_for (same delegation shape as
-        /// announce_offer/announce_offer_for, since the Provider Agent
-        /// never talks to the chain directly -- AGENTS.md).
+        /// heartbeat-only to here. Signed by the provider itself.
         ///
         /// Requires an existing offer: these attributes decorate an
         /// offer, they do not create one. An offer with no declared zone
@@ -278,21 +230,6 @@ pub mod pallet {
             virtualization_capable: bool,
         ) -> DispatchResult {
             let provider = ensure_signed(origin)?;
-            Self::do_declare_attributes(provider, zone, virtualization_capable)
-        }
-
-        /// Publish `provider`'s offer attributes on its behalf. See
-        /// Config::AnnounceOrigin's doc comment for why this exists
-        /// alongside the self-service call above.
-        #[pallet::call_index(5)]
-        #[pallet::weight(T::WeightInfo::declare_offer_attributes_for())]
-        pub fn declare_offer_attributes_for(
-            origin: OriginFor<T>,
-            provider: T::AccountId,
-            zone: BoundedVec<u8, T::MaxZoneLen>,
-            virtualization_capable: bool,
-        ) -> DispatchResult {
-            T::AnnounceOrigin::ensure_origin(origin)?;
             Self::do_declare_attributes(provider, zone, virtualization_capable)
         }
     }
@@ -315,7 +252,7 @@ pub mod pallet {
             );
             // Replacing an offer PRESERVES its declared attributes
             // (zone, VM capability): those are declared via
-            // declare_offer_attributes[_for], not re-sent on every
+            // declare_offer_attributes, not re-sent on every
             // capacity update. Wiping them here would force the bridge to
             // re-declare attributes on every heartbeat sync and would open
             // a race where an attribute silently clears between two

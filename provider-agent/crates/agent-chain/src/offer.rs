@@ -1,0 +1,638 @@
+//! ADR-049 §2 (issue #337) -- the Agent publishes its own offer.
+//!
+//! `pallet-resource-market`'s `announce_offer_for`, `remove_offer_for` and
+//! `declare_offer_attributes_for` (call_index 2, 3, 5) were the Control Plane's
+//! root-gated delegations (`AnnounceOrigin`) and are retired. The provider
+//! signs its own `announce_offer` (call_index 0) and `declare_offer_attributes`
+//! (call_index 4) with the same key and submitter as its bond, activation and
+//! confirmations. Withdrawing an offer (`remove_offer`, call_index 1) stays an
+//! operator decision, like releasing a bond: it is not in the Agent's write set.
+//!
+//! **Decision as a pure function.** [`decide_offer`] compares the finalized
+//! `Offers[self]` with what this Agent would publish (its total CPU, RAM and
+//! storage, its zone and VM capability) and yields at most ONE step per tick:
+//! announce when the offer is absent or its capacity differs, then declare the
+//! attributes when the zone or VM capability differ. The pallet requires an
+//! Active provider (`ProviderNotActive`), so nothing is submitted before that.
+//!
+//! [`offer_once`] submits one step and waits (bounded, [`SubmitTiming`]) for the
+//! finalized offer to move off that step; [`spawn_offer_loop`] repeats on a
+//! bounded cadence for the life of the daemon, keeping the offer in sync with
+//! the Agent's inventory (the Control Plane's old reconciler did this for it).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_core::identity::IdentityManager;
+use tracing::{info, warn};
+
+use crate::activate::{decode_provider_status, ProviderStatus};
+use crate::bond::providers_storage_key;
+use crate::codec::{self, CodecError};
+use crate::submit::{sign_and_submit, SubmitTiming};
+use crate::verifier::{ChainError, ChainVerifier};
+
+/// `pallet-resource-market`'s index in `construct_runtime`.
+pub const RESOURCE_MARKET_PALLET_INDEX: u8 = 11;
+/// The pallet's name in storage keys.
+pub const RESOURCE_MARKET_PALLET_NAME: &str = "ResourceMarket";
+/// `announce_offer`'s `call_index`.
+pub const ANNOUNCE_OFFER_CALL_INDEX: u8 = 0;
+/// `declare_offer_attributes`' `call_index`.
+pub const DECLARE_OFFER_ATTRIBUTES_CALL_INDEX: u8 = 4;
+/// Bound on the declared zone name: the runtime's `MaxZoneLen`.
+pub const MAX_ZONE_LEN: usize = 64;
+
+/// What this Agent publishes, from its own inventory and config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesiredOffer {
+    /// Millicores (1000 = one core), the unit the Control Plane's scheduler
+    /// and the on-chain scheduling use.
+    pub cpu_millicores: u32,
+    pub ram_mb: u64,
+    pub storage_gb: u64,
+    pub zone: String,
+    pub virtualization_capable: bool,
+}
+
+impl DesiredOffer {
+    /// From the inventory's float core count and signed totals, clamping like
+    /// the Control Plane did (a negative total is zero, an overflow saturates).
+    pub fn from_inventory(
+        cpu_cores: f32,
+        ram_mb: i64,
+        storage_gb: i64,
+        zone: &str,
+        virtualization_capable: bool,
+    ) -> Self {
+        let millicores = (f64::from(cpu_cores) * 1000.0).round();
+        Self {
+            cpu_millicores: millicores.clamp(0.0, f64::from(u32::MAX)) as u32,
+            ram_mb: ram_mb.max(0) as u64,
+            storage_gb: storage_gb.max(0) as u64,
+            zone: zone.to_string(),
+            virtualization_capable,
+        }
+    }
+}
+
+/// `announce_offer(cpu, ram, storage, capabilities)`: the three fixed-width
+/// little-endian numbers, then a compact-length-prefixed capabilities blob
+/// (empty: this Agent sets no capability tags, as the Control Plane did not).
+pub fn announce_offer_call(offer: &DesiredOffer) -> Vec<u8> {
+    let mut call = vec![RESOURCE_MARKET_PALLET_INDEX, ANNOUNCE_OFFER_CALL_INDEX];
+    call.extend_from_slice(&offer.cpu_millicores.to_le_bytes());
+    call.extend_from_slice(&offer.ram_mb.to_le_bytes());
+    call.extend_from_slice(&offer.storage_gb.to_le_bytes());
+    call.extend_from_slice(&codec::compact_encode(0));
+    call
+}
+
+/// `declare_offer_attributes(zone, virtualization_capable)`: a compact-length
+/// prefixed zone, then the bool as one byte.
+pub fn declare_offer_attributes_call(offer: &DesiredOffer) -> Result<Vec<u8>, OfferError> {
+    let zone = offer.zone.as_bytes();
+    if zone.len() > MAX_ZONE_LEN {
+        return Err(OfferError::ZoneTooLong { len: zone.len() });
+    }
+    let mut call = vec![
+        RESOURCE_MARKET_PALLET_INDEX,
+        DECLARE_OFFER_ATTRIBUTES_CALL_INDEX,
+    ];
+    call.extend_from_slice(&codec::compact_encode(zone.len() as u64));
+    call.extend_from_slice(zone);
+    call.push(u8::from(offer.virtualization_capable));
+    Ok(call)
+}
+
+/// `Offers[account]`'s storage key.
+pub fn offers_storage_key(account: &[u8; 32]) -> Vec<u8> {
+    codec::map_storage_key(RESOURCE_MARKET_PALLET_NAME, "Offers", account)
+}
+
+/// The finalized offer's facts the decision compares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalizedOffer {
+    pub cpu_millicores: u32,
+    pub ram_mb: u64,
+    pub storage_gb: u64,
+    pub zone: Vec<u8>,
+    pub virtualization_capable: bool,
+}
+
+/// Decodes `ResourceOffer { cpu u32, ram u64, storage u64, capabilities
+/// BoundedVec<u8>, zone BoundedVec<u8>, virtualization_capable bool }`.
+/// Fail-closed: truncation, trailing bytes or a non-0/1 bool are errors.
+pub fn decode_offer(bytes: &[u8]) -> Result<FinalizedOffer, CodecError> {
+    const FIXED: usize = 4 + 8 + 8;
+    if bytes.len() < FIXED {
+        return Err(CodecError::Truncated(format!(
+            "Offers value is {} bytes, shorter than its {FIXED} fixed bytes",
+            bytes.len()
+        )));
+    }
+    let cpu = u32::from_le_bytes(bytes[0..4].try_into().expect("4 bytes"));
+    let ram = u64::from_le_bytes(bytes[4..12].try_into().expect("8 bytes"));
+    let storage = u64::from_le_bytes(bytes[12..20].try_into().expect("8 bytes"));
+    let mut offset = FIXED;
+    let mut take_blob = |what: &str| -> Result<Vec<u8>, CodecError> {
+        let (len, used) = codec::compact_decode(&bytes[offset..])?;
+        let start = offset + used;
+        let end = start
+            .checked_add(len as usize)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| CodecError::Truncated(format!("Offers {what} runs past the value")))?;
+        offset = end;
+        Ok(bytes[start..end].to_vec())
+    };
+    let _capabilities = take_blob("capabilities")?;
+    let zone = take_blob("zone")?;
+    match &bytes[offset..] {
+        [flag @ (0 | 1)] => Ok(FinalizedOffer {
+            cpu_millicores: cpu,
+            ram_mb: ram,
+            storage_gb: storage,
+            zone,
+            virtualization_capable: *flag == 1,
+        }),
+        rest => Err(CodecError::InvalidFormat(format!(
+            "Offers value must end with exactly one bool byte (0 or 1), found {} byte(s): {rest:?}",
+            rest.len()
+        ))),
+    }
+}
+
+/// What [`decide_offer`] concluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfferPlan {
+    /// Not Active (or not registered): the pallet would refuse
+    /// `ProviderNotActive`; nothing to do yet.
+    NotActive,
+    /// Submit `announce_offer`: absent, or capacity differs.
+    Announce,
+    /// Submit `declare_offer_attributes`: zone or VM capability differ.
+    DeclareAttributes,
+    /// The finalized offer already matches.
+    InSync,
+}
+
+/// The decision as a pure function over finalized facts.
+pub fn decide_offer(
+    status: Option<ProviderStatus>,
+    current: Option<&FinalizedOffer>,
+    desired: &DesiredOffer,
+) -> OfferPlan {
+    if status != Some(ProviderStatus::Active) {
+        return OfferPlan::NotActive;
+    }
+    let Some(current) = current else {
+        return OfferPlan::Announce;
+    };
+    if current.cpu_millicores != desired.cpu_millicores
+        || current.ram_mb != desired.ram_mb
+        || current.storage_gb != desired.storage_gb
+    {
+        return OfferPlan::Announce;
+    }
+    if current.zone != desired.zone.as_bytes()
+        || current.virtualization_capable != desired.virtualization_capable
+    {
+        return OfferPlan::DeclareAttributes;
+    }
+    OfferPlan::InSync
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OfferError {
+    #[error("the configured zone is {len} bytes; the runtime bounds it at {MAX_ZONE_LEN}")]
+    ZoneTooLong { len: usize },
+    #[error("announce_offer needs cpu, ram and storage all above zero (the pallet's InvalidResources guard); the inventory reports cpu={cpu_millicores}m ram={ram_mb}MB storage={storage_gb}GB")]
+    EmptyInventory {
+        cpu_millicores: u32,
+        ram_mb: u64,
+        storage_gb: u64,
+    },
+    #[error(transparent)]
+    Codec(#[from] CodecError),
+    #[error(transparent)]
+    Chain(#[from] ChainError),
+}
+
+/// What [`offer_once`] achieved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfferOutcome {
+    NotActive,
+    InSync,
+    /// One step was submitted and the finalized offer moved off it.
+    Published(OfferPlan),
+}
+
+async fn read_plan(
+    verifier: &dyn ChainVerifier,
+    account: &[u8; 32],
+    desired: &DesiredOffer,
+) -> Result<OfferPlan, OfferError> {
+    let status = verifier
+        .read_storage_finalized(&providers_storage_key(account))
+        .await?
+        .map(|bytes| decode_provider_status(&bytes))
+        .transpose()?;
+    let current = verifier
+        .read_storage_finalized(&offers_storage_key(account))
+        .await?
+        .map(|bytes| decode_offer(&bytes))
+        .transpose()?;
+    Ok(decide_offer(status, current.as_ref(), desired))
+}
+
+/// One tick: decide from finalized state and submit at most one step, then
+/// wait (bounded) for the finalized offer to move off it. A timeout is an
+/// error and the step may still land; the next tick re-reads first.
+pub async fn offer_once(
+    verifier: &dyn ChainVerifier,
+    identity: &dyn IdentityManager,
+    account: &[u8; 32],
+    desired: &DesiredOffer,
+    timing: &SubmitTiming,
+) -> Result<OfferOutcome, OfferError> {
+    let plan = read_plan(verifier, account, desired).await?;
+    let call = match plan {
+        OfferPlan::NotActive => return Ok(OfferOutcome::NotActive),
+        OfferPlan::InSync => return Ok(OfferOutcome::InSync),
+        OfferPlan::Announce => {
+            if desired.cpu_millicores == 0 || desired.ram_mb == 0 || desired.storage_gb == 0 {
+                return Err(OfferError::EmptyInventory {
+                    cpu_millicores: desired.cpu_millicores,
+                    ram_mb: desired.ram_mb,
+                    storage_gb: desired.storage_gb,
+                });
+            }
+            announce_offer_call(desired)
+        }
+        OfferPlan::DeclareAttributes => declare_offer_attributes_call(desired)?,
+    };
+    sign_and_submit(verifier, identity, account, &call).await?;
+    info!(
+        ?plan,
+        "offer step submitted (provider-signed, ADR-049 §2); waiting for the finalized offer"
+    );
+    let deadline = tokio::time::Instant::now() + timing.finality_wait;
+    loop {
+        match read_plan(verifier, account, desired).await {
+            Ok(next) if next != plan => return Ok(OfferOutcome::Published(plan)),
+            Ok(_) => {}
+            Err(error) => {
+                warn!(%error, "offer finality wait: the finalized read failed; polling on")
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(OfferError::Chain(ChainError::Timeout));
+        }
+        tokio::time::sleep(timing.poll_interval).await;
+    }
+}
+
+/// The loop's cadence: 60 s. The offer tracks the inventory, which changes
+/// rarely; a slow bounded cadence costs one finalized read pair per tick.
+pub const OFFER_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The daemon's offer loop (`verify` and `pull` modes): runs for the life of
+/// the process. Waiting and in-sync states log on transition only; failures log
+/// every tick. Must be constructed from within a Tokio runtime context.
+pub fn spawn_offer_loop(
+    verifier: Arc<dyn ChainVerifier>,
+    identity: Arc<dyn IdentityManager>,
+    account: [u8; 32],
+    desired: DesiredOffer,
+) {
+    tokio::spawn(async move {
+        let timing = SubmitTiming::default();
+        let mut last_quiet: Option<&'static str> = None;
+        loop {
+            match offer_once(&*verifier, &*identity, &account, &desired, &timing).await {
+                Ok(OfferOutcome::NotActive) => {
+                    if last_quiet != Some("not_active") {
+                        info!("the provider is not Active yet; the offer is published once it is");
+                        last_quiet = Some("not_active");
+                    }
+                }
+                Ok(OfferOutcome::InSync) => {
+                    if last_quiet != Some("in_sync") {
+                        info!("the finalized offer matches this Agent's inventory");
+                        last_quiet = Some("in_sync");
+                    }
+                }
+                Ok(OfferOutcome::Published(step)) => {
+                    info!(?step, "offer step landed in verified finalized state");
+                    last_quiet = None;
+                }
+                Err(error) => {
+                    warn!(%error, "offer publication failed; retrying on the bounded cadence");
+                    last_quiet = None;
+                }
+            }
+            tokio::time::sleep(OFFER_CHECK_INTERVAL).await;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TestChain;
+    use agent_core::identity::Ed25519IdentityManager;
+
+    fn desired() -> DesiredOffer {
+        DesiredOffer {
+            cpu_millicores: 2000,
+            ram_mb: 4096,
+            storage_gb: 100,
+            zone: "eu".to_string(),
+            virtualization_capable: true,
+        }
+    }
+
+    fn offer_bytes(offer: &DesiredOffer, zone: &str, vm: bool) -> Vec<u8> {
+        let mut value = Vec::new();
+        value.extend_from_slice(&offer.cpu_millicores.to_le_bytes());
+        value.extend_from_slice(&offer.ram_mb.to_le_bytes());
+        value.extend_from_slice(&offer.storage_gb.to_le_bytes());
+        value.extend_from_slice(&codec::compact_encode(0));
+        value.extend_from_slice(&codec::compact_encode(zone.len() as u64));
+        value.extend_from_slice(zone.as_bytes());
+        value.push(u8::from(vm));
+        value
+    }
+
+    fn test_identity() -> (Arc<dyn IdentityManager>, [u8; 32], tempfile::TempDir) {
+        let seed = [0x44u8; 32];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("identity.key");
+        std::fs::write(&key_path, seed).expect("write seed key");
+        let identity = Ed25519IdentityManager::new(key_path).expect("identity");
+        let account = ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes();
+        (Arc::new(identity), account, dir)
+    }
+
+    fn set_status(chain: &TestChain, account: &[u8; 32], status: u8) {
+        let mut record = Vec::new();
+        record.extend_from_slice(account);
+        record.extend_from_slice(account);
+        record.push(status);
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(providers_storage_key(account), record);
+    }
+
+    fn fast_timing() -> SubmitTiming {
+        SubmitTiming {
+            finality_wait: Duration::from_millis(300),
+            poll_interval: Duration::from_millis(10),
+            max_attempts: 1,
+            retry_backoff: Duration::from_millis(1),
+        }
+    }
+
+    #[test]
+    fn the_calls_encode_to_golden_bytes() {
+        // announce_offer(cpu=2000, ram=4096, storage=100, capabilities=[]).
+        let mut expected = vec![0x0b, 0x00];
+        expected.extend_from_slice(&[0xd0, 0x07, 0x00, 0x00]);
+        expected.extend_from_slice(&[0x00, 0x10, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[0x64, 0, 0, 0, 0, 0, 0, 0]);
+        expected.push(0x00);
+        assert_eq!(announce_offer_call(&desired()), expected);
+        // declare_offer_attributes(zone="eu", virtualization_capable=true).
+        assert_eq!(
+            declare_offer_attributes_call(&desired()).unwrap(),
+            vec![0x0b, 0x04, 0x08, b'e', b'u', 0x01]
+        );
+        let long = DesiredOffer {
+            zone: "z".repeat(MAX_ZONE_LEN + 1),
+            ..desired()
+        };
+        assert!(matches!(
+            declare_offer_attributes_call(&long),
+            Err(OfferError::ZoneTooLong { .. })
+        ));
+    }
+
+    #[test]
+    fn the_inventory_maps_like_the_control_plane_did() {
+        let offer = DesiredOffer::from_inventory(2.0, 4096, 100, "eu", false);
+        assert_eq!(offer.cpu_millicores, 2000);
+        assert_eq!((offer.ram_mb, offer.storage_gb), (4096, 100));
+        let clamped = DesiredOffer::from_inventory(1e12, -5, -5, "", false);
+        assert_eq!(clamped.cpu_millicores, u32::MAX);
+        assert_eq!((clamped.ram_mb, clamped.storage_gb), (0, 0));
+    }
+
+    #[test]
+    fn decode_offer_round_trips_and_is_fail_closed() {
+        let offer = desired();
+        let decoded = decode_offer(&offer_bytes(&offer, "eu", true)).unwrap();
+        assert_eq!(decoded.cpu_millicores, 2000);
+        assert_eq!(decoded.zone, b"eu");
+        assert!(decoded.virtualization_capable);
+        let mut bad_bool = offer_bytes(&offer, "eu", true);
+        *bad_bool.last_mut().unwrap() = 2;
+        assert!(decode_offer(&bad_bool).is_err());
+        let mut trailing = offer_bytes(&offer, "eu", true);
+        trailing.push(0);
+        assert!(decode_offer(&trailing).is_err());
+        assert!(decode_offer(&offer_bytes(&offer, "eu", true)[..10]).is_err());
+        // A 64-byte zone uses the two-byte compact mode and still decodes.
+        let long_zone = "z".repeat(MAX_ZONE_LEN);
+        assert_eq!(
+            decode_offer(&offer_bytes(&offer, &long_zone, false))
+                .unwrap()
+                .zone
+                .len(),
+            MAX_ZONE_LEN
+        );
+    }
+
+    #[test]
+    fn decide_offer_takes_one_step_at_a_time() {
+        let want = desired();
+        let fin = |cpu: u32, zone: &str, vm: bool| FinalizedOffer {
+            cpu_millicores: cpu,
+            ram_mb: want.ram_mb,
+            storage_gb: want.storage_gb,
+            zone: zone.as_bytes().to_vec(),
+            virtualization_capable: vm,
+        };
+        let active = Some(ProviderStatus::Active);
+        assert_eq!(decide_offer(None, None, &want), OfferPlan::NotActive);
+        assert_eq!(
+            decide_offer(Some(ProviderStatus::Verified), None, &want),
+            OfferPlan::NotActive
+        );
+        assert_eq!(decide_offer(active, None, &want), OfferPlan::Announce);
+        assert_eq!(
+            decide_offer(active, Some(&fin(1000, "eu", true)), &want),
+            OfferPlan::Announce
+        );
+        assert_eq!(
+            decide_offer(active, Some(&fin(2000, "", false)), &want),
+            OfferPlan::DeclareAttributes
+        );
+        assert_eq!(
+            decide_offer(active, Some(&fin(2000, "eu", true)), &want),
+            OfferPlan::InSync
+        );
+    }
+
+    #[tokio::test]
+    async fn an_active_provider_announces_then_declares_then_is_in_sync() {
+        let (identity, account, _dir) = test_identity();
+        let chain = Arc::new(TestChain::new());
+        let want = desired();
+
+        // Not Active: nothing is submitted.
+        set_status(&chain, &account, 1);
+        let outcome = offer_once(&*chain, &*identity, &account, &want, &fast_timing())
+            .await
+            .unwrap();
+        assert_eq!(outcome, OfferOutcome::NotActive);
+        assert_eq!(chain.submission_count(), 0);
+
+        // Active, no offer: announce. The mock lands it with default attributes.
+        set_status(&chain, &account, 2);
+        let landing = Arc::clone(&chain);
+        let announce_want = want.clone();
+        tokio::spawn(async move {
+            while landing.submission_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            landing.storage.lock().unwrap().insert(
+                offers_storage_key(&account),
+                offer_bytes(&announce_want, "", false),
+            );
+        });
+        let outcome = offer_once(&*chain, &*identity, &account, &want, &fast_timing())
+            .await
+            .unwrap();
+        assert_eq!(outcome, OfferOutcome::Published(OfferPlan::Announce));
+        let first = chain.submitted_extrinsics();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].ends_with(&announce_offer_call(&want)));
+
+        // Offer present, attributes differ: declare.
+        let landing = Arc::clone(&chain);
+        let declare_want = want.clone();
+        tokio::spawn(async move {
+            while landing.submission_count() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            landing.storage.lock().unwrap().insert(
+                offers_storage_key(&account),
+                offer_bytes(&declare_want, "eu", true),
+            );
+        });
+        let outcome = offer_once(&*chain, &*identity, &account, &want, &fast_timing())
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            OfferOutcome::Published(OfferPlan::DeclareAttributes)
+        );
+        assert!(chain.submitted_extrinsics()[1]
+            .ends_with(&declare_offer_attributes_call(&want).unwrap()));
+
+        // In sync: nothing more is submitted.
+        let outcome = offer_once(&*chain, &*identity, &account, &want, &fast_timing())
+            .await
+            .unwrap();
+        assert_eq!(outcome, OfferOutcome::InSync);
+        assert_eq!(chain.submission_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_empty_inventory_is_refused_before_any_submission() {
+        let (identity, account, _dir) = test_identity();
+        let chain = TestChain::new();
+        set_status(&chain, &account, 2);
+        let empty = DesiredOffer {
+            storage_gb: 0,
+            ..desired()
+        };
+        let error = offer_once(&chain, &*identity, &account, &empty, &fast_timing())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, OfferError::EmptyInventory { .. }));
+        assert_eq!(chain.submission_count(), 0);
+    }
+
+    fn pallet_source() -> String {
+        std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../blockchain/pallets/resource-market/src/lib.rs"),
+        )
+        .expect("read the pallet source")
+    }
+
+    fn declared_index(source: &str, function: &str) -> Option<u8> {
+        let mut last = None;
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if let Some(value) = trimmed.strip_prefix("#[pallet::call_index(") {
+                last = value.trim_end_matches(")]").trim().parse().ok();
+            }
+            if trimmed.starts_with(&format!("pub fn {function}(")) {
+                return last;
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn the_call_indices_match_the_pallet_source() {
+        let source = pallet_source();
+        assert_eq!(
+            declared_index(&source, "announce_offer"),
+            Some(ANNOUNCE_OFFER_CALL_INDEX)
+        );
+        assert_eq!(
+            declared_index(&source, "declare_offer_attributes"),
+            Some(DECLARE_OFFER_ATTRIBUTES_CALL_INDEX)
+        );
+        // The root-gated delegations stay gone (ADR-049 §2, issue #337).
+        for retired in [
+            "announce_offer_for",
+            "remove_offer_for",
+            "declare_offer_attributes_for",
+        ] {
+            assert_eq!(declared_index(&source, retired), None, "{retired} is back");
+        }
+    }
+
+    #[test]
+    fn the_pallet_index_and_zone_bound_match_the_runtime_source() {
+        let runtime = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../blockchain/runtime/src/lib.rs"),
+        )
+        .expect("read the runtime source");
+        assert!(
+            runtime.contains(&format!("pub const MaxZoneLen: u32 = {MAX_ZONE_LEN};")),
+            "the runtime's MaxZoneLen moved; update MAX_ZONE_LEN"
+        );
+        let mut last = None;
+        let mut found = None;
+        for line in runtime.lines() {
+            let trimmed = line.trim();
+            if let Some(value) = trimmed.strip_prefix("#[runtime::pallet_index(") {
+                last = value.trim_end_matches(")]").trim().parse::<u8>().ok();
+            }
+            if trimmed.starts_with("pub type ResourceMarket =") {
+                found = last;
+            }
+        }
+        assert_eq!(found, Some(RESOURCE_MARKET_PALLET_INDEX));
+    }
+}

@@ -385,7 +385,13 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // named calls a proposal runs as Root). No call is added, removed or
     // re-encoded (SudoCall's bytes equal RuntimeCall's, asserted by a test),
     // so transaction_version stays 13.
-    spec_version: 23,
+    // Issue #337 (ADR-049 §2, slice 1): bumped 23 -> 24; transaction_version
+    // 13 -> 14. pallet-resource-market loses `announce_offer_for`,
+    // `remove_offer_for` and `declare_offer_attributes_for` (call_index 2, 3
+    // and 5, retired) with their root-gated AnnounceOrigin: a call was
+    // REMOVED, so the transaction encoding changes. The five aligned version
+    // locations move in lockstep.
+    spec_version: 24,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -547,7 +553,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // vocabulary the bridge does not speak. No EXISTING call is
     // re-encoded. The agent-chain build constants are synced to 20/12 in
     // this same PR.
-    transaction_version: 13,
+    transaction_version: 14,
     system_version: 1,
 };
 
@@ -1394,9 +1400,8 @@ impl pallet_provider_registry::Config for Runtime {
 
 impl pallet_resource_market::Config for Runtime {
     type ProviderRegistry = ProviderRegistry;
-    // Same delegation as pallet_provider_registry::RegistrationOrigin
-    // above: the Control Plane bridge publishes on a provider's behalf.
-    type AnnounceOrigin = frame_system::EnsureRoot<Self::AccountId>;
+    // ADR-049 §2 (issue #337): AnnounceOrigin and the three `_for` calls it
+    // gated are gone; a provider publishes its own offer.
     type MaxCapabilitiesLen = MaxCapabilitiesLen;
     type MaxZoneLen = MaxZoneLen;
     // ADR-038 §3: every announce/remove notifies the scheduling mirror.
