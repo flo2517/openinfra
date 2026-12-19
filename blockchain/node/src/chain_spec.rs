@@ -243,7 +243,6 @@ mod tests {
         account_from_public_key_file, parse_public_testnet_authorities,
         public_testnet_chain_spec_from, AccountId,
     };
-    use polkadot_sdk::sc_service::ChainSpec as _;
 
     // write_key_file stages a public-key file under the system temp dir,
     // named per test case plus this process's id so parallel test threads
