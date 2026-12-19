@@ -25,6 +25,9 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 const JOIN_DOMAIN: &[u8] = b"openinfra-join-v1\0";
+/// ADR-050 stage 1: composite signature context of the CompleteJoin
+/// challenge; must equal providerjoin.JoinCompositeContext on the Control Plane.
+const JOIN_COMPOSITE_CONTEXT: &str = "openinfra/join/v1";
 const HEARTBEAT_DOMAIN: &[u8] = b"openinfra-heartbeat-v1\0";
 
 #[derive(Parser)]
@@ -775,6 +778,10 @@ async fn handle_join(dev: bool) -> Result<()> {
     let mut config = load_config()?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let public_key = hex::decode(identity.get_public_key().await?)?;
+    // ADR-050 stage 1: the composite Ed25519 + ML-DSA-65 identity built on
+    // the same Ed25519 key (provider id unchanged). A Control Plane that
+    // predates ADR-050 ignores the two extra fields (dual-accept).
+    let composite_identity = identity.composite_identity()?;
     let inventory = InventoryManager::new().get_inventory(&config.executor.state_path)?;
 
     // ADR-027 §2/§6 migration: TLS_CERT_FILE configured means this Agent
@@ -865,6 +872,7 @@ async fn handle_join(dev: bool) -> Result<()> {
             protocol_version: config.agent.protocol_version.clone(),
             agent_version: config.agent.agent_version.clone(),
             agent_endpoint: config.agent.advertised_endpoint.clone(),
+            composite_public_key: composite_identity.public_key(),
         });
         begin_request.set_timeout(Duration::from_secs(10));
         let challenge = match client.begin_join(begin_request).await {
@@ -876,11 +884,13 @@ async fn handle_join(dev: bool) -> Result<()> {
         signed.extend_from_slice(JOIN_DOMAIN);
         signed.extend_from_slice(&challenge.challenge_nonce);
         let signature = identity.sign(&signed).await?;
+        let composite_signature = composite_identity.sign(JOIN_COMPOSITE_CONTEXT, &signed)?;
 
         let mut complete_request = tonic::Request::new(controlplanev1::CompleteJoinRequest {
             request_id: Uuid::new_v4().to_string(),
             challenge_id: challenge.challenge_id,
             challenge_signature: signature,
+            composite_signature,
             capabilities: Some(resource_capability(&config, &inventory)),
             tls_public_key: bootstrap
                 .as_ref()
@@ -1666,6 +1676,29 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// ADR-050 stage 1: the join challenge is signed under the literal context
+    /// the Control Plane verifies (providerjoin.JoinCompositeContext), and the
+    /// composite identity verifies it with the library the Control Plane's
+    /// vectors are pinned to.
+    #[test]
+    fn join_challenge_composite_signature_uses_the_shared_context() {
+        assert_eq!(JOIN_COMPOSITE_CONTEXT, "openinfra/join/v1");
+        let directory = tempfile::tempdir().unwrap();
+        let identity =
+            Ed25519IdentityManager::generate(directory.path().join("identity.key")).unwrap();
+        let composite = identity.composite_identity().unwrap();
+        let mut signed = JOIN_DOMAIN.to_vec();
+        signed.extend_from_slice(&[7u8; 32]);
+        let signature = composite.sign(JOIN_COMPOSITE_CONTEXT, &signed).unwrap();
+        assert!(agent_core::composite::verify(
+            &composite.public_key(),
+            JOIN_COMPOSITE_CONTEXT,
+            &signed,
+            &signature
+        )
+        .is_ok());
+    }
 
     /// The two join preconditions are told apart by the Control Plane's
     /// message (providerjoin's CompleteJoin mapping); each must select exactly

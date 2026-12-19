@@ -79,6 +79,13 @@ message BeginJoinRequest {
   // HTTPS endpoint where the Control Plane can reach ProviderAgentService.
   // Dispatch still requires mTLS and a matching Agent identity.
   string agent_endpoint = 5;
+  // ADR-050 stage 1: optional composite Ed25519 + ML-DSA-65 public key of
+  // this Agent (ed25519_pk || mldsa_pk, 1984 bytes). Its first 32 bytes MUST
+  // equal public_key, so the provider id and the on-chain account stay the
+  // Ed25519 identity while the composite key is registered next to it.
+  // Empty means a legacy Ed25519-only Agent, which stays accepted until
+  // ADR-050 stage 4.
+  bytes composite_public_key = 6;
 }
 
 message BeginJoinResponse {
@@ -107,6 +114,12 @@ message CompleteJoinRequest {
   // challenge_signature covers only the nonce, not the rest of this
   // message.
   bytes tls_public_key = 5;
+  // ADR-050 stage 1: composite signature (3373 bytes for ML-DSA-65) by
+  // composite_public_key over the same bytes as challenge_signature
+  // ("openinfra-join-v1\0" || challenge_nonce), under the composite context
+  // "openinfra/join/v1". Required if and only if BeginJoin carried a
+  // composite_public_key. challenge_signature stays required (dual-accept).
+  bytes composite_signature = 6;
 }
 
 message CompleteJoinResponse {

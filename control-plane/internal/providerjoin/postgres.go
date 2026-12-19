@@ -23,7 +23,7 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 func (r *PostgresRepository) ProviderIdentity(ctx context.Context, providerID string) (ProviderIdentity, error) {
 	var identity ProviderIdentity
 	var nodeStatus int16
-	err := r.pool.QueryRow(ctx, `SELECT public_key, status FROM providers WHERE provider_id = $1`, providerID).Scan(&identity.PublicKey, &nodeStatus)
+	err := r.pool.QueryRow(ctx, `SELECT public_key, composite_public_key, status FROM providers WHERE provider_id = $1`, providerID).Scan(&identity.PublicKey, &identity.CompositePublicKey, &nodeStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ProviderIdentity{}, ErrProviderNotFound
 	}
@@ -38,12 +38,14 @@ func (r *PostgresRepository) CreateOrGetChallenge(ctx context.Context, candidate
 	command, err := r.pool.Exec(ctx, `
 		INSERT INTO provider_join_challenges (
 			challenge_id, begin_request_id, request_hash, public_key,
-			protocol_version, agent_version, agent_endpoint, nonce, expires_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			protocol_version, agent_version, agent_endpoint, nonce, expires_at,
+			composite_public_key
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		ON CONFLICT (begin_request_id) DO NOTHING`,
 		candidate.ChallengeID, candidate.BeginRequestID, candidate.RequestHash[:],
 		candidate.PublicKey, candidate.ProtocolVersion, candidate.AgentVersion,
 		candidate.AgentEndpoint, candidate.Nonce, candidate.ExpiresAt,
+		nilIfEmpty(candidate.CompositePublicKey),
 	)
 	if err != nil {
 		return Challenge{}, err
@@ -65,7 +67,8 @@ func (r *PostgresRepository) CreateOrGetChallenge(ctx context.Context, candidate
 func (r *PostgresRepository) GetChallenge(ctx context.Context, challengeID string) (Challenge, error) {
 	return scanChallenge(r.pool.QueryRow(ctx, `
 		SELECT challenge_id, begin_request_id, request_hash, public_key,
-		       protocol_version, agent_version, agent_endpoint, nonce, expires_at
+		       protocol_version, agent_version, agent_endpoint, nonce, expires_at,
+		       composite_public_key
 		FROM provider_join_challenges
 		WHERE challenge_id = $1`, challengeID))
 }
@@ -107,15 +110,15 @@ func (r *PostgresRepository) CompleteJoin(ctx context.Context, completion Comple
 		return Completion{}, err
 	}
 
-	var nonce, publicKey []byte
+	var nonce, publicKey, challengeComposite []byte
 	var expiresAt time.Time
 	var consumedAt *time.Time
 	err = tx.QueryRow(ctx, `
-		SELECT nonce, public_key, expires_at, consumed_at
+		SELECT nonce, public_key, expires_at, consumed_at, composite_public_key
 		FROM provider_join_challenges
 		WHERE challenge_id = $1
 		FOR UPDATE`, completion.Challenge.ChallengeID,
-	).Scan(&nonce, &publicKey, &expiresAt, &consumedAt)
+	).Scan(&nonce, &publicKey, &expiresAt, &consumedAt, &challengeComposite)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Completion{}, ErrChallengeNotFound
 	}
@@ -128,23 +131,41 @@ func (r *PostgresRepository) CompleteJoin(ctx context.Context, completion Comple
 	if !completion.RegisteredAt.Before(expiresAt) {
 		return Completion{}, ErrChallengeExpired
 	}
-	if !bytes.Equal(nonce, completion.Challenge.Nonce) || !bytes.Equal(publicKey, completion.Challenge.PublicKey) {
+	if !bytes.Equal(nonce, completion.Challenge.Nonce) || !bytes.Equal(publicKey, completion.Challenge.PublicKey) ||
+		!bytes.Equal(challengeComposite, completion.Challenge.CompositePublicKey) {
 		return Completion{}, ErrConflict
+	}
+	// ADR-050: once a provider registered a composite key, a join may not
+	// swap in another one (that is a rotation, ADR-049). A join without a
+	// composite key keeps the registered one (dual-accept, and an Agent
+	// rollback must not erase it).
+	var registeredComposite []byte
+	err = tx.QueryRow(ctx, `
+		SELECT composite_public_key FROM providers WHERE provider_id = $1 FOR UPDATE`,
+		completion.ProviderID,
+	).Scan(&registeredComposite)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return Completion{}, err
+	}
+	if len(registeredComposite) > 0 && len(challengeComposite) > 0 && !bytes.Equal(registeredComposite, challengeComposite) {
+		return Completion{}, ErrCompositeKeyMismatch
 	}
 
 	_, err = tx.Exec(ctx, `
 		INSERT INTO providers (
 			provider_id, public_key, protocol_version, agent_version,
-			agent_endpoint, capabilities, status, registered_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			agent_endpoint, capabilities, status, registered_at, composite_public_key
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		ON CONFLICT (provider_id) DO UPDATE SET
 			protocol_version = EXCLUDED.protocol_version,
 			agent_version = EXCLUDED.agent_version,
 			agent_endpoint = EXCLUDED.agent_endpoint,
-			capabilities = EXCLUDED.capabilities`,
+			capabilities = EXCLUDED.capabilities,
+			composite_public_key = COALESCE(EXCLUDED.composite_public_key, providers.composite_public_key)`,
 		completion.ProviderID, publicKey, completion.Challenge.ProtocolVersion,
 		completion.Challenge.AgentVersion, completion.Challenge.AgentEndpoint,
 		completion.Capabilities, int16(completion.Status), completion.RegisteredAt,
+		nilIfEmpty(challengeComposite),
 	)
 	if err != nil {
 		return Completion{}, err
@@ -326,7 +347,8 @@ func (r *PostgresRepository) RecordChainRegistrationFailure(ctx context.Context,
 func (r *PostgresRepository) challengeByBeginRequestID(ctx context.Context, requestID string) (Challenge, error) {
 	return scanChallenge(r.pool.QueryRow(ctx, `
 		SELECT challenge_id, begin_request_id, request_hash, public_key,
-		       protocol_version, agent_version, agent_endpoint, nonce, expires_at
+		       protocol_version, agent_version, agent_endpoint, nonce, expires_at,
+		       composite_public_key
 		FROM provider_join_challenges
 		WHERE begin_request_id = $1`, requestID))
 }
@@ -342,6 +364,7 @@ func scanChallenge(row rowScanner) (Challenge, error) {
 		&challenge.ChallengeID, &challenge.BeginRequestID, &requestHash,
 		&challenge.PublicKey, &challenge.ProtocolVersion, &challenge.AgentVersion,
 		&challenge.AgentEndpoint, &challenge.Nonce, &challenge.ExpiresAt,
+		&challenge.CompositePublicKey,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Challenge{}, ErrChallengeNotFound
@@ -354,4 +377,12 @@ func scanChallenge(row rowScanner) (Challenge, error) {
 	}
 	copy(challenge.RequestHash[:], requestHash)
 	return challenge, nil
+}
+
+// nilIfEmpty stores an absent composite key as SQL NULL, not an empty bytea.
+func nilIfEmpty(b []byte) []byte {
+	if len(b) == 0 {
+		return nil
+	}
+	return b
 }

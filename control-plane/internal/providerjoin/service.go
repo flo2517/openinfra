@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/eventlog"
 	"github.com/openinfra/network/internal/pki"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
@@ -27,7 +28,10 @@ import (
 )
 
 const (
-	joinDomain               = "openinfra-join-v1\x00"
+	joinDomain = "openinfra-join-v1\x00"
+	// JoinCompositeContext is the ADR-050 composite signature context of the
+	// CompleteJoin challenge; the Agent uses the same literal.
+	JoinCompositeContext     = "openinfra/join/v1"
 	heartbeatDomain          = "openinfra-heartbeat-v1\x00"
 	defaultChallengeTTL      = 2 * time.Minute
 	defaultHeartbeatInterval = 15 * time.Second
@@ -40,8 +44,12 @@ var (
 	ErrChallengeNotFound = errors.New("challenge not found")
 	ErrChallengeExpired  = errors.New("challenge expired")
 	ErrChallengeConsumed = errors.New("challenge consumed")
-	ErrProviderNotFound  = errors.New("provider not found")
-	ErrHeartbeatReplay   = errors.New("heartbeat sequence is not increasing")
+	// ErrCompositeKeyMismatch: the provider already registered a different
+	// ADR-050 composite key. Replacing it is a rotation (ADR-049's signed
+	// old->new link), never a re-join.
+	ErrCompositeKeyMismatch = errors.New("a different composite key is already registered for this provider")
+	ErrProviderNotFound     = errors.New("provider not found")
+	ErrHeartbeatReplay      = errors.New("heartbeat sequence is not increasing")
 )
 
 type Challenge struct {
@@ -54,6 +62,9 @@ type Challenge struct {
 	AgentEndpoint   string
 	Nonce           []byte
 	ExpiresAt       time.Time
+	// CompositePublicKey is the optional ADR-050 composite Ed25519 +
+	// ML-DSA-65 key announced at BeginJoin (nil for a legacy Agent).
+	CompositePublicKey []byte
 }
 
 type Completion struct {
@@ -74,7 +85,10 @@ type ChainFinalization struct {
 
 type ProviderIdentity struct {
 	PublicKey []byte
-	Status    sharedv1.NodeStatus
+	// CompositePublicKey is the registered ADR-050 composite key, nil for a
+	// provider that has not upgraded yet.
+	CompositePublicKey []byte
+	Status             sharedv1.NodeStatus
 }
 
 type Repository interface {
@@ -237,6 +251,8 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 		AgentEndpoint:   request.AgentEndpoint,
 		Nonce:           nonce,
 		ExpiresAt:       s.now().UTC().Add(s.challengeTTL),
+
+		CompositePublicKey: bytes.Clone(request.CompositePublicKey),
 	}
 	stored, err := s.repository.CreateOrGetChallenge(ctx, challenge)
 	if err != nil {
@@ -260,6 +276,21 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 	signed := append([]byte(joinDomain), challenge.Nonce...)
 	if !ed25519.Verify(ed25519.PublicKey(challenge.PublicKey), signed, request.ChallengeSignature) {
 		return nil, status.Error(codes.Unauthenticated, "invalid challenge signature")
+	}
+	// ADR-050 stage 1, dual-accept: an Agent that announced a composite key
+	// at BeginJoin must also prove it holds BOTH halves, over the same bytes
+	// as the legacy signature. A legacy Agent (no composite key) is accepted
+	// exactly as before until ADR-050 stage 4.
+	switch {
+	case len(challenge.CompositePublicKey) > 0:
+		if len(request.CompositeSignature) == 0 {
+			return nil, status.Error(codes.InvalidArgument, "composite_signature is required: BeginJoin announced a composite_public_key")
+		}
+		if err := compositesig.Verify(challenge.CompositePublicKey, JoinCompositeContext, signed, request.CompositeSignature); err != nil {
+			return nil, status.Error(codes.Unauthenticated, "invalid composite challenge signature")
+		}
+	case len(request.CompositeSignature) > 0:
+		return nil, status.Error(codes.InvalidArgument, "composite_signature without a composite_public_key at BeginJoin")
 	}
 	capabilities, err := proto.Marshal(request.Capabilities)
 	if err != nil {
@@ -520,6 +551,9 @@ func validateBeginJoin(request *controlplanev1.BeginJoinRequest) error {
 	if len(request.PublicKey) != ed25519.PublicKeySize {
 		return fmt.Errorf("public_key must be %d bytes", ed25519.PublicKeySize)
 	}
+	if err := validateCompositePublicKey(request.PublicKey, request.CompositePublicKey); err != nil {
+		return err
+	}
 	if request.ProtocolVersion != "1" {
 		return errors.New("unsupported protocol_version")
 	}
@@ -531,6 +565,24 @@ func validateBeginJoin(request *controlplanev1.BeginJoinRequest) error {
 		if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.Port() == "" || endpoint.User != nil || endpoint.Path != "" || endpoint.RawQuery != "" || endpoint.Fragment != "" || len(request.AgentEndpoint) > 256 {
 			return errors.New("agent_endpoint must be an HTTPS host and explicit port without credentials or path")
 		}
+	}
+	return nil
+}
+
+// validateCompositePublicKey checks the optional ADR-050 composite identity
+// key: it must be an Ed25519 + ML-DSA-65 key (the Agent identity's default
+// parameter set) whose Ed25519 half IS the identity public key, so the
+// provider id and the on-chain account never diverge from it.
+func validateCompositePublicKey(identity, composite []byte) error {
+	if len(composite) == 0 {
+		return nil
+	}
+	ps, err := compositesig.ParamSetOfPublicKey(composite)
+	if err != nil || ps != compositesig.Composite65 {
+		return fmt.Errorf("composite_public_key must be an Ed25519+ML-DSA-65 key of %d bytes", compositesig.Composite65.PublicKeySize())
+	}
+	if !bytes.Equal(composite[:ed25519.PublicKeySize], identity) {
+		return errors.New("composite_public_key must start with public_key")
 	}
 	return nil
 }
@@ -547,6 +599,9 @@ func validateCompleteJoin(request *controlplanev1.CompleteJoinRequest) error {
 	}
 	if len(request.ChallengeSignature) != ed25519.SignatureSize {
 		return fmt.Errorf("challenge_signature must be %d bytes", ed25519.SignatureSize)
+	}
+	if n := len(request.CompositeSignature); n != 0 && n != compositesig.Composite65.SignatureSize() {
+		return fmt.Errorf("composite_signature must be empty or %d bytes", compositesig.Composite65.SignatureSize())
 	}
 	if request.Capabilities == nil {
 		return errors.New("capabilities are required")
@@ -588,6 +643,12 @@ func beginRequestHash(request *controlplanev1.BeginJoinRequest) [32]byte {
 	hash.Write([]byte(request.AgentVersion))
 	hash.Write([]byte{0})
 	hash.Write([]byte(request.AgentEndpoint))
+	if len(request.CompositePublicKey) > 0 {
+		// Only hashed when present, so a legacy request keeps its
+		// pre-ADR-050 hash and an in-flight challenge survives a deploy.
+		hash.Write([]byte{0})
+		hash.Write(request.CompositePublicKey)
+	}
 	var result [32]byte
 	copy(result[:], hash.Sum(nil))
 	return result
@@ -600,6 +661,10 @@ func completeRequestHash(request *controlplanev1.CompleteJoinRequest, capabiliti
 	hash.Write(request.ChallengeSignature)
 	hash.Write([]byte{0})
 	hash.Write(capabilities)
+	if len(request.CompositeSignature) > 0 {
+		hash.Write([]byte{0})
+		hash.Write(request.CompositeSignature)
+	}
 	var result [32]byte
 	copy(result[:], hash.Sum(nil))
 	return result
@@ -609,6 +674,8 @@ func repositoryError(err error) error {
 	switch {
 	case errors.Is(err, ErrConflict), errors.Is(err, ErrChallengeConsumed):
 		return status.Error(codes.AlreadyExists, err.Error())
+	case errors.Is(err, ErrCompositeKeyMismatch):
+		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, ErrChallengeNotFound):
 		return status.Error(codes.NotFound, err.Error())
 	case errors.Is(err, ErrProviderNotFound):
