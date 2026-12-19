@@ -46,7 +46,7 @@ func (s *Server) wellKnownFrontend(w http.ResponseWriter, r *http.Request) {
 	release, err := s.releases.Latest(ctx)
 	switch {
 	case err == nil:
-		if verifyErr := frontendrelease.Verify(s.releaseTrustedKey, release.Manifest); verifyErr != nil {
+		if verifyErr := s.verifyRelease(release.Manifest); verifyErr != nil {
 			// A release that made it into Postgres without verifying
 			// against the trusted key (tampered row, wrong-key signature,
 			// unsigned) must never be served as the trust root.

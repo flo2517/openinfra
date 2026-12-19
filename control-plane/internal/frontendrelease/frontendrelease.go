@@ -20,7 +20,15 @@ import (
 	"fmt"
 	"sort"
 	"time"
+
+	"github.com/openinfra/network/internal/compositesig"
 )
+
+// CompositeContext is the ADR-050 composite-signature context of a release
+// manifest. The composite signature covers the same domain-separated
+// SigningMessage as the Ed25519 one; the context additionally separates it from
+// every other composite surface (join, metering, event log).
+const CompositeContext = "openinfra/frontendrelease/v1"
 
 // releaseDomain is this package's own domain-separated signing prefix,
 // matching internal/providerjoin's joinDomain/heartbeatDomain and
@@ -51,6 +59,11 @@ var (
 	// walletlogin.ErrInvalidSignature collapse their own failure reasons,
 	// so a verifier cannot be used as an oracle for which part was wrong.
 	ErrInvalidSignature = errors.New("frontendrelease: signature does not verify for the given public key")
+	// ErrInvalidCompositeSignature is the composite counterpart of
+	// ErrInvalidSignature: a composite key was required and the manifest's
+	// composite signature is missing, malformed, or does not verify. One error
+	// for every reason, for the same no-oracle reason.
+	ErrInvalidCompositeSignature = errors.New("frontendrelease: composite signature does not verify for the given composite public key")
 )
 
 // ManifestFile is one file's identity within a release's content-addressed
@@ -81,6 +94,11 @@ type Manifest struct {
 	PreviousCID         string         `json:"previous_cid,omitempty"`
 	ReleasedAt          string         `json:"released_at"`
 	Signature           string         `json:"signature,omitempty"`
+	// CompositeSignature is the optional ADR-050 stage 1 Ed25519 + ML-DSA
+	// signature (hex) over the same SigningMessage as Signature. Like
+	// Signature it is outside the content hash. The Ed25519 Signature stays
+	// mandatory in stage 1; see VerifyWith for when this one is required.
+	CompositeSignature string `json:"composite_signature,omitempty"`
 }
 
 // BuildManifest assembles a Manifest from a built, hashed file tree and
@@ -119,7 +137,7 @@ func BuildManifest(cid string, files []ManifestFile, apiOrigin string, allowedLo
 }
 
 // contentHash computes sha256(canonical JSON of m) with ReleaseID,
-// ManifestSHA256, and Signature blanked -- the three fields that either
+// ManifestSHA256, Signature, and CompositeSignature blanked -- the three fields that either
 // derive from this hash (ReleaseID, ManifestSHA256 itself) or are applied
 // on top of it after the fact (Signature), and so cannot be part of what
 // gets hashed without becoming self-referential (ADR-037 §2 step 3's own
@@ -129,6 +147,7 @@ func contentHash(m Manifest) (string, error) {
 	m.ReleaseID = ""
 	m.ManifestSHA256 = ""
 	m.Signature = ""
+	m.CompositeSignature = ""
 	encoded, err := json.Marshal(m)
 	if err != nil {
 		return "", fmt.Errorf("frontendrelease: encode manifest for hashing: %w", err)
@@ -158,8 +177,29 @@ func Sign(priv ed25519.PrivateKey, m Manifest) (Manifest, error) {
 		return Manifest{}, errors.New("frontendrelease: manifest_sha256 must be set before signing (call BuildManifest first)")
 	}
 	m.Signature = ""
+	m.CompositeSignature = ""
 	signature := ed25519.Sign(priv, SigningMessage(m.ManifestSHA256, m.CID))
 	m.Signature = hex.EncodeToString(signature)
+	return m, nil
+}
+
+// SignComposite adds the ADR-050 composite signature to a manifest that Sign
+// already signed with the Ed25519 half of key, setting and returning
+// m.CompositeSignature (hex). It refuses a key whose Ed25519 half is not the
+// one that produced m.Signature, so the two signatures can never come from
+// different identities.
+func SignComposite(key *compositesig.PrivateKey, m Manifest) (Manifest, error) {
+	if m.ManifestSHA256 == "" || m.Signature == "" {
+		return Manifest{}, errors.New("frontendrelease: sign the manifest with Sign before adding the composite signature")
+	}
+	if err := Verify(ed25519.PublicKey(key.PublicKey()[:ed25519.PublicKeySize]), m); err != nil {
+		return Manifest{}, fmt.Errorf("frontendrelease: composite key's Ed25519 half did not sign this manifest: %w", err)
+	}
+	signature, err := key.Sign(CompositeContext, SigningMessage(m.ManifestSHA256, m.CID))
+	if err != nil {
+		return Manifest{}, err
+	}
+	m.CompositeSignature = hex.EncodeToString(signature)
 	return m, nil
 }
 
@@ -170,6 +210,22 @@ func Sign(priv ed25519.PrivateKey, m Manifest) (Manifest, error) {
 // passed: this exact manifest, unmodified since it was signed, was
 // signed by the holder of priv corresponding to pub.
 func Verify(pub ed25519.PublicKey, m Manifest) error {
+	return VerifyWith(pub, nil, m)
+}
+
+// VerifyWith is Verify plus the ADR-050 composite check. The Ed25519 check is
+// always made. If compositePub is empty nothing else is checked (a manifest's
+// composite signature, if any, is ignored). If compositePub is set, the
+// manifest must also carry a composite signature that verifies under it
+// (ErrInvalidCompositeSignature otherwise), and compositePub's Ed25519 half
+// must be pub.
+//
+// Unlike the peer-registered keys of the join, metering and event-log surfaces,
+// compositePub here is a deploy-time trust anchor the operator chose to set, so
+// setting it is the opt-in to requiring the composite signature: a manifest
+// with the composite signature stripped is refused, not downgraded. A
+// deployment that has not set it behaves exactly as before.
+func VerifyWith(pub ed25519.PublicKey, compositePub []byte, m Manifest) error {
 	expectedHash, err := contentHash(m)
 	if err != nil {
 		return err
@@ -183,6 +239,19 @@ func Verify(pub ed25519.PublicKey, m Manifest) error {
 	}
 	if !ed25519.Verify(pub, SigningMessage(m.ManifestSHA256, m.CID), signature) {
 		return ErrInvalidSignature
+	}
+	if len(compositePub) == 0 {
+		return nil
+	}
+	if len(compositePub) < ed25519.PublicKeySize || string(compositePub[:ed25519.PublicKeySize]) != string(pub) {
+		return ErrInvalidCompositeSignature
+	}
+	compositeSig, err := hex.DecodeString(m.CompositeSignature)
+	if err != nil || len(compositeSig) == 0 {
+		return ErrInvalidCompositeSignature
+	}
+	if err := compositesig.Verify(compositePub, CompositeContext, SigningMessage(m.ManifestSHA256, m.CID), compositeSig); err != nil {
+		return ErrInvalidCompositeSignature
 	}
 	return nil
 }

@@ -99,6 +99,10 @@ type PostgresRepository struct {
 	// accord (e.g. cmd/frontendrelease's `publish` subcommand's own
 	// -pubkey flag).
 	trustedPublicKey ed25519.PublicKey
+	// trustedCompositeKey is the optional ADR-050 composite counterpart: when
+	// set (together with trustedPublicKey), Publish also requires a composite
+	// signature that verifies under it. See VerifyWith.
+	trustedCompositeKey []byte
 }
 
 func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
@@ -126,12 +130,20 @@ func (r *PostgresRepository) WithTrustedPublicKey(pub ed25519.PublicKey) *Postgr
 	return r
 }
 
+// WithTrustedCompositePublicKey additionally requires, at Publish, a composite
+// signature under pub (ADR-050 stage 1). It has an effect only together with
+// WithTrustedPublicKey, whose key must be pub's Ed25519 half.
+func (r *PostgresRepository) WithTrustedCompositePublicKey(pub []byte) *PostgresRepository {
+	r.trustedCompositeKey = append([]byte(nil), pub...)
+	return r
+}
+
 func (r *PostgresRepository) Publish(ctx context.Context, release Release) error {
 	if release.Signature == "" {
 		return fmt.Errorf("frontendrelease: refusing to publish an unsigned release")
 	}
 	if len(r.trustedPublicKey) == ed25519.PublicKeySize {
-		if err := Verify(r.trustedPublicKey, release.Manifest); err != nil {
+		if err := VerifyWith(r.trustedPublicKey, r.trustedCompositeKey, release.Manifest); err != nil {
 			return fmt.Errorf("frontendrelease: refusing to publish a release that does not verify against the configured trusted public key: %w", err)
 		}
 	}

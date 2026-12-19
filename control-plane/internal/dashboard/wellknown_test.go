@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/json"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/frontendrelease"
 )
 
@@ -184,5 +186,59 @@ func TestWellKnownFrontendFailsClosedWithNoTrustedKeyConfigured(t *testing.T) {
 
 	if recorder.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503 when no trusted release-signing public key is configured", recorder.Code)
+	}
+}
+
+// TestWellKnownFrontendRequiresCompositeSignatureWhenConfigured covers the
+// ADR-050 stage 1 trust anchor: with a composite key configured, a release
+// carrying only the Ed25519 signature is no longer served, and neither feeds
+// the CORS allowlist; a dual-signed one is.
+func TestWellKnownFrontendRequiresCompositeSignatureWhenConfigured(t *testing.T) {
+	key, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := ed25519.PublicKey(key.PublicKey()[:ed25519.PublicKeySize])
+	unsigned, err := frontendrelease.BuildManifest("bafy-composite", []frontendrelease.ManifestFile{
+		{Path: "index.html", SHA256: strings.Repeat("0", 64), Size: 1},
+	}, "https://api.example.org", []string{"https://dashboard.example.org"}, "", time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := frontendrelease.Sign(ed25519.NewKeyFromSeed(key.Seed()[:ed25519.SeedSize]), unsigned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	both, err := frontendrelease.SignAndFinalizeComposite(key, unsigned)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serve := func(m frontendrelease.Manifest, composite []byte) *httptest.ResponseRecorder {
+		server := &Server{now: time.Now, releases: &fakeReleaseRepository{latest: frontendrelease.FromManifest(m)}, releaseTrustedKey: pub, releaseTrustedCompositeKey: composite}
+		recorder := httptest.NewRecorder()
+		server.wellKnownFrontend(recorder, httptest.NewRequest(http.MethodGet, "/.well-known/openinfra-frontend", nil))
+		return recorder
+	}
+	if got := serve(legacy, key.PublicKey()).Code; got != http.StatusServiceUnavailable {
+		t.Fatalf("Ed25519-only release with a composite key configured: status %d, want 503", got)
+	}
+	if got := serve(both, key.PublicKey()).Code; got != http.StatusOK {
+		t.Fatalf("dual-signed release: status %d, want 200", got)
+	}
+	if got := serve(legacy, nil).Code; got != http.StatusOK {
+		t.Fatalf("Ed25519-only release with no composite key configured: status %d, want 200 (unchanged)", got)
+	}
+
+	// The CORS allowlist uses the same verification.
+	origins := func(m frontendrelease.Manifest) []string {
+		server := &Server{now: time.Now, releases: &fakeReleaseRepository{latest: frontendrelease.FromManifest(m)}, releaseTrustedKey: pub, releaseTrustedCompositeKey: key.PublicKey()}
+		return server.activeReleaseOrigins(context.Background())
+	}
+	if got := origins(legacy); len(got) != 0 {
+		t.Fatalf("Ed25519-only release contributed origins %v", got)
+	}
+	if got := origins(both); len(got) != 1 || got[0] != "https://dashboard.example.org" {
+		t.Fatalf("dual-signed release origins = %v", got)
 	}
 }

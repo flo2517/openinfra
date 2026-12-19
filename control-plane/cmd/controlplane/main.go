@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/openinfra/network/internal/agentmanager"
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/dashboard"
 	"github.com/openinfra/network/internal/eventlog"
 	"github.com/openinfra/network/internal/frontendrelease"
@@ -387,10 +388,18 @@ func run() error {
 		// this now means one never accidentally exists unverified later.
 		releaseRepository = releaseRepository.WithTrustedPublicKey(frontendReleaseTrustedKey)
 	}
+	frontendReleaseCompositeKey, err := loadFrontendReleaseCompositeKey(frontendReleaseTrustedKey)
+	if err != nil {
+		return err
+	}
+	if len(frontendReleaseCompositeKey) > 0 {
+		releaseRepository = releaseRepository.WithTrustedCompositePublicKey(frontendReleaseCompositeKey)
+	}
 	dashboardServer := dashboard.New(pool, redisClient, chainClient, walletService, userRepository, authLimiter, workloadService).
 		WithAllowedOrigins(allowedOrigins).
 		WithFrontendReleases(releaseRepository).
-		WithFrontendReleaseTrustKey(frontendReleaseTrustedKey)
+		WithFrontendReleaseTrustKey(frontendReleaseTrustedKey).
+		WithFrontendReleaseCompositeTrustKey(frontendReleaseCompositeKey)
 	httpServer := &http.Server{
 		Handler:           dashboardServer.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -650,6 +659,38 @@ func loadFrontendReleaseTrustedKey() (ed25519.PublicKey, error) {
 		return nil, fmt.Errorf("%s must be a %d-byte hex-encoded Ed25519 public key", frontendReleasePublicKeyEnv, ed25519.PublicKeySize)
 	}
 	return ed25519.PublicKey(decoded), nil
+}
+
+// frontendReleaseCompositePublicKeyEnv optionally adds the ADR-050 composite
+// (Ed25519 + ML-DSA-65) release-signing public key, hex-encoded. When set,
+// every frontend release must carry a composite signature under it, on top of
+// the Ed25519 one; when unset, behaviour is unchanged.
+const frontendReleaseCompositePublicKeyEnv = "FRONTEND_RELEASE_COMPOSITE_PUBLIC_KEY"
+
+// loadFrontendReleaseCompositeKey reads frontendReleaseCompositePublicKeyEnv.
+// A malformed value, one that is not an ML-DSA-65 composite key, one whose
+// Ed25519 half is not FRONTEND_RELEASE_PUBLIC_KEY, or one set without that
+// Ed25519 key, fails startup: a trust anchor is never silently misconfigured.
+// Unset returns (nil, nil).
+func loadFrontendReleaseCompositeKey(ed25519Key ed25519.PublicKey) ([]byte, error) {
+	raw := strings.TrimSpace(os.Getenv(frontendReleaseCompositePublicKeyEnv))
+	if raw == "" {
+		return nil, nil
+	}
+	if len(ed25519Key) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("%s requires %s to be set", frontendReleaseCompositePublicKeyEnv, frontendReleasePublicKeyEnv)
+	}
+	decoded, err := hex.DecodeString(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s must be hex-encoded", frontendReleaseCompositePublicKeyEnv)
+	}
+	if ps, err := compositesig.ParamSetOfPublicKey(decoded); err != nil || ps != compositesig.Composite65 {
+		return nil, fmt.Errorf("%s must be an ML-DSA-65 composite public key", frontendReleaseCompositePublicKeyEnv)
+	}
+	if string(decoded[:ed25519.PublicKeySize]) != string(ed25519Key) {
+		return nil, fmt.Errorf("%s must be built on the %s key", frontendReleaseCompositePublicKeyEnv, frontendReleasePublicKeyEnv)
+	}
+	return decoded, nil
 }
 
 // splitNonEmpty splits a comma-separated operator-supplied list (e.g.

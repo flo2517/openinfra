@@ -197,10 +197,10 @@ func TestLoadCompositeIdentityCreatesAtomicallyAndNeverReplaces(t *testing.T) {
 		t.Fatalf("seed file is %d bytes, want 32", len(got))
 	}
 
-	// createSeedFile never replaces an existing file.
+	// CreateSeedFile never replaces an existing file.
 	before, _ := os.ReadFile(seedPath)
-	if err := createSeedFile(seedPath, make([]byte, 32)); err != nil {
-		t.Fatalf("createSeedFile over an existing seed: %v", err)
+	if err := compositesig.CreateSeedFile(seedPath, make([]byte, 32)); err != nil {
+		t.Fatalf("CreateSeedFile over an existing seed: %v", err)
 	}
 	after, _ := os.ReadFile(seedPath)
 	if string(before) != string(after) {

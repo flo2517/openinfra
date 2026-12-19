@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/openinfra/network/internal/compositesig"
 )
 
 // BuildOptions configures BuildRelease.
@@ -122,4 +124,14 @@ type releaseConfig struct {
 // priv, returning the signed Manifest ready to publish.
 func SignAndFinalize(priv ed25519.PrivateKey, unsigned Manifest) (Manifest, error) {
 	return Sign(priv, unsigned)
+}
+
+// SignAndFinalizeComposite signs unsigned with the Ed25519 half of key and
+// then adds the composite signature (ADR-050 stage 1).
+func SignAndFinalizeComposite(key *compositesig.PrivateKey, unsigned Manifest) (Manifest, error) {
+	signed, err := Sign(ed25519.NewKeyFromSeed(key.Seed()[:ed25519.SeedSize]), unsigned)
+	if err != nil {
+		return Manifest{}, err
+	}
+	return SignComposite(key, signed)
 }
