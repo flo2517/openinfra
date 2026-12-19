@@ -837,3 +837,37 @@ returns `ErrActivationSelfService` (or `ErrActivationBondRequired` while the bon
 submits `set_status(Active)`. The Control Plane therefore cannot make a provider Active on its own, which
 unblocks removing `EnsureRoot` from `StatusOrigin` and `AdjudicationOrigin` (issue #337). No runtime
 change: spec 23 and transaction 13 stay.
+
+### Implementation note: transitional root origins, slice 1 (issue #337)
+
+`pallet-resource-market` loses `announce_offer_for`, `remove_offer_for` and `declare_offer_attributes_for`
+(call_index 2, 3 and 5, retired and never reused) together with `AnnounceOrigin`; the runtime moves to spec 24
+and transaction 14 because calls were removed. The Agent publishes its own offer with the existing signed calls
+(`agent-chain/src/offer.rs`: `announce_offer` when the offer is absent or its capacity differs, then
+`declare_offer_attributes` for zone and VM capability, one step per 60 s tick, only once the provider is Active).
+The Control Plane's `resourcemarket` reconciler and the bridge's `AnnounceOfferFor` and `RemoveOfferFor` are
+deleted; the bridge keeps only the finalized offer read.
+
+Consequences, answered. (1) *Withdrawal.* An offer alone carries no scheduling power: on-chain scoring re-checks
+Active status (`pallet-scheduling::score_candidate`), and `SchedulableProviders` is recomputed on every status change
+including suspension and a slash (test `a_standing_offer_alone_never_makes_a_provider_schedulable`). So a suspended
+or slashed provider with a standing offer is never chosen and drops out of the mirror. Liveness ("is the Agent
+reachable now") was never a consensus fact (ADR-038 §1); the old reconciler's offline withdrawal was a Control Plane
+approximation, and an unreachable provider's lease is handled by the existing unconfirmed-deploy path. `remove_offer`
+stays an operator decision, like releasing a bond. (2) *`chain_mode: off`.* The default scheduler (off-chain ranking
+from Postgres and Redis heartbeats) never reads offers, and `OnChainSchedulingEnabled` is false by default, so
+default and dev deployments keep their place in the market. Only on-chain scheduling reads offers, so the Agent also
+publishes its offer once at the end of `join` (best effort, any `chain_mode`), and the daemon loop keeps it in sync in
+`verify` and `pull` modes. `RegistrationOrigin` (slice 2) and `LeaseOrigin` (slice 3, which needs a signed path for
+Created to Active, Expired and Disputed first) remain.
+
+### Amendment to the #401 note: a rollback fallback for Agents without a chain source
+
+The first version of #401 made the Agent's own `activate()` the only activation path. The default dev stack's
+Agent runs `chain_mode: off` (no chain source), so it could never activate and joins looped on the self-activation
+precondition. The runtime still carries the root arm on `StatusOrigin` for this edge (ADR-049 §8's rollback
+release), so the bridge keeps a named, opt-in convenience: `CONTROL_PLANE_ACTIVATE_ON_BEHALF=true` makes
+`EnsureActive` also submit `set_status(Active)` for a Verified, bonded provider, with a loud log line. It is off
+by default and set only in the dev compose stack; the bond gate is unchanged (an unbonded provider is still refused).
+It dies by itself when `StatusOrigin` drops its root arm (the extrinsic is then refused), which is the end state
+this ADR keeps as the goal: every production Agent has a chain source and activates itself.

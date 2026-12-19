@@ -163,8 +163,11 @@ impl FinalityTracker {
 /// Issue #336 (ADR-049 stage D part 1): 22 -> 23 -- the sudo key can no longer
 /// upgrade the runtime or rotate itself; no call is re-encoded (transaction
 /// version stays 13).
-pub const EXPECTED_SPEC_VERSION: u32 = 23;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 13;
+/// Issue #337 (ADR-049 §2 slice 1): 23/13 -> 24/14 -- resource-market loses
+/// its three root-gated `_for` calls (call_index 2, 3, 5); this Agent now
+/// signs its own `announce_offer`.
+pub const EXPECTED_SPEC_VERSION: u32 = 24;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 14;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source

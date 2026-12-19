@@ -352,7 +352,7 @@ func runOffer(args []string) error {
 // length + bytes) + zone(compact length + bytes) + virtualization_capable
 // (one byte) -- with a bounds check on every field and an exact-length tail
 // check. NOTE: the stored shape carries zone + virtualization_capable even
-// when announce_offer_for's call arguments (which the Control Plane's bridge
+// when announce_offer's call arguments (which the provider's Agent
 // encodes) do not: the pallet's do_announce stores the full struct with
 // those fields defaulted. Any deviation from this shape is a malformed value
 // (the runtime's layout drifted), never a guessed decode.
