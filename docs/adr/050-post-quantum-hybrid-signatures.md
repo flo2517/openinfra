@@ -356,7 +356,7 @@ frontend releases) and the TLS channel binding follow in their own PRs, each dua
 - **Not in this slice.** Heartbeats and the other Agent↔Control-Plane messages are still Ed25519, and
   downgrade protection (refusing a legacy join for a provider that already has a composite key) is a
   stage 4 rule, since dual-accept must stay reversible until then. The RFC 9266 channel binding (test 4)
-  is the next slice.
+  is slice 6, below.
 
 ### Stage 1, slice 3: metering evidence
 
@@ -433,6 +433,36 @@ frontend releases) and the TLS channel binding follow in their own PRs, each dua
   the operator chose to set that key, a manifest with the composite signature stripped is refused rather
   than downgraded: for this surface the downgrade window below is closed as soon as the operator sets the
   key, and stays open (unchanged behaviour) where they have not.
+
+#### Slice 6: TLS channel binding (RFC 9266)
+
+- **What is bound.** The join composite signature. With `CompleteJoinRequest.tls_channel_binding = true`
+  it is made under the context `openinfra/join-tls/v1` over `"openinfra-join-v1\0" ‖ nonce ‖ E`, where `E`
+  is the 32-byte TLS exporter value of the connection carrying the call (label
+  `EXPORTER-Channel-Binding`, empty context, TLS 1.3 only). The Control Plane recomputes `E` from its own
+  side of the connection (`pki.ChannelBinding`, from the gRPC peer's TLS state) and verifies against that,
+  so a challenge signed on one TLS session is refused on any other (`Unauthenticated`). The legacy Ed25519
+  signature is unchanged and still unbound.
+- **Negotiation, so mixed versions keep working.** `BeginJoinResponse.tls_channel_binding_supported` is true
+  only when that very connection is a TLS 1.3 session the Control Plane terminates. An Agent binds only
+  when it is true and it knows its own exporter value; against a Control Plane that predates the field, or
+  in plaintext `--dev`, it sends the unbound form of slice 2. A request that sets the flag on a connection
+  with no exporter is refused (`FailedPrecondition`), and so is the flag without a composite key
+  (`InvalidArgument`). Flipping the flag on a signature in either direction fails verification.
+- **Agent.** TLS terminated by tonic hides the stream, so the join connection (and only it) is built with
+  `channel_binding::BoundTlsConnector`, a tokio-rustls client with the same policy as before (the
+  Control Plane CA as the only root, the same client identity, TLS 1.3, the ADR-048 crypto provider,
+  HTTP/2 ALPN; an empty CA file is refused) that records the exporter of each connection it opens.
+  The value is read after BeginJoin, so it belongs to the connection that carried BeginJoin and carries
+  CompleteJoin. Heartbeats and every other Control Plane call still use tonic's own TLS.
+- **Checked against the other implementation.** A tonic client through `BoundTlsConnector` and a real
+  Go gRPC server using `pki.ChannelBinding` derived the same exporter value on one session (checked
+  once by hand; the committed tests pin each side against its own peer, Go to Go and Rust to Rust).
+- **Not in this slice.** Heartbeats and the other session messages are not composite-signed yet, so there
+  is nothing on them to bind. Binding the legacy Ed25519 signature would change what old Control Planes
+  accept. A deployment that terminates TLS in front of the Control Plane (a proxy) has no matching
+  exporter on the Control Plane side and keeps the unbound form. The unbound form is accepted until
+  stage 4, like every other legacy form (next section).
 
 ### The downgrade window (all stage 1 surfaces)
 
