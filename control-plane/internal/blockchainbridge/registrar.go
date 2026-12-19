@@ -465,7 +465,11 @@ const (
 	// (EXPECTED_SPEC_VERSION / EXPECTED_TRANSACTION_VERSION) are synced to
 	// 20/12 in this same PR; the networkvalidator fake chain's values move
 	// with them.
-	supportedSpecVersion        = 20
+	// spec_version 20 -> 21 (issue #334, ADR-049 stage B): five adjudication
+	// origins become governance-OR-root; no call encoding changes, so
+	// transaction_version stays 12 and the bridge's sudo-wrapped calls still
+	// satisfy them (root stays for the rollback release).
+	supportedSpecVersion        = 21
 	supportedTransactionVersion = 12
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
