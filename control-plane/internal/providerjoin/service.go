@@ -31,12 +31,16 @@ const (
 	joinDomain = "openinfra-join-v1\x00"
 	// JoinCompositeContext is the ADR-050 composite signature context of the
 	// CompleteJoin challenge; the Agent uses the same literal.
-	JoinCompositeContext     = "openinfra/join/v1"
-	heartbeatDomain          = "openinfra-heartbeat-v1\x00"
-	defaultChallengeTTL      = 2 * time.Minute
-	defaultHeartbeatInterval = 15 * time.Second
-	defaultHeartbeatTTL      = 45 * time.Second
-	maxHeartbeatClockSkew    = 2 * time.Minute
+	JoinCompositeContext = "openinfra/join/v1"
+	// JoinBoundCompositeContext is the context of a composite join signature
+	// bound to the TLS session (RFC 9266): it signs the challenge bytes followed
+	// by the connection's 32-byte exporter value.
+	JoinBoundCompositeContext = "openinfra/join-tls/v1"
+	heartbeatDomain           = "openinfra-heartbeat-v1\x00"
+	defaultChallengeTTL       = 2 * time.Minute
+	defaultHeartbeatInterval  = 15 * time.Second
+	defaultHeartbeatTTL       = 45 * time.Second
+	maxHeartbeatClockSkew     = 2 * time.Minute
 )
 
 var (
@@ -161,8 +165,11 @@ type Service struct {
 	bandwidthUsage     BandwidthUsageStore
 	workloadReconciler WorkloadReconciler
 	ca                 *pki.CA
-	renewalNonces      RenewalNonceStore
-	eventExporter      EventExporter
+	// channelBinding returns the RFC 9266 exporter value of the connection a
+	// request arrived on. pki.ChannelBinding in production; tests inject one.
+	channelBinding func(context.Context) ([]byte, error)
+	renewalNonces  RenewalNonceStore
+	eventExporter  EventExporter
 }
 
 func (s *Service) SetWorkloadService(workloads WorkloadService) { s.workloads = workloads }
@@ -229,6 +236,7 @@ func NewService(repository Repository, heartbeats HeartbeatStore, registrar Prov
 		now:               time.Now,
 		challengeTTL:      defaultChallengeTTL,
 		heartbeatInterval: defaultHeartbeatInterval,
+		channelBinding:    pki.ChannelBinding,
 	}
 }
 
@@ -262,7 +270,20 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 		ChallengeId:    stored.ChallengeID,
 		ChallengeNonce: bytes.Clone(stored.Nonce),
 		ExpiresAt:      timestamppb.New(stored.ExpiresAt),
+		// Advertised only when this very connection has a TLS 1.3 exporter,
+		// i.e. when CompleteJoin could verify a bound signature on it.
+		TlsChannelBindingSupported: s.hasChannelBinding(ctx),
 	}, nil
+}
+
+// hasChannelBinding reports whether the connection ctx arrived on can supply an
+// RFC 9266 exporter value.
+func (s *Service) hasChannelBinding(ctx context.Context) bool {
+	if s.channelBinding == nil {
+		return false
+	}
+	_, err := s.channelBinding(ctx)
+	return err == nil
 }
 
 func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.CompleteJoinRequest) (*controlplanev1.CompleteJoinResponse, error) {
@@ -286,9 +307,26 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 		if len(request.CompositeSignature) == 0 {
 			return nil, status.Error(codes.InvalidArgument, "composite_signature is required: BeginJoin announced a composite_public_key")
 		}
-		if err := compositesig.Verify(challenge.CompositePublicKey, JoinCompositeContext, signed, request.CompositeSignature); err != nil {
+		compositeContext, compositeMessage := JoinCompositeContext, signed
+		if request.TlsChannelBinding {
+			// ADR-050 stage 1, RFC 9266: the signature also covers this
+			// connection's exporter value, computed here from our own side
+			// of the TLS session. A signature made on another session fails.
+			var exporter []byte
+			err := pki.ErrNoChannelBinding
+			if s.channelBinding != nil {
+				exporter, err = s.channelBinding(ctx)
+			}
+			if err != nil {
+				return nil, status.Error(codes.FailedPrecondition, "tls_channel_binding requested but this connection has no TLS 1.3 channel binding")
+			}
+			compositeContext, compositeMessage = JoinBoundCompositeContext, append(bytes.Clone(signed), exporter...)
+		}
+		if err := compositesig.Verify(challenge.CompositePublicKey, compositeContext, compositeMessage, request.CompositeSignature); err != nil {
 			return nil, status.Error(codes.Unauthenticated, "invalid composite challenge signature")
 		}
+	case request.TlsChannelBinding:
+		return nil, status.Error(codes.InvalidArgument, "tls_channel_binding requires a composite_public_key at BeginJoin")
 	case len(request.CompositeSignature) > 0:
 		return nil, status.Error(codes.InvalidArgument, "composite_signature without a composite_public_key at BeginJoin")
 	}
@@ -664,6 +702,9 @@ func completeRequestHash(request *controlplanev1.CompleteJoinRequest, capabiliti
 	if len(request.CompositeSignature) > 0 {
 		hash.Write([]byte{0})
 		hash.Write(request.CompositeSignature)
+		if request.TlsChannelBinding {
+			hash.Write([]byte{1})
+		}
 	}
 	var result [32]byte
 	copy(result[:], hash.Sum(nil))

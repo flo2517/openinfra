@@ -374,8 +374,14 @@ type BeginJoinResponse struct {
 	// Cryptographically random, opaque bytes; valid for one successful response.
 	ChallengeNonce []byte                 `protobuf:"bytes,2,opt,name=challenge_nonce,json=challengeNonce,proto3" json:"challenge_nonce,omitempty"`
 	ExpiresAt      *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// ADR-050 stage 1: true when this connection is a TLS 1.3 session the Control
+	// Plane terminates itself, so it can verify a channel-bound composite
+	// signature (see CompleteJoinRequest.tls_channel_binding). An Agent binds only
+	// when this is true; a Control Plane that predates the field leaves it false,
+	// so a newer Agent keeps sending the unbound form it understands.
+	TlsChannelBindingSupported bool `protobuf:"varint,4,opt,name=tls_channel_binding_supported,json=tlsChannelBindingSupported,proto3" json:"tls_channel_binding_supported,omitempty"`
+	unknownFields              protoimpl.UnknownFields
+	sizeCache                  protoimpl.SizeCache
 }
 
 func (x *BeginJoinResponse) Reset() {
@@ -429,6 +435,13 @@ func (x *BeginJoinResponse) GetExpiresAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *BeginJoinResponse) GetTlsChannelBindingSupported() bool {
+	if x != nil {
+		return x.TlsChannelBindingSupported
+	}
+	return false
+}
+
 type CompleteJoinRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// New UUID used to make completion retries idempotent.
@@ -455,8 +468,17 @@ type CompleteJoinRequest struct {
 	// "openinfra/join/v1". Required if and only if BeginJoin carried a
 	// composite_public_key. challenge_signature stays required (dual-accept).
 	CompositeSignature []byte `protobuf:"bytes,6,opt,name=composite_signature,json=compositeSignature,proto3" json:"composite_signature,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// ADR-050 stage 1, RFC 9266 channel binding. When true, composite_signature
+	// is made under the context "openinfra/join-tls/v1" over
+	// "openinfra-join-v1\0" || challenge_nonce || E, where E is the 32-byte TLS
+	// exporter value of the connection carrying this call (label
+	// "EXPORTER-Channel-Binding", empty context, TLS 1.3). The Control Plane
+	// recomputes E from its own side of the connection, so a signature made on
+	// one TLS session is refused on another. Requires composite_signature;
+	// false keeps the unbound form of the previous field (dual-accept).
+	TlsChannelBinding bool `protobuf:"varint,7,opt,name=tls_channel_binding,json=tlsChannelBinding,proto3" json:"tls_channel_binding,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *CompleteJoinRequest) Reset() {
@@ -529,6 +551,13 @@ func (x *CompleteJoinRequest) GetCompositeSignature() []byte {
 		return x.CompositeSignature
 	}
 	return nil
+}
+
+func (x *CompleteJoinRequest) GetTlsChannelBinding() bool {
+	if x != nil {
+		return x.TlsChannelBinding
+	}
+	return false
 }
 
 type CompleteJoinResponse struct {
@@ -1616,12 +1645,13 @@ const file_openinfra_controlplane_v1_control_plane_proto_rawDesc = "" +
 	"\x10protocol_version\x18\x03 \x01(\tR\x0fprotocolVersion\x12#\n" +
 	"\ragent_version\x18\x04 \x01(\tR\fagentVersion\x12%\n" +
 	"\x0eagent_endpoint\x18\x05 \x01(\tR\ragentEndpoint\x120\n" +
-	"\x14composite_public_key\x18\x06 \x01(\fR\x12compositePublicKey\"\x9a\x01\n" +
+	"\x14composite_public_key\x18\x06 \x01(\fR\x12compositePublicKey\"\xdd\x01\n" +
 	"\x11BeginJoinResponse\x12!\n" +
 	"\fchallenge_id\x18\x01 \x01(\tR\vchallengeId\x12'\n" +
 	"\x0fchallenge_nonce\x18\x02 \x01(\fR\x0echallengeNonce\x129\n" +
 	"\n" +
-	"expires_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\"\xac\x02\n" +
+	"expires_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12A\n" +
+	"\x1dtls_channel_binding_supported\x18\x04 \x01(\bR\x1atlsChannelBindingSupported\"\xdc\x02\n" +
 	"\x13CompleteJoinRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12!\n" +
@@ -1629,7 +1659,8 @@ const file_openinfra_controlplane_v1_control_plane_proto_rawDesc = "" +
 	"\x13challenge_signature\x18\x03 \x01(\fR\x12challengeSignature\x12K\n" +
 	"\fcapabilities\x18\x04 \x01(\v2'.openinfra.shared.v1.ResourceCapabilityR\fcapabilities\x12$\n" +
 	"\x0etls_public_key\x18\x05 \x01(\fR\ftlsPublicKey\x12/\n" +
-	"\x13composite_signature\x18\x06 \x01(\fR\x12compositeSignature\"\xea\x02\n" +
+	"\x13composite_signature\x18\x06 \x01(\fR\x12compositeSignature\x12.\n" +
+	"\x13tls_channel_binding\x18\a \x01(\bR\x11tlsChannelBinding\"\xea\x02\n" +
 	"\x14CompleteJoinResponse\x12\x1f\n" +
 	"\vprovider_id\x18\x01 \x01(\tR\n" +
 	"providerId\x127\n" +

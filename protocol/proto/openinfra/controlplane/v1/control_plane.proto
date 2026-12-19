@@ -93,6 +93,12 @@ message BeginJoinResponse {
   // Cryptographically random, opaque bytes; valid for one successful response.
   bytes challenge_nonce = 2;
   google.protobuf.Timestamp expires_at = 3;
+  // ADR-050 stage 1: true when this connection is a TLS 1.3 session the Control
+  // Plane terminates itself, so it can verify a channel-bound composite
+  // signature (see CompleteJoinRequest.tls_channel_binding). An Agent binds only
+  // when this is true; a Control Plane that predates the field leaves it false,
+  // so a newer Agent keeps sending the unbound form it understands.
+  bool tls_channel_binding_supported = 4;
 }
 
 message CompleteJoinRequest {
@@ -120,6 +126,15 @@ message CompleteJoinRequest {
   // "openinfra/join/v1". Required if and only if BeginJoin carried a
   // composite_public_key. challenge_signature stays required (dual-accept).
   bytes composite_signature = 6;
+  // ADR-050 stage 1, RFC 9266 channel binding. When true, composite_signature
+  // is made under the context "openinfra/join-tls/v1" over
+  // "openinfra-join-v1\0" || challenge_nonce || E, where E is the 32-byte TLS
+  // exporter value of the connection carrying this call (label
+  // "EXPORTER-Channel-Binding", empty context, TLS 1.3). The Control Plane
+  // recomputes E from its own side of the connection, so a signature made on
+  // one TLS session is refused on another. Requires composite_signature;
+  // false keeps the unbound form of the previous field (dual-accept).
+  bool tls_channel_binding = 7;
 }
 
 message CompleteJoinResponse {
