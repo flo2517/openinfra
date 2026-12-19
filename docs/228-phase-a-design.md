@@ -10,9 +10,11 @@ into reviewable slices (§7).
 slice 2 (§7.3) **merged** as #277 (`8f31cca`); slice 3 (§7.4 — rollout, E2E, docs) **merged** as
 #278 (`7f54d53`). **Phase B** (ADR-044 §4 — pull dispatch: the finalized-chain watch loop, the
 `chain_mode = pull` wiring, `lease_id` dual-mode idempotence, and the fail-closed abandon reusing
-`abandon_unstarted_lease`) is **in progress** on branch `feat/228-phase-b-pull-dispatch` (issue
-#255's P2 row, against `main` at spec 10 / transaction 4); this document is Phase A's design and
-carries no Phase B design content — Phase B's decisions live in its PR body. Named residuals carried
+`abandon_unstarted_lease`) is **merged** (#280, with the doc fix #282); #276 landed as #284 and the
+spec-delivery half (mailboxes, ADR-045) as #296/#297/#302/#307. What remains of #228 is live
+evidence, not code: a full row-by-row run of suite 60 on a fresh stack (see ADR-044 Amendment 2).
+This document is Phase A's design and carries no Phase B design content — Phase B's decisions
+live in its PR body and in `deployments/provider-agent.md`. Named residuals carried
 forward: **#274** (the node produces no light-sync checkpoint, so the light client syncs from RAW
 genesis — the mode slice 1's live integration ran on — and the walk is slow on a long-lived chain;
 node-side follow-up), plus slice 2's PR-body residuals (live-chain landing of its test 3 rides with
