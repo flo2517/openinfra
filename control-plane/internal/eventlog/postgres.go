@@ -139,6 +139,12 @@ func (r *PostgresRepository) AppendProviderSigned(ctx context.Context, tx pgx.Tx
 	if err := VerifyEntry(entry); err != nil {
 		return reject(err, "")
 	}
+	// ADR-050 stage 1: a provider-signed entry's composite signature cannot be
+	// checked here (this method knows only the expected Ed25519 signer, not a
+	// registered composite key), and an unverified signature must never be
+	// stored as if it were. It is dropped; the Ed25519 signature is what was
+	// verified. Composite provider-signed events are a later slice.
+	entry.CompositeSignature = nil
 	sequence, prevHash, err := r.head(ctx, tx, entry.SubjectType, entry.SubjectID)
 	if err != nil {
 		return fmt.Errorf("eventlog: read head: %w", err)
@@ -179,11 +185,11 @@ func insert(ctx context.Context, tx pgx.Tx, entry Entry) error {
 		INSERT INTO event_log (
 			event_id, subject_type, subject_id, sequence, prev_event_hash, event_type,
 			payload, payload_hash, chain_anchor_lease_id, chain_anchor_block_hash,
-			signer_public_key, signature
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+			signer_public_key, signature, composite_signature
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
 		entry.EventID[:], string(entry.SubjectType), entry.SubjectID, int64(entry.Sequence), entry.PrevEventHash[:], entry.EventType,
 		payload, entry.PayloadHash[:], anchorLeaseID, anchorBlockHash,
-		entry.SignerPublicKey[:], entry.Signature[:],
+		entry.SignerPublicKey[:], entry.Signature[:], nilIfEmpty(entry.CompositeSignature),
 	)
 	return err
 }
@@ -260,7 +266,7 @@ func (r *PostgresRepository) ExportSubject(ctx context.Context, subjectType Subj
 	}
 	rows, err := r.pool.Query(ctx, `
 		SELECT event_id, subject_id, sequence, prev_event_hash, event_type, payload, payload_hash,
-		       chain_anchor_lease_id, chain_anchor_block_hash, signer_public_key, signature, recorded_at
+		       chain_anchor_lease_id, chain_anchor_block_hash, signer_public_key, signature, composite_signature, recorded_at
 		FROM event_log
 		WHERE subject_type=$1 AND subject_id=$2 AND sequence > $3
 		ORDER BY sequence ASC
@@ -292,7 +298,7 @@ func (r *PostgresRepository) ExportSince(ctx context.Context, subjectType Subjec
 	}
 	rows, err := r.pool.Query(ctx, `
 		SELECT event_id, subject_id, sequence, prev_event_hash, event_type, payload, payload_hash,
-		       chain_anchor_lease_id, chain_anchor_block_hash, signer_public_key, signature, recorded_at
+		       chain_anchor_lease_id, chain_anchor_block_hash, signer_public_key, signature, composite_signature, recorded_at
 		FROM event_log
 		WHERE subject_type=$1 AND recorded_at > $2
 		ORDER BY recorded_at ASC
@@ -319,13 +325,13 @@ type rowScanner interface {
 }
 
 func scanEntry(row rowScanner, subjectType SubjectType) (Entry, error) {
-	var eventID, subjectID, prevHash, payload, payloadHash, signerPublicKey, signature []byte
+	var eventID, subjectID, prevHash, payload, payloadHash, signerPublicKey, signature, compositeSignature []byte
 	var sequence int64
 	var eventType string
 	var anchorLeaseID *int64
 	var anchorBlockHash []byte
 	var recordedAt time.Time
-	if err := row.Scan(&eventID, &subjectID, &sequence, &prevHash, &eventType, &payload, &payloadHash, &anchorLeaseID, &anchorBlockHash, &signerPublicKey, &signature, &recordedAt); err != nil {
+	if err := row.Scan(&eventID, &subjectID, &sequence, &prevHash, &eventType, &payload, &payloadHash, &anchorLeaseID, &anchorBlockHash, &signerPublicKey, &signature, &compositeSignature, &recordedAt); err != nil {
 		return Entry{}, err
 	}
 	entry := Entry{
@@ -341,6 +347,7 @@ func scanEntry(row rowScanner, subjectType SubjectType) (Entry, error) {
 	copy(entry.PayloadHash[:], payloadHash)
 	copy(entry.SignerPublicKey[:], signerPublicKey)
 	copy(entry.Signature[:], signature)
+	entry.CompositeSignature = compositeSignature
 	if anchorLeaseID != nil {
 		anchor := &ChainAnchor{LeaseID: uint64(*anchorLeaseID)}
 		copy(anchor.BlockHash[:], anchorBlockHash)
@@ -402,4 +409,12 @@ func (r *PostgresRepository) Prune(ctx context.Context, subjectType SubjectType,
 		return 0, err
 	}
 	return command.RowsAffected(), nil
+}
+
+// nilIfEmpty stores an absent composite signature as SQL NULL.
+func nilIfEmpty(b []byte) []byte {
+	if len(b) == 0 {
+		return nil
+	}
+	return b
 }

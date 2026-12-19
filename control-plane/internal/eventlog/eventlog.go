@@ -23,7 +23,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
+
+	"github.com/openinfra/network/internal/compositesig"
 )
 
 // domain must stay in lockstep with any future non-Go implementation
@@ -71,7 +74,14 @@ type Entry struct {
 	ChainAnchor     *ChainAnchor
 	SignerPublicKey [32]byte
 	Signature       [64]byte
-	RecordedAt      time.Time
+	// CompositeSignature is the optional ADR-050 composite Ed25519 +
+	// ML-DSA-65 signature (3373 bytes) over the same SignedBytes as
+	// Signature, under CompositeContext, by the composite key whose Ed25519
+	// half is SignerPublicKey. It is never part of event_id or of
+	// SignedBytes, so legacy and composite replicas agree on identity.
+	// Nil for a legacy entry (dual-accept until ADR-050 stage 4).
+	CompositeSignature []byte
+	RecordedAt         time.Time
 }
 
 // ZeroHash is prev_event_hash's required value for sequence = 1 (ADR-039
@@ -182,6 +192,50 @@ type Signer interface {
 	Sign(payload []byte) [64]byte
 }
 
+// CompositeContext is the ADR-050 composite signature context of event-log
+// entries.
+const CompositeContext = "openinfra/eventlog/v1"
+
+// CompositeSigner is an optional extension of Signer: a signer that also holds
+// the ADR-050 composite key built on its Ed25519 key. Sign attaches a
+// composite signature when the signer implements it and returns a key; a
+// signer that does not (or whose composite signing fails) produces a legacy
+// entry, which verifiers keep accepting until stage 4.
+type CompositeSigner interface {
+	Signer
+	// CompositePublicKey is ed25519_pk || mldsa_pk, or nil when this signer has
+	// no composite identity. Its first 32 bytes must equal PublicKey().
+	CompositePublicKey() []byte
+	SignComposite(payload []byte) ([]byte, error)
+}
+
+// CompositeKeys resolves the composite public key registered for an Ed25519
+// signer key (e.g. from a verifier's trusted-signer configuration), or nil
+// when none is known, in which case a composite signature cannot be checked.
+type CompositeKeys func(signer [32]byte) []byte
+
+// CompositeKeysFromList builds a CompositeKeys resolver from explicit composite
+// public keys (a witness's trusted-signer configuration): each key is indexed
+// by its Ed25519 half. A key that is not a composite key is an error, never
+// silently skipped.
+func CompositeKeysFromList(keys ...[]byte) (CompositeKeys, error) {
+	byEd := make(map[[32]byte][]byte, len(keys))
+	for _, key := range keys {
+		if _, err := compositesig.ParamSetOfPublicKey(key); err != nil {
+			return nil, fmt.Errorf("eventlog: not a composite public key (%d bytes): %w", len(key), err)
+		}
+		var ed [32]byte
+		copy(ed[:], key[:ed25519.PublicKeySize])
+		byEd[ed] = append([]byte(nil), key...)
+	}
+	return func(signer [32]byte) []byte { return byEd[signer] }, nil
+}
+
+// ErrInvalidCompositeSignature: the entry carries a composite signature that
+// does not verify against the composite key registered for its signer. Like
+// ErrInvalidSignature, it is a quarantine reason.
+var ErrInvalidCompositeSignature = errors.New("eventlog: composite signature does not verify against the signer's registered composite key")
+
 // Sign builds a fully-populated, self-consistent Entry for a Control-
 // Plane-originated (or, in a future caller, any Signer-held-key-
 // originated) event: computes payload_hash, event_id, and signature from
@@ -201,6 +255,15 @@ func Sign(signer Signer, subjectType SubjectType, subjectID []byte, sequence uin
 	}
 	entry.EventID = EventID(subjectType, subjectID, sequence, prevEventHash, eventType, payloadHash)
 	entry.Signature = signer.Sign(SignedBytes(entry))
+	if composite, ok := signer.(CompositeSigner); ok {
+		if key := composite.CompositePublicKey(); len(key) > 0 {
+			if signature, err := composite.SignComposite(SignedBytes(entry)); err == nil {
+				entry.CompositeSignature = signature
+			} else {
+				slog.Warn("eventlog: composite signature unavailable; the entry carries its Ed25519 signature only", "error", err)
+			}
+		}
+	}
 	return entry
 }
 
@@ -222,7 +285,37 @@ var (
 // anchor validity against real finalized chain state (a witness's own
 // job, requiring chain RPC access this package deliberately does not
 // take a dependency on -- see ChainAnchorChecker).
-func VerifyEntry(entry Entry) error {
+func VerifyEntry(entry Entry) error { return VerifyEntryWith(entry, nil) }
+
+// VerifyEntryWith is VerifyEntry plus the ADR-050 dual-accept rule for the
+// composite signature: when the entry carries one AND keys resolves a
+// composite key for its signer, the composite signature must verify on both
+// halves or the entry is refused (ErrInvalidCompositeSignature). A composite
+// signature with no resolvable key cannot be checked and is ignored; an
+// entry without one is accepted. keys may be nil.
+func VerifyEntryWith(entry Entry, keys CompositeKeys) error {
+	if err := verifyLegacy(entry); err != nil {
+		return err
+	}
+	if len(entry.CompositeSignature) == 0 || keys == nil {
+		return nil
+	}
+	key := keys(entry.SignerPublicKey)
+	if len(key) == 0 {
+		return nil
+	}
+	// The composite key must be built on the entry's own Ed25519 signer key,
+	// never a different identity's.
+	if len(key) < ed25519.PublicKeySize || string(key[:ed25519.PublicKeySize]) != string(entry.SignerPublicKey[:]) {
+		return ErrInvalidCompositeSignature
+	}
+	if err := compositesig.Verify(key, CompositeContext, SignedBytes(entry), entry.CompositeSignature); err != nil {
+		return ErrInvalidCompositeSignature
+	}
+	return nil
+}
+
+func verifyLegacy(entry Entry) error {
 	wantID := EventID(entry.SubjectType, entry.SubjectID, entry.Sequence, entry.PrevEventHash, entry.EventType, entry.PayloadHash)
 	if wantID != entry.EventID {
 		return ErrInvalidEventID
@@ -251,6 +344,12 @@ func VerifyChain(entries []Entry) error {
 	return VerifyChainFrom(entries, 1, [32]byte{})
 }
 
+// VerifyChainWith is VerifyChain with composite-signature checking (see
+// VerifyEntryWith).
+func VerifyChainWith(entries []Entry, keys CompositeKeys) error {
+	return VerifyChainFromWith(entries, 1, [32]byte{}, keys)
+}
+
 // VerifyChainFrom verifies a chain fragment whose first entry carries
 // startSequence and whose PrevEventHash must equal startPrevHash, then
 // continues the strict sequence/chain checks VerifyChain applies. It
@@ -271,9 +370,15 @@ func VerifyChain(entries []Entry) error {
 // VerifyChain is the genesis special case: VerifyChainFrom(entries, 1,
 // [32]byte{}), a full chain's first entry having the zero prev hash.
 func VerifyChainFrom(entries []Entry, startSequence uint64, startPrevHash [32]byte) error {
+	return VerifyChainFromWith(entries, startSequence, startPrevHash, nil)
+}
+
+// VerifyChainFromWith is VerifyChainFrom with composite-signature checking
+// (see VerifyEntryWith).
+func VerifyChainFromWith(entries []Entry, startSequence uint64, startPrevHash [32]byte, keys CompositeKeys) error {
 	prev := startPrevHash
 	for i, entry := range entries {
-		if err := VerifyEntry(entry); err != nil {
+		if err := VerifyEntryWith(entry, keys); err != nil {
 			return err
 		}
 		wantSequence := startSequence + uint64(i)

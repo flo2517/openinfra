@@ -15,6 +15,7 @@ coverage.out
 *.pem
 *.crt
 *.p12
+*.mldsa
 config.yaml
 .openinfra-state/
 

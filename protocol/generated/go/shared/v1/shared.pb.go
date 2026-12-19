@@ -1131,8 +1131,14 @@ type EventEnvelope struct {
 	// field 6's type, which would be a breaking wire change for any future
 	// consumer of the original shape.
 	SignatureBytes []byte `protobuf:"bytes,14,opt,name=signature_bytes,json=signatureBytes,proto3" json:"signature_bytes,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// composite_signature: optional ADR-050 composite Ed25519 + ML-DSA-65
+	// signature (3373 bytes) over the same SignedBytes as signature_bytes,
+	// under the context "openinfra/eventlog/v1", by the composite key whose
+	// Ed25519 half is signer_public_key. Never part of event_id. Empty for a
+	// legacy entry (accepted until ADR-050 stage 4).
+	CompositeSignature []byte `protobuf:"bytes,15,opt,name=composite_signature,json=compositeSignature,proto3" json:"composite_signature,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *EventEnvelope) Reset() {
@@ -1259,6 +1265,13 @@ func (x *EventEnvelope) GetSignerPublicKey() []byte {
 func (x *EventEnvelope) GetSignatureBytes() []byte {
 	if x != nil {
 		return x.SignatureBytes
+	}
+	return nil
+}
+
+func (x *EventEnvelope) GetCompositeSignature() []byte {
+	if x != nil {
+		return x.CompositeSignature
 	}
 	return nil
 }
@@ -1521,7 +1534,7 @@ const file_openinfra_shared_v1_shared_proto_rawDesc = "" +
 	"\vChainAnchor\x12\x19\n" +
 	"\blease_id\x18\x01 \x01(\x04R\aleaseId\x12\x1d\n" +
 	"\n" +
-	"block_hash\x18\x02 \x01(\fR\tblockHash\"\x96\x04\n" +
+	"block_hash\x18\x02 \x01(\fR\tblockHash\"\xc7\x04\n" +
 	"\rEventEnvelope\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12\x1d\n" +
 	"\n" +
@@ -1539,7 +1552,8 @@ const file_openinfra_shared_v1_shared_proto_rawDesc = "" +
 	"\fchain_anchor\x18\v \x01(\v2 .openinfra.shared.v1.ChainAnchorR\vchainAnchor\x12!\n" +
 	"\fpayload_hash\x18\f \x01(\fR\vpayloadHash\x12*\n" +
 	"\x11signer_public_key\x18\r \x01(\fR\x0fsignerPublicKey\x12'\n" +
-	"\x0fsignature_bytes\x18\x0e \x01(\fR\x0esignatureBytes\"\xdc\x03\n" +
+	"\x0fsignature_bytes\x18\x0e \x01(\fR\x0esignatureBytes\x12/\n" +
+	"\x13composite_signature\x18\x0f \x01(\fR\x12compositeSignature\"\xdc\x03\n" +
 	"\x0fMeteringSummary\x12\x1f\n" +
 	"\vworkload_id\x18\x01 \x01(\tR\n" +
 	"workloadId\x12\x19\n" +

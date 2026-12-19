@@ -84,3 +84,33 @@ func TestDecodeLogOfNothingIsEmptyNotTrusted(t *testing.T) {
 		t.Fatalf("err = %v, want ErrEmptyLog", err)
 	}
 }
+
+// ADR-050 stage 1: a composite signature survives the log-file round trip
+// (it must not be silently dropped), and a malformed one is an error.
+func TestLogFileCarriesTheCompositeSignature(t *testing.T) {
+	signer := newTestSigner(t)
+	entries := chain(signer, lifecycle()...)
+	composite := make([]byte, 3373)
+	composite[0], composite[3372] = 7, 9
+	entries[0].CompositeSignature = composite
+
+	encoded, err := EncodeLog(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeLog(encoded)
+	if err != nil {
+		t.Fatalf("DecodeLog: %v", err)
+	}
+	if !bytes.Equal(decoded[0].CompositeSignature, composite) {
+		t.Fatal("the composite signature was lost in the log-file round trip")
+	}
+	if decoded[1].CompositeSignature != nil {
+		t.Fatal("a legacy entry must stay without a composite signature")
+	}
+
+	bad := strings.Replace(string(encoded), hex.EncodeToString(composite), "00ff", 1)
+	if _, err := DecodeLog([]byte(bad)); err == nil {
+		t.Fatal("a wrong-sized composite signature must be rejected")
+	}
+}
