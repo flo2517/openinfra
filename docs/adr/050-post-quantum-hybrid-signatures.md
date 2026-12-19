@@ -387,10 +387,16 @@ frontend releases) and the TLS channel binding follow in their own PRs, each dua
   and a log may switch a signer to composite in the middle of a chain.
 - **Signer.** The Control Plane's event-log signer is the bridge account. `Registrar` gets an optional
   composite identity: the bridge-account Ed25519 key plus a 32-byte ML-DSA seed read from
-  `<SUBSTRATE_SIGNER_KEY_FILE>.mldsa` (created once, mode 0600, never overwritten; `.gitignore` covers
-  `*.mldsa`). If the seed file cannot be read or created (for example a read-only secret mount), the
-  Control Plane logs a warning and keeps signing Ed25519 only. The ML-DSA seed is as sensitive as the
-  bridge key and belongs in the same secret store.
+  `<SUBSTRATE_SIGNER_KEY_FILE>.mldsa` (`.gitignore` covers `*.mldsa`).
+  - A missing seed is created once, mode 0600: written to a temporary file, fsynced, hard-linked into
+    place (which fails rather than replace a seed that appeared meanwhile), then the directory is
+    fsynced, so a crash cannot leave a short or empty seed file.
+  - An existing seed is refused unless it is exactly 32 bytes, a regular file, and has no group or
+    other permission bits (checked on the opened file, not on the path): a loosely protected seed is
+    treated as already disclosed rather than used.
+  - If the seed cannot be read, created or accepted (for example a read-only secret mount), the
+    Control Plane logs a warning and keeps signing Ed25519 only.
+  - The ML-DSA seed is as sensitive as the bridge key and belongs in the same secret store.
 - **Verification.** `VerifyEntryWith`, `VerifyChainWith` and `VerifyChainFromWith` take a
   `CompositeKeys` resolver (Ed25519 signer key to composite public key). A composite signature whose
   signer has a resolvable key must verify on both halves, and the key must start with the entry's own

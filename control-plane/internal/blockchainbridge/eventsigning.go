@@ -3,9 +3,12 @@ package blockchainbridge
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/openinfra/network/internal/compositesig"
 )
@@ -51,37 +54,119 @@ func (r *Registrar) SetCompositeIdentity(key *compositesig.PrivateKey) error {
 }
 
 // LoadCompositeIdentity builds the composite identity from the bridge-account
-// Ed25519 key plus a 32-byte ML-DSA seed stored at seedPath (mode 0600). A
-// missing file is created with fresh randomness and never overwritten; a
-// wrong-sized one is an error, not a silent regeneration.
+// Ed25519 key plus a 32-byte ML-DSA seed stored at seedPath.
+//
+//   - A missing file is created with fresh randomness, mode 0600, and never
+//     overwritten: it is written to a temporary file, fsynced, and hard-linked
+//     into place (which fails if seedPath appeared meanwhile), then the
+//     directory is fsynced, so a crash can leave no short or empty seed file.
+//   - An existing file is refused unless it is exactly 32 bytes and has no group
+//     or other permission bits (like ssh refusing a world-readable private key):
+//     the seed is as sensitive as the bridge key, so a loosely protected one is
+//     treated as already disclosed rather than used.
 func (r *Registrar) LoadCompositeIdentity(seedPath string) error {
-	seed, err := os.ReadFile(seedPath)
+	seed, err := readCompositeSeed(seedPath)
 	if errors.Is(err, os.ErrNotExist) {
 		fresh := make([]byte, 32)
 		if _, err := rand.Read(fresh); err != nil {
 			return fmt.Errorf("generate ML-DSA seed: %w", err)
 		}
-		file, openErr := os.OpenFile(seedPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if openErr != nil {
-			return fmt.Errorf("create ML-DSA seed file: %w", openErr)
+		if err := createSeedFile(seedPath, fresh); err != nil {
+			return err
 		}
-		_, writeErr := file.Write(fresh)
-		closeErr := file.Close()
-		if writeErr != nil || closeErr != nil {
-			return fmt.Errorf("write ML-DSA seed file: %w", errors.Join(writeErr, closeErr))
+		// Read back through the same checks, so what is used is what is on disk
+		// (and a concurrent creator's file wins, never ours over theirs).
+		if seed, err = readCompositeSeed(seedPath); err != nil {
+			return err
 		}
-		seed = fresh
 	} else if err != nil {
-		return fmt.Errorf("read ML-DSA seed file: %w", err)
-	}
-	if len(seed) != 32 {
-		return fmt.Errorf("ML-DSA seed file must be exactly 32 bytes, got %d", len(seed))
+		return err
 	}
 	key, err := compositesig.NewPrivateKey(compositesig.Composite65, append(append([]byte(nil), r.privateKey.Seed()...), seed...))
 	if err != nil {
 		return err
 	}
 	return r.SetCompositeIdentity(key)
+}
+
+// readCompositeSeed opens seedPath and checks the mode and size of the file it
+// actually opened (fstat, not a path-based stat, so the file cannot be swapped
+// between the check and the read). A missing file is os.ErrNotExist.
+func readCompositeSeed(seedPath string) ([]byte, error) {
+	file, err := os.Open(seedPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("open ML-DSA seed file: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat ML-DSA seed file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("ML-DSA seed file %s is not a regular file", seedPath)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return nil, fmt.Errorf("ML-DSA seed file %s has mode %#o: it must not be accessible by group or others (chmod 600)", seedPath, perm)
+	}
+	seed, err := io.ReadAll(io.LimitReader(file, 64))
+	if err != nil {
+		return nil, fmt.Errorf("read ML-DSA seed file: %w", err)
+	}
+	if len(seed) != 32 {
+		return nil, fmt.Errorf("ML-DSA seed file must be exactly 32 bytes, got %d", len(seed))
+	}
+	return seed, nil
+}
+
+// createSeedFile durably creates seedPath with content, mode 0600, failing
+// (without touching it) if it already exists.
+func createSeedFile(seedPath string, content []byte) error {
+	dir := filepath.Dir(seedPath)
+	suffix := make([]byte, 6)
+	if _, err := rand.Read(suffix); err != nil {
+		return fmt.Errorf("generate ML-DSA seed temp name: %w", err)
+	}
+	tmpPath := seedPath + ".tmp-" + hex.EncodeToString(suffix)
+	tmp, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("create ML-DSA seed file: %w", err)
+	}
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if _, err := tmp.Write(content); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("write ML-DSA seed file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("fsync ML-DSA seed file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return fmt.Errorf("close ML-DSA seed file: %w", err)
+	}
+	// Link, not rename: rename would silently replace a seed another process
+	// created in the meantime, and the identity must never change under it.
+	err = os.Link(tmpPath, seedPath)
+	cleanup()
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil // somebody else created it first; the caller reads theirs
+		}
+		return fmt.Errorf("install ML-DSA seed file: %w", err)
+	}
+	if d, err := os.Open(dir); err == nil {
+		syncErr := d.Sync()
+		_ = d.Close()
+		if syncErr != nil {
+			return fmt.Errorf("fsync ML-DSA seed directory: %w", syncErr)
+		}
+	}
+	return nil
 }
 
 // CompositePublicKey implements eventlog.CompositeSigner: nil when the
