@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. Not accepted. Written in response to issue #348 (Refs #348). Nothing here is implemented by
+Accepted (by the repository owner, 2026-12-18, via the project's decision card: the recommended answers to the questions in the Decisions section were accepted, except the economy questions, which stay open). Prerequisite for phase 2: the gateway ADR (#54) must be accepted first. Acceptance does not lift the ADR-019 gate for runtime orchestration or the ADR-038 amendment gate; no autoscaler or failover code before those. Written in response to issue #348 (Refs #348). Nothing here is implemented by
 this document. Acceptance is the repository owner's decision, per the convention of ADR-043 to ADR-050.
 Implementation issues are not opened by this ADR.
 
@@ -240,15 +240,20 @@ A future implementation must pass the following. Each stage adds its own.
 - The "thin scheduler" notes in `CLAUDE.md` and `AGENTS.md` do not match the 471-line `rank.go`. Correcting
   those notes is separate work and is not done here.
 
+## Decisions (accepted 2026-12-18)
+
+- Q1 (scaling policy, partly): the policy is a fixed rule set at first. A tenant's own code comes later. Reason: a fixed rule set is simpler to audit.
+- Q2 (anti-affinity, partly): replicas must land on distinct providers. When the finalized offers cannot satisfy this, refuse, and do not schedule a smaller group. Reason: a silent shortfall hides the failure from the tenant.
+- Q3 (gateway ADR #54): recorded as a prerequisite for phase 2. Not decided by this ADR. Reason: not stated in the decision card.
+- Provider plaintext visibility (not a numbered question in this ADR): not applicable here, no decision needed. Reason: not stated in the decision card.
+
 ## Open questions for the accepting reviewer
 
-1. **Scaling policy**: which signals (CPU, memory, request rate, latency), default thresholds, cooldown and
-   hysteresis values, and whether a policy may be a tenant's own code or only a fixed rule set. Product choice.
-2. **Anti-affinity amendment to ADR-038**: must replicas land on distinct providers, distinct zones, or both?
-   What is the rule when the finalized offers cannot satisfy it: refuse, or schedule a smaller group with an
-   explicit shortfall?
-3. **Gateway ADR (#54)**: who may run a gateway, how traffic stays end-to-end protected, how gateways are
-   selected and paid. Phase 2 cannot start before this exists.
+1. **Scaling policy, thresholds and signals**: which signals (CPU, memory, request rate, latency), default
+   thresholds, and cooldown and hysteresis values. Product choice. (The fixed-rule-set versus tenant-code
+   question is decided; see Decisions.)
+2. **Anti-affinity amendment to ADR-038, zones**: must replicas also land on distinct zones (ADR-026), in
+   addition to distinct providers? The shortfall rule is decided; see Decisions.
 4. **Observation window and quorum**: how long an observation stays valid, how many independent observers
    must agree before a replica is removed from routing, and the staleness bound for route tables.
 5. **Replica caps**: maximum replicas per group and per tenant. The value is a product and capacity choice,
