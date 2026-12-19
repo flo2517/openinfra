@@ -212,3 +212,54 @@ used):
   worth naming as a choice: it would be more purely "blockchain-native"
   to make the account itself the primary identity, traded off here for
   not touching #12's already-shipped `workloads.owner_id` foreign key.
+
+## Amendment 1: no signing key in the browser (2026-12-18)
+
+Decided by the repository owner on ADR-063's open questions 2 and 7 (the
+console's browser-key storage and the ML-DSA gap). It supersedes §7's
+"local key fallback" and the matching Consequences bullet.
+
+**What changes.** The dashboard no longer generates, stores or uses a signing
+key. `assets/auth.js` previously wrote an extractable Ed25519 private key to
+`localStorage` (`openinfra_wallet_key`), where any script running in the page
+origin could read it. It now relays a signature that is made elsewhere:
+
+1. the person asks `POST /api/v1/auth/challenge` for a challenge through the
+   page, which displays the nonce;
+2. they sign `"openinfra-dashboard-login-v1\0" || nonce` with a key they keep
+   outside the browser. Today that is `tenantctl login-sign --wallet <seed-file>
+   --nonce <hex>`, which uses the same seed `tenantctl submit` uses, so the
+   dashboard account is the tenant's chain account. A wallet extension
+   (§7's deferred first option) is still additive client-side work;
+3. they paste the account, scheme and signature back, and the page calls
+   `POST /api/v1/auth/login` unchanged.
+
+The backend (§§1-6) is unchanged: same endpoints, same message, same
+Ed25519 and Sr25519 verification. No runtime change, no `spec_version` bump.
+
+**What the browser still stores.** The short-lived session key, its expiry and
+the public account, in `sessionStorage` (ADR-063 §3 accepts this for a session
+credential). None of them can sign. A long-lived hybrid key (Ed25519 plus
+ML-DSA, ADR-050) is not held in the browser at all until WebCrypto supports
+ML-DSA (ADR-063 §8); a non-extractable in-page key stays an opt-in for later.
+
+**Migration of existing users.** The old key is the person's identity, so it
+is not destroyed behind their back. On first load `auth.js` stops using
+`openinfra_wallet_key`, never writes it again, and shows a prominent notice
+with two choices: save the key as a 32-byte seed file (the format
+`tenantctl --wallet` reads), after which it is removed from the browser, or
+discard it without a backup, after which it is lost and the next login
+creates a new auto-provisioned account (§5; the old account keeps its
+workloads but cannot be logged into from the dashboard). The key stays
+readable by scripts in the page origin until the person chooses, and the
+notice says so. An entry that cannot be parsed as a key is removed at once,
+since there is nothing in it to save. The decision was first to delete on
+load, and was reversed on review: deleting an identity without the person's
+say-so is the worse failure.
+
+**Tests.** `TestDashboardKeepsNoSigningKeyInBrowserStorage` runs `auth.js`
+against a fake DOM and storage and fails if a legacy key survives saving or discarding, if
+anything is written to `localStorage`, if key material reaches
+`sessionStorage`, or if `crypto.subtle` is touched.
+`TestDashboardAssetsDoNotPersistKeys` is the static backstop. This is
+ADR-063's test 1 for the existing dashboard.

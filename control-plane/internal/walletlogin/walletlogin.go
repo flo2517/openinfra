@@ -27,6 +27,15 @@ const (
 	sessionTTL   = 24 * time.Hour
 )
 
+// LoginMessage is the exact byte string a login signature covers: the
+// domain tag followed by the challenge nonce (ADR-014 §1). Exported so a
+// signing tool outside the browser (tenantctl login-sign, ADR-014
+// Amendment 1) builds the same bytes the server verifies, instead of
+// copying the domain string.
+func LoginMessage(nonce []byte) []byte {
+	return append([]byte(loginDomain), nonce...)
+}
+
 // Scheme identifies a wallet account's signature algorithm -- matches
 // wallet_accounts.scheme exactly. Both are verifiable: Ed25519 via Go's
 // standard library, Sr25519 via Schnorrkel (see sr25519.go) since that is
@@ -148,7 +157,7 @@ func (s *Service) Login(ctx context.Context, challengeID string, account [32]byt
 	if err != nil {
 		return Session{}, err
 	}
-	message := append([]byte(loginDomain), nonce[:]...)
+	message := LoginMessage(nonce[:])
 	if !VerifySignature(scheme, account, message, signature) {
 		return Session{}, ErrInvalidSignature
 	}
