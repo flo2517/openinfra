@@ -141,9 +141,17 @@ type fakeScheduleChain struct {
 	storage   map[string][]byte
 	submitted [][]byte
 	onSubmit  func(*fakeScheduleChain)
+	// head is the finalized block number the fake reports (0 = 100).
+	head uint64
 }
 
 const fakeScheduleHead = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+func (f *fakeScheduleChain) del(key string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.storage, key)
+}
 
 func (f *fakeScheduleChain) put(key string, value []byte) {
 	f.mu.Lock()
@@ -168,7 +176,11 @@ func (f *fakeScheduleChain) handler(t *testing.T) http.HandlerFunc {
 		case "chain_getFinalizedHead":
 			reply(fmt.Sprintf("%q", fakeScheduleHead))
 		case "chain_getHeader":
-			reply(fmt.Sprintf(`{"parentHash":%q,"number":"0x64","stateRoot":%q,"extrinsicsRoot":%q}`, fakeScheduleHead, fakeScheduleHead, fakeScheduleHead))
+			head := f.head
+			if head == 0 {
+				head = 100
+			}
+			reply(fmt.Sprintf(`{"parentHash":%q,"number":"0x%x","stateRoot":%q,"extrinsicsRoot":%q}`, fakeScheduleHead, head, fakeScheduleHead, fakeScheduleHead))
 		case "chain_getBlockHash":
 			reply(fmt.Sprintf("%q", fakeScheduleHead))
 		case "state_getRuntimeVersion":

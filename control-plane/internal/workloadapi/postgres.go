@@ -781,6 +781,59 @@ func (r *PostgresRepository) AssignOnChainLease(ctx context.Context, item Worklo
 	return tx.Commit(ctx)
 }
 
+// OnChainLeaseFirstID is the first lease id of pallet-scheduling's
+// partitioned id space (blockchain/pallets/scheduling's LEASE_ID_SPACE_BASE,
+// 1 << 32): every lease the CHAIN allocated is at or above it, every
+// off-chain (Postgres-sequence) lease below. The migration's partial index
+// hard-codes the same number.
+const OnChainLeaseFirstID uint64 = 1 << 32
+
+// FailedLease is a FAILED workload whose on-chain scheduling reservation has
+// not yet been released.
+type FailedLease struct {
+	WorkloadID string
+	LeaseID    uint64
+}
+
+// ListFailedOnChainLeases returns up to limit FAILED workloads holding a
+// chain-allocated lease whose capacity reservation the janitor has not
+// finished with (lease_released_at IS NULL), oldest failure first.
+func (r *PostgresRepository) ListFailedOnChainLeases(ctx context.Context, limit int) ([]FailedLease, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT workload_id, lease_id
+		FROM workloads
+		WHERE state = 'FAILED' AND lease_id >= $1 AND lease_released_at IS NULL
+		ORDER BY updated_at
+		LIMIT $2`, int64(OnChainLeaseFirstID), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var leases []FailedLease
+	for rows.Next() {
+		var lease FailedLease
+		var leaseID int64
+		if err := rows.Scan(&lease.WorkloadID, &leaseID); err != nil {
+			return nil, err
+		}
+		lease.LeaseID = uint64(leaseID)
+		leases = append(leases, lease)
+	}
+	return leases, rows.Err()
+}
+
+// MarkLeaseReleased records that the janitor is finished with the workload's
+// on-chain lease. Idempotent; only a FAILED workload is ever marked.
+func (r *PostgresRepository) MarkLeaseReleased(ctx context.Context, workloadID string) error {
+	_, err := r.pool.Exec(ctx, `
+		UPDATE workloads SET lease_released_at = now()
+		WHERE workload_id = $1 AND state = 'FAILED' AND lease_released_at IS NULL`, workloadID)
+	return err
+}
+
 // isSerializationFailure reports whether err is Postgres SQLSTATE 40001, the
 // error a Serializable transaction can surface on *any* statement -- not
 // only at COMMIT -- once it detects a read/write conflict with a concurrent

@@ -363,6 +363,12 @@ func run() error {
 	// volumes (see the worker.SetVolumeAttachments call above).
 	worker.SetSecurityGroupResolver(neutron.NewPostgresPortSecurityResolver(neutron.NewPostgresPortRepository(pool), neutron.NewPostgresSecurityGroupRepository(pool)))
 	go worker.Run(ctx)
+	// ADR-038 §2 / issue #50: give back the on-chain capacity of workloads
+	// that ended FAILED. Runs whether or not the on-chain scheduling flag is
+	// on -- it only ever acts on FAILED rows holding a chain-allocated lease
+	// (none exist while the feature has never been used), and a lease
+	// scheduled before the flag was turned off must still be released.
+	go orchestrator.NewLeaseJanitor(workloadRepository, registrar, orchestrator.DefaultJanitorInterval).Run(ctx)
 	controlplanev1.RegisterControlPlaneServiceServer(server, service)
 	healthServer := health.NewServer()
 	healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)

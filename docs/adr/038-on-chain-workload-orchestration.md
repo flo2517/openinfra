@@ -20,8 +20,8 @@ the code now does so the remaining work is explicit.
 | Agent-side check of the chain-named provider (closes §6's dispatch gap) | Merged (ADR-044 Phase A, #277) |
 | Scoring-parity contract test, Go `rank.go` vs. the runtime (§7) | Done: `control-plane/internal/scheduler/testdata/scoring-parity.json`, verified by both `parity_test.go` and `pallet-scheduling`'s `scoring_parity_cross_language_vectors` |
 | Orchestrator `SCHEDULING` on-chain path and the Control-Plane-side flag (§7, §8) | Done: `Registrar.ScheduleWorkload` (custodial v1, finalized read-back, idempotent) + `Worker.SetOnChainScheduler`, enabled by `OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED` (default off; also needs the chain flag). Bandwidth-requiring workloads stay off-chain (§4) |
-| `abandon_unstarted_lease` from the orchestrator's `MarkFailed` path (§2, test 5) | Not started (the Agent can already abandon, ADR-044) |
-| `scheduling_block_hash` audit field and the dashboard divergence view (§6.2, §6.3) | Not started |
+| Capacity release for workloads that end `FAILED` (§2, test 5) | Done: a periodic `LeaseJanitor` calls the permissionless `abandon_unstarted_lease` once `DeploymentTimeout` (4096 blocks) has passed, never for a lease with a confirmed deployment (migration 000029 records the sweep's completion). It cannot run in the failing step itself: the retry cap ends a workload in ~30 min, the chain allows the release after ~3.4 h |
+| `scheduling_block_hash` audit field and the dashboard divergence view (§6.2, §6.3) | Deliberately left out (2026-12-19, project coordinator's call): ADR-044 Phase A has the Agent verify the chain-named provider itself (suite 60's `lease_provider_mismatch`), which closes the gap those two only made auditable after the fact. Easy to add later if an external auditor needs them |
 
 **Numbering note.** ADR-012 §6's gate table reserves this design as "ADR-019 — on-chain
 orchestration," unblocking #50 and #62. `038` is the actual next-free ADR number at the time this

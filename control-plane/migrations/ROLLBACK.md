@@ -28,6 +28,12 @@ Run manually (against a real database, never against `$POSTGRES_DB` in the
 Compose dev stack unless you mean it) with `psql -f`, applying each block in
 the order below, top to bottom.
 
+## 000029_workload_lease_release.sql
+```sql
+DROP INDEX IF EXISTS workloads_failed_onchain_lease_idx;
+ALTER TABLE workloads DROP COLUMN IF EXISTS lease_released_at;
+```
+
 ## 000028_event_log_composite_signature.sql
 ```sql
 ALTER TABLE event_log DROP COLUMN IF EXISTS composite_signature;
