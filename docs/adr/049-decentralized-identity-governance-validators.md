@@ -796,7 +796,7 @@ accepts yet (§8).
 
 ## Amendment 2: stage D, governance-only upgrades and sudo-key rotation (issue #336)
 
-Status: **proposed, with the stage D PR.** Decision §7 requires that `set_code` and the sudo key's own
+Status: **accepted by Florian, 2026-12-19.** Decision §7 requires that `set_code` and the sudo key's own
 rotation run **only** through a governance proposal. `Root` is reachable by both the sudo key and
 governance, so the requirement cannot be expressed in the target call's origin check; this amendment
 records how stage D enforces it.
