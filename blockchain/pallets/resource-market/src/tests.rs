@@ -56,7 +56,6 @@ frame_support::parameter_types! { pub const MaxZoneLen: u32 = 64; }
 
 impl crate::Config for Test {
     type ProviderRegistry = ProviderRegistry;
-    type AnnounceOrigin = frame_system::EnsureRoot<u64>;
     type SchedulableMirror = ();
     type MaxCapabilitiesLen = MaxCapabilitiesLen;
     type MaxZoneLen = MaxZoneLen;
@@ -140,114 +139,6 @@ fn capabilities_are_bounded_and_owner_can_remove_offer() {
             Error::<Test>::OfferNotFound
         );
         assert_ok!(ResourceMarket::remove_offer(RuntimeOrigin::signed(1)));
-    });
-}
-
-#[test]
-fn announce_offer_for_requires_the_announce_origin() {
-    new_test_ext().execute_with(|| {
-        activate(1);
-        let capabilities = BoundedVec::try_from(vec![1]).unwrap();
-        assert_noop!(
-            ResourceMarket::announce_offer_for(
-                RuntimeOrigin::signed(2),
-                1,
-                2,
-                1024,
-                4096,
-                capabilities.clone()
-            ),
-            sp_runtime::DispatchError::BadOrigin
-        );
-        assert_ok!(ResourceMarket::announce_offer_for(
-            RuntimeOrigin::root(),
-            1,
-            2,
-            1024,
-            4096,
-            capabilities
-        ));
-        assert_eq!(ResourceMarket::offers(1).unwrap().cpu, 2);
-    });
-}
-
-#[test]
-fn announce_offer_for_still_requires_an_active_provider_and_valid_resources() {
-    new_test_ext().execute_with(|| {
-        let capabilities = BoundedVec::try_from(vec![1]).unwrap();
-        // Never registered, let alone active.
-        assert_noop!(
-            ResourceMarket::announce_offer_for(
-                RuntimeOrigin::root(),
-                1,
-                2,
-                1024,
-                4096,
-                capabilities.clone()
-            ),
-            Error::<Test>::ProviderNotActive
-        );
-        activate(1);
-        assert_noop!(
-            ResourceMarket::announce_offer_for(
-                RuntimeOrigin::root(),
-                1,
-                0,
-                1024,
-                4096,
-                capabilities
-            ),
-            Error::<Test>::InvalidResources
-        );
-    });
-}
-
-#[test]
-fn remove_offer_for_requires_the_announce_origin_and_an_existing_offer() {
-    new_test_ext().execute_with(|| {
-        activate(1);
-        assert_ok!(ResourceMarket::announce_offer_for(
-            RuntimeOrigin::root(),
-            1,
-            2,
-            1024,
-            4096,
-            BoundedVec::try_from(vec![1]).unwrap()
-        ));
-        assert_noop!(
-            ResourceMarket::remove_offer_for(RuntimeOrigin::signed(2), 1),
-            sp_runtime::DispatchError::BadOrigin
-        );
-        assert_noop!(
-            ResourceMarket::remove_offer_for(RuntimeOrigin::root(), 99),
-            Error::<Test>::OfferNotFound
-        );
-        assert_ok!(ResourceMarket::remove_offer_for(RuntimeOrigin::root(), 1));
-        assert!(ResourceMarket::offers(1).is_none());
-    });
-}
-
-#[test]
-fn self_service_and_delegated_calls_share_the_same_offer_slot() {
-    new_test_ext().execute_with(|| {
-        activate(1);
-        assert_ok!(ResourceMarket::announce_offer(
-            RuntimeOrigin::signed(1),
-            1,
-            1,
-            1,
-            BoundedVec::try_from(vec![1]).unwrap()
-        ));
-        // The delegated path replaces the same offer, not a separate one.
-        assert_ok!(ResourceMarket::announce_offer_for(
-            RuntimeOrigin::root(),
-            1,
-            9,
-            9,
-            9,
-            BoundedVec::try_from(vec![2]).unwrap()
-        ));
-        assert_eq!(ResourceMarket::offers(1).unwrap().cpu, 9);
     });
 }
 
@@ -370,45 +261,6 @@ fn zone_length_is_bounded() {
     new_test_ext().execute_with(|| {
         assert!(BoundedVec::<u8, MaxZoneLen>::try_from(vec![0; 65]).is_err());
         assert!(BoundedVec::<u8, MaxZoneLen>::try_from(vec![0; 64]).is_ok());
-    });
-}
-
-#[test]
-fn declare_offer_attributes_for_requires_the_announce_origin() {
-    new_test_ext().execute_with(|| {
-        activate(1);
-        assert_ok!(ResourceMarket::announce_offer(
-            RuntimeOrigin::signed(1),
-            2,
-            1024,
-            4096,
-            BoundedVec::try_from(vec![1]).unwrap()
-        ));
-        assert_noop!(
-            ResourceMarket::declare_offer_attributes_for(
-                RuntimeOrigin::signed(2),
-                1,
-                zone("eu-west-1"),
-                true
-            ),
-            sp_runtime::DispatchError::BadOrigin
-        );
-        assert_noop!(
-            ResourceMarket::declare_offer_attributes_for(
-                RuntimeOrigin::root(),
-                99,
-                zone("eu-west-1"),
-                true
-            ),
-            Error::<Test>::OfferNotFound
-        );
-        assert_ok!(ResourceMarket::declare_offer_attributes_for(
-            RuntimeOrigin::root(),
-            1,
-            zone("eu-west-1"),
-            true
-        ));
-        assert_eq!(ResourceMarket::offers(1).unwrap().zone, zone("eu-west-1"));
     });
 }
 
@@ -677,5 +529,95 @@ fn reserve_and_release_emit_audit_events() {
             2,
             "one CapacityReserved + one CapacityReleased"
         );
+    });
+}
+
+// --- ADR-049 §2 / issue #337: no root-gated delegation remains ---
+
+#[test]
+fn only_the_providers_own_signed_calls_exist() {
+    use frame_support::traits::GetCallName;
+    // announce_offer_for, remove_offer_for and declare_offer_attributes_for
+    // (call_index 2, 3, 5) are retired with AnnounceOrigin: the pallet's call
+    // surface is exactly the three provider-signed calls.
+    let mut names = pallet_resource_market::Call::<Test>::get_call_names().to_vec();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["announce_offer", "declare_offer_attributes", "remove_offer"]
+    );
+}
+
+#[test]
+fn offer_calls_require_a_signed_provider_that_is_active() {
+    new_test_ext().execute_with(|| {
+        let capabilities = BoundedVec::try_from(vec![1]).unwrap();
+        // Root is not a provider: the origin must be signed.
+        assert_noop!(
+            ResourceMarket::announce_offer(
+                RuntimeOrigin::root(),
+                2,
+                1024,
+                4096,
+                capabilities.clone()
+            ),
+            sp_runtime::DispatchError::BadOrigin
+        );
+        assert_noop!(
+            ResourceMarket::remove_offer(RuntimeOrigin::root()),
+            sp_runtime::DispatchError::BadOrigin
+        );
+        assert_noop!(
+            ResourceMarket::declare_offer_attributes(
+                RuntimeOrigin::root(),
+                zone("eu-west-1"),
+                true
+            ),
+            sp_runtime::DispatchError::BadOrigin
+        );
+        // Never registered, let alone active.
+        assert_noop!(
+            ResourceMarket::announce_offer(
+                RuntimeOrigin::signed(1),
+                2,
+                1024,
+                4096,
+                capabilities.clone()
+            ),
+            Error::<Test>::ProviderNotActive
+        );
+        activate(1);
+        assert_noop!(
+            ResourceMarket::announce_offer(
+                RuntimeOrigin::signed(1),
+                0,
+                1024,
+                4096,
+                capabilities.clone()
+            ),
+            Error::<Test>::InvalidResources
+        );
+        // Attributes decorate an existing offer; they never create one.
+        assert_noop!(
+            ResourceMarket::declare_offer_attributes(
+                RuntimeOrigin::signed(1),
+                zone("eu-west-1"),
+                true
+            ),
+            Error::<Test>::OfferNotFound
+        );
+        assert_ok!(ResourceMarket::announce_offer(
+            RuntimeOrigin::signed(1),
+            2,
+            1024,
+            4096,
+            capabilities
+        ));
+        assert_ok!(ResourceMarket::declare_offer_attributes(
+            RuntimeOrigin::signed(1),
+            zone("eu-west-1"),
+            true
+        ));
+        assert_eq!(ResourceMarket::offers(1).unwrap().zone, zone("eu-west-1"));
     });
 }

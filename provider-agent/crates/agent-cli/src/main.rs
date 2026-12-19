@@ -462,6 +462,31 @@ async fn handle_start(dev: bool) -> Result<()> {
                 identity_manager.clone(),
                 account,
             );
+            // ADR-049 §2 (issue #337): the Agent publishes its own offer
+            // (announce_offer, then declare_offer_attributes) once Active; the
+            // Control Plane's root-gated `_for` calls are retired. The
+            // inventory is read once at start: the offer is the host's
+            // declared total capacity, which the Control Plane's old
+            // reconciler also took from the join-time report.
+            match inventory_manager.get_inventory(&config.executor.state_path) {
+                Ok(inventory) => agent_chain::offer::spawn_offer_loop(
+                    Arc::clone(verifier),
+                    identity_manager.clone(),
+                    account,
+                    agent_chain::offer::DesiredOffer::from_inventory(
+                        inventory.cpu_cores,
+                        inventory.total_memory_mb,
+                        inventory.total_storage_gb,
+                        &config.agent.zone,
+                        inventory.virtualization_capable,
+                    ),
+                ),
+                Err(error) => warn!(
+                    %error,
+                    "DEGRADED: could not read the host inventory; this Agent publishes no \
+                     on-chain offer until it restarts with a readable inventory"
+                ),
+            }
             info!(
                 bond_amount,
                 fee_float = config.chain.bond_fee_float,

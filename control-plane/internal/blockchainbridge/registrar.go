@@ -481,8 +481,13 @@ const (
 	// key can no longer set_code / authorize_upgrade / set_key (refused by
 	// the runtime's SudoCall guard); every other sudo-wrapped call, and the
 	// Sudo::sudo encoding, are unchanged, so transaction_version stays 13.
-	supportedSpecVersion        = 23
-	supportedTransactionVersion = 13
+	// spec_version 23 -> 24, transaction_version 13 -> 14 (issue #337, ADR-049
+	// §2 slice 1): pallet-resource-market loses announce_offer_for,
+	// remove_offer_for and declare_offer_attributes_for (call_index 2, 3, 5)
+	// with AnnounceOrigin: the Agent publishes its own offer, so the bridge no
+	// longer has these calls to encode.
+	supportedSpecVersion        = 24
+	supportedTransactionVersion = 14
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0

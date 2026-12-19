@@ -837,3 +837,18 @@ returns `ErrActivationSelfService` (or `ErrActivationBondRequired` while the bon
 submits `set_status(Active)`. The Control Plane therefore cannot make a provider Active on its own, which
 unblocks removing `EnsureRoot` from `StatusOrigin` and `AdjudicationOrigin` (issue #337). No runtime
 change: spec 23 and transaction 13 stay.
+
+### Implementation note: transitional root origins, slice 1 (issue #337)
+
+`pallet-resource-market` loses `announce_offer_for`, `remove_offer_for` and `declare_offer_attributes_for`
+(call_index 2, 3 and 5, retired and never reused) together with `AnnounceOrigin`; the runtime moves to spec 24
+and transaction 14 because calls were removed. The Agent publishes its own offer with the existing signed calls
+(`agent-chain/src/offer.rs`: `announce_offer` when the offer is absent or its capacity differs, then
+`declare_offer_attributes` for zone and VM capability, one step per 60 s tick, only once the provider is Active).
+The Control Plane's `resourcemarket` reconciler and the bridge's `AnnounceOfferFor` and `RemoveOfferFor` are
+deleted; the bridge keeps only the finalized offer read.
+
+Consequences to know: an Agent in `chain_mode: off` publishes no on-chain offer (only on-chain scheduling reads
+offers, and it already needs a chain mode), and nothing withdraws an offer automatically any more: `remove_offer`
+stays an operator decision, like releasing a bond. `RegistrationOrigin` (slice 2) and `LeaseOrigin` (slice 3, which
+needs a signed path for Created to Active, Expired and Disputed first) remain.
