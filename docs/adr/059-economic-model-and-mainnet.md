@@ -2,10 +2,11 @@
 
 ## Status
 
-Proposed. This document records options and a recommendation for each. It is not accepted, and no
-item in it is decided. Every product and economic choice below is listed under "Open questions for
-the accepting reviewer" and belongs to the repository owner. No code, runtime constant, chain spec or
-genesis file is changed by this document.
+Accepted (by the repository owner, 2026-12-18, via the project's decision card and Florian's message
+accepting the recommendations for questions 1 to 9, with the two adjustments below). This acceptance
+does not authorize implementation: every gate named in the Decision section still applies, including
+the mainnet prerequisites. No code, runtime constant, chain spec or genesis file is changed by this
+document.
 
 Refs #353.
 
@@ -427,40 +428,32 @@ suggestion. Each names where it is tested.
 - **Documentation debt.** `CLAUDE.md` and `AGENTS.md` do not yet mention the economic model. A later
   change should reference this ADR once accepted.
 
+## Decisions (accepted 2026-12-18)
+
+- Q1 (economic unit): OINF only at launch. No fiat or stablecoin. Reason: a second unit needs its own ADR and a legal review.
+- Q2 (Reward Points): non-transferable and not convertible to OINF on the first network. Reason: conversion now would create an unplanned issuance.
+- Q3 (supply): fixed at genesis, with no protocol issuance until real usage is measured. Reason: no usage data yet.
+- Q4 (burn): keep the burn of transaction fees and penalties. Reason: already wired and tested (ADR-046).
+- Q5 (protocol fee): 0% at launch, with the treasury under governance first. The 1% rate of ADR-030 can come later. Reason: no fee until governance is in place.
+- Q6 (price model): each provider publishes an integer price per unit in its offer, bounded. Adjustment: prices are quoted against a stable reference and settled in OINF at the current rate. This creates no second currency. Per-service prices (GPU, databases, queues, serverless, snapshots) are set by providers under this rule and are decided in their own ADRs. Reason: a cloud customer needs a stable price, and providers need a market price.
+- Q9 (launch sequence): testnet with multiple operators (#340), then the audit (#341), then the end of stage 1, and only then genesis. No public genesis before the audit. Reason: the order follows the dependency in #255.
+- Q12 (governance of fees, disputes, pause and rewards): move FeeGovernanceOrigin, DisputeOrigin, PauseOrigin and RewardOrigin to ADR-049 governance before any non-zero fee. Reason: no single actor may control fees.
+- Q13 (simulation): an independent review produces the economic simulation. It is a mainnet gate and a gate before the price field is opened. Reason: no simulation exists yet (#353).
+- Adjustment (genesis reserve): a small genesis reserve, under ADR-049 governance, subsidizes the first providers on the public testnet. Amount and categories stay open under Q11. Reason: without a reserve no provider has an incentive to join before clients arrive.
+- Mainnet prerequisite (legal review): a legal review (France, PSAN and MiCA) is required before any public token circulates. Reason: the regulatory regime applies once a token is public.
+
 ## Open questions for the accepting reviewer
 
 Each question has a recommendation (in §Decision) and must be answered by the owner.
 
-1. **Economic unit.** Is `OINF` the only transferable unit on the public network (recommended, §1)?
-   Or is there a fiat or stablecoin settlement path that needs a separate ADR?
-2. **Reward Points.** Do Reward Points stay non-transferable accounting points, with no conversion to
-   `OINF` for the first network (recommended, §2)? Or should a conversion be designed now?
-3. **Supply and inflation.** Is the first mainnet a fixed genesis supply with no protocol issuance
-   (recommended, §3)? If providers or validators are to be paid in `OINF`, what cap and emission
-   schedule?
-4. **Burn.** Keep the transaction-fee and slashing burns (recommended, §4)? Any validator or treasury
-   share later?
-5. **Protocol fee.** Launch with a zero protocol fee and move the treasury under governance first
-   (recommended, §5, Option B)? Or keep the ADR-030 take rate of `100` basis points from day one?
-6. **Price model.** Providers post a bounded integer price in offers (recommended, §6)? Price per unit
-   of CPU, RAM, storage and network? Which units?
 7. **Self-dealing cap.** Cap a lease's points at a multiple of the protocol fee paid (recommended,
    §7)? What multiple, and set from which simulation output?
 8. **Redenomination.** How many decimals (`tokenDecimals`)? Designed in a separate ADR before any
    public genesis (recommended, §8)?
-9. **Launch sequence.** Testnet (#340), then audit (#341), then Stage-1 exit, then mainnet genesis
-   (recommended, §9). Confirm no Stage 0 mainnet.
 10. **Go/no-go criteria.** Accept the eight criteria in §Decision 10, or change the thresholds (for
     example the number of testnet release cycles and the audit severity bar)?
 11. **Genesis allocation.** Which categories, amounts, caps and vesting (§11)? Vesting needs a pallet
     that does not exist.
-12. **Governance origin for fees and disputes.** Move `FeeGovernanceOrigin`, `DisputeOrigin`,
-    `PauseOrigin` and `RewardOrigin` to ADR-049's validator quorum before any nonzero fee or public
-    dispute (recommended)? Confirm that ADR-049 is the owning ADR and that its implementation is a
-    gate.
-13. **Simulation.** Who builds the simulation, what scope (Sybil, self-dealing, cartel, price
-    manipulation), and who reviews it? Is the simulation a mainnet gate only, or also a gate for the
-    price field and the self-dealing cap?
 14. **ADR-045 dependency.** ADR-045 (tenant identity and spec delivery) is not on `main`. Confirm that
     tenant-paid leases wait for it.
 15. **Rollback of mainnet economics.** Which origin can roll fee parameters back by runtime upgrade,
