@@ -2,8 +2,7 @@
 
 ## Status
 
-Proposed. Not accepted. This document authorizes no implementation and changes no code. It is written
-for the accepting reviewer to decide the open questions below. Refs #349.
+Accepted (by the repository owner, 2026-12-18, via the project's decision card: the recommended answers to the questions in the Decisions section were accepted, except the economy questions, which stay open). This acceptance does not authorize implementation: every gate named in the Decision section still applies, including ADR-055 for the storage layer. Refs #349.
 
 Issue #349 is a P4 roadmap item under #255. It asks for volume and VM snapshots encrypted with a tenant
 key, stored in the decentralized object storage of #58, restorable on another provider, with
@@ -454,13 +453,18 @@ A future implementation must pass the following before any stage exit. Each name
   (ADR-012 §7). Classes stay off chain by default; the on-chain commitment is the only new chain write.
 - Snapshots of a host-local volume cannot make it CP-independent. That is stated in §8, not hidden.
 
+## Decisions (accepted 2026-12-18)
+
+- Q1 (retention): tenant-defined, enforced by key destruction, with no protocol minimum or maximum. The client offers defaults of 7 daily, 4 weekly and 12 monthly. Reason: retention belongs to the tenant.
+- Q5 (incremental snapshots): deferred. v1 is full snapshots only. Reason: block-level incremental needs deterministic encryption, which leaks block equality.
+- Q6 (consistency default): `CRASH_CONSISTENT` by default, with `QUIESCED` as an opt-in. The tenant sees which one a snapshot used. Reason: no workload pause by default.
+- Q9 (restored volumes in the Cinder API): not registered in `cinder_volumes` in v1. Reason: registration through the Control Plane would add a writer.
+- Provider plaintext visibility: the provider can see the plaintext of snapshot data during the lease until Stage 4 TEE work (ADR-022, #60). Accepted, and to be stated in user-facing documentation. Reason: no current design can prevent it.
+
 ## Open questions for the accepting reviewer
 
 Each product or economic choice has a recommendation.
 
-1. **Retention periods.** Recommendation: tenant-defined, with no protocol minimum or maximum. The client
-   offers defaults only (for example 7 daily, 4 weekly and 12 monthly), and the defaults are a product decision
-   for the owner. Retention is enforced by key destruction, not by any validator.
 2. **Pricing.** Recommendation: per GB-month of stored ciphertext after the replication factor, plus a small
    per-snapshot deposit under ADR-046 §3. No number is chosen here (ADR-055 G7).
 3. **Cross-provider placement.** Recommendation: the tenant chooses a constraint (a provider other than the
@@ -468,19 +472,11 @@ Each product or economic choice has a recommendation.
    destination.
 4. **Snapshot interval and RPO.** Recommendation: the tenant sets the interval. The protocol states the RPO as
    the interval, with no default number, and the owner may set a minimum interval to bound cost.
-5. **Incremental snapshots.** Recommendation: defer. A block-level incremental scheme needs deterministic
-   encryption across snapshots, which leaks block equality to storage nodes. It needs its own ADR under
-   ADR-012 §6 and a residual statement. v1 is full snapshots only.
-6. **Consistency default.** Recommendation: `CRASH_CONSISTENT` by default, with `QUIESCED` opt-in. The tenant
-   sees which one a snapshot used.
 7. **Detached volumes.** Recommendation: refuse a snapshot of a volume whose provider has no active lease
    in v1. Its bytes are at a provider that can no longer act on the order.
 8. **Scheduled orders while the tenant is offline.** Recommendation: none in v1. Schedules run in the tenant's
    client. A Portal scheduler, if ever offered, uses pre-signed orders with a bounded window and an explicit
    opt-in, and is labelled custodial in its API (ADR-045 §1 pattern).
-9. **Visibility of restored volumes in the Cinder API.** Recommendation: no registration in `cinder_volumes`
-   in v1. A Portal may project the restored volume from the chain and the Agent. Registering it through the
-   Control Plane would add a writer.
 10. **Verification of a provider's snapshot truth.** Recommendation: periodic restore tests to a third provider,
     compared with the workload's own checksums, performed by the tenant. This is a process control, not a
     cryptographic guarantee.
