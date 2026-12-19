@@ -378,7 +378,14 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // call encoding), `set_status` splits its origin by edge, and every edge
     // into Active is bond-gated (issue #192). No existing call is re-encoded;
     // the five aligned version locations move in lockstep.
-    spec_version: 22,
+    // Issue #336 (ADR-049 §7/§8 stage D, part 1): bumped 22 -> 23.
+    // pallet-sudo's call type becomes the SCALE-identical `SudoCall` newtype
+    // that refuses governance-only calls, the base call filter refuses a
+    // direct `Sudo::set_key`, and pallet-governance gains `RootCalls` (the
+    // named calls a proposal runs as Root). No call is added, removed or
+    // re-encoded (SudoCall's bytes equal RuntimeCall's, asserted by a test),
+    // so transaction_version stays 13.
+    spec_version: 23,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -945,6 +952,8 @@ impl frame_system::Config for Runtime {
     type Block = Block;
     type Version = Version;
     type AccountData = pallet_balances::AccountData<u64>;
+    // ADR-049 §7 (issue #336): the direct `Sudo::set_key` is refused.
+    type BaseCallFilter = RuntimeBaseCallFilter;
     // Issue #217: the SDK's zero default (`()`, whose Get<RuntimeDbWeight>
     // is 0/0) made every weight computed through DbWeight compute to zero
     // -- storage-migration weights, FRAME machinery charging DB reads /
@@ -1013,8 +1022,104 @@ impl pallet_grandpa::Config for Runtime {
     type EquivocationReportSystem = ();
 }
 
+/// ADR-049 §7 (issue #336, stage D): calls only a GOVERNANCE proposal may
+/// perform from now on. `Root` is reachable by the sudo key (through
+/// `Sudo::sudo*`) and by governance (through `GovernanceRootCalls`), so
+/// "governance only" cannot be expressed in the call's own origin check:
+/// it is enforced here, on the sudo side.
+///
+/// - `System::authorize_upgrade` / `authorize_upgrade_without_checks`: the
+///   runtime upgrade. A new runtime is authorised by a governance proposal
+///   carrying only the code HASH (a few bytes, so it fits a proposal);
+///   `System::apply_authorized_upgrade(code)` is then permissionless and
+///   checks the hash -- the SDK's preimage-free upgrade pattern.
+/// - `System::set_code` / `set_code_without_checks`: the direct, unhashed
+///   upgrade the sudo key used to have.
+/// - `Sudo::set_key`: rotating the sudo key itself.
+fn is_governance_only_call(call: &RuntimeCall) -> bool {
+    matches!(
+        call,
+        RuntimeCall::System(
+            frame_system::Call::set_code { .. }
+                | frame_system::Call::set_code_without_checks { .. }
+                | frame_system::Call::authorize_upgrade { .. }
+                | frame_system::Call::authorize_upgrade_without_checks { .. }
+        ) | RuntimeCall::Sudo(pallet_sudo::Call::set_key { .. })
+    )
+}
+
+/// The calls an executed governance proposal dispatches with `Root`
+/// (`pallet_governance::Config::RootCalls`): exactly the governance-only
+/// calls that need `Root` and are small enough to be proposed. `set_code`
+/// itself is NOT listed -- a runtime blob exceeds `MaxCallSize`; the hash
+/// authorisation is the path.
+pub struct GovernanceRootCalls;
+impl frame_support::traits::Contains<RuntimeCall> for GovernanceRootCalls {
+    fn contains(call: &RuntimeCall) -> bool {
+        matches!(
+            call,
+            RuntimeCall::System(
+                frame_system::Call::authorize_upgrade { .. }
+                    | frame_system::Call::authorize_upgrade_without_checks { .. }
+            ) | RuntimeCall::Sudo(pallet_sudo::Call::set_key { .. })
+        )
+    }
+}
+
+/// The call type `pallet-sudo` dispatches as `Root`. SCALE-identical to
+/// [`RuntimeCall`] (a single-field newtype), so the Control Plane bridge's
+/// `Sudo::sudo(call)` encoding is unchanged -- but a governance-only call
+/// (see [`is_governance_only_call`]) is refused at dispatch: the sudo key no
+/// longer upgrades the runtime or rotates itself outside governance
+/// (ADR-049 §7). Every other `Root` call the bridge makes keeps working.
+#[derive(
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    codec::Encode,
+    codec::Decode,
+    codec::DecodeWithMemTracking,
+    scale_info::TypeInfo,
+)]
+pub struct SudoCall(RuntimeCall);
+
+impl frame_support::dispatch::GetDispatchInfo for SudoCall {
+    fn get_dispatch_info(&self) -> frame_support::dispatch::DispatchInfo {
+        self.0.get_dispatch_info()
+    }
+}
+
+impl frame_support::traits::UnfilteredDispatchable for SudoCall {
+    type RuntimeOrigin = RuntimeOrigin;
+
+    fn dispatch_bypass_filter(
+        self,
+        origin: RuntimeOrigin,
+    ) -> frame_support::dispatch::DispatchResultWithPostInfo {
+        if is_governance_only_call(&self.0) {
+            return Err(frame_system::Error::<Runtime>::CallFiltered.into());
+        }
+        self.0.dispatch_bypass_filter(origin)
+    }
+}
+
+/// `frame_system`'s base call filter: the sudo key can no longer call
+/// `Sudo::set_key` directly either (ADR-049 §7). `Root` dispatches that
+/// bypass the filter -- governance's [`GovernanceRootCalls`] -- are
+/// unaffected, which is the point.
+pub struct RuntimeBaseCallFilter;
+impl frame_support::traits::Contains<RuntimeCall> for RuntimeBaseCallFilter {
+    fn contains(call: &RuntimeCall) -> bool {
+        !matches!(call, RuntimeCall::Sudo(pallet_sudo::Call::set_key { .. }))
+    }
+}
+
 #[derive_impl(pallet_sudo::config_preludes::TestDefaultConfig)]
-impl pallet_sudo::Config for Runtime {}
+impl pallet_sudo::Config for Runtime {
+    // ADR-049 §7 (issue #336): see `SudoCall`.
+    type RuntimeCall = SudoCall;
+}
 
 #[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
 impl pallet_balances::Config for Runtime {
@@ -2237,6 +2342,8 @@ impl pallet_governance::WeightInfo for GovernanceWeightInfo {
 impl pallet_governance::Config for Runtime {
     type Proposal = RuntimeCall;
     type CallOrigin = RuntimeOrigin;
+    // ADR-049 §7 (issue #336, stage D): the named calls governance runs as Root.
+    type RootCalls = GovernanceRootCalls;
     type Validators = GovernanceValidatorSetBridge;
     type VotingPeriod = GovernanceVotingPeriod;
     type ExecutionDelay = GovernanceExecutionDelay;
@@ -5583,8 +5690,15 @@ mod tests {
             });
         assert_eq!(&registration.encode()[..2], &[10, 2]);
 
+        // ADR-049 stage D: pallet-sudo's call type is the `SudoCall` newtype,
+        // whose SCALE bytes must stay identical to `RuntimeCall`'s -- the
+        // Control Plane bridge's `Sudo::sudo(call)` encoding does not move.
+        assert_eq!(
+            SudoCall(registration.clone()).encode(),
+            registration.encode()
+        );
         let sudo = RuntimeCall::Sudo(pallet_sudo::Call::sudo {
-            call: alloc::boxed::Box::new(registration),
+            call: alloc::boxed::Box::new(SudoCall(registration)),
         });
         assert_eq!(&sudo.encode()[..4], &[2, 0, 10, 2]);
     }
@@ -6606,6 +6720,189 @@ mod tests {
                 ),
                 sp_runtime::DispatchError::BadOrigin
             );
+        });
+    }
+
+    // --- ADR-049 stage D (issue #336): upgrades and the sudo key ------------
+
+    /// The sudo key (the Control Plane bridge's account) is refused every
+    /// governance-only call -- wrapped (`Sudo::sudo`) or direct
+    /// (`Sudo::set_key`) -- while its ordinary root calls keep working.
+    /// A governance proposal then authorises a runtime upgrade by HASH and
+    /// rotates the sudo key, both as Root, after quorum and timelock; the
+    /// upgrade is applied permissionlessly against the authorised hash.
+    #[test]
+    fn upgrades_and_sudo_key_rotation_go_through_governance_only() {
+        use frame_support::{assert_noop, assert_ok};
+        use polkadot_sdk::sp_runtime::BuildStorage;
+
+        let sudo_key = interface::AccountId::from([9u8; 32]);
+        let new_sudo_key = interface::AccountId::from([10u8; 32]);
+        let provider = interface::AccountId::from([3u8; 32]);
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        pallet_sudo::GenesisConfig::<Runtime> {
+            key: Some(sudo_key.clone()),
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            let wrap = |call: RuntimeCall| {
+                RuntimeCall::Sudo(pallet_sudo::Call::sudo {
+                    call: alloc::boxed::Box::new(SudoCall(call)),
+                })
+            };
+            let sudo_origin = || RuntimeOrigin::signed(sudo_key.clone());
+            let code = vec![0xc0u8, 0xde, 0x01];
+            let code_hash = <Runtime as frame_system::Config>::Hashing::hash(&code);
+            let sudo_result = |call: RuntimeCall| {
+                use polkadot_sdk::sp_runtime::traits::Dispatchable;
+                let outcome = wrap(call).dispatch(sudo_origin());
+                // The bridge key pays no fee; the INNER result is what counts.
+                assert!(outcome.is_ok());
+                System::events()
+                    .into_iter()
+                    .rev()
+                    .find_map(|record| match record.event {
+                        RuntimeEvent::Sudo(pallet_sudo::Event::Sudid { sudo_result }) => {
+                            Some(sudo_result)
+                        }
+                        _ => None,
+                    })
+                    .expect("Sudid was emitted")
+            };
+
+            // 1. The sudo key keeps its ordinary root calls (the bridge's job).
+            assert_eq!(
+                sudo_result(RuntimeCall::ProviderRegistry(
+                    pallet_provider_registry::Call::register_provider_for {
+                        provider: provider.clone(),
+                        public_key: [3u8; 32],
+                    }
+                )),
+                Ok(())
+            );
+
+            // 2. ... and is refused every governance-only call, wrapped:
+            for call in [
+                RuntimeCall::System(frame_system::Call::set_code { code: code.clone() }),
+                RuntimeCall::System(frame_system::Call::set_code_without_checks {
+                    code: code.clone(),
+                }),
+                RuntimeCall::System(frame_system::Call::authorize_upgrade { code_hash }),
+                RuntimeCall::System(frame_system::Call::authorize_upgrade_without_checks {
+                    code_hash,
+                }),
+                RuntimeCall::Sudo(pallet_sudo::Call::set_key {
+                    new: new_sudo_key.clone().into(),
+                }),
+            ] {
+                assert_eq!(
+                    sudo_result(call),
+                    Err(frame_system::Error::<Runtime>::CallFiltered.into())
+                );
+            }
+            assert_eq!(pallet_sudo::Key::<Runtime>::get(), Some(sudo_key.clone()));
+            assert!(System::authorized_upgrade().is_none());
+
+            // ... and direct, by the base call filter.
+            {
+                use polkadot_sdk::sp_runtime::traits::Dispatchable;
+                assert_noop!(
+                    RuntimeCall::Sudo(pallet_sudo::Call::set_key {
+                        new: new_sudo_key.clone().into(),
+                    })
+                    .dispatch(sudo_origin()),
+                    frame_system::Error::<Runtime>::CallFiltered
+                );
+            }
+
+            // 3. Governance (3 validators, 2 approvals) authorises the upgrade
+            // by hash and rotates the sudo key, as Root.
+            let validators = seed_governance_validators(3);
+            let authorize =
+                RuntimeCall::System(frame_system::Call::authorize_upgrade_without_checks {
+                    code_hash,
+                });
+            let rotate = RuntimeCall::Sudo(pallet_sudo::Call::set_key {
+                new: new_sudo_key.clone().into(),
+            });
+            for call in [authorize, rotate] {
+                assert_ok!(Governance::propose(
+                    RuntimeOrigin::signed(validators[0].clone()),
+                    alloc::boxed::Box::new(call),
+                ));
+            }
+            for id in [0u32, 1] {
+                assert_ok!(Governance::vote(
+                    RuntimeOrigin::signed(validators[0].clone()),
+                    id,
+                    true
+                ));
+                assert_ok!(Governance::vote(
+                    RuntimeOrigin::signed(validators[1].clone()),
+                    id,
+                    true
+                ));
+            }
+            let executor = RuntimeOrigin::signed(interface::AccountId::from([77u8; 32]));
+            // The timelock still applies.
+            assert_noop!(
+                Governance::execute(executor.clone(), 0, Weight::MAX),
+                pallet_governance::Error::<Runtime>::TimelockActive
+            );
+            System::set_block_number(1 + GovernanceExecutionDelay::get());
+            assert_ok!(Governance::execute(executor.clone(), 0, Weight::MAX));
+            assert_ok!(Governance::execute(executor.clone(), 1, Weight::MAX));
+            let root_runs = System::events()
+                .into_iter()
+                .filter(|record| {
+                    matches!(
+                        &record.event,
+                        RuntimeEvent::Governance(pallet_governance::Event::Executed {
+                            as_root: true,
+                            result: Ok(()),
+                            ..
+                        })
+                    )
+                })
+                .count();
+            assert_eq!(root_runs, 2, "both ran as Root and succeeded");
+
+            // The sudo key rotated; the old one is no longer sudo.
+            assert_eq!(
+                pallet_sudo::Key::<Runtime>::get(),
+                Some(new_sudo_key.clone())
+            );
+            {
+                use polkadot_sdk::sp_runtime::traits::Dispatchable;
+                assert_noop!(
+                    RuntimeCall::Sudo(pallet_sudo::Call::sudo {
+                        call: alloc::boxed::Box::new(SudoCall(RuntimeCall::System(
+                            frame_system::Call::remark { remark: vec![] }
+                        ))),
+                    })
+                    .dispatch(RuntimeOrigin::signed(sudo_key.clone())),
+                    pallet_sudo::Error::<Runtime>::RequireSudo
+                );
+            }
+
+            // 4. The authorised upgrade is applied permissionlessly -- but only
+            // the exact authorised code.
+            assert_noop!(
+                System::apply_authorized_upgrade(
+                    RuntimeOrigin::signed(interface::AccountId::from([78u8; 32])),
+                    vec![0xba, 0xd0],
+                ),
+                frame_system::Error::<Runtime>::Unauthorized
+            );
+            assert_ok!(System::apply_authorized_upgrade(
+                RuntimeOrigin::signed(interface::AccountId::from([78u8; 32])),
+                code,
+            ));
         });
     }
 }

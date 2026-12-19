@@ -477,7 +477,11 @@ const (
 	// work during the rollback release (root satisfies every edge); the
 	// Verified -> Active step moves to the Agent's own `activate` before root
 	// is dropped.
-	supportedSpecVersion        = 22
+	// spec_version 22 -> 23 (issue #336, ADR-049 stage D part 1): the sudo
+	// key can no longer set_code / authorize_upgrade / set_key (refused by
+	// the runtime's SudoCall guard); every other sudo-wrapped call, and the
+	// Sudo::sudo encoding, are unchanged, so transaction_version stays 13.
+	supportedSpecVersion        = 23
 	supportedTransactionVersion = 13
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2

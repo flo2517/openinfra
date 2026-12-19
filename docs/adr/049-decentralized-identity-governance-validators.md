@@ -793,3 +793,35 @@ does not name. They do not change any owner-settled value.
 
 Stage A stays inert: executed calls carry `GovernanceOrigin::Governance`, which no runtime origin
 accepts yet (§8).
+
+## Amendment 2: stage D, governance-only upgrades and sudo-key rotation (issue #336)
+
+Status: **proposed, with the stage D PR.** Decision §7 requires that `set_code` and the sudo key's own
+rotation run **only** through a governance proposal. `Root` is reachable by both the sudo key and
+governance, so the requirement cannot be expressed in the target call's origin check; this amendment
+records how stage D enforces it.
+
+1. **The sudo key is refused the governance-only calls.** `pallet-sudo`'s call type is a
+   SCALE-identical newtype (`SudoCall`) that refuses `System::set_code`, `set_code_without_checks`,
+   `authorize_upgrade`, `authorize_upgrade_without_checks` and `Sudo::set_key` at dispatch; the base
+   call filter refuses a direct `Sudo::set_key`. The Control Plane bridge's `Sudo::sudo(call)`
+   encoding is unchanged and every other sudo-wrapped call keeps working. The sudo key keeps
+   `Sudo::remove_key` (it can only give its own power up).
+2. **Upgrades are authorised by hash.** A runtime blob is far larger than a proposal may carry
+   (`MaxCallSize`), so a proposal carries `System::authorize_upgrade{code_hash}` (or the
+   `_without_checks` variant) and the permissionless `System::apply_authorized_upgrade(code)` then
+   applies exactly that code (the SDK's preimage-free pattern). `ExecutionDelay` is the timelock
+   between approval and authorisation; the application is open to anyone.
+3. **`pallet-governance::Config::RootCalls`** names the calls an executed proposal dispatches as
+   `Root` (bypassing the call filter, as `pallet-sudo` does): exactly `authorize_upgrade`,
+   `authorize_upgrade_without_checks` and `Sudo::set_key`. Matching is exact: a call that merely
+   wraps a listed call runs with the governance origin and fails. `Event::Executed` carries `as_root`
+   as the audit trail.
+
+**Not in this stage D part 1, and why.** (a) *Moving the sudo key off the Control Plane bridge* to an
+independent emergency key: the bridge still needs `Root` for the transitional convenience origins
+until #337 and the Agent's own `activate()` (#401) land; moving the key first would break
+onboarding. Governance can already rotate the key (item 3), so the move is an operational step once
+those two are done. (b) *On-chain key rotation for providers and validators* (Decision §4): a
+separate design (a link from the old account to the new, with authority resolution in every pallet
+that keys records by `AccountId`) that deserves its own change and tests.

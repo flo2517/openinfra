@@ -72,6 +72,17 @@ thread_local! {
     static ACTIVE: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
 }
 
+/// Only `root_only` is a named root call in the mock (ADR-049 §7 shape).
+pub struct RootCalls;
+impl frame_support::traits::Contains<RuntimeCall> for RootCalls {
+    fn contains(call: &RuntimeCall) -> bool {
+        matches!(
+            call,
+            RuntimeCall::Probe(probe::Call::root_only { value: 77 })
+        )
+    }
+}
+
 pub struct MockValidators;
 impl ValidatorSet<u64> for MockValidators {
     fn is_active(who: &u64) -> bool {
@@ -93,6 +104,7 @@ parameter_types! {
 impl pallet_governance::Config for Test {
     type Proposal = RuntimeCall;
     type CallOrigin = RuntimeOrigin;
+    type RootCalls = RootCalls;
     type Validators = MockValidators;
     type VotingPeriod = VotingPeriod;
     type ExecutionDelay = ExecutionDelay;
@@ -602,5 +614,47 @@ fn every_transition_emits_a_public_event() {
         assert!(matches!(log[3], Event::Approved { .. }));
         assert!(matches!(log[4], Event::Executed { result: Ok(()), .. }));
         assert_eq!(log.len(), 5);
+    });
+}
+
+#[test]
+fn a_named_root_call_runs_as_root_and_only_that_exact_call() {
+    new_test_ext(&[1, 2, 3]).execute_with(|| {
+        // The listed call (`root_only(77)`) is dispatched with Root.
+        let listed = propose(1, root_only(77));
+        vote_all(listed, &[1, 2]);
+        System::set_block_number(executable_at(listed));
+        assert_ok!(Governance::execute(
+            RuntimeOrigin::signed(9),
+            listed,
+            bound()
+        ));
+        assert_eq!(probe::Touched::<Test>::get(), 77);
+        assert!(events().iter().any(|e| matches!(
+            e,
+            Event::Executed { proposal_id, as_root: true, result: Ok(()), .. }
+                if *proposal_id == listed
+        )));
+
+        // The same call with another argument is NOT listed: it runs with the
+        // governance origin and `Root`-only logic refuses it.
+        let other = propose(1, root_only(78));
+        vote_all(other, &[1, 2]);
+        System::set_block_number(executable_at(other));
+        assert_ok!(Governance::execute(
+            RuntimeOrigin::signed(9),
+            other,
+            bound()
+        ));
+        assert_eq!(probe::Touched::<Test>::get(), 77, "78 never ran");
+        assert!(events().iter().any(|e| matches!(
+            e,
+            Event::Executed {
+                proposal_id,
+                as_root: false,
+                result: Err(DispatchError::BadOrigin),
+                ..
+            } if *proposal_id == other
+        )));
     });
 }
