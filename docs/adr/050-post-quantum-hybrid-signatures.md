@@ -296,3 +296,37 @@ Checked before writing, on `origin/main` at the time of the PR:
     but its first release is unconfirmed.
 - `docs/adr/045-*.md:128-132`: the HPKE envelope is X25519-only.
 - `control-plane/internal/eventlog/eventlog.go:234`: event-log entries are Ed25519.
+
+## Stage 1 implementation notes (composite primitive, issue #262)
+
+The first stage-1 slice fixes the byte layout that §1 left to the implementing PR. It adds the primitive
+and the toolchain bump only; the surfaces in §3 (Agent identity and CompleteJoin, metering, event log,
+frontend releases) and the TLS channel binding follow in their own PRs, each dual-accept.
+
+- **Toolchain.** `control-plane/go.mod`, the Dockerfile base image and CI move to Go 1.27.5, the first
+  line that ships `crypto/mldsa` (erratum above). The protocol job keeps its own pinned Go, since it
+  never builds this code.
+- **Libraries.** Go: `crypto/ed25519`, `crypto/mldsa` and `golang.org/x/crypto/blake2b`
+  (`control-plane/internal/compositesig`). Rust: `aws-lc-rs` ML-DSA, `ed25519-dalek` and `blake2-rfc`
+  (`provider-agent/crates/agent-core/src/composite.rs`). No new third-party signature code is added.
+- **Signed message.** Both components sign
+  `M' = "openinfra-composite-v1\0" ‖ paramset (1 byte) ‖ len(ctx) (u16 big endian) ‖ ctx ‖ message`.
+  `paramset` is 1 for Ed25519 + ML-DSA-65 and 2 for Ed25519 + ML-DSA-87. The ML-DSA component uses pure
+  mode with an empty FIPS 204 context, so any FIPS 204 implementation interoperates.
+- **Surface context (`ctx`).** This is the one addition to §1's construction. Every surface passes its
+  own non-empty label of at most 255 bytes (for example `openinfra/metering/v1`), so a signature made
+  for one surface never verifies on another. It is part of the signed bytes, not of the key or the
+  signature, so it costs nothing on the wire.
+- **Public key, signature, seed.**
+  - Public key: `ed25519_pk (32) ‖ mldsa_pk` (1984 bytes for -65, 2624 for -87). The parameter set is
+    implied by the length.
+  - Signature: `ed25519_sig (64) ‖ mldsa_sig` (3373 bytes for -65, 4691 for -87).
+  - Seed: `ed25519_seed (32) ‖ mldsa_seed (32)`.
+  - Short id: `blake2b-256(public key)`, as in §1.
+- **Verification.** Both components always run, and every failure returns one uniform error, so a
+  caller learns nothing about which half failed. The Rust verifier uses `verify_strict` for Ed25519.
+- **Vectors.** `provider-agent/crates/agent-core/testdata/composite-signature-crosslang.json` holds three
+  rows (ML-DSA-65 with a short and an empty message, ML-DSA-87 with a binary message). Each row carries
+  a Go signature (deterministic ML-DSA) and a Rust signature. Both suites verify both signatures, and
+  the Go suite reproduces the Go signature byte for byte. Tests 1 and 2 of "Tests required" are covered
+  here; tests 4 and 6 belong to the following slices, and 3 and 7 are outside stage 1.
