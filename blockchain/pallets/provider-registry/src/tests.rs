@@ -101,9 +101,25 @@ fn set_has_pending_slash(account: u64, value: bool) {
     });
 }
 
+frame_support::parameter_types! {
+    pub static AdjudicatorAccounts: Vec<u64> = vec![ADJUDICATOR];
+}
+pub struct Adjudicators;
+impl frame_support::traits::SortedMembers<u64> for Adjudicators {
+    fn sorted_members() -> Vec<u64> {
+        AdjudicatorAccounts::get()
+    }
+}
+
 impl crate::Config for Test {
     type RegistrationOrigin = frame_system::EnsureRoot<u64>;
     type StatusOrigin = frame_system::EnsureRoot<u64>;
+    // ADR-049 stage C: root (rollback arm) OR the adjudicator account standing
+    // in for the governance origin, so the tests can tell the two apart.
+    type AdjudicationOrigin = frame_support::traits::EitherOfDiverse<
+        frame_system::EnsureRoot<u64>,
+        frame_system::EnsureSignedBy<Adjudicators, u64>,
+    >;
     type SchedulableMirror = ();
     type Currency = Balances;
     // ADR-046 §3 (issue #230): the deposit's tagged hold + amount.
@@ -117,6 +133,9 @@ impl crate::Config for Test {
     type WeightInfo = ();
 }
 
+/// Stands in for ADR-049's governance origin in this mock: satisfies
+/// `AdjudicationOrigin` only.
+const ADJUDICATOR: u64 = 99;
 const PROVIDER: u64 = 1;
 const OTHER_PROVIDER: u64 = 2;
 
@@ -895,5 +914,194 @@ fn an_under_funded_provider_cannot_publish_its_key() {
             Error::<Test>::InsufficientKeyDepositFunds
         );
         assert!(ProviderRegistry::encryption_key(8).is_none());
+    });
+}
+
+// ---------------------------------------------------------------------
+// ADR-049 §3 stage C (issue #335): the status split, activate(), #192
+// ---------------------------------------------------------------------
+
+fn bond(provider: u64) {
+    assert_ok!(ProviderRegistry::bond_stake(
+        RuntimeOrigin::signed(provider),
+        MinStake::get()
+    ));
+}
+
+fn status_of(provider: u64) -> ProviderStatus {
+    crate::Providers::<Test>::get(provider).unwrap().status
+}
+
+#[test]
+fn activate_is_self_service_and_bond_gated() {
+    new_test_ext().execute_with(|| {
+        register_and_verify(PROVIDER, 1);
+
+        // Not bonded: refused.
+        assert_noop!(
+            ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)),
+            Error::<Test>::InsufficientBondForActive
+        );
+        // Only the provider itself: another account, an adjudicator and
+        // root do not make a provider Active through this call.
+        bond(PROVIDER);
+        assert_noop!(
+            ProviderRegistry::activate(RuntimeOrigin::signed(OTHER_PROVIDER)),
+            Error::<Test>::ProviderNotFound
+        );
+        assert_noop!(
+            ProviderRegistry::activate(RuntimeOrigin::root()),
+            sp_runtime::DispatchError::BadOrigin
+        );
+
+        assert_ok!(ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)));
+        assert_eq!(status_of(PROVIDER), ProviderStatus::Active);
+        System::assert_last_event(
+            crate::Event::StatusChanged {
+                provider: PROVIDER,
+                status: ProviderStatus::Active,
+            }
+            .into(),
+        );
+
+        // Not repeatable.
+        assert_noop!(
+            ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)),
+            Error::<Test>::InvalidStatusTransition
+        );
+    });
+}
+
+#[test]
+fn activate_requires_the_verified_status() {
+    new_test_ext().execute_with(|| {
+        register(PROVIDER, 1);
+        bond(PROVIDER);
+        // Registered, not yet Verified by the Control Plane: refused.
+        assert_noop!(
+            ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)),
+            Error::<Test>::InvalidStatusTransition
+        );
+        // Suspended providers are reinstated by adjudication, never by themselves.
+        assert_ok!(ProviderRegistry::set_status(
+            RuntimeOrigin::root(),
+            PROVIDER,
+            ProviderStatus::Verified
+        ));
+        assert_ok!(ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)));
+        assert_ok!(ProviderRegistry::set_status(
+            RuntimeOrigin::signed(ADJUDICATOR),
+            PROVIDER,
+            ProviderStatus::Suspended
+        ));
+        assert_noop!(
+            ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)),
+            Error::<Test>::InvalidStatusTransition
+        );
+    });
+}
+
+#[test]
+fn status_edges_are_split_by_origin() {
+    new_test_ext().execute_with(|| {
+        let adjudicator = || RuntimeOrigin::signed(ADJUDICATOR);
+        register(PROVIDER, 1);
+        bond(PROVIDER);
+
+        // The CP-delegated edges refuse the adjudication origin ...
+        assert_noop!(
+            ProviderRegistry::set_status(adjudicator(), PROVIDER, ProviderStatus::Verified),
+            sp_runtime::DispatchError::BadOrigin
+        );
+        // ... and accept the CP's StatusOrigin.
+        assert_ok!(ProviderRegistry::set_status(
+            RuntimeOrigin::root(),
+            PROVIDER,
+            ProviderStatus::Verified
+        ));
+        assert_noop!(
+            ProviderRegistry::set_status(adjudicator(), PROVIDER, ProviderStatus::Active),
+            sp_runtime::DispatchError::BadOrigin
+        );
+        assert_ok!(ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)));
+
+        // Punitive edges: a plain signed account (even the provider) is refused,
+        // the adjudication origin passes.
+        for outsider in [PROVIDER, OTHER_PROVIDER] {
+            assert_noop!(
+                ProviderRegistry::set_status(
+                    RuntimeOrigin::signed(outsider),
+                    PROVIDER,
+                    ProviderStatus::Suspended
+                ),
+                sp_runtime::DispatchError::BadOrigin
+            );
+        }
+        assert_ok!(ProviderRegistry::set_status(
+            adjudicator(),
+            PROVIDER,
+            ProviderStatus::Suspended
+        ));
+        assert_ok!(ProviderRegistry::set_status(
+            adjudicator(),
+            PROVIDER,
+            ProviderStatus::Active
+        ));
+        assert_ok!(ProviderRegistry::set_status(
+            adjudicator(),
+            PROVIDER,
+            ProviderStatus::Removed
+        ));
+        // Rollback release: root still satisfies every edge.
+        register(OTHER_PROVIDER, 2);
+        assert_ok!(ProviderRegistry::set_status(
+            RuntimeOrigin::root(),
+            OTHER_PROVIDER,
+            ProviderStatus::Removed
+        ));
+    });
+}
+
+/// Issue #192: reinstatement (`Suspended -> Active`) is bond-gated like the
+/// first activation -- a provider slashed below `MinStake` cannot be put
+/// back into scheduling.
+#[test]
+fn reinstatement_requires_the_bond_issue_192() {
+    new_test_ext().execute_with(|| {
+        register_and_verify(PROVIDER, 1);
+        bond(PROVIDER);
+        assert_ok!(ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)));
+        assert_ok!(ProviderRegistry::set_status(
+            RuntimeOrigin::signed(ADJUDICATOR),
+            PROVIDER,
+            ProviderStatus::Suspended
+        ));
+
+        // The stake falls below the minimum while suspended.
+        let (_slashed, _forced) = ProviderRegistry::slash_bond(&PROVIDER, MinStake::get());
+        assert_noop!(
+            ProviderRegistry::set_status(
+                RuntimeOrigin::signed(ADJUDICATOR),
+                PROVIDER,
+                ProviderStatus::Active
+            ),
+            Error::<Test>::InsufficientBondForActive
+        );
+        assert_noop!(
+            ProviderRegistry::set_status(RuntimeOrigin::root(), PROVIDER, ProviderStatus::Active),
+            Error::<Test>::InsufficientBondForActive
+        );
+        assert_eq!(status_of(PROVIDER), ProviderStatus::Suspended);
+
+        // Re-bonded: reinstatement passes.
+        assert_ok!(ProviderRegistry::bond_stake(
+            RuntimeOrigin::signed(PROVIDER),
+            MinStake::get()
+        ));
+        assert_ok!(ProviderRegistry::set_status(
+            RuntimeOrigin::signed(ADJUDICATOR),
+            PROVIDER,
+            ProviderStatus::Active
+        ));
     });
 }
