@@ -54,7 +54,11 @@ extern crate alloc;
 pub use pallet::*;
 
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
-use frame_support::{pallet_prelude::*, traits::EnsureOrigin, weights::Weight};
+use frame_support::{
+    pallet_prelude::*,
+    traits::{Contains, EnsureOrigin},
+    weights::Weight,
+};
 use scale_info::TypeInfo;
 use sp_runtime::traits::Saturating;
 
@@ -200,6 +204,7 @@ pub mod pallet {
     use alloc::boxed::Box;
     use frame_support::{
         dispatch::{DispatchResultWithPostInfo, GetDispatchInfo, PostDispatchInfo},
+        traits::UnfilteredDispatchable,
         traits::{Get, StorageVersion},
     };
     use frame_system::pallet_prelude::*;
@@ -221,12 +226,22 @@ pub mod pallet {
         /// [`Config::CallOrigin`].
         type Proposal: Parameter
             + Dispatchable<RuntimeOrigin = Self::CallOrigin, PostInfo = PostDispatchInfo>
+            + UnfilteredDispatchable<RuntimeOrigin = Self::CallOrigin>
             + GetDispatchInfo;
+
+        /// ADR-049 §7 (stage D): the NAMED calls an executed proposal
+        /// dispatches with `Root` instead of the governance origin -- the
+        /// runtime-upgrade authorisation and the sudo key rotation, which
+        /// only `Root` can perform and which the sudo key itself is refused
+        /// outside this path. Exact matches only: a call that merely
+        /// WRAPS a listed call is not listed, so it runs (and fails) with
+        /// the governance origin. Stage A/B runtimes list nothing here.
+        type RootCalls: Contains<Self::Proposal>;
 
         /// The runtime's origin type, convertible from [`GovernanceOrigin`]
         /// (the runtime's `RuntimeOrigin`). Named apart from
         /// `frame_system::Config::RuntimeOrigin` so paths stay unambiguous.
-        type CallOrigin: From<GovernanceOrigin>;
+        type CallOrigin: From<GovernanceOrigin> + From<frame_system::RawOrigin<Self::AccountId>>;
 
         /// The bonded validator set that forms the governance body.
         type Validators: ValidatorSet<Self::AccountId>;
@@ -325,6 +340,9 @@ pub mod pallet {
         Executed {
             proposal_id: u32,
             call_hash: T::Hash,
+            /// Whether the call was one of [`Config::RootCalls`] and ran
+            /// as `Root` (audit trail, ADR-049 §7).
+            as_root: bool,
             result: DispatchResult,
         },
         /// A proposal that missed its voting deadline or its execution
@@ -556,10 +574,20 @@ pub mod pallet {
             // the call cannot re-enter its own proposal.
             Self::remove_proposal(proposal_id, &proposal.proposer);
 
-            let result = call.dispatch(T::CallOrigin::from(GovernanceOrigin::Governance));
+            // A named root call (ADR-049 §7) runs as Root, bypassing the
+            // call filter exactly as `pallet-sudo` does -- the only way
+            // governance, and nothing else, reaches `Root`. Everything else
+            // runs with the governance origin through the normal filter.
+            let as_root = T::RootCalls::contains(&call);
+            let result = if as_root {
+                call.dispatch_bypass_filter(frame_system::RawOrigin::Root.into())
+            } else {
+                call.dispatch(T::CallOrigin::from(GovernanceOrigin::Governance))
+            };
             Self::deposit_event(Event::Executed {
                 proposal_id,
                 call_hash: proposal.call_hash,
+                as_root,
                 result: result.map(|_| ()).map_err(|e| e.error),
             });
 
