@@ -848,7 +848,15 @@ and transaction 14 because calls were removed. The Agent publishes its own offer
 The Control Plane's `resourcemarket` reconciler and the bridge's `AnnounceOfferFor` and `RemoveOfferFor` are
 deleted; the bridge keeps only the finalized offer read.
 
-Consequences to know: an Agent in `chain_mode: off` publishes no on-chain offer (only on-chain scheduling reads
-offers, and it already needs a chain mode), and nothing withdraws an offer automatically any more: `remove_offer`
-stays an operator decision, like releasing a bond. `RegistrationOrigin` (slice 2) and `LeaseOrigin` (slice 3, which
-needs a signed path for Created to Active, Expired and Disputed first) remain.
+Consequences, answered. (1) *Withdrawal.* An offer alone carries no scheduling power: on-chain scoring re-checks
+Active status (`pallet-scheduling::score_candidate`), and `SchedulableProviders` is recomputed on every status change
+including suspension and a slash (test `a_standing_offer_alone_never_makes_a_provider_schedulable`). So a suspended
+or slashed provider with a standing offer is never chosen and drops out of the mirror. Liveness ("is the Agent
+reachable now") was never a consensus fact (ADR-038 §1); the old reconciler's offline withdrawal was a Control Plane
+approximation, and an unreachable provider's lease is handled by the existing unconfirmed-deploy path. `remove_offer`
+stays an operator decision, like releasing a bond. (2) *`chain_mode: off`.* The default scheduler (off-chain ranking
+from Postgres and Redis heartbeats) never reads offers, and `OnChainSchedulingEnabled` is false by default, so
+default and dev deployments keep their place in the market. Only on-chain scheduling reads offers, so the Agent also
+publishes its offer once at the end of `join` (best effort, any `chain_mode`), and the daemon loop keeps it in sync in
+`verify` and `pull` modes. `RegistrationOrigin` (slice 2) and `LeaseOrigin` (slice 3, which needs a signed path for
+Created to Active, Expired and Disputed first) remain.

@@ -473,13 +473,7 @@ async fn handle_start(dev: bool) -> Result<()> {
                     Arc::clone(verifier),
                     identity_manager.clone(),
                     account,
-                    agent_chain::offer::DesiredOffer::from_inventory(
-                        inventory.cpu_cores,
-                        inventory.total_memory_mb,
-                        inventory.total_storage_gb,
-                        &config.agent.zone,
-                        inventory.virtualization_capable,
-                    ),
+                    inventory_offer(&config, &inventory),
                 ),
                 Err(error) => warn!(
                     %error,
@@ -1088,6 +1082,47 @@ async fn handle_join(dev: bool) -> Result<()> {
         info!("mTLS leaf certificate issued and persisted (ADR-027 enrollment)");
     }
 
+    // ADR-049 §2 (issue #337): the Control Plane no longer publishes offers, so
+    // a provider that just became Active publishes its own right away -- the
+    // join's one-shot, best effort (never fails the join), covering Agents in
+    // `chain_mode: off` that run no offer loop. The daemon's loop in
+    // verify/pull modes keeps the offer in sync afterwards.
+    if !bond_verifier_unavailable {
+        ensure_join_verifier(&config, &mut bond_verifier, &mut bond_verifier_unavailable).await;
+        if let Some(verifier) = bond_verifier.as_ref() {
+            let desired = inventory_offer(&config, &inventory);
+            // announce, then declare attributes, then a confirming read.
+            for _ in 0..3 {
+                match agent_chain::offer::offer_once(
+                    &**verifier,
+                    &identity,
+                    &account,
+                    &desired,
+                    &agent_chain::submit::SubmitTiming::default(),
+                )
+                .await
+                {
+                    Ok(agent_chain::offer::OfferOutcome::Published(step)) => {
+                        info!(?step, "join offer step landed (ADR-049 §2)");
+                    }
+                    Ok(outcome) => {
+                        info!(?outcome, "join offer step: nothing more to publish");
+                        break;
+                    }
+                    Err(error) => {
+                        warn!(
+                            %error,
+                            "DEGRADED: the join's offer step did not publish this \
+                             provider's on-chain offer; a verify/pull-mode daemon \
+                             publishes it, or re-run join"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     info!(provider_id = %joined.provider_id, "provider joined Control Plane");
     println!("Provider ACTIVE: {}", joined.provider_id);
     Ok(())
@@ -1116,6 +1151,21 @@ fn is_activation_bond_precondition(status: &tonic::Status) -> bool {
 /// `activate` (providerjoin's `ErrActivationSelfService` mapping). The message
 /// is the signal, same deliberate coupling as the bond precondition; a reworded
 /// Control Plane message degrades to a loud join failure, never a wrong call.
+/// What this Agent publishes as its on-chain offer, from its host inventory and
+/// zone (ADR-049 §2): shared by the daemon's offer loop and the join's one-shot.
+fn inventory_offer(
+    config: &AgentConfig,
+    inventory: &agent_inventory::SystemResources,
+) -> agent_chain::offer::DesiredOffer {
+    agent_chain::offer::DesiredOffer::from_inventory(
+        inventory.cpu_cores,
+        inventory.total_memory_mb,
+        inventory.total_storage_gb,
+        &config.agent.zone,
+        inventory.virtualization_capable,
+    )
+}
+
 fn is_activation_self_service_precondition(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::FailedPrecondition
         && status
