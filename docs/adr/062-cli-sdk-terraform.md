@@ -2,8 +2,7 @@
 
 ## Status
 
-Proposed. Not accepted. This document authorizes no implementation and changes no code. It is written
-for the repository owner to review and, if accepted, to settle the open questions below. Refs #346.
+Accepted (by the repository owner, 2026-12-18, via the project's decision card: the recommended answers to the questions in the Decisions section were accepted, except the economy questions, which stay open). This acceptance does not authorize implementation of any stage. The licence decision for smoldot (Q3) must be taken explicitly before Stage B.
 
 It is not one of the gates named in ADR-012 §6 or ADR-043 §5. It answers issue #346, which asks for the
 tenant-side tooling of the AWS equivalent (tracking issue #255, section P4): one command-line tool, SDKs
@@ -400,41 +399,36 @@ A future implementation must pass each of these before it ships.
 - Tenant key loss stays unrecoverable. Documentation for the "five minutes" guide must say so on the
   first page, as ADR-012 §4 requires.
 
+## Decisions (accepted 2026-12-18)
+
+- Q2 (key store): a passphrase keystore, with a memory-hard KDF, AES-256-GCM, and the parameters stored beside the ciphertext, before any public network. Hardware and OS keychains come later. Reason: no new dependency class, and it works on every OS.
+- Q3 (light-client licence for the CLI): the owner decides explicitly before Stage B. If refused, the CLI uses the tenant's own node over loopback. Reason: linking smoldot into a distributed CLI is a new distribution.
+- Q5 (Terraform state): a local file or a tenant-chosen backend only. OpenInfra never hosts it. Reason: a hosted backend would be a Portal holding tenant data.
+- Q6 (SDK order): Go, then TypeScript, then Python. Reason: Go exists, and the CLI is Go.
+- Q9 (public Terraform registry): publish only after Stage E, with an Ed25519 GPG key for checksums. Reason: the signing key must be ready and reviewed first.
+- Q11 (spec message): amend ADR-045 §2 in a separate change to match the code's encoding (salt followed by DeployRequest). Reason: the code is tested, and changing the commitment bytes now would invalidate existing vectors.
+
 ## Open questions for the accepting reviewer
 
-1. **Binary and module.** Should the CLI be a new `cmd/openinfra` in the existing `control-plane` Go
-   module, or a separate module that imports only the tenant client? **Recommendation:** keep it in the
-   existing module for Stage A, with `tenantctl` as an alias. Move it to its own module at Stage D, when
-   the SDK's public package exists. A separate module now would duplicate `blockchainbridge` code.
-2. **Key store before any public network.** Passphrase keystore, OS keychain, or hardware? **Recommendation:**
-   a passphrase keystore (memory-hard KDF, AES-256-GCM, parameters stored beside the ciphertext), with
-   hardware and keychains as later additions. It needs no new dependency class and works on every OS.
-3. **Light-client licence for the CLI.** ADR-044's licence amendment permits smoldot only in an unmodified
-   `provider-agent`. Linking it into a distributed CLI is a new distribution, and the owner must decide it
-   before Stage B. **Recommendation:** decide explicitly before Stage B. If refused, the CLI uses the
-   tenant's own node over loopback, which is trust in the tenant's own machine and is acceptable.
-4. **Salt derivation.** Keep ADR-045's random salt and store it, or derive it from the tenant key and the
-   workload id? **Recommendation:** derive it (§7). It keeps the salt out of Terraform state and out of
-   every log, and retries work from the key alone. It requires amending ADR-045 §2.
-5. **Terraform state location.** Local file by default, tenant-chosen backend, or an OpenInfra-hosted
-   backend? **Recommendation:** local or tenant-chosen only. A hosted backend would be a Portal holding
-   tenant data, which ADR-043 §1 forbids.
-6. **SDK order.** **Recommendation:** Go (exists, and the CLI is Go), then TypeScript (browser-side wallet
-   signing and dashboards), then Python (tenant scripting and data work). Confirm the order before Stage D.
-7. **Multi-replica service in Terraform.** One lease per replica, or a scheduler-level replica count?
-   **Recommendation:** one lease per replica for v1. It needs no scheduler change and no proto change. A
-   replica count in `pallet-scheduling` is a later ADR.
-8. **Pricing.** Should the CLI or SDK set or display an OpenInfra price? **Recommendation:** no. The CLI
-   shows the fee quote from the chain once ADR-046 lands, and the provider market sets the price under
-   ADR-029 and ADR-030. The product decides any default price; this ADR does not.
-9. **Public Terraform registry.** Publish there, or only through a private mirror? **Recommendation:**
-   publish after Stage E, with an Ed25519 GPG key for the checksums. Publishing requires the signing
-   key to be ready and reviewed first.
-10. **Portal reads.** May the CLI read from a Portal for listings? **Recommendation:** yes, for listings
-    only. Every value the tenant acts on is re-read from chain state before signing.
-11. **Spec message.** Amend ADR-045 §2 to match the `salt ‖ DeployRequest` encoding, or move the code to
-    the `WorkloadSpec` message? **Recommendation:** amend ADR-045 §2 to match the code. The code is
-    tested, and changing the commitment bytes now would invalidate existing vectors for no security gain.
+**Q1. Binary and module.** Should the CLI be a new `cmd/openinfra` in the existing `control-plane` Go
+module, or a separate module that imports only the tenant client? **Recommendation:** keep it in the
+existing module for Stage A, with `tenantctl` as an alias. Move it to its own module at Stage D, when
+the SDK's public package exists. A separate module now would duplicate `blockchainbridge` code.
+
+**Q4. Salt derivation.** Keep ADR-045's random salt and store it, or derive it from the tenant key and the
+workload id? **Recommendation:** derive it (§7). It keeps the salt out of Terraform state and out of
+every log, and retries work from the key alone. It requires amending ADR-045 §2.
+
+**Q7. Multi-replica service in Terraform.** One lease per replica, or a scheduler-level replica count?
+**Recommendation:** one lease per replica for v1. It needs no scheduler change and no proto change. A
+replica count in `pallet-scheduling` is a later ADR.
+
+**Q8. Pricing.** Should the CLI or SDK set or display an OpenInfra price? **Recommendation:** no. The CLI
+shows the fee quote from the chain once ADR-046 lands, and the provider market sets the price under
+ADR-029 and ADR-030. The product decides any default price; this ADR does not.
+
+**Q10. Portal reads.** May the CLI read from a Portal for listings? **Recommendation:** yes, for listings
+only. Every value the tenant acts on is re-read from chain state before signing.
 
 ## Verification
 
