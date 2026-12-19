@@ -28,6 +28,15 @@ Run manually (against a real database, never against `$POSTGRES_DB` in the
 Compose dev stack unless you mean it) with `psql -f`, applying each block in
 the order below, top to bottom.
 
+## 000028_event_log_composite_signature.sql
+```sql
+ALTER TABLE event_log DROP COLUMN IF EXISTS composite_signature;
+```
+Rollback here discards the ML-DSA-bearing audit copy of each entry's
+signature. `event_id`, the hash chain and the Ed25519 `signature` are
+untouched, so every entry still verifies as a legacy entry and witnesses
+keep working; only the post-quantum evidence is lost.
+
 ## 000027_metering_composite_signature.sql
 ```sql
 ALTER TABLE metering_evidence DROP COLUMN IF EXISTS composite_signature;

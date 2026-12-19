@@ -377,3 +377,57 @@ frontend releases) and the TLS channel binding follow in their own PRs, each dua
     Agent rollback keeps billing.
 - **Idempotency.** The evidence hash covers the canonical bytes only, so a retry that differs only by
   the composite signature is the same duplicate; the first stored copy wins.
+
+### Stage 1, slice 4: the event log
+
+- **Entry.** `Entry.CompositeSignature` (3373 bytes for ML-DSA-65) is the composite signature over the
+  same `SignedBytes` as the Ed25519 `signature`, under the context `openinfra/eventlog/v1`, by the
+  composite key whose Ed25519 half is `signer_public_key`. It is **not** part of `event_id` or of
+  `SignedBytes`, so a legacy replica and a composite replica of the same event agree on its identity,
+  and a log may switch a signer to composite in the middle of a chain.
+- **Signer.** The Control Plane's event-log signer is the bridge account. `Registrar` gets an optional
+  composite identity: the bridge-account Ed25519 key plus a 32-byte ML-DSA seed read from
+  `<SUBSTRATE_SIGNER_KEY_FILE>.mldsa` (`.gitignore` covers `*.mldsa`).
+  - A missing seed is created once, mode 0600: written to a temporary file, fsynced, hard-linked into
+    place (which fails rather than replace a seed that appeared meanwhile), then the directory is
+    fsynced, so a crash cannot leave a short or empty seed file.
+  - An existing seed is refused unless it is exactly 32 bytes, a regular file, and has no group or
+    other permission bits (checked on the opened file, not on the path): a loosely protected seed is
+    treated as already disclosed rather than used.
+  - If the seed cannot be read, created or accepted (for example a read-only secret mount), the
+    Control Plane logs a warning and keeps signing Ed25519 only.
+  - The ML-DSA seed is as sensitive as the bridge key and belongs in the same secret store.
+- **Verification.** `VerifyEntryWith`, `VerifyChainWith` and `VerifyChainFromWith` take a
+  `CompositeKeys` resolver (Ed25519 signer key to composite public key). A composite signature whose
+  signer has a resolvable key must verify on both halves, and the key must start with the entry's own
+  signer key, or the entry is refused (`ErrInvalidCompositeSignature`). One whose signer has no listed
+  key cannot be checked and is ignored. `VerifyEntry` and `VerifyChain` are unchanged. The witness reads
+  its trusted composite keys from `EVENTWITNESS_COMPOSITE_KEYS` and reports how many entries carried a
+  composite signature and whether they were checked, so a witness without keys never looks as if it had
+  verified them. The Control Plane logs its composite public key at startup for that purpose.
+- **Storage and wire.** `event_log.composite_signature` (migration 000028, NULL for legacy rows, never
+  rewritten) and `EventEnvelope.composite_signature = 15`; the portal log file carries it through but
+  its projection still verifies Ed25519 only.
+- **Provider-signed entries.** `AppendProviderSigned` knows only the expected Ed25519 signer, so it
+  cannot check a composite signature and drops it before insert rather than storing an unverified one.
+  Composite provider-signed events need a registered composite key in that path and are a later slice.
+
+### The downgrade window (all stage 1 surfaces)
+
+Stage 1 is dual-accept on purpose, so that every slice stays reversible: a verifier accepts the legacy
+Ed25519-only form and the composite form. The consequence, stated explicitly: **a signer that has
+registered a composite key can still produce, and a verifier will still accept, an Ed25519-only
+signature on every stage 1 surface** (join challenge, metering evidence, event-log entries, and the
+later surfaces). Anyone who can forge the Ed25519 key, which is the quantum threat this ADR exists for,
+can therefore present a legacy signature for an identity that has already upgraded. The composite
+signatures stage 1 adds protect the evidence an honest upgraded signer produces (it stays checkable and
+unforgeable after the Ed25519 key falls), not against a downgrade.
+
+That window closes at **stage 4**, and only there: when every identity has rotated, verifiers stop
+accepting an Ed25519-only signature for any identity that has a registered composite key (and then for
+any identity at all). Stage 4 is one-way and needs its own owner confirmation. Closing it earlier, per
+identity, was considered and rejected for stage 1 because it breaks the rollback this ADR promises: an
+Agent or Control Plane restored to a previous binary would stop being accepted. Until stage 4, the
+mitigation is that a registered composite key cannot be replaced by a join (a rotation needs ADR-049's
+signed old to new link), and that every verifier that sees a legacy signature for an upgraded identity
+may log it, which is the signal an operator needs to measure when stage 4 is safe.

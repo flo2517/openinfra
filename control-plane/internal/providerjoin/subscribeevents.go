@@ -64,6 +64,8 @@ func entryToEnvelope(entry eventlog.Entry) *sharedv1.EventEnvelope {
 		PayloadHash:     entry.PayloadHash[:],
 		SignerPublicKey: entry.SignerPublicKey[:],
 		SignatureBytes:  entry.Signature[:],
+
+		CompositeSignature: entry.CompositeSignature,
 	}
 	if entry.ChainAnchor != nil {
 		envelope.ChainAnchor = &sharedv1.ChainAnchor{

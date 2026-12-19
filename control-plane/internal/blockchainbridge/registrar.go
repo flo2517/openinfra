@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"github.com/openinfra/network/internal/compositesig"
 	"math/bits"
 	"os"
 	"sync"
@@ -576,6 +577,9 @@ type Registrar struct {
 	account      [ed25519.PublicKeySize]byte
 	pollInterval time.Duration
 	mu           sync.Mutex
+	// composite is the optional ADR-050 composite identity used only for
+	// event-log signing (eventsigning.go); extrinsics stay Ed25519.
+	composite *compositesig.PrivateKey
 }
 
 // lock acquires r.mu, giving up with ctx.Err() if ctx is done first.

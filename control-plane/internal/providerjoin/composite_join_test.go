@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/eventlog"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 	"google.golang.org/grpc/codes"
@@ -237,5 +238,17 @@ func TestBeginRequestHashBindsTheCompositeKey(t *testing.T) {
 func TestJoinCompositeContextLiteral(t *testing.T) {
 	if JoinCompositeContext != "openinfra/join/v1" {
 		t.Fatalf("JoinCompositeContext = %q; the Agent and the vectors use openinfra/join/v1", JoinCompositeContext)
+	}
+}
+
+// ADR-050 stage 1: a composite event-log signature crosses the SubscribeEvents
+// wire intact.
+func TestEntryToEnvelopeCarriesTheCompositeSignature(t *testing.T) {
+	entry := eventlog.Entry{CompositeSignature: []byte{1, 2, 3}}
+	if got := entryToEnvelope(entry).GetCompositeSignature(); string(got) != string(entry.CompositeSignature) {
+		t.Fatalf("composite signature = %v, want %v", got, entry.CompositeSignature)
+	}
+	if got := entryToEnvelope(eventlog.Entry{}).GetCompositeSignature(); len(got) != 0 {
+		t.Fatalf("a legacy entry must carry no composite signature, got %d bytes", len(got))
 	}
 }

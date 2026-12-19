@@ -121,6 +121,18 @@ func run() error {
 		return fmt.Errorf("configure Substrate registrar: %w", err)
 	}
 
+	// ADR-050 stage 1: give the event-log signer its composite Ed25519 +
+	// ML-DSA-65 identity, built on the same bridge-account key, with the ML-DSA
+	// seed next to the key file. Optional: if it cannot be loaded or created
+	// (e.g. a read-only secret mount) the event log keeps signing with Ed25519
+	// alone, which every verifier accepts until ADR-050 stage 4 -- loudly, not
+	// silently.
+	if err := registrar.LoadCompositeIdentity(signerKeyFile + ".mldsa"); err != nil {
+		slog.Warn("event-log composite signing (ADR-050) is disabled; entries carry Ed25519 signatures only", "error", err)
+	} else {
+		slog.Info("event-log composite signing (ADR-050) is enabled; give witnesses this key in EVENTWITNESS_COMPOSITE_KEYS", "composite_public_key", hex.EncodeToString(registrar.CompositePublicKey()))
+	}
+
 	address := envOrDefault("CONTROL_PLANE_GRPC_ADDR", "127.0.0.1:50051")
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
