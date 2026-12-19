@@ -1,5 +1,6 @@
 mod bandwidth;
 mod rate_limit;
+mod secret_store;
 mod security_group;
 pub mod vm;
 
@@ -22,6 +23,7 @@ use bollard::network::CreateNetworkOptions;
 use bollard::Docker;
 use futures_util::StreamExt;
 pub use rate_limit::{CommandRunner, RateLimiter, SystemCommandRunner};
+pub use secret_store::{SecretStore, SECRETS_MOUNT_PATH};
 pub use security_group::SecurityGroupEnforcer;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -90,6 +92,11 @@ pub struct ContainerSpec {
     /// must apply ADR-035 §3's nftables enforcement once the container is
     /// running.
     pub security_group_rules: Option<Vec<SecurityGroupRule>>,
+    /// ADR-051 §3: the host directory holding this workload's secret files
+    /// (written by `SecretStore::materialize`), bind-mounted READ-ONLY at
+    /// [`SECRETS_MOUNT_PATH`]. `None` (every workload without secrets) adds no
+    /// mount. The directory is the Agent's own, never a tenant-chosen path.
+    pub secrets_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -503,7 +510,7 @@ impl ContainerEngine for BollardEngine {
         for mount in &spec.volume_mounts {
             self.ensure_volume(&mount.volume_name).await?;
         }
-        let mounts: Vec<bollard::models::Mount> = spec
+        let mut mounts: Vec<bollard::models::Mount> = spec
             .volume_mounts
             .iter()
             .map(|mount| bollard::models::Mount {
@@ -514,6 +521,19 @@ impl ContainerEngine for BollardEngine {
                 ..Default::default()
             })
             .collect();
+        // ADR-051 §3: the one host-path bind mount this engine makes -- the
+        // Agent's own per-workload secret directory, read-only, never a
+        // tenant-chosen path (ADR-034 §6's "no host-path bind" concerns the
+        // Cinder volumes above, which stay named volumes).
+        if let Some(dir) = spec.secrets_dir.as_ref() {
+            mounts.push(bollard::models::Mount {
+                target: Some(SECRETS_MOUNT_PATH.to_string()),
+                source: Some(dir.to_string_lossy().into_owned()),
+                typ: Some(bollard::models::MountTypeEnum::BIND),
+                read_only: Some(true),
+                ..Default::default()
+            });
+        }
         let host_config = HostConfig {
             memory: Some(spec.memory_bytes),
             memory_swap: Some(spec.memory_bytes),
@@ -805,6 +825,8 @@ pub struct DockerExecutor {
     engine: Arc<dyn ContainerEngine>,
     state: Arc<LocalState>,
     settings: ExecutorSettings,
+    /// ADR-051: where this executor materializes a workload's secrets.
+    secret_store: SecretStore,
     operation_lock: Mutex<()>,
 }
 
@@ -817,6 +839,7 @@ impl DockerExecutor {
         let executor = Self {
             engine: Arc::new(BollardEngine::connect()?),
             state,
+            secret_store: SecretStore::new(settings.secrets_dir.clone()),
             settings,
             operation_lock: Mutex::new(()),
         };
@@ -834,9 +857,19 @@ impl DockerExecutor {
         Ok(Self {
             engine,
             state,
+            secret_store: SecretStore::new(settings.secrets_dir.clone()),
             settings,
             operation_lock: Mutex::new(()),
         })
+    }
+
+    /// ADR-051 §5: best-effort erasure of a workload's secret directory. A
+    /// failure is logged by workload id and error kind -- never a value -- and
+    /// does not mask the outcome that triggered it.
+    fn erase_secrets(&self, workload_id: &str) {
+        if let Err(error) = self.secret_store.erase(workload_id) {
+            error!(%workload_id, %error, "failed to erase the workload's secrets");
+        }
     }
 
     fn validate_settings(settings: &ExecutorSettings) -> Result<(), ExecutorError> {
@@ -1194,6 +1227,7 @@ impl DockerExecutor {
                 egress_mbps: limits.egress_mbps,
                 volume_mounts,
                 security_group_rules,
+                secrets_dir: None,
             },
         ))
     }
@@ -1429,7 +1463,7 @@ pub async fn collect_workload_bandwidth(
 impl Executor for DockerExecutor {
     async fn deploy(&self, request: DeployRequest) -> Result<String> {
         let _guard = self.operation_lock.lock().await;
-        let (candidate, spec) = self.deployment(&request)?;
+        let (candidate, mut spec) = self.deployment(&request)?;
         let reservation = self
             .state
             .reserve_workload(&candidate, self.settings.max_workloads)?;
@@ -1489,13 +1523,39 @@ impl Executor for DockerExecutor {
                 for mount in &spec.volume_mounts {
                     self.engine.ensure_volume(&mount.volume_name).await?;
                 }
-                let container_id = self.engine.create(&spec).await?;
+                // ADR-051 §3: the sealed spec's secrets are written to the
+                // workload's memory-backed secret directory BEFORE the
+                // container is created, so it is bind-mounted read-only from
+                // its first instruction -- never started without them. The
+                // values live only in that directory (never in `record`, the
+                // local state or a log).
+                if !request.secrets.is_empty() {
+                    match self
+                        .secret_store
+                        .materialize(&request.workload_id, &request.secrets)
+                    {
+                        Ok(dir) => spec.secrets_dir = Some(dir),
+                        Err(error) => {
+                            record.phase = WorkloadPhase::Failed;
+                            self.state.store_workload(&record)?;
+                            return Err(error.into());
+                        }
+                    }
+                }
+                let container_id = match self.engine.create(&spec).await {
+                    Ok(container_id) => container_id,
+                    Err(error) => {
+                        self.erase_secrets(&record.workload_id);
+                        return Err(error.into());
+                    }
+                };
                 record.container_id = Some(container_id.clone());
                 record.phase = WorkloadPhase::Starting;
                 if let Err(error) = self.state.store_workload(&record) {
                     if let Err(cleanup_error) = self.engine.remove(&container_id).await {
                         error!(%container_id, %cleanup_error, "failed to remove container after persistence failure");
                     }
+                    self.erase_secrets(&record.workload_id);
                     return Err(error.into());
                 }
                 container_id
@@ -1505,12 +1565,14 @@ impl Executor for DockerExecutor {
         if let Err(error) = self.engine.start(&container_id).await {
             record.phase = WorkloadPhase::Failed;
             self.state.store_workload(&record)?;
+            self.erase_secrets(&record.workload_id);
             return Err(error.into());
         }
         let observation = self.engine.inspect(&container_id).await?;
         if !observation.running {
             record.phase = WorkloadPhase::Failed;
             self.state.store_workload(&record)?;
+            self.erase_secrets(&record.workload_id);
             return Err(ExecutorError::StateConfirmation(container_id).into());
         }
         // ADR-025 §3: the fourth quota, applied only now that Docker has
@@ -1533,6 +1595,7 @@ impl Executor for DockerExecutor {
         {
             record.phase = WorkloadPhase::Failed;
             self.state.store_workload(&record)?;
+            self.erase_secrets(&record.workload_id);
             return Err(error.into());
         }
         record.phase = WorkloadPhase::Running;
@@ -1578,6 +1641,10 @@ impl Executor for DockerExecutor {
         // persistence-failure cleanup path already uses (see `remove`'s
         // call site above in this file).
         self.engine.remove(&container_id).await?;
+        // ADR-051 §5: the secrets are erased once the container that mounted
+        // them is gone (idempotent: a workload without secrets has no
+        // directory).
+        self.erase_secrets(workload_id);
         record.phase = WorkloadPhase::Stopped;
         self.state.store_workload(&record)?;
         info!(%workload_id, %container_id, "Docker confirmed workload stopped");
@@ -2111,6 +2178,102 @@ mod tests {
         assert_eq!(
             created[0].labels.get("openinfra.managed"),
             Some(&"true".to_string())
+        );
+    }
+
+    fn secret(name: &str, value: &str) -> agent_api::proto::SecretFile {
+        agent_api::proto::SecretFile {
+            name: name.to_string(),
+            value: value.as_bytes().to_vec(),
+        }
+    }
+
+    // ADR-051 §3-§5: a sealed spec's secrets are written before the container
+    // is created, mounted read-only from its first instruction, absent from
+    // the local state, and erased when the workload stops.
+    #[tokio::test]
+    async fn deploy_materializes_secrets_mounts_them_and_stop_erases_them() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets_root = tempfile::tempdir().expect("secrets root");
+        let engine = Arc::new(FakeEngine::default());
+        let mut executor = executor(engine.clone(), directory.path(), 2);
+        executor.secret_store = SecretStore::allowing_disk(secrets_root.path());
+        let workload_id = Uuid::new_v4();
+        let mut request = request(workload_id, Uuid::new_v4());
+        request.secrets = vec![
+            secret("db-password", "CANARY-VALUE-123"),
+            secret("api.key", "k"),
+        ];
+
+        executor.deploy(request).await.expect("deploy with secrets");
+
+        let secrets_dir = {
+            let created = engine.created.lock().expect("created lock");
+            assert_eq!(created.len(), 1);
+            created[0]
+                .secrets_dir
+                .clone()
+                .expect("the secret directory is mounted")
+        };
+        assert_eq!(
+            secrets_dir,
+            secrets_root.path().join(workload_id.to_string())
+        );
+        assert_eq!(
+            std::fs::read(secrets_dir.join("db-password")).expect("file"),
+            b"CANARY-VALUE-123"
+        );
+        // P1: the value is in the mount and nowhere else -- not in the local
+        // state record the Agent persists.
+        let record = executor
+            .state
+            .workload(&workload_id.to_string())
+            .expect("record");
+        let persisted = format!("{record:?}");
+        assert!(!persisted.contains("CANARY-VALUE-123"));
+        assert!(!persisted.contains("db-password"));
+
+        executor.stop(&workload_id.to_string()).await.expect("stop");
+        assert!(
+            !secrets_dir.exists(),
+            "stop must erase the secret directory"
+        );
+    }
+
+    #[tokio::test]
+    async fn deploy_without_secrets_adds_no_secret_mount() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 2);
+        executor
+            .deploy(request(Uuid::new_v4(), Uuid::new_v4()))
+            .await
+            .expect("deploy");
+        assert_eq!(
+            engine.created.lock().expect("created lock")[0].secrets_dir,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn deploy_with_invalid_secrets_creates_no_container_and_leaks_no_value() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets_root = tempfile::tempdir().expect("secrets root");
+        let engine = Arc::new(FakeEngine::default());
+        let mut executor = executor(engine.clone(), directory.path(), 2);
+        executor.secret_store = SecretStore::allowing_disk(secrets_root.path());
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+        request.secrets = vec![secret("../escape", "CANARY-VALUE-123")];
+        let error = executor
+            .deploy(request)
+            .await
+            .expect_err("refused")
+            .to_string();
+        assert!(!error.contains("CANARY-VALUE-123"), "value leaked: {error}");
+        assert!(engine.created.lock().expect("created lock").is_empty());
+        assert_eq!(
+            std::fs::read_dir(secrets_root.path()).expect("dir").count(),
+            0
         );
     }
 
@@ -3977,6 +4140,7 @@ mod tests {
             egress_mbps: 0,
             volume_mounts: Vec::new(),
             security_group_rules: None,
+            secrets_dir: None,
         };
         let container_id = engine
             .create(&spec)
@@ -4080,6 +4244,7 @@ mod routing_tests {
             security_context: None,
             workload_definition: Vec::new(),
             scheduling_block_hash: Vec::new(),
+            secrets: Vec::new(),
         }
     }
 
@@ -4106,6 +4271,7 @@ mod routing_tests {
             security_context: None,
             workload_definition: Vec::new(),
             scheduling_block_hash: Vec::new(),
+            secrets: Vec::new(),
         }
     }
 

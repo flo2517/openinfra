@@ -13,7 +13,7 @@ The runtime is composed of 6 independent pallets. Communication is handled via:
 | `resource-market` | `announce_offer` | `Offers` | `ResourceAnnounced` |
 | `lease` | `create_lease` | `Leases` | `LeaseCreated` |
 | `reputation` | `submit_score` | `ReputationScores` | `ReputationUpdated` |
-| `rewards` | `calculate_reward` | `RewardBalances` | `RewardCalculated` |
+| `rewards` | `settle_provider_reward` | `RewardBalances` | `RewardSettled` |
 | `availability` | `submit_heartbeat` | `LastHeartbeat` | `HeartbeatReceived` |
 
 ## 3. Integration with Control Plane

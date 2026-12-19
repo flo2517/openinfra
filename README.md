@@ -54,14 +54,15 @@ The index is the `#[runtime::pallet_index]` in `construct_runtime`. It is part o
 | 11 | `pallet-resource-market` | Provider offers, zone/VM attributes and the committed-capacity ledger ([ADR-038 §4](docs/adr/038-on-chain-workload-orchestration.md)) | `announce_offer`, `remove_offer`, `declare_offer_attributes` |
 | 12 | `pallet-openinfra-lease` | Lease records and their state machine (`Created → Active → Completed / Expired / Disputed`); terminal transitions release capacity | `create_lease`, `update_lease_state` |
 | 13 | `pallet-reputation` | Per-provider reputation vectors and scores | `submit_score`, `update_vector`, `record_availability` |
-| 14 | `pallet-openinfra-rewards` | Reward Points accounting | `calculate_reward` (root-gated, removed after one release per ADR-047 §7 step 4), `claim_reward`, `settle_provider_reward` (ADR-047 §4) |
+| 14 | `pallet-openinfra-rewards` | Reward Points accounting | `claim_reward`, `settle_provider_reward` (ADR-047 §4; the root-gated `calculate_reward` was removed in ADR-047 §7 step 4) |
 | 15 | `pallet-availability` | Heartbeats and availability proofs ([ADR-047 §3](docs/adr/047-validator-driven-challenges-and-derived-rewards.md): root-issued challenges removed — validator rounds are the challenge mechanism) | `submit_heartbeat`, `submit_proof` |
 | 16 | `pallet-network-validator` | Validator identity, stake, evidence rounds (`MinQuorum` 3) and disputes ([ADR-011](docs/adr/011-network-validator-protocol.md)) | `register_validator`, `submit_evidence`, `close_round`, `dispute_round` |
 | 17 | `pallet-escrow` | Lease payments: escrow, metering-gated payout, streaming settlement, disputes ([ADR-029](docs/adr/029-metering-billing-escrow-settlement.md)) | `fund_escrow`, `complete_and_payout`, `stream_settle`, `dispute_escrow` |
 | 18 | `pallet-provider-slashing` | Slashing stake for missed availability, with appeal ([ADR-036](docs/adr/036-provider-slashing-economics.md)) | `record_breach`, `appeal_slash`, `execute_slash` |
 | 19 | `pallet-scheduling` | The on-chain scheduling decision and deploy confirmation ([ADR-038](docs/adr/038-on-chain-workload-orchestration.md)) | `schedule_workload`, `confirm_deployed_by_provider`, `abandon_unstarted_lease`, `set_on_chain_scheduling` |
+| 21 | `pallet-governance` | Validator-quorum governance, two thirds of the active validator set plus a timelock ([ADR-049](docs/adr/049-decentralized-identity-governance-validators.md) stage A: **inert**, no runtime origin accepts it yet) | `propose`, `vote`, `execute`, `expire` |
 
-`pallet-scheduling-benchmarks` is a separate crate holding the benchmark suite for `pallet-scheduling` and `update_lease_state`. It is separate because the pallets it seeds would otherwise create a dependency cycle.
+`pallet-scheduling-benchmarks` is a separate crate holding the benchmark suites for `pallet-scheduling`, `update_lease_state` and `pallet-governance`. It is separate because the pallets it seeds would otherwise create a dependency cycle.
 
 **On-chain scheduling is off by default.** `OnChainSchedulingEnabled` is a root-only switch. While it is off, the Control Plane schedules off chain and creates leases with `create_lease`. Turning it on makes `schedule_workload` the authoritative path, with capacity reserved in `pallet-resource-market` and released by the lease terminal hook.
 
