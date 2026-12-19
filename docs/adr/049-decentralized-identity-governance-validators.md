@@ -767,3 +767,29 @@ settles tenant on-chain identity, which Decision §4 builds on)**, **ADR-046 (ac
 + Amendment 1 (accepted; §3/§4 remove `ChallengeOrigin`/`RewardOrigin`, and Amendment 1's named
 `DisputeOrigin` residual is closed by Decision §2)**, **ADR-048 (accepted; the NIST-curve
 prohibition Decision §4 applies to every governance and rotation key)**.
+
+## Amendment 1: stage A implementation choices (issue #333)
+
+Status: **accepted by the repository owner, 2026-12-19** (« Ok » to the 14,400-block `ExecutionWindow` amendment, relayed in the project thread), with PR #393. Decision §1 leaves "exact
+storage layout" to the implementation and fixes only `VotingPeriod`, `ExecutionDelay`, the two-thirds
+threshold and `MaxActiveProposalsPerValidator`. Writing `pallet-governance` forced four choices the ADR
+does not name. They do not change any owner-settled value.
+
+1. **`ExecutionWindow = 14,400` blocks (~1 day).** An approval is executable from
+   `approved_at + ExecutionDelay` until `ExecutionDelay + ExecutionWindow` after approval; past that
+   the proposal can only `expire`. Without a bound, an approval would be a standing licence: it could
+   be executed at any later block under circumstances nobody voted on, and it would pin its proposer's
+   `MaxActiveProposalsPerValidator` slot forever. The value reuses the repo's "~1 day" convention
+   (`ValidatorUnbondingPeriod`, `SlashAppealWindow`). It is a runtime constant, not a `Config` knob
+   to tune per deployment.
+2. **The threshold is re-checked at execution.** Approvals count only from validators still active, and
+   the denominator is the current `ActiveValidatorSet` size, both at vote time and again at `execute`.
+   A validator removed during the timelock stops counting; a set that grew can make a stale approval
+   fall short (`ThresholdNoLongerMet`).
+3. **The proposal stores the SCALE-encoded call** (bounded by `MaxCallSize`, 4,096 bytes in stage A),
+   so voters read exactly what they approve, and events carry only its hash. `set_code` (stage D)
+   exceeds that bound and needs its own preimage mechanism, designed with that stage.
+4. **`propose` does not auto-vote**, and votes are final (one per validator).
+
+Stage A stays inert: executed calls carry `GovernanceOrigin::Governance`, which no runtime origin
+accepts yet (§8).

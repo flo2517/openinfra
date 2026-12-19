@@ -1,0 +1,36 @@
+[package]
+name = "pallet-governance"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+# ADR-049 §1 / §8 stage A (issue #333): the validator-quorum governance
+# pallet. Like every pallet in this workspace it depends on no sibling
+# pallet crate: the bonded validator set is reached through the narrow
+# `ValidatorSet` trait below, which the runtime bridges onto
+# `pallet-network-validator`.
+[dependencies]
+codec = { workspace = true }
+frame-support = { workspace = true }
+frame-system = { workspace = true }
+scale-info = { workspace = true }
+sp-runtime = { workspace = true }
+
+[dev-dependencies]
+sp-core = { version = "43.0.0" }
+sp-io = { version = "48.0.0" }
+
+[features]
+default = ["std"]
+# Empty marker, exactly like the repo's other pallets: it gates only the
+# `EnsureOrigin::try_successful_origin` impl the runtime's benchmarking
+# build needs (see lib.rs), and never forwards to frame-support's own
+# runtime-benchmarks feature.
+runtime-benchmarks = []
+std = [
+    "codec/std",
+    "frame-support/std",
+    "frame-system/std",
+    "scale-info/std",
+    "sp-runtime/std",
+]

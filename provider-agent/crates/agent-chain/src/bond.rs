@@ -796,6 +796,23 @@ pub async fn bond_auto_tick(
         },
         None => false,
     };
+    // Issue #355: a pre-#331 unkeyed marker with no keyed marker for this
+    // genesis cannot say whether it was observed on this chain. Refuse the
+    // automatic placement it would otherwise allow (fresh bond after a
+    // release) and keep the marker's guard in force. An observed satisfied
+    // bond still records the keyed marker, which resolves the legacy state.
+    let legacy_unresolved = match genesis {
+        Some(_) if !satisfied_bond_observed => {
+            match local_state.legacy_bond_satisfied_marker_present() {
+                Ok(present) => present,
+                Err(error) => {
+                    warn!(%error, "could not read the legacy bond-satisfied marker; treating it as ABSENT (fail-open, loud)");
+                    false
+                }
+            }
+        }
+        _ => false,
+    };
     let tick = bond_tick(
         verifier,
         identity,
@@ -804,10 +821,18 @@ pub async fn bond_auto_tick(
         fee_float,
         timing,
         ReleasePolicy::Guarded {
-            satisfied_bond_observed,
+            satisfied_bond_observed: satisfied_bond_observed || legacy_unresolved,
         },
     )
     .await;
+    if legacy_unresolved && matches!(tick, BondTick::ReleasedAfterSatisfaction) {
+        warn!(
+            "automatic bonding REFUSED (issue #355): this state directory has a pre-#331 \
+             bond-satisfied marker and no marker for this chain's genesis, so it cannot be \
+             told apart from a released bond. Run `agent-cli bond` to decide explicitly; a \
+             successful bond records the marker for this chain."
+        );
+    }
     // Record the marker on any outcome that observes a satisfied bond: a
     // placement that landed, or an existing bond already at/above the
     // minimum (observed -- the directive's "observed at least once", whoever
@@ -2315,6 +2340,130 @@ mod tests {
                 .expect("read B"),
             "the bond landed on B, so the marker is now recorded for B"
         );
+    }
+
+    /// Issue #355: a pre-#331 unkeyed marker (no keyed marker for this
+    /// genesis) must not let the automatic loop re-place a bond. It cannot
+    /// say which chain it was observed on, so the loop refuses until an
+    /// explicit operator bond records the keyed marker.
+    #[tokio::test]
+    async fn legacy_unkeyed_marker_refuses_automatic_bonding() {
+        let (identity, account, _dir) = test_identity(0xdd);
+        let genesis = [0xd1u8; 32];
+        let state_dir = tempfile::tempdir().expect("tempdir");
+        let local_state =
+            agent_core::local_state::LocalState::open(state_dir.path()).expect("open state");
+        local_state
+            .seed_legacy_bond_satisfied_marker_for_tests()
+            .expect("seed legacy marker");
+
+        let mut chain = BondMockChain::new();
+        chain.with_genesis(genesis);
+        chain.with_registered(&account);
+        chain.with_free_balance(&account, MIN_PROVIDER_STAKE + 100);
+
+        let tick = bond_auto_tick(
+            &chain,
+            &*identity,
+            &account,
+            MIN_PROVIDER_STAKE,
+            100,
+            &fast_timing(),
+            &local_state,
+        )
+        .await;
+        assert!(
+            matches!(tick, BondTick::ReleasedAfterSatisfaction),
+            "a legacy marker must refuse automatic bonding: {tick:?}"
+        );
+        assert_eq!(chain.submission_count(), 0, "no automatic bond_stake");
+        assert!(
+            !local_state
+                .bond_satisfied_observed(&genesis)
+                .expect("read keyed"),
+            "a refusal records no keyed marker"
+        );
+    }
+
+    /// Issue #355: a satisfied bond observed on this chain resolves the
+    /// legacy state -- the keyed marker is recorded, so a later release is
+    /// refused by the normal (keyed) guard, and the legacy key no longer
+    /// matters for this genesis.
+    #[tokio::test]
+    async fn observing_a_satisfied_bond_resolves_the_legacy_marker() {
+        let (identity, account, _dir) = test_identity(0xde);
+        let genesis = [0xe1u8; 32];
+        let state_dir = tempfile::tempdir().expect("tempdir");
+        let local_state =
+            agent_core::local_state::LocalState::open(state_dir.path()).expect("open state");
+        local_state
+            .seed_legacy_bond_satisfied_marker_for_tests()
+            .expect("seed legacy marker");
+
+        let mut chain = BondMockChain::new();
+        chain.with_genesis(genesis);
+        chain.with_registered(&account);
+        chain.with_bond(&account, MIN_PROVIDER_STAKE);
+
+        let tick = bond_auto_tick(
+            &chain,
+            &*identity,
+            &account,
+            MIN_PROVIDER_STAKE,
+            100,
+            &fast_timing(),
+            &local_state,
+        )
+        .await;
+        assert!(
+            matches!(tick, BondTick::AlreadyBonded { .. }),
+            "the satisfied bond is observed: {tick:?}"
+        );
+        assert!(
+            local_state
+                .bond_satisfied_observed(&genesis)
+                .expect("read keyed"),
+            "observing the bond records the keyed marker for this genesis"
+        );
+    }
+
+    /// Issue #355 (other-genesis case): a keyed marker for another genesis
+    /// does not clear the legacy refusal on a fresh genesis.
+    #[tokio::test]
+    async fn legacy_marker_still_refuses_on_a_genesis_without_a_keyed_marker() {
+        let (identity, account, _dir) = test_identity(0xdf);
+        let genesis_a = [0xf1u8; 32];
+        let genesis_b = [0xf2u8; 32];
+        let state_dir = tempfile::tempdir().expect("tempdir");
+        let local_state =
+            agent_core::local_state::LocalState::open(state_dir.path()).expect("open state");
+        local_state
+            .seed_legacy_bond_satisfied_marker_for_tests()
+            .expect("seed legacy marker");
+        local_state
+            .record_bond_satisfied_observed(&genesis_a)
+            .expect("keyed marker on genesis A");
+
+        let mut chain = BondMockChain::new();
+        chain.with_genesis(genesis_b);
+        chain.with_registered(&account);
+        chain.with_free_balance(&account, MIN_PROVIDER_STAKE + 100);
+
+        let tick = bond_auto_tick(
+            &chain,
+            &*identity,
+            &account,
+            MIN_PROVIDER_STAKE,
+            100,
+            &fast_timing(),
+            &local_state,
+        )
+        .await;
+        assert!(
+            matches!(tick, BondTick::ReleasedAfterSatisfaction),
+            "the legacy marker refuses on genesis B: {tick:?}"
+        );
+        assert_eq!(chain.submission_count(), 0, "no automatic bond_stake on B");
     }
 
     // --- the storage decoders' fail-closed shapes --------------------------

@@ -97,13 +97,17 @@ const (
 // chain's call space, so both pins move -- #255's rule; pallet-escrow's
 // EscrowRecord gains last_period_end_block, a storage-layout change behind
 // the versioned MigrateEscrowPeriodBlock -- no encoding this client signs
-// changes). The pins track main
+// changes; issue #333, ADR-049 stage A, then moved 18/10 -> 20/12: the inert
+// pallet-governance adds calls at pallet index 21, none this client signs).
+// The pins track main
 // at merge time -- see the package doc's runtime pin and drift_test.go (the
 // fifth aligned location; the drift detector fails the build when the
 // runtime renumbers and this pair does not follow).
+// 19/11 after ADR-047 slice 6/6 removed calculate_reward and RewardOrigin:
+// a call removal moves transaction_version, so this pair moves with it.
 const (
-	SupportedSpecVersion        = 18
-	SupportedTransactionVersion = 10
+	SupportedSpecVersion        = 20
+	SupportedTransactionVersion = 12
 )
 
 // Errors, all named refusals.

@@ -4,13 +4,24 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Merge queue: lets GitHub batch merges and test them together, so each
+  # merge no longer forces every open PR to re-run the whole CI. Required
+  # checks run on merge_group events too (every job runs in full there, since
+  # the path guards only diff PRs). Takes effect once the merge queue is
+  # enabled in the branch protection rule for main.
+  merge_group:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded runs on PRs only. Runs on main are never cancelled:
+  # a cancelled run skips its post-job Rust cache save, so main had no warm
+  # cache for PRs to restore, and Blockchain / Substrate's clippy step
+  # rebuilt the whole node graph (240-530 s per run, every run).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   control-plane:
@@ -721,6 +732,17 @@ jobs:
     name: Blockchain / Benchmarks
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    # Not a required check, and ~24 min on a cold-ish runner, so it no
+    # longer runs on every PR touching blockchain/**. It runs on pushes to
+    # main (the baseline the weights come from), on manual dispatch, and on
+    # any PR that carries the `run-benchmarks` label. This job-level `if:`
+    # is safe only because the job is NOT a required check: every required
+    # job must always start (see the path-guard note in control-plane).
+    if: >-
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+        contains(github.event.pull_request.labels.*.name, 'run-benchmarks'))
     steps:
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -844,7 +866,7 @@ jobs:
           echo "benchmarking blob: $BLOB"
           ./target/release/openinfra-node benchmark pallet \
             --runtime "$BLOB" \
-            --pallet=pallet_scheduling,pallet_openinfra_lease \
+            --pallet=pallet_scheduling,pallet_openinfra_lease,pallet_governance \
             --extrinsic='*' \
             --steps=10 \
             --repeat=20 \

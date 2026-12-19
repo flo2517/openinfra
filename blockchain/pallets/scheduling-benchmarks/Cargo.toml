@@ -31,6 +31,10 @@ frame-system = { version = "48.0.0", default-features = false }
 # runtime's bridges (and, for the terminal-path benchmark, pallet-lease --
 # whose OnLeaseTerminal hook resolves to the runtime's real bridge at T =
 # Runtime, so no mirror of it exists or is needed here).
+# ADR-049 stage A (issue #333): pallet-governance's suite. The bonded
+# validator set it reads is seeded through a runtime-implemented Config
+# method (no pallet-network-validator dependency here).
+pallet-governance = { path = "../governance", default-features = false }
 pallet-openinfra-lease = { path = "../lease", default-features = false }
 pallet-provider-registry = { path = "../provider-registry", default-features = false }
 pallet-reputation = { path = "../reputation", default-features = false }
@@ -64,6 +68,7 @@ std = [
     "frame-benchmarking/std",
     "frame-support/std",
     "frame-system/std",
+    "pallet-governance/std",
     "pallet-openinfra-lease/std",
     "pallet-provider-registry/std",
     "pallet-reputation/std",

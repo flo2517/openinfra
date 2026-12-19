@@ -30,6 +30,8 @@ const LEAF_CERTIFICATE_KEY: &[u8] = b"leaf_certificate";
 // is invisible on genesis B. The pre-#331 unkeyed key is never read: it does
 // not say which chain it was observed on.
 const BOND_SATISFIED_KEY_PREFIX: &[u8] = b"bond_satisfied_observed/genesis/";
+// Pre-#331 unkeyed key. Read only by legacy_bond_satisfied_marker_present (#355).
+const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const METERING_TREE: &str = "metering-cursors-v1";
 
@@ -622,6 +624,24 @@ impl LocalState {
         Ok(self
             .database
             .contains_key(bond_satisfied_key(genesis_hash))?)
+    }
+
+    /// Whether the PRE-#331 unkeyed marker (`bond_satisfied_observed`) is
+    /// present. It is read only to refuse automatic re-bonding (issue #355):
+    /// it does not say which chain it was observed on, so it is never
+    /// treated as a genesis-keyed marker and never migrated silently. The
+    /// explicit operator bond records the keyed marker, which resolves it.
+    pub fn legacy_bond_satisfied_marker_present(&self) -> Result<bool, LocalStateError> {
+        Ok(self.database.contains_key(LEGACY_BOND_SATISFIED_KEY)?)
+    }
+
+    /// Test seam: writes the pre-#331 unkeyed marker, the state a
+    /// pre-upgrade Agent leaves behind. Production code never calls this.
+    #[doc(hidden)]
+    pub fn seed_legacy_bond_satisfied_marker_for_tests(&self) -> Result<(), LocalStateError> {
+        self.database.insert(LEGACY_BOND_SATISFIED_KEY, &[1u8])?;
+        self.database.flush()?;
+        Ok(())
     }
 
     /// Records the durable bond-satisfied marker (see

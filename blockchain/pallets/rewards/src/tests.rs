@@ -4,7 +4,6 @@ use frame_support::{
     traits::{ConstU32, ConstU64, Everything},
     weights::Weight,
 };
-use frame_system::EnsureSignedBy;
 use sp_runtime::{BuildStorage, DispatchError};
 use std::{cell::RefCell, collections::HashMap};
 
@@ -23,10 +22,6 @@ impl frame_system::Config for Test {
     type Block = frame_system::mocking::MockBlock<Test>;
     type AccountId = AccountId;
     type BaseCallFilter = Everything;
-}
-
-frame_support::ord_parameter_types! {
-    pub const RewardAuthority: AccountId = 99;
 }
 
 // ---------------------------------------------------------------------------
@@ -125,9 +120,6 @@ impl ReputationInspector<AccountId> for FixtureReputationInspector {
 
 pub struct TestWeightInfo;
 impl WeightInfo for TestWeightInfo {
-    fn calculate_reward() -> Weight {
-        Weight::from_parts(10_000, 0)
-    }
     fn claim_reward() -> Weight {
         Weight::from_parts(10_000, 0)
     }
@@ -144,9 +136,12 @@ parameter_types! {
 }
 
 impl Config for Test {
-    type RewardOrigin = EnsureSignedBy<RewardAuthority, AccountId>;
-    type MaxResourceUnits = ConstU64<1_000_000>;
-    type MaxDuration = ConstU64<1_000_000>;
+    // The mock lifts both input bounds to u64::MAX so the formula's own
+    // checked multiplication is reachable (a resource sum of u64::MAX times
+    // a duration overflows). The bound-refusal tests below use zero values,
+    // so they do not depend on the bound's size.
+    type MaxResourceUnits = ConstU64<{ u64::MAX }>;
+    type MaxDuration = ConstU64<{ u64::MAX }>;
     type MaxReputation = ConstU32<1_000>;
     type DisputeWindow = DisputeWindow;
     type LeaseInspector = FixtureLeaseInspector;
@@ -216,89 +211,15 @@ fn eligible_oneshot() {
 }
 
 #[test]
-fn controlled_origin_calculates_expected_points_once() {
-    new_test_ext().execute_with(|| {
-        assert_noop!(
-            Rewards::calculate_reward(RuntimeOrigin::signed(1), 7, 2, 10, 100, 500, 100),
-            DispatchError::BadOrigin
-        );
-        assert_ok!(Rewards::calculate_reward(
-            RuntimeOrigin::signed(99),
-            7,
-            2,
-            10,
-            100,
-            500,
-            100
-        ));
-        assert_eq!(Rewards::reward_balance(2), 1_500);
-        assert_eq!(Rewards::processed_reward(7), Some(1_500));
-        assert_noop!(
-            Rewards::calculate_reward(RuntimeOrigin::signed(99), 7, 2, 10, 100, 500, 100),
-            Error::<Test>::LeaseAlreadyRewarded
-        );
-    });
-}
-
-#[test]
-fn validates_all_reward_inputs() {
-    new_test_ext().execute_with(|| {
-        let origin = || RuntimeOrigin::signed(99);
-        assert_noop!(
-            Rewards::calculate_reward(origin(), 1, 2, 0, 1, 0, 100),
-            Error::<Test>::InvalidResourceUnits
-        );
-        assert_noop!(
-            Rewards::calculate_reward(origin(), 1, 2, 1, 0, 0, 100),
-            Error::<Test>::InvalidDuration
-        );
-        assert_noop!(
-            Rewards::calculate_reward(origin(), 1, 2, 1, 1, 1_001, 100),
-            Error::<Test>::ReputationOutOfBounds
-        );
-        assert_noop!(
-            Rewards::calculate_reward(origin(), 1, 2, 1, 1, 0, 101),
-            Error::<Test>::AvailabilityOutOfBounds
-        );
-        assert_noop!(
-            Rewards::calculate_reward(origin(), 1, 2, 1, 1, 0, 0),
-            Error::<Test>::ZeroReward
-        );
-    });
-}
-
-#[test]
 fn claim_clears_points_and_empty_claim_fails() {
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::calculate_reward(
-            RuntimeOrigin::signed(99),
-            7,
-            2,
-            10,
-            100,
-            500,
-            100
-        ));
+        RewardBalances::<Test>::insert(2, 1_500);
         assert_ok!(Rewards::claim_reward(RuntimeOrigin::signed(2)));
         assert_eq!(Rewards::reward_balance(2), 0);
         assert_noop!(
             Rewards::claim_reward(RuntimeOrigin::signed(2)),
             Error::<Test>::InsufficientPoints
         );
-    });
-}
-
-#[test]
-fn checked_math_rejects_overflow_without_marking_lease() {
-    new_test_ext().execute_with(|| {
-        // The configured input bounds keep ordinary values safe. This directly
-        // seeds a full balance to exercise the final checked addition.
-        RewardBalances::<Test>::insert(2, u64::MAX);
-        assert_noop!(
-            Rewards::calculate_reward(RuntimeOrigin::signed(99), 7, 2, 10, 100, 500, 100),
-            Error::<Test>::ArithmeticOverflow
-        );
-        assert_eq!(Rewards::processed_reward(7), None);
     });
 }
 
@@ -357,37 +278,21 @@ fn settle_reads_every_input_from_storage_not_from_the_caller() {
 }
 
 #[test]
-fn settle_pays_the_same_points_as_calculate_reward_given_the_same_inputs() {
-    // §4's required test 6, first clause: the arithmetic is
-    // calculate_reward's, kept exactly -- same inputs, same points. Two
-    // externalities: ProcessedLeases makes the two paths mutually
-    // exclusive on one lease.
-    let mut via_root = new_test_ext();
-    let root_points = via_root.execute_with(|| {
-        assert_ok!(Rewards::calculate_reward(
-            RuntimeOrigin::signed(99),
-            LEASE_ID,
-            PROVIDER,
-            1_110,
-            100,
-            500,
-            100
-        ));
-        Rewards::processed_reward(LEASE_ID).unwrap()
-    });
-
-    let mut via_settle = new_test_ext();
-    let settle_points = via_settle.execute_with(|| {
+fn settle_pins_the_arithmetic_inherited_from_calculate_reward() {
+    // §4's required test 6, first clause: the arithmetic is the one the
+    // removed calculate_reward used, kept exactly. The fixture below is
+    // the same input set the root path was pinned to (1_110 units x 100
+    // duration x reputation 500 x availability 100%), so the expected
+    // points are the same 166_500 the old equivalence test asserted.
+    new_test_ext().execute_with(|| {
         eligible_oneshot();
         assert_ok!(Rewards::settle_provider_reward(
             RuntimeOrigin::signed(PROVIDER),
             LEASE_ID
         ));
-        Rewards::processed_reward(LEASE_ID).unwrap()
+        assert_eq!(Rewards::processed_reward(LEASE_ID), Some(166_500));
+        assert_eq!(Rewards::reward_balance(PROVIDER), 166_500);
     });
-
-    assert_eq!(root_points, settle_points);
-    assert_eq!(root_points, 166_500);
 }
 
 #[test]
@@ -424,7 +329,7 @@ fn settle_refuses_a_lease_without_deploy_confirmation() {
 #[test]
 fn settle_refuses_a_second_call() {
     // §4's required test 6: once per lease (ProcessedLeases, the same
-    // guard calculate_reward uses).
+    // guard the removed calculate_reward used).
     new_test_ext().execute_with(|| {
         eligible_oneshot();
         assert_ok!(Rewards::settle_provider_reward(
@@ -895,6 +800,78 @@ fn settle_refuses_a_zero_availability_score() {
             Rewards::settle_provider_reward(RuntimeOrigin::signed(PROVIDER), LEASE_ID),
             Error::<Test>::ZeroReward
         );
+    });
+}
+
+#[test]
+fn settle_refuses_a_reputation_above_the_configured_maximum() {
+    // ADR-047 §4: a stored score above MaxReputation is refused before any
+    // arithmetic runs. The fixture's MaxReputation is 1_000.
+    new_test_ext().execute_with(|| {
+        eligible_oneshot();
+        SCORES.with(|m| {
+            m.borrow_mut().insert(PROVIDER, 1_001);
+        });
+        assert_noop!(
+            Rewards::settle_provider_reward(RuntimeOrigin::signed(PROVIDER), LEASE_ID),
+            Error::<Test>::ReputationOutOfBounds
+        );
+    });
+}
+
+#[test]
+fn settle_refuses_an_availability_above_one_hundred_percent() {
+    // 10_100 bps is 101 percent after the bps -> percent division, so the
+    // availability guard refuses it and the lease stays unsettled.
+    new_test_ext().execute_with(|| {
+        eligible_oneshot();
+        AVAILABILITY_BPS.with(|m| {
+            m.borrow_mut().insert(PROVIDER, 10_100);
+        });
+        assert_noop!(
+            Rewards::settle_provider_reward(RuntimeOrigin::signed(PROVIDER), LEASE_ID),
+            Error::<Test>::AvailabilityOutOfBounds
+        );
+    });
+}
+
+#[test]
+fn settle_refuses_a_formula_overflow_without_marking_the_lease() {
+    // The first checked multiplication in the formula: a resource sum of
+    // u64::MAX times a duration of 100 overflows u64. The scheduled ram
+    // figure is chosen so the three-dimension sum lands exactly on u64::MAX
+    // (cpu u32::MAX + ram + storage 10 = u64::MAX).
+    new_test_ext().execute_with(|| {
+        eligible_oneshot();
+        SCHEDULED.with(|m| {
+            m.borrow_mut().insert(
+                LEASE_ID,
+                (u32::MAX, u64::MAX - u64::from(u32::MAX) - 10, 10),
+            );
+        });
+        assert_noop!(
+            Rewards::settle_provider_reward(RuntimeOrigin::signed(PROVIDER), LEASE_ID),
+            Error::<Test>::ArithmeticOverflow
+        );
+        assert_eq!(Rewards::processed_reward(LEASE_ID), None);
+        assert_eq!(Rewards::reward_balance(PROVIDER), 0);
+    });
+}
+
+#[test]
+fn settle_refuses_a_credit_that_overflows_the_provider_balance() {
+    // The final checked addition onto the provider's existing balance. The
+    // points are valid (166_500), so only the credit overflows; the lease
+    // must stay unmarked and the balance untouched.
+    new_test_ext().execute_with(|| {
+        eligible_oneshot();
+        RewardBalances::<Test>::insert(PROVIDER, u64::MAX);
+        assert_noop!(
+            Rewards::settle_provider_reward(RuntimeOrigin::signed(PROVIDER), LEASE_ID),
+            Error::<Test>::ArithmeticOverflow
+        );
+        assert_eq!(Rewards::processed_reward(LEASE_ID), None);
+        assert_eq!(Rewards::reward_balance(PROVIDER), u64::MAX);
     });
 }
 

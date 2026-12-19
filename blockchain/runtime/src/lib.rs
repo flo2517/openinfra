@@ -339,7 +339,32 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // fake chain, agent-chain's verifier.rs, tenantclient's client.go)
     // move in lockstep, and transaction_version moves 9 -> 10 with them
     // -- the new call's encoding: see its own note below.
-    spec_version: 18,
+    // spec_version 18 -> 19, transaction_version 10 -> 11 (issue #231,
+    // ADR-047 §7 step 4 -- slice 6/6: remove calculate_reward and
+    // RewardOrigin). pallet-rewards loses the root-gated calculate_reward
+    // (call_index 0) and its RewardCalculated event, and the RewardOrigin
+    // config item goes with them. Call index 0 is a deliberate HOLE:
+    // claim_reward keeps call_index 1 and settle_provider_reward keeps
+    // call_index 2, so every surviving call's SCALE encoding is unchanged.
+    // The call REMOVAL still changes the chain's call vocabulary, so
+    // transaction_version moves under #255's rule, the same reasoning that
+    // moved 8 -> 9 for slice 2's removals. The RewardCalculated variant's
+    // removal shifts the later rewards event indices down by one; no Go or
+    // Agent code decodes those indices (the bridge reads RewardBalances
+    // only). The extrinsic ENVELOPE is unchanged (runtimeExtrinsicVersion
+    // stays 4). The agent-chain build constants and registrar.go's
+    // supported versions are synced to 19/11 in this same PR.
+    // Issue #333 (ADR-049 §1/§8 stage A): bumped 18 -> 20 (19 is PR #354's,
+    // ADR-047 slice 6: this change is rebased on it). #255's rule bumps
+    // spec_version on EVERY runtime code change; here a PALLET, its
+    // calls, storage, events, errors, config and weights are ADDED
+    // (pallet-governance at index 21, APPENDED -- no existing index
+    // moves). Nothing existing changes behaviour: no origin accepts the
+    // new governance origin yet. transaction_version moves 11 -> 12 with
+    // it (see below). The five aligned version locations (this literal,
+    // registrar.go, the networkvalidator fake chain, agent-chain's
+    // verifier.rs, tenantclient's client.go) move in lockstep.
+    spec_version: 20,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -490,7 +515,18 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // = 4: the TxExtension layout's version) is unchanged. The agent-chain
     // build constants (EXPECTED_SPEC_VERSION / EXPECTED_TRANSACTION_VERSION,
     // issue #276's drift guard) are synced to 18/10 in this same PR.
-    transaction_version: 10,
+    //
+    // Issue #333 (ADR-049 stage A): bumped 11 -> 12 (11 is PR #354's). The
+    // change ADDS calls -- pallet-governance's propose/vote/execute/expire
+    // at pallet index 21 -- and the repo's rule (3 -> 4 for
+    // confirm_deployed_by_provider, 6 -> 7 for release_quarantined_escrow,
+    // 9 -> 10 for settle_provider_reward) moves transaction_version for
+    // every new call encoding joining the chain's call space, so the
+    // registrar's exact-match gate keeps refusing a runtime whose call
+    // vocabulary the bridge does not speak. No EXISTING call is
+    // re-encoded. The agent-chain build constants are synced to 20/12 in
+    // this same PR.
+    transaction_version: 12,
     system_version: 1,
 };
 
@@ -701,6 +737,11 @@ mod runtime {
     // a new pallet APPENDS, it never renumbers).
     #[runtime::pallet_index(20)]
     pub type TransactionPayment = pallet_transaction_payment::Pallet<Runtime>;
+    // ADR-049 §1 / §8 stage A (issue #333): validator-quorum governance.
+    // Index 21 -- appended, nothing renumbered. INERT: no origin in this
+    // runtime accepts its `Governance` origin yet (stage B wires it).
+    #[runtime::pallet_index(21)]
+    pub type Governance = pallet_governance::Pallet<Runtime>;
 }
 
 parameter_types! {
@@ -1922,7 +1963,6 @@ impl pallet_openinfra_rewards::ReputationInspector<interface::AccountId>
 }
 
 impl pallet_openinfra_rewards::Config for Runtime {
-    type RewardOrigin = frame_system::EnsureRoot<Self::AccountId>;
     type MaxResourceUnits = MaxRewardResourceUnits;
     type MaxDuration = MaxRewardDuration;
     type MaxReputation = MaxReputation;
@@ -2057,6 +2097,109 @@ impl pallet_network_validator::Config for Runtime {
     type PointsPerAcceptedSubmission = ValidatorPointsPerAcceptedSubmission;
     type SlashAmount = ValidatorSlashAmount;
     type WeightInfo = ();
+}
+
+/// Bridges `pallet-network-validator`'s bonded set into
+/// `pallet-governance`'s narrow [`pallet_governance::ValidatorSet`] trait
+/// (ADR-049 §1: the governance body IS the `ActiveValidatorSet`, not a
+/// separate council).
+pub struct GovernanceValidatorSetBridge;
+impl pallet_governance::ValidatorSet<interface::AccountId> for GovernanceValidatorSetBridge {
+    fn is_active(who: &interface::AccountId) -> bool {
+        pallet_network_validator::Pallet::<Runtime>::is_active(who)
+    }
+
+    fn active_count() -> u32 {
+        // `decode_len` reads the vector's length prefix without decoding
+        // up to 256 account ids.
+        pallet_network_validator::ActiveValidatorSet::<Runtime>::decode_len()
+            .map_or(0, |len| len as u32)
+    }
+}
+
+parameter_types! {
+    // ADR-049 §1 (owner decision 2026-12-08): ~3 hours at 6 s blocks.
+    pub const GovernanceVotingPeriod: u32 = 1_800;
+    // ADR-049 §1 (owner decision 2026-12-08): ~1 day at 6 s blocks -- the
+    // repo's "~1 day" convention shared by ValidatorUnbondingPeriod,
+    // ProviderUnbondingPeriod and SlashAppealWindow.
+    pub const GovernanceExecutionDelay: u32 = 14_400;
+    // An implementation bound ADR-049 does not set (see the PR notes): an
+    // approval is executable for one more day after the timelock, then the
+    // proposal can only expire.
+    pub const GovernanceExecutionWindow: u32 = 14_400;
+    // ADR-049 §1 (owner decision 2026-12-08): the anti-spam bound, no deposit.
+    pub const GovernanceMaxActiveProposalsPerValidator: u32 = 4;
+    // ADR-049 §1 bootstrap floor: the validator MinQuorum.
+    pub const GovernanceMinActiveValidators: u32 = ValidatorMinQuorum::get();
+    // Bound on a proposal's SCALE-encoded call. Fits every adjudication /
+    // parameter call stages B-C migrate; a runtime upgrade (`set_code`,
+    // stage D) is far larger and needs its own preimage mechanism, which
+    // ADR-049 §7 leaves to that stage.
+    pub const GovernanceMaxCallSize: u32 = 4_096;
+}
+
+/// `pallet-governance`'s weights: MEASURED (issue #333; the Benchmarks CI
+/// job on PR #393's head, `GovernanceBench` registered as
+/// `pallet_governance`, 256 bonded validators and a max-size stored call):
+///
+/// | extrinsic | time | reads | writes | proof size |
+/// |---|---|---|---|---|
+/// | `propose` | 35.6 us | 8 | 5 | 9 153 |
+/// | `vote` | 611.7 us | 177 | 3 | 35 098 |
+/// | `execute` | 610.3 us | 178 | 4 | 32 413 |
+/// | `expire` | 20.98 us | 6 | 4 | 4 414 |
+///
+/// `vote` and `execute` measure the tally at the exact two-thirds crossing
+/// (171 approvals of 256 -> 171 `is_active` reads). The vote list can hold
+/// up to `MaxNetworkValidators` (256) approvals (validators leaving the set
+/// shrinks the denominator), so both add the 85 extra reads of a full list
+/// -- 85 x (measured ~3.4 us and ~200 proof bytes per read) -- on top of the
+/// measured figures: the declared weight stays an upper bound. The
+/// dispatched call's own weight is added by `execute`'s `call_weight_bound`.
+pub struct GovernanceWeightInfo;
+impl pallet_governance::WeightInfo for GovernanceWeightInfo {
+    fn propose() -> Weight {
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(35_600_000, 9_153)
+            .saturating_add(db.reads(8))
+            .saturating_add(db.writes(5))
+    }
+
+    fn vote() -> Weight {
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(611_700_000 + 289_000_000, 35_098 + 17_000)
+            .saturating_add(db.reads(177 + 85))
+            .saturating_add(db.writes(3))
+    }
+
+    fn execute() -> Weight {
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(610_300_000 + 289_000_000, 32_413 + 17_000)
+            .saturating_add(db.reads(178 + 85))
+            .saturating_add(db.writes(4))
+    }
+
+    fn expire() -> Weight {
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(20_980_000, 4_414)
+            .saturating_add(db.reads(6))
+            .saturating_add(db.writes(4))
+    }
+}
+
+impl pallet_governance::Config for Runtime {
+    type Proposal = RuntimeCall;
+    type CallOrigin = RuntimeOrigin;
+    type Validators = GovernanceValidatorSetBridge;
+    type VotingPeriod = GovernanceVotingPeriod;
+    type ExecutionDelay = GovernanceExecutionDelay;
+    type ExecutionWindow = GovernanceExecutionWindow;
+    type MaxActiveProposalsPerValidator = GovernanceMaxActiveProposalsPerValidator;
+    type MinActiveValidators = GovernanceMinActiveValidators;
+    type MaxCallSize = GovernanceMaxCallSize;
+    type MaxVotes = MaxNetworkValidators;
+    type WeightInfo = GovernanceWeightInfo;
 }
 
 /// Bridges `pallet-provider-registry`'s already-on-chain
@@ -2282,6 +2425,34 @@ impl pallet_scheduling_benchmarks::Config for Runtime {
         )
         .expect("the benchmark setup endows its accounts");
     }
+
+    fn seed_active_validators(validators: &[interface::AccountId]) {
+        // Real `pallet-network-validator` storage: the same two writes a
+        // registration leaves behind (the record `is_active` reads and the
+        // enumerable set `active_count` reads). The stake value does not
+        // change the measured read/write set.
+        for who in validators {
+            pallet_network_validator::Validators::<Runtime>::insert(
+                who,
+                pallet_network_validator::ValidatorRecord {
+                    status: pallet_network_validator::ValidatorStatus::Active,
+                    stake: MinValidatorStake::get(),
+                    registered_at: 0,
+                },
+            );
+        }
+        pallet_network_validator::ActiveValidatorSet::<Runtime>::put(
+            frame_support::BoundedVec::try_from(validators.to_vec())
+                .expect("the benchmark set fits MaxNetworkValidators"),
+        );
+    }
+
+    fn remark_proposal(len: u32) -> RuntimeCall {
+        frame_system::Call::<Runtime>::remark {
+            remark: alloc::vec![0u8; len as usize],
+        }
+        .into()
+    }
 }
 
 #[cfg(feature = "runtime-benchmarks")]
@@ -2299,6 +2470,8 @@ mod benches {
         // extension lands (named follow-up in the PR; .github is out of
         // this slice's authorized surface).
         [pallet_provider_registry, ProviderRegistryBench::<Runtime>]
+        // ADR-049 stage A (issue #333): pallet-governance's four extrinsics.
+        [pallet_governance, GovernanceBench::<Runtime>]
     );
 }
 
@@ -2389,7 +2562,9 @@ impl_runtime_apis! {
             Vec<frame_support::traits::StorageInfo>,
         ) {
             use frame_benchmarking::BenchmarkList;
-            use pallet_scheduling_benchmarks::{LeaseBench, ProviderRegistryBench, SchedulingBench};
+            use pallet_scheduling_benchmarks::{
+                GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
+            };
 
             let mut list = Vec::<BenchmarkList>::new();
             list_benchmarks!(list, extra);
@@ -2405,7 +2580,9 @@ impl_runtime_apis! {
             config: frame_benchmarking::BenchmarkConfig,
         ) -> Result<Vec<frame_benchmarking::BenchmarkBatch>, alloc::string::String> {
             use frame_benchmarking::BenchmarkBatch;
-            use pallet_scheduling_benchmarks::{LeaseBench, ProviderRegistryBench, SchedulingBench};
+            use pallet_scheduling_benchmarks::{
+                GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
+            };
             use sp_storage::TrackedStorageKey;
 
             // No pallet whitelists storage keys (see benchmark_metadata),
@@ -3355,6 +3532,250 @@ mod tests {
                     fixture.lease_id
                 ),
                 pallet_openinfra_rewards::Error::<Runtime>::LeaseAlreadyRewarded
+            );
+        });
+    }
+
+    /// ADR-047 slice 5 (issue #231) / ADR-043 §2's kill test: rounds and
+    /// rewards keep running with no Control Plane. The lifecycle is the
+    /// same real-ledger scenario as `settle_provider_reward_settles_...`;
+    /// what this adds is the claim that matters for the kill test. After
+    /// the fixture's setup, every step is either a signed extrinsic from
+    /// a tenant or a provider or a third party, or a block hook driven by
+    /// block production. No root origin and no Control Plane account is
+    /// used. (The fixture's own root calls -- provider status, the offer
+    /// flag, the treasury, lease activation -- are the same configuration
+    /// steps the other settle tests use.)
+    ///
+    /// Asserted, in order:
+    /// 1. Rounds advance on their own. Blocks 0..=450 are driven through
+    ///    `NetworkValidator`'s hook, and `current_round()` follows the
+    ///    block number. The round seed is absent before a round's first
+    ///    block and present at every block from it on, checked before and
+    ///    after the hook at each block.
+    /// 2. Rewards settle with no operator. Past the dispute window, a
+    ///    third party with no role in the lease calls
+    ///    `settle_provider_reward`. The points (10_545, the same
+    ///    arithmetic as the sibling test) go to the provider, and the
+    ///    second call is refused.
+    ///
+    /// 3. The validator challenge path runs with no operator. Six fresh
+    ///    accounts register as Network Validators with the minimum stake.
+    ///    For the ended round 3 (inside the closing window), the committee
+    ///    of five draws from them, and the sixth is the outsider. Evidence
+    ///    is admitted only from assigned members, once per validator, and
+    ///    never with a copied payload hash. `close_round` is refused
+    ///    before quorum and for an open or out-of-window round, then
+    ///    commits the trimmed mean (7_000) to reputation, and accrues
+    ///    points only to the three submissions that survived trimming.
+    ///    The round cannot be closed twice or re-submitted.
+    #[test]
+    fn rounds_and_rewards_run_on_chain_alone_with_no_control_plane() {
+        use frame_support::{assert_noop, assert_ok, traits::Hooks as _};
+        let (mut ext, fixture) = settle_eligible_lease();
+        ext.execute_with(|| {
+            // 1. Rounds run on block production alone.
+            for block in 0..=450_u32 {
+                System::set_block_number(block);
+                let round_length = ValidatorRoundLength::get();
+                let want_round = u64::from(block) / round_length;
+                let is_round_start = u64::from(block) % round_length == 0;
+                // Before the hook: a round's seed is absent at its first
+                // block (not yet written) and present at every later
+                // block of that round (written at the start).
+                assert_eq!(
+                    pallet_network_validator::RoundSeed::<Runtime>::contains_key(want_round),
+                    !is_round_start,
+                    "block {block}: before the hook, round {want_round} seed presence"
+                );
+                NetworkValidator::on_initialize(block);
+                assert_eq!(
+                    NetworkValidator::current_round().expect("RoundLength is nonzero"),
+                    want_round,
+                    "block {block}"
+                );
+                // After the hook: the seed is present at every block of
+                // the round. (This test does not assert that the hook
+                // skips non-start blocks; it checks presence only.)
+                assert!(
+                    pallet_network_validator::RoundSeed::<Runtime>::contains_key(want_round),
+                    "block {block}: round {want_round} has no seed after the hook"
+                );
+            }
+            assert_eq!(NetworkValidator::current_round().expect("nonzero"), 4);
+
+            // 2. Rewards settle with no operator. Settled at 10 + 300
+            // (the dispute window), so the block-450 clock is past it.
+            assert_ok!(
+                pallet_openinfra_rewards::Pallet::<Runtime>::settle_provider_reward(
+                    RuntimeOrigin::signed(fixture.third_party.clone()),
+                    fixture.lease_id
+                )
+            );
+            assert_eq!(
+                pallet_openinfra_rewards::RewardBalances::<Runtime>::get(&fixture.provider),
+                10_545
+            );
+            assert_noop!(
+                pallet_openinfra_rewards::Pallet::<Runtime>::settle_provider_reward(
+                    RuntimeOrigin::signed(fixture.provider.clone()),
+                    fixture.lease_id
+                ),
+                pallet_openinfra_rewards::Error::<Runtime>::LeaseAlreadyRewarded
+            );
+
+            // 3. The validator challenge path, with no operator. Six
+            // fresh accounts fund themselves through `Currency` (not a
+            // root call) and register with the minimum stake. None of
+            // them is a bonded provider or an escrow payer.
+            use frame_support::traits::Currency as _;
+            let validators: Vec<interface::AccountId> = (10_u8..16)
+                .map(|n| interface::AccountId::from([n; 32]))
+                .collect();
+            for validator in &validators {
+                let _ = pallet_balances::Pallet::<Runtime>::deposit_creating(validator, 10_000);
+                assert_ok!(NetworkValidator::register_validator(
+                    RuntimeOrigin::signed(validator.clone()),
+                    MinValidatorStake::get()
+                ));
+            }
+            let provider = fixture.provider.clone();
+            // Round 3 ended at block 300 and is inside the closing
+            // window at block 450 (current round 4).
+            let round = 3_u64;
+            let dimension = pallet_network_validator::ScoreDimension::Reliability;
+            let committee = NetworkValidator::committee(&provider, round);
+            assert_eq!(committee.len(), 5, "target committee of five");
+            let outsider = validators
+                .iter()
+                .find(|validator| !committee.contains(validator))
+                .expect("six validators, five on the committee")
+                .clone();
+            let submit = |who: &interface::AccountId, round: u64, score: u16, hash: u8| {
+                NetworkValidator::submit_evidence(
+                    RuntimeOrigin::signed(who.clone()),
+                    provider.clone(),
+                    round,
+                    dimension,
+                    score,
+                    10,
+                    [hash; 32],
+                )
+            };
+
+            // Refusals on the submission path.
+            assert_noop!(
+                submit(&outsider, round, 6_000, 0xA0),
+                pallet_network_validator::Error::<Runtime>::NotAssignedToRound
+            );
+            assert_noop!(
+                submit(&provider, round, 6_000, 0xA1),
+                pallet_network_validator::Error::<Runtime>::NotAnActiveValidator
+            );
+            assert_noop!(
+                submit(&committee[0], 2, 6_000, 0xA2),
+                pallet_network_validator::Error::<Runtime>::RoundNotOpen
+            );
+            assert_noop!(
+                submit(&committee[0], round, 10_001, 0xA3),
+                pallet_network_validator::Error::<Runtime>::ScoreOutOfBounds
+            );
+
+            // First submission, then the refusals that depend on it.
+            assert_ok!(submit(&committee[0], round, 5_000, 0x01));
+            assert_noop!(
+                submit(&committee[0], round, 6_000, 0x02),
+                pallet_network_validator::Error::<Runtime>::DuplicateSubmission
+            );
+            assert_noop!(
+                submit(&committee[1], round, 6_000, 0x01),
+                pallet_network_validator::Error::<Runtime>::CopiedEvidence
+            );
+            assert_ok!(submit(&committee[1], round, 6_000, 0x02));
+
+            // Two submissions is below MinQuorum (3): closing is refused,
+            // and so is closing a round that has not ended yet.
+            assert_noop!(
+                NetworkValidator::close_round(
+                    RuntimeOrigin::signed(outsider.clone()),
+                    provider.clone(),
+                    round,
+                    dimension
+                ),
+                pallet_network_validator::Error::<Runtime>::QuorumNotReached
+            );
+            assert_noop!(
+                NetworkValidator::close_round(
+                    RuntimeOrigin::signed(outsider.clone()),
+                    provider.clone(),
+                    4,
+                    dimension
+                ),
+                pallet_network_validator::Error::<Runtime>::RoundNotEnded
+            );
+            assert_noop!(
+                NetworkValidator::close_round(
+                    RuntimeOrigin::signed(outsider.clone()),
+                    provider.clone(),
+                    0,
+                    dimension
+                ),
+                pallet_network_validator::Error::<Runtime>::RoundOutsideClosingWindow
+            );
+
+            // The remaining three committee members complete the round.
+            assert_ok!(submit(&committee[2], round, 7_000, 0x03));
+            assert_ok!(submit(&committee[3], round, 8_000, 0x04));
+            assert_ok!(submit(&committee[4], round, 9_000, 0x05));
+
+            // Any active validator may close, including one off the
+            // committee. Scores 5_000..9_000 trim to 6_000..8_000: mean
+            // 7_000. Only the three survivors earn points.
+            assert_ok!(NetworkValidator::close_round(
+                RuntimeOrigin::signed(outsider.clone()),
+                provider.clone(),
+                round,
+                dimension
+            ));
+            assert_eq!(
+                pallet_reputation::Pallet::<Runtime>::dimension_score_bps(
+                    &provider,
+                    pallet_reputation::pallet::VectorDimension::Reliability
+                ),
+                7_000
+            );
+            let points = ValidatorPointsPerAcceptedSubmission::get();
+            assert_eq!(
+                pallet_openinfra_rewards::RewardBalances::<Runtime>::get(&committee[0]),
+                0,
+                "the lowest score is trimmed"
+            );
+            for survivor in &committee[1..4] {
+                assert_eq!(
+                    pallet_openinfra_rewards::RewardBalances::<Runtime>::get(survivor),
+                    points
+                );
+            }
+            assert_eq!(
+                pallet_openinfra_rewards::RewardBalances::<Runtime>::get(&committee[4]),
+                0,
+                "the highest score is trimmed"
+            );
+
+            // A closed round is closed for good: no second close, and no
+            // late evidence for it.
+            assert_noop!(
+                NetworkValidator::close_round(
+                    RuntimeOrigin::signed(outsider.clone()),
+                    provider.clone(),
+                    round,
+                    dimension
+                ),
+                pallet_network_validator::Error::<Runtime>::RoundAlreadyClosed
+            );
+            assert_noop!(
+                submit(&committee[0], round, 5_000, 0x06),
+                pallet_network_validator::Error::<Runtime>::RoundAlreadyClosed
             );
         });
     }
@@ -5715,6 +6136,153 @@ mod tests {
                 lease_id + 1,
             );
             assert!(wrong.is_err());
+        });
+    }
+
+    /// ADR-049 stage A (issue #333), end to end on the REAL runtime: the
+    /// governance pallet sits at index 21 (appended -- no existing index
+    /// moved), its membership is the real `ActiveValidatorSet`, and it is
+    /// INERT. Four active validators propose, approve at exactly two
+    /// thirds (3 of 4), wait out the real `ExecutionDelay`, and execute a
+    /// call gated on `EnsureRoot` (`ProviderRegistry::set_status`) -- which
+    /// the governance origin does NOT satisfy: the proposal is consumed,
+    /// `Executed` reports `BadOrigin`, and the provider's status is
+    /// untouched. The sudo key's `Root` is still what that call needs.
+    #[test]
+    fn governance_is_inert_on_the_real_runtime() {
+        use frame_support::{assert_noop, assert_ok, BoundedVec};
+        use polkadot_sdk::sp_runtime::BuildStorage;
+
+        // Index 21, appended: every earlier index is where the bridge and
+        // the Agent pin it.
+        assert_eq!(
+            <Governance as frame_support::traits::PalletInfoAccess>::index(),
+            21
+        );
+        assert_eq!(
+            <TransactionPayment as frame_support::traits::PalletInfoAccess>::index(),
+            20
+        );
+        assert_eq!(
+            <Scheduling as frame_support::traits::PalletInfoAccess>::index(),
+            19
+        );
+
+        let storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+
+            // Four bonded active validators, through the real storage.
+            let validators: Vec<interface::AccountId> = (1u8..=4)
+                .map(|i| interface::AccountId::from([i; 32]))
+                .collect();
+            for who in &validators {
+                pallet_network_validator::Validators::<Runtime>::insert(
+                    who,
+                    pallet_network_validator::ValidatorRecord {
+                        status: pallet_network_validator::ValidatorStatus::Active,
+                        stake: MinValidatorStake::get(),
+                        registered_at: 0,
+                    },
+                );
+            }
+            pallet_network_validator::ActiveValidatorSet::<Runtime>::put(
+                BoundedVec::try_from(validators.clone()).unwrap(),
+            );
+
+            // A registered provider whose status only `EnsureRoot` may move.
+            let provider = interface::AccountId::from([9u8; 32]);
+            assert_ok!(ProviderRegistry::register_provider_for(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                [9u8; 32],
+            ));
+            let status_before = pallet_provider_registry::Providers::<Runtime>::get(&provider)
+                .expect("registered")
+                .status;
+
+            // A non-validator cannot propose.
+            let call = RuntimeCall::ProviderRegistry(pallet_provider_registry::Call::set_status {
+                provider: provider.clone(),
+                status: pallet_provider_registry::ProviderStatus::Verified,
+            });
+            assert_noop!(
+                Governance::propose(
+                    RuntimeOrigin::signed(interface::AccountId::from([77u8; 32])),
+                    alloc::boxed::Box::new(call.clone()),
+                ),
+                pallet_governance::Error::<Runtime>::NotActiveValidator
+            );
+
+            assert_ok!(Governance::propose(
+                RuntimeOrigin::signed(validators[0].clone()),
+                alloc::boxed::Box::new(call),
+            ));
+            // 2 of 4 is below two thirds; the third approval is exactly 2/3 of 4
+            // rounded up (3 * 3 = 9 >= 8) and starts the timelock.
+            assert_ok!(Governance::vote(
+                RuntimeOrigin::signed(validators[0].clone()),
+                0,
+                true
+            ));
+            assert_ok!(Governance::vote(
+                RuntimeOrigin::signed(validators[1].clone()),
+                0,
+                true
+            ));
+            assert!(matches!(
+                pallet_governance::Proposals::<Runtime>::get(0)
+                    .unwrap()
+                    .status,
+                pallet_governance::ProposalStatus::Voting
+            ));
+            assert_ok!(Governance::vote(
+                RuntimeOrigin::signed(validators[2].clone()),
+                0,
+                true
+            ));
+            let pallet_governance::ProposalStatus::Approved { executable_at, .. } =
+                pallet_governance::Proposals::<Runtime>::get(0)
+                    .unwrap()
+                    .status
+            else {
+                panic!("three of four approvals must approve the proposal");
+            };
+            assert_eq!(executable_at, 1 + GovernanceExecutionDelay::get());
+
+            System::set_block_number(executable_at);
+            assert_ok!(Governance::execute(
+                RuntimeOrigin::signed(interface::AccountId::from([77u8; 32])),
+                0,
+                Weight::MAX,
+            ));
+
+            // The call ran with the governance origin and was refused.
+            assert!(System::events().iter().any(|record| matches!(
+                &record.event,
+                RuntimeEvent::Governance(pallet_governance::Event::Executed {
+                    result: Err(DispatchError::BadOrigin),
+                    ..
+                })
+            )));
+            assert_eq!(
+                pallet_provider_registry::Providers::<Runtime>::get(&provider)
+                    .expect("registered")
+                    .status,
+                status_before,
+                "stage A is inert: the governance origin moved nothing"
+            );
+            assert!(pallet_governance::Proposals::<Runtime>::get(0).is_none());
+
+            // Root is still the authority the call needs.
+            assert_ok!(ProviderRegistry::set_status(
+                RuntimeOrigin::root(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Verified,
+            ));
         });
     }
 }

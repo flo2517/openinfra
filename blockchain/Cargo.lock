@@ -8639,6 +8639,7 @@ dependencies = [
  "log",
  "pallet-availability",
  "pallet-escrow",
+ "pallet-governance",
  "pallet-network-validator",
  "pallet-openinfra-lease",
  "pallet-openinfra-rewards",
@@ -9680,6 +9681,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pallet-governance"
+version = "0.1.0"
+dependencies = [
+ "frame-support",
+ "frame-system",
+ "parity-scale-codec",
+ "scale-info",
+ "sp-core",
+ "sp-io",
+ "sp-runtime",
+]
+
+[[package]]
 name = "pallet-grandpa"
 version = "49.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10590,6 +10604,7 @@ dependencies = [
  "frame-benchmarking",
  "frame-support",
  "frame-system",
+ "pallet-governance",
  "pallet-openinfra-lease",
  "pallet-provider-registry",
  "pallet-reputation",
