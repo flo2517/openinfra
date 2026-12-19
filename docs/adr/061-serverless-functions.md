@@ -2,8 +2,7 @@
 
 ## Status
 
-Proposed. Not accepted. This document authorizes no implementation and changes no code. It is
-written for the accepting reviewer to decide the open questions at the end of this document.
+Accepted (by the repository owner, 2026-12-18, via the project's decision card: the recommended answers to the questions in the Decisions section were accepted, except the economy questions, which stay open). Prerequisites: the gateway ADR (#54) for phase 2, and the ADR-019 gate for runtime orchestration. Acceptance does not authorize any serverless code before those are accepted.
 Refs #352.
 
 It is **not** a gate that lifts a prohibition by itself. Its Decision names the gate that must be
@@ -370,6 +369,12 @@ it proves; none may be a mock of the path under test (`AGENTS.md`: no silent moc
   through the per-invocation charge (§6), so the price must be set with cold-start measurements (T18).
 - **Work deferred.** Each open question below is a product or economic choice and is not decided by this ADR.
 
+## Decisions (accepted 2026-12-18)
+
+- Q8 (isolation for public use): Docker for the testnet. A microVM ADR (ADR-033) before any public multi-tenant use. Reason: this is the most consequential security question for #352.
+- Q10 (retry cap and known-gap note): the cap exists (RetryPolicy MaxAttempts default 10, control-plane/internal/orchestrator/worker.go:174-175). The CLAUDE.md note is corrected in PR #364, not in this ADR. Reason: the code is the fact.
+- Prerequisite recorded: the gateway ADR (#54) must be accepted before phase 2. The ADR-019 gate must be accepted before any serverless code.
+
 ## Open questions for the accepting reviewer
 
 Each question has a recommendation. None is decided by this document.
@@ -401,19 +406,9 @@ Recommendation: no SLO in slice 1. Measure and publish the distribution (T18), t
 Recommendation: per tenant only, opt-in by the provider, bounded idle time (for example 60 s), never shared
 (§9). Whether to offer warm pools at all is a product choice.
 
-**Q8. Isolation for public use.**
-Recommendation: Docker for testnet; the VM backend (ADR-033) or a microVM ADR before any public multi-tenant
-use. This is the most consequential open question for the issue's security acceptance.
-
 **Q9. Caller authentication to the Agent.**
 Recommendation: settle it in the ADR-020 transport scope (on-chain keys, §5). Until then, no invocation is
 accepted from a caller that cannot be authenticated without the Control Plane's CA.
-
-**Q10. Retry cap and the known-gap note.**
-`control-plane/internal/orchestrator/worker.go:174-175` sets `MaxAttempts: 10`, which the `CLAUDE.md` known-gaps
-section says does not exist. Recommendation: the reviewer confirms which is current; if the cap exists, that
-known-gap note should be corrected in a separate change. Function leases must have a cap either way (§Threat
-model, dead Agent row).
 
 **Q11. Invocation authorization.**
 Recommendation: a per-function invoke key, an Ed25519 key registered in the spec (committed by `spec_hash`), and
