@@ -19,6 +19,8 @@ agent-core = { path = "../agent-core" }
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 hex = "0.4"
+# ADR-051 §5: statfs, to refuse a secrets directory that is not memory-backed.
+libc = "0.2"
 # ADR-025 §2: parses Docker's RFC3339 `started_at` container timestamp
 # into a `SystemTime` for `WorkloadBandwidth.window_started_at`. Already
 # a transitive dependency of this workspace (bollard itself uses it
