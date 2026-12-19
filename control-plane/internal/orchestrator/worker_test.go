@@ -679,6 +679,13 @@ type recordingStore struct {
 	item                workloadapi.Workload
 	action, claimWorker string
 	mutated             workloadapi.Workload
+	onChain             onChainAssignment
+}
+
+type onChainAssignment struct {
+	providerID   string
+	leaseID      uint64
+	resourceHash [32]byte
 }
 
 func (s *recordingStore) ClaimNext(_ context.Context, workerID string, _ time.Duration) (workloadapi.Workload, error) {
@@ -696,6 +703,11 @@ func (s *recordingStore) BeginScheduling(_ context.Context, item workloadapi.Wor
 func (s *recordingStore) AssignLease(_ context.Context, item workloadapi.Workload, _ string, _ [32]byte, _ workloadapi.ProviderCapacity) (uint64, error) {
 	s.record("assign-lease", item)
 	return 42, nil
+}
+func (s *recordingStore) AssignOnChainLease(_ context.Context, item workloadapi.Workload, providerID string, leaseID uint64, resourceHash [32]byte) error {
+	s.record("assign-onchain-lease", item)
+	s.onChain = onChainAssignment{providerID: providerID, leaseID: leaseID, resourceHash: resourceHash}
+	return nil
 }
 func (s *recordingStore) MarkLeased(_ context.Context, item workloadapi.Workload, _ uint64, _ [32]byte) error {
 	s.record("mark-leased", item)

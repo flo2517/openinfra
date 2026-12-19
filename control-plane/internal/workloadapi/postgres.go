@@ -737,6 +737,50 @@ func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, pro
 	return leaseID, nil
 }
 
+// AssignOnChainLease commits this workload to the provider and lease the
+// CHAIN decided (ADR-038 §7, issue #50): pallet-scheduling's
+// schedule_workload already picked the provider, reserved its capacity in the
+// on-chain ledger and created the lease in one atomic dispatch, so -- unlike
+// AssignLease -- there is no Go-side capacity ceiling to check here (the
+// on-chain ledger is the arbiter; a second, Postgres-side ceiling would be a
+// second source of truth that can only drift). Postgres stays authoritative
+// for the workload's LIFECYCLE state, not for which provider it runs on.
+//
+// leaseID is the chain-assigned id (pallet-scheduling's partitioned space),
+// not a nextval of workload_lease_id_seq; resourceHash is the lease's
+// resource_hash as finalized on-chain. The transition is the same
+// SCHEDULING -> LEASE_PENDING CAS AssignLease performs, guarded by the claim
+// (version, worker id, unexpired lease), so a worker that lost its claim
+// while the chain call was in flight gets ErrConflict -- and the next claimant
+// replays the SAME decision (schedule_workload is idempotent per workload
+// hash), never a different one.
+func (r *PostgresRepository) AssignOnChainLease(ctx context.Context, item Workload, providerID string, leaseID uint64, resourceHash [32]byte) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	command, err := tx.Exec(ctx, `
+		UPDATE workloads
+		SET state='LEASE_PENDING', provider_id=$2, lease_id=$3, resource_hash=$4,
+		    version=version+1, updated_at=now(), worker_id=NULL, worker_lease_until=NULL
+		WHERE workload_id=$1 AND state='SCHEDULING' AND version=$5 AND worker_id=$6 AND worker_lease_until>now()`,
+		item.WorkloadID, providerID, int64(leaseID), resourceHash[:], item.Version, item.WorkerID)
+	if err != nil {
+		return err
+	}
+	if command.RowsAffected() != 1 {
+		return ErrConflict
+	}
+	// Same event as AssignLease's, same pre-anchor caveat: the on-chain
+	// decision is final, but this workload's chain_anchor is only
+	// established at MarkLeased (the Active observation).
+	if err := r.appendEvent(ctx, tx, item, "LEASE_PENDING", []byte(providerID)); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // isSerializationFailure reports whether err is Postgres SQLSTATE 40001, the
 // error a Serializable transaction can surface on *any* statement -- not
 // only at COMMIT -- once it detects a read/write conflict with a concurrent

@@ -19,7 +19,8 @@ the code now does so the remaining work is explicit.
 | Rollback flag, chain side (§8) and the `controlplane-admin set-on-chain-scheduling` tool | Merged (#281/#314) |
 | Agent-side check of the chain-named provider (closes §6's dispatch gap) | Merged (ADR-044 Phase A, #277) |
 | Scoring-parity contract test, Go `rank.go` vs. the runtime (§7) | Done: `control-plane/internal/scheduler/testdata/scoring-parity.json`, verified by both `parity_test.go` and `pallet-scheduling`'s `scoring_parity_cross_language_vectors` |
-| Orchestrator `SCHEDULING` on-chain path and the Control-Plane-side flag (§7, §8) | Not started |
+| Orchestrator `SCHEDULING` on-chain path and the Control-Plane-side flag (§7, §8) | Done: `Registrar.ScheduleWorkload` (custodial v1, finalized read-back, idempotent) + `Worker.SetOnChainScheduler`, enabled by `OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED` (default off; also needs the chain flag). Bandwidth-requiring workloads stay off-chain (§4) |
+| `abandon_unstarted_lease` from the orchestrator's `MarkFailed` path (§2, test 5) | Not started (the Agent can already abandon, ADR-044) |
 | `scheduling_block_hash` audit field and the dashboard divergence view (§6.2, §6.3) | Not started |
 
 **Numbering note.** ADR-012 §6's gate table reserves this design as "ADR-019 — on-chain
