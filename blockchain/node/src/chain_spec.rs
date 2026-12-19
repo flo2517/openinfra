@@ -59,7 +59,14 @@ pub fn public_testnet_chain_spec() -> Result<ChainSpec, String> {
         .map_err(|_| format!("{PUBLIC_TESTNET_AUTHORITIES_ENV} is required"))?;
     let contents = std::fs::read_to_string(&path)
         .map_err(|error| format!("read public testnet authorities: {error}"))?;
-    let authorities = parse_public_testnet_authorities(&contents)?;
+    public_testnet_chain_spec_from(&contents)
+}
+
+/// Builds the public testnet spec from the authority file's contents. Split
+/// out from [`public_testnet_chain_spec`] so tests can run without touching
+/// process environment.
+pub fn public_testnet_chain_spec_from(authority_contents: &str) -> Result<ChainSpec, String> {
+    let authorities = parse_public_testnet_authorities(authority_contents)?;
 
     let aura_authorities: Vec<_> = authorities.iter().map(|(aura, _)| aura.clone()).collect();
     let grandpa_authorities: Vec<_> = authorities
@@ -232,7 +239,11 @@ fn account_from_public_key_file(path: &str) -> Result<AccountId, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{account_from_public_key_file, parse_public_testnet_authorities, AccountId};
+    use super::{
+        account_from_public_key_file, parse_public_testnet_authorities,
+        public_testnet_chain_spec_from, AccountId,
+    };
+    use polkadot_sdk::sc_service::ChainSpec as _;
 
     // write_key_file stages a public-key file under the system temp dir,
     // named per test case plus this process's id so parallel test threads
@@ -300,5 +311,33 @@ mod tests {
     fn public_testnet_authorities_reject_a_short_key() {
         let line = format!("{} {}", "ab".repeat(31), "cd".repeat(32));
         assert!(parse_public_testnet_authorities(&line).is_err());
+    }
+
+    #[test]
+    fn public_testnet_spec_has_no_sudo_key_no_endowment_and_no_boot_nodes() {
+        let line = format!("{} {}\n", "ab".repeat(32), "cd".repeat(32));
+        let spec =
+            public_testnet_chain_spec_from(&line).expect("one valid authority builds a spec");
+        let json: serde_json::Value =
+            serde_json::from_str(&spec.as_json(false).expect("the spec serializes to JSON"))
+                .expect("the spec JSON parses");
+        assert_eq!(json["id"], "openinfra-testnet");
+        assert_eq!(json["chainType"], "Live");
+        assert!(json["bootNodes"]
+            .as_array()
+            .expect("bootNodes is an array")
+            .is_empty());
+        let patch = &json["genesis"]["runtimeGenesis"]["patch"];
+        assert!(
+            patch["sudo"]["key"].is_null(),
+            "no sudo key on the public testnet"
+        );
+        assert!(
+            patch["balances"]["balances"]
+                .as_array()
+                .expect("balances is an array")
+                .is_empty(),
+            "no genesis endowment until ADR-059 Q11 is decided"
+        );
     }
 }
