@@ -43,6 +43,96 @@ pub fn local_testnet_chain_spec() -> Result<ChainSpec, String> {
     )
 }
 
+/// Environment variable naming the authority file for the public testnet
+/// preset. One authority per line: `<aura sr25519 public key hex> <grandpa
+/// ed25519 public key hex>`, each 32 bytes. Blank lines and lines starting
+/// with `#` are ignored.
+pub const PUBLIC_TESTNET_AUTHORITIES_ENV: &str = "OPENINFRA_PUBLIC_TESTNET_AUTHORITIES_FILE";
+
+/// The public testnet preset (issue #340). Unlike the dev and local presets
+/// it carries no keyring keys, no sudo key and no balance endowment: its
+/// authorities come from the operator-supplied file named by
+/// [`PUBLIC_TESTNET_AUTHORITIES_ENV`], and genesis allocation stays empty
+/// until the allocation decision in ADR-059 (Q11) is made.
+pub fn public_testnet_chain_spec() -> Result<ChainSpec, String> {
+    let path = std::env::var(PUBLIC_TESTNET_AUTHORITIES_ENV)
+        .map_err(|_| format!("{PUBLIC_TESTNET_AUTHORITIES_ENV} is required"))?;
+    let contents = std::fs::read_to_string(&path)
+        .map_err(|error| format!("read public testnet authorities: {error}"))?;
+    let authorities = parse_public_testnet_authorities(&contents)?;
+
+    let aura_authorities: Vec<_> = authorities.iter().map(|(aura, _)| aura.clone()).collect();
+    let grandpa_authorities: Vec<_> = authorities
+        .iter()
+        .map(|(_, grandpa)| (grandpa.clone(), 1))
+        .collect();
+
+    Ok(ChainSpec::builder(
+        WASM_BINARY.ok_or("runtime WASM is unavailable")?,
+        Default::default(),
+    )
+    .with_name("OpenInfra Public Testnet")
+    .with_id("openinfra-testnet")
+    .with_chain_type(ChainType::Live)
+    .with_genesis_config_preset_name(sp_genesis_builder::DEV_RUNTIME_PRESET)
+    .with_genesis_config_patch(serde_json::json!({
+        "sudo": { "key": null },
+        "balances": { "balances": [] },
+        "aura": { "authorities": aura_authorities },
+        "grandpa": { "authorities": grandpa_authorities }
+    }))
+    .with_properties(properties())
+    .build())
+}
+
+/// Parses the public testnet authority file (see
+/// [`PUBLIC_TESTNET_AUTHORITIES_ENV`]). Rejects an empty set and any key that
+/// is not exactly 32 bytes of hex, so a malformed file cannot produce a spec.
+pub fn parse_public_testnet_authorities(
+    contents: &str,
+) -> Result<
+    Vec<(
+        sp_consensus_aura::sr25519::AuthorityId,
+        sp_consensus_grandpa::AuthorityId,
+    )>,
+    String,
+> {
+    let mut authorities = Vec::new();
+    for (index, line) in contents.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line_no = index + 1;
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [aura_hex, grandpa_hex] = fields.as_slice() else {
+            return Err(format!(
+                "authorities line {line_no}: expected two keys (aura and grandpa), found {}",
+                fields.len()
+            ));
+        };
+        let aura_bytes = decode_32_bytes(aura_hex)
+            .map_err(|error| format!("authorities line {line_no}: aura key {error}"))?;
+        let grandpa_bytes = decode_32_bytes(grandpa_hex)
+            .map_err(|error| format!("authorities line {line_no}: grandpa key {error}"))?;
+        authorities.push((
+            sp_core::sr25519::Public::from_raw(aura_bytes).into(),
+            sp_core::ed25519::Public::from_raw(grandpa_bytes).into(),
+        ));
+    }
+    if authorities.is_empty() {
+        return Err("public testnet authorities file lists no authority".to_string());
+    }
+    Ok(authorities)
+}
+
+fn decode_32_bytes(hex_key: &str) -> Result<[u8; 32], String> {
+    let bytes = hex::decode(hex_key).map_err(|error| format!("is not hex: {error}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| "must contain 32 bytes".to_string())
+}
+
 fn chain_spec(
     name: &str,
     id: &str,
@@ -142,7 +232,7 @@ fn account_from_public_key_file(path: &str) -> Result<AccountId, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{account_from_public_key_file, AccountId};
+    use super::{account_from_public_key_file, parse_public_testnet_authorities, AccountId};
 
     // write_key_file stages a public-key file under the system temp dir,
     // named per test case plus this process's id so parallel test threads
@@ -186,5 +276,29 @@ mod tests {
         assert!(
             account_from_public_key_file("/nonexistent/openinfra-chain-spec-test.hex").is_err()
         );
+    }
+
+    #[test]
+    fn public_testnet_authorities_parse_one_aura_and_grandpa_key_per_line() {
+        let contents = format!("# comment\n\n{} {}\n", "ab".repeat(32), "cd".repeat(32));
+        let authorities =
+            parse_public_testnet_authorities(&contents).expect("a valid authority line parses");
+        assert_eq!(authorities.len(), 1);
+    }
+
+    #[test]
+    fn public_testnet_authorities_reject_an_empty_set() {
+        assert!(parse_public_testnet_authorities("# only comments\n\n").is_err());
+    }
+
+    #[test]
+    fn public_testnet_authorities_reject_a_missing_grandpa_key() {
+        assert!(parse_public_testnet_authorities(&"ab".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn public_testnet_authorities_reject_a_short_key() {
+        let line = format!("{} {}", "ab".repeat(31), "cd".repeat(32));
+        assert!(parse_public_testnet_authorities(&line).is_err());
     }
 }
