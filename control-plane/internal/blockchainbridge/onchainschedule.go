@@ -284,6 +284,12 @@ func (r *Registrar) ScheduleWorkload(ctx context.Context, req ScheduleRequest) (
 	for {
 		decision, found, err = r.finalizedScheduledWorkload(ctx, req.WorkloadIDHash)
 		if err != nil {
+			// The caller's deadline can fire in the middle of a poll's RPC;
+			// that is the same "never finalized in time" outcome, not an
+			// unrelated transport failure.
+			if ctx.Err() != nil {
+				return ScheduledDecision{}, fmt.Errorf("%w: %v", ErrScheduleNotFinalized, ctx.Err())
+			}
 			return ScheduledDecision{}, err
 		}
 		if found {
