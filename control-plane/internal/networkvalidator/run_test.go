@@ -84,7 +84,10 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 	defer f.mu.Unlock()
 	switch method {
 	case "state_getRuntimeVersion":
-		// specVersion 18, transactionVersion 10, not 17/9: issue #231
+		// specVersion 19, transactionVersion 11, not 18/10: issue #231 slice 6/6
+		// (calculate_reward and RewardOrigin removed; a call removal moves
+		// transaction_version). Before that, specVersion 18, transactionVersion 10,
+		// not 17/9: issue #231
 		// (ADR-047 §4 + Amendment 1 + Amendment 2 -- settle_provider_reward,
 		// slice 3/6 of #231's plan) gives pallet-rewards the permissionless
 		// settle_provider_reward (a NEW call encoding joins the chain's call
@@ -154,7 +157,7 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		// for #230, the 16/8 sync for #231 slice 1, the 17/9 sync for
 		// #231 slice 2 (ADR-047 §3), and the 18/10 sync for #231 slice 3
 		// (ADR-047 §4 -- settle_provider_reward).
-		return map[string]any{"specVersion": 18, "transactionVersion": 10}, nil
+		return map[string]any{"specVersion": 19, "transactionVersion": 11}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":
