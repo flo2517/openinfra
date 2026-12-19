@@ -28,6 +28,15 @@ Run manually (against a real database, never against `$POSTGRES_DB` in the
 Compose dev stack unless you mean it) with `psql -f`, applying each block in
 the order below, top to bottom.
 
+## 000027_metering_composite_signature.sql
+```sql
+ALTER TABLE metering_evidence DROP COLUMN IF EXISTS composite_signature;
+```
+Rollback here discards the stored ML-DSA-bearing audit copy of each
+evidence row's signature. The Ed25519 `signature`, the evidence hash and
+every invoice line are untouched, so billing and on-chain settlement are
+unaffected; only the post-quantum audit trail is lost.
+
 ## 000026_provider_composite_key.sql
 ```sql
 ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS composite_public_key;

@@ -19,8 +19,12 @@ import (
 type memoryRepository struct {
 	mu sync.Mutex
 
-	publicKeys map[string]ed25519.PublicKey
-	workloads  map[string]WorkloadRef
+	publicKeys    map[string]ed25519.PublicKey
+	compositeKeys map[string][]byte
+	// compositeSignatures records the composite signature AcceptEvidence
+	// was given, by evidence id.
+	compositeSignatures map[string][]byte
+	workloads           map[string]WorkloadRef
 
 	cursors        map[string]uint64 // key: providerID+"/"+workloadID
 	evidenceBySeq  map[string]storedEvidence
@@ -42,13 +46,15 @@ type storedInvoiceLine struct {
 
 func newMemoryRepository() *memoryRepository {
 	return &memoryRepository{
-		publicKeys:     make(map[string]ed25519.PublicKey),
-		workloads:      make(map[string]WorkloadRef),
-		cursors:        make(map[string]uint64),
-		evidenceBySeq:  make(map[string]storedEvidence),
-		invoiceByEvID:  make(map[string]storedInvoiceLine),
-		disputes:       make(map[string]Dispute),
-		invoiceLineIDs: make(map[string]bool),
+		publicKeys:          make(map[string]ed25519.PublicKey),
+		compositeKeys:       make(map[string][]byte),
+		compositeSignatures: make(map[string][]byte),
+		workloads:           make(map[string]WorkloadRef),
+		cursors:             make(map[string]uint64),
+		evidenceBySeq:       make(map[string]storedEvidence),
+		invoiceByEvID:       make(map[string]storedInvoiceLine),
+		disputes:            make(map[string]Dispute),
+		invoiceLineIDs:      make(map[string]bool),
 	}
 }
 
@@ -63,6 +69,10 @@ func (r *memoryRepository) ProviderPublicKey(_ context.Context, providerID strin
 		return nil, ErrProviderNotFound
 	}
 	return key, nil
+}
+
+func (r *memoryRepository) ProviderCompositeKey(_ context.Context, providerID string) ([]byte, error) {
+	return r.compositeKeys[providerID], nil
 }
 
 func (r *memoryRepository) Workload(_ context.Context, workloadID string) (WorkloadRef, error) {
@@ -99,6 +109,7 @@ func (r *memoryRepository) AcceptEvidence(_ context.Context, request AcceptReque
 	r.evidenceBySeq[seqKey(request.ProviderID, request.WorkloadID, request.Sequence)] = storedEvidence{
 		evidenceID: evidenceID, hash: request.EvidenceHash,
 	}
+	r.compositeSignatures[evidenceID] = request.CompositeSignature
 	invoiceLineID := uuid.NewString()
 	r.invoiceByEvID[evidenceID] = storedInvoiceLine{invoiceLineID: invoiceLineID, totalAmount: request.Charge.TotalAmount}
 	r.invoiceLineIDs[invoiceLineID] = true
