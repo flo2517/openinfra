@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. Not accepted. Nothing in this document is implemented, and no code, proto, runtime or
+Accepted (by the repository owner, 2026-12-18, via the project's decision card: the recommended answers to the questions in the Decisions section were accepted, except the economy questions, which stay open). This acceptance does not authorize implementation: every gate named in the Decision section still applies. Nothing in this document is implemented, and no code, proto, runtime or
 configuration changes with it. Refs #342 (the GPU row of the AWS-equivalent roadmap, tracked under
 #255, section P4). The accepting reviewer decides the Open questions in §"Open questions for the
 accepting reviewer" before any gate in this document is lifted.
@@ -399,6 +399,11 @@ skipping them (`AGENTS.md`):
 - **Product.** Until the Open questions are answered, the GPU path can be built but not offered
   commercially: no class catalog, no price, and no proof economics exist.
 
+## Decisions (accepted 2026-12-18)
+
+- Q6 (scrub policy): whole-device reuse across tenants is not offered until VRAM clearing is verified. Reason: residual data could leak between tenants.
+- Provider plaintext visibility: not applicable to the GPU proof data itself; no decision here beyond the threat model already in the ADR.
+
 ## Open questions for the accepting reviewer
 
 1. **Which GPU classes are offered at launch**, and what are the `gpu_class` identifiers? (Product choice.)
@@ -411,8 +416,6 @@ skipping them (`AGENTS.md`):
    verified in this repository.** The implementation must confirm it.
 5. **Device discovery.** Which discovery API does the Agent use, and what does it do when the driver
    is present but the runtime is not? **Not verified.**
-6. **Scrub policy.** Is VRAM cleared between tenants, and how is that verified? Until decided,
-   whole-device reuse across tenants is not offered (§"Threat model").
 7. **Sharing.** Does MIG or time-slicing ever ship, and under which ADR?
 8. **Multi-GPU topology.** Is a request for `N > 1` devices on one host allowed to require NVLink or
    a specific interconnect? If so, `gpu_class` or a topology field is needed.
