@@ -64,8 +64,8 @@
 # Fixture note (why the Compose provider-agent is stopped here): the suite
 # must control WHICH provider receives the lease, because the restart row
 # needs the deploy to land on an Agent this suite owns and can kill. The
-# ranker is not steerable from a suite (no zone flag on workloadctl submit),
-# and a chain_mode=off Compose Agent would silently accept unverified pushes
+# ranker is steered by placement zone (workloadctl submit --zone, see the
+# zones below), and a chain_mode=off Compose Agent would silently accept unverified pushes
 # -- so the always-on provider-agent (and -2/-3 under the multi-node profile)
 # are stopped for the suite's duration and their heartbeat TTLs awaited out
 # (45 s default, providerjoin.DefaultReconcilerConfig's sibling TTL), which
@@ -119,6 +119,17 @@ if [[ ${#stopped_services[@]} -gt 0 ]]; then
   log "stopped for this suite: ${stopped_services[*]} (cleanup restores them)"
 fi
 
+# --- placement zones: steering the CHAIN's scheduling decision ---------------
+# With on-chain scheduling the chain, not the Control Plane's ranker, picks the
+# provider, and its candidate set has no liveness: stopping the always-on
+# Compose Agents does not remove them from it (they stay Active with a
+# standing offer). Each disposable Agent therefore declares its own zone
+# (E2E_AGENT_ZONE, in its join capabilities and its on-chain offer), and the
+# submission names it (workloadctl submit ... --zone), so the decision can only
+# land on the Agent the row is about.
+zone_a="e2e-suite-60-a"
+zone_c="e2e-suite-60-c"
+
 # --- the chain spec: the dev stack's own chain, exported from its node ------
 # openinfra-dev is the chain the Compose control-plane writes its leases to
 # (--chain=openinfra-dev on blockchain-node); a verify-mode Agent in this
@@ -137,7 +148,7 @@ log "chain spec exported (openinfra-dev, boot peer $peer_id, RAW genesis -- chec
 # way start_provider_agent does.)
 agent_a_dir="$(mktemp -d)"
 agent_a_port=50120
-provider_id_a="$(start_chain_verify_agent "$agent_a_dir" "$agent_a_port" "$chain_spec_path" "$agent_a_dir/agent.pid")" \
+provider_id_a="$(E2E_AGENT_ZONE="$zone_a" start_chain_verify_agent "$agent_a_dir" "$agent_a_port" "$chain_spec_path" "$agent_a_dir/agent.pid")" \
   || fail "verify agent A failed to join/start"
 log "verify agent A joined as $provider_id_a (chain_mode: verify, light_client, port $agent_a_port)"
 
@@ -203,7 +214,7 @@ docker pull -q "$deploy_image" >/dev/null
 deploy_image_ref="$(docker inspect --format='{{index .RepoDigests 0}}' "$deploy_image")"
 
 cd "$repo_root"
-submit_output="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" submit "$deploy_image_ref" 0.1 64 0 3600)"
+submit_output="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" submit "$deploy_image_ref" 0.1 64 0 3600 --zone "$zone_a")"
 workload_id="$(sed -n 's/^workload_id: //p' <<<"$submit_output")"
 [[ "$workload_id" =~ ^[0-9a-f-]{36}$ ]] || fail "submit did not return a workload_id"
 register_cleanup "psql_exec \"DELETE FROM workloads WHERE workload_id='$workload_id';\" >/dev/null 2>&1 || true"
@@ -344,7 +355,7 @@ log "row 1b: lease $lease_id (provider $provider_id_a) pushed to agent B ($provi
 # discipline the suite's header applies to the always-on Compose agents.
 agent_c_dir="$(mktemp -d)"
 agent_c_port=50122
-provider_id_c="$(start_chain_mode_agent "$agent_c_dir" "$agent_c_port" "$chain_spec_path" "$agent_c_dir/agent.pid" "pull")" \
+provider_id_c="$(E2E_AGENT_ZONE="$zone_c" start_chain_mode_agent "$agent_c_dir" "$agent_c_port" "$chain_spec_path" "$agent_c_dir/agent.pid" "pull")" \
   || fail "pull agent C failed to join/start"
 log "pull agent C joined as $provider_id_c (chain_mode: pull, light_client, port $agent_c_port)"
 wait_agent_chain_synced "$agent_c_port" "agent C" \
@@ -368,7 +379,7 @@ wait_until 150 5 "agents A and B's heartbeat TTLs expire (C must be the only can
 # pushes the DeployRequest -- the only spec-delivery channel until #229 lands
 # (ADR-044 §4's named boundary: the watcher tracks discovered leases as
 # awaiting-spec; the verified push remains the deploy trigger).
-submit_output_c="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" submit "$deploy_image_ref" 0.1 64 0 3600)"
+submit_output_c="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" submit "$deploy_image_ref" 0.1 64 0 3600 --zone "$zone_c")"
 workload_id_c="$(sed -n 's/^workload_id: //p' <<<"$submit_output_c")"
 [[ "$workload_id_c" =~ ^[0-9a-f-]{36}$ ]] || fail "submit did not return a workload_id"
 register_cleanup "psql_exec \"DELETE FROM workloads WHERE workload_id='$workload_id_c';\" >/dev/null 2>&1 || true"

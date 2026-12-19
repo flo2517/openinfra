@@ -628,6 +628,16 @@ start_chain_mode_agent() {
     grep -q "^  chain_mode: ${mode}$" config.yaml || { echo "config.yaml: chain_mode was not flipped to ${mode}" >&2; exit 1; }
     grep -q "^  chain_spec_path: '${chain_spec_path}'\$" config.yaml || { echo "config.yaml: chain_spec_path was not set" >&2; exit 1; }
     grep -q '^  source: light_client$' config.yaml || { echo "config.yaml: unexpected chain source (expected the light_client default)" >&2; exit 1; }
+    if [[ -n "${E2E_AGENT_ZONE:-}" ]]; then
+      # Optional placement zone (ADR-026): the Agent declares it in its join
+      # capabilities and in its on-chain offer (declare_offer_attributes), and a
+      # workload submitted with `workloadctl submit ... --zone <zone>` can only
+      # land here -- the way a suite steers the CHAIN's own scheduling decision
+      # (the on-chain candidate set has no liveness, so stopping the always-on
+      # Compose Agents does not remove them from it).
+      sed -i "s/^  zone: ''$/  zone: '${E2E_AGENT_ZONE}'/" config.yaml
+      grep -q "^  zone: '${E2E_AGENT_ZONE}'\$" config.yaml || { echo "config.yaml: zone was not set to ${E2E_AGENT_ZONE}" >&2; exit 1; }
+    fi
     if [[ -n "$mailboxes_url" ]]; then
       # ADR-045 §4's operator-configured mailbox: flip the init default's
       # empty `mailboxes: []` to the one URL (YAML flow style -- serde_yaml
