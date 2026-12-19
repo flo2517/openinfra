@@ -292,7 +292,7 @@ eval "$(agent_client_tls_env)"
 # timeout/rejection) -- callers must check the exit code, not just look
 # for empty output.
 # agent_join_with_retry <work_dir> -- runs `agent-cli join` from within
-# work_dir, retrying up to 3 times (each attempt capped at 40s) and
+# work_dir, retrying up to 5 times (each attempt capped at E2E_JOIN_TIMEOUT, default 150s: a bonded join waits for the bond to finalize) and
 # echoing the command's stdout on success. Every caller that runs
 # `agent-cli join` in this suite matrix goes through this, not just
 # start_provider_agent below: CompleteJoin's client-side gRPC deadline is
@@ -317,7 +317,7 @@ eval "$(agent_client_tls_env)"
 agent_join_with_retry() {
   local work_dir="$1" join_output attempt
   for attempt in 1 2 3 4 5; do
-    if join_output="$(cd "$work_dir" && timeout 40s "$E2E_BIN_DIR/agent-cli" join)"; then
+    if join_output="$(cd "$work_dir" && timeout "${E2E_JOIN_TIMEOUT:-150}s" "$E2E_BIN_DIR/agent-cli" join)"; then
       echo "$join_output"
       return 0
     fi
@@ -342,6 +342,43 @@ agent_join_with_retry() {
   return 1
 }
 
+# prepare_agent_for_bonded_join <work_dir> <label> -- points an `agent-cli
+# init`'d work dir's chain source at the dev node (operator_node, loopback) and
+# funds the Agent's account via the explicit dev script, so the join flow can
+# place the self-service bond (ADR-044 Amendment 1 rule 4) and the provider can
+# reach ACTIVE. chain_mode is left untouched (off). Every sed is verified by a
+# grep: a config format drift fails loudly here.
+prepare_agent_for_bonded_join() {
+  local work_dir="$1" label="$2"
+  local substrate_rpc_url="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
+  (
+    cd "$work_dir" || exit 1
+    sed -i "s/^  source: light_client$/  source: operator_node/" config.yaml
+    sed -i "s|^  operator_node_endpoint: ''$|  operator_node_endpoint: '$substrate_rpc_url'|" config.yaml
+    grep -q "^  source: operator_node$" config.yaml || { echo "config.yaml: chain source was not flipped" >&2; exit 1; }
+    grep -q "^  operator_node_endpoint: '$substrate_rpc_url'$" config.yaml || { echo "config.yaml: operator endpoint was not set" >&2; exit 1; }
+  ) || { log "could not point the agent in $work_dir at the dev node"; return 1; }
+  local agent_account fund_output
+  agent_account="$(cd "$work_dir" && "$E2E_BIN_DIR/agent-cli" account)" || {
+    log "agent-cli account failed for $work_dir"
+    return 1
+  }
+  if [[ ! "$agent_account" =~ ^[0-9a-f]{64}$ ]]; then
+    log "agent-cli account did not print a 64-hex account: '$agent_account'"
+    return 1
+  fi
+  if ! fund_output="$(SUBSTRATE_RPC_URL="$substrate_rpc_url" \
+      "$repo_root/deployments/scripts/fund-dev-providers.sh" "$agent_account:$label" 2>&1)"; then
+    log "fund-dev-providers.sh failed for the $label agent in $work_dir: $fund_output"
+    return 1
+  fi
+  grep -q "funded" <<<"$fund_output" || {
+    log "the funding script did not report funding: $fund_output"
+    return 1
+  }
+  log "$label agent funded ($agent_account) for a bonded join"
+}
+
 start_provider_agent() {
   local work_dir="$1" listen_port="$2"
   mkdir -p "$work_dir"
@@ -352,6 +389,19 @@ start_provider_agent() {
     sed -i "s/^  listen_address: .*/  listen_address: 0.0.0.0:${listen_port}/" config.yaml
     sed -i "s#^  advertised_endpoint: ''#  advertised_endpoint: https://host.docker.internal:${listen_port}#" config.yaml
   )
+
+  # ADR-036 §1 / ADR-049: becoming ACTIVE needs the provider's own bond, which
+  # only the Agent's own key can place -- so even this chain_mode=off suite agent
+  # needs a chain source for the join flow's bond step, and funding to pay for
+  # it (ADR-044 Amendment 1 rule 5: the Control Plane never funds a provider).
+  # Same recipe as suite 80: the operator-node source on loopback (no
+  # light-client sync for a one-shot bond) plus the explicit dev funding script.
+  # chain_mode stays `off`: the daemon this suite starts builds no chain
+  # connection, so the suite's behaviour is otherwise unchanged. Without this the
+  # join ends on the bond precondition forever (bonded stake 0) -- the break
+  # these suites have had since the bond gate (#303) made unbonded joins
+  # impossible.
+  prepare_agent_for_bonded_join "$work_dir" "e2e-agent" || return 1
 
   local join_output provider_id
   eval "$(agent_client_tls_env)"

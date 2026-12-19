@@ -5,10 +5,10 @@
 // Request paths in the Control Plane are already safe with several replicas:
 // workloads and escrow rows are claimed with FOR UPDATE SKIP LOCKED and
 // every write is fenced on the version the worker observed. The loops
-// started from cmd/controlplane/main.go (the provider-join, resource-market
-// and PKI reconcilers) are not claim-based. Two replicas running the first
-// two would both sign from the shared bridge account and collide on its
-// nonce, so they go through a Gate.
+// started from cmd/controlplane/main.go (the provider-join and PKI
+// reconcilers) are not claim-based. Two replicas running the first would
+// both sign from the shared bridge account and collide on its nonce, so
+// both go through a Gate.
 //
 // What the Gate is and is not:
 //

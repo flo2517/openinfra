@@ -1158,6 +1158,44 @@ fn the_bounded_mirror_tracks_eligibility_and_fails_loudly_at_the_bound() {
 }
 
 #[test]
+fn a_standing_offer_alone_never_makes_a_provider_schedulable() {
+    // ADR-049 §2 (issue #337): no actor withdraws an offer automatically any
+    // more, so the offer alone must carry no scheduling power. A provider that
+    // loses Active status (suspended, slashed below its bond) keeps its
+    // Offers entry and, until the mirror is recomputed, a stale
+    // SchedulableProviders slot -- scoring re-checks Active status, so it is
+    // never chosen, and the mirror drops it on the next eligibility change.
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(1, (1000, 1024, 64), (1000, 1024, 64), b"", false, None);
+        // The provider stops being Active; its offer (and the stale mirror
+        // entry) stay exactly as they were.
+        STATE.with(|s| {
+            s.borrow_mut().active.remove(&1);
+        });
+        assert!(Scheduling::schedulable_providers().contains(&1));
+        assert_noop!(
+            Scheduling::schedule_workload(
+                RuntimeOrigin::signed(42),
+                [81u8; 32],
+                PROFILE_COMPUTE_INTENSIVE,
+                req(1000, 1024, 64),
+                no_constraints(),
+                10,
+                SPEC_VERSION_V1,
+                BoundedDelivery::default(),
+            ),
+            pallet_scheduling::Error::<Test>::NoEligibleProvider
+        );
+        // The status change's notification removes the slot.
+        assert_ok!(Scheduling::on_eligibility_changed(&1));
+        assert!(!Scheduling::schedulable_providers().contains(&1));
+    });
+}
+
+#[test]
 fn zero_requirements_are_always_satisfied_and_never_exclude() {
     reset_fakes();
     new_test_ext().execute_with(|| {

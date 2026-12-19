@@ -94,16 +94,12 @@
 # one today.
 #
 # Why the requirement exists -- the disposable Agent's on-chain offer
-# outlives the suite. The Agent joins through the Control Plane, whose
-# resourcemarket reconciler announces its offer on chain (announce_offer_for)
-# while it is schedulable; the ONLY production actor that ever withdraws an
-# offer is that same reconciler (remove_offer_for, the sole caller of
-# blockchainbridge Registrar.RemoveOfferFor), and its withdrawal tracking is
-# an in-memory map (control-plane/internal/resourcemarket/reconciler.go's
-# `offering`) -- empty after the Control Plane restart this suite's cleanup
-# performs, and the dead Agent never re-enters it (its provider row is
-# deleted and its heartbeat is gone, so it is no longer in the schedulable
-# directory the reconciler lists). The pallet has no offer expiry. So every
+# outlives the suite. Since ADR-049 §2 (issue #337) the Agent publishes its
+# own offer (announce_offer, signed with its key, in verify/pull mode) and
+# nothing else ever withdraws it: the Control Plane's root-gated
+# remove_offer_for is retired, and withdrawing (remove_offer) is an operator
+# decision outside the Agent's write set. The dead Agent never runs again, so
+# its offer stays. The pallet has no offer expiry. So every
 # run leaves its dead Agent's account behind as a fully eligible v2 scheduling
 # candidate (the offer is the candidate fact; the published encryption key is
 # inert without it), and the NEXT run's submission can be scheduled to THAT
@@ -122,10 +118,7 @@
 # failure report on leases naming the provider; any other Agent chain write
 # needs a further ADR), controlplane-admin has no offer command (its
 # revoke-provider is a direct Postgres write, never a chain write), and
-# chainverify is read-only. The bridge-signed `remove_offer_for` needs
-# AnnounceOrigin = EnsureRoot and is reachable only through the running
-# Control Plane's reconciler -- which cannot see a provider it never tracked,
-# exactly this suite's dead-Agent case. A one-shot offer-withdrawal command
+# chainverify is read-only. A one-shot offer-withdrawal command
 # for the Agent's own key (plus the ADR amendment covering it) is the real
 # follow-up; until it lands, a teardown step here would be a withdrawal that
 # silently cannot run -- this documented requirement is the honest fix.

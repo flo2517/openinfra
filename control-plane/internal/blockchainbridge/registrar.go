@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/openinfra/network/internal/compositesig"
+	"log/slog"
 	"math/bits"
 	"os"
 	"sync"
@@ -482,8 +483,13 @@ const (
 	// key can no longer set_code / authorize_upgrade / set_key (refused by
 	// the runtime's SudoCall guard); every other sudo-wrapped call, and the
 	// Sudo::sudo encoding, are unchanged, so transaction_version stays 13.
-	supportedSpecVersion        = 23
-	supportedTransactionVersion = 13
+	// spec_version 23 -> 24, transaction_version 13 -> 14 (issue #337, ADR-049
+	// §2 slice 1): pallet-resource-market loses announce_offer_for,
+	// remove_offer_for and declare_offer_attributes_for (call_index 2, 3, 5)
+	// with AnnounceOrigin: the Agent publishes its own offer, so the bridge no
+	// longer has these calls to encode.
+	supportedSpecVersion        = 24
+	supportedTransactionVersion = 14
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0
@@ -577,9 +583,25 @@ type Registrar struct {
 	account      [ed25519.PublicKeySize]byte
 	pollInterval time.Duration
 	mu           sync.Mutex
+	// activateOnBehalf is the ROLLBACK convenience for ADR-049 §8's transition
+	// release (issue #401's follow-up): when true, EnsureActive also submits the
+	// sudo-wrapped set_status(Active) for a Verified, bonded provider whose
+	// Agent has no chain source to call activate() itself (the default dev
+	// stack's chain_mode: off Agent). It is OFF unless the operator sets it; the
+	// runtime still honours it only while StatusOrigin keeps its root arm, so
+	// dropping that arm (issue #337) makes the fallback fail closed.
+	activateOnBehalf bool
 	// composite is the optional ADR-050 composite identity used only for
 	// event-log signing (eventsigning.go); extrinsics stay Ed25519.
 	composite *compositesig.PrivateKey
+}
+
+// SetActivateOnBehalf turns the transitional Control Plane activation
+// fallback on or off (see Registrar.activateOnBehalf). Default: off.
+func (r *Registrar) SetActivateOnBehalf(enabled bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.activateOnBehalf = enabled
 }
 
 // lock acquires r.mu, giving up with ctx.Err() if ctx is done first.
@@ -980,21 +1002,40 @@ func (r *Registrar) EnsureActive(ctx context.Context, provider [ed25519.PublicKe
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	bonded := bondFound && bondStake >= minProviderStake
+	activateNow := bonded && r.activateOnBehalf
+	if activateNow {
+		// Transitional fallback: the Agent cannot self-activate, so the bridge
+		// submits the root-gated edge as before (and says so).
+		steps = append(steps, statusCall(provider, statusActive))
+	}
+	var lastExtrinsicHash []byte
 	if len(steps) > 0 {
 		nonce, err := r.finalizedAccountNonce(ctx)
 		if err != nil {
 			return nil, nil, 0, err
 		}
 		for _, inner := range steps {
-			if _, err := r.submitSigned(ctx, append([]byte{sudoPalletIndex, sudoCallIndex}, inner...), nonce, version, genesis); err != nil {
+			hash, err := r.submitSigned(ctx, append([]byte{sudoPalletIndex, sudoCallIndex}, inner...), nonce, version, genesis)
+			if err != nil {
 				return nil, nil, 0, err
 			}
+			lastExtrinsicHash = append(lastExtrinsicHash[:0], hash[:]...)
 			nonce++
 		}
 	}
+	if activateNow {
+		slog.Warn("ADR-049 rollback fallback: the Control Plane submitted set_status(Active) because CONTROL_PLANE_ACTIVATE_ON_BEHALF is on; the provider's own activate() is the intended path",
+			"provider", hex.EncodeToString(provider[:]))
+		if err := r.waitForFinalizedStatus(ctx, provider, statusActive); err != nil {
+			return nil, nil, 0, err
+		}
+		_, _, headHash, headNumber, err = r.finalizedProvider(ctx, provider)
+		return lastExtrinsicHash, headHash, headNumber, err
+	}
 	// Prerequisite steps, if any, were submitted above and are kept: the
 	// provider must exist on-chain before its own bond_stake and activate().
-	if !bondFound || bondStake < minProviderStake {
+	if !bonded {
 		return nil, nil, 0, fmt.Errorf("%w: provider %s has bonded stake %d (bond record present: %t), need at least %d -- the provider must bond with its own key (bond_stake, ADR-036 §1 self-service), then activate with its own key",
 			ErrActivationBondRequired, hex.EncodeToString(provider[:]), bondStake, bondFound, minProviderStake)
 	}

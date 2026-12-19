@@ -209,6 +209,13 @@ services:
       REDIS_URL: redis://redis:6379/0
       SUBSTRATE_RPC_URL: http://blockchain-node:9944
       SUBSTRATE_SIGNER_KEY_FILE: /run/openinfra-tls/bridge-key.pem
+      # ADR-049 §8 rollback convenience (issue #401/#337): the default dev
+      # Agent runs chain_mode: off, with no chain source, so it cannot sign its
+      # own `activate()`. With this on, the bridge activates a Verified, BONDED
+      # provider as it did before stage C. Dev stack only: production leaves it
+      # unset (the Agent's own activate() is the path), and it stops working by
+      # itself once the runtime drops StatusOrigin's root arm.
+      CONTROL_PLANE_ACTIVATE_ON_BEHALF: "true"
       CONTROL_PLANE_GRPC_ADDR: 0.0.0.0:50051
       CONTROL_PLANE_HTTP_ADDR: 0.0.0.0:8080
       OPENINFRA_DEV_DASHBOARD_INSECURE: "true"

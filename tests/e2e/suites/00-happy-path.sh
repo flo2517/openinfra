@@ -24,6 +24,9 @@ provider_id=""
   "$E2E_BIN_DIR/agent-cli" init >/dev/null
 )
 eval "$(agent_client_tls_env)"
+# A bonded join needs a chain source and funds (ADR-036 §1, ADR-049): see
+# prepare_agent_for_bonded_join in lib/common.sh.
+prepare_agent_for_bonded_join "$test_dir" "e2e-happy-path-agent" || fail "could not prepare the suite agent for a bonded join"
 
 join_output="$(agent_join_with_retry "$test_dir")" || fail "join did not succeed after 5 attempts"
 provider_id="$(sed -n 's/^Provider ACTIVE: //p' <<<"$join_output")"
@@ -39,15 +42,12 @@ heartbeat_ttl_positive "$provider_id" || fail "heartbeat TTL not positive after 
 log "Join + Heartbeat passed for $provider_id"
 
 # --- offer (ADR: resource-market reconciler mirrors capacity on-chain) --
-# Checked against *some* schedulable provider in the stack (not
-# necessarily $provider_id above): resourcemarket.Reconciler only
-# publishes an offer once every 30s (DefaultReconcilerConfig) and that
-# publish is itself an on-chain extrinsic with its own finality wait, so
-# a provider whose one-shot join+heartbeat TTL expires in under a minute
-# is a genuinely flaky thing to assert an offer appeared *for it*
-# specifically. The always-on Compose provider-agent (a real, continuously
-# heartbeating provider, not this suite's disposable one) is what actually
-# proves the offer pipeline works end to end here.
+# Checked against *some* provider in the stack (not necessarily
+# $provider_id above). Since ADR-049 §2 (issue #337) the Control Plane no
+# longer publishes offers: each Agent publishes its own at the end of a join
+# that has a chain source (this suite's agents do, see
+# prepare_agent_for_bonded_join) and the always-on Compose provider-agent
+# (chain_mode off, no chain source) does not.
 overview_url="${E2E_DASHBOARD_URL:-http://127.0.0.1:8080}/api/v1/overview"
 wait_until 90 3 "at least one provider has a found on-chain offer on /api/v1/overview" \
   bash -c "curl -fsS '$overview_url' | grep -q '\"offer\":{\"found\":true'" \

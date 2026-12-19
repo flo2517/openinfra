@@ -35,19 +35,18 @@ That leaves two concrete problems, and this ADR settles both:
 
 ### What does not, read from source
 
-`control-plane/cmd/controlplane/main.go` starts three loops with `go ...Run(ctx)` and no claim or lock:
+`control-plane/cmd/controlplane/main.go` starts two loops with `go ...Run(ctx)` and no claim or lock (a third, the resource-market offer reconciler, was removed by #407 when the Agent began publishing its own offer):
 
-- `providerjoin.Reconciler` (`:295-296`) drives `provider_chain_registrations` rows to `FINALIZED` by submitting `register_provider_for` and a sudo-wrapped `set_status` through the bridge account.
-- `resourcemarket.Reconciler` (`:304-305`) submits `announce_offer` on the bridge account for every schedulable provider whose on-chain offer differs.
-- `pki.Reconciler` (`:163-164`) rebuilds the revocation set in Redis.
+- `providerjoin.Reconciler` drives `provider_chain_registrations` rows to `FINALIZED` by submitting `register_provider_for` and a sudo-wrapped `set_status` through the bridge account.
+- `pki.Reconciler` rebuilds the revocation set in Redis.
 
-Two replicas running the first two would both submit from the same account. The chain's nonce check turns that into noise at best (one extrinsic wins, the other fails and is retried and logged as an error) and into a stuck pool at worst, because the bridge account has one nonce sequence. The third is idempotent but redundant.
+Two replicas running the first would both submit from the same account. The chain's nonce check turns that into noise at best (one extrinsic wins, the other fails and is retried and logged as an error) and into a stuck pool at worst, because the bridge account has one nonce sequence. The second is idempotent but redundant.
 
 ## Decision
 
 ### 1. Two deployment shapes, and no protocol between replicas in either
 
-**Shape A: a replica set on one PostgreSQL (same operator).** For availability and zero-downtime upgrades of one operator's Control Plane. All replicas share the database and Redis. Request paths are leaderless, because every state change is already claimed and fenced as in the table above. Singleton loops (§2) are gated.
+**Shape A: a replica set on one PostgreSQL (same operator).** For availability and zero-downtime upgrades of one operator's Control Plane. All replicas share the database and Redis. Request paths are leaderless, because every state change is already claimed and fenced as in the table above. Singleton loops (§2) are gated. Anything that signs from the bridge account without a claim is such a loop; today that is the provider-join reconciler.
 
 **Shape B: independent Portals (different operators).** Each Portal has its own database and no key that can change a consensus fact (ADR-043 §1). It rebuilds its index from finalized chain state and the signed event log (ADR-039, `internal/portalindex`). It relays only extrinsics signed by their owners. Portals never talk to each other and never see each other's database. Two Portals agree because they read the same finalized facts, and disagree only by being stale. "Replication" between them is the chain.
 
@@ -57,7 +56,7 @@ No leader election, membership protocol, gossip, shared consensus log or inter-P
 
 A loop that signs with the shared bridge account, or that must run once per fleet, runs only on the replica that holds a **session-level PostgreSQL advisory lock** named for the loop.
 
-- **Lock key.** A fixed 64-bit key derived from the loop name (`providerjoin.reconciler`, `resourcemarket.reconciler`, `pki.reconciler`) by hashing, never from user input.
+- **Lock key.** A fixed 64-bit key derived from the loop name (`providerjoin.reconciler`, `pki.reconciler`) by hashing, never from user input.
 - **Held on a dedicated connection**, outside the pool, for the life of leadership. `pg_try_advisory_lock` is retried at an interval; a replica that does not get it stays a follower and tries again.
 - **Failover is the database's.** If the holder's process or connection dies, PostgreSQL releases the lock and the next replica to retry takes it. The retry interval bounds the gap (default 5 seconds, jittered).
 - **Fencing.** The holder pings the dedicated connection on every tick. A loop iteration starts only while the ping succeeds, and the iteration's context is cancelled when the connection is lost. An iteration already in flight when leadership is lost can still reach the chain once; that is safe because every chain write below is idempotent on its own key (see §3), and the gate is an efficiency and nonce-hygiene measure, not a correctness boundary.
@@ -114,7 +113,7 @@ If an implementation slice finds a row of this table that does not hold, the sli
 ### 8. Slices
 
 1. **This ADR.**
-2. **`internal/singleton`: the advisory-lock gate** (§2), wired for the three loops in `cmd/controlplane/main.go`, with tests against two real instances on one PostgreSQL. No proto, no runtime, no Agent change.
+2. **`internal/singleton`: the advisory-lock gate** (§2), wired for the two loops in `cmd/controlplane/main.go`, with tests against two real instances on one PostgreSQL. No proto, no runtime, no Agent change.
 3. **Agent `control_plane.endpoints` with bounded failover** (§4), Rust, `agent-cli` and `agent-core` config. Depends on the Agent-side files #228 is also touching; start after its Phase B settles, or rebase onto it.
 4. **E2E suite `70-multi-portal`**: two Control Plane replicas on one PostgreSQL plus a third Portal with its own database; partition, kill the gate holder, replay, a Byzantine relay that returns a wrong deployment, recovery. Runs from a branch of `tests/e2e/` and joins the nightly job with the K1 to K9 kill test (#338).
 5. **Tenant tools take an endpoint list** (§4).
@@ -141,7 +140,7 @@ Each is a separate pull request. Slices 2, 3 and 5 are independent of each other
 1. **Gate, exclusion.** Two gate instances on one PostgreSQL, one loop: exactly one runs it. Run for many ticks; count executions per instance.
 2. **Gate, failover.** Kill the holder (close its dedicated connection); the other takes over within the retry interval plus jitter, and the loop continues without a skipped or doubled iteration beyond the one in flight.
 3. **Gate, loss of connection.** The holder's connection is severed while the loop is idle and while it is mid-iteration; the iteration's context is cancelled and the holder reports follower.
-4. **Gate, key stability.** The lock key for a loop name is stable across runs and distinct across the three loop names.
+4. **Gate, key stability.** The lock key for a loop name is stable across runs and distinct across the loop names.
 5. **Two replicas, one registration.** Two Control Plane processes on one PostgreSQL, one chain, one provider join: one `register_provider_for` extrinsic reaches the chain.
 6. **Agent failover.** First endpoint refuses, times out, then recovers; the Agent uses the second, then returns to the first after quarantine. Retries are bounded.
 7. **Byzantine relay.** An endpoint returns a `DeployRequest` whose definition hash does not match the lease's finalized commitment; the Agent refuses it and records why.
@@ -173,4 +172,4 @@ Each is a separate pull request. Slices 2, 3 and 5 are independent of each other
 
 ## Verification
 
-Checked against `main` on 2026-12-19: `workloadapi.ClaimNext` and `escrow.go` claims use `FOR UPDATE SKIP LOCKED`; `cmd/controlplane/main.go` starts the three loops of §Context without a lock; the Agent reads a single `control_plane.endpoint`; the highest ADR number on `main` is 063. No command was run for this ADR beyond reading those files, and no code is changed by it.
+Checked against `main` on 2026-12-19: `workloadapi.ClaimNext` and `escrow.go` claims use `FOR UPDATE SKIP LOCKED`; `cmd/controlplane/main.go` starts the two loops of §Context without a lock; the Agent reads a single `control_plane.endpoint`; the highest ADR number on `main` is 063. No command was run for this ADR beyond reading those files, and no code is changed by it.

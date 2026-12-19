@@ -18,7 +18,7 @@ const (
 )
 
 func TestKeyIsStableAndDistinctPerLoop(t *testing.T) {
-	loops := []string{"providerjoin.reconciler", "resourcemarket.reconciler", "pki.reconciler"}
+	loops := []string{"providerjoin.reconciler", "pki.reconciler"}
 	seen := map[int64]string{}
 	for _, name := range loops {
 		key := singleton.Key(name)
