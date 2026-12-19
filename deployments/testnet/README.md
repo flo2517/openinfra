@@ -1,0 +1,40 @@
+# Public testnet, Docker layout (issue #340)
+
+This directory holds the Compose layout for a public multi-operator testnet: one
+boot node and three authorities. It is **not launched by the repository**. Starting
+it is a separate step that needs the project owner's go-ahead.
+
+Nothing in this directory carries secrets. Keys and the raw chain spec go under
+`material/`, which `.gitignore` excludes.
+
+## Steps
+
+1. Write one authority per line into `material/authorities.txt`:
+   `<aura sr25519 public key hex> <grandpa ed25519 public key hex>`, 32 bytes each.
+   Lines starting with `#` are ignored.
+2. Build the node and export the raw spec:
+   ```bash
+   cd blockchain
+   OPENINFRA_PUBLIC_TESTNET_AUTHORITIES_FILE=../deployments/testnet/material/authorities.txt \
+     cargo run -p openinfra-node -- export-chain-spec --chain public-testnet --raw \
+     > ../deployments/testnet/material/chain-spec.json
+   ```
+   Publish the spec's hash so operators can check it before they join.
+3. Create the boot node key and each authority's node key and keystore under
+   `material/`. The keystore needs the authority's aura and grandpa keys, inserted
+   with `openinfra-node key insert` (`--key-type aura` and `--key-type gran`).
+4. Start the boot node first, then read its multiaddr from its log. Set it as
+   `OPENINFRA_TESTNET_BOOTNODE` and start the authorities:
+   ```bash
+   cd deployments/testnet
+   OPENINFRA_TESTNET_BOOTNODE=/ip4/<host>/tcp/30333/p2p/<peer id> \
+     docker compose up -d --build --wait
+   ```
+
+## Notes
+
+- The chain spec has no sudo key and no genesis balances. Allocation waits for the
+  decision in ADR-059 Q11.
+- Only the boot node publishes a port (30333). Authorities expose RPC on no port.
+- The existing `deployments/local/blockchain-testnet/` stack uses dev seeds and is
+  for local use only. Do not reuse its keys here.
