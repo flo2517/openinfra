@@ -71,8 +71,49 @@ type bondTestChain struct {
 	// activateOnSubmit flips providerStatus to statusActive as soon as a
 	// set_status(provider, statusActive) extrinsic is submitted.
 	activateOnSubmit bool
+	// applyLifecycle makes the mock apply the sudo-wrapped registration and
+	// verification the bridge still submits (register_provider_for ->
+	// Registered, set_status(Verified) -> Verified), standing in for
+	// finality, so a test can drive a provider through its whole join.
+	applyLifecycle bool
 
 	submissions [][]byte
+}
+
+// agentBond stands in for the Agent's own provider-signed bond_stake (ADR-044
+// Amendment 1): not an extrinsic the bridge ever submits, so the test applies
+// its effect directly.
+func (c *bondTestChain) agentBond(stake uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.bondStake = &stake
+}
+
+// agentActivate stands in for the Agent's own provider-signed activate()
+// (ADR-049 stage C). It mirrors the runtime's gates: the provider must exist,
+// be Verified, and hold a bond of at least minProviderStake; otherwise it is
+// refused and nothing changes.
+func (c *bondTestChain) agentActivate() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.providerStatus == nil {
+		return errors.New("ProviderNotFound")
+	}
+	if *c.providerStatus != statusVerified {
+		return errors.New("InvalidStatusTransition")
+	}
+	if c.bondStake == nil || *c.bondStake < minProviderStake {
+		return errors.New("InsufficientBondForActive")
+	}
+	active := byte(statusActive)
+	c.providerStatus = &active
+	return nil
+}
+
+func (c *bondTestChain) submissionCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.submissions)
 }
 
 func newBondTestChain(t *testing.T) *bondTestChain {
@@ -82,6 +123,17 @@ func newBondTestChain(t *testing.T) *bondTestChain {
 func (c *bondTestChain) recordLocked(raw []byte) {
 	// Caller holds c.mu.
 	c.submissions = append(c.submissions, raw)
+	if c.applyLifecycle {
+		call := decodeBondTestCall(c.t, raw)
+		switch {
+		case call.registerProvider != nil:
+			registered := byte(statusRegistered)
+			c.providerStatus = &registered
+		case call.setStatus != nil && *call.setStatus == statusVerified:
+			verified := byte(statusVerified)
+			c.providerStatus = &verified
+		}
+	}
 	if c.activateOnSubmit {
 		call := decodeBondTestCall(c.t, raw)
 		if call.setStatus != nil && *call.setStatus == statusActive {
@@ -385,6 +437,70 @@ func TestEnsureActiveNeverSubmitsActivationForBondedProvider(t *testing.T) {
 	defer chain.mu.Unlock()
 	if len(chain.submissions) != 0 {
 		t.Fatalf("the Control Plane must not submit the activation edge, got %d submissions", len(chain.submissions))
+	}
+}
+
+// TestJoinLifecycleActivationIsTheProvidersOwn drives the whole join against
+// the stateful fake chain (ADR-049 stage C, issue #401): the Control Plane
+// registers and verifies, the provider bonds with its own key, the Control
+// Plane then refuses to activate it, the provider activates itself, and the
+// retry sees Active. The bridge submits exactly two extrinsics in total
+// (register_provider_for and set_status(Verified)) and never set_status(Active).
+func TestJoinLifecycleActivationIsTheProvidersOwn(t *testing.T) {
+	chain := &bondTestChain{t: t, applyLifecycle: true}
+	registrar := newBondTestRegistrar(t, chain)
+	provider := testBondProvider(11)
+	ctx := context.Background()
+
+	// 1. First join attempt: registered and verified by the bridge, then
+	// refused for want of a bond. The provider is Verified on chain.
+	if _, _, _, err := registrar.EnsureActive(ctx, provider); !errors.Is(err, ErrActivationBondRequired) {
+		t.Fatalf("first join: want ErrActivationBondRequired, got %v", err)
+	}
+	if got := chain.submissionCount(); got != 2 {
+		t.Fatalf("first join: want register + verify (2 submissions), got %d", got)
+	}
+	if chain.providerStatus == nil || *chain.providerStatus != statusVerified {
+		t.Fatalf("first join: provider should be Verified on chain, got %v", chain.providerStatus)
+	}
+
+	// 2. The runtime refuses the provider's activate while it has no bond.
+	if err := chain.agentActivate(); err == nil || err.Error() != "InsufficientBondForActive" {
+		t.Fatalf("activate without a bond must be refused by the runtime gate, got %v", err)
+	}
+
+	// 3. The Agent bonds with its own key. The bridge still does not activate:
+	// it reports the self-service wait and submits nothing.
+	chain.agentBond(minProviderStake)
+	if _, _, _, err := registrar.EnsureActive(ctx, provider); !errors.Is(err, ErrActivationSelfService) {
+		t.Fatalf("bonded join: want ErrActivationSelfService, got %v", err)
+	}
+	if got := chain.submissionCount(); got != 2 {
+		t.Fatalf("the bridge must submit nothing once the provider is Verified and bonded, got %d submissions", got)
+	}
+
+	// 4. The Agent activates itself; the join retry now returns Active with no
+	// further submission.
+	if err := chain.agentActivate(); err != nil {
+		t.Fatalf("the provider's own activate: %v", err)
+	}
+	_, _, blockNumber, err := registrar.EnsureActive(ctx, provider)
+	if err != nil {
+		t.Fatalf("retry after the provider's own activate: %v", err)
+	}
+	if blockNumber == 0 {
+		t.Fatal("expected a finalized block number for the Active provider")
+	}
+	chain.mu.Lock()
+	defer chain.mu.Unlock()
+	if len(chain.submissions) != 2 {
+		t.Fatalf("total bridge submissions = %d, want 2 (register + verify)", len(chain.submissions))
+	}
+	for i, raw := range chain.submissions {
+		call := decodeBondTestCall(t, raw)
+		if call.setStatus != nil && *call.setStatus == statusActive {
+			t.Fatalf("submission %d is a Control Plane set_status(Active)", i)
+		}
 	}
 }
 
