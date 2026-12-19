@@ -95,6 +95,13 @@ enum Commands {
         #[arg(long)]
         amount: Option<u64>,
     },
+    /// ADR-049 stage D (issue #337): register this provider on chain
+    /// (pallet-provider-registry's `register_provider`, signed with the
+    /// Agent's own key) as a ONE-SHOT, in ANY chain mode. The Control Plane no
+    /// longer registers a provider on its behalf; registration alone grants
+    /// nothing (the provider still needs the Control Plane's Verified
+    /// attestation, a bond and its own `activate`). Needs a funded account.
+    Register,
     /// Print this Agent's chain account (the hex of its identity key's
     /// public half -- the account the Control Plane registers and the
     /// provider bonds from). Purely local: no chain access, any mode. Used
@@ -159,6 +166,41 @@ async fn handle_bond(amount: Option<u64>) -> Result<()> {
     // config error here exactly as on the mode-gated path.
     let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
     run_bond_once(&config, &identity, &account, bond_amount, verifier.as_ref()).await
+}
+
+/// ADR-049 stage D's one-shot registration (`agent-cli register`): works in ANY
+/// chain mode, `off` included, through the same one-shot source construction as
+/// `bond`. Idempotent: an already-registered provider submits nothing.
+async fn handle_register() -> Result<()> {
+    let config = load_config()?;
+    let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
+    let account = chain_account_from_identity(&identity).await?;
+    let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
+    match agent_chain::register::register_once(
+        verifier.as_ref(),
+        &identity,
+        &account,
+        &agent_chain::submit::SubmitTiming::default(),
+    )
+    .await
+    {
+        Ok(agent_chain::register::RegisterOutcome::Registered) => {
+            println!(
+                "Registered: the finalized chain now carries this provider (status Registered);                  the Control Plane attests it Verified at join, then bond and activate follow                  (ADR-049 stage D)"
+            );
+            Ok(())
+        }
+        Ok(agent_chain::register::RegisterOutcome::AlreadyRegistered) => {
+            println!(
+                "Already registered: the finalized chain carries this provider; nothing submitted"
+            );
+            Ok(())
+        }
+        Err(error) => Err(anyhow::anyhow!(
+            "registration failed: {error} -- the account needs funds for the transaction fee \
+             (dev: deployments/scripts/fund-dev-providers.sh $(openinfra-agent account))"
+        )),
+    }
 }
 
 /// `agent-cli account`: prints the chain account (bare 64-char hex, the
@@ -962,6 +1004,58 @@ async fn handle_join(dev: bool) -> Result<()> {
                 joined_response = Some(response.into_inner());
                 break;
             }
+            Err(status) if is_registration_self_service_precondition(&status) => {
+                // ADR-049 stage D (issue #337): the Control Plane no longer
+                // registers a provider on its behalf. Submit the Agent's own
+                // register_provider, then retry the join (which then verifies,
+                // asks for the bond, and so on).
+                warn!(
+                    attempt,
+                    %status,
+                    "join hit the self-registration precondition (ADR-049): submitting the \
+                     Agent's own register_provider, then retrying join on a bounded backoff"
+                );
+                if !bond_verifier_unavailable {
+                    ensure_join_verifier(
+                        &config,
+                        &mut bond_verifier,
+                        &mut bond_verifier_unavailable,
+                    )
+                    .await;
+                    if let Some(verifier) = bond_verifier.as_ref() {
+                        match agent_chain::register::register_once(
+                            &**verifier,
+                            &identity,
+                            &account,
+                            &agent_chain::submit::SubmitTiming::default(),
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                info!(?outcome, "join registration step: provider is registered")
+                            }
+                            Err(error) => warn!(
+                                %error,
+                                "DEGRADED: the join's registration step did not register the \
+                                 provider (the reason is named above; an unfunded account is the \
+                                 usual cause -- dev: deployments/scripts/fund-dev-providers.sh); \
+                                 retrying join"
+                            ),
+                        }
+                    }
+                }
+                if attempt == JOIN_MAX_ATTEMPTS {
+                    anyhow::bail!(
+                        "join did not complete after {JOIN_MAX_ATTEMPTS} attempts on the \
+                         self-registration precondition: the provider must call register_provider \
+                         with its own key (`openinfra-agent register`, after funding the \
+                         account) -- re-run `openinfra-agent join` afterwards"
+                    );
+                }
+                let backoff = (JOIN_RETRY_BASE_BACKOFF * 2u32.saturating_pow(attempt as u32 - 1))
+                    .min(JOIN_RETRY_MAX_BACKOFF);
+                tokio::time::sleep(backoff).await;
+            }
             Err(status) if is_activation_bond_precondition(&status) => {
                 warn!(
                     attempt,
@@ -1195,11 +1289,6 @@ fn is_activation_bond_precondition(status: &tonic::Status) -> bool {
         && status.message().to_ascii_lowercase().contains("bond")
 }
 
-/// Whether a failed CompleteJoin is ADR-049 stage C's self-activation
-/// precondition: `FailedPrecondition` whose message names the provider's own
-/// `activate` (providerjoin's `ErrActivationSelfService` mapping). The message
-/// is the signal, same deliberate coupling as the bond precondition; a reworded
-/// Control Plane message degrades to a loud join failure, never a wrong call.
 /// What this Agent publishes as its on-chain offer, from its host inventory and
 /// zone (ADR-049 §2): shared by the daemon's offer loop and the join's one-shot.
 fn inventory_offer(
@@ -1215,12 +1304,30 @@ fn inventory_offer(
     )
 }
 
+/// Whether a failed CompleteJoin is ADR-049 stage C's self-activation
+/// precondition: `FailedPrecondition` whose message names the provider's own
+/// `activate` (providerjoin's `ErrActivationSelfService` mapping). The message
+/// is the signal, same deliberate coupling as the bond precondition; a reworded
+/// Control Plane message degrades to a loud join failure, never a wrong call.
 fn is_activation_self_service_precondition(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::FailedPrecondition
         && status
             .message()
             .to_ascii_lowercase()
             .contains("own activate")
+}
+
+/// Whether a failed CompleteJoin is ADR-049 stage D's self-registration
+/// precondition: `FailedPrecondition` whose message names the provider's own
+/// `register_provider` (providerjoin's `ErrRegistrationSelfService` mapping).
+/// Same deliberate message coupling as the other two preconditions; the three
+/// messages are mutually exclusive (asserted by a test).
+fn is_registration_self_service_precondition(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::FailedPrecondition
+        && status
+            .message()
+            .to_ascii_lowercase()
+            .contains("own register_provider")
 }
 
 /// Builds the join flow's chain source at most once per run (shared by the bond
@@ -1826,6 +1933,7 @@ async fn main() -> Result<()> {
         Commands::Join => handle_join(cli.dev).await?,
         Commands::Heartbeat => handle_heartbeat(cli.dev).await?,
         Commands::Bond { amount } => handle_bond(amount).await?,
+        Commands::Register => handle_register().await?,
         Commands::Account => handle_account().await?,
         Commands::Status => error!("status is not implemented"),
     }
@@ -1920,6 +2028,18 @@ mod tests {
             "provider activation requires the provider's own activate (ADR-049); the Agent \
              submits it, then retry",
         );
+        let own_register = tonic::Status::failed_precondition(
+            "provider registration requires the provider's own register_provider (ADR-049); the \
+             Agent submits it, then retry",
+        );
+        assert!(is_registration_self_service_precondition(&own_register));
+        assert!(!is_activation_bond_precondition(&own_register));
+        assert!(!is_activation_self_service_precondition(&own_register));
+        assert!(!is_registration_self_service_precondition(&bond));
+        assert!(!is_registration_self_service_precondition(&own_activate));
+        assert!(!is_registration_self_service_precondition(
+            &tonic::Status::unavailable("provider registration is not finalized")
+        ));
         assert!(is_activation_bond_precondition(&bond));
         assert!(!is_activation_self_service_precondition(&bond));
         assert!(is_activation_self_service_precondition(&own_activate));

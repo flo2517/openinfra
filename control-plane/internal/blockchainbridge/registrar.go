@@ -488,14 +488,13 @@ const (
 	// remove_offer_for and declare_offer_attributes_for (call_index 2, 3, 5)
 	// with AnnounceOrigin: the Agent publishes its own offer, so the bridge no
 	// longer has these calls to encode.
-	supportedSpecVersion        = 24
-	supportedTransactionVersion = 14
+	supportedSpecVersion        = 25
+	supportedTransactionVersion = 15
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0
 	providerRegistryPalletIndex = 10
 	setStatusCallIndex          = 1
-	registerForCallIndex        = 2
 	leasePalletIndex            = 12
 	createLeaseCallIndex        = 0
 	updateLeaseStateCallIndex   = 1
@@ -576,6 +575,13 @@ var ErrActivationBondRequired = errors.New("provider activation requires an on-c
 // activate a provider by itself. Callers surface this as a waiting state, not a
 // failure of the chain.
 var ErrActivationSelfService = errors.New("provider activation requires the provider's own activate")
+
+// ErrRegistrationSelfService reports that the provider has no finalized
+// registration yet. ADR-049 stage D (issue #337) removed the sudo-wrapped
+// register_provider_for: a provider registers itself with its own
+// register_provider (call_index 0, signed by the Agent's key) before the
+// Control Plane attests it Verified. Callers surface this as a waiting state.
+var ErrRegistrationSelfService = errors.New("provider registration requires the provider's own register_provider")
 
 type Registrar struct {
 	rpc          *RPCClient
@@ -974,14 +980,15 @@ func (r *Registrar) EnsureActive(ctx context.Context, provider [ed25519.PublicKe
 	if found && status == statusActive {
 		return nil, headHash, headNumber, nil
 	}
-	steps := make([][]byte, 0, 2)
 	if !found {
-		inner := []byte{providerRegistryPalletIndex, registerForCallIndex}
-		inner = append(inner, provider[:]...)
-		inner = append(inner, provider[:]...)
-		steps = append(steps, inner)
-		status = statusRegistered
+		// Nothing to attest yet: the Control Plane never registers a provider
+		// on its behalf (ADR-049 stage D, issue #337). The Agent submits its
+		// own register_provider; a later attempt then finds the registration
+		// at a finalized head and attests it.
+		return nil, nil, 0, fmt.Errorf("%w: provider %s has no finalized registration",
+			ErrRegistrationSelfService, hex.EncodeToString(provider[:]))
 	}
+	steps := make([][]byte, 0, 2)
 	if status == statusRegistered {
 		steps = append(steps, statusCall(provider, statusVerified))
 		status = statusVerified

@@ -4,9 +4,9 @@
 //!
 //! **Bonding.** [`Pallet::bond_stake`]/[`Pallet::request_unbond`]/
 //! [`Pallet::withdraw_unbonded`] are self-service, deliberately decoupled
-//! from [`Pallet::register_provider_for`] (ADR-036 §1): the Control Plane
-//! bridge account verifies a provider's off-chain identity and registers it,
-//! but never fronts its collateral -- exactly the anti-pattern ADR-029 §3
+//! from [`Pallet::register_provider`] (ADR-036 §1): the provider registers
+//! itself, the Control Plane bridge account only attests its off-chain
+//! identity (`Registered -> Verified`), and it never fronts its collateral -- exactly the anti-pattern ADR-029 §3
 //! already rejected for tenant escrow funding. A bonded provider whose stake
 //! stays at or above [`Config::MinStake`] may reach [`ProviderStatus::Active`];
 //! [`Pallet::set_status`]'s `Verified -> Active` edge is the only transition
@@ -141,7 +141,6 @@ impl<AccountId> ProviderBondInspector<AccountId> for () {
 
 pub trait WeightInfo {
     fn register_provider() -> Weight;
-    fn register_provider_for() -> Weight;
     fn set_status() -> Weight;
     fn bond_stake() -> Weight;
     fn request_unbond() -> Weight;
@@ -159,10 +158,6 @@ pub trait WeightInfo {
 
 impl WeightInfo for () {
     fn register_provider() -> Weight {
-        Weight::from_parts(10_000, 0)
-    }
-
-    fn register_provider_for() -> Weight {
         Weight::from_parts(10_000, 0)
     }
 
@@ -235,7 +230,6 @@ pub mod pallet {
 
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
-        type RegistrationOrigin: EnsureOrigin<Self::RuntimeOrigin>;
         /// Origin for the CP-delegated lifecycle edges of
         /// [`Pallet::set_status`]: `Registered -> Verified` (the Control
         /// Plane attests its off-chain identity check; transitional,
@@ -545,18 +539,10 @@ pub mod pallet {
             Self::apply_status(&who, ProviderStatus::Active)
         }
 
-        /// Register a provider account on behalf of an Agent after the configured
-        /// registration authority has verified its off-chain identity proof.
-        #[pallet::call_index(2)]
-        #[pallet::weight(T::WeightInfo::register_provider_for())]
-        pub fn register_provider_for(
-            origin: OriginFor<T>,
-            provider: T::AccountId,
-            public_key: [u8; 32],
-        ) -> DispatchResult {
-            T::RegistrationOrigin::ensure_origin(origin)?;
-            Self::do_register_provider(provider, public_key)
-        }
+        // call_index 2 was `register_provider_for` (the Control Plane bridge
+        // registering a provider on its behalf, `RegistrationOrigin`). It is
+        // retired -- never reuse the index (ADR-049 stage D, issue #337): a
+        // provider registers itself with `register_provider` (call_index 0).
 
         /// Bond (or top up) the caller's own provider stake (ADR-036 §1).
         /// Self-service, deliberately decoupled from registration: the

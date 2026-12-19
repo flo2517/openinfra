@@ -43,6 +43,7 @@ pub mod encryption;
 pub mod hybridkem;
 pub mod offer;
 pub mod pull;
+pub mod register;
 pub mod source_light;
 pub mod source_operator;
 pub mod ss58;

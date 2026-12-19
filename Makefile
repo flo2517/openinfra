@@ -156,7 +156,11 @@ dev-up:
 	# host's loopback (the node's published port; the service container cannot
 	# reach it -- the operator_node fence accepts only literal loopback --
 	# hence a one-shot container of the Agent's OWN image on the host network,
-	# the README's documented Provider Join development convention). The bond
+	# the README's documented Provider Join development convention). The
+	# registration comes first (ADR-049 stage D, issue #337): the Control Plane
+	# no longer registers a provider on its behalf, so `agent-cli register`
+	# submits the Agent's own register_provider before the bond (bond_stake
+	# requires Providers[self]). The bond
 	# rides the mortal submitter (#298) under the runtime's CheckMortalEra and
 	# pays its ADR-046 fee from the funded float. Idempotent: a re-run finds
 	# AlreadyBonded and places nothing. The Control Plane's Reconciler (#303)
@@ -179,22 +183,24 @@ dev-up:
 		"$${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}" \
 		>"$$bond_work/config.yaml"; \
 	agent_image=$$(docker inspect --format '{{.Image}}' "$$(docker compose --env-file .env -f deployments/docker-compose.yml ps -q provider-agent)"); \
-	echo "dev-up: placing the compose Provider Agent's own bond (one-shot container of the Agent's own image: agent-cli bond, the Agent's identity, operator_node on the host loopback)..."; \
-	bond_output=$$(docker run --rm --network host --user "$$(id -u):$$(id -g)" \
-		-v "$$bond_work:/work" \
-		-v "$$identity_file:/work/identity.key:ro" \
-		-v "$(CURDIR)/deployments/local/agent/.openinfra-state:/work/state" \
-		-w /work \
-		--entrypoint /usr/local/bin/openinfra-agent \
-		"$$agent_image" bond 2>&1); \
-	bond_rc=$$?; \
-	printf '%s\n' "$$bond_output"; \
-	if [ "$$bond_rc" -ne 0 ]; then \
-		echo "dev-up: the one-shot bond failed (see the output above)." >&2; \
-		echo "dev-up: the core stack is up and healthy -- this failure is only in the compose Provider Agent's activation." >&2; \
-		echo "dev-up: rerun \`make dev-up\` once the cause is addressed; no need to \`make dev-clean\` first." >&2; \
-		exit 1; \
-	fi; \
+	for step in register bond; do \
+		echo "dev-up: placing the compose Provider Agent's own $$step (one-shot container of the Agent's own image: agent-cli $$step, the Agent's identity, operator_node on the host loopback)..."; \
+		step_output=$$(docker run --rm --network host --user "$$(id -u):$$(id -g)" \
+			-v "$$bond_work:/work" \
+			-v "$$identity_file:/work/identity.key:ro" \
+			-v "$(CURDIR)/deployments/local/agent/.openinfra-state:/work/state" \
+			-w /work \
+			--entrypoint /usr/local/bin/openinfra-agent \
+			"$$agent_image" $$step 2>&1); \
+		step_rc=$$?; \
+		printf '%s\n' "$$step_output"; \
+		if [ "$$step_rc" -ne 0 ]; then \
+			echo "dev-up: the one-shot $$step failed (see the output above)." >&2; \
+			echo "dev-up: the core stack is up and healthy -- this failure is only in the compose Provider Agent's activation." >&2; \
+			echo "dev-up: rerun \`make dev-up\` once the cause is addressed; no need to \`make dev-clean\` first." >&2; \
+			exit 1; \
+		fi; \
+	done; \
 	container_id=$$(docker compose --env-file .env -f deployments/docker-compose.yml ps -q provider-agent); \
 	health=$$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$$container_id" 2>/dev/null || true); \
 	if [ "$$health" != "healthy" ]; then \

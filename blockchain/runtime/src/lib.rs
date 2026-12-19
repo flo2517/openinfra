@@ -391,7 +391,12 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // and 5, retired) with their root-gated AnnounceOrigin: a call was
     // REMOVED, so the transaction encoding changes. The five aligned version
     // locations move in lockstep.
-    spec_version: 24,
+    // Issue #337 (ADR-049 §2, slice 2): bumped 24 -> 25; transaction_version
+    // 14 -> 15. pallet-provider-registry loses `register_provider_for`
+    // (call_index 2, retired) with its root-gated RegistrationOrigin: a
+    // provider registers itself with `register_provider`. A call was REMOVED,
+    // so the transaction encoding changes.
+    spec_version: 25,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -553,7 +558,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // vocabulary the bridge does not speak. No EXISTING call is
     // re-encoded. The agent-chain build constants are synced to 20/12 in
     // this same PR.
-    transaction_version: 14,
+    transaction_version: 15,
     system_version: 1,
 };
 
@@ -1311,10 +1316,6 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
         Weight::from_parts(10_000, 0)
     }
 
-    fn register_provider_for() -> Weight {
-        Weight::from_parts(10_000, 0)
-    }
-
     fn set_status() -> Weight {
         Weight::from_parts(10_000, 0)
     }
@@ -1368,7 +1369,6 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
 }
 
 impl pallet_provider_registry::Config for Runtime {
-    type RegistrationOrigin = frame_system::EnsureRoot<Self::AccountId>;
     // ADR-049 stage C (issue #335): the CP-delegated edges only --
     // Registered -> Verified and (rollback release) Verified -> Active.
     // The provider activates itself through `activate`.
@@ -5577,9 +5577,8 @@ mod tests {
             };
 
             // --- Direction 1: bond first, then attempt the other two roles.
-            assert_ok!(ProviderRegistry::register_provider_for(
-                RuntimeOrigin::root(),
-                already_bonded.clone(),
+            assert_ok!(ProviderRegistry::register_provider(
+                RuntimeOrigin::signed(already_bonded.clone()),
                 [4_u8; 32],
             ));
             assert_ok!(ProviderRegistry::bond_stake(
@@ -5624,9 +5623,8 @@ mod tests {
 
             // --- Direction 2: register as a Network Validator first, then
             // attempt to bond as a provider.
-            assert_ok!(ProviderRegistry::register_provider_for(
-                RuntimeOrigin::root(),
-                already_validator.clone(),
+            assert_ok!(ProviderRegistry::register_provider(
+                RuntimeOrigin::signed(already_validator.clone()),
                 [5_u8; 32],
             ));
             assert_ok!(NetworkValidator::register_validator(
@@ -5647,9 +5645,8 @@ mod tests {
 
             // --- Direction 3: fund an escrow as payer first, then attempt
             // to bond as a provider while that escrow is still open.
-            assert_ok!(ProviderRegistry::register_provider_for(
-                RuntimeOrigin::root(),
-                already_payer.clone(),
+            assert_ok!(ProviderRegistry::register_provider(
+                RuntimeOrigin::signed(already_payer.clone()),
                 [6_u8; 32],
             ));
             let other_lease_id: pallet_escrow::LeaseId = 11;
@@ -5689,11 +5686,11 @@ mod tests {
     fn bridge_call_indices_remain_stable_in_spec_version_three() {
         let provider = interface::AccountId::from([7_u8; 32]);
         let registration =
-            RuntimeCall::ProviderRegistry(pallet_provider_registry::Call::register_provider_for {
+            RuntimeCall::ProviderRegistry(pallet_provider_registry::Call::set_status {
                 provider,
-                public_key: [7_u8; 32],
+                status: pallet_provider_registry::ProviderStatus::Verified,
             });
-        assert_eq!(&registration.encode()[..2], &[10, 2]);
+        assert_eq!(&registration.encode()[..2], &[10, 1]);
 
         // ADR-049 stage D: pallet-sudo's call type is the `SudoCall` newtype,
         // whose SCALE bytes must stay identical to `RuntimeCall`'s -- the
@@ -5705,7 +5702,7 @@ mod tests {
         let sudo = RuntimeCall::Sudo(pallet_sudo::Call::sudo {
             call: alloc::boxed::Box::new(SudoCall(registration)),
         });
-        assert_eq!(&sudo.encode()[..4], &[2, 0, 10, 2]);
+        assert_eq!(&sudo.encode()[..4], &[2, 0, 10, 1]);
     }
 
     /// ADR-046 §1 (issue #230) test 1 -- wire compatibility: the tip's
@@ -5751,8 +5748,7 @@ mod tests {
             // An account genesis never funded: no balance record at all.
             let account = interface::AccountId::from([9_u8; 32]);
             let call = RuntimeCall::ProviderRegistry(
-                pallet_provider_registry::Call::register_provider_for {
-                    provider: account.clone(),
+                pallet_provider_registry::Call::register_provider {
                     public_key: [9_u8; 32],
                 },
             );
@@ -5805,8 +5801,7 @@ mod tests {
             System::set_block_number(1);
 
             let call = RuntimeCall::ProviderRegistry(
-                pallet_provider_registry::Call::register_provider_for {
-                    provider: account.clone(),
+                pallet_provider_registry::Call::register_provider {
                     public_key: [3_u8; 32],
                 },
             );
@@ -6366,9 +6361,8 @@ mod tests {
 
             // A registered provider whose status only `EnsureRoot` may move.
             let provider = interface::AccountId::from([9u8; 32]);
-            assert_ok!(ProviderRegistry::register_provider_for(
-                RuntimeOrigin::root(),
-                provider.clone(),
+            assert_ok!(ProviderRegistry::register_provider(
+                RuntimeOrigin::signed(provider.clone()),
                 [9u8; 32],
             ));
             let status_before = pallet_provider_registry::Providers::<Runtime>::get(&provider)
@@ -6780,12 +6774,17 @@ mod tests {
                     .expect("Sudid was emitted")
             };
 
-            // 1. The sudo key keeps its ordinary root calls (the bridge's job).
+            // 1. The sudo key keeps its ordinary root calls (the bridge's job):
+            // the provider registers itself, the bridge attests it Verified.
+            assert_ok!(ProviderRegistry::register_provider(
+                RuntimeOrigin::signed(provider.clone()),
+                [3u8; 32],
+            ));
             assert_eq!(
                 sudo_result(RuntimeCall::ProviderRegistry(
-                    pallet_provider_registry::Call::register_provider_for {
+                    pallet_provider_registry::Call::set_status {
                         provider: provider.clone(),
-                        public_key: [3u8; 32],
+                        status: pallet_provider_registry::ProviderStatus::Verified,
                     }
                 )),
                 Ok(())

@@ -72,13 +72,27 @@ type bondTestChain struct {
 	// activateOnSubmit flips providerStatus to statusActive as soon as a
 	// set_status(provider, statusActive) extrinsic is submitted.
 	activateOnSubmit bool
-	// applyLifecycle makes the mock apply the sudo-wrapped registration and
-	// verification the bridge still submits (register_provider_for ->
-	// Registered, set_status(Verified) -> Verified), standing in for
-	// finality, so a test can drive a provider through its whole join.
+	// applyLifecycle makes the mock apply the sudo-wrapped verification the
+	// bridge still submits (set_status(Verified) -> Verified), standing in
+	// for finality, so a test can drive a provider through its whole join.
 	applyLifecycle bool
 
 	submissions [][]byte
+}
+
+// agentRegister stands in for the Agent's own provider-signed
+// register_provider (ADR-049 stage D, issue #337): not an extrinsic the bridge
+// ever submits, so the test applies its effect directly. A second call is
+// refused like the runtime's AlreadyRegistered.
+func (c *bondTestChain) agentRegister() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.providerStatus != nil {
+		return errors.New("AlreadyRegistered")
+	}
+	registered := byte(statusRegistered)
+	c.providerStatus = &registered
+	return nil
 }
 
 // agentBond stands in for the Agent's own provider-signed bond_stake (ADR-044
@@ -127,9 +141,6 @@ func (c *bondTestChain) recordLocked(raw []byte) {
 	if c.applyLifecycle {
 		call := decodeBondTestCall(c.t, raw)
 		switch {
-		case call.registerProvider != nil:
-			registered := byte(statusRegistered)
-			c.providerStatus = &registered
 		case call.setStatus != nil && *call.setStatus == statusVerified:
 			verified := byte(statusVerified)
 			c.providerStatus = &verified
@@ -257,8 +268,6 @@ type bondTestCall struct {
 	// set_status(provider, status) payload, when callIndex == setStatusCallIndex.
 	setStatusProvider *[32]byte
 	setStatus         *byte
-	// register_provider_for(provider, public_key) payload.
-	registerProvider *[32]byte
 }
 
 func decodeBondTestCall(t *testing.T, raw []byte) bondTestCall {
@@ -317,13 +326,6 @@ func decodeBondTestCall(t *testing.T, raw []byte) bondTestCall {
 		status := inner[34]
 		decoded.setStatusProvider = &provider
 		decoded.setStatus = &status
-	case registerForCallIndex:
-		if len(inner) < 2+32 {
-			t.Fatalf("register_provider_for payload too short: %d bytes", len(inner))
-		}
-		var provider [32]byte
-		copy(provider[:], inner[2:34])
-		decoded.registerProvider = &provider
 	}
 	return decoded
 }
@@ -354,13 +356,14 @@ func testBondProvider(seed byte) [32]byte {
 }
 
 // TestEnsureActiveRefusesUnbondedProviderWithTypedError reproduces the
-// dev-stack failure's root cause: a fresh provider (no on-chain record, no
-// bond) must NOT get a doomed set_status(Active) submission followed by an
-// unbounded finality wait. It gets its prerequisites submitted (so the
-// provider exists on-chain for the self-service bond_stake that follows) and
-// a typed ErrActivationBondRequired instead.
+// dev-stack failure's root cause: a registered but unbonded provider must NOT
+// get a doomed set_status(Active) submission followed by an unbounded finality
+// wait. Its Verified attestation is submitted (so the provider can bond and
+// activate with its own key) and a typed ErrActivationBondRequired returned.
 func TestEnsureActiveRefusesUnbondedProviderWithTypedError(t *testing.T) {
 	chain := newBondTestChain(t)
+	registered := byte(statusRegistered)
+	chain.providerStatus = &registered
 	registrar := newBondTestRegistrar(t, chain)
 	provider := testBondProvider(7)
 
@@ -374,22 +377,41 @@ func TestEnsureActiveRefusesUnbondedProviderWithTypedError(t *testing.T) {
 
 	chain.mu.Lock()
 	defer chain.mu.Unlock()
-	if len(chain.submissions) != 2 {
-		t.Fatalf("expected exactly 2 prerequisite submissions (register + verify), got %d", len(chain.submissions))
+	if len(chain.submissions) != 1 {
+		t.Fatalf("expected exactly 1 prerequisite submission (verify), got %d", len(chain.submissions))
 	}
-	register := decodeBondTestCall(t, chain.submissions[0])
-	if register.callIndex != registerForCallIndex || register.registerProvider == nil || *register.registerProvider != provider {
-		t.Fatalf("first submission is not register_provider_for for this provider: %+v", register)
-	}
-	verify := decodeBondTestCall(t, chain.submissions[1])
+	verify := decodeBondTestCall(t, chain.submissions[0])
 	if verify.callIndex != setStatusCallIndex || verify.setStatus == nil || *verify.setStatus != statusVerified {
-		t.Fatalf("second submission is not set_status(Verified): %+v", verify)
+		t.Fatalf("the submission is not set_status(Verified): %+v", verify)
 	}
 	for i, raw := range chain.submissions {
 		call := decodeBondTestCall(t, raw)
 		if call.setStatus != nil && *call.setStatus == statusActive {
 			t.Fatalf("submission %d is the doomed set_status(Active) the bond gate must prevent", i)
 		}
+	}
+}
+
+// TestEnsureActiveNeverRegistersAProviderOnItsBehalf pins ADR-049 stage D
+// (issue #337): a provider with no finalized registration is NOT registered by
+// the Control Plane (register_provider_for is gone). EnsureActive submits
+// nothing and reports ErrRegistrationSelfService -- the Agent's own
+// register_provider is the only way in, whatever the rollback fallback says.
+func TestEnsureActiveNeverRegistersAProviderOnItsBehalf(t *testing.T) {
+	for _, onBehalf := range []bool{false, true} {
+		chain := newBondTestChain(t)
+		registrar := newBondTestRegistrar(t, chain)
+		registrar.SetActivateOnBehalf(onBehalf)
+
+		_, _, _, err := registrar.EnsureActive(context.Background(), testBondProvider(6))
+		if !errors.Is(err, ErrRegistrationSelfService) {
+			t.Fatalf("activateOnBehalf=%t: expected ErrRegistrationSelfService, got %v", onBehalf, err)
+		}
+		chain.mu.Lock()
+		if len(chain.submissions) != 0 {
+			t.Fatalf("activateOnBehalf=%t: the Control Plane must submit nothing for an unregistered provider, got %d submissions", onBehalf, len(chain.submissions))
+		}
+		chain.mu.Unlock()
 	}
 }
 
@@ -477,6 +499,8 @@ func TestEnsureActiveRollbackFallbackActivatesABondedProvider(t *testing.T) {
 
 	// Unbonded: still refused with the typed bond error, nothing activated.
 	unbonded := newBondTestChain(t)
+	registeredStatus := byte(statusRegistered)
+	unbonded.providerStatus = &registeredStatus
 	registrar2 := newBondTestRegistrar(t, unbonded)
 	registrar2.SetActivateOnBehalf(true)
 	if _, _, _, err := registrar2.EnsureActive(context.Background(), testBondProvider(13)); !errors.Is(err, ErrActivationBondRequired) {
@@ -492,24 +516,37 @@ func TestEnsureActiveRollbackFallbackActivatesABondedProvider(t *testing.T) {
 }
 
 // TestJoinLifecycleActivationIsTheProvidersOwn drives the whole join against
-// the stateful fake chain (ADR-049 stage C, issue #401): the Control Plane
-// registers and verifies, the provider bonds with its own key, the Control
-// Plane then refuses to activate it, the provider activates itself, and the
-// retry sees Active. The bridge submits exactly two extrinsics in total
-// (register_provider_for and set_status(Verified)) and never set_status(Active).
+// the stateful fake chain (ADR-049 stages C and D, issues #401 and #337): the
+// provider registers itself, the Control Plane only attests it Verified, the
+// provider bonds with its own key, the Control Plane then refuses to activate
+// it, the provider activates itself, and the retry sees Active. The bridge
+// submits exactly one extrinsic in total (set_status(Verified)): never a
+// registration and never set_status(Active).
 func TestJoinLifecycleActivationIsTheProvidersOwn(t *testing.T) {
 	chain := &bondTestChain{t: t, applyLifecycle: true}
 	registrar := newBondTestRegistrar(t, chain)
 	provider := testBondProvider(11)
 	ctx := context.Background()
 
-	// 1. First join attempt: registered and verified by the bridge, then
-	// refused for want of a bond. The provider is Verified on chain.
+	// 0. First join attempt: the provider has not registered itself; the bridge
+	// registers nothing on its behalf and submits nothing.
+	if _, _, _, err := registrar.EnsureActive(ctx, provider); !errors.Is(err, ErrRegistrationSelfService) {
+		t.Fatalf("unregistered join: want ErrRegistrationSelfService, got %v", err)
+	}
+	if got := chain.submissionCount(); got != 0 {
+		t.Fatalf("unregistered join: want no submissions, got %d", got)
+	}
+	if err := chain.agentRegister(); err != nil {
+		t.Fatalf("the provider's own register_provider: %v", err)
+	}
+
+	// 1. The next attempt: the bridge attests the registered provider Verified,
+	// then refuses for want of a bond. The provider is Verified on chain.
 	if _, _, _, err := registrar.EnsureActive(ctx, provider); !errors.Is(err, ErrActivationBondRequired) {
 		t.Fatalf("first join: want ErrActivationBondRequired, got %v", err)
 	}
-	if got := chain.submissionCount(); got != 2 {
-		t.Fatalf("first join: want register + verify (2 submissions), got %d", got)
+	if got := chain.submissionCount(); got != 1 {
+		t.Fatalf("first join: want the verify submission only (1), got %d", got)
 	}
 	if chain.providerStatus == nil || *chain.providerStatus != statusVerified {
 		t.Fatalf("first join: provider should be Verified on chain, got %v", chain.providerStatus)
@@ -526,7 +563,7 @@ func TestJoinLifecycleActivationIsTheProvidersOwn(t *testing.T) {
 	if _, _, _, err := registrar.EnsureActive(ctx, provider); !errors.Is(err, ErrActivationSelfService) {
 		t.Fatalf("bonded join: want ErrActivationSelfService, got %v", err)
 	}
-	if got := chain.submissionCount(); got != 2 {
+	if got := chain.submissionCount(); got != 1 {
 		t.Fatalf("the bridge must submit nothing once the provider is Verified and bonded, got %d submissions", got)
 	}
 
@@ -544,8 +581,8 @@ func TestJoinLifecycleActivationIsTheProvidersOwn(t *testing.T) {
 	}
 	chain.mu.Lock()
 	defer chain.mu.Unlock()
-	if len(chain.submissions) != 2 {
-		t.Fatalf("total bridge submissions = %d, want 2 (register + verify)", len(chain.submissions))
+	if len(chain.submissions) != 1 {
+		t.Fatalf("total bridge submissions = %d, want 1 (verify)", len(chain.submissions))
 	}
 	for i, raw := range chain.submissions {
 		call := decodeBondTestCall(t, raw)

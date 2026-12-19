@@ -84,7 +84,9 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 	defer f.mu.Unlock()
 	switch method {
 	case "state_getRuntimeVersion":
-		// specVersion 24, transactionVersion 14, not 23/13: issue #337 (ADR-049
+		// specVersion 25, transactionVersion 15, not 24/14: issue #337 (ADR-049
+		// §2 slice 2: provider-registry loses `register_provider_for`).
+		// Before that, specVersion 24, transactionVersion 14, not 23/13: issue #337 (ADR-049
 		// §2 slice 1: resource-market loses its three root-gated `_for` calls).
 		// Before that, specVersion 23, transactionVersion 13, not 22/13: issue #336 (ADR-049
 		// stage D part 1: governance-only upgrades; no call re-encoded).
@@ -169,7 +171,7 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		// #231 slice 2 (ADR-047 §3), and the 18/10 sync for #231 slice 3
 		// (ADR-047 §4 -- settle_provider_reward), and the 20/12 sync for #333
 		// (ADR-049 stage A -- the inert pallet-governance).
-		return map[string]any{"specVersion": 24, "transactionVersion": 14}, nil
+		return map[string]any{"specVersion": 25, "transactionVersion": 15}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":
