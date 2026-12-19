@@ -770,7 +770,7 @@ prohibition Decision §4 applies to every governance and rotation key)**.
 
 ## Amendment 1: stage A implementation choices (issue #333)
 
-Status: **proposed, with PR #393; takes effect when that PR is accepted.** Decision §1 leaves "exact
+Status: **accepted by the repository owner, 2026-12-19** (« Ok » to the 14,400-block `ExecutionWindow` amendment, relayed in the project thread), with PR #393. Decision §1 leaves "exact
 storage layout" to the implementation and fixes only `VotingPeriod`, `ExecutionDelay`, the two-thirds
 threshold and `MaxActiveProposalsPerValidator`. Writing `pallet-governance` forced four choices the ADR
 does not name. They do not change any owner-settled value.
