@@ -156,7 +156,9 @@ impl FinalityTracker {
 /// pallet-governance joins the runtime at pallet index 21 (new calls, so
 /// transaction_version moves; 19/11 is PR #354's, this change is numbered on
 /// top of it). No call this Agent signs changes.
-pub const EXPECTED_SPEC_VERSION: u32 = 20;
+/// Issue #334 (ADR-049 stage B): 20 -> 21 -- five adjudication origins become
+/// governance-OR-root; no call is re-encoded, transaction_version stays 12.
+pub const EXPECTED_SPEC_VERSION: u32 = 21;
 pub const EXPECTED_TRANSACTION_VERSION: u32 = 12;
 
 /// The runtime version pair an Agent build was compiled for (see

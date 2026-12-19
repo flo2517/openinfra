@@ -364,7 +364,16 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // it (see below). The five aligned version locations (this literal,
     // registrar.go, the networkvalidator fake chain, agent-chain's
     // verifier.rs, tenantclient's client.go) move in lockstep.
-    spec_version: 20,
+    //
+    // Issue #334 (ADR-049 §2/§8 stage B): bumped 20 -> 21. Five origins --
+    // SuspensionOrigin, DisputeOrigin, FeeGovernanceOrigin, SlashAppealOrigin,
+    // SchedulingModeOrigin -- change from EnsureRoot to
+    // EitherOfDiverse<EnsureRoot, EnsureGovernance> (a runtime code/config
+    // change; root stays for the one-release rollback window, PauseOrigin
+    // stays root-only). No call is added, removed or re-encoded, so
+    // transaction_version stays 12. The five aligned version locations move
+    // in lockstep.
+    spec_version: 21,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -681,6 +690,18 @@ type TxExtension = (
     // from tip AND fee (ADR-032 §2's resubmission behaviour preserved).
     pallet_transaction_payment::ChargeTransactionPayment<Runtime>,
 );
+
+/// ADR-049 §8 stage B (issue #334): the origin the five migrated adjudication
+/// gates accept -- the validator-quorum governance origin (two thirds + the
+/// `ExecutionDelay` timelock, `pallet-governance`) OR `Root`. `Root` stays
+/// for ONE release as the rollback path (ADR-049 §8: "the sudo key is not
+/// deleted at any stage"), after which the `EnsureRoot` arm is removed and
+/// only governance remains. `PauseOrigin` is deliberately NOT migrated: it is
+/// the bounded emergency circuit breaker (ADR-049 §2/§7).
+pub type GovernanceOrRoot = frame_support::traits::EitherOfDiverse<
+    frame_system::EnsureRoot<interface::AccountId>,
+    pallet_governance::EnsureGovernance,
+>;
 
 #[frame_construct_runtime]
 mod runtime {
@@ -1741,7 +1762,8 @@ impl pallet_scheduling::Config for Runtime {
     // this origin: the same root trust class pallet-lease's LeaseOrigin
     // already carries for lease transitions. schedule_workload itself is
     // permissionless inside the pallet.
-    type SchedulingModeOrigin = frame_system::EnsureRoot<Self::AccountId>;
+    // ADR-049 stage B (issue #334): governance OR root (rollback release).
+    type SchedulingModeOrigin = GovernanceOrRoot;
     type MaxSchedulableProviders = MaxSchedulableProviders;
     type MaxZoneLen = MaxZoneLen;
     type DeploymentTimeout = DeploymentTimeout;
@@ -2075,7 +2097,9 @@ impl pallet_network_validator::Config for Runtime {
     // Suspend/reinstate is root-gated for the MVP; a validator
     // committee/governance origin is ADR-011 §5 follow-up work, not decided
     // by this pallet yet.
-    type SuspensionOrigin = frame_system::EnsureRoot<Self::AccountId>;
+    // ADR-049 stage B (issue #334): governance OR root (rollback release);
+    // gates suspend, reinstate AND resolve_dispute.
+    type SuspensionOrigin = GovernanceOrRoot;
     // Reserve-contamination fix: register_validator must not bond stake for
     // an account with funds locked in an open escrow as payer.
     type EscrowInspector = EscrowPayerInspectorBridge;
@@ -2280,12 +2304,17 @@ impl pallet_escrow::Config for Runtime {
     // type is needed here.
     type ProviderBondInspector = ProviderRegistry;
     // Sec4.5/Sec9: the sole remaining sudo-key surface in this pallet.
-    type DisputeOrigin = frame_system::EnsureRoot<Self::AccountId>;
+    // ADR-049 stage B (issue #334): governance OR root (rollback release).
+    // Closes ADR-047 Amendment 1's named residual: a disputed lease's
+    // reward no longer hangs on one root key's adjudication.
+    type DisputeOrigin = GovernanceOrRoot;
     // Sec10: emergency circuit breaker.
     type PauseOrigin = frame_system::EnsureRoot<Self::AccountId>;
     // ADR-030 Sec3: governs set_fee_basis_points/set_treasury_account,
     // the same EnsureRoot surface as DisputeOrigin/PauseOrigin above.
-    type FeeGovernanceOrigin = frame_system::EnsureRoot<Self::AccountId>;
+    // ADR-049 stage B (issue #334): governance OR root (rollback release);
+    // the timelock is governance's ExecutionDelay.
+    type FeeGovernanceOrigin = GovernanceOrRoot;
     type RefundWindow = EscrowRefundWindow;
     type DisputeWindow = EscrowDisputeWindow;
     type MaxMeteringPeriodSeconds = EscrowMaxMeteringPeriod;
@@ -2382,7 +2411,8 @@ impl pallet_provider_slashing::Config for Runtime {
     // Bounded window resolution origin (ADR-036 §6): EnsureRoot for the
     // MVP, the same reused-origin choice every dispute/suspension path in
     // this runtime already makes.
-    type SlashAppealOrigin = frame_system::EnsureRoot<Self::AccountId>;
+    // ADR-049 stage B (issue #334): governance OR root (rollback release).
+    type SlashAppealOrigin = GovernanceOrRoot;
     type AvailabilityBreachThresholdBps = AvailabilityBreachThresholdBps;
     type SlashConfidenceThresholdBps = SlashConfidenceThresholdBps;
     type BreachRounds = ProviderBreachRounds;
@@ -6283,6 +6313,184 @@ mod tests {
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified,
             ));
+        });
+    }
+
+    // --- ADR-049 stage B (issue #334): adjudication origins -> governance ---
+
+    /// The governance origin as a runtime origin (what an executed proposal
+    /// carries).
+    fn governance_origin() -> RuntimeOrigin {
+        RuntimeOrigin::from(pallet_governance::GovernanceOrigin::Governance)
+    }
+
+    /// Seeds `count` bonded active validators through the real storage and
+    /// returns their accounts.
+    fn seed_governance_validators(count: u8) -> Vec<interface::AccountId> {
+        use frame_support::BoundedVec;
+        let validators: Vec<interface::AccountId> = (101u8..101 + count)
+            .map(|i| interface::AccountId::from([i; 32]))
+            .collect();
+        for who in &validators {
+            pallet_network_validator::Validators::<Runtime>::insert(
+                who,
+                pallet_network_validator::ValidatorRecord {
+                    status: pallet_network_validator::ValidatorStatus::Active,
+                    stake: MinValidatorStake::get(),
+                    registered_at: 0,
+                },
+            );
+        }
+        pallet_network_validator::ActiveValidatorSet::<Runtime>::put(
+            BoundedVec::try_from(validators.clone()).unwrap(),
+        );
+        validators
+    }
+
+    /// Stage B, per origin: each of the five migrated gates accepts the
+    /// governance origin and (rollback release) root, and refuses a plain
+    /// signed account -- while `PauseOrigin` stays root-only: governance does
+    /// NOT satisfy the emergency circuit breaker.
+    #[test]
+    fn stage_b_origins_accept_governance_and_root_and_refuse_signed() {
+        use frame_support::traits::EnsureOrigin;
+
+        fn check<O: EnsureOrigin<RuntimeOrigin>>(name: &str) {
+            assert!(
+                O::try_origin(governance_origin()).is_ok(),
+                "{name}: governance must satisfy it"
+            );
+            assert!(
+                O::try_origin(RuntimeOrigin::root()).is_ok(),
+                "{name}: root stays for the rollback release"
+            );
+            assert!(
+                O::try_origin(RuntimeOrigin::signed(interface::AccountId::from([1u8; 32])))
+                    .is_err(),
+                "{name}: a signed account must be refused"
+            );
+        }
+        check::<<Runtime as pallet_network_validator::Config>::SuspensionOrigin>(
+            "SuspensionOrigin",
+        );
+        check::<<Runtime as pallet_escrow::Config>::DisputeOrigin>("DisputeOrigin");
+        check::<<Runtime as pallet_escrow::Config>::FeeGovernanceOrigin>("FeeGovernanceOrigin");
+        check::<<Runtime as pallet_provider_slashing::Config>::SlashAppealOrigin>(
+            "SlashAppealOrigin",
+        );
+        check::<<Runtime as pallet_scheduling::Config>::SchedulingModeOrigin>(
+            "SchedulingModeOrigin",
+        );
+
+        // The bounded emergency set is NOT migrated.
+        type Pause = <Runtime as pallet_escrow::Config>::PauseOrigin;
+        assert!(Pause::try_origin(governance_origin()).is_err());
+        assert!(Pause::try_origin(RuntimeOrigin::root()).is_ok());
+    }
+
+    /// Stage B's end-to-end criterion on the REAL ledger: a disputed
+    /// lease's reward waits on the dispute; a escrow dispute resolved by an
+    /// ADOPTED governance proposal (quorum + timelock, no sudo) unblocks
+    /// `settle_provider_reward`, which pays the provider. A signed
+    /// `resolve_dispute` outside governance is refused throughout.
+    #[test]
+    fn governance_resolved_dispute_unblocks_settle_provider_reward() {
+        use frame_support::{assert_noop, assert_ok};
+        let (mut ext, fixture) = settle_eligible_lease();
+        ext.execute_with(|| {
+            let validators = seed_governance_validators(3);
+            let lease_id = fixture.lease_id;
+            let tenant = interface::AccountId::from([1_u8; 32]);
+
+            // The tenant disputes inside the window.
+            System::set_block_number(30);
+            assert_ok!(pallet_escrow::Pallet::<Runtime>::dispute_escrow(
+                RuntimeOrigin::signed(tenant.clone()),
+                lease_id,
+                [0xd1; 32],
+            ));
+
+            // Past what would have been the window, the reward still waits:
+            // the escrow is Disputed.
+            System::set_block_number(400);
+            assert_noop!(
+                pallet_openinfra_rewards::Pallet::<Runtime>::settle_provider_reward(
+                    RuntimeOrigin::signed(fixture.third_party.clone()),
+                    lease_id,
+                ),
+                pallet_openinfra_rewards::Error::<Runtime>::EscrowNotSettledInProvidersFavour
+            );
+
+            // Neither a signed account (even a validator) nor a mere
+            // proposer can resolve it.
+            let outcome = pallet_escrow::DisputeOutcome::PayProvider(20);
+            assert_noop!(
+                pallet_escrow::Pallet::<Runtime>::resolve_dispute(
+                    RuntimeOrigin::signed(validators[0].clone()),
+                    lease_id,
+                    outcome,
+                ),
+                sp_runtime::DispatchError::BadOrigin
+            );
+
+            // Governance: propose, 2 of 3 approve (exactly two thirds),
+            // the timelock runs out, anyone executes.
+            let call =
+                RuntimeCall::Escrow(pallet_escrow::Call::resolve_dispute { lease_id, outcome });
+            assert_ok!(Governance::propose(
+                RuntimeOrigin::signed(validators[0].clone()),
+                alloc::boxed::Box::new(call),
+            ));
+            assert_ok!(Governance::vote(
+                RuntimeOrigin::signed(validators[0].clone()),
+                0,
+                true
+            ));
+            assert_ok!(Governance::vote(
+                RuntimeOrigin::signed(validators[1].clone()),
+                0,
+                true
+            ));
+            let pallet_governance::ProposalStatus::Approved { executable_at, .. } =
+                pallet_governance::Proposals::<Runtime>::get(0)
+                    .unwrap()
+                    .status
+            else {
+                panic!("two of three approvals must approve the proposal");
+            };
+            System::set_block_number(executable_at - 1);
+            assert_noop!(
+                Governance::execute(
+                    RuntimeOrigin::signed(fixture.third_party.clone()),
+                    0,
+                    Weight::MAX
+                ),
+                pallet_governance::Error::<Runtime>::TimelockActive
+            );
+            System::set_block_number(executable_at);
+            assert_ok!(Governance::execute(
+                RuntimeOrigin::signed(fixture.third_party.clone()),
+                0,
+                Weight::MAX
+            ));
+            assert!(System::events().iter().any(|record| matches!(
+                &record.event,
+                RuntimeEvent::Governance(pallet_governance::Event::Executed { result: Ok(()), .. })
+            )));
+
+            // The resolution restarts the dispute window; once it closes,
+            // the reward settles to the provider.
+            System::set_block_number(executable_at + 400);
+            assert_ok!(
+                pallet_openinfra_rewards::Pallet::<Runtime>::settle_provider_reward(
+                    RuntimeOrigin::signed(fixture.third_party.clone()),
+                    lease_id,
+                )
+            );
+            assert!(
+                pallet_openinfra_rewards::RewardBalances::<Runtime>::get(&fixture.provider) > 0,
+                "the provider is paid once governance resolved the dispute"
+            );
         });
     }
 }

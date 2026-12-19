@@ -446,8 +446,17 @@ func TestSetOnChainSchedulingIndicesMatchTheRuntimeSource(t *testing.T) {
 	if !foundPalletIndex {
 		t.Error("Scheduling has no explicit #[runtime::pallet_index(...)] within 8 lines above it -- the index is no longer pinned by the runtime source")
 	}
-	if !strings.Contains(string(runtimeLib), "type SchedulingModeOrigin = frame_system::EnsureRoot<Self::AccountId>;") {
-		t.Error("SchedulingModeOrigin is no longer frame_system::EnsureRoot -- the sudo wrap (pallet-sudo dispatching with RawOrigin::Root) may no longer be the right mechanism; re-verify before trusting this tool")
+	// ADR-049 stage B (issue #334): the origin is governance OR root for
+	// the one-release rollback window, so the sudo wrap (RawOrigin::Root)
+	// still satisfies it. Once the EnsureRoot arm is removed (the
+	// release after), this tool must become a governance proposal --
+	// this guard then fails on purpose.
+	runtimeSrc := string(runtimeLib)
+	rootStillAccepted := strings.Contains(runtimeSrc, "type SchedulingModeOrigin = frame_system::EnsureRoot<Self::AccountId>;") ||
+		(strings.Contains(runtimeSrc, "type SchedulingModeOrigin = GovernanceOrRoot;") &&
+			strings.Contains(runtimeSrc, "pub type GovernanceOrRoot = frame_support::traits::EitherOfDiverse<\n    frame_system::EnsureRoot<interface::AccountId>,"))
+	if !rootStillAccepted {
+		t.Error("SchedulingModeOrigin no longer accepts frame_system::EnsureRoot -- the sudo wrap (pallet-sudo dispatching with RawOrigin::Root) is no longer the right mechanism; re-verify before trusting this tool")
 	}
 
 	chainSpec, err := os.ReadFile(filepath.Join(repoRoot, "blockchain", "node", "src", "chain_spec.rs"))
