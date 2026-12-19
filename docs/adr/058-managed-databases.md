@@ -2,9 +2,12 @@
 
 ## Status
 
-Proposed. Not accepted. This document authorizes no implementation, changes no code, adds no
-database, and adds no Control Plane authority. It is written for the accepting reviewer to decide
-the open questions below. Refs #350.
+Accepted (by the repository owner, 2026-12-18, via the project's decision card: the recommended
+answers to the questions in the Decisions section were accepted, except the economy questions,
+which stay open). This acceptance does not authorize implementation: the new ADR-012 §6 gate for a
+tenant-facing database still has to be accepted separately, and so do ADR-055 and ADR-057. This
+document authorizes no implementation, changes no code, adds no database, and adds no Control Plane
+authority. Refs #350.
 
 A tenant-facing managed database is a new database offered to tenants. `AGENTS.md` prohibits
 introducing another database until the ADR-012 §6 gate is accepted, and ADR-039 (which accepted
@@ -384,14 +387,19 @@ reports its result separately.
 - A new on-chain item and an ADR-044 scope change are required. Each is a gate of its own.
 - `AGENTS.md`'s prohibition list does not change.
 
+## Decisions (accepted 2026-12-18)
+
+- Q1 (engine): PostgreSQL 17, matching the pinned image. Reason: its replication has no fencing, which §5 supplies. A second consensus database is prohibited.
+- Q2 (replication default): synchronous `w = 2` of `r = 3` by default. Asynchronous only as an explicit tenant choice that reports its RPO. Reason: no silent data loss by default.
+- Q7 (failover): manual by default. Automatic promotion is opt-in under a tenant-signed policy, after the Stage 2 measurements. Reason: no automatic promotion before it is measured.
+- Q10 (interim network): no automatic failover before ADR-020 is accepted. Reason: the replication path would otherwise depend on the Control Plane.
+- Q11 (key custody): accept ADR-051 first. No second key path. Reason: a second key hierarchy would be a second source of risk.
+- Q12 (minimum group size): `r = 3`. Reason: with `r = 2` and `w = 2` there is no tolerance for a member loss.
+- Q13 (event-log encryption): moving `control-plane/internal/eventlog/encryption.go` to the hybrid KEM is a separate change, outside this ADR. Reason: ADR-050 requires it, and it is not part of the database design.
+- Provider plaintext visibility (provider can read database plaintext): the provider can see the plaintext of database data during the lease until Stage 4 TEE work (ADR-022, #60). Accepted, and to be stated in user-facing documentation. Reason: no current design can prevent it.
+
 ## Open questions for the accepting reviewer
 
-1. **Engine.** Should the tenant database be PostgreSQL 17, matching the pinned image in
-   `deployments/docker-compose.yml:5`, or another engine? **Recommendation:** PostgreSQL 17. Its
-   streaming replication has no fencing of its own, so §5 supplies it. An external consensus store
-   would be a second database and is prohibited.
-2. **Replication default.** Synchronous `w = 2` of `r = 3`, or asynchronous by default? **Recommendation:**
-   synchronous by default, asynchronous only as an explicit tenant choice that reports its RPO (§4).
 3. **Where the epoch record lives.** A new pallet, an extension of an existing one, or the shared
    fencing primitive of ADR-055 G4? **Recommendation:** one shared primitive, settled once in the
    ADR-055 G4 gate, and used by volumes and databases alike.
@@ -405,22 +413,10 @@ reports its result separately.
    archive with a stated maximum archive lag (the reviewer sets it after measuring; this ADR does not
    guess), backups produced by a standby, and 7 days of retention by default. These are product
    choices, not decided here.
-7. **Automatic or manual failover by default.** **Recommendation:** manual by default until the
-   Stage 2 measurements exist. Automatic promotion is opt-in under a tenant-signed policy (Stage 3).
 8. **Pricing.** Not decided here. **Recommendation:** per member-hour, plus storage, plus backup
    storage, plus egress, settled from escrow under ADR-029 and ADR-046. The reviewer sets the numbers.
 9. **SLOs.** **Recommendation:** publish availability and RPO as measured values for two release
    cycles before promising any target. Do not promise a number that has not been measured.
-10. **Interim replication network.** Until ADR-020 is accepted, the replication network may depend on
-    Control-Plane-configured WireGuard (ADR-010). **Recommendation:** do not offer automatic failover
-    before ADR-020, because the replication path would then depend on the Control Plane.
-11. **Key custody.** Accept ADR-051 for ADR-055's G3 first, or design a database-specific key path?
-    **Recommendation:** accept ADR-051 first. A second key path would be a second key hierarchy.
-12. **Minimum group size.** `r = 3`, or allow `r = 2`? **Recommendation:** `r = 3`. With `r = 2`,
-    `w = 2` gives no tolerance for a member loss, and `w = 1` breaks the no-loss rule of §5.4.
-13. **Existing event-log encryption.** `control-plane/internal/eventlog/encryption.go:62` is
-    X25519-only. Should it move to the hybrid KEM under ADR-050 §2? **Recommendation:** yes, in its own
-    change. It is outside this ADR's scope.
 
 ## Verification
 
