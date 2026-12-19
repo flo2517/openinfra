@@ -31,7 +31,7 @@ type memoryRepository struct {
 func (r *memoryRepository) ProviderIdentity(_ context.Context, providerID string) (ProviderIdentity, error) {
 	for _, completion := range r.completion {
 		if completion.ProviderID == providerID {
-			return ProviderIdentity{PublicKey: completion.Challenge.PublicKey, Status: completion.Status}, nil
+			return ProviderIdentity{PublicKey: completion.Challenge.PublicKey, CompositePublicKey: completion.Challenge.CompositePublicKey, Status: completion.Status}, nil
 		}
 	}
 	return ProviderIdentity{}, ErrProviderNotFound

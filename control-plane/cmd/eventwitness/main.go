@@ -40,6 +40,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/openinfra/network/internal/eventlog"
@@ -131,24 +132,73 @@ func run() error {
 	// signature, then verify everything after it against the snapshot's
 	// EventID as the chain's starting prev hash. A log that was never
 	// pruned takes the genesis path below.
+	compositeKeys, checked, err := compositeKeysFromEnv()
+	if err != nil {
+		return err
+	}
 	if entries[0].EventType == "SNAPSHOT" && entries[0].Sequence > 1 {
 		boundary := entries[0]
-		if err := eventlog.VerifyEntry(boundary); err != nil {
+		if err := eventlog.VerifyEntryWith(boundary, compositeKeys); err != nil {
 			return fmt.Errorf("REJECTED at snapshot sequence %d: %w", boundary.Sequence, err)
 		}
-		if err := eventlog.VerifyChainFrom(entries[1:], boundary.Sequence+1, boundary.EventID); err != nil {
+		if err := eventlog.VerifyChainFromWith(entries[1:], boundary.Sequence+1, boundary.EventID, compositeKeys); err != nil {
 			return fmt.Errorf("REJECTED in the chain after snapshot sequence %d: %w", boundary.Sequence, err)
 		}
 		fmt.Printf("eventwitness: verified %d events for %s/%s (resuming from pruned-log snapshot at sequence %d) -- hash chain and every signature check out\n",
 			len(entries), subjectType, subjectID, boundary.Sequence)
 	} else {
-		if err := eventlog.VerifyChain(entries); err != nil {
+		if err := eventlog.VerifyChainWith(entries, compositeKeys); err != nil {
 			return fmt.Errorf("REJECTED at sequence %d: %w", entries[len(entries)-1].Sequence, err)
 		}
 		fmt.Printf("eventwitness: verified %d events for %s/%s -- hash chain and every signature check out\n", len(entries), subjectType, subjectID)
 	}
 	fmt.Printf("eventwitness: head event_id=%x sequence=%d\n", entries[len(entries)-1].EventID, entries[len(entries)-1].Sequence)
+	reportCompositeCoverage(entries, checked)
 	return nil
+}
+
+// compositeKeysFromEnv reads EVENTWITNESS_COMPOSITE_KEYS, a comma-separated
+// list of hex ADR-050 composite public keys (ed25519_pk || mldsa_pk) the
+// witness trusts as signers. Empty means composite signatures are not checked
+// (legacy verification only); the second result says whether any key was set.
+func compositeKeysFromEnv() (eventlog.CompositeKeys, bool, error) {
+	raw := strings.TrimSpace(os.Getenv("EVENTWITNESS_COMPOSITE_KEYS"))
+	if raw == "" {
+		return nil, false, nil
+	}
+	var keys [][]byte
+	for _, item := range strings.Split(raw, ",") {
+		key, err := hex.DecodeString(strings.TrimSpace(item))
+		if err != nil {
+			return nil, false, fmt.Errorf("EVENTWITNESS_COMPOSITE_KEYS: %w", err)
+		}
+		keys = append(keys, key)
+	}
+	resolver, err := eventlog.CompositeKeysFromList(keys...)
+	if err != nil {
+		return nil, false, fmt.Errorf("EVENTWITNESS_COMPOSITE_KEYS: %w", err)
+	}
+	return resolver, true, nil
+}
+
+// reportCompositeCoverage tells the operator how many verified entries carried
+// a composite signature, and whether it was actually checked -- so a witness
+// configured without composite keys never looks like it verified them.
+func reportCompositeCoverage(entries []eventlog.Entry, checked bool) {
+	withComposite := 0
+	for _, entry := range entries {
+		if len(entry.CompositeSignature) > 0 {
+			withComposite++
+		}
+	}
+	switch {
+	case withComposite == 0:
+		fmt.Println("eventwitness: no entry carries an ADR-050 composite signature (legacy Ed25519 log)")
+	case checked:
+		fmt.Printf("eventwitness: %d of %d entries carry a composite signature, verified against EVENTWITNESS_COMPOSITE_KEYS (a signer with no listed key was not checked)\n", withComposite, len(entries))
+	default:
+		fmt.Printf("eventwitness: %d of %d entries carry a composite signature that was NOT checked (set EVENTWITNESS_COMPOSITE_KEYS)\n", withComposite, len(entries))
+	}
 }
 
 func entryFromEnvelope(envelope *sharedv1.EventEnvelope) (eventlog.Entry, error) {
@@ -170,6 +220,7 @@ func entryFromEnvelope(envelope *sharedv1.EventEnvelope) (eventlog.Entry, error)
 	copy(entry.PayloadHash[:], envelope.GetPayloadHash())
 	copy(entry.SignerPublicKey[:], envelope.GetSignerPublicKey())
 	copy(entry.Signature[:], envelope.GetSignatureBytes())
+	entry.CompositeSignature = envelope.GetCompositeSignature()
 	entry.EventID = eventlog.EventID(entry.SubjectType, entry.SubjectID, entry.Sequence, entry.PrevEventHash, entry.EventType, entry.PayloadHash)
 	if anchor := envelope.GetChainAnchor(); anchor != nil && len(anchor.GetBlockHash()) == 32 {
 		chainAnchor := &eventlog.ChainAnchor{LeaseID: anchor.GetLeaseId()}

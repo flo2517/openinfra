@@ -15,6 +15,7 @@ coverage.out
 *.pem
 *.crt
 *.p12
+*.mldsa
 config.yaml
 .openinfra-state/
 
@@ -40,3 +41,6 @@ node_modules/
 
 # Generated protocol output
 protocol/.tools/
+
+# Public testnet material (issue #340): keys and raw spec, never committed.
+deployments/testnet/material/

@@ -10,12 +10,17 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 
+	"github.com/openinfra/network/internal/compositesig"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 )
 
 // meteringDomain must match agent-api's METERING_DOMAIN byte-for-byte --
 // a mismatch here means every metering signature fails verification.
 const meteringDomain = "openinfra-metering-v1\x00"
+
+// CompositeContext is the ADR-050 composite signature context of metering
+// evidence; the Agent (agent-api) uses the same literal.
+const CompositeContext = "openinfra/metering/v1"
 
 // signedBytes builds the exact byte sequence agent-api's
 // metering_signed_bytes (provider-agent/crates/agent-api/src/lib.rs)
@@ -105,4 +110,11 @@ func verifySignature(publicKey ed25519.PublicKey, summary *sharedv1.MeteringSumm
 		return false
 	}
 	return ed25519.Verify(publicKey, signedBytes(summary), signature)
+}
+
+// verifyCompositeSignature checks `signature` is a valid ADR-050 composite
+// Ed25519 + ML-DSA-65 signature by `compositeKey` over `summary`'s canonical
+// bytes, under CompositeContext. Both halves must verify.
+func verifyCompositeSignature(compositeKey []byte, summary *sharedv1.MeteringSummary, signature []byte) bool {
+	return compositesig.Verify(compositeKey, CompositeContext, signedBytes(summary), signature) == nil
 }

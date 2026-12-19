@@ -168,7 +168,7 @@ func (s *Server) activeReleaseOrigins(ctx context.Context) []string {
 		s.releaseOriginsCache = nil
 		return nil
 	}
-	if verifyErr := frontendrelease.Verify(s.releaseTrustedKey, release.Manifest); verifyErr != nil {
+	if verifyErr := s.verifyRelease(release.Manifest); verifyErr != nil {
 		s.releaseOriginsCache = nil
 		return nil
 	}

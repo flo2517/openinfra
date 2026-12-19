@@ -1,3 +1,4 @@
+pub mod composite;
 pub mod disconnect;
 pub mod errors;
 pub mod float;

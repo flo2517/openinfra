@@ -40,6 +40,13 @@ rustls = "0.23"
 agent-tls = { path = "../agent-tls" }
 rustls-pemfile = "2"
 tokio-rustls = "0.26"
+# ADR-050 stage 1 (RFC 9266 channel binding): the join connection is built with
+# our own TLS connector so the TLS exporter value of the exact connection that
+# carries CompleteJoin can be read. tonic 0.12 hides its TLS stream, and its
+# `connect_with_connector` wants a hyper 1 IO type and a tower Service. Both
+# crates are already in the lockfile through tonic.
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower-service = "0.3"
 tokio-stream = "0.1"
 # Parses the peer certificate's DER to extract its raw Ed25519
 # SubjectPublicKeyInfo for the allowlist check -- a real X.509 parse, not a

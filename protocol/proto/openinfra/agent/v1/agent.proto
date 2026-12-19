@@ -377,6 +377,13 @@ message GetUsageSummaryResponse {
   openinfra.shared.v1.MeteringSummary summary = 1;
   bytes signature = 2;
   string evidence_hash = 3;
+  // ADR-050 stage 1: optional composite Ed25519 + ML-DSA-65 signature
+  // (3373 bytes) by the Agent's registered composite identity key over the
+  // SAME canonical bytes as `signature`, under the composite context
+  // "openinfra/metering/v1". `signature` stays required and is still what
+  // pallet-escrow verifies on-chain (stage 2 moves that on-chain). Empty
+  // means an Agent that has not upgraded; accepted until ADR-050 stage 4.
+  bytes composite_signature = 4;
 }
 
 // ADR-034 §6: volume_id is the same Docker volume name VolumeAttachment

@@ -296,3 +296,191 @@ Checked before writing, on `origin/main` at the time of the PR:
     but its first release is unconfirmed.
 - `docs/adr/045-*.md:128-132`: the HPKE envelope is X25519-only.
 - `control-plane/internal/eventlog/eventlog.go:234`: event-log entries are Ed25519.
+
+## Stage 1 implementation notes (composite primitive, issue #262)
+
+The first stage-1 slice fixes the byte layout that §1 left to the implementing PR. It adds the primitive
+and the toolchain bump only; the surfaces in §3 (Agent identity and CompleteJoin, metering, event log,
+frontend releases) and the TLS channel binding follow in their own PRs, each dual-accept.
+
+- **Toolchain.** `control-plane/go.mod`, the Dockerfile base image and CI move to Go 1.27.5, the first
+  line that ships `crypto/mldsa` (erratum above). The protocol job keeps its own pinned Go, since it
+  never builds this code.
+- **Libraries.** Go: `crypto/ed25519`, `crypto/mldsa` and `golang.org/x/crypto/blake2b`
+  (`control-plane/internal/compositesig`). Rust: `aws-lc-rs` ML-DSA, `ed25519-dalek` and `blake2-rfc`
+  (`provider-agent/crates/agent-core/src/composite.rs`). No new third-party signature code is added.
+- **Signed message.** Both components sign
+  `M' = "openinfra-composite-v1\0" ‖ paramset (1 byte) ‖ len(ctx) (u16 big endian) ‖ ctx ‖ message`.
+  `paramset` is 1 for Ed25519 + ML-DSA-65 and 2 for Ed25519 + ML-DSA-87. The ML-DSA component uses pure
+  mode with an empty FIPS 204 context, so any FIPS 204 implementation interoperates.
+- **Surface context (`ctx`).** This is the one addition to §1's construction. Every surface passes its
+  own non-empty label of at most 255 bytes (for example `openinfra/metering/v1`), so a signature made
+  for one surface never verifies on another. It is part of the signed bytes, not of the key or the
+  signature, so it costs nothing on the wire.
+- **Public key, signature, seed.**
+  - Public key: `ed25519_pk (32) ‖ mldsa_pk` (1984 bytes for -65, 2624 for -87). The parameter set is
+    implied by the length.
+  - Signature: `ed25519_sig (64) ‖ mldsa_sig` (3373 bytes for -65, 4691 for -87).
+  - Seed: `ed25519_seed (32) ‖ mldsa_seed (32)`.
+  - Short id: `blake2b-256(public key)`, as in §1.
+- **Verification.** Both components always run, and every failure returns one uniform error, so a
+  caller learns nothing about which half failed. The Rust verifier uses `verify_strict` for Ed25519.
+- **Vectors.** `provider-agent/crates/agent-core/testdata/composite-signature-crosslang.json` holds three
+  rows (ML-DSA-65 with a short and an empty message, ML-DSA-87 with a binary message). Each row carries
+  a Go signature (deterministic ML-DSA) and a Rust signature. Both suites verify both signatures, and
+  the Go suite reproduces the Go signature byte for byte. Tests 1 and 2 of "Tests required" are covered
+  here; tests 4 and 6 belong to the following slices, and 3 and 7 are outside stage 1.
+
+### Stage 1, slice 2: Agent identity and the CompleteJoin challenge
+
+- **Identity model.** The composite identity is built on the existing Ed25519 identity key: the
+  Ed25519 half of the composite public key **is** the Agent's identity key. The provider id
+  (`sha256` of that key) and the on-chain account therefore do not change, and no chain or Control
+  Plane record is re-keyed. §1's `blake2_256(ed ‖ mldsa)` short id is the composite key's own id and
+  becomes the account id at stage 2, with ADR-049's rotation link. The ML-DSA seed is a second file
+  next to the Ed25519 key (`<key_path>.mldsa`, mode 0600, created once, never overwritten).
+- **Protocol.** `BeginJoinRequest.composite_public_key` and `CompleteJoinRequest.composite_signature`
+  are additive optional fields. The Agent announces the 1984-byte Ed25519 + ML-DSA-65 key at
+  BeginJoin; at CompleteJoin it signs the same bytes as the legacy signature
+  (`"openinfra-join-v1\0" ‖ nonce`) under the context `openinfra/join/v1`. The legacy
+  `challenge_signature` stays required, so an Agent that rolls back, or a Control Plane that predates
+  this slice, keeps working in both directions.
+- **Control Plane rules.**
+  - A composite key must be ML-DSA-65 and start with the identity key.
+  - If one was announced, the composite signature is required and both halves must verify.
+  - A composite signature without an announced key is refused.
+  - The key is stored with the provider (migration 000026; the schema also refuses a key whose first
+    32 bytes are not the identity key).
+  - A later join cannot replace a registered composite key (`FailedPrecondition`): that is a
+    rotation, which belongs to ADR-049's signed old→new link. A legacy join keeps the registered key.
+- **Not in this slice.** Heartbeats and the other Agent↔Control-Plane messages are still Ed25519, and
+  downgrade protection (refusing a legacy join for a provider that already has a composite key) is a
+  stage 4 rule, since dual-accept must stay reversible until then. The RFC 9266 channel binding (test 4)
+  is slice 6, below.
+
+### Stage 1, slice 3: metering evidence
+
+- **Protocol.** `GetUsageSummaryResponse.composite_signature` is an additive optional field: the
+  Agent's composite signature over the same canonical bytes as `signature`, under the context
+  `openinfra/metering/v1`, by the composite identity registered at join (slice 2).
+- **The Ed25519 signature stays required.** pallet-escrow verifies it on-chain, and the chain only
+  moves to composite signatures at stage 2. Composite evidence therefore cannot weaken the settlement
+  path; it adds an off-chain audit trail that survives a forger of the Ed25519 key.
+- **Control Plane rules.**
+  - A composite signature, when the provider has a registered composite key, must verify on both
+    halves, or the evidence is refused (`invalid_signature`, recorded as a rejection).
+  - A verified composite signature is stored with the evidence (`metering_evidence.composite_signature`,
+    migration 000027).
+  - A composite signature that cannot be checked yet (the provider has not re-joined, so no key is
+    registered) is ignored and never stored; the evidence is accepted on its Ed25519 signature.
+  - Evidence with no composite signature is still accepted, even for an upgraded provider, so an
+    Agent rollback keeps billing.
+- **Idempotency.** The evidence hash covers the canonical bytes only, so a retry that differs only by
+  the composite signature is the same duplicate; the first stored copy wins.
+
+### Stage 1, slice 4: the event log
+
+- **Entry.** `Entry.CompositeSignature` (3373 bytes for ML-DSA-65) is the composite signature over the
+  same `SignedBytes` as the Ed25519 `signature`, under the context `openinfra/eventlog/v1`, by the
+  composite key whose Ed25519 half is `signer_public_key`. It is **not** part of `event_id` or of
+  `SignedBytes`, so a legacy replica and a composite replica of the same event agree on its identity,
+  and a log may switch a signer to composite in the middle of a chain.
+- **Signer.** The Control Plane's event-log signer is the bridge account. `Registrar` gets an optional
+  composite identity: the bridge-account Ed25519 key plus a 32-byte ML-DSA seed read from
+  `<SUBSTRATE_SIGNER_KEY_FILE>.mldsa` (`.gitignore` covers `*.mldsa`).
+  - A missing seed is created once, mode 0600: written to a temporary file, fsynced, hard-linked into
+    place (which fails rather than replace a seed that appeared meanwhile), then the directory is
+    fsynced, so a crash cannot leave a short or empty seed file.
+  - An existing seed is refused unless it is exactly 32 bytes, a regular file, and has no group or
+    other permission bits (checked on the opened file, not on the path): a loosely protected seed is
+    treated as already disclosed rather than used.
+  - If the seed cannot be read, created or accepted (for example a read-only secret mount), the
+    Control Plane logs a warning and keeps signing Ed25519 only.
+  - The ML-DSA seed is as sensitive as the bridge key and belongs in the same secret store.
+- **Verification.** `VerifyEntryWith`, `VerifyChainWith` and `VerifyChainFromWith` take a
+  `CompositeKeys` resolver (Ed25519 signer key to composite public key). A composite signature whose
+  signer has a resolvable key must verify on both halves, and the key must start with the entry's own
+  signer key, or the entry is refused (`ErrInvalidCompositeSignature`). One whose signer has no listed
+  key cannot be checked and is ignored. `VerifyEntry` and `VerifyChain` are unchanged. The witness reads
+  its trusted composite keys from `EVENTWITNESS_COMPOSITE_KEYS` and reports how many entries carried a
+  composite signature and whether they were checked, so a witness without keys never looks as if it had
+  verified them. The Control Plane logs its composite public key at startup for that purpose.
+- **Storage and wire.** `event_log.composite_signature` (migration 000028, NULL for legacy rows, never
+  rewritten) and `EventEnvelope.composite_signature = 15`; the portal log file carries it through but
+  its projection still verifies Ed25519 only.
+- **Provider-signed entries.** `AppendProviderSigned` knows only the expected Ed25519 signer, so it
+  cannot check a composite signature and drops it before insert rather than storing an unverified one.
+  Composite provider-signed events need a registered composite key in that path and are a later slice.
+
+#### Slice 5: frontend releases
+
+- **What is signed.** The release manifest (ADR-037) gains an optional `composite_signature` (hex), over
+  the same `SigningMessage(manifest_sha256, cid)` as the Ed25519 `signature`, with context
+  `openinfra/frontendrelease/v1`. Like `signature` it is outside the content hash, so `manifest_sha256` and
+  `release_id` do not change. It lives in `manifest_json`; no migration is needed.
+- **Identity.** The release-signing key is a standalone Ed25519 key, not a provider or chain key. The
+  composite key is built on it, with a 32-byte ML-DSA-65 seed at `<key>.mldsa` (0600, never overwritten,
+  refused if group or other bits are set). `frontendrelease keygen` creates both and writes
+  `<key>.composite.pub.hex`. `sign` and `rollback` add the composite signature whenever the `.mldsa`
+  file exists, and `SignComposite` refuses a key whose Ed25519 half did not sign the manifest. The seed
+  file helpers moved to `compositesig` (`ReadSeedFile`, `LoadOrCreateSeedFile`, `CreateSeedFile`) and the
+  event-log registrar now uses them.
+- **Verification is opt-in per deployment, and then strict.** This is the one surface where the verifier
+  holds a deploy-time trust anchor instead of a key a peer registered. `FRONTEND_RELEASE_COMPOSITE_PUBLIC_KEY`
+  (hex, ML-DSA-65, Ed25519 half equal to `FRONTEND_RELEASE_PUBLIC_KEY`, otherwise startup fails) turns
+  `frontendrelease.VerifyWith` into "both signatures, or refuse", for `/.well-known/openinfra-frontend`,
+  the CORS allowlist and `Publish`; the CLI's `verify` and `publish` take `-composite-pubkey`. Because
+  the operator chose to set that key, a manifest with the composite signature stripped is refused rather
+  than downgraded: for this surface the downgrade window below is closed as soon as the operator sets the
+  key, and stays open (unchanged behaviour) where they have not.
+
+#### Slice 6: TLS channel binding (RFC 9266)
+
+- **What is bound.** The join composite signature. With `CompleteJoinRequest.tls_channel_binding = true`
+  it is made under the context `openinfra/join-tls/v1` over `"openinfra-join-v1\0" ‖ nonce ‖ E`, where `E`
+  is the 32-byte TLS exporter value of the connection carrying the call (label
+  `EXPORTER-Channel-Binding`, empty context, TLS 1.3 only). The Control Plane recomputes `E` from its own
+  side of the connection (`pki.ChannelBinding`, from the gRPC peer's TLS state) and verifies against that,
+  so a challenge signed on one TLS session is refused on any other (`Unauthenticated`). The legacy Ed25519
+  signature is unchanged and still unbound.
+- **Negotiation, so mixed versions keep working.** `BeginJoinResponse.tls_channel_binding_supported` is true
+  only when that very connection is a TLS 1.3 session the Control Plane terminates. An Agent binds only
+  when it is true and it knows its own exporter value; against a Control Plane that predates the field, or
+  in plaintext `--dev`, it sends the unbound form of slice 2. A request that sets the flag on a connection
+  with no exporter is refused (`FailedPrecondition`), and so is the flag without a composite key
+  (`InvalidArgument`). Flipping the flag on a signature in either direction fails verification.
+- **Agent.** TLS terminated by tonic hides the stream, so the join connection (and only it) is built with
+  `channel_binding::BoundTlsConnector`, a tokio-rustls client with the same policy as before (the
+  Control Plane CA as the only root, the same client identity, TLS 1.3, the ADR-048 crypto provider,
+  HTTP/2 ALPN; an empty CA file is refused) that records the exporter of each connection it opens.
+  The value is read after BeginJoin, so it belongs to the connection that carried BeginJoin and carries
+  CompleteJoin. Heartbeats and every other Control Plane call still use tonic's own TLS.
+- **Checked against the other implementation.** A tonic client through `BoundTlsConnector` and a real
+  Go gRPC server using `pki.ChannelBinding` derived the same exporter value on one session (checked
+  once by hand; the committed tests pin each side against its own peer, Go to Go and Rust to Rust).
+- **Not in this slice.** Heartbeats and the other session messages are not composite-signed yet, so there
+  is nothing on them to bind. Binding the legacy Ed25519 signature would change what old Control Planes
+  accept. A deployment that terminates TLS in front of the Control Plane (a proxy) has no matching
+  exporter on the Control Plane side and keeps the unbound form. The unbound form is accepted until
+  stage 4, like every other legacy form (next section).
+
+### The downgrade window (all stage 1 surfaces)
+
+Stage 1 is dual-accept on purpose, so that every slice stays reversible: a verifier accepts the legacy
+Ed25519-only form and the composite form. The consequence, stated explicitly: **a signer that has
+registered a composite key can still produce, and a verifier will still accept, an Ed25519-only
+signature on every stage 1 surface** (join challenge, metering evidence, event-log entries, and the
+later surfaces). Anyone who can forge the Ed25519 key, which is the quantum threat this ADR exists for,
+can therefore present a legacy signature for an identity that has already upgraded (frontend releases are the exception once the
+operator configures `FRONTEND_RELEASE_COMPOSITE_PUBLIC_KEY`, see slice 5). The composite
+signatures stage 1 adds protect the evidence an honest upgraded signer produces (it stays checkable and
+unforgeable after the Ed25519 key falls), not against a downgrade.
+
+That window closes at **stage 4**, and only there: when every identity has rotated, verifiers stop
+accepting an Ed25519-only signature for any identity that has a registered composite key (and then for
+any identity at all). Stage 4 is one-way and needs its own owner confirmation. Closing it earlier, per
+identity, was considered and rejected for stage 1 because it breaks the rollback this ADR promises: an
+Agent or Control Plane restored to a previous binary would stop being accepted. Until stage 4, the
+mitigation is that a registered composite key cannot be replaced by a join (a rotation needs ADR-049's
+signed old to new link), and that every verifier that sees a legacy signature for an upgraded identity
+may log it, which is the signal an operator needs to measure when stage 4 is safe.

@@ -248,18 +248,18 @@ fn extract_ed25519_raw_public_key(der: &[u8]) -> Option<[u8; 32]> {
 // the latter already a union of RSA/PKCS8/EC so no manual `Item` match is
 // needed any more), replacing 1.x's bare `Vec<u8>` + hand-rolled `Item`
 // loop.
-fn load_cert_chain(pem: &[u8]) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+pub(crate) fn load_cert_chain(pem: &[u8]) -> anyhow::Result<Vec<CertificateDer<'static>>> {
     rustls_pemfile::certs(&mut Cursor::new(pem))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| anyhow::anyhow!("invalid Agent TLS certificate PEM"))
 }
 
-fn load_private_key(pem: &[u8]) -> anyhow::Result<PrivateKeyDer<'static>> {
+pub(crate) fn load_private_key(pem: &[u8]) -> anyhow::Result<PrivateKeyDer<'static>> {
     rustls_pemfile::private_key(&mut Cursor::new(pem))?
         .ok_or_else(|| anyhow::anyhow!("no private key found in Agent TLS key PEM"))
 }
 
-fn load_root_store(pem: &[u8]) -> anyhow::Result<RootCertStore> {
+pub(crate) fn load_root_store(pem: &[u8]) -> anyhow::Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
     let parsed: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut Cursor::new(pem))
         .collect::<Result<Vec<_>, _>>()

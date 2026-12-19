@@ -1,0 +1,103 @@
+# Public testnet (issue #340): one boot node and three authorities, each in
+# its own container, with no dev seeds and no sudo key. Nothing here is
+# launched by the repository; an operator runs it after following README.md.
+#
+# Secrets stay outside the repo: node keys, keystores and the raw chain spec
+# live under deployments/testnet/material/, which is git-ignored.
+
+name: openinfra-public-testnet
+
+x-node: &node
+  image: openinfra-node:testnet
+  build:
+    context: ../../blockchain
+  restart: unless-stopped
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs:
+    - /tmp:size=16m,mode=1777
+  entrypoint: [/usr/local/bin/openinfra-node]
+  networks: [testnet]
+
+services:
+  bootnode:
+    <<: *node
+    command:
+      - --chain=/run/openinfra/chain-spec.json
+      - --name=openinfra-bootnode
+      - --base-path=/var/lib/openinfra
+      - --node-key-file=/run/openinfra/bootnode.key
+      - --port=30333
+      - --no-prometheus
+    volumes:
+      - ./material/chain-spec.json:/run/openinfra/chain-spec.json:ro
+      - ./material/bootnode.key:/run/openinfra/bootnode.key:ro
+      - bootnode-data:/var/lib/openinfra
+    ports:
+      - 30333:30333
+
+  authority-1:
+    <<: *node
+    command:
+      - --chain=/run/openinfra/chain-spec.json
+      - --validator
+      - --name=openinfra-authority-1
+      - --base-path=/var/lib/openinfra
+      - --node-key-file=/run/openinfra/node.key
+      - --keystore-path=/run/openinfra/keystore
+      - --bootnodes=${OPENINFRA_TESTNET_BOOTNODE:?set OPENINFRA_TESTNET_BOOTNODE to the boot node multiaddr}
+      - --port=30333
+      - --no-prometheus
+    volumes:
+      - ./material/chain-spec.json:/run/openinfra/chain-spec.json:ro
+      - ./material/authority-1/node.key:/run/openinfra/node.key:ro
+      - ./material/authority-1/keystore:/run/openinfra/keystore:ro
+      - authority-1-data:/var/lib/openinfra
+
+  authority-2:
+    <<: *node
+    command:
+      - --chain=/run/openinfra/chain-spec.json
+      - --validator
+      - --name=openinfra-authority-2
+      - --base-path=/var/lib/openinfra
+      - --node-key-file=/run/openinfra/node.key
+      - --keystore-path=/run/openinfra/keystore
+      - --bootnodes=${OPENINFRA_TESTNET_BOOTNODE:?set OPENINFRA_TESTNET_BOOTNODE to the boot node multiaddr}
+      - --port=30333
+      - --no-prometheus
+    volumes:
+      - ./material/chain-spec.json:/run/openinfra/chain-spec.json:ro
+      - ./material/authority-2/node.key:/run/openinfra/node.key:ro
+      - ./material/authority-2/keystore:/run/openinfra/keystore:ro
+      - authority-2-data:/var/lib/openinfra
+
+  authority-3:
+    <<: *node
+    command:
+      - --chain=/run/openinfra/chain-spec.json
+      - --validator
+      - --name=openinfra-authority-3
+      - --base-path=/var/lib/openinfra
+      - --node-key-file=/run/openinfra/node.key
+      - --keystore-path=/run/openinfra/keystore
+      - --bootnodes=${OPENINFRA_TESTNET_BOOTNODE:?set OPENINFRA_TESTNET_BOOTNODE to the boot node multiaddr}
+      - --port=30333
+      - --no-prometheus
+    volumes:
+      - ./material/chain-spec.json:/run/openinfra/chain-spec.json:ro
+      - ./material/authority-3/node.key:/run/openinfra/node.key:ro
+      - ./material/authority-3/keystore:/run/openinfra/keystore:ro
+      - authority-3-data:/var/lib/openinfra
+
+networks:
+  testnet:
+    driver: bridge
+
+volumes:
+  bootnode-data:
+  authority-1-data:
+  authority-2-data:
+  authority-3-data:

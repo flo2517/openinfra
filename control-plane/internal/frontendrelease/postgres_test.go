@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/frontendrelease"
 	"github.com/openinfra/network/internal/testsupport"
 	"github.com/openinfra/network/migrations"
@@ -227,5 +228,57 @@ func TestPostgresRepositoryListOrdersNewestFirst(t *testing.T) {
 	}
 	if len(releases) != 2 || releases[0].ReleaseID != second.ReleaseID || releases[1].ReleaseID != first.ReleaseID {
 		t.Fatalf("List() order = %+v, want newest first", releases)
+	}
+}
+
+func TestPostgresRepositoryCompositeRoundTripAndTrustedCompositeKey(t *testing.T) {
+	ctx, pool := newTestPool(t)
+
+	key, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := ed25519.PublicKey(key.PublicKey()[:ed25519.PublicKeySize])
+	build := func() frontendrelease.Manifest {
+		m, err := frontendrelease.BuildManifest("bafy-"+uuid.NewString(), []frontendrelease.ManifestFile{
+			{Path: "index.html", SHA256: strings.Repeat("a", 64), Size: 10},
+		}, "https://api.example.org", []string{"https://dashboard.example.org"}, "", time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	both, err := frontendrelease.SignAndFinalizeComposite(key, build())
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := frontendrelease.Sign(ed25519.NewKeyFromSeed(key.Seed()[:ed25519.SeedSize]), build())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repo := frontendrelease.NewPostgresRepository(pool).
+		WithTrustedPublicKey(pub).
+		WithTrustedCompositePublicKey(key.PublicKey())
+	if err := repo.Publish(ctx, frontendrelease.FromManifest(legacy)); err == nil {
+		t.Fatal("Publish accepted an Ed25519-only release while a composite key is configured")
+	}
+	if err := repo.Publish(ctx, frontendrelease.FromManifest(both)); err != nil {
+		t.Fatalf("Publish dual-signed release: %v", err)
+	}
+
+	// The composite signature lives in manifest_json, so it survives the round trip.
+	got, err := repo.Get(ctx, both.ReleaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := frontendrelease.VerifyWith(pub, key.PublicKey(), got.Manifest); err != nil {
+		t.Fatalf("round-tripped manifest no longer verifies with the composite key: %v", err)
+	}
+
+	// Without a composite key configured the legacy path is unchanged.
+	plain := frontendrelease.NewPostgresRepository(pool).WithTrustedPublicKey(pub)
+	if err := plain.Publish(ctx, frontendrelease.FromManifest(legacy)); err != nil {
+		t.Fatalf("Ed25519-only Publish without a composite key: %v", err)
 	}
 }

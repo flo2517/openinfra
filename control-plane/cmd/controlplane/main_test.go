@@ -16,6 +16,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
 	"math/big"
 	"net"
@@ -24,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/pki"
 )
 
@@ -196,5 +198,46 @@ func TestFallbackServerTLSConfigAcceptsCAChainedEd25519ClientCertificate(t *test
 	}
 	if err := dial(t, configuration, clientCert); err != nil {
 		t.Fatalf("expected a CA-chained Ed25519 client certificate to complete the handshake: %v", err)
+	}
+}
+
+func TestLoadFrontendReleaseCompositeKey(t *testing.T) {
+	key, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edPub := ed25519.PublicKey(key.PublicKey()[:ed25519.PublicKeySize])
+	other, _, _ := ed25519.GenerateKey(rand.Reader)
+	key87, err := compositesig.GenerateKey(compositesig.Composite87)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name    string
+		env     string
+		ed      ed25519.PublicKey
+		wantErr bool
+		wantKey bool
+	}{
+		{"unset", "", edPub, false, false},
+		{"valid", hex.EncodeToString(key.PublicKey()), edPub, false, true},
+		{"without the ed25519 key", hex.EncodeToString(key.PublicKey()), nil, true, false},
+		{"other ed25519 key", hex.EncodeToString(key.PublicKey()), other, true, false},
+		{"not hex", "zz", edPub, true, false},
+		{"wrong length", "abcd", edPub, true, false},
+		{"ML-DSA-87", hex.EncodeToString(key87.PublicKey()), ed25519.PublicKey(key87.PublicKey()[:32]), true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(frontendReleaseCompositePublicKeyEnv, tc.env)
+			got, err := loadFrontendReleaseCompositeKey(tc.ed)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if (len(got) > 0) != tc.wantKey {
+				t.Fatalf("key returned = %v, want %v", len(got) > 0, tc.wantKey)
+			}
+		})
 	}
 }

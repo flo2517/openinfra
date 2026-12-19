@@ -115,6 +115,9 @@ const BANDWIDTH_RATE_LIMIT_MAX_CALLS: u32 = 10;
 // SolveChallenge/MeasureBandwidth already use one (agreement no longer
 // depends on prost and protobuf-go producing byte-identical output).
 const METERING_DOMAIN: &[u8] = b"openinfra-metering-v1\0";
+/// ADR-050 stage 1: composite signature context of metering evidence; must
+/// equal the Control Plane's metering.CompositeContext.
+const METERING_COMPOSITE_CONTEXT: &str = "openinfra/metering/v1";
 const METERING_SCHEMA_VERSION: u32 = 1;
 // Bounds one GetUsageSummary call's claimed period_end - period_start
 // (ADR-029 §6/§7's MaxMeteringPeriodSeconds, mirrored here on the
@@ -850,6 +853,21 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             .sign(&signed)
             .await
             .map_err(|error| Status::internal(format!("identity signing failed: {error}")))?;
+        // ADR-050 stage 1 dual-accept: attach the composite signature over the
+        // same bytes. If it cannot be produced the legacy signature is still
+        // sent (the Control Plane accepts either until stage 4), but never
+        // silently: the failure is logged.
+        let composite_signature = match self
+            .identity_manager
+            .sign_composite(METERING_COMPOSITE_CONTEXT, &signed)
+            .await
+        {
+            Ok(signature) => signature.unwrap_or_default(),
+            Err(error) => {
+                warn!(%error, "composite metering signature unavailable; sending the Ed25519 signature only");
+                Vec::new()
+            }
+        };
         let mut hasher = Sha256::new();
         hasher.update(&signed);
         let evidence_hash = hex::encode(hasher.finalize());
@@ -858,6 +876,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             summary: Some(summary),
             signature,
             evidence_hash,
+            composite_signature,
         }))
     }
 
@@ -2055,6 +2074,60 @@ mod tests {
             .verify(&signed, &tampered, &public_key)
             .await
             .expect("verify tampered signature"));
+    }
+
+    /// ADR-050 stage 1: the response also carries a composite signature over
+    /// the same canonical bytes, verifiable under the shared context with the
+    /// composite public key whose Ed25519 half is the identity key.
+    #[tokio::test]
+    async fn get_usage_summary_carries_a_verifiable_composite_signature() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let concrete = Ed25519IdentityManager::generate(dir.path().join("identity.key"))
+            .expect("generate identity");
+        let composite_public_key = concrete
+            .composite_identity()
+            .expect("composite identity")
+            .public_key();
+        let identity: Arc<dyn IdentityManager> = Arc::new(concrete);
+        let (server, _state_dir) = test_server_with_executor(
+            identity.clone(),
+            Arc::new(FixedUsageExecutor(fixed_usage_sample())),
+        );
+
+        let response = server
+            .get_usage_summary(Request::new(GetUsageSummaryRequest {
+                workload_id: "workload-1".to_string(),
+            }))
+            .await
+            .expect("get_usage_summary")
+            .into_inner();
+        let signed = metering_signed_bytes(&response.summary.expect("summary is present"));
+
+        assert_eq!(METERING_COMPOSITE_CONTEXT, "openinfra/metering/v1");
+        assert_eq!(
+            agent_core::composite::verify(
+                &composite_public_key,
+                METERING_COMPOSITE_CONTEXT,
+                &signed,
+                &response.composite_signature
+            ),
+            Ok(())
+        );
+        // The legacy Ed25519 signature is still there (pallet-escrow verifies it).
+        assert_eq!(response.signature.len(), 64);
+        // A signature for another surface does not verify as metering evidence.
+        let join = identity
+            .sign_composite("openinfra/join/v1", &signed)
+            .await
+            .expect("sign")
+            .expect("composite signature");
+        assert!(agent_core::composite::verify(
+            &composite_public_key,
+            METERING_COMPOSITE_CONTEXT,
+            &signed,
+            &join
+        )
+        .is_err());
     }
 
     #[tokio::test]

@@ -11,7 +11,9 @@
 //	    Generates a new Ed25519 release-signing keypair, writing the raw
 //	    32-byte private key to <path> (0600, matching agent-core's
 //	    write_private_key convention exactly) and the hex-encoded public
-//	    key to <path>.pub.hex.
+//	    key to <path>.pub.hex. It also creates the ADR-050 composite
+//	    identity: a 32-byte ML-DSA seed at <path>.mldsa (0600) and the
+//	    hex composite public key at <path>.composite.pub.hex.
 //
 //	frontendrelease build   -assets <dir> -api-origin <url> -allowed-origins <csv> [-previous-cid <cid>] -out <manifest.json>
 //	    Builds a content-addressed release tree from <dir> (via a real
@@ -19,13 +21,16 @@
 //	    and writes an *unsigned* manifest to <manifest.json>.
 //
 //	frontendrelease sign    -key <path> -manifest <manifest.json> -out <signed.json>
-//	    Signs an unsigned manifest, writing the signed manifest.
+//	    Signs an unsigned manifest, writing the signed manifest. If
+//	    <path>.mldsa exists it also adds the ADR-050 composite signature
+//	    (the file must be mode 0600).
 //
-//	frontendrelease verify  -pubkey <path.hex> -manifest <signed.json>
+//	frontendrelease verify  -pubkey <path.hex> [-composite-pubkey <path.hex>] -manifest <signed.json>
 //	    Verifies a signed manifest's integrity and signature; exits
-//	    non-zero on any failure.
+//	    non-zero on any failure. With -composite-pubkey the composite
+//	    signature is required too.
 //
-//	frontendrelease publish -manifest <signed.json>
+//	frontendrelease publish -pubkey <path.hex> [-composite-pubkey <path.hex>] -manifest <signed.json>
 //	    Verifies (never trusts an already-signed file blindly) then
 //	    inserts the release into Postgres (DATABASE_URL), so
 //	    GET /.well-known/openinfra-frontend and the dashboard's CORS
@@ -58,6 +63,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/frontendrelease"
 	"github.com/openinfra/network/migrations"
 )
@@ -131,7 +137,73 @@ func runKeygen(args []string) error {
 		return fmt.Errorf("write public key: %w", err)
 	}
 	fmt.Printf("wrote release-signing private key to %s (0600) and public key to %s\n", *out, pubPath)
+
+	// ADR-050 composite identity, built on the same Ed25519 key.
+	mldsaSeed, err := compositesig.LoadOrCreateSeedFile(compositeSeedPath(*out))
+	if err != nil {
+		return fmt.Errorf("create ML-DSA seed: %w", err)
+	}
+	composite, err := compositesig.NewPrivateKey(compositesig.Composite65, append(append([]byte(nil), seed...), mldsaSeed...))
+	if err != nil {
+		return err
+	}
+	compositePubPath := *out + ".composite.pub.hex"
+	if err := os.WriteFile(compositePubPath, []byte(hex.EncodeToString(composite.PublicKey())+"\n"), 0o644); err != nil {
+		return fmt.Errorf("write composite public key: %w", err)
+	}
+	fmt.Printf("wrote ML-DSA seed to %s (0600) and composite public key to %s\n", compositeSeedPath(*out), compositePubPath)
 	return nil
+}
+
+// compositeSeedPath is where the ML-DSA half of a release-signing identity
+// lives, next to the Ed25519 seed.
+func compositeSeedPath(keyPath string) string { return keyPath + ".mldsa" }
+
+// loadCompositeKey returns the composite identity for the Ed25519 key at
+// keyPath, or nil if its .mldsa seed file does not exist (a legacy,
+// Ed25519-only key). An existing seed file with loose permissions is an error.
+func loadCompositeKey(keyPath string, priv ed25519.PrivateKey) (*compositesig.PrivateKey, error) {
+	mldsaSeed, err := compositesig.ReadSeedFile(compositeSeedPath(keyPath))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return compositesig.NewPrivateKey(compositesig.Composite65, append(append([]byte(nil), priv.Seed()...), mldsaSeed...))
+}
+
+// signManifest signs with the Ed25519 key and, when a composite seed exists
+// next to it, the composite key too.
+func signManifest(keyPath string, priv ed25519.PrivateKey, unsigned frontendrelease.Manifest) (frontendrelease.Manifest, error) {
+	composite, err := loadCompositeKey(keyPath, priv)
+	if err != nil {
+		return frontendrelease.Manifest{}, err
+	}
+	if composite == nil {
+		return frontendrelease.Sign(priv, unsigned)
+	}
+	return frontendrelease.SignAndFinalizeComposite(composite, unsigned)
+}
+
+// loadCompositePublicKey reads a hex composite public key file, or returns nil
+// for an empty path (composite not required).
+func loadCompositePublicKey(path string) ([]byte, error) {
+	if path == "" {
+		return nil, nil
+	}
+	hexBytes, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read composite public key %s: %w", path, err)
+	}
+	raw, err := hex.DecodeString(strings.TrimSpace(string(hexBytes)))
+	if err != nil {
+		return nil, fmt.Errorf("composite public key %s is not hex", path)
+	}
+	if _, err := compositesig.ParamSetOfPublicKey(raw); err != nil {
+		return nil, fmt.Errorf("composite public key %s: %w", path, err)
+	}
+	return raw, nil
 }
 
 func loadPrivateKey(path string) (ed25519.PrivateKey, error) {
@@ -278,7 +350,7 @@ func runSign(args []string) error {
 	if err != nil {
 		return err
 	}
-	signed, err := frontendrelease.Sign(priv, unsigned)
+	signed, err := signManifest(*keyPath, priv, unsigned)
 	if err != nil {
 		return err
 	}
@@ -288,6 +360,7 @@ func runSign(args []string) error {
 func runVerify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	pubkeyPath := fs.String("pubkey", "", "release-signing public key (hex)")
+	compositePath := fs.String("composite-pubkey", "", "optional composite (Ed25519 + ML-DSA) public key (hex); when set the composite signature is required")
 	manifestPath := fs.String("manifest", "", "signed manifest JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -299,11 +372,15 @@ func runVerify(args []string) error {
 	if err != nil {
 		return err
 	}
+	compositePub, err := loadCompositePublicKey(*compositePath)
+	if err != nil {
+		return err
+	}
 	manifest, err := readManifest(*manifestPath)
 	if err != nil {
 		return err
 	}
-	if err := frontendrelease.Verify(pub, manifest); err != nil {
+	if err := frontendrelease.VerifyWith(pub, compositePub, manifest); err != nil {
 		return err
 	}
 	fmt.Printf("OK: release %s (cid=%s) verifies against %s\n", manifest.ReleaseID, manifest.CID, *pubkeyPath)
@@ -331,6 +408,7 @@ func openRepository(ctx context.Context) (*frontendrelease.PostgresRepository, f
 func runPublish(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("publish", flag.ContinueOnError)
 	pubkeyPath := fs.String("pubkey", "", "release-signing public key (hex) to verify against before publishing")
+	compositePath := fs.String("composite-pubkey", "", "optional composite public key (hex); when set the composite signature is required")
 	manifestPath := fs.String("manifest", "", "signed manifest JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -342,11 +420,15 @@ func runPublish(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	compositePub, err := loadCompositePublicKey(*compositePath)
+	if err != nil {
+		return err
+	}
 	manifest, err := readManifest(*manifestPath)
 	if err != nil {
 		return err
 	}
-	if err := frontendrelease.Verify(pub, manifest); err != nil {
+	if err := frontendrelease.VerifyWith(pub, compositePub, manifest); err != nil {
 		return fmt.Errorf("refusing to publish an unverifiable manifest: %w", err)
 	}
 	repository, closeFn, err := openRepository(ctx)
@@ -392,7 +474,7 @@ func runRollback(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	signed, err := frontendrelease.Sign(priv, unsigned)
+	signed, err := signManifest(*keyPath, priv, unsigned)
 	if err != nil {
 		return err
 	}

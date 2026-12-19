@@ -2,7 +2,10 @@ package pki
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -40,6 +43,40 @@ func PeerCertificate(ctx context.Context) (cert *x509.Certificate, ok bool) {
 		return nil, false
 	}
 	return tlsInfo.State.PeerCertificates[0], true
+}
+
+// ChannelBindingLabel and ChannelBindingLength are RFC 9266's tls-exporter
+// channel binding: the TLS 1.3 exporter value with this label, an empty
+// context, and 32 bytes of output.
+const (
+	ChannelBindingLabel  = "EXPORTER-Channel-Binding"
+	ChannelBindingLength = 32
+)
+
+// ErrNoChannelBinding means this RPC did not arrive on a TLS 1.3 connection the
+// Control Plane terminates itself (plaintext dev mode, a non-TLS transport, or
+// an older protocol version), so there is no exporter value to bind to.
+var ErrNoChannelBinding = errors.New("pki: no TLS 1.3 channel binding is available on this connection")
+
+// ChannelBinding returns the RFC 9266 tls-exporter value of the TLS connection
+// this RPC arrived on, computed from the Control Plane's own side of the
+// connection. It matches the client's value only on the same TLS session, which
+// is the whole point (ADR-050 stage 1). It fails closed with ErrNoChannelBinding
+// rather than returning an empty or default value.
+func ChannelBinding(ctx context.Context) ([]byte, error) {
+	p, present := peer.FromContext(ctx)
+	if !present {
+		return nil, ErrNoChannelBinding
+	}
+	tlsInfo, isTLS := p.AuthInfo.(credentials.TLSInfo)
+	if !isTLS || tlsInfo.State.Version != tls.VersionTLS13 {
+		return nil, ErrNoChannelBinding
+	}
+	value, err := tlsInfo.State.ExportKeyingMaterial(ChannelBindingLabel, nil, ChannelBindingLength)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrNoChannelBinding, err)
+	}
+	return value, nil
 }
 
 // PeerIdentity resolves the calling provider's identity and whether its

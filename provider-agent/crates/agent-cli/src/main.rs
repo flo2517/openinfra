@@ -1,3 +1,4 @@
+mod channel_binding;
 mod float;
 mod mtls;
 mod pki;
@@ -25,6 +26,39 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 const JOIN_DOMAIN: &[u8] = b"openinfra-join-v1\0";
+/// ADR-050 stage 1: composite signature context of the CompleteJoin
+/// challenge; must equal providerjoin.JoinCompositeContext on the Control Plane.
+const JOIN_COMPOSITE_CONTEXT: &str = "openinfra/join/v1";
+/// ADR-050 stage 1 (RFC 9266): the context of the join composite signature when
+/// it also covers the TLS exporter value of the connection carrying it.
+/// Mirrors providerjoin.JoinBoundCompositeContext on the Control Plane.
+const JOIN_BOUND_COMPOSITE_CONTEXT: &str = "openinfra/join-tls/v1";
+
+/// The composite join signature, and whether it is channel-bound. Bound
+/// (`signed || exporter`, under the bound context) only when the Control Plane
+/// advertised support and this connection's exporter value is known; otherwise
+/// the unbound form, which every Control Plane since slice 2 accepts.
+fn composite_join_signature(
+    composite_identity: &agent_core::composite::CompositeKeyPair,
+    signed: &[u8],
+    binding: Option<[u8; channel_binding::CHANNEL_BINDING_LEN]>,
+    control_plane_supports_binding: bool,
+) -> Result<(Vec<u8>, bool)> {
+    match binding {
+        Some(exporter) if control_plane_supports_binding => {
+            let mut bound = signed.to_vec();
+            bound.extend_from_slice(&exporter);
+            Ok((
+                composite_identity.sign(JOIN_BOUND_COMPOSITE_CONTEXT, &bound)?,
+                true,
+            ))
+        }
+        _ => Ok((
+            composite_identity.sign(JOIN_COMPOSITE_CONTEXT, signed)?,
+            false,
+        )),
+    }
+}
 const HEARTBEAT_DOMAIN: &[u8] = b"openinfra-heartbeat-v1\0";
 
 #[derive(Parser)]
@@ -794,6 +828,10 @@ async fn handle_join(dev: bool) -> Result<()> {
     let mut config = load_config()?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let public_key = hex::decode(identity.get_public_key().await?)?;
+    // ADR-050 stage 1: the composite Ed25519 + ML-DSA-65 identity built on
+    // the same Ed25519 key (provider id unchanged). A Control Plane that
+    // predates ADR-050 ignores the two extra fields (dual-accept).
+    let composite_identity = identity.composite_identity()?;
     let inventory = InventoryManager::new().get_inventory(&config.executor.state_path)?;
 
     // ADR-027 §2/§6 migration: TLS_CERT_FILE configured means this Agent
@@ -826,7 +864,7 @@ async fn handle_join(dev: bool) -> Result<()> {
         Some(keypair) => Some(pki::bootstrap_certificate_pem(keypair)?),
         None => None,
     };
-    let channel = connect_control_plane_with_identity(
+    let (channel, join_binding) = connect_control_plane_for_join(
         &config.control_plane.endpoint,
         dev,
         bootstrap
@@ -884,6 +922,7 @@ async fn handle_join(dev: bool) -> Result<()> {
             protocol_version: config.agent.protocol_version.clone(),
             agent_version: config.agent.agent_version.clone(),
             agent_endpoint: config.agent.advertised_endpoint.clone(),
+            composite_public_key: composite_identity.public_key(),
         });
         begin_request.set_timeout(Duration::from_secs(10));
         let challenge = match client.begin_join(begin_request).await {
@@ -895,11 +934,21 @@ async fn handle_join(dev: bool) -> Result<()> {
         signed.extend_from_slice(JOIN_DOMAIN);
         signed.extend_from_slice(&challenge.challenge_nonce);
         let signature = identity.sign(&signed).await?;
+        // The exporter value is read after BeginJoin, so the connection it
+        // belongs to is the one that carried BeginJoin and will carry CompleteJoin.
+        let (composite_signature, tls_channel_binding) = composite_join_signature(
+            &composite_identity,
+            &signed,
+            join_binding.as_ref().and_then(|cell| cell.get()),
+            challenge.tls_channel_binding_supported,
+        )?;
 
         let mut complete_request = tonic::Request::new(controlplanev1::CompleteJoinRequest {
             request_id: Uuid::new_v4().to_string(),
             challenge_id: challenge.challenge_id,
             challenge_signature: signature,
+            composite_signature,
+            tls_channel_binding,
             capabilities: Some(resource_capability(&config, &inventory)),
             tls_public_key: bootstrap
                 .as_ref()
@@ -1698,6 +1747,52 @@ async fn connect_control_plane_with_identity(
     Ok(connection.connect().await?)
 }
 
+/// The join's connection (ADR-050 stage 1, RFC 9266). Over `https://` it uses
+/// `channel_binding::BoundTlsConnector`, so the exporter value of the
+/// connection carrying BeginJoin and CompleteJoin is available for the
+/// channel-bound composite signature; the TLS policy is the same one
+/// `connect_control_plane_with_identity` applies (the Control Plane CA as the
+/// only root, the same client identity, TLS 1.3, the ADR-048 crypto provider).
+/// Any other endpoint (plaintext `--dev`) has no TLS session, hence no binding.
+async fn connect_control_plane_for_join(
+    endpoint: &str,
+    dev: bool,
+    identity_override: Option<(String, String)>,
+) -> Result<(Channel, Option<channel_binding::BindingCell>)> {
+    if !endpoint.starts_with("https://") {
+        return Ok((
+            connect_control_plane_with_identity(endpoint, dev, identity_override).await?,
+            None,
+        ));
+    }
+    let (certificate, private_key) = match identity_override {
+        Some((certificate_pem, private_key_pem)) => {
+            (certificate_pem.into_bytes(), private_key_pem.into_bytes())
+        }
+        None => (
+            fs::read(env::var("TLS_CERT_FILE")?)?,
+            fs::read(env::var("TLS_KEY_FILE")?)?,
+        ),
+    };
+    let ca = fs::read(env::var("TLS_CA_FILE")?)?;
+    let domain = env::var("TLS_SERVER_NAME")?;
+    let config = channel_binding::client_config(&ca, &certificate, &private_key)?;
+    let server_name = rustls::pki_types::ServerName::try_from(domain)
+        .map_err(|error| anyhow::anyhow!("TLS_SERVER_NAME is not a valid server name: {error}"))?;
+    let connector = channel_binding::BoundTlsConnector::new(Arc::new(config), server_name);
+    let binding = connector.binding();
+    // The connector does the TLS itself, so tonic is given an `http://` URI
+    // (tonic refuses `https://` without its own TLS config); the host and port
+    // are the original endpoint's, and the scheme is only used by tonic to pick
+    // that branch.
+    let plain_endpoint = format!("http://{}", &endpoint["https://".len()..]);
+    let channel = Endpoint::from_shared(plain_endpoint)?
+        .connect_timeout(Duration::from_secs(5))
+        .connect_with_connector(connector)
+        .await?;
+    Ok((channel, Some(binding)))
+}
+
 /// Resolves the mTLS client identity `report_heartbeat_with_state` and the
 /// renewal loop should present: the persisted ADR-027 leaf certificate
 /// when one exists (regardless of how close to expiry it is -- an
@@ -1741,6 +1836,76 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// ADR-050 stage 1: the join challenge is signed under the literal context
+    /// the Control Plane verifies (providerjoin.JoinCompositeContext), and the
+    /// composite identity verifies it with the library the Control Plane's
+    /// vectors are pinned to.
+    #[test]
+    fn join_challenge_composite_signature_uses_the_shared_context() {
+        assert_eq!(JOIN_COMPOSITE_CONTEXT, "openinfra/join/v1");
+        let directory = tempfile::tempdir().unwrap();
+        let identity =
+            Ed25519IdentityManager::generate(directory.path().join("identity.key")).unwrap();
+        let composite = identity.composite_identity().unwrap();
+        let mut signed = JOIN_DOMAIN.to_vec();
+        signed.extend_from_slice(&[7u8; 32]);
+        let signature = composite.sign(JOIN_COMPOSITE_CONTEXT, &signed).unwrap();
+        assert!(agent_core::composite::verify(
+            &composite.public_key(),
+            JOIN_COMPOSITE_CONTEXT,
+            &signed,
+            &signature
+        )
+        .is_ok());
+    }
+
+    /// ADR-050 stage 1 (RFC 9266): the bound join signature uses the pinned
+    /// context over `signed || exporter`; it is produced only when the Control
+    /// Plane advertised support and the exporter value is known, and in every
+    /// other case the unbound form is kept (dual-accept, mixed versions).
+    #[test]
+    fn join_composite_signature_binds_only_when_supported_and_known() {
+        assert_eq!(JOIN_BOUND_COMPOSITE_CONTEXT, "openinfra/join-tls/v1");
+        let directory = tempfile::tempdir().unwrap();
+        let identity =
+            Ed25519IdentityManager::generate(directory.path().join("identity.key")).unwrap();
+        let composite = identity.composite_identity().unwrap();
+        let mut signed = JOIN_DOMAIN.to_vec();
+        signed.extend_from_slice(&[7u8; 32]);
+        let exporter = [9u8; channel_binding::CHANNEL_BINDING_LEN];
+        let verify = |context: &str, message: &[u8], signature: &[u8]| {
+            agent_core::composite::verify(&composite.public_key(), context, message, signature)
+                .is_ok()
+        };
+
+        let (signature, bound) =
+            composite_join_signature(&composite, &signed, Some(exporter), true).unwrap();
+        assert!(bound);
+        let mut bound_message = signed.clone();
+        bound_message.extend_from_slice(&exporter);
+        assert!(verify(
+            JOIN_BOUND_COMPOSITE_CONTEXT,
+            &bound_message,
+            &signature
+        ));
+        // Not valid unbound, nor for another session's exporter value.
+        assert!(!verify(JOIN_COMPOSITE_CONTEXT, &signed, &signature));
+        let mut other_session = signed.clone();
+        other_session.extend_from_slice(&[1u8; channel_binding::CHANNEL_BINDING_LEN]);
+        assert!(!verify(
+            JOIN_BOUND_COMPOSITE_CONTEXT,
+            &other_session,
+            &signature
+        ));
+
+        for (binding, supported) in [(Some(exporter), false), (None, true), (None, false)] {
+            let (signature, bound) =
+                composite_join_signature(&composite, &signed, binding, supported).unwrap();
+            assert!(!bound, "binding={binding:?} supported={supported}");
+            assert!(verify(JOIN_COMPOSITE_CONTEXT, &signed, &signature));
+        }
+    }
 
     /// The two join preconditions are told apart by the Control Plane's
     /// message (providerjoin's CompleteJoin mapping); each must select exactly

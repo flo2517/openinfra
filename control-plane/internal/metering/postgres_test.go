@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/openinfra/network/internal/compositesig"
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 
@@ -431,5 +432,61 @@ func TestPostgresAcceptanceWithoutPositiveLeaseSkipsOutboxEnqueue(t *testing.T) 
 	}
 	if count != 0 {
 		t.Fatalf("outbox rows for lease 0 = %d, want 0 (no on-chain lease to settle)", count)
+	}
+}
+
+// ADR-050 stage 1 against a real Postgres: a verified composite signature is
+// persisted next to the Ed25519 one (migration 000027), an unregistered
+// provider's is not, and the schema bounds its size.
+func TestPostgresStoresTheVerifiedCompositeSignature(t *testing.T) {
+	ctx, f := newPostgresFixture(t)
+
+	seed := make([]byte, compositesig.SeedSize)
+	if _, err := rand.Read(seed); err != nil {
+		t.Fatal(err)
+	}
+	composite, err := compositesig.NewPrivateKey(compositesig.Composite65, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.privateKey = ed25519.NewKeyFromSeed(seed[:ed25519.SeedSize])
+	if _, err := f.pool.Exec(ctx, `UPDATE providers SET public_key = $2, composite_public_key = $3 WHERE provider_id = $1`,
+		f.providerID, []byte(f.privateKey.Public().(ed25519.PublicKey)), composite.PublicKey()); err != nil {
+		t.Fatalf("register composite key: %v", err)
+	}
+
+	response := f.signedResponse(1, uint64(f.now.Unix()))
+	response.CompositeSignature, err = composite.Sign(CompositeContext, signedBytes(response.Summary))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := f.service.RecordUsage(ctx, f.providerID, response)
+	if err != nil || result.Outcome != OutcomeAccepted {
+		t.Fatalf("RecordUsage = %+v, %v; want accepted", result, err)
+	}
+	var stored []byte
+	if err := f.pool.QueryRow(ctx, `SELECT composite_signature FROM metering_evidence WHERE evidence_id = $1`, result.EvidenceID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(stored, response.CompositeSignature) {
+		t.Fatal("composite signature was not persisted with the evidence")
+	}
+
+	// A legacy submission for the same provider stores NULL.
+	legacy, err := f.service.RecordUsage(ctx, f.providerID, f.signedResponse(2, uint64(f.now.Unix())))
+	if err != nil || legacy.Outcome != OutcomeAccepted {
+		t.Fatalf("legacy RecordUsage = %+v, %v", legacy, err)
+	}
+	var legacyStored []byte
+	if err := f.pool.QueryRow(ctx, `SELECT composite_signature FROM metering_evidence WHERE evidence_id = $1`, legacy.EvidenceID).Scan(&legacyStored); err != nil {
+		t.Fatal(err)
+	}
+	if legacyStored != nil {
+		t.Fatal("a legacy submission must store NULL, not an empty signature")
+	}
+
+	// The schema bounds the column independently of the application.
+	if _, err := f.pool.Exec(ctx, `UPDATE metering_evidence SET composite_signature = $2 WHERE evidence_id = $1`, result.EvidenceID, []byte("short")); err == nil {
+		t.Fatal("schema accepted a composite signature of the wrong size")
 	}
 }

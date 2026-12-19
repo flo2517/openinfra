@@ -238,6 +238,12 @@ message EventEnvelope {
   // field 6's type, which would be a breaking wire change for any future
   // consumer of the original shape.
   bytes signature_bytes = 14;
+  // composite_signature: optional ADR-050 composite Ed25519 + ML-DSA-65
+  // signature (3373 bytes) over the same SignedBytes as signature_bytes,
+  // under the context "openinfra/eventlog/v1", by the composite key whose
+  // Ed25519 half is signer_public_key. Never part of event_id. Empty for a
+  // legacy entry (accepted until ADR-050 stage 4).
+  bytes composite_signature = 15;
 }
 
 // --- Metering Summary (ADR-029 / issue #20) ---

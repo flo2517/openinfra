@@ -34,6 +34,18 @@ func (r *PostgresRepository) ProviderPublicKey(ctx context.Context, providerID s
 	return ed25519.PublicKey(publicKey), nil
 }
 
+func (r *PostgresRepository) ProviderCompositeKey(ctx context.Context, providerID string) ([]byte, error) {
+	var compositeKey []byte
+	err := r.pool.QueryRow(ctx, `SELECT composite_public_key FROM providers WHERE provider_id = $1`, providerID).Scan(&compositeKey)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrProviderNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return compositeKey, nil
+}
+
 func (r *PostgresRepository) Workload(ctx context.Context, workloadID string) (WorkloadRef, error) {
 	var providerID *string
 	var leaseID *int64
@@ -126,13 +138,14 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 		INSERT INTO metering_evidence (
 			evidence_id, provider_id, workload_id, lease_id, sequence, period_start, period_end,
 			metering_schema_version, cpu_core_seconds, ram_mb_seconds, storage_gb_seconds,
-			network_egress_mb, network_ingress_mb, gpu_seconds, signature, evidence_hash
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+			network_egress_mb, network_ingress_mb, gpu_seconds, signature, evidence_hash,
+			composite_signature
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
 		evidenceID, request.ProviderID, request.WorkloadID, request.LeaseID, int64(request.Sequence),
 		request.PeriodStart, request.PeriodEnd, int32(request.SchemaVersion),
 		int64(request.CPUCoreSeconds), int64(request.RAMMBSeconds), int64(request.StorageGBSeconds),
 		int64(request.NetworkEgressMB), int64(request.NetworkIngressMB), int64(request.GPUSeconds),
-		request.Signature, request.EvidenceHash[:],
+		request.Signature, request.EvidenceHash[:], nilIfEmpty(request.CompositeSignature),
 	)
 	if err != nil {
 		return Result{}, err
@@ -339,4 +352,12 @@ func checkBigintRange(request AcceptRequest) error {
 		}
 	}
 	return nil
+}
+
+// nilIfEmpty stores an absent composite signature as SQL NULL.
+func nilIfEmpty(b []byte) []byte {
+	if len(b) == 0 {
+		return nil
+	}
+	return b
 }

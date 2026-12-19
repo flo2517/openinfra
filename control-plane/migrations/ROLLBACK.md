@@ -28,6 +28,34 @@ Run manually (against a real database, never against `$POSTGRES_DB` in the
 Compose dev stack unless you mean it) with `psql -f`, applying each block in
 the order below, top to bottom.
 
+## 000028_event_log_composite_signature.sql
+```sql
+ALTER TABLE event_log DROP COLUMN IF EXISTS composite_signature;
+```
+Rollback here discards the ML-DSA-bearing audit copy of each entry's
+signature. `event_id`, the hash chain and the Ed25519 `signature` are
+untouched, so every entry still verifies as a legacy entry and witnesses
+keep working; only the post-quantum evidence is lost.
+
+## 000027_metering_composite_signature.sql
+```sql
+ALTER TABLE metering_evidence DROP COLUMN IF EXISTS composite_signature;
+```
+Rollback here discards the stored ML-DSA-bearing audit copy of each
+evidence row's signature. The Ed25519 `signature`, the evidence hash and
+every invoice line are untouched, so billing and on-chain settlement are
+unaffected; only the post-quantum audit trail is lost.
+
+## 000026_provider_composite_key.sql
+```sql
+ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS composite_public_key;
+ALTER TABLE providers DROP COLUMN IF EXISTS composite_public_key;
+```
+Rollback here loses the registered ML-DSA half of every upgraded provider
+identity; the Ed25519 identity, the provider id and the on-chain account
+are untouched, so providers keep working and re-register their composite
+key at their next join (dual-accept, ADR-050 stage 1).
+
 ## 000025_escrow_settlements.sql
 ```sql
 DROP INDEX IF EXISTS escrow_settlements_pending_idx;

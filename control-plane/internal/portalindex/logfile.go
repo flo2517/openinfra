@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/openinfra/network/internal/compositesig"
 	"strings"
 	"time"
 
@@ -31,7 +32,12 @@ type entryJSON struct {
 	ChainAnchor     *anchorJSON `json:"chain_anchor,omitempty"`
 	SignerPublicKey string      `json:"signer_public_key"`
 	Signature       string      `json:"signature"`
-	RecordedAt      time.Time   `json:"recorded_at"`
+	// CompositeSignature is the optional ADR-050 composite signature (hex),
+	// carried through so a log file does not silently lose it. Project
+	// verifies the Ed25519 signature only; composite verification is the
+	// witness's (eventlog.VerifyChainWith).
+	CompositeSignature string    `json:"composite_signature,omitempty"`
+	RecordedAt         time.Time `json:"recorded_at"`
 }
 
 type anchorJSON struct {
@@ -57,6 +63,9 @@ func EncodeLog(entries []eventlog.Entry) ([]byte, error) {
 			SignerPublicKey: hex.EncodeToString(entry.SignerPublicKey[:]),
 			Signature:       hex.EncodeToString(entry.Signature[:]),
 			RecordedAt:      entry.RecordedAt,
+		}
+		if len(entry.CompositeSignature) > 0 {
+			item.CompositeSignature = hex.EncodeToString(entry.CompositeSignature)
 		}
 		if entry.ChainAnchor != nil {
 			item.ChainAnchor = &anchorJSON{
@@ -109,6 +118,13 @@ func (item entryJSON) toEntry() (eventlog.Entry, error) {
 		return entry, fmt.Errorf("signature: want 64 hex-encoded bytes")
 	}
 	copy(entry.Signature[:], signature)
+	if item.CompositeSignature != "" {
+		composite, err := hex.DecodeString(item.CompositeSignature)
+		if err != nil || len(composite) != compositesig.Composite65.SignatureSize() {
+			return entry, fmt.Errorf("composite_signature: want %d hex-encoded bytes", compositesig.Composite65.SignatureSize())
+		}
+		entry.CompositeSignature = composite
+	}
 	subjectID, err := base64.StdEncoding.DecodeString(item.SubjectID)
 	if err != nil {
 		return entry, fmt.Errorf("subject_id: %w", err)
