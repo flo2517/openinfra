@@ -59,14 +59,34 @@ pub fn public_testnet_chain_spec() -> Result<ChainSpec, String> {
         .map_err(|_| format!("{PUBLIC_TESTNET_AUTHORITIES_ENV} is required"))?;
     let contents = std::fs::read_to_string(&path)
         .map_err(|error| format!("read public testnet authorities: {error}"))?;
-    public_testnet_chain_spec_from(&contents)
+    let (allocation, cap) = match std::env::var(PUBLIC_TESTNET_ALLOCATION_ENV) {
+        Ok(path) => {
+            let cap_text = std::env::var(PUBLIC_TESTNET_ALLOCATION_CAP_ENV).map_err(|_| {
+                format!("{PUBLIC_TESTNET_ALLOCATION_CAP_ENV} is required with an allocation file")
+            })?;
+            let cap: u64 = cap_text
+                .trim()
+                .parse()
+                .map_err(|error| format!("{PUBLIC_TESTNET_ALLOCATION_CAP_ENV}: {error}"))?;
+            let contents = std::fs::read_to_string(&path)
+                .map_err(|error| format!("read public testnet allocation: {error}"))?;
+            (contents, cap)
+        }
+        Err(_) => (String::new(), 0),
+    };
+    public_testnet_chain_spec_from(&contents, &allocation, cap)
 }
 
 /// Builds the public testnet spec from the authority file's contents. Split
 /// out from [`public_testnet_chain_spec`] so tests can run without touching
 /// process environment.
-pub fn public_testnet_chain_spec_from(authority_contents: &str) -> Result<ChainSpec, String> {
+pub fn public_testnet_chain_spec_from(
+    authority_contents: &str,
+    allocation_contents: &str,
+    allocation_cap: u64,
+) -> Result<ChainSpec, String> {
     let authorities = parse_public_testnet_authorities(authority_contents)?;
+    let balances = parse_public_testnet_allocation(allocation_contents, allocation_cap)?;
 
     let aura_authorities: Vec<_> = authorities.iter().map(|(aura, _)| aura.clone()).collect();
     let grandpa_authorities: Vec<_> = authorities
@@ -84,12 +104,74 @@ pub fn public_testnet_chain_spec_from(authority_contents: &str) -> Result<ChainS
     .with_genesis_config_preset_name(sp_genesis_builder::DEV_RUNTIME_PRESET)
     .with_genesis_config_patch(serde_json::json!({
         "sudo": { "key": null },
-        "balances": { "balances": [] },
+        "balances": { "balances": balances },
         "aura": { "authorities": aura_authorities },
         "grandpa": { "authorities": grandpa_authorities }
     }))
     .with_properties(properties())
     .build())
+}
+
+/// Environment variable naming the optional genesis allocation file for the
+/// public testnet preset. One entry per line: `<32-byte account hex> <amount>`,
+/// where the amount is an unsigned integer in the chain's base unit. Blank lines
+/// and `#` comments are ignored. Without the variable the allocation is empty.
+pub const PUBLIC_TESTNET_ALLOCATION_ENV: &str = "OPENINFRA_PUBLIC_TESTNET_ALLOCATION_FILE";
+
+/// Environment variable giving the cap on the total genesis allocation, in the
+/// same unit as the allocation file. Required whenever an allocation file is
+/// given, so the cap is an explicit decision and no amount is hard-coded.
+pub const PUBLIC_TESTNET_ALLOCATION_CAP_ENV: &str = "OPENINFRA_PUBLIC_TESTNET_ALLOCATION_CAP";
+
+/// Parses the genesis allocation file (see [`PUBLIC_TESTNET_ALLOCATION_ENV`]).
+/// Rejects a malformed account, a non-numeric or zero amount, a repeated
+/// account, and a total above `cap` (or one that overflows u64), so a bad file
+/// cannot silently mint or double-count balances.
+pub fn parse_public_testnet_allocation(
+    contents: &str,
+    cap: u64,
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut entries = Vec::new();
+    let mut total: u64 = 0;
+    for (index, line) in contents.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line_no = index + 1;
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [account_hex, amount] = fields.as_slice() else {
+            return Err(format!(
+                "allocation line {line_no}: expected an account and an amount, found {}",
+                fields.len()
+            ));
+        };
+        let account_bytes = decode_32_bytes(account_hex)
+            .map_err(|error| format!("allocation line {line_no}: account {error}"))?;
+        let amount: u64 = amount
+            .parse()
+            .map_err(|error| format!("allocation line {line_no}: amount: {error}"))?;
+        if amount == 0 {
+            return Err(format!(
+                "allocation line {line_no}: amount must be positive"
+            ));
+        }
+        if !seen.insert(account_bytes) {
+            return Err(format!("allocation line {line_no}: account listed twice"));
+        }
+        total = total
+            .checked_add(amount)
+            .ok_or_else(|| format!("allocation line {line_no}: total overflows u64"))?;
+        if total > cap {
+            return Err(format!(
+                "allocation line {line_no}: total {total} exceeds the cap {cap}"
+            ));
+        }
+        let account = AccountId::from(account_bytes);
+        entries.push(serde_json::json!([account, amount]));
+    }
+    Ok(entries)
 }
 
 /// Parses the public testnet authority file (see
@@ -240,8 +322,8 @@ fn account_from_public_key_file(path: &str) -> Result<AccountId, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        account_from_public_key_file, parse_public_testnet_authorities,
-        public_testnet_chain_spec_from, AccountId,
+        account_from_public_key_file, parse_public_testnet_allocation,
+        parse_public_testnet_authorities, public_testnet_chain_spec_from, AccountId,
     };
 
     // write_key_file stages a public-key file under the system temp dir,
@@ -315,8 +397,8 @@ mod tests {
     #[test]
     fn public_testnet_spec_has_no_sudo_key_no_endowment_and_no_boot_nodes() {
         let line = format!("{} {}\n", "ab".repeat(32), "cd".repeat(32));
-        let spec =
-            public_testnet_chain_spec_from(&line).expect("one valid authority builds a spec");
+        let spec = public_testnet_chain_spec_from(&line, "", 0)
+            .expect("one valid authority builds a spec");
         let json: serde_json::Value =
             serde_json::from_str(&spec.as_json(false).expect("the spec serializes to JSON"))
                 .expect("the spec JSON parses");
@@ -338,5 +420,50 @@ mod tests {
                 .is_empty(),
             "no genesis endowment until ADR-059 Q11 is decided"
         );
+    }
+
+    #[test]
+    fn public_testnet_allocation_parses_accounts_and_amounts() {
+        let contents = format!("# reserve\n{} 1000000\n", "ab".repeat(32));
+        let entries = parse_public_testnet_allocation(&contents, 1_000_000)
+            .expect("a valid allocation line parses");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0][1], 1_000_000);
+    }
+
+    #[test]
+    fn public_testnet_allocation_rejects_zero_duplicate_and_malformed_lines() {
+        let account = "ab".repeat(32);
+        assert!(parse_public_testnet_allocation(&format!("{account} 0\n"), 10).is_err());
+        assert!(parse_public_testnet_allocation(&format!("{account} x\n"), 10).is_err());
+        assert!(parse_public_testnet_allocation(&format!("{account}\n"), 10).is_err());
+        assert!(
+            parse_public_testnet_allocation(&format!("{account} 1\n{account} 2\n"), 10).is_err()
+        );
+
+        // A total above the cap, and one that overflows u64, are both rejected.
+        let other = "cd".repeat(32);
+        assert!(parse_public_testnet_allocation(&format!("{account} 6\n{other} 6\n"), 10).is_err());
+        assert!(parse_public_testnet_allocation(
+            &format!("{account} {}\n{other} 1\n", u64::MAX),
+            u64::MAX
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn public_testnet_spec_carries_the_allocation_it_is_given() {
+        let authority = format!("{} {}\n", "ab".repeat(32), "cd".repeat(32));
+        let allocation = format!("{} 1000000\n", "ef".repeat(32));
+        let spec = public_testnet_chain_spec_from(&authority, &allocation, 1_000_000)
+            .expect("a spec with an allocation builds");
+        let json: serde_json::Value =
+            serde_json::from_str(&spec.as_json(false).expect("the spec serializes"))
+                .expect("the spec JSON parses");
+        let balances = json["genesis"]["runtimeGenesis"]["patch"]["balances"]["balances"]
+            .as_array()
+            .expect("balances is an array");
+        assert_eq!(balances.len(), 1);
+        assert_eq!(balances[0][1], 1_000_000);
     }
 }
