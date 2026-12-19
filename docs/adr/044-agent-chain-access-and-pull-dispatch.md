@@ -24,6 +24,9 @@ The obligations, stated so that implementations don't rediscover them:
 - Modifying smoldot itself, or adding another GPL dependency anywhere, needs a new owner decision.
   This acceptance does not extend to them.
 
+**Amendment 2 (Proposed, 2026-12-19)** sets the rollout end state, `pull` as the default, behind exit criteria
+(see "Amendment 2" below); it needs the owner's acceptance.
+
 **Amendment 1 (Accepted, 2026-12-09).** A fresh chain can never activate a provider: ADR-036 §1
 gates `Verified → Active` on a self-service bond, and nothing in the system ever placed one (found
 while diagnosing the dev-stack join timeout, PR #303). Amendment 1 below closes the gap by adding
@@ -334,6 +337,54 @@ signed call. The fee float in rule 2 covers it.
 6. The Agent never signs `unbond` or `withdraw_unbonded`.
 7. `fund-dev-providers.sh` refuses a chain spec other than `openinfra-dev` / `openinfra-local`.
 8. E2E: a fresh `make dev-up` stack plus the funding script reaches an `ACTIVE` provider with no manual step.
+
+
+## Amendment 2 — rollout end state: `pull` as the default (Proposed, 2026-12-19)
+
+### The gap
+
+§8 stops at "release N+1: default `verify`" and says `pull` is enabled per Agent once #229 delivers
+spec delivery. Both Phase A and Phase B are merged, #229's delivery path is merged (#296, #297, #302,
+#307), and ADR-046's fees are merged (#298), which removes the §7 precondition for a public network.
+Nothing says when `pull` becomes the default, so every fresh Agent (`agent-cli init`, the Compose
+stack, the public testnet preset) still starts in `off`, where the Control Plane's push is the only
+way work arrives. That keeps the Control Plane on the required path, which ADR-043 §2 forbids at the
+end of Stage 1.
+
+### The rule
+
+1. `agent-cli init` writes `chain_mode: pull` once the exit criteria below are met, and `off` stays a
+   documented rollback value, never a default. `verify` stays for operators who want push dispatch
+   checked against the chain.
+2. A pushed `DeployRequest` stays accepted in `pull` mode (dual mode, §4): it must match a finalized
+   lease naming this Agent and converges on the same `lease_id`. Push is an optimization, never a
+   path the Agent depends on.
+3. The Control Plane's activation-on-behalf fallback (`CONTROL_PLANE_ACTIVATE_ON_BEHALF`, ADR-049 §8)
+   exists only for `off` Agents. It is removed together with StatusOrigin's root arm, and the Compose
+   stack switches to `pull` before that removal, not after.
+4. No new extrinsic and no new storage read: the write set of §2 and Amendment 1 is unchanged.
+
+### Exit criteria (all required before the default changes)
+
+- Suite 60 passes every row on a fresh chain, reported row by row: forged and unfinalized lease
+  refused, push without a lease refused, push plus pull deployed once, restart resumes from chain
+  state. The run's log is posted on #228, which is what closes it.
+- Suites 70 and 80 pass with the Compose Agent in `pull`.
+- Suite 90's K1 to K5 rows pass with the Agent in `pull` (it is the mode those rows assume).
+- A `pull` Agent run against `chain_mode: off` neighbours on one chain does not change their behavior
+  (§8's rollback stays a configuration change).
+
+### Not decided here
+
+Pull dispatch on a public network also depends on the multi-operator testnet (#340) and its boot-node
+trust anchor (§1). This amendment only fixes the order of operations on the local and testnet stacks.
+
+### Tests required (additions)
+
+1. `agent-cli init` writes the default recorded here, and a config with an explicit `off` is left alone.
+2. A `pull` Agent with the Control Plane stopped from the start still deploys a finalized lease
+   (suite 70 row 1, run with the Compose Agent in `pull`).
+3. A pushed request without a finalized lease is refused by name in `pull` mode, as in `verify`.
 
 ## Threat model
 
