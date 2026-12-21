@@ -701,7 +701,18 @@ jobs:
             echo "Or copy the runtime-metadata artifact from this run over ${COMMITTED}."
             exit 1
           fi
-          echo "Runtime metadata matches ${COMMITTED}."
+          # The call manifest is generated from the same metadata (ADR-062 §5).
+          # It is compared too, so a call index or argument change fails here.
+          MANIFEST=sdk/metadata/tenant-calls.json
+          (cd blockchain && cargo run -q --locked -p tenant-codegen -- "${EXPORTED}") > "${RUNNER_TEMP}/tenant-calls.json"
+          if ! cmp -s "${RUNNER_TEMP}/tenant-calls.json" "${MANIFEST}"; then
+            echo "::error::${MANIFEST} differs from the manifest generated from this runtime (ADR-062 §5)."
+            echo "Refresh both files from the repository root:"
+            echo "  cd blockchain && OPENINFRA_METADATA_OUT=\"\$PWD/../${COMMITTED}\" cargo test -p openinfra-runtime dump_runtime_metadata"
+            echo "  cargo run -q -p tenant-codegen -- ../${COMMITTED} > ../${MANIFEST}"
+            exit 1
+          fi
+          echo "Runtime metadata and the call manifest match."
       - name: Upload the runtime metadata
         if: always() && steps.guard.outputs.run == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
