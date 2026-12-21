@@ -142,9 +142,9 @@ disk until the operator removes them.
 
 Slices 1 to 3 use the chain (one finalized registry read), the tenant's client and storage nodes. No step
 goes through a Control Plane. K1 holds: a node is an already registered provider that enables storage.
-K3 holds in the weak form ADR-055 §4 allows only in part: the tenant chooses the nodes, but the choice is
-not yet committed on chain. That commitment is slice 4, and until then a third party cannot verify
-placement (K9 is not met).
+K3 holds only in part: the tenant chooses the nodes, as ADR-055 §4 allows, but the choice is not yet
+committed on chain. That commitment is slice 4. Until then a third party cannot verify placement, so K9 is
+not met.
 
 ## Threat model
 
@@ -163,7 +163,8 @@ placement (K9 is not met).
 ## Tests required
 
 The ADR-055 tests that apply: round trip (1), silent loss (2), false possession claim (3), unavailable
-holders (4), erasure (5), ciphertext only (7), tampered hybrid share (8), no convergent encryption (10),
+holders (4), erasure (5), ciphertext only (7), tampered hybrid share (8), no X25519-only encryption (9), no
+convergent encryption (10),
 unsupported operation (12), ETag (13), Control Plane down (14), no database (27). Added here:
 
 - wrong node key, unregistered, suspended or unreadable registry: refused;
@@ -174,7 +175,7 @@ unsupported operation (12), ETag (13), Control Plane down (14), no database (27)
 - nothing written on a node contains the data key or its wrapped form;
 - Go and Rust agree on `blob_id` and Merkle paths through shared vectors.
 
-Tests 6, 9 and 11 of ADR-055 need the Portal or the signed manifest, and wait for those slices.
+Tests 6 and 11 of ADR-055 need the Portal or the signed manifest, and wait for those slices.
 
 ## Consequences
 
