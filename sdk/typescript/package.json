@@ -14,7 +14,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test dist/test/vectors.test.js dist/test/manifest.test.js dist/test/browser-safe.test.js dist/test/rpc.test.js"
+    "test": "npm run build && node --test \"dist/test/*.test.js\""
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
