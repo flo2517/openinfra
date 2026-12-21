@@ -11,6 +11,8 @@
 //	settle-reward  K6: submit settle_provider_reward(lease) as the registrar's account
 //	escrow-state   K7: print a lease's finalized escrow state
 //	settle-escrow  K7: submit complete_and_payout(lease, summary) from a JSON summary
+//	fetch-usage    K7: fetch the provider-signed summary from its Agent over mTLS
+//	               (no Control Plane in the path) and write it as settle-escrow JSON
 //
 // Exit codes: 0 success, 3 "not yet" (polling reads only), 1 failure.
 package main
@@ -24,8 +26,10 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
 
+	"github.com/openinfra/network/internal/agentmanager"
 	"github.com/openinfra/network/internal/blockchainbridge"
 )
 
@@ -52,8 +56,17 @@ func run(ctx context.Context, args []string, out *os.File) (int, error) {
 	lease := flags.Uint64("lease", 0, "lease id")
 	keyFile := flags.String("key", "", "PKCS#8 PEM of the account that signs the submitted extrinsic")
 	summaryFile := flags.String("summary", "", "JSON file with the provider-signed metering summary")
+	agentEndpoint := flags.String("agent", "", "fetch-usage: Agent gRPC endpoint, host:port")
+	workload := flags.String("workload", "", "fetch-usage: workload id")
+	certFile := flags.String("cert", "", "fetch-usage: client certificate (PEM)")
+	keyFile2 := flags.String("client-key", "", "fetch-usage: client private key (PEM)")
+	caFile := flags.String("ca", "", "fetch-usage: CA certificate (PEM)")
 	if err := flags.Parse(rest); err != nil {
 		return 1, err
+	}
+
+	if cmd == "fetch-usage" {
+		return fetchUsage(ctx, out, *agentEndpoint, *provider, *workload, *certFile, *keyFile2, *caFile, *summaryFile)
 	}
 
 	rpc, err := blockchainbridge.NewRPCClient(*rpcURL, &http.Client{Timeout: 30 * time.Second})
@@ -230,4 +243,69 @@ func loadSummary(path string) (blockchainbridge.OnchainMeteringSummary, error) {
 	}
 	copy(summary.Signature[:], sig)
 	return summary, nil
+}
+
+// fetchUsage asks the provider's Agent directly for its signed usage summary
+// (GetUsageSummary) with the test client identity, then writes the summary in
+// the settle-escrow JSON shape. The Agent answers the Control Plane's client
+// identity; nothing here goes through a Control Plane.
+func fetchUsage(ctx context.Context, out *os.File, endpoint, provider, workload, certFile, keyFile, caFile, outFile string) (int, error) {
+	if endpoint == "" || workload == "" || certFile == "" || keyFile == "" || caFile == "" || outFile == "" {
+		return 1, errors.New("fetch-usage needs -agent, -provider, -workload, -cert, -client-key, -ca and -summary (output)")
+	}
+	if _, err := parseAccount(provider); err != nil {
+		return 1, err
+	}
+	client, err := agentmanager.NewMTLSClient(certFile, keyFile, caFile)
+	if err != nil {
+		return 1, err
+	}
+	response, err := client.FetchUsageSummary(ctx, agentmanager.RegisteredProvider{
+		ProviderID:    provider,
+		AgentEndpoint: endpoint,
+	}, workload)
+	if err != nil {
+		return 1, err
+	}
+	summary := response.GetSummary()
+	if summary == nil {
+		return 1, errors.New("Agent returned no summary")
+	}
+	leaseID, err := parseLeaseID(summary.GetLeaseId())
+	if err != nil {
+		return 1, err
+	}
+	encoded, err := json.MarshalIndent(summaryJSON{
+		WorkloadID:            summary.GetWorkloadId(),
+		LeaseID:               leaseID,
+		Sequence:              summary.GetSequence(),
+		PeriodStart:           summary.GetPeriodStart(),
+		PeriodEnd:             summary.GetPeriodEnd(),
+		CPUCoreSeconds:        summary.GetCpuCoreSeconds(),
+		RAMMBSeconds:          summary.GetRamMbSeconds(),
+		StorageGBSeconds:      summary.GetStorageGbSeconds(),
+		NetworkEgressMB:       summary.GetNetworkEgressMb(),
+		NetworkIngressMB:      summary.GetNetworkIngressMb(),
+		GPUSeconds:            summary.GetGpuSeconds(),
+		MeteringSchemaVersion: uint16(summary.GetMeteringSchemaVersion()),
+		Signature:             hex.EncodeToString(response.GetSignature()),
+	}, "", "  ")
+	if err != nil {
+		return 1, err
+	}
+	if err := os.WriteFile(outFile, encoded, 0o600); err != nil {
+		return 1, err
+	}
+	fmt.Fprintln(out, "usage summary written")
+	return 0, nil
+}
+
+// parseLeaseID refuses anything but a plain decimal lease id, so an invalid id
+// cannot silently become lease 0.
+func parseLeaseID(value string) (uint64, error) {
+	id, err := strconv.ParseUint(value, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("Agent returned lease id %q: not a decimal u64", value)
+	}
+	return id, nil
 }

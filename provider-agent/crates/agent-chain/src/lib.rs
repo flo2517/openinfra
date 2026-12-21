@@ -37,6 +37,7 @@
 pub mod abandon;
 pub mod activate;
 pub mod bond;
+pub mod callerauth_leases;
 pub mod codec;
 pub mod delivery;
 pub mod encryption;

@@ -58,8 +58,8 @@ import (
 
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 
-	"github.com/openinfra/network/internal/tenantclient"
 	"github.com/openinfra/network/internal/walletlogin"
+	"github.com/openinfra/network/pkg/tenantclient"
 )
 
 // pinnedImage matches an OCI reference pinned by a lowercase sha256 digest
@@ -86,6 +86,12 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "put-envelope" {
 		return runPutEnvelope(args[1:])
 	}
+	if len(args) > 0 && args[0] == "status" {
+		return runStatus(args[1:])
+	}
+	if len(args) > 0 && args[0] == "stop" {
+		return runStop(args[1:])
+	}
 	if len(args) > 0 && args[0] == "keystore" {
 		return runKeystore(args[1:])
 	}
@@ -94,10 +100,12 @@ func run(args []string) error {
 		fmt.Fprintln(os.Stderr, "   or: tenantctl account --wallet <seed-file>   (prints the tenant's chain account -- fund it first: deployments/scripts/fund-dev-providers.sh)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl login-sign --wallet <seed-file> --nonce <hex>   (signs a dashboard login challenge -- ADR-014 Amendment 1)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl put-envelope --wallet <seed-file> --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file>   (signs + PUTs an already-sealed envelope -- ADR-045 Amendment 1)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl status --chain <json-rpc> --lease-id <n>   (reads the lease at the finalized head; no wallet needed)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl stop --wallet <seed-file> --chain <json-rpc> --lease-id <n>   (the tenant's own signed request_completion, ADR-045 §5 / K5)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl keystore new --out <file> | tenantctl keystore migrate --wallet <seed-file>   (encrypted wallet keystore, ADR-062 §3.2)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl secrets init|phrase|recover --root <seed-file>   (the tenant secrets root of ADR-051: create it, show its recovery phrase, or rebuild it from the phrase)")
 		if len(args) > 0 {
-			return fmt.Errorf("unknown subcommand %q (only `submit`, `account`, `login-sign`, `put-envelope`, `keystore` and `secrets` exist)", args[0])
+			return fmt.Errorf("unknown subcommand %q (only `submit`, `account`, `login-sign`, `put-envelope`, `status`, `stop`, `keystore` and `secrets` exist)", args[0])
 		}
 		return errors.New("a subcommand is required (`submit`, `account`, `login-sign`, `put-envelope`, `keystore` or `secrets`)")
 	}
@@ -119,6 +127,7 @@ func run(args []string) error {
 	egressMbps := flags.Int("egress-mbps", 0, "the egress limit the Agent enforces (Mbps)")
 	saltHex := flags.String("salt-hex", "", "the spec's 32-byte salt in hex (default: generated; PASS THE ORIGINAL ON RETRY -- the same bytes are the same request)")
 	waitSeconds := flags.Int("wait-secs", 120, "how long to wait for the finalized scheduling decision")
+	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers (ADR-062 §4 Stage A; prints a warning on every run)")
 	noDeliver := flags.Bool("no-deliver", false, "schedule + wait + seal, but skip the mailbox PUTs (test/tooling mode: the envelope is printed; result.Locators stays empty)")
 	var secretFlags repeatedFlag
 	flags.Var(&secretFlags, "secret", "a deploy-time secret NAME=FILE (repeatable, ADR-051): the file's bytes are written to the workload's read-only secret mount; at most 16, 64 KiB each, and the sealed spec must fit one 256 KiB envelope")
@@ -222,6 +231,9 @@ func run(args []string) error {
 	chainEndpoints, err := tenantclient.ParseEndpoints(*chainRPC)
 	if err != nil {
 		return fmt.Errorf("--chain: %w", err)
+	}
+	if err := checkChainTrust(chainEndpoints, *trustRPC, os.Stderr); err != nil {
+		return err
 	}
 	client, err := tenantclient.NewFailoverClient(chainEndpoints, seed, &http.Client{Timeout: 15 * time.Second})
 	if err != nil {
@@ -391,6 +403,7 @@ func runPutEnvelope(args []string) error {
 	mailboxURL := flags.String("mailbox", "", "the mailbox locator to PUT to (the base URL; the path is the mailbox's fixed surface)")
 	leaseID := flags.Uint64("lease-id", 0, "the lease id the envelope binds to (the signature binds it)")
 	envelopePath := flags.String("envelope", "", "the sealed envelope file (raw bytes -- exactly what gets signed and PUT)")
+	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers (ADR-062 §4 Stage A; prints a warning on every run)")
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: tenantctl put-envelope --wallet <seed-file> --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file>")
 		flags.PrintDefaults()
@@ -433,6 +446,9 @@ func runPutEnvelope(args []string) error {
 	chainEndpoints, err := tenantclient.ParseEndpoints(*chainRPC)
 	if err != nil {
 		return fmt.Errorf("--chain: %w", err)
+	}
+	if err := checkChainTrust(chainEndpoints, *trustRPC, os.Stderr); err != nil {
+		return err
 	}
 	client, err := tenantclient.NewFailoverClient(chainEndpoints, seed, &http.Client{Timeout: 15 * time.Second})
 	if err != nil {

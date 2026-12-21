@@ -4,6 +4,10 @@
 
 Accepted (by the repository owner, 2026-12-18, via the project's decision card: the recommended answers to the questions in the Decisions section were accepted, except the economy questions, which stay open). Acceptance lifts the AGENTS.md storage prohibition for #58 and #59 only. It does not authorize implementation: gates G1 to G8 still apply before code. Refs #58, Refs #59.
 
+Corrected by [ADR-068](068-storage-nodes-and-encrypted-objects.md) (accepted 2026-12-21): the wrapped data
+key is kept only in the tenant's index, not with the ciphertext (§3), and the S3 gateway runs on the tenant's
+machine (§4). ADR-068 also opens the first slices of #58.
+
 Written by Claude Code at the repository owner's request, as the gate ADR for issue #58 (S3-compatible
 object storage) and issue #59 (replicated block volumes). Both issues name the ADR gate as a blocker and
 state that no implementation starts before acceptance.

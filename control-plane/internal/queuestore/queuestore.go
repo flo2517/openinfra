@@ -1,0 +1,712 @@
+// Package queuestore is ADR-060 Stage Q1 on ADR-071: a single-node,
+// non-durable-by-quorum local store for queue entries. Each (queue, producer)
+// chain is a set of append-only segment files. An entry is acknowledged only
+// after its record is fsynced. The store is OFF unless Config.Enabled is set.
+//
+// It is not replicated. Durability across nodes comes from the ADR-070 quorum
+// (internal/queuequorum), which is not wired here. Nothing in this package
+// talks to a Control Plane, a chain or a network.
+package queuestore
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/openinfra/network/internal/queueentry"
+)
+
+// Limits from ADR-071 §1-§2 and the mailbox bound.
+const (
+	DefaultMaxSegmentBytes = 64 << 20
+	DefaultMaxQueueBytes   = 1 << 30
+	DefaultRetention       = 14 * 24 * time.Hour
+	MaxEntryBytes          = 256 << 10
+)
+
+var (
+	ErrDisabled          = errors.New("queue store is disabled (ADR-071: off by default)")
+	ErrAlreadyStored     = errors.New("already stored")
+	ErrFork              = errors.New("fork: a different entry exists at this sequence")
+	ErrResourceExhausted = errors.New("RESOURCE_EXHAUSTED: queue cap reached")
+	ErrExpired           = errors.New("entry expired by retention")
+	ErrNotFound          = errors.New("entry not found")
+	ErrCorrupt           = errors.New("segment corrupt before its tail")
+)
+
+var crcTable = crc32.MakeTable(crc32.Castagnoli)
+
+// Config controls the store. The zero value is disabled.
+type Config struct {
+	Enabled         bool
+	Dir             string
+	MaxSegmentBytes int64
+	MaxQueueBytes   int64
+	Retention       time.Duration
+	// Now is injected for tests. Nil means time.Now.
+	Now func() time.Time
+	// BlockHeight returns the finalized block height. Leases are measured in
+	// blocks (ADR-060 §2), never in wall time. Lease calls fail without it.
+	BlockHeight func() uint64
+}
+
+// TruncationReport says a tail was cut during Open. It is never silent: an
+// operator must be able to see that acked data could have been lost, because a
+// complete last frame with a bad checksum cannot be told apart from an acked
+// record that rotted on disk.
+type TruncationReport struct {
+	Path         string
+	Offset       int64  // byte offset the file was cut to
+	LastSequence uint64 // last sequence recovered in this chain (0 if none)
+	QueueID      string // hex
+	Producer     string // hex
+}
+
+// Stored is one record read back from the store.
+type Stored struct {
+	Entry      queueentry.Entry
+	Signature  []byte
+	Ciphertext []byte
+	RecordedAt time.Time
+}
+
+type loc struct {
+	seg *segment
+	off int64
+	n   int64
+}
+
+type segment struct {
+	path   string
+	f      *os.File
+	size   int64
+	count  int
+	newest int64 // unix seconds of the newest record
+}
+
+type chain struct {
+	queueHex    string
+	producerHex string
+	firstSeq    uint64
+	tipSeq      uint64
+	tipHash     [32]byte
+	locs        []loc
+	segs        []*segment
+	bytes       int64
+}
+
+// Store is a single-node queue store.
+type Store struct {
+	cfg    Config
+	mu     sync.Mutex
+	chains map[string]*chain // key: queueHex/producerHex
+	queues map[string]int64  // queueHex -> bytes
+	leases map[leaseKey]*leaseState
+	lfiles map[string]*os.File // queueHex -> leases.log
+	trunc  []TruncationReport
+	closed bool
+}
+
+// Truncations returns every tail cut during Open, in the order they happened.
+// An empty result means nothing was cut.
+func (s *Store) Truncations() []TruncationReport {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]TruncationReport(nil), s.trunc...)
+}
+
+// Open loads or creates the store. It refuses to start when disabled, and
+// it truncates a torn tail record in the newest segment of each chain. Any
+// damage before a segment's tail is ErrCorrupt.
+func Open(cfg Config) (*Store, error) {
+	if !cfg.Enabled {
+		return nil, ErrDisabled
+	}
+	if cfg.Dir == "" {
+		return nil, errors.New("queuestore: Dir is required")
+	}
+	if cfg.MaxSegmentBytes <= 0 {
+		cfg.MaxSegmentBytes = DefaultMaxSegmentBytes
+	}
+	if cfg.MaxQueueBytes <= 0 {
+		cfg.MaxQueueBytes = DefaultMaxQueueBytes
+	}
+	if cfg.Retention <= 0 {
+		cfg.Retention = DefaultRetention
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	s := &Store{cfg: cfg, chains: map[string]*chain{}, queues: map[string]int64{},
+		leases: map[leaseKey]*leaseState{}, lfiles: map[string]*os.File{}}
+	if err := s.load(); err != nil {
+		s.Close()
+		return nil, err
+	}
+	if err := s.loadLeases(); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func chainKey(queueID []byte, producer [32]byte) (qh, key string) {
+	qh = hex.EncodeToString(queueID)
+	return qh, qh + "/" + hex.EncodeToString(producer[:])
+}
+
+func (s *Store) chainDir(qh string, producer [32]byte) string {
+	return filepath.Join(s.cfg.Dir, "queue", qh, hex.EncodeToString(producer[:]))
+}
+
+// Append stores one record. The caller has verified the producer signature.
+// The store checks the chain rules: sequence, prev hash, identity on retry,
+// fork, caps and size. A successful return means the record is fsynced.
+func (s *Store) Append(e queueentry.Entry, signature, ciphertext []byte) error {
+	if err := e.Validate(); err != nil {
+		return err
+	}
+	if len(signature)+len(ciphertext) > MaxEntryBytes {
+		return fmt.Errorf("entry body is %d bytes, limit %d", len(signature)+len(ciphertext), MaxEntryBytes)
+	}
+	if sha256.Sum256(ciphertext) != e.CiphertextHash {
+		return errors.New("ciphertext does not match ciphertext_hash")
+	}
+	entryHash, err := queueentry.EntryHash(e)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("queuestore: closed")
+	}
+	qh, key := chainKey(e.QueueID, e.ProducerKey)
+	c := s.chains[key]
+	if c == nil {
+		c = &chain{firstSeq: 1}
+		s.chains[key] = c
+	}
+	tip := c.tipSeq
+	switch {
+	case e.Sequence <= tip:
+		if e.Sequence < c.firstSeq {
+			return ErrExpired
+		}
+		old, err := s.readLoc(c.locs[e.Sequence-c.firstSeq])
+		if err != nil {
+			return err
+		}
+		oldHash, err := queueentry.EntryHash(old.Entry)
+		if err != nil {
+			return err
+		}
+		if oldHash == entryHash && bytes.Equal(old.Ciphertext, ciphertext) && bytes.Equal(old.Signature, signature) {
+			return ErrAlreadyStored
+		}
+		return ErrFork
+	case e.Sequence != tip+1:
+		return fmt.Errorf("sequence %d skips the tip %d", e.Sequence, tip)
+	}
+	if tip > 0 && e.PrevEntryHash != c.tipHash {
+		return errors.New("prev_entry_hash does not match the tip")
+	}
+
+	now := s.cfg.Now()
+	frame := encodeFrame(e, signature, ciphertext, now.Unix())
+	if s.queues[qh]+int64(len(frame)) > s.cfg.MaxQueueBytes {
+		return ErrResourceExhausted
+	}
+	seg, err := s.activeSegment(c, qh, e.ProducerKey, int64(len(frame)))
+	if err != nil {
+		return err
+	}
+	off := seg.size
+	if _, err := seg.f.WriteAt(frame, off); err != nil {
+		_ = seg.f.Truncate(off)
+		return fmt.Errorf("write record: %w", err)
+	}
+	if err := seg.f.Sync(); err != nil {
+		_ = seg.f.Truncate(off)
+		return fmt.Errorf("fsync: %w", err)
+	}
+	seg.size += int64(len(frame))
+	seg.count++
+	seg.newest = now.Unix()
+	c.locs = append(c.locs, loc{seg: seg, off: off, n: int64(len(frame))})
+	c.tipSeq = e.Sequence
+	c.tipHash = entryHash
+	c.bytes += int64(len(frame))
+	s.queues[qh] += int64(len(frame))
+	return nil
+}
+
+// Get returns the stored record for a sequence.
+func (s *Store) Get(queueID []byte, producer [32]byte, sequence uint64) (Stored, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, key := chainKey(queueID, producer)
+	c := s.chains[key]
+	if c == nil || sequence == 0 || sequence > c.tipSeq {
+		return Stored{}, ErrNotFound
+	}
+	if sequence < c.firstSeq {
+		return Stored{}, ErrExpired
+	}
+	return s.readLoc(c.locs[sequence-c.firstSeq])
+}
+
+// Tip returns the highest stored sequence for a chain (0 if none).
+func (s *Store) Tip(queueID []byte, producer [32]byte) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, key := chainKey(queueID, producer)
+	if c := s.chains[key]; c != nil {
+		return c.tipSeq
+	}
+	return 0
+}
+
+// Sweep deletes whole sealed segments whose newest record is older than the
+// retention window. The newest segment of each chain is never deleted, so the
+// chain keeps its tip hash and stays appendable. It returns the number of
+// segments removed.
+func (s *Store) Sweep() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cutoff := s.cfg.Now().Add(-s.cfg.Retention).Unix()
+	removed := 0
+	for key, c := range s.chains {
+		for len(c.segs) > 1 && c.segs[0].newest < cutoff {
+			seg := c.segs[0]
+			if err := seg.f.Close(); err != nil {
+				return removed, err
+			}
+			if err := os.Remove(seg.path); err != nil {
+				return removed, err
+			}
+			var freed int64
+			for _, l := range c.locs[:seg.count] {
+				freed += l.n
+			}
+			c.locs = c.locs[seg.count:]
+			c.firstSeq += uint64(seg.count)
+			c.bytes -= freed
+			qh := strings.SplitN(key, "/", 2)[0]
+			s.queues[qh] -= freed
+			c.segs = c.segs[1:]
+			removed++
+		}
+	}
+	return removed, nil
+}
+
+// Close releases every file handle.
+func (s *Store) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
+	for _, c := range s.chains {
+		for _, seg := range c.segs {
+			if seg.f != nil {
+				_ = seg.f.Close()
+			}
+		}
+	}
+	for _, f := range s.lfiles {
+		_ = f.Close()
+	}
+}
+
+// activeSegment returns the newest segment with room for n more bytes,
+// rotating to a new file when it is full.
+func (s *Store) activeSegment(c *chain, qh string, producer [32]byte, n int64) (*segment, error) {
+	if len(c.segs) > 0 {
+		last := c.segs[len(c.segs)-1]
+		if last.size+n <= s.cfg.MaxSegmentBytes || last.count == 0 {
+			return last, nil
+		}
+	}
+	dir := s.chainDir(qh, producer)
+	if err := mkdirDurable(dir); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, fmt.Sprintf("%08d.log", len(c.segs)+1))
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	// The new file's name must be durable before any record is acked in it.
+	if err := syncDir(dir); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	seg := &segment{path: path, f: f}
+	c.segs = append(c.segs, seg)
+	return seg, nil
+}
+
+func (s *Store) readLoc(l loc) (Stored, error) {
+	buf := make([]byte, l.n)
+	if _, err := l.seg.f.ReadAt(buf, l.off); err != nil && err != io.EOF {
+		return Stored{}, err
+	}
+	rec, err := decodeFrame(buf)
+	if err != nil {
+		return Stored{}, err
+	}
+	return rec, nil
+}
+
+// load rebuilds every chain from its segment files.
+func (s *Store) load() error {
+	root := filepath.Join(s.cfg.Dir, "queue")
+	qdirs, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, qd := range qdirs {
+		pdirs, err := os.ReadDir(filepath.Join(root, qd.Name()))
+		if err != nil {
+			return err
+		}
+		for _, pd := range pdirs {
+			if !pd.IsDir() {
+				continue // leases.log and other queue-level files
+			}
+			if err := s.loadChain(qd.Name(), pd.Name()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) loadChain(qh, ph string) error {
+	queueID, err := hex.DecodeString(qh)
+	if err != nil {
+		return fmt.Errorf("queue dir %q: %w", qh, err)
+	}
+	pkb, err := hex.DecodeString(ph)
+	if err != nil || len(pkb) != 32 {
+		return fmt.Errorf("producer dir %q is not a 32-byte key", ph)
+	}
+	var producer [32]byte
+	copy(producer[:], pkb)
+	dir := filepath.Join(s.cfg.Dir, "queue", qh, ph)
+	names, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var files []string
+	for _, n := range names {
+		if !n.IsDir() && strings.HasSuffix(n.Name(), ".log") {
+			files = append(files, n.Name())
+		}
+	}
+	sort.Strings(files)
+	_, key := chainKey(queueID, producer)
+	c := &chain{firstSeq: 1, queueHex: qh, producerHex: ph}
+	s.chains[key] = c
+	for i, name := range files {
+		last := i == len(files)-1
+		seg, err := s.loadSegment(c, filepath.Join(dir, name), last)
+		if err != nil {
+			return err
+		}
+		c.segs = append(c.segs, seg)
+		s.queues[qh] += seg.size
+	}
+	if len(c.segs) == 0 {
+		delete(s.chains, key)
+	}
+	return nil
+}
+
+// loadSegment scans one segment, verifying each record. A bad frame in the
+// newest segment is a torn tail and is truncated. Anywhere else it is
+// ErrCorrupt.
+func (s *Store) loadSegment(c *chain, path string, last bool) (*segment, error) {
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	seg := &segment{path: path, f: f}
+	var off int64
+	for off < int64(len(data)) {
+		rec, n, err := parseFrame(data[off:])
+		if err == nil {
+			err = s.verifyNext(c, rec)
+		}
+		if err != nil {
+			// A torn write leaves a prefix: the frame is either short, or it is
+			// the last bytes of the newest segment. Anything else is damage, and
+			// records after it must not be silently dropped.
+			if last && isTornTail(data[off:]) {
+				if terr := f.Truncate(off); terr != nil {
+					_ = f.Close()
+					return nil, terr
+				}
+				s.trunc = append(s.trunc, TruncationReport{
+					Path: path, Offset: off, LastSequence: c.tipSeq,
+					QueueID: c.queueHex, Producer: c.producerHex,
+				})
+				break
+			}
+			_ = f.Close()
+			return nil, fmt.Errorf("%w: %s at byte %d: %v", ErrCorrupt, path, off, err)
+		}
+		hash, _ := queueentry.EntryHash(rec.Entry)
+		if c.tipSeq == 0 {
+			c.firstSeq = rec.Entry.Sequence
+		}
+		c.tipSeq = rec.Entry.Sequence
+		c.tipHash = hash
+		c.locs = append(c.locs, loc{seg: seg, off: off, n: int64(n)})
+		seg.count++
+		seg.newest = rec.RecordedAt.Unix()
+		c.bytes += int64(n)
+		off += int64(n)
+	}
+	seg.size = off
+	return seg, nil
+}
+
+// isTornTail reports whether a bad frame at the start of rest can be a torn
+// write: it is short (the header or body runs past EOF), or it is complete
+// and ends exactly at EOF. A frame with a bad CRC or chain rule that is
+// followed by more bytes is damage, not a torn tail.
+func isTornTail(rest []byte) bool {
+	if len(rest) < 4 {
+		return true
+	}
+	bl := int(binary.BigEndian.Uint32(rest))
+	if bl > 2*MaxEntryBytes+1024 {
+		return false // an impossible length is damage, not a prefix
+	}
+	need := 4 + bl + 4
+	if len(rest) < need {
+		return true
+	}
+	return len(rest) == need
+}
+
+// verifyNext applies the chain rules to a record read from disk.
+func (s *Store) verifyNext(c *chain, rec Stored) error {
+	if err := rec.Entry.Validate(); err != nil {
+		return err
+	}
+	if sha256.Sum256(rec.Ciphertext) != rec.Entry.CiphertextHash {
+		return errors.New("ciphertext does not match ciphertext_hash")
+	}
+	if c.tipSeq == 0 {
+		return nil
+	}
+	if rec.Entry.Sequence != c.tipSeq+1 {
+		return fmt.Errorf("sequence %d follows %d", rec.Entry.Sequence, c.tipSeq)
+	}
+	if rec.Entry.PrevEntryHash != c.tipHash {
+		return errors.New("prev_entry_hash does not match the tip")
+	}
+	return nil
+}
+
+// encodeFrame: be_u32(len body) ++ body ++ be_u32(crc32c body).
+// body: be_u32+queue_id, producer(32), be_u64 seq, prev(32), be_u32+group,
+// payload_hash(32), ciphertext_hash(32), be_u64 deadline, be_u32+signature,
+// be_u32+ciphertext, be_u64 recorded_unix.
+func encodeFrame(e queueentry.Entry, sig, ct []byte, recorded int64) []byte {
+	var body []byte
+	body = appendBytes32(body, e.QueueID)
+	body = append(body, e.ProducerKey[:]...)
+	body = binary.BigEndian.AppendUint64(body, e.Sequence)
+	body = append(body, e.PrevEntryHash[:]...)
+	body = appendBytes32(body, e.Group)
+	body = append(body, e.PayloadHash[:]...)
+	body = append(body, e.CiphertextHash[:]...)
+	body = binary.BigEndian.AppendUint64(body, e.Deadline)
+	body = appendBytes32(body, sig)
+	body = appendBytes32(body, ct)
+	body = binary.BigEndian.AppendUint64(body, uint64(recorded))
+	out := binary.BigEndian.AppendUint32(nil, uint32(len(body)))
+	out = append(out, body...)
+	return binary.BigEndian.AppendUint32(out, crc32.Checksum(body, crcTable))
+}
+
+func appendBytes32(dst, v []byte) []byte {
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(v)))
+	return append(dst, v...)
+}
+
+// parseFrame reads one frame from the start of b. It returns the record and
+// the frame length. A short or bad-CRC frame is an error.
+func parseFrame(b []byte) (Stored, int, error) {
+	if len(b) < 4 {
+		return Stored{}, 0, errors.New("short frame header")
+	}
+	bl := int(binary.BigEndian.Uint32(b))
+	if bl > 2*MaxEntryBytes+1024 || len(b) < 4+bl+4 {
+		return Stored{}, 0, errors.New("short or oversize frame")
+	}
+	body := b[4 : 4+bl]
+	if crc32.Checksum(body, crcTable) != binary.BigEndian.Uint32(b[4+bl:]) {
+		return Stored{}, 0, errors.New("crc mismatch")
+	}
+	rec, err := decodeBody(body)
+	if err != nil {
+		return Stored{}, 0, err
+	}
+	return rec, 4 + bl + 4, nil
+}
+
+func decodeFrame(b []byte) (Stored, error) {
+	rec, _, err := parseFrame(b)
+	return rec, err
+}
+
+type reader struct {
+	b   []byte
+	err error
+}
+
+func (r *reader) take(n int) []byte {
+	if r.err != nil || len(r.b) < n {
+		r.err = errors.New("truncated body")
+		return nil
+	}
+	v := r.b[:n]
+	r.b = r.b[n:]
+	return v
+}
+
+func (r *reader) u32() uint32 {
+	v := r.take(4)
+	if v == nil {
+		return 0
+	}
+	return binary.BigEndian.Uint32(v)
+}
+
+func (r *reader) u64() uint64 {
+	v := r.take(8)
+	if v == nil {
+		return 0
+	}
+	return binary.BigEndian.Uint64(v)
+}
+
+func (r *reader) bytes32() []byte {
+	n := int(r.u32())
+	if n > MaxEntryBytes+1024 {
+		r.err = errors.New("field too long")
+		return nil
+	}
+	v := r.take(n)
+	return append([]byte(nil), v...)
+}
+
+func (r *reader) fixed32() (out [32]byte) {
+	copy(out[:], r.take(32))
+	return out
+}
+
+func decodeBody(body []byte) (Stored, error) {
+	r := &reader{b: body}
+	var st Stored
+	st.Entry.QueueID = r.bytes32()
+	st.Entry.ProducerKey = r.fixed32()
+	st.Entry.Sequence = r.u64()
+	st.Entry.PrevEntryHash = r.fixed32()
+	st.Entry.Group = r.bytes32()
+	st.Entry.PayloadHash = r.fixed32()
+	st.Entry.CiphertextHash = r.fixed32()
+	st.Entry.Deadline = r.u64()
+	st.Signature = r.bytes32()
+	st.Ciphertext = r.bytes32()
+	st.RecordedAt = time.Unix(int64(r.u64()), 0)
+	if r.err != nil {
+		return Stored{}, r.err
+	}
+	if len(r.b) != 0 {
+		return Stored{}, errors.New("trailing bytes in record")
+	}
+	return st, nil
+}
+
+// mkdirDurable creates dir and its missing parents, then fsyncs each parent
+// that gained an entry, so the directory itself survives a crash.
+func mkdirDurable(dir string) error {
+	var missing []string
+	for d := dir; ; d = filepath.Dir(d) {
+		if _, err := os.Stat(d); err == nil {
+			break
+		}
+		missing = append(missing, d)
+		if filepath.Dir(d) == d {
+			break
+		}
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	for _, d := range missing {
+		if err := syncDir(filepath.Dir(d)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// syncDir fsyncs a directory, so a created or renamed entry in it is durable.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// Chain returns every retained record of one producer's chain, in sequence
+// order. After retention the first retained sequence may be above 1.
+func (s *Store) Chain(queueID []byte, producer [32]byte) ([]Stored, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, key := chainKey(queueID, producer)
+	c := s.chains[key]
+	if c == nil {
+		return nil, nil
+	}
+	out := make([]Stored, 0, len(c.locs))
+	for _, l := range c.locs {
+		rec, err := s.readLoc(l)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, nil
+}

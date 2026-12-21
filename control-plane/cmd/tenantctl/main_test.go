@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/openinfra/network/internal/tenantclient"
 	"github.com/openinfra/network/internal/walletlogin"
+	"github.com/openinfra/network/pkg/tenantclient"
 )
 
 // The #319 gate: `submit` refuses a non-UUID --workload-id before the
