@@ -6,6 +6,7 @@ members = [
     "crates/agent-executor",
     "crates/agent-inventory",
     "crates/agent-mesh",
+    "crates/agent-snapshot",
     "crates/agent-storage",
     "crates/agent-tls",
     "crates/agent-cli",
