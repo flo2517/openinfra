@@ -1,0 +1,154 @@
+# ADR-077: Image layers through the tenant's object storage (ADR-052 Stage 3, first part)
+
+## Status
+
+Proposed (2026-12-21). Not accepted. It authorizes no code. It is written so the repository owner can
+decide once, on the questions in "Decisions for the owner" below. Refs #345, Refs #58.
+
+**Numbering note.** `073` to `076` are taken (`073`, `075` on `main`; `074` by ADR-074; `076` by the open
+PR #503). `077` was the next free number when this was written.
+
+## Context
+
+ADR-052 (accepted 2026-12-18, see its Decisions) makes the image digest the identity of a workload, and it
+says an Agent must be able to deploy with no central registry reachable (#345 acceptance criterion 1). Its
+Stage 0 (PR #464) and Stage 1 and 2 (signature checks) are about verifying bytes. None of them says where
+the bytes come from. Today the Agent pulls by digest from whatever registry the spec names, which is a
+central registry in practice.
+
+ADR-052 Stage 3 covers "mirror and peer sources" and needs a separate transport ADR (its open question 9).
+This ADR settles the part that does not need a peer-to-peer transport: **layers stored as tenant-owned
+objects on storage nodes, fetched by digest, and verified before use**. Peer discovery and any
+peer-to-peer transport stay in the separate transport ADR.
+
+What exists and is accepted:
+
+- **ADR-068** (accepted, PR #453): storage nodes run inside the Provider Agent (slice 1, #471), a Go
+  client `tenantobjects` with `Put`/`Get` (slice 2, PR #488), and an S3 gateway (slice 3, local). Three
+  copies on distinct accounts, quorum two, one index file per tenant, and a **maximum object size of
+  256 MiB**. ADR-068 authorizes slices 1 to 3 only.
+- **ADR-074** (proposed): a sealed bucket manifest and a pallet pointer. Not accepted.
+- **ADR-055** (accepted, direction only): gates G1 to G8 apply before any code beyond ADR-068.
+
+What is missing for images:
+
+- The Agent never reads from a storage node. Its executor passes an image reference to Docker.
+- Docker cannot pull from a storage node. It only pulls over the OCI distribution API.
+
+## Decision
+
+### 1. A layer is a tenant-owned object, named by its digest
+
+- Each layer of an image is one logical blob, identified by its OCI layer digest (`sha256:<hex>`).
+- The layer's bytes are stored with `tenantobjects.Put`, on the nodes the **tenant chooses**, under a
+  name derived from the digest. A layer belongs to exactly one tenant. Nothing is shared between
+  tenants, and no public directory exists. This is ADR-052 Decision Q2 (tenant-only publication) and Q3
+  (no trust root beyond the tenant), carried over unchanged.
+- The image's manifest digest and the list of its layer digests go into the tenant's spec. The spec is
+  committed by `spec_hash` (ADR-045 §2), so the Agent knows which layers the tenant meant.
+
+### 2. Large layers are split
+
+- ADR-068 caps one object at 256 MiB. A layer larger than that is stored as an ordered list of objects,
+  `<layer-digest>.part-<n>`. The layer's digest is over the reassembled bytes, not over the parts.
+- The Agent reassembles the parts into a temporary file, hashes it, and accepts it only when the hash is
+  the layer digest. A mismatch discards the file. This is ADR-052 §3 step 4 (content check).
+
+### 3. Docker gets the layers from a local OCI mirror in the Agent
+
+Docker must still find the image by its digest, so the Stage 0 local check (`RepoDigests` must carry the
+pinned digest, ADR-052 §3 step 5) keeps working unchanged. That check fails for an image loaded with
+`docker load`, because a loaded image has no repository digest. So this ADR does **not** use `docker load`.
+
+Instead, the Agent serves the OCI distribution API on a loopback address it owns, backed by the verified
+layer store. Docker pulls `127.0.0.1:<port>/<repo>@sha256:<manifest>` by digest. Docker then verifies
+each blob's digest itself, which is a second check on the content.
+
+- The mirror listens on loopback only. The Agent's other listeners are not changed.
+- It serves only digests named in a deploy the Agent has accepted, and only for the lease's duration.
+- A layer that is missing from every configured node fails the deploy with a distinct error. It never
+  falls back to a public registry for a digest it cannot verify.
+
+### 4. What is settled here, so the owner decides once
+
+| Question (ADR-052) | Settled by this ADR |
+|---|---|
+| Q1 who pays for storage | Tenant-operated nodes only, with no payment in the first version. Paid third-party storage is G7. |
+| Q2 who may publish | The tenant only. Unchanged. |
+| Q3 trust roots | None beyond the tenant's own signature (ADR-052 Stage 2 policy). Unchanged. |
+| Q5 private layers | Each layer is encrypted with the ADR-068 seal under the tenant's root, so a storage node holds ciphertext only. No new layer encryption scheme. |
+| Q6 maximum size and cache | Maximum image size is a per-node setting. Default proposed: 16 GiB total. The cache holds only digests still referenced by a live lease, evicted least recently used. |
+| Q9 transport | Direct connections to the chosen storage nodes, authenticated by their node keys (ADR-068 §3). Peer-to-peer is not in this ADR. |
+
+### 5. Gates before code
+
+| Gate | Needed for this ADR? | Why |
+|---|---|---|
+| G1 storage-node protocol and deal state | **Not for tenant-run nodes.** The node set is in the tenant's spec, so no on-chain placement is needed. Needed before any paid or third-party node. | Layer placement is a tenant choice committed by `spec_hash`. |
+| G2 retention proof | **Not for tenant-run nodes.** Needed before payment or validator rewards. | A tenant checks its own copies with `Audit`. |
+| G3 tenant key custody | **Partly.** Reuses ADR-068's root and seal. A new key-rotation or recovery rule for layers is still needed. | Layer keys derive from the same root as objects. |
+| G4 replicated write and fencing | No. Layers are immutable. | Layers are written once, by digest. |
+| G5 workload presentation of a volume | No. Nothing new is attached to the workload. | The mirror is local to the Agent. |
+| G6 writer failure and migration | No. | No writer is involved. |
+| G7 payments and escrow | Only for paid nodes. | Excluded from the first version. |
+| G8 new `protocol/proto` surface | **Yes, one field.** A layer locator in the spec (layer digests and node addresses) is new spec content. It takes the next free `DeployRequest` field after 15, which is 16. The mirror is HTTP, not proto. | Reserved numbers 13 to 15 are in use (see project memory). |
+
+So after this ADR, the open gates for this slice are: G8 for one field, G3 for rotation and recovery, and G2
+and G7 only if a paid node is ever allowed. None of them blocks the tenant-run case.
+
+### 6. Stages
+
+| Stage | Scope | Gate |
+|---|---|---|
+| L0 | Agent loopback mirror serving digests from the local layer store. No storage node yet. Tests with a fake store. | This ADR accepted. |
+| L1 | Layer store backed by `tenantobjects`: put, split, reassemble, verify. | ADR-068 slices 2 and 3 on `main`. |
+| L2 | Deploy path: spec locator (field 16), fetch, verify, mirror, then `create` by digest. Stage 0 check stays on. | G8 field decided; L1 passing on a three-node test network. |
+| L3 | Peer and mirror sources, behind a flag. | Separate transport ADR (ADR-052 open question 9). |
+
+**Rollback.** Each stage keeps the previous one operable. Turning a stage off returns to direct pull by
+digest, which Stage 0 already verifies. It never switches to an unverified pull.
+
+## Threat model
+
+| Adversary | Attack | Mitigation | Residual risk |
+|---|---|---|---|
+| Storage node | Returns altered bytes for a layer | Layer digest check (§2), then Docker's own digest check (§3) | Withholding only: the deploy fails explicitly |
+| Storage node | Reads layers | Ciphertext only, ADR-068 seal (§4 Q5) | Traffic metadata: node and timing |
+| Mirror caller on the host | Pulls a digest not in a live lease | The mirror serves only accepted digests (§3) | A local root user can read the mirror. The host is trusted in ADR-052 |
+| Lease holder | Fills the cache | Per-node quota and LRU eviction (§4 Q6) | Quota exhaustion on that node |
+| Wrong tenant | Reads another tenant's layer | Layers are per tenant, under the tenant's root (§1) | None within the design |
+
+## Tests required (before L2)
+
+1. A layer whose stored bytes do not match its digest is refused, the temporary file is removed, and no
+   container is created.
+2. A layer over 256 MiB is split, reassembled and verified; a missing part fails explicitly.
+3. The mirror serves only digests named in an accepted lease, and refuses others.
+4. With no storage node reachable and the public registry blocked, a deploy whose layers are stored on
+   one reachable node succeeds (#345 acceptance criterion 1). With no node holding the layer, it fails
+   with a distinct error.
+5. A layer loaded into the local store under the wrong digest is refused by the Stage 0 check.
+6. With L2 off, the Agent behaves as before this ADR.
+
+## Out of scope
+
+- Peer-to-peer transport and peer discovery (ADR-052 Stage 3, its own ADR).
+- Paid or third-party storage (G2, G7).
+- Any change to the chain runtime. This ADR needs no `spec_version` bump in L0 or L1.
+
+## Decisions for the owner
+
+1. **How does Docker get the layers?** Recommended: option A. Option B is simpler but weakens the Stage 0 check.
+   - **A. Local OCI mirror in the Agent (recommended).** Keeps the digest check strict. Adds one loopback listener and a small distribution-API server.
+   - **B. `docker load` from a tar.** Less code. The loaded image has no repository digest, so the Stage 0 check must be relaxed to the image config digest, which is weaker.
+   - **C. Keep the public registry; use storage only as a backup.** No new code. The #345 criterion "deploys with no central registry" stays unmet.
+2. **Maximum image size.** Proposed 16 GiB total per image. Confirm or change.
+3. **Is G8 field 16 approved** (the layer locator in the spec)? It is the only proto change this ADR implies.
+
+## Consequences
+
+- With option A, a deploy can succeed with no central registry, which is the #345 goal, for images the
+  tenant has stored on its own nodes.
+- The tenant must upload layers before it deploys. That is a real onboarding cost.
+- The Agent gains one loopback HTTP listener. It is the first HTTP surface in the Agent, so it needs its
+  own review under ADR-067 before L2.
