@@ -8,6 +8,7 @@ import { RESOURCE_MARKET_BOUNDS } from './src/bounds.js';
 import { NETWORK_CONFIGURED } from './src/network-config.js';
 import { encodeScheduleWorkload } from '@openinfra/tenant-sdk/browser';
 import { preview } from './src/deploy-preview.js';
+import { readLease, remainingBlocks } from './src/lease.js';
 
 const statusElement = document.getElementById('status');
 const bodyElement = document.getElementById('catalogue-body');
@@ -48,6 +49,8 @@ async function main() {
     document.getElementById('network-notice').hidden = false;
     renderStatus({ state: 'error', text: 'Aucun réseau configuré : la console ne se connecte à rien.' });
     catalogueStatus.textContent = 'Catalogue indisponible sans réseau configuré.';
+    document.getElementById('lease-status').textContent = 'Détail de bail indisponible sans réseau configuré.';
+    document.querySelector('#lease-form button').disabled = true;
     return;
   }
   let chainSpec;
@@ -98,6 +101,8 @@ async function main() {
     }
   };
 
+  wireLeaseDetail(connection, () => last);
+
   connection
     .request('chain_subscribeFinalizedHeads', [])
     .then(() => refreshCatalogue())
@@ -109,6 +114,49 @@ async function main() {
   window.addEventListener('pagehide', () => {
     clearInterval(refreshTimer);
     connection.stop();
+  });
+}
+
+// Lease detail (ADR-063 §5): reads Lease::Leases through the light client and shows
+// the blocks left against the finalized head. Everything is textContent.
+function wireLeaseDetail(connection, lastHead) {
+  const form = document.getElementById('lease-form');
+  const status = document.getElementById('lease-status');
+  const detail = document.getElementById('lease-detail');
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    let leaseId;
+    try {
+      leaseId = BigInt(new FormData(form).get('leaseId'));
+    } catch {
+      status.textContent = 'Identifiant de bail invalide.';
+      detail.hidden = true;
+      return;
+    }
+    status.textContent = 'Lecture en cours…';
+    try {
+      const lease = await readLease((method, params) => connection.request(method, params), leaseId);
+      if (!lease) {
+        status.textContent = 'Aucun bail avec cet identifiant.';
+        detail.hidden = true;
+        return;
+      }
+      const head = lastHead();
+      document.getElementById('lease-provider').textContent = lease.provider;
+      document.getElementById('lease-consumer').textContent = lease.consumer;
+      document.getElementById('lease-start').textContent = String(lease.start);
+      document.getElementById('lease-end').textContent = String(lease.end);
+      document.getElementById('lease-state').textContent = lease.state;
+      const remaining = remainingBlocks(lease, head ? head.number : null);
+      document.getElementById('lease-remaining').textContent = remaining === null
+        ? 'inconnu : aucune tête finalisée reçue'
+        : `${remaining} (mesuré sur la tête finalisée #${head.number}, source : client léger)`;
+      detail.hidden = false;
+      status.textContent = 'Bail lu depuis le client léger.';
+    } catch (error) {
+      status.textContent = 'Lecture du bail impossible : ' + error.message;
+      detail.hidden = true;
+    }
   });
 }
 

@@ -20,6 +20,20 @@
     <p>Cette page ne signe rien et ne stocke aucune clé. Les données viennent d’un client léger dans votre navigateur.</p>
     <p id="status" role="status">Chargement…</p>
     <p id="network-notice" role="status" hidden>Aucun réseau n’est configuré pour cette console : la liste des bootnodes est vide.</p>
+    <h2>Détail d’un bail (lecture seule)</h2>
+    <form id="lease-form">
+      <label>Identifiant du bail <input name="leaseId" inputmode="numeric" required></label>
+      <button type="submit">Lire le bail</button>
+    </form>
+    <p id="lease-status" role="status"></p>
+    <dl id="lease-detail" hidden>
+      <dt>Fournisseur</dt><dd id="lease-provider"></dd>
+      <dt>Client</dt><dd id="lease-consumer"></dd>
+      <dt>Début (bloc)</dt><dd id="lease-start"></dd>
+      <dt>Échéance (bloc)</dt><dd id="lease-end"></dd>
+      <dt>État</dt><dd id="lease-state"></dd>
+      <dt>Blocs restants</dt><dd id="lease-remaining"></dd>
+    </dl>
     <h2>Préparer un déploiement (aperçu, sans signature)</h2>
     <p>Cette page ne signe rien. Elle affiche l’appel exact ; un portefeuille ou l’outil local le signe après l’avoir décodé lui-même.</p>
     <form id="deploy-form">
