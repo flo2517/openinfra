@@ -1,5 +1,6 @@
 mod bandwidth;
 pub mod gpu_assignment;
+pub mod observation_logs;
 mod rate_limit;
 mod secret_store;
 mod security_group;
