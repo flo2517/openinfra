@@ -729,9 +729,7 @@ mod loop_tests {
     use crate::hybridkem;
     use crate::secret_opener::ProviderEnvelopeOpener;
     use agent_core::composite::{CompositeKeyPair, ParamSet};
-    use agent_core::secret_rotation::{
-        Failed, MemoryVersions, SecretMount, SyncOutcome, UpdateSource,
-    };
+    use agent_core::secret_rotation::{Failed, MemoryVersions, SecretMount, SyncOutcome};
     use agent_core::secret_update;
     use std::collections::HashMap;
     use std::io::{Read, Write};
@@ -808,7 +806,6 @@ mod loop_tests {
     }
 
     fn update_reply(
-        tsi_public: &[u8],
         signer: &CompositeKeyPair,
         recipient: &hybridkem::PublicKey,
         lease: u64,
@@ -893,14 +890,14 @@ mod loop_tests {
         let wrong = tsi(0x43);
         let served = Arc::new(Mutex::new(HashMap::new()));
         // Lease 1: version 1 is published. Lease 2: signed by the wrong key.
-        served.lock().unwrap().insert(
-            path(1),
-            update_reply(&good.public_key(), &good, &recipient, 1, 1, b"v1"),
-        );
-        served.lock().unwrap().insert(
-            path(2),
-            update_reply(&good.public_key(), &wrong, &recipient, 2, 1, b"forged"),
-        );
+        served
+            .lock()
+            .unwrap()
+            .insert(path(1), update_reply(&good, &recipient, 1, 1, b"v1"));
+        served
+            .lock()
+            .unwrap()
+            .insert(path(2), update_reply(&wrong, &recipient, 2, 1, b"forged"));
         let port = mailbox(Arc::clone(&served));
         let bindings = vec![
             (
@@ -949,10 +946,10 @@ mod loop_tests {
         assert!(!state.in_backoff(1, t0), "the rotating lease must not");
 
         // Rotation: the mailbox now holds version 2 for lease 1.
-        served.lock().unwrap().insert(
-            path(1),
-            update_reply(&good.public_key(), &good, &recipient, 1, 2, b"v2"),
-        );
+        served
+            .lock()
+            .unwrap()
+            .insert(path(1), update_reply(&good, &recipient, 1, 2, b"v2"));
         let t1 = t0 + Duration::from_secs(60);
         let due = state.due(bindings.clone(), t1);
         assert_eq!(due.len(), 2, "both leases are past their backoff");
