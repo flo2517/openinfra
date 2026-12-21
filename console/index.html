@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <title>OpenInfra : console (lecture seule)</title>
   <!-- ADR-063 §7: strict CSP. The release tier sends the same policy as a header. -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' wss:; script-src 'self' 'wasm-unsafe-eval' 'sha256-XaC6PYx/+ZLcRcQAO+sVDLmm7IPBE01ibyuV0terMns='; style-src 'self'; img-src 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-XaC6PYx/+ZLcRcQAO+sVDLmm7IPBE01ibyuV0terMns='; style-src 'self'; img-src 'self'">
+  <!-- connect-src lists only the bootnodes in config/bootnodes.json (no wss: wildcard). -->
   <!-- frame-ancestors is enforced only as a response header on the canonical tier (ADR-063 §7). -->
   <meta name="referrer" content="no-referrer">
   <!-- The smoldot package must be vendored into the release tree (ADR-063 §7); see README. -->
@@ -16,6 +17,12 @@
     <h1>Console OpenInfra (lecture seule)</h1>
     <p>Cette page ne signe rien et ne stocke aucune clé. Les données viennent d’un client léger dans votre navigateur.</p>
     <p id="status" role="status">Chargement…</p>
+    <h2>Fournisseurs (offres finalisées)</h2>
+    <p id="catalogue-status" role="status"></p>
+    <table>
+      <thead><tr><th>Compte</th><th>CPU</th><th>RAM</th><th>Stockage</th><th>Disponible</th><th>Zone</th></tr></thead>
+      <tbody id="catalogue-body"></tbody>
+    </table>
   </main>
 </body>
 </html>
