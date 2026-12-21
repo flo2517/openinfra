@@ -1550,6 +1550,9 @@ impl pallet_scheduling::LeaseCreator<interface::AccountId, BlockNumberFor<Runtim
         // directly, this bridge is the one read.
         pallet_openinfra_lease::Leases::<Runtime>::get(lease_id).map(|lease| lease.state)
     }
+    fn close_unstarted_lease(lease_id: u64) {
+        pallet_openinfra_lease::Pallet::<Runtime>::close_unstarted(lease_id);
+    }
 }
 
 /// ADR-038 §4's terminal-transition hook (issue #252) + ADR-047 §4's
@@ -1742,10 +1745,13 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
         //     1R + 1W, or the removal when the set empties).
         // RE-FIT from the first Benchmarks CI run including this change
         // (named in the PR; #291/#296's same-PR derived-bump precedent).
+        //
+        // +1R +1W DERIVED: abandonment closes the never-started lease
+        // (Leases read and write). Same re-fit note as above.
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         Weight::from_parts(29_195_000, 457)
-            .saturating_add(db.reads(16))
-            .saturating_add(db.writes(10))
+            .saturating_add(db.reads(17))
+            .saturating_add(db.writes(11))
     }
 
     fn confirm_deployed() -> Weight {
@@ -3168,8 +3174,20 @@ mod tests {
             // confirmed is refused by BOTH writers with the dedicated
             // error, and no marker is written.
 
-            // (1) The in-life confirmation.
+            // (1) The in-life confirmation: the provider activates the
+            // lease, then confirms it (a `Created` lease is refused).
             System::set_block_number(5);
+            assert_noop!(
+                pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
+                    RuntimeOrigin::signed(provider.clone()),
+                    lease_id
+                ),
+                pallet_scheduling::Error::<Runtime>::LeaseNotStarted
+            );
+            assert_ok!(drive_lease(
+                lease_id,
+                pallet_openinfra_lease::LeaseState::Active
+            ));
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
                     RuntimeOrigin::signed(provider.clone()),
@@ -3183,10 +3201,6 @@ mod tests {
 
             // (2) Terminalization, then the late retries: Ok no-ops,
             // the marker keeps the first (valid, in-life) confirmation.
-            assert_ok!(drive_lease(
-                lease_id,
-                pallet_openinfra_lease::LeaseState::Active
-            ));
             let end = pallet_openinfra_lease::Leases::<Runtime>::get(lease_id)
                 .expect("the lease exists")
                 .end;
@@ -4481,7 +4495,9 @@ mod tests {
                     min_reputation_bps: 0,
                     requires_vm: false,
                 },
-                100,
+                // Longer than DeploymentTimeout: the term is still running
+                // when the lease is abandoned.
+                10_000,
                 pallet_scheduling::SPEC_VERSION_V1,
                 delivery_two_locators(),
             ));
@@ -4491,6 +4507,14 @@ mod tests {
             assert!(
                 pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_id).is_some(),
                 "the scheduled lease holds its locators"
+            );
+            // A lease that has not been activated cannot be confirmed.
+            assert_noop!(
+                pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
+                    RuntimeOrigin::signed(provider.clone()),
+                    lease_id
+                ),
+                pallet_scheduling::Error::<Runtime>::LeaseNotStarted
             );
             let now = System::block_number();
             System::set_block_number(now.saturating_add(DeploymentTimeout::get()));
@@ -4508,6 +4532,15 @@ mod tests {
                 pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_id),
                 None,
                 "abandonment removed the delivery locators with the record"
+            );
+            // ADR-045 Amendment 2: after abandonment there is no lease left
+            // to activate.
+            assert_noop!(
+                pallet_openinfra_lease::Pallet::<Runtime>::activate_lease(
+                    RuntimeOrigin::signed(provider.clone()),
+                    lease_id
+                ),
+                pallet_openinfra_lease::Error::<Runtime>::LeaseEnded
             );
         });
     }
@@ -6172,6 +6205,10 @@ mod tests {
                 pallet_scheduling::ScheduledWorkloads::<Runtime>::get([43_u8; 32])
                     .map(|w| w.lease_id)
                     .expect("recorded");
+            assert_ok!(drive_lease(
+                confirmed_lease,
+                pallet_openinfra_lease::LeaseState::Active
+            ));
             assert_ok!(pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
                 RuntimeOrigin::signed(provider.clone()),
                 confirmed_lease
@@ -6311,6 +6348,10 @@ mod tests {
             let lease_id = pallet_scheduling::ScheduledWorkloads::<Runtime>::get([42_u8; 32])
                 .map(|w| w.lease_id)
                 .expect("recorded");
+            assert_ok!(drive_lease(
+                lease_id,
+                pallet_openinfra_lease::LeaseState::Active
+            ));
 
             // The first confirmation: the duty refund.
             let first = pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(

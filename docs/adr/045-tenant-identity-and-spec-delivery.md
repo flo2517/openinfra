@@ -507,8 +507,9 @@ chain) is aligned in the same change.
 ### Effect on the push (Control Plane dispatched) path
 
 In today's flow the Control Plane makes the lease `Active` *before* it dispatches the deploy.
-With provider activation the order becomes: lease created, deploy dispatched, the Agent confirms
-its own deployment, the Agent submits `activate_lease`, and the Control Plane (a Portal) waits for
+With provider activation the order becomes: lease created, deploy dispatched, the Agent deploys,
+submits `activate_lease`, then confirms its own deployment (only a started lease can be
+confirmed), and the Control Plane (a Portal) waits for
 `Active` in finalized state before reporting the workload `RUNNING`. That is the "real status only
 after the Agent confirms" rule the Control Plane already follows, with the Agent's signature as the
 evidence instead of the bridge's sudo call. Every Agent mode that can submit transactions (the
