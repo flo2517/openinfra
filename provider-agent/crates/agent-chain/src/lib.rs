@@ -42,6 +42,7 @@ pub mod codec;
 pub mod delivery;
 pub mod encryption;
 pub mod hybridkem;
+pub mod observation_chain;
 pub mod observation_seal;
 pub mod offer;
 pub mod pull;
