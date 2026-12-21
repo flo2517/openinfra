@@ -231,8 +231,9 @@ func sendEntry(ctx context.Context, statePath string, ck *compositesig.PrivateKe
 		return 0, "", fmt.Errorf("sequence %d stays pending; run again to resend the same entry: %w", st.Pending.Sequence, err)
 	}
 	if result != "stored" && result != "already_stored" {
-		return 0, "", fmt.Errorf("sequence %d: unexpected answer %q; stays pending. A fork (the node holds other bytes at this sequence) "+
-			"needs an operator: inspect the queue, then run with --abandon-pending to drop this entry", st.Pending.Sequence, result)
+		return 0, "", fmt.Errorf("sequence %d: unexpected answer %q; the pending entry is kept and is not sent again as a new entry. "+
+			"The node may already hold other bytes at this sequence (a fork), so this command cannot tell which entry the chain has. "+
+			"The queue stays stuck until a recovery command asks the node what it holds", st.Pending.Sequence, result)
 	}
 	seq := st.Pending.Sequence
 	st.Sequence = seq
@@ -276,7 +277,6 @@ func runQueueSend(args []string, out io.Writer) error {
 	deadline := fs.Uint64("deadline-block", 0, "the finalized block by which the message must be consumed")
 	ttl := fs.Duration("ttl", 5*time.Minute, "how long the signed request may live (at most 5m)")
 	firstSend := fs.Bool("first-send", false, "allow the first send for this queue (no state file yet)")
-	abandon := fs.Bool("abandon-pending", false, "drop the pending entry after checking the queue (operator recovery)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -300,9 +300,6 @@ func runQueueSend(args []string, out io.Writer) error {
 		return err
 	}
 	defer release()
-	if *abandon {
-		return abandonPending(statePath, out)
-	}
 	if _, err := os.Stat(statePath); errors.Is(err, os.ErrNotExist) && !*firstSend {
 		return errors.New("no state for this queue: pass --first-send for its first send, so a lost state file cannot restart the chain by accident")
 	}
@@ -385,25 +382,6 @@ func acquireSendLock(statePath string) (func(), error) {
 		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		f.Close()
 	}, nil
-}
-
-// abandonPending drops the pending entry after an operator has checked the
-// queue. The bytes may already be on the node; this only lets the chain move on.
-func abandonPending(statePath string, out io.Writer) error {
-	st, err := loadProducerState(statePath)
-	if err != nil {
-		return err
-	}
-	if st.Pending == nil {
-		return errors.New("nothing is pending")
-	}
-	seq := st.Pending.Sequence
-	st.Pending = nil
-	if err := saveProducerState(statePath, st); err != nil {
-		return err
-	}
-	fmt.Fprintf(out, "abandoned pending sequence %d; the chain stays at sequence %d\n", seq, st.Sequence)
-	return nil
 }
 
 func clearBytes(b []byte) {
