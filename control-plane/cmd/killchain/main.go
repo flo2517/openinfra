@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/openinfra/network/internal/agentmanager"
@@ -270,9 +271,13 @@ func fetchUsage(ctx context.Context, out *os.File, endpoint, provider, workload,
 	if summary == nil {
 		return 1, errors.New("Agent returned no summary")
 	}
+	leaseID, err := parseLeaseID(summary.GetLeaseId())
+	if err != nil {
+		return 1, err
+	}
 	encoded, err := json.MarshalIndent(summaryJSON{
 		WorkloadID:            summary.GetWorkloadId(),
-		LeaseID:               parseLeaseID(summary.GetLeaseId()),
+		LeaseID:               leaseID,
 		Sequence:              summary.GetSequence(),
 		PeriodStart:           summary.GetPeriodStart(),
 		PeriodEnd:             summary.GetPeriodEnd(),
@@ -295,8 +300,12 @@ func fetchUsage(ctx context.Context, out *os.File, endpoint, provider, workload,
 	return 0, nil
 }
 
-func parseLeaseID(value string) uint64 {
-	var id uint64
-	fmt.Sscanf(value, "%d", &id)
-	return id
+// parseLeaseID refuses anything but a plain decimal lease id, so an invalid id
+// cannot silently become lease 0.
+func parseLeaseID(value string) (uint64, error) {
+	id, err := strconv.ParseUint(value, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("Agent returned lease id %q: not a decimal u64", value)
+	}
+	return id, nil
 }
