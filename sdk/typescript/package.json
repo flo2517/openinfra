@@ -28,6 +28,13 @@
     "./browser": {
       "types": "./dist/src/browser.d.ts",
       "default": "./dist/src/browser.js"
+    },
+    "./experimental/xwing": {
+      "types": "./dist/src/experimental/xwing.d.ts",
+      "default": "./dist/src/experimental/xwing.js"
     }
+  },
+  "dependencies": {
+    "@noble/post-quantum": "0.6.1"
   }
 }
