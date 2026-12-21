@@ -93,8 +93,12 @@ type ObservationBatch struct {
 	LastSequence  uint64    `protobuf:"varint,5,opt,name=last_sequence,json=lastSequence,proto3" json:"last_sequence,omitempty"`
 	Records       []*Record `protobuf:"bytes,6,rep,name=records,proto3" json:"records,omitempty"`
 	Gaps          []*Gap    `protobuf:"bytes,7,rep,name=gaps,proto3" json:"gaps,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// ADR-053 Amendment 4: digest of the previous batch on this stream, or 32
+	// zero bytes at sequence 1. Inside the encrypted plaintext, so the signature
+	// covers it through the envelope digest.
+	PreviousDigest []byte `protobuf:"bytes,8,opt,name=previous_digest,json=previousDigest,proto3" json:"previous_digest,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ObservationBatch) Reset() {
@@ -172,6 +176,13 @@ func (x *ObservationBatch) GetRecords() []*Record {
 func (x *ObservationBatch) GetGaps() []*Gap {
 	if x != nil {
 		return x.Gaps
+	}
+	return nil
+}
+
+func (x *ObservationBatch) GetPreviousDigest() []byte {
+	if x != nil {
+		return x.PreviousDigest
 	}
 	return nil
 }
@@ -318,7 +329,7 @@ var File_openinfra_observation_v1_observation_proto protoreflect.FileDescriptor
 
 const file_openinfra_observation_v1_observation_proto_rawDesc = "" +
 	"\n" +
-	"*openinfra/observation/v1/observation.proto\x12\x18openinfra.observation.v1\"\xbc\x02\n" +
+	"*openinfra/observation/v1/observation.proto\x12\x18openinfra.observation.v1\"\xe5\x02\n" +
 	"\x10ObservationBatch\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\rR\aversion\x12\x19\n" +
 	"\blease_id\x18\x02 \x01(\x04R\aleaseId\x128\n" +
@@ -326,7 +337,8 @@ const file_openinfra_observation_v1_observation_proto_rawDesc = "" +
 	"\x0efirst_sequence\x18\x04 \x01(\x04R\rfirstSequence\x12#\n" +
 	"\rlast_sequence\x18\x05 \x01(\x04R\flastSequence\x12:\n" +
 	"\arecords\x18\x06 \x03(\v2 .openinfra.observation.v1.RecordR\arecords\x121\n" +
-	"\x04gaps\x18\a \x03(\v2\x1d.openinfra.observation.v1.GapR\x04gaps\"d\n" +
+	"\x04gaps\x18\a \x03(\v2\x1d.openinfra.observation.v1.GapR\x04gaps\x12'\n" +
+	"\x0fprevious_digest\x18\b \x01(\fR\x0epreviousDigest\"d\n" +
 	"\x06Record\x12\x1a\n" +
 	"\bsequence\x18\x01 \x01(\x04R\bsequence\x12$\n" +
 	"\x0ereceived_at_ms\x18\x02 \x01(\x04R\freceivedAtMs\x12\x18\n" +

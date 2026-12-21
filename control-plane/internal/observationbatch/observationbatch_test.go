@@ -25,14 +25,15 @@ type vector struct {
 }
 
 type vectorBatch struct {
-	LeaseID       uint64 `json:"lease_id"`
-	Stream        string `json:"stream"`
-	FirstSequence uint64 `json:"first_sequence"`
-	LastSequence  uint64 `json:"last_sequence"`
-	EnvelopeHex   string `json:"envelope_hex"`
-	DigestHex     string `json:"digest_hex"`
-	SignatureHex  string `json:"signature_hex"`
-	Records       []struct {
+	LeaseID           uint64 `json:"lease_id"`
+	Stream            string `json:"stream"`
+	FirstSequence     uint64 `json:"first_sequence"`
+	LastSequence      uint64 `json:"last_sequence"`
+	PreviousDigestHex string `json:"previous_digest_hex"`
+	EnvelopeHex       string `json:"envelope_hex"`
+	DigestHex         string `json:"digest_hex"`
+	SignatureHex      string `json:"signature_hex"`
+	Records           []struct {
 		Sequence     uint64 `json:"sequence"`
 		ReceivedAtMs uint64 `json:"received_at_ms"`
 		PayloadHex   string `json:"payload_hex"`
@@ -220,12 +221,13 @@ func TestWrongSignerIsRefused(t *testing.T) {
 func buildPlaintext(t *testing.T, version uint32, stream, gapStream observationv1.Stream) []byte {
 	t.Helper()
 	msg := &observationv1.ObservationBatch{
-		Version:       version,
-		LeaseId:       42,
-		Stream:        stream,
-		FirstSequence: 0,
-		LastSequence:  2,
-		Records:       []*observationv1.Record{{Sequence: 0, ReceivedAtMs: 1, Payload: []byte("hello")}},
+		Version:        version,
+		LeaseId:        42,
+		Stream:         stream,
+		FirstSequence:  0,
+		LastSequence:   2,
+		PreviousDigest: make([]byte, 32),
+		Records:        []*observationv1.Record{{Sequence: 0, ReceivedAtMs: 1, Payload: []byte("hello")}},
 		Gaps: []*observationv1.Gap{{
 			Stream: gapStream, FirstSequence: 1, LastSequence: 1, DroppedRecords: 1, DroppedBytes: 4,
 		}},
@@ -302,6 +304,94 @@ func TestDecodeRefusesTooManyRecords(t *testing.T) {
 	msg := &observationv1.ObservationBatch{Version: ProtoVersion, Stream: observationv1.Stream_STREAM_STDOUT}
 	for i := 0; i <= MaxRecords; i++ {
 		msg.Records = append(msg.Records, &observationv1.Record{Sequence: uint64(i)})
+	}
+	b, err := proto.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if _, err := decode(b); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("err = %v, want ErrMalformed", err)
+	}
+}
+
+// The vector's batches are: stdout (first), metrics (first), stdout (continuation).
+// Each stream's chain opens its own batches in order.
+func TestChainAcceptsTheRustVectorPerStream(t *testing.T) {
+	v, sk, genesis, signer := loadVector(t)
+	stdout, metrics := &Chain{}, &Chain{}
+	for i, b := range v.Batches {
+		chain := stdout
+		if b.Stream == "metrics" {
+			chain = metrics
+		}
+		if _, err := chain.Accept(sk, genesis, signer, sealedOf(t, b)); err != nil {
+			t.Fatalf("batch %d: %v", i, err)
+		}
+	}
+	last, _, ok := stdout.Verified()
+	if !ok || last != 3 {
+		t.Fatalf("stdout verified through %d (ok=%v), want 3", last, ok)
+	}
+}
+
+// A first batch that carries a link is refused: the chain has no predecessor.
+func TestChainRefusesAContinuationAsFirst(t *testing.T) {
+	v, sk, genesis, signer := loadVector(t)
+	continuation := v.Batches[2]
+	var chain Chain
+	if _, err := chain.Accept(sk, genesis, signer, sealedOf(t, continuation)); !errors.Is(err, ErrChainBreak) {
+		t.Fatalf("err = %v, want ErrChainBreak", err)
+	}
+	if _, _, ok := chain.Verified(); ok {
+		t.Fatal("a refused batch must not advance the chain")
+	}
+}
+
+// Replaying an earlier batch is refused, and the verified position does not move.
+func TestChainRefusesAReplayAndStaysPut(t *testing.T) {
+	v, sk, genesis, signer := loadVector(t)
+	var chain Chain
+	if _, err := chain.Accept(sk, genesis, signer, sealedOf(t, v.Batches[0])); err != nil {
+		t.Fatalf("first batch: %v", err)
+	}
+	before, _, _ := chain.Verified()
+	if _, err := chain.Accept(sk, genesis, signer, sealedOf(t, v.Batches[0])); !errors.Is(err, ErrChainBreak) {
+		t.Fatalf("replay err = %v, want ErrChainBreak", err)
+	}
+	if after, _, _ := chain.Verified(); after != before {
+		t.Fatalf("verified moved from %d to %d on a refused replay", before, after)
+	}
+}
+
+// A batch from another stream than the chain is refused before it is opened.
+func TestChainRefusesAnotherStream(t *testing.T) {
+	v, sk, genesis, signer := loadVector(t)
+	var chain Chain
+	if _, err := chain.Accept(sk, genesis, signer, sealedOf(t, v.Batches[0])); err != nil {
+		t.Fatalf("stdout batch: %v", err)
+	}
+	if _, err := chain.Accept(sk, genesis, signer, sealedOf(t, v.Batches[1])); !errors.Is(err, ErrChainBreak) {
+		t.Fatalf("metrics batch err = %v, want ErrChainBreak", err)
+	}
+}
+
+// Link must equal the value the Rust side computes: the continuation in the vector
+// carries the link of the first stdout batch, computed here from its bytes.
+func TestLinkMatchesTheRustContinuation(t *testing.T) {
+	v, _, _, _ := loadVector(t)
+	first := sealedOf(t, v.Batches[0])
+	want := Link(first)
+	got := mustHex(t, v.Batches[2].PreviousDigestHex)
+	if !bytes.Equal(want[:], got) {
+		t.Fatalf("Link = %x, the vector's continuation carries %x", want, got)
+	}
+}
+
+// previous_digest must be exactly 32 bytes on the wire.
+func TestDecodeRefusesAShortPreviousDigest(t *testing.T) {
+	msg := &observationv1.ObservationBatch{
+		Version: 1, LeaseId: 42, Stream: observationv1.Stream_STREAM_STDOUT,
+		FirstSequence: 0, LastSequence: 0, PreviousDigest: make([]byte, 31),
 	}
 	b, err := proto.Marshal(msg)
 	if err != nil {

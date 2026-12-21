@@ -23,6 +23,10 @@ message ObservationBatch {
   uint64 last_sequence = 5;
   repeated Record records = 6;
   repeated Gap gaps = 7;
+  // ADR-053 Amendment 4: digest of the previous batch on this stream, or 32
+  // zero bytes at sequence 1. Inside the encrypted plaintext, so the signature
+  // covers it through the envelope digest.
+  bytes previous_digest = 8;
 }
 
 enum Stream {
