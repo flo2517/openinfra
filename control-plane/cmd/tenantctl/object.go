@@ -12,6 +12,7 @@ package main
 //	tenantctl object audit  --name N
 //	tenantctl object repair --name N --nodes ...
 //	tenantctl object prune                          ask again for unconfirmed deletions
+//	tenantctl object seal                           authenticate an index written by an earlier version
 //
 // All but `key` take --index; all that reach a node take --key and --chain; put
 // and get take --root (`tenantctl secrets init`).
@@ -44,7 +45,8 @@ const objectUsage = `usage: tenantctl object key    --key <file>
    or: tenantctl object rm     --index <file> --key <file> --chain <json-rpc> --name <name>
    or: tenantctl object audit  --index <file> --key <file> --chain <json-rpc> --name <name>
    or: tenantctl object repair --index <file> --key <file> --chain <json-rpc> --nodes ... --name <name>
-   or: tenantctl object prune  --index <file> --key <file> --chain <json-rpc>`
+   or: tenantctl object prune  --index <file> --key <file> --chain <json-rpc>
+   or: tenantctl object seal   --index <file> --root <file>`
 
 type objectFlags struct {
 	index, root, key, chain, nodes, name, file, out string
@@ -59,6 +61,7 @@ var objectRequired = map[string][]string{
 	"ls":     {"index"},
 	"rm":     {"index", "key", "chain", "name"},
 	"prune":  {"index", "key", "chain"},
+	"seal":   {"index", "root"},
 	"audit":  {"index", "key", "chain", "name"},
 	"repair": {"index", "key", "chain", "nodes", "name"},
 }
@@ -116,7 +119,7 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	}
 
 	config := tenantobjects.Config{IndexPath: f.index}
-	if command != "ls" {
+	if command != "ls" && command != "seal" {
 		endpoints, err := tenantclient.ParseEndpoints(f.chain)
 		if err != nil {
 			return fmt.Errorf("--chain: %w", err)
@@ -196,6 +199,12 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		for _, object := range objects {
 			fmt.Fprintf(stdout, "%d\t%d holders\t%q\n", object.Size, len(object.Holders), object.Name)
 		}
+	case "seal":
+		sealed, err := store.Seal()
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "authenticated %d index entries\n", sealed)
 	case "rm":
 		failed, err := store.Remove(ctx, f.name)
 		if err != nil {

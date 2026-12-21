@@ -134,6 +134,9 @@ func (s *Store) List() ([]Object, error) {
 	}
 	objects := make([]Object, 0, len(loaded.Objects))
 	for name, e := range loaded.Objects {
+		if err := checkEntry(s.root, name, e); err != nil {
+			return nil, err
+		}
 		objects = append(objects, describe(name, e))
 	}
 	sort.Slice(objects, func(i, j int) bool { return objects[i].Name < objects[j].Name })
@@ -326,10 +329,15 @@ func (s *Store) Put(ctx context.Context, name string, source io.Reader, nodes []
 		return result, errors.Join(err, saveErr)
 	}
 
-	loaded.Objects[name] = entry{
+	stored := entry{
 		ObjectID: objectID[:], BlobID: id[:], WrappedKey: wrapped, Size: size, Holders: result.Holders,
 		Modified: time.Now().Unix(),
 	}
+	if err := tagEntry(s.root, name, &stored); err != nil {
+		s.deleteBlob(ctx, result.Holders, id)
+		return PutResult{Failures: result.Failures}, err
+	}
+	loaded.Objects[name] = stored
 	loaded.setLeftover(id[:], nil)
 	replaced := exists && len(previous.BlobID) == len(Hash{})
 	if replaced {
@@ -357,6 +365,9 @@ func (s *Store) entry(name string) (entry, Hash, error) {
 	}
 	if len(e.BlobID) != len(Hash{}) || len(e.ObjectID) != tenantsecrets.ObjectIDSize || e.Size > MaxObjectSize {
 		return entry{}, Hash{}, fmt.Errorf("tenantobjects: the index entry of %q is damaged", name)
+	}
+	if err := checkEntry(s.root, name, e); err != nil {
+		return entry{}, Hash{}, err
 	}
 	return e, Hash(e.BlobID), nil
 }
@@ -484,6 +495,45 @@ func nodesOf(failed []NodeFailure) []string {
 func (s *Store) settle(loaded *index, blob []byte, failed []NodeFailure) {
 	loaded.setLeftover(blob, nodesOf(failed))
 	_ = loaded.save(s.indexPath)
+}
+
+// Seal authenticates the entries that carry no tag, written before entries had
+// one. It is the tenant saying that the index is as they left it, so it is
+// never done on its own. It returns how many it sealed.
+func (s *Store) Seal() (int, error) {
+	if s.root == nil {
+		return 0, errors.New("tenantobjects: seal needs the secrets root")
+	}
+	unlock, err := lockIndex(s.indexPath)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+	loaded, err := loadIndex(s.indexPath)
+	if err != nil {
+		return 0, err
+	}
+	sealed := 0
+	for name, e := range loaded.Objects {
+		if len(e.Tag) != 0 {
+			continue
+		}
+		// Only a key that opens under this root is taken as this tenant's.
+		if len(e.ObjectID) != tenantsecrets.ObjectIDSize {
+			return 0, fmt.Errorf("tenantobjects: the index entry of %q is damaged", name)
+		}
+		key, err := s.root.UnwrapObjectKey([tenantsecrets.ObjectIDSize]byte(e.ObjectID), e.WrappedKey)
+		if err != nil {
+			return 0, fmt.Errorf("tenantobjects: the key of %q does not open under this root: %w", name, err)
+		}
+		key.Zero()
+		if err := tagEntry(s.root, name, &e); err != nil {
+			return 0, err
+		}
+		loaded.Objects[name] = e
+		sealed++
+	}
+	return sealed, loaded.save(s.indexPath)
 }
 
 // PruneResult is what a prune left.

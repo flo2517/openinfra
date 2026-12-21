@@ -537,6 +537,57 @@ func TestWhatCouldNotBeDeletedIsKeptAndPruned(t *testing.T) {
 	}
 }
 
+// forge rewrites the index on disk the way someone with access to the file
+// could, without the secrets root.
+func (f *fixture) forge(t *testing.T, change func(*index)) {
+	t.Helper()
+	loaded, err := loadIndex(f.store.indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change(&loaded)
+	if err := loaded.save(f.store.indexPath); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAnEntryTheRootDidNotWriteIsRefused(t *testing.T) {
+	f := newFixture(t, 3)
+	ctx := context.Background()
+	for _, name := range []string{"a", "b"} {
+		if _, err := f.store.Put(ctx, name, strings.NewReader("content of "+name), f.addresses(), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original, err := loadIndex(f.store.indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for what, change := range map[string]func(*index){
+		"another object under the name": func(i *index) { i.Objects["a"] = i.Objects["b"] },
+		"another size":                  func(i *index) { e := i.Objects["a"]; e.Size++; i.Objects["a"] = e },
+		"another blob":                  func(i *index) { e := i.Objects["a"]; e.BlobID = i.Objects["b"].BlobID; i.Objects["a"] = e },
+		"no tag":                        func(i *index) { e := i.Objects["a"]; e.Tag = nil; i.Objects["a"] = e },
+	} {
+		f.forge(t, change)
+		if _, _, err := f.get(t, "a"); !errors.Is(err, ErrIndexEntry) {
+			t.Errorf("%s: get: %v", what, err)
+		}
+		if _, err := f.store.List(); !errors.Is(err, ErrIndexEntry) {
+			t.Errorf("%s: list: %v", what, err)
+		}
+		f.forge(t, func(i *index) { i.Objects["a"] = original.Objects["a"] })
+	}
+	// An index written before tags is taken over once, when the tenant asks.
+	f.forge(t, func(i *index) { e := i.Objects["a"]; e.Tag = nil; i.Objects["a"] = e })
+	if sealed, err := f.store.Seal(); err != nil || sealed != 1 {
+		t.Fatalf("%d, %v", sealed, err)
+	}
+	if back, _, err := f.get(t, "a"); err != nil || string(back) != "content of a" {
+		t.Fatalf("%q, %v", back, err)
+	}
+}
+
 func TestAuditSeesALossAndRepairUndoesIt(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t, 4)

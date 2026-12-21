@@ -33,6 +33,7 @@ An S3 client can use the same storage through a gateway on your machine: see [S3
 - **Back up the index.** It holds the only copy of each object's wrapped key: without it the objects are lost, even with the secrets root.
 - Nodes see ciphertext, its padded size, your storage public key and your address.
 - `audit` asks each holder for one random part of the object. It catches a lost copy, but a partly damaged one only by chance. `repair` reads every copy in full, and replaces those that are missing or wrong.
+- Each entry of the index is authenticated with a key derived from the secrets root, so an entry that was edited, moved to another name or made without the root is refused by every command that takes `--root`. A removed entry, or an older copy of the whole index, is not detected. An index written before entries were authenticated needs `tenantctl object seal --index index.json --root root.seed` once: run it only on an index you trust.
 - `rm` removes the object's key from the index, then asks the holders to delete. **An older copy of the index, such as your backup, still holds the key**: with it, a copy a node kept can still be read. To be sure nothing can be, make a new backup and destroy the old ones.
 - A holder that did not confirm a deletion, or an upload that was interrupted, is remembered in the index. `prune` asks again, so that the bytes stop counting against your quota.
 - A `get` that is killed outright leaves a partial plaintext file `.download-*` beside `--out`.
