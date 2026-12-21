@@ -23,6 +23,8 @@ pub enum LedgerError {
     Corrupt { line: usize },
     #[error("snapshots are refused until block {until_block} after a lost ledger")]
     Quarantined { until_block: u64 },
+    #[error("the finalized block height is unknown; the ledger guard needs it")]
+    HeightUnknown,
     #[error("sequence {got} is not above {last} for lease {lease}")]
     NotIncreasing { lease: u64, got: u64, last: u64 },
 }
@@ -213,8 +215,11 @@ pub const LEDGER_FILE: &str = "snapshot-replay.ledger";
 /// Limit: a copy of the whole state directory taken before a sequence was
 /// recorded still carries its ledger and marker, and this check cannot see it.
 /// Only the order's expiry bounds that case.
-pub fn open_guarded(dir: &Path, now_block: u64) -> Result<FileLedger, LedgerError> {
+pub fn open_guarded(dir: &Path, height: Option<u64>) -> Result<FileLedger, LedgerError> {
     use crate::order::MAX_ORDER_LIFETIME_BLOCKS;
+    // The caller must pass a finalized height it has read. An unknown height is
+    // refused, so a placeholder cannot end a refusal period early.
+    let now_block = height.ok_or(LedgerError::HeightUnknown)?;
     std::fs::create_dir_all(dir)?;
     let ledger_path = dir.join(LEDGER_FILE);
     let marker = dir.join(MARKER_FILE);
@@ -279,7 +284,7 @@ mod guard_tests {
     #[test]
     fn first_start_creates_the_marker_and_the_ledger() {
         let dir = state_dir("first");
-        let mut l = open_guarded(&dir, 10).expect("first start");
+        let mut l = open_guarded(&dir, Some(10)).expect("first start");
         l.record(7, 1).unwrap();
         assert!(dir.join(MARKER_FILE).exists());
         assert!(dir.join(LEDGER_FILE).exists());
@@ -290,36 +295,47 @@ mod guard_tests {
     fn a_lost_ledger_with_a_marker_quarantines_until_the_order_lifetime_passes() {
         let dir = state_dir("lost");
         {
-            let mut l = open_guarded(&dir, 10).unwrap();
+            let mut l = open_guarded(&dir, Some(10)).unwrap();
             l.record(7, 5).unwrap();
         }
         std::fs::remove_file(dir.join(LEDGER_FILE)).unwrap(); // the loss
         let until = 100 + MAX_ORDER_LIFETIME_BLOCKS;
-        match open_guarded(&dir, 100) {
+        match open_guarded(&dir, Some(100)) {
             Err(LedgerError::Quarantined { until_block }) => assert_eq!(until_block, until),
             other => panic!("expected quarantine, got {:?}", other.map(|_| ())),
         }
         // Still refused just before the lifetime has passed, and the record survives restarts.
         assert!(matches!(
-            open_guarded(&dir, until - 1),
+            open_guarded(&dir, Some(until - 1)),
             Err(LedgerError::Quarantined { .. })
         ));
         // After the lifetime: a new, empty ledger.
-        let mut fresh = open_guarded(&dir, until).expect("after the lifetime");
+        let mut fresh = open_guarded(&dir, Some(until)).expect("after the lifetime");
         assert_eq!(fresh.last_sequence(7), None);
         fresh.record(7, 1).unwrap();
         assert!(!dir.join(LOSS_FILE).exists());
     }
 
     #[test]
+    fn an_unknown_height_is_refused_before_anything_is_written() {
+        let dir = state_dir("noheight");
+        assert!(matches!(
+            open_guarded(&dir, None),
+            Err(LedgerError::HeightUnknown)
+        ));
+        assert!(!dir.join(MARKER_FILE).exists());
+        assert!(!dir.join(LEDGER_FILE).exists());
+    }
+
+    #[test]
     fn a_missing_marker_is_a_first_start_not_a_loss() {
         let dir = state_dir("nomarker");
         {
-            let mut l = open_guarded(&dir, 10).unwrap();
+            let mut l = open_guarded(&dir, Some(10)).unwrap();
             l.record(7, 2).unwrap();
         }
         std::fs::remove_file(dir.join(MARKER_FILE)).unwrap();
-        let l = open_guarded(&dir, 20).expect("an existing ledger opens");
+        let l = open_guarded(&dir, Some(20)).expect("an existing ledger opens");
         assert_eq!(l.last_sequence(7), Some(2));
         assert!(dir.join(MARKER_FILE).exists());
     }
