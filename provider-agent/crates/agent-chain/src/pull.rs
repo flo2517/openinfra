@@ -897,7 +897,7 @@ mod tests {
                 &agent_core::local_state::WorkloadRecord {
                     workload_id: workload_id.to_string(),
                     lease_id: lease_id.to_string(),
-                    image: "busybox:1.36".to_string(),
+                    image: "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
                     spec_hash: [0x42; 32],
                     container_id: Some(format!("container-{workload_id}")),
                     vm_handle: None,
