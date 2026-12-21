@@ -26,7 +26,7 @@ pub trait ChainFacts: Send + Sync {
     fn genesis(&self) -> Option<[u8; 32]>;
 }
 
-impl<T: ChainVerifier> ChainFacts for T {
+impl<T: ChainVerifier + ?Sized> ChainFacts for T {
     async fn finalized_head_number(&self) -> Result<u64, String> {
         ChainVerifier::finalized_head(self)
             .await
@@ -194,8 +194,10 @@ pub enum LeasePass {
 }
 
 /// Mailbox sources for each lease, built by [`mailbox_sources`].
-pub type LeaseSources =
-    std::collections::HashMap<u64, Vec<Box<dyn agent_core::secret_rotation::UpdateSource>>>;
+pub type LeaseSources = std::collections::HashMap<
+    u64,
+    Vec<Box<dyn agent_core::secret_rotation::UpdateSource + Send + Sync>>,
+>;
 
 /// Build the mailbox sources for one lease from its on-chain locators followed
 /// by the operator's configured mailboxes. Each locator goes through the same
@@ -208,8 +210,9 @@ pub async fn mailbox_sources(
     configured: &[String],
     timeout: std::time::Duration,
     max_body: usize,
-) -> Vec<Box<dyn agent_core::secret_rotation::UpdateSource>> {
-    let mut sources: Vec<Box<dyn agent_core::secret_rotation::UpdateSource>> = Vec::new();
+) -> Vec<Box<dyn agent_core::secret_rotation::UpdateSource + Send + Sync>> {
+    let mut sources: Vec<Box<dyn agent_core::secret_rotation::UpdateSource + Send + Sync>> =
+        Vec::new();
     for base in onchain.iter().chain(configured.iter()) {
         let target = match crate::delivery::resolve_locator_target(
             resolver,
@@ -291,9 +294,9 @@ pub async fn sync_pass<C: ChainFacts + ?Sized>(
     configured_genesis: [u8; 32],
     bindings: &[(u64, agent_core::local_state::RotationBinding)],
     mut sources: LeaseSources,
-    versions: &dyn agent_core::secret_rotation::VersionStore,
-    opener: &dyn agent_core::secret_rotation::EnvelopeOpener,
-    mount_for: &dyn Fn(u64) -> Box<dyn agent_core::secret_rotation::SecretMount>,
+    versions: &(dyn agent_core::secret_rotation::VersionStore + Sync),
+    opener: &(dyn agent_core::secret_rotation::EnvelopeOpener + Sync),
+    mount_for: &(dyn Fn(u64) -> Box<dyn agent_core::secret_rotation::SecretMount> + Sync),
 ) -> Vec<(u64, LeasePass)> {
     let mut results = Vec::with_capacity(bindings.len());
     for (lease_id, binding) in bindings {
@@ -493,7 +496,7 @@ mod tests {
             .map(|lease| {
                 (
                     *lease,
-                    vec![Box::new(EmptyMailbox) as Box<dyn UpdateSource>],
+                    vec![Box::new(EmptyMailbox) as Box<dyn UpdateSource + Send + Sync>],
                 )
             })
             .collect()
