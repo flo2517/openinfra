@@ -17,13 +17,21 @@
 package main
 
 import (
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
+	"strings"
+	"time"
 
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -38,21 +46,38 @@ func run() error {
 	file := flag.String("file", "", "JSON array of EventEnvelope messages exported for one provider")
 	providerID := flag.String("provider-id", "", "the provider id the chains must belong to")
 	keyHex := flag.String("provider-key", "", "the provider's 32-byte Ed25519 public key, hex, pinned from the registry")
+	agentAddr := flag.String("agent", "", "host:port of the provider's Agent; reads the chain from it instead of -file")
+	agentCA := flag.String("agent-ca", "", "PEM CA to pin for the Agent's TLS; empty uses the system roots")
+	tenantKeyFile := flag.String("tenant-key", "", "file holding the tenant's 32-byte Ed25519 seed, hex (agent mode)")
+	genesisHex := flag.String("genesis-hash", "", "the chain's 32-byte genesis hash, hex (agent mode)")
+	workloadID := flag.String("workload", "", "the workload whose chain to read (agent mode)")
+	leaseID := flag.Uint64("lease", 0, "the lease the workload runs under; the tenant must be its consumer (agent mode)")
 	flag.Parse()
-	if *file == "" || *providerID == "" || *keyHex == "" {
-		return fmt.Errorf("-file, -provider-id and -provider-key are required")
+	if *providerID == "" || *keyHex == "" {
+		return fmt.Errorf("-provider-id and -provider-key are required")
 	}
 	pinned, err := parsePinnedKey(*keyHex)
 	if err != nil {
 		return err
 	}
-	raw, err := os.ReadFile(*file)
-	if err != nil {
-		return err
-	}
-	envelopes, err := parseExport(raw)
-	if err != nil {
-		return err
+	var envelopes []*sharedv1.EventEnvelope
+	switch {
+	case *agentAddr != "":
+		envelopes, err = readFromAgent(*agentAddr, *agentCA, *tenantKeyFile, *genesisHex, *workloadID, *leaseID, pinned)
+		if err != nil {
+			return err
+		}
+	case *file != "":
+		raw, err := os.ReadFile(*file)
+		if err != nil {
+			return err
+		}
+		envelopes, err = parseExport(raw)
+		if err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("give -file, or -agent with its tenant flags")
 	}
 	report, err := verifyExport(envelopes, *providerID, pinned)
 	if err != nil {
@@ -60,6 +85,62 @@ func run() error {
 	}
 	printReport(report, len(envelopes))
 	return nil
+}
+
+// readFromAgent reads one workload's chain from the provider's Agent, signing
+// each request with the tenant's key. The provider's pinned key is the audience,
+// so a request cannot be replayed to another provider.
+func readFromAgent(addr, caFile, tenantKeyFile, genesisHex, workloadID string, leaseID uint64, provider [32]byte) ([]*sharedv1.EventEnvelope, error) {
+	if tenantKeyFile == "" || genesisHex == "" || workloadID == "" || leaseID == 0 {
+		return nil, fmt.Errorf("agent mode needs -tenant-key, -genesis-hash, -workload and -lease")
+	}
+	seedHex, err := os.ReadFile(tenantKeyFile)
+	if err != nil {
+		return nil, err
+	}
+	seed, err := hex.DecodeString(strings.TrimSpace(string(seedHex)))
+	if err != nil || len(seed) != ed25519.SeedSize {
+		return nil, fmt.Errorf("tenant key file must hold a 32-byte seed, hex")
+	}
+	genesis, err := parsePinnedKey(genesisHex)
+	if err != nil {
+		return nil, fmt.Errorf("genesis hash: %w", err)
+	}
+	creds, err := agentCredentials(caFile)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	return fetchChain(ctx, conn, agentQuery{
+		Key:        ed25519.NewKeyFromSeed(seed),
+		Genesis:    genesis,
+		Provider:   provider,
+		WorkloadID: workloadID,
+		LeaseID:    leaseID,
+		TTL:        5 * time.Minute,
+	}, time.Now)
+}
+
+// agentCredentials pins the given CA, or uses the system roots when none is given.
+func agentCredentials(caFile string) (credentials.TransportCredentials, error) {
+	if caFile == "" {
+		return credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS13}), nil
+	}
+	pem, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("agent CA file holds no certificate")
+	}
+	return credentials.NewTLS(&tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13}), nil
 }
 
 func parsePinnedKey(keyHex string) ([32]byte, error) {
