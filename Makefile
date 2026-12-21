@@ -1,5 +1,8 @@
-GO ?= /usr/local/go/bin/go
-GOFMT ?= /usr/local/go/bin/gofmt
+# Resolve the Go toolchain from PATH first: hosted runners (and some dev
+# machines) do not install Go under /usr/local/go, which made dev-up's
+# bootstrap fail with "go: No such file" (nightly kill test, #338).
+GO ?= $(shell command -v go 2>/dev/null || echo /usr/local/go/bin/go)
+GOFMT ?= $(shell command -v gofmt 2>/dev/null || echo /usr/local/go/bin/gofmt)
 BUF_VERSION ?= v1.72.0
 PROTO_TOOL_BIN := $(CURDIR)/protocol/.tools/bin
 
