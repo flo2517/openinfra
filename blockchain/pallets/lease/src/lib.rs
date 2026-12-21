@@ -20,7 +20,7 @@ pub trait ProviderLookup<AccountId> {
 /// on no other pallet at all -- the direction that keeps the dependency
 /// graph acyclic, since pallet-scheduling already depends on this
 /// crate's LeaseState), and the hook is an effect of a validated
-/// transition, not a change to `update_lease_state`'s signature or its
+/// transition, not a change to any call's signature or its
 /// transition table (ADR-038 §4's constraint).
 pub trait OnLeaseTerminal<AccountId, BlockNumber> {
     /// The on-chain scheduling record's reservation for `lease_id`: the
@@ -81,7 +81,13 @@ pub trait OnLeaseTerminal<AccountId, BlockNumber> {
 
 pub trait WeightInfo {
     fn create_lease() -> Weight;
-    fn update_lease_state() -> Weight;
+    /// ADR-045 Amendment 2's signed lifecycle: each transition that used to
+    /// ride the root-gated `update_lease_state` is its own call with its
+    /// own weight method (the #253/ADR-038 §3 discipline).
+    fn activate_lease() -> Weight;
+    fn expire_lease() -> Weight;
+    fn dispute_lease() -> Weight;
+    fn resolve_lease_dispute() -> Weight;
     /// ADR-045 §5's consumer-signed stop (issue #229 slice 1): a new
     /// permissionless extrinsic, so per the #253/ADR-038 §3 discipline
     /// it carries its own weight method. The `()` default below keeps
@@ -96,7 +102,16 @@ impl WeightInfo for () {
     fn create_lease() -> Weight {
         Weight::zero()
     }
-    fn update_lease_state() -> Weight {
+    fn activate_lease() -> Weight {
+        Weight::zero()
+    }
+    fn expire_lease() -> Weight {
+        Weight::zero()
+    }
+    fn dispute_lease() -> Weight {
+        Weight::zero()
+    }
+    fn resolve_lease_dispute() -> Weight {
         Weight::zero()
     }
     fn request_completion() -> Weight {
@@ -153,7 +168,13 @@ pub mod pallet {
 
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
-        type LeaseOrigin: EnsureOrigin<Self::RuntimeOrigin>;
+        /// ADR-045 Amendment 2: the only origin that can leave `Disputed`
+        /// (`resolve_lease_dispute`). The runtime wires the governance
+        /// origin (ADR-049 §2, the same one escrow's `DisputeOrigin` uses).
+        /// Every other transition is authorized by a signature (the
+        /// provider, the consumer, or anyone after the deadline); there is
+        /// no root arm for a lease any more.
+        type DisputeResolutionOrigin: EnsureOrigin<Self::RuntimeOrigin>;
         type ProviderLookup: ProviderLookup<Self::AccountId>;
         /// ADR-038 §4's terminal-transition hook (issue #252): called on
         /// every transition into a terminal state (Completed or Expired)
@@ -188,6 +209,13 @@ pub mod pallet {
             old_state: LeaseState,
             new_state: LeaseState,
         },
+        /// ADR-045 Amendment 2: the tenant opened a dispute; `reason_hash`
+        /// is a commitment (never the reason itself, ADR-012 §3). Emitted
+        /// next to the `LeaseStateChanged` of the same transition.
+        LeaseDisputed {
+            lease_id: LeaseId,
+            reason_hash: [u8; 32],
+        },
     }
 
     #[pallet::error]
@@ -202,9 +230,15 @@ pub mod pallet {
         LeaseNotYetExpired,
         /// ADR-045 §5 (issue #229 slice 1): `request_completion` was
         /// signed by an account that is not the lease's `consumer`. The
-        /// tenant stops ITS OWN workload; the root-gated
-        /// `update_lease_state` remains the custodial path's lever.
+        /// tenant stops ITS OWN workload (and, for a custodial lease, the
+        /// bridge account IS the consumer, so it signs the same call).
         NotTheConsumer,
+        /// ADR-045 Amendment 2: `activate_lease` was signed by an account
+        /// that is not the lease's `provider`.
+        NotTheProvider,
+        /// ADR-045 Amendment 2: `activate_lease` at or after the lease's
+        /// `end` -- a lease whose term is over can no longer start.
+        LeaseEnded,
     }
 
     impl<T: Config> Pallet<T> {
@@ -261,6 +295,33 @@ pub mod pallet {
             Ok(())
         }
 
+        /// The one place a lease changes state: runs `check` (the per-call
+        /// authorization and precondition, returning the new state), writes
+        /// the state, fires `apply_terminal_effects` exactly once when the
+        /// new state is terminal (Completed or Expired), and emits
+        /// `LeaseStateChanged`. ADR-045 Amendment 2's table is the union of
+        /// the `check`s of the calls that use it.
+        fn transition(
+            lease_id: LeaseId,
+            check: impl FnOnce(&Lease<T>) -> Result<LeaseState, DispatchError>,
+        ) -> DispatchResult {
+            Leases::<T>::try_mutate(lease_id, |maybe_lease| -> DispatchResult {
+                let lease = maybe_lease.as_mut().ok_or(Error::<T>::LeaseNotFound)?;
+                let old_state = lease.state;
+                let new_state = check(lease)?;
+                lease.state = new_state;
+                if matches!(new_state, LeaseState::Completed | LeaseState::Expired) {
+                    Self::apply_terminal_effects(lease_id);
+                }
+                Self::deposit_event(Event::LeaseStateChanged {
+                    lease_id,
+                    old_state,
+                    new_state,
+                });
+                Ok(())
+            })
+        }
+
         /// ADR-038 §4's release hook + ADR-047 §4's terminal-block
         /// registration + ADR-045 §4's delivery-locator removal (issue
         /// #229 slice 2) + ADR-046 §3/§4's scheduling-deposit and
@@ -274,7 +335,7 @@ pub mod pallet {
         /// to the table that lands in a terminal state fires it too --
         /// and no exit from a terminal state exists, so a lease becomes
         /// terminal exactly once. Internal-only entry point, mirroring
-        /// create_lease_internal's shape: `update_lease_state`'s terminal
+        /// create_lease_internal's shape: `transition`'s terminal
         /// arms call it; no public surface and no other pallet reaches it
         /// directly, and it changes no signature, no call encoding, and
         /// no transition table (ADR-038 §4's constraint: the hook is an
@@ -344,6 +405,20 @@ pub mod pallet {
             // no result to ignore.
             T::OnLeaseTerminal::release_scheduling(lease_id);
         }
+
+        /// Ends the term of a lease that never started, so that
+        /// `activate_lease` refuses it (`LeaseEnded`). Called when its
+        /// scheduling record is abandoned (ADR-045 Amendment 2: after that
+        /// there is no lease left to activate). A no-op unless `Created`;
+        /// the record itself is kept, as every lease record is.
+        pub fn close_unstarted(lease_id: LeaseId) {
+            let now = frame_system::Pallet::<T>::block_number();
+            Leases::<T>::mutate_extant(lease_id, |lease| {
+                if lease.state == LeaseState::Created && lease.end > now {
+                    lease.end = now;
+                }
+            });
+        }
     }
 
     #[pallet::call]
@@ -361,54 +436,98 @@ pub mod pallet {
             Self::create_lease_internal(consumer, lease_id, provider, resource_hash, duration)
         }
 
-        #[pallet::call_index(1)]
-        #[pallet::weight(T::WeightInfo::update_lease_state())]
-        pub fn update_lease_state(
-            origin: OriginFor<T>,
-            lease_id: LeaseId,
-            new_state: LeaseState,
-        ) -> DispatchResult {
-            T::LeaseOrigin::ensure_origin(origin)?;
-            Leases::<T>::try_mutate(lease_id, |maybe_lease| -> DispatchResult {
-                let lease = maybe_lease.as_mut().ok_or(Error::<T>::LeaseNotFound)?;
-                let old_state = lease.state;
+        // call_index 1 is RETIRED (ADR-045 Amendment 2): it was the root-gated
+        // `update_lease_state`, removed together with `Config::LeaseOrigin`.
+        // The index is never reused, so a stale encoded call can never be
+        // read as one of the signed calls below.
+
+        /// ADR-045 Amendment 2: the lease's PROVIDER starts it
+        /// (`Created -> Active`), by its own signature. The provider is the
+        /// only party that knows whether the workload runs; it carries the
+        /// same trust as `confirm_deployed_by_provider` (ADR-044). Refused
+        /// for any other signer (the consumer and root included), for a
+        /// lease that is not `Created`, and at or after `end`.
+        #[pallet::call_index(3)]
+        #[pallet::weight(T::WeightInfo::activate_lease())]
+        pub fn activate_lease(origin: OriginFor<T>, lease_id: LeaseId) -> DispatchResult {
+            let caller = ensure_signed(origin)?;
+            Self::transition(lease_id, |lease| {
+                ensure!(lease.provider == caller, Error::<T>::NotTheProvider);
                 ensure!(
-                    matches!(
-                        (old_state, new_state),
-                        (LeaseState::Created, LeaseState::Active)
-                            | (LeaseState::Active, LeaseState::Completed)
-                            | (LeaseState::Active, LeaseState::Expired)
-                            | (LeaseState::Active, LeaseState::Disputed)
-                            | (LeaseState::Disputed, LeaseState::Completed)
-                    ),
+                    lease.state == LeaseState::Created,
                     Error::<T>::InvalidStateTransition
                 );
-                if new_state == LeaseState::Expired {
-                    ensure!(
-                        frame_system::Pallet::<T>::block_number() >= lease.end,
-                        Error::<T>::LeaseNotYetExpired
-                    );
-                }
-                lease.state = new_state;
-                // ADR-038 §4's hook (issue #252): every transition into
-                // a terminal state releases the lease's committed
-                // capacity, records its terminal block (ADR-047 §4), and
-                // removes its ADR-045 §4 delivery locators (issue #229
-                // slice 2). Keyed on the new state being terminal --
-                // within this table exactly the Active -> Completed,
-                // Active -> Expired, and Disputed -> Completed arms;
-                // Created -> Active and Active -> Disputed are not
-                // terminal and fire nothing. The table itself above is
-                // unchanged.
-                if matches!(new_state, LeaseState::Completed | LeaseState::Expired) {
-                    Self::apply_terminal_effects(lease_id);
-                }
-                Self::deposit_event(Event::LeaseStateChanged {
-                    lease_id,
-                    old_state,
-                    new_state,
-                });
-                Ok(())
+                ensure!(
+                    frame_system::Pallet::<T>::block_number() < lease.end,
+                    Error::<T>::LeaseEnded
+                );
+                Ok(LeaseState::Active)
+            })
+        }
+
+        /// ADR-045 Amendment 2: anyone records that an `Active` lease's term
+        /// is over (`Active -> Expired`). Permissionless because it decides
+        /// nothing: the deadline is fixed at creation and the pallet refuses
+        /// the move before `end`. It stays a signed call, so the caller pays
+        /// the fee and there is no unsigned surface.
+        #[pallet::call_index(4)]
+        #[pallet::weight(T::WeightInfo::expire_lease())]
+        pub fn expire_lease(origin: OriginFor<T>, lease_id: LeaseId) -> DispatchResult {
+            let _ = ensure_signed(origin)?;
+            Self::transition(lease_id, |lease| {
+                ensure!(
+                    lease.state == LeaseState::Active,
+                    Error::<T>::InvalidStateTransition
+                );
+                ensure!(
+                    frame_system::Pallet::<T>::block_number() >= lease.end,
+                    Error::<T>::LeaseNotYetExpired
+                );
+                Ok(LeaseState::Expired)
+            })
+        }
+
+        /// ADR-045 Amendment 2: the lease's CONSUMER opens a dispute
+        /// (`Active -> Disputed`). `reason_hash` is a commitment, emitted in
+        /// `LeaseDisputed`. `Disputed` is a hold flag, not the money
+        /// decision: the tenant's recourse over funds stays the escrow's
+        /// `dispute_escrow`.
+        #[pallet::call_index(5)]
+        #[pallet::weight(T::WeightInfo::dispute_lease())]
+        pub fn dispute_lease(
+            origin: OriginFor<T>,
+            lease_id: LeaseId,
+            reason_hash: [u8; 32],
+        ) -> DispatchResult {
+            let caller = ensure_signed(origin)?;
+            Self::transition(lease_id, |lease| {
+                ensure!(lease.consumer == caller, Error::<T>::NotTheConsumer);
+                ensure!(
+                    lease.state == LeaseState::Active,
+                    Error::<T>::InvalidStateTransition
+                );
+                Ok(LeaseState::Disputed)
+            })?;
+            Self::deposit_event(Event::LeaseDisputed {
+                lease_id,
+                reason_hash,
+            });
+            Ok(())
+        }
+
+        /// ADR-045 Amendment 2: the only exit from `Disputed`
+        /// (`Disputed -> Completed`) is an adjudication, so it goes to
+        /// governance (ADR-049 §2), never to a party that is in the dispute.
+        #[pallet::call_index(6)]
+        #[pallet::weight(T::WeightInfo::resolve_lease_dispute())]
+        pub fn resolve_lease_dispute(origin: OriginFor<T>, lease_id: LeaseId) -> DispatchResult {
+            T::DisputeResolutionOrigin::ensure_origin(origin)?;
+            Self::transition(lease_id, |lease| {
+                ensure!(
+                    lease.state == LeaseState::Disputed,
+                    Error::<T>::InvalidStateTransition
+                );
+                Ok(LeaseState::Completed)
             })
         }
 
@@ -418,11 +537,11 @@ pub mod pallet {
         /// schedule_workload that is the tenant's own account (ADR-045
         /// §1: the signer IS the identity), and nobody else -- not the
         /// provider, not a Portal, not the bridge -- may complete it.
-        /// The root-gated `update_lease_state` remains for the custodial
-        /// path (ADR-045 §5's last sentence).
+        /// A custodial lease's consumer is the bridge account, which signs
+        /// the same call (ADR-045 Amendment 2: no root path remains).
         ///
         /// Effects: an `Active` lease moves to `Completed` through the
-        /// SAME terminal arm as `update_lease_state`'s (ADR-045 §5: "it
+        /// SAME terminal arm as every other transition into `Completed` (ADR-045 §5: "it
         /// moves an `Active` lease to `Completed`"), firing issue #252's
         /// `apply_terminal_effects` -- the lease's committed capacity is
         /// released, its terminal block recorded (ADR-047 §4), and its
@@ -453,27 +572,13 @@ pub mod pallet {
         #[pallet::weight(T::WeightInfo::request_completion())]
         pub fn request_completion(origin: OriginFor<T>, lease_id: LeaseId) -> DispatchResult {
             let caller = ensure_signed(origin)?;
-            Leases::<T>::try_mutate(lease_id, |maybe_lease| -> DispatchResult {
-                let lease = maybe_lease.as_mut().ok_or(Error::<T>::LeaseNotFound)?;
+            Self::transition(lease_id, |lease| {
                 ensure!(lease.consumer == caller, Error::<T>::NotTheConsumer);
                 ensure!(
                     lease.state == LeaseState::Active,
                     Error::<T>::InvalidStateTransition
                 );
-                let old_state = lease.state;
-                lease.state = LeaseState::Completed;
-                // The same terminal arm update_lease_state runs: release
-                // the committed capacity + record the terminal block
-                // (issue #252's hook, ADR-047 §4's duration input) +
-                // remove the ADR-045 §4 delivery locators (issue #229
-                // slice 2).
-                Self::apply_terminal_effects(lease_id);
-                Self::deposit_event(Event::LeaseStateChanged {
-                    lease_id,
-                    old_state,
-                    new_state: LeaseState::Completed,
-                });
-                Ok(())
+                Ok(LeaseState::Completed)
             })
         }
     }
