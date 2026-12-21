@@ -464,7 +464,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // provider-registry. No call, event or storage changes.
     // 35 -> 36, transaction_version 22 -> 23: schedule_replica_group added
     // (ADR-038 Amendments 1 and 2). No storage migration.
-    spec_version: 36,
+    // 36 -> 37, transaction_version 23 -> 24: pallet-mesh at index 22 (ADR-065),
+    // three new calls. A lease leaves its network when it ends, is cancelled
+    // or is abandoned. No storage migration.
+    spec_version: 37,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -627,7 +630,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // re-encoded. The agent-chain build constants are synced to 20/12 in
     // this same PR.
     // 22 -> 23: schedule_replica_group joins the call space.
-    transaction_version: 23,
+    // 23 -> 24: pallet-mesh's three calls (index 22).
+    transaction_version: 24,
     system_version: 1,
 };
 
@@ -961,6 +965,9 @@ mod runtime {
     // runtime accepts its `Governance` origin yet (stage B wires it).
     #[runtime::pallet_index(21)]
     pub type Governance = pallet_governance::Pallet<Runtime>;
+    // ADR-065: membership of the tenant's WireGuard mesh.
+    #[runtime::pallet_index(22)]
+    pub type Mesh = pallet_mesh::Pallet<Runtime>;
 
     #[runtime::pallet_index(27)]
     pub type Keys = pallet_keys::Pallet<Runtime>;
@@ -1130,6 +1137,12 @@ parameter_types! {
     /// (fee, burned) or storage (deposit, held). The maximum delivery
     /// (two 128-byte locators + prefix = 257 bytes) adds 3.
     pub const SchedulingDepositPerHundredBytes: u64 = 1;
+    /// ADR-065 §1: held from the tenant per lease in a mesh network, the
+    /// same per-state floor as the other ADR-046 §3 deposits.
+    pub const MeshMembershipDeposit: u64 = 10;
+    /// ADR-065 §1. Slot `n` gets `10.254.0.(n + 1)/27` (ADR-065 §5), so this
+    /// must not pass the /27's 30 host addresses.
+    pub const MaxNetworkMembers: u32 = 16;
     /// ADR-046 §3: `set_encryption_key`'s deposit -- "a small deposit",
     /// 10 = 1% of MinProviderStake, the same per-state floor as the
     /// scheduling fixed part. The key's size is fixed by type (1216
@@ -1714,6 +1727,9 @@ impl pallet_scheduling::LeaseCreator<interface::AccountId, BlockNumberFor<Runtim
     }
     fn close_unstarted_lease(lease_id: u64) {
         pallet_openinfra_lease::Pallet::<Runtime>::close_unstarted(lease_id);
+        // ADR-065 §1: the terminal hook never fires for a lease that did not
+        // start, so it leaves its mesh network here.
+        pallet_mesh::Pallet::<Runtime>::remove_lease(lease_id);
     }
     fn lease_cancelled(lease_id: u64) {
         // Closing fails only if the payer's reservation is already short.
@@ -1721,6 +1737,51 @@ impl pallet_scheduling::LeaseCreator<interface::AccountId, BlockNumberFor<Runtim
         let _ = frame_support::storage::with_storage_layer(|| {
             pallet_escrow::Pallet::<Runtime>::close_for_cancelled_lease(lease_id)
         });
+    }
+}
+
+/// ADR-065 §1: the lease facts pallet-mesh gates on.
+pub struct MeshLeaseBridge;
+impl pallet_mesh::LeaseSource<interface::AccountId> for MeshLeaseBridge {
+    fn mesh_lease(lease_id: u64) -> Option<pallet_mesh::MeshLease<interface::AccountId>> {
+        let lease = pallet_openinfra_lease::Leases::<Runtime>::get(lease_id)?;
+        let open = matches!(
+            lease.state,
+            pallet_openinfra_lease::LeaseState::Created
+                | pallet_openinfra_lease::LeaseState::Active
+        );
+        Some(pallet_mesh::MeshLease {
+            consumer: lease.consumer,
+            provider: lease.provider,
+            live: open && frame_system::Pallet::<Runtime>::block_number() < lease.end,
+            has_delivery_locator: pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_id)
+                .is_some_and(|locators| !locators.is_empty()),
+        })
+    }
+}
+
+impl pallet_mesh::Config for Runtime {
+    type LeaseSource = MeshLeaseBridge;
+    type Currency = Balances;
+    type RuntimeHoldReason = RuntimeHoldReason;
+    type MembershipDeposit = MeshMembershipDeposit;
+    type MaxNetworkMembers = MaxNetworkMembers;
+    type WeightInfo = MeshWeightInfo;
+}
+
+/// Measured (`MeshBench`): a full network and max-shape delivery locators.
+pub struct MeshWeightInfo;
+impl pallet_mesh::WeightInfo for MeshWeightInfo {
+    fn join_network() -> Weight {
+        measured(97_340_000, 4_673, 10, 6)
+    }
+
+    fn publish_mesh_key() -> Weight {
+        measured(28_060_000, 4_340, 7, 3)
+    }
+
+    fn leave_network() -> Weight {
+        measured(62_190_000, 4_129, 8, 6)
     }
 }
 
@@ -1765,6 +1826,8 @@ impl pallet_openinfra_lease::OnLeaseTerminal<interface::AccountId, BlockNumberFo
         // with the lease. Idempotent unconditional removal; leases
         // without locators (the custodial v1 shape) are no-ops.
         pallet_scheduling::Pallet::<Runtime>::clear_delivery_locators(lease_id);
+        // ADR-065 §1: a terminal lease also leaves its mesh network.
+        pallet_mesh::Pallet::<Runtime>::remove_lease(lease_id);
     }
     fn release_scheduling(lease_id: u64) {
         // ADR-046 §3/§4 (issue #230): the fourth effect at the ONE
@@ -1897,40 +1960,9 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
     }
 
     fn abandon_unstarted_lease() -> Weight {
-        // Measured (same run; median of samples -- no components):
-        // ref_time 29_195_000 ps, reads 7, writes 4, proof_size 457.
-        //
-        // Issue #229 slice 2 (ADR-045 §4): the writes term is raised
-        // 4 -> 5 -- DERIVED: the DeliveryLocators removal rides the
-        // abandonment (the locators die with the scheduling record; an
-        // abandoned lease never reaches a terminal arm, so this is the
-        // only end that removes them for an un-started workload). The
-        // removal is an unconditional storage kill -- +1 write, +0 reads
-        // (FRAME's map removal does not check existence first), so the
-        // read term is unchanged. ref_time/proof re-fit from the first
-        // Benchmarks CI run including this change (named in the PR).
-        //
-        // Issue #230 (ADR-046 §3/§4): reads 7 -> 16, writes 5 -> 10 --
-        // DERIVED, counted from the storage items the call now touches:
-        //   - the consumer lookup (ScheduledLeases already read; the
-        //     permanent forward index ScheduledWorkloads: 1R);
-        //   - the deposit release (SchedulingDeposits get 1R; pallet-
-        //     balances' MutateHold::release path -- can_deposit's
-        //     Account read, decrease_balance_on_hold's Holds read +
-        //     set_balance_on_hold's Account R+W + Holds R+W,
-        //     increase_balance's Account R+W -- 5R + 3W; the
-        //     SchedulingDeposits removal 1W; the Released event ~1W);
-        //   - the pending-slot removal (PendingLeases mutate_exists
-        //     1R + 1W, or the removal when the set empties).
-        // RE-FIT from the first Benchmarks CI run including this change
-        // (named in the PR; #291/#296's same-PR derived-bump precedent).
-        //
-        // +1R +1W DERIVED: abandonment closes the never-started lease
-        // (Leases read and write). Same re-fit note as above.
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(29_195_000, 457)
-            .saturating_add(db.reads(17))
-            .saturating_add(db.writes(11))
+        // Measured: a lease with max-shape delivery locators that is also a
+        // member of a full mesh network, so every removal has a key to remove.
+        measured(143_400_000, 4_930, 14, 11)
     }
 
     /// Measured (`SchedulingBench`): a funded escrow, cancelled inside the
@@ -2006,29 +2038,25 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
     }
 
     fn expire_lease() -> Weight {
-        measured(135_015_000, 4_485, 12, 9)
+        // Measured with the terminal hook, on a member of a full mesh network.
+        measured(199_300_000, 4_930, 14, 11)
     }
 
     fn dispute_lease() -> Weight {
-        // DERIVED: one Leases read and write plus two events
-        // (LeaseStateChanged, LeaseDisputed); Active -> Disputed fires no
-        // hook.
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(35_087_000, 618)
-            .saturating_add(db.reads(1))
-            .saturating_add(db.writes(3))
+        // Measured: Active -> Disputed fires no hook.
+        measured(27_860_000, 3_689, 5, 3)
     }
 
     fn resolve_lease_dispute() -> Weight {
-        // DERIVED: Disputed -> Completed runs the terminal arm, same
-        // figures as request_completion.
-        Self::request_completion()
+        // Measured: Disputed -> Completed runs the terminal hook. Governance
+        // adds its own weight on top.
+        measured(209_300_000, 5_007, 15, 12)
     }
 
     fn request_completion() -> Weight {
-        // Measured with the terminal hook. A Disputed lease takes the same
-        // arm.
-        measured(114_798_000, 4_485, 12, 9)
+        // Measured with the terminal hook, on a member of a full mesh network.
+        // A Disputed lease takes the same arm.
+        measured(266_700_000, 4_930, 14, 11)
     }
 }
 
@@ -3076,6 +3104,7 @@ mod benches {
         [pallet_availability, AvailabilityBench::<Runtime>]
         [pallet_provider_slashing, SlashingBench::<Runtime>]
         [pallet_network_validator, RatingsBench::<Runtime>]
+        [pallet_mesh, MeshBench::<Runtime>]
     );
 }
 
@@ -3170,6 +3199,7 @@ impl_runtime_apis! {
                 availability::AvailabilityBench,
                 escrow::EscrowBench,
                 keys::KeysBench,
+                mesh::MeshBench,
                 market::MarketBench,
                 ratings::RatingsBench,
                 rewards::RewardsBench,
@@ -3195,6 +3225,7 @@ impl_runtime_apis! {
                 availability::AvailabilityBench,
                 escrow::EscrowBench,
                 keys::KeysBench,
+                mesh::MeshBench,
                 market::MarketBench,
                 ratings::RatingsBench,
                 rewards::RewardsBench,
@@ -4909,6 +4940,21 @@ mod tests {
                 spec_version: pallet_scheduling::SPEC_VERSION_V2,
             }
             .into(),
+            pallet_scheduling::Call::abandon_unstarted_lease { lease_id: 1 }.into(),
+            pallet_scheduling::Call::cancel_unstarted_lease { lease_id: 1 }.into(),
+            pallet_openinfra_lease::Call::expire_lease { lease_id: 1 }.into(),
+            pallet_openinfra_lease::Call::request_completion { lease_id: 1 }.into(),
+            pallet_mesh::Call::join_network {
+                lease_id: 1,
+                network_tag: hash,
+            }
+            .into(),
+            pallet_mesh::Call::publish_mesh_key {
+                lease_id: 1,
+                wg_public_key: hash,
+            }
+            .into(),
+            pallet_mesh::Call::leave_network { lease_id: 1 }.into(),
             pallet_escrow::Call::release_payout { lease_id: 1 }.into(),
             pallet_escrow::Call::fund_escrow {
                 lease_id: 1,
@@ -5460,6 +5506,151 @@ mod tests {
                 )
             );
             frame_support::assert_noop!(fund(unfunded), pallet_escrow::Error::<Runtime>::LeaseOver);
+        });
+    }
+
+    /// ADR-065 §1 on the real runtime: pallet-mesh reads the lease and its
+    /// locators through the bridge, and both ends of a lease -- a terminal
+    /// state and `abandon_unstarted_lease` -- take it out of its network and
+    /// give the deposit back.
+    #[test]
+    fn mesh_membership_follows_the_lease() {
+        use frame_support::{assert_noop, assert_ok, traits::fungible::InspectHold, BoundedVec};
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let provider = interface::AccountId::from([3_u8; 32]);
+        let tenant = interface::AccountId::from([1_u8; 32]);
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![(provider.clone(), 1_000_000), (tenant.clone(), 1_000_000)],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            assert_ok!(
+                pallet_provider_registry::Pallet::<Runtime>::register_provider(
+                    RuntimeOrigin::signed(provider.clone()),
+                    [3_u8; 32]
+                )
+            );
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::bond_stake(
+                RuntimeOrigin::signed(provider.clone()),
+                1_000
+            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
+                governance_origin(),
+                provider.clone(),
+                pallet_provider_registry::ProviderStatus::Verified
+            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::activate(
+                RuntimeOrigin::signed(provider.clone())
+            ));
+            assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
+                RuntimeOrigin::signed(provider.clone()),
+                4_000,
+                4_096,
+                512,
+                BoundedVec::try_from(vec![1_u8]).unwrap()
+            ));
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
+                    governance_origin(),
+                    true
+                )
+            );
+            let sched = |seed: u8| {
+                assert_ok!(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                    RuntimeOrigin::signed(tenant.clone()),
+                    [seed; 32],
+                    pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                    pallet_scheduling::BoundedRequirements {
+                        cpu_millicores: 1_000,
+                        ram_mb: 100,
+                        storage_gb: 10,
+                    },
+                    pallet_scheduling::BoundedConstraints {
+                        required_zone: BoundedVec::default(),
+                        min_reputation_bps: 0,
+                        requires_vm: false,
+                    },
+                    100,
+                    pallet_scheduling::SPEC_VERSION_V1,
+                    delivery_two_locators(),
+                ));
+                pallet_scheduling::ScheduledWorkloads::<Runtime>::get([seed; 32])
+                    .expect("the decision is recorded")
+                    .lease_id
+            };
+            let (completed, abandoned, cancelled) = (sched(0xF1), sched(0xF2), sched(0xF3));
+            let tag = [7_u8; 32];
+            let held = || {
+                Balances::balance_on_hold(
+                    &RuntimeHoldReason::Mesh(pallet_mesh::HoldReason::MeshMembership),
+                    &tenant,
+                )
+            };
+            for lease_id in [completed, abandoned, cancelled] {
+                assert_ok!(Mesh::join_network(
+                    RuntimeOrigin::signed(tenant.clone()),
+                    lease_id,
+                    tag
+                ));
+                assert_ok!(Mesh::publish_mesh_key(
+                    RuntimeOrigin::signed(provider.clone()),
+                    lease_id,
+                    [9_u8; 32]
+                ));
+            }
+            assert_eq!(held(), 3 * MeshMembershipDeposit::get());
+
+            // Terminal state.
+            assert_ok!(Lease::activate_lease(
+                RuntimeOrigin::signed(provider.clone()),
+                completed
+            ));
+            assert_ok!(Lease::request_completion(
+                RuntimeOrigin::signed(tenant.clone()),
+                completed
+            ));
+            assert!(pallet_mesh::Memberships::<Runtime>::get(completed).is_none());
+            assert_eq!(held(), 2 * MeshMembershipDeposit::get());
+            assert_noop!(
+                Mesh::join_network(RuntimeOrigin::signed(tenant.clone()), completed, tag),
+                pallet_mesh::Error::<Runtime>::LeaseNotLive
+            );
+
+            // A cancelled lease leaves too.
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::cancel_unstarted_lease(
+                    RuntimeOrigin::signed(tenant.clone()),
+                    cancelled
+                )
+            );
+            assert!(pallet_mesh::Memberships::<Runtime>::get(cancelled).is_none());
+            assert_eq!(held(), MeshMembershipDeposit::get());
+
+            // Abandonment: the lease stays `Created`, but its term ended.
+            let now = System::block_number();
+            System::set_block_number(now.saturating_add(DeploymentTimeout::get()));
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::abandon_unstarted_lease(
+                    RuntimeOrigin::signed(tenant.clone()),
+                    abandoned
+                )
+            );
+            assert!(pallet_mesh::Memberships::<Runtime>::get(abandoned).is_none());
+            assert_noop!(
+                Mesh::join_network(RuntimeOrigin::signed(tenant.clone()), abandoned, tag),
+                pallet_mesh::Error::<Runtime>::LeaseNotLive
+            );
+            assert!(!pallet_mesh::Networks::<Runtime>::contains_key(
+                &tenant, tag
+            ));
+            assert_eq!(held(), 0);
         });
     }
 
@@ -8641,6 +8832,7 @@ mod tests {
                 "Scheduling",
                 "TransactionPayment",
                 "Governance",
+                "Mesh",
                 "Keys",
             ]
         );
@@ -8656,6 +8848,7 @@ mod tests {
             ),
             ("keys", include_str!("../../pallets/keys/src/lib.rs")),
             ("lease", include_str!("../../pallets/lease/src/lib.rs")),
+            ("mesh", include_str!("../../pallets/mesh/src/lib.rs")),
             (
                 "network-validator",
                 include_str!("../../pallets/network-validator/src/lib.rs"),

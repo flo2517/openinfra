@@ -71,6 +71,7 @@ pub trait Config:
     + pallet_escrow::Config
     + pallet_governance::Config
     + pallet_keys::Config
+    + pallet_mesh::Config
     + pallet_network_validator::Config
     + pallet_openinfra_lease::Config
     + pallet_openinfra_rewards::Config
@@ -195,6 +196,34 @@ pub fn fund_scheduled_escrow<T: Config>(consumer: &T::AccountId, lease_id: u64) 
             storage_gb: record.storage,
             network_mb_per_second: 1,
         },
+    ));
+}
+
+/// The mesh network every suite joins.
+pub const MESH_TAG: [u8; 32] = [7; 32];
+
+/// Fills `consumer`'s network with other leases to one short of
+/// `MaxNetworkMembers`, so the free-slot scan and the slot vector are at
+/// their largest.
+pub fn fill_network<T: Config>(consumer: &T::AccountId) {
+    let others = <T as pallet_mesh::Config>::MaxNetworkMembers::get() - 1;
+    let slots: Vec<Option<u64>> = (0..others).map(|i| Some(u64::MAX - u64::from(i))).collect();
+    let slots: frame_support::BoundedVec<
+        Option<u64>,
+        <T as pallet_mesh::Config>::MaxNetworkMembers,
+    > = slots.try_into().expect("within the network bound");
+    pallet_mesh::Networks::<T>::insert(consumer, MESH_TAG, slots);
+}
+
+/// Makes the lease the last member of a full network, so that ending it also
+/// takes it out of the mesh.
+pub fn join_full_network<T: Config>(consumer: &T::AccountId, lease_id: u64) {
+    T::endow_account(consumer, BENCH_ENDOWMENT);
+    fill_network::<T>(consumer);
+    frame_support::assert_ok!(pallet_mesh::Pallet::<T>::join_network(
+        frame_system::RawOrigin::Signed(consumer.clone()).into(),
+        lease_id,
+        MESH_TAG,
     ));
 }
 
@@ -347,6 +376,7 @@ pub mod benchmarks;
 pub mod escrow;
 pub mod keys;
 pub mod market;
+pub mod mesh;
 pub mod ratings;
 pub mod rewards;
 pub mod slashing;
