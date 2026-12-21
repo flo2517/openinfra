@@ -390,3 +390,26 @@ because no code changed (`make fmt`, `make lint` and `make test` are not affecte
 file references were checked against the worktree at `645b49f` as listed in Context. ADR-055 was not found:
 `origin/claude/adr-055-object-and-block-storage` does not exist on the remote (`git ls-remote` returned no
 refs), and ADR-055 is not on `main`. This ADR does not depend on its content.
+
+## Amendment 1 (Proposed, 2026-12-21): dead-letter representation
+
+Proposed by the implementer of Stage Q1 (PR #472). It needs the owner's decision before it applies. Refs #351.
+
+§7 says a message that reaches `max_receives` "moves to a dead-letter queue (a normal queue with its own id and
+retention)". Implementing that needs a queue with its own id, and creating a queue is what the queue registry does.
+§9 Out of scope says a queue registry on chain needs its own gate. So a separate dead-letter queue cannot exist
+before that gate, while the store can.
+
+Stage Q1 therefore implements the move as a **dead-letter marker**: a signed lease-log record, per consumer, for one
+`(queue_id, producer, sequence)`. The record stays in the store until retention, is never redelivered, and cannot be
+acked. The consumer lists its dead letters. This keeps §7's properties that matter (no deletion, no loss, a signed
+move, bounded retries) and needs no new queue id.
+
+Options, with the recommendation first:
+
+1. **Keep the marker in Stage Q1 and Q2. Revisit a separate dead-letter queue with the queue registry gate (Stage Q3).**
+   Recommended. No re-signing and no new queue id are needed, and the properties above hold.
+2. **Separate dead-letter queue, owned by the consumer, now.** The payload would be the original signed entry, carried
+   as opaque bytes, so the original producer signature is not re-made. Needs the queue registry gate first.
+3. **Drop dead-lettering; leave a skipped message in the store with no marker.** Simplest, but loses the signed record of
+   the move, and a consumer cannot tell a skipped message from one that was never delivered.
