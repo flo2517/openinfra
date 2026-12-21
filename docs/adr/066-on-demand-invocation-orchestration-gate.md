@@ -2,12 +2,11 @@
 
 ## Status
 
-Proposed. Not accepted. Refs #352 (serverless functions), #255 (section P4).
+Accepted by the repository owner, 2026-12-21, via the project's decision card. Refs #352 (serverless functions), #255 (section P4).
 
 This ADR is the gate that ADR-061 §1 requires before any serverless runtime code lands. It is a
 design document only. It authorizes no code, no runtime behaviour and no feature flag change.
-Acceptance by the repository owner is required before it takes effect, and acceptance of this ADR
-still leaves ADR-061 Stage 2 blocked by the prerequisites in §4.
+Acceptance does not authorize invocation code by itself: ADR-061 Stage 2 still needs the prerequisites in §4.
 
 **Numbering note.** `065` is claimed by the open pull request for the P2P mesh (ADR-065, PR #447).
 This file takes `066` because no open pull request or `main` file claims it. If ADR-065 is renumbered
