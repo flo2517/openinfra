@@ -18,6 +18,8 @@ pub mod server;
 pub mod service;
 pub mod store;
 
+// The generated server trait returns `tonic::Status`, an external type.
+#[allow(clippy::result_large_err)]
 pub mod storagev1 {
     tonic::include_proto!("openinfra.storage.v1");
 }

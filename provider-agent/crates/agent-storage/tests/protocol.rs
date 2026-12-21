@@ -1,5 +1,8 @@
 //! The storage protocol over real TLS connections: what a tenant's client sees.
 
+// `tonic::Status` is an external type; boxing it here would buy nothing.
+#![allow(clippy::result_large_err)]
+
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;

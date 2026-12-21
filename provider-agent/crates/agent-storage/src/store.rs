@@ -289,10 +289,7 @@ impl Store {
     ) -> Result<Vec<Hash>, StoreError> {
         if let Ok(cached) = tokio::fs::read(self.leaves_path(tenant, id)).await {
             if cached.len() as u64 == merkle::leaf_count(size) * 32 {
-                let leaves: Vec<Hash> = cached
-                    .chunks_exact(32)
-                    .map(|chunk| chunk.try_into().expect("32-byte chunk"))
-                    .collect();
+                let leaves: Vec<Hash> = cached.as_chunks::<32>().0.to_vec();
                 if merkle::root(&leaves).as_ref() == Some(id) {
                     return Ok(leaves);
                 }
