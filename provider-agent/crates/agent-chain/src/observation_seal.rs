@@ -23,6 +23,7 @@
 
 use agent_core::composite::{self, CompositeError, CompositeKeyPair};
 use agent_core::observation::{GapRecord, Record, Stream};
+use prost::Message;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -35,7 +36,17 @@ pub const SIGNED_DOMAIN: &[u8] = b"openinfra-observation-batch-v1\0";
 /// Composite signature context for observation batches.
 pub const SIGNATURE_CONTEXT: &str = "openinfra-observation-v1";
 
-const FORMAT_VERSION: u8 = 1;
+/// The plaintext contract, generated from protocol/proto/openinfra/observation/v1.
+pub mod proto {
+    include!(concat!(env!("OUT_DIR"), "/openinfra.observation.v1.rs"));
+}
+
+/// Version carried in the plaintext. A reader refuses any other value.
+pub const PROTO_VERSION: u32 = 1;
+/// Limits from the contract: checked before decoding and again after.
+pub const MAX_PLAINTEXT_BYTES: usize = 1024 * 1024;
+pub const MAX_RECORDS: usize = 4096;
+pub const MAX_GAPS: usize = 4096;
 const HEADER_TAIL_LEN: usize = 8 + 1 + 8 + 8;
 const GENESIS_HASH_LEN: usize = 32;
 
@@ -234,12 +245,22 @@ fn stream_byte(stream: Stream) -> u8 {
     }
 }
 
-fn stream_from_byte(byte: u8) -> Result<Stream, SealError> {
-    match byte {
-        0 => Ok(Stream::Stdout),
-        1 => Ok(Stream::Stderr),
-        2 => Ok(Stream::Metrics),
-        _ => Err(SealError::Malformed("unknown stream byte")),
+fn stream_to_proto(stream: Stream) -> proto::Stream {
+    match stream {
+        Stream::Stdout => proto::Stream::Stdout,
+        Stream::Stderr => proto::Stream::Stderr,
+        Stream::Metrics => proto::Stream::Metrics,
+    }
+}
+
+fn stream_from_proto(value: i32) -> Result<Stream, SealError> {
+    match proto::Stream::try_from(value) {
+        Ok(proto::Stream::Stdout) => Ok(Stream::Stdout),
+        Ok(proto::Stream::Stderr) => Ok(Stream::Stderr),
+        Ok(proto::Stream::Metrics) => Ok(Stream::Metrics),
+        Ok(proto::Stream::Unspecified) | Err(_) => {
+            Err(SealError::Malformed("stream is unspecified or unknown"))
+        }
     }
 }
 
@@ -248,124 +269,91 @@ fn encode(
     records: &[Record],
     gaps: &[GapRecord],
 ) -> Result<Vec<u8>, SealError> {
-    let too_big = || SealError::InvalidBatch("batch field exceeds the 32-bit length limit");
-    let mut out = Vec::new();
-    out.push(FORMAT_VERSION);
-    out.extend_from_slice(&header_tail(header));
-    out.extend_from_slice(
-        &u32::try_from(records.len())
-            .map_err(|_| too_big())?
-            .to_le_bytes(),
-    );
-    for record in records {
-        out.extend_from_slice(&record.sequence.to_le_bytes());
-        out.extend_from_slice(&record.received_at_ms.to_le_bytes());
-        out.extend_from_slice(
-            &u32::try_from(record.payload.len())
-                .map_err(|_| too_big())?
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(&record.payload);
+    if records.len() > MAX_RECORDS || gaps.len() > MAX_GAPS {
+        return Err(SealError::InvalidBatch(
+            "batch exceeds the record or gap limit",
+        ));
     }
-    out.extend_from_slice(
-        &u32::try_from(gaps.len())
-            .map_err(|_| too_big())?
-            .to_le_bytes(),
-    );
-    for gap in gaps {
-        out.push(stream_byte(gap.stream));
-        out.extend_from_slice(&gap.first_sequence.to_le_bytes());
-        out.extend_from_slice(&gap.last_sequence.to_le_bytes());
-        out.extend_from_slice(&gap.dropped_records.to_le_bytes());
-        out.extend_from_slice(&gap.dropped_bytes.to_le_bytes());
-    }
-    Ok(out)
-}
-
-struct Reader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], SealError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .filter(|end| *end <= self.bytes.len())
-            .ok_or(SealError::Malformed("truncated batch"))?;
-        let slice = &self.bytes[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn u8(&mut self) -> Result<u8, SealError> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u32(&mut self) -> Result<u32, SealError> {
-        let bytes: [u8; 4] = self
-            .take(4)?
-            .try_into()
-            .map_err(|_| SealError::Malformed("truncated batch"))?;
-        Ok(u32::from_le_bytes(bytes))
-    }
-
-    fn u64(&mut self) -> Result<u64, SealError> {
-        let bytes: [u8; 8] = self
-            .take(8)?
-            .try_into()
-            .map_err(|_| SealError::Malformed("truncated batch"))?;
-        Ok(u64::from_le_bytes(bytes))
-    }
-}
-
-fn decode(bytes: &[u8]) -> Result<(BatchHeader, Vec<Record>, Vec<GapRecord>), SealError> {
-    let mut reader = Reader { bytes, pos: 0 };
-    if reader.u8()? != FORMAT_VERSION {
-        return Err(SealError::Malformed("unsupported batch format version"));
-    }
-    let lease_id = reader.u64()?;
-    let stream = stream_from_byte(reader.u8()?)?;
-    let first_sequence = reader.u64()?;
-    let last_sequence = reader.u64()?;
-    let header = BatchHeader {
-        lease_id,
-        stream,
-        first_sequence,
-        last_sequence,
+    let message = proto::ObservationBatch {
+        version: PROTO_VERSION,
+        lease_id: header.lease_id,
+        stream: stream_to_proto(header.stream) as i32,
+        first_sequence: header.first_sequence,
+        last_sequence: header.last_sequence,
+        records: records
+            .iter()
+            .map(|r| proto::Record {
+                sequence: r.sequence,
+                received_at_ms: r.received_at_ms,
+                payload: r.payload.clone(),
+            })
+            .collect(),
+        gaps: gaps
+            .iter()
+            .map(|g| proto::Gap {
+                stream: stream_to_proto(g.stream) as i32,
+                first_sequence: g.first_sequence,
+                last_sequence: g.last_sequence,
+                dropped_records: g.dropped_records,
+                dropped_bytes: g.dropped_bytes,
+            })
+            .collect(),
     };
-
-    let record_count = reader.u32()?;
-    let mut records = Vec::new();
-    for _ in 0..record_count {
-        let sequence = reader.u64()?;
-        let received_at_ms = reader.u64()?;
-        let len = reader.u32()? as usize;
-        let payload = reader.take(len)?.to_vec();
-        records.push(Record {
-            stream,
-            sequence,
-            received_at_ms,
-            payload,
-        });
+    let bytes = message.encode_to_vec();
+    if bytes.len() > MAX_PLAINTEXT_BYTES {
+        return Err(SealError::InvalidBatch("plaintext exceeds the 1 MiB limit"));
     }
+    Ok(bytes)
+}
 
-    let gap_count = reader.u32()?;
-    let mut gaps = Vec::new();
-    for _ in 0..gap_count {
-        let gap_stream = stream_from_byte(reader.u8()?)?;
+/// Checks the size limits before decoding, then decodes and checks the contract
+/// rules: the version, the stream values, and that every gap is on the batch's stream.
+fn decode(bytes: &[u8]) -> Result<(BatchHeader, Vec<Record>, Vec<GapRecord>), SealError> {
+    if bytes.len() > MAX_PLAINTEXT_BYTES {
+        return Err(SealError::Malformed("plaintext exceeds the 1 MiB limit"));
+    }
+    let message = proto::ObservationBatch::decode(bytes)
+        .map_err(|_| SealError::Malformed("not a valid ObservationBatch"))?;
+    if message.version != PROTO_VERSION {
+        return Err(SealError::Malformed("unsupported batch version"));
+    }
+    if message.records.len() > MAX_RECORDS || message.gaps.len() > MAX_GAPS {
+        return Err(SealError::Malformed(
+            "batch exceeds the record or gap limit",
+        ));
+    }
+    let stream = stream_from_proto(message.stream)?;
+    let header = BatchHeader {
+        lease_id: message.lease_id,
+        stream,
+        first_sequence: message.first_sequence,
+        last_sequence: message.last_sequence,
+    };
+    let records = message
+        .records
+        .into_iter()
+        .map(|r| Record {
+            stream,
+            sequence: r.sequence,
+            received_at_ms: r.received_at_ms,
+            payload: r.payload,
+        })
+        .collect();
+    let mut gaps = Vec::with_capacity(message.gaps.len());
+    for g in message.gaps {
+        let gap_stream = stream_from_proto(g.stream)?;
+        if gap_stream != stream {
+            return Err(SealError::Malformed(
+                "gap is on another stream than the batch",
+            ));
+        }
         gaps.push(GapRecord {
             stream: gap_stream,
-            first_sequence: reader.u64()?,
-            last_sequence: reader.u64()?,
-            dropped_records: reader.u64()?,
-            dropped_bytes: reader.u64()?,
+            first_sequence: g.first_sequence,
+            last_sequence: g.last_sequence,
+            dropped_records: g.dropped_records,
+            dropped_bytes: g.dropped_bytes,
         });
-    }
-
-    if reader.pos != bytes.len() {
-        return Err(SealError::Malformed("trailing bytes after the batch"));
     }
     Ok((header, records, gaps))
 }
@@ -564,20 +552,88 @@ mod tests {
         assert!(matches!(err, SealError::InvalidBatch(_)));
     }
 
-    #[test]
-    fn truncated_plaintext_is_malformed_not_a_panic() {
-        let plaintext = encode(&header(42), &[record(0, b"hello")], &[gap()]).unwrap();
-        for cut in 0..plaintext.len() {
-            assert!(decode(&plaintext[..cut]).is_err(), "cut at {cut} decoded");
+    fn message_with(version: u32, stream: i32, gap_stream: i32) -> Vec<u8> {
+        proto::ObservationBatch {
+            version,
+            lease_id: 42,
+            stream,
+            first_sequence: 0,
+            last_sequence: 2,
+            records: vec![proto::Record {
+                sequence: 0,
+                received_at_ms: 1,
+                payload: b"hello".to_vec(),
+            }],
+            gaps: vec![proto::Gap {
+                stream: gap_stream,
+                first_sequence: 1,
+                last_sequence: 1,
+                dropped_records: 1,
+                dropped_bytes: 4,
+            }],
         }
-        assert!(decode(&plaintext).is_ok());
+        .encode_to_vec()
     }
 
     #[test]
-    fn trailing_bytes_are_refused() {
-        let mut plaintext = encode(&header(42), &[record(0, b"hello")], &[]).unwrap();
-        plaintext.push(0);
-        assert!(matches!(decode(&plaintext), Err(SealError::Malformed(_))));
+    fn a_well_formed_message_decodes() {
+        let bytes = message_with(
+            PROTO_VERSION,
+            proto::Stream::Stdout as i32,
+            proto::Stream::Stdout as i32,
+        );
+        let (header, records, gaps) = decode(&bytes).unwrap();
+        assert_eq!(header.stream, Stream::Stdout);
+        assert_eq!(records.len(), 1);
+        assert_eq!(gaps.len(), 1);
+    }
+
+    #[test]
+    fn garbage_plaintext_is_malformed_not_a_panic() {
+        assert!(matches!(decode(&[0xff; 9]), Err(SealError::Malformed(_))));
+    }
+
+    #[test]
+    fn a_trailing_zero_byte_is_refused() {
+        let mut bytes = message_with(
+            PROTO_VERSION,
+            proto::Stream::Stdout as i32,
+            proto::Stream::Stdout as i32,
+        );
+        bytes.push(0);
+        assert!(matches!(decode(&bytes), Err(SealError::Malformed(_))));
+    }
+
+    #[test]
+    fn oversize_plaintext_is_refused_before_decoding() {
+        let bytes = vec![0u8; MAX_PLAINTEXT_BYTES + 1];
+        assert!(matches!(decode(&bytes), Err(SealError::Malformed(_))));
+    }
+
+    #[test]
+    fn unsupported_version_is_refused() {
+        let bytes = message_with(
+            2,
+            proto::Stream::Stdout as i32,
+            proto::Stream::Stdout as i32,
+        );
+        assert!(matches!(decode(&bytes), Err(SealError::Malformed(_))));
+    }
+
+    #[test]
+    fn unspecified_stream_is_refused() {
+        let bytes = message_with(PROTO_VERSION, 0, proto::Stream::Stdout as i32);
+        assert!(matches!(decode(&bytes), Err(SealError::Malformed(_))));
+    }
+
+    #[test]
+    fn gap_on_another_stream_is_refused() {
+        let bytes = message_with(
+            PROTO_VERSION,
+            proto::Stream::Stdout as i32,
+            proto::Stream::Stderr as i32,
+        );
+        assert!(matches!(decode(&bytes), Err(SealError::Malformed(_))));
     }
 
     #[test]
@@ -631,7 +687,7 @@ mod tests {
     /// keys in it are test keys, not real identities.
     const GO_VECTOR_PATH: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../control-plane/internal/observationbatch/testdata/observation_batch_v1.json"
+        "/../../../control-plane/internal/observationbatch/testdata/observation_batch_proto_v1.json"
     );
 
     fn stream_from_name(name: &str) -> Stream {

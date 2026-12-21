@@ -8,10 +8,13 @@ import (
 	"os"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/openinfra/network/internal/hybridkem"
+	observationv1 "github.com/openinfra/network/protocol/generated/go/observation/v1"
 )
 
-// vector mirrors testdata/observation_batch_v1.json, written by the Rust test
+// vector mirrors testdata/observation_batch_proto_v1.json, written by the Rust test
 // write_go_vector in provider-agent/crates/agent-chain/src/observation_seal.rs.
 type vector struct {
 	Format             string        `json:"format"`
@@ -42,7 +45,7 @@ type vectorBatch struct {
 	} `json:"gaps"`
 }
 
-const vectorPath = "testdata/observation_batch_v1.json"
+const vectorPath = "testdata/observation_batch_proto_v1.json"
 
 func loadVector(t *testing.T) (vector, *hybridkem.PrivateKey, [32]byte, []byte) {
 	t.Helper()
@@ -213,33 +216,98 @@ func TestWrongSignerIsRefused(t *testing.T) {
 	}
 }
 
-// Truncated and trailing-byte plaintext is refused as malformed, never panics.
-func TestDecodeRefusesTruncatedAndTrailingInput(t *testing.T) {
-	valid := minimalPlaintext()
-	if _, err := decode(valid); err != nil {
-		t.Fatalf("valid plaintext refused: %v", err)
+// buildPlaintext encodes a message with the given fields and returns its bytes.
+func buildPlaintext(t *testing.T, version uint32, stream, gapStream observationv1.Stream) []byte {
+	t.Helper()
+	msg := &observationv1.ObservationBatch{
+		Version:       version,
+		LeaseId:       42,
+		Stream:        stream,
+		FirstSequence: 0,
+		LastSequence:  2,
+		Records:       []*observationv1.Record{{Sequence: 0, ReceivedAtMs: 1, Payload: []byte("hello")}},
+		Gaps: []*observationv1.Gap{{
+			Stream: gapStream, FirstSequence: 1, LastSequence: 1, DroppedRecords: 1, DroppedBytes: 4,
+		}},
 	}
-	for cut := 0; cut < len(valid); cut++ {
-		if _, err := decode(valid[:cut]); err == nil {
-			t.Fatalf("cut at %d decoded", cut)
-		}
+	b, err := proto.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
 	}
-	trailing := append(append([]byte(nil), valid...), 0)
-	if _, err := decode(trailing); !errors.Is(err, ErrMalformed) {
-		t.Fatalf("trailing: err = %v, want ErrMalformed", err)
+	return b
+}
+
+// A well-formed plaintext decodes to the header, records and gaps it carries.
+func TestDecodeAcceptsAWellFormedMessage(t *testing.T) {
+	b := buildPlaintext(t, ProtoVersion, observationv1.Stream_STREAM_STDOUT, observationv1.Stream_STREAM_STDOUT)
+	opened, err := decode(b)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if opened.Header.Stream != StreamStdout || len(opened.Records) != 1 || len(opened.Gaps) != 1 {
+		t.Fatalf("unexpected decode result: %+v", opened)
 	}
 }
 
-// minimalPlaintext encodes one stdout record with no gaps, in the v1 layout.
-func minimalPlaintext() []byte {
-	h := Header{LeaseID: 7, Stream: StreamStdout, FirstSequence: 0, LastSequence: 0}
-	out := []byte{formatVersion}
-	out = append(out, headerTail(h)...)
-	out = append(out, 1, 0, 0, 0) // one record
-	out = append(out, 0, 0, 0, 0, 0, 0, 0, 0)
-	out = append(out, 5, 0, 0, 0, 0, 0, 0, 0)
-	out = append(out, 2, 0, 0, 0)
-	out = append(out, 'h', 'i')
-	out = append(out, 0, 0, 0, 0) // no gaps
-	return out
+// Garbage is refused as malformed, never a panic.
+func TestDecodeRefusesGarbage(t *testing.T) {
+	if _, err := decode([]byte{0xff, 0xff, 0xff}); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("err = %v, want ErrMalformed", err)
+	}
+}
+
+// A trailing zero byte is an invalid protobuf tag and is refused.
+func TestDecodeRefusesTrailingZeroByte(t *testing.T) {
+	b := append(buildPlaintext(t, ProtoVersion, observationv1.Stream_STREAM_STDOUT, observationv1.Stream_STREAM_STDOUT), 0)
+	if _, err := decode(b); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("err = %v, want ErrMalformed", err)
+	}
+}
+
+// Plaintext over the 1 MiB limit is refused before decoding.
+func TestDecodeRefusesOversizePlaintext(t *testing.T) {
+	if _, err := decode(make([]byte, MaxPlaintextBytes+1)); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("err = %v, want ErrMalformed", err)
+	}
+}
+
+// Only version 1 is accepted.
+func TestDecodeRefusesUnsupportedVersion(t *testing.T) {
+	b := buildPlaintext(t, 2, observationv1.Stream_STREAM_STDOUT, observationv1.Stream_STREAM_STDOUT)
+	if _, err := decode(b); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("err = %v, want ErrMalformed", err)
+	}
+}
+
+// The unspecified stream is refused on the batch and on a gap.
+func TestDecodeRefusesUnspecifiedStream(t *testing.T) {
+	if _, err := decode(buildPlaintext(t, ProtoVersion, observationv1.Stream_STREAM_UNSPECIFIED, observationv1.Stream_STREAM_STDOUT)); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("batch stream: err = %v, want ErrMalformed", err)
+	}
+	if _, err := decode(buildPlaintext(t, ProtoVersion, observationv1.Stream_STREAM_STDOUT, observationv1.Stream_STREAM_UNSPECIFIED)); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("gap stream: err = %v, want ErrMalformed", err)
+	}
+}
+
+// A gap on another stream than the batch is refused.
+func TestDecodeRefusesGapOnAnotherStream(t *testing.T) {
+	b := buildPlaintext(t, ProtoVersion, observationv1.Stream_STREAM_STDOUT, observationv1.Stream_STREAM_STDERR)
+	if _, err := decode(b); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("err = %v, want ErrMalformed", err)
+	}
+}
+
+// Too many records are refused after decoding.
+func TestDecodeRefusesTooManyRecords(t *testing.T) {
+	msg := &observationv1.ObservationBatch{Version: ProtoVersion, Stream: observationv1.Stream_STREAM_STDOUT}
+	for i := 0; i <= MaxRecords; i++ {
+		msg.Records = append(msg.Records, &observationv1.Record{Sequence: uint64(i)})
+	}
+	b, err := proto.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if _, err := decode(b); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("err = %v, want ErrMalformed", err)
+	}
 }
