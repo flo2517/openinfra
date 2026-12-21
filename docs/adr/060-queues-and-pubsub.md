@@ -459,3 +459,15 @@ holds only ciphertext (§10).
 - E4: a Receive from a caller who is not the lease consumer is refused by the node, even when the gate passed.
 - E5: a request signed for one method cannot be replayed as another (C7).
 - E6: the node refuses to start with its loopback listener disabled by configuration (default off).
+
+## Known gaps (recorded 2026-12-21)
+
+- **Power-loss durability is untested.** The store's fsync-before-ack is tested only against a SIGKILL of a process
+  (ADR-071 S1). A power loss or kernel crash needs a VM with a device-mapper fault target (dm-flakey) or a crash
+  harness. Neither ran in the build environment, so no test claims power-loss safety.
+- **Separate dead-letter queue** waits for the queue registry gate (ADR-073). Until it is accepted, dead letters are
+  the per-consumer marker of amendment 1.
+- **Endpoint** placement is decided in Amendment 2 (the Agent gate, then the loopback queue node). Nothing is exposed
+  to tenants until #476 conditions C5 to C7 are wired in the Agent. No Control Plane queue handler exists.
+- **Replication** of the Q1 store across real nodes is wired (ADR-070 quorum over StoreNode) but off by default, and
+  no endpoint carries it yet.
