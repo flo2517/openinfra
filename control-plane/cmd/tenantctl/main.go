@@ -114,6 +114,7 @@ func run(args []string) error {
 	egressMbps := flags.Int("egress-mbps", 0, "the egress limit the Agent enforces (Mbps)")
 	saltHex := flags.String("salt-hex", "", "the spec's 32-byte salt in hex (default: generated; PASS THE ORIGINAL ON RETRY -- the same bytes are the same request)")
 	waitSeconds := flags.Int("wait-secs", 120, "how long to wait for the finalized scheduling decision")
+	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers (ADR-062 §4 Stage A; prints a warning on every run)")
 	noDeliver := flags.Bool("no-deliver", false, "schedule + wait + seal, but skip the mailbox PUTs (test/tooling mode: the envelope is printed; result.Locators stays empty)")
 	var secretFlags repeatedFlag
 	flags.Var(&secretFlags, "secret", "a deploy-time secret NAME=FILE (repeatable, ADR-051): the file's bytes are written to the workload's read-only secret mount; at most 16, 64 KiB each, and the sealed spec must fit one 256 KiB envelope")
@@ -210,6 +211,9 @@ func run(args []string) error {
 	chainEndpoints, err := tenantclient.ParseEndpoints(*chainRPC)
 	if err != nil {
 		return fmt.Errorf("--chain: %w", err)
+	}
+	if err := checkChainTrust(chainEndpoints, *trustRPC, os.Stderr); err != nil {
+		return err
 	}
 	client, err := tenantclient.NewFailoverClient(chainEndpoints, seed, &http.Client{Timeout: 15 * time.Second})
 	if err != nil {
@@ -379,6 +383,7 @@ func runPutEnvelope(args []string) error {
 	mailboxURL := flags.String("mailbox", "", "the mailbox locator to PUT to (the base URL; the path is the mailbox's fixed surface)")
 	leaseID := flags.Uint64("lease-id", 0, "the lease id the envelope binds to (the signature binds it)")
 	envelopePath := flags.String("envelope", "", "the sealed envelope file (raw bytes -- exactly what gets signed and PUT)")
+	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers (ADR-062 §4 Stage A; prints a warning on every run)")
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: tenantctl put-envelope --wallet <seed-file> --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file>")
 		flags.PrintDefaults()
@@ -421,6 +426,9 @@ func runPutEnvelope(args []string) error {
 	chainEndpoints, err := tenantclient.ParseEndpoints(*chainRPC)
 	if err != nil {
 		return fmt.Errorf("--chain: %w", err)
+	}
+	if err := checkChainTrust(chainEndpoints, *trustRPC, os.Stderr); err != nil {
+		return err
 	}
 	client, err := tenantclient.NewFailoverClient(chainEndpoints, seed, &http.Client{Timeout: 15 * time.Second})
 	if err != nil {
