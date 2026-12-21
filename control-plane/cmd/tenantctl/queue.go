@@ -3,9 +3,7 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"strconv"
 	"time"
 
 	"google.golang.org/grpc"
@@ -72,7 +69,7 @@ func (f *queueFlags) check() error {
 	return nil
 }
 
-func hex32(name, s string) ([32]byte, error) {
+func queueHex32(name, s string) ([32]byte, error) {
 	var out [32]byte
 	b, err := hex.DecodeString(s)
 	if err != nil || len(b) != 32 {
@@ -153,7 +150,7 @@ func runQueueAck(args []string, out io.Writer) error {
 }
 
 func hexBytes32(s, name string) ([]byte, error) {
-	v, err := hex32(name, s)
+	v, err := queueHex32(name, s)
 	if err != nil {
 		return nil, err
 	}
@@ -171,11 +168,11 @@ func callQueue(f *queueFlags, method string, msg proto.Message, resp proto.Messa
 	var account [32]byte
 	copy(account[:], key.Public().(ed25519.PublicKey))
 
-	genesis, err := hex32("--genesis-hex", f.genesisHex)
+	genesis, err := queueHex32("--genesis-hex", f.genesisHex)
 	if err != nil {
 		return err
 	}
-	provider, err := hex32("--provider-hex", f.providerHex)
+	provider, err := queueHex32("--provider-hex", f.providerHex)
 	if err != nil {
 		return err
 	}
@@ -183,29 +180,16 @@ func callQueue(f *queueFlags, method string, msg proto.Message, resp proto.Messa
 	if err != nil {
 		return err
 	}
-	// The signed payload is the exact gRPC frame: flag, length, message.
-	frame := make([]byte, 5+len(body))
-	binary.BigEndian.PutUint32(frame[1:5], uint32(len(body)))
-	copy(frame[5:], body)
-
-	var nonce [callerauth.NonceLen]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return err
-	}
 	path := queueFullMethodPrefix + method
-	expires := uint64(time.Now().Add(f.ttl).Unix())
-	req, err := callerauth.Sign(key, genesis, provider, path, f.leaseID, nonce, expires, frame)
+	headers, err := callerauth.SignedHeaders(key, genesis, provider, path, f.leaseID, f.ttl, time.Now(), callerauth.GRPCFrame(body))
 	if err != nil {
 		return err
 	}
-	md := metadata.Pairs(
-		"x-openinfra-caller-account", hex.EncodeToString(account[:]),
-		"x-openinfra-caller-provider", hex.EncodeToString(provider[:]),
-		"x-openinfra-caller-nonce", hex.EncodeToString(nonce[:]),
-		"x-openinfra-caller-lease-id", strconv.FormatUint(f.leaseID, 10),
-		"x-openinfra-caller-expires-at", strconv.FormatUint(expires, 10),
-		"x-openinfra-caller-signature", hex.EncodeToString(req.Signature),
-	)
+	pairs := make([]string, 0, 2*len(headers))
+	for k, v := range headers {
+		pairs = append(pairs, k, v)
+	}
+	md := metadata.Pairs(pairs...)
 	conn, err := grpc.NewClient(f.agent, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return err
