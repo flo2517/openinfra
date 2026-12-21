@@ -11,6 +11,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::limit::{PerKey, Place};
 use crate::merkle::{Hash, LEAF_BYTES};
 use crate::server::ed25519_key;
 use crate::storagev1::storage_node_service_server::StorageNodeService;
@@ -28,6 +29,8 @@ pub struct Timeouts {
     pub idle: Duration,
     /// The longest a whole upload may take.
     pub upload: Duration,
+    /// The longest a whole download may take.
+    pub download: Duration,
 }
 
 impl Default for Timeouts {
@@ -35,23 +38,38 @@ impl Default for Timeouts {
         Self {
             idle: Duration::from_secs(30),
             upload: Duration::from_secs(15 * 60),
+            download: Duration::from_secs(15 * 60),
         }
     }
+}
+
+/// The places of one call, held until it ends.
+struct Permit {
+    _node: OwnedSemaphorePermit,
+    _tenant: Place<TenantKey>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Service {
     store: Arc<Store>,
     streams: Arc<Semaphore>,
+    tenant_streams: Arc<PerKey<TenantKey>>,
     timeouts: Timeouts,
 }
 
 impl Service {
     /// `max_streams` calls are served at once; more are refused, not queued.
+    /// With several tenants, one gets at most half of them.
     pub fn new(store: Arc<Store>, max_streams: usize, timeouts: Timeouts) -> Self {
+        let per_tenant = if store.tenant_count() > 1 {
+            (max_streams / 2).max(1)
+        } else {
+            max_streams
+        };
         Self {
             store,
             streams: Arc::new(Semaphore::new(max_streams)),
+            tenant_streams: PerKey::new(per_tenant),
             timeouts,
         }
     }
@@ -64,10 +82,14 @@ impl Service {
             .ok_or_else(|| Status::permission_denied("no listed tenant key was presented"))
     }
 
-    fn permit(&self) -> Result<OwnedSemaphorePermit, Status> {
-        Arc::clone(&self.streams)
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("the node is serving too many calls"))
+    fn permit(&self, tenant: TenantKey) -> Result<Permit, Status> {
+        let busy = || Status::resource_exhausted("the node is serving too many calls");
+        Ok(Permit {
+            _tenant: self.tenant_streams.take(tenant).ok_or_else(busy)?,
+            _node: Arc::clone(&self.streams)
+                .try_acquire_owned()
+                .map_err(|_| busy())?,
+        })
     }
 
     async fn next(
@@ -131,9 +153,10 @@ fn status(error: StoreError) -> Status {
     let message = error.to_string();
     match error {
         StoreError::UnknownTenant => Status::permission_denied(message),
-        StoreError::EmptyBlob | StoreError::SizeMismatch | StoreError::DigestMismatch => {
-            Status::invalid_argument(message)
-        }
+        StoreError::EmptyBlob
+        | StoreError::TooSmall { .. }
+        | StoreError::SizeMismatch
+        | StoreError::DigestMismatch => Status::invalid_argument(message),
         StoreError::TooLarge { .. } | StoreError::TenantQuota | StoreError::NodeQuota => {
             Status::resource_exhausted(message)
         }
@@ -154,7 +177,7 @@ impl StorageNodeService for Service {
         request: Request<Streaming<PutBlobRequest>>,
     ) -> Result<Response<PutBlobResponse>, Status> {
         let tenant = self.tenant(&request)?;
-        let _permit = self.permit()?;
+        let _permit = self.permit(tenant)?;
         tokio::time::timeout(
             self.timeouts.upload,
             self.receive(tenant, request.into_inner()),
@@ -171,12 +194,13 @@ impl StorageNodeService for Service {
         request: Request<GetBlobRequest>,
     ) -> Result<Response<Self::GetBlobStream>, Status> {
         let tenant = self.tenant(&request)?;
-        let permit = self.permit()?;
+        let permit = self.permit(tenant)?;
         let id = hash(&request.into_inner().blob_id)?;
         let mut blob = self.store.open_blob(&tenant, &id).await.map_err(status)?;
 
         let (sender, receiver) = tokio::sync::mpsc::channel(2);
         let idle = self.timeouts.idle;
+        let deadline = tokio::time::Instant::now() + self.timeouts.download;
         tokio::spawn(async move {
             let _permit = permit;
             let header = get_blob_response::Part::Header(GetBlobHeader {
@@ -196,7 +220,11 @@ impl StorageNodeService for Service {
                     })
                     .map_err(status);
                 let failed = message.is_err();
-                if sender.send_timeout(message, idle).await.is_err() || failed {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero()
+                    || sender.send_timeout(message, idle.min(left)).await.is_err()
+                    || failed
+                {
                     return;
                 }
             }
@@ -209,7 +237,7 @@ impl StorageNodeService for Service {
         request: Request<ChallengeBlobRequest>,
     ) -> Result<Response<ChallengeBlobResponse>, Status> {
         let tenant = self.tenant(&request)?;
-        let _permit = self.permit()?;
+        let _permit = self.permit(tenant)?;
         let request = request.into_inner();
         let (leaf, path) = self
             .store
@@ -227,7 +255,7 @@ impl StorageNodeService for Service {
         request: Request<DeleteBlobRequest>,
     ) -> Result<Response<DeleteBlobResponse>, Status> {
         let tenant = self.tenant(&request)?;
-        let _permit = self.permit()?;
+        let _permit = self.permit(tenant)?;
         let id = hash(&request.into_inner().blob_id)?;
         let deleted = self.store.delete(&tenant, &id).map_err(status)?;
         Ok(Response::new(DeleteBlobResponse { deleted }))

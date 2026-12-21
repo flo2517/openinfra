@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use agent_core::identity::{Ed25519IdentityManager, IdentityManager};
 use agent_storage::merkle::{self, Hash, LEAF_BYTES};
-use agent_storage::server::{serve, tls_config};
+use agent_storage::server::{serve, tls_config, MAX_CONNECTIONS_PER_TENANT};
 use agent_storage::service::{Service, Timeouts};
 use agent_storage::storagev1::storage_node_service_client::StorageNodeServiceClient;
 use agent_storage::storagev1::{
@@ -152,6 +152,7 @@ async fn node(tenants: &[&Tenant], streams: usize, timeouts: Timeouts) -> Node {
         .unwrap();
     let limits = Limits {
         quota_bytes: 64 * LEAF_BYTES as u64,
+        min_blob_bytes: 1,
         max_blob_bytes: MAX_BLOB_BYTES,
         tenants: tenants
             .iter()
@@ -422,6 +423,7 @@ async fn a_stalled_upload_times_out_and_the_node_refuses_rather_than_queues() {
     let timeouts = Timeouts {
         idle: Duration::from_millis(500),
         upload: Duration::from_secs(30),
+        download: Duration::from_secs(30),
     };
     let node = node(&[&tenant], 1, timeouts).await;
     let mut client = connect(&node, Some(identity(&tenant.key))).await.unwrap();
@@ -447,4 +449,42 @@ async fn a_stalled_upload_times_out_and_the_node_refuses_rather_than_queues() {
         Code::NotFound
     );
     drop(sender);
+}
+
+#[tokio::test]
+async fn one_tenant_cannot_open_connections_without_bound() {
+    let tenant = Tenant::new();
+    let other = Tenant::new();
+    let node = node(&[&tenant, &other], 8, Timeouts::default()).await;
+    let (_, id, _) = blob(100, 0);
+
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONNECTIONS_PER_TENANT {
+        let mut client = connect(&node, Some(identity(&tenant.key))).await.unwrap();
+        assert_eq!(
+            get(&mut client, id).await.unwrap_err().code(),
+            Code::NotFound
+        );
+        held.push(client);
+    }
+    // One more is closed by the node, at the connection or at its first call.
+    if let Ok(mut client) = connect(&node, Some(identity(&tenant.key))).await {
+        assert_ne!(
+            get(&mut client, id).await.unwrap_err().code(),
+            Code::NotFound
+        );
+    }
+    // Another tenant is not affected, and a freed place can be taken again.
+    let mut client = connect(&node, Some(identity(&other.key))).await.unwrap();
+    assert_eq!(
+        get(&mut client, id).await.unwrap_err().code(),
+        Code::NotFound
+    );
+    held.clear();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut client = connect(&node, Some(identity(&tenant.key))).await.unwrap();
+    assert_eq!(
+        get(&mut client, id).await.unwrap_err().code(),
+        Code::NotFound
+    );
 }

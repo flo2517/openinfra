@@ -13,6 +13,7 @@
 //! The node **promises no retention**. It takes no payment and serves only the
 //! tenant keys its operator lists.
 
+mod limit;
 pub mod merkle;
 pub mod server;
 pub mod service;
@@ -23,6 +24,10 @@ pub mod store;
 pub mod storagev1 {
     tonic::include_proto!("openinfra.storage.v1");
 }
+
+/// The smallest blob a node accepts: the smallest object of ADR-068 §4, 64 KiB
+/// of padded plaintext in one chunk with its 16-byte tag.
+pub const MIN_BLOB_BYTES: u64 = 64 * 1024 + 16;
 
 /// The largest blob slice 1 accepts: 256 MiB of plaintext (ADR-068 §4), cut
 /// into chunks of 1 MiB minus 16 bytes, each with its 16-byte tag.

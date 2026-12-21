@@ -4,29 +4,54 @@
 //! which the client compares with the finalized provider registry. A client
 //! must present a certificate over a listed tenant key. No certificate
 //! authority and no Control Plane take part.
+//!
+//! The node shares its process, and so its file descriptors, with the rest of
+//! the Agent: pending handshakes and live connections are bounded, in total and
+//! per source or tenant.
 
 use std::collections::HashSet;
+use std::io;
+use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
+use rustls::pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, SubjectPublicKeyInfoDer, UnixTime,
+};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::server::Connected;
 
+use crate::limit::{PerKey, Place};
 use crate::merkle::LEAF_BYTES;
 use crate::service::Service;
 use crate::storagev1::storage_node_service_server::StorageNodeServiceServer;
 use crate::store::TenantKey;
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PENDING_HANDSHAKES: usize = 64;
+const MAX_PENDING_PER_SOURCE: usize = 8;
+const MAX_CONNECTIONS: usize = 128;
+/// Live connections of one tenant key.
+pub const MAX_CONNECTIONS_PER_TENANT: usize = 8;
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+/// A connection is asked to close at this age; a client opens another.
+const MAX_CONNECTION_AGE: Duration = Duration::from_secs(60 * 60);
+/// The DER that precedes the key in an Ed25519 SubjectPublicKeyInfo.
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
 
 /// The Ed25519 public key of a certificate, or `None` if it has another kind.
 pub(crate) fn ed25519_key(der: &[u8]) -> Option<[u8; 32]> {
@@ -80,9 +105,15 @@ impl ClientCertVerifier for ListedTenants {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
+        // Verified against the very key `ed25519_key` reads, the one the node
+        // identifies the tenant by.
+        let key = ed25519_key(cert.as_ref())
+            .filter(|_| dss.scheme == SignatureScheme::ED25519)
+            .ok_or_else(|| rustls::Error::General("an Ed25519 signature is required".into()))?;
+        let spki = [ED25519_SPKI_PREFIX.as_slice(), &key].concat();
+        rustls::crypto::verify_tls13_signature_with_raw_key(
             message,
-            cert,
+            &SubjectPublicKeyInfoDer::from(spki),
             dss,
             &self.provider.signature_verification_algorithms,
         )
@@ -120,24 +151,93 @@ pub fn tls_config(
     Ok(config)
 }
 
+/// An accepted connection, holding its places until it is closed.
+struct Connection {
+    stream: TlsStream<TcpStream>,
+    _total: OwnedSemaphorePermit,
+    _tenant: Place<TenantKey>,
+}
+
+impl Connected for Connection {
+    type ConnectInfo = <TlsStream<TcpStream> as Connected>::ConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.stream.connect_info()
+    }
+}
+
+impl AsyncRead for Connection {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(context, buffer)
+    }
+}
+
+impl AsyncWrite for Connection {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(context, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(context)
+    }
+}
+
+/// The places of the live connections.
+struct Places {
+    total: Arc<Semaphore>,
+    tenants: Arc<PerKey<TenantKey>>,
+}
+
+impl Places {
+    fn admit(&self, stream: TlsStream<TcpStream>) -> Option<Connection> {
+        let tenant = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| ed25519_key(certs.first()?.as_ref()))?;
+        Some(Connection {
+            _total: Arc::clone(&self.total).try_acquire_owned().ok()?,
+            _tenant: self.tenants.take(tenant)?,
+            stream,
+        })
+    }
+}
+
 /// Handshakes run on their own tasks, so that a slow peer holds nobody up. A
 /// failed one is logged and dropped: an error in the stream would end the
 /// server.
 fn incoming(
     listener: TcpListener,
     acceptor: TlsAcceptor,
-) -> ReceiverStream<Result<TlsStream<TcpStream>, std::io::Error>> {
+) -> ReceiverStream<Result<Connection, io::Error>> {
     let (sender, receiver) = tokio::sync::mpsc::channel(16);
     let pending = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
+    let sources: Arc<PerKey<IpAddr>> = PerKey::new(MAX_PENDING_PER_SOURCE);
+    let places = Arc::new(Places {
+        total: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+        tenants: PerKey::new(MAX_CONNECTIONS_PER_TENANT),
+    });
     tokio::spawn(async move {
         loop {
             let Ok(slot) = Arc::clone(&pending).acquire_owned().await else {
                 return;
             };
-            let stream = tokio::select! {
+            let (stream, peer) = tokio::select! {
                 _ = sender.closed() => return,
                 accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => stream,
+                    Ok(accepted) => accepted,
                     Err(error) => {
                         tracing::warn!(%error, "storage listener accept failed");
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -145,16 +245,23 @@ fn incoming(
                     }
                 },
             };
+            let Some(source) = sources.take(peer.ip()) else {
+                continue;
+            };
             let acceptor = acceptor.clone();
             let sender = sender.clone();
+            let places = Arc::clone(&places);
             tokio::spawn(async move {
                 let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream));
                 let outcome = handshake.await;
-                drop(slot);
+                drop((slot, source));
                 match outcome {
-                    Ok(Ok(tls)) => {
-                        let _ = sender.send(Ok(tls)).await;
-                    }
+                    Ok(Ok(tls)) => match places.admit(tls) {
+                        Some(connection) => {
+                            let _ = sender.send(Ok(connection)).await;
+                        }
+                        None => tracing::debug!("storage connection over the limit"),
+                    },
                     Ok(Err(error)) => tracing::debug!(%error, "storage handshake refused"),
                     Err(_) => tracing::debug!("storage handshake timed out"),
                 }
@@ -177,6 +284,9 @@ pub async fn serve(
         .max_encoding_message_size(2 * LEAF_BYTES);
     tonic::transport::Server::builder()
         .concurrency_limit_per_connection(32)
+        .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
+        .max_connection_age(MAX_CONNECTION_AGE)
         .add_service(service)
         .serve_with_incoming(incoming(listener, TlsAcceptor::from(Arc::new(config))))
         .await

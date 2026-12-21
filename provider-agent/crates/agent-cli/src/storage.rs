@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use agent_core::{identity::Ed25519IdentityManager, AgentConfig, StorageSettings};
 use agent_inventory::{InventoryManager, SystemResources};
@@ -10,7 +11,7 @@ use agent_storage::{
     server::{serve, tls_config},
     service::{Service, Timeouts},
     store::{held_bytes, Limits, Store, TenantKey},
-    MAX_BLOB_BYTES,
+    MAX_BLOB_BYTES, MIN_BLOB_BYTES,
 };
 use anyhow::{bail, Context, Result};
 use tokio::net::TcpListener;
@@ -18,6 +19,10 @@ use tracing::{error, info};
 
 /// The unit of the inventory's storage figures.
 const GB: u64 = 1_000_000_000;
+
+/// The node this process runs, once started: it knows what it holds without
+/// reading the disk at every heartbeat.
+static RUNNING: OnceLock<Arc<Store>> = OnceLock::new();
 
 pub(crate) fn directory(config: &AgentConfig) -> PathBuf {
     config.storage.path.clone().unwrap_or_else(|| {
@@ -61,6 +66,7 @@ fn limits(settings: &StorageSettings) -> Result<Limits> {
     }
     Ok(Limits {
         quota_bytes: settings.quota_bytes,
+        min_blob_bytes: MIN_BLOB_BYTES,
         max_blob_bytes: MAX_BLOB_BYTES,
         tenants,
     })
@@ -84,7 +90,10 @@ pub(crate) fn host_inventory(
 ) -> Result<SystemResources> {
     let mut resources = inventory.get_inventory(&config.executor.state_path)?;
     if config.storage.enabled {
-        let held = held_bytes(&directory(config)).context("counting the stored blobs")?;
+        let held = match RUNNING.get() {
+            Some(store) => store.held_total(),
+            None => held_bytes(&directory(config)).context("counting the stored blobs")?,
+        };
         reserve(&mut resources, config.storage.quota_bytes, held);
     }
     Ok(resources)
@@ -98,6 +107,8 @@ pub(crate) async fn start(config: &AgentConfig, identity: &Ed25519IdentityManage
     let path = directory(config);
     let store = Store::open(&path, limits)
         .with_context(|| format!("opening the storage directory {}", path.display()))?;
+    // `start` runs once per process; a second store would keep its own count.
+    let _ = RUNNING.set(Arc::clone(&store));
     let service = Service::new(
         store,
         config.storage.max_concurrent_streams,

@@ -97,6 +97,8 @@ storage:
 - Both sides authenticate with TLS 1.3 (X25519MLKEM768 or X25519, Ed25519 only). The node's certificate is over the Agent's identity key, so a client can compare it with the provider's `public_key` in the finalized registry. No certificate authority or Control Plane is involved.
 - A mistake in the section (unknown key, zero quota, no tenant, a port already in use) stops the Agent's start.
 - The quota is subtracted from the storage capacity the Agent advertises. The figures are read at each heartbeat; the on-chain offer is read once at start.
+- Quotas count disk use: each blob counts its size and its leaf cache, rounded up to 4 KiB. A blob below 65,552 bytes (the smallest object) is refused. A held blob can be sent again to repair it even when the quota is full, one at a time per tenant.
+- The node shares the Agent's process, so it bounds itself: 8 connections and, with several tenants, half of the streams per tenant; 128 connections in total; 8 pending handshakes per source address. Tenants behind one address share that last limit.
 - Blobs are files under `<path>/blobs/<tenant key>/<blob id>`. Removing a tenant from the list stops serving their blobs but does not delete them: delete the tenant's directory to reclaim the space.
 - To turn it off, set `enabled: false` and restart.
 

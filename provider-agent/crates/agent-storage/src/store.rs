@@ -5,7 +5,7 @@
 //! A write goes to a temporary file, is checked against the declared size and
 //! identifier, is synced, then renamed. Anything else leaves nothing behind.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -22,11 +22,23 @@ use crate::merkle::{self, Hash, LEAF_BYTES};
 /// certificate.
 pub type TenantKey = [u8; 32];
 
+/// The allocation unit a blob's disk use is rounded up to.
+const DISK_BLOCK: u64 = 4096;
+
+/// The disk a blob of `size` bytes takes, which is what quotas count: its
+/// content and its leaf cache, each in whole blocks.
+fn disk_bytes(size: u64) -> u64 {
+    size.div_ceil(DISK_BLOCK) * DISK_BLOCK
+        + (merkle::leaf_count(size) * 32).div_ceil(DISK_BLOCK) * DISK_BLOCK
+}
+
 /// What the operator allows.
 #[derive(Debug, Clone)]
 pub struct Limits {
-    /// Bytes of blobs the node holds in total.
+    /// Bytes of disk the node's blobs may take in total.
     pub quota_bytes: u64,
+    /// A smaller blob is refused, which bounds how many files a quota allows.
+    pub min_blob_bytes: u64,
     pub max_blob_bytes: u64,
     /// The listed tenants and the bytes each may hold.
     pub tenants: HashMap<TenantKey, u64>,
@@ -38,6 +50,8 @@ pub enum StoreError {
     UnknownTenant,
     #[error("an empty blob is not allowed")]
     EmptyBlob,
+    #[error("the blob is {size} bytes, below the minimum of {min}")]
+    TooSmall { size: u64, min: u64 },
     #[error("the blob is {size} bytes, above the limit of {max}")]
     TooLarge { size: u64, max: u64 },
     #[error("the tenant's storage quota on this node is exhausted")]
@@ -60,10 +74,12 @@ pub enum StoreError {
 
 #[derive(Debug, Default)]
 struct Usage {
-    /// Bytes of committed blobs.
+    /// Disk taken by committed blobs.
     held: HashMap<TenantKey, u64>,
-    /// Bytes promised to uploads in progress.
+    /// Disk promised to uploads in progress.
     reserved: HashMap<TenantKey, u64>,
+    /// Tenants with a replacement of a held blob under way above their quota.
+    replacing: HashSet<TenantKey>,
 }
 
 impl Usage {
@@ -101,6 +117,14 @@ async fn create_private_file(path: &Path) -> io::Result<File> {
     options.open(path).await
 }
 
+fn write_cache(path: &Path, content: &[u8]) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    io::Write::write_all(&mut options.open(path)?, content)
+}
+
 fn parse_name(name: &str) -> Option<[u8; 32]> {
     let mut out = [0u8; 32];
     hex::decode_to_slice(name, &mut out).ok()?;
@@ -130,7 +154,12 @@ fn walk(
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             if parse_name(name).is_some() {
-                visit(key, entry.metadata()?.len());
+                match entry.metadata() {
+                    Ok(metadata) => visit(key, metadata.len()),
+                    // Deleted since the directory was read.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
             } else {
                 other(&entry.path(), name);
             }
@@ -139,14 +168,24 @@ fn walk(
     Ok(())
 }
 
-/// The bytes of blobs below `root`, for the capacity the Agent advertises.
+/// The disk the blobs below `root` take, for the capacity the Agent
+/// advertises when no store is open in this process.
 pub fn held_bytes(root: &Path) -> io::Result<u64> {
     let mut total = 0;
-    walk(root, |_, size| total += size, |_, _| {})?;
+    walk(root, |_, size| total += disk_bytes(size), |_, _| {})?;
     Ok(total)
 }
 
 impl Store {
+    /// The disk all held blobs take.
+    pub fn held_total(&self) -> u64 {
+        self.usage().held.values().sum()
+    }
+
+    pub(crate) fn tenant_count(&self) -> usize {
+        self.limits.tenants.len()
+    }
+
     /// Opens the store at `root`, removing what interrupted writes left behind
     /// and counting what is held.
     pub fn open(root: &Path, limits: Limits) -> Result<Arc<Self>, StoreError> {
@@ -156,9 +195,11 @@ impl Store {
         let mut leftovers = Vec::new();
         walk(
             root,
-            |tenant, size| *usage.held.entry(tenant).or_default() += size,
+            |tenant, size| *usage.held.entry(tenant).or_default() += disk_bytes(size),
             |path, name| {
-                if name.ends_with(".tmp") {
+                // A cache whose blob is gone is a leftover too.
+                let orphan = name.ends_with(".leaves") && !path.with_extension("").exists();
+                if name.ends_with(".tmp") || orphan {
                     leftovers.push(path.to_path_buf());
                 }
             },
@@ -220,8 +261,10 @@ impl Store {
         Ok(())
     }
 
-    /// Starts an upload of `size` bytes named `id`, and reserves the space. A
-    /// blob already held reserves nothing, so that a retry always succeeds.
+    /// Starts an upload of `size` bytes named `id`, and reserves the space.
+    ///
+    /// A blob already held may be sent again, to retry or to repair it, even
+    /// when the quota is full: one such replacement per tenant at a time.
     pub async fn begin_put(
         self: &Arc<Self>,
         tenant: TenantKey,
@@ -240,14 +283,28 @@ impl Store {
                 max: self.limits.max_blob_bytes,
             });
         }
-        let reserved = {
+        if size < self.limits.min_blob_bytes {
+            return Err(StoreError::TooSmall {
+                size,
+                min: self.limits.min_blob_bytes,
+            });
+        }
+        let (reserved, replacing) = {
             let mut usage = self.usage();
-            if self.blob_path(&tenant, &id).exists() {
-                0
-            } else {
-                self.check_quota(&usage, &tenant, size)?;
-                *usage.reserved.entry(tenant).or_default() += size;
-                size
+            let held = match fs::metadata(self.blob_path(&tenant, &id)) {
+                Ok(metadata) => Some(metadata.len()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            let cost = disk_bytes(size);
+            match self.check_quota(&usage, &tenant, cost) {
+                Ok(()) => {
+                    *usage.reserved.entry(tenant).or_default() += cost;
+                    (cost, false)
+                }
+                // A replacement frees as much as it adds once committed.
+                Err(_) if held == Some(size) && usage.replacing.insert(tenant) => (0, true),
+                Err(error) => return Err(error),
             }
         };
         let mut upload = Upload {
@@ -256,6 +313,7 @@ impl Store {
             id,
             size,
             reserved,
+            replacing,
             written: 0,
             leaf: Vec::new(),
             leaves: Vec::new(),
@@ -337,7 +395,7 @@ impl Store {
         let path = self.blob_path(tenant, id);
         let mut usage = self.usage();
         let size = match fs::metadata(&path) {
-            Ok(metadata) => metadata.len(),
+            Ok(metadata) => disk_bytes(metadata.len()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error.into()),
         };
@@ -383,6 +441,8 @@ pub struct Upload {
     id: Hash,
     size: u64,
     reserved: u64,
+    /// This upload holds its tenant's replacement slot.
+    replacing: bool,
     written: u64,
     /// The bytes of the leaf being filled.
     leaf: Vec<u8>,
@@ -428,28 +488,32 @@ impl Upload {
         drop(file);
 
         let store = Arc::clone(&self.store);
-        tokio::fs::write(
-            store.leaves_path(&self.tenant, &self.id),
-            self.leaves.concat(),
-        )
-        .await?;
         let target = store.blob_path(&self.tenant, &self.id);
+        let cost = disk_bytes(self.size);
         {
             let mut usage = store.usage();
             let already_held = target.exists();
             // Held when the upload began and deleted since: the space was
             // never reserved, so it has to be available now.
             if !already_held && self.reserved == 0 {
-                store.check_quota(&usage, &self.tenant, self.size)?;
+                store.check_quota(&usage, &self.tenant, cost)?;
             }
             // Renaming over a held copy also repairs a damaged one.
             fs::rename(&self.path, &target)?;
             if !already_held {
-                *usage.held.entry(self.tenant).or_default() += self.size;
+                *usage.held.entry(self.tenant).or_default() += cost;
             }
             let reserved = usage.reserved.entry(self.tenant).or_default();
             *reserved = reserved.saturating_sub(self.reserved);
             self.reserved = 0;
+            // Under the lock, so that a delete cannot leave the cache behind.
+            // It is only a cache: without it, the blob is hashed again.
+            if let Err(error) = write_cache(
+                &store.leaves_path(&self.tenant, &self.id),
+                &self.leaves.concat(),
+            ) {
+                tracing::warn!(%error, "could not write a leaf cache");
+            }
         }
         // The rename is durable once its directory is synced.
         File::open(store.directory(&self.tenant))
@@ -468,10 +532,13 @@ impl Drop for Upload {
                 tracing::warn!(%error, "could not remove an abandoned upload");
             }
         }
-        if self.reserved > 0 {
+        if self.reserved > 0 || self.replacing {
             let mut usage = self.store.usage();
             let reserved = usage.reserved.entry(self.tenant).or_default();
             *reserved = reserved.saturating_sub(self.reserved);
+            if self.replacing {
+                usage.replacing.remove(&self.tenant);
+            }
         }
     }
 }
@@ -482,10 +549,13 @@ mod tests {
 
     const ALICE: TenantKey = [1; 32];
     const BOB: TenantKey = [2; 32];
+    /// The disk a blob of one leaf and at most one block takes.
+    const C: u64 = 2 * DISK_BLOCK;
 
     fn limits(node: u64, alice: u64, bob: u64) -> Limits {
         Limits {
             quota_bytes: node,
+            min_blob_bytes: 1,
             max_blob_bytes: 4 * LEAF_BYTES as u64,
             tenants: HashMap::from([(ALICE, alice), (BOB, bob)]),
         }
@@ -532,7 +602,11 @@ mod tests {
         let store = Store::open(dir.path(), limits(1 << 30, 1 << 30, 1 << 30)).unwrap();
         let (data, id) = blob(2 * LEAF_BYTES + 5, 0);
         put(&store, ALICE, &data, id).await.unwrap();
-        assert_eq!(held_bytes(dir.path()).unwrap(), data.len() as u64);
+        assert_eq!(
+            held_bytes(dir.path()).unwrap(),
+            disk_bytes(data.len() as u64)
+        );
+        assert_eq!(store.held_total(), disk_bytes(data.len() as u64));
 
         let mut read = store.open_blob(&ALICE, &id).await.unwrap();
         let mut back = Vec::new();
@@ -578,7 +652,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_or_interrupted_upload_leaves_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path(), limits(1000, 1000, 1000)).unwrap();
+        let store = Store::open(dir.path(), limits(C, C, C)).unwrap();
         let (data, id) = blob(600, 0);
         let (_, other) = blob(600, 1);
 
@@ -610,7 +684,7 @@ mod tests {
     #[tokio::test]
     async fn quotas_and_size_limits() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path(), limits(1000, 700, 700)).unwrap();
+        let store = Store::open(dir.path(), limits(2 * C, C, 2 * C)).unwrap();
         let (data, id) = blob(600, 0);
         put(&store, ALICE, &data, id).await.unwrap();
         // A retry of a held blob succeeds although no quota is left for it.
@@ -621,7 +695,7 @@ mod tests {
             put(&store, ALICE, &more, more_id).await,
             Err(StoreError::TenantQuota)
         ));
-        let (big, big_id) = blob(500, 2);
+        let (big, big_id) = blob(5000, 2);
         assert!(matches!(
             put(&store, BOB, &big, big_id).await,
             Err(StoreError::NodeQuota)
@@ -651,7 +725,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (data, id) = blob(600, 0);
         {
-            let store = Store::open(dir.path(), limits(1000, 1000, 1000)).unwrap();
+            let store = Store::open(dir.path(), limits(C, C, C)).unwrap();
             put(&store, ALICE, &data, id).await.unwrap();
         }
         fs::write(
@@ -662,7 +736,7 @@ mod tests {
             b"partial",
         )
         .unwrap();
-        let store = Store::open(dir.path(), limits(1000, 1000, 1000)).unwrap();
+        let store = Store::open(dir.path(), limits(C, C, C)).unwrap();
         assert!(!files(dir.path()).iter().any(|name| name.ends_with(".tmp")));
         let (more, more_id) = blob(500, 1);
         assert!(matches!(
@@ -694,6 +768,81 @@ mod tests {
 
         put(&store, ALICE, &data, id).await.unwrap();
         assert!(store.open_blob(&ALICE, &id).await.is_ok());
-        assert_eq!(held_bytes(dir.path()).unwrap(), data.len() as u64);
+        assert_eq!(store.held_total(), disk_bytes(data.len() as u64));
+    }
+
+    #[tokio::test]
+    async fn a_quota_bounds_the_disk_and_the_number_of_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut limits = limits(1 << 20, 1 << 20, 1 << 20);
+        limits.min_blob_bytes = crate::MIN_BLOB_BYTES;
+        let store = Store::open(dir.path(), limits).unwrap();
+        let (small, small_id) = blob(crate::MIN_BLOB_BYTES as usize - 1, 0);
+        assert!(matches!(
+            put(&store, ALICE, &small, small_id).await,
+            Err(StoreError::TooSmall { .. })
+        ));
+        let mut accepted = 0;
+        for seed in 0..32 {
+            let (data, id) = blob(crate::MIN_BLOB_BYTES as usize, seed);
+            if put(&store, ALICE, &data, id).await.is_ok() {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, (1 << 20) / disk_bytes(crate::MIN_BLOB_BYTES));
+    }
+
+    #[tokio::test]
+    async fn sending_a_held_blob_again_takes_no_unbounded_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), limits(C, C, C)).unwrap();
+        let (data, id) = blob(600, 0);
+        put(&store, ALICE, &data, id).await.unwrap();
+        // Another size under the same name is not a retry.
+        assert!(matches!(
+            store.begin_put(ALICE, id, 4 * LEAF_BYTES as u64).await,
+            Err(StoreError::TenantQuota)
+        ));
+        let first = store.begin_put(ALICE, id, 600).await.unwrap();
+        assert!(matches!(
+            store.begin_put(ALICE, id, 600).await,
+            Err(StoreError::TenantQuota)
+        ));
+        drop(first);
+        put(&store, ALICE, &data, id).await.unwrap();
+        put(&store, ALICE, &data, id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restart_removes_a_leaf_cache_without_its_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, id) = blob(600, 0);
+        let store = Store::open(dir.path(), limits(C, C, C)).unwrap();
+        put(&store, ALICE, &data, id).await.unwrap();
+        fs::remove_file(store.blob_path(&ALICE, &id)).unwrap();
+        drop(store);
+        Store::open(dir.path(), limits(C, C, C)).unwrap();
+        assert!(files(dir.path()).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn counting_succeeds_while_blobs_come_and_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), limits(1 << 30, 1 << 30, 1 << 30)).unwrap();
+        let blobs: Vec<_> = (0..100).map(|seed| blob(64, seed)).collect();
+        for (data, id) in &blobs {
+            put(&store, ALICE, data, *id).await.unwrap();
+        }
+        let root = dir.path().to_path_buf();
+        let counting = tokio::task::spawn_blocking(move || {
+            (0..200).try_for_each(|_| held_bytes(&root).map(drop))
+        });
+        while !counting.is_finished() {
+            for (data, id) in &blobs {
+                store.delete(&ALICE, id).unwrap();
+                put(&store, ALICE, data, *id).await.unwrap();
+            }
+        }
+        counting.await.unwrap().unwrap();
     }
 }
