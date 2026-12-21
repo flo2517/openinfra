@@ -248,7 +248,11 @@ deployments_before="$(grep -c "deploy confirmation enqueued" "$agent_dir/start.l
 # The Agent must refuse it and start nothing. The forged push is sent straight
 # to the Agent, the way a hostile relay would deliver it.
 set +e
-byzantine_output="$(forge_deploy_push "$agent_port" "$workload_id" "$lease_id" "registry.k8s.io/pause:3.8" 2>&1)"
+# Pinned by digest so the refusal comes from the resource-hash check this test
+# targets, not from the Agent's tag check (ADR-052 Stage 0).
+docker pull -q registry.k8s.io/pause:3.8 >/dev/null
+byzantine_image_ref="$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.8)"
+byzantine_output="$(forge_deploy_push "$agent_port" "$workload_id" "$lease_id" "$byzantine_image_ref" 2>&1)"
 byzantine_rc=$?
 set -e
 [[ "$byzantine_rc" != "2" ]] || fail "the forged push could not be delivered (transport): $byzantine_output"
