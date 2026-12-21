@@ -1100,7 +1100,11 @@ type ResourceLimits struct {
 	// advertised" convention elsewhere on this message. Egress only in
 	// this slice; ingress shaping is a known, deliberately deferred
 	// asymmetry (see the ADR).
-	EgressMbps    int32 `protobuf:"varint,3,opt,name=egress_mbps,json=egressMbps,proto3" json:"egress_mbps,omitempty"`
+	EgressMbps int32 `protobuf:"varint,3,opt,name=egress_mbps,json=egressMbps,proto3" json:"egress_mbps,omitempty"`
+	// ADR-054 §4: how many whole GPUs this workload needs. 0 (the default) means
+	// none. The Agent picks the devices; a request can never name one. An Agent
+	// with GPU passthrough disabled refuses a non-zero value.
+	GpuCount      int32 `protobuf:"varint,4,opt,name=gpu_count,json=gpuCount,proto3" json:"gpu_count,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1152,6 +1156,13 @@ func (x *ResourceLimits) GetMemoryMb() int64 {
 func (x *ResourceLimits) GetEgressMbps() int32 {
 	if x != nil {
 		return x.EgressMbps
+	}
+	return 0
+}
+
+func (x *ResourceLimits) GetGpuCount() int32 {
+	if x != nil {
+		return x.GpuCount
 	}
 	return 0
 }
@@ -2179,12 +2190,13 @@ const file_openinfra_agent_v1_agent_proto_rawDesc = "" +
 	"\x06VmSpec\x12 \n" +
 	"\fvm_image_url\x18\x01 \x01(\tR\n" +
 	"vmImageUrl\x12&\n" +
-	"\x0fvm_image_sha256\x18\x02 \x01(\tR\rvmImageSha256\"k\n" +
+	"\x0fvm_image_sha256\x18\x02 \x01(\tR\rvmImageSha256\"\x88\x01\n" +
 	"\x0eResourceLimits\x12\x1b\n" +
 	"\tcpu_cores\x18\x01 \x01(\x02R\bcpuCores\x12\x1b\n" +
 	"\tmemory_mb\x18\x02 \x01(\x03R\bmemoryMb\x12\x1f\n" +
 	"\vegress_mbps\x18\x03 \x01(\x05R\n" +
-	"egressMbps\"c\n" +
+	"egressMbps\x12\x1b\n" +
+	"\tgpu_count\x18\x04 \x01(\x05R\bgpuCount\"c\n" +
 	"\x0eDeployResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12!\n" +
 	"\fcontainer_id\x18\x02 \x01(\tR\vcontainerId\x12\x14\n" +
