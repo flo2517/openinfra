@@ -17,9 +17,9 @@
 #     the reason. A "non disponible" row is never a pass and never a failure
 #     of this suite; the suite exits non-zero only when a row that this
 #     suite actually exercises fails. Rows:
-#       K1  provider join without the Control Plane: suite 80 still goes
-#           through the Control Plane's register/verify/activate, so there is
-#           no no-CP join path to run yet.
+#       K1  provider join without the Control Plane: now run as suite 85
+#           (register, bond, governance verification, activate, Control Plane
+#           stopped). Its own header lists what it does not assert.
 #       K5  running and stop by the tenant: workloadctl stop goes through the
 #           Control Plane; no tenant-signed stop exists in the suites yet.
 #       K6  challenges, proofs, reputation, rewards: no suite drives the
@@ -61,12 +61,23 @@ for r in "${rows[@]}"; do
   row_status[$r]="non disponible"
   row_note[$r]="pas encore couvert par une suite E2E (voir l'en-tête de cette suite)"
 done
-row_note[K1]="la suite 80 passe encore par le Control Plane (register/verify/activate) : pas de join sans CP à exécuter"
 row_note[K5]="workloadctl stop passe par le Control Plane ; pas d'arrêt signé par le tenant dans les suites"
 row_note[K6]="pas de suite qui conduit le chemin de challenge des validateurs (#361) de bout en bout"
 row_note[K7]="pas de suite qui vérifie le règlement de l'escrow"
 row_note[K8]="attendu à l'étape 1 : le mesh P2P (#53) est une livraison de l'étape 2 (ADR-043 §6)"
 row_note[K9]="pas de suite qui reconstruit l'état depuis la chaîne et le journal signé"
+
+# Suite 85 is the evidence for K1. Run it as a child process: it owns its own
+# fixtures and cleanup trap, and run.sh's contract is one suite per process.
+sub85_log="$sub_log_dir/suite-85.log"
+log "running suite 85 (evidence for K1) with the Control Plane stopped; log: $sub85_log"
+if bash "$repo_root/tests/e2e/suites/85-provider-join-no-cp.sh" >"$sub85_log" 2>&1; then
+  sub85_status="pass"
+  row_status[K1]="pass"; row_note[K1]="suite 85 : register, bond, vérification par gouvernance et activate par l'Agent ; Control Plane arrêté"
+else
+  sub85_status="fail"
+  row_status[K1]="fail"; row_note[K1]="suite 85 a échoué ; journal : $sub85_log"
+fi
 
 # Suite 70 is the evidence for K2-K4. Run it as a child process: it owns its
 # own fixtures and cleanup trap, and run.sh's contract is one suite per process.
@@ -94,6 +105,7 @@ fi
   echo
   echo "- Run: \`$E2E_RUN_ID\`"
   echo "- Date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "- Suite 85 (evidence K1): $sub85_status"
   echo "- Suite 70 (evidence K2-K4): $sub70_status"
   echo
   echo "| Row | Statut | Détail |"
@@ -113,4 +125,4 @@ done
 if (( ${#failed[@]} > 0 )); then
   fail "row(s) failed: ${failed[*]} -- see $report_file and $sub_log"
 fi
-log "no exercised row failed; K1, K5-K9 are non disponible (see report)"
+log "no exercised row failed; K5-K9 are non disponible, K1-K4 exercised (see report)"
