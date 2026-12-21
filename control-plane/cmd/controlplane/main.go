@@ -254,6 +254,12 @@ func run() error {
 	}
 	if eventLogEnabled {
 		workloadRepository.SetEventLog(eventLogRepository, registrar)
+		// ADR-043 K9 trust anchor: an observer (cmd/observe) must be given
+		// this key out-of-band; it is never read from the exported log file.
+		// Logged once at startup so an operator or the E2E suite can compare
+		// it with the signer of an exported log.
+		eventSignerKey := registrar.PublicKey()
+		slog.Info("event-log signer public key (K9 trust anchor for cmd/observe)", "ed25519_public_key", hex.EncodeToString(eventSignerKey[:]))
 	}
 	// Constructed once and shared: the gRPC ControlPlaneService server
 	// (via providerjoin.Service.SetWorkloadService below) and the
