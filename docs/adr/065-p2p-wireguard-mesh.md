@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. Nothing here is implemented, and no code that depends on it is written until the repository owner accepts it.
+Accepted (by the repository owner, in-session on 2026-12-21: the owner chose *« Accepter tel quel »* on the question *« Acceptes-tu l'ADR-065 pour que je construise le mesh P2P ? »*). This settles the five open questions at the end in the direction the Decision already takes. Delivery follows the slices below; until slice 4 passes, K8 is still reported as not passing.
 
 This is the mesh part of the gate ADR-012 §6 names **ADR-020** ("P2P mesh and DHT discovery"), narrowed by ADR-043 §5. It covers issue #53 and kill-test row K8. It does **not** cover ingress gateways (#54), DNS (#55) or DHT discovery (#56), which stay gated.
 
@@ -145,9 +145,9 @@ Pallet: each refusal in §1, terminal hook, deposit, slot reuse. Agent, one test
 - The kill test's K8 wording changes (ADR-043 §2) on acceptance, and ADR-012 §6 records that the mesh part of ADR-020 is fulfilled here.
 - Providers that want meshed workloads must open a UDP port range.
 
-## Open questions for the accepting reviewer
+## Questions settled at acceptance
 
-Each has the answer this ADR already takes; "accept" accepts all five.
+Each was accepted with the recommended answer.
 
 1. **K8 reading.** Two leases that one tenant signs into a network, rather than "one lease"? Recommended: yes.
 2. **Reachability.** Ship without relay or NAT traversal, so one side of each pair needs a reachable UDP port? Recommended: yes.

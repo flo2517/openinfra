@@ -12,7 +12,7 @@ OpenInfra Network is a decentralized provider-cloud prototype. The MVP must join
 - `protocol/proto/`: versioned Protobuf source of truth for all network contracts.
 - `deployments/`: reproducible local environment; `tests/`: cross-component integration and E2E tests.
 
-Do not change a language, framework, database, or component boundary without an accepted ADR. Components must not take over another component’s responsibilities. The Provider Agent never talks directly to the blockchain in the MVP; [ADR-044](docs/adr/044-agent-chain-access-and-pull-dispatch.md) (accepted, the Stage 1 gate named by [ADR-043](docs/adr/043-control-plane-optional-end-state.md) §5) lifts this only for its §2 scope: finalized reads of the listed storage through an embedded light client or the operator's own node (never a third-party RPC), and the listed provider-signed extrinsics. Any other chain read or write by the Agent needs a further ADR.
+Do not change a language, framework, database, or component boundary without an accepted ADR. Components must not take over another component’s responsibilities. The Provider Agent never talks directly to the blockchain in the MVP; [ADR-044](docs/adr/044-agent-chain-access-and-pull-dispatch.md) (accepted, the Stage 1 gate named by [ADR-043](docs/adr/043-control-plane-optional-end-state.md) §5) lifts this only for its §2 scope: finalized reads of the listed storage through an embedded light client or the operator's own node (never a third-party RPC), and the listed provider-signed extrinsics. [ADR-065](docs/adr/065-p2p-wireguard-mesh.md) (accepted) extends that scope with its §8 list, for the P2P mesh only. Any other chain read or write by the Agent needs a further ADR.
 
 ## Staged Architecture
 
