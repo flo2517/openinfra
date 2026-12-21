@@ -33,7 +33,8 @@ import (
 //     block; the caller sees that error and a rerun starts clean.
 //   - Resubmitting a signed extrinsic to the next node after an ambiguous
 //     failure is safe: the bytes, and so the hash, are the same, and
-//     SignAndSubmit treats the pool's "already imported" answer as success.
+//     SignAndSubmit treats the pool's "already imported" answer as success,
+//     after a failover or after any other resubmission of the same bytes.
 //   - It adds no trust. A node can still withhold or lie about chain state
 //     until the tenant reads through a light client (ADR-044 §1, ADR-063).
 

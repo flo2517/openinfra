@@ -422,11 +422,13 @@ func (c *Client) SignAndSubmit(
 	hash, err := c.rpc.SubmitExtrinsic(ctx, "0x"+hex.EncodeToString(extrinsic))
 	var rpcError *blockchainbridge.RPCError
 	if errors.As(err, &rpcError) && rpcError.Code == poolAlreadyImportedCode {
-		// The pool already holds this exact extrinsic, which is what a
-		// failover resubmission looks like after the first node accepted it
-		// and its answer was lost (ADR-064 §4): the hash covers the signed
-		// bytes, so "already imported" means ours. The hash is computed
-		// locally, as the node would have returned it.
+		// The pool already holds this exact extrinsic: the hash covers the
+		// signed bytes, so "already imported" means ours. This applies to
+		// EVERY submission, not only a failover resubmission. Failover after
+		// a lost answer (ADR-064 §4) is one way to get here, and a plain
+		// retry of the same signed bytes is another. Either way the
+		// extrinsic is in the pool, so this is reported as submitted, with
+		// the hash computed locally as the node would have returned it.
 		digest := blake2b.Sum256(extrinsic)
 		return "0x" + hex.EncodeToString(digest[:]), nil
 	}

@@ -186,10 +186,12 @@ func TestFailoverPassesOtherURLsThroughUntouched(t *testing.T) {
 	}
 }
 
-// A signed extrinsic that node A accepted but whose answer was lost is
-// resubmitted to node B, which already holds it: SignAndSubmit reports the
-// hash instead of an error (ADR-064 §4).
-func TestSignAndSubmitTreatsAlreadyImportedAsSuccessAfterFailover(t *testing.T) {
+// An "already imported" answer means the pool holds this exact extrinsic,
+// whatever led to the second submission. Here a failover resubmits to node B
+// after node A accepted the extrinsic and lost its answer (ADR-064 §4):
+// SignAndSubmit reports the hash instead of an error. The same conversion
+// applies to any other resubmission of the same signed bytes.
+func TestSignAndSubmitTreatsAlreadyImportedAsSuccess(t *testing.T) {
 	chainA := newFakeChain()
 	chainB := newFakeChain()
 	var seed [32]byte
