@@ -26,7 +26,7 @@ and that the gate depends on three other decisions:
 | Dependency | Status (checked 2026-12-21 against `main` and GitHub) | Still missing for this gate |
 |---|---|---|
 | ADR-051 tenant secrets and key management | Accepted 2026-12-18 (`docs/adr/051-*.md`). Its acceptance authorizes no implementation | Each gate it names must still be met before a database uses its key hierarchy (DEK wrap, ADR-058 §6). Stage 1 code is reported merged; check each named gate before relying on it |
-| ADR-055 object and block storage | Proposed, on branch `claude/adr-055-object-and-block-storage`, not on `main` | Acceptance of ADR-055, including G4 (the shared replicated-volume fencing primitive) and G3 (tenant key custody). This is the main blocker |
+| ADR-055 object and block storage | Accepted 2026-12-18 on `main`, but gates G1 to G8 still apply before code. Corrected by ADR-068 (G3 met by ADR-051; G1 partly by ADR-068 and ADR-074) | G4 (replicated-volume write protocol and fencing wire format) is still open. ADR-076 proposes the on-chain epoch record for it |
 | P2P mesh (ADR-065, PR #447) | **Not accepted.** PR #447 is open and unmerged. No ADR-065 file exists on `main` | Acceptance of the mesh ADR (ADR-058 calls the gate ADR-020). This gate is needed for K8 and for any replication network |
 | ADR-068 storage nodes (#58) | Accepted and merged (PR #453). Authorizes slices 1 to 3 of #58 only | Nothing for this gate. Its client (PR #488, not merged) is only needed for database backups |
 
@@ -80,5 +80,5 @@ and the mesh gate are all accepted.** The export path must exist before any grou
 This draft was checked against `docs/adr/058-managed-databases.md` (full read), the numbering policy in
 `docs/adr/012-decentralization-roadmap-and-trust-boundaries.md` (submission order), the branch list on
 `origin` (073 claimed), the Status sections of ADR-051 and ADR-068 on `main`, and GitHub PRs #447 (open)
-and #453 (merged). ADR-055 was not re-read on its branch for this draft. No build or test was run: this
+and #453 (merged). ADR-055 was re-read on `main` (status Accepted, gates G1 to G8). No build or test was run: this
 is a docs-only change.
