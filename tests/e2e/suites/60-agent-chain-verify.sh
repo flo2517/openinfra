@@ -378,8 +378,12 @@ wait_until 60 1 "agent C's pull watcher started" \
 # workload below can only land on C.
 kill "$(cat "$agent_a_dir/agent.pid")" 2>/dev/null || true
 kill "$(cat "$agent_b_dir/agent.pid")" 2>/dev/null || true
+# A shell function is called directly, never through `bash -c`: a fresh bash
+# does not inherit heartbeat_ttl_expired, so the check would fail (127) on
+# every poll and the wait would time out even after the TTLs had expired.
+both_heartbeats_expired() { heartbeat_ttl_expired "$1" && heartbeat_ttl_expired "$2"; }
 wait_until 150 5 "agents A and B's heartbeat TTLs expire (C must be the only candidate)" \
-  bash -c "heartbeat_ttl_expired '$provider_id_a' && heartbeat_ttl_expired '$provider_id_b'" \
+  both_heartbeats_expired "$provider_id_a" "$provider_id_b" \
   || fail "agents A/B's heartbeats never expired after their stop -- is another candidate live?"
 
 # A fresh workload through the real Control Plane flow (the suite's user from
