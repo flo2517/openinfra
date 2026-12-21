@@ -488,8 +488,10 @@ const (
 	// remove_offer_for and declare_offer_attributes_for (call_index 2, 3, 5)
 	// with AnnounceOrigin: the Agent publishes its own offer, so the bridge no
 	// longer has these calls to encode.
-	supportedSpecVersion        = 25
-	supportedTransactionVersion = 15
+	// spec_version 25 -> 28, transaction_version 15 -> 17 (ADR-065): pallet-mesh
+	// joins at index 22 with three calls the bridge does not sign.
+	supportedSpecVersion        = 28
+	supportedTransactionVersion = 17
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0

@@ -154,6 +154,10 @@ pub trait LeaseCreator<AccountId, BlockNumber> {
     /// schedule_workload creates both atomically, and pallet-lease never
     /// removes a lease).
     fn lease_state(lease_id: u64) -> Option<LeaseState>;
+    /// `abandon_unstarted_lease` ended this lease's scheduling life. The
+    /// lease record itself stays `Created`, so anything keyed on the lease
+    /// that the terminal-transition hook would clean up is cleaned up here.
+    fn lease_abandoned(_lease_id: u64) {}
 }
 
 /// The mirror-maintenance seam (ADR-038 §3): pallet-resource-market and
@@ -1237,6 +1241,7 @@ pub mod pallet {
             // permanently. Idempotent like every removal here (an
             // unconditional kill; absent = no-op).
             DeliveryLocators::<T>::remove(lease_id);
+            T::LeaseCreator::lease_abandoned(lease_id);
             // ADR-046 §3/§4 (issue #230): the scheduling-side end of the
             // lease's life -- deposit released, pending slot freed. The
             // consumer lookup rides the record read above (the hash is

@@ -81,7 +81,7 @@ WireGuard's handshake is X25519 only, so recorded traffic is exposed to a future
 
 - One WireGuard interface per meshed lease. It is created in the host namespace and moved into the workload's network namespace, so the UDP socket stays on the host and the workload gets no capability, key or socket.
 - A small separate binary, `openinfra-mesh-helper`, runs with the needed network privileges and accepts three verbs over a local socket: attach, set peers, detach. The Agent itself gains no privilege. The helper validates that the target container is one the Agent manages.
-- Overlay address: `10.254.0.(slot + 1)/28`, unique within the network, with no allocator. Each peer's `AllowedIPs` is exactly its own `/32`, so a peer cannot send as another.
+- Overlay address: `10.254.0.(slot + 1)/27`, unique within the network, with no allocator. Each peer's `AllowedIPs` is exactly its own `/32`, so a peer cannot send as another.
 - Ports come from a bounded range the operator opens.
 
 ### 6. Reconciliation, revocation and failure

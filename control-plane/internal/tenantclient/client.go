@@ -105,9 +105,10 @@ const (
 // runtime renumbers and this pair does not follow).
 // 19/11 after ADR-047 slice 6/6 removed calculate_reward and RewardOrigin:
 // a call removal moves transaction_version, so this pair moves with it.
+// 28/17 after ADR-065: pallet-mesh adds calls, none this client signs yet.
 const (
-	SupportedSpecVersion        = 25
-	SupportedTransactionVersion = 15
+	SupportedSpecVersion        = 28
+	SupportedTransactionVersion = 17
 )
 
 // Errors, all named refusals.

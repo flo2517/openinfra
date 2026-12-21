@@ -396,7 +396,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // (call_index 2, retired) with its root-gated RegistrationOrigin: a
     // provider registers itself with `register_provider`. A call was REMOVED,
     // so the transaction encoding changes.
-    spec_version: 25,
+    // ADR-065 (pallet-mesh, index 22): bumped 25 -> 28, transaction_version
+    // 15 -> 17. Three calls are ADDED, and abandonment and lease
+    // terminalization now drop mesh membership. 26, 27 and 16 are taken by
+    // the runtime changes queued ahead of this one (#433, #441).
+    spec_version: 28,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -558,7 +562,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // vocabulary the bridge does not speak. No EXISTING call is
     // re-encoded. The agent-chain build constants are synced to 20/12 in
     // this same PR.
-    transaction_version: 15,
+    transaction_version: 17,
     system_version: 1,
 };
 
@@ -786,6 +790,10 @@ mod runtime {
     // runtime accepts its `Governance` origin yet (stage B wires it).
     #[runtime::pallet_index(21)]
     pub type Governance = pallet_governance::Pallet<Runtime>;
+    // ADR-065: membership of the tenant's WireGuard mesh. Index 22 --
+    // appended, nothing renumbered.
+    #[runtime::pallet_index(22)]
+    pub type Mesh = pallet_mesh::Pallet<Runtime>;
 }
 
 parameter_types! {
@@ -935,6 +943,12 @@ parameter_types! {
     /// (fee, burned) or storage (deposit, held). The maximum delivery
     /// (two 128-byte locators + prefix = 257 bytes) adds 3.
     pub const SchedulingDepositPerHundredBytes: u64 = 1;
+    /// ADR-065 §1: held from the tenant per lease in a mesh network, the
+    /// same per-state floor as the other ADR-046 §3 deposits.
+    pub const MeshMembershipDeposit: u64 = 10;
+    /// ADR-065 §1. Slot `n` gets `10.254.0.(n + 1)/27` (ADR-065 §5), so this
+    /// must not pass the /27's 30 host addresses.
+    pub const MaxNetworkMembers: u32 = 16;
     /// ADR-046 §3: `set_encryption_key`'s deposit -- "a small deposit",
     /// 10 = 1% of MinProviderStake, the same per-state floor as the
     /// scheduling fixed part. The key's size is fixed by type (1216
@@ -1543,6 +1557,62 @@ impl pallet_scheduling::LeaseCreator<interface::AccountId, BlockNumberFor<Runtim
         // directly, this bridge is the one read.
         pallet_openinfra_lease::Leases::<Runtime>::get(lease_id).map(|lease| lease.state)
     }
+    fn lease_abandoned(lease_id: u64) {
+        pallet_mesh::Pallet::<Runtime>::remove_lease(lease_id);
+    }
+}
+
+/// ADR-065 §1: the lease facts pallet-mesh gates on.
+pub struct MeshLeaseBridge;
+impl pallet_mesh::LeaseSource<interface::AccountId> for MeshLeaseBridge {
+    fn mesh_lease(lease_id: u64) -> Option<pallet_mesh::MeshLease<interface::AccountId>> {
+        let lease = pallet_openinfra_lease::Leases::<Runtime>::get(lease_id)?;
+        let open = matches!(
+            lease.state,
+            pallet_openinfra_lease::LeaseState::Created
+                | pallet_openinfra_lease::LeaseState::Active
+        );
+        Some(pallet_mesh::MeshLease {
+            consumer: lease.consumer,
+            provider: lease.provider,
+            live: open && frame_system::Pallet::<Runtime>::block_number() < lease.end,
+            has_delivery_locator: pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_id)
+                .is_some_and(|locators| !locators.is_empty()),
+        })
+    }
+}
+
+impl pallet_mesh::Config for Runtime {
+    type LeaseSource = MeshLeaseBridge;
+    type Currency = Balances;
+    type RuntimeHoldReason = RuntimeHoldReason;
+    type MembershipDeposit = MeshMembershipDeposit;
+    type MaxNetworkMembers = MaxNetworkMembers;
+    type WeightInfo = MeshWeightInfo;
+}
+
+/// DERIVED from each call's storage accesses, not measured: the mesh pallet
+/// has no benchmark suite yet.
+pub struct MeshWeightInfo;
+impl pallet_mesh::WeightInfo for MeshWeightInfo {
+    fn join_network() -> Weight {
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(50_000_000, 4_000).saturating_add(db.reads_writes(6, 4))
+    }
+    fn leave_network() -> Weight {
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(40_000_000, 4_000).saturating_add(db.reads_writes(4, 4))
+    }
+    fn publish_mesh_key() -> Weight {
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(30_000_000, 2_000).saturating_add(db.reads_writes(3, 1))
+    }
+}
+
+/// What ending a member lease adds to the call that ends it (ADR-065 §1):
+/// pallet-mesh's `remove_lease`, at the cost of a `leave_network`.
+fn mesh_removal_weight() -> Weight {
+    <MeshWeightInfo as pallet_mesh::WeightInfo>::leave_network()
 }
 
 /// ADR-038 §4's terminal-transition hook (issue #252) + ADR-047 §4's
@@ -1586,6 +1656,8 @@ impl pallet_openinfra_lease::OnLeaseTerminal<interface::AccountId, BlockNumberFo
         // with the lease. Idempotent unconditional removal; leases
         // without locators (the custodial v1 shape) are no-ops.
         pallet_scheduling::Pallet::<Runtime>::clear_delivery_locators(lease_id);
+        // ADR-065 §1: a terminal lease also leaves its mesh network.
+        pallet_mesh::Pallet::<Runtime>::remove_lease(lease_id);
     }
     fn release_scheduling(lease_id: u64) {
         // ADR-046 §3/§4 (issue #230): the fourth effect at the ONE
@@ -1739,6 +1811,7 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
         Weight::from_parts(29_195_000, 457)
             .saturating_add(db.reads(16))
             .saturating_add(db.writes(10))
+            .saturating_add(mesh_removal_weight())
     }
 
     fn confirm_deployed() -> Weight {
@@ -1850,6 +1923,7 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
         Weight::from_parts(35_087_000, 618)
             .saturating_add(db.reads(17))
             .saturating_add(db.writes(12))
+            .saturating_add(mesh_removal_weight())
     }
 
     fn request_completion() -> Weight {
@@ -1878,6 +1952,7 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
         Weight::from_parts(35_087_000, 618)
             .saturating_add(db.reads(17))
             .saturating_add(db.writes(12))
+            .saturating_add(mesh_removal_weight())
     }
 }
 
@@ -4321,6 +4396,141 @@ mod tests {
                 None,
                 "the empty-delivery lease is inert through terminalization"
             );
+        });
+    }
+
+    /// ADR-065 §1 on the real runtime: pallet-mesh reads the lease and its
+    /// locators through the bridge, and both ends of a lease -- a terminal
+    /// state and `abandon_unstarted_lease` -- take it out of its network and
+    /// give the deposit back.
+    #[test]
+    fn mesh_membership_follows_the_lease() {
+        use frame_support::{assert_noop, assert_ok, traits::fungible::InspectHold, BoundedVec};
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let provider = interface::AccountId::from([3_u8; 32]);
+        let tenant = interface::AccountId::from([1_u8; 32]);
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![(provider.clone(), 1_000_000), (tenant.clone(), 1_000_000)],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            assert_ok!(
+                pallet_provider_registry::Pallet::<Runtime>::register_provider(
+                    RuntimeOrigin::signed(provider.clone()),
+                    [3_u8; 32]
+                )
+            );
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::bond_stake(
+                RuntimeOrigin::signed(provider.clone()),
+                1_000
+            ));
+            for status in [
+                pallet_provider_registry::ProviderStatus::Verified,
+                pallet_provider_registry::ProviderStatus::Active,
+            ] {
+                assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
+                    RuntimeOrigin::root(),
+                    provider.clone(),
+                    status
+                ));
+            }
+            assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
+                RuntimeOrigin::signed(provider.clone()),
+                4_000,
+                4_096,
+                512,
+                BoundedVec::try_from(vec![1_u8]).unwrap()
+            ));
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
+                    RuntimeOrigin::root(),
+                    true
+                )
+            );
+            let sched = |seed: u8| {
+                assert_ok!(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                    RuntimeOrigin::signed(tenant.clone()),
+                    [seed; 32],
+                    pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                    pallet_scheduling::BoundedRequirements {
+                        cpu_millicores: 1_000,
+                        ram_mb: 100,
+                        storage_gb: 10,
+                    },
+                    pallet_scheduling::BoundedConstraints {
+                        required_zone: BoundedVec::default(),
+                        min_reputation_bps: 0,
+                        requires_vm: false,
+                    },
+                    100,
+                    pallet_scheduling::SPEC_VERSION_V1,
+                    delivery_two_locators(),
+                ));
+                pallet_scheduling::ScheduledWorkloads::<Runtime>::get([seed; 32])
+                    .expect("the decision is recorded")
+                    .lease_id
+            };
+            let (completed, abandoned) = (sched(0xF1), sched(0xF2));
+            let tag = [7_u8; 32];
+            let held = || {
+                Balances::balance_on_hold(
+                    &RuntimeHoldReason::Mesh(pallet_mesh::HoldReason::MeshMembership),
+                    &tenant,
+                )
+            };
+            for lease_id in [completed, abandoned] {
+                assert_ok!(Mesh::join_network(
+                    RuntimeOrigin::signed(tenant.clone()),
+                    lease_id,
+                    tag
+                ));
+                assert_ok!(Mesh::publish_mesh_key(
+                    RuntimeOrigin::signed(provider.clone()),
+                    lease_id,
+                    [9_u8; 32]
+                ));
+            }
+            assert_eq!(held(), 2 * MeshMembershipDeposit::get());
+
+            // Terminal state.
+            assert_ok!(Lease::update_lease_state(
+                RuntimeOrigin::root(),
+                completed,
+                pallet_openinfra_lease::LeaseState::Active
+            ));
+            assert_ok!(Lease::request_completion(
+                RuntimeOrigin::signed(tenant.clone()),
+                completed
+            ));
+            assert!(pallet_mesh::Memberships::<Runtime>::get(completed).is_none());
+            assert_eq!(held(), MeshMembershipDeposit::get());
+            assert_noop!(
+                Mesh::join_network(RuntimeOrigin::signed(tenant.clone()), completed, tag),
+                pallet_mesh::Error::<Runtime>::LeaseNotLive
+            );
+
+            // Abandonment: the lease stays `Created`, so it is the missing
+            // locators that keep it from joining again.
+            let now = System::block_number();
+            System::set_block_number(now.saturating_add(DeploymentTimeout::get()));
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::abandon_unstarted_lease(
+                    RuntimeOrigin::signed(tenant.clone()),
+                    abandoned
+                )
+            );
+            assert!(pallet_mesh::Memberships::<Runtime>::get(abandoned).is_none());
+            assert!(!pallet_mesh::Networks::<Runtime>::contains_key(
+                &tenant, tag
+            ));
+            assert_eq!(held(), 0);
         });
     }
 

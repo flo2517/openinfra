@@ -8640,6 +8640,7 @@ dependencies = [
  "pallet-availability",
  "pallet-escrow",
  "pallet-governance",
+ "pallet-mesh",
  "pallet-network-validator",
  "pallet-openinfra-lease",
  "pallet-openinfra-rewards",
@@ -9808,6 +9809,19 @@ dependencies = [
  "parity-scale-codec",
  "scale-info",
  "sp-core",
+ "sp-io",
+ "sp-runtime",
+]
+
+[[package]]
+name = "pallet-mesh"
+version = "0.1.0"
+dependencies = [
+ "frame-support",
+ "frame-system",
+ "pallet-balances",
+ "parity-scale-codec",
+ "scale-info",
  "sp-io",
  "sp-runtime",
 ]
