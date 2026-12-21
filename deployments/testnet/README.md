@@ -48,5 +48,7 @@ Nothing in this directory carries secrets. Keys and the raw chain spec go under
   The RPC is on loopback only. Authorities expose no port.
 - The faucet serves a page on http://127.0.0.1:8090 and grants 1 000 per address per UTC
   day, with 100 000 per day in total. Its account is the genesis allocation below.
+  It answers once the transfer is finalized, one transfer at a time. A 504 answer means the
+  transfer could not be confirmed: check the balance, since the quota stays charged.
 - The existing `deployments/local/blockchain-testnet/` stack uses dev seeds and is
   for local use only. Do not reuse its keys here.

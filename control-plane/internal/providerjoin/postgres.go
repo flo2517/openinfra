@@ -98,6 +98,9 @@ func (r *PostgresRepository) CompleteJoin(ctx context.Context, completion Comple
 		if existingChallengeID != completion.Challenge.ChallengeID || !bytes.Equal(existingRequestHash, completion.RequestHash[:]) {
 			return Completion{}, ErrConflict
 		}
+		if sharedv1.NodeStatus(existingStatus) == sharedv1.NodeStatus_NODE_STATUS_REVOKED {
+			return Completion{}, ErrProviderRevoked
+		}
 		completion.ProviderID = existingProviderID
 		completion.RegisteredAt = existingRegisteredAt
 		completion.Status = sharedv1.NodeStatus(existingStatus)
@@ -140,12 +143,16 @@ func (r *PostgresRepository) CompleteJoin(ctx context.Context, completion Comple
 	// composite key keeps the registered one (dual-accept, and an Agent
 	// rollback must not erase it).
 	var registeredComposite []byte
+	var registeredStatus int16
 	err = tx.QueryRow(ctx, `
-		SELECT composite_public_key FROM providers WHERE provider_id = $1 FOR UPDATE`,
+		SELECT composite_public_key, status FROM providers WHERE provider_id = $1 FOR UPDATE`,
 		completion.ProviderID,
-	).Scan(&registeredComposite)
+	).Scan(&registeredComposite, &registeredStatus)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return Completion{}, err
+	}
+	if sharedv1.NodeStatus(registeredStatus) == sharedv1.NodeStatus_NODE_STATUS_REVOKED {
+		return Completion{}, ErrProviderRevoked
 	}
 	if len(registeredComposite) > 0 && len(challengeComposite) > 0 && !bytes.Equal(registeredComposite, challengeComposite) {
 		return Completion{}, ErrCompositeKeyMismatch
@@ -212,6 +219,18 @@ func (r *PostgresRepository) ActivateProvider(ctx context.Context, providerID st
 			_ = tx.Rollback(ctx)
 		}
 	}()
+
+	var currentStatus int16
+	err = tx.QueryRow(ctx, `SELECT status FROM providers WHERE provider_id = $1 FOR UPDATE`, providerID).Scan(&currentStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Completion{}, ErrProviderNotFound
+	}
+	if err != nil {
+		return Completion{}, err
+	}
+	if sharedv1.NodeStatus(currentStatus) == sharedv1.NodeStatus_NODE_STATUS_REVOKED {
+		return Completion{}, ErrProviderRevoked
+	}
 
 	command, err := tx.Exec(ctx, `
 		UPDATE providers
@@ -295,6 +314,7 @@ func (r *PostgresRepository) ListRevokedProviderIDs(ctx context.Context) ([]stri
 // Reconciler: providers whose outbox row is READY or RETRY and due (no
 // backoff scheduled, or the backoff has elapsed), oldest first so a
 // persistently failing registration cannot starve others out of the batch.
+// Revoked providers are never due: nothing is submitted on chain for them.
 func (r *PostgresRepository) DueChainRegistrations(ctx context.Context, limit int) ([]PendingChainRegistration, error) {
 	rows, err := r.pool.Query(ctx, `
 		SELECT cr.provider_id, p.public_key, cr.attempt_count
@@ -302,8 +322,9 @@ func (r *PostgresRepository) DueChainRegistrations(ctx context.Context, limit in
 		JOIN providers p ON p.provider_id = cr.provider_id
 		WHERE cr.state IN ('READY', 'RETRY')
 		  AND (cr.next_attempt_at IS NULL OR cr.next_attempt_at <= now())
+		  AND p.status <> $2
 		ORDER BY cr.created_at
-		LIMIT $1`, limit)
+		LIMIT $1`, limit, int16(sharedv1.NodeStatus_NODE_STATUS_REVOKED))
 	if err != nil {
 		return nil, err
 	}
