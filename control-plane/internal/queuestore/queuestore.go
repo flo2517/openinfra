@@ -61,6 +61,18 @@ type Config struct {
 	BlockHeight func() uint64
 }
 
+// TruncationReport says a tail was cut during Open. It is never silent: an
+// operator must be able to see that acked data could have been lost, because a
+// complete last frame with a bad checksum cannot be told apart from an acked
+// record that rotted on disk.
+type TruncationReport struct {
+	Path         string
+	Offset       int64  // byte offset the file was cut to
+	LastSequence uint64 // last sequence recovered in this chain (0 if none)
+	QueueID      string // hex
+	Producer     string // hex
+}
+
 // Stored is one record read back from the store.
 type Stored struct {
 	Entry      queueentry.Entry
@@ -84,12 +96,14 @@ type segment struct {
 }
 
 type chain struct {
-	firstSeq uint64
-	tipSeq   uint64
-	tipHash  [32]byte
-	locs     []loc
-	segs     []*segment
-	bytes    int64
+	queueHex    string
+	producerHex string
+	firstSeq    uint64
+	tipSeq      uint64
+	tipHash     [32]byte
+	locs        []loc
+	segs        []*segment
+	bytes       int64
 }
 
 // Store is a single-node queue store.
@@ -100,7 +114,16 @@ type Store struct {
 	queues map[string]int64  // queueHex -> bytes
 	leases map[leaseKey]*leaseState
 	lfiles map[string]*os.File // queueHex -> leases.log
+	trunc  []TruncationReport
 	closed bool
+}
+
+// Truncations returns every tail cut during Open, in the order they happened.
+// An empty result means nothing was cut.
+func (s *Store) Truncations() []TruncationReport {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]TruncationReport(nil), s.trunc...)
 }
 
 // Open loads or creates the store. It refuses to start when disabled, and
@@ -401,7 +424,7 @@ func (s *Store) loadChain(qh, ph string) error {
 	}
 	sort.Strings(files)
 	_, key := chainKey(queueID, producer)
-	c := &chain{firstSeq: 1}
+	c := &chain{firstSeq: 1, queueHex: qh, producerHex: ph}
 	s.chains[key] = c
 	for i, name := range files {
 		last := i == len(files)-1
@@ -447,6 +470,10 @@ func (s *Store) loadSegment(c *chain, path string, last bool) (*segment, error) 
 					_ = f.Close()
 					return nil, terr
 				}
+				s.trunc = append(s.trunc, TruncationReport{
+					Path: path, Offset: off, LastSequence: c.tipSeq,
+					QueueID: c.queueHex, Producer: c.producerHex,
+				})
 				break
 			}
 			_ = f.Close()
