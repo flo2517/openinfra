@@ -639,19 +639,28 @@ The anchor is supplied by the verifier from its own source. The manifest never s
 
 **Restore limits (review E1, E2, E3).** A snapshot with a setuid or setgid mode is refused, not stripped, because the mode is hashed. Its record count is bounded at 2^20 before any write. A link's mode must be 0777.
 
-## Amendment 3 (Proposed): storage of sealed chunks as ordinary objects
+## Amendment 3 (Proposed): v1 storage of sealed chunks, packed objects, tenant-client restore
 
-Status: Proposed. Not accepted. It is a deviation from ADR-057 §2 and needs the owner's decision. The current implementation (`control-plane/pkg/tenantsnapshot/upload.go`, not in this PR) writes each sealed chunk as an ordinary object of the storage client, through the storage client's `Put`, which encrypts it again.
+Status: Proposed. Not accepted. It is a deviation from ADR-057 §2 and needs the owner's decision. Implementation: `pkg/tenantsnapshot/upload.go` and `packed.go` (local, not in PR #517).
 
-**What it does.** Objects are named `snapshots/<snapshot_id>/chunks/<index>`. The manifest is written after the chunks, and its signature after the manifest, so a snapshot without a manifest is never complete.
+**Decision requested.** Whether v1 restores snapshots only through the tenant's own client. Recommended: yes. Restore to another provider is a separate ADR (below).
 
-**Consequences, stated plainly.**
+**Layout.** Sealed chunks are stored with the storage client's ordinary `Put`, not one per object. Each object holds up to 63 consecutive sealed chunks, concatenated in index order: 63 × 1,052,672 bytes = 66,060,096 bytes, just under 64 MiB, so the padding is about 1%. Objects are named `snapshots/<snapshot_id>/objects/<object number>`. The location of chunk `i` is derived from its index: object `i / 63`, offset `(i mod 63) × 1,052,672`. The manifest does not change. The manifest is written after the objects, and its signature after the manifest, so a snapshot without a manifest is never complete.
 
-- **D1, encryption.** The chunk is encrypted twice, once by the snapshot layer and once by the storage client, with two keys. This is not a cryptographic weakness: each layer is an AEAD under its own key.
-- **D2, storage cost.** The storage client pads each object to a power of two (#488). A full sealed chunk is 256 × 4112 = 1,052,672 bytes, just above 2^20 = 1,048,576, so it is stored as 2 MiB on each of the three nodes: about 6 MiB of storage for 1 MiB of volume data. Chunks of 255 blocks (1,048,560 bytes) would fit under 2^20 and remove most of the padding; that changes the cut and therefore the format, so it must be decided before any snapshot exists.
-- **D3, portability.** Another provider can no longer fetch and verify a snapshot on its own (ADR-057 §5). The objects are only readable with the tenant's storage index and secrets root, which a restoring provider does not hold. A storage node serves a blob only to the storage key that wrote it, so carrying locations and the outer key in the restore order would not be enough. Another provider could fetch a snapshot only after a tenant-signed read authorization exists in the node protocol, which needs its own ADR.
-- **Cost, measured.** On 64 MiB, here: the snapshot seal runs at about 494 MB/s (136 ms per pass), and one emulated second AEAD layer at about 874 MB/s (77 ms). This is an order-of-magnitude emulation, not the storage client's own format; the real cost needs a measurement with #488.
+**What this means in practice.**
 
-**Alternatives.** (a) An entry point in the storage client that accepts already-sealed bytes, so that each chunk is encrypted once and the snapshot's chunk digest is the storage identity (ADR-055 §2). It needs an ADR-068 amendment: the client must not be able to tell ciphertext from plaintext, and the snapshot layer then owns padding (nodes refuse blobs under 65,552 bytes), key freshness and erasure. It does not fix D3. (b) No storage change: keep an ordinary `Put`, restore through the tenant's client, and pack sealed chunks into larger objects. 63 chunks of 1,052,672 bytes fit in 64 MiB, about 1% padding. This removes D2 and reduces the index to one entry per 63 chunks, because `Put` rewrites the whole index. It keeps the double encryption, whose cost is CPU only. D3 stays: v1 restores through the tenant's client.
+- Restoring a snapshot, on the same or on another provider, requires the tenant's client to be online. The client reads the storage index, the secrets root and the objects, then gives the provider the sealed bytes or the plaintext to verify.
+- Moving a volume to another provider is therefore a tenant action that the tenant's client carries out. The provider cannot do it alone.
+- Snapshot creation is unchanged. It needs the tenant's client too, because the tenant signs the manifest.
 
-**Recommendation.** For v1, alternative (b): no change to the storage layer, packed objects, restore through the tenant's client. Portable restore by another provider (D3) is a separate decision that needs its own ADR for read authorization. Do not present the third way as the portable format.
+**What is not solved.**
+
+- **Double encryption (cost, not a weakness).** Each chunk is encrypted once by the snapshot layer and once by the storage client, with two keys, both AEAD. The measured cost on 64 MiB here: the snapshot seal runs at about 494 MB/s, one emulated second AEAD layer at about 874 MB/s (order of magnitude only; the storage client's own format may differ).
+- **Provider-to-provider restore (D3).** A storage node serves a blob only to the storage key that wrote it. Another provider cannot fetch a snapshot, even with the locations and the outer key. That needs a tenant-signed read authorization in the node protocol, which needs its own ADR (ADR-068 amendment or a new ADR). It is out of v1.
+
+**Alternatives considered.**
+
+- (a) An entry point in the storage client for already-sealed bytes. It removes the double encryption, but needs an ADR-068 amendment: the client must not be able to tell ciphertext from plaintext, and the snapshot layer then owns padding (nodes refuse blobs under 65,552 bytes), key freshness and erasure. It does not solve provider-to-provider restore. Not chosen for v1: it changes the storage layer for no gain in v1.
+- (b) Packed objects through the ordinary `Put`, as above. Chosen.
+
+**Next ADR (not written here).** Provider-to-provider restore: a tenant-signed read authorization for storage nodes, and the restore order that carries it.
