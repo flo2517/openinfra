@@ -639,13 +639,13 @@ The anchor is supplied by the verifier from its own source. The manifest never s
 
 **Restore limits (review E1, E2, E3).** A snapshot with a setuid or setgid mode is refused, not stripped, because the mode is hashed. Its record count is bounded at 2^20 before any write. A link's mode must be 0777. The archiver applies the same two bounds when it writes, so a volume with a setuid or setgid file, or with 2^20 records or more (counting the root and not the end marker), is refused before any chunk is sealed: such a volume cannot be snapshotted in v1, and no snapshot is produced that restore would refuse.
 
-## Amendment 3 (Proposed): v1 storage of sealed chunks, packed objects, tenant-client restore
+## Amendment 3 (Accepted): v1 storage of sealed chunks, packed objects, tenant-client restore
 
 Status: Accepted, decided by the coordinator under the owner's delegation of 2026-12-21 (the recommended option). It is a deviation from ADR-057 §2. Implementation: `pkg/tenantsnapshot/upload.go` and `packed.go` (the tenant service is on `claude/project-thread-g0fdo8-packing`; the ADR text is on this branch).
 
 **Decision requested.** Whether v1 restores snapshots only through the tenant's own client. Recommended: yes. Restore to another provider is a separate ADR (below).
 
-**Layout.** Sealed chunks are stored with the storage client's ordinary `Put`, not one per object. Each object holds up to 63 consecutive sealed chunks, concatenated in index order: 63 × 1,052,672 bytes = 66,060,096 bytes, just under 64 MiB, so the padding is about 1%. Objects are named `snapshots/<snapshot_id>/objects/<object number>`. The location of chunk `i` is derived from its index: object `i / 63`, offset `(i mod 63) × 1,052,672`. The manifest does not change. The manifest is written after the objects, and its signature after the manifest, so a snapshot without a manifest is never complete.
+**Layout.** Sealed chunks are stored with the storage client's ordinary `Put`, not one per object. Each object holds up to 63 consecutive sealed chunks, concatenated in index order: 63 × 1,052,672 bytes = 66,318,336 bytes, just under 64 MiB, so the padding is about 1%. Objects are named `snapshots/<snapshot_id>/objects/<object number>`. The location of chunk `i` is derived from its index: object `i / 63`, offset `(i mod 63) × 1,052,672`. The manifest does not change. The manifest is written after the objects, and its signature after the manifest, so a snapshot without a manifest is never complete.
 
 **What this means in practice.**
 
