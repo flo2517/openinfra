@@ -47,12 +47,21 @@ func (s *Store) leaseFile(qh string) (*os.File, error) {
 	if f := s.lfiles[qh]; f != nil {
 		return f, nil
 	}
-	if err := os.MkdirAll(filepath.Join(s.cfg.Dir, "queue", qh), 0o700); err != nil {
+	qdir := filepath.Join(s.cfg.Dir, "queue", qh)
+	if err := mkdirDurable(qdir); err != nil {
 		return nil, err
 	}
+	_, statErr := os.Stat(s.leasePath(qh))
+	created := os.IsNotExist(statErr)
 	f, err := os.OpenFile(s.leasePath(qh), os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
+	}
+	if created {
+		if err := syncDir(qdir); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 	}
 	s.lfiles[qh] = f
 	return f, nil

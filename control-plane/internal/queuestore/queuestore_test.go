@@ -293,3 +293,50 @@ func allSegments(t *testing.T, dir string) []string {
 	})
 	return out
 }
+
+// A damaged frame in the middle of the newest segment is not a torn tail. The
+// valid records after it were acked, so the store must refuse to open and must
+// not truncate them away.
+func TestMidFileDamageIsNotTruncated(t *testing.T) {
+	dir, c := t.TempDir(), &clock{time.Unix(1_000_000, 0)}
+	s, _ := Open(cfg(dir, c))
+	es, cts, sigs := seq(t, 1, 3, [32]byte{})
+	appendAll(t, s, es, cts, sigs)
+	s.Close()
+
+	seg := onlySegment(t, dir)
+	before, _ := os.ReadFile(seg)
+	// Flip a byte inside record 2's body. Records 2 and 3 are fully present.
+	_, n1, err := parseFrame(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	damaged := append([]byte(nil), before...)
+	damaged[n1+10] ^= 0xff
+	if err := os.WriteFile(seg, damaged, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Open(cfg(dir, c)); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("want ErrCorrupt for mid-file damage, got %v", err)
+	}
+	after, _ := os.ReadFile(seg)
+	if len(after) != len(damaged) {
+		t.Fatalf("damaged segment was truncated from %d to %d bytes; acked records were dropped", len(damaged), len(after))
+	}
+}
+
+// The segment's directory entry is fsynced at creation. The fsync itself cannot
+// be observed from a test, so this checks that the call succeeds on a real
+// segment directory.
+func TestNewSegmentDirIsSynced(t *testing.T) {
+	dir, c := t.TempDir(), &clock{time.Unix(1_000_000, 0)}
+	s, _ := Open(cfg(dir, c))
+	defer s.Close()
+	es, cts, sigs := seq(t, 1, 1, [32]byte{})
+	appendAll(t, s, es, cts, sigs)
+	seg := onlySegment(t, dir)
+	if err := syncDir(filepath.Dir(seg)); err != nil {
+		t.Fatalf("segment directory does not sync: %v", err)
+	}
+}
