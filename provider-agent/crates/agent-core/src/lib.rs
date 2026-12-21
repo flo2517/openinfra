@@ -9,6 +9,7 @@ pub mod float;
 pub mod identity;
 pub mod local_state;
 pub mod observation;
+pub mod provider_key_statement;
 pub mod queue_entry;
 pub mod secret_update;
 
