@@ -10,13 +10,14 @@ import (
 
 // fakeChain is the finalized registry. It can be told to fail.
 type fakeChain struct {
-	records map[[32]byte]Record
-	height  uint64
-	fail    bool
+	records   map[[32]byte]Record
+	height    uint64
+	fail      bool // height and queue reads fail
+	failQueue bool // only the queue read fails
 }
 
 func (c *fakeChain) Queue(id [32]byte) (Record, error) {
-	if c.fail {
+	if c.fail || c.failQueue {
 		return Record{}, errors.New("rpc down")
 	}
 	return c.records[id], nil
@@ -132,23 +133,102 @@ func TestChainUnreadableRefuses(t *testing.T) {
 	}
 }
 
-// A removed consumer loses access once the admission is older than MaxAge.
-func TestStaleAdmissionIsRefused(t *testing.T) {
+// Renewal: an admission older than RenewEvery is re-read from the chain and
+// renewed, so it holds for as long as the chain still matches.
+func TestRenewalKeepsAdmissionAlive(t *testing.T) {
 	f := newFixture(t)
 	a, err := Admit(f.chain, f.queueID, f.policy, f.replicas)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.chain.height = a.AdmittedAt + MaxAge
+	for h := uint64(1000); h < 10000; h += 50 {
+		f.chain.height = h
+		if err := a.Current(f.chain); err != nil {
+			t.Fatalf("height %d: an unchanged commitment must keep the admission: %v", h, err)
+		}
+	}
+	if a.AdmittedAt < 9950-RenewEvery {
+		t.Fatalf("renewal must move AdmittedAt forward, got %d", a.AdmittedAt)
+	}
+}
+
+// Before RenewEvery blocks the node does not re-read, so a change is seen at the next renewal.
+func TestNoRereadBeforeRenewEvery(t *testing.T) {
+	f := newFixture(t)
+	a, err := Admit(f.chain, f.queueID, f.policy, f.replicas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.chain.failQueue = true
+	f.chain.height = a.AdmittedAt + RenewEvery - 1
 	if err := a.Current(f.chain); err != nil {
-		t.Fatalf("at the limit the admission still holds: %v", err)
+		t.Fatalf("before the renewal point no read is needed: %v", err)
 	}
-	f.chain.height = a.AdmittedAt + MaxAge + 1
-	if err := a.Current(f.chain); !errors.Is(err, ErrStale) {
-		t.Fatalf("want stale, got %v", err)
+}
+
+// Lapse 1: the commitment changed on chain (owner's new policy not yet admitted).
+func TestRenewalRefusesChangedCommitment(t *testing.T) {
+	f := newFixture(t)
+	a, err := Admit(f.chain, f.queueID, f.policy, f.replicas)
+	if err != nil {
+		t.Fatal(err)
 	}
+	id := tenantclient.QueueIDHash(f.owner, f.queueID)
+	rec := f.chain.records[id]
+	rec.Commitment = [32]byte{0xEE}
+	f.chain.records[id] = rec
+	f.chain.height = a.AdmittedAt + RenewEvery
+	if err := a.Current(f.chain); !errors.Is(err, ErrCommitment) {
+		t.Fatalf("want commitment refusal, got %v", err)
+	}
+}
+
+// Lapse 2: the queue is retired.
+func TestRenewalRefusesRetiredQueue(t *testing.T) {
+	f := newFixture(t)
+	a, err := Admit(f.chain, f.queueID, f.policy, f.replicas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := tenantclient.QueueIDHash(f.owner, f.queueID)
+	rec := f.chain.records[id]
+	rec.Retired = true
+	f.chain.records[id] = rec
+	f.chain.height = a.AdmittedAt + RenewEvery
+	if err := a.Current(f.chain); !errors.Is(err, ErrRetired) {
+		t.Fatalf("want retired refusal, got %v", err)
+	}
+}
+
+// Lapse 3: the queue is no longer in the registry.
+func TestRenewalRefusesUnknownQueue(t *testing.T) {
+	f := newFixture(t)
+	a, err := Admit(f.chain, f.queueID, f.policy, f.replicas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.chain.records = map[[32]byte]Record{}
+	f.chain.height = a.AdmittedAt + RenewEvery
+	if err := a.Current(f.chain); !errors.Is(err, ErrUnknownQueue) {
+		t.Fatalf("want unknown queue refusal, got %v", err)
+	}
+}
+
+// Lapse 4: the chain cannot be read, at the head or at the queue record.
+func TestRenewalRefusesUnreadableChain(t *testing.T) {
+	f := newFixture(t)
+	a, err := Admit(f.chain, f.queueID, f.policy, f.replicas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.chain.height = a.AdmittedAt + RenewEvery
+	f.chain.failQueue = true
+	if err := a.Current(f.chain); !errors.Is(err, ErrChainUnreadable) {
+		t.Fatalf("unreadable queue record must refuse, got %v", err)
+	}
+	f.chain.failQueue = false
 	f.chain.fail = true
 	if err := a.Current(f.chain); !errors.Is(err, ErrChainUnreadable) {
-		t.Fatalf("an unreadable chain must refuse, got %v", err)
+		t.Fatalf("unreadable head must refuse, got %v", err)
 	}
 }
