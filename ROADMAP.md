@@ -23,11 +23,11 @@ Status as of 2026-12-21. Two tracks run side by side:
 
 The order that follows from the dependencies:
 
-1. **Land the work in flight.** The signed deploy path (#433, #438, #444), the governance work (#441, ADR-049 and #337), the mesh pallet (#447), and the storage client (#488). Most later steps wait on one of these.
+1. **Land the work in flight.** The signed deploy path (#433, #438, #444), governance verification (#441, with #337), the mesh pallet (#447), and the storage client (#488). Most later steps wait on one of these. Today (2026-12-21): ADR-049 stages A to D (part 1) are merged. #433, #438, #444, #441, #447 and #488 are open pull requests, and #337 is an open issue.
 2. **AWS 1 and AWS 2 in parallel.** AWS 1 (GPU, secrets, CLI) needs only step 1. AWS 2 (images, observability, snapshots) also needs object storage (#58, ADR-068).
 3. **AWS 3** (managed databases, queues, load balancing) needs the epoch record (ADR-076), snapshots and backups from AWS 2, and metrics (#343). Autoscaling also waits for ADR-072.
 4. **AWS 4** (functions, console). Public function endpoints need the gateway nodes (#54, ADR-069), which belong to v4.0.
-5. **AWS 5** (economy and mainnet). Real tokens need the security audit fixes (#341), the economy implementation (ADR-059), a public multi-operator testnet (#340), and a legal review before any public token.
+5. **AWS 5** (economy and mainnet). Real tokens wait for the audit fixes (#341, in progress), the economy implementation (ADR-059), a public multi-operator testnet (#340), and a legal review before any public token.
 
 Mainnet readiness also means that the Control-Plane-kill test (rows K1 to K9, ADR-043) passes in CI, and that the SLOs in #341 are measured.
 
@@ -118,7 +118,7 @@ TEE support, distributed attestation, auto-migration and P2P IaC. Stage 4 of ADR
 
 ## AWS service track
 
-These milestones are the cloud services on top of the decentralized network. Each one lists what it delivers, what it depends on, how we build it, how we know it is done, and where it stands today. Issue numbers are GitHub issues; ADR numbers are in `docs/adr/`.
+These milestones are the cloud services on top of the decentralized network. Each one lists what it delivers, what it depends on, how we build it, how we know it is done, and where it stands today. Issue numbers are GitHub issues; ADR numbers are in `docs/adr/`. The "Today" line of each step is the state on 2026-12-21.
 
 ### AWS 1 — GPU compute, tenant secrets and CLI
 
@@ -126,26 +126,19 @@ Issues: #342 (GPU, ADR-054), #344 (secrets, ADR-051), #346 (CLI, SDK and Terrafo
 
 - **Delivers.** GPU offers and GPU workloads, with attribution and measurement. Tenant secrets delivered sealed to the Agent, with rotation. One signed CLI, SDK and Terraform provider.
 - **Depends on.** The signed lease lifecycle and deploy path (#433, #438, #444).
-- **How we build it.** Each slice is a small pull request, with tests at the level the ADR requires. GPU work is first reviewed on the class list, then on the on-chain offer fields, then on placement. Runtime changes bump `spec_version` in the same pull request.
+- **How we build it.** Each slice is a small pull request, with tests at the level the ADR requires. GPU work goes in the order class list, offer fields, placement. Runtime changes bump `spec_version` in the same pull request.
 - **Done when.** A GPU lease runs on a real GPU provider and its usage is measured. A tenant deploys a workload with a secret and rotates it, using the CLI only. The stop and status commands work with the Control Plane stopped.
-- **Status today (2026-12-21).**
-  - GPU: inventory and device assignment merged (#461), named GPU class list merged (#494). Docker passthrough open as #542 (off by default). Slice 2, the on-chain GPU offer fields, is local and needs a runtime version bump. Placement and GPU proofs come later (proofs wait for #57). Never run on GPU hardware yet.
-  - Secrets: stage 1 merged (#392, #396). The signed `SecretUpdate` message and checks merged (#454, #474). Rotation into the running workload is local.
-  - CLI: stage A merged (#446: loopback-gated chain RPC, `status`, `stop`). TypeScript SDK submit (#540), Python SDK submit (#543) and the confirm-before-sign call (#534) are open. The Terraform provider is local. ADR-062 Q3 is settled: the tenant CLI keeps its own chain node.
+- **Today (2026-12-21).** GPU: inventory, device assignment and the class list are merged (#461, #494), and Docker passthrough is merged (#542, off by default). The on-chain offer fields are local and need a runtime version bump. Placement comes next, and GPU proofs wait for #57. Not yet run on GPU hardware. Secrets: stage 1 and the signed `SecretUpdate` message are merged (#392, #396, #454, #474). Rotation into the running workload is local. CLI: stage A is merged (#446). The TypeScript and Python SDK submit (#540, #543) and the confirm-before-sign call (#534) are open. The Terraform provider is local. ADR-062 Q3 is settled: the tenant CLI keeps its own chain node.
 
 ### AWS 2 — Storage, images and observability
 
 Issues: #345 (image registry, ADR-052 and ADR-077), #343 (observability, ADR-053 and ADR-078), #349 (snapshots, ADR-057).
 
 - **Delivers.** Images pinned by digest and signed by the tenant. Tenant logs, metrics and alarms that are readable without the Control Plane. Portable snapshots of volumes that restore on another provider.
-- **Depends on.** Object storage (#58, ADR-068), in v5.0. Slice 2 is open as #488.
+- **Depends on.** Object storage (#58, ADR-068), in v5.0. Its client is open as #488.
 - **How we build it.** Image enforcement goes in stages: report-only first, then enforcement, which stays off by default until the report data exists. Logs and metrics are sealed and signed before they are stored. Snapshot restores are checked byte for byte against the format in ADR-057.
 - **Done when.** An image is pulled with its signature checked, under enforcement. A tenant reads its logs and metrics from storage with the Control Plane stopped. A snapshot restores on another provider with identical bytes.
-- **Status today (2026-12-21).**
-  - Storage: ADR-068 merged (#453), storage node merged (#471). Client and `tenantctl object` open as #488. Slice 3 (S3 gateway) is local. The pointer and index pallet (ADR-074) is accepted; its runtime step is next.
-  - Images: digest pinning open as #464. Signature carrier open as #470. `tenantctl` signing open as #477, stacked on #470. Report-only and enforcement stages are local patches. ADR-077 (image layers through storage) merged as a proposal (#511); its code waits for storage slice 2.
-  - Observability: observation buffer merged (#451), container log capture merged (#468). Sealing and signing open as #469. The sink is decentralized storage (ADR-053 Amendment 3, local). Metrics and alarm patches are local. The log reader needs a sealed-batch wire format and waits for storage. Metering rules (ADR-078) merged as a proposal (#514). Their code is local and stays off until the owner sets the metering epoch.
-  - Snapshots: portable format merged (#497), manifest signing merged (#498). Restore to staging and manifest encoding are local. ADR-057 Amendment 2 (on chunk encryption) is still a proposal.
+- **Today (2026-12-21).** Storage: ADR-068 and its storage node are merged (#453, #471). The client is open as #488, the S3 gateway slice is local, and the pointer pallet (ADR-074) waits for its runtime step. Images: digest pinning (#464), signature carrier (#470) and `tenantctl` signing (#477) are open. The report-only and enforcement stages are local. ADR-077 is merged as a proposal (#511), and its code waits for storage. Observability: the observation buffer (#451) and log capture (#468) are merged. Sealing and signing is open as #469. The sink is decentralized storage (ADR-053 Amendment 3, local). Metrics and alarms are local. Metering rules (ADR-078) are merged as a proposal (#514), and their code stays off until the owner sets the metering epoch. Snapshots: the format (#497) and manifest signing (#498) are merged. Restore and manifest encoding are local. ADR-057 Amendment 2 is a proposal.
 
 ### AWS 3 — Managed databases, queues and load balancing
 
@@ -155,10 +148,7 @@ Issues: #350 (managed databases, ADR-058 and ADR-075), #351 (queues, ADR-060 and
 - **Depends on.** The epoch record (ADR-076, on chain), backups from AWS 2, metrics from AWS 2 (#343), and the gateway (#54) for public routing.
 - **How we build it.** Database writes are fenced by the on-chain epoch before any write, so a stale primary cannot write. Queues start as a single node, then gain quorum append (ADR-070). Load balancing starts as a library with a fake clock, then gets routed traffic only behind the gateway. The autoscaler is not built until ADR-072 is accepted and the metrics exist.
 - **Done when.** A database survives the loss of one replica without losing acknowledged writes. A queue delivers a signed message, and a replayed message is refused. Traffic reaches the replicas of a group through the gateway. The autoscaler is built only after ADR-072.
-- **Status today (2026-12-21).**
-  - Databases: ADR-058 and ADR-075 accepted. ADR-076 (epoch record) accepted. The epoch pallet is local (runtime index 25). The single-instance database slice and the epoch fence prototype are local.
-  - Queues: ADR-070, ADR-071 and ADR-073 accepted. Queue node with replay cache merged (#509). ADR-073 proposal merged (#492). Queue send and verified receive open as #529. The queue registry pallet is local (index 24). The Agent forwarder is local and waits for a fix before any queue path is public. No queue path is served yet.
-  - Load balancing: ADR-056 accepted. Replica-group pallet call and v2 groups are local. Replica-group pull request open as #441 (draft, with the governance work). The health-window and routing library is local. Public routing waits for the gateway (#54, ADR-069, still a proposal). ADR-072 (autoscaler) is a proposal and on hold until metrics exist.
+- **Today (2026-12-21).** Databases: ADR-058, ADR-075 and ADR-076 are accepted. The epoch pallet is local (runtime index 25), and so are the single-instance database slice and the epoch fence prototype. Queues: ADR-070, ADR-071 and ADR-073 are accepted. The queue node with its replay cache is merged (#509), and the ADR-073 proposal is merged (#492). Queue send and verified receive is open as #529. The queue registry pallet and the Agent forwarder are local. No queue path is served yet. Load balancing: ADR-056 is accepted. The replica-group pallet call and v2 groups are local. The replica-group pull request is #441 (open, draft). The health-window and routing library is local. Public routing waits for the gateway (#54, ADR-069, still a proposal). ADR-072 (autoscaler) is a proposal and on hold until metrics exist.
 
 ### AWS 4 — Serverless functions, console and public access
 
@@ -168,21 +158,14 @@ Issues: #352 (serverless functions, ADR-061 and ADR-066), #347 (web console, ADR
 - **Depends on.** The CLI (AWS 1), logs and metrics (AWS 2), the gateway nodes (#54, ADR-069), and the economy gates (ADR-059) for billing views.
 - **How we build it.** Functions run in a sandbox on the Agent, and the caller is authenticated per invocation (ADR-067). The console is read-only first (catalogue and provider views). Signing stays in the CLI. Billing views wait for the economy gates.
 - **Done when.** A function is invoked through the gateway, with caller authentication and the metering caps enforced. The console shows real chain and provider data in read-only views, and never holds a key.
-- **Status today (2026-12-21).**
-  - Functions: ADR-061 and ADR-066 accepted. ADR-045 amendments 4 and 5 accepted. A 17-patch series is local (caller gate, Agent function service, sandbox, tenant listener). Nothing is merged yet.
-  - Console: ADR-063 accepted. Asset guard merged (#449). Live check against the dev stack open as #508. The read-only build is not started. Billing views wait for ADR-059 and ADR-078.
-  - Gateway (#54, v4.0): ADR-069 is a proposal. A loopback proxy slice is local. It gates public access for AWS 3 and AWS 4.
+- **Today (2026-12-21).** Functions: ADR-061, ADR-066 and ADR-045 amendments 4 and 5 are accepted. A 17-patch series is local (caller gate, Agent function service, sandbox, tenant listener). Nothing is merged yet. Console: ADR-063 is accepted and its asset guard is merged (#449). The live check against the dev stack is open as #508. The read-only build is not started, and billing views wait for ADR-059 and ADR-078. Gateway (#54, v4.0): ADR-069 is a proposal, and a loopback proxy slice is local.
 
 ### AWS 5 — Economy and mainnet
 
 Issue: #353 (economic model and mainnet plan, ADR-059).
 
 - **Delivers.** The economic model for the public network: fee and reward rules, a stable price reference, a governed genesis reserve that feeds a rate-limited testnet faucet, and the mainnet launch plan.
-- **Depends on.** Governance merged (ADR-049, #337, #441). Security audit fixes merged (#341). Metering and billing rules (ADR-078). A public multi-operator testnet (#340).
+- **Depends on.** Governance merged (ADR-049, #337, #441). Audit fixes (#341). Metering and billing rules (ADR-078). A public multi-operator testnet (#340).
 - **How we build it.** The economy is implemented in runtime pallets with benchmarks. It is first run on the public testnet, then reviewed. No public token is issued before a legal review (PSAN and MiCA).
 - **Done when.** The economic model runs on the public testnet for a full cycle of billing and payouts. The audit findings are closed and re-reviewed. The legal review is complete. Only then does the mainnet launch plan start.
-- **Status today (2026-12-21).**
-  - ADR-059 accepted with two adjustments (a stable reference in OINF, and a governed genesis reserve for a rate-limited faucet). ADR-078 (billing rules) merged as a proposal. The economy code is not started.
-  - Audit (#341): fixes are in several open pull requests and local patches. Findings are tracked privately and fixed in neutral terms in the public history.
-  - Governance: the first stages are merged (ADR-049 stages A to D, part 1). Verification by governance and removal of the Control Plane key (#337) wait for #441.
-  - The public testnet (#340) is open. Nothing that moves real money is planned before the gates above are met.
+- **Today (2026-12-21).** ADR-059 is accepted with two adjustments: a stable reference in OINF, and a governed genesis reserve for a rate-limited faucet. ADR-078 (billing rules) is merged as a proposal. The economy code is not started. Audit fixes are in progress (#341). Governance: ADR-049 stages A to D (part 1) are merged. Verification by governance and the removal of the Control Plane key (#337, an open issue) wait for #441, which is open. The public testnet (#340) is open. Nothing that moves real money is planned before the gates above are met.
