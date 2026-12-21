@@ -508,6 +508,9 @@ jobs:
         # same "safe local-development placeholders only" data `make
         # dev-up` itself relies on, nothing CI-specific to generate.
         run: cp .env.example .env
+      - name: Check on-chain scheduling Compose wiring
+        if: steps.guard.outputs.run == 'true'
+        run: deployments/tests/onchain-scheduling-compose.sh
       - name: Start Postgres via the real Compose stack
         if: steps.guard.outputs.run == 'true'
         # This suite deliberately drives against the actual Compose
