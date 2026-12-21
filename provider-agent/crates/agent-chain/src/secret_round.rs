@@ -24,6 +24,9 @@ pub trait ChainFacts: Send + Sync {
     async fn finalized_head_number(&self) -> Result<u64, String>;
     /// The genesis hash the chain is bound to, when the source knows it.
     fn genesis(&self) -> Option<[u8; 32]>;
+    /// The lease's on-chain `end` block: `Ok(None)` when no such lease is
+    /// recorded, `Err` when the read itself fails.
+    async fn lease_end(&self, lease_id: u64) -> Result<Option<u64>, String>;
 }
 
 impl<T: ChainVerifier + ?Sized> ChainFacts for T {
@@ -36,6 +39,13 @@ impl<T: ChainVerifier + ?Sized> ChainFacts for T {
 
     fn genesis(&self) -> Option<[u8; 32]> {
         ChainVerifier::genesis_hash(self)
+    }
+
+    async fn lease_end(&self, lease_id: u64) -> Result<Option<u64>, String> {
+        ChainVerifier::read_lease(self, lease_id)
+            .await
+            .map(|lease| lease.map(|lease| u64::from(lease.end)))
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -73,6 +83,13 @@ pub enum RoundError {
     /// The chain read failed.
     #[error("chain read failed for lease {lease}: {reason}")]
     Chain { lease: u64, reason: String },
+    /// The chain records no such lease, so its end cannot be checked.
+    #[error("lease {0} is not on chain: refusing to sync it")]
+    LeaseUnreadable(u64),
+    /// The lease's end block has been reached: the lease is over, so no
+    /// further secret update may land (ADR-051 §4).
+    #[error("lease {lease} ended at block {end} (finalized head {head}): refusing to sync it")]
+    LeaseEnded { lease: u64, end: u64, head: u64 },
 }
 
 /// Build one lease's round context. Refuses on any mismatch; never guesses.
@@ -99,6 +116,23 @@ pub async fn lease_round<C: ChainFacts + ?Sized>(
                 lease: lease_id,
                 reason,
             })?;
+    // The runtime treats a lease as live while block_number < end, so the
+    // first block at `end` already ends it. An unreadable lease refuses too.
+    let end = chain
+        .lease_end(lease_id)
+        .await
+        .map_err(|reason| RoundError::Chain {
+            lease: lease_id,
+            reason,
+        })?
+        .ok_or(RoundError::LeaseUnreadable(lease_id))?;
+    if finalized_head >= end {
+        return Err(RoundError::LeaseEnded {
+            lease: lease_id,
+            end,
+            head: finalized_head,
+        });
+    }
     Ok(LeaseRound {
         lease_id,
         genesis,
@@ -347,6 +381,7 @@ mod tests {
     struct FakeChain {
         genesis: Option<[u8; 32]>,
         head: Result<u64, String>,
+        end: Result<Option<u64>, String>,
     }
 
     impl ChainFacts for FakeChain {
@@ -355,6 +390,9 @@ mod tests {
         }
         fn genesis(&self) -> Option<[u8; 32]> {
             self.genesis
+        }
+        async fn lease_end(&self, _lease_id: u64) -> Result<Option<u64>, String> {
+            self.end.clone()
         }
     }
 
@@ -367,8 +405,70 @@ mod tests {
         }
     }
 
+    const END: u64 = 100;
+
     fn chain(genesis: Option<[u8; 32]>, head: Result<u64, String>) -> FakeChain {
-        FakeChain { genesis, head }
+        FakeChain {
+            genesis,
+            head,
+            end: Ok(Some(END)),
+        }
+    }
+
+    async fn round_at(head: u64) -> Result<LeaseRound, RoundError> {
+        lease_round(&chain(Some(GENESIS), Ok(head)), GENESIS, 7, &binding(&[1])).await
+    }
+
+    #[tokio::test]
+    async fn the_end_block_boundary_is_exact() {
+        // One block before the end: the lease is live and may sync.
+        assert_eq!(
+            round_at(END - 1).await.expect("live").finalized_head,
+            END - 1
+        );
+        // At the end block the lease is over, and so is anything after it.
+        assert_eq!(
+            round_at(END).await.unwrap_err(),
+            RoundError::LeaseEnded {
+                lease: 7,
+                end: END,
+                head: END
+            }
+        );
+        assert_eq!(
+            round_at(END + 1).await.unwrap_err(),
+            RoundError::LeaseEnded {
+                lease: 7,
+                end: END,
+                head: END + 1
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_or_missing_lease_refuses() {
+        let missing = FakeChain {
+            genesis: Some(GENESIS),
+            head: Ok(1),
+            end: Ok(None),
+        };
+        assert_eq!(
+            lease_round(&missing, GENESIS, 7, &binding(&[1]))
+                .await
+                .unwrap_err(),
+            RoundError::LeaseUnreadable(7)
+        );
+        let failed = FakeChain {
+            genesis: Some(GENESIS),
+            head: Ok(1),
+            end: Err("node down".into()),
+        };
+        assert!(matches!(
+            lease_round(&failed, GENESIS, 7, &binding(&[1]))
+                .await
+                .unwrap_err(),
+            RoundError::Chain { lease: 7, .. }
+        ));
     }
 
     #[tokio::test]
