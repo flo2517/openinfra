@@ -32,11 +32,30 @@ func (e *ErrRejected) Unwrap() error { return e.Reason }
 // 000024's event_log/event_log_rejections/event_log_witness_acks tables --
 // the identical operational shape internal/metering.PostgresRepository
 // already has against metering_evidence.
-type PostgresRepository struct{ pool *pgxpool.Pool }
+type PostgresRepository struct {
+	pool    *pgxpool.Pool
+	anchors ChainAnchorChecker
+}
 
 func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 	return &PostgresRepository{pool: pool}
 }
+
+// SetChainAnchorChecker enables the ADR-039 §5 anchor check that
+// SubmitProviderSigned runs on any entry carrying a chain anchor. Until it is
+// set, such an entry fails with ErrAnchorCheckUnavailable rather than being
+// stored unverified.
+func (r *PostgresRepository) SetChainAnchorChecker(checker ChainAnchorChecker) {
+	r.anchors = checker
+}
+
+// ErrAnchorCheckUnavailable means an anchored entry arrived but no anchor
+// checker is configured, or the checker could not answer. Nothing is stored.
+var ErrAnchorCheckUnavailable = errors.New("eventlog: chain anchor cannot be verified right now")
+
+// ErrAnchorNotFinalized is the rejection reason SubmitProviderSigned records
+// when the entry's lease is not a finalized canonical fact at its anchor.
+var ErrAnchorNotFinalized = errors.New("eventlog: chain anchor is not a finalized lease on the canonical chain")
 
 // head returns the current sequence/event_id for (subjectType,
 // subjectID) within tx -- (0, ZeroHash) for a subject with no events yet,
@@ -450,6 +469,18 @@ func (r *PostgresRepository) SubmitProviderSigned(ctx context.Context, providerI
 	}
 	if entry.SubjectType != SubjectWorkloadLifecycle {
 		return reject(ErrSubjectTypeNotProviderSignable)
+	}
+	if entry.ChainAnchor != nil {
+		if r.anchors == nil {
+			return ErrAnchorCheckUnavailable
+		}
+		anchored, err := r.anchors.LeaseExistsAtBlock(entry.ChainAnchor.LeaseID, entry.ChainAnchor.BlockHash)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrAnchorCheckUnavailable, err)
+		}
+		if !anchored {
+			return reject(ErrAnchorNotFinalized)
+		}
 	}
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {

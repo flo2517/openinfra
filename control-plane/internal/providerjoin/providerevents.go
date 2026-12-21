@@ -71,6 +71,9 @@ func (s *Service) SubmitProviderEvent(ctx context.Context, request *controlplane
 		if errors.As(err, &rejected) {
 			return nil, status.Error(codes.FailedPrecondition, rejected.Error())
 		}
+		if errors.Is(err, eventlog.ErrAnchorCheckUnavailable) {
+			return nil, status.Error(codes.Unavailable, err.Error())
+		}
 		return nil, status.Errorf(codes.Internal, "append provider event: %v", err)
 	}
 	return &controlplanev1.SubmitProviderEventResponse{EventId: hex.EncodeToString(entry.EventID[:])}, nil

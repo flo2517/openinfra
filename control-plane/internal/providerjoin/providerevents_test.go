@@ -303,3 +303,10 @@ func TestProviderSignedEntryRoundTripsThroughEnvelope(t *testing.T) {
 		t.Fatalf("signature = %s, want %s", got, wantSignature)
 	}
 }
+
+func TestSubmitProviderEventMapsAnchorCheckOutageToUnavailable(t *testing.T) {
+	sink := &recordingSink{err: eventlog.ErrAnchorCheckUnavailable}
+	service, ca := newProviderEventService(t, activeIdentity(1), nil, sink)
+	_, err := service.SubmitProviderEvent(authenticatedContext(t, ca, "p"), &controlplanev1.SubmitProviderEventRequest{ProviderId: "p", Envelope: validEnvelope(1)})
+	requireCode(t, err, codes.Unavailable)
+}
