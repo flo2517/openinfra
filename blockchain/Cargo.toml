@@ -14,6 +14,7 @@ members = [
     "pallets/scheduling",
     "pallets/scheduling-benchmarks",
     "runtime",
+    "tools/tenant-codegen",
 ]
 resolver = "2"
 
