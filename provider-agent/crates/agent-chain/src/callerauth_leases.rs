@@ -25,6 +25,7 @@ impl<'a> ChainLeases<'a> {
 /// The caller check's view of a decoded lease.
 pub fn lease_view(lease: &Lease) -> LeaseView {
     LeaseView {
+        provider: lease.provider,
         consumer: lease.consumer,
         active: lease.state == LeaseState::Active,
     }

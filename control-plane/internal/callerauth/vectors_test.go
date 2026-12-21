@@ -14,9 +14,16 @@ import (
 // vectorsPath is shared with the Rust verifier, which reads the same file.
 const vectorsPath = "testdata/vectors.json"
 
+// sr25519VectorsPath is read by the Rust verifier as well. The keys are
+// random, so this file is written once with UPDATE_CALLERAUTH_VECTORS=1 and
+// then checked, not regenerated, by the tests.
+const sr25519VectorsPath = "testdata/vectors-sr25519.json"
+
 type vectorCase struct {
 	Name        string `json:"name"`
 	GenesisHash string `json:"genesis_hash"`
+	Provider    string `json:"provider"`
+	Method      string `json:"method"`
 	Account     string `json:"account"`
 	LeaseID     uint64 `json:"lease_id"`
 	Nonce       string `json:"nonce"`
@@ -31,6 +38,12 @@ type vectorFile struct {
 	Cases []vectorCase `json:"cases"`
 }
 
+type sr25519Case = vectorCase
+
+type sr25519File struct {
+	Cases []sr25519Case `json:"cases"`
+}
+
 func fixedKey(seedByte byte) ed25519.PrivateKey {
 	seed := make([]byte, ed25519.SeedSize)
 	for i := range seed {
@@ -39,24 +52,65 @@ func fixedKey(seedByte byte) ed25519.PrivateKey {
 	return ed25519.NewKeyFromSeed(seed)
 }
 
-// buildVectors is deterministic: fixed seeds, fixed nonces, fixed clock.
-func buildVectors(t *testing.T) vectorFile {
-	t.Helper()
-	genesis := [32]byte{}
-	for i := range genesis {
-		genesis[i] = 0x11
+func filled(b byte) [32]byte {
+	var out [32]byte
+	for i := range out {
+		out[i] = b
 	}
-	otherGenesis := [32]byte{}
-	for i := range otherGenesis {
-		otherGenesis[i] = 0x22
-	}
+	return out
+}
+
+// baseFixture is the request every vector case perturbs: fixed chain genesis,
+// Agent provider, method, lease, nonce, expiry and body.
+type baseFixture struct {
+	genesis  [32]byte
+	provider [32]byte
+	method   string
+	nonce    [NonceLen]byte
+	expires  uint64
+	body     []byte
+}
+
+func fixture() baseFixture {
 	var nonce [NonceLen]byte
 	for i := range nonce {
 		nonce[i] = 0x33
 	}
-	body := []byte(`{"op":"invoke","fn":"hello"}`)
+	return baseFixture{
+		genesis:  filled(0x11),
+		provider: filled(0x55),
+		method:   "invoke",
+		nonce:    nonce,
+		expires:  1_900_000_000,
+		body:     []byte(`{"op":"invoke","fn":"hello"}`),
+	}
+}
+
+func toVectorCase(name string, req Request, genesis [32]byte, body []byte, valid bool) vectorCase {
+	digest := Digest(genesis, req.Provider, req.Method, req.LeaseID, req.Nonce, req.ExpiresAt, body)
+	return vectorCase{
+		Name:        name,
+		GenesisHash: hex.EncodeToString(genesis[:]),
+		Provider:    hex.EncodeToString(req.Provider[:]),
+		Method:      req.Method,
+		Account:     hex.EncodeToString(req.Account[:]),
+		LeaseID:     req.LeaseID,
+		Nonce:       hex.EncodeToString(req.Nonce[:]),
+		ExpiresAt:   req.ExpiresAt,
+		Body:        hex.EncodeToString(body),
+		Signature:   hex.EncodeToString(req.Signature),
+		Digest:      hex.EncodeToString(digest[:]),
+		Valid:       valid,
+	}
+}
+
+// buildVectors is deterministic: fixed seeds, fixed nonces, fixed clock.
+func buildVectors(t *testing.T) vectorFile {
+	t.Helper()
+	f := fixture()
+	other := filled(0x22)
 	priv := fixedKey(0x01)
-	base, err := Sign(priv, genesis, 7, nonce, 1_900_000_000, body)
+	base, err := Sign(priv, f.genesis, f.provider, f.method, 7, f.nonce, f.expires, f.body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,36 +121,25 @@ func buildVectors(t *testing.T) vectorFile {
 		req     Request
 		body    []byte
 	}{
-		{"valid", genesis, base, body},
-		{"body_changed", genesis, base, []byte(`{"op":"invoke","fn":"bye"}`)},
-		{"lease_changed", genesis, func() Request { r := base; r.LeaseID = 8; return r }(), body},
-		{"expiry_changed", genesis, func() Request { r := base; r.ExpiresAt++; return r }(), body},
-		{"nonce_changed", genesis, func() Request { r := base; r.Nonce[0] ^= 1; return r }(), body},
-		{"other_chain_genesis", otherGenesis, base, body},
-		{"other_account", genesis, func() Request {
+		{"valid", f.genesis, base, f.body},
+		{"body_changed", f.genesis, base, []byte(`{"op":"invoke","fn":"bye"}`)},
+		{"lease_changed", f.genesis, func() Request { r := base; r.LeaseID = 8; return r }(), f.body},
+		{"expiry_changed", f.genesis, func() Request { r := base; r.ExpiresAt++; return r }(), f.body},
+		{"nonce_changed", f.genesis, func() Request { r := base; r.Nonce[0] ^= 1; return r }(), f.body},
+		{"other_chain_genesis", other, base, f.body},
+		{"other_provider", f.genesis, func() Request { r := base; r.Provider = other; return r }(), f.body},
+		{"method_changed", f.genesis, func() Request { r := base; r.Method = "queue.send"; return r }(), f.body},
+		{"other_account", f.genesis, func() Request {
 			r := base
-			other := fixedKey(0x02)
-			copy(r.Account[:], other.Public().(ed25519.PublicKey))
+			copy(r.Account[:], fixedKey(0x02).Public().(ed25519.PublicKey))
 			return r
-		}(), body},
+		}(), f.body},
 	}
 
 	var out vectorFile
 	for _, c := range cases {
-		digest := Digest(c.genesis, c.req.LeaseID, c.req.Nonce, c.req.ExpiresAt, c.body)
 		valid := Verify(c.req, c.genesis, c.body) == nil
-		out.Cases = append(out.Cases, vectorCase{
-			Name:        c.name,
-			GenesisHash: hex.EncodeToString(c.genesis[:]),
-			Account:     hex.EncodeToString(c.req.Account[:]),
-			LeaseID:     c.req.LeaseID,
-			Nonce:       hex.EncodeToString(c.req.Nonce[:]),
-			ExpiresAt:   c.req.ExpiresAt,
-			Body:        hex.EncodeToString(c.body),
-			Signature:   hex.EncodeToString(c.req.Signature),
-			Digest:      hex.EncodeToString(digest[:]),
-			Valid:       valid,
-		})
+		out.Cases = append(out.Cases, toVectorCase(c.name, c.req, c.genesis, c.body, valid))
 	}
 	return out
 }
@@ -142,97 +185,29 @@ func TestValidVectorVerifies(t *testing.T) {
 	}
 }
 
-func TestSignRejectsWrongKeyLength(t *testing.T) {
-	var nonce [NonceLen]byte
-	if _, err := Sign(ed25519.PrivateKey{1, 2, 3}, [32]byte{}, 1, nonce, 1, nil); err == nil {
-		t.Fatal("a short private key was accepted")
-	}
-}
-
-func TestVerifyRefusesEd25519SignatureUnderSr25519Tag(t *testing.T) {
-	genesis := [32]byte{}
-	var nonce [NonceLen]byte
-	req, err := Sign(fixedKey(0x01), genesis, 1, nonce, 10, []byte("x"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Signature[0] = SchemeSr25519
-	if err := Verify(req, genesis, []byte("x")); err == nil {
-		t.Fatal("an Ed25519 signature was accepted under the Sr25519 tag")
-	}
-}
-
-func TestVerifyRefusesUnknownSchemeTag(t *testing.T) {
-	genesis := [32]byte{}
-	var nonce [NonceLen]byte
-	req, err := Sign(fixedKey(0x01), genesis, 1, nonce, 10, []byte("x"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Signature[0] = 9
-	if err := Verify(req, genesis, []byte("x")); err == nil {
-		t.Fatal("an unknown scheme tag was accepted")
-	}
-}
-
-// sr25519VectorsPath is read by the Rust verifier as well. The keys are
-// random, so this file is written once with UPDATE_CALLERAUTH_VECTORS=1 and
-// then checked, not regenerated, by the tests.
-const sr25519VectorsPath = "testdata/vectors-sr25519.json"
-
-type sr25519Case struct {
-	Name        string `json:"name"`
-	Account     string `json:"account"`
-	LeaseID     uint64 `json:"lease_id"`
-	Nonce       string `json:"nonce"`
-	ExpiresAt   uint64 `json:"expires_at"`
-	GenesisHash string `json:"genesis_hash"`
-	Body        string `json:"body"`
-	Signature   string `json:"signature"`
-	Digest      string `json:"digest"`
-	Valid       bool   `json:"valid"`
-}
-
-type sr25519File struct {
-	Cases []sr25519Case `json:"cases"`
-}
-
-func toCase(name string, req Request, genesis [32]byte, body []byte, valid bool) sr25519Case {
-	digest := Digest(genesis, req.LeaseID, req.Nonce, req.ExpiresAt, body)
-	return sr25519Case{
-		Name:        name,
-		Account:     hex.EncodeToString(req.Account[:]),
-		LeaseID:     req.LeaseID,
-		Nonce:       hex.EncodeToString(req.Nonce[:]),
-		ExpiresAt:   req.ExpiresAt,
-		GenesisHash: hex.EncodeToString(genesis[:]),
-		Body:        hex.EncodeToString(body),
-		Signature:   hex.EncodeToString(req.Signature),
-		Digest:      hex.EncodeToString(digest[:]),
-		Valid:       valid,
-	}
-}
-
 func TestSr25519VectorsVerifyInGo(t *testing.T) {
-	genesis := [32]byte{0x11}
-	var nonce [NonceLen]byte
-	nonce[0] = 0x44
-	body := []byte(`{"op":"invoke","fn":"hello"}`)
+	f := fixture()
 	if os.Getenv("UPDATE_CALLERAUTH_VECTORS") == "1" {
 		sk, _, err := schnorrkel.GenerateKeypair()
 		if err != nil {
 			t.Fatal(err)
 		}
-		base, err := SignSr25519(sk, genesis, 7, nonce, 1_900_000_000, body)
+		base, err := SignSr25519(sk, f.genesis, f.provider, f.method, 7, f.nonce, f.expires, f.body)
 		if err != nil {
 			t.Fatal(err)
 		}
-		tampered := base
-		tampered.LeaseID = 8
+		lease := base
+		lease.LeaseID = 8
+		provider := base
+		provider.Provider = filled(0x22)
+		method := base
+		method.Method = "queue.send"
 		file := sr25519File{Cases: []sr25519Case{
-			toCase("valid", base, genesis, body, true),
-			toCase("lease_changed", tampered, genesis, body, false),
-			toCase("body_changed", base, genesis, []byte(`{"op":"invoke","fn":"bye"}`), false),
+			toVectorCase("valid", base, f.genesis, f.body, true),
+			toVectorCase("lease_changed", lease, f.genesis, f.body, false),
+			toVectorCase("body_changed", base, f.genesis, []byte(`{"op":"invoke","fn":"bye"}`), false),
+			toVectorCase("other_provider", provider, f.genesis, f.body, false),
+			toVectorCase("method_changed", method, f.genesis, f.body, false),
 		}}
 		data, err := json.MarshalIndent(file, "", "  ")
 		if err != nil {
@@ -254,6 +229,9 @@ func TestSr25519VectorsVerifyInGo(t *testing.T) {
 		var req Request
 		acc, _ := hex.DecodeString(c.Account)
 		copy(req.Account[:], acc)
+		prov, _ := hex.DecodeString(c.Provider)
+		copy(req.Provider[:], prov)
+		req.Method = c.Method
 		req.LeaseID = c.LeaseID
 		n, _ := hex.DecodeString(c.Nonce)
 		copy(req.Nonce[:], n)
@@ -268,5 +246,47 @@ func TestSr25519VectorsVerifyInGo(t *testing.T) {
 		if got != c.Valid {
 			t.Errorf("sr25519 case %q: verify=%v, file says %v", c.Name, got, c.Valid)
 		}
+	}
+}
+
+func TestSignRejectsWrongKeyLength(t *testing.T) {
+	var nonce [NonceLen]byte
+	if _, err := Sign(ed25519.PrivateKey{1, 2, 3}, [32]byte{}, [32]byte{}, "invoke", 1, nonce, 1, nil); err == nil {
+		t.Fatal("a short private key was accepted")
+	}
+}
+
+func TestSignRejectsEmptyOrLongMethod(t *testing.T) {
+	var nonce [NonceLen]byte
+	if _, err := Sign(fixedKey(0x01), [32]byte{}, [32]byte{}, "", 1, nonce, 1, nil); err == nil {
+		t.Fatal("an empty method was accepted")
+	}
+	long := make([]byte, MaxMethodLen+1)
+	if _, err := Sign(fixedKey(0x01), [32]byte{}, [32]byte{}, string(long), 1, nonce, 1, nil); err == nil {
+		t.Fatal("a method longer than the bound was accepted")
+	}
+}
+
+func TestVerifyRefusesEd25519SignatureUnderSr25519Tag(t *testing.T) {
+	f := fixture()
+	req, err := Sign(fixedKey(0x01), f.genesis, f.provider, f.method, 1, f.nonce, 10, f.body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Signature[0] = SchemeSr25519
+	if err := Verify(req, f.genesis, f.body); err == nil {
+		t.Fatal("an Ed25519 signature was accepted under the Sr25519 tag")
+	}
+}
+
+func TestVerifyRefusesUnknownSchemeTag(t *testing.T) {
+	f := fixture()
+	req, err := Sign(fixedKey(0x01), f.genesis, f.provider, f.method, 1, f.nonce, 10, f.body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Signature[0] = 9
+	if err := Verify(req, f.genesis, f.body); err == nil {
+		t.Fatal("an unknown scheme tag was accepted")
 	}
 }

@@ -74,6 +74,17 @@ Autoscaling's replica-to-replica traffic and gateway-to-replica traffic are **no
 - Stored key encryption and the hybrid KEM parameters beyond ADR-048 and ADR-050.
 - The TEE question (ADR-022).
 
+## Amendment 1: audience, method and restart fence (Proposed, 2026-12-21)
+
+Added during review of the implementation (PR #466). It strengthens §1.2 and §3 and does not change the two-check design.
+
+- **Audience.** The signed message also covers the receiving Agent's provider account. A request for one Agent cannot be replayed to another.
+- **Method.** The signed message also covers the RPC or method name (1 to 64 bytes). A request for one method cannot be replayed as another.
+- **Lease owner.** The Agent refuses a lease whose provider is not its own, on top of the consumer check.
+- **Restart fence.** The nonce cache is in memory. A request whose latest possible issue time (`expires_at` minus the maximum TTL) is before the Agent's start is refused. This covers the nonces lost at restart, without persistence. The cost is that requests issued in the TTL window before a restart are refused, and the caller retries.
+
+Status: Proposed. It takes effect only when the owner accepts it.
+
 ## Tests required
 
 These run without the Control Plane process, so they prove the independence claim.
