@@ -313,6 +313,24 @@ func run() error {
 	ranker := scheduler.NewRanker(scheduler.DefaultMaxReputationScore, scheduler.DefaultDefaultReputationScore)
 	worker := orchestrator.NewWorker(workloadRepository, directory, registrar, agentClient, ranker)
 	worker.SetReputationSource(chainClient)
+	// ADR-038 §8 / issue #50: the Control-Plane-side half of the on-chain
+	// scheduling rollback. OFF by default (opt-in, the WIREGUARD_INTERFACE
+	// convention): SCHEDULING keeps ranking off-chain exactly as before. When
+	// ON, the chain decides -- but only while pallet-scheduling's own
+	// OnChainSchedulingEnabled flag is also on (read from finalized storage on
+	// every decision); either flag off falls back to the ranker. An
+	// unparseable value stays OFF and logs loudly: the proven path is the safe
+	// side to err on.
+	if raw := os.Getenv("OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED"); raw != "" {
+		parsed, parseErr := strconv.ParseBool(raw)
+		switch {
+		case parseErr != nil:
+			slog.Warn("OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED is not a parsable boolean; keeping off-chain scheduling", "value", raw, "error", parseErr)
+		case parsed:
+			worker.SetOnChainScheduler(registrar)
+			slog.Info("on-chain workload scheduling enabled on the Control Plane side (also requires the chain-side OnChainSchedulingEnabled flag)")
+		}
+	}
 	// ADR-034 §7 / issue #26 security review: without this, DEPLOYING
 	// dispatch never populated DeployRequest.volumes at all -- a tenant
 	// could attach a volume and get 200 OK, but nothing was ever mounted
@@ -345,6 +363,12 @@ func run() error {
 	// volumes (see the worker.SetVolumeAttachments call above).
 	worker.SetSecurityGroupResolver(neutron.NewPostgresPortSecurityResolver(neutron.NewPostgresPortRepository(pool), neutron.NewPostgresSecurityGroupRepository(pool)))
 	go worker.Run(ctx)
+	// ADR-038 §2 / issue #50: give back the on-chain capacity of workloads
+	// that ended FAILED. Runs whether or not the on-chain scheduling flag is
+	// on -- it only ever acts on FAILED rows holding a chain-allocated lease
+	// (none exist while the feature has never been used), and a lease
+	// scheduled before the flag was turned off must still be released.
+	go orchestrator.NewLeaseJanitor(workloadRepository, registrar, orchestrator.DefaultJanitorInterval).Run(ctx)
 	controlplanev1.RegisterControlPlaneServiceServer(server, service)
 	healthServer := health.NewServer()
 	healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
