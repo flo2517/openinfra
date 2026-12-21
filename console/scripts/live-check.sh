@@ -9,6 +9,14 @@
 # announced offer exists on chain. Provider setup is the job of the E2E suites;
 # this script only reads.
 #
+# The browser runs in a throwaway container from the official Playwright image,
+# pinned by digest. The host needs Docker and nothing else: no Node, no Playwright,
+# no Chromium. The container shares the host's network (loopback), so it reaches the
+# console server and the dev node's ws listener.
+#
+# Required: OPENINFRA_PLAYWRIGHT_IMAGE=mcr.microsoft.com/playwright:<tag>@sha256:<64 hex>
+# Get the digest with: docker buildx imagetools inspect mcr.microsoft.com/playwright:<tag>
+#
 # Usage: console/scripts/live-check.sh [--node-bin PATH | --node-image IMAGE]
 set -euo pipefail
 
@@ -22,6 +30,10 @@ serve_port="${OPENINFRA_LIVE_SERVE_PORT:-8781}"
 export_args=("$@")
 
 fail() { echo "live-check: $*" >&2; exit 1; }
+
+image="${OPENINFRA_PLAYWRIGHT_IMAGE:-}"
+[[ "$image" =~ @sha256:[0-9a-f]{64}$ ]] || fail "set OPENINFRA_PLAYWRIGHT_IMAGE to a Playwright image pinned by digest (name@sha256:<64 hex>)"
+command -v docker >/dev/null || fail "docker is required"
 
 health="$(curl -sS -m 5 -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}' "$rpc" || true)"
@@ -60,4 +72,25 @@ node "$work/console/scripts/sync-network.mjs"
 server_pid=$!
 sleep 1
 
-node "$here/live-check.mjs" "http://127.0.0.1:$serve_port/index.html"
+# The browser check runs inside the pinned Playwright image on the host network.
+# Only the console copy and the check script are mounted, read-only.
+set +e
+docker run --rm --network host --ipc=host \
+  -v "$work/console:/site:ro" \
+  -v "$here/live-check.mjs:/check/live-check.mjs:ro" \
+  "$image" \
+  sh -c 'NODE_PATH="$(npm root -g)" exec node /check/live-check.mjs "$1"' _ \
+  "http://127.0.0.1:$serve_port/index.html"
+check_status=$?
+set -e
+
+# The check's own exit status decides the result; the image cleanup is only an offer.
+if [[ -t 0 ]]; then
+  read -r -p "Remove the Playwright image $image from this machine to free disk? [y/N] " answer
+  if [[ "$answer" =~ ^[Yy]$ ]]; then
+    docker image rm "$image" >/dev/null && echo "live-check: image removed"
+  fi
+else
+  echo "live-check: to free disk, run: docker image rm $image"
+fi
+exit "$check_status"
