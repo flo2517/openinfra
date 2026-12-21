@@ -3,6 +3,7 @@ package tenantsnapshot
 import (
 	"crypto/sha256"
 	"errors"
+	"fmt"
 
 	"github.com/openinfra/network/internal/compositesig"
 )
@@ -42,10 +43,23 @@ func SignManifest(key *compositesig.PrivateKey, chainGenesis, snapshotID [32]byt
 	return key.Sign(manifestContext, msg[:])
 }
 
-// VerifyManifest checks, in order, that tenantKeyID is the short id of the
-// composite public key and that the composite signature (both halves) is valid
-// over the signed message. An Ed25519-only or ML-DSA-only signature fails.
+// VerifyManifest checks, in order: the public key is Composite65 (Amendment 1
+// §D), tenantKeyID is its short id, and the composite signature (both halves)
+// is valid over the signed message. An Ed25519-only or ML-DSA-only signature fails.
+//
+// Callers must take tenantKeyID from their own anchor (the tenant account of
+// the lease or of the on-chain commitment), never from the manifest, and must
+// take chainGenesis and snapshotID from one source, which they compare with the
+// manifest. A manifest that carries its own key id proves nothing by itself
+// (ADR-057 §3.3 step 2 is only meaningful with an anchored key id).
 func VerifyManifest(tenantKeyID [32]byte, tenantPub []byte, chainGenesis, snapshotID [32]byte, manifestBytes, sig []byte) error {
+	ps, err := compositesig.ParamSetOfPublicKey(tenantPub)
+	if err != nil {
+		return errors.Join(ErrManifestSig, err)
+	}
+	if ps != compositesig.Composite65 {
+		return fmt.Errorf("%w: parameter set %s", ErrManifestSig, ps)
+	}
 	if compositesig.ShortID(tenantPub) != tenantKeyID {
 		return ErrKeyID
 	}

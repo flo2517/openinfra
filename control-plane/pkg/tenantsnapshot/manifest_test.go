@@ -1,6 +1,7 @@
 package tenantsnapshot
 
 import (
+	"encoding/hex"
 	"errors"
 	"testing"
 
@@ -74,5 +75,33 @@ func TestManifestRefusesEd25519OnlySignature(t *testing.T) {
 	sig, _ := SignManifest(k, genesis, snap, man)
 	if err := VerifyManifest(id, k.PublicKey(), genesis, snap, man, sig[:64]); err == nil {
 		t.Fatal("Ed25519-only signature accepted")
+	}
+}
+
+// Amendment 1 §D: only Composite65 is accepted for a snapshot manifest.
+func TestManifestRefusesOtherParameterSet(t *testing.T) {
+	k, err := compositesig.GenerateKey(compositesig.Composite87)
+	if err != nil {
+		t.Fatal(err)
+	}
+	genesis, snap := [32]byte{1}, [32]byte{2}
+	man := []byte("m")
+	sig, err := SignManifest(k, genesis, snap, man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyManifest(k.ShortID(), k.PublicKey(), genesis, snap, man, sig); !errors.Is(err, ErrManifestSig) {
+		t.Fatalf("Composite87: want ErrManifestSig, got %v", err)
+	}
+}
+
+// Amendment 1 §E: pinned signed message.
+func TestSignedMessageVector(t *testing.T) {
+	msg := SignedMessage([32]byte{0x44}, [32]byte{0x22}, []byte("manifest"))
+	got := hex.EncodeToString(msg[:])
+	t.Logf("VECTOR signed message = %s", got)
+	const want = ""
+	if got != want {
+		t.Errorf("signed message %s, want %s", got, want)
 	}
 }

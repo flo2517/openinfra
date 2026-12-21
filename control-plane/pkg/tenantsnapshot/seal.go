@@ -3,33 +3,43 @@ package tenantsnapshot
 import (
 	"bytes"
 	"crypto/cipher"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 
 	"golang.org/x/crypto/chacha20poly1305"
+	"golang.org/x/crypto/hkdf"
 )
 
-// Constants of ADR-057 §3.2.
+// Constants of ADR-057 §3.2 and Amendment 1 §B–C.
 const (
 	BlockSize      = 4096
 	BlocksPerChunk = 256
+	PassSaltSize   = 32
+	// MaxStreamLen bounds the stream a restore accepts (1 TiB). It keeps every
+	// block count below 2^28, so no length computation can wrap.
+	MaxStreamLen   = 1 << 40
 	sealedBlockLen = BlockSize + chacha20poly1305.Overhead
 	domainLeaf     = "openinfra-snapshot-leaf-v1\x00"
 	domainNode     = "openinfra-snapshot-node-v1\x00"
 	domainRoot     = "openinfra-snapshot-root-v1\x00"
 	domainBlockAAD = "openinfra-snapshot-block-v1\x00"
+	domainBlockKey = "openinfra-snapshot-block-key-v1\x00"
 )
 
 var (
 	ErrChunkDigest  = errors.New("tenantsnapshot: chunk digest mismatch")
-	ErrChunkLen     = errors.New("tenantsnapshot: chunk length mismatch")
+	ErrChunkLen     = errors.New("tenantsnapshot: chunk length or cut mismatch")
 	ErrBlockAuth    = errors.New("tenantsnapshot: block authentication failed")
 	ErrContentRoot  = errors.New("tenantsnapshot: content root mismatch")
 	ErrPadding      = errors.New("tenantsnapshot: non-zero padding in last block")
 	ErrChunkMissing = errors.New("tenantsnapshot: chunk fetch returned nothing")
+	ErrStreamLen    = errors.New("tenantsnapshot: stream length out of range")
+	ErrSealerUsed   = errors.New("tenantsnapshot: sealer already used; a new pass needs a new DEK and snapshot id")
 )
 
 // ChunkInfo describes one stored chunk of a snapshot (ADR-057 §3.3 chunks[]).
@@ -39,30 +49,50 @@ type ChunkInfo struct {
 	CiphertextLen    uint64
 }
 
-// Summary is what the manifest records about the stream.
+// Summary is what the manifest records about one pass over the stream.
 type Summary struct {
 	StreamLen   uint64
 	ContentRoot [32]byte
+	PassSalt    [PassSaltSize]byte // pass_salt: fresh per pass, feeds the block key
 	Chunks      []ChunkInfo
 }
 
-// Sealer encrypts a stream block by block under one snapshot DEK and computes
-// the content root in the same pass. A DEK must be used for one snapshot only.
+// Sealer encrypts one pass over a stream. It is single-use: a second Seal is an
+// error, so one DEK and snapshot ID never encrypt two passes (Amendment 1 §C).
+// A retry is a new order with a new DEK and snapshot ID.
 type Sealer struct {
-	aead       func() (cipher.AEAD, error)
-	snapshotID [32]byte
-	key        [32]byte
+	dek  [32]byte
+	id   [32]byte
+	used bool
 }
 
-// NewSealer binds a DEK and a snapshot ID.
-func NewSealer(key, snapshotID [32]byte) *Sealer {
-	return &Sealer{
-		key:        key,
-		snapshotID: snapshotID,
-		aead: func() (cipher.AEAD, error) {
-			return chacha20poly1305.New(key[:])
-		},
+// NewSealer binds a fresh DEK and snapshot ID for exactly one pass.
+func NewSealer(dek, snapshotID [32]byte) *Sealer {
+	return &Sealer{dek: dek, id: snapshotID}
+}
+
+// Opener verifies and decrypts a stored snapshot. It is a separate type so that
+// the restore path cannot seal by mistake.
+type Opener struct {
+	dek [32]byte
+	id  [32]byte
+}
+
+// NewOpener binds the DEK and snapshot ID of a snapshot to restore.
+func NewOpener(dek, snapshotID [32]byte) *Opener {
+	return &Opener{dek: dek, id: snapshotID}
+}
+
+// blockAEAD derives the block key of one pass: HKDF-SHA256 over the DEK, with
+// pass_salt as salt and the snapshot ID in the info string.
+func blockAEAD(dek, id [32]byte, passSalt [PassSaltSize]byte) (cipher.AEAD, error) {
+	info := append([]byte(domainBlockKey), id[:]...)
+	r := hkdf.New(func() hash.Hash { return sha256.New() }, dek[:], passSalt[:], info)
+	var key [chacha20poly1305.KeySize]byte
+	if _, err := io.ReadFull(r, key[:]); err != nil {
+		return nil, err
 	}
+	return chacha20poly1305.New(key[:])
 }
 
 func nonceFor(index uint64) []byte {
@@ -71,10 +101,10 @@ func nonceFor(index uint64) []byte {
 	return n
 }
 
-func (s *Sealer) aad(index uint64) []byte {
+func blockAAD(id [32]byte, index uint64) []byte {
 	var b bytes.Buffer
 	b.WriteString(domainBlockAAD)
-	b.Write(s.snapshotID[:])
+	b.Write(id[:])
 	var idx [8]byte
 	binary.LittleEndian.PutUint64(idx[:], index)
 	b.Write(idx[:])
@@ -82,9 +112,18 @@ func (s *Sealer) aad(index uint64) []byte {
 }
 
 // Seal reads the ARCHIVE_V1 stream from r, calls emit once per chunk with its
-// ciphertext, and returns the summary. emit may be nil only in tests.
+// ciphertext, and returns the summary. Chunks are cut every 256 blocks, the
+// last one shorter. The pass can run only once.
 func (s *Sealer) Seal(r io.Reader, emit func(c ChunkInfo, ciphertext []byte) error) (Summary, error) {
-	aead, err := s.aead()
+	if s.used {
+		return Summary{}, ErrSealerUsed
+	}
+	s.used = true
+	var sum Summary
+	if _, err := rand.Read(sum.PassSalt[:]); err != nil {
+		return Summary{}, err
+	}
+	aead, err := blockAEAD(s.dek, s.id, sum.PassSalt)
 	if err != nil {
 		return Summary{}, err
 	}
@@ -92,7 +131,6 @@ func (s *Sealer) Seal(r io.Reader, emit func(c ChunkInfo, ciphertext []byte) err
 		leaves   [][32]byte
 		streamN  uint64
 		chunkBuf bytes.Buffer
-		chunks   []ChunkInfo
 		block    = make([]byte, BlockSize)
 	)
 	flush := func() error {
@@ -100,11 +138,11 @@ func (s *Sealer) Seal(r io.Reader, emit func(c ChunkInfo, ciphertext []byte) err
 			return nil
 		}
 		info := ChunkInfo{
-			Index:            uint32(len(chunks)),
+			Index:            uint32(len(sum.Chunks)),
 			CiphertextDigest: sha256.Sum256(chunkBuf.Bytes()),
 			CiphertextLen:    uint64(chunkBuf.Len()),
 		}
-		chunks = append(chunks, info)
+		sum.Chunks = append(sum.Chunks, info)
 		if emit != nil {
 			if err := emit(info, chunkBuf.Bytes()); err != nil {
 				return err
@@ -122,12 +160,15 @@ func (s *Sealer) Seal(r io.Reader, emit func(c ChunkInfo, ciphertext []byte) err
 			return Summary{}, rerr
 		}
 		streamN += uint64(n)
+		if streamN > MaxStreamLen {
+			return Summary{}, ErrStreamLen
+		}
 		for i := n; i < BlockSize; i++ {
-			block[i] = 0 // zero padding of the last block (ADR-057 §3.1)
+			block[i] = 0 // zero padding of the last block (Amendment 1 §B)
 		}
 		idx := uint64(len(leaves))
 		leaves = append(leaves, leafHash(idx, block))
-		chunkBuf.Write(aead.Seal(nil, nonceFor(idx), block, s.aad(idx)))
+		chunkBuf.Write(aead.Seal(nil, nonceFor(idx), block, blockAAD(s.id, idx)))
 		if chunkBuf.Len() == BlocksPerChunk*sealedBlockLen {
 			if err := flush(); err != nil {
 				return Summary{}, err
@@ -141,20 +182,22 @@ func (s *Sealer) Seal(r io.Reader, emit func(c ChunkInfo, ciphertext []byte) err
 		return Summary{}, err
 	}
 	if streamN == 0 {
-		return Summary{}, errors.New("tenantsnapshot: empty stream")
+		return Summary{}, ErrStreamLen
 	}
-	return Summary{
-		StreamLen:   streamN,
-		ContentRoot: contentRoot(treeRoot(leaves), streamN),
-		Chunks:      chunks,
-	}, nil
+	sum.StreamLen = streamN
+	sum.ContentRoot = contentRoot(treeRoot(leaves), streamN)
+	return sum, nil
 }
 
-// Open decrypts and verifies a stored snapshot. fetch returns the ciphertext
-// of chunk i. Plaintext is written to out only after its block authenticates.
-// The caller must treat out as unverified until Open returns nil.
-func (s *Sealer) Open(sum Summary, fetch func(i uint32) ([]byte, error), out io.Writer) error {
-	aead, err := s.aead()
+// Open decrypts and verifies a stored snapshot. fetch returns the ciphertext of
+// chunk i. Plaintext is written to out block by block, after each block
+// authenticates, so out is STAGING: the caller must treat it as unverified
+// until Open returns nil, and must not mount or publish it before then.
+func (o *Opener) Open(sum Summary, fetch func(i uint32) ([]byte, error), out io.Writer) error {
+	if sum.StreamLen == 0 || sum.StreamLen > MaxStreamLen {
+		return ErrStreamLen
+	}
+	aead, err := blockAEAD(o.dek, o.id, sum.PassSalt)
 	if err != nil {
 		return err
 	}
@@ -169,6 +212,14 @@ func (s *Sealer) Open(sum Summary, fetch func(i uint32) ([]byte, error), out io.
 		if info.Index != uint32(ci) {
 			return fmt.Errorf("%w: chunk index %d at position %d", ErrChunkDigest, info.Index, ci)
 		}
+		// Canonical cut: every chunk but the last holds exactly 256 blocks.
+		blocksHere := uint64(BlocksPerChunk)
+		if rest := nBlocks - uint64(ci)*BlocksPerChunk; rest < blocksHere {
+			blocksHere = rest
+		}
+		if info.CiphertextLen != blocksHere*sealedBlockLen {
+			return fmt.Errorf("%w: chunk %d has %d bytes, want %d", ErrChunkLen, ci, info.CiphertextLen, blocksHere*sealedBlockLen)
+		}
 		ct, err := fetch(info.Index)
 		if err != nil {
 			return err
@@ -179,12 +230,9 @@ func (s *Sealer) Open(sum Summary, fetch func(i uint32) ([]byte, error), out io.
 		if uint64(len(ct)) != info.CiphertextLen || sha256.Sum256(ct) != info.CiphertextDigest {
 			return ErrChunkDigest
 		}
-		if len(ct)%sealedBlockLen != 0 {
-			return ErrChunkLen
-		}
 		for off := 0; off < len(ct); off += sealedBlockLen {
 			idx := uint64(len(leaves))
-			pt, err := aead.Open(nil, nonceFor(idx), ct[off:off+sealedBlockLen], s.aad(idx))
+			pt, err := aead.Open(nil, nonceFor(idx), ct[off:off+sealedBlockLen], blockAAD(o.id, idx))
 			if err != nil {
 				return ErrBlockAuth
 			}
@@ -204,7 +252,7 @@ func (s *Sealer) Open(sum Summary, fetch func(i uint32) ([]byte, error), out io.
 			written += take
 		}
 	}
-	if uint64(len(leaves)) != nBlocks {
+	if uint64(len(leaves)) != nBlocks || written != sum.StreamLen {
 		return fmt.Errorf("%w: block count", ErrChunkLen)
 	}
 	if contentRoot(treeRoot(leaves), sum.StreamLen) != sum.ContentRoot {
