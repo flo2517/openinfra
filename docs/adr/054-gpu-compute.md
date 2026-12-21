@@ -403,10 +403,11 @@ skipping them (`AGENTS.md`):
 
 - Q6 (scrub policy): whole-device reuse across tenants is not offered until VRAM clearing is verified. Reason: residual data could leak between tenants.
 - Provider plaintext visibility: not applicable to the GPU proof data itself; no decision here beyond the threat model already in the ADR.
+- Q1 (GPU classes, decided by the owner 2026-12-21): a short list of named models, extended as providers bring other cards. At launch: `nvidia-t4`, `nvidia-rtx-4090`, `nvidia-a100-80g`, `nvidia-h100-80g`. An unlisted model has no class and is not offered. An offer carries one class, so a host with mixed classes declares no GPU. The Agent's mapping is `agent-inventory::gpu_class`.
 
 ## Open questions for the accepting reviewer
 
-1. **Which GPU classes are offered at launch**, and what are the `gpu_class` identifiers? (Product choice.)
+1. **Which GPU classes are offered at launch**, and what are the `gpu_class` identifiers? Decided, see §"Decisions".
 2. **Pricing.** Is `gpu_seconds` billed per device-second, per device-second weighted by class, or
    by utilization? What is the rate, and which `price_version` covers it? (Product choice; ADR-029 §1.)
 3. **Proof economics.** Who pays for a validator GPU challenge, how often, and what does a failed
