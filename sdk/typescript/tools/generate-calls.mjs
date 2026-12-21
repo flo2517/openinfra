@@ -21,7 +21,10 @@ const WANTED = [
   ["Scheduling", "set_on_chain_scheduling"],
   ["Scheduling", "confirm_deployed_by_provider"],
   ["Lease", "create_lease"],
-  ["Lease", "update_lease_state"],
+  ["Lease", "activate_lease"],
+  ["Lease", "expire_lease"],
+  ["Lease", "dispute_lease"],
+  ["Lease", "resolve_lease_dispute"],
   ["Lease", "request_completion"],
 ];
 
