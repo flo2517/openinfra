@@ -6,6 +6,8 @@ import { connectChain } from './src/light-client.js';
 import { listProviders } from './src/catalogue.js';
 import { RESOURCE_MARKET_BOUNDS } from './src/bounds.js';
 import { NETWORK_CONFIGURED } from './src/network-config.js';
+import { encodeScheduleWorkload } from '@openinfra/tenant-sdk/browser';
+import { preview } from './src/deploy-preview.js';
 
 const statusElement = document.getElementById('status');
 const bodyElement = document.getElementById('catalogue-body');
@@ -109,5 +111,43 @@ async function main() {
     connection.stop();
   });
 }
+
+// Deploy preview: validates the form, encodes the call with the SDK's browser encoder,
+// and shows what would be signed. Nothing is signed or stored here (ADR-063 §2).
+function wireDeployPreview() {
+  const form = document.getElementById('deploy-form');
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const data = new FormData(form);
+    const raw = {
+      specHashHex: data.get('specHashHex'),
+      cpuMillicores: data.get('cpuMillicores'),
+      ramMB: data.get('ramMB'),
+      storageGB: data.get('storageGB'),
+      durationBlocks: data.get('durationBlocks'),
+      zone: data.get('zone'),
+      minReputationBps: data.get('minReputationBps'),
+      requiresVM: data.get('requiresVM') === 'on',
+      locators: [],
+      profile: 0,
+    };
+    const errors = document.getElementById('deploy-errors');
+    const summary = document.getElementById('deploy-summary');
+    const callElement = document.getElementById('deploy-call');
+    const result = preview(raw, encodeScheduleWorkload);
+    if (!result.ok) {
+      errors.hidden = false;
+      errors.textContent = result.errors.join(' ; ');
+      summary.hidden = true;
+      callElement.textContent = '';
+      return;
+    }
+    errors.hidden = true;
+    summary.hidden = false;
+    summary.textContent = result.summary.join('\n');
+    callElement.textContent = result.callHex;
+  });
+}
+wireDeployPreview();
 
 main();
