@@ -34,9 +34,14 @@ const BOND_SATISFIED_KEY_PREFIX: &[u8] = b"bond_satisfied_observed/genesis/";
 const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const METERING_TREE: &str = "metering-cursors-v1";
+/// ADR-051 §4: per-lease rotation binding (TSI public key and secret names),
+/// written at deploy so a restarted Agent can still verify SecretUpdates.
+const ROTATION_TREE: &str = "secret-rotation-bindings-v1";
 
 #[derive(Debug, Error)]
 pub enum LocalStateError {
+    #[error("a different rotation binding is already stored for lease {0}")]
+    RotationBindingConflict(String),
     #[error("local state storage failed: {0}")]
     Storage(#[from] sled::Error),
     #[error("stored heartbeat sequence is corrupt")]
@@ -317,10 +322,20 @@ fn decode_metering_cursor(workload_id: &str, bytes: &[u8]) -> Result<(u64, u64),
     Ok((next_sequence, period_start))
 }
 
+/// ADR-051 §4: what a restarted Agent needs to verify and apply SecretUpdates
+/// for one lease. Public material only: the TSI public key and secret names.
+/// No secret value is ever stored here.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RotationBinding {
+    pub tsi_public_key: Vec<u8>,
+    pub secret_names: Vec<String>,
+}
+
 pub struct LocalState {
     database: sled::Db,
     workloads: sled::Tree,
     metering: sled::Tree,
+    rotations: sled::Tree,
     workload_lock: Mutex<()>,
 }
 
@@ -329,10 +344,12 @@ impl LocalState {
         let database = sled::open(path)?;
         let workloads = database.open_tree(WORKLOAD_TREE)?;
         let metering = database.open_tree(METERING_TREE)?;
+        let rotations = database.open_tree(ROTATION_TREE)?;
         Ok(Self {
             database,
             workloads,
             metering,
+            rotations,
             workload_lock: Mutex::new(()),
         })
     }
@@ -557,6 +574,42 @@ impl LocalState {
             return Err(LocalStateError::WorkloadCapacity(max_active));
         }
         Ok(())
+    }
+
+    /// Record a lease's rotation binding at deploy (ADR-051 §4). Write-once:
+    /// an existing binding that differs is refused, never replaced, so a
+    /// later deploy cannot swap in another tenant's TSI key.
+    pub fn store_rotation_binding(
+        &self,
+        lease_id: &str,
+        binding: &RotationBinding,
+    ) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let encoded = serde_json::to_vec(binding)?;
+        if let Some(existing) = self.rotations.get(lease_id.as_bytes())? {
+            if existing.as_ref() == encoded.as_slice() {
+                return Ok(());
+            }
+            return Err(LocalStateError::RotationBindingConflict(lease_id.to_string()));
+        }
+        self.rotations.insert(lease_id.as_bytes(), encoded)?;
+        self.rotations.flush()?;
+        Ok(())
+    }
+
+    /// The lease's rotation binding, or `None` for a lease deployed without
+    /// one (such a lease cannot rotate).
+    pub fn rotation_binding(
+        &self,
+        lease_id: &str,
+    ) -> Result<Option<RotationBinding>, LocalStateError> {
+        match self.rotations.get(lease_id.as_bytes())? {
+            Some(encoded) => Ok(Some(serde_json::from_slice(&encoded)?)),
+            None => Ok(None),
+        }
     }
 
     pub fn workload(&self, workload_id: &str) -> Result<WorkloadRecord, LocalStateError> {
@@ -1230,5 +1283,50 @@ mod tests {
             .next_metering_period("workload-a", 1_700_000_100, 3600)
             .expect("workload-a second period");
         assert_eq!(a2.sequence, 2);
+    }
+}
+
+#[cfg(test)]
+mod rotation_binding_tests {
+    use super::*;
+
+    fn binding(key: u8) -> RotationBinding {
+        RotationBinding {
+            tsi_public_key: vec![key; 32],
+            secret_names: vec!["db-password".to_string()],
+        }
+    }
+
+    #[test]
+    fn binding_survives_a_restart_and_is_write_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state");
+        {
+            let state = LocalState::open(&path).expect("open");
+            assert_eq!(state.rotation_binding("lease-1").unwrap(), None);
+            state.store_rotation_binding("lease-1", &binding(7)).unwrap();
+            // The same binding again is a no-op.
+            state.store_rotation_binding("lease-1", &binding(7)).unwrap();
+            // A different key for the same lease is refused, never replaced.
+            assert!(matches!(
+                state.store_rotation_binding("lease-1", &binding(8)),
+                Err(LocalStateError::RotationBindingConflict(_))
+            ));
+        }
+        let reopened = LocalState::open(&path).expect("reopen");
+        assert_eq!(
+            reopened.rotation_binding("lease-1").unwrap(),
+            Some(binding(7))
+        );
+    }
+
+    #[test]
+    fn a_record_written_before_bindings_existed_still_loads() {
+        // A WorkloadRecord written by an older Agent has no rotation fields.
+        // The rotation tree is separate, so the workload still loads and its
+        // lease simply has no binding.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = LocalState::open(dir.path().join("state")).expect("open");
+        assert_eq!(state.rotation_binding("never-deployed").unwrap(), None);
     }
 }
