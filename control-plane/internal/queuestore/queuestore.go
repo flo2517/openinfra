@@ -689,3 +689,24 @@ func syncDir(dir string) error {
 	defer d.Close()
 	return d.Sync()
 }
+
+// Chain returns every retained record of one producer's chain, in sequence
+// order. After retention the first retained sequence may be above 1.
+func (s *Store) Chain(queueID []byte, producer [32]byte) ([]Stored, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, key := chainKey(queueID, producer)
+	c := s.chains[key]
+	if c == nil {
+		return nil, nil
+	}
+	out := make([]Stored, 0, len(c.locs))
+	for _, l := range c.locs {
+		rec, err := s.readLoc(l)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, nil
+}
