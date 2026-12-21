@@ -33,9 +33,10 @@ services:
       - --no-prometheus
       - --rpc-external
       - --rpc-methods=safe
-      # The faucet reaches this RPC as bootnode:9944. Without CORS=all the node
-      # rejects that Host header.
-      - --rpc-cors=all
+      # An explicit origin list. With --rpc-external the node also filters the
+      # Host header by these origins, so the faucet's bootnode:9944 origin must
+      # be listed. Never use "all" or expose this RPC beyond the local network.
+      - --rpc-cors=http://bootnode:9944,http://127.0.0.1:9944,http://localhost:9944
     volumes:
       - ./material/chain-spec.json:/run/openinfra/chain-spec.json:ro
       - ./material/bootnode.key:/run/openinfra/bootnode.key:ro
