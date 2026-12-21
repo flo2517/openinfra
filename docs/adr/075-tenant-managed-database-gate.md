@@ -2,12 +2,14 @@
 
 ## Status
 
-Proposed. Draft for the repository owner's review. Refs #350, #255 (P4).
+Accepted by the repository owner, 2026-12-21, via the project's decision card: the recommended answers
+in the Decision table were accepted as written. Refs #350, #255 (P4).
 
-This ADR is the ADR-012 §6 gate that [ADR-058](058-managed-databases.md) names. It does not
-authorize implementation. It records the answers the gate must settle, so that the owner can accept
-or change each one. Until this ADR is accepted, AGENTS.md's database prohibition stays in force: no
-code, schema, Compose service, protocol surface or runtime change for a managed database may land.
+This ADR is the ADR-012 §6 gate that [ADR-058](058-managed-databases.md) names. Accepting it does not
+authorize implementation by itself. Each code stage also waits for the dependencies listed below
+(ADR-055 G4 and G3, the mesh gate, and any ADR-051 gate the stage uses). Until those are met, AGENTS.md's
+database prohibition effectively holds: no code, schema, Compose service, protocol surface or runtime
+change for a managed database may land.
 
 Numbering: 073 is claimed by another branch (`claude/adr-073-queue-registry`), and 074 by the
 storage slice 4 document. This draft takes the next free number under ADR-012's submission-order
