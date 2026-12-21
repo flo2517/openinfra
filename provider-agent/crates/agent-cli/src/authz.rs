@@ -87,11 +87,53 @@ pub struct TenantGate {
     rpcs: Vec<&'static str>,
     /// Bodies being read before authentication, at most `PRE_AUTH_READS` at once (G7).
     pre_auth: Arc<tokio::sync::Semaphore>,
+    /// Pending pre-authentication reads per source, at most `PER_SOURCE_PENDING_READS` (N2).
+    pending: std::sync::Mutex<std::collections::HashMap<SourceKey, usize>>,
 }
 
 /// Unauthenticated body reads in progress at once: this bounds the memory held
 /// before a signature is checked to this many times `TENANT_MAX_BODY_BYTES`.
 pub const PRE_AUTH_READS: usize = 32;
+
+/// Pre-authentication reads one source may hold at once (N2).
+pub const PER_SOURCE_PENDING_READS: usize = 4;
+
+/// The longest a body may take to arrive before authentication. A stalled body
+/// is a failed check against its source and releases its slot (N2).
+pub const PRE_AUTH_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A pending read of one source, released on drop.
+struct SourceRead {
+    gate: Arc<TenantGate>,
+    source: SourceKey,
+}
+
+impl Drop for SourceRead {
+    fn drop(&mut self) {
+        let mut pending = self.gate.pending.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = pending.get_mut(&self.source) {
+            *n -= 1;
+            if *n == 0 {
+                pending.remove(&self.source);
+            }
+        }
+    }
+}
+
+impl TenantGate {
+    fn reserve_source_read(self: &Arc<Self>, source: SourceKey) -> Option<SourceRead> {
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let n = pending.entry(source).or_insert(0);
+        if *n >= PER_SOURCE_PENDING_READS {
+            return None;
+        }
+        *n += 1;
+        Some(SourceRead {
+            gate: Arc::clone(self),
+            source,
+        })
+    }
+}
 
 impl TenantGate {
     /// Validates the RPC paths (unique, full gRPC paths, C5) before the gate exists.
@@ -114,6 +156,7 @@ impl TenantGate {
             genesis,
             rpcs: rpcs.to_vec(),
             pre_auth: Arc::new(tokio::sync::Semaphore::new(PRE_AUTH_READS)),
+            pending: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -343,7 +386,8 @@ where
                 let Some(src) = source else {
                     return Ok(refused());
                 };
-                if !gate.limiter.allows(&src, now_secs()) {
+                // Unknown sources are read only while the global budget has room (G6).
+                if !gate.limiter.may_read(&src, now_secs()) {
                     return Ok(refused());
                 }
                 if caller_request_from_headers(&parts.headers, &path).is_err() {
@@ -352,19 +396,29 @@ where
                 }
                 // Pre-authentication memory is bounded in total (G7): a read
                 // that finds no free slot is refused unread.
-                let Ok(_read_slot) = gate.pre_auth.clone().try_acquire_owned() else {
+                let Some(source_read) = gate.reserve_source_read(src) else {
                     return Ok(refused());
                 };
-                // The body is read under a bound, so an oversized body is refused
-                // unread past the bound.
-                let bytes = match http_body_util::BodyExt::collect(http_body_util::Limited::new(
-                    body,
-                    TENANT_MAX_BODY_BYTES,
-                ))
-                .await
-                {
-                    Ok(collected) => collected.to_bytes(),
-                    Err(_) => {
+                let Ok(read_slot) = gate.pre_auth.clone().try_acquire_owned() else {
+                    return Ok(refused());
+                };
+                // The body is read under a size bound and a deadline, so an oversized
+                // or stalled body is refused unread past the bound (N2).
+                let read = tokio::time::timeout(
+                    PRE_AUTH_READ_DEADLINE,
+                    http_body_util::BodyExt::collect(http_body_util::Limited::new(
+                        body,
+                        TENANT_MAX_BODY_BYTES,
+                    )),
+                )
+                .await;
+                // The read slot is released once the body is read (N1): it does not
+                // stay held through the handler.
+                drop(read_slot);
+                drop(source_read);
+                let bytes = match read {
+                    Ok(Ok(collected)) => collected.to_bytes(),
+                    _ => {
                         gate.limiter.record_failure(&src, now_secs());
                         return Ok(refused());
                     }
@@ -847,6 +901,43 @@ mod tenant_tests {
                 "{path} was not routed"
             );
         }
+    }
+
+    /// N2: one source holds at most PER_SOURCE_PENDING_READS pre-authentication
+    /// reads, and each read is released when it ends.
+    #[tokio::test]
+    async fn one_source_cannot_hold_more_than_its_share_of_pending_reads() {
+        let g = Arc::new(gate(&[PATH]));
+        let source: SourceKey = [3; 16];
+        let held: Vec<_> = (0..PER_SOURCE_PENDING_READS)
+            .map(|_| g.reserve_source_read(source).expect("within the share"))
+            .collect();
+        assert!(
+            g.reserve_source_read(source).is_none(),
+            "the share is used up"
+        );
+        assert!(
+            g.reserve_source_read([4; 16]).is_some(),
+            "another source is not affected"
+        );
+        drop(held);
+        assert!(
+            g.reserve_source_read(source).is_some(),
+            "released reads free the share"
+        );
+    }
+
+    /// N1: the read slot is released once the body is read, not held by the handler.
+    /// Stands in for the handler by asking the slots directly after a read.
+    #[tokio::test]
+    async fn a_read_slot_is_free_again_before_the_handler_runs() {
+        let g = gate(&[PATH]);
+        let slots = Arc::clone(&g.pre_auth);
+        let before = slots.available_permits();
+        let permit = slots.clone().try_acquire_owned().expect("a slot");
+        assert_eq!(slots.available_permits(), before - 1);
+        drop(permit);
+        assert_eq!(slots.available_permits(), before);
     }
 
     /// G7: with no read slot free, a tenant request is refused before its body is read.

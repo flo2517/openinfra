@@ -442,18 +442,67 @@ pub fn source_key(ip: std::net::IpAddr) -> SourceKey {
     }
 }
 
+/// Failed checks one prefix may hold a record for before its further sources
+/// share one record (the prefix is then limited as a whole).
+pub const PER_PREFIX_RECORDS: usize = 4;
+
+/// Failed checks per second the whole listener may count while the table is
+/// full or a source is unknown. Past it, unknown sources are refused unread.
+pub const GLOBAL_FAILURES_PER_SECOND: u32 = 200;
+
+/// The /24 (IPv4) or /48 (IPv6) bucket of a source, so one prefix cannot fill
+/// the table with its own records.
+type Bucket = (bool, [u8; 6]);
+
+fn bucket_of(source: &SourceKey) -> Bucket {
+    if source[10..12] == [0xff, 0xff] {
+        // IPv4 mapped: the /24 is the first three octets.
+        (true, [source[12], source[13], source[14], 0, 0, 0])
+    } else {
+        // IPv6 (already /64-truncated): the /48 is the first six bytes.
+        (
+            false,
+            [
+                source[0], source[1], source[2], source[3], source[4], source[5],
+            ],
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    start: u64,
+    count: u32,
+}
+
+#[derive(Default)]
+struct LimiterState {
+    records: HashMap<SourceKey, Window>,
+    per_bucket: HashMap<Bucket, usize>,
+    bucket_windows: HashMap<Bucket, Window>,
+    known: HashMap<SourceKey, u64>,
+    budget_second: u64,
+    budget_used: u32,
+}
+
 /// Fixed-window limit on refused requests, keyed by source address. Only a
 /// refused request counts, so a forged request cannot lock out the account it
 /// names: a per-account count is kept only after a signature verifies (see the
 /// per-account nonce limit in [`CallerVerifier`]).
 ///
-/// Bounded: when the table is full and nothing has expired, new sources are
-/// refused (fail closed).
+/// The table decides only about a source it holds a record for. A source with
+/// no record is never refused by the table itself (rule 1). Unauthenticated
+/// cost is bounded elsewhere: a global budget of failed checks per second, and
+/// the read slots in the gate. A source that passed a full check is recorded as
+/// known and keeps going while the budget is spent. One prefix holds at most
+/// [`PER_PREFIX_RECORDS`] records, then shares one prefix-wide record. When the
+/// table is full, the oldest record outside lockout is evicted; when none can
+/// be, a new failure counts only against the global budget.
 pub struct FailureLimiter {
     max_failures: u32,
     window_secs: u64,
     max_keys: usize,
-    windows: Mutex<HashMap<SourceKey, (u64, u32)>>,
+    state: Mutex<LimiterState>,
 }
 
 impl FailureLimiter {
@@ -462,45 +511,137 @@ impl FailureLimiter {
             max_failures,
             window_secs,
             max_keys,
-            windows: Mutex::new(HashMap::new()),
+            state: Mutex::new(LimiterState::default()),
         }
     }
 
-    /// Whether `source` may make another attempt at `now`.
+    fn in_lockout(&self, window: &Window, now: u64) -> bool {
+        now.saturating_sub(window.start) < self.window_secs && window.count >= self.max_failures
+    }
+
+    /// Whether `source` may make another attempt at `now`: not in lockout,
+    /// itself or through its prefix.
     pub fn allows(&self, source: &SourceKey, now: u64) -> bool {
-        let mut windows = self.windows.lock().unwrap_or_else(|p| p.into_inner());
-        match windows.get(source) {
-            Some((start, count)) if now.saturating_sub(*start) < self.window_secs => {
-                *count < self.max_failures
-            }
-            Some(_) => true,
-            None => {
-                // A new source needs a free key (G6): a full table refuses it,
-                // after expired windows are dropped. Fail closed.
-                if windows.len() >= self.max_keys {
-                    let window_secs = self.window_secs;
-                    windows.retain(|_, (start, _)| now.saturating_sub(*start) < window_secs);
-                }
-                windows.len() < self.max_keys
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state
+            .records
+            .get(source)
+            .is_some_and(|w| self.in_lockout(w, now))
+        {
+            return false;
+        }
+        !state
+            .bucket_windows
+            .get(&bucket_of(source))
+            .is_some_and(|w| self.in_lockout(w, now))
+    }
+
+    /// Whether the gate may read the body of a request from `source` before
+    /// checking it: a known source always may; any other source only while the
+    /// global budget of failed checks has room this second.
+    pub fn may_read(&self, source: &SourceKey, now: u64) -> bool {
+        if !self.allows(source, now) {
+            return false;
+        }
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.known.contains_key(source) {
+            return true;
+        }
+        let used = if state.budget_second == now {
+            state.budget_used
+        } else {
+            0
+        };
+        used < GLOBAL_FAILURES_PER_SECOND
+    }
+
+    /// Records a source that passed a full check (signature and live lease).
+    /// Only a real tenant can create this record.
+    pub fn record_success(&self, source: &SourceKey, now: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.known.contains_key(source) && state.known.len() >= self.max_keys {
+            if let Some(oldest) = state
+                .known
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(k, _)| *k)
+            {
+                state.known.remove(&oldest);
             }
         }
+        state.known.insert(*source, now);
     }
 
     /// Records one refused attempt from `source` at `now`.
     pub fn record_failure(&self, source: &SourceKey, now: u64) {
-        let mut windows = self.windows.lock().unwrap_or_else(|p| p.into_inner());
-        if !windows.contains_key(source) && windows.len() >= self.max_keys {
-            let window_secs = self.window_secs;
-            windows.retain(|_, (start, _)| now.saturating_sub(*start) < window_secs);
-            if windows.len() >= self.max_keys {
-                return;
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.budget_second != now {
+            state.budget_second = now;
+            state.budget_used = 0;
+        }
+        state.budget_used = state.budget_used.saturating_add(1);
+        let window_secs = self.window_secs;
+        let fresh = |w: &Window| now.saturating_sub(w.start) < window_secs;
+
+        if let Some(w) = state.records.get_mut(source) {
+            if !fresh(w) {
+                *w = Window {
+                    start: now,
+                    count: 0,
+                };
+            }
+            w.count = w.count.saturating_add(1);
+            return;
+        }
+
+        let bucket = bucket_of(source);
+        if state.per_bucket.get(&bucket).copied().unwrap_or(0) >= PER_PREFIX_RECORDS {
+            // The prefix is limited as a whole, through one shared record.
+            let w = state.bucket_windows.entry(bucket).or_insert(Window {
+                start: now,
+                count: 0,
+            });
+            if !fresh(w) {
+                *w = Window {
+                    start: now,
+                    count: 0,
+                };
+            }
+            w.count = w.count.saturating_add(1);
+            return;
+        }
+
+        if state.records.len() >= self.max_keys {
+            // Evict the oldest record that is not in lockout.
+            let victim = state
+                .records
+                .iter()
+                .filter(|(_, w)| !self.in_lockout(w, now))
+                .min_by_key(|(_, w)| w.start)
+                .map(|(k, _)| *k);
+            match victim {
+                Some(key) => {
+                    state.records.remove(&key);
+                    let b = bucket_of(&key);
+                    if let Some(n) = state.per_bucket.get_mut(&b) {
+                        *n -= 1;
+                        if *n == 0 {
+                            state.per_bucket.remove(&b);
+                        }
+                    }
+                }
+                // Everything is in lockout: the failure counts only against the budget.
+                None => return,
             }
         }
-        let entry = windows.entry(*source).or_insert((now, 0));
-        if now.saturating_sub(entry.0) >= self.window_secs {
-            *entry = (now, 0);
-        }
-        entry.1 = entry.1.saturating_add(1);
+        state.records.insert(
+            *source,
+            Window {
+                start: now,
+                count: 1,
+            },
+        );
+        *state.per_bucket.entry(bucket).or_insert(0) += 1;
     }
 }
 
@@ -526,8 +667,9 @@ pub async fn authorize_tenant(
     let outcome = verifier
         .verify(req, body, genesis_hash, expected_method, now, leases)
         .await;
-    if outcome.is_err() {
-        limiter.record_failure(source, now);
+    match &outcome {
+        Err(_) => limiter.record_failure(source, now),
+        Ok(()) => limiter.record_success(source, now),
     }
     outcome
 }
@@ -1094,13 +1236,65 @@ mod tests {
     }
 
     #[test]
-    fn a_full_limiter_refuses_new_keys_rather_than_growing() {
+    fn a_full_table_never_refuses_a_source_without_a_record() {
         let limiter = FailureLimiter::new(1, 60, 1);
         limiter.record_failure(&[5u8; 16], 100);
         limiter.record_failure(&[6u8; 16], 100);
-        // The table is full, so a new source is refused (G6: fail closed).
-        assert!(!limiter.allows(&[6u8; 16], 100));
+        // Rule 1: the table decides only about a source it holds a record for.
+        assert!(limiter.allows(&[6u8; 16], 100));
+        // The record in lockout is not evicted, so the table did not grow.
         assert!(!limiter.allows(&[5u8; 16], 100));
+        assert_eq!(limiter.state.lock().unwrap().records.len(), 1);
+    }
+
+    #[test]
+    fn one_prefix_holds_a_fixed_number_of_records_then_shares_one() {
+        let limiter = FailureLimiter::new(2, 60, 1_000);
+        for host in 1..=10u8 {
+            limiter.record_failure(
+                &source_key(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                    192, 0, 2, host,
+                ))),
+                100,
+            );
+        }
+        let state = limiter.state.lock().unwrap();
+        assert_eq!(state.records.len(), PER_PREFIX_RECORDS);
+        assert_eq!(state.bucket_windows.len(), 1);
+        drop(state);
+        // Once the shared prefix record is in lockout, a new host of that prefix is refused.
+        let fresh = source_key(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            192, 0, 2, 200,
+        )));
+        assert!(!limiter.allows(&fresh, 100));
+        // A host of another prefix is not.
+        let other = source_key(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            198, 51, 100, 1,
+        )));
+        assert!(limiter.allows(&other, 100));
+    }
+
+    #[test]
+    fn an_unknown_source_is_read_only_while_the_global_budget_has_room() {
+        let limiter = FailureLimiter::new(1_000, 60, 1_000);
+        let unknown: SourceKey = [9; 16];
+        assert!(limiter.may_read(&unknown, 100));
+        for n in 0..GLOBAL_FAILURES_PER_SECOND {
+            limiter.record_failure(&[(n % 250) as u8 + 1; 16], 100);
+        }
+        assert!(
+            !limiter.may_read(&unknown, 100),
+            "budget spent: unknown refused unread"
+        );
+        limiter.record_success(&[7; 16], 100);
+        assert!(
+            limiter.may_read(&[7; 16], 100),
+            "a known source still goes on"
+        );
+        assert!(
+            limiter.may_read(&unknown, 101),
+            "the budget resets each second"
+        );
     }
 
     #[tokio::test]
@@ -1234,16 +1428,15 @@ mod tests {
     }
 
     #[test]
-    fn a_full_table_refuses_a_new_source_rather_than_letting_it_through() {
-        // G6: with every key in use and no window expired, an unknown source is refused.
+    fn a_full_table_admits_a_new_source_and_evicts_the_oldest_record_outside_lockout() {
         let limiter = FailureLimiter::new(3, 60, 2);
         limiter.record_failure(&[1; 16], 100);
-        limiter.record_failure(&[2; 16], 100);
-        assert!(
-            !limiter.allows(&[3; 16], 100),
-            "an unknown source must not get through a full table"
-        );
-        // Once the windows have expired, the table frees up and the source is admitted.
-        assert!(limiter.allows(&[3; 16], 200));
+        limiter.record_failure(&[2; 16], 101);
+        // Rule 5: the table is full, so the oldest record outside lockout makes room.
+        assert!(limiter.allows(&[3; 16], 102));
+        limiter.record_failure(&[3; 16], 102);
+        let state = limiter.state.lock().unwrap();
+        assert_eq!(state.records.len(), 2);
+        assert!(!state.records.contains_key(&[1; 16]));
     }
 }
