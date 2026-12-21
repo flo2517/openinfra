@@ -85,14 +85,20 @@ pub async fn lease_round<C: ChainFacts + ?Sized>(
     if binding.tsi_public_key.is_empty() {
         return Err(RoundError::NoTsiKey(lease_id));
     }
-    let genesis = chain.genesis().ok_or(RoundError::GenesisUnknown(lease_id))?;
+    let genesis = chain
+        .genesis()
+        .ok_or(RoundError::GenesisUnknown(lease_id))?;
     if genesis != configured_genesis {
         return Err(RoundError::GenesisMismatch(lease_id));
     }
-    let finalized_head = chain
-        .finalized_head_number()
-        .await
-        .map_err(|reason| RoundError::Chain { lease: lease_id, reason })?;
+    let finalized_head =
+        chain
+            .finalized_head_number()
+            .await
+            .map_err(|reason| RoundError::Chain {
+                lease: lease_id,
+                reason,
+            })?;
     Ok(LeaseRound {
         lease_id,
         genesis,
@@ -168,6 +174,92 @@ impl LeaseFailures {
     pub fn count(&self, lease_id: u64) -> u32 {
         self.failures.get(&lease_id).copied().unwrap_or(0)
     }
+}
+
+/// One lease's outcome in a sync pass, for each of its secrets.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PassEntry {
+    pub lease_id: u64,
+    pub secret_name: String,
+    pub outcome: agent_core::secret_rotation::SyncOutcome,
+}
+
+/// The per-lease error or the per-secret outcomes of one pass.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LeasePass {
+    /// The lease could not be prepared (no TSI key, genesis, or chain read).
+    Skipped(RoundError),
+    /// Every secret of the lease was synced, in binding order.
+    Synced(Vec<PassEntry>),
+}
+
+/// One secret-sync pass over every lease that has a rotation binding (ADR-051
+/// §4). Leases run one at a time, the first version. A lease whose round cannot
+/// be built is reported and the pass moves on. `source_for` gives the mailbox
+/// source for a lease, or `None` when no mailbox is reachable. `mount_for`
+/// gives the lease's secret mount.
+///
+/// A failing lease never stops the others: a `SourceUnavailable` or a refusal
+/// is recorded in its entries, and the caller decides the backoff from
+/// [`LeaseFailures`].
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_pass<C: ChainFacts + ?Sized>(
+    chain: &C,
+    configured_genesis: [u8; 32],
+    bindings: &[(u64, agent_core::local_state::RotationBinding)],
+    source_for: &dyn Fn(u64) -> Option<Box<dyn agent_core::secret_rotation::UpdateSource>>,
+    versions: &dyn agent_core::secret_rotation::VersionStore,
+    opener: &dyn agent_core::secret_rotation::EnvelopeOpener,
+    mount_for: &dyn Fn(u64) -> Box<dyn agent_core::secret_rotation::SecretMount>,
+) -> Vec<(u64, LeasePass)> {
+    let mut results = Vec::with_capacity(bindings.len());
+    for (lease_id, binding) in bindings {
+        let round = match lease_round(chain, configured_genesis, *lease_id, binding).await {
+            Ok(round) => round,
+            Err(error) => {
+                results.push((*lease_id, LeasePass::Skipped(error)));
+                continue;
+            }
+        };
+        let Some(source) = source_for(*lease_id) else {
+            results.push((
+                *lease_id,
+                LeasePass::Synced(
+                    binding
+                        .secret_names
+                        .iter()
+                        .map(|name| PassEntry {
+                            lease_id: *lease_id,
+                            secret_name: name.clone(),
+                            outcome: agent_core::secret_rotation::SyncOutcome::SourceUnavailable,
+                        })
+                        .collect(),
+                ),
+            ));
+            continue;
+        };
+        let context = round.context();
+        let mount = mount_for(*lease_id);
+        let entries = binding
+            .secret_names
+            .iter()
+            .map(|name| PassEntry {
+                lease_id: *lease_id,
+                secret_name: name.clone(),
+                outcome: agent_core::secret_rotation::sync_secret(
+                    &context,
+                    source.as_ref(),
+                    versions,
+                    opener,
+                    mount.as_ref(),
+                    *lease_id,
+                    name,
+                ),
+            })
+            .collect();
+        results.push((*lease_id, LeasePass::Synced(entries)));
+    }
+    results
 }
 
 #[cfg(test)]
@@ -289,5 +381,110 @@ mod tests {
         assert_eq!(failures.count(8), 0);
         failures.record_success(7);
         assert_eq!(failures.count(7), 0);
+    }
+    use agent_core::secret_rotation::{
+        EnvelopeOpener, Failed, MemoryVersions, SecretMount, SyncOutcome, UpdateSource,
+    };
+
+    struct NoOpener;
+    impl EnvelopeOpener for NoOpener {
+        fn open(&self, _info: &[u8], _envelope: &[u8]) -> Result<Vec<u8>, Failed> {
+            Err(Failed)
+        }
+    }
+
+    struct NullMount;
+    impl SecretMount for NullMount {
+        fn write_atomic(&self, _lease: u64, _name: &str, _value: &[u8]) -> Result<(), Failed> {
+            Ok(())
+        }
+    }
+
+    /// A mailbox that holds nothing: every fetch answers "no update".
+    struct EmptyMailbox;
+    impl UpdateSource for EmptyMailbox {
+        fn fetch(
+            &self,
+            _lease: u64,
+            _secret_id: &[u8; 32],
+        ) -> Result<Option<agent_core::secret_rotation::Update>, Failed> {
+            Ok(None)
+        }
+    }
+
+    fn two_leases() -> Vec<(u64, RotationBinding)> {
+        vec![
+            (1, binding(&[1, 2])),
+            (2, binding(&[])),
+            (
+                3,
+                RotationBinding {
+                    tsi_public_key: vec![3],
+                    secret_names: vec!["a".into(), "b".into()],
+                },
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn one_lease_without_a_key_does_not_stop_the_others() {
+        let versions = MemoryVersions::default();
+        let results = sync_pass(
+            &chain(Some(GENESIS), Ok(5)),
+            GENESIS,
+            &two_leases(),
+            &|_| Some(Box::new(EmptyMailbox) as Box<dyn UpdateSource>),
+            &versions,
+            &NoOpener,
+            &|_| Box::new(NullMount) as Box<dyn SecretMount>,
+        )
+        .await;
+        assert_eq!(results[1], (2, LeasePass::Skipped(RoundError::NoTsiKey(2))));
+        match &results[2] {
+            (3, LeasePass::Synced(entries)) => assert_eq!(entries.len(), 2),
+            other => panic!("lease 3 should still sync: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_mailbox_is_reported_per_secret_not_as_a_pass_failure() {
+        let versions = MemoryVersions::default();
+        let results = sync_pass(
+            &chain(Some(GENESIS), Ok(5)),
+            GENESIS,
+            &[(1, binding(&[1]))],
+            &|_| None,
+            &versions,
+            &NoOpener,
+            &|_| Box::new(NullMount) as Box<dyn SecretMount>,
+        )
+        .await;
+        match &results[0] {
+            (1, LeasePass::Synced(entries)) => {
+                assert_eq!(entries[0].outcome, SyncOutcome::SourceUnavailable);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_mailbox_leaves_every_secret_pending_nothing() {
+        let versions = MemoryVersions::default();
+        let results = sync_pass(
+            &chain(Some(GENESIS), Ok(5)),
+            GENESIS,
+            &[(1, binding(&[1]))],
+            &|_| Some(Box::new(EmptyMailbox) as Box<dyn UpdateSource>),
+            &versions,
+            &NoOpener,
+            &|_| Box::new(NullMount) as Box<dyn SecretMount>,
+        )
+        .await;
+        match &results[0] {
+            (1, LeasePass::Synced(entries)) => {
+                assert_eq!(entries[0].outcome, SyncOutcome::NothingPending);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }
