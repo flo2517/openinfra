@@ -329,6 +329,22 @@ jobs:
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
         run: cargo test --workspace --locked
+      - name: Test the mesh tunnel on kernel WireGuard (ADR-065)
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        # The runner has the WireGuard module and Docker, which a provider
+        # host has and `cargo test` alone does not exercise: two real
+        # containers, the helper's kernel path, one tunnel. Built as the
+        # runner user, only the test binary runs as root.
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq wireguard-tools iputils-ping
+          docker pull -q alpine:3.20
+          bin="$(cargo test -p agent-mesh --test tunnel --no-run --locked --message-format=json \
+            | jq -r 'select(.target.name == "tunnel" and .executable != null) | .executable')"
+          sudo env OPENINFRA_MESH_TEST_LINK=kernel OPENINFRA_MESH_TEST_IMAGE=alpine:3.20 \
+            "$bin" --ignored
 
   protocol:
     name: Protocol / Protobuf
