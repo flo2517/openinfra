@@ -39,6 +39,10 @@ pub struct HttpUpdateSource {
     pub timeout: Duration,
     /// Largest sealed envelope accepted in a reply (ADR-051 bound, 256 KiB).
     pub max_body: usize,
+    /// The locator's path prefix ("" for none), kept as the configured URL had it.
+    pub path_prefix: String,
+    /// The `Host` header: the locator's authority, or `addr` when unset.
+    pub host_header: Option<String>,
 }
 
 impl HttpUpdateSource {
@@ -47,7 +51,16 @@ impl HttpUpdateSource {
             addr,
             timeout,
             max_body,
+            path_prefix: String::new(),
+            host_header: None,
         }
+    }
+
+    /// Dial the mailbox under a locator's path prefix and authority.
+    pub fn with_locator(mut self, path_prefix: &str, host_header: &str) -> Self {
+        self.path_prefix = path_prefix.trim_end_matches('/').to_string();
+        self.host_header = Some(host_header.to_string());
+        self
     }
 
     fn request(&self, lease_id: u64, secret_id: &[u8; 32]) -> Result<Vec<u8>, Failed> {
@@ -59,10 +72,14 @@ impl HttpUpdateSource {
         stream
             .set_write_timeout(Some(self.timeout))
             .map_err(|_| Failed)?;
+        let host = self
+            .host_header
+            .clone()
+            .unwrap_or_else(|| self.addr.to_string());
         let request = format!(
-            "GET /secret-updates/{lease_id}/{} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            "GET {}/secret-updates/{lease_id}/{} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n",
+            self.path_prefix,
             hex::encode(secret_id),
-            self.addr
         );
         stream.write_all(request.as_bytes()).map_err(|_| Failed)?;
         // Read at most the head plus the body cap, plus one byte to notice an

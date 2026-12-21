@@ -193,27 +193,111 @@ pub enum LeasePass {
     Synced(Vec<PassEntry>),
 }
 
+/// Mailbox sources for each lease, built by [`mailbox_sources`].
+pub type LeaseSources =
+    std::collections::HashMap<u64, Vec<Box<dyn agent_core::secret_rotation::UpdateSource>>>;
+
+/// Build the mailbox sources for one lease from its on-chain locators followed
+/// by the operator's configured mailboxes. Each locator goes through the same
+/// address policy and resolve-once dial as spec delivery (ADR-045 §4). A
+/// locator the policy refuses is skipped and named in the log, never a veto.
+pub async fn mailbox_sources(
+    resolver: &dyn crate::delivery::HostResolver,
+    allow_non_public_locators_dev: bool,
+    onchain: &[String],
+    configured: &[String],
+    timeout: std::time::Duration,
+    max_body: usize,
+) -> Vec<Box<dyn agent_core::secret_rotation::UpdateSource>> {
+    let mut sources: Vec<Box<dyn agent_core::secret_rotation::UpdateSource>> = Vec::new();
+    for base in onchain.iter().chain(configured.iter()) {
+        let target = match crate::delivery::resolve_locator_target(
+            resolver,
+            allow_non_public_locators_dev,
+            base,
+        )
+        .await
+        {
+            Ok(target) => target,
+            Err(reason) => {
+                tracing::warn!(locator = %base, %reason, "secret sync: skipping a mailbox locator");
+                continue;
+            }
+        };
+        let addr = match target
+            .base
+            .strip_prefix("http://")
+            .and_then(|authority| authority.parse::<std::net::SocketAddr>().ok())
+        {
+            Some(addr) => addr,
+            None => {
+                tracing::warn!(locator = %base, "secret sync: a checked locator is not a dialable address");
+                continue;
+            }
+        };
+        sources.push(Box::new(
+            agent_core::secret_pull::HttpUpdateSource::new(addr, timeout, max_body)
+                .with_locator(&target.path, &target.host_header),
+        ));
+    }
+    sources
+}
+
+/// Combine the outcomes of one secret across its mailboxes. The highest
+/// applied version wins. Otherwise the last refusal is reported, then
+/// "nothing pending" if any mailbox answered, and "source unavailable" when no
+/// mailbox answered at all.
+fn combine(
+    outcomes: Vec<agent_core::secret_rotation::SyncOutcome>,
+) -> agent_core::secret_rotation::SyncOutcome {
+    use agent_core::secret_rotation::SyncOutcome;
+    let mut best_applied: Option<u64> = None;
+    let mut last_refused = None;
+    let mut answered = false;
+    for outcome in outcomes {
+        match outcome {
+            SyncOutcome::Applied(version) => {
+                best_applied = Some(best_applied.map_or(version, |b: u64| b.max(version)));
+            }
+            SyncOutcome::Refused(refusal) => {
+                last_refused = Some(refusal);
+                answered = true;
+            }
+            SyncOutcome::NothingPending => answered = true,
+            SyncOutcome::SourceUnavailable => {}
+        }
+    }
+    if let Some(version) = best_applied {
+        SyncOutcome::Applied(version)
+    } else if let Some(refusal) = last_refused {
+        SyncOutcome::Refused(refusal)
+    } else if answered {
+        SyncOutcome::NothingPending
+    } else {
+        SyncOutcome::SourceUnavailable
+    }
+}
+
 /// One secret-sync pass over every lease that has a rotation binding (ADR-051
-/// §4). Leases run one at a time, the first version. A lease whose round cannot
-/// be built is reported and the pass moves on. `source_for` gives the mailbox
-/// source for a lease, or `None` when no mailbox is reachable. `mount_for`
+/// §4), one lease at a time: the first version. A lease that cannot be prepared
+/// is reported and the pass moves on. Each secret is synced against every
+/// mailbox of its lease, and the outcomes are combined by [`combine`]. `mount_for`
 /// gives the lease's secret mount.
 ///
-/// A failing lease never stops the others: a `SourceUnavailable` or a refusal
-/// is recorded in its entries, and the caller decides the backoff from
+/// A failing lease never stops the others. The caller decides the backoff from
 /// [`LeaseFailures`].
-#[allow(clippy::too_many_arguments)]
 pub async fn sync_pass<C: ChainFacts + ?Sized>(
     chain: &C,
     configured_genesis: [u8; 32],
     bindings: &[(u64, agent_core::local_state::RotationBinding)],
-    source_for: &dyn Fn(u64) -> Option<Box<dyn agent_core::secret_rotation::UpdateSource>>,
+    mut sources: LeaseSources,
     versions: &dyn agent_core::secret_rotation::VersionStore,
     opener: &dyn agent_core::secret_rotation::EnvelopeOpener,
     mount_for: &dyn Fn(u64) -> Box<dyn agent_core::secret_rotation::SecretMount>,
 ) -> Vec<(u64, LeasePass)> {
     let mut results = Vec::with_capacity(bindings.len());
     for (lease_id, binding) in bindings {
+        let lease_sources = sources.remove(lease_id).unwrap_or_default();
         let round = match lease_round(chain, configured_genesis, *lease_id, binding).await {
             Ok(round) => round,
             Err(error) => {
@@ -221,40 +305,31 @@ pub async fn sync_pass<C: ChainFacts + ?Sized>(
                 continue;
             }
         };
-        let Some(source) = source_for(*lease_id) else {
-            results.push((
-                *lease_id,
-                LeasePass::Synced(
-                    binding
-                        .secret_names
-                        .iter()
-                        .map(|name| PassEntry {
-                            lease_id: *lease_id,
-                            secret_name: name.clone(),
-                            outcome: agent_core::secret_rotation::SyncOutcome::SourceUnavailable,
-                        })
-                        .collect(),
-                ),
-            ));
-            continue;
-        };
         let context = round.context();
         let mount = mount_for(*lease_id);
         let entries = binding
             .secret_names
             .iter()
-            .map(|name| PassEntry {
-                lease_id: *lease_id,
-                secret_name: name.clone(),
-                outcome: agent_core::secret_rotation::sync_secret(
-                    &context,
-                    source.as_ref(),
-                    versions,
-                    opener,
-                    mount.as_ref(),
-                    *lease_id,
-                    name,
-                ),
+            .map(|name| {
+                let outcomes = lease_sources
+                    .iter()
+                    .map(|source| {
+                        agent_core::secret_rotation::sync_secret(
+                            &context,
+                            source.as_ref(),
+                            versions,
+                            opener,
+                            mount.as_ref(),
+                            *lease_id,
+                            name,
+                        )
+                    })
+                    .collect();
+                PassEntry {
+                    lease_id: *lease_id,
+                    secret_name: name.clone(),
+                    outcome: combine(outcomes),
+                }
             })
             .collect();
         results.push((*lease_id, LeasePass::Synced(entries)));
@@ -412,6 +487,18 @@ mod tests {
         }
     }
 
+    fn empty_mailboxes(leases: &[u64]) -> LeaseSources {
+        leases
+            .iter()
+            .map(|lease| {
+                (
+                    *lease,
+                    vec![Box::new(EmptyMailbox) as Box<dyn UpdateSource>],
+                )
+            })
+            .collect()
+    }
+
     fn two_leases() -> Vec<(u64, RotationBinding)> {
         vec![
             (1, binding(&[1, 2])),
@@ -433,7 +520,7 @@ mod tests {
             &chain(Some(GENESIS), Ok(5)),
             GENESIS,
             &two_leases(),
-            &|_| Some(Box::new(EmptyMailbox) as Box<dyn UpdateSource>),
+            empty_mailboxes(&[1, 3]),
             &versions,
             &NoOpener,
             &|_| Box::new(NullMount) as Box<dyn SecretMount>,
@@ -453,7 +540,7 @@ mod tests {
             &chain(Some(GENESIS), Ok(5)),
             GENESIS,
             &[(1, binding(&[1]))],
-            &|_| None,
+            LeaseSources::new(),
             &versions,
             &NoOpener,
             &|_| Box::new(NullMount) as Box<dyn SecretMount>,
@@ -474,7 +561,7 @@ mod tests {
             &chain(Some(GENESIS), Ok(5)),
             GENESIS,
             &[(1, binding(&[1]))],
-            &|_| Some(Box::new(EmptyMailbox) as Box<dyn UpdateSource>),
+            empty_mailboxes(&[1, 3]),
             &versions,
             &NoOpener,
             &|_| Box::new(NullMount) as Box<dyn SecretMount>,
@@ -486,5 +573,83 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    /// A one-shot mailbox on 127.0.0.1: it records the request line and answers
+    /// `status`. The thread ends after one request.
+    fn one_shot_mailbox(status: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0u8; 4096];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                let line = request.lines().next().unwrap_or_default().to_string();
+                let _ = tx.send(line);
+                let response =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (port, rx)
+    }
+
+    #[tokio::test]
+    async fn a_real_local_mailbox_is_asked_under_the_locator_prefix() {
+        let (port, requests) = one_shot_mailbox("404 Not Found");
+        let locator = format!("http://127.0.0.1:{port}/mailbox-a");
+        let sources = mailbox_sources(
+            &crate::delivery::SystemHostResolver,
+            true, // dev opt-in: 127.0.0.1 is non-public
+            std::slice::from_ref(&locator),
+            &[],
+            std::time::Duration::from_secs(5),
+            256 * 1024,
+        )
+        .await;
+        assert_eq!(sources.len(), 1);
+        let mut leases = LeaseSources::new();
+        leases.insert(7, sources);
+        let versions = MemoryVersions::default();
+        let results = sync_pass(
+            &chain(Some(GENESIS), Ok(5)),
+            GENESIS,
+            &[(7, binding(&[1]))],
+            leases,
+            &versions,
+            &NoOpener,
+            &|_| Box::new(NullMount) as Box<dyn SecretMount>,
+        )
+        .await;
+        let line = requests
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("request");
+        assert!(
+            line.starts_with("GET /mailbox-a/secret-updates/7/"),
+            "request line: {line}"
+        );
+        match &results[0] {
+            (7, LeasePass::Synced(entries)) => {
+                assert_eq!(entries[0].outcome, SyncOutcome::NothingPending);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_locator_the_policy_refuses_is_no_veto_and_gives_no_source() {
+        let sources = mailbox_sources(
+            &crate::delivery::SystemHostResolver,
+            false, // production posture: loopback is refused
+            &["http://127.0.0.1:9/mailbox-a".to_string()],
+            &[],
+            std::time::Duration::from_secs(1),
+            256 * 1024,
+        )
+        .await;
+        assert!(sources.is_empty());
     }
 }
