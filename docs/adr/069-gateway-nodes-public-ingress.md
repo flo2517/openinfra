@@ -6,7 +6,7 @@ Proposed. Not accepted. Refs #54 (gateway nodes), #348 (ADR-056, replica routing
 
 **Numbering note.** `065` is ADR-065 (P2P mesh, PR #447), `066` is ADR-066 (on-demand invocation, PR #448), `067` is ADR-067 (caller-to-Agent authentication, proposed in #448's branch), and `068` is reserved for decentralized storage (#453). This file takes `069`.
 
-**Gate.** Issue #54 cites "ADR-017", which does not exist in `docs/adr/`. The gate that ADR-012 §6 actually names for Stage 2 is the P2P mesh (ADR-020, not accepted; ADR-065 is its proposal). Acceptance of this ADR is therefore not enough: gateways reach private workloads over the mesh, so ADR-065 must be accepted first. Transport and the caller check are taken from ADR-067 and are not redefined here.
+**Gate.** Issue #54 cites "ADR-017", which does not exist in `docs/adr/`. The gate that ADR-012 §6 actually names for Stage 2 is the P2P mesh (ADR-020, not accepted; ADR-065 is its proposal). Acceptance of this ADR is therefore not enough: gateways reach private workloads over the mesh, so ADR-065 must be accepted first. _Update 2026-12-21: ADR-065 (P2P mesh) has been accepted by the repository owner; its first runtime slice is in progress. The gate for G1 is therefore met once this ADR is accepted._ Transport and the caller check are taken from ADR-067 and are not redefined here.
 
 ## Context
 
