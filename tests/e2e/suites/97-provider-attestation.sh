@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Suite 95: the Agent's own signed attestations for one deploy and one stop
+# Suite 97: the Agent's own signed attestations for one deploy and one stop
 # (ADR-039 Amendment 1, issue #339). UNRUN: written in a sandbox with no
 # Docker and no running stack, so nothing here has been executed. It must
 # run on a full `make dev-up` stack, once the Agent-side work (#433, #438,

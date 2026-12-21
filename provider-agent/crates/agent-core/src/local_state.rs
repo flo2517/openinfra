@@ -34,6 +34,7 @@ const BOND_SATISFIED_KEY_PREFIX: &[u8] = b"bond_satisfied_observed/genesis/";
 const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const EVENT_HEAD_TREE: &str = "event_heads";
+const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
 const METERING_TREE: &str = "metering-cursors-v1";
 
 #[derive(Debug, Error)]
@@ -323,6 +324,7 @@ pub struct LocalState {
     workloads: sled::Tree,
     metering: sled::Tree,
     event_heads: sled::Tree,
+    pending_attestations: sled::Tree,
     workload_lock: Mutex<()>,
 }
 
@@ -332,11 +334,13 @@ impl LocalState {
         let workloads = database.open_tree(WORKLOAD_TREE)?;
         let metering = database.open_tree(METERING_TREE)?;
         let event_heads = database.open_tree(EVENT_HEAD_TREE)?;
+        let pending_attestations = database.open_tree(PENDING_ATTESTATION_TREE)?;
         Ok(Self {
             database,
             workloads,
             metering,
             event_heads,
+            pending_attestations,
             workload_lock: Mutex::new(()),
         })
     }
@@ -362,6 +366,40 @@ impl LocalState {
         let mut event_id = [0u8; 32];
         event_id.copy_from_slice(&value[8..]);
         Ok(Some((u64::from_be_bytes(sequence), event_id)))
+    }
+
+    /// Persists one attestation request before it is queued, so a crash
+    /// between the RPC and the send cannot lose it. Returns an id that orders
+    /// the requests. Durable when it returns.
+    pub fn push_pending_attestation(&self, record: &[u8]) -> Result<u64, LocalStateError> {
+        let id = self.database.generate_id()?;
+        self.pending_attestations.insert(id.to_be_bytes(), record)?;
+        self.database.flush()?;
+        Ok(id)
+    }
+
+    /// Removes a pending attestation once the Control Plane has accepted it.
+    pub fn remove_pending_attestation(&self, id: u64) -> Result<(), LocalStateError> {
+        self.pending_attestations.remove(id.to_be_bytes())?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// Every pending attestation, oldest first.
+    pub fn pending_attestations(&self) -> Result<Vec<(u64, Vec<u8>)>, LocalStateError> {
+        let mut out = Vec::new();
+        for item in self.pending_attestations.iter() {
+            let (key, value) = item?;
+            let mut id = [0u8; 8];
+            if key.len() != 8 {
+                return Err(LocalStateError::CorruptEventHead(
+                    "pending attestation key".to_string(),
+                ));
+            }
+            id.copy_from_slice(&key);
+            out.push((u64::from_be_bytes(id), value.to_vec()));
+        }
+        Ok(out)
     }
 
     /// Records the accepted head for one subject and flushes it to disk
@@ -1297,6 +1335,24 @@ fn describe_key(key: &[u8]) -> String {
 #[cfg(test)]
 mod event_head_tests {
     use super::*;
+
+    #[test]
+    fn pending_attestations_survive_a_restart_in_order_until_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = {
+            let state = LocalState::open(dir.path()).unwrap();
+            let first = state.push_pending_attestation(b"one").unwrap();
+            let second = state.push_pending_attestation(b"two").unwrap();
+            state.remove_pending_attestation(first).unwrap();
+            (first, second)
+        };
+        let state = LocalState::open(dir.path()).unwrap();
+        let pending = state.pending_attestations().unwrap();
+        assert_eq!(pending, vec![(second, b"two".to_vec())]);
+        assert!(first < second);
+        state.remove_pending_attestation(second).unwrap();
+        assert!(state.pending_attestations().unwrap().is_empty());
+    }
 
     #[test]
     fn heads_survive_a_restart() {
