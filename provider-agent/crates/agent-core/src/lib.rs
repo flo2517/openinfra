@@ -10,6 +10,7 @@ pub mod local_state;
 pub mod observation;
 pub mod portal_keys;
 pub mod queue_entry;
+pub mod secret_rotation;
 pub mod secret_update;
 
 use serde::{Deserialize, Serialize};

@@ -1,0 +1,432 @@
+//! ADR-051 §4 (Stage 2) Agent-side acceptance of a SecretUpdate for a running
+//! workload. The order is fixed by the ADR and mirrored from the Control Plane's
+//! `internal/secretupdate.Accept`:
+//!
+//!  1. deadline: `not_after_block` must not be below the finalized head;
+//!  2. signature: the composite TSI signature must verify under the TSI public
+//!     key from this Agent's own verified spec, never a key from the mailbox;
+//!  3. version: strictly greater than the last applied version, persisted;
+//!  4. open the envelope with the provider's key (injected, see [`EnvelopeOpener`]);
+//!  5. write the value to the workload's secret mount with an atomic rename
+//!     (the running container sees the new file without a restart);
+//!  6. persist the applied version, and nothing else.
+//!
+//! Any refusal before step 5 leaves the last applied value in place. A refusal
+//! carries a code only: never a value, a name or envelope bytes (ADR-051 §4).
+//!
+//! This module does not touch the deploy path or the executor. The mount that
+//! [`SecretMount`] writes to is created by the executor in a later slice.
+
+use crate::composite::CompositeError;
+use crate::secret_update;
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// The fields a SecretUpdate carries, as the Agent receives them from the mailbox.
+#[derive(Debug, Clone)]
+pub struct Update {
+    pub lease_id: u64,
+    pub secret_id: [u8; 32],
+    pub version: u64,
+    pub not_after_block: u64,
+    pub envelope: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+/// Why an update was refused. Codes only; no value, name or envelope bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    Expired,
+    BadSignature,
+    StaleVersion,
+    OpenFailed,
+    WriteFailed,
+    PersistFailed,
+}
+
+impl Refusal {
+    pub fn code(self) -> &'static str {
+        match self {
+            Refusal::Expired => "secret_update_expired",
+            Refusal::BadSignature => "secret_update_bad_signature",
+            Refusal::StaleVersion => "secret_update_stale_version",
+            Refusal::OpenFailed => "secret_update_open_failed",
+            Refusal::WriteFailed => "secret_update_write_failed",
+            Refusal::PersistFailed => "secret_update_persist_failed",
+        }
+    }
+}
+
+/// An opaque failure from a store, opener or mount. Carries no detail, so it
+/// cannot leak a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Failed;
+
+/// Persisted last-applied version per (lease, secret). Stores numbers only.
+pub trait VersionStore {
+    fn last_applied(&self, lease_id: u64, secret_id: &[u8; 32]) -> u64;
+    fn persist(&self, lease_id: u64, secret_id: &[u8; 32], version: u64) -> Result<(), Failed>;
+}
+
+/// The provider's envelope opener (ADR-045 §3 X-Wing, `info` from
+/// `secret_update::info`). Returns the plaintext value, which the caller writes
+/// to the mount and drops. Errors carry no detail.
+pub trait EnvelopeOpener {
+    fn open(&self, info: &[u8], envelope: &[u8]) -> Result<Vec<u8>, Failed>;
+}
+
+/// Where a secret's file lives inside a workload's mount.
+pub trait SecretMount {
+    fn write_atomic(&self, lease_id: u64, secret_name: &str, value: &[u8]) -> Result<(), Failed>;
+}
+
+/// The per-update context read from trusted sources, never from the mailbox.
+pub struct Context<'a> {
+    pub genesis: [u8; 32],
+    pub tsi_public_key: &'a [u8],
+    pub finalized_head: u64,
+}
+
+/// Run ADR-051 §4's acceptance for one update. `secret_name` names the file in
+/// the mount and is known to the Agent from its verified spec, so the mailbox
+/// never supplies it.
+pub fn accept_update(
+    ctx: &Context<'_>,
+    versions: &dyn VersionStore,
+    opener: &dyn EnvelopeOpener,
+    mount: &dyn SecretMount,
+    secret_name: &str,
+    u: &Update,
+) -> Result<u64, Refusal> {
+    // 1. Deadline against the finalized head read by this Agent.
+    if u.not_after_block < ctx.finalized_head {
+        return Err(Refusal::Expired);
+    }
+    // 2. Composite TSI signature over the digest of the fields.
+    secret_update::verify(
+        ctx.tsi_public_key,
+        &ctx.genesis,
+        u.lease_id,
+        &u.secret_id,
+        u.version,
+        u.not_after_block,
+        &u.envelope,
+        &u.signature,
+    )
+    .map_err(|_: CompositeError| Refusal::BadSignature)?;
+    // 3. Strictly newer than the persisted last-applied version.
+    if u.version <= versions.last_applied(u.lease_id, &u.secret_id) {
+        return Err(Refusal::StaleVersion);
+    }
+    // 4. Open the envelope, bound to this lease, secret and version.
+    let info = secret_update::info(&ctx.genesis, u.lease_id, &u.secret_id, u.version);
+    let value = opener
+        .open(&info, &u.envelope)
+        .map_err(|_| Refusal::OpenFailed)?;
+    // 5. Write the value to the mount. The old file stays until the rename.
+    mount
+        .write_atomic(u.lease_id, secret_name, &value)
+        .map_err(|_| Refusal::WriteFailed)?;
+    // 6. Persist the applied version and nothing else.
+    versions
+        .persist(u.lease_id, &u.secret_id, u.version)
+        .map_err(|_| Refusal::PersistFailed)?;
+    Ok(u.version)
+}
+
+/// In-memory version store, for tests and for the single-process Agent until
+/// the sled-backed store lands with the executor slice.
+#[derive(Default)]
+pub struct MemoryVersions {
+    inner: Mutex<HashMap<(u64, [u8; 32]), u64>>,
+}
+
+impl VersionStore for MemoryVersions {
+    fn last_applied(&self, lease_id: u64, secret_id: &[u8; 32]) -> u64 {
+        self.inner
+            .lock()
+            .map(|m| m.get(&(lease_id, *secret_id)).copied().unwrap_or(0))
+            .unwrap_or(0)
+    }
+
+    fn persist(&self, lease_id: u64, secret_id: &[u8; 32], version: u64) -> Result<(), Failed> {
+        self.inner
+            .lock()
+            .map_err(|_| Failed)?
+            .insert((lease_id, *secret_id), version);
+        Ok(())
+    }
+}
+
+/// A file-backed mount: `<root>/<lease_id>/<secret_name>`, written with a temp
+/// file, `fsync`, then `rename`. The file is owner-only (0600).
+pub struct FileMount {
+    pub root: PathBuf,
+}
+
+impl SecretMount for FileMount {
+    fn write_atomic(&self, lease_id: u64, secret_name: &str, value: &[u8]) -> Result<(), Failed> {
+        if !valid_name(secret_name) {
+            return Err(Failed);
+        }
+        let dir = self.root.join(lease_id.to_string());
+        fs::create_dir_all(&dir).map_err(|_| Failed)?;
+        let final_path = dir.join(secret_name);
+        let tmp_path = dir.join(format!(".{secret_name}.tmp"));
+        write_owner_only(&tmp_path, value)?;
+        fs::rename(&tmp_path, &final_path).map_err(|_| Failed)?;
+        sync_dir(&dir)
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    // ADR-051 §3 name rule: [A-Za-z0-9][A-Za-z0-9._-]{0,63}, one plain component.
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'_' || *b == b'-')
+}
+
+fn write_owner_only(path: &Path, value: &[u8]) -> Result<(), Failed> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).map_err(|_| Failed)?;
+    f.write_all(value).map_err(|_| Failed)?;
+    f.sync_all().map_err(|_| Failed)
+}
+
+fn sync_dir(dir: &Path) -> Result<(), Failed> {
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|_| Failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::composite::CompositeKeyPair;
+    use crate::composite::ParamSet;
+
+    const GENESIS: [u8; 32] = [0x11; 32];
+    const LEASE: u64 = 7;
+
+    /// The opener in tests returns the envelope as-is, and refuses when told to.
+    struct PassOpener {
+        fail: bool,
+    }
+    impl EnvelopeOpener for PassOpener {
+        fn open(&self, _info: &[u8], envelope: &[u8]) -> Result<Vec<u8>, Failed> {
+            if self.fail {
+                Err(Failed)
+            } else {
+                Ok(envelope.to_vec())
+            }
+        }
+    }
+
+    fn tsi() -> CompositeKeyPair {
+        CompositeKeyPair::from_seed(ParamSet::Composite65, &[0x42u8; 64]).unwrap()
+    }
+
+    fn signed(key: &CompositeKeyPair, version: u64, not_after: u64, envelope: &[u8]) -> Update {
+        let sid = secret_update::secret_id("db-password");
+        let d = secret_update::signing_digest(&GENESIS, LEASE, &sid, version, not_after, envelope);
+        let sig = key.sign(secret_update::COMPOSITE_CONTEXT, &d).unwrap();
+        Update {
+            lease_id: LEASE,
+            secret_id: sid,
+            version,
+            not_after_block: not_after,
+            envelope: envelope.to_vec(),
+            signature: sig,
+        }
+    }
+
+    fn tmpdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("oi-rot-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn ctx<'a>(pk: &'a [u8], head: u64) -> Context<'a> {
+        Context {
+            genesis: GENESIS,
+            tsi_public_key: pk,
+            finalized_head: head,
+        }
+    }
+
+    #[test]
+    fn accepted_update_is_written_and_version_persisted() {
+        let k = tsi();
+        let pk = k.public_key();
+        let root = tmpdir("ok");
+        let mount = FileMount { root: root.clone() };
+        let versions = MemoryVersions::default();
+        let u = signed(&k, 1, 1000, b"new-value");
+        let v = accept_update(
+            &ctx(&pk, 900),
+            &versions,
+            &PassOpener { fail: false },
+            &mount,
+            "db-password",
+            &u,
+        )
+        .unwrap();
+        assert_eq!(v, 1);
+        assert_eq!(versions.last_applied(LEASE, &u.secret_id), 1);
+        let got = fs::read(root.join("7").join("db-password")).unwrap();
+        assert_eq!(got, b"new-value");
+    }
+
+    #[test]
+    fn expired_is_refused_before_the_signature_is_checked() {
+        let k = tsi();
+        let pk = k.public_key();
+        let root = tmpdir("exp");
+        let mount = FileMount { root };
+        let mut u = signed(&k, 1, 899, b"v");
+        u.signature = vec![0u8; 3];
+        let r = accept_update(
+            &ctx(&pk, 900),
+            &MemoryVersions::default(),
+            &PassOpener { fail: false },
+            &mount,
+            "db-password",
+            &u,
+        );
+        assert_eq!(r, Err(Refusal::Expired));
+    }
+
+    #[test]
+    fn bad_signature_is_refused_and_the_old_value_stays() {
+        let k = tsi();
+        let pk = k.public_key();
+        let root = tmpdir("badsig");
+        let mount = FileMount { root: root.clone() };
+        let versions = MemoryVersions::default();
+        let good = signed(&k, 1, 1000, b"first");
+        accept_update(
+            &ctx(&pk, 900),
+            &versions,
+            &PassOpener { fail: false },
+            &mount,
+            "db-password",
+            &good,
+        )
+        .unwrap();
+        let mut bad = signed(&k, 2, 1000, b"second");
+        bad.envelope = b"tampered".to_vec();
+        let r = accept_update(
+            &ctx(&pk, 900),
+            &versions,
+            &PassOpener { fail: false },
+            &mount,
+            "db-password",
+            &bad,
+        );
+        assert_eq!(r, Err(Refusal::BadSignature));
+        assert_eq!(
+            fs::read(root.join("7").join("db-password")).unwrap(),
+            b"first"
+        );
+        assert_eq!(versions.last_applied(LEASE, &good.secret_id), 1);
+    }
+
+    #[test]
+    fn replayed_and_lower_versions_are_refused_after_a_newer_one() {
+        let k = tsi();
+        let pk = k.public_key();
+        let root = tmpdir("replay");
+        let mount = FileMount { root };
+        let versions = MemoryVersions::default();
+        let v3 = signed(&k, 3, 1000, b"v3");
+        accept_update(
+            &ctx(&pk, 900),
+            &versions,
+            &PassOpener { fail: false },
+            &mount,
+            "db-password",
+            &v3,
+        )
+        .unwrap();
+        for v in [2u64, 3u64] {
+            let u = signed(&k, v, 1000, b"old");
+            let r = accept_update(
+                &ctx(&pk, 900),
+                &versions,
+                &PassOpener { fail: false },
+                &mount,
+                "db-password",
+                &u,
+            );
+            assert_eq!(r, Err(Refusal::StaleVersion), "version {v}");
+        }
+    }
+
+    #[test]
+    fn open_failure_keeps_the_last_value_and_version() {
+        let k = tsi();
+        let pk = k.public_key();
+        let root = tmpdir("open");
+        let mount = FileMount { root: root.clone() };
+        let versions = MemoryVersions::default();
+        accept_update(
+            &ctx(&pk, 900),
+            &versions,
+            &PassOpener { fail: false },
+            &mount,
+            "db-password",
+            &signed(&k, 1, 1000, b"a"),
+        )
+        .unwrap();
+        let u = signed(&k, 2, 1000, b"b");
+        let r = accept_update(
+            &ctx(&pk, 900),
+            &versions,
+            &PassOpener { fail: true },
+            &mount,
+            "db-password",
+            &u,
+        );
+        assert_eq!(r, Err(Refusal::OpenFailed));
+        assert_eq!(fs::read(root.join("7").join("db-password")).unwrap(), b"a");
+        assert_eq!(versions.last_applied(LEASE, &u.secret_id), 1);
+    }
+
+    #[test]
+    fn refusal_codes_carry_no_value() {
+        let codes = [
+            Refusal::Expired,
+            Refusal::BadSignature,
+            Refusal::StaleVersion,
+            Refusal::OpenFailed,
+            Refusal::WriteFailed,
+            Refusal::PersistFailed,
+        ];
+        for c in codes {
+            assert!(c.code().starts_with("secret_update_"));
+            assert!(!c.code().contains("value"));
+        }
+    }
+
+    #[test]
+    fn names_outside_the_spec_rule_are_refused() {
+        assert!(!valid_name("../etc"));
+        assert!(!valid_name(".hidden"));
+        assert!(!valid_name(""));
+        assert!(valid_name("db-password.v2"));
+    }
+}
