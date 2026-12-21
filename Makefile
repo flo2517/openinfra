@@ -1,3 +1,5 @@
+# Extra compose files for CI only (e.g. -f deployments/docker-compose.ci-cache.yml).
+COMPOSE_EXTRA ?=
 # Resolve the Go toolchain from PATH first: hosted runners (and some dev
 # machines) do not install Go under /usr/local/go, which made dev-up's
 # bootstrap fail with "go: No such file" (nightly kill test, #338).
@@ -53,7 +55,7 @@ dev-up:
 	test -f .env
 	test -x deployments/scripts/generate-dev-certs.sh
 	deployments/scripts/generate-dev-certs.sh
-	docker compose --env-file .env -f deployments/docker-compose.yml config --quiet
+	docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) config --quiet
 	# Two-phase start (issue #305): the core services are waited on; the
 	# Provider Agent(s) start afterwards, WITHOUT --wait. On a fresh stack
 	# the Agent's first join can only end in ADR-036 §1's activation bond
@@ -67,11 +69,11 @@ dev-up:
 	# crash-loops its bounded join retries in the background (harmless); the
 	# steps below fund it, give it a chain source, and wait for the stack's
 	# promise -- an ACTIVE provider, no manual step (issue #305's test 8).
-	@core_services=$$(docker compose --env-file .env -f deployments/docker-compose.yml config --services | grep -v '^provider-agent' | tr '\n' ' '); \
-	agent_services=$$(docker compose --env-file .env -f deployments/docker-compose.yml config --services | grep '^provider-agent' | tr '\n' ' ' || true); \
-	docker compose --env-file .env -f deployments/docker-compose.yml up -d --build --wait $$core_services; \
+	@core_services=$$(docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) config --services | grep -v '^provider-agent' | tr '\n' ' '); \
+	agent_services=$$(docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) config --services | grep '^provider-agent' | tr '\n' ' ' || true); \
+	docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) up -d --build --wait $$core_services; \
 	if [ -n "$$agent_services" ]; then \
-		docker compose --env-file .env -f deployments/docker-compose.yml up -d --build $$agent_services; \
+		docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) up -d --build $$agent_services; \
 	fi
 	test -x deployments/scripts/bootstrap-network-validators.sh
 	# Runs after the core services are up and healthy, so a failure here is
@@ -105,7 +107,7 @@ dev-up:
 	# (negligible against its 1,000,000-unit balance).
 	@agent_account=""; \
 	for _ in 1 2 3 4 5 6 7 8 9 10; do \
-		agent_account=$$(docker compose --env-file .env -f deployments/docker-compose.yml exec -T provider-agent /usr/local/bin/openinfra-agent account 2>/dev/null | tr -d '[:space:]'); \
+		agent_account=$$(docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) exec -T provider-agent /usr/local/bin/openinfra-agent account 2>/dev/null | tr -d '[:space:]'); \
 		if [ -n "$$agent_account" ]; then break; fi; \
 		sleep 3; \
 	done; \
@@ -185,7 +187,7 @@ dev-up:
 	printf 'agent:\n  id: null\n  protocol_version: "1"\n  agent_version: "0.1.0"\nsecurity:\n  key_path: /work/identity.key\ncontrol_plane:\n  endpoint: https://control-plane:50051\nexecutor:\n  state_path: /work/state\n  max_workloads: 8\n  max_cpu_cores: 8.0\n  max_memory_mb: 16384\n  pids_limit: 128\n  max_egress_mbps: 10000\nchain:\n  source: operator_node\n  operator_node_endpoint: %s\n' \
 		"$${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}" \
 		>"$$bond_work/config.yaml"; \
-	agent_image=$$(docker inspect --format '{{.Image}}' "$$(docker compose --env-file .env -f deployments/docker-compose.yml ps -q provider-agent)"); \
+	agent_image=$$(docker inspect --format '{{.Image}}' "$$(docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) ps -q provider-agent)"); \
 	for step in register bond; do \
 		echo "dev-up: placing the compose Provider Agent's own $$step (one-shot container of the Agent's own image: agent-cli $$step, the Agent's identity, operator_node on the host loopback)..."; \
 		step_output=$$(docker run --rm --network host --user "$$(id -u):$$(id -g)" \
@@ -204,11 +206,11 @@ dev-up:
 			exit 1; \
 		fi; \
 	done; \
-	container_id=$$(docker compose --env-file .env -f deployments/docker-compose.yml ps -q provider-agent); \
+	container_id=$$(docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) ps -q provider-agent); \
 	health=$$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$$container_id" 2>/dev/null || true); \
 	if [ "$$health" != "healthy" ]; then \
 		echo "dev-up: restarting provider-agent so its join completes against the placed bond..."; \
-		docker compose --env-file .env -f deployments/docker-compose.yml restart provider-agent || { \
+		docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) restart provider-agent || { \
 			echo "dev-up: could not restart provider-agent (see above)." >&2; \
 			exit 1; \
 		}; \
@@ -217,9 +219,9 @@ dev-up:
 	i=0; \
 	active=0; \
 	while [ $$i -lt 60 ]; do \
-		container_id=$$(docker compose --env-file .env -f deployments/docker-compose.yml ps -q provider-agent); \
+		container_id=$$(docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) ps -q provider-agent); \
 		health=$$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$$container_id" 2>/dev/null || true); \
-		active_count=$$(docker compose --env-file .env -f deployments/docker-compose.yml exec -T postgres sh -c 'psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -tAc "SELECT count(*) FROM providers WHERE status=2"' 2>/dev/null || true); \
+		active_count=$$(docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) exec -T postgres sh -c 'psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -tAc "SELECT count(*) FROM providers WHERE status=2"' 2>/dev/null || true); \
 		if [ "$$health" = "healthy" ] && [ "$$active_count" -ge 1 ] 2>/dev/null; then active=1; break; fi; \
 		sleep 5; \
 		i=$$((i + 1)); \
@@ -233,10 +235,10 @@ dev-up:
 	echo "dev-up: the compose Provider Agent is ACTIVE -- a fresh stack reached it with no manual step (issue #305's test 8)"
 
 dev-down:
-	docker compose --env-file .env -f deployments/docker-compose.yml down
+	docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) down
 
 dev-clean:
-	docker compose --env-file .env -f deployments/docker-compose.yml down --volumes --remove-orphans
+	docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) down --volumes --remove-orphans
 	# issue #316 (the stale-agent-id wall): the Agent state directories
 	# (deployments/local/agent{,-2,-3}/) are bind mounts -- `down
 	# --volumes` removes the named volumes (Postgres, Redis, chain data)

@@ -51,8 +51,30 @@ jobs:
             -e "s/^LOCAL_GID=.*/LOCAL_GID=$local_gid/" \
             .env.example > .env
 
+      # Image builds compile the Substrate node, the Control Plane and the Agent
+      # from source (the slow part of this job). A docker-container builder is
+      # needed to export a BuildKit local cache; the runner's default driver
+      # cannot. Built-in buildx only, so no third-party action (#338).
+      - name: Set up a BuildKit builder with a local cache exporter
+        run: |
+          docker buildx create --name ci --driver docker-container --use
+          docker buildx inspect --bootstrap
+
+      - name: Restore the BuildKit build cache
+        id: buildx-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/buildx-cache
+          key: buildx-cache-${{ hashFiles('blockchain/**', 'control-plane/**', 'provider-agent/**', 'protocol/**', 'deployments/**', '**/Cargo.lock', '**/go.sum') }}
+          restore-keys: |
+            buildx-cache-
+
       - name: Bring up the dev stack
-        run: make dev-up
+        env:
+          BUILDX_CACHE_DIR: ${{ runner.temp }}/buildx-cache
+        run: |
+          mkdir -p "$BUILDX_CACHE_DIR"
+          make dev-up COMPOSE_EXTRA="-f deployments/docker-compose.ci-cache.yml"
 
       - name: Run suite 90 (K1-K9, row by row)
         run: |
