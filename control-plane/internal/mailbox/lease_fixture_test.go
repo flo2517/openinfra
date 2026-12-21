@@ -27,7 +27,7 @@ package mailbox
 // Cross-directory read: the fixture files live in the provider-agent
 // workspace (the committed bytes are the cross-workspace contract; the two
 // workspaces cannot share types). The repo root is located from this source
-// file's own location -- the same convention internal/tenantclient's
+// file's own location -- the same convention pkg/tenantclient's
 // golden_fixture_test.go uses; a checkout without the sibling fails loudly,
 // never skips silently.
 

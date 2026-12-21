@@ -915,3 +915,40 @@ jobs:
         run: deployments/scripts/check-no-nist-curves.sh --self-test
       - name: Scan the repository for prohibited NIST curve usage
         run: deployments/scripts/check-no-nist-curves.sh
+
+  tenant-sdk:
+    # ADR-062 Stages D and E: the TypeScript SDK and the Terraform provider
+    # are client-side modules outside control-plane/, so the Control Plane
+    # job never runs them. The TypeScript tests also read the Go-generated
+    # vectors in sdk/vectors, so this job is the cross-language check.
+    name: Tenant SDK / TypeScript and Terraform
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: control-plane/go.mod
+          cache-dependency-path: |
+            control-plane/go.sum
+            terraform/provider-openinfra/go.sum
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: '22'
+      - name: Install TypeScript SDK dependencies
+        working-directory: sdk/typescript
+        run: npm ci
+      - name: Build and test the TypeScript SDK against the Go vectors
+        working-directory: sdk/typescript
+        run: npm test
+      - name: Verify the Go vectors are not stale
+        working-directory: control-plane
+        run: go test -count=1 ./pkg/tenantclient/ -run SDKVectors
+      - name: Vet and test the Terraform provider
+        working-directory: terraform/provider-openinfra
+        run: |
+          go vet ./...
+          go test -count=1 ./...
