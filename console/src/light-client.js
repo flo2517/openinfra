@@ -1,6 +1,7 @@
 // Browser light client for stage C0 (ADR-063 §4, decision Q6 option A).
-// Uses the unmodified, exactly pinned smoldot package. Only finalized heads
-// are read. This module never signs anything and holds no key material.
+// Uses the unmodified, exactly pinned smoldot package (vendored under
+// vendor/smoldot, see its NOTICE.md). Only finalized heads are read.
+// This module never signs anything and holds no key material.
 //
 // Connection: WebSocket bootnodes only (TCP is forbidden in a browser).
 // The chain spec is passed in, so the release decides which network it reads.
@@ -10,20 +11,19 @@ import { parseFinalizedHeader } from './chain-status.js';
 
 // startFinalizedHeadWatch connects to the chain and calls onHead({ number, seenAtMs })
 // for every finalized head it can parse, and onError(message) for failures.
-// It returns a stop() function.
+// It returns a stop() function. smoldot 3.x returns promises from addChain and
+// terminate, so every failure path is handled on the promise.
 export function startFinalizedHeadWatch({ chainSpec, onHead, onError, now = () => Date.now() }) {
   const client = smoldot.start({
     forbidTcp: true,
-    forbidNonLocalWs: false,
     logCallback: () => {},
   });
-  let chain;
+  const subscribeRequestId = 1;
   let stopped = false;
-  let subscribeId = 1;
-  const subscribeRequestId = subscribeId;
+  let chain = null;
 
-  try {
-    chain = client.addChain({
+  client
+    .addChain({
       chainSpec,
       jsonRpcCallback: (message) => {
         if (stopped) return;
@@ -47,22 +47,28 @@ export function startFinalizedHeadWatch({ chainSpec, onHead, onError, now = () =
         }
         onHead({ number: head.number, seenAtMs: now() });
       },
+    })
+    .then((created) => {
+      if (stopped) {
+        created.remove();
+        return;
+      }
+      chain = created;
+      chain.sendJsonRpc(JSON.stringify({ jsonrpc: '2.0', id: subscribeRequestId, method: 'chain_subscribeFinalizedHeads', params: [] }));
+    })
+    .catch((error) => {
+      if (!stopped) onError('impossible d’ajouter la chaîne : ' + error.message);
     });
-  } catch (error) {
-    client.terminate();
-    onError('impossible d’ajouter la chaîne : ' + error.message);
-    return () => {};
-  }
-
-  chain.sendJsonRpc(JSON.stringify({ jsonrpc: '2.0', id: subscribeRequestId, method: 'chain_subscribeFinalizedHeads', params: [] }));
 
   return () => {
     stopped = true;
-    try {
-      chain.remove();
-    } catch {
-      // already removed
+    if (chain) {
+      try {
+        chain.remove();
+      } catch {
+        // already removed
+      }
     }
-    client.terminate();
+    client.terminate().catch(() => {});
   };
 }
