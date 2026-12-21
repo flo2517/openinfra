@@ -712,7 +712,17 @@ jobs:
             echo "  cargo run -q -p tenant-codegen -- ../${COMMITTED} > ../${MANIFEST}"
             exit 1
           fi
-          echo "Runtime metadata and the call manifest match."
+          # The type graph of the calls is generated the same way, and the TypeScript
+          # encoders are generated from it (ADR-062 §5).
+          TYPES=sdk/metadata/tenant-call-types.json
+          (cd blockchain && cargo run -q --locked -p tenant-codegen -- --types "${EXPORTED}") > "${RUNNER_TEMP}/tenant-call-types.json"
+          if ! cmp -s "${RUNNER_TEMP}/tenant-call-types.json" "${TYPES}"; then
+            echo "::error::${TYPES} differs from the type graph generated from this runtime (ADR-062 §5)."
+            echo "Refresh it from the repository root:"
+            echo "  cd blockchain && cargo run -q -p tenant-codegen -- --types ../${COMMITTED} > ../${TYPES}"
+            exit 1
+          fi
+          echo "Runtime metadata, call manifest and type graph match."
       - name: Upload the runtime metadata
         if: always() && steps.guard.outputs.run == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -980,6 +990,11 @@ jobs:
       - name: Install TypeScript SDK dependencies
         working-directory: sdk/typescript
         run: npm ci
+      - name: Regenerate the TypeScript call encoders and check they are committed
+        working-directory: sdk/typescript
+        run: |
+          node tools/generate-calls.mjs
+          git diff --exit-code -- src/generated
       - name: Build and test the TypeScript SDK against the Go vectors
         working-directory: sdk/typescript
         run: npm test
