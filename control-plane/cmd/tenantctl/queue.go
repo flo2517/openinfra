@@ -82,7 +82,7 @@ func queueHex32(name, s string) ([32]byte, error) {
 
 func runQueue(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: tenantctl queue create|send|receive|ack [flags]")
+		return errors.New("usage: tenantctl queue create|setup|send|receive|ack [flags]")
 	}
 	switch args[0] {
 	case "receive":
@@ -93,6 +93,8 @@ func runQueue(args []string, out io.Writer) error {
 		return runQueueSend(args[1:], out)
 	case "create":
 		return runQueueCreate(args[1:], out)
+	case "setup":
+		return runQueueSetup(args[1:], out)
 	}
 	return fmt.Errorf("unknown queue command %q", args[0])
 }
@@ -155,10 +157,28 @@ func runQueueReceive(args []string, out io.Writer) error {
 			"ciphertext_base64": base64.StdEncoding.EncodeToString(resp.Ciphertext),
 		})
 	}
-	plaintext, err := openReceived(&resp, queueBytes, [32]byte(req.ProducerKey), pinned, sk)
+	producer := [32]byte(req.ProducerKey)
+	plaintext, err := openReceived(&resp, queueBytes, producer, pinned, sk)
 	if err != nil {
 		// Nothing is printed, and nothing is acknowledged.
 		return fmt.Errorf("refused: %w", err)
+	}
+	// The entry must continue this consumer's acknowledged chain. The delivery
+	// is recorded before anything is printed, so an ack can only follow it.
+	eh, err := receivedEntryHash(&resp, queueBytes, producer)
+	if err != nil {
+		return fmt.Errorf("refused: %w", err)
+	}
+	recPath := consumerRecordPath(f.wallet, queueBytes)
+	rec, err := loadConsumerRecord(recPath, queueBytes, producer)
+	if err != nil {
+		return fmt.Errorf("refused: %w", err)
+	}
+	if err := rec.acceptDelivery(resp.Sequence, eh, [32]byte(resp.PrevEntryHash)); err != nil {
+		return fmt.Errorf("refused: %w", err)
+	}
+	if err := saveConsumerRecord(recPath, rec); err != nil {
+		return fmt.Errorf("record the delivery; nothing printed: %w", err)
 	}
 	return writeOpened(out, resp.Sequence, plaintext)
 }
@@ -168,8 +188,18 @@ func runQueueAck(args []string, out io.Writer) error {
 	var f queueFlags
 	registerQueueFlags(fs, &f)
 	sequence := fs.Uint64("sequence", 0, "sequence to acknowledge (required)")
+	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex (use this for queues made by `queue create` and `queue send`)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	queueBytes := []byte(f.queueID)
+	if *queueIDHex != "" {
+		b, err := hex.DecodeString(*queueIDHex)
+		if err != nil || len(b) == 0 {
+			return errors.New("--queue-id-hex must be hex")
+		}
+		queueBytes = b
+		f.queueID = *queueIDHex
 	}
 	if err := f.check(); err != nil {
 		return err
@@ -177,14 +207,30 @@ func runQueueAck(args []string, out io.Writer) error {
 	if *sequence == 0 {
 		return errors.New("--sequence is required")
 	}
-	req := &queuev1.AckRequest{QueueId: []byte(f.queueID), Sequence: *sequence}
-	var err error
-	if req.ProducerKey, err = hexBytes32(f.producerHex, "--producer-hex"); err != nil {
+	producer, err := queueHex32("--producer-hex", f.producerHex)
+	if err != nil {
 		return err
 	}
+	// Only an entry this consumer opened (and verified against its record) can
+	// be acknowledged. The check comes before the node is asked.
+	recPath := consumerRecordPath(f.wallet, queueBytes)
+	rec, err := loadConsumerRecord(recPath, queueBytes, producer)
+	if err != nil {
+		return err
+	}
+	if rec.Delivered == nil || rec.Delivered.Sequence != *sequence {
+		return fmt.Errorf("sequence %d was not opened by this consumer; open it with --consumer-private-file and --producer-pub-file first", *sequence)
+	}
+	req := &queuev1.AckRequest{QueueId: queueBytes, ProducerKey: producer[:], Sequence: *sequence}
 	var resp queuev1.AckResponse
 	if err := callQueue(&f, "Ack", req, &resp); err != nil {
 		return err
+	}
+	if err := rec.acknowledge(*sequence); err != nil {
+		return err
+	}
+	if err := saveConsumerRecord(recPath, rec); err != nil {
+		return fmt.Errorf("the node acknowledged sequence %d but the consumer record is not saved: %w", *sequence, err)
 	}
 	return json.NewEncoder(out).Encode(map[string]any{"result": resp.Result})
 }

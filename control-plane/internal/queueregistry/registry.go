@@ -21,7 +21,9 @@ type Record struct {
 	Found      bool
 	Owner      [32]byte
 	Commitment [32]byte
-	Retired    bool
+	// Version counts the commitment's updates on chain (update_commitment).
+	Version uint32
+	Retired bool
 }
 
 // Chain reads the registry at the finalized head. An error means the read
@@ -36,6 +38,8 @@ type Admitted struct {
 	QueueID    []byte
 	Policy     tenantclient.QueuePolicy
 	Commitment [32]byte
+	// Version is the chain's version of the commitment the check matched.
+	Version uint32
 	// ReplicaSet is the replica set commitment the check used. The node keeps
 	// it so it can re-check the commitment without the owner.
 	ReplicaSet [32]byte
@@ -62,6 +66,8 @@ var (
 	ErrCommitment      = errors.New("policy and replica set do not match the on-chain commitment")
 	ErrChainUnreadable = errors.New("the registry cannot be read; refusing")
 	ErrLapsed          = errors.New("the admission has lapsed; the owner must re-admit")
+	ErrPolicyVersion   = errors.New("the policy's version is not the chain's current version")
+	ErrOlderPolicy     = errors.New("a newer policy is already installed for this queue; refusing the older one")
 )
 
 // Admit checks a policy the owner handed over. The owner must be the policy's
@@ -95,7 +101,7 @@ func Admit(chain Chain, queueID []byte, policy tenantclient.QueuePolicy, replica
 		return nil, fmt.Errorf("%w: %v", ErrChainUnreadable, err)
 	}
 	return &Admitted{QueueID: append([]byte(nil), queueID...), Policy: policy, Commitment: commitment,
-		ReplicaSet: replicaSet, AdmittedAt: height}, nil
+		Version: rec.Version, ReplicaSet: replicaSet, AdmittedAt: height}, nil
 }
 
 // Current returns nil while the admission holds.
@@ -152,6 +158,9 @@ func (a *Admitted) renew(chain Chain, height uint64) error {
 	}
 	if tenantclient.QueueCommitment(a.QueueID, a.Policy.Owner, a.ReplicaSet, ph) != rec.Commitment {
 		return ErrCommitment
+	}
+	if rec.Version != a.Version {
+		return ErrPolicyVersion
 	}
 	a.AdmittedAt = height
 	return nil

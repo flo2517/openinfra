@@ -1,0 +1,137 @@
+package main
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+
+	"github.com/openinfra/network/internal/queueentry"
+	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
+)
+
+// consumerRecord is what one consumer has verified and acknowledged of one
+// producer's chain (ADR-060 Amendment 3, the next step it named). A received
+// entry is accepted only when it continues the chain from the last
+// acknowledged entry. Opening it records a delivery; acknowledging the same
+// sequence makes that delivery the new last entry. A node that replays,
+// reorders, skips or forks the chain is refused by the record, though not
+// prevented: nothing here can be proven against a lying node.
+type consumerRecord struct {
+	QueueID        string         `json:"queue_id"`
+	ProducerKey    string         `json:"producer_key"`
+	AckedSequence  uint64         `json:"acked_sequence"`
+	AckedEntryHash string         `json:"acked_entry_hash"`
+	Delivered      *consumerEntry `json:"delivered,omitempty"`
+}
+
+type consumerEntry struct {
+	Sequence  uint64 `json:"sequence"`
+	EntryHash string `json:"entry_hash"`
+}
+
+// consumerRecordPath names the record beside the wallet, per queue, as the
+// send state is named.
+func consumerRecordPath(wallet string, queueID []byte) string {
+	return wallet + ".queue-" + hex.EncodeToString(queueID) + ".consumer"
+}
+
+// loadConsumerRecord reads the record, or starts a new chain when none exists.
+// A record that names other bytes is refused.
+func loadConsumerRecord(path string, queueID []byte, producer [32]byte) (consumerRecord, error) {
+	rec := consumerRecord{QueueID: hex.EncodeToString(queueID), ProducerKey: hex.EncodeToString(producer[:])}
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return rec, nil
+	}
+	if err != nil {
+		return rec, fmt.Errorf("read the consumer record: %w", err)
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return rec, fmt.Errorf("consumer record does not parse: %w", err)
+	}
+	if rec.QueueID != hex.EncodeToString(queueID) || rec.ProducerKey != hex.EncodeToString(producer[:]) {
+		return rec, errors.New("the consumer record belongs to another queue or producer; refusing")
+	}
+	return rec, nil
+}
+
+// saveConsumerRecord writes the record atomically, like the send state.
+func saveConsumerRecord(path string, rec consumerRecord) error {
+	blob, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeStateAtomic(path, blob)
+}
+
+// lastEntryHash is the hash the next entry must name as its predecessor.
+func (r consumerRecord) lastEntryHash() ([32]byte, error) {
+	var h [32]byte
+	if r.AckedEntryHash == "" {
+		return h, nil
+	}
+	b, err := hex.DecodeString(r.AckedEntryHash)
+	if err != nil || len(b) != 32 {
+		return h, errors.New("consumer record: bad acked_entry_hash")
+	}
+	copy(h[:], b)
+	return h, nil
+}
+
+// acceptDelivery checks a verified entry against the record and records it as
+// delivered. The same entry delivered again is allowed (the consumer may open
+// it again before it acks). Anything else must be the next entry.
+func (r *consumerRecord) acceptDelivery(seq uint64, entryHash, prev [32]byte) error {
+	if r.Delivered != nil {
+		if seq == r.Delivered.Sequence && r.Delivered.EntryHash == hex.EncodeToString(entryHash[:]) {
+			return nil
+		}
+		return fmt.Errorf("sequence %d is opened and not acknowledged; the node returned another entry (sequence %d). Acknowledge the opened entry first, or do not trust the node",
+			r.Delivered.Sequence, seq)
+	}
+	if seq <= r.AckedSequence {
+		return fmt.Errorf("sequence %d was already acknowledged (last is %d): a replayed entry is refused", seq, r.AckedSequence)
+	}
+	if seq != r.AckedSequence+1 {
+		return fmt.Errorf("sequence %d skips from %d: the node is withholding entries; refused", seq, r.AckedSequence)
+	}
+	last, err := r.lastEntryHash()
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(prev[:], last[:]) {
+		return fmt.Errorf("sequence %d does not continue the acknowledged chain: refused", seq)
+	}
+	r.Delivered = &consumerEntry{Sequence: seq, EntryHash: hex.EncodeToString(entryHash[:])}
+	return nil
+}
+
+// acknowledge makes the opened entry the new last entry. Only the sequence
+// that was opened can be acknowledged.
+func (r *consumerRecord) acknowledge(seq uint64) error {
+	if r.Delivered == nil || r.Delivered.Sequence != seq {
+		return fmt.Errorf("sequence %d was not opened by this consumer; open it with the keys before acknowledging", seq)
+	}
+	r.AckedSequence = seq
+	r.AckedEntryHash = r.Delivered.EntryHash
+	r.Delivered = nil
+	return nil
+}
+
+// receivedEntryHash rebuilds the entry hash of a received answer, from the same
+// fields openReceived checks the signature over.
+func receivedEntryHash(resp *queuev1.ReceiveResponse, queueID []byte, producer [32]byte) ([32]byte, error) {
+	if len(resp.PayloadHash) != 32 || len(resp.PrevEntryHash) != 32 || len(resp.CiphertextHash) != 32 {
+		return [32]byte{}, errors.New("the answer lacks a 32-byte entry field")
+	}
+	e := queueentry.Entry{
+		QueueID: queueID, ProducerKey: producer, Sequence: resp.Sequence,
+		PrevEntryHash: [32]byte(resp.PrevEntryHash), Group: resp.Group,
+		PayloadHash: [32]byte(resp.PayloadHash), CiphertextHash: [32]byte(resp.CiphertextHash),
+		Deadline: resp.Deadline,
+	}
+	return queueentry.EntryHash(e)
+}

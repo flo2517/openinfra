@@ -93,12 +93,21 @@ func TestRoundTripThroughTheNodeWithCrashAndResend(t *testing.T) {
 	// The retry, through the command: it resends the stored bytes, and the node
 	// answers already_stored.
 	var out strings.Builder
+	// A pending entry is resent without a payload file: a payload given while one
+	// is pending is refused, so it is not read as sent.
 	sendArgs := func(payload string) []string {
-		return []string{"--wallet", wallet, "--agent", addr, "--genesis-hex", qf.genesisHex,
+		args := []string{"--wallet", wallet, "--agent", addr, "--genesis-hex", qf.genesisHex,
 			"--provider-hex", qf.providerHex, "--lease-id", "7", "--queue-id-hex", queueHex,
-			"--consumer-key-file", keyFile, "--payload-file", payload, "--deadline-block", "500"}
+			"--consumer-key-file", keyFile, "--deadline-block", "500"}
+		if payload != "" {
+			args = append(args, "--payload-file", payload)
+		}
+		return args
 	}
-	if err := runQueueSend(sendArgs(payload1), &out); err != nil {
+	if err := runQueueSend(sendArgs(payload1), &out); err == nil {
+		t.Fatal("a payload file while an entry is pending must be refused")
+	}
+	if err := runQueueSend(sendArgs(""), &out); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "sequence: 1\nresult: already_stored") {

@@ -122,12 +122,12 @@ func TestQueueReceiveAndAckThroughTheNode(t *testing.T) {
 		t.Fatalf("receive returned %+v", got)
 	}
 
+	// A raw receive verifies nothing, so it records no delivery, and ack refuses
+	// before it asks the node. The open path (round trip test) is the one that acks.
 	var ack bytes.Buffer
-	if err := runQueue(append([]string{"ack", "--sequence", "1"}, common...), &ack); err != nil {
-		t.Fatalf("ack: %v", err)
-	}
-	if !strings.Contains(ack.String(), `"acked"`) {
-		t.Fatalf("ack output %q", ack.String())
+	err := runQueue(append([]string{"ack", "--sequence", "1"}, common...), &ack)
+	if err == nil || !strings.Contains(err.Error(), "was not opened by this consumer") {
+		t.Fatalf("ack after a raw receive must be refused, got %v", err)
 	}
 }
 
