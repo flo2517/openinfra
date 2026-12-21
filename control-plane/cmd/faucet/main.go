@@ -78,9 +78,13 @@ func run() error {
 		return err
 	}
 
+	mux := http.NewServeMux()
+	mux.Handle("/faucet", faucet.Handler(f))
+	mux.Handle("/", faucet.Page())
+
 	srv := &http.Server{
 		Addr:              listen,
-		Handler:           faucet.Handler(f),
+		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      60 * time.Second,

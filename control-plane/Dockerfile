@@ -29,12 +29,14 @@ RUN go build -trimpath -ldflags="-s -w" -o /out/controlplane-admin ./cmd/control
 # Dockerfile duplicating this build stage's dependency and Go-module
 # setup.
 RUN go build -trimpath -ldflags="-s -w" -o /out/networkvalidator ./cmd/networkvalidator
+RUN go build -trimpath -ldflags="-s -w" -o /out/faucet ./cmd/faucet
 RUN GOBIN=/out go install github.com/grpc-ecosystem/grpc-health-probe@${GRPC_HEALTH_PROBE_VERSION}
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:f5b485ea962d9bd1186b2f6b3a061191539b905b82ec395de78cbfae51f20e35
 COPY --from=build /out/control-plane /usr/local/bin/control-plane
 COPY --from=build /out/controlplane-admin /usr/local/bin/controlplane-admin
 COPY --from=build /out/networkvalidator /usr/local/bin/networkvalidator
+COPY --from=build /out/faucet /usr/local/bin/faucet
 COPY --from=build /out/grpc-health-probe /usr/local/bin/grpc-health-probe
 USER nonroot:nonroot
 EXPOSE 50051

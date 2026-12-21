@@ -31,12 +31,44 @@ services:
       - --node-key-file=/run/openinfra/bootnode.key
       - --port=30333
       - --no-prometheus
+      - --rpc-external
+      - --rpc-methods=safe
     volumes:
       - ./material/chain-spec.json:/run/openinfra/chain-spec.json:ro
       - ./material/bootnode.key:/run/openinfra/bootnode.key:ro
       - bootnode-data:/var/lib/openinfra
     ports:
       - 30333:30333
+      # JSON-RPC for the faucet and for wallets, on loopback only.
+      - 127.0.0.1:9944:9944
+
+  faucet:
+    image: openinfra-control-plane:testnet
+    build:
+      context: ../../control-plane
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    entrypoint: [/usr/local/bin/faucet]
+    environment:
+      SUBSTRATE_RPC_URL: http://bootnode:9944
+      SUBSTRATE_SIGNER_KEY_FILE: /run/openinfra/faucet-signer.pem
+      FAUCET_LISTEN: 0.0.0.0:8090
+      FAUCET_PER_REQUEST: "1000"
+      FAUCET_DAILY_LIMIT: "1000"
+      FAUCET_GLOBAL_DAILY_CAP: "100000"
+    volumes:
+      - ./material/faucet/signer.pem:/run/openinfra/faucet-signer.pem:ro
+    depends_on:
+      - bootnode
+    networks: [testnet]
+    ports:
+      # The faucet page, on loopback only.
+      - 127.0.0.1:8090:8090
 
   authority-1:
     <<: *node
