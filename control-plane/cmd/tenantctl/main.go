@@ -81,6 +81,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "put-envelope" {
 		return runPutEnvelope(args[1:])
 	}
+	if len(args) > 0 && args[0] == "stop" {
+		return runStop(args[1:])
+	}
 	if len(args) > 0 && args[0] == "keystore" {
 		return runKeystore(args[1:])
 	}
@@ -89,10 +92,11 @@ func run(args []string) error {
 		fmt.Fprintln(os.Stderr, "   or: tenantctl account --wallet <seed-file>   (prints the tenant's chain account -- fund it first: deployments/scripts/fund-dev-providers.sh)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl login-sign --wallet <seed-file> --nonce <hex>   (signs a dashboard login challenge -- ADR-014 Amendment 1)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl put-envelope --wallet <seed-file> --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file>   (signs + PUTs an already-sealed envelope -- ADR-045 Amendment 1)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl stop --wallet <seed-file> --chain <json-rpc> --lease-id <n>   (the tenant's own signed stop: request_completion, ADR-045 §5 / K5)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl keystore new --out <file> | tenantctl keystore migrate --wallet <seed-file>   (encrypted wallet keystore, ADR-062 §3.2)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl secrets init|phrase|recover --root <seed-file>   (the tenant secrets root of ADR-051: create it, show its recovery phrase, or rebuild it from the phrase)")
 		if len(args) > 0 {
-			return fmt.Errorf("unknown subcommand %q (only `submit`, `account`, `login-sign`, `put-envelope`, `keystore` and `secrets` exist)", args[0])
+			return fmt.Errorf("unknown subcommand %q (only `submit`, `account`, `login-sign`, `put-envelope`, `stop`, `keystore` and `secrets` exist)", args[0])
 		}
 		return errors.New("a subcommand is required (`submit`, `account`, `login-sign`, `put-envelope`, `keystore` or `secrets`)")
 	}

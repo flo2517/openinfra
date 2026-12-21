@@ -20,8 +20,12 @@
 #       K1  provider join without the Control Plane: suite 80 still goes
 #           through the Control Plane's register/verify/activate, so there is
 #           no no-CP join path to run yet.
-#       K5  running and stop by the tenant: workloadctl stop goes through the
-#           Control Plane; no tenant-signed stop exists in the suites yet.
+#       K5  running and stop by the tenant: suite 70 row 1 (K5 step) stops the
+#           workload with `tenantctl stop` (the tenant's own signed
+#           request_completion, ADR-045 §5) with the Control Plane stopped, then
+#           asserts the finalized lease is Completed and the Agent removed the
+#           container. The lease is Active because the Agent signs activate_lease
+#           itself (ADR-045 Amendment 2).
 #       K6  challenges, proofs, reputation, rewards: no suite drives the
 #           validator challenge path (see issue #361) end to end.
 #       K7  escrow settlement to the provider: no suite asserts settlement.
@@ -32,7 +36,8 @@
 #           suite rebuilds state from chain + signed event log.
 #
 # When ADR-047's slice 5 suite lands, replace the "non disponible" rows for
-# K5-K7 and K9 by calling it here instead of duplicating it (issue #338).
+# K6, K7 and K9 by calling it here instead of duplicating it (issue #338).
+# K5 is evidenced by suite 70 row 1's K5 step (issue #338).
 #
 # Report: one markdown file per run under tests/e2e/reports/ (override with
 # E2E_REPORT_DIR), with a line per row. Nightly CI uploads that directory.
@@ -62,7 +67,6 @@ for r in "${rows[@]}"; do
   row_note[$r]="pas encore couvert par une suite E2E (voir l'en-tête de cette suite)"
 done
 row_note[K1]="la suite 80 passe encore par le Control Plane (register/verify/activate) : pas de join sans CP à exécuter"
-row_note[K5]="workloadctl stop passe par le Control Plane ; pas d'arrêt signé par le tenant dans les suites"
 row_note[K6]="pas de suite qui conduit le chemin de challenge des validateurs (#361) de bout en bout"
 row_note[K7]="pas de suite qui vérifie le règlement de l'escrow"
 row_note[K8]="attendu à l'étape 1 : le mesh P2P (#53) est une livraison de l'étape 2 (ADR-043 §6)"
@@ -71,7 +75,7 @@ row_note[K9]="pas de suite qui reconstruit l'état depuis la chaîne et le journ
 # Suite 70 is the evidence for K2-K4. Run it as a child process: it owns its
 # own fixtures and cleanup trap, and run.sh's contract is one suite per process.
 sub_log="$sub_log_dir/suite-70.log"
-log "running suite 70 (evidence for K2-K4) with the Control Plane stopped in its body; log: $sub_log"
+log "running suite 70 (evidence for K2-K5) with the Control Plane stopped in its body; log: $sub_log"
 if bash "$repo_root/tests/e2e/suites/70-agent-spec-delivery.sh" >"$sub_log" 2>&1; then
   sub70_status="pass"
 else
@@ -82,8 +86,9 @@ if [[ "$sub70_status" == "pass" ]]; then
   row_status[K2]="pass"; row_note[K2]="suite 70 ligne 1 : soumission tenant sans Control Plane (tenantctl, escrow)"
   row_status[K3]="pass"; row_note[K3]="suite 70 ligne 1 : la chaîne décide et réserve (schedule_workload)"
   row_status[K4]="pass"; row_note[K4]="suite 70 ligne 1 : l'Agent déploie ; RUNNING confirmé on-chain (marqueur de confirmation finalisée)"
+  row_status[K5]="pass"; row_note[K5]="suite 70 ligne 1 (étape K5) : arrêt signé par le tenant (tenantctl stop, request_completion) sans Control Plane ; lease Completed finalisée ; conteneur retiré par l'Agent"
 else
-  for r in K2 K3 K4; do
+  for r in K2 K3 K4 K5; do
     row_status[$r]="fail"
     row_note[$r]="suite 70 a échoué ; journal : $sub_log"
   done
@@ -94,7 +99,7 @@ fi
   echo
   echo "- Run: \`$E2E_RUN_ID\`"
   echo "- Date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "- Suite 70 (evidence K2-K4): $sub70_status"
+  echo "- Suite 70 (evidence K2-K5): $sub70_status"
   echo
   echo "| Row | Statut | Détail |"
   echo "|---|---|---|"
@@ -113,4 +118,4 @@ done
 if (( ${#failed[@]} > 0 )); then
   fail "row(s) failed: ${failed[*]} -- see $report_file and $sub_log"
 fi
-log "no exercised row failed; K1, K5-K9 are non disponible (see report)"
+log "no exercised row failed; K1, K6-K9 are non disponible (see report)"
