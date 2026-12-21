@@ -57,6 +57,7 @@ import (
 
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 
+	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/walletlogin"
 	"github.com/openinfra/network/pkg/tenantclient"
 )
@@ -128,6 +129,7 @@ func run(args []string) error {
 	waitSeconds := flags.Int("wait-secs", 120, "how long to wait for the finalized scheduling decision")
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers (ADR-062 §4 Stage A; prints a warning on every run)")
 	noDeliver := flags.Bool("no-deliver", false, "schedule + wait + seal, but skip the mailbox PUTs (test/tooling mode: the envelope is printed; result.Locators stays empty)")
+	tsiSeedPath := flags.String("tsi-seed", "", "the tenant's 64-byte composite TSI seed file (ADR-050 §1); its public key is sealed into the spec so the Agent can verify SecretUpdates for this workload")
 	var secretFlags repeatedFlag
 	flags.Var(&secretFlags, "secret", "a deploy-time secret NAME=FILE (repeatable, ADR-051): the file's bytes are written to the workload's read-only secret mount; at most 16, 64 KiB each, and the sealed spec must fit one 256 KiB envelope")
 	flags.Usage = func() {
@@ -212,6 +214,24 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	// The TSI public key is derived from the seed file; the seed itself never
+	// leaves this process and is never logged (ADR-051 §3, ADR-050 §1).
+	var tsiPublicKey []byte
+	if *tsiSeedPath != "" {
+		tsiSeed, err := compositesig.ReadCompositeSeedFile(*tsiSeedPath)
+		if err != nil {
+			return fmt.Errorf("read --tsi-seed: %w", err)
+		}
+		defer zeroBytes(tsiSeed)
+		tsiKey, err := compositesig.NewPrivateKey(compositesig.Composite65, tsiSeed)
+		if err != nil {
+			return fmt.Errorf("derive the TSI key from --tsi-seed: %w", err)
+		}
+		tsiPublicKey = tsiKey.PublicKey()
+		tsiKey.Wipe()
+	} else if len(secrets) > 0 {
+		fmt.Fprintln(os.Stderr, "warning: --secret without --tsi-seed: this workload's secrets cannot be rotated")
+	}
 
 	workload := *workloadID
 	if workload == "" {
@@ -253,14 +273,15 @@ func run(args []string) error {
 
 	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
 		Spec: tenantclient.SpecInputs{
-			WorkloadID: workload,
-			Image:      *image,
-			CPUCores:   float32(*cpuMillicores) / 1000.0,
-			MemoryMB:   int64(*ramMB),
-			EgressMbps: int32(*egressMbps),
-			GPUCount:   int32(*gpuCount),
-			Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
-			Secrets:    secrets,
+			WorkloadID:   workload,
+			Image:        *image,
+			CPUCores:     float32(*cpuMillicores) / 1000.0,
+			MemoryMB:     int64(*ramMB),
+			EgressMbps:   int32(*egressMbps),
+			GPUCount:     int32(*gpuCount),
+			Runtime:      agentv1.Runtime_RUNTIME_CONTAINER,
+			Secrets:      secrets,
+			TSIPublicKey: tsiPublicKey,
 		},
 		Salt: salt,
 		Params: tenantclient.ScheduleParams{
