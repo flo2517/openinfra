@@ -414,19 +414,89 @@ func (x *ResourceCapability) GetVirtualizationCapable() bool {
 	return false
 }
 
+// One GPU device the Agent positively enumerated on its host (ADR-054 §3.2).
+// device_ref is an Agent-local opaque index, never a PCI bus address or a
+// vendor UUID: those are stable hardware identifiers and stay on the Agent
+// (ADR-054 §9).
+type GpuDevice struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Model         string                 `protobuf:"bytes,1,opt,name=model,proto3" json:"model,omitempty"`
+	VramTotalMb   int64                  `protobuf:"varint,2,opt,name=vram_total_mb,json=vramTotalMb,proto3" json:"vram_total_mb,omitempty"`
+	DeviceRef     string                 `protobuf:"bytes,3,opt,name=device_ref,json=deviceRef,proto3" json:"device_ref,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GpuDevice) Reset() {
+	*x = GpuDevice{}
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GpuDevice) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GpuDevice) ProtoMessage() {}
+
+func (x *GpuDevice) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GpuDevice.ProtoReflect.Descriptor instead.
+func (*GpuDevice) Descriptor() ([]byte, []int) {
+	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *GpuDevice) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *GpuDevice) GetVramTotalMb() int64 {
+	if x != nil {
+		return x.VramTotalMb
+	}
+	return 0
+}
+
+func (x *GpuDevice) GetDeviceRef() string {
+	if x != nil {
+		return x.DeviceRef
+	}
+	return ""
+}
+
 type GPUCapability struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	Model           string                 `protobuf:"bytes,1,opt,name=model,proto3" json:"model,omitempty"`
 	VramTotalMb     int64                  `protobuf:"varint,2,opt,name=vram_total_mb,json=vramTotalMb,proto3" json:"vram_total_mb,omitempty"`
 	VramAvailableMb int64                  `protobuf:"varint,3,opt,name=vram_available_mb,json=vramAvailableMb,proto3" json:"vram_available_mb,omitempty"`
-	Count           int32                  `protobuf:"varint,4,opt,name=count,proto3" json:"count,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Authoritative device count. When `devices` is present it must have
+	// exactly `count` entries. An Agent that predates `devices` leaves
+	// count at 0, which readers treat as "no GPU verified" (fail closed).
+	Count int32 `protobuf:"varint,4,opt,name=count,proto3" json:"count,omitempty"`
+	// Per-device inventory (ADR-054 §3.2, slice 1). Informational for now:
+	// no placement or assignment decision reads it yet.
+	Devices       []*GpuDevice `protobuf:"bytes,5,rep,name=devices,proto3" json:"devices,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GPUCapability) Reset() {
 	*x = GPUCapability{}
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[2]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -438,7 +508,7 @@ func (x *GPUCapability) String() string {
 func (*GPUCapability) ProtoMessage() {}
 
 func (x *GPUCapability) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[2]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -451,7 +521,7 @@ func (x *GPUCapability) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GPUCapability.ProtoReflect.Descriptor instead.
 func (*GPUCapability) Descriptor() ([]byte, []int) {
-	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{2}
+	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *GPUCapability) GetModel() string {
@@ -480,6 +550,13 @@ func (x *GPUCapability) GetCount() int32 {
 		return x.Count
 	}
 	return 0
+}
+
+func (x *GPUCapability) GetDevices() []*GpuDevice {
+	if x != nil {
+		return x.Devices
+	}
+	return nil
 }
 
 // Bandwidth describes a provider's advertised network capacity (on
@@ -518,7 +595,7 @@ type Bandwidth struct {
 
 func (x *Bandwidth) Reset() {
 	*x = Bandwidth{}
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[3]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -530,7 +607,7 @@ func (x *Bandwidth) String() string {
 func (*Bandwidth) ProtoMessage() {}
 
 func (x *Bandwidth) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[3]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -543,7 +620,7 @@ func (x *Bandwidth) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Bandwidth.ProtoReflect.Descriptor instead.
 func (*Bandwidth) Descriptor() ([]byte, []int) {
-	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{3}
+	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *Bandwidth) GetIngressMbps() int32 {
@@ -610,7 +687,7 @@ type ReputationVector struct {
 
 func (x *ReputationVector) Reset() {
 	*x = ReputationVector{}
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[4]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -622,7 +699,7 @@ func (x *ReputationVector) String() string {
 func (*ReputationVector) ProtoMessage() {}
 
 func (x *ReputationVector) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[4]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -635,7 +712,7 @@ func (x *ReputationVector) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReputationVector.ProtoReflect.Descriptor instead.
 func (*ReputationVector) Descriptor() ([]byte, []int) {
-	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{4}
+	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ReputationVector) GetCompute() float32 {
@@ -694,7 +771,7 @@ type WorkloadDefinition struct {
 
 func (x *WorkloadDefinition) Reset() {
 	*x = WorkloadDefinition{}
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[5]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -706,7 +783,7 @@ func (x *WorkloadDefinition) String() string {
 func (*WorkloadDefinition) ProtoMessage() {}
 
 func (x *WorkloadDefinition) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[5]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -719,7 +796,7 @@ func (x *WorkloadDefinition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkloadDefinition.ProtoReflect.Descriptor instead.
 func (*WorkloadDefinition) Descriptor() ([]byte, []int) {
-	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{5}
+	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *WorkloadDefinition) GetWorkloadId() string {
@@ -773,7 +850,7 @@ type ResourceRequirements struct {
 
 func (x *ResourceRequirements) Reset() {
 	*x = ResourceRequirements{}
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[6]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -785,7 +862,7 @@ func (x *ResourceRequirements) String() string {
 func (*ResourceRequirements) ProtoMessage() {}
 
 func (x *ResourceRequirements) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[6]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -798,7 +875,7 @@ func (x *ResourceRequirements) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResourceRequirements.ProtoReflect.Descriptor instead.
 func (*ResourceRequirements) Descriptor() ([]byte, []int) {
-	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{6}
+	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ResourceRequirements) GetCpu() float32 {
@@ -857,7 +934,7 @@ type WorkloadConstraints struct {
 
 func (x *WorkloadConstraints) Reset() {
 	*x = WorkloadConstraints{}
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[7]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -869,7 +946,7 @@ func (x *WorkloadConstraints) String() string {
 func (*WorkloadConstraints) ProtoMessage() {}
 
 func (x *WorkloadConstraints) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[7]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -882,7 +959,7 @@ func (x *WorkloadConstraints) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkloadConstraints.ProtoReflect.Descriptor instead.
 func (*WorkloadConstraints) Descriptor() ([]byte, []int) {
-	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{7}
+	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *WorkloadConstraints) GetMaxLatencyMs() int32 {
@@ -936,7 +1013,7 @@ type Lease struct {
 
 func (x *Lease) Reset() {
 	*x = Lease{}
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[8]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -948,7 +1025,7 @@ func (x *Lease) String() string {
 func (*Lease) ProtoMessage() {}
 
 func (x *Lease) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[8]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -961,7 +1038,7 @@ func (x *Lease) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Lease.ProtoReflect.Descriptor instead.
 func (*Lease) Descriptor() ([]byte, []int) {
-	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{8}
+	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *Lease) GetLeaseId() string {
@@ -1031,7 +1108,7 @@ type ChainAnchor struct {
 
 func (x *ChainAnchor) Reset() {
 	*x = ChainAnchor{}
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[9]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1043,7 +1120,7 @@ func (x *ChainAnchor) String() string {
 func (*ChainAnchor) ProtoMessage() {}
 
 func (x *ChainAnchor) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[9]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1056,7 +1133,7 @@ func (x *ChainAnchor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChainAnchor.ProtoReflect.Descriptor instead.
 func (*ChainAnchor) Descriptor() ([]byte, []int) {
-	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{9}
+	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ChainAnchor) GetLeaseId() uint64 {
@@ -1143,7 +1220,7 @@ type EventEnvelope struct {
 
 func (x *EventEnvelope) Reset() {
 	*x = EventEnvelope{}
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[10]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1155,7 +1232,7 @@ func (x *EventEnvelope) String() string {
 func (*EventEnvelope) ProtoMessage() {}
 
 func (x *EventEnvelope) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[10]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1168,7 +1245,7 @@ func (x *EventEnvelope) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventEnvelope.ProtoReflect.Descriptor instead.
 func (*EventEnvelope) Descriptor() ([]byte, []int) {
-	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{10}
+	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *EventEnvelope) GetEventId() string {
@@ -1338,7 +1415,7 @@ type MeteringSummary struct {
 
 func (x *MeteringSummary) Reset() {
 	*x = MeteringSummary{}
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[11]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1350,7 +1427,7 @@ func (x *MeteringSummary) String() string {
 func (*MeteringSummary) ProtoMessage() {}
 
 func (x *MeteringSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[11]
+	mi := &file_openinfra_shared_v1_shared_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1363,7 +1440,7 @@ func (x *MeteringSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MeteringSummary.ProtoReflect.Descriptor instead.
 func (*MeteringSummary) Descriptor() ([]byte, []int) {
-	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{11}
+	return file_openinfra_shared_v1_shared_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *MeteringSummary) GetWorkloadId() string {
@@ -1475,12 +1552,18 @@ const file_openinfra_shared_v1_shared_proto_rawDesc = "" +
 	"\tbandwidth\x18\b \x01(\v2\x1e.openinfra.shared.v1.BandwidthR\tbandwidth\x12\x12\n" +
 	"\x04zone\x18\t \x01(\tR\x04zone\x125\n" +
 	"\x16virtualization_capable\x18\n" +
-	" \x01(\bR\x15virtualizationCapable\"\x8b\x01\n" +
+	" \x01(\bR\x15virtualizationCapable\"d\n" +
+	"\tGpuDevice\x12\x14\n" +
+	"\x05model\x18\x01 \x01(\tR\x05model\x12\"\n" +
+	"\rvram_total_mb\x18\x02 \x01(\x03R\vvramTotalMb\x12\x1d\n" +
+	"\n" +
+	"device_ref\x18\x03 \x01(\tR\tdeviceRef\"\xc5\x01\n" +
 	"\rGPUCapability\x12\x14\n" +
 	"\x05model\x18\x01 \x01(\tR\x05model\x12\"\n" +
 	"\rvram_total_mb\x18\x02 \x01(\x03R\vvramTotalMb\x12*\n" +
 	"\x11vram_available_mb\x18\x03 \x01(\x03R\x0fvramAvailableMb\x12\x14\n" +
-	"\x05count\x18\x04 \x01(\x05R\x05count\"\xed\x01\n" +
+	"\x05count\x18\x04 \x01(\x05R\x05count\x128\n" +
+	"\adevices\x18\x05 \x03(\v2\x1e.openinfra.shared.v1.GpuDeviceR\adevices\"\xed\x01\n" +
 	"\tBandwidth\x12!\n" +
 	"\fingress_mbps\x18\x01 \x01(\x05R\vingressMbps\x12\x1f\n" +
 	"\vegress_mbps\x18\x02 \x01(\x05R\n" +
@@ -1608,44 +1691,46 @@ func file_openinfra_shared_v1_shared_proto_rawDescGZIP() []byte {
 }
 
 var file_openinfra_shared_v1_shared_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_openinfra_shared_v1_shared_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_openinfra_shared_v1_shared_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_openinfra_shared_v1_shared_proto_goTypes = []any{
 	(NodeStatus)(0),               // 0: openinfra.shared.v1.NodeStatus
 	(WorkloadProfile)(0),          // 1: openinfra.shared.v1.WorkloadProfile
 	(LeaseState)(0),               // 2: openinfra.shared.v1.LeaseState
 	(*NodeIdentity)(nil),          // 3: openinfra.shared.v1.NodeIdentity
 	(*ResourceCapability)(nil),    // 4: openinfra.shared.v1.ResourceCapability
-	(*GPUCapability)(nil),         // 5: openinfra.shared.v1.GPUCapability
-	(*Bandwidth)(nil),             // 6: openinfra.shared.v1.Bandwidth
-	(*ReputationVector)(nil),      // 7: openinfra.shared.v1.ReputationVector
-	(*WorkloadDefinition)(nil),    // 8: openinfra.shared.v1.WorkloadDefinition
-	(*ResourceRequirements)(nil),  // 9: openinfra.shared.v1.ResourceRequirements
-	(*WorkloadConstraints)(nil),   // 10: openinfra.shared.v1.WorkloadConstraints
-	(*Lease)(nil),                 // 11: openinfra.shared.v1.Lease
-	(*ChainAnchor)(nil),           // 12: openinfra.shared.v1.ChainAnchor
-	(*EventEnvelope)(nil),         // 13: openinfra.shared.v1.EventEnvelope
-	(*MeteringSummary)(nil),       // 14: openinfra.shared.v1.MeteringSummary
-	(*timestamppb.Timestamp)(nil), // 15: google.protobuf.Timestamp
+	(*GpuDevice)(nil),             // 5: openinfra.shared.v1.GpuDevice
+	(*GPUCapability)(nil),         // 6: openinfra.shared.v1.GPUCapability
+	(*Bandwidth)(nil),             // 7: openinfra.shared.v1.Bandwidth
+	(*ReputationVector)(nil),      // 8: openinfra.shared.v1.ReputationVector
+	(*WorkloadDefinition)(nil),    // 9: openinfra.shared.v1.WorkloadDefinition
+	(*ResourceRequirements)(nil),  // 10: openinfra.shared.v1.ResourceRequirements
+	(*WorkloadConstraints)(nil),   // 11: openinfra.shared.v1.WorkloadConstraints
+	(*Lease)(nil),                 // 12: openinfra.shared.v1.Lease
+	(*ChainAnchor)(nil),           // 13: openinfra.shared.v1.ChainAnchor
+	(*EventEnvelope)(nil),         // 14: openinfra.shared.v1.EventEnvelope
+	(*MeteringSummary)(nil),       // 15: openinfra.shared.v1.MeteringSummary
+	(*timestamppb.Timestamp)(nil), // 16: google.protobuf.Timestamp
 }
 var file_openinfra_shared_v1_shared_proto_depIdxs = []int32{
 	4,  // 0: openinfra.shared.v1.NodeIdentity.capabilities:type_name -> openinfra.shared.v1.ResourceCapability
 	0,  // 1: openinfra.shared.v1.NodeIdentity.status:type_name -> openinfra.shared.v1.NodeStatus
-	5,  // 2: openinfra.shared.v1.ResourceCapability.gpu:type_name -> openinfra.shared.v1.GPUCapability
-	6,  // 3: openinfra.shared.v1.ResourceCapability.bandwidth:type_name -> openinfra.shared.v1.Bandwidth
-	1,  // 4: openinfra.shared.v1.WorkloadDefinition.profile:type_name -> openinfra.shared.v1.WorkloadProfile
-	9,  // 5: openinfra.shared.v1.WorkloadDefinition.requirements:type_name -> openinfra.shared.v1.ResourceRequirements
-	10, // 6: openinfra.shared.v1.WorkloadDefinition.constraints:type_name -> openinfra.shared.v1.WorkloadConstraints
-	6,  // 7: openinfra.shared.v1.ResourceRequirements.bandwidth:type_name -> openinfra.shared.v1.Bandwidth
-	15, // 8: openinfra.shared.v1.Lease.start:type_name -> google.protobuf.Timestamp
-	15, // 9: openinfra.shared.v1.Lease.end:type_name -> google.protobuf.Timestamp
-	2,  // 10: openinfra.shared.v1.Lease.state:type_name -> openinfra.shared.v1.LeaseState
-	15, // 11: openinfra.shared.v1.EventEnvelope.timestamp:type_name -> google.protobuf.Timestamp
-	12, // 12: openinfra.shared.v1.EventEnvelope.chain_anchor:type_name -> openinfra.shared.v1.ChainAnchor
-	13, // [13:13] is the sub-list for method output_type
-	13, // [13:13] is the sub-list for method input_type
-	13, // [13:13] is the sub-list for extension type_name
-	13, // [13:13] is the sub-list for extension extendee
-	0,  // [0:13] is the sub-list for field type_name
+	6,  // 2: openinfra.shared.v1.ResourceCapability.gpu:type_name -> openinfra.shared.v1.GPUCapability
+	7,  // 3: openinfra.shared.v1.ResourceCapability.bandwidth:type_name -> openinfra.shared.v1.Bandwidth
+	5,  // 4: openinfra.shared.v1.GPUCapability.devices:type_name -> openinfra.shared.v1.GpuDevice
+	1,  // 5: openinfra.shared.v1.WorkloadDefinition.profile:type_name -> openinfra.shared.v1.WorkloadProfile
+	10, // 6: openinfra.shared.v1.WorkloadDefinition.requirements:type_name -> openinfra.shared.v1.ResourceRequirements
+	11, // 7: openinfra.shared.v1.WorkloadDefinition.constraints:type_name -> openinfra.shared.v1.WorkloadConstraints
+	7,  // 8: openinfra.shared.v1.ResourceRequirements.bandwidth:type_name -> openinfra.shared.v1.Bandwidth
+	16, // 9: openinfra.shared.v1.Lease.start:type_name -> google.protobuf.Timestamp
+	16, // 10: openinfra.shared.v1.Lease.end:type_name -> google.protobuf.Timestamp
+	2,  // 11: openinfra.shared.v1.Lease.state:type_name -> openinfra.shared.v1.LeaseState
+	16, // 12: openinfra.shared.v1.EventEnvelope.timestamp:type_name -> google.protobuf.Timestamp
+	13, // 13: openinfra.shared.v1.EventEnvelope.chain_anchor:type_name -> openinfra.shared.v1.ChainAnchor
+	14, // [14:14] is the sub-list for method output_type
+	14, // [14:14] is the sub-list for method input_type
+	14, // [14:14] is the sub-list for extension type_name
+	14, // [14:14] is the sub-list for extension extendee
+	0,  // [0:14] is the sub-list for field type_name
 }
 
 func init() { file_openinfra_shared_v1_shared_proto_init() }
@@ -1659,7 +1744,7 @@ func file_openinfra_shared_v1_shared_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_openinfra_shared_v1_shared_proto_rawDesc), len(file_openinfra_shared_v1_shared_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   12,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

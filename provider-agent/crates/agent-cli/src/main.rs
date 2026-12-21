@@ -1798,6 +1798,30 @@ fn resource_capability(
         // KVM_GET_API_VERSION probe InventoryManager::get_inventory just
         // ran -- never separately re-derived or defaulted true here.
         virtualization_capable: inventory.virtualization_capable,
+        // ADR-054 §3.2-3.3: GPU inventory rides the same ResourceCapability.
+        // Sent only as enumerated by the Agent; a discovery error is logged and
+        // sent as zero devices (fail closed), never as a guess.
+        gpu: Some(gpu_capability(&inventory.gpu)),
+    }
+}
+
+/// ADR-054 §3.2: `count` is authoritative and equals `devices.len()`.
+fn gpu_capability(gpu: &agent_inventory::GpuInventory) -> sharedv1::GpuCapability {
+    if let Some(error) = &gpu.error {
+        warn!(%error, "GPU discovery failed; reporting zero GPUs");
+    }
+    let devices: Vec<sharedv1::GpuDevice> = gpu
+        .devices
+        .iter()
+        .map(|device| sharedv1::GpuDevice {
+            model: device.model.clone(),
+            vram_total_mb: device.vram_total_mb,
+            device_ref: device.device_ref.clone(),
+        })
+        .collect();
+    sharedv1::GpuCapability {
+        count: devices.len() as i32,
+        devices,
         ..Default::default()
     }
 }
