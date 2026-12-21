@@ -44,10 +44,13 @@ type PersistentStore interface {
 	// capacity check.
 	AssignOnChainLease(ctx context.Context, item workloadapi.Workload, providerID string, leaseID uint64, resourceHash [32]byte) error
 	// MarkLeased's blockHash is the finalized block at which
-	// EnsureLeaseActive observed this lease Active on-chain -- persisted
-	// so every later Mark* call for this workload can anchor its own
-	// event_log entry against the same already-finalized fact (ADR-039
-	// §5, workloadapi.Workload.LeaseBlockHash's doc comment).
+	// EnsureLeaseCreated observed this lease on-chain (Created, or already
+	// Active) -- persisted so every later Mark* call for this workload can
+	// anchor its own event_log entry against the same already-finalized
+	// fact (ADR-039 §5, workloadapi.Workload.LeaseBlockHash's doc comment).
+	// Since ADR-045 Amendment 2 the lease only becomes Active after the
+	// Agent's deploy, so this anchor is the Created observation; RUNNING
+	// does not move it.
 	MarkLeased(ctx context.Context, item workloadapi.Workload, leaseID uint64, blockHash [32]byte) error
 	RetryLater(context.Context, workloadapi.Workload, string, string, time.Duration) error
 	// MarkFailed is retry's terminal counterpart, used once RetryPolicy's
@@ -61,8 +64,19 @@ type PersistentStore interface {
 type ProviderDirectory interface {
 	ListSchedulableProviders(context.Context) ([]agentmanager.SchedulableProvider, error)
 }
+
+// leaseActiveTimeout bounds how long the DEPLOYING step waits, after the
+// Agent confirmed its deploy, for the provider's activate_lease to reach
+// finalized storage before the step is retried (ADR-045 Amendment 2).
+const leaseActiveTimeout = 90 * time.Second
+
 type LeaseRegistrar interface {
-	EnsureLeaseActive(context.Context, uint64, [32]byte, [32]byte, uint32) (blockchainbridge.FinalizedLease, error)
+	// EnsureLeaseCreated creates the lease (signed by the bridge account,
+	// never Sudo) or returns it if it already exists, Created or Active.
+	EnsureLeaseCreated(context.Context, uint64, [32]byte, [32]byte, uint32) (blockchainbridge.FinalizedLease, error)
+	// WaitLeaseActive returns once the provider's own activate_lease is
+	// visible in finalized storage (ADR-045 Amendment 2); it submits nothing.
+	WaitLeaseActive(context.Context, uint64, [32]byte, [32]byte, uint32) (blockchainbridge.FinalizedLease, error)
 	EnsureLeaseCompleted(context.Context, uint64) (blockchainbridge.FinalizedLease, error)
 }
 
@@ -342,14 +356,19 @@ func (w *Worker) processOne(ctx context.Context) error {
 		duration := uint32((time.Duration(definition.DurationSeconds)*time.Second + w.blockTime - 1) / w.blockTime)
 		leaseCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		finalized, err := w.leases.EnsureLeaseActive(leaseCtx, leaseID, providerKey, item.ResourceHash, duration)
+		// ADR-045 Amendment 2: the Control Plane only CREATES the lease. The
+		// provider's own activate_lease makes it Active, and the DEPLOYING
+		// step below waits for that before reporting RUNNING.
+		finalized, err := w.leases.EnsureLeaseCreated(leaseCtx, leaseID, providerKey, item.ResourceHash, duration)
 		if err != nil {
 			return w.retry(ctx, item, "LEASE_NOT_FINALIZED", err)
 		}
-		// ADR-039 §5: the block at which this lease's Active state was
-		// actually observed finalized is the anchor every later
-		// event_log entry for this workload reuses -- see
-		// workloadapi.PostgresRepository.MarkLeased's doc comment.
+		// ADR-039 §5: the block at which this lease was actually observed
+		// finalized is the anchor every later event_log entry for this
+		// workload reuses -- see workloadapi.PostgresRepository.MarkLeased's
+		// doc comment. It is the Created observation (the Active one comes
+		// only after the Agent's deploy, and moving the anchor there would
+		// need a new store method and a migration-free but wider change).
 		var blockHash [32]byte
 		if len(finalized.FinalizedBlockHash) == 32 {
 			copy(blockHash[:], finalized.FinalizedBlockHash)
@@ -454,6 +473,27 @@ func (w *Worker) processOne(ctx context.Context) error {
 		containerID, err := w.dispatcher.DeployAndConfirm(deployCtx, provider.RegisteredProvider, request)
 		if err != nil {
 			return w.retry(ctx, item, "AGENT_DEPLOY_FAILED", err)
+		}
+		// ADR-045 Amendment 2 / AGENTS.md ("never report RUNNING before
+		// authoritative confirmation"): the Agent confirmed the container, and
+		// now submits activate_lease itself. The workload is RUNNING only once
+		// that is visible as Active in FINALIZED storage. Anything else is a
+		// retry (the whole DEPLOYING step is idempotent: the Agent replays the
+		// deployment from its persisted mapping), never a RUNNING report.
+		activeCtx, activeCancel := context.WithTimeout(ctx, leaseActiveTimeout)
+		defer activeCancel()
+		if len(provider.PublicKey) != 32 {
+			return w.retry(ctx, item, "PROVIDER_UNAVAILABLE", errors.New("provider public key is invalid"))
+		}
+		var providerKey [32]byte
+		copy(providerKey[:], provider.PublicKey)
+		activeLeaseID, err := strconv.ParseUint(item.LeaseID, 10, 64)
+		if err != nil {
+			return fmt.Errorf("parse persisted lease id: %w", err)
+		}
+		leaseBlocks := uint32((time.Duration(definition.DurationSeconds)*time.Second + w.blockTime - 1) / w.blockTime)
+		if _, err := w.leases.WaitLeaseActive(activeCtx, activeLeaseID, providerKey, item.ResourceHash, leaseBlocks); err != nil {
+			return w.retry(ctx, item, "LEASE_NOT_ACTIVE", err)
 		}
 		if w.overlay != nil {
 			// ADR-035 §1: a bound port's fixed_ip takes the place of

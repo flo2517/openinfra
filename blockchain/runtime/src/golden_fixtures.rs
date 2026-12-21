@@ -227,6 +227,14 @@ fn regenerate_fixtures() -> Vec<(&'static str, Vec<u8>)> {
         lease_id: FIXTURE_LEASE_ID,
     });
 
+    // 4b. ADR-045 Amendment 2's provider-signed `activate_lease` (pallet 12,
+    //     call index 3, plain-u64 lease_id): the bytes `agent-chain`'s
+    //     `activate_lease_call` must produce. The Control Plane no longer
+    //     signs it; the Agent does.
+    let activate_call = RuntimeCall::Lease(pallet_openinfra_lease::Call::activate_lease {
+        lease_id: FIXTURE_LEASE_ID,
+    });
+
     // 5. The tenant-signed `schedule_workload` call WITH TWO delivery
     //    locators (#296's re-encoded call + ADR-045 §4's `delivery`
     //    argument): the actual `RuntimeCall` SCALE encoding of the call
@@ -269,6 +277,7 @@ fn regenerate_fixtures() -> Vec<(&'static str, Vec<u8>)> {
             confirm_call.encode(),
         ),
         ("call_abandon_unstarted_lease.bin", abandon_call.encode()),
+        ("call_activate_lease.bin", activate_call.encode()),
         ("call_schedule_workload.bin", schedule_call.encode()),
         // 6. The `Blake2_128Concat` enumeration prefixes `pull.rs` walks
         //    (the two lease maps) plus the confirmation map's prefix.
