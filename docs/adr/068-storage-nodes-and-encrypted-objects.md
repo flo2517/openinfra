@@ -1,14 +1,18 @@
-# ADR-066: Storage nodes and encrypted objects, first slice of #58
+# ADR-068: Storage nodes and encrypted objects, first slice of #58
 
 ## Status
 
-Proposed. No code depends on this document yet, and none may until the owner accepts it. Refs #58.
+Accepted (by the repository owner, 2026-12-21, via the project's decision card, as written, including the
+two corrections to ADR-055). It authorizes slices 1 to 3 of §9 and nothing else. Refs #58.
+
+**Numbering note.** `065` is taken by the mesh proposal, `066` and `067` by the serverless proposals that
+were open when this was written.
 
 It settles, for the first slice of [ADR-055](055-object-and-block-storage.md) only, parts of its gates
 G1 (storage-node protocol), G2 (retention proof, tenant-run part), and G8 (protobuf surface), and the
 payload framing that ADR-055 §3 requires before code. Gate G3 (tenant key custody) is met by
-[ADR-051](051-tenant-secrets-and-key-management.md), accepted the same day as ADR-055. It also proposes two
-corrections to ADR-055 (§4 and §8 below).
+[ADR-051](051-tenant-secrets-and-key-management.md), accepted the same day as ADR-055. It also corrects
+ADR-055 in two places (§4 and §8 below).
 
 ## Context
 
@@ -182,7 +186,7 @@ Tests 6 and 11 of ADR-055 need the Portal or the signed manifest, and wait for t
 - The Provider Agent gains a second listener, reachable by tenants. It is off by default.
 - Nodes need a reachable address. Providers behind NAT cannot serve storage until the mesh (ADR-065,
   proposed) or a relay.
-- ADR-055 §3 and §4 are corrected as stated above, on acceptance.
+- ADR-055 §3 and §4 are corrected as stated above.
 - A test network with three storage nodes is enough to start ADR-057's snapshot work after slice 2.
 
 ## Alternatives rejected
