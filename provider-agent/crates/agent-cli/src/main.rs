@@ -877,19 +877,26 @@ async fn handle_start(dev: bool) -> Result<()> {
     }
 
     let addr: SocketAddr = config.agent.listen_address.parse()?;
-    // ADR-076 (issue #339): attest deploy and stop outcomes on this Agent's own
-    // chain, once it has joined. Before join there is no provider id to sign for.
-    let provider_events = config.agent.id.clone().map(|provider_id| {
-        Arc::new(agent_api::providerevents::ProviderEventEmitter::new(
-            identity_manager.clone(),
-            provider_id,
-            Arc::new(event_emit::ControlPlaneSubmitter {
-                config: config.clone(),
-                dev,
-                state: Arc::clone(&local_state),
-            }),
-        ))
-    });
+    // ADR-039 Amendment 1 (issue #339): attest deploy and stop outcomes on this
+    // Agent's own chain, once it has joined. Before join there is no provider id
+    // to sign for. Each attestation names a lease that is on chain, so without a
+    // chain verifier there is nothing to anchor to and nothing is attested.
+    let provider_events = match (config.agent.id.clone(), chain_verifier.clone()) {
+        (Some(provider_id), Some(verifier)) => Some(Arc::new(
+            agent_api::providerevents::ProviderEventEmitter::new(
+                identity_manager.clone(),
+                provider_id,
+                Arc::new(event_emit::ControlPlaneSubmitter {
+                    config: config.clone(),
+                    dev,
+                    state: Arc::clone(&local_state),
+                }),
+                local_state.clone(),
+                Arc::new(agent_api::providerevents::ChainLeaseAnchors::new(verifier)),
+            ),
+        )),
+        _ => None,
+    };
     let server = AgentGrpcServer {
         config,
         event_bus,

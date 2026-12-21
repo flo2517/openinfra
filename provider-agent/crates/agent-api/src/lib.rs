@@ -255,7 +255,7 @@ pub struct AgentGrpcServer {
     /// to tell this Agent's own deployments from foreign ones. The executor
     /// writes it (before `deploy` returns); the server only reads.
     pub local_state: Arc<LocalState>,
-    /// ADR-076 (issue #339): signs and submits this Agent's deploy and stop
+    /// ADR-039 Amendment 1 (issue #339): signs and submits this Agent's deploy and stop
     /// attestations. `None` when the Agent has not joined (no provider id), so
     /// nothing is attested.
     pub provider_events: Option<Arc<providerevents::ProviderEventEmitter>>,
@@ -658,7 +658,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                         }
                     }
                 }
-                // ADR-076 (issue #339): attest the running state on the Agent's own
+                // ADR-039 Amendment 1 (issue #339): attest the running state on the Agent's own
                 // chain. Awaited inline so attestations for one workload keep the
                 // order they were produced in. A failed submission is logged and
                 // does not fail the deploy, which has already happened.
@@ -668,10 +668,15 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                         "container_id": container_id,
                     })
                     .to_string();
-                    if let Err(e) = emitter
-                        .attest(&req.workload_id, "RUNNING", payload.as_bytes(), None)
-                        .await
-                    {
+                    let attested = match req.lease_id.parse::<u64>() {
+                        Ok(lease_id) => {
+                            emitter
+                                .attest(&req.workload_id, lease_id, "RUNNING", payload.as_bytes())
+                                .await
+                        }
+                        Err(_) => Err(anyhow::anyhow!("lease_id is not a u64")),
+                    };
+                    if let Err(e) = attested {
                         error!(
                             workload_id = %req.workload_id,
                             error = %e,
@@ -953,6 +958,13 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         let (tx, rx) = oneshot::channel();
 
         let attested_workload_id = req.workload_id.clone();
+        // Read before the stop runs: the attestation needs the lease the
+        // workload was deployed under.
+        let attested_lease: Option<u64> = self
+            .local_state
+            .workload(&attested_workload_id)
+            .ok()
+            .and_then(|record| record.lease_id.parse::<u64>().ok());
         let event = AgentEvent::CmdStop {
             workload_id: req.workload_id,
             responder: tx,
@@ -965,12 +977,19 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
 
         match tokio::time::timeout(Duration::from_secs(30), rx).await {
             Ok(Ok(Ok(_))) => {
-                // ADR-076 (issue #339): attest the stop on the Agent's own chain.
+                // ADR-039 Amendment 1 (issue #339): attest the stop on the Agent's own chain.
                 // See the deploy hook for why this is awaited and non-fatal.
-                if let Some(emitter) = self.provider_events.as_ref() {
+                if let (Some(emitter), Some(lease_id)) =
+                    (self.provider_events.as_ref(), attested_lease)
+                {
                     let payload = serde_json::json!({ "state": "STOPPED" }).to_string();
                     if let Err(e) = emitter
-                        .attest(&attested_workload_id, "STOPPED", payload.as_bytes(), None)
+                        .attest(
+                            &attested_workload_id,
+                            lease_id,
+                            "STOPPED",
+                            payload.as_bytes(),
+                        )
                         .await
                     {
                         error!(
@@ -1638,6 +1657,22 @@ mod tests {
         }
     }
 
+    /// Anchors every lease at one fixed block; the chain is not under test here.
+    struct FixedLeaseAnchors;
+
+    #[async_trait::async_trait]
+    impl crate::providerevents::LeaseAnchorSource for FixedLeaseAnchors {
+        async fn anchor_for_lease(
+            &self,
+            lease_id: u64,
+        ) -> anyhow::Result<agent_core::eventlog::ChainAnchor> {
+            Ok(agent_core::eventlog::ChainAnchor {
+                lease_id,
+                block_hash: [1u8; 32],
+            })
+        }
+    }
+
     fn attesting_server(
         executor: Arc<dyn Executor>,
         event_bus: mpsc::Sender<AgentEvent>,
@@ -1652,6 +1687,8 @@ mod tests {
             identity.clone(),
             "provider-a".to_string(),
             events,
+            local_state.clone(),
+            Arc::new(FixedLeaseAnchors),
         ));
         let server = AgentGrpcServer {
             config: AgentConfig::default(),
@@ -1711,6 +1748,10 @@ mod tests {
         let events = Arc::new(RecordingEvents::default());
         let (event_bus, mut receiver) = mpsc::channel(4);
         let (server, _dir) = attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        server
+            .local_state
+            .reserve_workload(&workload_record("w1", "9", WorkloadPhase::Running), 8)
+            .expect("reserve workload");
         tokio::spawn(async move {
             if let Some(AgentEvent::CmdStop { responder, .. }) = receiver.recv().await {
                 let _ = responder.send(Ok(()));

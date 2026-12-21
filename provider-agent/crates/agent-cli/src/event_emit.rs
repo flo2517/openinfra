@@ -1,5 +1,5 @@
 //! Sends the Agent's provider-signed event log entries to the Control Plane
-//! (ADR-039 §3, ADR-076, issue #339).
+//! (ADR-039 §3, Amendment 1, issue #339).
 //!
 //! The entries are built and signed by `agent_api::providerevents`. This
 //! module only supplies the transport: it reuses the same mTLS failover
