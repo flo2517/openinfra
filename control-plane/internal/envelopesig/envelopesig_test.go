@@ -11,7 +11,7 @@ import (
 	"github.com/openinfra/network/internal/walletlogin"
 )
 
-// The formula is pinned TWO ways (the discipline internal/tenantclient's
+// The formula is pinned TWO ways (the discipline pkg/tenantclient's
 // spec-hash test carries): an independent recomputation here, and a committed
 // vector computed OUTSIDE this repository (the shell one-liner below), so a
 // drift in the prefix, the field order, the lease_id encoding, or the

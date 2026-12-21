@@ -57,8 +57,8 @@ import (
 
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 
-	"github.com/openinfra/network/internal/tenantclient"
 	"github.com/openinfra/network/internal/walletlogin"
+	"github.com/openinfra/network/pkg/tenantclient"
 )
 
 func main() {
