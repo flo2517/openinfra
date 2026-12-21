@@ -541,7 +541,14 @@ type DeployRequest struct {
 	// a tenant must not rely on a secret reaching an Agent that predates this
 	// field -- the Agent's own spec-delivery gate refuses a spec carrying
 	// secrets it cannot yet mount rather than running the workload without them.
-	Secrets       []*SecretFile `protobuf:"bytes,12,rep,name=secrets,proto3" json:"secrets,omitempty"`
+	Secrets []*SecretFile `protobuf:"bytes,12,rep,name=secrets,proto3" json:"secrets,omitempty"`
+	// ADR-051 §3 / §4: the tenant's secrets identity (TSI) public key, a
+	// composite Ed25519 + ML-DSA-65 key (ADR-050 §1), as the sealed spec commits
+	// it. The Agent verifies every SecretUpdate for this workload against it and
+	// never skips that check. Empty means the workload cannot rotate: the Agent
+	// refuses its updates with a clear error. Fields 13-15 are reserved for
+	// images (ADR-052), so this is 16.
+	TsiPublicKey  []byte `protobuf:"bytes,16,opt,name=tsi_public_key,json=tsiPublicKey,proto3" json:"tsi_public_key,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -656,6 +663,13 @@ func (x *DeployRequest) GetSchedulingBlockHash() []byte {
 func (x *DeployRequest) GetSecrets() []*SecretFile {
 	if x != nil {
 		return x.Secrets
+	}
+	return nil
+}
+
+func (x *DeployRequest) GetTsiPublicKey() []byte {
+	if x != nil {
+		return x.TsiPublicKey
 	}
 	return nil
 }
@@ -2121,7 +2135,7 @@ const file_openinfra_agent_v1_agent_proto_rawDesc = "" +
 	"\x06result\x18\x03 \x01(\fR\x06result\x12\x1f\n" +
 	"\vduration_ms\x18\x04 \x01(\rR\n" +
 	"durationMs\x12\x1c\n" +
-	"\tsignature\x18\x05 \x01(\fR\tsignature\"\xec\x04\n" +
+	"\tsignature\x18\x05 \x01(\fR\tsignature\"\x92\x05\n" +
 	"\rDeployRequest\x12\x1f\n" +
 	"\vworkload_id\x18\x01 \x01(\tR\n" +
 	"workloadId\x12\x19\n" +
@@ -2136,7 +2150,8 @@ const file_openinfra_agent_v1_agent_proto_rawDesc = "" +
 	"\x13workload_definition\x18\n" +
 	" \x01(\fR\x12workloadDefinition\x122\n" +
 	"\x15scheduling_block_hash\x18\v \x01(\fR\x13schedulingBlockHash\x128\n" +
-	"\asecrets\x18\f \x03(\v2\x1e.openinfra.agent.v1.SecretFileR\asecrets\"6\n" +
+	"\asecrets\x18\f \x03(\v2\x1e.openinfra.agent.v1.SecretFileR\asecrets\x12$\n" +
+	"\x0etsi_public_key\x18\x10 \x01(\fR\ftsiPublicKey\"6\n" +
 	"\n" +
 	"SecretFile\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
