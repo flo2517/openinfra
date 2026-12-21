@@ -170,6 +170,7 @@ type Service struct {
 	channelBinding func(context.Context) ([]byte, error)
 	renewalNonces  RenewalNonceStore
 	eventExporter  EventExporter
+	providerEvents ProviderEventSink
 }
 
 func (s *Service) SetWorkloadService(workloads WorkloadService) { s.workloads = workloads }
