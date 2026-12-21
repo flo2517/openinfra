@@ -1377,6 +1377,7 @@ mod tests {
         agent_api::proto::DeployRequest {
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
+            tsi_public_key: Vec::new(),
             image: String::new(),
             limits: Some(agent_api::proto::ResourceLimits {
                 cpu_cores: 2.0,
