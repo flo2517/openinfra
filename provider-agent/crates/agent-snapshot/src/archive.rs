@@ -296,7 +296,7 @@ struct Walk<'a> {
 
 /// Records one archive may hold, one below the restore bound of 2^20 (ADR-057
 /// Amendment 2, restore limits). A stream the restore would refuse is never written.
-pub const MAX_RECORDS: u64 = 1 << 20;
+pub const MAX_RECORDS: u64 = (1 << 20) - 1;
 const SETID_BITS: u32 = 0o6000;
 
 /// The one place a record header is written. It refuses what restore refuses
@@ -614,6 +614,10 @@ pub fn archive_directory(root: &Path) -> Result<Vec<u8>, ArchiveError> {
 /// of ARCHIVE_V1: the root first, then strictly increasing paths, every parent
 /// an earlier directory.
 pub fn encode(entries: &[Entry]) -> Result<Vec<u8>, ArchiveError> {
+    encode_limited(entries, MAX_RECORDS)
+}
+
+fn encode_limited(entries: &[Entry], max_records: u64) -> Result<Vec<u8>, ArchiveError> {
     use std::collections::HashSet;
     let mut out = Vec::new();
     let mut dirs: HashSet<Vec<u8>> = HashSet::new();
@@ -662,7 +666,7 @@ pub fn encode(entries: &[Entry]) -> Result<Vec<u8>, ArchiveError> {
         if e.mode & SETID_BITS != 0 {
             return Err(unsupported(&e.path, "setuid or setgid mode"));
         }
-        if i as u64 >= MAX_RECORDS {
+        if i as u64 >= max_records {
             return Err(ArchiveError::TooLarge);
         }
         out.extend_from_slice(&(e.path.len() as u16).to_le_bytes());
@@ -795,6 +799,35 @@ mod review_tests {
         let mut out = Vec::new();
         archive_to_limited(&root, &mut out, 4).expect("four records fit a limit of four");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn w1_record_bound_is_one_below_the_restore_bound() {
+        // The Go parser refuses before reading the end marker, so it takes at
+        // most 2^20 - 1 records. The writer must never produce more.
+        assert_eq!(MAX_RECORDS, (1u64 << 20) - 1);
+    }
+
+    #[test]
+    fn w1_encode_record_bound_edge() {
+        let dir = |path: &[u8]| Entry {
+            path: path.to_vec(),
+            kind: Kind::Dir,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            data: Vec::new(),
+        };
+        let mut entries = vec![dir(ROOT_PATH)];
+        entries.push(dir(b"a"));
+        entries.push(dir(b"b"));
+        // Root plus two directories is three records: exactly at a limit of three.
+        assert!(encode_limited(&entries, 3).is_ok());
+        assert!(matches!(
+            encode_limited(&entries, 2),
+            Err(ArchiveError::TooLarge)
+        ));
     }
 
     #[test]
