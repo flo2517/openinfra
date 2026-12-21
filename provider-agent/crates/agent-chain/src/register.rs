@@ -95,18 +95,17 @@ async fn provider_record_present(
     }
 }
 
-/// One registration attempt: read the finalized record, decide, and -- only
-/// when it is absent -- sign and submit `register_provider(account)` with the
-/// Agent's own key, then wait (bounded) for the record in verified finalized
-/// state. The public key registered is the Agent's own account key. A timeout
-/// is an error and the effect may still land; every caller's retry is safe
-/// because the decision re-reads the record first.
+/// Check runtime compatibility and finality lag before reading the provider record.
+/// If the record is absent, sign and submit registration with the Agent's own key,
+/// then wait for the record to appear in verified finalized state. The transaction
+/// can still land after a timeout, so retries re-read the record before submitting.
 pub async fn register_once(
     verifier: &dyn ChainVerifier,
     identity: &dyn IdentityManager,
     account: &[u8; 32],
     timing: &SubmitTiming,
 ) -> Result<RegisterOutcome, RegisterError> {
+    verifier.readiness().await?;
     if decide_register(provider_record_present(verifier, account).await?)
         == RegisterPlan::AlreadyRegistered
     {
@@ -280,6 +279,54 @@ mod tests {
                 .expect("already registered");
             assert_eq!(outcome, RegisterOutcome::AlreadyRegistered);
         }
+        assert_eq!(chain.submission_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn incompatible_runtime_is_refused_before_reading_or_submitting() {
+        let (identity, account, _dir) = test_identity(0x44);
+        let mut chain = TestChain::new();
+        let expected = chain.expected_runtime_version().spec_version;
+        chain.spec_version = expected + 1;
+        chain
+            .fail_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let error = register_once(&chain, &*identity, &account, &fast_timing())
+            .await
+            .expect_err("refuse an incompatible runtime");
+        assert!(matches!(
+            error,
+            RegisterError::Chain(ChainError::Readiness(
+                crate::verifier::ReadinessRefusal::SpecVersionMismatch {
+                    expected: wanted,
+                    actual,
+                }
+            )) if wanted == expected && actual == chain.spec_version
+        ));
+        assert_eq!(chain.submission_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn excessive_finality_lag_is_refused_before_reading_or_submitting() {
+        let (identity, account, _dir) = test_identity(0x45);
+        let chain = TestChain::new();
+        chain
+            .not_ready
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        chain
+            .fail_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let error = register_once(&chain, &*identity, &account, &fast_timing())
+            .await
+            .expect_err("refuse excessive finality lag");
+        assert!(matches!(
+            error,
+            RegisterError::Chain(ChainError::Readiness(
+                crate::verifier::ReadinessRefusal::FinalityLag { lag: 99, max: 20 }
+            ))
+        ));
         assert_eq!(chain.submission_count(), 0);
     }
 
