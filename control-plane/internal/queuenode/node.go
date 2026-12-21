@@ -426,9 +426,14 @@ func (n *Node) doReceive(msg []byte, caller callerauth.Request) (proto.Message, 
 		return nil, status.Error(codes.NotFound, err.Error())
 	}
 	return &queuev1.ReceiveResponse{
-		Sequence:   st.Entry.Sequence,
-		Ciphertext: st.Ciphertext,
-		Signature:  st.Signature,
+		Sequence:       st.Entry.Sequence,
+		Ciphertext:     st.Ciphertext,
+		Signature:      st.Signature,
+		PayloadHash:    st.Entry.PayloadHash[:],
+		PrevEntryHash:  st.Entry.PrevEntryHash[:],
+		Group:          st.Entry.Group,
+		CiphertextHash: st.Entry.CiphertextHash[:],
+		Deadline:       st.Entry.Deadline,
 	}, nil
 }
 
