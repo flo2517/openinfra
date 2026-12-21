@@ -86,6 +86,23 @@ fn gpu_visibility_env(device_ids: &[String]) -> String {
     format!("NVIDIA_VISIBLE_DEVICES={value}")
 }
 
+/// ADR-079 §4: what one workload may put on the provider's disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskQuota {
+    /// The container's writable layer.
+    pub container_bytes: i64,
+    /// Each volume created for it.
+    pub volume_bytes: i64,
+}
+
+/// The most `VOLUME` directories an image may declare: each gets its own
+/// quota, so their number bounds what one workload can write.
+const MAX_IMAGE_VOLUMES: usize = 4;
+
+/// Container logs on the provider's disk: size of one file, and how many.
+const LOG_MAX_SIZE: &str = "10m";
+const LOG_MAX_FILES: &str = "3";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerSpec {
     pub name: String,
@@ -106,6 +123,9 @@ pub struct ContainerSpec {
     /// each entry's `volume_name` identifies (ADR-034 §6: "never a
     /// wildcard/glob path").
     pub volume_mounts: Vec<VolumeMount>,
+    /// ADR-079 §4: `None` only under the development waiver, on a host that
+    /// cannot enforce one.
+    pub disk_quota: Option<DiskQuota>,
     /// ADR-035 §1/§3: this workload's Neutron security-group rule set, if
     /// it is bound to a Neutron port at all -- mirrors
     /// `WorkloadRecord::security_group_rules`'s own presence-is-the-signal
@@ -205,6 +225,11 @@ pub trait ContainerEngine: Send + Sync {
     async fn verify_isolation(&self) -> Result<(), ExecutorError> {
         Ok(())
     }
+    /// ADR-079 §4: succeeds only if a size limit on this host really stops
+    /// writes, both in a container and in a volume.
+    async fn verify_disk_quota(&self) -> Result<(), ExecutorError> {
+        Ok(())
+    }
     /// ADR-034 §1/§2: creates the named Docker volume if it does not
     /// already exist ("nothing is created on any provider host until
     /// the volume is first attached" -- this is that creation point),
@@ -215,7 +240,11 @@ pub trait ContainerEngine: Send + Sync {
     /// needs) is not forced to implement volume support it never
     /// exercises; `BollardEngine` overrides this with the real
     /// implementation.
-    async fn ensure_volume(&self, _name: &str) -> Result<(), ExecutorError> {
+    async fn ensure_volume(
+        &self,
+        _name: &str,
+        _size_bytes: Option<i64>,
+    ) -> Result<(), ExecutorError> {
         Err(ExecutorError::Engine(
             "this engine does not support Cinder volumes".to_string(),
         ))
@@ -518,6 +547,35 @@ impl BollardEngine {
             })?
     }
 
+    /// The `VOLUME` directories `image` declares, pulling it if absent.
+    async fn image_volumes(&self, image: &str) -> Result<Vec<String>, ExecutorError> {
+        let engine_error = |error: bollard::errors::Error| ExecutorError::Engine(error.to_string());
+        let inspect = match self.docker.inspect_image(image).await {
+            Ok(inspect) => inspect,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => {
+                self.pull_image(image).await?;
+                self.docker
+                    .inspect_image(image)
+                    .await
+                    .map_err(engine_error)?
+            }
+            Err(error) => return Err(engine_error(error)),
+        };
+        let volumes: Vec<String> = inspect
+            .config
+            .and_then(|config| config.volumes)
+            .map(|volumes| volumes.into_keys().collect())
+            .unwrap_or_default();
+        if volumes.len() > MAX_IMAGE_VOLUMES {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "the image declares more than {MAX_IMAGE_VOLUMES} volumes"
+            )));
+        }
+        Ok(volumes)
+    }
+
     /// Resolves `container_id`'s host-visible PID via Docker inspect --
     /// the same lookup `bandwidth()` needs (for `read_bandwidth`) and
     /// `rate_limit()` needs (for `RateLimiter::apply`), factored out so
@@ -654,9 +712,13 @@ pub(crate) fn check_env(env: &[String]) -> Result<(), ExecutorError> {
 }
 
 impl BollardEngine {
-    /// Runs [`isolation::probe_script`] in a throwaway container on the
-    /// workload network. Returns its exit code.
-    async fn run_probe(&self) -> Result<i64, ExecutorError> {
+    /// Runs a shell script in a throwaway, capability-less container of the
+    /// probe image. Returns its exit code.
+    async fn run_probe(
+        &self,
+        script: String,
+        host_config: HostConfig,
+    ) -> Result<i64, ExecutorError> {
         let engine_error = |error: bollard::errors::Error| ExecutorError::Engine(error.to_string());
         let options = CreateContainerOptions {
             name: format!("openinfra-probe-{}", uuid::Uuid::new_v4()),
@@ -664,24 +726,16 @@ impl BollardEngine {
         };
         let config = Config {
             image: Some(self.probe_image.clone()),
-            cmd: Some(vec![
-                "sh".to_string(),
-                "-c".to_string(),
-                isolation::probe_script(),
-            ]),
+            cmd: Some(vec!["sh".to_string(), "-c".to_string(), script]),
             labels: Some(HashMap::from([(
                 "openinfra.probe".to_string(),
-                "isolation".to_string(),
+                "true".to_string(),
             )])),
             host_config: Some(HostConfig {
-                memory: Some(32 * MIB),
-                memory_swap: Some(32 * MIB),
                 pids_limit: Some(32),
-                readonly_rootfs: Some(true),
                 security_opt: Some(vec!["no-new-privileges:true".to_string()]),
                 cap_drop: Some(vec!["ALL".to_string()]),
-                network_mode: Some(WORKLOAD_NETWORK_NAME.to_string()),
-                ..Default::default()
+                ..host_config
             }),
             ..Default::default()
         };
@@ -715,32 +769,62 @@ impl BollardEngine {
                 }
                 Some(Err(error)) => Err(engine_error(error)),
                 None => Err(ExecutorError::Engine(
-                    "the isolation probe reported no exit status".to_string(),
+                    "a probe reported no exit status".to_string(),
                 )),
             }
         };
         let outcome = tokio::time::timeout(Duration::from_secs(30), exit)
             .await
-            .unwrap_or_else(|_| {
-                Err(ExecutorError::Engine(
-                    "the isolation probe did not finish".to_string(),
-                ))
-            });
+            .unwrap_or_else(|_| Err(ExecutorError::Engine("a probe did not finish".to_string())));
         if let Err(error) = self
             .docker
             .remove_container(
                 &id,
                 Some(RemoveContainerOptions {
                     force: true,
+                    v: true,
                     ..Default::default()
                 }),
             )
             .await
         {
-            warn!(container_id = %id, %error, "failed to remove the isolation probe");
+            warn!(container_id = %id, %error, "failed to remove a probe container");
         }
         outcome
     }
+}
+
+/// An anonymous volume of at most `size_bytes` at `target`, removed with its
+/// container.
+fn quota_volume(target: &str, size_bytes: i64) -> bollard::models::Mount {
+    bollard::models::Mount {
+        target: Some(target.to_string()),
+        typ: Some(bollard::models::MountTypeEnum::VOLUME),
+        volume_options: Some(bollard::models::MountVolumeOptions {
+            driver_config: Some(bollard::models::MountVolumeOptionsDriverConfig {
+                name: Some("local".to_string()),
+                options: Some(HashMap::from([(
+                    "size".to_string(),
+                    size_bytes.to_string(),
+                )])),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// The limit the disk probe sets on itself, and then writes past.
+const DISK_PROBE_LIMIT_BYTES: i64 = 16 * MIB;
+
+/// Exit 0 means both the container layer and the volume at `/v` took 1 MiB
+/// and refused 32. Docker accepts a size on some setups that ignore it, so
+/// only the refused write counts.
+fn disk_probe_script() -> String {
+    "for f in /probe /v/probe; do \
+     dd if=/dev/zero of=$f bs=1M count=1 2>/dev/null || exit 3; \
+     if dd if=/dev/zero of=$f bs=1M count=32 2>/dev/null; then exit 1; fi; done"
+        .to_string()
 }
 
 /// The create request for one workload container.
@@ -787,7 +871,11 @@ impl ContainerEngine for BollardEngine {
         // here is a cheap no-op, not wasted work, when `deploy` already
         // ran it.
         for mount in &spec.volume_mounts {
-            self.ensure_volume(&mount.volume_name).await?;
+            self.ensure_volume(
+                &mount.volume_name,
+                spec.disk_quota.map(|quota| quota.volume_bytes),
+            )
+            .await?;
         }
         let mut mounts: Vec<bollard::models::Mount> = spec
             .volume_mounts
@@ -813,7 +901,32 @@ impl ContainerEngine for BollardEngine {
                 ..Default::default()
             });
         }
+        // ADR-079 §4: a directory the image declares as a volume would
+        // otherwise get an anonymous one with no limit.
+        if let Some(quota) = spec.disk_quota {
+            for path in self.image_volumes(&spec.image).await? {
+                let covered = mounts.iter().any(|mount| {
+                    mount
+                        .target
+                        .as_deref()
+                        .is_some_and(|target| Path::new(target) == Path::new(&path))
+                });
+                if !covered {
+                    mounts.push(quota_volume(&path, quota.volume_bytes));
+                }
+            }
+        }
         let host_config = HostConfig {
+            log_config: Some(bollard::models::HostConfigLogConfig {
+                typ: Some("json-file".to_string()),
+                config: Some(HashMap::from([
+                    ("max-size".to_string(), LOG_MAX_SIZE.to_string()),
+                    ("max-file".to_string(), LOG_MAX_FILES.to_string()),
+                ])),
+            }),
+            storage_opt: spec.disk_quota.map(|quota| {
+                HashMap::from([("size".to_string(), quota.container_bytes.to_string())])
+            }),
             memory: Some(spec.memory_bytes),
             memory_swap: Some(spec.memory_bytes),
             nano_cpus: Some(spec.nano_cpus),
@@ -878,9 +991,44 @@ impl ContainerEngine for BollardEngine {
         }
     }
 
+    async fn verify_disk_quota(&self) -> Result<(), ExecutorError> {
+        let refused = |detail: String| {
+            ExecutorError::Engine(format!(
+                "this host does not enforce disk quotas ({detail}); see ADR-079 for the \
+                 supported Docker storage setups"
+            ))
+        };
+        let host_config = HostConfig {
+            memory: Some(128 * MIB),
+            memory_swap: Some(128 * MIB),
+            network_mode: Some("none".to_string()),
+            storage_opt: Some(HashMap::from([(
+                "size".to_string(),
+                DISK_PROBE_LIMIT_BYTES.to_string(),
+            )])),
+            mounts: Some(vec![quota_volume("/v", DISK_PROBE_LIMIT_BYTES)]),
+            ..Default::default()
+        };
+        match self.run_probe(disk_probe_script(), host_config).await {
+            Ok(0) => Ok(()),
+            Ok(code) => Err(refused(format!("probe exit {code}"))),
+            Err(error) => Err(refused(error.to_string())),
+        }
+    }
+
     async fn verify_isolation(&self) -> Result<(), ExecutorError> {
         Self::ensure_workload_network(&self.docker).await?;
-        match self.run_probe().await? {
+        let host_config = HostConfig {
+            memory: Some(32 * MIB),
+            memory_swap: Some(32 * MIB),
+            readonly_rootfs: Some(true),
+            network_mode: Some(WORKLOAD_NETWORK_NAME.to_string()),
+            ..Default::default()
+        };
+        match self
+            .run_probe(isolation::probe_script(), host_config)
+            .await?
+        {
             0 => Ok(()),
             code => Err(ExecutorError::Engine(format!(
                 "network isolation is not in place on the Docker host (probe exit {code}): \
@@ -925,6 +1073,8 @@ impl ContainerEngine for BollardEngine {
                 container_id,
                 Some(RemoveContainerOptions {
                     force: true,
+                    // Its anonymous volumes go with it; named ones stay.
+                    v: true,
                     ..Default::default()
                 }),
             )
@@ -1007,7 +1157,15 @@ impl ContainerEngine for BollardEngine {
             .apply(Path::new("/"), pid, rules)
     }
 
-    async fn ensure_volume(&self, name: &str) -> Result<(), ExecutorError> {
+    async fn ensure_volume(
+        &self,
+        name: &str,
+        size_bytes: Option<i64>,
+    ) -> Result<(), ExecutorError> {
+        // An existing volume keeps the size it was created with.
+        if self.volume_exists(name).await? {
+            return Ok(());
+        }
         // bollard::volume::create_volume is itself idempotent by name --
         // a `docker volume create` against an existing name simply
         // returns that volume's existing details rather than erroring --
@@ -1019,8 +1177,10 @@ impl ContainerEngine for BollardEngine {
             .create_volume(bollard::volume::CreateVolumeOptions {
                 name: name.to_string(),
                 driver: "local".to_string(),
+                driver_opts: size_bytes
+                    .map(|size| HashMap::from([("size".to_string(), size.to_string())]))
+                    .unwrap_or_default(),
                 labels,
-                ..Default::default()
             })
             .await
             .map(|_| ())
@@ -1380,6 +1540,33 @@ impl DockerExecutor {
         self.engine.remove(container_id).await
     }
 
+    /// Removes a failed workload's container and anonymous volumes. The
+    /// record forgets the container only once it is gone, so a later call
+    /// retries, and a redeploy creates a new one.
+    async fn discard_container(&self, record: &mut WorkloadRecord) {
+        let Some(container_id) = record.container_id.clone() else {
+            return;
+        };
+        match self.engine.remove(&container_id).await {
+            Ok(()) | Err(ExecutorError::NotFound(_)) => record.container_id = None,
+            Err(error) => {
+                warn!(%container_id, %error, "failed to remove a failed workload's container");
+            }
+        }
+    }
+
+    fn disk_quota(&self) -> Result<DiskQuota, ExecutorError> {
+        let bytes = |mb: i64| {
+            mb.checked_mul(MIB).ok_or_else(|| {
+                ExecutorError::InvalidRequest("disk limit overflows bytes".to_string())
+            })
+        };
+        Ok(DiskQuota {
+            container_bytes: bytes(self.settings.max_container_disk_mb)?,
+            volume_bytes: bytes(self.settings.max_volume_disk_mb)?,
+        })
+    }
+
     fn refuse_volumes_being_deleted(&self, mounts: &[VolumeMount]) -> Result<(), ExecutorError> {
         let deleting = lock_volume_set(&self.deleting_volumes);
         if mounts
@@ -1400,6 +1587,8 @@ impl DockerExecutor {
             || settings.max_memory_mb <= 0
             || settings.pids_limit <= 0
             || settings.max_egress_mbps <= 0
+            || settings.max_container_disk_mb <= 0
+            || settings.max_volume_disk_mb <= 0
         {
             return Err(ExecutorError::InvalidRequest(
                 "executor policy values must be positive and finite".to_string(),
@@ -1758,6 +1947,7 @@ impl DockerExecutor {
                 gpu_device_ids: Vec::new(),
                 env: Vec::new(),
                 cmd: Vec::new(),
+                disk_quota: None,
             },
         ))
     }
@@ -1896,8 +2086,11 @@ impl DockerExecutor {
             .unwrap_or(0);
         let mut stopped = Vec::new();
         for record in self.state.workloads()? {
+            // A failed workload is only revisited while its container is
+            // still there to remove (ADR-079 §4).
             if record.runtime != WorkloadRuntime::Container
-                || matches!(record.phase, WorkloadPhase::Stopped | WorkloadPhase::Failed)
+                || record.phase == WorkloadPhase::Stopped
+                || (record.phase == WorkloadPhase::Failed && record.container_id.is_none())
             {
                 continue;
             }
@@ -2093,8 +2286,25 @@ impl Executor for DockerExecutor {
                 // established for the workload network, just enforced
                 // one layer up here so every `ContainerEngine`
                 // implementation gets it for free.
+                // ADR-079 §4/§5.
+                match self.engine.verify_disk_quota().await {
+                    Ok(()) => spec.disk_quota = Some(self.disk_quota()?),
+                    Err(error) if self.settings.allow_unenforced_disk_quota_dev => {
+                        warn!(%error, "DEVELOPMENT WAIVER: running without a disk quota");
+                    }
+                    Err(error) => {
+                        record.phase = WorkloadPhase::Failed;
+                        self.state.store_workload(&record)?;
+                        return Err(error.into());
+                    }
+                }
+                let volume_bytes = spec.disk_quota.map(|quota| quota.volume_bytes);
                 for mount in &spec.volume_mounts {
-                    if let Err(error) = self.engine.ensure_volume(&mount.volume_name).await {
+                    if let Err(error) = self
+                        .engine
+                        .ensure_volume(&mount.volume_name, volume_bytes)
+                        .await
+                    {
                         record.phase = WorkloadPhase::Failed;
                         self.state.store_workload(&record)?;
                         return Err(error.into());
@@ -2150,6 +2360,7 @@ impl Executor for DockerExecutor {
             self.state.store_workload(&record)?;
         }
         if let Err(error) = self.engine.start(&container_id).await {
+            self.discard_container(&mut record).await;
             record.phase = WorkloadPhase::Failed;
             self.state.store_workload(&record)?;
             self.erase_secrets(&record.workload_id);
@@ -2157,6 +2368,7 @@ impl Executor for DockerExecutor {
         }
         let observation = self.engine.inspect(&container_id).await?;
         if !observation.running {
+            self.discard_container(&mut record).await;
             record.phase = WorkloadPhase::Failed;
             self.state.store_workload(&record)?;
             self.erase_secrets(&record.workload_id);
@@ -2180,6 +2392,7 @@ impl Executor for DockerExecutor {
             .apply_security_groups_or_fail(&mut record, &container_id)
             .await
         {
+            self.discard_container(&mut record).await;
             record.phase = WorkloadPhase::Failed;
             self.state.store_workload(&record)?;
             self.erase_secrets(&record.workload_id);
@@ -2221,7 +2434,10 @@ impl Executor for DockerExecutor {
             self.state.store_workload(&record)?;
             return Ok(());
         };
+        // A failed workload stays failed, but what it left behind goes.
         if record.phase == WorkloadPhase::Failed {
+            self.discard_container(&mut record).await;
+            self.state.store_workload(&record)?;
             return Ok(());
         }
         record.phase = WorkloadPhase::Stopping;
@@ -2560,6 +2776,12 @@ mod tests {
         fail_stop: std::sync::atomic::AtomicBool,
         // Set to make verify_isolation() fail: a host without the policy.
         fail_isolation: std::sync::atomic::AtomicBool,
+        // Set to make verify_disk_quota() fail: a host that enforces none.
+        fail_disk_quota: std::sync::atomic::AtomicBool,
+        // The size every ensure_volume() call asked for.
+        volume_sizes: StdMutex<Vec<Option<i64>>>,
+        // Set to make start() fail.
+        fail_start: std::sync::atomic::AtomicBool,
     }
 
     fn set(flag: &std::sync::atomic::AtomicBool, value: bool) {
@@ -2602,6 +2824,9 @@ mod tests {
         }
 
         async fn start(&self, container_id: &str) -> Result<(), ExecutorError> {
+            if is_set(&self.fail_start) {
+                return Err(ExecutorError::Engine("start failed".to_string()));
+            }
             self.started
                 .lock()
                 .expect("started lock")
@@ -2714,7 +2939,22 @@ mod tests {
             Ok(())
         }
 
-        async fn ensure_volume(&self, name: &str) -> Result<(), ExecutorError> {
+        async fn verify_disk_quota(&self) -> Result<(), ExecutorError> {
+            if is_set(&self.fail_disk_quota) {
+                return Err(ExecutorError::Engine("no disk quota".to_string()));
+            }
+            Ok(())
+        }
+
+        async fn ensure_volume(
+            &self,
+            name: &str,
+            size_bytes: Option<i64>,
+        ) -> Result<(), ExecutorError> {
+            self.volume_sizes
+                .lock()
+                .expect("volume sizes")
+                .push(size_bytes);
             if is_set(&self.fail_ensure_volume) {
                 return Err(ExecutorError::Engine("volume create failed".to_string()));
             }
@@ -2902,6 +3142,110 @@ mod tests {
         assert_eq!(
             phase(&executor, &request.workload_id),
             WorkloadPhase::Running
+        );
+    }
+
+    /// ADR-079 §4: no enforced disk quota, no workload.
+    #[tokio::test]
+    async fn a_host_without_a_disk_quota_refuses_the_deploy() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = volume_request("/data");
+        set(&engine.fail_disk_quota, true);
+        assert!(executor.deploy(request.clone()).await.is_err());
+        assert!(engine.created.lock().expect("created").is_empty());
+        assert!(engine.volume_sizes.lock().expect("sizes").is_empty());
+        assert_eq!(
+            phase(&executor, &request.workload_id),
+            WorkloadPhase::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn every_workload_and_volume_gets_the_configured_limit() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        executor
+            .deploy(volume_request("/data"))
+            .await
+            .expect("deploy");
+        let quota = engine.created.lock().expect("created")[0]
+            .disk_quota
+            .expect("quota");
+        assert_eq!(quota.container_bytes, 10 * 1024 * MIB);
+        assert!(engine
+            .volume_sizes
+            .lock()
+            .expect("sizes")
+            .iter()
+            .all(|size| *size == Some(quota.volume_bytes)));
+    }
+
+    #[tokio::test]
+    async fn the_development_waiver_runs_without_a_quota_and_only_when_needed() {
+        for enforced in [false, true] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let mut executor = executor(engine.clone(), directory.path(), 1);
+            executor.settings.allow_unenforced_disk_quota_dev = true;
+            set(&engine.fail_disk_quota, !enforced);
+            executor
+                .deploy(request(Uuid::new_v4(), Uuid::new_v4()))
+                .await
+                .expect("deploy");
+            let created = engine.created.lock().expect("created");
+            assert_eq!(created[0].disk_quota.is_some(), enforced);
+        }
+    }
+
+    /// ADR-079 §4: a failed workload leaves no container behind, and can be
+    /// deployed again.
+    #[tokio::test]
+    async fn a_container_that_fails_to_start_is_removed() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        set(&engine.fail_start, true);
+        assert!(executor.deploy(request.clone()).await.is_err());
+        assert_eq!(engine.removed.lock().expect("removed").len(), 1);
+        assert_eq!(
+            phase(&executor, &request.workload_id),
+            WorkloadPhase::Failed
+        );
+
+        set(&engine.fail_start, false);
+        executor.deploy(request.clone()).await.expect("retry");
+        assert_eq!(
+            phase(&executor, &request.workload_id),
+            WorkloadPhase::Running
+        );
+    }
+
+    /// ADR-079 §4: a container that exited on its own goes with its lease.
+    #[tokio::test]
+    async fn an_expired_failed_workload_loses_its_container() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        executor.deploy(request.clone()).await.expect("deploy");
+        let mut record = executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        record.phase = WorkloadPhase::Failed;
+        executor.state.store_workload(&record).expect("store");
+
+        let later = UNIX_EPOCH + Duration::from_secs(4_200_000_000);
+        executor.enforce_lease_expiry(later).await.expect("expiry");
+
+        assert_eq!(engine.removed.lock().expect("removed").len(), 1);
+        assert_eq!(
+            phase(&executor, &request.workload_id),
+            WorkloadPhase::Failed
         );
     }
 
@@ -3347,6 +3691,7 @@ mod tests {
             gpu_device_ids: vec!["1".to_string()],
             env: Vec::new(),
             cmd: Vec::new(),
+            disk_quota: None,
         };
         let config = container_config(&spec, HostConfig::default());
         assert_eq!(
@@ -4859,6 +5204,7 @@ mod tests {
             max_cpu_cores: 1.0,
             max_memory_mb: 128,
             pids_limit: 32,
+            allow_unenforced_disk_quota_dev: true,
             ..Default::default()
         };
         let executor = DockerExecutor::connect(
@@ -5162,6 +5508,7 @@ mod tests {
             max_cpu_cores: 1.0,
             max_memory_mb: 128,
             pids_limit: 32,
+            allow_unenforced_disk_quota_dev: true,
             ..Default::default()
         };
         let executor = DockerExecutor::connect(
@@ -5309,6 +5656,25 @@ mod tests {
         collected
     }
 
+    /// ADR-079 §4: the disk probe agrees with the host. Opt-in: needs a real
+    /// Docker daemon, the probe image variable below, and
+    /// `OPENINFRA_TEST_DISK_QUOTA` set to `enforced` or `unenforced`.
+    #[tokio::test]
+    async fn docker_integration_the_disk_probe_matches_the_host() {
+        let (Ok(image), Ok(expected)) = (
+            std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE"),
+            std::env::var("OPENINFRA_TEST_DISK_QUOTA"),
+        ) else {
+            return;
+        };
+        let engine = BollardEngine::connect()
+            .expect("connect Docker")
+            .with_probe_image(image);
+        let outcome = engine.verify_disk_quota().await;
+        println!("disk probe: {outcome:?}");
+        assert_eq!(outcome.is_ok(), expected == "enforced");
+    }
+
     /// ADR-079: the probe passes only on a host that has the policy loaded.
     /// Opt-in: needs a real Docker daemon on this host, root and `nft`, and
     /// `OPENINFRA_TEST_ISOLATION_PROBE_IMAGE` naming an image with `sh`,
@@ -5377,6 +5743,7 @@ mod tests {
             secrets_dir: None,
             env: Vec::new(),
             cmd: Vec::new(),
+            disk_quota: None,
         };
         let container_id = engine
             .create(&spec)
@@ -5409,6 +5776,7 @@ mod container_config_tests {
             secrets_dir: None,
             env: Vec::new(),
             cmd: Vec::new(),
+            disk_quota: None,
         };
         let config = container_config(&spec, HostConfig::default());
         assert_eq!(

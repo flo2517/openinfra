@@ -6,7 +6,7 @@ Accepted by the repository owner (2026-12-21): a default network policy and a re
 with the quota waivable for development only. Extends [ADR-006](006-docker-runtime.md). The
 mechanisms below are this ADR's.
 
-Implementation: §1 to §3 come first, §4 and §5 in a following change.
+Implementation: §1 to §3 are one change, §4 and §5 the next.
 
 ## Context
 
@@ -63,11 +63,11 @@ limit in a probe container and refuses deploys if the write succeeds.
 | Docker storage | Container layer | Volumes |
 |---|---|---|
 | `overlay2` on XFS mounted with `pquota` | enforced | enforced |
-| `btrfs` or `zfs` storage driver | enforced | not enforced |
+| `btrfs` or `zfs` storage driver | enforced | not enforced, so refused |
 | `overlay2` on ext4 (the usual default, WSL included) | refused by Docker | not enforced |
 | containerd image store (default of new Docker Engine 29 installs) | may be silently ignored | depends on the filesystem |
 
-The supported setup is the first one. On WSL it means Docker Engine inside the distribution with its
+Both must be enforced, so the supported setup is the first one. On WSL it means Docker Engine inside the distribution with its
 data directory on an XFS volume. Docker Desktop manages its own disk and is not supported.
 
 ### 5. Development waiver
@@ -78,10 +78,18 @@ endpoint is a loopback or private address, and warns at start. A provider joinin
 deployment therefore needs the quota. This is a guard against mistakes, not against an operator, who
 runs the binary and can change it.
 
+The Compose development stack sets the waiver, and so do the E2E suites. A host that can enforce a
+quota still gets one: the waiver only matters when the probe fails.
+
+What a workload can write is bounded by its container limit, plus one volume limit per volume it
+mounts (an image may declare at most 4), plus its capped logs.
+
 ## Consequences
 
-- **Upgrade:** the policy must be loaded before the next deploy. Containers created before the
-  change stay on the old `openinfra-workloads` network until they end.
+- **Upgrade:** the policy must be loaded and the disk set up before the next deploy. The volume limit applies to volumes
+  created from then on.
+- A failed workload's container is removed, and its logs with it.
+- Containers created before the change stay on the old `openinfra-workloads` network until they end.
 - A workload that needs a private address needs the operator to open it.
 - A workload cannot reach a port another workload publishes through the provider's private
   addresses. Networks between a tenant's own workloads stay the job of the overlay

@@ -34,6 +34,34 @@ refuses to deploy until the policy is loaded on the Docker host.
 The Agent probes with a small pinned busybox image (`executor.isolation_probe_image`), pulled on
 first use. A host without registry access needs it loaded beforehand.
 
+## Disk quota
+
+Every workload gets a size limit on its filesystem and on each of its volumes
+(`executor.max_container_disk_mb` and `executor.max_volume_disk_mb`, 10 GiB each), and its logs are
+capped. The Agent checks that the limit really stops writes and refuses to deploy otherwise
+([ADR-079](../docs/adr/079-workload-isolation.md)). `openinfra-agent doctor` prints
+`Disk quota: OK`.
+
+Docker enforces both limits with the `overlay2` driver on XFS mounted with `pquota`. To set that up
+with Docker Engine on Linux, WSL included (not Docker Desktop). Images, containers and volumes
+already in `/var/lib/docker` are hidden by the new mount: move or back up what you need first.
+
+```bash
+sudo apt-get install -y xfsprogs
+sudo systemctl stop docker
+sudo truncate -s 100G /var/lib/docker-xfs.img
+sudo mkfs.xfs /var/lib/docker-xfs.img
+sudo mount -o loop,pquota /var/lib/docker-xfs.img /var/lib/docker
+echo '/var/lib/docker-xfs.img /var/lib/docker xfs loop,pquota 0 0' | sudo tee -a /etc/fstab
+# /etc/docker/daemon.json:
+#   { "storage-driver": "overlay2", "features": { "containerd-snapshotter": false } }
+sudo systemctl start docker
+```
+
+**Development:** the Compose stack and the E2E suites set
+`executor.allow_unenforced_disk_quota_dev`, which lets an ext4 host run workloads. The Agent ignores
+it unless every Control Plane endpoint is local.
+
 ## Docker boundary
 
 The Agent does **not** mount `/var/run/docker.sock`. A dedicated, digest-pinned socket proxy exposes only Docker container, image, info, version, ping, and required `POST` endpoints on the internal `docker-executor` network. Only the Agent joins that network; the Control Plane and other services cannot reach the proxy. The proxy alone mounts the socket. This reduces accidental API exposure but is not a complete authorization boundary: Docker container creation can still imply host-level impact, and access to the Docker socket remains root-equivalent. The proxy also needs a writable container layer to render its HAProxy configuration at boot. Do not expose port `2375`, reuse this development configuration on an untrusted host, or attach unrelated services to `docker-executor`.
