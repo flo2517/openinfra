@@ -18,7 +18,7 @@
 //
 //	tenantctl submit --wallet tenant.key --chain http://127.0.0.1:9944 \
 //	    --mailboxes http://127.0.0.1:8081[,http://backup.example:8081] \
-//	    --image docker.io/library/busybox:1.36 \
+//	    --image docker.io/library/busybox@sha256:<64 hex> \
 //	    --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
 //	    --duration-blocks 5000 [--profile 1] [--zone eu] [--workload-id ID] \
 //	    [--salt-hex HEX] [--wait-secs 120]
@@ -51,6 +51,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -60,6 +61,10 @@ import (
 	"github.com/openinfra/network/internal/tenantclient"
 	"github.com/openinfra/network/internal/walletlogin"
 )
+
+// pinnedImage matches an OCI reference pinned by a lowercase sha256 digest
+// (ADR-052 §1; the same shape as internal/workloadapi's digestImage).
+var pinnedImage = regexp.MustCompile(`^[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$`)
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -101,7 +106,7 @@ func run(args []string) error {
 	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file (the wallet that signs the request and becomes the lease's consumer)")
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint; a comma-separated list is tried in order with bounded failover (ADR-064 §4)")
 	mailboxesRaw := flags.String("mailboxes", "", "comma-separated mailbox locators (at most two, ADR-045 §4): the delivery argument AND the PUT targets")
-	image := flags.String("image", "", "the workload image (OCI reference)")
+	image := flags.String("image", "", "the workload image, pinned as name@sha256:<digest> (a tag is refused)")
 	workloadID := flags.String("workload-id", "", "the workload id (a UUID -- the contract internal/workloadapi enforces and the Agent's deploy gate checks; default: a random uuid)")
 	cpuMillicores := flags.Uint("cpu-millicores", 0, "the declared CPU requirement in millicores (bounds the Agent's enforcement -- check 3)")
 	ramMB := flags.Uint64("ram-mb", 0, "the declared RAM requirement in MB")
@@ -166,6 +171,13 @@ func run(args []string) error {
 		if err := tenantclient.ValidateWorkloadID(*workloadID); err != nil {
 			return err
 		}
+	}
+
+	// ADR-052 Stage 0: the Agent refuses a tag-only image, because a tag can
+	// move after the spec is signed. Refuse it here too, before the wallet is
+	// read, with the same shape internal/workloadapi enforces (digestImage).
+	if !pinnedImage.MatchString(*image) {
+		return errors.New("--image must be pinned as name@sha256:<64 lowercase hex>, not a tag (resolve it with: docker inspect --format '{{index .RepoDigests 0}}' <ref>)")
 	}
 
 	seed, err := loadWalletSeed(*walletPath)
