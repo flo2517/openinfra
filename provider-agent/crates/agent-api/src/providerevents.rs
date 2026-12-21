@@ -21,7 +21,8 @@ use agent_core::local_state::LocalState;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use std::sync::Arc;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tracing::error;
 
 use crate::openinfra::shared::v1 as sharedv1;
 
@@ -105,8 +106,16 @@ impl LeaseAnchorSource for ChainLeaseAnchors {
     }
 }
 
-/// Signs and sends this Agent's attestations, one chain per workload.
-pub struct ProviderEventEmitter {
+/// Everything one attestation needs. Owned by the worker once queued.
+struct Job {
+    workload_id: String,
+    lease_id: u64,
+    event_type: &'static str,
+    payload: Vec<u8>,
+}
+
+/// The signing state, shared by the worker and direct callers.
+struct Signer {
     identity: Arc<dyn IdentityManager>,
     provider_id: String,
     submitter: Arc<dyn EventSubmitter>,
@@ -117,32 +126,12 @@ pub struct ProviderEventEmitter {
     gate: AsyncMutex<()>,
 }
 
-impl ProviderEventEmitter {
-    pub fn new(
-        identity: Arc<dyn IdentityManager>,
-        provider_id: String,
-        submitter: Arc<dyn EventSubmitter>,
-        heads: Arc<dyn EventHeadStore>,
-        anchors: Arc<dyn LeaseAnchorSource>,
-    ) -> Self {
-        Self {
-            identity,
-            provider_id,
-            submitter,
-            heads,
-            anchors,
-            gate: AsyncMutex::new(()),
-        }
-    }
-
-    /// The subject_id this Agent uses for one workload.
-    pub fn subject_id(&self, workload_id: &str) -> Vec<u8> {
+impl Signer {
+    fn subject_id(&self, workload_id: &str) -> Vec<u8> {
         format!("{}:{}", self.provider_id, workload_id).into_bytes()
     }
 
-    /// Signs one attestation for `workload_id` under `lease_id` and submits
-    /// it. Returns the signed entry.
-    pub async fn attest(
+    async fn attest(
         &self,
         workload_id: &str,
         lease_id: u64,
@@ -180,6 +169,94 @@ impl ProviderEventEmitter {
         self.heads
             .advance(PROVIDER_ATTESTED, &subject_id, sequence, signed.event_id)?;
         Ok(signed)
+    }
+}
+
+/// Signs and sends this Agent's attestations, one chain per workload.
+///
+/// `record` queues an attestation and returns at once, so a deploy or stop
+/// never waits on the chain or the Control Plane. One worker drains the queue
+/// in order, so the attestations for a workload keep the order they were
+/// produced in.
+pub struct ProviderEventEmitter {
+    jobs: mpsc::UnboundedSender<Job>,
+    signer: Arc<Signer>,
+}
+
+impl ProviderEventEmitter {
+    /// Must be called inside a Tokio runtime: it starts the worker.
+    pub fn new(
+        identity: Arc<dyn IdentityManager>,
+        provider_id: String,
+        submitter: Arc<dyn EventSubmitter>,
+        heads: Arc<dyn EventHeadStore>,
+        anchors: Arc<dyn LeaseAnchorSource>,
+    ) -> Self {
+        let signer = Arc::new(Signer {
+            identity,
+            provider_id,
+            submitter,
+            heads,
+            anchors,
+            gate: AsyncMutex::new(()),
+        });
+        let (jobs, mut queue) = mpsc::unbounded_channel::<Job>();
+        let worker = Arc::clone(&signer);
+        tokio::spawn(async move {
+            while let Some(job) = queue.recv().await {
+                if let Err(e) = worker
+                    .attest(&job.workload_id, job.lease_id, job.event_type, &job.payload)
+                    .await
+                {
+                    error!(
+                        workload_id = %job.workload_id,
+                        event_type = job.event_type,
+                        error = %e,
+                        "attestation not recorded; the workload is unaffected"
+                    );
+                }
+            }
+        });
+        Self { jobs, signer }
+    }
+
+    /// The subject_id this Agent uses for one workload.
+    pub fn subject_id(&self, workload_id: &str) -> Vec<u8> {
+        self.signer.subject_id(workload_id)
+    }
+
+    /// Queues an attestation for `workload_id` under `lease_id`. Returns at
+    /// once; failures are logged by the worker and never reach the caller.
+    pub fn record(
+        &self,
+        workload_id: &str,
+        lease_id: u64,
+        event_type: &'static str,
+        payload: Vec<u8>,
+    ) {
+        let job = Job {
+            workload_id: workload_id.to_string(),
+            lease_id,
+            event_type,
+            payload,
+        };
+        if self.jobs.send(job).is_err() {
+            error!(workload_id, "attestation worker has stopped; not recorded");
+        }
+    }
+
+    /// Signs and submits one attestation now, outside the queue. Used by
+    /// tests and tools; the Agent's own deploy and stop paths use `record`.
+    pub async fn attest(
+        &self,
+        workload_id: &str,
+        lease_id: u64,
+        event_type: &str,
+        payload: &[u8],
+    ) -> Result<SignedEntry> {
+        self.signer
+            .attest(workload_id, lease_id, event_type, payload)
+            .await
     }
 }
 
@@ -230,6 +307,7 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
     use std::collections::HashMap;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     struct SeedIdentity(SigningKey);
 
@@ -466,12 +544,24 @@ mod tests {
         assert!(submitter.sent.lock().unwrap().is_empty());
     }
 
+    /// The worker releases its handle once the emitter is dropped, which
+    /// happens asynchronously, so a reopen retries briefly on the lock.
+    async fn reopen(path: &std::path::Path) -> LocalState {
+        for _ in 0..200 {
+            if let Ok(state) = LocalState::open(path) {
+                return state;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        LocalState::open(path).expect("reopen state")
+    }
+
     #[tokio::test]
     async fn a_restarted_agent_continues_the_chain_from_disk() {
         let dir = tempfile::tempdir().unwrap();
         let submitter = Arc::new(RecordingSubmitter::default());
         let first_event = {
-            let state = Arc::new(LocalState::open(dir.path()).unwrap());
+            let state = Arc::new(reopen(dir.path()).await);
             let emitter = emitter_with(
                 submitter.clone(),
                 state,
@@ -485,7 +575,7 @@ mod tests {
                 .event_id
         };
 
-        let state = Arc::new(LocalState::open(dir.path()).unwrap());
+        let state = Arc::new(reopen(dir.path()).await);
         let emitter = emitter_with(
             submitter.clone(),
             state,
@@ -496,5 +586,142 @@ mod tests {
         let sent = submitter.sent.lock().unwrap();
         assert_eq!(sent[2].sequence, 3);
         assert_eq!(sent[2].prev_event_hash, first_event.to_vec());
+    }
+
+    /// A chain that answers the two reads the anchor source makes, and
+    /// records their order.
+    struct FakeChain {
+        lease: Option<agent_chain::codec::Lease>,
+        rpc_fails: bool,
+        calls: Mutex<Vec<&'static str>>,
+    }
+
+    #[async_trait]
+    impl agent_chain::ChainVerifier for FakeChain {
+        fn source_name(&self) -> &'static str {
+            "fake"
+        }
+        async fn finalized_head(
+            &self,
+        ) -> std::result::Result<agent_chain::FinalizedHead, agent_chain::ChainError> {
+            self.calls.lock().unwrap().push("head");
+            Ok(agent_chain::FinalizedHead {
+                hash: [9u8; 32],
+                number: 42,
+            })
+        }
+        async fn runtime_version(
+            &self,
+        ) -> std::result::Result<agent_chain::RuntimeVersionInfo, agent_chain::ChainError> {
+            unimplemented!("not read by the anchor source")
+        }
+        async fn lag_status(
+            &self,
+        ) -> std::result::Result<agent_chain::LagStatus, agent_chain::ChainError> {
+            unimplemented!("not read by the anchor source")
+        }
+        async fn read_storage_finalized(
+            &self,
+            _key: &[u8],
+        ) -> std::result::Result<Option<Vec<u8>>, agent_chain::ChainError> {
+            unimplemented!("not read by the anchor source")
+        }
+        async fn read_storage_keys_paged(
+            &self,
+            _prefix: &[u8],
+            _count: u32,
+            _start_key: Option<&[u8]>,
+        ) -> std::result::Result<Vec<Vec<u8>>, agent_chain::ChainError> {
+            unimplemented!("not read by the anchor source")
+        }
+        async fn read_lease(
+            &self,
+            _lease_id: u64,
+        ) -> std::result::Result<Option<agent_chain::codec::Lease>, agent_chain::ChainError>
+        {
+            self.calls.lock().unwrap().push("lease");
+            if self.rpc_fails {
+                return Err(agent_chain::ChainError::ChainSpec("rpc unreachable".into()));
+            }
+            Ok(self.lease.clone())
+        }
+        fn genesis_hash(&self) -> Option<[u8; 32]> {
+            None
+        }
+        async fn signing_genesis_hash(
+            &self,
+        ) -> std::result::Result<[u8; 32], agent_chain::ChainError> {
+            unimplemented!("not used by the anchor source")
+        }
+        async fn account_nonce(
+            &self,
+            _account: &[u8; 32],
+        ) -> std::result::Result<u64, agent_chain::ChainError> {
+            unimplemented!("not used by the anchor source")
+        }
+        async fn submit_extrinsic(
+            &self,
+            _extrinsic: &[u8],
+        ) -> std::result::Result<(), agent_chain::ChainError> {
+            unimplemented!("not used by the anchor source")
+        }
+        fn expected_runtime_version(&self) -> agent_chain::verifier::ExpectedRuntimeVersion {
+            unimplemented!("not used by the anchor source")
+        }
+        fn max_finality_lag(&self) -> u64 {
+            unimplemented!("not used by the anchor source")
+        }
+        fn max_finality_stale(&self) -> std::time::Duration {
+            unimplemented!("not used by the anchor source")
+        }
+    }
+
+    fn a_lease() -> agent_chain::codec::Lease {
+        agent_chain::codec::Lease {
+            provider: [0u8; 32],
+            consumer: [0u8; 32],
+            resource_hash: [0u8; 32],
+            start: 1,
+            end: 100,
+            state: agent_chain::codec::LeaseState::Active,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lease_on_chain_is_anchored_at_the_finalized_head_read_after_it() {
+        let chain = Arc::new(FakeChain {
+            lease: Some(a_lease()),
+            rpc_fails: false,
+            calls: Mutex::new(Vec::new()),
+        });
+        let anchors = ChainLeaseAnchors::new(chain.clone());
+        let anchor = anchors.anchor_for_lease(7).await.unwrap();
+        assert_eq!(anchor.lease_id, 7);
+        assert_eq!(anchor.block_hash, [9u8; 32]);
+        assert_eq!(*chain.calls.lock().unwrap(), vec!["lease", "head"]);
+    }
+
+    #[tokio::test]
+    async fn a_lease_not_on_chain_yet_is_refused_without_an_anchor() {
+        let chain = Arc::new(FakeChain {
+            lease: None,
+            rpc_fails: false,
+            calls: Mutex::new(Vec::new()),
+        });
+        let anchors = ChainLeaseAnchors::new(chain.clone());
+        assert!(anchors.anchor_for_lease(7).await.is_err());
+        assert_eq!(*chain.calls.lock().unwrap(), vec!["lease"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_chain_read_is_refused_without_an_anchor() {
+        let chain = Arc::new(FakeChain {
+            lease: Some(a_lease()),
+            rpc_fails: true,
+            calls: Mutex::new(Vec::new()),
+        });
+        let anchors = ChainLeaseAnchors::new(chain.clone());
+        assert!(anchors.anchor_for_lease(7).await.is_err());
+        assert_eq!(*chain.calls.lock().unwrap(), vec!["lease"]);
     }
 }
