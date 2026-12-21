@@ -1,14 +1,30 @@
-// Byte helpers shared by the encoders. No dependency: Node's Buffer only.
+// Byte helpers shared by the encoders. Browser-safe: no Node API, no Buffer
+// (the console runs these in the browser). Strict: a bad hex string is an
+// error, never silently truncated.
+
+const HEX = /^[0-9a-fA-F]*$/;
 
 export function toHex(bytes: Uint8Array): string {
-  return Buffer.from(bytes).toString("hex");
+  let out = "";
+  for (const b of bytes) {
+    out += b.toString(16).padStart(2, "0");
+  }
+  return out;
 }
 
+/** Parses hex with an even length and only hex digits; anything else throws. */
 export function fromHex(hex: string): Uint8Array {
-  if (hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) {
-    throw new Error("not a hex string");
+  if (hex.length % 2 !== 0) {
+    throw new RangeError("hex string has an odd length");
   }
-  return new Uint8Array(Buffer.from(hex, "hex"));
+  if (!HEX.test(hex)) {
+    throw new RangeError("hex string has a character that is not a hex digit");
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(2 * i, 2 * i + 2), 16);
+  }
+  return out;
 }
 
 export function concat(...parts: Uint8Array[]): Uint8Array {
