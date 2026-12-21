@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,11 +14,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/observationbatch"
 	"github.com/openinfra/network/internal/providerkey"
 	"github.com/openinfra/network/internal/tenantkeystore"
+	"github.com/openinfra/network/internal/tenantsecrets"
 	"github.com/openinfra/network/pkg/tenantclient"
+	"github.com/openinfra/network/pkg/tenantobjects"
 )
 
 // runLogs reads a lease's sealed log batches from a directory of *.sealed files,
@@ -34,11 +38,21 @@ func runLogs(args []string) error {
 	keystorePath := flags.String("observation-keystore", "", "the tenant's observation keystore (tenantctl keystore observation)")
 	streamName := flags.String("stream", "stdout", "stdout or stderr")
 	acceptChangedKey := flags.Bool("accept-changed-key", false, "accept a provider key that differs from the pinned one (only after a rotation you expect)")
+	fromStorage := flags.Bool("from-storage", false, "read the batches from the tenant's decentralized object store instead of --batches")
+	index := flags.String("index", "", "the tenant's object index (with --from-storage)")
+	root := flags.String("root", "", "the tenant's secrets root file (with --from-storage)")
+	key := flags.String("key", "", "the wallet seed file, for the storage client key (with --from-storage)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if *chainRPC == "" || *leaseID == 0 || *batchesDir == "" || *statementPath == "" || *pinPath == "" || *keystorePath == "" {
-		return errors.New("missing required flags: --chain, --lease-id, --batches, --statement, --pin, --observation-keystore")
+	if *chainRPC == "" || *leaseID == 0 || *statementPath == "" || *pinPath == "" || *keystorePath == "" {
+		return errors.New("missing required flags: --chain, --lease-id, --statement, --pin, --observation-keystore")
+	}
+	if *fromStorage == (*batchesDir != "") {
+		return errors.New("give exactly one of --batches (a directory) or --from-storage")
+	}
+	if *fromStorage && (*index == "" || *root == "" || *key == "") {
+		return errors.New("--from-storage needs --index, --root and --key")
 	}
 	stream, err := logStream(*streamName)
 	if err != nil {
@@ -99,7 +113,15 @@ func runLogs(args []string) error {
 		return err
 	}
 
-	batches, err := readSealedBatches(*batchesDir, *leaseID, stream)
+	dir := *batchesDir
+	if *fromStorage {
+		dir, err = fetchObservationObjects(ctx, endpoints[0], *index, *root, *key, *leaseID, *streamName, *trustRPC)
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(dir)
+	}
+	batches, err := readSealedBatches(dir, *leaseID, stream)
 	if err != nil {
 		return err
 	}
@@ -175,4 +197,49 @@ func logStream(name string) (observationbatch.Stream, error) {
 	default:
 		return 0, fmt.Errorf("--stream must be stdout or stderr, got %q", name)
 	}
+}
+
+// observationObjectPrefix is where a lease's sealed batches of one stream live in
+// the tenant's object store: one object per batch, named by lease, stream and first
+// sequence, so a listing is in sequence order.
+func observationObjectPrefix(leaseID uint64, stream string) string {
+	return fmt.Sprintf("observation/%d/%s/", leaseID, stream)
+}
+
+// fetchObservationObjects downloads a lease's sealed batches from the tenant's
+// object store into a new temporary directory, which the caller removes. It uses
+// the same storage client as `tenantctl object`, through the chain endpoint.
+func fetchObservationObjects(ctx context.Context, endpoint, index, rootPath, keyPath string, leaseID uint64, stream string, trustRPC bool) (string, error) {
+	seed, err := loadWalletSeed(keyPath)
+	if err != nil {
+		return "", err
+	}
+	key := ed25519.NewKeyFromSeed(seed)
+	zeroBytes(seed)
+	root, err := tenantsecrets.LoadRoot(rootPath)
+	if err != nil {
+		return "", err
+	}
+	rpc, err := blockchainbridge.NewRPCClient(endpoint, &http.Client{Timeout: 15 * time.Second})
+	if err != nil {
+		return "", err
+	}
+	store, err := tenantobjects.Open(tenantobjects.Config{
+		IndexPath: index,
+		Root:      root,
+		Key:       key,
+		Keys:      tenantobjects.Registry{RPC: rpc},
+	})
+	if err != nil {
+		return "", err
+	}
+	dir, err := os.MkdirTemp("", "tenantctl-logs-")
+	if err != nil {
+		return "", err
+	}
+	if _, err := store.GetPrefix(ctx, observationObjectPrefix(leaseID, stream), dir); err != nil {
+		os.RemoveAll(dir)
+		return "", fmt.Errorf("fetch the lease's batches: %w", err)
+	}
+	return dir, nil
 }
