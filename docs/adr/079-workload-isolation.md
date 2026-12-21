@@ -1,0 +1,100 @@
+# ADR-079: Default isolation of workloads from the provider
+
+## Status
+
+Accepted by the repository owner (2026-12-21): a default network policy and a required disk quota,
+with the quota waivable for development only. Extends [ADR-006](006-docker-runtime.md). The
+mechanisms below are this ADR's.
+
+Implementation: §1 to §3 come first, §4 and §5 in a following change.
+
+## Context
+
+A workload is a tenant's code on a provider's machine. It needs the internet. It has no use for the
+provider's host, local network or cloud platform services, and no claim on more disk than it was
+given. ADR-006 asks the Agent for least privilege and resource limits without saying either.
+
+## Decision
+
+### 1. Network policy
+
+Workload containers sit on one dedicated bridge, `openinfra-isolated`, with a fixed host interface
+name (`oinfra0`), no IPv6 and no inter-container communication. An nftables table keyed on that
+interface name applies, to IPv4 and IPv6:
+
+- **To the host:** every new connection is refused, whatever address of the host it targets.
+- **Beyond the host:** new connections to non-public ranges are refused: private, carrier-grade NAT,
+  link-local (cloud metadata), unique local, multicast, reserved and documentation ranges, plus
+  `168.63.129.16`. It is the list the Agent already applies to tenant-named mailbox addresses.
+- **Allowed:** everything else, which is the internet; replies to connections opened from outside;
+  port 53 of the host's own resolvers; and the ranges the operator opens
+  (`network-policy apply --allow CIDR` or `OPENINFRA_WORKLOAD_ALLOW`), for the host and beyond it.
+
+A drop in any nftables base chain is final, so the table works beside Docker's own rules with either
+firewall backend, and does not depend on which containers exist.
+
+### 2. Who loads it, and who checks it
+
+`openinfra-agent network-policy apply` loads the table. It needs `CAP_NET_ADMIN` in the Docker
+host's network namespace. The Agent does not: the Compose stack runs a separate one-purpose service
+on the host network that reloads the table every 10 seconds, and an operator who runs the Agent
+natively runs the same command as root (with `--watch`, under their service manager).
+
+### 3. No policy, no workload
+
+Before it creates or starts a workload, the Agent runs a probe container on the workload bridge. The
+policy refuses two canaries with "unreachable": `192.0.2.1` beyond the host and TCP port 9 on the
+host. Any other answer (connected, refused, timed out, no route) fails the deploy. `agent-cli
+doctor` runs the same probe. There is no setting that turns this off.
+
+The probe shows the table is loaded in the place that matters. It does not read every rule: an
+operator with root on their own host can change them.
+
+### 4. Disk quota
+
+Each workload container gets a size limit on its writable layer (`executor.max_container_disk_mb`),
+each volume the Agent creates one (`executor.max_volume_disk_mb`), including the anonymous volumes
+an image declares, and container logs are capped in size and number. Failed containers and their
+anonymous volumes are removed.
+
+Docker accepts a size option on setups that do not enforce it, so the Agent checks by writing past a
+limit in a probe container and refuses deploys if the write succeeds.
+
+| Docker storage | Container layer | Volumes |
+|---|---|---|
+| `overlay2` on XFS mounted with `pquota` | enforced | enforced |
+| `btrfs` or `zfs` storage driver | enforced | not enforced |
+| `overlay2` on ext4 (the usual default, WSL included) | refused by Docker | not enforced |
+| containerd image store (default of new Docker Engine 29 installs) | may be silently ignored | depends on the filesystem |
+
+The supported setup is the first one. On WSL it means Docker Engine inside the distribution with its
+data directory on an XFS volume. Docker Desktop manages its own disk and is not supported.
+
+### 5. Development waiver
+
+Contributors and CI mostly have ext4. `executor.allow_unenforced_disk_quota_dev` (default `false`)
+lets such a host run workloads. The Agent honours it only while every configured Control Plane
+endpoint is a loopback or private address, and warns at start. A provider joining a public
+deployment therefore needs the quota. This is a guard against mistakes, not against an operator, who
+runs the binary and can change it.
+
+## Consequences
+
+- **Upgrade:** the policy must be loaded before the next deploy. Containers created before the
+  change stay on the old `openinfra-workloads` network until they end.
+- A workload that needs a private address needs the operator to open it.
+- A workload cannot reach a port another workload publishes through the provider's private
+  addresses. Networks between a tenant's own workloads stay the job of the overlay
+  ([ADR-065](065-p2p-wireguard-mesh.md)): its interface lives in the workload's namespace and its
+  encrypted traffic leaves from the host, so this policy does not apply to it.
+- After a firewall flush, running workloads are unfiltered until the next reload.
+- **Scope:** container workloads. The VM backend stays disabled by default and gets the same policy
+  on its tap interfaces before that changes. Rootless Docker is not tried.
+
+## Alternatives
+
+- **Rules installed by the Agent itself.** Needs the host network namespace and `CAP_NET_ADMIN` in
+  the process that faces the network.
+- **Docker `internal` networks.** They remove internet access too.
+- **Rules inside each workload's namespace.** Leaves a window at start and needs a privileged helper
+  per workload.
