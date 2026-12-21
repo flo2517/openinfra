@@ -28,8 +28,14 @@
 #       K8  private networking between workloads of one lease: expected
 #           "non disponible" for step 1 (ADR-043 §6): the P2P mesh (#53) is a
 #           Stage 2 deliverable, not yet built.
-#       K9  reconstruction of workload state by an authorized party: no
-#           suite rebuilds state from chain + signed event log.
+#       K9  reconstruction of workload state by an authorized party: covered
+#           by the "K9" block below (ADR-043 §2, issue #339). One workload
+#           reaches RUNNING with the CP up; its signed WORKLOAD_LIFECYCLE log
+#           is exported from event_log; the CP is STOPPED; cmd/observe
+#           rebuilds the state from that file alone, trusting only the CP's
+#           signer key, which the CP logs at startup. Limits, stated: the log
+#           is signed by the CP's key, not by Agents and tenants (ADR-043 §3,
+#           still #339), and no empty-database Portal rebuild is exercised.
 #
 # When ADR-047's slice 5 suite lands, replace the "non disponible" rows for
 # K5-K7 and K9 by calling it here instead of duplicating it (issue #338).
@@ -68,6 +74,107 @@ row_note[K7]="pas de suite qui vérifie le règlement de l'escrow"
 row_note[K8]="attendu à l'étape 1 : le mesh P2P (#53) est une livraison de l'étape 2 (ADR-043 §6)"
 row_note[K9]="pas de suite qui reconstruit l'état depuis la chaîne et le journal signé"
 
+# --- K9 (ADR-043 §2, issue #339): observe one workload with the CP stopped ---
+# Runs before suite 70, which stops the CP in its own body. Every step that
+# can fail sets k9_note and returns 1; nothing here calls `fail`, so the
+# report below is always written and the failure lands in row K9 only.
+k9_note=""
+k9_observe_without_cp() {
+  local user_out user_id api_key image_ref submit_out workload_id
+  local get_out state provider_id container_id trust_key log_file view_file
+  local state_in_view provider_in_view container_in_view workload_in_view
+
+  ensure_shared_binaries
+  if ! (cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/observe" ./cmd/observe) >"$sub_log_dir/k9-build.log" 2>&1; then
+    k9_note="could not build cmd/observe (see $sub_log_dir/k9-build.log)"; return 1
+  fi
+
+  user_out="$("$E2E_BIN_DIR/controlplane-admin" create-user "e2e-kill-cp-k9")" \
+    || { k9_note="controlplane-admin create-user failed"; return 1; }
+  user_id="$(sed -n 's/^user_id: //p' <<<"$user_out")"
+  api_key="$(sed -n 's/^api_key: //p' <<<"$user_out" | awk '{print $1}')"
+  [[ "$user_id" =~ ^[0-9a-f-]{36}$ && "$api_key" =~ ^oiu_[0-9a-f]{64}$ ]] \
+    || { k9_note="create-user did not return a user_id and api_key"; return 1; }
+  register_cleanup "psql_exec \"DELETE FROM api_keys WHERE user_id='$user_id'; DELETE FROM users WHERE user_id='$user_id';\" >/dev/null 2>&1 || true"
+
+  # The same disposable image pin suite 00 uses (pause sits idle, no privileges).
+  docker pull -q registry.k8s.io/pause:3.9 >/dev/null \
+    || { k9_note="could not pull the pinned pause image"; return 1; }
+  image_ref="$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)"
+
+  # Submit through the CP (it is up here) and wait for RUNNING, as suite 00 does.
+  submit_out="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" submit "$image_ref" 0.1 64 0 300)" \
+    || { k9_note="workloadctl submit failed: $submit_out"; return 1; }
+  workload_id="$(sed -n 's/^workload_id: //p' <<<"$submit_out")"
+  [[ "$workload_id" =~ ^[0-9a-f-]{36}$ ]] || { k9_note="submit did not return a workload_id"; return 1; }
+  register_cleanup "psql_exec \"DELETE FROM workloads WHERE workload_id='$workload_id';\" >/dev/null 2>&1 || true"
+
+  state="" get_out="" container_id="" provider_id=""
+  for _ in $(seq 1 90); do
+    get_out="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" get "$workload_id" 2>/dev/null)" || get_out=""
+    state="$(sed -n 's/^state: //p' <<<"$get_out")"
+    container_id="$(sed -n 's/^container_id: //p' <<<"$get_out")"
+    provider_id="$(sed -n 's/^provider_id: //p' <<<"$get_out")"
+    [[ "$state" == "WORKLOAD_STATE_RUNNING" || "$state" == "WORKLOAD_STATE_FAILED" ]] && break
+    sleep 3
+  done
+  [[ -n "$container_id" ]] && register_cleanup "docker rm -f \"$container_id\" >/dev/null 2>&1 || true"
+  [[ "$state" == "WORKLOAD_STATE_RUNNING" ]] \
+    || { k9_note="workload $workload_id never reached RUNNING (last state: ${state:-none})"; return 1; }
+  [[ -n "$provider_id" && -n "$container_id" ]] || { k9_note="RUNNING workload lacks provider_id or container_id"; return 1; }
+
+  # Export the signed lifecycle log while the CP is up (it only reads Postgres),
+  # and take the CP's signer key from its startup log: the trust anchor.
+  log_file="$sub_log_dir/k9-workload-log.json"
+  view_file="$sub_log_dir/k9-view.json"
+  "$E2E_BIN_DIR/controlplane-admin" export-workload-log "$workload_id" "$log_file" >/dev/null \
+    || { k9_note="controlplane-admin export-workload-log failed"; return 1; }
+  trust_key="$("${compose[@]}" logs --no-color control-plane 2>/dev/null \
+    | grep -oE 'ed25519_public_key=[0-9a-f]{64}' | tail -1 | cut -d= -f2)"
+  [[ "$trust_key" =~ ^[0-9a-f]{64}$ ]] || { k9_note="the Control Plane did not log its event-signer key at startup"; return 1; }
+
+  # The observation itself happens with the CP STOPPED.
+  "${compose[@]}" stop control-plane >/dev/null \
+    || { k9_note="could not stop the control-plane for the observation"; return 1; }
+  register_cleanup "${compose[*]} start control-plane >/dev/null 2>&1 || true"
+
+  if ! "$E2E_BIN_DIR/observe" -log "$log_file" -trust "$trust_key" >"$view_file" 2>"$sub_log_dir/k9-observe.err"; then
+    k9_note="observe rejected the exported log under the CP's key: $(tr '\n' ' ' <"$sub_log_dir/k9-observe.err")"; return 1
+  fi
+  state_in_view="$(sed -n 's/^  "state": "\(.*\)",\{0,1\}$/\1/p' "$view_file")"
+  workload_in_view="$(sed -n 's/^  "workload_id": "\(.*\)",\{0,1\}$/\1/p' "$view_file")"
+  provider_in_view="$(sed -n 's/^  "provider_id": "\(.*\)",\{0,1\}$/\1/p' "$view_file")"
+  container_in_view="$(sed -n 's/^  "container_id": "\(.*\)",\{0,1\}$/\1/p' "$view_file")"
+  [[ "$state_in_view" == "RUNNING" ]] || { k9_note="observe reports state '$state_in_view', expected RUNNING"; return 1; }
+  [[ "$workload_in_view" == "$workload_id" ]] || { k9_note="observe reports workload '$workload_in_view', expected $workload_id"; return 1; }
+  [[ "$provider_in_view" == "$provider_id" ]] || { k9_note="observe reports provider '$provider_in_view', workloadctl reports '$provider_id'"; return 1; }
+  [[ "$container_in_view" == "$container_id" ]] || { k9_note="observe reports container '$container_in_view', workloadctl reports '$container_id'"; return 1; }
+
+  # Negative: the same log must be refused under a key that is not the signer's.
+  local other_key="0000000000000000000000000000000000000000000000000000000000000000"
+  [[ "$other_key" != "$trust_key" ]] || other_key="0000000000000000000000000000000000000000000000000000000000000001"
+  if "$E2E_BIN_DIR/observe" -log "$log_file" -trust "$other_key" >"$sub_log_dir/k9-untrusted.out" 2>/dev/null; then
+    k9_note="observe accepted the log under a key that did not sign it"; return 1
+  fi
+  [[ ! -s "$sub_log_dir/k9-untrusted.out" ]] || { k9_note="observe printed a view for a rejected log"; return 1; }
+
+  # Restart the CP and stop the workload through it, releasing its capacity.
+  "${compose[@]}" start control-plane >/dev/null || { k9_note="could not restart the control-plane after the observation"; return 1; }
+  wait_service_healthy control-plane 120 || { k9_note="control-plane did not become healthy after restart"; return 1; }
+  OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" stop "$workload_id" >/dev/null 2>&1 \
+    || log "warning: workloadctl stop $workload_id failed during K9 cleanup; the cleanup trap removes the container"
+
+  k9_note="observe rebuilt RUNNING (provider, container, workload id) from the exported signed log with the CP stopped; an untrusted key is refused. Signer: the CP key only (Agents and tenants do not sign yet, #339)."
+  return 0
+}
+
+if k9_observe_without_cp; then
+  row_k9="pass"
+else
+  row_k9="fail"
+  [[ -n "$k9_note" ]] || k9_note="K9 failed without a note"
+fi
+
 # Suite 70 is the evidence for K2-K4. Run it as a child process: it owns its
 # own fixtures and cleanup trap, and run.sh's contract is one suite per process.
 sub_log="$sub_log_dir/suite-70.log"
@@ -88,6 +195,9 @@ else
     row_note[$r]="suite 70 a échoué ; journal : $sub_log"
   done
 fi
+
+row_status[K9]="$row_k9"
+row_note[K9]="$k9_note"
 
 {
   echo "# Kill-Control-Plane report (issue #338, ADR-043 §2)"
@@ -113,4 +223,4 @@ done
 if (( ${#failed[@]} > 0 )); then
   fail "row(s) failed: ${failed[*]} -- see $report_file and $sub_log"
 fi
-log "no exercised row failed; K1, K5-K9 are non disponible (see report)"
+log "no exercised row failed; K1, K5-K8 are non disponible (see report)"

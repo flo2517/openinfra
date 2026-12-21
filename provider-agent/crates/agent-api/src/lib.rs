@@ -2493,6 +2493,8 @@ mod tests {
             }),
             constraints: None,
             duration_seconds: 3600,
+            replica_group_id: String::new(),
+            replica_index: 0,
         }
         .encode_to_vec()
     }

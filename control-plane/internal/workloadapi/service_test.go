@@ -32,7 +32,7 @@ type memoryRepository struct {
 func newMemoryRepository() *memoryRepository {
 	return &memoryRepository{byRequest: map[string]Workload{}, byID: map[string]Workload{}}
 }
-func (r *memoryRepository) CreateOrGet(_ context.Context, candidate Workload) (Workload, error) {
+func (r *memoryRepository) CreateOrGet(_ context.Context, candidate Workload, maxActive int) (Workload, error) {
 	if w, ok := r.byRequest[candidate.RequestID]; ok {
 		if w.RequestHash != candidate.RequestHash || w.OwnerID != candidate.OwnerID {
 			return Workload{}, ErrConflict
@@ -41,6 +41,15 @@ func (r *memoryRepository) CreateOrGet(_ context.Context, candidate Workload) (W
 	}
 	if _, ok := r.byID[candidate.WorkloadID]; ok {
 		return Workload{}, ErrConflict
+	}
+	active := 0
+	for _, w := range r.byRequest {
+		if w.OwnerID == candidate.OwnerID && w.State != "STOPPED" && w.State != "COMPLETED" && w.State != "FAILED" {
+			active++
+		}
+	}
+	if active >= maxActive {
+		return Workload{}, ErrQuotaExceeded
 	}
 	r.byRequest[candidate.RequestID] = candidate
 	r.byID[candidate.WorkloadID] = candidate
@@ -610,5 +619,67 @@ func TestStopWorkloadValidatesInputAndPreservesTerminalState(t *testing.T) {
 	}
 	if response.State != controlplanev1.WorkloadState_WORKLOAD_STATE_COMPLETED {
 		t.Fatalf("terminal state changed: %s", response.State)
+	}
+}
+
+func TestSubmitRefusesTheWorkloadThatWouldExceedTheDefaultPerOwnerQuota(t *testing.T) {
+	service := NewService(newMemoryRepository())
+	for i := 0; i < DefaultMaxActiveWorkloadsPerOwner; i++ {
+		if _, err := service.SubmitWorkload(ownerCtx(), validRequest()); err != nil {
+			t.Fatalf("submission %d within the quota: %v", i+1, err)
+		}
+	}
+	_, err := service.SubmitWorkload(ownerCtx(), validRequest())
+	if status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("code=%s, want ResourceExhausted once the owner holds %d active workloads", status.Code(err), DefaultMaxActiveWorkloadsPerOwner)
+	}
+}
+
+func TestSubmitQuotaIsConfigurableAndCountedPerOwner(t *testing.T) {
+	service := NewService(newMemoryRepository())
+	if err := service.SetMaxActiveWorkloads(2); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := service.SubmitWorkload(ownerCtx(), validRequest()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := service.SubmitWorkload(ownerCtx(), validRequest()); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("owner at the configured limit: code=%s", status.Code(err))
+	}
+	// Another owner's quota is independent of this one.
+	if _, err := service.SubmitWorkload(otherOwnerCtx(), validRequest()); err != nil {
+		t.Fatalf("other owner should be unaffected: %v", err)
+	}
+}
+
+func TestSubmitReplayAtTheQuotaLimitIsNotRefused(t *testing.T) {
+	service := NewService(newMemoryRepository())
+	if err := service.SetMaxActiveWorkloads(1); err != nil {
+		t.Fatal(err)
+	}
+	request := validRequest()
+	first, err := service.SubmitWorkload(ownerCtx(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The owner is now at the limit, but a retry of the same request is an
+	// idempotent replay and must return the existing workload, not fail.
+	replay, err := service.SubmitWorkload(ownerCtx(), request)
+	if err != nil {
+		t.Fatalf("replay at the limit refused: %v", err)
+	}
+	if replay.WorkloadId != first.WorkloadId {
+		t.Fatal("replay returned another workload")
+	}
+}
+
+func TestSetMaxActiveWorkloadsRejectsZeroAndNegativeValues(t *testing.T) {
+	service := NewService(newMemoryRepository())
+	for _, n := range []int{0, -1} {
+		if err := service.SetMaxActiveWorkloads(n); err == nil {
+			t.Fatalf("SetMaxActiveWorkloads(%d) accepted; a non-positive limit must fail closed, not mean unlimited", n)
+		}
 	}
 }

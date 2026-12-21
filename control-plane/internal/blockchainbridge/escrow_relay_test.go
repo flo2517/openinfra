@@ -493,13 +493,16 @@ func (c *mockChain) dispatch(method string, params []json.RawMessage) (any, erro
 			extrinsics = append(extrinsics, "0x"+hex.EncodeToString(extrinsic))
 		}
 		return map[string]any{
-			"header": map[string]any{
-				"parentHash":     "0x" + hex.EncodeToString(block.parentHash[:]),
-				"number":         fmt.Sprintf("0x%x", block.number),
-				"stateRoot":      "0x" + strings.Repeat("00", 32),
-				"extrinsicsRoot": "0x" + strings.Repeat("00", 32),
+			"block": map[string]any{
+				"header": map[string]any{
+					"parentHash":     "0x" + hex.EncodeToString(block.parentHash[:]),
+					"number":         fmt.Sprintf("0x%x", block.number),
+					"stateRoot":      "0x" + strings.Repeat("00", 32),
+					"extrinsicsRoot": "0x" + strings.Repeat("00", 32),
+				},
+				"extrinsics": extrinsics,
 			},
-			"extrinsics": extrinsics,
+			"justifications": nil,
 		}, nil
 
 	case "chain_getBlockHash":

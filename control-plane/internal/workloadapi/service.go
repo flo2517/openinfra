@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"math"
 	"regexp"
 	"strings"
@@ -28,7 +29,16 @@ var (
 	// idempotency mismatch) so callers can retry against a different
 	// provider rather than treating it as a stale-read bug.
 	ErrCapacityExceeded = errors.New("provider capacity exceeded")
-	digestImage         = regexp.MustCompile(`^[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$`)
+	// ErrQuotaExceeded means the submitting owner already has as many
+	// non-terminal workloads (REQUESTED through STOPPING) as the
+	// operator's per-owner limit allows. It is checked and enforced inside
+	// the same transaction that inserts the new row (see
+	// PostgresRepository.CreateOrGet), so parallel submissions from one
+	// owner cannot overshoot the limit. Terminal workloads (STOPPED,
+	// COMPLETED, FAILED) do not count, so finishing, stopping or failing
+	// one frees a slot.
+	ErrQuotaExceeded = errors.New("workload quota exceeded")
+	digestImage      = regexp.MustCompile(`^[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$`)
 	// ADR-033 §4: exactly 64 lowercase hex characters, matching
 	// agent-executor's own `image::validate_sha256_hex` shape on the
 	// Agent side of this same digest.
@@ -118,8 +128,17 @@ func CPUCoresToMillicores(cores float32) int64 {
 	return int64(math.Round(float64(cores) * 1000))
 }
 
+// DefaultMaxActiveWorkloadsPerOwner is the per-owner ceiling on
+// non-terminal workloads when the operator does not configure one. It
+// matches the Control Plane's default for TENANT_MAX_ACTIVE_WORKLOADS.
+const DefaultMaxActiveWorkloadsPerOwner = 16
+
 type Repository interface {
-	CreateOrGet(context.Context, Workload) (Workload, error)
+	// CreateOrGet stores candidate unless it is an idempotent replay of an
+	// existing request, and refuses with ErrQuotaExceeded when the owner
+	// already holds maxActive non-terminal workloads. A replay never
+	// consumes quota, so a retried submission succeeds even at the limit.
+	CreateOrGet(ctx context.Context, candidate Workload, maxActive int) (Workload, error)
 	// Get and RequestStop both take ownerID and enforce it as part of the
 	// lookup itself (not a fetch-then-compare in the Service layer), so a
 	// non-owner's request is indistinguishable in every way -- including
@@ -164,10 +183,25 @@ type Service struct {
 	// operator-configured environment variable, matching this codebase's
 	// existing envOrDefault convention for operator tunables.
 	vmImageAllowlist []string
+	// maxActiveWorkloads is the per-owner ceiling on non-terminal workloads
+	// enforced by SubmitWorkload (see ErrQuotaExceeded). It is never zero:
+	// a configured value below 1 is rejected rather than read as "no
+	// limit", so a misconfigured operator fails closed.
+	maxActiveWorkloads int
 }
 
 func NewService(repository Repository) *Service {
-	return &Service{repository: repository, now: time.Now}
+	return &Service{repository: repository, now: time.Now, maxActiveWorkloads: DefaultMaxActiveWorkloadsPerOwner}
+}
+
+// SetMaxActiveWorkloads sets the per-owner limit on non-terminal workloads.
+// It rejects n < 1 instead of treating it as unlimited.
+func (s *Service) SetMaxActiveWorkloads(n int) error {
+	if n < 1 {
+		return fmt.Errorf("max active workloads per owner must be at least 1, got %d", n)
+	}
+	s.maxActiveWorkloads = n
+	return nil
 }
 
 // SetVMImageAllowlist installs the operator-configured VM guest-image
@@ -217,7 +251,7 @@ func (s *Service) SubmitWorkload(ctx context.Context, request *controlplanev1.Su
 		ReservedStorageGB:     requirements.StorageGb,
 		ReservedIngressMbps:   ingressMbps,
 		ReservedEgressMbps:    egressMbps,
-	})
+	}, s.maxActiveWorkloads)
 	if err != nil {
 		return nil, repositoryError(err)
 	}
@@ -477,6 +511,9 @@ func repositoryError(err error) error {
 	}
 	if errors.Is(err, ErrConflict) {
 		return status.Error(codes.AlreadyExists, err.Error())
+	}
+	if errors.Is(err, ErrQuotaExceeded) {
+		return status.Error(codes.ResourceExhausted, err.Error())
 	}
 	return status.Error(codes.Internal, "workload persistence failed")
 }

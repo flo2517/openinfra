@@ -21,6 +21,11 @@
 // identity env vars tests/e2e/run.sh already exports for agent-cli; the
 // Control Plane's mTLS transport auth does not distinguish callers by
 // identity beyond the shared CA, so that identity is reused as-is.
+//
+// CONTROL_PLANE_GRPC_ADDR may be a comma-separated, ordered list of
+// Control Plane replicas or independent Portals (ADR-064 §4). The first
+// address that accepts a connection is used; see dialAny for why a call is
+// never replayed on another address.
 package main
 
 import (
@@ -31,6 +36,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -129,17 +135,61 @@ func connect(ctx context.Context) (controlplanev1.ControlPlaneServiceClient, fun
 	}
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, RootCAs: pool, ServerName: serverName, CurvePreferences: pki.CurvePreferences(), VerifyConnection: pki.RequireEd25519Leaf}
 
-	address := os.Getenv("CONTROL_PLANE_GRPC_ADDR")
-	if address == "" {
-		address = "127.0.0.1:50051"
+	addresses := splitAddresses(os.Getenv("CONTROL_PLANE_GRPC_ADDR"))
+	if len(addresses) == 0 {
+		addresses = []string{"127.0.0.1:50051"}
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	connection, err := grpc.DialContext(dialCtx, address, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)), grpc.WithBlock())
+	connection, address, err := dialAny(ctx, addresses, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect Control Plane: %w", err)
 	}
+	if len(addresses) > 1 {
+		fmt.Fprintln(os.Stderr, "workloadctl: connected to", address)
+	}
 	return controlplanev1.NewControlPlaneServiceClient(connection), connection.Close, nil
+}
+
+// maxAddresses bounds CONTROL_PLANE_GRPC_ADDR so a bad value cannot fan out.
+const maxAddresses = 8
+
+// dialTimeout bounds the connection attempt to each address. A variable so
+// tests need not wait the full bound for a refused address.
+var dialTimeout = 5 * time.Second
+
+// splitAddresses parses CONTROL_PLANE_GRPC_ADDR: one address, or a
+// comma-separated ordered list of independent Portals or replicas
+// (ADR-064 §4).
+func splitAddresses(raw string) []string {
+	var addresses []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			addresses = append(addresses, trimmed)
+		}
+	}
+	return addresses
+}
+
+// dialAny connects to the first address that accepts a connection, trying
+// each at most once, in order. It fails over only while connecting: a call
+// already sent is never replayed on another address, because independent
+// Portals keep separate databases and do not share a request_id's
+// idempotency (ADR-064 §3). Whatever answers is still authenticated by the
+// same mTLS and API key; no address is trusted more than another.
+func dialAny(ctx context.Context, addresses []string, options ...grpc.DialOption) (*grpc.ClientConn, string, error) {
+	if len(addresses) > maxAddresses {
+		return nil, "", fmt.Errorf("at most %d addresses are allowed in CONTROL_PLANE_GRPC_ADDR, got %d", maxAddresses, len(addresses))
+	}
+	var failures []string
+	for _, address := range addresses {
+		dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+		connection, err := grpc.DialContext(dialCtx, address, append([]grpc.DialOption{grpc.WithBlock()}, options...)...)
+		cancel()
+		if err == nil {
+			return connection, address, nil
+		}
+		failures = append(failures, fmt.Sprintf("%s: %v", address, err))
+	}
+	return nil, "", fmt.Errorf("no address accepted a connection (%s)", strings.Join(failures, "; "))
 }
 
 func withAuth(ctx context.Context, apiKey string) context.Context {

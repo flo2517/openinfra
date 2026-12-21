@@ -99,7 +99,7 @@ mod fixture_values {
     pub const ROUND_SEED_FIXTURE_ROUND: u64 = 7;
     // The tenant-signed schedule_workload fixture's inputs (#296's re-encoded
     // call + ADR-045 §4's delivery argument). The Go tenant client's test
-    // (control-plane/internal/tenantclient/golden_fixture_test.go) MIRRORS
+    // (control-plane/pkg/tenantclient/golden_fixture_test.go) MIRRORS
     // these exact values -- the two sides compare against the same committed
     // bytes, so one drift in either encoder fails a test instead of
     // mis-encoding a real extrinsic.
@@ -240,7 +240,7 @@ fn regenerate_fixtures() -> Vec<(&'static str, Vec<u8>)> {
     //    argument): the actual `RuntimeCall` SCALE encoding of the call
     //    tenantctl signs (pallet 19, call 0, spec_version 2, two 128-byte
     //    zero-padded locators). The Go tenant client's hand-written encoder
-    //    (`internal/tenantclient`'s `EncodeScheduleWorkloadCall`) is compared
+    //    (`pkg/tenantclient`'s `EncodeScheduleWorkloadCall`) is compared
     //    against these committed bytes by its own test -- #284's two-sided
     //    precedent extended to the tenant side: a parallel-written encoder
     //    checked only by its own tests is exactly the drift class this
