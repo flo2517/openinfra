@@ -55,9 +55,10 @@ const (
 	// proposer, so a window of this size covers any realistic dev chain.
 	maxProposalScan = 256
 
-	// assumedBlockTime is the conservative block time used only to decide that a
-	// timelock is hopeless to wait for (see VerifyProviderOptions.MaxTimelockWait).
-	assumedBlockTime = 6 * time.Second
+	// assumedBlockTime is the runtime's block time (BLOCK_TIME_MS), used only to
+	// decide that a timelock is hopeless to wait for (see
+	// VerifyProviderOptions.MaxTimelockWait).
+	assumedBlockTime = time.Duration(auraSlotSeconds) * time.Second
 )
 
 // GovernanceWeight is the SCALE `Weight` the execute call carries as its
@@ -336,7 +337,7 @@ type VerifyProviderOptions struct {
 	// RetryDelay is the pause after a failed submission (default 3s).
 	RetryDelay time.Duration
 	// MaxTimelockWait bounds the wait for the proposal's executable_at block
-	// (default 10m). A timelock that cannot end in that time (at an assumed 6 s
+	// (default 10m). A timelock that cannot end in that time (at the runtime's 3 s
 	// block) fails at once, naming the fast-governance dev build.
 	MaxTimelockWait time.Duration
 	// Progress, when set, receives one human-readable line per step.
@@ -711,7 +712,7 @@ func (v *verifier) waitTimelock(ctx context.Context, id, executableAt, expiresAt
 	if uint64(executableAt) > view.number {
 		remaining := time.Duration(uint64(executableAt)-view.number) * assumedBlockTime
 		if remaining > v.opts.MaxTimelockWait {
-			return fmt.Errorf("proposal %d's timelock ends at block %d, %d blocks (~%s at 6 s) past the finalized head %d, beyond the %s wait bound: this chain's runtime was not built with the `fast-governance` feature (the local dev image is, deployments/docker-compose.yml blockchain-node build arg NODE_FEATURES)",
+			return fmt.Errorf("proposal %d's timelock ends at block %d, %d blocks (~%s at 3 s) past the finalized head %d, beyond the %s wait bound: this chain's runtime was not built with the `fast-governance` feature (the local dev image is, deployments/docker-compose.yml blockchain-node build arg NODE_FEATURES)",
 				id, executableAt, uint64(executableAt)-view.number, remaining.Round(time.Minute), view.number, v.opts.MaxTimelockWait)
 		}
 	}

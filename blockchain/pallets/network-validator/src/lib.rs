@@ -1329,6 +1329,9 @@ pub mod pallet {
                 // reserved regardless of `requested`; `shortfall` is what
                 // it could *not* slash, so `requested - shortfall` is the
                 // real amount removed.
+                // Capped to the bond: the account's reserved balance also
+                // holds unrelated deposits, which a slash must not reach.
+                let requested = requested.min(record.stake);
                 let (imbalance, shortfall) = T::Currency::slash_reserved(validator, requested);
                 drop(imbalance); // burned: no `resolves` call, matching ADR-018 §3
                 let slashed = requested.saturating_sub(shortfall);

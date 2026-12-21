@@ -176,8 +176,8 @@ impl FinalityTracker {
 /// pallet-provider-registry loses `StatusOrigin`; provider verification is a
 /// governance act and `set_status(Verified -> Active)` is refused for every
 /// origin. No call is re-encoded.
-pub const EXPECTED_SPEC_VERSION: u32 = 27;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 16;
+pub const EXPECTED_SPEC_VERSION: u32 = 28;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 17;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source

@@ -24,6 +24,19 @@ mod golden_fixtures;
 #[cfg(test)]
 mod metadata_export;
 
+/// The block time every block-counted duration below derives from: Aura's
+/// slot, twice pallet-timestamp's `MinimumPeriod`. Audit #341: the windows
+/// were approved as durations but counted at 6 s a block, so they lasted half
+/// as long on this 3 s chain.
+pub const BLOCK_TIME_MS: u64 = 3_000;
+const _: () = assert!(
+    60_000 % BLOCK_TIME_MS == 0,
+    "a minute is a whole number of blocks"
+);
+pub const MINUTES: u32 = (60_000 / BLOCK_TIME_MS) as u32;
+pub const HOURS: u32 = 60 * MINUTES;
+pub const DAYS: u32 = 24 * HOURS;
+
 #[runtime_version]
 pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: alloc::borrow::Cow::Borrowed("openinfra-runtime"),
@@ -412,7 +425,15 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // provider's own `activate()` is the only way). No call is added,
     // removed or re-encoded, so transaction_version stays 16. Also adds the
     // `fast-governance` Cargo feature (off by default).
-    spec_version: 27,
+    // Audit #341: bumped 27 -> 28. pallet-reputation loses its three
+    // extrinsics (submit_score, update_vector, record_availability), so
+    // transaction_version moves 16 -> 17. Also: unbonding deactivates a
+    // provider, slashes stop at the bond, create_lease refuses the
+    // scheduler's id range, and the sudo key loses raw storage writes,
+    // supply changes and sudo_as. The block-counted windows are derived from
+    // BLOCK_TIME_MS and doubled, so they last the approved durations.
+    // Abandoning a lease that already ended no longer releases capacity.
+    spec_version: 28,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -574,7 +595,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // vocabulary the bridge does not speak. No EXISTING call is
     // re-encoded. The agent-chain build constants are synced to 20/12 in
     // this same PR.
-    transaction_version: 16,
+    transaction_version: 17,
     system_version: 1,
 };
 
@@ -828,12 +849,11 @@ parameter_types! {
     pub const MaxLeaseDuration: u32 = 1_000_000;
     pub const DefaultReputation: u32 = 500;
     pub const MaxReputation: u32 = 1_000;
-    pub const MaxReputationDelta: u32 = 250;
     pub const MaxProofAge: u32 = 1_000;
     pub const MaxRewardResourceUnits: u64 = 1_000_000_000;
     pub const MaxRewardDuration: u64 = 10_000_000;
     pub const MinValidatorStake: u64 = 1_000;
-    pub const ValidatorUnbondingPeriod: u32 = 14_400; // ~1 day at 6s blocks
+    pub const ValidatorUnbondingPeriod: u32 = DAYS; // ~1 day
     pub const MaxValidatorSubmissionsPerRound: u32 = 32;
     // Three independent submissions is the smallest committee where the
     // trimmed mean can discard an outlier at both ends (ADR-011 §5).
@@ -848,8 +868,8 @@ parameter_types! {
     // thing on both sides at every block boundary. At this runtime's
     // ~3s block time that is a ~5-minute round.
     pub const ValidatorRoundLength: u64 = 100;
-    // ~30 minutes at 6s blocks to contest a closed round.
-    pub const ValidatorDisputeWindow: u32 = 300;
+    // ~30 minutes to contest a closed round.
+    pub const ValidatorDisputeWindow: u32 = 30 * MINUTES;
     pub const ValidatorPointsPerAcceptedSubmission: u64 = 10;
     // ADR-018 §3: bounded per-incident slash, deliberately a fraction of
     // MinValidatorStake (10%) rather than the whole bond -- repeated
@@ -857,14 +877,14 @@ parameter_types! {
     // to destroy a participant's entire stake at once.
     pub const ValidatorSlashAmount: u64 = 100;
     // ADR-029 §4.3: self-service refund window for an uncompleted escrow.
-    // ~1 day at 6s blocks, same order of magnitude as
+    // ~1 day, same order of magnitude as
     // ValidatorUnbondingPeriod -- long enough that a slow-but-honest relayer
     // still has time to submit completion evidence before a payer reclaims
     // its funds.
-    pub const EscrowRefundWindow: u32 = 14_400;
-    // ADR-029 §4.4/§7: mirrors ValidatorDisputeWindow -- ~30 minutes at 6s
-    // blocks to contest a settled escrow.
-    pub const EscrowDisputeWindow: u32 = 300;
+    pub const EscrowRefundWindow: u32 = DAYS;
+    // ADR-029 §4.4/§7: mirrors ValidatorDisputeWindow -- ~30 minutes to
+    // contest a settled escrow.
+    pub const EscrowDisputeWindow: u32 = 30 * MINUTES;
     // ADR-029 §1/§6: safety cap on a single evidence record's claimed
     // period_end - period_start, mirroring MaxProofAge's shape. Not the
     // expected reporting cadence (that is #20's own, much shorter,
@@ -901,10 +921,9 @@ parameter_types! {
     // placeholder ratio, not a calibrated economic figure (Balance is not
     // pegged to a real-world unit anywhere in this codebase yet).
     pub const MinProviderStake: u64 = 1_000;
-    // ADR-036 §1: mirrors ValidatorUnbondingPeriod's own ~1 day at 6s
-    // blocks -- the same order of magnitude already accepted for the
-    // symmetric validator bond.
-    pub const ProviderUnbondingPeriod: u32 = 14_400;
+    // ADR-036 §1: mirrors ValidatorUnbondingPeriod's own ~1 day -- the same
+    // order of magnitude already accepted for the symmetric validator bond.
+    pub const ProviderUnbondingPeriod: u32 = DAYS;
     // ADR-036 §3: 5,000 bps (50%), deliberately generous to the provider --
     // pallet-rewards already scales rewards linearly by availability, so
     // slashing is reserved for delivery closer to "not delivering" than
@@ -925,10 +944,10 @@ parameter_types! {
     // while staying well short of a full-bond wipeout on one incident for
     // the same single-key-governance-risk reason ADR-018 §3 gives.
     pub const ProviderSlashAmount: u64 = 150;
-    // ADR-036 §3: ~1 day at 6s blocks, matching ValidatorUnbondingPeriod's
+    // ADR-036 §3: ~1 day, matching ValidatorUnbondingPeriod's
     // existing magnitude -- long enough for a provider to assemble
     // off-chain counter-evidence for a human-reviewed appeal.
-    pub const SlashAppealWindow: u32 = 14_400;
+    pub const SlashAppealWindow: u32 = DAYS;
     // --- ADR-046 (issue #230): fee, deposit, and anti-spam parameters --
     // ADR-046 §6: "runtime constants set at implementation, chosen so
     // that a normal tenant workflow costs a small fraction of
@@ -1028,7 +1047,7 @@ impl frame_system::Config for Runtime {
 #[derive_impl(pallet_timestamp::config_preludes::TestDefaultConfig)]
 impl pallet_timestamp::Config for Runtime {
     type OnTimestampSet = Aura;
-    type MinimumPeriod = frame::traits::ConstU64<1_500>;
+    type MinimumPeriod = frame::traits::ConstU64<{ BLOCK_TIME_MS / 2 }>;
 }
 
 impl pallet_aura::Config for Runtime {
@@ -1071,7 +1090,16 @@ fn is_governance_only_call(call: &RuntimeCall) -> bool {
                 | frame_system::Call::set_code_without_checks { .. }
                 | frame_system::Call::authorize_upgrade { .. }
                 | frame_system::Call::authorize_upgrade_without_checks { .. }
+                // Raw storage writes reach the same things as an upgrade.
+                | frame_system::Call::set_storage { .. }
+                | frame_system::Call::kill_storage { .. }
+                | frame_system::Call::kill_prefix { .. }
         ) | RuntimeCall::Sudo(pallet_sudo::Call::set_key { .. })
+            // Changing the supply is not part of ADR-049 §7's emergency set.
+            | RuntimeCall::Balances(
+                pallet_balances::Call::force_set_balance { .. }
+                    | pallet_balances::Call::force_adjust_total_issuance { .. }
+            )
     )
 }
 
@@ -1132,13 +1160,19 @@ impl frame_support::traits::UnfilteredDispatchable for SudoCall {
 }
 
 /// `frame_system`'s base call filter: the sudo key can no longer call
-/// `Sudo::set_key` directly either (ADR-049 §7). `Root` dispatches that
+/// `Sudo::set_key` directly either, nor act as another account through
+/// `Sudo::sudo_as` (ADR-049 §7). `Root` dispatches that
 /// bypass the filter -- governance's [`GovernanceRootCalls`] -- are
 /// unaffected, which is the point.
 pub struct RuntimeBaseCallFilter;
 impl frame_support::traits::Contains<RuntimeCall> for RuntimeBaseCallFilter {
     fn contains(call: &RuntimeCall) -> bool {
-        !matches!(call, RuntimeCall::Sudo(pallet_sudo::Call::set_key { .. }))
+        !matches!(
+            call,
+            RuntimeCall::Sudo(
+                pallet_sudo::Call::set_key { .. } | pallet_sudo::Call::sudo_as { .. }
+            )
+        )
     }
 }
 
@@ -2027,17 +2061,12 @@ impl pallet_openinfra_lease::Config for Runtime {
 }
 
 impl pallet_reputation::Config for Runtime {
-    // Was EnsureRoot (the Control Plane bridge acting alone); ADR-011
-    // moves routine scoring to signed, registry-checked Network Validator
-    // accounts. EnsureRoot is kept only on pallet-network-validator's own
-    // SuspensionOrigin, for emergency admin overrides.
-    type UpdateOrigin = pallet_reputation::EnsureActiveValidator<Runtime>;
+    // No extrinsic: pallet-network-validator's round aggregation is the only
+    // writer (ADR-011 §5), through `ScoringReputationUpdater`.
     type ProviderInspector = RegisteredProviderInspector;
     type ValidatorInspector = ActiveValidatorLookup;
     type DefaultScore = DefaultReputation;
     type MaxScore = MaxReputation;
-    type MaxDelta = MaxReputationDelta;
-    type WeightInfo = ();
 }
 
 /// ADR-047 §4's read-only seams for `settle_provider_reward` (issue #231
@@ -2322,12 +2351,12 @@ impl pallet_governance::ValidatorSet<interface::AccountId> for GovernanceValidat
     }
 }
 
-/// ADR-049 §1 (owner decision 2026-12-08): ~3 hours at 6 s blocks.
-const GOVERNANCE_VOTING_PERIOD_BLOCKS: u32 = 1_800;
-/// ADR-049 §1 (owner decision 2026-12-08): ~1 day at 6 s blocks -- the
+/// ADR-049 §1 (owner decision 2026-12-08): ~3 hours.
+const GOVERNANCE_VOTING_PERIOD_BLOCKS: u32 = 3 * HOURS;
+/// ADR-049 §1 (owner decision 2026-12-08): ~1 day -- the
 /// repo's "~1 day" convention shared by ValidatorUnbondingPeriod,
 /// ProviderUnbondingPeriod and SlashAppealWindow.
-const GOVERNANCE_EXECUTION_DELAY_BLOCKS: u32 = 14_400;
+const GOVERNANCE_EXECUTION_DELAY_BLOCKS: u32 = DAYS;
 /// ADR-049 Amendment 3 (issue #337): the `fast-governance` feature shortens
 /// both periods so the local development stack and the E2E suites can verify
 /// a provider in about a minute instead of a day. It exists ONLY for the
@@ -2349,7 +2378,7 @@ parameter_types! {
     // An implementation bound ADR-049 does not set (see the PR notes): an
     // approval is executable for one more day after the timelock, then the
     // proposal can only expire.
-    pub const GovernanceExecutionWindow: u32 = 14_400;
+    pub const GovernanceExecutionWindow: u32 = DAYS;
     // ADR-049 §1 (owner decision 2026-12-08): the anti-spam bound, no deposit.
     pub const GovernanceMaxActiveProposalsPerValidator: u32 = 4;
     // ADR-049 §1 bootstrap floor: the validator MinQuorum.
@@ -2884,8 +2913,33 @@ mod tests {
     #[cfg(not(feature = "fast-governance"))]
     #[test]
     fn the_default_build_pins_the_adr_049_governance_periods() {
-        assert_eq!(GovernanceVotingPeriod::get(), 1_800);
-        assert_eq!(GovernanceExecutionDelay::get(), 14_400);
+        assert_eq!(GovernanceVotingPeriod::get(), 3_600);
+        assert_eq!(GovernanceExecutionDelay::get(), 28_800);
+    }
+
+    /// Every block-counted window lasts, at this runtime's real slot time, the
+    /// duration it was approved as. Changing the slot without the counts, or
+    /// the reverse, fails here.
+    #[test]
+    fn the_windows_last_the_durations_they_were_approved_as() {
+        const MINUTE_MS: u64 = 60_000;
+        const DAY_MS: u64 = 24 * 60 * MINUTE_MS;
+        let lasts_ms = |blocks: u32| u64::from(blocks) * Aura::slot_duration();
+
+        assert_eq!(Aura::slot_duration(), BLOCK_TIME_MS);
+        for day_window in [
+            ValidatorUnbondingPeriod::get(),
+            ProviderUnbondingPeriod::get(),
+            SlashAppealWindow::get(),
+            EscrowRefundWindow::get(),
+            GOVERNANCE_EXECUTION_DELAY_BLOCKS,
+            GovernanceExecutionWindow::get(),
+        ] {
+            assert_eq!(lasts_ms(day_window), DAY_MS);
+        }
+        assert_eq!(lasts_ms(GOVERNANCE_VOTING_PERIOD_BLOCKS), 180 * MINUTE_MS);
+        assert_eq!(lasts_ms(ValidatorDisputeWindow::get()), 30 * MINUTE_MS);
+        assert_eq!(lasts_ms(EscrowDisputeWindow::get()), 30 * MINUTE_MS);
     }
 
     /// The local testnet build verifies a provider in a few blocks.
@@ -3603,7 +3657,7 @@ mod tests {
     /// tenant's own `request_completion` at block 20 (ADR-045 §5, firing
     /// #252's hook: the terminal block is recorded). Returns the ext and
     /// the fixture; the caller advances the block past the dispute window
-    /// (settled at 10 + `EscrowDisputeWindow` 300) and settles.
+    /// (settled at 10 + `EscrowDisputeWindow`) and settles.
     fn settle_eligible_lease() -> (sp_io::TestExternalities, SettleFixture) {
         use frame_support::{assert_ok, BoundedVec};
         use polkadot_sdk::sp_runtime::BuildStorage;
@@ -3786,8 +3840,8 @@ mod tests {
         use frame_support::{assert_noop, assert_ok};
         let (mut ext, fixture) = settle_eligible_lease();
         ext.execute_with(|| {
-            // Past the dispute window: settled at 10 + 300.
-            System::set_block_number(311);
+            // Past the dispute window of the escrow settled at block 10.
+            System::set_block_number(11 + EscrowDisputeWindow::get());
 
             // The escrow's block field, written by the real ledger's
             // complete_and_payout (Amendment 2 §2's writer).
@@ -3908,8 +3962,10 @@ mod tests {
             }
             assert_eq!(NetworkValidator::current_round().expect("nonzero"), 4);
 
-            // 2. Rewards settle with no operator. Settled at 10 + 300
-            // (the dispute window), so the block-450 clock is past it.
+            // 2. Rewards settle with no operator, once the dispute window of
+            // the escrow settled at block 10 has passed. The clock then
+            // returns to block 450 for the round scenario below.
+            System::set_block_number(11 + EscrowDisputeWindow::get());
             assert_ok!(
                 pallet_openinfra_rewards::Pallet::<Runtime>::settle_provider_reward(
                     RuntimeOrigin::signed(fixture.third_party.clone()),
@@ -3927,6 +3983,7 @@ mod tests {
                 ),
                 pallet_openinfra_rewards::Error::<Runtime>::LeaseAlreadyRewarded
             );
+            System::set_block_number(450);
 
             // 3. The validator challenge path, with no operator. Six
             // fresh accounts fund themselves through `Currency` (not a
@@ -4099,7 +4156,7 @@ mod tests {
 
         let (mut ext, fixture) = settle_eligible_lease();
         ext.execute_with(|| {
-            System::set_block_number(311);
+            System::set_block_number(11 + EscrowDisputeWindow::get());
             let call =
                 RuntimeCall::Rewards(pallet_openinfra_rewards::Call::settle_provider_reward {
                     lease_id: fixture.lease_id,
@@ -6735,7 +6792,7 @@ mod tests {
 
             // The resolution restarts the dispute window; once it closes,
             // the reward settles to the provider.
-            System::set_block_number(executable_at + 400);
+            System::set_block_number(executable_at + EscrowDisputeWindow::get() + 1);
             assert_ok!(
                 pallet_openinfra_rewards::Pallet::<Runtime>::settle_provider_reward(
                     RuntimeOrigin::signed(fixture.third_party.clone()),
@@ -6941,6 +6998,24 @@ mod tests {
                 RuntimeCall::Sudo(pallet_sudo::Call::set_key {
                     new: new_sudo_key.clone().into(),
                 }),
+                RuntimeCall::System(frame_system::Call::set_storage {
+                    items: vec![(b":code".to_vec(), code.clone())],
+                }),
+                RuntimeCall::System(frame_system::Call::kill_storage {
+                    keys: vec![b":code".to_vec()],
+                }),
+                RuntimeCall::System(frame_system::Call::kill_prefix {
+                    prefix: b":".to_vec(),
+                    subkeys: 1,
+                }),
+                RuntimeCall::Balances(pallet_balances::Call::force_set_balance {
+                    who: new_sudo_key.clone().into(),
+                    new_free: 1_000_000,
+                }),
+                RuntimeCall::Balances(pallet_balances::Call::force_adjust_total_issuance {
+                    direction: pallet_balances::AdjustmentDirection::Increase,
+                    delta: 1,
+                }),
             ] {
                 assert_eq!(
                     sudo_result(call),
@@ -6953,6 +7028,17 @@ mod tests {
             // ... and direct, by the base call filter.
             {
                 use polkadot_sdk::sp_runtime::traits::Dispatchable;
+                // The sudo key cannot act as another account either.
+                assert_noop!(
+                    RuntimeCall::Sudo(pallet_sudo::Call::sudo_as {
+                        who: provider.clone().into(),
+                        call: alloc::boxed::Box::new(SudoCall(RuntimeCall::System(
+                            frame_system::Call::remark { remark: vec![] },
+                        ))),
+                    })
+                    .dispatch(sudo_origin()),
+                    frame_system::Error::<Runtime>::CallFiltered
+                );
                 assert_noop!(
                     RuntimeCall::Sudo(pallet_sudo::Call::set_key {
                         new: new_sudo_key.clone().into(),

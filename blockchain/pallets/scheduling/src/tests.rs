@@ -1051,6 +1051,50 @@ fn abandon_releases_capacity_only_after_timeout_and_unconfirmed() {
     });
 }
 
+/// A lease that ended without ever being confirmed already gave its capacity
+/// back through pallet-lease's terminal hook. Abandoning it afterwards only
+/// removes the record: the provider's other commitments stay.
+#[test]
+fn abandoning_an_ended_lease_does_not_release_its_capacity_again() {
+    for ended in [
+        pallet_openinfra_lease::LeaseState::Completed,
+        pallet_openinfra_lease::LeaseState::Expired,
+    ] {
+        reset_fakes();
+        new_test_ext().execute_with(|| {
+            System::set_block_number(1);
+            enable_scheduling();
+            seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+            System::set_block_number(5);
+            for hash in [[72u8; 32], [73u8; 32]] {
+                assert_ok!(Scheduling::schedule_workload(
+                    RuntimeOrigin::signed(42),
+                    hash,
+                    PROFILE_COMPUTE_INTENSIVE,
+                    req(1000, 100, 10),
+                    no_constraints(),
+                    100,
+                    SPEC_VERSION_V1,
+                    BoundedDelivery::default(),
+                ));
+            }
+            let lease_id = Scheduling::scheduled_workload([72u8; 32]).unwrap().lease_id;
+            // What the terminal hook does with this lease's reservation.
+            set_lease_state(lease_id, ended);
+            FakeLedger::release(&1, 1000, 100, 10);
+            assert_eq!(committed(1), (1000, 100, 10), "the other lease's");
+
+            System::set_block_number(15);
+            assert_ok!(Scheduling::abandon_unstarted_lease(
+                RuntimeOrigin::signed(7),
+                lease_id
+            ));
+            assert_eq!(committed(1), (1000, 100, 10), "nothing released twice");
+            assert!(Scheduling::scheduled_lease(lease_id).is_none());
+        });
+    }
+}
+
 #[test]
 fn a_confirmed_deployment_is_never_abandonable() {
     reset_fakes();

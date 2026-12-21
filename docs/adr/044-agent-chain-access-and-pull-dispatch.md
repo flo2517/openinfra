@@ -216,7 +216,7 @@ condition that matters for new work is whether the Agent has a fresh, finalized 
 
 - **Chain lag gate (new, both phases).** The Agent refuses new work while its finalized head is more
   than `MaxFinalityLag` blocks behind what its peers announce, or older than a wall-clock bound
-  (proposed: 20 blocks, about 2 minutes at 6-second blocks; tuned at implementation). Same posture as
+  (proposed: 20 blocks, about 1 minute at 3-second blocks; tuned at implementation). Same posture as
   ADR-028: explicit refusal, never a silent timeout. `stop` stays exempt, as in ADR-028.
 - **Phase A** keeps ADR-028's Control Plane gate, since the push still comes from the Control Plane.
 - **Phase B** drops the Control Plane gate for the pull path: losing the Control Plane no longer
@@ -459,7 +459,7 @@ These feed ADR-043's kill-test row K4.
 1. **smoldot-light embedded vs. requiring each provider to run a full node.** This ADR makes the light
    client the default and the full node optional. Should a full node be required instead (simpler
    Agent, heavier providers)?
-2. **`MaxFinalityLag`**: is 20 blocks (about 2 minutes) the right bound before refusing new work?
+2. **`MaxFinalityLag`**: is 20 blocks (about 1 minute) the right bound before refusing new work?
 3. **Phase A before #229**: is it acceptable to ship verification that covers image and definition
    but not `runtime`, `vm`, `volumes` and `security_context`, with that residual named, or should Phase A wait for
    #229's full-spec commitment?

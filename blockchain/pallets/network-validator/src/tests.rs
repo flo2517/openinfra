@@ -1520,6 +1520,12 @@ fn a_slash_that_exhausts_stake_force_suspends_the_validator() {
     new_test_ext().execute_with(|| {
         clear_recorded();
         let validators = register_validators(6);
+        // Balance reserved for something else, which no slash may reach.
+        for validator in &validators {
+            assert_ok!(<Balances as frame_support::traits::ReservableCurrency<u64>>::reserve(
+                validator, 30
+            ));
+        }
         // Two upheld disputes at SlashAmount=40 against a stake of 100
         // leaves 20; a third removes exactly what's left and must zero
         // the stake and force-suspend, not underflow or error.
@@ -1578,6 +1584,11 @@ fn a_slash_that_exhausts_stake_force_suspends_the_validator() {
                     record.status,
                     crate::ValidatorStatus::Suspended,
                     "a validator slashed to zero stake must be force-suspended"
+                );
+                assert_eq!(
+                    Balances::reserved_balance(validator),
+                    30,
+                    "the slash stops at the bond"
                 );
                 assert!(
                     !crate::ActiveValidatorSet::<Test>::get().contains(validator),
