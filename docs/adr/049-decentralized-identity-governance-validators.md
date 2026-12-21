@@ -9,6 +9,9 @@ renumbering to `049`, the §2 origin map updated against ADR-043/047, the propos
 added, the ADR-048 key-algorithm line added to §4, and the branch rebased on `main`. Merged as
 Accepted via PR #219.
 
+**Amendment 4 (Accepted, 2026-12-21).** The owner chose that a validator votes only after the sitting
+validators have admitted it, on proposals created from then on. See Amendment 4 below.
+
 The owner settled every open question in the same comment, recorded verbatim:
 
 | Open question | Owner decision (2026-12-08) |
@@ -1022,3 +1025,56 @@ and the runtime produces one every 3 s. The owner chose to keep 3 s slots and do
 (~1 day). The runtime derives them, and the other day and 30-minute windows (bond unbonding, slash
 appeal, escrow refund and dispute, validator dispute), from `BLOCK_TIME_MS`; a runtime test checks
 the durations. Block counts quoted elsewhere in earlier ADRs are the former 6 s figures.
+
+## Amendment 4: governance admits its validators (Accepted, 2026-12-21)
+
+The owner chose this rule on 2026-12-21. It refines §1 and §5: the governance body is still drawn
+from the bonded validator set, but bonding alone no longer gives a vote.
+
+### 1. Admission
+
+- A validator takes part in governance once it is **admitted**. `Governance::Members` holds, per
+  account, the first proposal id it may vote on. An admission counts only while the account is an
+  active validator.
+- `admit_validator(validator)` (`call_index` 4) admits an active validator. Its origin is the
+  governance origin alone, so it runs as an executed proposal of the sitting validators. Neither
+  `Root` nor a signed account can call it.
+- A new member votes only on proposals created after its admission.
+- Asking to exit (`request_exit`) ends the admission. A suspension does not: the account stops
+  counting while it is inactive and counts again when it is active.
+
+### 2. The electorate of a proposal
+
+A proposal's electorate is the active validators admitted before it was created. The two-thirds
+threshold and the bootstrap floor (`MinActiveValidators`, 3) apply to that electorate, at each
+vote and again at `execute`. Elsewhere in this ADR, "two thirds of `ActiveValidatorSet`" now reads
+as two thirds of the proposal's electorate. Committee work (challenges, evidence, rounds) is
+unchanged and needs no admission.
+
+### 3. Bootstrap and existing chains
+
+- **Genesis** names the first members (`governance.members`). The public testnet chain spec takes
+  them from `OPENINFRA_PUBLIC_TESTNET_GOVERNANCE_MEMBERS_FILE` and refuses fewer than three.
+- **The dev and E2E stacks** get the list from `generate-dev-certs.sh`, which writes the three dev
+  validator accounts to the file the node reads (`OPENINFRA_DEV_GOVERNANCE_MEMBERS_FILE`). The
+  three still register as validators through the bootstrap script. A stack created before this
+  change needs `make dev-clean`.
+- **A running chain** admits, at the upgrade, the validators that are active then.
+
+### 4. Three admitted validators stay
+
+This rule was added while implementing the amendment, for the owner to confirm with its review.
+
+- `request_exit` and `suspend` are refused (`ValidatorRequired`) when they would leave fewer than
+  `MinActiveValidators` admitted, active validators. This holds for every origin, and also while
+  fewer than that have registered. A validator that is not admitted leaves freely.
+- The chain cannot refuse the other losses: lost keys, operators who stop voting, and a bond slashed
+  to zero. Recovery from those is not decided here.
+
+### Consequences
+
+- The sitting members decide who joins them. On a chain without a sudo key, if fewer than two thirds
+  of them can still vote, or fewer than three remain, no proposal can pass and governance cannot
+  recover by itself. Keeping more than three members is therefore an operating rule.
+- With exactly three admitted validators, none of them can exit before a fourth is admitted.
+- Admission does not change who may hold one of the `MaxValidators` seats.

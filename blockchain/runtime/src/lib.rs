@@ -436,8 +436,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // ADR-029 Amendment 1: bumped 28 -> 29, transaction_version 17 -> 18.
     // fund_escrow takes usage limits, MeteringSummary gains final_statement
     // and release_payout is added.
-    // spec_version 29 -> 30, transaction_version 18 -> 19: ratings and disputes (ADR-047 Amendment 3), expire_dispute added.
-    spec_version: 30,
+    // spec_version 30 -> 31, transaction_version 19 -> 20: ADR-049 Amendment 4
+    // (new calls Governance::admit_validator and remove_member).
+    spec_version: 31,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -599,7 +600,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // vocabulary the bridge does not speak. No EXISTING call is
     // re-encoded. The agent-chain build constants are synced to 20/12 in
     // this same PR.
-    transaction_version: 19,
+    transaction_version: 20,
     system_version: 1,
 };
 
@@ -1056,12 +1057,15 @@ impl frame_system::Config for Runtime {
     // by the 1 -> 2 gate, and the next upgrade runs both in order.
     // ADR-047 Amendment 3 adds `MigrateValidatorRoundSets`
     // (pallet-network-validator 0 -> 1), independent of the others.
+    // ADR-049 Amendment 4 adds `MigrateGovernanceMembers`
+    // (pallet-governance 0 -> 1).
     type SingleBlockMigrations = (
         migrations::MigrateResourceOfferAttributes,
         migrations::MigrateEscrowStorageVersion,
         migrations::MigrateValidatorChallenges,
         migrations::MigrateEscrowPeriodBlock,
         migrations::MigrateValidatorRoundSets,
+        migrations::MigrateGovernanceMembers,
     );
 }
 
@@ -2336,6 +2340,7 @@ impl pallet_network_validator::Config for Runtime {
     type DisputeBond = ValidatorDisputeBond;
     type MaxOpenDisputesPerAccount = ValidatorMaxOpenDisputes;
     type DisputeResolutionPeriod = ValidatorDisputeResolutionPeriod;
+    type Departure = GovernanceMembershipBridge;
     type WeightInfo = NetworkValidatorWeightInfo;
 }
 
@@ -2349,11 +2354,32 @@ impl pallet_governance::ValidatorSet<interface::AccountId> for GovernanceValidat
         pallet_network_validator::Pallet::<Runtime>::is_active(who)
     }
 
-    fn active_count() -> u32 {
-        // `decode_len` reads the vector's length prefix without decoding
-        // up to 256 account ids.
-        pallet_network_validator::ActiveValidatorSet::<Runtime>::decode_len()
-            .map_or(0, |len| len as u32)
+    fn active() -> alloc::vec::Vec<interface::AccountId> {
+        pallet_network_validator::ActiveValidatorSet::<Runtime>::get().into_inner()
+    }
+}
+
+/// Governance's hold on the validator set (ADR-049 Amendment 4): an admitted
+/// validator it cannot spare stays, and an exiting one loses its admission.
+pub struct GovernanceMembershipBridge;
+impl pallet_network_validator::ValidatorDeparture<interface::AccountId>
+    for GovernanceMembershipBridge
+{
+    fn may_leave(validator: &interface::AccountId) -> bool {
+        pallet_governance::Pallet::<Runtime>::may_leave(validator)
+    }
+
+    fn on_exit(validator: &interface::AccountId) {
+        pallet_governance::Pallet::<Runtime>::end_membership(validator);
+    }
+
+    fn weight() -> Weight {
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        // The set, one admission read per validator and the proposal counter.
+        // Derived, not measured.
+        Weight::from_parts(289_000_000, 25_600)
+            .saturating_add(db.reads(258))
+            .saturating_add(db.writes(1))
     }
 }
 
@@ -2420,22 +2446,24 @@ pub struct GovernanceWeightInfo;
 impl pallet_governance::WeightInfo for GovernanceWeightInfo {
     fn propose() -> Weight {
         let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(35_600_000, 9_153)
-            .saturating_add(db.reads(8))
+        // Plus the electorate count (Amendment 4): the set and one
+        // admission read per validator. Derived, not measured.
+        Weight::from_parts(35_600_000, 9_153 + 25_600)
+            .saturating_add(db.reads(8 + 258))
             .saturating_add(db.writes(5))
     }
 
     fn vote() -> Weight {
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         Weight::from_parts(611_700_000 + 289_000_000, 35_098 + 17_000)
-            .saturating_add(db.reads(177 + 85))
+            .saturating_add(db.reads(177 + 85 + 2))
             .saturating_add(db.writes(3))
     }
 
     fn execute() -> Weight {
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         Weight::from_parts(610_300_000 + 289_000_000, 32_413 + 17_000)
-            .saturating_add(db.reads(178 + 85))
+            .saturating_add(db.reads(178 + 85 + 2))
             .saturating_add(db.writes(4))
     }
 
@@ -2445,6 +2473,13 @@ impl pallet_governance::WeightInfo for GovernanceWeightInfo {
             .saturating_add(db.reads(6))
             .saturating_add(db.writes(4))
     }
+
+    fn admit_validator() -> Weight {
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(35_600_000, 9_153)
+            .saturating_add(db.reads(4))
+            .saturating_add(db.writes(2))
+    }
 }
 
 impl pallet_governance::Config for Runtime {
@@ -2453,6 +2488,8 @@ impl pallet_governance::Config for Runtime {
     // ADR-049 §7 (issue #336, stage D): the named calls governance runs as Root.
     type RootCalls = GovernanceRootCalls;
     type Validators = GovernanceValidatorSetBridge;
+    // Governance alone: not `GovernanceOrRoot`.
+    type AdmissionOrigin = pallet_governance::EnsureGovernance;
     type VotingPeriod = GovernanceVotingPeriod;
     type ExecutionDelay = GovernanceExecutionDelay;
     type ExecutionWindow = GovernanceExecutionWindow;
@@ -2810,6 +2847,9 @@ impl pallet_scheduling_benchmarks::Config for Runtime {
             frame_support::BoundedVec::try_from(validators.to_vec())
                 .expect("the benchmark set fits MaxNetworkValidators"),
         );
+        for who in validators {
+            pallet_governance::Members::<Runtime>::insert(who, 0);
+        }
     }
 
     fn remark_proposal(len: u32) -> RuntimeCall {
@@ -3090,6 +3130,60 @@ mod tests {
         assert_eq!(lasts_ms(GOVERNANCE_VOTING_PERIOD_BLOCKS), 180 * MINUTE_MS);
         assert_eq!(lasts_ms(ValidatorDisputeWindow::get()), 30 * MINUTE_MS);
         assert_eq!(lasts_ms(EscrowDisputeWindow::get()), 30 * MINUTE_MS);
+    }
+
+    /// ADR-049 Amendment 4, through the real pallets: the sudo key cannot
+    /// admit a validator, an exit ends the admission, and neither an exit nor
+    /// a suspension can leave fewer than three admitted validators.
+    #[test]
+    fn admission_is_governance_only_and_three_admitted_validators_stay() {
+        use frame_support::{assert_noop, assert_ok, traits::Currency as _};
+        let mut ext = sp_io::TestExternalities::default();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            let accounts: Vec<interface::AccountId> = (5_u8..=9)
+                .map(|n| interface::AccountId::from([n; 32]))
+                .collect();
+            for who in &accounts {
+                let _ = pallet_balances::Pallet::<Runtime>::deposit_creating(who, 10_000);
+                assert_ok!(NetworkValidator::register_validator(
+                    RuntimeOrigin::signed(who.clone()),
+                    MinValidatorStake::get()
+                ));
+            }
+            let governance =
+                || RuntimeOrigin::from(pallet_governance::GovernanceOrigin::Governance);
+            let signed = |index: usize| RuntimeOrigin::signed(accounts[index].clone());
+
+            assert_noop!(
+                Governance::admit_validator(RuntimeOrigin::root(), accounts[0].clone()),
+                frame::deps::sp_runtime::traits::BadOrigin
+            );
+            for who in &accounts[..4] {
+                assert_ok!(Governance::admit_validator(governance(), who.clone()));
+            }
+
+            // Four admitted: one may go.
+            assert_ok!(NetworkValidator::request_exit(signed(0)));
+            assert!(!pallet_governance::Members::<Runtime>::contains_key(
+                &accounts[0]
+            ));
+
+            // Three admitted: none may, by exit or by suspension.
+            assert_noop!(
+                NetworkValidator::request_exit(signed(1)),
+                pallet_network_validator::Error::<Runtime>::ValidatorRequired
+            );
+            for origin in [RuntimeOrigin::root(), governance()] {
+                assert_noop!(
+                    NetworkValidator::suspend(origin, accounts[1].clone()),
+                    pallet_network_validator::Error::<Runtime>::ValidatorRequired
+                );
+            }
+
+            // A validator that was never admitted is free to go.
+            assert_ok!(NetworkValidator::request_exit(signed(4)));
+        });
     }
 
     /// ADR-047 Amendment 3: governance must be able to rule before anyone
@@ -6994,6 +7088,9 @@ mod tests {
             pallet_network_validator::ActiveValidatorSet::<Runtime>::put(
                 BoundedVec::try_from(validators.clone()).unwrap(),
             );
+            for who in &validators {
+                pallet_governance::Members::<Runtime>::insert(who, 0);
+            }
 
             // A registered provider whose status only `EnsureRoot` may move.
             let provider = interface::AccountId::from([9u8; 32]);
@@ -7120,6 +7217,9 @@ mod tests {
         pallet_network_validator::ActiveValidatorSet::<Runtime>::put(
             BoundedVec::try_from(validators.clone()).unwrap(),
         );
+        for who in &validators {
+            pallet_governance::Members::<Runtime>::insert(who, 0);
+        }
         validators
     }
 

@@ -88,8 +88,8 @@ impl ValidatorSet<u64> for MockValidators {
     fn is_active(who: &u64) -> bool {
         ACTIVE.with(|set| set.borrow().contains(who))
     }
-    fn active_count() -> u32 {
-        ACTIVE.with(|set| set.borrow().len() as u32)
+    fn active() -> Vec<u64> {
+        ACTIVE.with(|set| set.borrow().iter().copied().collect())
     }
 }
 
@@ -106,6 +106,7 @@ impl pallet_governance::Config for Test {
     type CallOrigin = RuntimeOrigin;
     type RootCalls = RootCalls;
     type Validators = MockValidators;
+    type AdmissionOrigin = EnsureGovernance;
     type VotingPeriod = VotingPeriod;
     type ExecutionDelay = ExecutionDelay;
     type ExecutionWindow = ExecutionWindow;
@@ -126,6 +127,11 @@ fn remove_validator(id: u64) {
     });
 }
 
+/// Admit `id` for every proposal, as the sitting validators once did.
+fn admit(id: u64) {
+    pallet_governance::Members::<Test>::insert(id, 0);
+}
+
 fn add_validator(id: u64) {
     ACTIVE.with(|set| {
         set.borrow_mut().insert(id);
@@ -138,7 +144,10 @@ fn new_test_ext(validators: &[u64]) -> sp_io::TestExternalities {
         .build_storage()
         .unwrap()
         .into();
-    ext.execute_with(|| System::set_block_number(1));
+    ext.execute_with(|| {
+        System::set_block_number(1);
+        validators.iter().copied().for_each(admit);
+    });
     ext
 }
 
@@ -511,8 +520,10 @@ fn threshold_is_rechecked_at_execution() {
         vote_all(id, &[1, 2]);
         System::set_block_number(executable_at(id));
 
-        // The validator set grows during the timelock: 2 approvals of 4 is
-        // below 2/3, so the stale approval no longer carries.
+        // A member admitted before the proposal comes back during the
+        // timelock: 2 approvals of 4 is below 2/3, so the stale approval no
+        // longer carries.
+        admit(4);
         add_validator(4);
         assert_noop!(
             Governance::execute(RuntimeOrigin::signed(9), id, bound()),
@@ -522,8 +533,10 @@ fn threshold_is_rechecked_at_execution() {
         // An approving validator leaves: the remaining approvals fall short.
         remove_validator(4);
         remove_validator(2);
-        add_validator(5);
-        add_validator(6);
+        for id in [5, 6] {
+            admit(id);
+            add_validator(id);
+        }
         assert_noop!(
             Governance::execute(RuntimeOrigin::signed(9), id, bound()),
             Error::<Test>::ThresholdNoLongerMet
@@ -542,6 +555,7 @@ fn governance_is_inert_below_the_bootstrap_floor() {
         // A proposal created above the floor cannot be voted or run once the
         // set drops below it.
         set_validators(&[1, 2, 3]);
+        admit(3);
         let id = propose(1, ping(1));
         vote_all(id, &[1, 2]);
         System::set_block_number(executable_at(id));
@@ -656,5 +670,144 @@ fn a_named_root_call_runs_as_root_and_only_that_exact_call() {
                 ..
             } if *proposal_id == other
         )));
+    });
+}
+
+// ---------------------------------------------------------------------
+// ADR-049 Amendment 4: admission.
+// ---------------------------------------------------------------------
+
+use crate::Members;
+
+fn admit_call(validator: u64) -> Box<RuntimeCall> {
+    Box::new(RuntimeCall::Governance(crate::Call::admit_validator {
+        validator,
+    }))
+}
+
+/// Propose `call` as validator 1, pass it with 1 and 2, and execute it.
+fn pass(call: Box<RuntimeCall>) {
+    let id = propose(1, call);
+    vote_all(id, &[1, 2]);
+    System::set_block_number(executable_at(id));
+    assert_ok!(Governance::execute(
+        RuntimeOrigin::signed(9),
+        id,
+        Weight::from_parts(1_000_000_000, 100_000)
+    ));
+}
+
+#[test]
+fn bonding_alone_gives_no_say_in_governance() {
+    new_test_ext(&[1, 2, 3]).execute_with(|| {
+        for newcomer in 4..=9 {
+            add_validator(newcomer);
+        }
+        assert_noop!(
+            Governance::propose(RuntimeOrigin::signed(4), ping(1)),
+            Error::<Test>::NotAdmitted
+        );
+        let id = propose(1, ping(1));
+        assert_noop!(
+            Governance::vote(RuntimeOrigin::signed(4), id, true),
+            Error::<Test>::NotAdmitted
+        );
+        // Nor do they dilute the threshold: 2 of the 3 members pass it.
+        vote_all(id, &[1, 2]);
+        assert!(matches!(
+            Proposals::<Test>::get(id).unwrap().status,
+            ProposalStatus::Approved { .. }
+        ));
+    });
+}
+
+#[test]
+fn an_admitted_validator_votes_only_on_later_proposals() {
+    new_test_ext(&[1, 2, 3]).execute_with(|| {
+        add_validator(4);
+        let older = propose(2, ping(7));
+        pass(admit_call(4));
+        assert!(Members::<Test>::contains_key(4));
+
+        System::set_block_number(2);
+        assert_noop!(
+            Governance::vote(RuntimeOrigin::signed(4), older, true),
+            Error::<Test>::NotAdmitted
+        );
+        assert_eq!(Governance::electorate(older), vec![1, 2, 3]);
+
+        let later = propose(1, ping(8));
+        assert_eq!(Governance::electorate(later), vec![1, 2, 3, 4]);
+        assert_ok!(Governance::vote(RuntimeOrigin::signed(4), later, true));
+    });
+}
+
+#[test]
+fn only_governance_admits_an_active_validator_once() {
+    new_test_ext(&[1, 2, 3]).execute_with(|| {
+        add_validator(4);
+        assert_noop!(
+            Governance::admit_validator(RuntimeOrigin::root(), 4),
+            BadOrigin
+        );
+        assert_noop!(
+            Governance::admit_validator(RuntimeOrigin::signed(1), 4),
+            BadOrigin
+        );
+        let governance = || RuntimeOrigin::from(GovernanceOrigin::Governance);
+        assert_noop!(
+            Governance::admit_validator(governance(), 99),
+            Error::<Test>::NotActiveValidator
+        );
+        assert_noop!(
+            Governance::admit_validator(governance(), 1),
+            Error::<Test>::AlreadyAdmitted
+        );
+        assert_ok!(Governance::admit_validator(governance(), 4));
+    });
+}
+
+#[test]
+fn an_ended_membership_needs_a_new_admission() {
+    new_test_ext(&[1, 2, 3, 4]).execute_with(|| {
+        Governance::end_membership(&4);
+        assert_noop!(
+            Governance::propose(RuntimeOrigin::signed(4), ping(1)),
+            Error::<Test>::NotAdmitted
+        );
+        assert!(events().contains(&Event::MembershipEnded { validator: 4 }));
+    });
+}
+
+#[test]
+fn genesis_names_the_first_members() {
+    let mut storage = frame_system::GenesisConfig::<Test>::default()
+        .build_storage()
+        .unwrap();
+    pallet_governance::GenesisConfig::<Test> {
+        members: vec![1, 2, 3],
+    }
+    .assimilate_storage(&mut storage)
+    .unwrap();
+    sp_io::TestExternalities::from(storage).execute_with(|| {
+        set_validators(&[1, 2, 3, 4]);
+        assert_eq!(Governance::electorate(0), vec![1, 2, 3]);
+    });
+}
+
+#[test]
+fn the_third_admitted_validator_cannot_leave() {
+    new_test_ext(&[1, 2, 3]).execute_with(|| {
+        add_validator(4);
+        // 4 is active but not admitted: it does not count, and may leave.
+        assert!(Governance::may_leave(&4));
+        assert!(!Governance::may_leave(&1));
+        admit(4);
+        assert!(Governance::may_leave(&1));
+    });
+    // Before the third admitted validator is active, none may leave either.
+    new_test_ext(&[1, 2]).execute_with(|| {
+        assert!(!Governance::may_leave(&1));
+        assert!(Governance::may_leave(&3));
     });
 }

@@ -184,6 +184,31 @@ impl<AccountId> ValidatorRewards<AccountId> for () {
     }
 }
 
+/// What depends on a validator staying: asked before one leaves the active
+/// set, and told when it begins to exit so that anything granted to it as a
+/// sitting validator ends there.
+pub trait ValidatorDeparture<AccountId> {
+    /// False if the chain cannot spare `validator`.
+    fn may_leave(validator: &AccountId) -> bool;
+
+    fn on_exit(validator: &AccountId);
+
+    /// The cost of the two calls above.
+    fn weight() -> Weight;
+}
+
+impl<AccountId> ValidatorDeparture<AccountId> for () {
+    fn may_leave(_: &AccountId) -> bool {
+        true
+    }
+
+    fn on_exit(_: &AccountId) {}
+
+    fn weight() -> Weight {
+        Weight::zero()
+    }
+}
+
 /// Narrow interface for pallets that only need to know whether an account is
 /// currently an active, bonded Network Validator (e.g. an origin check on
 /// availability/reputation submission calls).
@@ -285,6 +310,9 @@ pub mod pallet {
         /// Credits Reward Points to non-outlier submitters; the runtime
         /// wires this to `pallet-rewards`.
         type ValidatorRewards: ValidatorRewards<Self::AccountId>;
+        /// The runtime wires this to `pallet-governance`, which ends the
+        /// exiting validator's admission.
+        type Departure: ValidatorDeparture<Self::AccountId>;
         /// Backs [`Pallet::register_validator`]'s reserve-contamination
         /// guard; the runtime wires this to
         /// `pallet-escrow::PayerOpenEscrowCount`.
@@ -892,6 +920,9 @@ pub mod pallet {
         StakeHeldByDispute,
         /// A round this validator was counted in can still be disputed.
         StakeHeldByDisputeWindow,
+        /// The validator cannot leave: too few would remain for what
+        /// depends on the set (governance, ADR-049 Amendment 4).
+        ValidatorRequired,
     }
 
     #[pallet::call]
@@ -948,9 +979,10 @@ pub mod pallet {
         /// callers checking `is_active`, which is false while `Exiting`)
         /// until `UnbondingPeriod` has elapsed.
         #[pallet::call_index(1)]
-        #[pallet::weight(T::WeightInfo::request_exit())]
+        #[pallet::weight(T::WeightInfo::request_exit().saturating_add(T::Departure::weight()))]
         pub fn request_exit(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
+            ensure!(T::Departure::may_leave(&who), Error::<T>::ValidatorRequired);
             let available_at = Validators::<T>::try_mutate(
                 &who,
                 |maybe_record| -> Result<BlockNumberFor<T>, DispatchError> {
@@ -969,6 +1001,7 @@ pub mod pallet {
             )?;
             // An exiting validator takes no new committee assignments.
             Self::leave_active_set(&who);
+            T::Departure::on_exit(&who);
             Self::deposit_event(Event::ValidatorExitRequested {
                 validator: who,
                 available_at,
@@ -1013,9 +1046,13 @@ pub mod pallet {
         /// Force-suspend a validator (dispute resolution / detected
         /// misbehavior). `SuspensionOrigin`-gated; not self-service.
         #[pallet::call_index(3)]
-        #[pallet::weight(T::WeightInfo::suspend())]
+        #[pallet::weight(T::WeightInfo::suspend().saturating_add(T::Departure::weight()))]
         pub fn suspend(origin: OriginFor<T>, validator: T::AccountId) -> DispatchResult {
             T::SuspensionOrigin::ensure_origin(origin)?;
+            ensure!(
+                T::Departure::may_leave(&validator),
+                Error::<T>::ValidatorRequired
+            );
             Validators::<T>::try_mutate(&validator, |maybe_record| -> DispatchResult {
                 let record = maybe_record.as_mut().ok_or(Error::<T>::NotRegistered)?;
                 ensure!(

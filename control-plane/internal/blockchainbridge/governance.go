@@ -15,6 +15,9 @@ package blockchainbridge
 // Encodings (pinned byte-for-byte by governance_test.go and cross-checked
 // against blockchain/runtime/src/lib.rs and blockchain/pallets/governance):
 //
+// Only admitted validators propose and vote (ADR-049 Amendment 4, see
+// governancemembers.go), and the two-thirds threshold counts them alone.
+//
 //	propose(call: Box<RuntimeCall>)        [21, 0] ++ <inner call bytes>
 //	vote(proposal_id: u32, approve: bool)  [21, 1] ++ u32 LE ++ 0x00|0x01
 //	execute(proposal_id: u32, call_weight_bound: Weight)
@@ -44,8 +47,8 @@ const (
 	governanceExpireCallIndex  = 3
 
 	// governanceMinActiveValidators mirrors the runtime's
-	// GovernanceMinActiveValidators (= ValidatorMinQuorum = 3): below it the
-	// pallet is inert (BelowBootstrapFloor). A mirror used only to fail early
+	// GovernanceMinActiveValidators (= ValidatorMinQuorum = 3): with fewer
+	// admitted, active validators than this the pallet is inert (BelowBootstrapFloor). A mirror used only to fail early
 	// with a readable message; the runtime stays authoritative.
 	governanceMinActiveValidators = 3
 
@@ -282,7 +285,7 @@ func ReadGovernanceProposal(ctx context.Context, rpc *RPCClient, blockHash strin
 var ErrNotDevChain = errors.New("governance verification tooling refuses a chain that is not a dev chain spec")
 
 // ErrProposalNotApproved reports that every supplied validator voted (or could
-// vote) and the proposal still has not reached two thirds of the active set.
+// vote) and the proposal still has not reached two thirds of its electorate.
 var ErrProposalNotApproved = errors.New("the verification proposal was not approved")
 
 // ErrProviderNotVerifiable reports a provider whose finalized status is neither
@@ -318,7 +321,7 @@ type VerifyProviderOptions struct {
 	Provider [32]byte
 	// Validators are the validator signers, in order: the first proposes and
 	// every one votes (in order, until the proposal is approved). Each must be
-	// an active validator. Each is a Registrar built from the validator's own key
+	// an active validator admitted to governance. Each is a Registrar built from the validator's own key
 	// (NewRegistrarFromPKCS8File): extrinsics are signed by it directly, never
 	// sudo-wrapped.
 	Validators []*Registrar
@@ -420,6 +423,9 @@ type verifier struct {
 	rpc  *RPCClient
 	opts VerifyProviderOptions
 	call []byte // the proposed set_status(provider, Verified) call
+	// admitted maps each supplied validator to the first proposal id it may
+	// vote on.
+	admitted map[[32]byte]uint32
 }
 
 // VerifyProvider drives the verification of a Registered provider through
@@ -429,8 +435,9 @@ type verifier struct {
 //  1. refuses any chain that is not a dev chain spec (before signing anything);
 //  2. reads the provider's finalized status: Registered proceeds, Verified or
 //     Active is a no-op, anything else is an error;
-//  3. checks the active validator set (>= 3, every signer active, enough
-//     signers to reach two thirds) before submitting anything;
+//  3. checks the governance electorate, the admitted validators of the active
+//     set (>= 3, every signer in it, enough signers to reach two thirds),
+//     before submitting anything;
 //  4. resumes an identical live proposal if one exists, else the first validator
 //     submits Governance.propose(ProviderRegistry.set_status(provider, Verified))
 //     and the new proposal id is read from finalized storage;
@@ -512,9 +519,10 @@ func VerifyProvider(ctx context.Context, rpc *RPCClient, opts VerifyProviderOpti
 	return v.execute(ctx, proposalID)
 }
 
-// checkValidators reads the finalized ActiveValidatorSet and returns the number
-// of approvals two thirds of it requires, failing before anything is signed when
-// governance could not possibly approve with the supplied keys.
+// checkValidators reads the finalized ActiveValidatorSet and who in it was
+// admitted to governance, and returns the number of approvals two thirds of
+// those requires, failing before anything is signed when governance could not
+// possibly approve with the supplied keys.
 func (v *verifier) checkValidators(ctx context.Context, view finalizedView) (int, error) {
 	active, err := v.rpc.ActiveNetworkValidators(ctx, view.head)
 	if err != nil {
@@ -523,21 +531,42 @@ func (v *verifier) checkValidators(ctx context.Context, view finalizedView) (int
 	if len(active) < governanceMinActiveValidators {
 		return 0, fmt.Errorf("the ActiveValidatorSet has %d validators; governance is inert below %d (register the dev validators first: deployments/scripts/bootstrap-network-validators.sh)", len(active), governanceMinActiveValidators)
 	}
+	next, err := view.nextProposalID(ctx)
+	if err != nil {
+		return 0, err
+	}
 	isActive := make(map[[32]byte]bool, len(active))
+	admitted := make(map[[32]byte]uint32, len(active))
+	electorate := 0
 	for _, account := range active {
 		isActive[account] = true
+		first, found, err := v.rpc.GovernanceMembership(ctx, account, view.head)
+		if err != nil {
+			return 0, fmt.Errorf("read Governance.Members: %w", err)
+		}
+		if found && first <= next {
+			admitted[account] = first
+			electorate++
+		}
 	}
 	for _, validator := range v.opts.Validators {
 		if !isActive[validator.Account()] {
 			return 0, fmt.Errorf("validator key %x is not in the ActiveValidatorSet (register it first); an inactive validator can neither propose nor vote", validator.Account())
 		}
+		if _, ok := admitted[validator.Account()]; !ok {
+			return 0, fmt.Errorf("validator key %x is not admitted to governance (ADR-049 Amendment 4): the sitting validators admit it with Governance.admit_validator, or it is listed at genesis", validator.Account())
+		}
 	}
-	// approvals * 3 >= 2 * active  <=>  approvals >= ceil(2 * active / 3).
-	required := (2*len(active) + 2) / 3
+	if electorate < governanceMinActiveValidators {
+		return 0, fmt.Errorf("%d of the %d active validators are admitted to governance; it is inert below %d", electorate, len(active), governanceMinActiveValidators)
+	}
+	// approvals * 3 >= 2 * electorate  <=>  approvals >= ceil(2 * electorate / 3).
+	required := (2*electorate + 2) / 3
 	if len(v.opts.Validators) < required {
-		return 0, fmt.Errorf("%d validator key(s) supplied but two thirds of the %d active validators is %d approvals: supply at least %d keys", len(v.opts.Validators), len(active), required, required)
+		return 0, fmt.Errorf("%d validator key(s) supplied but two thirds of the %d admitted validators is %d approvals: supply at least %d keys", len(v.opts.Validators), electorate, required, required)
 	}
-	v.opts.logf("%d active validators; %d approvals required; %d validator keys supplied", len(active), required, len(v.opts.Validators))
+	v.admitted = admitted
+	v.opts.logf("%d active validators, %d admitted to governance; %d approvals required; %d validator keys supplied", len(active), electorate, required, len(v.opts.Validators))
 	return required, nil
 }
 
@@ -635,7 +664,9 @@ func (v *verifier) ensureApproved(ctx context.Context, id uint32, required int) 
 			return proposal.ExecutableAt, proposal.ExpiresAt, nil
 		}
 		account := voter.Account()
-		if proposal.HasVoted(account) {
+		// A validator admitted after a resumed proposal was created has no
+		// vote on it.
+		if proposal.HasVoted(account) || v.admitted[account] > id {
 			continue
 		}
 		v.opts.logf("validator %x votes to approve proposal %d (%d of the %d required approvals so far)", account, id, countApprovals(proposal), required)
@@ -671,7 +702,7 @@ func (v *verifier) ensureApproved(ctx context.Context, id uint32, required int) 
 		return 0, 0, fmt.Errorf("proposal %d disappeared before it was approved (executed by someone else, or expired)", id)
 	}
 	if !proposal.Approved {
-		return 0, 0, fmt.Errorf("%w: proposal %d has %d approvals after all %d supplied validators voted, %d are required (two thirds of the active set)", ErrProposalNotApproved, id, countApprovals(proposal), len(v.opts.Validators), required)
+		return 0, 0, fmt.Errorf("%w: proposal %d has %d approvals after all %d supplied validators voted, %d are required (two thirds of its electorate)", ErrProposalNotApproved, id, countApprovals(proposal), len(v.opts.Validators), required)
 	}
 	v.opts.logf("proposal %d is Approved (executable at block %d)", id, proposal.ExecutableAt)
 	return proposal.ExecutableAt, proposal.ExpiresAt, nil

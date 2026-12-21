@@ -219,6 +219,7 @@ impl crate::Config for Test {
     type DisputeWindow = DisputeWindow;
     type PointsPerAcceptedSubmission = PointsPerAcceptedSubmission;
     type SlashAmount = SlashAmount;
+    type Departure = ();
     type DisputeBond = DisputeBond;
     type DisputeResolutionPeriod = DisputeResolutionPeriod;
     type MaxOpenDisputesPerAccount = MaxOpenDisputesPerAccount;
@@ -2701,6 +2702,7 @@ mod zero_round_length {
         type DisputeWindow = super::DisputeWindow;
         type PointsPerAcceptedSubmission = super::PointsPerAcceptedSubmission;
         type SlashAmount = super::SlashAmount;
+        type Departure = ();
         type DisputeBond = super::DisputeBond;
         type DisputeResolutionPeriod = super::DisputeResolutionPeriod;
         type MaxOpenDisputesPerAccount = super::MaxOpenDisputesPerAccount;

@@ -26,10 +26,17 @@ Nothing in this directory carries secrets. Keys and the raw chain spec go under
 1. Write one authority per line into `material/authorities.txt`:
    `<aura sr25519 public key hex> <grandpa ed25519 public key hex>`, 32 bytes each.
    Lines starting with `#` are ignored.
+   Write the accounts admitted to governance at genesis into
+   `material/governance-members.txt`, one 32-byte account in hex per line, at
+   least three (ADR-049 Amendment 4). Choose operators you can reach: with no
+   sudo key, only two thirds of them can admit anyone else. The chain refuses
+   an exit or suspension that would leave fewer than three, but not a lost key:
+   three members tolerate one lost key, and six tolerate two.
 2. Build the node and export the raw spec:
    ```bash
    cd blockchain
    OPENINFRA_PUBLIC_TESTNET_AUTHORITIES_FILE=../deployments/testnet/material/authorities.txt \
+   OPENINFRA_PUBLIC_TESTNET_GOVERNANCE_MEMBERS_FILE=../deployments/testnet/material/governance-members.txt \
    OPENINFRA_PUBLIC_TESTNET_ALLOCATION_FILE=../deployments/testnet/material/allocation.txt \
    OPENINFRA_PUBLIC_TESTNET_ALLOCATION_CAP=1000001 \
    OPENINFRA_PUBLIC_TESTNET_TREASURY=<32-byte hex> \
@@ -52,6 +59,8 @@ Nothing in this directory carries secrets. Keys and the raw chain spec go under
 
 - The chain spec has no sudo key and no implicit genesis balance: only what the
   allocation file lists.
+- Each governance member also registers as a Network Validator once the chain
+  runs, which needs a funded account.
 - The boot node publishes its peer port (30333) and JSON-RPC (9944), both on the host.
   The RPC is on loopback only. Authorities expose no port.
 - The faucet serves a page on http://127.0.0.1:8090 and grants 1 000 per address per UTC

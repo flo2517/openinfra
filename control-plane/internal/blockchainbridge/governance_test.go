@@ -266,6 +266,7 @@ type govTestChain struct {
 	height   uint64
 	tick     uint64
 	active   [][32]byte
+	members  map[[32]byte]uint32 // Governance::Members
 	provider map[[32]byte]byte
 
 	nextID    uint32
@@ -288,8 +289,13 @@ type govTestChain struct {
 }
 
 func newGovTestChain(t *testing.T, validators [][32]byte) *govTestChain {
+	members := make(map[[32]byte]uint32, len(validators))
+	for _, validator := range validators {
+		members[validator] = 0
+	}
 	return &govTestChain{
-		t: t, chain: "OpenInfra Development", height: 100, tick: 1,
+		members: members,
+		t:       t, chain: "OpenInfra Development", height: 100, tick: 1,
 		active: validators, provider: map[[32]byte]byte{},
 		proposals:    map[uint32]*govProposal{},
 		votingPeriod: 20, execDelay: 5, execWindow: 50,
@@ -328,6 +334,17 @@ func (c *govTestChain) isActive(a [32]byte) bool {
 		}
 	}
 	return false
+}
+
+// electorate is the active validators admitted before proposal id.
+func (c *govTestChain) electorate(id uint32) map[[32]byte]bool {
+	out := map[[32]byte]bool{}
+	for _, v := range c.active {
+		if first, ok := c.members[v]; ok && first <= id {
+			out[v] = true
+		}
+	}
+	return out
 }
 
 func (c *govTestChain) hashAt(height uint64) string {
@@ -435,6 +452,14 @@ func (c *govTestChain) storage(key string) (any, error) {
 			out = append(out, v[:]...)
 		}
 		return "0x" + hex.EncodeToString(out), nil
+	case len(raw) == 80 && bytes.Equal(raw[:32], pfx("Governance", "Members")):
+		var account [32]byte
+		copy(account[:], raw[48:])
+		first, ok := c.members[account]
+		if !ok {
+			return nil, nil
+		}
+		return "0x" + hex.EncodeToString(binary.LittleEndian.AppendUint32(nil, first)), nil
 	case len(raw) == 52 && bytes.Equal(raw[:32], pfx("Governance", "Proposals")):
 		p, ok := c.proposals[binary.LittleEndian.Uint32(raw[48:])]
 		if !ok {
@@ -493,6 +518,9 @@ func (c *govTestChain) applyGovernance(record *govSubmission, signer [32]byte, c
 		if !c.isActive(signer) {
 			return "NotActiveValidator"
 		}
+		if !c.electorate(c.nextID)[signer] {
+			return "NotAdmitted"
+		}
 		id := c.nextID
 		c.nextID++
 		c.proposals[id] = &govProposal{proposer: signer, call: bytes.Clone(call[2:]), createdAt: uint32(c.height)}
@@ -501,6 +529,8 @@ func (c *govTestChain) applyGovernance(record *govSubmission, signer [32]byte, c
 			var fresh [32]byte
 			rand.Read(fresh[:])
 			c.active = append(c.active, fresh)
+			// Admitted in time to count against this proposal.
+			c.members[fresh] = id
 		}
 		return ""
 	case governanceVoteCallIndex:
@@ -516,6 +546,8 @@ func (c *govTestChain) applyGovernance(record *govSubmission, signer [32]byte, c
 			return "UnknownProposal"
 		case !c.isActive(signer):
 			return "NotActiveValidator"
+		case !c.electorate(id)[signer]:
+			return "NotAdmitted"
 		case p.approved:
 			return "NotVoting"
 		case uint32(c.height) >= p.createdAt+c.votingPeriod:
@@ -527,13 +559,14 @@ func (c *govTestChain) applyGovernance(record *govSubmission, signer [32]byte, c
 			}
 		}
 		p.votes = append(p.votes, GovernanceVote{Voter: signer, Approve: approve})
+		electorate := c.electorate(id)
 		approvals := 0
 		for _, v := range p.votes {
-			if v.Approve && c.isActive(v.Voter) {
+			if v.Approve && electorate[v.Voter] {
 				approvals++
 			}
 		}
-		if approve && approvals > 0 && approvals*3 >= 2*len(c.active) {
+		if approve && approvals > 0 && approvals*3 >= 2*len(electorate) {
 			p.approved = true
 			p.executableAt = uint32(c.height) + c.execDelay
 			p.expiresAt = p.executableAt + c.execWindow
@@ -803,6 +836,27 @@ func TestVerifyProviderFailsEarlyOnABadValidatorSet(t *testing.T) {
 			t.Fatalf("nothing may be submitted, got %+v", got)
 		}
 	})
+	t.Run("a signer that is not admitted to governance", func(t *testing.T) {
+		f := newGovFixture(t, 4)
+		delete(f.chain.members, f.keys[0].account)
+		if _, err := f.run(t); err == nil || !strings.Contains(err.Error(), "not admitted to governance") {
+			t.Fatalf("want a not-admitted error, got %v", err)
+		}
+		if got := f.chain.submissions(""); len(got) != 0 {
+			t.Fatalf("nothing may be submitted, got %+v", got)
+		}
+	})
+	t.Run("too few admitted validators: governance is inert", func(t *testing.T) {
+		f := newGovFixture(t, 3)
+		delete(f.chain.members, f.keys[2].account)
+		f.opts.Validators = f.signers[:2]
+		if _, err := f.run(t); err == nil || !strings.Contains(err.Error(), "inert") {
+			t.Fatalf("want an inert-governance error, got %v", err)
+		}
+		if got := f.chain.submissions(""); len(got) != 0 {
+			t.Fatalf("nothing may be submitted, got %+v", got)
+		}
+	})
 	t.Run("too few keys to reach two thirds", func(t *testing.T) {
 		f := newGovFixture(t, 3)
 		f.opts.Validators = f.signers[:1]
@@ -850,6 +904,41 @@ func TestVerifyProviderIsIdempotentAndResumesALiveProposal(t *testing.T) {
 	again, err := f.run(t)
 	if err != nil || again.Outcome != VerifyOutcomeAlreadyVerified {
 		t.Fatalf("rerun: %+v, %v", again, err)
+	}
+}
+
+func TestVerifyProviderCountsAdmittedValidatorsOnly(t *testing.T) {
+	// Six active validators of which three are admitted: two approvals carry.
+	f := newGovFixture(t, 6)
+	for _, key := range f.keys[3:] {
+		delete(f.chain.members, key.account)
+	}
+	f.opts.Validators = f.signers[:2]
+	result, err := f.run(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Outcome != VerifyOutcomeVerified {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+}
+
+func TestVerifyProviderSkipsAVoterAdmittedAfterAResumedProposal(t *testing.T) {
+	f := newGovFixture(t, 4)
+	call := EncodeVerifyProviderCall(f.opts.Provider)
+	f.chain.proposals[0] = &govProposal{proposer: f.keys[1].account, call: call, createdAt: uint32(f.chain.height)}
+	f.chain.nextID = 1
+	f.chain.members[f.keys[0].account] = 1
+	result, err := f.run(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ProposalID != 0 {
+		t.Fatalf("expected proposal 0 to be resumed, got %d", result.ProposalID)
+	}
+	votes := f.chain.submissions("vote")
+	if len(votes) != 2 || votes[0].Signer != f.keys[1].account || votes[1].Signer != f.keys[2].account {
+		t.Fatalf("only the validators admitted before the proposal vote, got %+v", votes)
 	}
 }
 

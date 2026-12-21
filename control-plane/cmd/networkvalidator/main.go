@@ -105,7 +105,7 @@ func run(args []string) error {
 		if err := registrar.RequestExit(ctx); err != nil {
 			return fmt.Errorf("request_exit: %w", err)
 		}
-		fmt.Println("request_exit submitted; stake unlocks after the unbonding period")
+		fmt.Println("request_exit submitted; run `status` to confirm it (governance keeps three admitted validators). The stake unlocks after the unbonding period")
 		return nil
 	case "withdraw":
 		if len(args) != 1 {
@@ -221,6 +221,15 @@ func printStatus(ctx context.Context, chain *blockchainbridge.RPCClient, registr
 		fmt.Printf("withdrawable_at: block %d\n", record.AvailableAt)
 	}
 	if record.Status == blockchainbridge.ValidatorActive {
+		first, admitted, err := chain.FinalizedGovernanceMembership(ctx, account)
+		if err != nil {
+			return fmt.Errorf("read governance membership: %w", err)
+		}
+		if admitted {
+			fmt.Printf("governance: admitted, votes on proposals from %d\n", first)
+		} else {
+			fmt.Println("governance: not admitted (the sitting validators admit a new one)")
+		}
 		fmt.Println("note: run `networkvalidator run` to start challenging assigned providers and submitting evidence")
 	}
 	return nil
