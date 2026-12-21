@@ -469,6 +469,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_requested_gpu_count_reaches_the_executor() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let mut request =
+            DeployRequest::decode(&spec_bytes("tenant-wl-gpu", 1.0, 256)[SPEC_SALT_LEN..])
+                .expect("decode");
+        request.limits.as_mut().expect("limits").gpu_count = 2;
+        let mut spec = vec![0xa5u8; SPEC_SALT_LEN];
+        spec.extend_from_slice(&request.encode_to_vec());
+
+        handler
+            .on_verified_spec(verified(spec))
+            .await
+            .expect("deploy must succeed");
+
+        let deploys = executor.deploys.lock().unwrap();
+        assert_eq!(deploys[0].limits.as_ref().expect("limits").gpu_count, 2);
+    }
+
+    #[tokio::test]
     async fn a_verified_spec_deploys_with_the_chain_sourced_fields() {
         let executor = Arc::new(RecordingExecutor {
             deploys: std::sync::Mutex::new(Vec::new()),

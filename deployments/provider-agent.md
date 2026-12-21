@@ -102,6 +102,17 @@ storage:
 - Blobs are files under `<path>/blobs/<tenant key>/<blob id>`. Removing a tenant from the list stops serving their blobs but does not delete them: delete the tenant's directory to reclaim the space.
 - To turn it off, set `enabled: false` and restart.
 
+## GPU passthrough (ADR-054)
+
+Off by default. To let workloads use GPUs, the host needs the NVIDIA driver, the NVIDIA Container Toolkit registered with Docker, and `nvidia-smi` visible to the Agent process. Then set in `config.yaml`:
+
+```yaml
+executor:
+  gpu_passthrough: true
+```
+
+A workload asks for whole GPUs by count (`tenantctl submit --gpu-count`); the Agent picks the devices and gives each to one workload at a time. If discovery fails, or too few GPUs are free, the deploy is refused. Scheduling does not place by GPU yet. This has not been exercised on GPU hardware.
+
 ## Operations
 
 ```bash
