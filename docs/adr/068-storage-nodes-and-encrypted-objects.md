@@ -1,0 +1,201 @@
+# ADR-068: Storage nodes and encrypted objects, first slice of #58
+
+## Status
+
+Accepted (by the repository owner, 2026-12-21, via the project's decision card, as written, including the
+two corrections to ADR-055). It authorizes slices 1 to 3 of §9 and nothing else. Refs #58.
+
+**Numbering note.** `065` is taken by the mesh proposal, `066` and `067` by the serverless proposals that
+were open when this was written.
+
+It settles, for the first slice of [ADR-055](055-object-and-block-storage.md) only, parts of its gates
+G1 (storage-node protocol), G2 (retention proof, tenant-run part), and G8 (protobuf surface), and the
+payload framing that ADR-055 §3 requires before code. Gate G3 (tenant key custody) is met by
+[ADR-051](051-tenant-secrets-and-key-management.md), accepted the same day as ADR-055. It also corrects
+ADR-055 in two places (§4 and §8 below).
+
+## Context
+
+ADR-055 accepted the design of decentralized object storage but authorizes no code. Snapshots (ADR-057)
+and managed databases (ADR-058) wait for it.
+
+Read from the source at `07de3ad`:
+
+- No storage node, object store or client exists. The Agent's only listener serves the Control Plane.
+- The tenant key hierarchy of ADR-051 is implemented in `control-plane/internal/tenantsecrets` (X-Wing
+  secrets root, per-version data keys, ChaCha20-Poly1305).
+- The hybrid HPKE construction is implemented in `control-plane/internal/hybridkem`.
+- `pallet-provider-registry` stores a 32-byte Ed25519 `public_key` and a status for each provider account.
+  It stores no network address.
+
+## Decision
+
+### 1. Scope of the first slice
+
+A tenant can put, get, list, delete and audit an encrypted object on storage nodes run by providers, with
+the Control Plane stopped. It is for test networks: there is no payment, and a node serves only the
+tenants its operator lists.
+
+The slice adds **no runtime change, no chain write, no database and no Control Plane code**.
+
+### 2. The storage node is part of the Provider Agent
+
+- A new crate, `provider-agent/crates/agent-storage`, served by `agent-cli start` when
+  `storage.enabled = true`. The default is off.
+- It listens on its own port, apart from the Control Plane's Agent gRPC service.
+- The operator sets a total quota, a quota per tenant key, a maximum blob size and a maximum number of
+  concurrent streams. Exceeding one is an explicit `RESOURCE_EXHAUSTED` error.
+- The unused part of the storage quota is subtracted from the storage capacity the Agent advertises, so the
+  same disk is not offered twice.
+- Blobs are plain files under `<state_dir>/storage/blobs/<tenant_key>/<blob_id>`. The file system is the
+  index. A file of leaf hashes beside a blob is a cache, rebuilt from the blob.
+- A write goes to a temporary file, is verified against `blob_id`, is synced, then renamed. A failed or
+  partial upload leaves nothing behind.
+
+### 3. Transport and authentication
+
+- A new protobuf package, `openinfra.storage.v1`, with a `StorageNodeService`: `PutBlob` (client stream),
+  `GetBlob` (server stream), `ChallengeBlob` and `DeleteBlob`. No existing message changes. The consumers
+  are the new Rust crate and a new Go tenant client.
+- TLS 1.3 only, X25519MLKEM768 or X25519, Ed25519 certificates only, both sides authenticated
+  (ADR-048). There is no certificate authority and no Control Plane certificate.
+- **Node identity.** The node presents a self-signed certificate over its identity key. The client accepts
+  it only if that key equals `public_key` of the named provider account in the **finalized** provider
+  registry, and the provider is not `Suspended` or `Removed`. A chain read that fails is a refusal.
+- **Tenant identity.** The client presents a self-signed certificate over a storage client key, an Ed25519
+  key kept in the tenant keystore and independent of the wallet key. The node accepts only listed keys.
+  Blobs are namespaced by that key, so one tenant cannot read or delete another's.
+- **Addresses.** The tenant configures each node as `<account>@<host>:<port>`. No address goes on chain
+  (ADR-045 §4). Discovery is #56, under ADR-020.
+- TLS authentication here is Ed25519 only, as on the Control Plane to Agent link today. Composite
+  authentication follows ADR-050's later stages. Confidentiality does not rest on it: §4 does that.
+
+### 4. Object format
+
+- Each object gets a random 16-byte `object_id` and a random 256-bit data key.
+- The plaintext is padded with zeros to the next power of two, at least 64 KiB. The true length is kept in
+  the tenant's index only. The first slice accepts at most 256 MiB of plaintext.
+- The padded plaintext is cut into chunks of 1 MiB minus 16 bytes, so each sealed chunk is at most 1 MiB.
+  Each is sealed with ChaCha20-Poly1305. The nonce is the chunk counter (11 bytes, big endian) followed by a
+  last-chunk byte, which is safe because a key seals one object. The associated data is
+  `openinfra-object-chunk-v1\0 ‖ object_id`, so a chunk cannot be moved, truncated or reordered.
+- The blob is the sealed chunks, concatenated, with no header.
+- `blob_id` is the Merkle tree hash of the blob over 1 MiB leaves, with the leaf and node prefixes of
+  RFC 6962 and SHA-256. A client verifies each chunk as it arrives, and a later proof scheme needs no new
+  identifiers. This is the "chunk tree" form that ADR-055 §2 allows.
+- The data key is wrapped to the tenant secrets root (ADR-051 §2) with HPKE X-Wing, info
+  `openinfra-object-wrap-v1\0 ‖ object_id`.
+
+**Correction to ADR-055 §3.** ADR-055 says the wrapped key "is stored with the ciphertext". It also says
+(§5.5) that erasure destroys that wrapped key while nodes may keep the ciphertext for ever. Both cannot
+hold: a node that keeps the wrapped key keeps an object that the tenant's root can still open. Here the
+wrapped key is kept **only in the tenant's index**, never on a storage node.
+
+### 5. The tenant's index
+
+In this slice the index is a local file on the tenant's machine, mode 0600, holding for each object its
+name, `object_id`, `blob_id`, wrapped data key, true length and the nodes that hold it. Listing reads it.
+
+Losing that file loses the objects, even with the root seed. The tool says so at first use. The replicated,
+encrypted manifest and its signed on-chain pointer (ADR-055 §5.3) are the next slice and need a runtime
+change, so they are **not** decided here.
+
+### 6. Replication and errors
+
+- `r = 3` nodes with distinct provider accounts, and a put succeeds once `w = 2` hold the blob (ADR-055
+  open questions 1 and 3). With fewer, the put fails and the client deletes what it wrote, as far as it can.
+- A put that reaches two nodes of three succeeds and reports `2/3`. `repair` copies the blob to another
+  node. Nothing repairs itself in this slice.
+- `get` tries the holders in turn. A bad chunk or an unreachable node moves to the next. Output is written
+  to a temporary file and renamed only when complete and verified. If no holder can serve it, the command
+  fails with an explicit error, never an empty file.
+- `rm` first removes the index entry, which destroys the wrapped key, then asks each holder to delete. It
+  names the holders that did not confirm.
+
+### 7. Retention
+
+This slice **promises no retention**. It gives the tenant an audit: `ChallengeBlob` returns one random leaf
+and its Merkle path, which the client checks against `blob_id`. A node that lost a share of the chunks is
+caught with that probability on each challenge. Validator-run challenges, on-chain outcomes and payment
+stay in gates G2 and G7.
+
+### 8. The S3 gateway runs on the tenant's machine
+
+**Correction to ADR-055 §4.** A standard S3 client sends plaintext. A remote Portal that accepted it would
+see plaintext, against ADR-055 §3. So the S3 surface is a gateway that the tenant runs
+(`tenantctl s3 serve`), bound to loopback, holding the tenant's keys, with a locally generated access key
+for SigV4. A Portal may only relay ciphertext through the storage protocol.
+
+It serves the operations of ADR-055 §5 and answers `NotImplemented` to every other one. `ETag` is
+`blob_id`. It has one local namespace per bucket name and no byte-range reads (ADR-055 open question 10).
+
+### 9. Slices
+
+| Slice | Content | Needs |
+|---|---|---|
+| 1 | `openinfra.storage.v1`, `agent-storage`, node configuration | this ADR |
+| 2 | Go client and `tenantctl object put/get/ls/rm/audit/repair`, E2E suite with three nodes | this ADR |
+| 3 | Loopback S3 gateway and the compatibility document | this ADR |
+| 4 | Replicated encrypted manifest and on-chain pointer | a further ADR (G1, on-chain part) |
+| 5 | Validator challenges, then payment | further ADRs (G2, G7) |
+
+**Rollback.** Set `storage.enabled = false`. No other part of the system depends on the node. Blobs stay on
+disk until the operator removes them.
+
+## Kill test (ADR-043 §2)
+
+Slices 1 to 3 use the chain (one finalized registry read), the tenant's client and storage nodes. No step
+goes through a Control Plane. K1 holds: a node is an already registered provider that enables storage.
+K3 holds only in part: the tenant chooses the nodes, as ADR-055 §4 allows, but the choice is not yet
+committed on chain. That commitment is slice 4. Until then a third party cannot verify placement, so K9 is
+not met.
+
+## Threat model
+
+| Threat | Mitigation in this slice | Residual |
+|---|---|---|
+| Node reads an object or its name | Client-side encryption, names never leave the tenant | Size class, access times, tenant storage key, IP address |
+| Node alters, truncates or reorders | Merkle root and AEAD per chunk | None known |
+| Node drops data | Three holders, audit, explicit error | Loss is found only when the tenant looks |
+| Node answers audits from another node's copy | None | Accepted until G2 |
+| Impostor node | TLS key pinned to the finalized registry | A compromised provider key |
+| Stranger fills the disk | Listed tenant keys, quotas | A listed tenant can use its whole quota |
+| Slow or huge upload | Size, stream and idle-time bounds | Bandwidth use by a listed tenant |
+| Tenant loses the index or the root seed | Stated to the tenant | Permanent loss, no escrow |
+| One operator runs all three nodes | Distinct accounts only | Accepted gap (ADR-012 §2) |
+
+## Tests required
+
+The ADR-055 tests that apply: round trip (1), silent loss (2), false possession claim (3), unavailable
+holders (4), erasure (5), ciphertext only (7), tampered hybrid share (8), no X25519-only encryption (9), no
+convergent encryption (10),
+unsupported operation (12), ETag (13), Control Plane down (14), no database (27). Added here:
+
+- wrong node key, unregistered, suspended or unreadable registry: refused;
+- unlisted tenant key refused, and one tenant cannot get or delete another's blob;
+- truncated, reordered and cross-object chunks fail;
+- interrupted upload leaves no file;
+- quota and size limits refuse with a named error;
+- nothing written on a node contains the data key or its wrapped form;
+- Go and Rust agree on `blob_id` and Merkle paths through shared vectors.
+
+Tests 6 and 11 of ADR-055 need the Portal or the signed manifest, and wait for those slices.
+
+## Consequences
+
+- The Provider Agent gains a second listener, reachable by tenants. It is off by default.
+- Nodes need a reachable address. Providers behind NAT cannot serve storage until the mesh (ADR-065,
+  proposed) or a relay.
+- ADR-055 §3 and §4 are corrected as stated above.
+- A test network with three storage nodes is enough to start ADR-057's snapshot work after slice 2.
+
+## Alternatives rejected
+
+- **Kubo/IPFS as the node**, as in ADR-037. It adds a second peer network and identity system, its
+  transports are not restricted to ADR-048's curves by default, and it gives no per-tenant authorization.
+- **A separate Go service** like the mailbox. It would need its own identity and registration, where
+  ADR-055 §4 has nodes join through their Agent.
+- **Plain HTTP with signed requests**, as the mailbox does. It needs a new signature format and replay
+  protection, and AGENTS.md makes protobuf the contract source.
+- **Padmé padding** instead of powers of two. It costs less disk and reveals more about size. It can be
+  revisited with measurements.
