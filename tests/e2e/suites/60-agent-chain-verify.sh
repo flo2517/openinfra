@@ -127,8 +127,16 @@ fi
 # (E2E_AGENT_ZONE, in its join capabilities and its on-chain offer), and the
 # submission names it (workloadctl submit ... --zone), so the decision can only
 # land on the Agent the row is about.
-zone_a="e2e-suite-60-a"
-zone_c="e2e-suite-60-c"
+#
+# The zone name carries a per-run suffix: the chain keeps every earlier run's
+# disposable Agents as Active providers with a standing offer (no liveness, and
+# nothing deregisters them), so a fixed zone name would let the pallet pick a
+# stale Agent from an earlier run of this very suite -- which is exactly what a
+# "placed on <some other provider>" failure looks like. A fresh name per run
+# leaves exactly one candidate in the zone. (<= 64 bytes, MaxZoneLen.)
+zone_run="$(date +%s)-$RANDOM"
+zone_a="e2e-60-a-$zone_run"
+zone_c="e2e-60-c-$zone_run"
 
 # --- the chain spec: the dev stack's own chain, exported from its node ------
 # openinfra-dev is the chain the Compose control-plane writes its leases to
@@ -301,7 +309,7 @@ cp_provider_id="$(sed -n 's/^provider_id: //p' <<<"$get_output")"
 register_cleanup "docker rm -f \"$container_id\" >/dev/null 2>&1 || true"
 [[ -n "$container_id" ]] || fail "RUNNING workload has no container_id"
 [[ "$cp_provider_id" == "$provider_id_a" ]] \
-  || fail "the workload was placed on $cp_provider_id, not on this suite's verify agent $provider_id_a -- the candidate-set fixture failed (was another provider restarted mid-suite?)"
+  || fail "the workload was placed on $cp_provider_id, not on this suite's verify agent $provider_id_a (zone $zone_a) -- the chain chose another candidate in that zone, or the zone was not on the offer; see the on-chain scheduling decision line in the Control Plane log (was another provider restarted mid-suite?)"
 [[ "$(docker inspect --format='{{.State.Running}}' "$container_id" 2>/dev/null)" == "true" ]] || fail "reported container is not actually running"
 log "the verified deploy is RUNNING in the Control Plane's view too (container $container_id on $cp_provider_id)"
 
@@ -416,7 +424,7 @@ cp_provider_id_c="$(sed -n 's/^provider_id: //p' <<<"$get_output_c")"
 register_cleanup "docker rm -f \"$container_id_c\" >/dev/null 2>&1 || true"
 [[ -n "$container_id_c" ]] || fail "RUNNING workload has no container_id"
 [[ "$cp_provider_id_c" == "$provider_id_c" ]] \
-  || fail "the workload was placed on $cp_provider_id_c, not on this suite's pull agent $provider_id_c -- the candidate-set fixture failed"
+  || fail "the workload was placed on $cp_provider_id_c, not on this suite's pull agent $provider_id_c (zone $zone_c) -- see the on-chain scheduling decision line in the Control Plane log"
 [[ "$(docker inspect --format='{{.State.Running}}' "$container_id_c" 2>/dev/null)" == "true" ]] || fail "reported container is not actually running"
 # Exactly ONE container for the workload: the executor names it
 # openinfra-{workload_id} deterministically, so the count IS the
