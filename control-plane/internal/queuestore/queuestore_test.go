@@ -340,3 +340,68 @@ func TestNewSegmentDirIsSynced(t *testing.T) {
 		t.Fatalf("segment directory does not sync: %v", err)
 	}
 }
+
+// A truncation is reported with its path, the byte offset it was cut to, and
+// the last sequence recovered. Nothing is cut silently.
+func TestTruncationIsReported(t *testing.T) {
+	dir, c := t.TempDir(), &clock{time.Unix(1_000_000, 0)}
+	s, _ := Open(cfg(dir, c))
+	es, cts, sigs := seq(t, 1, 3, [32]byte{})
+	appendAll(t, s, es, cts, sigs)
+	s.Close()
+
+	seg := onlySegment(t, dir)
+	good, _ := os.ReadFile(seg)
+	f, _ := os.OpenFile(seg, os.O_APPEND|os.O_WRONLY, 0)
+	_, _ = f.Write([]byte{0, 0, 1, 0, 0xde, 0xad}) // a partial frame after record 3
+	_ = f.Close()
+
+	s2, err := Open(cfg(dir, c))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	reps := s2.Truncations()
+	if len(reps) != 1 {
+		t.Fatalf("want 1 truncation report, got %d", len(reps))
+	}
+	r := reps[0]
+	if r.Path != seg || r.Offset != int64(len(good)) || r.LastSequence != 3 {
+		t.Fatalf("report %+v: want path %s, offset %d, last seq 3", r, seg, len(good))
+	}
+}
+
+// A complete last frame with a bad checksum at EOF is also cut, and the report
+// names the frame it cut: its offset is the start of that frame, and the last
+// recovered sequence is the one before it.
+func TestBadChecksumAtEOFIsReportedNotSilent(t *testing.T) {
+	dir, c := t.TempDir(), &clock{time.Unix(1_000_000, 0)}
+	s, _ := Open(cfg(dir, c))
+	es, cts, sigs := seq(t, 1, 3, [32]byte{})
+	appendAll(t, s, es, cts, sigs)
+	s.Close()
+
+	seg := onlySegment(t, dir)
+	b, _ := os.ReadFile(seg)
+	// Start of record 3 = total length minus its frame length.
+	_, n1, _ := parseFrame(b)
+	_, n2, _ := parseFrame(b[n1:])
+	start := n1 + n2
+	b[len(b)-1] ^= 0xff // break record 3's checksum; it ends exactly at EOF
+	if err := os.WriteFile(seg, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s2, err := Open(cfg(dir, c))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	reps := s2.Truncations()
+	if len(reps) != 1 || reps[0].Offset != int64(start) || reps[0].LastSequence != 2 {
+		t.Fatalf("want one report at offset %d with last seq 2, got %+v", start, reps)
+	}
+	if _, err := s2.Get(queueID, producer(), 3); !errors.Is(err, ErrNotFound) {
+		t.Fatal("the cut record must not be served")
+	}
+}
