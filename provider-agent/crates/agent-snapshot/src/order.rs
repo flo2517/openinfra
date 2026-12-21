@@ -10,11 +10,11 @@
 //! ‖ SHA-256(dek_wrapper)`, signed with the composite key under `ORDER_CONTEXT`.
 //! The field set is a design choice for the owner or coordinator to review.
 
-use std::collections::HashMap;
-
 use agent_core::composite::{self, ParamSet};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+use crate::ledger::ReplayLedger;
 
 pub const ORDER_DOMAIN: &[u8] = b"openinfra-snapshot-order-v2\0";
 pub const ORDER_CONTEXT: &str = "openinfra-snapshot-order-v2";
@@ -22,6 +22,9 @@ pub const ORDER_CONTEXT: &str = "openinfra-snapshot-order-v2";
 pub const CONSISTENCY_CRASH: u8 = 1;
 /// Pauses the workload for the pass. Not implemented (ADR-057 §9 stage 3).
 pub const CONSISTENCY_QUIESCED: u8 = 2;
+/// The longest an order may stay valid after the Agent sees it, in blocks (one
+/// day at the 6-second block time). A design choice for the owner's review.
+pub const MAX_ORDER_LIFETIME_BLOCKS: u64 = 14_400;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum OrderError {
@@ -31,10 +34,14 @@ pub enum OrderError {
     WrongTarget,
     #[error("order expired at block {expires_at}, now {now}")]
     Expired { expires_at: u64, now: u64 },
+    #[error("order is valid for more than {MAX_ORDER_LIFETIME_BLOCKS} blocks from now")]
+    ExpiryTooFar,
     #[error("order signature is invalid")]
     BadSignature,
     #[error("order sequence {got} is not above the last used sequence {last} for this lease")]
     Replay { got: u64, last: u64 },
+    #[error("ledger: {0}")]
+    Ledger(String),
     #[error("unknown consistency mode {0}")]
     UnknownConsistency(u8),
     #[error("malformed tenant public key")]
@@ -112,6 +119,9 @@ pub fn verify_order(order: &SnapshotOrder, exp: &Expected<'_>) -> Result<(), Ord
             now: exp.now_block,
         });
     }
+    if order.expires_at_block > exp.now_block.saturating_add(MAX_ORDER_LIFETIME_BLOCKS) {
+        return Err(OrderError::ExpiryTooFar);
+    }
     composite::verify(
         exp.lease_tenant_key,
         ORDER_CONTEXT,
@@ -121,34 +131,10 @@ pub fn verify_order(order: &SnapshotOrder, exp: &Expected<'_>) -> Result<(), Ord
     .map_err(|_| OrderError::BadSignature)
 }
 
-/// Remembers the highest sequence used per (lease, snapshot ID). Keying by lease
-/// stops another tenant's lease from using up a sequence for this snapshot ID
-/// (security review O2). The in-memory form is for tests; the Agent must persist
-/// the ledger before a pass starts, or a restart could accept an old order again.
-/// Persistence is not written yet, so this module is not wired to anything.
-pub trait ReplayLedger {
-    fn last_sequence(&self, lease_id: u64, snapshot_id: &[u8; 32]) -> Option<u64>;
-    fn record(&mut self, lease_id: u64, snapshot_id: [u8; 32], sequence: u64);
-}
-
-#[derive(Default)]
-pub struct MemoryLedger {
-    last: HashMap<(u64, [u8; 32]), u64>,
-}
-
-impl ReplayLedger for MemoryLedger {
-    fn last_sequence(&self, lease_id: u64, snapshot_id: &[u8; 32]) -> Option<u64> {
-        self.last.get(&(lease_id, *snapshot_id)).copied()
-    }
-    fn record(&mut self, lease_id: u64, snapshot_id: [u8; 32], sequence: u64) {
-        self.last.insert((lease_id, snapshot_id), sequence);
-    }
-}
-
-/// Refuses a sequence that is not above the last one used for this lease and
-/// snapshot ID.
+/// Refuses a sequence that is not above the last one used for this lease. The
+/// sequence is strictly increasing per lease, whatever the snapshot ID.
 pub fn check_replay(ledger: &dyn ReplayLedger, order: &SnapshotOrder) -> Result<(), OrderError> {
-    match ledger.last_sequence(order.lease_id, &order.snapshot_id) {
+    match ledger.last_sequence(order.lease_id) {
         Some(last) if order.sequence <= last => Err(OrderError::Replay {
             got: order.sequence,
             last,

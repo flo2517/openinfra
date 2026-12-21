@@ -11,7 +11,8 @@ use std::path::Path;
 use thiserror::Error;
 
 use crate::archive::{self, ArchiveError};
-use crate::order::{self, Expected, OrderError, ReplayLedger, SnapshotOrder, CONSISTENCY_CRASH};
+use crate::ledger::{LedgerError, ReplayLedger};
+use crate::order::{self, Expected, OrderError, SnapshotOrder, CONSISTENCY_CRASH};
 use crate::seal::{ChunkInfo, ChunkSink, SealWriter, Summary};
 
 pub const ENABLED_ENV: &str = "OPENINFRA_AGENT_SNAPSHOTS_ENABLED";
@@ -26,6 +27,8 @@ pub enum SnapshotError {
     Archive(#[from] ArchiveError),
     #[error("quiesced snapshots are not implemented yet (ADR-057 stage 3)")]
     QuiescedNotSupported,
+    #[error("replay ledger: {0}")]
+    Ledger(#[from] LedgerError),
 }
 
 /// Reads the on/off flag. Anything but "1" or "true" means off.
@@ -96,7 +99,8 @@ pub(crate) fn run_snapshot_with_salt(
         return Err(SnapshotError::QuiescedNotSupported);
     }
     order::check_replay(ledger, order)?;
-    ledger.record(order.lease_id, order.snapshot_id, order.sequence);
+    // Durable before the pass starts; a failure here refuses the pass.
+    ledger.record(order.lease_id, order.sequence)?;
 
     let mut writer = SealWriter::new(inputs.dek, order.snapshot_id, pass_salt, sink)?;
     archive::archive_to(volume_root, &mut writer)?;
@@ -120,7 +124,8 @@ impl ChunkSink for Collected {
 mod tests {
     use super::*;
     use crate::hash;
-    use crate::order::{MemoryLedger, CONSISTENCY_QUIESCED, ORDER_CONTEXT};
+    use crate::ledger::MemoryLedger;
+    use crate::order::{CONSISTENCY_QUIESCED, ORDER_CONTEXT};
     use agent_core::composite::{CompositeKeyPair, ParamSet};
 
     const GENESIS: [u8; 32] = [0x41; 32];
@@ -196,7 +201,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, SnapshotError::Disabled));
         assert!(sink.chunks.is_empty());
-        assert_eq!(ledger.last_sequence(7, &[1; 32]), None);
+        assert_eq!(ledger.last_sequence(7), None);
     }
 
     #[test]
@@ -295,7 +300,7 @@ mod tests {
             matches!(err, SnapshotError::Order(OrderError::BadSignature)),
             "{err:?}"
         );
-        assert_eq!(ledger.last_sequence(7, &[4; 32]), None);
+        assert_eq!(ledger.last_sequence(7), None);
     }
 
     #[test]
@@ -343,7 +348,7 @@ mod tests {
             &mut Collected::default(),
         )
         .expect("first pass");
-        assert_eq!(ledger.last_sequence(7, &[6; 32]), Some(5));
+        assert_eq!(ledger.last_sequence(7), Some(5));
         let again = run_snapshot(
             true,
             &first,
@@ -421,7 +426,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, SnapshotError::QuiescedNotSupported));
-        assert_eq!(ledger.last_sequence(7, &[8; 32]), None);
+        assert_eq!(ledger.last_sequence(7), None);
     }
 
     #[test]
@@ -443,6 +448,72 @@ mod tests {
         assert_eq!(summary.content_root, hash::content_root(&stream));
         assert!(!sink.chunks.is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn refuses_an_expiry_too_far_ahead() {
+        let key = tenant();
+        let pub_key = key.public_key();
+        let mut order = order_for(&key, 7, [10; 32], 1);
+        order.expires_at_block = 10 + crate::order::MAX_ORDER_LIFETIME_BLOCKS + 1;
+        order.signature = key.sign(ORDER_CONTEXT, &order.signed_message()).unwrap();
+        let inputs = PassInputs {
+            dek: &DEK,
+            expected: expected(&pub_key, 7, 10),
+        };
+        let mut ledger = MemoryLedger::default();
+        let err = run_snapshot(
+            true,
+            &order,
+            &inputs,
+            &mut ledger,
+            &volume(),
+            &mut Collected::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SnapshotError::Order(OrderError::ExpiryTooFar)),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn an_older_sequence_under_a_new_snapshot_id_is_refused() {
+        // Strictly increasing per lease, whatever the snapshot ID.
+        let key = tenant();
+        let pub_key = key.public_key();
+        let mut ledger = MemoryLedger::default();
+        let root = volume();
+        let inputs = PassInputs {
+            dek: &DEK,
+            expected: expected(&pub_key, 7, 10),
+        };
+        run_snapshot(
+            true,
+            &order_for(&key, 7, [11; 32], 5),
+            &inputs,
+            &mut ledger,
+            &root,
+            &mut Collected::default(),
+        )
+        .expect("first");
+        let older = order_for(&key, 7, [12; 32], 3);
+        let err = run_snapshot(
+            true,
+            &older,
+            &inputs,
+            &mut ledger,
+            &root,
+            &mut Collected::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SnapshotError::Order(OrderError::Replay { got: 3, last: 5 })
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]

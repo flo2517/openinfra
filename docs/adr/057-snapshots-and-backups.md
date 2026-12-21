@@ -664,3 +664,33 @@ Status: Accepted, decided by the coordinator under the owner's delegation of 202
 - (b) Packed objects through the ordinary `Put`, as above. Chosen.
 
 **Next ADR (not written here).** Provider-to-provider restore: a tenant-signed read authorization for storage nodes, and the restore order that carries it.
+
+## Amendment 4 (Proposed): the snapshot order, its replay rule and its ledger
+
+Status: Proposed. Not accepted. It fixes the bytes of the tenant's order (§4.1 step 1), which §4.1 does not give, and the rules an Agent applies before it reads the volume. Implementation: `provider-agent/crates/agent-snapshot/src/order.rs`, `ledger.rs`, `run.rs` (local, not wired to any caller yet).
+
+**Signed message.** The tenant signs, with its composite key under the context `openinfra-snapshot-order-v2`:
+
+```
+ORDER_DOMAIN ("openinfra-snapshot-order-v2\0")
+‖ chain_genesis (32)        ‖ provider_id (32)      ‖ lease_id (u64 LE)
+‖ volume_id (32)            ‖ snapshot_id (32)      ‖ sequence (u64 LE)
+‖ consistency (u8: 1 CRASH_CONSISTENT, 2 QUIESCED)
+‖ expires_at_block (u64 LE) ‖ SHA-256(dek_wrapper)
+```
+
+The order carries `dek_wrapper`, the snapshot DEK sealed to the provider (ADR-045 §3). The signature covers its hash, so a relay cannot attach another wrapper to a valid signature. The order's bytes outside the signed message are its `tenant_public_key` and the signature.
+
+**Checks, in this order, before the volume is read.**
+
+1. The Agent's own lease tenant key must match the order's `tenant_public_key`.
+2. `chain_genesis`, `provider_id`, `lease_id` and `volume_id` must equal the Agent's own values. A signed order moved to another lease or provider is refused.
+3. The consistency mode is 1 or 2. Mode 2 is refused until ADR-057 stage 3.
+4. `expires_at_block` is not below the finalized block height the Agent observes now (expired).
+5. `expires_at_block` is at most `now + MAX_ORDER_LIFETIME_BLOCKS` (14,400 blocks, one day at 6-second blocks). A longer order is refused.
+6. The composite signature verifies (both halves, ADR-050 §1).
+7. **Replay.** `sequence` is strictly greater than the highest sequence recorded for the same `lease_id`. The rule is per lease, not per snapshot ID, so an older order cannot come back after a newer one whatever its snapshot ID, and another lease cannot use up this lease's sequence.
+
+**Ledger.** The highest sequence per lease is an append-only file of `"<lease_id> <sequence>\n"` lines. A record is synced to disk before the pass starts. A failed record refuses the pass. On load, bytes after the last newline are dropped: they were never synced, so no pass started under them. A malformed complete line fails the open, and the Agent refuses to snapshot rather than guess. The ledger is local to the Agent's state directory and is not replicated.
+
+**Not decided here.** Unwrapping `dek_wrapper`; the value of the expiry cap (a design choice to review); how the Agent learns the finalized block height it compares with.
