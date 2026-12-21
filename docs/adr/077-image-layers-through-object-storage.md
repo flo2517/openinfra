@@ -109,6 +109,30 @@ and G7 only if a paid node is ever allowed. None of them blocks the tenant-run c
 **Rollback.** Each stage keeps the previous one operable. Turning a stage off returns to direct pull by
 digest, which Stage 0 already verifies. It never switches to an unverified pull.
 
+### 5a. Gate status on paper, after acceptance
+
+What is closed without code, and what still needs a choice:
+
+| Gate | Status | Basis |
+|---|---|---|
+| G1 | **Closed for tenant-run nodes.** | The node set sits in the tenant's spec, so no on-chain placement state is needed. Still open for any paid or third-party node. |
+| G2 | **Closed for tenant-run nodes.** | The tenant checks its own copies with `Audit`. Still open before payment or rewards. |
+| G3 | **Open, one choice.** Layer keys reuse the ADR-068 seal under the tenant root, so no new scheme. Rotation and recovery for layer keys still need a rule. | Owner or coordinator decision needed. |
+| G4 | Closed. Layers are immutable. | No write protocol involved. |
+| G5 | Closed. Nothing is attached to the workload. | The mirror is local to the Agent. |
+| G6 | Closed. No writer is involved. | None. |
+| G7 | Closed for tenant-run nodes. | No payment in this design. |
+| G8 | **Open, analysis written here.** | See the consumer analysis below. |
+
+**G8 consumer analysis for `DeployRequest` field 17 (layer locator).** Consumers of `DeployRequest`:
+the Go tenant client's spec builder (`pkg/tenantclient`, which builds the sealed spec and so the
+`spec_hash`); the Rust deploy handler in `agent-api`; the executor's request validation and its test
+literals in `agent-executor` (`lib.rs`, `vm/mod.rs`); `agent-api`'s spec delivery, which overwrites
+`lease_id` and `lease_end` from the chain. The Control Plane's orchestrator builds container
+`DeployRequest`s without a locator, so it keeps today's bytes. The field is a `repeated` message, so an
+empty value encodes to nothing and every unsigned or unlocated spec keeps its `spec_hash`. Buf breaking
+must pass, and the golden tests from ADR-052 (fields 13 to 15) are extended to pin field 17 as absent.
+
 ## Threat model
 
 | Adversary | Attack | Mitigation | Residual risk |
