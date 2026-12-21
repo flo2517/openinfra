@@ -133,6 +133,12 @@ pub struct ContainerSpec {
     /// ADR-054 §5: the GPUs this container may see, chosen by the Agent. Empty
     /// means no GPU.
     pub gpu_device_ids: Vec<String>,
+    /// Extra environment entries `NAME=value`, appended after the GPU guard.
+    /// Empty for every workload today. Used for non-secret settings only
+    /// (a secret is passed as a file, never here).
+    pub env: Vec<String>,
+    /// Command override. Empty keeps the image's own command.
+    pub cmd: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -573,7 +579,16 @@ fn container_config(spec: &ContainerSpec, mut host_config: HostConfig) -> Config
     Config {
         image: Some(spec.image.clone()),
         labels: Some(spec.labels.clone()),
-        env: Some(vec![gpu_visibility_env(&spec.gpu_device_ids)]),
+        env: Some(
+            std::iter::once(gpu_visibility_env(&spec.gpu_device_ids))
+                .chain(spec.env.iter().cloned())
+                .collect(),
+        ),
+        cmd: if spec.cmd.is_empty() {
+            None
+        } else {
+            Some(spec.cmd.clone())
+        },
         host_config: Some(host_config),
         ..Default::default()
     }
@@ -1510,6 +1525,8 @@ impl DockerExecutor {
                 security_group_rules,
                 secrets_dir: None,
                 gpu_device_ids: Vec::new(),
+                env: Vec::new(),
+                cmd: Vec::new(),
             },
         ))
     }
@@ -3031,6 +3048,8 @@ mod tests {
             security_group_rules: None,
             secrets_dir: None,
             gpu_device_ids: vec!["1".to_string()],
+            env: Vec::new(),
+            cmd: Vec::new(),
         };
         let config = container_config(&spec, HostConfig::default());
         assert_eq!(
@@ -5019,6 +5038,8 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             secrets_dir: None,
+            env: Vec::new(),
+            cmd: Vec::new(),
         };
         let container_id = engine
             .create(&spec)
@@ -5049,6 +5070,8 @@ mod container_config_tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             secrets_dir: None,
+            env: Vec::new(),
+            cmd: Vec::new(),
         };
         let config = container_config(&spec, HostConfig::default());
         assert_eq!(
