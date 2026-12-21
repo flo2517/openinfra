@@ -858,8 +858,30 @@ stays an operator decision, like releasing a bond. (2) *`chain_mode: off`.* The 
 from Postgres and Redis heartbeats) never reads offers, and `OnChainSchedulingEnabled` is false by default, so
 default and dev deployments keep their place in the market. Only on-chain scheduling reads offers, so the Agent also
 publishes its offer once at the end of `join` (best effort, any `chain_mode`), and the daemon loop keeps it in sync in
-`verify` and `pull` modes. `RegistrationOrigin` (slice 2) and `LeaseOrigin` (slice 3, which needs a signed path for
+`verify` and `pull` modes. `RegistrationOrigin` (slice 2, below) and `LeaseOrigin` (slice 3, which needs a signed path for
 Created to Active, Expired and Disputed first) remain.
+
+### Implementation note: transitional root origins, slice 2 (issue #337)
+
+`RegistrationOrigin` and `register_provider_for` (call_index 2, retired and never reused) are removed; runtime
+spec 25 / transaction 15, the five version locations moved together. A provider now registers itself with the
+existing signed `register_provider(public_key)` (call_index 0), through the new `agent-chain::register` module
+(`register_once`, the same submitter as the bond and the activation) and the `agent-cli register` one-shot.
+The Control Plane's `EnsureActive` no longer submits any registration: for a provider with no finalized
+record it submits nothing and returns `ErrRegistrationSelfService` (a FailedPrecondition whose message names
+"own register_provider"), the Agent's join loop answers it by registering and retrying, and the next attempt
+attests `Registered -> Verified` as before. The join's three self-service waits (register, bond, activate) are
+mutually exclusive by message and covered by a test. Registration alone grants nothing: the provider still needs
+the Control Plane's Verified attestation, a bond of at least `MinStake`, and its own `activate`.
+
+What this does not change: the signed `register_provider` has always accepted an arbitrary `public_key`, and it
+is now the only way in, so an account could register a key that is not its own and make that key's real owner
+fail with `PublicKeyAlreadyRegistered`. The Verified attestation is what binds an account to its identity (the
+Control Plane only verifies a provider whose join signature proves the key), so a squatted key never becomes
+schedulable, but it can block a join. Binding the registered key to the signer on chain needs a Config bound on
+the account type and is left to the slice that moves the attestation off the sudo key. The dev stack's bootstrap
+(`make dev-up`) and the E2E suites register through the join (operator-node source, funded account), and
+`make dev-up` runs `agent-cli register` before `agent-cli bond`.
 
 ### Amendment to the #401 note: a rollback fallback for Agents without a chain source
 

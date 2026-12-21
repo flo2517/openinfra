@@ -106,8 +106,8 @@ const (
 // 19/11 after ADR-047 slice 6/6 removed calculate_reward and RewardOrigin:
 // a call removal moves transaction_version, so this pair moves with it.
 const (
-	SupportedSpecVersion        = 24
-	SupportedTransactionVersion = 14
+	SupportedSpecVersion        = 25
+	SupportedTransactionVersion = 15
 )
 
 // Errors, all named refusals.

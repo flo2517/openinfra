@@ -166,8 +166,8 @@ impl FinalityTracker {
 /// Issue #337 (ADR-049 §2 slice 1): 23/13 -> 24/14 -- resource-market loses
 /// its three root-gated `_for` calls (call_index 2, 3, 5); this Agent now
 /// signs its own `announce_offer`.
-pub const EXPECTED_SPEC_VERSION: u32 = 24;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 14;
+pub const EXPECTED_SPEC_VERSION: u32 = 25;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 15;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source

@@ -112,7 +112,6 @@ impl frame_support::traits::SortedMembers<u64> for Adjudicators {
 }
 
 impl crate::Config for Test {
-    type RegistrationOrigin = frame_system::EnsureRoot<u64>;
     type StatusOrigin = frame_system::EnsureRoot<u64>;
     // ADR-049 stage C: root (rollback arm) OR the adjudicator account standing
     // in for the governance origin, so the tests can tell the two apart.
@@ -179,15 +178,21 @@ fn register_and_verify(provider: u64, key_byte: u8) {
 // ---------------------------------------------------------------------
 
 #[test]
-fn delegated_registration_requires_authorized_origin_and_emits_event() {
+fn registration_is_the_providers_own_signed_call_and_emits_event() {
     new_test_ext().execute_with(|| {
+        // ADR-049 stage D (issue #337): no privileged registration exists any
+        // more -- root and unsigned origins are refused, only the provider's
+        // own signature registers it.
         assert_noop!(
-            ProviderRegistry::register_provider_for(RuntimeOrigin::signed(9), 1, [1; 32]),
+            ProviderRegistry::register_provider(RuntimeOrigin::root(), [1; 32]),
             sp_runtime::DispatchError::BadOrigin
         );
-        assert_ok!(ProviderRegistry::register_provider_for(
-            RuntimeOrigin::root(),
-            1,
+        assert_noop!(
+            ProviderRegistry::register_provider(RuntimeOrigin::none(), [1; 32]),
+            sp_runtime::DispatchError::BadOrigin
+        );
+        assert_ok!(ProviderRegistry::register_provider(
+            RuntimeOrigin::signed(1),
             [1; 32]
         ));
 
@@ -202,21 +207,27 @@ fn delegated_registration_requires_authorized_origin_and_emits_event() {
 }
 
 #[test]
-fn delegated_registration_rejects_duplicate_account_and_public_key() {
+fn a_self_registered_provider_still_needs_the_attested_verification_edge() {
     new_test_ext().execute_with(|| {
-        assert_ok!(ProviderRegistry::register_provider_for(
-            RuntimeOrigin::root(),
-            1,
+        assert_ok!(ProviderRegistry::register_provider(
+            RuntimeOrigin::signed(1),
             [1; 32]
         ));
+        // Registration alone grants nothing: the provider cannot verify or
+        // activate itself, and a stranger cannot move it either.
         assert_noop!(
-            ProviderRegistry::register_provider_for(RuntimeOrigin::root(), 1, [2; 32]),
-            Error::<Test>::AlreadyRegistered
+            ProviderRegistry::activate(RuntimeOrigin::signed(1)),
+            Error::<Test>::InvalidStatusTransition
         );
         assert_noop!(
-            ProviderRegistry::register_provider_for(RuntimeOrigin::root(), 2, [1; 32]),
-            Error::<Test>::PublicKeyAlreadyRegistered
+            ProviderRegistry::set_status(RuntimeOrigin::signed(1), 1, ProviderStatus::Verified),
+            sp_runtime::DispatchError::BadOrigin
         );
+        assert_ok!(ProviderRegistry::set_status(
+            RuntimeOrigin::root(),
+            1,
+            ProviderStatus::Verified
+        ));
     });
 }
 

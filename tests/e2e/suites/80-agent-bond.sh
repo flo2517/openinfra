@@ -159,7 +159,7 @@ grep -q "chain spec guard passed" <<<"$fund_output" || fail "the funding script 
 grep -q "funded" <<<"$fund_output" || fail "the funding script did not report funding: $fund_output"
 log "Row 2a passed: the funding script funded $account against the live dev chain"
 
-# Join: the Control Plane registers + verifies, hits the bond precondition,
+# Join: the Agent registers itself, the Control Plane verifies, hits the bond precondition,
 # the Agent bonds, the retry completes activation. The join's own log
 # (tracing -> stderr, captured here) carries the bond submission lines.
 # Outer retries follow agent_join_with_retry's rationale (a client-side

@@ -62,6 +62,9 @@ set -euo pipefail
 #   PROVIDER_STAKE     default 1000 -- mirrors the runtime's
 #                      MinProviderStake (blockchain/runtime/src/lib.rs);
 #                      the amount the provider must be able to bond
+#   REGISTRATION_HEADROOM default 20 -- ADR-049 stage D: the provider pays its
+#                      own register_provider fee before bonding, on top of the
+#                      bond and the float below.
 #   FEE_FLOAT          default 100 -- ADR-046 §2's operational float on top
 #                      of the bond (Amendment 1 rule 2's third condition).
 #                      #298 (ADR-046) is merged: fees are charged up front on
@@ -89,7 +92,13 @@ SUBSTRATE_RPC_URL=${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}
 # only under-fund (loudly, at the provider's bond step), never over-fund.
 PROVIDER_STAKE=${PROVIDER_STAKE:-1000}
 FEE_FLOAT=${FEE_FLOAT:-100}
-FUND_AMOUNT=$((PROVIDER_STAKE + FEE_FLOAT))
+# ADR-049 stage D (issue #337): the provider now pays its OWN registration fee
+# (register_provider, a few units) BEFORE its bond, so the account must hold
+# bond + fee float AFTER that fee, or the bond step refuses "free balance does
+# not cover the bond ... missing N". The headroom covers the registration and
+# a few retried submissions; it is spendable float, not part of the bond.
+REGISTRATION_HEADROOM=${REGISTRATION_HEADROOM:-20}
+FUND_AMOUNT=$((PROVIDER_STAKE + FEE_FLOAT + REGISTRATION_HEADROOM))
 
 # The dev FUNDER key (issue #312): this script's own signing identity for
 # the funding transfers -- never the bridge/sudo key (the Control Plane's;
@@ -249,7 +258,7 @@ echo "fund-dev-providers: chain spec guard passed ('$chain_name' is a dev spec)"
 # makes "funded" an honest claim.
 fund_one() {
   local account="$1" label="$2"
-  echo "fund-dev-providers: funding $label (account=$account, amount=$FUND_AMOUNT = MinProviderStake $PROVIDER_STAKE + fee float $FEE_FLOAT)"
+  echo "fund-dev-providers: funding $label (account=$account, amount=$FUND_AMOUNT = MinProviderStake $PROVIDER_STAKE + fee float $FEE_FLOAT + registration headroom $REGISTRATION_HEADROOM)"
   local fund_output="" attempt=0 funded=0
   for attempt in $(seq 1 10); do
     if fund_output=$(

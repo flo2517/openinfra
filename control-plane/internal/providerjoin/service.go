@@ -373,6 +373,13 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 				return nil, status.Error(codes.FailedPrecondition,
 					"provider activation requires a self-service on-chain bond (ADR-036); registration is recorded, bond the provider then retry")
 			}
+			if errors.Is(registerErr, blockchainbridge.ErrRegistrationSelfService) {
+				// ADR-049 stage D (issue #337): the Control Plane no longer
+				// registers a provider on its behalf. The Agent submits its
+				// own register_provider; the join retry then finds it.
+				return nil, status.Error(codes.FailedPrecondition,
+					"provider registration requires the provider's own register_provider (ADR-049); the Agent submits it, then retry")
+			}
 			if errors.Is(registerErr, blockchainbridge.ErrActivationSelfService) {
 				// ADR-049 stage C: the Verified -> Active edge is the
 				// provider's own activate() -- the Control Plane never

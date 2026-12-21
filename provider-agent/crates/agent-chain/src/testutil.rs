@@ -30,9 +30,10 @@ pub(crate) struct TestChain {
     /// The finalized block number every read targets (the mock's "chain").
     pub finalized_number: AtomicU64,
     pub fail_reads: AtomicBool,
-    /// When set, `readiness()` refuses (the lag/staleness gate's shape).
+    /// When set, report a best head 99 blocks ahead of the finalized head.
     pub not_ready: AtomicBool,
     pub spec_version: u32,
+    expected_spec_version: u32,
 }
 
 impl TestChain {
@@ -53,6 +54,7 @@ impl TestChain {
             // 13/6), this pair stays where those tests pin it until the
             // deferred cosmetic follow-up syncs all of them together.
             spec_version: 12,
+            expected_spec_version: 12,
         }
     }
 
@@ -163,23 +165,19 @@ impl ChainVerifier for TestChain {
     }
 
     async fn lag_status(&self) -> Result<LagStatus, ChainError> {
+        let finalized = self.finalized_head().await?;
+        let announced = self
+            .not_ready
+            .load(Ordering::SeqCst)
+            .then(|| FinalizedHead {
+                hash: [8u8; 32],
+                number: finalized.number + 99,
+            });
         Ok(LagStatus {
-            finalized: FinalizedHead {
-                hash: [7u8; 32],
-                number: self.finalized_number.load(Ordering::SeqCst),
-            },
-            announced: None,
+            finalized,
+            announced,
             finalized_head_stale: None,
         })
-    }
-
-    async fn readiness(&self) -> Result<(), ChainError> {
-        if self.not_ready.load(Ordering::SeqCst) {
-            return Err(ChainError::Readiness(
-                crate::verifier::ReadinessRefusal::FinalityLag { lag: 99, max: 20 },
-            ));
-        }
-        Ok(())
     }
 
     async fn read_storage_finalized(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
@@ -233,7 +231,7 @@ impl ChainVerifier for TestChain {
 
     fn expected_runtime_version(&self) -> ExpectedRuntimeVersion {
         ExpectedRuntimeVersion {
-            spec_version: self.spec_version,
+            spec_version: self.expected_spec_version,
             transaction_version: 5,
         }
     }
