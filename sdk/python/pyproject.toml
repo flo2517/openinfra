@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "OpenInfra tenant SDK for Python (ADR-062 Stage D): encodes and signs the tenant's calls, checked against the Go vectors."
 requires-python = ">=3.10"
 # The one runtime dependency: Python's standard library has no Ed25519.
-dependencies = ["cryptography>=42"]
+dependencies = ["cryptography>=48"]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
