@@ -227,7 +227,12 @@ log "mailbox listening on 127.0.0.1:${mailbox_port}"
 # --- the disposable PULL-mode Agent (joins through the CP, then the CP stops) --
 agent_dir="$(mktemp -d)"
 agent_port=50130
-provider_id="$(start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
+# Placement zone (suite 60's approach): the chain picks any Active candidate
+# with capacity, and stopped Compose providers stay on chain. Without a zone the
+# tenant's lease can land on another provider, and this pull Agent only discovers
+# leases naming its own account. A per-run zone limits the candidate set to it.
+zone_70="e2e-70-$(date +%s)-$RANDOM"
+provider_id="$(E2E_AGENT_ZONE="$zone_70" start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
   || fail "pull agent failed to join/start"
 log "pull agent joined as $provider_id (chain_mode: pull, mailbox http://127.0.0.1:${mailbox_port}, port $agent_port)"
 
@@ -328,6 +333,7 @@ set +e
   --image "$row1_image" \
   --workload-id "$row1_workload" \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+  --zone "$zone_70" \
   --duration-blocks 20000 \
   --wait-secs 120 >"$tenant_out" 2>&1
 row1_rc=$?
