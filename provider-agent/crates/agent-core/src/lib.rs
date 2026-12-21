@@ -1,3 +1,4 @@
+pub mod alarm;
 pub mod callerauth;
 pub mod composite;
 pub mod disconnect;
