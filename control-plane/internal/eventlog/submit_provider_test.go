@@ -160,7 +160,7 @@ func attestedEntry(t *testing.T, signer testSigner, subjectID string, anchor *ev
 	return eventlog.Sign(signer, eventlog.SubjectProviderAttested, []byte(subjectID), 1, eventlog.ZeroHash, "RUNNING", []byte(`{"state":"RUNNING"}`), anchor)
 }
 
-// TestSubmitProviderSignedStoresAProviderAttestedEntry checks ADR-076's
+// TestSubmitProviderSignedStoresAProviderAttestedEntry checks ADR-039 Amendment 1's
 // per-provider subject: the owning provider appends to its own chain.
 func TestSubmitProviderSignedStoresAProviderAttestedEntry(t *testing.T) {
 	ctx, pool := newEventLogTestPool(t)

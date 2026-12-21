@@ -1,4 +1,4 @@
--- ADR-076: provider-attested event subject. A Provider Agent signs the events
+-- ADR-039 Amendment 1: provider-attested event subject. A Provider Agent signs the events
 -- it attests (deploy and stop confirmations) on its own per-provider chain,
 -- keyed by provider_id and workload_id. The Control Plane keeps appending to
 -- WORKLOAD_LIFECYCLE, so the two writers never share a sequence.
