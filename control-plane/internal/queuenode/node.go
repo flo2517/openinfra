@@ -156,6 +156,7 @@ type Node struct {
 	replay   *replayCache
 	listener net.Listener
 	server   *grpc.Server
+	held     queryLimiter
 }
 
 var (
@@ -270,6 +271,7 @@ func (n *Node) serviceDesc() *grpc.ServiceDesc {
 			{MethodName: "Receive", Handler: n.unary(PathReceive, n.doReceive)},
 			{MethodName: "Ack", Handler: n.unary(PathAck, n.doAck)},
 			{MethodName: "DeadLetters", Handler: n.unary(PathDeadLetters, n.doDeadLetters)},
+			{MethodName: "HeldEntry", Handler: n.heldEntryHandler()},
 		},
 	}
 }

@@ -95,6 +95,8 @@ func runQueue(args []string, out io.Writer) error {
 		return runQueueCreate(args[1:], out)
 	case "setup":
 		return runQueueSetup(args[1:], out)
+	case "recover":
+		return runQueueRecover(args[1:], out)
 	}
 	return fmt.Errorf("unknown queue command %q", args[0])
 }

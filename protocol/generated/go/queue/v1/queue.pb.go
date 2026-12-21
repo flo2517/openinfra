@@ -565,6 +565,171 @@ func (x *DeadLettersResponse) GetSequences() []uint64 {
 	return nil
 }
 
+// HeldEntryRequest asks one node what it holds at one sequence of one
+// producer's chain. The producer's composite signature covers the node's
+// genesis and provider, the queue, the producer, the sequence and valid_until.
+type HeldEntryRequest struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	QueueId            []byte                 `protobuf:"bytes,1,opt,name=queue_id,json=queueId,proto3" json:"queue_id,omitempty"`
+	ProducerKey        []byte                 `protobuf:"bytes,2,opt,name=producer_key,json=producerKey,proto3" json:"producer_key,omitempty"` // 32-byte short id of the producer
+	Sequence           uint64                 `protobuf:"varint,3,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	Genesis            []byte                 `protobuf:"bytes,4,opt,name=genesis,proto3" json:"genesis,omitempty"`                                                   // 32 bytes: the node must be on this chain
+	Provider           []byte                 `protobuf:"bytes,5,opt,name=provider,proto3" json:"provider,omitempty"`                                                 // 32 bytes: the node's provider account
+	ValidUntil         uint64                 `protobuf:"varint,6,opt,name=valid_until,json=validUntil,proto3" json:"valid_until,omitempty"`                          // unix seconds; at most 300 seconds ahead
+	CompositePublicKey []byte                 `protobuf:"bytes,7,opt,name=composite_public_key,json=compositePublicKey,proto3" json:"composite_public_key,omitempty"` // must hash to producer_key
+	QuerySignature     []byte                 `protobuf:"bytes,8,opt,name=query_signature,json=querySignature,proto3" json:"query_signature,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *HeldEntryRequest) Reset() {
+	*x = HeldEntryRequest{}
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HeldEntryRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HeldEntryRequest) ProtoMessage() {}
+
+func (x *HeldEntryRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HeldEntryRequest.ProtoReflect.Descriptor instead.
+func (*HeldEntryRequest) Descriptor() ([]byte, []int) {
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *HeldEntryRequest) GetQueueId() []byte {
+	if x != nil {
+		return x.QueueId
+	}
+	return nil
+}
+
+func (x *HeldEntryRequest) GetProducerKey() []byte {
+	if x != nil {
+		return x.ProducerKey
+	}
+	return nil
+}
+
+func (x *HeldEntryRequest) GetSequence() uint64 {
+	if x != nil {
+		return x.Sequence
+	}
+	return 0
+}
+
+func (x *HeldEntryRequest) GetGenesis() []byte {
+	if x != nil {
+		return x.Genesis
+	}
+	return nil
+}
+
+func (x *HeldEntryRequest) GetProvider() []byte {
+	if x != nil {
+		return x.Provider
+	}
+	return nil
+}
+
+func (x *HeldEntryRequest) GetValidUntil() uint64 {
+	if x != nil {
+		return x.ValidUntil
+	}
+	return 0
+}
+
+func (x *HeldEntryRequest) GetCompositePublicKey() []byte {
+	if x != nil {
+		return x.CompositePublicKey
+	}
+	return nil
+}
+
+func (x *HeldEntryRequest) GetQuerySignature() []byte {
+	if x != nil {
+		return x.QuerySignature
+	}
+	return nil
+}
+
+// HeldEntryResponse answers with the stored entry's digest or nothing. It
+// never carries the payload, the ciphertext or the signature.
+type HeldEntryResponse struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Held            bool                   `protobuf:"varint,1,opt,name=held,proto3" json:"held,omitempty"`
+	EntryDigest     []byte                 `protobuf:"bytes,2,opt,name=entry_digest,json=entryDigest,proto3" json:"entry_digest,omitempty"` // 32 bytes when held
+	FinalizedHeight uint64                 `protobuf:"varint,3,opt,name=finalized_height,json=finalizedHeight,proto3" json:"finalized_height,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *HeldEntryResponse) Reset() {
+	*x = HeldEntryResponse{}
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HeldEntryResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HeldEntryResponse) ProtoMessage() {}
+
+func (x *HeldEntryResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_queue_v1_queue_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HeldEntryResponse.ProtoReflect.Descriptor instead.
+func (*HeldEntryResponse) Descriptor() ([]byte, []int) {
+	return file_openinfra_queue_v1_queue_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *HeldEntryResponse) GetHeld() bool {
+	if x != nil {
+		return x.Held
+	}
+	return false
+}
+
+func (x *HeldEntryResponse) GetEntryDigest() []byte {
+	if x != nil {
+		return x.EntryDigest
+	}
+	return nil
+}
+
+func (x *HeldEntryResponse) GetFinalizedHeight() uint64 {
+	if x != nil {
+		return x.FinalizedHeight
+	}
+	return 0
+}
+
 var File_openinfra_queue_v1_queue_proto protoreflect.FileDescriptor
 
 const file_openinfra_queue_v1_queue_proto_rawDesc = "" +
@@ -614,12 +779,27 @@ const file_openinfra_queue_v1_queue_proto_rawDesc = "" +
 	"\bqueue_id\x18\x01 \x01(\fR\aqueueId\x12!\n" +
 	"\fproducer_key\x18\x02 \x01(\fR\vproducerKey\"3\n" +
 	"\x13DeadLettersResponse\x12\x1c\n" +
-	"\tsequences\x18\x01 \x03(\x04R\tsequences2\xdb\x02\n" +
+	"\tsequences\x18\x01 \x03(\x04R\tsequences\"\x9e\x02\n" +
+	"\x10HeldEntryRequest\x12\x19\n" +
+	"\bqueue_id\x18\x01 \x01(\fR\aqueueId\x12!\n" +
+	"\fproducer_key\x18\x02 \x01(\fR\vproducerKey\x12\x1a\n" +
+	"\bsequence\x18\x03 \x01(\x04R\bsequence\x12\x18\n" +
+	"\agenesis\x18\x04 \x01(\fR\agenesis\x12\x1a\n" +
+	"\bprovider\x18\x05 \x01(\fR\bprovider\x12\x1f\n" +
+	"\vvalid_until\x18\x06 \x01(\x04R\n" +
+	"validUntil\x120\n" +
+	"\x14composite_public_key\x18\a \x01(\fR\x12compositePublicKey\x12'\n" +
+	"\x0fquery_signature\x18\b \x01(\fR\x0equerySignature\"u\n" +
+	"\x11HeldEntryResponse\x12\x12\n" +
+	"\x04held\x18\x01 \x01(\bR\x04held\x12!\n" +
+	"\fentry_digest\x18\x02 \x01(\fR\ventryDigest\x12)\n" +
+	"\x10finalized_height\x18\x03 \x01(\x04R\x0ffinalizedHeight2\xb5\x03\n" +
 	"\fQueueService\x12O\n" +
 	"\x06Append\x12!.openinfra.queue.v1.AppendRequest\x1a\".openinfra.queue.v1.AppendResponse\x12R\n" +
 	"\aReceive\x12\".openinfra.queue.v1.ReceiveRequest\x1a#.openinfra.queue.v1.ReceiveResponse\x12F\n" +
 	"\x03Ack\x12\x1e.openinfra.queue.v1.AckRequest\x1a\x1f.openinfra.queue.v1.AckResponse\x12^\n" +
-	"\vDeadLetters\x12&.openinfra.queue.v1.DeadLettersRequest\x1a'.openinfra.queue.v1.DeadLettersResponseBEZCgithub.com/openinfra/network/protocol/generated/go/queue/v1;queuev1b\x06proto3"
+	"\vDeadLetters\x12&.openinfra.queue.v1.DeadLettersRequest\x1a'.openinfra.queue.v1.DeadLettersResponse\x12X\n" +
+	"\tHeldEntry\x12$.openinfra.queue.v1.HeldEntryRequest\x1a%.openinfra.queue.v1.HeldEntryResponseBEZCgithub.com/openinfra/network/protocol/generated/go/queue/v1;queuev1b\x06proto3"
 
 var (
 	file_openinfra_queue_v1_queue_proto_rawDescOnce sync.Once
@@ -633,7 +813,7 @@ func file_openinfra_queue_v1_queue_proto_rawDescGZIP() []byte {
 	return file_openinfra_queue_v1_queue_proto_rawDescData
 }
 
-var file_openinfra_queue_v1_queue_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_openinfra_queue_v1_queue_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_openinfra_queue_v1_queue_proto_goTypes = []any{
 	(*AppendRequest)(nil),       // 0: openinfra.queue.v1.AppendRequest
 	(*AppendResponse)(nil),      // 1: openinfra.queue.v1.AppendResponse
@@ -643,18 +823,22 @@ var file_openinfra_queue_v1_queue_proto_goTypes = []any{
 	(*AckResponse)(nil),         // 5: openinfra.queue.v1.AckResponse
 	(*DeadLettersRequest)(nil),  // 6: openinfra.queue.v1.DeadLettersRequest
 	(*DeadLettersResponse)(nil), // 7: openinfra.queue.v1.DeadLettersResponse
+	(*HeldEntryRequest)(nil),    // 8: openinfra.queue.v1.HeldEntryRequest
+	(*HeldEntryResponse)(nil),   // 9: openinfra.queue.v1.HeldEntryResponse
 }
 var file_openinfra_queue_v1_queue_proto_depIdxs = []int32{
 	0, // 0: openinfra.queue.v1.QueueService.Append:input_type -> openinfra.queue.v1.AppendRequest
 	2, // 1: openinfra.queue.v1.QueueService.Receive:input_type -> openinfra.queue.v1.ReceiveRequest
 	4, // 2: openinfra.queue.v1.QueueService.Ack:input_type -> openinfra.queue.v1.AckRequest
 	6, // 3: openinfra.queue.v1.QueueService.DeadLetters:input_type -> openinfra.queue.v1.DeadLettersRequest
-	1, // 4: openinfra.queue.v1.QueueService.Append:output_type -> openinfra.queue.v1.AppendResponse
-	3, // 5: openinfra.queue.v1.QueueService.Receive:output_type -> openinfra.queue.v1.ReceiveResponse
-	5, // 6: openinfra.queue.v1.QueueService.Ack:output_type -> openinfra.queue.v1.AckResponse
-	7, // 7: openinfra.queue.v1.QueueService.DeadLetters:output_type -> openinfra.queue.v1.DeadLettersResponse
-	4, // [4:8] is the sub-list for method output_type
-	0, // [0:4] is the sub-list for method input_type
+	8, // 4: openinfra.queue.v1.QueueService.HeldEntry:input_type -> openinfra.queue.v1.HeldEntryRequest
+	1, // 5: openinfra.queue.v1.QueueService.Append:output_type -> openinfra.queue.v1.AppendResponse
+	3, // 6: openinfra.queue.v1.QueueService.Receive:output_type -> openinfra.queue.v1.ReceiveResponse
+	5, // 7: openinfra.queue.v1.QueueService.Ack:output_type -> openinfra.queue.v1.AckResponse
+	7, // 8: openinfra.queue.v1.QueueService.DeadLetters:output_type -> openinfra.queue.v1.DeadLettersResponse
+	9, // 9: openinfra.queue.v1.QueueService.HeldEntry:output_type -> openinfra.queue.v1.HeldEntryResponse
+	5, // [5:10] is the sub-list for method output_type
+	0, // [0:5] is the sub-list for method input_type
 	0, // [0:0] is the sub-list for extension type_name
 	0, // [0:0] is the sub-list for extension extendee
 	0, // [0:0] is the sub-list for field type_name
@@ -671,7 +855,7 @@ func file_openinfra_queue_v1_queue_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_openinfra_queue_v1_queue_proto_rawDesc), len(file_openinfra_queue_v1_queue_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   8,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

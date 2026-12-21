@@ -53,6 +53,9 @@ type producerState struct {
 	Sequence      uint64       `json:"sequence"`
 	PrevEntryHash string       `json:"prev_entry_hash"`
 	Pending       *pendingSend `json:"pending,omitempty"`
+	// Abandoned keeps entries that no replica can accept any more (ADR-060
+	// Amendment 4), with their bytes, so the abandon can be checked later.
+	Abandoned []pendingSend `json:"abandoned,omitempty"`
 }
 
 type pendingSend struct {
