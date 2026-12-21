@@ -1,7 +1,9 @@
+pub mod callerauth;
 pub mod composite;
 pub mod disconnect;
 pub mod endpoint_pool;
 pub mod errors;
+pub mod eventlog;
 pub mod float;
 pub mod identity;
 pub mod local_state;

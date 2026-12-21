@@ -285,6 +285,11 @@ func run() error {
 	service := providerjoin.NewService(providerRepository, providerjoin.NewRedisHeartbeatStore(redisClient), registrar)
 	service.SetWorkloadService(workloadService)
 	service.SetEventExporter(eventLogRepository)
+	// ADR-039 §3 / issue #339: accept Provider Agent-signed event entries.
+	service.SetProviderEventSink(eventLogRepository)
+	// ADR-039 §5: verify each provider-signed entry's chain anchor against the
+	// finalized canonical chain before storing it.
+	eventLogRepository.SetChainAnchorChecker(blockchainbridge.NewChainAnchorVerifier(chainClient))
 	// ADR-013 §3: push the current active-validator allowlist to Agents on
 	// every heartbeat. chainClient already implements ValidatorSource via
 	// RPCClient.LatestActiveNetworkValidators; a read failure degrades to
