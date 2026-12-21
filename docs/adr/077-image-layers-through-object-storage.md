@@ -138,7 +138,7 @@ digest, which Stage 0 already verifies. It never switches to an unverified pull.
 
 ## Decisions for the owner
 
-1. **How does Docker get the layers?** Recommended: option A. Option B is simpler but weakens the Stage 0 check.
+1. **How does Docker get the layers?** Chosen by the owner on 2026-12-21: option A. Option B is simpler but weakens the Stage 0 check.
    - **A. Local OCI mirror in the Agent (recommended).** Keeps the digest check strict. Adds one loopback listener and a small distribution-API server.
    - **B. `docker load` from a tar.** Less code. The loaded image has no repository digest, so the Stage 0 check must be relaxed to the image config digest, which is weaker.
    - **C. Keep the public registry; use storage only as a backup.** No new code. The #345 criterion "deploys with no central registry" stays unmet.
