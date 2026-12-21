@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. It authorizes no code. It is the replication gate that ADR-060 §4 and its Out of scope section
+Accepted (by the repository owner, 2026-12-21, via the project's decision card: option 1, the R=5, W=3 single-writer quorum). Acceptance authorizes the protocol only; it authorizes no code, and the queue store still needs its own storage gate. It is the replication gate that ADR-060 §4 and its Out of scope section
 name for the leaderless quorum append (R=5, W=3). Refs #351.
 
 **Numbering note.** `069` is not on `main` or on any open PR branch when this was written. `068` is accepted
