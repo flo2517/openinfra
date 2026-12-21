@@ -289,7 +289,7 @@ impl ChainState {
 }
 
 /// Writes a file atomically: a temporary file in the same directory, synced, then renamed.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChainError> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChainError> {
     let dir = path
         .parent()
         .ok_or(ChainError::Malformed("no parent directory"))?;
