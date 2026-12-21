@@ -678,8 +678,6 @@ jobs:
         # dependency graph pulls in unrelated polkadot-sdk WASM/PolkaVM
         # test-fixture crates that do not tolerate SKIP_WASM_BUILD, so it
         # must not be set for "Check node compilation" below.
-        env:
-          SKIP_WASM_BUILD: "1"
         # OPENINFRA_METADATA_OUT makes dump_runtime_metadata write the built
         # runtime's metadata for the comparison step below -- no second build.
         env:
