@@ -1,0 +1,8 @@
+Metadata-Version: 2.4
+Name: openinfra-tenant-sdk
+Version: 0.1.0
+Summary: OpenInfra tenant SDK for Python (ADR-062 Stage D): encodes and signs the tenant's calls, checked against the Go vectors.
+Requires-Python: >=3.10
+Requires-Dist: cryptography>=42
+Provides-Extra: test
+Requires-Dist: pytest>=8; extra == "test"

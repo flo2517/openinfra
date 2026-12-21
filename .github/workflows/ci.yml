@@ -984,8 +984,8 @@ jobs:
   tenant-sdk:
     # ADR-062 Stages D and E: the TypeScript SDK and the Terraform provider
     # are client-side modules outside control-plane/, so the Control Plane
-    # job never runs them. The TypeScript tests also read the Go-generated
-    # vectors in sdk/vectors, so this job is the cross-language check.
+    # job never runs them. The TypeScript and Python tests also read the
+    # Go-generated vectors in sdk/vectors, so this job is the cross-language check.
     name: Tenant SDK / TypeScript and Terraform
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -1014,6 +1014,12 @@ jobs:
       - name: Build and test the TypeScript SDK against the Go vectors
         working-directory: sdk/typescript
         run: npm test
+      - name: Test the Python SDK against the Go vectors and the runtime manifest
+        working-directory: sdk/python
+        run: |
+          python3 -m venv "$RUNNER_TEMP/py-sdk"
+          "$RUNNER_TEMP/py-sdk/bin/pip" install --quiet -e ".[test]"
+          "$RUNNER_TEMP/py-sdk/bin/python" -m pytest -q
       - name: Verify the Go vectors are not stale
         working-directory: control-plane
         run: go test -count=1 ./pkg/tenantclient/ -run SDKVectors
