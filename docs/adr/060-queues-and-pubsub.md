@@ -518,6 +518,15 @@ Status: **Proposed**. Nothing merges on it, and no code for it is written yet, u
 3. If every replica answers `nothing`, and the pending entry's signed `deadline` is at or below the finalized height that each replica reports in its answer, the entry can no longer be accepted by any node. The client then abandons S and keeps the abandoned entry bytes in the state, so the abandon can be checked later.
 4. If any replica does not answer, the client keeps refusing and names the replica that did not answer.
 
+**Under quorum.** The entry may be held by some replicas and not others, below the write quorum W. The client then branches on the deadline, read from the finalized height each replica reports:
+
+- **Deadline not passed.** The client resends the same signed entry bytes to each replica that answered `nothing`. The bytes, the digest and the message id are the same, so a replica that already holds the entry answers `already_stored`, and the send is idempotent. Once W replicas hold the digest, the entry is durably sent and the client clears the pending state. Until then the client keeps the entry pending and reports the count, as "held by N of M".
+- **Deadline passed.** The entry is on fewer than W replicas and no node can accept it any more. The client does not abandon it and does not report it as durably sent. It reports "held by N of M" and refuses.
+
+**Why there is no copy route past the deadline.** A replica that holds the entry could copy it to the others. The copy would need a proof that it was stored before the deadline. The only proof available is one replica's signed statement of the height at which it stored the entry, and a single lying replica can make that statement. Other replicas would then accept an entry past its deadline on one node's word. So this amendment does not allow a copy past the deadline. The cost is that an entry held by fewer than W replicas after its deadline stays under quorum, and its durability is the operator's problem until a separate design exists.
+
+**Producer rule that follows.** The client refuses to send an entry whose deadline is closer than the time it needs to reach quorum. The margin is set by the client's configured retry window, and it is stated in the client's error text. This keeps the under-quorum case from happening in the normal path.
+
 **Node rule this needs.** A node refuses `Append` for an entry whose `deadline` is at or below its own finalized height. The rule is new, and it is what makes step 3 safe: after the deadline, no node can accept the entry, so "nothing" at every replica is final for that entry. Until the rule is built, abandon is not allowed.
 
 **What this does not prove.** Nothing can be proven against a lying node. A node that holds an entry and answers `nothing`, or answers a fork, is not detected by this query alone. The client can only refuse when replicas disagree, when a replica is silent, or when a deadline has not yet passed. Quorum across the replica set is the only protection against one node lying, and the policy's write quorum is what it relies on.
