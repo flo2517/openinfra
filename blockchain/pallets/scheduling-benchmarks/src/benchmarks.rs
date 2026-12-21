@@ -161,8 +161,8 @@ mod scheduling {
         );
     }
 
-    /// The trusted-relayer confirmation writer: a real scheduled lease
-    /// (Created -- OQ6's gate passes), then the measured root-gated
+    /// The trusted-relayer confirmation writer: a real scheduled and
+    /// activated lease (OQ6's gate passes), then the measured root-gated
     /// confirmation.
     #[benchmark]
     fn confirm_deployed() {
@@ -237,14 +237,25 @@ mod scheduling {
             pallet_scheduling::SPEC_VERSION_V1,
             no_delivery(),
         ));
-        pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
+        let lease_id = pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
             .expect("setup scheduled")
-            .lease_id
+            .lease_id;
+        // OQ6's gate: only a started lease is confirmable, so the winner
+        // activates it first (unmeasured).
+        let provider = pallet_scheduling::ScheduledLeases::<T>::get(lease_id)
+            .expect("setup recorded")
+            .provider;
+        assert_ok!(pallet_openinfra_lease::Pallet::<T>::activate_lease(
+            RawOrigin::Signed(provider).into(),
+            lease_id
+        ));
+        lease_id
     }
 }
 
-/// `pallet-lease::update_lease_state`'s TERMINAL path (PR #272 review O-2,
-/// issue #253 item 2): the Active -> Completed transition with a real
+/// `pallet-lease`'s TERMINAL path (PR #272 review O-2, issue #253 item 2;
+/// `expire_lease` since ADR-045 Amendment 2 removed `update_lease_state`):
+/// the Active -> Expired transition with a real
 /// scheduling record behind it, so the measured dispatch carries the hook's
 /// full work -- `scheduled_reservation` (the ScheduledLeases read),
 /// `release_capacity` (the Committed read + write), `record_terminal_block`
@@ -257,17 +268,15 @@ mod scheduling {
 /// -- through the runtime's REAL `OnLeaseTerminal` bridge (T = Runtime: no
 /// mirror, no mock).
 ///
-/// One weight covers every transition of the extrinsic (FRAME charges one
-/// weight per call): the terminal arm is the heaviest (the hook fires), so
-/// the lighter arms (Created -> Active, Active -> Disputed) carry an upper
-/// bound -- the conservative direction. The other two terminal arms
-/// (Active -> Expired, Disputed -> Completed) fire the identical hook
-/// keyed on the new state; their measured cost is this one's.
+/// The other terminal arms (Active -> Completed through
+/// `request_completion`, Disputed -> Completed through
+/// `resolve_lease_dispute`) fire the identical hook keyed on the new state;
+/// their measured cost is this one's.
 ///
 /// `create_lease` keeps its pre-existing `()` zero stub: ADR-038 §3 already
 /// names the sibling pallets' stubbed weights as a known pre-existing gap
 /// out of scope here, and issue #253's boundary for pallet-lease is
-/// `update_lease_state`'s weight only.
+/// the lease calls' weights only.
 #[benchmarks]
 mod lease {
     use crate::{
@@ -279,14 +288,55 @@ mod lease {
     use frame_system::RawOrigin;
     use pallet_openinfra_lease::{Call, LeaseState};
 
+    /// ADR-045 Amendment 2's provider-signed start: `Created -> Active`.
+    /// The lighter arm (no terminal hook), measured so the runtime's
+    /// derived weight can be re-fit from a real run.
     #[benchmark]
-    fn update_lease_state() {
+    fn activate_lease() {
+        setup_candidates::<T>(1);
+        let hash = workload_id_hash(4);
+        let caller = whitelisted_caller::<T::AccountId>();
+        T::endow_account(&caller, BENCH_ENDOWMENT);
+        assert_ok!(pallet_scheduling::Pallet::<T>::schedule_workload(
+            RawOrigin::Signed(caller).into(),
+            hash,
+            pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+            requirements(),
+            constraints::<T>(),
+            T::MaxDuration::get(),
+            pallet_scheduling::SPEC_VERSION_V1,
+            delivery(),
+        ));
+        let lease_id = pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
+            .expect("setup scheduled")
+            .lease_id;
+        let provider = pallet_scheduling::ScheduledLeases::<T>::get(lease_id)
+            .expect("setup recorded")
+            .provider;
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(provider), lease_id);
+
+        assert_eq!(
+            pallet_openinfra_lease::Leases::<T>::get(lease_id)
+                .expect("lease exists")
+                .state,
+            LeaseState::Active,
+            "the provider's activation committed"
+        );
+    }
+
+    /// ADR-045 Amendment 2's permissionless expiry: `Active -> Expired`
+    /// after the deadline, the TERMINAL arm (the hook fires), signed by an
+    /// unrelated account.
+    #[benchmark]
+    fn expire_lease() {
         // A real scheduled lease: the full schedule_workload decision
         // (record + committed capacity + the max-shape ADR-045 §4
         // delivery locators, so the measured terminal dispatch carries
         // the hook's locator removal with a PRESENT key -- the worst
         // case), moved to Active so the measured transition is the
-        // terminal Active -> Completed arm.
+        // terminal Active -> Expired arm.
         setup_candidates::<T>(1);
         let hash = workload_id_hash(5);
         let caller = whitelisted_caller::<T::AccountId>();
@@ -310,14 +360,19 @@ mod lease {
         let provider = pallet_scheduling::ScheduledLeases::<T>::get(lease_id)
             .expect("setup recorded")
             .provider;
-        assert_ok!(pallet_openinfra_lease::Pallet::<T>::update_lease_state(
-            RawOrigin::Root.into(),
-            lease_id,
-            LeaseState::Active
+        assert_ok!(pallet_openinfra_lease::Pallet::<T>::activate_lease(
+            RawOrigin::Signed(provider.clone()).into(),
+            lease_id
         ));
 
+        let end = pallet_openinfra_lease::Leases::<T>::get(lease_id)
+            .expect("lease exists")
+            .end;
+        frame_system::Pallet::<T>::set_block_number(end);
+        let anyone: T::AccountId = account("anyone", 0, 0);
+
         #[extrinsic_call]
-        _(RawOrigin::Root, lease_id, LeaseState::Completed);
+        _(RawOrigin::Signed(anyone), lease_id);
 
         // The hook's real effects, on the real ledgers: the lease is
         // terminal, the record's committed amounts are released, the
@@ -327,7 +382,7 @@ mod lease {
             pallet_openinfra_lease::Leases::<T>::get(lease_id)
                 .expect("lease exists")
                 .state,
-            LeaseState::Completed,
+            LeaseState::Expired,
             "the transition committed"
         );
         assert_eq!(
@@ -349,7 +404,7 @@ mod lease {
 
     /// ADR-045 §5's consumer-signed stop (issue #229 slice 1): the
     /// measured dispatch is the lease's own `consumer` completing its
-    /// `Active` lease -- the same terminal arm `update_lease_state` runs
+    /// `Active` lease -- the same terminal arm `expire_lease` runs
     /// (the #252 hook fires: capacity released, terminal block recorded,
     /// ADR-045 §4 delivery locators removed -- the setup seeds the
     /// max-shape delivery), so the measured read/write set is the
@@ -380,10 +435,9 @@ mod lease {
         let provider = pallet_scheduling::ScheduledLeases::<T>::get(lease_id)
             .expect("setup recorded")
             .provider;
-        assert_ok!(pallet_openinfra_lease::Pallet::<T>::update_lease_state(
-            RawOrigin::Root.into(),
-            lease_id,
-            LeaseState::Active
+        assert_ok!(pallet_openinfra_lease::Pallet::<T>::activate_lease(
+            RawOrigin::Signed(provider.clone()).into(),
+            lease_id
         ));
 
         #[extrinsic_call]

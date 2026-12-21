@@ -7,6 +7,22 @@
 //! its own provider key (ADR-044 §1.2: the identity key IS the chain account).
 //! This module owns that path:
 //!
+//! - **the lease is activated by the provider first** (ADR-045 Amendment 2,
+//!   issue #337): the Control Plane no longer holds a root key that moves a
+//!   lease `Created -> Active` before dispatching the deploy, so the lease is
+//!   still `Created` when the deploy arrives. Once the workload is RUNNING
+//!   locally, the worker reads the lease from verified finalized state and,
+//!   when it is `Created`, signs and submits `activate_lease(lease_id)` (the
+//!   lease's provider is the only signer the runtime accepts) through the
+//!   same [`sign_and_submit`] path, waits (bounded, like the marker wait)
+//!   until the lease reads `Active` at the finalized head, and only THEN
+//!   submits `confirm_deployed_by_provider`. An `Active` lease skips the
+//!   activation; an absent, terminal (`Completed`/`Expired`) or `Disputed`
+//!   lease, a lease that names another provider, and a lease at/past its
+//!   `end` are never activated (the runtime refuses each) -- the worker
+//!   leaves them alone with a log. Activation is idempotent for the Agent:
+//!   every retry re-reads the finalized lease first, so a transition that
+//!   landed after a lost response is never resubmitted.
 //! - **single-flight queue** (design §4.2): one confirmation in flight per
 //!   lease (enqueue dedupes by `lease_id`), and the worker processes the
 //!   queue strictly sequentially -- one extrinsic in flight per account at a
@@ -65,7 +81,8 @@
 //!   extrinsic (pool admission is not dispatch), the marker never appears,
 //!   and the bounded attempts expire into the named residual above -- the
 //!   lease is terminal, there is nothing left to confirm. The Agent's own
-//!   rescan skips non-Active leases for the same reason.
+//!   rescan skips terminal/`Disputed` leases for the same reason (a `Created`
+//!   lease is resumed: the worker activates it first).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -93,6 +110,18 @@ use crate::verifier::{ChainError, ChainVerifier};
 /// refused before any call is ever encoded against it.
 pub const SCHEDULING_PALLET_INDEX: u8 = 19;
 
+/// `pallet-lease`'s index in the same `construct_runtime!` ordering (Lease
+/// 12). Pinned by the golden fixture `call_activate_lease.bin` and by the
+/// runtime-source drift test below.
+pub const LEASE_PALLET_INDEX: u8 = 12;
+
+/// `activate_lease`'s `call_index` in `pallet-lease` (ADR-045 Amendment 2:
+/// `update_lease_state`'s call_index 1 is retired, never reused; 2 is
+/// `request_completion`; 3 is the provider-signed `Created -> Active` edge;
+/// 4/5/6 are `expire_lease`/`dispute_lease`/`resolve_lease_dispute`, none of
+/// which this Agent signs).
+pub const ACTIVATE_LEASE_CALL_INDEX: u8 = 3;
+
 /// `confirm_deployed_by_provider`'s `call_index` (pallet-scheduling; the A1
 /// extrinsic merged on main).
 pub const CONFIRM_DEPLOYED_BY_PROVIDER_CALL_INDEX: u8 = 4;
@@ -106,6 +135,19 @@ pub fn confirm_deployed_call(lease_id: u64) -> Vec<u8> {
     let mut call = Vec::with_capacity(10);
     call.push(SCHEDULING_PALLET_INDEX);
     call.push(CONFIRM_DEPLOYED_BY_PROVIDER_CALL_INDEX);
+    call.extend_from_slice(&lease_id.to_le_bytes());
+    call
+}
+
+/// Builds the `activate_lease(lease_id)` call bytes (ADR-045 Amendment 2):
+/// pallet index 12 ++ call index 3 ++ `lease_id` as the fixed 8-byte
+/// little-endian u64 the pallet declares (no compact encoding). Signed by the
+/// lease's provider; the runtime refuses any other signer, a lease that is
+/// not `Created`, and a lease at/after its end.
+pub fn activate_lease_call(lease_id: u64) -> Vec<u8> {
+    let mut call = Vec::with_capacity(10);
+    call.push(LEASE_PALLET_INDEX);
+    call.push(ACTIVATE_LEASE_CALL_INDEX);
     call.extend_from_slice(&lease_id.to_le_bytes());
     call
 }
@@ -153,6 +195,27 @@ enum Outcome {
     /// the last error, when the final attempt failed rather than merely
     /// timing out.
     Pending(Option<ChainError>),
+    /// The lease can never be activated or confirmed from this state (absent
+    /// at the finalized head, terminal, `Disputed`, past its `end`, or naming
+    /// another provider): the runtime would refuse the extrinsic, so the
+    /// worker submits nothing and stops without burning retries. Carries the
+    /// reason for the log.
+    NotConfirmable(String),
+}
+
+/// Where the lease stands before the confirmation is submitted
+/// (ADR-045 Amendment 2): the result of the activation step.
+#[derive(Debug)]
+enum Activation {
+    /// The lease reads `Active` in verified finalized state (it was already
+    /// Active, or this attempt's `activate_lease` finalized).
+    Active,
+    /// `activate_lease` was submitted but the lease did not read `Active`
+    /// within the bounded wait: no confirmation is submitted; the attempt
+    /// loop retries (re-reading first).
+    NotYetActive,
+    /// Not activatable/confirmable -- see [`Outcome::NotConfirmable`].
+    Refused(String),
 }
 
 /// The single-flight provider-signed confirmation queue (design §4).
@@ -250,15 +313,18 @@ impl ConfirmationSubmitter {
     ///
     /// - non-zero: already confirmed on chain, nothing to do (the chain --
     ///   not a local flag -- is the source of truth);
-    /// - zero with the lease still `Active`: the confirmation was never
-    ///   recorded (an Agent kill between local RUNNING and submission):
-    ///   re-enqueue it. The pallet's idempotence makes the resubmission
-    ///   exactly-once even if an earlier attempt's extrinsic was still in
-    ///   flight when the Agent died;
-    /// - zero with the lease absent or not `Active` (OQ6's gate refuses a
-    ///   terminal lease at dispatch anyway, and a `Created` lease was never
-    ///   deployed-authorized), or an unparseable local `lease_id`: skipped
-    ///   with a log -- there is nothing confirmable.
+    /// - zero with the lease still `Active` or `Created`: the confirmation
+    ///   was never recorded (an Agent kill between local RUNNING and
+    ///   submission -- or between RUNNING and the provider-signed
+    ///   `activate_lease` of ADR-045 Amendment 2, which leaves the lease
+    ///   `Created`): re-enqueue it; the worker activates a `Created` lease
+    ///   first. The pallets' idempotence plus the worker's re-read make the
+    ///   resubmission exactly-once even if an earlier attempt's extrinsic was
+    ///   still in flight when the Agent died;
+    /// - zero with the lease absent or terminal/`Disputed` (OQ6's gate
+    ///   refuses a terminal lease at dispatch anyway), or an unparseable
+    ///   local `lease_id`: skipped with a log -- there is nothing
+    ///   confirmable.
     ///
     /// Returns the number of confirmations enqueued. Chain-read failures
     /// propagate: the caller (agent-cli's boot task) retries -- a
@@ -296,14 +362,14 @@ impl ConfirmationSubmitter {
                         "restart rescan: lease absent at the finalized head; nothing to confirm"
                     );
                 }
-                Some(lease) if lease.state != LeaseState::Active => {
-                    // Terminal or not-yet-active leases are not confirmable
-                    // (OQ6's gate refuses terminal/expired at dispatch; a
-                    // Created lease was never deployed-authorized).
+                Some(lease) if !matches!(lease.state, LeaseState::Created | LeaseState::Active) => {
+                    // Terminal/Disputed leases are not confirmable (OQ6's
+                    // gate refuses terminal/expired at dispatch, and the
+                    // runtime never activates them).
                     info!(
                         lease_id,
                         state = ?lease.state,
-                        "restart rescan: lease is not Active; confirmation not resumed"
+                        "restart rescan: lease is terminal/disputed; confirmation not resumed"
                     );
                 }
                 Some(_) => {
@@ -474,9 +540,17 @@ impl ConfirmationWorker {
                         lease_id,
                         error = ?last_error,
                         attempts = self.timing.max_attempts,
-                        "deploy confirmation still pending after bounded attempts; \
-                         the restart rescan resumes it (the workload keeps running -- \
+                        "lease activation / deploy confirmation still pending after bounded \
+                         attempts; the restart rescan resumes it (the workload keeps running -- \
                          a slow finality never fails a deploy, design J4)"
+                    );
+                }
+                Outcome::NotConfirmable(reason) => {
+                    warn!(
+                        lease_id,
+                        %reason,
+                        "lease is not activatable/confirmable from its finalized state; \
+                         nothing submitted (the runtime would refuse it)"
                     );
                 }
             }
@@ -494,6 +568,9 @@ impl ConfirmationWorker {
         for attempt in 1..=self.timing.max_attempts.max(1) {
             match self.attempt(lease_id).await {
                 Ok(Outcome::Confirmed(block)) => return Outcome::Confirmed(block),
+                // Terminal for this lease: retrying cannot change a refused
+                // state, so the bounded attempts are not burned on it.
+                Ok(Outcome::NotConfirmable(reason)) => return Outcome::NotConfirmable(reason),
                 Ok(Outcome::Pending(_)) => {
                     // Submitted and relayed, but the marker did not appear
                     // within the bounded wait: back off and try again (the
@@ -511,16 +588,28 @@ impl ConfirmationWorker {
         Outcome::Pending(last_error)
     }
 
-    /// One attempt: re-read the marker (idempotence first), then sign and
-    /// submit `confirm_deployed_by_provider(lease_id)` through the shared
-    /// provider-signed path, and wait for the marker in verified finalized
-    /// state.
+    /// One attempt: re-read the marker (idempotence first), make sure the
+    /// lease is `Active` in verified finalized state (submitting the
+    /// provider-signed `activate_lease` when it is `Created`, ADR-045
+    /// Amendment 2), then sign and submit `confirm_deployed_by_provider
+    /// (lease_id)` through the shared provider-signed path, and wait for the
+    /// marker in verified finalized state.
     async fn attempt(&self, lease_id: u64) -> Result<Outcome, ChainError> {
         // Idempotence first (design §4.4): a previous attempt may have
         // landed -- the re-read is always safe and stops the loop without a
         // second extrinsic.
         if let Some(block) = self.confirmed_block(lease_id).await? {
             return Ok(Outcome::Confirmed(block));
+        }
+
+        // ADR-045 Amendment 2: the lease is `Created` when the deploy arrives
+        // (no Control Plane root activation any more). Activate it ourselves
+        // -- and only confirm once the lease READS Active at the finalized
+        // head; the relay's acknowledgement is never the evidence.
+        match self.ensure_active(lease_id).await? {
+            Activation::Active => {}
+            Activation::NotYetActive => return Ok(Outcome::Pending(None)),
+            Activation::Refused(reason) => return Ok(Outcome::NotConfirmable(reason)),
         }
 
         sign_and_submit(
@@ -536,6 +625,101 @@ impl ConfirmationWorker {
         match self.wait_for_confirmation(lease_id).await {
             Some(block) => Ok(Outcome::Confirmed(block)),
             None => Ok(Outcome::Pending(None)),
+        }
+    }
+
+    /// The activation step (ADR-045 Amendment 2), decided from the verified
+    /// finalized lease:
+    ///
+    /// - `Active`: nothing to submit;
+    /// - `Created`: sign and submit `activate_lease(lease_id)`, then poll
+    ///   the lease (bounded by [`SubmitTiming::finality_wait`]) until it
+    ///   reads `Active` -- a lease that terminalizes meanwhile stops the wait
+    ///   as refused, an expired wait is [`Activation::NotYetActive`];
+    /// - absent, `Completed`, `Expired`, `Disputed`, naming another
+    ///   provider, or already at/past its `end` (the runtime refuses
+    ///   activation at/after the lease end): [`Activation::Refused`], no
+    ///   extrinsic.
+    ///
+    /// A chain read or submission failure propagates (a verification that
+    /// cannot complete is never a pass); the attempt loop retries it.
+    async fn ensure_active(&self, lease_id: u64) -> Result<Activation, ChainError> {
+        let lease = match self.verifier.read_lease(lease_id).await? {
+            Some(lease) => lease,
+            None => {
+                return Ok(Activation::Refused(format!(
+                    "no lease {lease_id} at the finalized head"
+                )))
+            }
+        };
+        if lease.provider != self.account {
+            return Ok(Activation::Refused(
+                "the finalized lease names a different provider than this Agent".to_string(),
+            ));
+        }
+        match lease.state {
+            LeaseState::Active => return Ok(Activation::Active),
+            LeaseState::Created => {}
+            other => {
+                return Ok(Activation::Refused(format!(
+                    "lease state is {other:?}: only a Created lease is activated"
+                )))
+            }
+        }
+        let head = self.verifier.finalized_head().await?;
+        if head.number >= u64::from(lease.end) {
+            return Ok(Activation::Refused(format!(
+                "finalized block {} is at or past the lease's end ({}): the runtime refuses \
+                 activation",
+                head.number, lease.end
+            )));
+        }
+
+        sign_and_submit(
+            &*self.verifier,
+            &*self.identity,
+            &self.account,
+            &activate_lease_call(lease_id),
+        )
+        .await?;
+
+        Ok(self.wait_for_activation(lease_id).await)
+    }
+
+    /// Polls the lease until it reads `Active` or the bounded wait expires
+    /// (the same wall-clock bound as the marker wait). Read failures are
+    /// logged and polled through; a lease that becomes terminal/absent ends
+    /// the wait as refused.
+    async fn wait_for_activation(&self, lease_id: u64) -> Activation {
+        let deadline = Instant::now() + self.timing.finality_wait;
+        loop {
+            match self.verifier.read_lease(lease_id).await {
+                Ok(Some(lease)) => match lease.state {
+                    LeaseState::Active => return Activation::Active,
+                    LeaseState::Created => {}
+                    other => {
+                        return Activation::Refused(format!(
+                            "lease state became {other:?} while waiting for activation"
+                        ))
+                    }
+                },
+                Ok(None) => {
+                    return Activation::Refused(format!(
+                        "lease {lease_id} disappeared while waiting for activation"
+                    ))
+                }
+                Err(error) => {
+                    warn!(
+                        lease_id,
+                        %error,
+                        "activation finality wait: lease read failed; polling on"
+                    );
+                }
+            }
+            if Instant::now() >= deadline {
+                return Activation::NotYetActive;
+            }
+            tokio::time::sleep(self.timing.poll_interval).await;
         }
     }
 
@@ -605,6 +789,9 @@ mod tests {
         nonce: std::sync::atomic::AtomicU64,
         submissions: Mutex<Vec<Vec<u8>>>,
         confirm_on_submit: bool,
+        /// A submitted `activate_lease` flips the stored lease to Active
+        /// (simulating a finalized block containing it).
+        activate_on_submit: bool,
         fail_reads: bool,
         finalized_number: u64,
     }
@@ -616,6 +803,7 @@ mod tests {
                 nonce: std::sync::atomic::AtomicU64::new(0),
                 submissions: Mutex::new(Vec::new()),
                 confirm_on_submit: true,
+                activate_on_submit: true,
                 fail_reads: false,
                 finalized_number: 100,
             }
@@ -648,6 +836,31 @@ mod tests {
                     u32::from_le_bytes(bytes.as_slice().try_into().expect("4-byte marker"))
                 }
                 None => 0,
+            }
+        }
+
+        fn lease_state(&self, lease_id: u64) -> Option<codec::LeaseState> {
+            self.storage
+                .lock()
+                .unwrap()
+                .get(&codec::leases_storage_key(lease_id))
+                .map(|bytes| codec::Lease::decode(bytes).expect("lease").state)
+        }
+
+        /// The 10-byte call tail of every submitted extrinsic, in order.
+        fn submitted_calls(&self) -> Vec<Vec<u8>> {
+            self.submissions
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|extrinsic| extrinsic[extrinsic.len() - 10..].to_vec())
+                .collect()
+        }
+
+        fn created_lease(&self, provider: [u8; 32], resource_hash: [u8; 32]) -> codec::Lease {
+            codec::Lease {
+                state: codec::LeaseState::Created,
+                ..self.active_lease(provider, resource_hash)
             }
         }
 
@@ -747,24 +960,39 @@ mod tests {
 
         async fn submit_extrinsic(&self, extrinsic: &[u8]) -> Result<(), ChainError> {
             self.submissions.lock().unwrap().push(extrinsic.to_vec());
-            if self.confirm_on_submit {
-                // Simulate inclusion: the call is the extrinsic's tail --
-                // pallet index ++ call index ++ lease_id (8-byte LE u64).
-                let call = &extrinsic[extrinsic.len() - 10..];
-                if call[..2]
+            // Simulate inclusion: the call is the extrinsic's tail --
+            // pallet index ++ call index ++ lease_id (8-byte LE u64).
+            let call = &extrinsic[extrinsic.len() - 10..];
+            if self.activate_on_submit
+                && call[..2] == [LEASE_PALLET_INDEX, ACTIVATE_LEASE_CALL_INDEX]
+            {
+                let mut lease_id = [0u8; 8];
+                lease_id.copy_from_slice(&call[2..]);
+                let lease_id = u64::from_le_bytes(lease_id);
+                let key = codec::leases_storage_key(lease_id);
+                let mut storage = self.storage.lock().unwrap();
+                if let Some(bytes) = storage.get(&key).cloned() {
+                    let mut lease = codec::Lease::decode(&bytes).expect("lease");
+                    if lease.state == codec::LeaseState::Created {
+                        lease.state = codec::LeaseState::Active;
+                        storage.insert(key, lease.encode());
+                    }
+                }
+            }
+            if self.confirm_on_submit
+                && call[..2]
                     == [
                         SCHEDULING_PALLET_INDEX,
                         CONFIRM_DEPLOYED_BY_PROVIDER_CALL_INDEX,
                     ]
-                {
-                    let mut lease_id = [0u8; 8];
-                    lease_id.copy_from_slice(&call[2..]);
-                    let lease_id = u64::from_le_bytes(lease_id);
-                    self.storage.lock().unwrap().insert(
-                        codec::deploy_confirmations_storage_key(lease_id),
-                        (self.finalized_number as u32).to_le_bytes().to_vec(),
-                    );
-                }
+            {
+                let mut lease_id = [0u8; 8];
+                lease_id.copy_from_slice(&call[2..]);
+                let lease_id = u64::from_le_bytes(lease_id);
+                self.storage.lock().unwrap().insert(
+                    codec::deploy_confirmations_storage_key(lease_id),
+                    (self.finalized_number as u32).to_le_bytes().to_vec(),
+                );
             }
             Ok(())
         }
@@ -848,12 +1076,100 @@ mod tests {
         );
     }
 
+    #[test]
+    fn activate_lease_call_is_pallet_12_call_index_3_with_a_fixed_u64_lease_id() {
+        // [12, 3, lease_id as 8-byte LE]: pallet-lease is runtime pallet 12,
+        // activate_lease call_index 3 (ADR-045 Amendment 2); NO compact
+        // encoding -- the pallet declares a plain u64. Mirrors the
+        // confirm_deployed pin above and the golden fixture
+        // `call_activate_lease.bin`.
+        assert_eq!(
+            activate_lease_call(7),
+            vec![12u8, 3u8, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(activate_lease_call(7)[2..], 7u64.to_le_bytes());
+        assert_eq!(
+            activate_lease_call(0x0102_0304_0506_0708)[2..],
+            [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01],
+            "little-endian, fixed width"
+        );
+        assert_ne!(
+            activate_lease_call(7)[..2],
+            confirm_deployed_call(7)[..2],
+            "activation and confirmation are different calls on different pallets"
+        );
+    }
+
+    /// Reads a sibling workspace's source (the drift tests' shared helper;
+    /// the same cross-directory read verifier.rs and bond.rs use).
+    fn sibling_source(relative: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+        std::fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!("could not read {} at {}: {error}", relative, path.display())
+        })
+    }
+
+    #[test]
+    fn lease_pallet_index_matches_the_runtime_construct_runtime() {
+        let contents = sibling_source("../../../blockchain/runtime/src/lib.rs");
+        let mut last_index: Option<u8> = None;
+        let mut declared: Option<u8> = None;
+        for line in contents.lines() {
+            let trimmed = line.trim();
+            if let Some(value) = trimmed.strip_prefix("#[runtime::pallet_index(") {
+                last_index = value.trim_end_matches(")]").trim().parse().ok();
+            }
+            if trimmed.starts_with("pub type Lease ") || trimmed.starts_with("pub type Lease:") {
+                declared = last_index;
+                break;
+            }
+        }
+        let declared = declared.expect("`pub type Lease` with a pallet_index in the runtime");
+        assert_eq!(
+            declared, LEASE_PALLET_INDEX,
+            "the runtime declares Lease at pallet_index {declared}, but submit.rs's \
+             LEASE_PALLET_INDEX is {LEASE_PALLET_INDEX} -- update it"
+        );
+    }
+
+    #[test]
+    fn activate_lease_call_index_matches_the_pallet_source() {
+        // The runtime half (ADR-045 Amendment 2) declares `activate_lease`
+        // at call_index 3; this fails until that pallet change is in the
+        // checkout, and from then on guards a renumbering.
+        let contents = sibling_source("../../../blockchain/pallets/lease/src/lib.rs");
+        let mut last_index: Option<u8> = None;
+        let mut declared: Option<u8> = None;
+        for line in contents.lines() {
+            let trimmed = line.trim();
+            if let Some(value) = trimmed.strip_prefix("#[pallet::call_index(") {
+                last_index = value.trim_end_matches(")]").trim().parse().ok();
+            }
+            if trimmed.starts_with("pub fn activate_lease") {
+                declared = last_index;
+                break;
+            }
+        }
+        let declared = declared.unwrap_or_else(|| {
+            panic!(
+                "could not find `pub fn activate_lease` with a #[pallet::call_index(N)] \
+                 annotation in pallet-lease's source"
+            )
+        });
+        assert_eq!(
+            declared, ACTIVATE_LEASE_CALL_INDEX,
+            "pallet-lease declares activate_lease at call_index {declared}, but submit.rs's \
+             ACTIVATE_LEASE_CALL_INDEX is {ACTIVATE_LEASE_CALL_INDEX} -- update the constant"
+        );
+    }
+
     // --- the signing + submission path (test 3's Agent-side half) ---------
 
     #[tokio::test]
     async fn the_submitted_extrinsic_is_signed_by_the_agents_own_account_and_verifies() {
         let (identity, account, _dir) = test_identity(0x11);
         let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &chain.active_lease(account, [0x33; 32]));
         let submitter = ConfirmationSubmitter::with_timing(
             Arc::clone(&chain) as Arc<dyn ChainVerifier>,
             identity,
@@ -925,6 +1241,8 @@ mod tests {
     async fn single_flight_dedupes_one_confirmation_per_lease() {
         let (identity, account, _dir) = test_identity(0x22);
         let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &chain.active_lease(account, [0x33; 32]));
+        chain.with_lease(8, &chain.active_lease(account, [0x34; 32]));
         let submitter = ConfirmationSubmitter::with_timing(
             Arc::clone(&chain) as Arc<dyn ChainVerifier>,
             identity,
@@ -970,6 +1288,7 @@ mod tests {
             confirm_on_submit: false,
             ..MockChain::new()
         });
+        chain.with_lease(7, &chain.active_lease(account, [0x33; 32]));
         let timing = SubmitTiming {
             max_attempts: 3,
             ..fast_timing()
@@ -993,6 +1312,288 @@ mod tests {
         // The nonce advanced per attempt: sequential nonces, one extrinsic in
         // flight per account at a time (design §4.2).
         assert_eq!(chain.nonce.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    // --- ADR-045 Amendment 2: the provider activates the lease first ------
+
+    #[tokio::test]
+    async fn a_created_lease_is_activated_then_confirmed_in_order() {
+        let (identity, account, _dir) = test_identity(0x81);
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &chain.created_lease(account, [0x33; 32]));
+        let submitter = ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            fast_timing(),
+        );
+        assert!(submitter.enqueue(7));
+        wait_drained(&submitter).await;
+
+        assert_eq!(
+            chain.submitted_calls(),
+            vec![activate_lease_call(7), confirm_deployed_call(7)],
+            "activate_lease first, confirm_deployed_by_provider second, nothing else"
+        );
+        assert_eq!(
+            chain.lease_state(7),
+            Some(codec::LeaseState::Active),
+            "the lease reads Active in finalized state"
+        );
+        assert_eq!(chain.confirmation(7), 100, "the marker landed");
+        // Sequential nonces: one extrinsic in flight per account at a time.
+        assert_eq!(chain.nonce.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn an_active_lease_skips_the_activation() {
+        let (identity, account, _dir) = test_identity(0x82);
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &chain.active_lease(account, [0x33; 32]));
+        let submitter = ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            fast_timing(),
+        );
+        submitter.enqueue(7);
+        wait_drained(&submitter).await;
+
+        assert_eq!(
+            chain.submitted_calls(),
+            vec![confirm_deployed_call(7)],
+            "an already-Active lease is confirmed without a second activation"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_lease_states_submit_nothing() {
+        // Absent, Completed, Expired, Disputed, another provider's lease and
+        // a lease already at/past its end: the runtime refuses each, so the
+        // Agent submits neither activate_lease nor confirm -- and the
+        // bounded attempts are not burned on them (a single read pass).
+        let (identity, account, _dir) = test_identity(0x83);
+        let chain = Arc::new(MockChain::new());
+        let base = chain.created_lease(account, [0x33; 32]);
+        for (lease_id, state) in [
+            (1u64, codec::LeaseState::Completed),
+            (2, codec::LeaseState::Expired),
+            (3, codec::LeaseState::Disputed),
+        ] {
+            chain.with_lease(
+                lease_id,
+                &codec::Lease {
+                    state,
+                    ..base.clone()
+                },
+            );
+        }
+        chain.with_lease(
+            4,
+            &codec::Lease {
+                provider: [0x99; 32],
+                ..base.clone()
+            },
+        );
+        // Created but the finalized head (100) is at the lease's end.
+        chain.with_lease(5, &codec::Lease { end: 100, ..base });
+        // lease 6: absent.
+        let submitter = ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            fast_timing(),
+        );
+        for lease_id in 1..=6u64 {
+            assert!(submitter.enqueue(lease_id));
+        }
+        wait_drained(&submitter).await;
+
+        assert_eq!(
+            chain.submission_count(),
+            0,
+            "no extrinsic for a lease the runtime would refuse"
+        );
+        assert_eq!(
+            chain.nonce.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the signing path was never entered"
+        );
+        for lease_id in 1..=6u64 {
+            assert_eq!(chain.confirmation(lease_id), 0);
+        }
+        assert_eq!(chain.lease_state(5), Some(codec::LeaseState::Created));
+    }
+
+    #[tokio::test]
+    async fn an_activation_that_never_finalizes_blocks_the_confirmation_with_bounded_retries() {
+        let (identity, account, _dir) = test_identity(0x84);
+        let chain = Arc::new(MockChain {
+            activate_on_submit: false,
+            ..MockChain::new()
+        });
+        chain.with_lease(7, &chain.created_lease(account, [0x33; 32]));
+        let submitter = ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            SubmitTiming {
+                max_attempts: 3,
+                ..fast_timing()
+            },
+        );
+        submitter.enqueue(7);
+        wait_drained(&submitter).await;
+
+        let calls = chain.submitted_calls();
+        assert_eq!(
+            calls,
+            vec![activate_lease_call(7); 3],
+            "exactly max_attempts activation submissions, and NEVER a confirmation: the \
+             lease never read Active at the finalized head"
+        );
+        assert_eq!(chain.confirmation(7), 0);
+        assert_eq!(
+            chain.lease_state(7),
+            Some(codec::LeaseState::Created),
+            "the relay's acknowledgement is not evidence"
+        );
+        assert_eq!(submitter.pending(), 0, "the dedupe entry is released");
+    }
+
+    #[tokio::test]
+    async fn a_late_finalizing_activation_is_not_resubmitted_by_the_retry() {
+        // The first attempt's wait expires before the activation finalizes;
+        // by the retry the lease reads Active, so the retry only confirms
+        // (idempotent: the finalized re-read comes first).
+        let (identity, account, _dir) = test_identity(0x85);
+        let chain = Arc::new(MockChain {
+            activate_on_submit: false,
+            ..MockChain::new()
+        });
+        chain.with_lease(7, &chain.created_lease(account, [0x33; 32]));
+        let submitter = ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            SubmitTiming {
+                finality_wait: Duration::from_millis(60),
+                retry_backoff: Duration::from_millis(150),
+                ..fast_timing()
+            },
+        );
+        submitter.enqueue(7);
+        // The activation finalizes during the retry backoff.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        chain.with_lease(7, &chain.active_lease(account, [0x33; 32]));
+        wait_drained(&submitter).await;
+
+        assert_eq!(
+            chain.submitted_calls(),
+            vec![activate_lease_call(7), confirm_deployed_call(7)],
+            "one activation, then the confirmation once the lease read Active"
+        );
+        assert_eq!(chain.confirmation(7), 100);
+    }
+
+    #[tokio::test]
+    async fn a_lease_that_terminalizes_while_awaiting_activation_stops_without_confirming() {
+        let (identity, account, _dir) = test_identity(0x86);
+        let chain = Arc::new(MockChain {
+            activate_on_submit: false,
+            ..MockChain::new()
+        });
+        chain.with_lease(7, &chain.created_lease(account, [0x33; 32]));
+        let submitter = ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            SubmitTiming {
+                finality_wait: Duration::from_millis(500),
+                ..fast_timing()
+            },
+        );
+        submitter.enqueue(7);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let mut completed = chain.created_lease(account, [0x33; 32]);
+        completed.state = codec::LeaseState::Completed;
+        chain.with_lease(7, &completed);
+        wait_drained(&submitter).await;
+
+        assert_eq!(
+            chain.submitted_calls(),
+            vec![activate_lease_call(7)],
+            "no retry and no confirmation for a lease that became terminal"
+        );
+        assert_eq!(chain.confirmation(7), 0);
+    }
+
+    #[tokio::test]
+    async fn activation_read_failures_propagate_as_retryable_errors() {
+        let (identity, account, _dir) = test_identity(0x87);
+        let chain = Arc::new(MockChain {
+            fail_reads: true,
+            ..MockChain::new()
+        });
+        chain.with_lease(7, &chain.created_lease(account, [0x33; 32]));
+        let submitter = ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            fast_timing(),
+        );
+        submitter.enqueue(7);
+        wait_drained(&submitter).await;
+        assert_eq!(
+            chain.submission_count(),
+            0,
+            "an unverifiable lease state is never a pass: nothing is submitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_signed_activation_extrinsic_verifies_against_the_agents_key() {
+        let (identity, account, _dir) = test_identity(0x88);
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &chain.created_lease(account, [0x33; 32]));
+        let submitter = ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            fast_timing(),
+        );
+        submitter.enqueue(7);
+        wait_drained(&submitter).await;
+
+        let extrinsic = chain.submissions.lock().unwrap()[0].clone();
+        let (body_len, consumed) = codec::compact_decode(&extrinsic).expect("length prefix");
+        assert_eq!(consumed + body_len as usize, extrinsic.len());
+        let body = &extrinsic[consumed..];
+        assert_eq!(
+            &body[2..34],
+            &account[..],
+            "from the lease provider's own account"
+        );
+        let signature: [u8; 64] = body[35..99].try_into().expect("signature");
+        let call = &body[body.len() - 10..];
+        assert_eq!(call, &activate_lease_call(7));
+        let extra = &body[99..body.len() - 10];
+        assert_eq!(extra, &codec::extrinsic_extra(0, 0, 100));
+        let payload = codec::extrinsic_signing_payload(
+            call,
+            extra,
+            &codec::RuntimeVersionPair {
+                spec_version: 14,
+                transaction_version: 7,
+            },
+            &[0xaa; 32],
+            &[7u8; 32],
+        );
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        VerifyingKey::from_bytes(&account)
+            .expect("account")
+            .verify(&payload, &Signature::from_bytes(&signature))
+            .expect("the activation signature verifies against the Agent's key");
     }
 
     // --- restart rescan (ADR-044 required test 7) --------------------------
@@ -1039,6 +1640,43 @@ mod tests {
         let enqueued = submitter.rescan(&local_state).await.expect("rescan");
         assert_eq!(enqueued, 0);
         assert_eq!(chain.submission_count(), 1, "no second extrinsic");
+    }
+
+    #[tokio::test]
+    async fn rescan_resumes_a_created_lease_by_activating_then_confirming() {
+        // An Agent killed after local RUNNING but before (or during) the
+        // provider-signed activation leaves the lease `Created` with no
+        // marker: the rescan must resume it (ADR-045 Amendment 2).
+        let (identity, account, _dir) = test_identity(0x45);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_state =
+            Arc::new(agent_core::local_state::LocalState::open(dir.path()).expect("open state"));
+        local_state
+            .reserve_workload(
+                &test_record(
+                    "workload-7",
+                    "7",
+                    agent_core::local_state::WorkloadPhase::Running,
+                ),
+                8,
+            )
+            .expect("reserve");
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &chain.created_lease(account, [0x33; 32]));
+        let submitter = ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            fast_timing(),
+        );
+        assert_eq!(submitter.rescan(&local_state).await.expect("rescan"), 1);
+        wait_drained(&submitter).await;
+        assert_eq!(
+            chain.submitted_calls(),
+            vec![activate_lease_call(7), confirm_deployed_call(7)]
+        );
+        assert_eq!(chain.lease_state(7), Some(codec::LeaseState::Active));
+        assert_eq!(chain.confirmation(7), 100);
     }
 
     #[tokio::test]
@@ -1135,6 +1773,15 @@ mod tests {
 
         let (identity, account, _dir) = test_identity(0x77);
         let genesis = [0xbb; 32];
+        let lease_value = codec::Lease {
+            provider: account,
+            consumer: [0x22; 32],
+            resource_hash: [0x33; 32],
+            start: 90,
+            end: 200,
+            state: codec::LeaseState::Active,
+        }
+        .encode();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1180,8 +1827,18 @@ mod tests {
                     r#"{"jsonrpc":"2.0","id":3,"result":{"specVersion":14,"transactionVersion":7}}"#
                         .to_string()
                 } else if request.contains("state_getStorage") {
-                    // Unconfirmed: the marker key has no value.
-                    r#"{"jsonrpc":"2.0","id":4,"result":null}"#.to_string()
+                    // The lease key serves an Active lease owned by the
+                    // Agent (already activated: no activate_lease is
+                    // expected); every other key -- the confirmation
+                    // marker -- is unconfirmed (no value).
+                    if request.contains(&hex::encode(codec::leases_storage_key(7))) {
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":4,"result":"0x{}"}}"#,
+                            hex::encode(&lease_value)
+                        )
+                    } else {
+                        r#"{"jsonrpc":"2.0","id":4,"result":null}"#.to_string()
+                    }
                 } else if request.contains("author_submitExtrinsic") {
                     // Capture the extrinsic hex the Agent submitted.
                     let value: serde_json::Value = serde_json::from_str(

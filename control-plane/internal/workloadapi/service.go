@@ -75,7 +75,7 @@ type Workload struct {
 	Definition                                  []byte
 	ProviderID, LeaseID, ContainerID, ErrorCode string
 	// LeaseBlockHash is the finalized block hash observed the moment this
-	// workload's lease was first confirmed Active on-chain (set once by
+	// workload's lease was first confirmed on-chain, Created or Active (set once by
 	// MarkLeased, carried forward unchanged by every later Mark* call) --
 	// ADR-039 §5's ChainAnchor.BlockHash for every event_log entry this
 	// workload produces from LEASED onward. Zero before a lease exists

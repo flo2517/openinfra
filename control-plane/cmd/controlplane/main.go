@@ -226,7 +226,7 @@ func run() error {
 	// exactly the "operated, monitored, and rolled back independently"
 	// property ADR-039 §11 calls for. registrar already implements
 	// eventlog.Signer (blockchainbridge/eventsigning.go): the identical
-	// Ed25519 bridge-account key EnsureActive/EnsureLeaseActive/
+	// Ed25519 bridge-account key EnsureActive/EnsureLeaseCreated/
 	// EnsureLeaseCompleted already sign every on-chain extrinsic with,
 	// reused here for Control-Plane-originated event_log entries per
 	// ADR-039 §3 -- no new key infrastructure.
