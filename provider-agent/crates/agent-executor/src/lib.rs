@@ -4984,8 +4984,10 @@ mod tests {
         let suffix = Uuid::new_v4();
         let veth_probe_name = format!("openinfra-test-veth-probe-{suffix}");
         let veth_probe_config = Config {
+            // A real pinned digest (Docker Hub busybox:1.36): Stage 0 refuses tags, and the
+            // placeholder digest does not exist, so the probe could never start.
             image: Some(
-                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
                     .to_string(),
             ),
             cmd: Some(vec!["sleep".to_string(), "30".to_string()]),
