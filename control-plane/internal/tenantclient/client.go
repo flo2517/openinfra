@@ -105,9 +105,11 @@ const (
 // runtime renumbers and this pair does not follow).
 // 19/11 after ADR-047 slice 6/6 removed calculate_reward and RewardOrigin:
 // a call removal moves transaction_version, so this pair moves with it.
+// 26/16 after ADR-045 Amendment 2 (issue #337): pallet-lease lost
+// update_lease_state and gained the signed lease calls.
 const (
-	SupportedSpecVersion        = 25
-	SupportedTransactionVersion = 15
+	SupportedSpecVersion        = 26
+	SupportedTransactionVersion = 16
 )
 
 // Errors, all named refusals.
