@@ -12,8 +12,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/openinfra/network/internal/tenantclient"
 	"github.com/openinfra/network/internal/tenantkeystore"
+	"github.com/openinfra/network/pkg/tenantclient"
 )
 
 // `tenantctl status` and `tenantctl stop` (ADR-062 §2, Stage A). Both talk
