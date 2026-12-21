@@ -471,3 +471,19 @@ holds only ciphertext (§10).
   to tenants until #476 conditions C5 to C7 are wired in the Agent. No Control Plane queue handler exists.
 - **Replication** of the Q1 store across real nodes is wired (ADR-070 quorum over StoreNode) but off by default, and
   no endpoint carries it yet.
+
+## Amendment 3: sealing, payload_hash, and what a consumer needs to open (Proposed, 2026-12-21)
+
+Status: **Proposed**. Nothing merges on it until the coordinator accepts it.
+
+**What exists.** `tenantctl queue send` seals the plaintext itself (`internal/queuepayload`): X-Wing HPKE to the consumer's hybrid key, with its own context labels.
+
+- `payload_hash = sha256("openinfra-queue-payload-v1\0" || salt || plaintext)`, with a fresh 32-byte salt per message.
+- The salt travels inside the sealed body, never in the entry. A plain hash of a low-entropy message could be guessed by anyone who sees the entry, so the salt is what stops that.
+- The HPKE info is `"openinfra-queue-seal-v1\0" || u32le(len(queue_id)) || queue_id || message_id`, where `message_id` is the ADR-060 §Entry id, which depends on `payload_hash`.
+
+**The gap this amendment closes.** The consumer cannot open a body today. The HPKE info needs `message_id`, which needs `payload_hash`, but `ReceiveResponse` carries only `sequence`, `ciphertext` and `signature`. Without `payload_hash` the consumer can neither derive the info nor check the commitment.
+
+**Proposed.** Add `bytes payload_hash = 4;` (32 bytes) to `ReceiveResponse`. The node already holds it in the store and returns it on Receive. The change is additive: old readers ignore field 4, and the signed entry is unchanged.
+
+**Not decided here.** Where a consumer publishes its hybrid public key. Until the registry (ADR-073) exists, the tenant passes it as a file.

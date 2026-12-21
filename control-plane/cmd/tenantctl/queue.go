@@ -81,15 +81,17 @@ func queueHex32(name, s string) ([32]byte, error) {
 
 func runQueue(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: tenantctl queue receive|ack [flags]")
+		return errors.New("usage: tenantctl queue send|receive|ack [flags]")
 	}
 	switch args[0] {
 	case "receive":
 		return runQueueReceive(args[1:], out)
 	case "ack":
 		return runQueueAck(args[1:], out)
+	case "send":
+		return runQueueSend(args[1:], out)
 	}
-	return fmt.Errorf("unknown queue command %q (create and send are not built yet)", args[0])
+	return fmt.Errorf("unknown queue command %q (create is not built yet)", args[0])
 }
 
 func runQueueReceive(args []string, out io.Writer) error {

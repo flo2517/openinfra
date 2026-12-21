@@ -1,0 +1,326 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/hybridkem"
+	"github.com/openinfra/network/internal/queueentry"
+	"github.com/openinfra/network/internal/queuepayload"
+	"github.com/openinfra/network/pkg/tenantwallet"
+	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
+)
+
+// `tenantctl queue send` (ADR-060 §Entry, ADR-050 composite producer key).
+//
+// The command seals the plaintext itself to the consumer's hybrid key
+// (queuepayload), so an unsealed payload never leaves the process.
+//
+// The producer state lives beside the wallet, one file per queue. Before any
+// request leaves, the signed entry is written durably as "pending", so a crash
+// at any later point can only resend the SAME bytes: the node answers
+// already_stored for them, and a new seal or signature for the same sequence is
+// never made (that would be a fork, ADR-070 single writer). A pending entry is
+// resent without reading the payload, so the plaintext is not kept on disk. A
+// corrupt state file is refused, never reset to sequence zero.
+
+const queueProducerContext = "openinfra-queue-entry-v1"
+
+// maxQueueTimeout bounds the request, not the chain wait.
+const maxQueueTimeout = 60 * time.Second
+
+type producerState struct {
+	Sequence      uint64       `json:"sequence"`
+	PrevEntryHash string       `json:"prev_entry_hash"`
+	Pending       *pendingSend `json:"pending,omitempty"`
+}
+
+type pendingSend struct {
+	Sequence       uint64 `json:"sequence"`
+	EntryHash      string `json:"entry_hash"`
+	CiphertextHash string `json:"ciphertext_hash"`
+	Request        string `json:"request"` // base64 of the marshaled AppendRequest
+}
+
+// stateSaveHook is a test seam: when set, it runs before each state write and
+// a non-nil error fails that write.
+var stateSaveHook func() error
+
+// sealFunc seals one payload for the entry at (producer, sequence). It returns
+// the sealed body and the payload hash that goes into the entry.
+type sealFunc func(producer [32]byte, sequence uint64) (ciphertext []byte, payloadHash [32]byte, err error)
+
+func loadProducerState(path string) (producerState, error) {
+	var st producerState
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return st, nil
+	}
+	if err != nil {
+		return st, fmt.Errorf("read producer state: %w", err)
+	}
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return st, fmt.Errorf("producer state %s is corrupt; refusing to reset the sequence: %w", path, err)
+	}
+	return st, nil
+}
+
+func saveProducerState(path string, st producerState) error {
+	if stateSaveHook != nil {
+		if err := stateSaveHook(); err != nil {
+			return err
+		}
+	}
+	blob, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomic(path, blob, true)
+}
+
+// buildEntry signs one queue entry as the producer. The node verifies the same
+// core bytes (queueentry.CoreBytes) against the composite public key.
+func buildEntry(ck *compositesig.PrivateKey, queueID, group []byte, prev [32]byte, seq, deadline uint64,
+	ciphertext []byte, payloadHash [32]byte) (*queuev1.AppendRequest, [32]byte, error) {
+	var zero [32]byte
+	ctHash := sha256.Sum256(ciphertext)
+	producer := compositesig.ShortID(ck.PublicKey())
+	e := queueentry.Entry{
+		QueueID: queueID, ProducerKey: producer, Sequence: seq, PrevEntryHash: prev,
+		Group: group, PayloadHash: payloadHash, CiphertextHash: ctHash, Deadline: deadline,
+	}
+	if err := e.Validate(); err != nil {
+		return nil, zero, err
+	}
+	core, err := queueentry.CoreBytes(e)
+	if err != nil {
+		return nil, zero, err
+	}
+	sig, err := ck.Sign(queueProducerContext, core)
+	if err != nil {
+		return nil, zero, err
+	}
+	eh, err := queueentry.EntryHash(e)
+	if err != nil {
+		return nil, zero, err
+	}
+	req := &queuev1.AppendRequest{
+		QueueId: queueID, ProducerKey: producer[:], Sequence: seq, PrevEntryHash: prev[:],
+		Group: group, PayloadHash: payloadHash[:], CiphertextHash: ctHash[:], Deadline: deadline,
+		CompositePublicKey: ck.PublicKey(), ProducerSignature: sig, Ciphertext: ciphertext,
+	}
+	return req, eh, nil
+}
+
+// sendEntry advances the producer chain by one entry. A pending entry is always
+// finished first, from its stored bytes; seal is called only for a new entry.
+func sendEntry(ctx context.Context, statePath string, ck *compositesig.PrivateKey, queueID, group []byte, deadline uint64,
+	seal sealFunc, transport func(context.Context, *queuev1.AppendRequest) (string, error)) (uint64, string, error) {
+	st, err := loadProducerState(statePath)
+	if err != nil {
+		return 0, "", err
+	}
+	if st.Pending == nil {
+		var prev [32]byte
+		if st.PrevEntryHash != "" {
+			b, err := hex.DecodeString(st.PrevEntryHash)
+			if err != nil || len(b) != 32 {
+				return 0, "", errors.New("producer state: bad prev_entry_hash")
+			}
+			copy(prev[:], b)
+		}
+		producer := compositesig.ShortID(ck.PublicKey())
+		seq := st.Sequence + 1
+		ciphertext, payloadHash, err := seal(producer, seq)
+		if err != nil {
+			return 0, "", fmt.Errorf("seal the payload: %w", err)
+		}
+		req, eh, err := buildEntry(ck, queueID, group, prev, seq, deadline, ciphertext, payloadHash)
+		if err != nil {
+			return 0, "", err
+		}
+		raw, err := proto.Marshal(req)
+		if err != nil {
+			return 0, "", err
+		}
+		ctHash := sha256.Sum256(ciphertext)
+		st.Pending = &pendingSend{
+			Sequence: seq, EntryHash: hex.EncodeToString(eh[:]),
+			CiphertextHash: hex.EncodeToString(ctHash[:]), Request: base64.StdEncoding.EncodeToString(raw),
+		}
+		// Durable before anything leaves the process.
+		if err := saveProducerState(statePath, st); err != nil {
+			return 0, "", fmt.Errorf("record the pending entry: %w", err)
+		}
+	}
+
+	raw, err := base64.StdEncoding.DecodeString(st.Pending.Request)
+	if err != nil {
+		return 0, "", fmt.Errorf("pending request: %w", err)
+	}
+	var req queuev1.AppendRequest
+	if err := proto.Unmarshal(raw, &req); err != nil {
+		return 0, "", fmt.Errorf("pending request: %w", err)
+	}
+	result, err := transport(ctx, &req)
+	if err != nil {
+		return 0, "", fmt.Errorf("sequence %d stays pending; run again to resend the same entry: %w", st.Pending.Sequence, err)
+	}
+	if result != "stored" && result != "already_stored" {
+		return 0, "", fmt.Errorf("sequence %d: unexpected answer %q; stays pending", st.Pending.Sequence, result)
+	}
+	seq := st.Pending.Sequence
+	st.Sequence = seq
+	st.PrevEntryHash = st.Pending.EntryHash
+	st.Pending = nil
+	if err := saveProducerState(statePath, st); err != nil {
+		return seq, result, fmt.Errorf("sequence %d was accepted but the local state is not saved; run again and the node will answer already_stored: %w", seq, err)
+	}
+	return seq, result, nil
+}
+
+// readConsumerKey reads the consumer's published hybrid public key: hex, in a
+// file, with whitespace ignored.
+func readConsumerKey(path string) (*hybridkem.PublicKey, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read --consumer-key-file: %w", err)
+	}
+	b, err := hex.DecodeString(strings.Join(strings.Fields(string(raw)), ""))
+	if err != nil {
+		return nil, errors.New("--consumer-key-file must hold hex")
+	}
+	pk, err := hybridkem.NewPublicKey(b)
+	if err != nil {
+		return nil, fmt.Errorf("--consumer-key-file: %w", err)
+	}
+	return pk, nil
+}
+
+func runQueueSend(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("queue send", flag.ContinueOnError)
+	walletPath := fs.String("wallet", "", "tenant wallet seed file or keystore (the producer's Ed25519 key)")
+	agent := fs.String("agent", "", "the Agent's loopback address (the queue RPCs are forwarded there)")
+	genesisHex := fs.String("genesis-hex", "", "the chain's genesis hash, 32 bytes of hex")
+	providerHex := fs.String("provider-hex", "", "the provider's account, 32 bytes of hex")
+	leaseID := fs.Uint64("lease-id", 0, "the lease the caller holds")
+	queueIDHex := fs.String("queue-id-hex", "", "the queue id from `queue create`, hex")
+	consumerKeyFile := fs.String("consumer-key-file", "", "the consumer's published hybrid public key, hex")
+	payloadFile := fs.String("payload-file", "", "the plaintext to seal and send (not read when a send is already pending)")
+	group := fs.String("group", "", "optional FIFO group name (at most 64 bytes)")
+	deadline := fs.Uint64("deadline-block", 0, "the finalized block by which the message must be consumed")
+	ttl := fs.Duration("ttl", 5*time.Minute, "how long the signed request may live (at most 5m)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *walletPath == "" || *agent == "" || *queueIDHex == "" || *consumerKeyFile == "" || *deadline == 0 {
+		return errors.New("missing required flags: --wallet, --agent, --queue-id-hex, --consumer-key-file and --deadline-block")
+	}
+	queueID, err := hex.DecodeString(*queueIDHex)
+	if err != nil || len(queueID) == 0 {
+		return errors.New("--queue-id-hex must be hex")
+	}
+	consumer, err := readConsumerKey(*consumerKeyFile)
+	if err != nil {
+		return err
+	}
+
+	statePath := *walletPath + ".queue-" + *queueIDHex + ".state"
+	st, err := loadProducerState(statePath)
+	if err != nil {
+		return err
+	}
+	var plaintext []byte
+	if st.Pending == nil {
+		if *payloadFile == "" {
+			return errors.New("no send is pending: --payload-file is required")
+		}
+		plaintext, err = os.ReadFile(*payloadFile)
+		if err != nil {
+			return fmt.Errorf("read --payload-file: %w", err)
+		}
+		defer clearBytes(plaintext)
+	} else {
+		fmt.Fprintf(out, "sequence %d is pending: resending it; the payload file is not read\n", st.Pending.Sequence)
+	}
+
+	var passphrase tenantwallet.PassphraseFunc = memoPassphrase(promptPassphrase)
+	edSeed, err := tenantwallet.LoadSeed(*walletPath, passphrase, os.Stderr)
+	if err != nil {
+		return err
+	}
+	defer tenantwallet.Zero(edSeed)
+	mlSeed, err := loadOrCreateMLDSASeed(*walletPath, passphrase)
+	if err != nil {
+		return err
+	}
+	defer tenantwallet.Zero(mlSeed)
+	full := append(append([]byte(nil), edSeed...), mlSeed...)
+	defer tenantwallet.Zero(full)
+	ck, err := compositesig.NewPrivateKey(compositesig.Composite65, full)
+	if err != nil {
+		return err
+	}
+
+	producerKey := compositesig.ShortID(ck.PublicKey())
+	qf := &queueFlags{wallet: *walletPath, agent: *agent, genesisHex: *genesisHex,
+		providerHex: *providerHex, leaseID: *leaseID, ttl: *ttl,
+		queueID: *queueIDHex, producerHex: hex.EncodeToString(producerKey[:])}
+	if err := qf.check(); err != nil {
+		return err
+	}
+	seal := func(producer [32]byte, sequence uint64) ([]byte, [32]byte, error) {
+		return queuepayload.Seal(consumer, queueID, producer, sequence, plaintext)
+	}
+	transport := func(_ context.Context, req *queuev1.AppendRequest) (string, error) {
+		var resp queuev1.AppendResponse
+		if err := callQueue(qf, "Append", req, &resp); err != nil {
+			return "", err
+		}
+		return resp.Result, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), maxQueueTimeout)
+	defer cancel()
+	seq, result, err := sendEntry(ctx, statePath, ck, queueID, []byte(*group), *deadline, seal, transport)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "sequence: %d\nresult: %s\n", seq, result)
+	return nil
+}
+
+func clearBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+// memoPassphrase asks once per process, so the wallet and the ML-DSA seed share
+// one prompt.
+func memoPassphrase(prompt func(string) ([]byte, error)) tenantwallet.PassphraseFunc {
+	var cached []byte
+	return func(p string) ([]byte, error) {
+		if cached == nil {
+			pass, err := prompt(p)
+			if err != nil {
+				return nil, err
+			}
+			cached = append([]byte(nil), pass...)
+			tenantwallet.Zero(pass)
+		}
+		return append([]byte(nil), cached...), nil
+	}
+}
