@@ -108,6 +108,17 @@ enum Commands {
     Join,
     Heartbeat,
     Start,
+    /// ADR-053 Amendment 4: prints (or writes) the provider's key statement, the
+    /// composite key bound to the chain's genesis and signed by it. It reads only
+    /// the local identity, so it needs no chain.
+    ProviderKeyStatement {
+        /// The chain's genesis block hash: 32 bytes, hex, with or without 0x.
+        #[arg(long)]
+        genesis_hex: String,
+        /// Write the statement to this file (mode 0600) instead of printing hex.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     Doctor,
     Status,
     /// ADR-044 Amendment 1 rule 3: place this provider's on-chain bond
@@ -2431,6 +2442,37 @@ async fn ensure_join_verifier(
     }
 }
 
+/// ADR-053 Amendment 4: signs the provider's key statement with the local
+/// composite identity, bound to the given genesis.
+fn handle_provider_key_statement(genesis_hex: &str, out: Option<&std::path::Path>) -> Result<()> {
+    let config = load_config()?;
+    let genesis_bytes = hex::decode(genesis_hex.trim_start_matches("0x"))
+        .map_err(|error| anyhow::anyhow!("--genesis-hex is not hex: {error}"))?;
+    let genesis: [u8; 32] = genesis_bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("--genesis-hex must be 32 bytes"))?;
+    let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
+    let key = identity.composite_identity()?;
+    let statement = agent_core::provider_key_statement::sign_statement(&key, &genesis)?;
+    match out {
+        Some(path) => {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|error| anyhow::anyhow!("write {}: {error}", path.display()))?;
+            file.write_all(&statement)?;
+            file.sync_all()?;
+            println!("wrote the key statement to {}", path.display());
+        }
+        None => println!("{}", hex::encode(statement)),
+    }
+    Ok(())
+}
+
 async fn handle_heartbeat(dev: bool) -> Result<()> {
     let config = load_config()?;
     let state = LocalState::open(&config.executor.state_path)?;
@@ -3469,6 +3511,9 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Init { chain_spec } => handle_init(chain_spec).await?,
         Commands::Doctor => handle_doctor().await?,
+        Commands::ProviderKeyStatement { genesis_hex, out } => {
+            handle_provider_key_statement(&genesis_hex, out.as_deref())?
+        }
         Commands::Start => handle_start(cli.dev).await?,
         Commands::Join => handle_join(cli.dev).await?,
         Commands::Heartbeat => handle_heartbeat(cli.dev).await?,

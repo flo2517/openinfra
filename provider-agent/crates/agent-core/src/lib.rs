@@ -31,6 +31,7 @@ pub mod keyfile;
 pub mod local_state;
 pub mod observation;
 pub mod portal_keys;
+pub mod provider_key_statement;
 pub mod provider_snapshot;
 pub mod queue_entry;
 pub mod secret_pull;
