@@ -41,7 +41,7 @@ import (
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/hybridkem"
-	"github.com/openinfra/network/internal/tenantclient"
+	"github.com/openinfra/network/pkg/tenantclient"
 )
 
 const (
