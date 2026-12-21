@@ -49,13 +49,33 @@ The reader looks up the provider assigned to the lease on the chain and reads th
 public key from the provider registry (`Provider.public_key`, ADR-050). It never reads the key from the
 batch.
 
-**Correction (2026-12-21, found while building the reader).** `Provider.public_key` holds 32 bytes: the
-Ed25519 key only. The ML-DSA-65 half of the composite key is not on chain. The composite verifier needs
-1,984 bytes (32 Ed25519 plus 1,952 ML-DSA). So the chain cannot supply the signer key this choice
-describes. The reader cannot verify the composite signature from chain state alone. Choosing where the
-ML-DSA key comes from is open: publishing it on chain is a runtime change (spec bump, Florian's gate),
-and any other source needs its own authenticated path. Until that is decided, choice 4 is not
-implementable as written. Choices 1 to 3 are unaffected.
+**Correction and final form (2026-12-21).** `Provider.public_key` holds 32 bytes: the Ed25519 key only.
+The ML-DSA-65 half is not on chain, and the composite verifier needs 1,984 bytes (32 Ed25519 plus 1,952
+ML-DSA). So the reader cannot take the composite key from chain state. The accepted form, which needs no
+runtime change, is a provider key statement:
+
+- The provider publishes a statement: its genesis, its Ed25519 key, its ML-DSA-65 key, and a signature by
+  the composite key over the genesis and the two keys, under the context `openinfra/provider-key-statement/v1`.
+  The composite signature format is the one `compositesig` and the join already use (`internal/providerkey`).
+  The statement travels with the batches or as a file.
+- The reader checks the statement's genesis against the chain's genesis, and its Ed25519 key against
+  `Providers[provider].public_key` on the chain for the lease. It then verifies the statement's composite
+  signature, which covers both halves, and uses the composite key from it. Every batch must verify under
+  that key, always, under both halves.
+- The reader pins the composite key on first use, in its own file (`CheckPin`). A later, different key is
+  refused with an explanation, and accepted only with an explicit flag (`--accept-changed-key`).
+
+**Limit, stated.** On first contact, trust in the ML-DSA key rests on the Ed25519 key alone: the statement
+is checked against the chain, but the chain holds no ML-DSA key to compare with. The pin protects what
+follows first contact, not the first contact itself. Putting the ML-DSA key on chain (option A) remains the
+target. It belongs to ADR-050's on-chain stage and key rotation, and goes to Florian as its own question.
+
+Choices 1 to 3 are unaffected.
+
+**Sealed form on disk (part of choice 1).** A sealed batch is stored as a fixed little-endian layout
+(`observationbatch.MarshalSealed`): magic `OISB`, version 1, lease, stream, first and last sequence,
+envelope with a 32-bit length, digest, and signature with a 32-bit length. The reader refuses any other
+version, any overrun, and trailing bytes, and bounds the envelope and signature sizes.
 
 ## Precisions
 
