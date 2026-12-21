@@ -2,6 +2,7 @@ package mailbox
 
 import (
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -23,9 +24,19 @@ import (
 // does not verify the TSI signature; the Agent does (ADR-051 decision, option A).
 //
 // Refusals: 400 for a malformed path or header, 404 for an unknown lease, 503
-// when the chain cannot be read (fail closed), 403 for a signature that does not
-// verify as the consumer's, 409 for a stale version, 413 for an oversize body,
+// when the chain cannot be read (fail closed), 409 for a lease that is not
+// Active (Created, Completed, Expired or Disputed), 403 for a signature that does
+// not verify as the consumer's, 409 for a stale version, 413 for an oversize body,
 // and 409 when the per-lease secret count is reached.
+//
+// `not_after_block` is checked by the Agent, not the mailbox. The mailbox has no
+// finalized-head fact, and a deadline it cannot judge is not a refusal it makes.
+//
+// The consumer digest does not name the receiving mailbox. This is deliberate:
+// a tenant may post the same signed update to several mailboxes (there can be
+// several Portals), and the version rule makes a replay of the same update
+// harmless, because a version the Agent has applied or a stale one is refused
+// there. Do not add a mailbox identifier to ConsumerDigest without an ADR.
 
 const (
 	SecretVersionHeader   = "X-OpenInfra-Secret-Version"
@@ -33,6 +44,9 @@ const (
 	ConsumerSignatureHdr  = "X-OpenInfra-Consumer-Signature"
 	secretUpdatesPathBase = "/secret-updates/"
 )
+
+// ErrLeaseNotActive reports a secret update for a lease that is not Active.
+var ErrLeaseNotActive = errors.New("mailbox: lease is not Active; secret updates are refused")
 
 // parseSecretPath splits /secret-updates/{lease_id}/{secret_id_hex}.
 func parseSecretPath(path string) (uint64, [32]byte, error) {
@@ -91,6 +105,10 @@ func (s *Server) putSecretUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	if !exists {
 		writeError(w, http.StatusNotFound, "mailbox: no finalized lease with this id")
+		return
+	}
+	if facts.State != LeaseStateActive {
+		writeError(w, http.StatusConflict, ErrLeaseNotActive.Error())
 		return
 	}
 	genesis, err := s.validator.Genesis(r.Context())
