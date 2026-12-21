@@ -1,0 +1,122 @@
+package mailbox
+
+import (
+	"encoding/hex"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/openinfra/network/internal/secretupdate"
+)
+
+// ADR-051 §4 HTTP surface for SecretUpdates:
+//
+//	PUT /secret-updates/{lease_id}/{secret_id_hex}
+//
+// Headers: X-OpenInfra-Secret-Version (decimal u64), X-OpenInfra-Secret-Not-After
+// (decimal u64 block number), X-OpenInfra-Consumer-Signature (hex, scheme byte
+// plus 64 bytes). The body is the sealed envelope.
+//
+// The PUT is authenticated as the lease's consumer, read from the same
+// finalized lease fact the envelope PUT uses (ADR-045 Amendment 1). That stops a
+// forged high-version update from displacing the tenant's real one. The mailbox
+// does not verify the TSI signature; the Agent does (ADR-051 decision, option A).
+//
+// Refusals: 400 for a malformed path or header, 404 for an unknown lease, 503
+// when the chain cannot be read (fail closed), 403 for a signature that does not
+// verify as the consumer's, 409 for a stale version, 413 for an oversize body,
+// and 409 when the per-lease secret count is reached.
+
+const (
+	SecretVersionHeader   = "X-OpenInfra-Secret-Version"
+	SecretNotAfterHeader  = "X-OpenInfra-Secret-Not-After"
+	ConsumerSignatureHdr  = "X-OpenInfra-Consumer-Signature"
+	secretUpdatesPathBase = "/secret-updates/"
+)
+
+// parseSecretPath splits /secret-updates/{lease_id}/{secret_id_hex}.
+func parseSecretPath(path string) (uint64, [32]byte, error) {
+	var sid [32]byte
+	rest := strings.TrimPrefix(path, secretUpdatesPathBase)
+	if rest == path {
+		return 0, sid, ErrBadLeaseID
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 {
+		return 0, sid, ErrBadLeaseID
+	}
+	leaseID, err := strconv.ParseUint(parts[0], 10, 64)
+	if err != nil {
+		return 0, sid, ErrBadLeaseID
+	}
+	raw, err := hex.DecodeString(parts[1])
+	if err != nil || len(raw) != 32 {
+		return 0, sid, ErrBadLeaseID
+	}
+	copy(sid[:], raw)
+	return leaseID, sid, nil
+}
+
+func (s *Server) putSecretUpdate(w http.ResponseWriter, r *http.Request) {
+	leaseID, sid, err := parseSecretPath(r.URL.Path)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	version, err := strconv.ParseUint(r.Header.Get(SecretVersionHeader), 10, 64)
+	if err != nil || version == 0 {
+		writeError(w, http.StatusBadRequest, "mailbox: "+SecretVersionHeader+" must be a positive decimal u64")
+		return
+	}
+	notAfter, err := strconv.ParseUint(r.Header.Get(SecretNotAfterHeader), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "mailbox: "+SecretNotAfterHeader+" must be a decimal u64")
+		return
+	}
+	raw, err := hex.DecodeString(strings.TrimPrefix(r.Header.Get(ConsumerSignatureHdr), "0x"))
+	if err != nil || len(raw) != secretupdate.ConsumerSignatureLen {
+		writeError(w, http.StatusBadRequest, ErrBadSignature.Error())
+		return
+	}
+	body, err := readBoundedBody(r, MaxSecretUpdateBytes)
+	if err != nil {
+		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+		return
+	}
+	facts, exists, err := s.validator.Lease(r.Context(), leaseID)
+	if err != nil {
+		s.log.Warn("SecretUpdate PUT validation failed (chain unavailable); refusing", "lease_id", leaseID)
+		writeError(w, http.StatusServiceUnavailable, "mailbox: the finalized chain is unavailable; refusing")
+		return
+	}
+	if !exists {
+		writeError(w, http.StatusNotFound, "mailbox: no finalized lease with this id")
+		return
+	}
+	genesis, err := s.validator.Genesis(r.Context())
+	if err != nil {
+		s.log.Warn("SecretUpdate PUT validation failed (genesis unavailable); refusing", "lease_id", leaseID)
+		writeError(w, http.StatusServiceUnavailable, "mailbox: the chain genesis is unavailable; refusing")
+		return
+	}
+	if !secretupdate.VerifyConsumer(genesis, leaseID, sid, version, notAfter, body, facts.Consumer, raw) {
+		s.log.Warn("SecretUpdate PUT refused: the signature does not verify against the lease's consumer", "lease_id", leaseID)
+		writeError(w, http.StatusForbidden, "mailbox: the signature does not verify against the lease's consumer")
+		return
+	}
+	if err := s.secrets.Put(leaseID, sid, version, body); err != nil {
+		switch err {
+		case ErrUpdateStale:
+			writeError(w, http.StatusConflict, err.Error())
+		case ErrUpdateTooLarge:
+			writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+		case ErrTooManySecrets:
+			writeError(w, http.StatusConflict, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, "mailbox: secret update not stored")
+		}
+		return
+	}
+	s.log.Info("SecretUpdate accepted for pending delivery", "lease_id", leaseID, "version", version)
+	w.WriteHeader(http.StatusOK)
+}
