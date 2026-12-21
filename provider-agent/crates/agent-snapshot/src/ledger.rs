@@ -234,10 +234,9 @@ pub fn open_guarded(dir: &Path, height: Option<u64>) -> Result<FileLedger, Ledge
         if now_block < until {
             return Err(LedgerError::Quarantined { until_block: until });
         }
-        std::fs::remove_file(&loss)?;
-        sync_dir(dir)?;
-        // Every order that could be replayed has expired: start afresh.
-        std::fs::remove_file(&ledger_path).ok();
+        // Expired: the new ledger is created below, and only then is the loss
+        // record removed. A crash in between leaves a ledger with records, which
+        // the next start keeps.
     } else if !ledger_path.exists() && marker.exists() {
         let until = now_block.saturating_add(MAX_ORDER_LIFETIME_BLOCKS);
         write_durable(&loss, until.to_string().as_bytes())?;
@@ -245,6 +244,10 @@ pub fn open_guarded(dir: &Path, height: Option<u64>) -> Result<FileLedger, Ledge
     }
 
     let ledger = FileLedger::open(&ledger_path)?;
+    if loss.exists() {
+        std::fs::remove_file(&loss)?;
+        sync_dir(dir)?;
+    }
     if !marker.exists() {
         write_durable(&marker, b"openinfra snapshot replay ledger\n")?;
     }
@@ -325,6 +328,24 @@ mod guard_tests {
         ));
         assert!(!dir.join(MARKER_FILE).exists());
         assert!(!dir.join(LEDGER_FILE).exists());
+    }
+
+    #[test]
+    fn a_crash_after_the_new_ledger_keeps_its_records() {
+        let dir = state_dir("crash");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Expired loss record, and the new ledger already has a record: the
+        // crash happened after the ledger was created and before the loss was removed.
+        std::fs::write(dir.join(MARKER_FILE), b"m\n").unwrap();
+        std::fs::write(dir.join(LOSS_FILE), b"50").unwrap();
+        std::fs::write(dir.join(LEDGER_FILE), b"7 9\n").unwrap();
+        let l = open_guarded(&dir, Some(60)).expect("expired loss reopens");
+        assert_eq!(
+            l.last_sequence(7),
+            Some(9),
+            "the new ledger's records must survive"
+        );
+        assert!(!dir.join(LOSS_FILE).exists());
     }
 
     #[test]
