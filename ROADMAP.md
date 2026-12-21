@@ -165,7 +165,7 @@ Issues: #352 (serverless functions, ADR-061 and ADR-066), #347 (web console, ADR
 Issue: #353 (economic model and mainnet plan, ADR-059).
 
 - **Delivers.** The economic model for the public network: fee and reward rules, a stable price reference, a governed genesis reserve that feeds a rate-limited testnet faucet, and the mainnet launch plan.
-- **Depends on.** Governance merged (ADR-049, #337, #441). Audit fixes (#341). Metering and billing rules (ADR-078). A public multi-operator testnet (#340).
+- **Depends on.** Governance: ADR-049 stages merged; #441 (with #337) open. Audit fixes (#341). Metering and billing rules (ADR-078). A public multi-operator testnet (#340).
 - **How we build it.** The economy is implemented in runtime pallets with benchmarks. It is first run on the public testnet, then reviewed. No public token is issued before a legal review (PSAN and MiCA).
 - **Done when.** The economic model runs on the public testnet for a full cycle of billing and payouts. The audit findings are closed and re-reviewed. The legal review is complete. Only then does the mainnet launch plan start.
 - **Today (2026-12-21).** ADR-059 is accepted with two adjustments: a stable reference in OINF, and a governed genesis reserve for a rate-limited faucet. ADR-078 (billing rules) is merged as a proposal. The economy code is not started. Audit fixes are in progress (#341). Governance: ADR-049 stages A to D (part 1) are merged. Verification by governance and the removal of the Control Plane key (#337, an open issue) wait for #441, which is open. The public testnet (#340) is open. Nothing that moves real money is planned before the gates above are met.
