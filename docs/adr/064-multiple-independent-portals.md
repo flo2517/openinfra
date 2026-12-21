@@ -2,7 +2,9 @@
 
 ## Status
 
-Proposed. Written by Claude Code for issue #34, at the repository owner's request ("tu peux dev tout ça", 2026-12-19). It takes effect only once the repository owner accepts it. Slices 2 onwards in §8 wait for that acceptance.
+Accepted (by the repository owner, in-session on 2026-12-21: the owner answered "ok" to the coordinator's recommendation to accept this ADR, in the project chat). The three open questions at the end are settled in the direction the Decision already takes: build the PostgreSQL advisory-lock gate, keep the 5-second jittered retry interval, and keep the Agent's endpoint list ordered.
+
+Written by Claude Code for issue #34 at the repository owner's request ("tu peux dev tout ça", 2026-12-19). Slice 2 of §8 (the gate) shipped in the same pull request as this ADR; slices 3 to 5 follow.
 
 It is not one of the gates named in ADR-012 §6. It narrows issue #34 to what ADR-043 left open there (see the first section of Context), and it settles a question ADR-040's proposal had answered the other way (a replicated Control Plane with a peer set and per-replica keys).
 
@@ -164,7 +166,7 @@ Each is a separate pull request. Slices 2, 3 and 5 are independent of each other
 - PostgreSQL remains the availability point for Shape A until ADR-039's migration.
 - No new database, language, framework or component boundary is introduced. This ADR needs no change to a runtime, a proto or the Agent's chain access.
 
-## Open questions for the accepting reviewer
+## Open questions (settled at acceptance, 2026-12-21)
 
 1. **Gate lock in PostgreSQL, or no gate?** Alternative: document that a Control Plane runs as a single replica and rely on Portals (Shape B) for availability. That removes slice 2 and the HA of Shape A, and leaves a hard single-process dependency for the operator's bridge loops. Recommended: build the gate; it is about 200 lines and removes the duplicate-submission risk.
 2. **Retry interval for the gate.** Proposed 5 seconds with jitter, matching the 15-second heartbeat cadence. Longer lowers database load; shorter lowers the failover gap.
