@@ -8,12 +8,14 @@
 //! 2. Encrypts it to the tenant's observation key with the hybrid X-Wing KEM and
 //!    HPKE base mode, from [`crate::hybridkem`]. The HPKE `info` binds the batch to
 //!    `genesis_hash || lease_id || stream || first_sequence` (ADR-053 §2).
-//! 3. Computes `sha256(encoded batch || lease || stream || range)` (ADR-053 §5) and
-//!    signs `(lease, stream, range, digest)` with the Agent's composite identity
-//!    from [`agent_core::composite`].
+//! 3. Computes `sha256(envelope || lease || stream || range)` over the ciphertext
+//!    (ADR-053 Amendment 1, accepted 2026-12-21) and signs
+//!    `(lease, stream, range, digest)` with the Agent's composite identity from
+//!    [`agent_core::composite`]. Each seal uses a fresh encapsulation, so a sink
+//!    cannot test a guessed plaintext against the digest.
 //!
-//! [`open_batch`] runs the same checks in the other order a client needs: the
-//! signature first, then the AEAD, then the digest over the decrypted bytes.
+//! [`open_batch`] checks in the order a client needs: the signature, then the
+//! digest over the received envelope, then the AEAD.
 //!
 //! The encoding is an internal v1 format. It is not a protobuf message, so it
 //! needs a contract review before a sink or client outside this crate depends
@@ -98,9 +100,9 @@ pub fn seal_batch(
 ) -> Result<SealedBatch, SealError> {
     validate_batch(&header, records, gaps)?;
     let plaintext = encode(&header, records, gaps)?;
-    let digest = digest_of(&plaintext, &header);
     let info = info(genesis_hash, &header);
     let envelope = hybridkem::seal(recipient, &info, &plaintext).map_err(SealError::Recipient)?;
+    let digest = digest_of(&envelope, &header);
     let signature = signer
         .sign(SIGNATURE_CONTEXT, &signed_message(&header, &digest))
         .map_err(SealError::Sign)?;
@@ -114,9 +116,9 @@ pub fn seal_batch(
 
 /// Checks a sealed batch as a client does, then decodes it.
 ///
-/// Order: signature (over the header and digest), then the HPKE open (which binds
-/// the header through `info`), then the digest over the decrypted bytes. Any
-/// failure returns an error and no record.
+/// Order: signature (over the header and digest), then the digest over the
+/// received envelope, then the HPKE open (which binds the header through `info`).
+/// Any failure returns an error and no record.
 pub fn open_batch(
     recipient: &PrivateKey,
     genesis_hash: &[u8; GENESIS_HASH_LEN],
@@ -131,11 +133,12 @@ pub fn open_batch(
     )
     .map_err(|_| SealError::Signature)?;
 
-    let info = info(genesis_hash, &sealed.header);
-    let plaintext = hybridkem::open(recipient, &info, &sealed.envelope).map_err(SealError::Open)?;
-    if digest_of(&plaintext, &sealed.header) != sealed.digest {
+    if digest_of(&sealed.envelope, &sealed.header) != sealed.digest {
         return Err(SealError::DigestMismatch);
     }
+
+    let info = info(genesis_hash, &sealed.header);
+    let plaintext = hybridkem::open(recipient, &info, &sealed.envelope).map_err(SealError::Open)?;
 
     let (header, records, gaps) = decode(&plaintext)?;
     if header != sealed.header {
@@ -198,10 +201,10 @@ fn info(genesis_hash: &[u8; GENESIS_HASH_LEN], header: &BatchHeader) -> Vec<u8> 
     info
 }
 
-/// `sha256(encoded batch || lease || stream || first || last)` (ADR-053 §5).
-fn digest_of(plaintext: &[u8], header: &BatchHeader) -> [u8; 32] {
+/// `sha256(envelope || lease || stream || first || last)` (ADR-053 Amendment 1).
+fn digest_of(envelope: &[u8], header: &BatchHeader) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(plaintext);
+    hasher.update(envelope);
     hasher.update(header_tail(header));
     hasher.finalize().into()
 }
@@ -450,6 +453,7 @@ mod tests {
         let (pk, sk, signer) = keys();
         let mut moved = sample_batch(&pk, &signer);
         moved.header.lease_id = 43;
+        moved.digest = digest_of(&moved.envelope, &moved.header);
         moved.signature = signer
             .sign(
                 SIGNATURE_CONTEXT,
@@ -470,13 +474,41 @@ mod tests {
     }
 
     #[test]
-    fn tampered_envelope_is_refused() {
+    fn tampered_envelope_is_refused_by_digest() {
         let (pk, sk, signer) = keys();
         let mut sealed = sample_batch(&pk, &signer);
         let last = sealed.envelope.len() - 1;
         sealed.envelope[last] ^= 1;
         let err = open_batch(&sk, &GENESIS, &signer.public_key(), &sealed).unwrap_err();
+        assert!(matches!(err, SealError::DigestMismatch), "got {err:?}");
+    }
+
+    #[test]
+    fn tampered_envelope_with_resigned_digest_is_refused_by_aead() {
+        // An attacker who recomputes the digest and re-signs still fails the AEAD.
+        let (pk, sk, signer) = keys();
+        let mut sealed = sample_batch(&pk, &signer);
+        let last = sealed.envelope.len() - 1;
+        sealed.envelope[last] ^= 1;
+        sealed.digest = digest_of(&sealed.envelope, &sealed.header);
+        sealed.signature = signer
+            .sign(
+                SIGNATURE_CONTEXT,
+                &signed_message(&sealed.header, &sealed.digest),
+            )
+            .unwrap();
+        let err = open_batch(&sk, &GENESIS, &signer.public_key(), &sealed).unwrap_err();
         assert!(matches!(err, SealError::Open(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn same_plaintext_sealed_twice_gives_different_digests() {
+        // A sink cannot test a guessed line: each seal has a fresh encapsulation.
+        let (pk, _sk, signer) = keys();
+        let a = sample_batch(&pk, &signer);
+        let b = sample_batch(&pk, &signer);
+        assert_ne!(a.digest, b.digest);
+        assert_ne!(a.envelope, b.envelope);
     }
 
     #[test]
@@ -498,8 +530,8 @@ mod tests {
     }
 
     #[test]
-    fn signed_wrong_digest_is_caught_after_decryption() {
-        // The signature is valid over a digest that does not match the plaintext.
+    fn signed_wrong_digest_is_caught_before_decryption() {
+        // The signature is valid over a digest that does not match the envelope.
         let (pk, sk, signer) = keys();
         let mut sealed = sample_batch(&pk, &signer);
         sealed.digest = [0u8; 32];
