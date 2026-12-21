@@ -49,6 +49,14 @@ The reader looks up the provider assigned to the lease on the chain and reads th
 public key from the provider registry (`Provider.public_key`, ADR-050). It never reads the key from the
 batch.
 
+**Correction (2026-12-21, found while building the reader).** `Provider.public_key` holds 32 bytes: the
+Ed25519 key only. The ML-DSA-65 half of the composite key is not on chain. The composite verifier needs
+1,984 bytes (32 Ed25519 plus 1,952 ML-DSA). So the chain cannot supply the signer key this choice
+describes. The reader cannot verify the composite signature from chain state alone. Choosing where the
+ML-DSA key comes from is open: publishing it on chain is a runtime change (spec bump, Florian's gate),
+and any other source needs its own authenticated path. Until that is decided, choice 4 is not
+implementable as written. Choices 1 to 3 are unaffected.
+
 ## Precisions
 
 - `previous_digest` is the digest of the previous batch on the same stream: sha256 of that batch's header
