@@ -312,6 +312,10 @@ message ResourceLimits {
   // this slice; ingress shaping is a known, deliberately deferred
   // asymmetry (see the ADR).
   int32 egress_mbps = 3;
+  // ADR-054 §4: how many whole GPUs this workload needs. 0 (the default) means
+  // none. The Agent picks the devices; a request can never name one. An Agent
+  // with GPU passthrough disabled refuses a non-zero value.
+  int32 gpu_count = 4;
 }
 
 message DeployResponse {

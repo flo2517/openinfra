@@ -2534,6 +2534,7 @@ mod tests {
 
     fn limits(cpu_cores: f32, memory_mb: i64, egress_mbps: i32) -> ResourceLimits {
         ResourceLimits {
+            gpu_count: 0,
             cpu_cores,
             memory_mb,
             egress_mbps,
@@ -2542,6 +2543,7 @@ mod tests {
 
     fn workload_record(workload_id: &str, lease_id: &str, phase: WorkloadPhase) -> WorkloadRecord {
         WorkloadRecord {
+            gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: lease_id.to_string(),
             image: "busybox:1.36".to_string(),

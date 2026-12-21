@@ -48,6 +48,9 @@ import (
 	"github.com/openinfra/network/internal/tenantsecrets"
 )
 
+// MaxGPUsPerWorkload mirrors the offer's ceiling (ADR-054 §3.4).
+const MaxGPUsPerWorkload = 16
+
 // SaltLen is ADR-045 §2's salt size (32 bytes).
 const SaltLen = 32
 
@@ -66,6 +69,10 @@ type SpecInputs struct {
 	CPUCores   float32
 	MemoryMB   int64
 	EgressMbps int32
+	// GPUCount asks the Agent for whole GPUs (ADR-054 §4); 0 means none and
+	// leaves the encoded spec unchanged. Scheduling does not place by GPU
+	// yet, so a provider without enough free GPUs refuses the lease.
+	GPUCount int32
 	// Runtime selects the execution backend (v1: container; the VM/volumes/
 	// security_context fields ride the same serialization whenever a
 	// producer fills them).
@@ -118,6 +125,9 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 	if inputs.Image == "" {
 		return nil, fmt.Errorf("tenantclient: the spec needs an image")
 	}
+	if inputs.GPUCount < 0 || inputs.GPUCount > MaxGPUsPerWorkload {
+		return nil, fmt.Errorf("tenantclient: the GPU count must be between 0 and %d, got %d", MaxGPUsPerWorkload, inputs.GPUCount)
+	}
 	if len(salt) == 0 {
 		salt = make([]byte, SaltLen)
 		if _, err := rand.Read(salt); err != nil {
@@ -134,6 +144,7 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 			CpuCores:   inputs.CPUCores,
 			MemoryMb:   inputs.MemoryMB,
 			EgressMbps: inputs.EgressMbps,
+			GpuCount:   inputs.GPUCount,
 		},
 		Runtime: inputs.Runtime,
 		// lease_id / lease_end / scheduling_block_hash: deliberately empty

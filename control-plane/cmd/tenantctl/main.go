@@ -123,6 +123,7 @@ func run(args []string) error {
 	minReputation := flags.Uint("min-reputation-bps", 0, "the reputation floor in basis points (0 = none)")
 	requiresVM := flags.Bool("requires-vm", false, "require a VM-capable provider (fail-closed candidate set)")
 	egressMbps := flags.Int("egress-mbps", 0, "the egress limit the Agent enforces (Mbps)")
+	gpuCount := flags.Int("gpu-count", 0, "whole GPUs the Agent must assign (0 = none). Scheduling does not place by GPU yet: a provider without enough free GPUs refuses the lease")
 	saltHex := flags.String("salt-hex", "", "the spec's 32-byte salt in hex (default: generated; PASS THE ORIGINAL ON RETRY -- the same bytes are the same request)")
 	waitSeconds := flags.Int("wait-secs", 120, "how long to wait for the finalized scheduling decision")
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers (ADR-062 §4 Stage A; prints a warning on every run)")
@@ -162,6 +163,10 @@ func run(args []string) error {
 	}
 	if *durationBlocks == 0 {
 		missing = append(missing, "--duration-blocks")
+	}
+	// Checked on the int itself, before the int32 conversion could wrap it.
+	if *gpuCount < 0 || *gpuCount > tenantclient.MaxGPUsPerWorkload {
+		return fmt.Errorf("--gpu-count must be between 0 and %d", tenantclient.MaxGPUsPerWorkload)
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required flags: %s", strings.Join(missing, ", "))
@@ -253,6 +258,7 @@ func run(args []string) error {
 			CPUCores:   float32(*cpuMillicores) / 1000.0,
 			MemoryMB:   int64(*ramMB),
 			EgressMbps: int32(*egressMbps),
+			GPUCount:   int32(*gpuCount),
 			Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
 			Secrets:    secrets,
 		},
