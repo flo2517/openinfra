@@ -153,6 +153,10 @@ services:
       - --rpc-port=9944
       - --rpc-methods=safe
       - --rpc-cors=all
+      # Dev-only browser light client (console C0, ADR-063): smoldot in a browser can
+      # only dial WebSocket, so the node also listens on ws. The host binds loopback only.
+      - --listen-addr=/ip4/0.0.0.0/tcp/30333
+      - --listen-addr=/ip4/0.0.0.0/tcp/30335/ws
       - --prometheus-external
     environment:
       OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE: /run/openinfra-chain/bridge-public.hex
@@ -178,6 +182,7 @@ services:
     ports:
       - "127.0.0.1:9944:9944"
       - "127.0.0.1:30333:30333"
+      - "127.0.0.1:30335:30335"
     volumes:
       - substrate-data:/var/lib/openinfra
       - ./local/chain:/run/openinfra-chain:ro
