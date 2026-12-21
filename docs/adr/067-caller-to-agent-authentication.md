@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. Not accepted. Refs #352 (serverless functions, ADR-061 Q9 and §5), #348 (load balancing and autoscaling, ADR-056), #350 (queues, ADR-060), #339 (provider-signed event log).
+Accepted (by the repository owner, 2026-12-21, via the project's decision card, with the recommended answers to Q1 to Q3). Refs #352 (serverless functions, ADR-061 Q9 and §5), #348 (load balancing and autoscaling, ADR-056), #350 (queues, ADR-060), #339 (provider-signed event log).
 
 This ADR decides one question: how an **outside caller** (a tenant, or a client acting for a tenant) proves who it is to a provider Agent, with no Control-Plane-operated CA in the path. It is a design document. It changes no code and lifts no `AGENTS.md` prohibition by itself.
 
