@@ -422,6 +422,23 @@ wait_until 120 3 "the Agent to remove the container of the stopped workload" \
   || { tail -30 "$agent_dir/start.log" >&2 || true; fail "row 1 K5: the Agent did not remove the container for $row1_workload after the tenant's stop (see $agent_dir/start.log)"; }
 echo "row 1 K5  tenant-signed stop with no Control Plane: PASS (request_completion signed by the consumer -> finalized Completed -> Agent removed the container)"
 
+# --- optional hook for suite 91 (ADR-043 K6/K7, issue #338) ------------------
+# Off by default: suite 70's behavior is unchanged unless E2E_SUITE70_HOOK
+# names a script. The hook runs here, with the lease still on chain and the
+# Agent still up (so it can fetch the signed usage summary), and before this
+# suite's cleanup stack tears the Agent down. Its exit status is logged, never
+# turned into a failure of suite 70: the hook reports its own rows.
+if [[ -n "${E2E_SUITE70_HOOK:-}" ]]; then
+  log "running the suite 70 hook $E2E_SUITE70_HOOK (lease $row1_lease, Agent still up)"
+  E2E_HOOK_LEASE="$row1_lease" \
+  E2E_HOOK_PROVIDER="$row1_provider" \
+  E2E_HOOK_WORKLOAD="$row1_workload" \
+  E2E_HOOK_AGENT_ENDPOINT="https://127.0.0.1:${agent_port}" \
+  E2E_HOOK_CHAIN_RPC="$chain_rpc" \
+  E2E_HOOK_TENANT_SEED="$tenant_seed" \
+    bash "$E2E_SUITE70_HOOK" || log "suite 70 hook exited non-zero (its own result file says why)"
+fi
+
 # --- row 2: mismatched spec refused ------------------------------------------
 # Schedule a lease committing spec A (tenantctl --no-deliver: sealed, not
 # PUT), then PUT spec B's envelope (specseal -- a DIFFERENT image => a

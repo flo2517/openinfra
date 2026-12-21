@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Suite 91: issue #338, ADR-043 §2 rows K6 (rewards) and K7 (settlement),
+# driven with the Control Plane STOPPED.
+#
+# It runs suite 70 as a child, with E2E_SUITE70_HOOK pointing at
+# lib/kill_k6_k7_hook.sh. Suite 70 creates the lease, delivers and confirms
+# the workload, and has the tenant stop it, all with the Control Plane down.
+# The hook runs before suite 70's cleanup, while the Agent is still up, and
+# drives the chain through cmd/killchain. Rows and limits are in the hook's
+# header. The hook writes KEY=VALUE facts to E2E_KILL_RESULT_FILE, and this
+# suite turns them into a row-by-row report.
+#
+# Rows are reported separately, never as one pass/fail. A row is "non
+# disponible" when its prerequisite is absent (for example, a lease with no
+# escrow record). The suite exits non-zero only when K6 or K7 fails, or when
+# suite 70 itself fails before the hook has run.
+#
+# Precondition: the full Compose stack is up (`make dev-up`), as for suite 70.
+set -euo pipefail
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+export E2E_REPO_ROOT="$repo_root"
+# shellcheck source=tests/e2e/lib/common.sh
+. "$repo_root/tests/e2e/lib/common.sh"
+
+result_file="${E2E_KILL_RESULT_FILE:-$(mktemp)}"
+register_cleanup "rm -f '$result_file'"
+: >"$result_file"
+sub70_log="$(mktemp)"
+register_cleanup "rm -f '$sub70_log'"
+
+log "running suite 70 with the K6/K7 hook; log: $sub70_log"
+set +e
+E2E_SUITE70_HOOK="$repo_root/tests/e2e/lib/kill_k6_k7_hook.sh" \
+E2E_HOOK_RESULT_FILE="$result_file" \
+  bash "$repo_root/tests/e2e/suites/70-agent-spec-delivery.sh" >"$sub70_log" 2>&1
+sub70_rc=$?
+set -e
+if [[ $sub70_rc -eq 0 ]]; then sub70_status="pass"; else sub70_status="fail"; fi
+echo "SUITE70_STATUS=$sub70_status" >>"$result_file"
+
+fact() { sed -n "s/^$1=//p" "$result_file" | tail -1; }
+k6_status="$(fact K6_STATUS)"; k6_note="$(fact K6_NOTE)"
+k7_status="$(fact K7_STATUS)"; k7_note="$(fact K7_NOTE)"
+[[ -n "$k6_status" ]] || { k6_status="non disponible"; k6_note="le hook n'a pas tourné : suite 70 a échoué avant ; journal : $sub70_log"; }
+[[ -n "$k7_status" ]] || { k7_status="non disponible"; k7_note="le hook n'a pas tourné : suite 70 a échoué avant ; journal : $sub70_log"; }
+
+report_dir="${E2E_REPORT_DIR:-$repo_root/tests/e2e/reports}"
+mkdir -p "$report_dir"
+report_file="$report_dir/k6-k7-$E2E_RUN_ID.md"
+{
+  echo "# K6 and K7 report (issue #338, ADR-043 §2)"
+  echo
+  echo "- Run: \`$E2E_RUN_ID\`"
+  echo "- Suite 70 (lease, delivery, stop with the CP down): $sub70_status"
+  echo
+  echo "| Row | Statut | Détail |"
+  echo "|---|---|---|"
+  echo "| K6 | $k6_status | $k6_note |"
+  echo "| K7 | $k7_status | $k7_note |"
+} >"$report_file"
+cat "$report_file"
+log "report written to $report_file"
+
+if [[ "$k6_status" == "fail" || "$k7_status" == "fail" ]]; then
+  fail "K6 or K7 failed -- see $report_file and $sub70_log"
+fi
+log "no exercised row failed (K6: $k6_status, K7: $k7_status)"
