@@ -1,0 +1,54 @@
+syntax = "proto3";
+
+package openinfra.observation.v1;
+
+option go_package = "github.com/openinfra/network/protocol/generated/go/observation/v1;observationv1";
+
+// The plaintext of one sealed tenant observation batch (ADR-053 §2, §4-§6).
+//
+// The Agent encodes this message, seals the bytes with HPKE to the tenant's
+// observation key, and signs a digest of the sealed envelope (ADR-053 Amendment 1).
+// A reader verifies the signature and the digest over the exact bytes it received,
+// then opens the envelope, then decodes. Nothing re-encodes the message, so no
+// canonical form is needed.
+//
+// A reader refuses any version other than 1, and checks the size limits in
+// observation_limits below before it decodes.
+message ObservationBatch {
+  // Must be 1. A reader refuses any other value.
+  uint32 version = 1;
+  uint64 lease_id = 2;
+  Stream stream = 3;
+  uint64 first_sequence = 4;
+  uint64 last_sequence = 5;
+  repeated Record records = 6;
+  repeated Gap gaps = 7;
+}
+
+enum Stream {
+  STREAM_UNSPECIFIED = 0;  // refused by readers
+  STREAM_STDOUT = 1;
+  STREAM_STDERR = 2;
+  STREAM_METRICS = 3;
+}
+
+// One buffered record: a log line, or a metric record (agent-core tenant_metrics).
+message Record {
+  uint64 sequence = 1;
+  uint64 received_at_ms = 2;
+  bytes payload = 3;
+}
+
+// A contiguous range of dropped records on one stream (ADR-053 §8).
+message Gap {
+  Stream stream = 1;  // must equal the batch's stream
+  uint64 first_sequence = 2;
+  uint64 last_sequence = 3;
+  uint64 dropped_records = 4;
+  uint64 dropped_bytes = 5;
+}
+
+// Size limits a reader enforces before it decodes, and again after: the plaintext is
+// at most 1 MiB, and a batch holds at most 4096 records and 4096 gaps. They are part
+// of the contract, not tuning knobs, so a change is a new version. Both languages
+// carry the same constants.
