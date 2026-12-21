@@ -72,6 +72,17 @@ target. It belongs to ADR-050's on-chain stage and key rotation, and goes to Flo
 
 Choices 1 to 3 are unaffected.
 
+**One format, and why it is not Protobuf.** The sealed form has a single encoding: the fixed layout
+below. No Protobuf message carries a sealed batch. The earlier draft's `SealedBatch` message is withdrawn.
+Reason: the reader parses a sealed batch before it has checked anything, so the parser must be small,
+bounded and fixed-length, and the bytes it reads are only authenticated afterwards by the signature and
+digest. A second Protobuf schema would add a second untrusted parser and a second format to keep in
+step, for no gain: the plaintext inside the envelope is the only Protobuf, and it is already covered.
+
+**Where sealed batches are stored (part of choice 1).** In the tenant's object store (ADR-068), one object
+per batch, named `observation/<lease>/<stream>/<first sequence, 20 digits>.sealed`. The name's lexical
+order is the sequence order. The reader lists that prefix and fetches it with the object store's client.
+
 **Sealed form on disk (part of choice 1).** A sealed batch is stored as a fixed little-endian layout
 (`observationbatch.MarshalSealed`): magic `OISB`, version 1, lease, stream, first and last sequence,
 envelope with a 32-bit length, digest, and signature with a 32-bit length. The reader refuses any other
