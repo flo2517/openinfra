@@ -400,6 +400,16 @@ fn regenerate_fixtures() -> Vec<(&'static str, Vec<u8>)> {
             key.extend_from_slice(&round_encoded);
             key
         }),
+        // 8. The RoundValidators key at the same round (ADR-047 Amendment
+        //    3), built the same way; pinned on the Go side in
+        //    blockchainbridge's roundvalidators_test.go.
+        ("round_validators_storage_key.bin", {
+            let round_encoded = ROUND_SEED_FIXTURE_ROUND.to_le_bytes();
+            let mut key = map_prefix(b"NetworkValidator", b"RoundValidators").to_vec();
+            key.extend_from_slice(&polkadot_sdk::sp_crypto_hashing::twox_64(&round_encoded));
+            key.extend_from_slice(&round_encoded);
+            key
+        }),
     ]
 }
 

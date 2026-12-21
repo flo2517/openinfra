@@ -22,6 +22,7 @@ const (
 	closeRoundCallIndex         = 6
 	disputeRoundCallIndex       = 7
 	resolveDisputeCallIndex     = 8
+	expireDisputeCallIndex      = 9
 )
 
 // ScoreDimension mirrors pallet-network-validator::ScoreDimension
@@ -195,6 +196,22 @@ func encodeDisputeRoundCall(provider [32]byte, round uint64, dimension ScoreDime
 	call = binary.LittleEndian.AppendUint64(call, round)
 	call = append(call, byte(dimension))
 	return call
+}
+
+// ExpireDispute submits expire_dispute (call_index 9), signed by this
+// Registrar's own account. The pallet admits it from anyone once
+// governance has had ValidatorDisputeResolutionPeriod blocks without
+// ruling: the dispute is rejected, its bond burned, and the validators
+// counted in the round are no longer held by it.
+func (r *Registrar) ExpireDispute(ctx context.Context, provider [32]byte, round uint64, dimension ScoreDimension) error {
+	return r.SubmitDirect(ctx, encodeExpireDisputeCall(provider, round, dimension))
+}
+
+func encodeExpireDisputeCall(provider [32]byte, round uint64, dimension ScoreDimension) []byte {
+	call := []byte{networkValidatorPalletIndex, expireDisputeCallIndex}
+	call = append(call, provider[:]...)
+	call = binary.LittleEndian.AppendUint64(call, round)
+	return append(call, byte(dimension))
 }
 
 // ResolveDispute submits resolve_dispute (call_index 8), settling a

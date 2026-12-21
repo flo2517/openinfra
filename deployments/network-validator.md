@@ -34,6 +34,8 @@ docker compose --env-file .env -f deployments/docker-compose.yml logs -f network
   go run ./cmd/networkvalidator status)
 ```
 
+A validator that registers starts receiving assignments at the next round boundary. `networkvalidator dispute <provider-hex> <round> <dimension>` contests a closed round and reserves a 100-unit bond, returned if governance upholds the dispute and burned otherwise. If governance has not ruled within the resolution period, `networkvalidator expire-dispute` (same arguments, any account) rejects it. A validator cannot withdraw its stake while a round it was counted in can still be disputed or is under dispute (ADR-047 Amendment 3).
+
 The dashboard's validator views (`/dashboard/`) and `pallet-network-validator`'s own on-chain `Validators`/`Rounds` storage are the two ways to confirm a committee is actually running and closing rounds, rather than just registered and idle.
 
 To add a fourth instance: extend the `for validator in ...` loop in `generate-dev-certs.sh` with a new key name, add a `networkvalidator-4` block in `docker-compose.yml` (profile `multi-node`, copying `networkvalidator-2`'s shape with a new `VALIDATOR_SIGNER_KEY_FILE`), and add its `service:key` pair to `bootstrap-network-validators.sh`'s loop.

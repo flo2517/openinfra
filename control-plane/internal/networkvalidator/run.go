@@ -173,7 +173,9 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 	}
 	round := cfg.RoundLength.Round(blockNumber)
 
-	activeValidators, err := cfg.Chain.ActiveNetworkValidators(ctx, head)
+	// ADR-047 Amendment 3: the round's candidates are those of its first
+	// block, not the set as it is now.
+	candidates, err := cfg.Chain.CommitteeCandidatesAt(ctx, head, round)
 	if err != nil {
 		return err
 	}
@@ -195,7 +197,7 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 		cfg.Logger.Warn("networkvalidator: skipped provider keys that do not decode", "skipped", skippedKeys)
 	}
 
-	assignments := AssignedWork(self, providers, round, activeValidators, cfg.TargetCommitteeSize, roundSeed, done)
+	assignments := AssignedWork(self, providers, round, candidates, cfg.TargetCommitteeSize, roundSeed, done)
 	for _, key := range assignments {
 		challengeAndSubmit(ctx, cfg, key, done, pending, lastUnscored)
 	}

@@ -20,6 +20,10 @@ in-session on 2026-12-10, one option for each question: *« Permissionless, no A
 block field »*, *« Normal fee »* and *« Streaming only »*. They clarify §4 and Amendment 1 without
 changing the eligibility rule.
 
+**Amendment 3 (Accepted, 2026-12-21).** The owner chose that a round's committee is fixed at its
+first block, that a dispute carries a bond, and that a validator's stake stays held while its round
+can be challenged. See Amendment 3 below.
+
 This is the ADR that ADR-043 §5 names as the Stage 1 gate **"Validator-driven challenges and derived
 rewards"** (kill-test row K6). ADR-043 preferred settling it as an amendment to ADR-041; ADR-041 is
 still Proposed in another contributor's PR (#219), so this gate is a separate document. **If ADR-041
@@ -383,6 +387,55 @@ dispute window closed, dispute resolved) apply to both kinds.
 - **Dependency:** slice 3 now includes the `pallet-escrow` field and its migration. That raises
   the runtime spec version and, because the stored layout changes but no call encoding does, the
   `transaction_version` stays as is, unless the slice also changes a call.
+
+## Amendment 3 — fixed committees and bonded disputes (Accepted, 2026-12-21)
+
+The owner chose these rules on 2026-12-21. They refine ADR-011 §5, ADR-018 and §2 above.
+
+### 1. A round's committee is fixed at the round's first block
+
+The pallet's `on_initialize` hook stores the active set as `RoundValidators[round]`, next to
+`RoundSeed[round]`, and `committee()` draws from that stored set. A validator that registers,
+exits or is suspended during a round does not change that round's seats; it counts from the next
+round on. A seat whose holder is no longer active stays empty. Round 0 has no stored set and
+draws from the live set. Stored sets are pruned with the seeds, so there are at most four, each
+bounded by `MaxValidators`. Each closed round keeps its committee (`RoundCommittee`), so who may
+dispute it does not depend on what has been pruned since.
+
+### 2. A dispute carries a bond
+
+- `dispute_round` reserves `DisputeBond` (100 units) from the disputer. An upheld dispute returns
+  it. A rejected dispute burns it.
+- One dispute may be open per provider and dimension.
+- A suspended validator cannot dispute, whatever seat it held in the round.
+- Governance has `DisputeResolutionPeriod` blocks to rule (two voting periods, the timelock and
+  the execution window). After that anyone may call `expire_dispute` (`call_index` 9), which
+  rejects the dispute, bond included. A disputer whom governance does not answer therefore loses
+  the bond.
+
+### 3. Stake stays held while a round can be challenged
+
+`withdraw_unbonded` is refused for a validator whose submission was counted into a round that is
+still inside its dispute window, or under dispute.
+
+### 4. The score follows the latest closed round
+
+Only the highest-numbered closed round of a provider and dimension writes its score. Closing an
+older round afterwards records and rewards it without writing. A dispute rolls the score back,
+and a rejection re-applies it, only while the disputed round is still the latest.
+
+### Migration
+
+`pallet-network-validator` moves to storage version 1: the upgrade stores the active set for the
+round in progress and the one before it. A round disputed before the upgrade has no bond and is
+settled without one.
+
+### Tests required
+
+Set changes during a round leave its seats unchanged; the bond is reserved, returned, burned and
+required; one open dispute per provider and dimension; expiry only after the period; the score
+under newer and older rounds; withdrawal refused while held and accepted afterwards; the
+migration runs once.
 
 ## Verification
 

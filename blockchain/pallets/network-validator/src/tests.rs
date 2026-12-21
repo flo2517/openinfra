@@ -196,6 +196,8 @@ parameter_types! {
     // §3), and tests below rely on being able to observe partial slashes
     // across more than one incident.
     pub const SlashAmount: u64 = 40;
+    pub const DisputeBond: u64 = 30;
+    pub const DisputeResolutionPeriod: u64 = 50;
 }
 
 impl crate::Config for Test {
@@ -215,6 +217,8 @@ impl crate::Config for Test {
     type DisputeWindow = DisputeWindow;
     type PointsPerAcceptedSubmission = PointsPerAcceptedSubmission;
     type SlashAmount = SlashAmount;
+    type DisputeBond = DisputeBond;
+    type DisputeResolutionPeriod = DisputeResolutionPeriod;
     type WeightInfo = ();
 }
 
@@ -1364,6 +1368,28 @@ fn only_the_provider_or_a_committee_member_may_dispute() {
 }
 
 #[test]
+fn a_suspended_committee_member_may_not_dispute() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        register_validators(8);
+        let assigned = close_round_at(ScoreDimension::Network, 5_000);
+        assert_ok!(NetworkValidator::suspend(
+            RuntimeOrigin::root(),
+            assigned[1]
+        ));
+        assert_noop!(
+            NetworkValidator::dispute_round(
+                RuntimeOrigin::signed(assigned[1]),
+                PROVIDER,
+                ROUND,
+                ScoreDimension::Network
+            ),
+            crate::Error::<Test>::NotEntitledToDispute
+        );
+    });
+}
+
+#[test]
 fn a_dispute_must_land_inside_the_window() {
     new_test_ext().execute_with(|| {
         clear_recorded();
@@ -2114,11 +2140,12 @@ fn round_boundary_block_seeds_the_new_round_and_keeps_the_grace() {
 #[test]
 fn on_initialize_charges_reads_and_writes_at_round_boundaries() {
     new_test_ext().execute_with(|| {
-        // The boundary path CHARGES -- reads_writes(1, 2): one read
-        // (frame_system's ParentHash) + two writes (the RoundSeed insert
-        // + the prune removal) -- and stays free everywhere else. The
-        // mock's DbWeight is the SDK's RocksDB constants (the prelude
-        // default `()` would compute 0/0 -- issue #217's finding).
+        // The boundary path CHARGES -- reads_writes(2, 4): two reads
+        // (ParentHash and the active set) + four writes (the RoundSeed and
+        // RoundValidators inserts and their prune removals) -- and stays
+        // free everywhere else. The mock's DbWeight is the SDK's RocksDB
+        // constants (the prelude default `()` would compute 0/0 -- issue
+        // #217's finding).
         System::set_block_number(100);
         frame_system::Pallet::<Test>::set_parent_hash([0xAAu8; 32].into());
         let boundary = <NetworkValidator as frame_support::traits::Hooks<u64>>::on_initialize(100);
@@ -2129,7 +2156,7 @@ fn on_initialize_charges_reads_and_writes_at_round_boundaries() {
         );
         assert_eq!(
             boundary,
-            frame_support::weights::constants::RocksDbWeight::get().reads_writes(1, 2)
+            frame_support::weights::constants::RocksDbWeight::get().reads_writes(2, 4)
         );
 
         // Mid-round: no storage work, zero weight.
@@ -2182,6 +2209,365 @@ fn round_in_progress_at_upgrade_keeps_its_committee() {
             10,
             payload_hash_for(member),
         ));
+    });
+}
+
+// ---------------------------------------------------------------------
+// ADR-047 Amendment 3: fixed committees, bonded disputes, held stakes and
+// latest-round scoring.
+// ---------------------------------------------------------------------
+
+const DIMENSION: ScoreDimension = ScoreDimension::Compute;
+
+/// Scores `round` at `score` with three committee members and closes it at
+/// the first block after it, returning those three.
+fn close(round: u64, score: u16) -> Vec<u64> {
+    System::set_block_number(round * RoundLength::get());
+    let members: Vec<u64> = NetworkValidator::committee(&PROVIDER, round)
+        .into_iter()
+        .take(3)
+        .collect();
+    for member in &members {
+        assert_ok!(NetworkValidator::submit_evidence(
+            RuntimeOrigin::signed(*member),
+            PROVIDER,
+            round,
+            DIMENSION,
+            score,
+            10,
+            payload_hash_for(*member)
+        ));
+    }
+    System::set_block_number((round + 1) * RoundLength::get());
+    assert_ok!(NetworkValidator::close_round(
+        RuntimeOrigin::signed(members[0]),
+        PROVIDER,
+        round,
+        DIMENSION
+    ));
+    members
+}
+
+fn dispute(who: u64, round: u64) -> sp_runtime::DispatchResult {
+    NetworkValidator::dispute_round(RuntimeOrigin::signed(who), PROVIDER, round, DIMENSION)
+}
+
+fn resolve(round: u64, uphold: bool) -> sp_runtime::DispatchResult {
+    NetworkValidator::resolve_dispute(RuntimeOrigin::root(), PROVIDER, round, DIMENSION, uphold)
+}
+
+fn expire(who: u64, round: u64) -> sp_runtime::DispatchResult {
+    NetworkValidator::expire_dispute(RuntimeOrigin::signed(who), PROVIDER, round, DIMENSION)
+}
+
+fn counted(round: u64) -> u64 {
+    crate::RoundSubmitters::<Test>::get((PROVIDER, round, DIMENSION))[0]
+}
+
+#[test]
+fn set_changes_during_a_round_do_not_move_its_committee() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        let validators = register_validators(8);
+        run_on_initialize(ROUND * RoundLength::get(), [0x11; 32]);
+        let seats = committee();
+        assert_eq!(seats.len(), TargetCommitteeSize::get() as usize);
+
+        let outsider = validators
+            .iter()
+            .copied()
+            .find(|v| !seats.contains(v))
+            .expect("8 validators, 5 seats");
+        assert_ok!(NetworkValidator::request_exit(RuntimeOrigin::signed(
+            outsider
+        )));
+        assert_ok!(NetworkValidator::request_exit(RuntimeOrigin::signed(
+            seats[0]
+        )));
+        assert_ok!(NetworkValidator::suspend(RuntimeOrigin::root(), seats[1]));
+        for late in 20u64..26 {
+            Balances::force_set_balance(RuntimeOrigin::root(), late, 1_000).expect("fund");
+            assert_ok!(NetworkValidator::register_validator(
+                RuntimeOrigin::signed(late),
+                100
+            ));
+        }
+
+        assert_eq!(
+            committee(),
+            seats,
+            "the seats are those of the round's first block"
+        );
+        assert_noop!(
+            submit(20, DIMENSION, 100),
+            crate::Error::<Test>::NotAssignedToRound
+        );
+        // A seat whose holder left is empty, not redrawn.
+        assert_noop!(
+            submit(seats[0], DIMENSION, 100),
+            crate::Error::<Test>::NotAnActiveValidator
+        );
+        assert_ok!(submit(seats[2], DIMENSION, 100));
+
+        // The next round draws from the set as it then stands.
+        run_on_initialize((ROUND + 1) * RoundLength::get(), [0x22; 32]);
+        let set = crate::ActiveValidatorSet::<Test>::get().into_inner();
+        assert_eq!(
+            NetworkValidator::committee(&PROVIDER, ROUND + 1),
+            expected_committee(PROVIDER, ROUND + 1, &set, Some([0x22; 32]))
+        );
+        assert_eq!(committee(), seats);
+    });
+}
+
+#[test]
+fn round_sets_are_pruned_with_their_seeds() {
+    new_test_ext().execute_with(|| {
+        register_validators(4);
+        for round in 1u64..=5 {
+            run_on_initialize(round * RoundLength::get(), [round as u8; 32]);
+        }
+        let kept: Vec<u64> = (1u64..=5)
+            .filter(|r| crate::RoundValidators::<Test>::contains_key(r))
+            .collect();
+        assert_eq!(kept, vec![2, 3, 4, 5]);
+    });
+}
+
+#[test]
+fn a_closed_round_keeps_its_committee_for_disputes() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        let validators = register_validators(8);
+        run_on_initialize(ROUND * RoundLength::get(), [0x33; 32]);
+        let seats = committee();
+        close(ROUND, 5_000);
+        // What pruning does, plus a set change.
+        crate::RoundSeed::<Test>::remove(ROUND);
+        crate::RoundValidators::<Test>::remove(ROUND);
+        let outsider = validators
+            .iter()
+            .copied()
+            .find(|v| !seats.contains(v))
+            .expect("some are unassigned");
+        assert_ok!(NetworkValidator::request_exit(RuntimeOrigin::signed(
+            seats[3]
+        )));
+
+        assert_noop!(
+            dispute(outsider, ROUND),
+            crate::Error::<Test>::NotEntitledToDispute
+        );
+        assert_ok!(dispute(seats[4], ROUND));
+    });
+}
+
+#[test]
+fn a_dispute_reserves_a_bond_returned_if_upheld_and_burned_if_rejected() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        register_validators(6);
+        close(ROUND, 9_000);
+        assert_ok!(dispute(PROVIDER, ROUND));
+        assert_eq!(Balances::reserved_balance(PROVIDER), DisputeBond::get());
+        assert_ok!(resolve(ROUND, true));
+        assert_eq!(Balances::reserved_balance(PROVIDER), 0);
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000);
+
+        close(ROUND + 1, 9_000);
+        let issuance = Balances::total_issuance();
+        assert_ok!(dispute(PROVIDER, ROUND + 1));
+        assert_ok!(resolve(ROUND + 1, false));
+        assert_eq!(Balances::reserved_balance(PROVIDER), 0);
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000 - DisputeBond::get());
+        assert_eq!(Balances::total_issuance(), issuance - DisputeBond::get());
+    });
+}
+
+#[test]
+fn a_dispute_needs_the_bond() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        register_validators(6);
+        close(ROUND, 9_000);
+        Balances::force_set_balance(RuntimeOrigin::root(), PROVIDER, 10).expect("fund");
+        assert_noop!(
+            dispute(PROVIDER, ROUND),
+            crate::Error::<Test>::InsufficientFreeBalance
+        );
+    });
+}
+
+#[test]
+fn one_dispute_may_be_open_per_provider_and_dimension() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        register_validators(6);
+        close(ROUND, 9_000);
+        close(ROUND + 1, 8_000);
+        // Both windows are open at this block in a runtime with a window
+        // longer than a round; here, rewind to the first one's.
+        System::set_block_number((ROUND + 1) * RoundLength::get());
+        assert_ok!(dispute(PROVIDER, ROUND));
+        assert_noop!(
+            dispute(PROVIDER, ROUND + 1),
+            crate::Error::<Test>::DisputeAlreadyOpen
+        );
+        assert_ok!(resolve(ROUND, false));
+        assert_ok!(dispute(PROVIDER, ROUND + 1));
+    });
+}
+
+#[test]
+fn an_unruled_dispute_is_rejected_after_the_resolution_period() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        register_validators(6);
+        close(ROUND, 9_000);
+        assert_ok!(dispute(PROVIDER, ROUND));
+        let opened = System::block_number();
+
+        System::set_block_number(opened + DisputeResolutionPeriod::get() - 1);
+        assert_noop!(expire(2, ROUND), crate::Error::<Test>::DisputeNotExpired);
+        System::set_block_number(opened + DisputeResolutionPeriod::get());
+        assert_noop!(expire(2, ROUND + 1), crate::Error::<Test>::NotDisputed);
+        assert_ok!(expire(2, ROUND));
+
+        let result = crate::Rounds::<Test>::get((PROVIDER, ROUND, DIMENSION)).expect("round");
+        assert_eq!(result.status, crate::RoundStatus::DisputeRejected);
+        assert_eq!(current_score(PROVIDER, DIMENSION), 9_000);
+        assert_eq!(Balances::reserved_balance(PROVIDER), 0);
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000 - DisputeBond::get());
+        assert!(!crate::OpenDisputes::<Test>::contains_key(
+            PROVIDER, DIMENSION
+        ));
+        assert_eq!(
+            crate::ValidatorHolds::<Test>::get(counted(ROUND))
+                .expect("still inside the hold record")
+                .open_disputes,
+            0
+        );
+        assert_noop!(resolve(ROUND, true), crate::Error::<Test>::NotDisputed);
+    });
+}
+
+#[test]
+fn only_the_latest_closed_round_writes_the_score() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        register_validators(6);
+        close(ROUND, 3_000);
+        close(ROUND + 1, 8_000);
+        System::set_block_number((ROUND + 1) * RoundLength::get());
+
+        assert_ok!(dispute(PROVIDER, ROUND));
+        assert_eq!(
+            current_score(PROVIDER, DIMENSION),
+            8_000,
+            "no rollback over a newer round"
+        );
+        assert_ok!(resolve(ROUND, false));
+        assert_eq!(
+            current_score(PROVIDER, DIMENSION),
+            8_000,
+            "no re-apply over a newer round"
+        );
+    });
+}
+
+#[test]
+fn a_newer_round_closed_during_a_dispute_survives_the_ruling() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        register_validators(6);
+        close(ROUND, 3_000);
+        assert_ok!(dispute(PROVIDER, ROUND));
+        close(ROUND + 1, 8_000);
+        assert_ok!(resolve(ROUND, false));
+        assert_eq!(current_score(PROVIDER, DIMENSION), 8_000);
+    });
+}
+
+#[test]
+fn closing_an_older_round_last_keeps_the_newer_score() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        register_validators(6);
+        System::set_block_number(ROUND * RoundLength::get());
+        let older: Vec<u64> = committee().into_iter().take(3).collect();
+        for member in &older {
+            assert_ok!(submit(*member, DIMENSION, 1_000));
+        }
+        close(ROUND + 1, 8_000);
+        assert_ok!(NetworkValidator::close_round(
+            RuntimeOrigin::signed(older[0]),
+            PROVIDER,
+            ROUND,
+            DIMENSION
+        ));
+        assert_eq!(current_score(PROVIDER, DIMENSION), 8_000);
+        assert!(crate::Rounds::<Test>::get((PROVIDER, ROUND, DIMENSION)).is_some());
+    });
+}
+
+#[test]
+fn a_counted_validator_cannot_withdraw_before_its_disputes_are_settled() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        let validators = register_validators(6);
+        close(ROUND, 9_000);
+        let held = counted(ROUND);
+        let closed_at = System::block_number();
+        assert_ok!(NetworkValidator::request_exit(RuntimeOrigin::signed(held)));
+
+        System::set_block_number(closed_at + UnbondingPeriod::get());
+        assert_noop!(
+            NetworkValidator::withdraw_unbonded(RuntimeOrigin::signed(held)),
+            crate::Error::<Test>::StakeHeldByDisputeWindow
+        );
+        assert_ok!(dispute(PROVIDER, ROUND));
+        System::set_block_number(closed_at + DisputeWindow::get() + 1);
+        assert_noop!(
+            NetworkValidator::withdraw_unbonded(RuntimeOrigin::signed(held)),
+            crate::Error::<Test>::StakeHeldByDispute
+        );
+
+        // A validator that was not counted is not held.
+        let free = validators
+            .iter()
+            .copied()
+            .find(|v| crate::ValidatorHolds::<Test>::get(v).is_none())
+            .expect("only the counted submission is held");
+        assert_ok!(NetworkValidator::request_exit(RuntimeOrigin::signed(free)));
+        System::set_block_number(System::block_number() + UnbondingPeriod::get());
+        assert_ok!(NetworkValidator::withdraw_unbonded(RuntimeOrigin::signed(
+            free
+        )));
+
+        assert_ok!(resolve(ROUND, false));
+        assert_ok!(NetworkValidator::withdraw_unbonded(RuntimeOrigin::signed(
+            held
+        )));
+        assert!(crate::ValidatorHolds::<Test>::get(held).is_none());
+        assert_eq!(Balances::reserved_balance(held), 0);
+    });
+}
+
+#[test]
+fn a_dispute_opened_without_a_bond_still_settles() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        register_validators(6);
+        close(ROUND, 9_000);
+        // What a round disputed before this upgrade looks like.
+        crate::Rounds::<Test>::mutate((PROVIDER, ROUND, DIMENSION), |round| {
+            round.as_mut().expect("closed").status = crate::RoundStatus::Disputed;
+        });
+        crate::LatestClosedRound::<Test>::remove(PROVIDER, DIMENSION);
+        assert_noop!(expire(2, ROUND), crate::Error::<Test>::NotDisputed);
+        assert_ok!(resolve(ROUND, false));
+        assert_eq!(current_score(PROVIDER, DIMENSION), 9_000);
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000);
     });
 }
 
@@ -2239,6 +2625,8 @@ mod zero_round_length {
         type DisputeWindow = super::DisputeWindow;
         type PointsPerAcceptedSubmission = super::PointsPerAcceptedSubmission;
         type SlashAmount = super::SlashAmount;
+        type DisputeBond = super::DisputeBond;
+        type DisputeResolutionPeriod = super::DisputeResolutionPeriod;
         type WeightInfo = ();
     }
 

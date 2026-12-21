@@ -436,7 +436,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // ADR-029 Amendment 1: bumped 28 -> 29, transaction_version 17 -> 18.
     // fund_escrow takes usage limits, MeteringSummary gains final_statement
     // and release_payout is added.
-    spec_version: 29,
+    // spec_version 29 -> 30, transaction_version 18 -> 19: ratings and disputes (ADR-047 Amendment 3), expire_dispute added.
+    spec_version: 30,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -598,7 +599,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // vocabulary the bridge does not speak. No EXISTING call is
     // re-encoded. The agent-chain build constants are synced to 20/12 in
     // this same PR.
-    transaction_version: 18,
+    transaction_version: 19,
     system_version: 1,
 };
 
@@ -873,6 +874,15 @@ parameter_types! {
     pub const ValidatorRoundLength: u64 = 100;
     // ~30 minutes to contest a closed round.
     pub const ValidatorDisputeWindow: u32 = 30 * MINUTES;
+    // ADR-047 Amendment 3: the bond a dispute reserves, the same order as
+    // one upheld dispute's slash.
+    pub const ValidatorDisputeBond: u64 = 100;
+    // ADR-047 Amendment 3: how long governance has to rule before the
+    // dispute can be rejected by anyone. A full proposal (voting,
+    // timelock, execution window) with one voting period to put it forward.
+    pub const ValidatorDisputeResolutionPeriod: u32 = 2 * GOVERNANCE_VOTING_PERIOD
+        + GOVERNANCE_EXECUTION_DELAY
+        + GOVERNANCE_EXECUTION_WINDOW;
     pub const ValidatorPointsPerAcceptedSubmission: u64 = 10;
     // ADR-018 §3: bounded per-incident slash, deliberately a fraction of
     // MinValidatorStake (10%) rather than the whole bond -- repeated
@@ -1043,11 +1053,14 @@ impl frame_system::Config for Runtime {
     // `MigrateEscrowStorageVersion` in this tuple: a chain still at
     // version 0 (quarantine incomplete) is correctly read as "not yet"
     // by the 1 -> 2 gate, and the next upgrade runs both in order.
+    // ADR-047 Amendment 3 adds `MigrateValidatorRoundSets`
+    // (pallet-network-validator 0 -> 1), independent of the others.
     type SingleBlockMigrations = (
         migrations::MigrateResourceOfferAttributes,
         migrations::MigrateEscrowStorageVersion,
         migrations::MigrateValidatorChallenges,
         migrations::MigrateEscrowPeriodBlock,
+        migrations::MigrateValidatorRoundSets,
     );
 }
 
@@ -2272,6 +2285,8 @@ impl pallet_network_validator::Config for Runtime {
     type DisputeWindow = ValidatorDisputeWindow;
     type PointsPerAcceptedSubmission = ValidatorPointsPerAcceptedSubmission;
     type SlashAmount = ValidatorSlashAmount;
+    type DisputeBond = ValidatorDisputeBond;
+    type DisputeResolutionPeriod = ValidatorDisputeResolutionPeriod;
     type WeightInfo = ();
 }
 
@@ -2313,6 +2328,8 @@ const GOVERNANCE_VOTING_PERIOD: u32 = GOVERNANCE_VOTING_PERIOD_BLOCKS;
 const GOVERNANCE_EXECUTION_DELAY: u32 = 5;
 #[cfg(not(feature = "fast-governance"))]
 const GOVERNANCE_EXECUTION_DELAY: u32 = GOVERNANCE_EXECUTION_DELAY_BLOCKS;
+/// Blocks an approved proposal stays executable after its timelock.
+const GOVERNANCE_EXECUTION_WINDOW: u32 = DAYS;
 
 parameter_types! {
     pub const GovernanceVotingPeriod: u32 = GOVERNANCE_VOTING_PERIOD;
@@ -2320,7 +2337,7 @@ parameter_types! {
     // An implementation bound ADR-049 does not set (see the PR notes): an
     // approval is executable for one more day after the timelock, then the
     // proposal can only expire.
-    pub const GovernanceExecutionWindow: u32 = DAYS;
+    pub const GovernanceExecutionWindow: u32 = GOVERNANCE_EXECUTION_WINDOW;
     // ADR-049 §1 (owner decision 2026-12-08): the anti-spam bound, no deposit.
     pub const GovernanceMaxActiveProposalsPerValidator: u32 = 4;
     // ADR-049 §1 bootstrap floor: the validator MinQuorum.
@@ -3021,6 +3038,22 @@ mod tests {
         assert_eq!(lasts_ms(GOVERNANCE_VOTING_PERIOD_BLOCKS), 180 * MINUTE_MS);
         assert_eq!(lasts_ms(ValidatorDisputeWindow::get()), 30 * MINUTE_MS);
         assert_eq!(lasts_ms(EscrowDisputeWindow::get()), 30 * MINUTE_MS);
+    }
+
+    /// ADR-047 Amendment 3: governance must be able to rule before anyone
+    /// can expire a dispute, and a validator's stake must stay bonded
+    /// longer than a round can still be closed.
+    #[test]
+    fn dispute_and_unbonding_periods_leave_room_for_a_ruling() {
+        assert!(
+            ValidatorDisputeResolutionPeriod::get()
+                > GovernanceVotingPeriod::get() + GovernanceExecutionDelay::get()
+        );
+        assert!(
+            u64::from(ValidatorUnbondingPeriod::get())
+                > (pallet_network_validator::ROUND_CLOSE_WINDOW_ROUNDS + 2)
+                    * ValidatorRoundLength::get()
+        );
     }
 
     /// The local testnet build verifies a provider in a few blocks.
@@ -4013,7 +4046,7 @@ mod tests {
     ///
     /// 3. The validator challenge path runs with no operator. Six fresh
     ///    accounts register as Network Validators with the minimum stake.
-    ///    For the ended round 3 (inside the closing window), the committee
+    ///    For the ended round 5 (inside the closing window), the committee
     ///    of five draws from them, and the sixth is the outsider. Evidence
     ///    is admitted only from assigned members, once per validator, and
     ///    never with a copied payload hash. `close_round` is refused
@@ -4095,9 +4128,14 @@ mod tests {
                 ));
             }
             let provider = fixture.provider.clone();
-            // Round 3 ended at block 300 and is inside the closing
-            // window at block 450 (current round 4).
-            let round = 3_u64;
+            // They take seats from the next round's first block: run into
+            // round 5 (seats fixed at block 500), then into round 6, where
+            // round 5 has ended and is inside the closing window.
+            for block in 451..=650_u32 {
+                System::set_block_number(block);
+                NetworkValidator::on_initialize(block);
+            }
+            let round = 5_u64;
             let dimension = pallet_network_validator::ScoreDimension::Reliability;
             let committee = NetworkValidator::committee(&provider, round);
             assert_eq!(committee.len(), 5, "target committee of five");
@@ -4163,7 +4201,7 @@ mod tests {
                 NetworkValidator::close_round(
                     RuntimeOrigin::signed(outsider.clone()),
                     provider.clone(),
-                    4,
+                    6,
                     dimension
                 ),
                 pallet_network_validator::Error::<Runtime>::RoundNotEnded
