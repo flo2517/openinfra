@@ -431,6 +431,10 @@ func submitWorkloadError(err error) (int, string) {
 		return http.StatusBadRequest, s.Message()
 	case codes.AlreadyExists:
 		return http.StatusConflict, "workload submission conflict"
+	case codes.ResourceExhausted:
+		// The per-owner active-workload quota (workloadapi.ErrQuotaExceeded).
+		// Its message names only the owner's own count and the limit.
+		return http.StatusTooManyRequests, s.Message()
 	default:
 		return http.StatusServiceUnavailable, "workload submission unavailable"
 	}

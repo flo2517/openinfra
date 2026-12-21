@@ -175,5 +175,11 @@ func (w *Worker) scheduleOnChain(ctx context.Context, item workloadapi.Workload,
 	// A workloadapi.ErrConflict here means this worker lost its claim while
 	// the chain call was in flight. Not a failure: the decision is on-chain
 	// and idempotent, so the next claimant replays the identical answer.
-	return true, w.store.AssignOnChainLease(ctx, item, providerID, decision.LeaseID, hash)
+	// Any other error (for example a decision naming a provider this store
+	// does not know) goes through the bounded retry policy.
+	err = w.store.AssignOnChainLease(ctx, item, providerID, decision.LeaseID, hash)
+	if err != nil && !errors.Is(err, workloadapi.ErrConflict) {
+		return true, w.retry(ctx, item, "ONCHAIN_ASSIGN_FAILED", err)
+	}
+	return true, err
 }

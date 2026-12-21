@@ -545,6 +545,23 @@ impl CloudHypervisorEngine {
     }
 }
 
+/// A failed API request on a socket nothing listens on means the VM is
+/// gone; any other failure is reported as it is.
+fn unreachable_vmm(handle: &str, error: ExecutorError) -> ExecutorError {
+    use std::io::ErrorKind;
+    match std::os::unix::net::UnixStream::connect(handle) {
+        Err(connect)
+            if matches!(
+                connect.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ) =>
+        {
+            ExecutorError::NotFound(handle.to_string())
+        }
+        _ => error,
+    }
+}
+
 #[async_trait]
 impl VmEngine for CloudHypervisorEngine {
     async fn create(&self, spec: &VmSpec) -> Result<String, ExecutorError> {
@@ -582,7 +599,10 @@ impl VmEngine for CloudHypervisorEngine {
 
     async fn stop(&self, handle: &str) -> Result<(), ExecutorError> {
         let transport = (self.transport_factory)(PathBuf::from(handle));
-        let (status, response) = transport.request(Method::PUT, "/vm.shutdown", None).await?;
+        let (status, response) = transport
+            .request(Method::PUT, "/vm.shutdown", None)
+            .await
+            .map_err(|error| unreachable_vmm(handle, error))?;
         if status != 204 {
             return Err(ExecutorError::Engine(format!(
                 "cloud-hypervisor vm.shutdown returned HTTP {status}: {}",
@@ -594,7 +614,10 @@ impl VmEngine for CloudHypervisorEngine {
 
     async fn inspect(&self, handle: &str) -> Result<VmObservation, ExecutorError> {
         let transport = (self.transport_factory)(PathBuf::from(handle));
-        let (status, response) = transport.request(Method::GET, "/vm.info", None).await?;
+        let (status, response) = transport
+            .request(Method::GET, "/vm.info", None)
+            .await
+            .map_err(|error| unreachable_vmm(handle, error))?;
         if status != 200 {
             return Err(ExecutorError::Engine(format!(
                 "cloud-hypervisor vm.info returned HTTP {status}"
@@ -619,7 +642,14 @@ impl VmEngine for CloudHypervisorEngine {
 
     async fn remove(&self, handle: &str) -> Result<(), ExecutorError> {
         let transport = (self.transport_factory)(PathBuf::from(handle));
-        let (status, response) = transport.request(Method::PUT, "/vm.delete", None).await?;
+        let (status, response) = match transport.request(Method::PUT, "/vm.delete", None).await {
+            Ok(answer) => answer,
+            // No VMM left to ask: go on and clean up what it left behind.
+            Err(error) => match unreachable_vmm(handle, error) {
+                ExecutorError::NotFound(_) => (404, Vec::new()),
+                other => return Err(other),
+            },
+        };
         // 404 ("VM information is not available because the VM is not
         // created") is treated as already-removed, the same
         // remove-is-idempotent posture `BollardEngine::remove`'s
@@ -683,6 +713,29 @@ impl VmEngine for CloudHypervisorEngine {
 mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn only_a_socket_with_no_listener_counts_as_a_gone_vm() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("vm.sock");
+        let handle = path.to_string_lossy().to_string();
+        let failure = || ExecutorError::Engine("request failed".to_string());
+
+        assert!(matches!(
+            unreachable_vmm(&handle, failure()),
+            ExecutorError::NotFound(_)
+        ));
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+        assert!(matches!(
+            unreachable_vmm(&handle, failure()),
+            ExecutorError::Engine(_)
+        ));
+        drop(listener);
+        assert!(matches!(
+            unreachable_vmm(&handle, failure()),
+            ExecutorError::NotFound(_)
+        ));
+    }
 
     // --- ADR-033 §6 security baseline: VmmSecurityPolicy::build's argv,
     // asserted field-by-field. This is the "real, not just documented"

@@ -1,10 +1,15 @@
+pub mod callerauth;
 pub mod composite;
 pub mod disconnect;
 pub mod endpoint_pool;
 pub mod errors;
+pub mod eventlog;
 pub mod float;
 pub mod identity;
 pub mod local_state;
+pub mod observation;
+pub mod queue_entry;
+pub mod secret_update;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -22,6 +27,53 @@ pub struct AgentConfig {
     /// changes nothing observable (design §7.2's boundary).
     #[serde(default)]
     pub chain: ChainSettings,
+    /// ADR-068: the storage node. Off unless `storage.enabled` is set, so a
+    /// config written before this field existed changes nothing.
+    #[serde(default)]
+    pub storage: StorageSettings,
+}
+
+/// The storage node of ADR-068 §2: tenants' encrypted blobs on this
+/// provider's disk. An unknown key is an error, so that a misspelled limit is
+/// never read as absent.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct StorageSettings {
+    pub enabled: bool,
+    /// Where tenants connect. Loopback by default: serving others is the
+    /// operator's explicit choice.
+    pub listen_address: String,
+    /// The storage directory. Unset: `<executor.state_path>-storage`.
+    pub path: Option<PathBuf>,
+    /// Bytes the node holds in total. They are taken out of the storage
+    /// capacity the Agent advertises.
+    pub quota_bytes: u64,
+    /// Calls served at once; further calls are refused.
+    pub max_concurrent_streams: usize,
+    /// The only tenants served.
+    pub tenants: Vec<StorageTenant>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct StorageTenant {
+    /// The tenant's storage client key: an Ed25519 public key, 64 hex digits.
+    pub public_key: String,
+    /// Bytes this tenant may hold.
+    pub quota_bytes: u64,
+}
+
+impl Default for StorageSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_address: "127.0.0.1:50060".to_string(),
+            path: None,
+            quota_bytes: 0,
+            max_concurrent_streams: 16,
+            tenants: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -550,6 +602,7 @@ impl Default for AgentConfig {
             },
             executor: ExecutorSettings::default(),
             chain: ChainSettings::default(),
+            storage: StorageSettings::default(),
         }
     }
 }
