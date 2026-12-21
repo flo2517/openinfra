@@ -9,6 +9,7 @@ import { NETWORK_CONFIGURED } from './src/network-config.js';
 import { encodeScheduleWorkload } from '@openinfra/tenant-sdk/browser';
 import { preview } from './src/deploy-preview.js';
 import { readLease, remainingBlocks } from './src/lease.js';
+import { checkRuntime } from './src/verified-runtime.js';
 
 const statusElement = document.getElementById('status');
 const bodyElement = document.getElementById('catalogue-body');
@@ -74,6 +75,7 @@ async function main() {
   let last = null;
   const tick = () => renderStatus(describeStatus(last, Date.now()));
   let refreshTimer = null;
+  const catalogueGate = { verified: false };
 
   const connection = connectChain({
     chainSpec,
@@ -103,12 +105,33 @@ async function main() {
 
   wireLeaseDetail(connection, () => last);
 
+  // ADR-063 §5: no amount, count or lease field is shown unless the chain's runtime
+  // is one the decoders were checked against. Otherwise the page says so and reads nothing.
+  const gateRpc = (method, params) => connection.request(method, params);
+  checkRuntime(gateRpc)
+    .then((runtime) => {
+      catalogueGate.verified = runtime.verified;
+      if (!runtime.verified) {
+        catalogueStatus.textContent = `Runtime non vérifié (spec_version ${runtime.specVersion}) : aucun chiffre affiché.`;
+        document.getElementById('lease-status').textContent = `Runtime non vérifié (spec_version ${runtime.specVersion}) : aucun bail affiché.`;
+        document.querySelector('#lease-form button').disabled = true;
+        return;
+      }
+      refreshCatalogue();
+    })
+    .catch((error) => {
+      catalogueStatus.textContent = 'Version du runtime inconnue : ' + error.message;
+      document.querySelector('#lease-form button').disabled = true;
+    });
+
   connection
     .request('chain_subscribeFinalizedHeads', [])
-    .then(() => refreshCatalogue())
+    .then(() => undefined)
     .catch((error) => renderStatus({ state: 'error', text: 'Abonnement aux têtes refusé : ' + error.message }));
 
-  refreshTimer = setInterval(refreshCatalogue, CATALOGUE_REFRESH_MS);
+  refreshTimer = setInterval(() => {
+    if (catalogueGate.verified) refreshCatalogue();
+  }, CATALOGUE_REFRESH_MS);
   tick();
   setInterval(tick, 5_000);
   window.addEventListener('pagehide', () => {
