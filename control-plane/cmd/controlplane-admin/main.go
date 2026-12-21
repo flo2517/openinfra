@@ -87,6 +87,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/eventlog"
+	"github.com/openinfra/network/internal/portalindex"
 	"github.com/openinfra/network/internal/projects"
 	"github.com/openinfra/network/internal/providerjoin"
 	"github.com/openinfra/network/internal/userauth"
@@ -121,9 +123,54 @@ func run(args []string) error {
 		return runSetOnChainScheduling(ctx, args)
 	case "verify-provider":
 		return runVerifyProvider(ctx, args)
+	case "export-workload-log":
+		return runExportWorkloadLog(ctx, args)
 	default:
 		return usageError()
 	}
+}
+
+// runExportWorkloadLog writes one workload's WORKLOAD_LIFECYCLE history to a
+// file in the portable log format that cmd/observe reads (ADR-043 K9). It is
+// a read-only Postgres operation on the event_log table, the same operational
+// shape as the other admin commands: it needs this binary's own DATABASE_URL.
+// The output file carries signatures, not trust: an observer must still be
+// given the signer's public key out-of-band.
+func runExportWorkloadLog(ctx context.Context, args []string) error {
+	if len(args) != 3 {
+		return errors.New("usage: controlplane-admin export-workload-log <workload-id> <out-file>")
+	}
+	workloadID, outPath := args[1], args[2]
+	if len(workloadID) != 36 {
+		return fmt.Errorf("workload id %q is not a UUID", workloadID)
+	}
+
+	databaseURL := os.Getenv("DATABASE_URL")
+	if databaseURL == "" {
+		return errors.New("DATABASE_URL is required")
+	}
+	pool, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		return fmt.Errorf("connect to Postgres: %w", err)
+	}
+	defer pool.Close()
+
+	entries, err := eventlog.NewPostgresRepository(pool).ExportSubject(ctx, eventlog.SubjectWorkloadLifecycle, []byte(workloadID), 0, 0)
+	if err != nil {
+		return fmt.Errorf("export workload %s: %w", workloadID, err)
+	}
+	if len(entries) == 0 {
+		return fmt.Errorf("no WORKLOAD_LIFECYCLE events for workload %s", workloadID)
+	}
+	data, err := portalindex.EncodeLog(entries)
+	if err != nil {
+		return fmt.Errorf("encode log: %w", err)
+	}
+	if err := os.WriteFile(outPath, data, 0o600); err != nil {
+		return fmt.Errorf("write %s: %w", outPath, err)
+	}
+	fmt.Printf("exported: %d entries for workload %s to %s\n", len(entries), workloadID, outPath)
+	return nil
 }
 
 // runRevokeProvider is ADR-027 §4's break-glass revocation path -- see the

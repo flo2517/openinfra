@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use sysinfo::{Disks, System};
 use thiserror::Error;
 
+pub mod gpu;
 pub mod kvm;
+pub use gpu::{gpu_inventory, GpuDevice, GpuInventory, GpuProbe, NvidiaSmiProbe};
 pub use kvm::{virtualization_capable, KvmProbe, KvmProbeError, SystemKvmProbe};
 
 pub struct InventoryManager;
@@ -77,6 +79,7 @@ impl InventoryManager {
             // a /dev/kvm existence check -- see kvm.rs's module doc
             // comment for the fail-closed contract this relies on.
             virtualization_capable: virtualization_capable(&SystemKvmProbe),
+            gpu: gpu_inventory(&NvidiaSmiProbe),
         })
     }
 }
@@ -227,6 +230,9 @@ pub struct SystemResources {
     /// default for anything that can't prove otherwise -- no VM workload
     /// may ever be offered/accepted on a provider reporting `false` here.
     pub virtualization_capable: bool,
+    /// ADR-054 §3.1: GPUs positively enumerated on this host. Empty on both
+    /// "no GPU" and "discovery failed"; `gpu.error` says which was logged.
+    pub gpu: GpuInventory,
 }
 
 #[cfg(test)]

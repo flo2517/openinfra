@@ -250,6 +250,12 @@ func run() error {
 	}
 	if eventLogEnabled {
 		workloadRepository.SetEventLog(eventLogRepository, registrar)
+		// ADR-043 K9 trust anchor: an observer (cmd/observe) must be given
+		// this key out-of-band; it is never read from the exported log file.
+		// Logged once at startup so an operator or the E2E suite can compare
+		// it with the signer of an exported log.
+		eventSignerKey := registrar.PublicKey()
+		slog.Info("event-log signer public key (K9 trust anchor for cmd/observe)", "ed25519_public_key", hex.EncodeToString(eventSignerKey[:]))
 	}
 	// Constructed once and shared: the gRPC ControlPlaneService server
 	// (via providerjoin.Service.SetWorkloadService below) and the
@@ -275,6 +281,11 @@ func run() error {
 	service := providerjoin.NewService(providerRepository, providerjoin.NewRedisHeartbeatStore(redisClient), registrar)
 	service.SetWorkloadService(workloadService)
 	service.SetEventExporter(eventLogRepository)
+	// ADR-039 §3 / issue #339: accept Provider Agent-signed event entries.
+	service.SetProviderEventSink(eventLogRepository)
+	// ADR-039 §5: verify each provider-signed entry's chain anchor against the
+	// finalized canonical chain before storing it.
+	eventLogRepository.SetChainAnchorChecker(blockchainbridge.NewChainAnchorVerifier(chainClient))
 	// ADR-013 §3: push the current active-validator allowlist to Agents on
 	// every heartbeat. chainClient already implements ValidatorSource via
 	// RPCClient.LatestActiveNetworkValidators; a read failure degrades to

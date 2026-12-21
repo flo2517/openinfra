@@ -19,14 +19,15 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	ControlPlaneService_BeginJoin_FullMethodName        = "/openinfra.controlplane.v1.ControlPlaneService/BeginJoin"
-	ControlPlaneService_CompleteJoin_FullMethodName     = "/openinfra.controlplane.v1.ControlPlaneService/CompleteJoin"
-	ControlPlaneService_ReportHeartbeat_FullMethodName  = "/openinfra.controlplane.v1.ControlPlaneService/ReportHeartbeat"
-	ControlPlaneService_RenewCertificate_FullMethodName = "/openinfra.controlplane.v1.ControlPlaneService/RenewCertificate"
-	ControlPlaneService_SubmitWorkload_FullMethodName   = "/openinfra.controlplane.v1.ControlPlaneService/SubmitWorkload"
-	ControlPlaneService_GetWorkload_FullMethodName      = "/openinfra.controlplane.v1.ControlPlaneService/GetWorkload"
-	ControlPlaneService_StopWorkload_FullMethodName     = "/openinfra.controlplane.v1.ControlPlaneService/StopWorkload"
-	ControlPlaneService_SubscribeEvents_FullMethodName  = "/openinfra.controlplane.v1.ControlPlaneService/SubscribeEvents"
+	ControlPlaneService_BeginJoin_FullMethodName           = "/openinfra.controlplane.v1.ControlPlaneService/BeginJoin"
+	ControlPlaneService_CompleteJoin_FullMethodName        = "/openinfra.controlplane.v1.ControlPlaneService/CompleteJoin"
+	ControlPlaneService_ReportHeartbeat_FullMethodName     = "/openinfra.controlplane.v1.ControlPlaneService/ReportHeartbeat"
+	ControlPlaneService_RenewCertificate_FullMethodName    = "/openinfra.controlplane.v1.ControlPlaneService/RenewCertificate"
+	ControlPlaneService_SubmitWorkload_FullMethodName      = "/openinfra.controlplane.v1.ControlPlaneService/SubmitWorkload"
+	ControlPlaneService_GetWorkload_FullMethodName         = "/openinfra.controlplane.v1.ControlPlaneService/GetWorkload"
+	ControlPlaneService_StopWorkload_FullMethodName        = "/openinfra.controlplane.v1.ControlPlaneService/StopWorkload"
+	ControlPlaneService_SubscribeEvents_FullMethodName     = "/openinfra.controlplane.v1.ControlPlaneService/SubscribeEvents"
+	ControlPlaneService_SubmitProviderEvent_FullMethodName = "/openinfra.controlplane.v1.ControlPlaneService/SubmitProviderEvent"
 )
 
 // ControlPlaneServiceClient is the client API for ControlPlaneService service.
@@ -75,6 +76,14 @@ type ControlPlaneServiceClient interface {
 	// of this RPC's scope for this PR (see internal/eventlog's doc
 	// comment).
 	SubscribeEvents(ctx context.Context, in *SubscribeEventsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SubscribeEventsResponse], error)
+	// SubmitProviderEvent (ADR-039 §3, issue #339 / K9) accepts one event
+	// log entry that a Provider Agent signed with its own identity key. The
+	// Control Plane verifies it against the provider's registered key and
+	// the subject's ownership, then appends it through
+	// eventlog.PostgresRepository.AppendProviderSigned. It never signs the
+	// entry itself. A rejected entry is quarantined and returned as
+	// FAILED_PRECONDITION, not silently dropped (ADR-039 §6).
+	SubmitProviderEvent(ctx context.Context, in *SubmitProviderEventRequest, opts ...grpc.CallOption) (*SubmitProviderEventResponse, error)
 }
 
 type controlPlaneServiceClient struct {
@@ -174,6 +183,16 @@ func (c *controlPlaneServiceClient) SubscribeEvents(ctx context.Context, in *Sub
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type ControlPlaneService_SubscribeEventsClient = grpc.ServerStreamingClient[SubscribeEventsResponse]
 
+func (c *controlPlaneServiceClient) SubmitProviderEvent(ctx context.Context, in *SubmitProviderEventRequest, opts ...grpc.CallOption) (*SubmitProviderEventResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SubmitProviderEventResponse)
+	err := c.cc.Invoke(ctx, ControlPlaneService_SubmitProviderEvent_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ControlPlaneServiceServer is the server API for ControlPlaneService service.
 // All implementations must embed UnimplementedControlPlaneServiceServer
 // for forward compatibility.
@@ -220,6 +239,14 @@ type ControlPlaneServiceServer interface {
 	// of this RPC's scope for this PR (see internal/eventlog's doc
 	// comment).
 	SubscribeEvents(*SubscribeEventsRequest, grpc.ServerStreamingServer[SubscribeEventsResponse]) error
+	// SubmitProviderEvent (ADR-039 §3, issue #339 / K9) accepts one event
+	// log entry that a Provider Agent signed with its own identity key. The
+	// Control Plane verifies it against the provider's registered key and
+	// the subject's ownership, then appends it through
+	// eventlog.PostgresRepository.AppendProviderSigned. It never signs the
+	// entry itself. A rejected entry is quarantined and returned as
+	// FAILED_PRECONDITION, not silently dropped (ADR-039 §6).
+	SubmitProviderEvent(context.Context, *SubmitProviderEventRequest) (*SubmitProviderEventResponse, error)
 	mustEmbedUnimplementedControlPlaneServiceServer()
 }
 
@@ -253,6 +280,9 @@ func (UnimplementedControlPlaneServiceServer) StopWorkload(context.Context, *Sto
 }
 func (UnimplementedControlPlaneServiceServer) SubscribeEvents(*SubscribeEventsRequest, grpc.ServerStreamingServer[SubscribeEventsResponse]) error {
 	return status.Error(codes.Unimplemented, "method SubscribeEvents not implemented")
+}
+func (UnimplementedControlPlaneServiceServer) SubmitProviderEvent(context.Context, *SubmitProviderEventRequest) (*SubmitProviderEventResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SubmitProviderEvent not implemented")
 }
 func (UnimplementedControlPlaneServiceServer) mustEmbedUnimplementedControlPlaneServiceServer() {}
 func (UnimplementedControlPlaneServiceServer) testEmbeddedByValue()                             {}
@@ -412,6 +442,24 @@ func _ControlPlaneService_SubscribeEvents_Handler(srv interface{}, stream grpc.S
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type ControlPlaneService_SubscribeEventsServer = grpc.ServerStreamingServer[SubscribeEventsResponse]
 
+func _ControlPlaneService_SubmitProviderEvent_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SubmitProviderEventRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).SubmitProviderEvent(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_SubmitProviderEvent_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).SubmitProviderEvent(ctx, req.(*SubmitProviderEventRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ControlPlaneService_ServiceDesc is the grpc.ServiceDesc for ControlPlaneService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -446,6 +494,10 @@ var ControlPlaneService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "StopWorkload",
 			Handler:    _ControlPlaneService_StopWorkload_Handler,
+		},
+		{
+			MethodName: "SubmitProviderEvent",
+			Handler:    _ControlPlaneService_SubmitProviderEvent_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

@@ -315,6 +315,13 @@ pub trait ChainVerifier: Send + Sync {
     /// The source's human-readable name (logging/diagnostics).
     fn source_name(&self) -> &'static str;
 
+    /// The submission ledger a real source keeps (see
+    /// [`SubmitLedger`](crate::submit::SubmitLedger)). `None` for a double:
+    /// it signs with the nonce its read returns.
+    fn submit_ledger(&self) -> Option<&crate::submit::SubmitLedger> {
+        None
+    }
+
     /// The current verified finalized head.
     async fn finalized_head(&self) -> Result<FinalizedHead, ChainError>;
 

@@ -31,12 +31,53 @@ services:
       - --node-key-file=/run/openinfra/bootnode.key
       - --port=30333
       - --no-prometheus
+      - --rpc-external
+      - --rpc-methods=safe
+      # Compromise, tested on the live WSL testnet: an explicit origin list
+      # made the faucet's request to bootnode:9944 fail with a 502, while
+      # "all" lets it through. The RPC is published on loopback only, and
+      # only on this compose network is it reachable from the faucet. Never
+      # copy this setting to a public boot node: there the RPC stays closed.
+      - --rpc-cors=all
     volumes:
       - ./material/chain-spec.json:/run/openinfra/chain-spec.json:ro
       - ./material/bootnode.key:/run/openinfra/bootnode.key:ro
       - bootnode-data:/var/lib/openinfra
     ports:
       - 30333:30333
+      # JSON-RPC for the faucet and for wallets, on loopback only.
+      - 127.0.0.1:9944:9944
+
+  faucet:
+    image: openinfra-control-plane:testnet
+    build:
+      # The control-plane Dockerfile copies protocol/ and control-plane/, so
+      # its build context is the repository root.
+      context: ../..
+      dockerfile: control-plane/Dockerfile
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    entrypoint: [/usr/local/bin/faucet]
+    environment:
+      SUBSTRATE_RPC_URL: http://bootnode:9944
+      SUBSTRATE_SIGNER_KEY_FILE: /run/openinfra/faucet-signer.pem
+      FAUCET_LISTEN: 0.0.0.0:8090
+      FAUCET_PER_REQUEST: "1000"
+      FAUCET_DAILY_LIMIT: "1000"
+      FAUCET_GLOBAL_DAILY_CAP: "100000"
+    volumes:
+      - ./material/faucet/signer.pem:/run/openinfra/faucet-signer.pem:ro
+    depends_on:
+      - bootnode
+    networks: [testnet]
+    ports:
+      # The faucet page, on loopback only.
+      - 127.0.0.1:8090:8090
 
   authority-1:
     <<: *node
