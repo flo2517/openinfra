@@ -1,5 +1,6 @@
 pub mod composite;
 pub mod disconnect;
+pub mod endpoint_pool;
 pub mod errors;
 pub mod float;
 pub mod identity;
@@ -65,7 +66,61 @@ pub struct SecuritySettings {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ControlPlaneSettings {
+    /// The single endpoint of every config written before ADR-064 §4. Still
+    /// accepted; when `endpoints` is also set, this must be empty or equal to
+    /// its first entry.
+    #[serde(default)]
     pub endpoint: String,
+    /// ADR-064 §4: an ordered list of Control Plane endpoints, tried in
+    /// sequence with bounded failover (see `endpoint_pool`).
+    #[serde(default)]
+    pub endpoints: Vec<String>,
+}
+
+impl ControlPlaneSettings {
+    /// The ordered endpoint list the Agent tries. `endpoints` wins when set;
+    /// otherwise the list is the one-item `endpoint`.
+    pub fn endpoint_list(&self) -> Vec<String> {
+        if self.endpoints.is_empty() {
+            vec![self.endpoint.clone()]
+        } else {
+            self.endpoints.clone()
+        }
+    }
+
+    /// Rejects an ambiguous or unbounded endpoint configuration at load time.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.endpoints.is_empty() {
+            if self.endpoint.trim().is_empty() {
+                return Err("control_plane.endpoint or control_plane.endpoints must be set".into());
+            }
+            return Ok(());
+        }
+        if !self.endpoint.is_empty() && self.endpoint != self.endpoints[0] {
+            return Err(
+                "control_plane.endpoint, when set alongside control_plane.endpoints, must equal its first entry"
+                    .into(),
+            );
+        }
+        if self.endpoints.len() > endpoint_pool::MAX_CONTROL_PLANE_ENDPOINTS {
+            return Err(format!(
+                "control_plane.endpoints lists {} entries; the maximum is {}",
+                self.endpoints.len(),
+                endpoint_pool::MAX_CONTROL_PLANE_ENDPOINTS
+            ));
+        }
+        for (index, url) in self.endpoints.iter().enumerate() {
+            if url.trim().is_empty() {
+                return Err(format!("control_plane.endpoints[{index}] is empty"));
+            }
+            if self.endpoints[..index].contains(url) {
+                return Err(format!(
+                    "control_plane.endpoints[{index}] duplicates an earlier entry"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Issue #228 Phase A (ADR-044 §8, design §3.5): the Agent's chain access
@@ -491,6 +546,7 @@ impl Default for AgentConfig {
             },
             control_plane: ControlPlaneSettings {
                 endpoint: "https://127.0.0.1:50051".to_string(),
+                endpoints: Vec::new(),
             },
             executor: ExecutorSettings::default(),
             chain: ChainSettings::default(),
@@ -500,4 +556,82 @@ impl Default for AgentConfig {
 
 fn default_listen_address() -> String {
     "127.0.0.1:50052".to_string()
+}
+
+#[cfg(test)]
+mod control_plane_settings_tests {
+    use super::ControlPlaneSettings;
+
+    fn settings(endpoint: &str, endpoints: &[&str]) -> ControlPlaneSettings {
+        ControlPlaneSettings {
+            endpoint: endpoint.to_string(),
+            endpoints: endpoints.iter().map(|e| e.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn single_endpoint_config_is_a_one_item_list() {
+        let s = settings("https://cp-a:50051", &[]);
+        assert_eq!(s.endpoint_list(), vec!["https://cp-a:50051".to_string()]);
+        assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn endpoints_list_keeps_its_order_and_wins() {
+        let s = settings(
+            "https://cp-a:50051",
+            &["https://cp-a:50051", "https://cp-b:50051"],
+        );
+        assert_eq!(
+            s.endpoint_list(),
+            vec![
+                "https://cp-a:50051".to_string(),
+                "https://cp-b:50051".to_string()
+            ]
+        );
+        assert!(s.validate().is_ok());
+        assert!(settings("", &["https://cp-b:50051"]).validate().is_ok());
+    }
+
+    #[test]
+    fn empty_configuration_is_rejected() {
+        assert!(settings("", &[]).validate().is_err());
+        assert!(settings("  ", &[]).validate().is_err());
+    }
+
+    #[test]
+    fn endpoint_disagreeing_with_list_head_is_rejected() {
+        assert!(settings("https://cp-x:50051", &["https://cp-a:50051"])
+            .validate()
+            .is_err());
+    }
+
+    #[test]
+    fn duplicates_and_blank_entries_are_rejected() {
+        assert!(settings("", &["https://cp-a:50051", "https://cp-a:50051"])
+            .validate()
+            .is_err());
+        assert!(settings("", &["https://cp-a:50051", " "])
+            .validate()
+            .is_err());
+    }
+
+    #[test]
+    fn list_length_is_bounded() {
+        let urls: Vec<String> = (0..9).map(|i| format!("https://cp{i}:50051")).collect();
+        let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        assert!(settings("", &refs).validate().is_err());
+    }
+
+    #[test]
+    fn old_config_without_endpoints_field_still_loads() {
+        let s: ControlPlaneSettings =
+            serde_yaml::from_str("endpoint: https://cp-a:50051\n").expect("parse");
+        assert!(s.endpoints.is_empty());
+        assert!(s.validate().is_ok());
+        let s: ControlPlaneSettings =
+            serde_yaml::from_str("endpoints:\n  - https://cp-a:50051\n  - https://cp-b:50051\n")
+                .expect("parse");
+        assert_eq!(s.endpoint_list().len(), 2);
+    }
 }

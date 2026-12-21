@@ -10,6 +10,7 @@ use agent_api::{
 };
 use agent_core::{
     disconnect::DisconnectState,
+    endpoint_pool::EndpointPool,
     identity::{Ed25519IdentityManager, IdentityManager},
     local_state::{LeafCertificate, LocalState, WorkloadPhase},
     AgentConfig,
@@ -20,7 +21,14 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mtls::ValidatorAllowlist;
 use prost::Message;
-use std::{env, fs, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    env, fs,
+    future::Future,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -903,15 +911,19 @@ async fn handle_join(dev: bool) -> Result<()> {
         Some(keypair) => Some(pki::bootstrap_certificate_pem(keypair)?),
         None => None,
     };
-    let (channel, join_binding) = connect_control_plane_for_join(
-        &config.control_plane.endpoint,
-        dev,
-        bootstrap
-            .as_ref()
-            .zip(bootstrap_certificate_pem.as_ref())
-            .map(|(keypair, cert_pem)| (cert_pem.clone(), keypair.private_key_pem.clone())),
-    )
-    .await?;
+    // ADR-064 §4: the join connects to one endpoint and keeps its channel
+    // binding there; failover happens only between connection attempts.
+    let join_identity = bootstrap
+        .as_ref()
+        .zip(bootstrap_certificate_pem.as_ref())
+        .map(|(keypair, cert_pem)| (cert_pem.clone(), keypair.private_key_pem.clone()));
+    let ((channel, join_binding), join_index) =
+        connect_control_plane_with_failover(&config, |url| {
+            let join_identity = join_identity.clone();
+            async move { connect_control_plane_for_join(&url, dev, join_identity).await }
+        })
+        .await?;
+    record_endpoint_success(&config, join_index);
     let mut client =
         controlplanev1::control_plane_service_client::ControlPlaneServiceClient::new(channel);
 
@@ -1331,11 +1343,11 @@ async fn report_heartbeat_with_state(
     // ADR-027 §3: present the persisted Control-Plane-issued leaf
     // certificate once enrolled, instead of the static TLS_CERT_FILE
     // identity every earlier Agent still falls back to.
-    let channel = connect_control_plane_with_identity(
-        &config.control_plane.endpoint,
-        dev,
-        control_plane_client_identity(state)?,
-    )
+    let identity_override = control_plane_client_identity(state)?;
+    let (channel, index) = connect_control_plane_with_failover(config, |url| {
+        let identity_override = identity_override.clone();
+        async move { connect_control_plane_with_identity(&url, dev, identity_override).await }
+    })
     .await?;
     let mut client =
         controlplanev1::control_plane_service_client::ControlPlaneServiceClient::new(channel);
@@ -1344,7 +1356,16 @@ async fn report_heartbeat_with_state(
         signature,
     });
     request.set_timeout(Duration::from_secs(10));
-    let response = client.report_heartbeat(request).await?.into_inner();
+    let response = match client.report_heartbeat(request).await {
+        Ok(response) => {
+            record_endpoint_success(config, index);
+            response.into_inner()
+        }
+        Err(status) => {
+            record_endpoint_failure(config, index);
+            return Err(status.into());
+        }
+    };
     if response.status != sharedv1::NodeStatus::Active as i32 {
         anyhow::bail!("Control Plane returned non-active heartbeat status")
     }
@@ -1481,14 +1502,14 @@ async fn attempt_renewal(
     );
     let signature = identity_manager.sign(&signed).await?;
 
-    let channel = connect_control_plane_with_identity(
-        &config.control_plane.endpoint,
-        dev,
-        Some((
-            current.certificate_pem.clone(),
-            current.private_key_pem.clone(),
-        )),
-    )
+    let renewal_identity = Some((
+        current.certificate_pem.clone(),
+        current.private_key_pem.clone(),
+    ));
+    let (channel, index) = connect_control_plane_with_failover(config, |url| {
+        let renewal_identity = renewal_identity.clone();
+        async move { connect_control_plane_with_identity(&url, dev, renewal_identity).await }
+    })
     .await?;
     let mut client =
         controlplanev1::control_plane_service_client::ControlPlaneServiceClient::new(channel);
@@ -1505,7 +1526,16 @@ async fn attempt_renewal(
         signature,
     });
     request.set_timeout(Duration::from_secs(15));
-    let response = client.renew_certificate(request).await?.into_inner();
+    let response = match client.renew_certificate(request).await {
+        Ok(response) => {
+            record_endpoint_success(config, index);
+            response.into_inner()
+        }
+        Err(status) => {
+            record_endpoint_failure(config, index);
+            return Err(status.into());
+        }
+    };
     let expires_at_unix = response
         .certificate_expires_at
         .as_ref()
@@ -1668,6 +1698,10 @@ fn resource_capability(
 fn load_config() -> Result<AgentConfig> {
     let contents = fs::read_to_string("config.yaml")?;
     let mut config: AgentConfig = serde_yaml::from_str(&contents)?;
+    config
+        .control_plane
+        .validate()
+        .map_err(|reason| anyhow::anyhow!("invalid config.yaml: {reason}"))?;
     apply_executor_env_overrides(&mut config)?;
     Ok(config)
 }
@@ -1729,6 +1763,59 @@ fn persist_config(config: &AgentConfig) -> Result<()> {
     fs::write(temporary, serde_yaml::to_string(config)?)?;
     fs::rename(temporary, "config.yaml")?;
     Ok(())
+}
+
+/// ADR-064 §4: the process-wide endpoint pool, built once from the configured
+/// list so quarantine state survives across heartbeat, renewal and join calls.
+fn control_plane_pool(config: &AgentConfig) -> &'static Mutex<EndpointPool> {
+    static POOL: OnceLock<Mutex<EndpointPool>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(EndpointPool::new(&config.control_plane.endpoint_list())))
+}
+
+fn with_pool<R>(config: &AgentConfig, f: impl FnOnce(&mut EndpointPool) -> R) -> R {
+    let mut pool = control_plane_pool(config)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut pool)
+}
+
+fn record_endpoint_success(config: &AgentConfig, index: usize) {
+    with_pool(config, |pool| pool.record_success(index));
+}
+
+fn record_endpoint_failure(config: &AgentConfig, index: usize) {
+    with_pool(config, |pool| pool.record_failure(index, Instant::now()));
+}
+
+/// ADR-064 §4: tries the configured endpoints in order, at most once each per
+/// call, and returns the first connection `connect` establishes together with
+/// its index. A failed connection is recorded against its endpoint, which
+/// quarantines it after repeated failures. Callers record the outcome of the
+/// request that follows: success clears the endpoint's streak, failure counts.
+async fn connect_control_plane_with_failover<T, F, Fut>(
+    config: &AgentConfig,
+    mut connect: F,
+) -> Result<(T, usize)>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let order = with_pool(config, |pool| pool.attempt_order(Instant::now()));
+    let mut last_error = None;
+    for index in order {
+        let Some(url) = with_pool(config, |pool| pool.url(index).map(str::to_owned)) else {
+            continue;
+        };
+        match connect(url.clone()).await {
+            Ok(connected) => return Ok((connected, index)),
+            Err(error) => {
+                warn!(endpoint = %url, %error, "Control Plane endpoint unreachable; trying the next");
+                record_endpoint_failure(config, index);
+                last_error = Some(error);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no Control Plane endpoint configured")))
 }
 
 /// Connects to the Control Plane. `identity_override`, when set to
