@@ -61,6 +61,37 @@ pub struct Helper<C> {
     lock: Mutex<()>,
 }
 
+impl LinkKind {
+    /// What `ip` calls the interfaces this creates.
+    fn reported_kind(&self) -> &'static str {
+        match self {
+            LinkKind::Kernel => "wireguard",
+            LinkKind::Userspace(_) => "tun",
+        }
+    }
+}
+
+/// What holds an interface name. The helper only ever changes its own kind:
+/// a name alone does not make an interface part of the mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Link {
+    Absent,
+    Mesh,
+    Other,
+}
+
+/// Reads `ip -j -d link show`.
+fn find_link(listing: &str, name: &str, kind: &str) -> Result<Link, String> {
+    let links: Vec<serde_json::Value> = serde_json::from_str(listing)
+        .map_err(|error| format!("unreadable interface list: {error}"))?;
+    let found = links.iter().find(|link| link["ifname"] == name);
+    Ok(match found {
+        None => Link::Absent,
+        Some(link) if link["linkinfo"]["info_kind"] == kind => Link::Mesh,
+        Some(_) => Link::Other,
+    })
+}
+
 /// An open handle on a container's network namespace. Holding it open pins the
 /// namespace, so a recycled PID cannot redirect the commands that follow.
 struct Namespace {
@@ -220,6 +251,16 @@ impl<C: Containers> Helper<C> {
             .map_err(|_| "inspecting the container timed out".to_string())?
     }
 
+    /// What has the name, in `ns` or else in the helper's own namespace.
+    async fn link(&self, ns: Option<&Namespace>, name: &str) -> Result<Link, String> {
+        let argv = ["ip", "-j", "-d", "link", "show"];
+        let listing = match ns {
+            Some(ns) => run_in(ns, &argv, None).await?,
+            None => run(&argv, None).await?,
+        };
+        find_link(&listing, name, self.link.reported_kind())
+    }
+
     pub async fn handle(&self, request: Request) -> Response {
         let _guard = self.lock.lock().await;
         let result = match request {
@@ -288,12 +329,22 @@ impl<C: Containers> Helper<C> {
             "/dev/stdin",
         ];
 
-        let fresh = run_in(&ns, &["ip", "link", "show", "dev", &name], None)
-            .await
-            .is_err();
+        let inside = self.link(Some(&ns), &name).await?;
+        if inside == Link::Other {
+            return Err("another kind of interface has the lease's mesh name".into());
+        }
+        let fresh = inside == Link::Absent;
         if fresh {
-            // A leftover of an interrupted attach would block the name.
-            let _ = run(&["ip", "link", "del", "dev", &name], None).await;
+            match self.link(None, &name).await? {
+                // A leftover of an interrupted attach would block the name.
+                Link::Mesh => {
+                    run(&["ip", "link", "del", "dev", &name], None).await?;
+                }
+                Link::Other => {
+                    return Err("another kind of interface has the lease's mesh name".into());
+                }
+                Link::Absent => {}
+            }
             match &self.link {
                 LinkKind::Kernel => {
                     run(&["ip", "link", "add", &name, "type", "wireguard"], None).await?
@@ -394,14 +445,14 @@ impl<C: Containers> Helper<C> {
         let name = interface_name(lease_id);
         // A container that is gone took its namespace and interface with it.
         if let Some(ns) = self.namespace(lease_id, container_id).await? {
-            if run_in(&ns, &["ip", "link", "show", "dev", &name], None)
-                .await
-                .is_ok()
-            {
+            if self.link(Some(&ns), &name).await? == Link::Mesh {
                 run_in(&ns, &["ip", "link", "del", "dev", &name], None).await?;
             }
         }
-        let _ = run(&["ip", "link", "del", "dev", &name], None).await;
+        // What an interrupted attach may have left behind.
+        if self.link(None, &name).await? == Link::Mesh {
+            run(&["ip", "link", "del", "dev", &name], None).await?;
+        }
         Ok(())
     }
 }
@@ -549,6 +600,23 @@ mod tests {
             let error = refusal(owned(), request).await;
             assert!(error.contains("peer"), "{error}");
         }
+    }
+
+    #[test]
+    fn only_an_interface_of_the_meshs_kind_counts_as_its_own() {
+        let listing = r#"[
+            {"ifname":"lo"},
+            {"ifname":"om1","linkinfo":{"info_kind":"wireguard"}},
+            {"ifname":"om2","linkinfo":{"info_kind":"bridge"}},
+            {"ifname":"om3"}
+        ]"#;
+        let kind = LinkKind::Kernel.reported_kind();
+        let find = |name| find_link(listing, name, kind).unwrap();
+        assert_eq!(find("om1"), Link::Mesh);
+        assert_eq!(find("om2"), Link::Other);
+        assert_eq!(find("om3"), Link::Other);
+        assert_eq!(find("om4"), Link::Absent);
+        assert!(find_link("not json", "om1", kind).is_err());
     }
 
     #[test]

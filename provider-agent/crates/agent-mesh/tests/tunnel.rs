@@ -241,3 +241,59 @@ async fn two_namespaces_reach_each_other_until_the_peer_is_removed() {
     assert!(!a.succeeds(&["ip", "link", "show", "dev", &name_a]));
     client.call(&detach(LEASE_B, &b)).await.unwrap();
 }
+
+/// An interface that only shares the lease's mesh name is left alone.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, ip and unshare or Docker"]
+async fn an_interface_of_another_kind_is_never_removed() {
+    const LEASE: u64 = 9_000_003;
+    let workload = Workload::start("cccccccccccc", LEASE);
+    let name = interface_name(LEASE);
+    let ip = |args: &[&str]| {
+        Command::new("ip")
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("ip")
+            .success()
+    };
+    assert!(ip(&[
+        "link",
+        "add",
+        &name,
+        "type",
+        "veth",
+        "peer",
+        "name",
+        "omtestpeer"
+    ]));
+
+    let containers = source([(&workload, LEASE), (&workload, LEASE)]);
+    let helper = Helper::new(containers, 51820..=51999, link_kind());
+    let attach = Request::Attach {
+        lease_id: LEASE,
+        container_id: workload.id.clone(),
+        slot: 0,
+        listen_port: 51903,
+        private_key: Key([1; 32]),
+    };
+    let refused = helper.handle(attach).await.error;
+    // A container that exists, and one that does not.
+    let mut detached = Vec::new();
+    for container_id in [workload.id.clone(), "dddddddddddd".to_string()] {
+        let request = Request::Detach {
+            lease_id: LEASE,
+            container_id,
+        };
+        detached.push(helper.handle(request).await.error);
+    }
+    let survived = ip(&["link", "show", "dev", &name]);
+    ip(&["link", "del", &name]);
+
+    assert!(refused.is_some(), "attached over another interface");
+    assert!(survived, "the interface was removed");
+    // The unknown container's detach is a no-op, not a failure. With Docker,
+    // the known one is found by inspection all the same.
+    assert_eq!(detached, vec![None, None]);
+}
