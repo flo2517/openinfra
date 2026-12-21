@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/openinfra/network/internal/tenantclient"
+	"github.com/openinfra/network/pkg/tenantclient"
 )
 
 // runImageKey dispatches `tenantctl image-key new --out <file>` (ADR-052 §4:

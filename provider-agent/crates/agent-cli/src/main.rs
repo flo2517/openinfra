@@ -2,6 +2,7 @@ mod channel_binding;
 mod float;
 mod mtls;
 mod pki;
+mod storage;
 
 use agent_api::{
     openinfra::{controlplane::v1 as controlplanev1, shared::v1 as sharedv1},
@@ -591,7 +592,7 @@ async fn handle_start(dev: bool) -> Result<()> {
             // inventory is read once at start: the offer is the host's
             // declared total capacity, which the Control Plane's old
             // reconciler also took from the join-time report.
-            match inventory_manager.get_inventory(&config.executor.state_path) {
+            match storage::host_inventory(&inventory_manager, &config) {
                 Ok(inventory) => agent_chain::offer::spawn_offer_loop(
                     Arc::clone(verifier),
                     identity_manager.clone(),
@@ -856,6 +857,12 @@ async fn handle_start(dev: bool) -> Result<()> {
         }
     });
 
+    // ADR-068: the storage node, on its own port with its own TLS policy,
+    // in dev mode too. A node that cannot start stops the Agent's start.
+    if config.storage.enabled {
+        storage::start(&config, &identity_manager).await?;
+    }
+
     let addr: SocketAddr = config.agent.listen_address.parse()?;
     let server = AgentGrpcServer {
         config,
@@ -921,7 +928,7 @@ async fn handle_join(dev: bool) -> Result<()> {
     // the same Ed25519 key (provider id unchanged). A Control Plane that
     // predates ADR-050 ignores the two extra fields (dual-accept).
     let composite_identity = identity.composite_identity()?;
-    let inventory = InventoryManager::new().get_inventory(&config.executor.state_path)?;
+    let inventory = storage::host_inventory(&InventoryManager::new(), &config)?;
 
     // ADR-027 §2/§6 migration: TLS_CERT_FILE configured means this Agent
     // is deliberately still on the pre-ADR-027 static-cert deployment
@@ -1428,7 +1435,7 @@ async fn report_heartbeat_with_state(
         .clone()
         .ok_or_else(|| anyhow::anyhow!("provider is not joined; run join first"))?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
-    let inventory = InventoryManager::new().get_inventory(&config.executor.state_path)?;
+    let inventory = storage::host_inventory(&InventoryManager::new(), config)?;
     let sequence = state.next_heartbeat_sequence()?;
     let observed_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let payload = controlplanev1::HeartbeatSigningPayload {
@@ -1798,6 +1805,30 @@ fn resource_capability(
         // KVM_GET_API_VERSION probe InventoryManager::get_inventory just
         // ran -- never separately re-derived or defaulted true here.
         virtualization_capable: inventory.virtualization_capable,
+        // ADR-054 §3.2-3.3: GPU inventory rides the same ResourceCapability.
+        // Sent only as enumerated by the Agent; a discovery error is logged and
+        // sent as zero devices (fail closed), never as a guess.
+        gpu: Some(gpu_capability(&inventory.gpu)),
+    }
+}
+
+/// ADR-054 §3.2: `count` is authoritative and equals `devices.len()`.
+fn gpu_capability(gpu: &agent_inventory::GpuInventory) -> sharedv1::GpuCapability {
+    if let Some(error) = &gpu.error {
+        warn!(%error, "GPU discovery failed; reporting zero GPUs");
+    }
+    let devices: Vec<sharedv1::GpuDevice> = gpu
+        .devices
+        .iter()
+        .map(|device| sharedv1::GpuDevice {
+            model: device.model.clone(),
+            vram_total_mb: device.vram_total_mb,
+            device_ref: device.device_ref.clone(),
+        })
+        .collect();
+    sharedv1::GpuCapability {
+        count: devices.len() as i32,
+        devices,
         ..Default::default()
     }
 }

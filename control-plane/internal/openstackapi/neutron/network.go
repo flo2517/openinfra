@@ -163,6 +163,11 @@ func (s *Server) createNetwork(w http.ResponseWriter, r *http.Request) {
 		osauth.WriteError(w, http.StatusBadRequest, "Bad Request", "network.name must be between 1 and 255 characters")
 		return
 	}
+	// A shared network is visible to every project, so only an operator may
+	// create one; tenants can attach to shared networks, not create them.
+	if body.Network.Shared && !osauth.RequireOperatorAdmin(w, r, "only an operator may create a shared network") {
+		return
+	}
 	network, err := s.networks.CreateNetwork(ctx, Network{NetworkID: uuid.NewString(), ProjectID: identity, Name: name, Shared: body.Network.Shared})
 	if err != nil {
 		slog.Error("neutron: network creation failed", "error", err)
