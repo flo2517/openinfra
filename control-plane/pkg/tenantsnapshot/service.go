@@ -1,0 +1,92 @@
+package tenantsnapshot
+
+import (
+	"bytes"
+	"context"
+	"io"
+
+	"github.com/openinfra/network/internal/compositesig"
+)
+
+// CreateParams are the tenant's inputs for one snapshot. The DEK and snapshot
+// ID are used for this one pass only.
+type CreateParams struct {
+	Key            *compositesig.PrivateKey
+	ChainGenesis   [32]byte
+	SnapshotID     [32]byte
+	DEK            [32]byte
+	CommitSalt     [32]byte
+	CreatedAtBlock uint64
+	Consistency    uint8
+}
+
+// Create seals an ARCHIVE_V1 stream, uploads its chunks packed, then the signed
+// manifest and its signature. The stream must parse as ARCHIVE_V1.
+func Create(ctx context.Context, put ObjectPut, p CreateParams, stream []byte) (ManifestV1, error) {
+	if _, err := ParseArchiveV1(stream); err != nil {
+		return ManifestV1{}, err
+	}
+	ciphers := map[uint32][]byte{}
+	sum, err := NewSealer(p.DEK, p.SnapshotID).Seal(bytes.NewReader(stream), func(c ChunkInfo, ct []byte) error {
+		ciphers[c.Index] = append([]byte(nil), ct...)
+		return nil
+	})
+	if err != nil {
+		return ManifestV1{}, err
+	}
+	m := ManifestV1{
+		SnapshotID:     p.SnapshotID,
+		ChainGenesis:   p.ChainGenesis,
+		TenantKeyID:    p.Key.ShortID(),
+		TenantPub:      p.Key.PublicKey(),
+		StreamLen:      sum.StreamLen,
+		ContentRoot:    sum.ContentRoot,
+		PassSalt:       sum.PassSalt,
+		CommitSalt:     p.CommitSalt,
+		CreatedAtBlock: p.CreatedAtBlock,
+		Consistency:    p.Consistency,
+		Chunks:         sum.Chunks,
+	}
+	man, err := m.Encode()
+	if err != nil {
+		return ManifestV1{}, err
+	}
+	sig, err := SignManifest(p.Key, p.ChainGenesis, p.SnapshotID, man)
+	if err != nil {
+		return ManifestV1{}, err
+	}
+	if err := UploadSnapshotPacked(ctx, put, p.SnapshotID, man, sig,
+		func(i uint32) ([]byte, error) { return ciphers[i], nil }, sum.Chunks); err != nil {
+		return ManifestV1{}, err
+	}
+	return m, nil
+}
+
+// Verify checks the signature, the manifest and every chunk of a stored
+// snapshot against the anchor, without writing any plaintext anywhere.
+func Verify(ctx context.Context, get ObjectGet, a Anchor) error {
+	man, sig, fetch, err := DownloadSnapshotPacked(ctx, get, a.SnapshotID)
+	if err != nil {
+		return err
+	}
+	return OpenSnapshot(a, man, sig, fetch, io.Discard)
+}
+
+// Restore verifies a stored snapshot and extracts it into dst, an empty
+// staging directory. The whole stream is held in memory; a streaming restore
+// is a later slice.
+func Restore(ctx context.Context, get ObjectGet, a Anchor, dst string) error {
+	man, sig, fetch, err := DownloadSnapshotPacked(ctx, get, a.SnapshotID)
+	if err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	if err := OpenSnapshot(a, man, sig, fetch, &buf); err != nil {
+		return err
+	}
+	m, err := DecodeManifestV1(man) // the bytes were verified by OpenSnapshot
+	if err != nil {
+		return err
+	}
+	return RestoreStream(buf.Bytes(), dst, m.ContentRoot)
+}
