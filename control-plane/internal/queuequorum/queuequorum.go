@@ -8,8 +8,10 @@ package queuequorum
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 
 	"github.com/openinfra/network/internal/queueentry"
@@ -71,6 +73,7 @@ func NewProducer(replicas []Replica, w int) (*Producer, error) {
 // Result reports which replicas acknowledged an append.
 type Result struct {
 	Acked  []string
+	Forked []string // replicas holding a different entry at this sequence: alert on these
 	Failed map[string]error
 }
 
@@ -78,9 +81,26 @@ type Result struct {
 // when at least W replicas acknowledged (new write or identical retry).
 // Otherwise it returns ErrDegradedQuorum wrapped with the per-replica errors,
 // and the caller must not treat the message as durable.
+//
+// Contract for the caller (ADR-070 §2):
+//   - nil means at least W replicas hold this exact entry. Only then is the
+//     message durable.
+//   - ErrDegradedQuorum means fewer than W did. The message is not durable.
+//     The caller retries the SAME sequence with IDENTICAL bytes and must not
+//     advance to the next sequence. An identical retry is counted as an ack
+//     (ErrAlreadyStored), so a retry can complete a quorum that a first
+//     attempt only partly reached.
+//   - Forked lists replicas that hold a different entry at this sequence. That
+//     means the producer signed two entries for one sequence. Alert on it.
+//
+// The ciphertext must hash to e.CiphertextHash. A mismatch is refused before
+// any replica is contacted, so replicas can never split on the bytes.
 func (p *Producer) Append(ctx context.Context, e queueentry.Entry, ciphertext []byte) (Result, error) {
 	if err := e.Validate(); err != nil {
 		return Result{}, err
+	}
+	if sha256.Sum256(ciphertext) != e.CiphertextHash {
+		return Result{}, errors.New("ciphertext does not match ciphertext_hash; nothing was sent")
 	}
 	rec := Record{Entry: e, Ciphertext: ciphertext}
 	type outcome struct {
@@ -105,12 +125,17 @@ func (p *Producer) Append(ctx context.Context, e queueentry.Entry, ciphertext []
 
 	res := Result{Failed: map[string]error{}}
 	for o := range out {
-		if o.err == nil {
+		switch {
+		case o.err == nil:
 			res.Acked = append(res.Acked, o.id)
-		} else {
+		case errors.Is(o.err, ErrFork):
+			res.Forked = append(res.Forked, o.id)
+		default:
 			res.Failed[o.id] = o.err
 		}
 	}
+	sort.Strings(res.Acked)
+	sort.Strings(res.Forked)
 	if len(res.Acked) >= p.W {
 		return res, nil
 	}

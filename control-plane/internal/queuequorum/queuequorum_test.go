@@ -3,6 +3,7 @@ package queuequorum
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"sync"
@@ -97,13 +98,14 @@ func build(t *testing.T, n int) []Record {
 	var out []Record
 	var prev [32]byte
 	for i := 1; i <= n; i++ {
+		ct := []byte(fmt.Sprintf("ct-%d", i))
 		e := queueentry.Entry{QueueID: q, ProducerKey: pk, Sequence: uint64(i), PrevEntryHash: prev,
-			Group: []byte("g"), PayloadHash: [32]byte{byte(i)}, CiphertextHash: [32]byte{byte(i), 1}, Deadline: uint64(100 + i)}
+			Group: []byte("g"), PayloadHash: [32]byte{byte(i)}, CiphertextHash: sha256.Sum256(ct), Deadline: uint64(100 + i)}
 		h, err := queueentry.EntryHash(e)
 		if err != nil {
 			t.Fatal(err)
 		}
-		out = append(out, Record{Entry: e, Ciphertext: []byte(fmt.Sprintf("ct-%d", i))})
+		out = append(out, Record{Entry: e, Ciphertext: ct})
 		prev = h
 	}
 	return out
@@ -179,10 +181,54 @@ func TestForkIsRefusedByReplicas(t *testing.T) { // R1
 	if !errors.Is(err, ErrDegradedQuorum) {
 		t.Fatalf("a fork must not reach quorum, got %v", err)
 	}
-	for id, e := range res.Failed {
-		if !errors.Is(e, ErrFork) {
-			t.Errorf("replica %s: want ErrFork, got %v", id, e)
+	if len(res.Forked) != 5 {
+		t.Fatalf("all five replicas hold the other entry: want 5 forked, got %v", res.Forked)
+	}
+	if len(res.Failed) != 0 || len(res.Acked) != 0 {
+		t.Fatalf("a fork must not appear as a generic failure or an ack: %+v", res)
+	}
+}
+
+// Mismatched bytes are refused before any replica is contacted.
+func TestCiphertextMismatchSendsNothing(t *testing.T) {
+	reps := fiveNodes()
+	p := producer(t, reps, 3)
+	recs := build(t, 1)
+	_, err := p.Append(context.Background(), recs[0].Entry, []byte("not the committed bytes"))
+	if err == nil {
+		t.Fatal("a ciphertext that does not match ciphertext_hash must be refused")
+	}
+	for _, r := range reps {
+		if n := len(r.(*fakeNode).chains); n != 0 {
+			t.Fatalf("replica %s received data for a refused append", r.ID())
 		}
+	}
+}
+
+// ADR-070 §2 retry contract: a first attempt with only two acks (W=3) is
+// degraded and the caller must retry the same sequence with identical bytes.
+// The retry is counted as an ack wherever it already landed, and it completes
+// the quorum once the other nodes are back.
+func TestDegradedRetryWithIdenticalBytesCompletesQuorum(t *testing.T) {
+	reps := fiveNodes()
+	p := producer(t, reps, 3)
+	recs := build(t, 1)
+	for _, r := range reps[2:] {
+		r.(*fakeNode).setDown(true)
+	}
+	res, err := p.Append(context.Background(), recs[0].Entry, recs[0].Ciphertext)
+	if !errors.Is(err, ErrDegradedQuorum) || len(res.Acked) != 2 {
+		t.Fatalf("first attempt: want degraded with 2 acks, got %v acks %v", err, res.Acked)
+	}
+	for _, r := range reps[2:] {
+		r.(*fakeNode).setDown(false)
+	}
+	res, err = p.Append(context.Background(), recs[0].Entry, recs[0].Ciphertext)
+	if err != nil {
+		t.Fatalf("identical retry should complete the quorum: %v", err)
+	}
+	if len(res.Acked) != 5 {
+		t.Fatalf("the two earlier replicas count their identical retry as an ack, want 5 acks, got %v", res.Acked)
 	}
 }
 
