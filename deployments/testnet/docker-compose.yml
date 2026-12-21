@@ -33,6 +33,12 @@ services:
       - --no-prometheus
       - --rpc-external
       - --rpc-methods=safe
+      # Compromise, tested on the live WSL testnet: an explicit origin list
+      # made the faucet's request to bootnode:9944 fail with a 502, while
+      # "all" lets it through. The RPC is published on loopback only, and
+      # only on this compose network is it reachable from the faucet. Never
+      # copy this setting to a public boot node: there the RPC stays closed.
+      - --rpc-cors=all
     volumes:
       - ./material/chain-spec.json:/run/openinfra/chain-spec.json:ro
       - ./material/bootnode.key:/run/openinfra/bootnode.key:ro
@@ -45,7 +51,10 @@ services:
   faucet:
     image: openinfra-control-plane:testnet
     build:
-      context: ../../control-plane
+      # The control-plane Dockerfile copies protocol/ and control-plane/, so
+      # its build context is the repository root.
+      context: ../..
+      dockerfile: control-plane/Dockerfile
     restart: unless-stopped
     user: "65532:65532"
     read_only: true
