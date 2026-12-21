@@ -320,12 +320,17 @@ func (s *Store) activeSegment(c *chain, qh string, producer [32]byte, n int64) (
 		}
 	}
 	dir := s.chainDir(qh, producer)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := mkdirDurable(dir); err != nil {
 		return nil, err
 	}
 	path := filepath.Join(dir, fmt.Sprintf("%08d.log", len(c.segs)+1))
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
+		return nil, err
+	}
+	// The new file's name must be durable before any record is acked in it.
+	if err := syncDir(dir); err != nil {
+		_ = f.Close()
 		return nil, err
 	}
 	seg := &segment{path: path, f: f}
@@ -434,7 +439,10 @@ func (s *Store) loadSegment(c *chain, path string, last bool) (*segment, error) 
 			err = s.verifyNext(c, rec)
 		}
 		if err != nil {
-			if last {
+			// A torn write leaves a prefix: the frame is either short, or it is
+			// the last bytes of the newest segment. Anything else is damage, and
+			// records after it must not be silently dropped.
+			if last && isTornTail(data[off:]) {
 				if terr := f.Truncate(off); terr != nil {
 					_ = f.Close()
 					return nil, terr
@@ -458,6 +466,25 @@ func (s *Store) loadSegment(c *chain, path string, last bool) (*segment, error) 
 	}
 	seg.size = off
 	return seg, nil
+}
+
+// isTornTail reports whether a bad frame at the start of rest can be a torn
+// write: it is short (the header or body runs past EOF), or it is complete
+// and ends exactly at EOF. A frame with a bad CRC or chain rule that is
+// followed by more bytes is damage, not a torn tail.
+func isTornTail(rest []byte) bool {
+	if len(rest) < 4 {
+		return true
+	}
+	bl := int(binary.BigEndian.Uint32(rest))
+	if bl > 2*MaxEntryBytes+1024 {
+		return false // an impossible length is damage, not a prefix
+	}
+	need := 4 + bl + 4
+	if len(rest) < need {
+		return true
+	}
+	return len(rest) == need
 }
 
 // verifyNext applies the chain rules to a record read from disk.
@@ -600,4 +627,38 @@ func decodeBody(body []byte) (Stored, error) {
 		return Stored{}, errors.New("trailing bytes in record")
 	}
 	return st, nil
+}
+
+// mkdirDurable creates dir and its missing parents, then fsyncs each parent
+// that gained an entry, so the directory itself survives a crash.
+func mkdirDurable(dir string) error {
+	var missing []string
+	for d := dir; ; d = filepath.Dir(d) {
+		if _, err := os.Stat(d); err == nil {
+			break
+		}
+		missing = append(missing, d)
+		if filepath.Dir(d) == d {
+			break
+		}
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	for _, d := range missing {
+		if err := syncDir(filepath.Dir(d)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// syncDir fsyncs a directory, so a created or renamed entry in it is durable.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
