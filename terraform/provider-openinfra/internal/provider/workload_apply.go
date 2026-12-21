@@ -167,15 +167,42 @@ func (r *WorkloadResource) Read(ctx context.Context, req resource.ReadRequest, r
 	}
 	ctx, cancel := context.WithTimeout(ctx, chainTimeout)
 	defer cancel()
-	_, found, err := client.Lease(ctx, uint64(m.LeaseID.ValueInt64()))
+	lease, found, err := client.Lease(ctx, uint64(m.LeaseID.ValueInt64()))
 	if err != nil {
 		resp.Diagnostics.AddError("openinfra_workload read", err.Error())
 		return
 	}
-	if !found {
+	// A lease that is gone or has ended (drift) is removed from state, so the
+	// next plan creates a new workload. Created and Active keep the resource.
+	if !found || leaseEnded(lease.State) {
 		resp.State.RemoveResource(ctx)
-		return
 	}
+}
+
+// Lease states of pallet_lease (the byte at offset 104 of Leases[id]).
+const (
+	leaseStateCreated   byte = 0
+	leaseStateActive    byte = 1
+	leaseStateCompleted byte = 2
+	leaseStateExpired   byte = 3
+	leaseStateDisputed  byte = 4
+)
+
+// leaseEnded reports a lease that no longer runs. Created and Active are
+// still running or about to: a fresh Create must not look ended.
+func leaseEnded(state byte) bool {
+	switch state {
+	case leaseStateCompleted, leaseStateExpired, leaseStateDisputed:
+		return true
+	}
+	return false
+}
+
+// ImportState is not supported: the spec (image, mailboxes, wallet path) is
+// not on chain, so an import could not fill the arguments and the next plan
+// would replace the workload. Destroy and create again instead.
+func (r *WorkloadResource) ImportState(_ context.Context, _ resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	resp.Diagnostics.AddError("openinfra_workload import", "import is not supported: the spec is not on chain, so the arguments cannot be recovered; destroy the workload and create it again")
 }
 
 func (r *WorkloadResource) Update(_ context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -211,6 +238,19 @@ func (r *WorkloadResource) Delete(ctx context.Context, req resource.DeleteReques
 	client, err := tenantclient.NewFailoverClient(endpoints, seed, &http.Client{Timeout: chainTimeout})
 	if err != nil {
 		resp.Diagnostics.AddError("openinfra_workload chain client", err.Error())
+		return
+	}
+	// A lease that already ended needs no completion. Asking again would fail
+	// and leave the resource stuck in state, so destroy checks it first.
+	readCtx, cancel := context.WithTimeout(ctx, chainTimeout)
+	lease, found, err := client.Lease(readCtx, uint64(m.LeaseID.ValueInt64()))
+	cancel()
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload read", err.Error())
+		return
+	}
+	if !found || leaseEnded(lease.State) {
+		resp.Diagnostics.AddWarning("openinfra_workload stop", "the lease has already ended on chain; nothing to stop")
 		return
 	}
 	if err := client.RequestCompletion(ctx, uint64(m.LeaseID.ValueInt64()), submitWait); err != nil {
