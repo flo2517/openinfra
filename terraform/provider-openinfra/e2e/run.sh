@@ -115,16 +115,26 @@ tf() {
     -v "$bin:/plugins:ro" -v "$tf_dir:/tf" -v "$wallet_dir:/wallet:ro" -w /tf \
     --entrypoint terraform "$TF_IMAGE" "$@"
 }
-tf apply -auto-approve -input=false -no-color
+tf plan -input=false -no-color > "$work/plan.log" 2>&1
+tf apply -auto-approve -input=false -no-color > "$work/apply.log" 2>&1
+cat "$work/apply.log"
 
-# 6. State check: no passphrase in the state file, checked from a file so it
-#    never appears in an argument list.
+# 6. Canary scan (ADR-062 §7): the passphrase must not appear in the plan, the
+#    apply log, or the state. Checked from a file so it never reaches an argument
+#    list. The seed is not on this host in plain form, so the passphrase is the
+#    planted canary; the seed and salt are covered by the unit canary tests.
 printf '%s' "$passphrase" > "$work/passphrase"
-if grep -q -F -f "$work/passphrase" "$tf_dir/terraform.tfstate"; then
-  echo "E2E FAIL: the keystore passphrase is in the Terraform state" >&2
+for artifact in "$work/plan.log" "$work/apply.log" "$tf_dir/terraform.tfstate"; do
+  if grep -q -F -f "$work/passphrase" "$artifact"; then
+    echo "E2E FAIL: the keystore passphrase is in ${artifact#$work/}" >&2
+    exit 1
+  fi
+done
+echo "canary scan: passphrase absent from plan, apply log and state"
+
+tf destroy -auto-approve -input=false -no-color > "$work/destroy.log" 2>&1
+if grep -q -F -f "$work/passphrase" "$work/destroy.log"; then
+  echo "E2E FAIL: the keystore passphrase is in the destroy log" >&2
   exit 1
 fi
-echo "state check: passphrase not present in state"
-
-tf destroy -auto-approve -input=false -no-color
 echo "E2E PASS: create, state check and destroy of openinfra_workload"
