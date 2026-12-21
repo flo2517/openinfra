@@ -90,6 +90,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "keystore" {
 		return runKeystore(args[1:])
 	}
+	if len(args) > 0 && args[0] == "queue" {
+		return runQueue(args[1:], os.Stdout)
+	}
 	if len(args) == 0 || args[0] != "submit" {
 		fmt.Fprintln(os.Stderr, `usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]`)
 		fmt.Fprintln(os.Stderr, "   or: tenantctl account --wallet <seed-file>   (prints the tenant's chain account -- fund it first: deployments/scripts/fund-dev-providers.sh)")
