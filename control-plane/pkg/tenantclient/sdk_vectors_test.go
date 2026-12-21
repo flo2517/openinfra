@@ -182,9 +182,21 @@ func buildSDKVectors(t *testing.T) sdkVectors {
 		Signature: hex.EncodeToString(wire),
 	}}
 
-	for _, input := range []string{"", "abc", strings.Repeat("a", 300)} {
-		digest := blake2b.Sum256([]byte(input))
-		out.Blake2b256 = append(out.Blake2b256, blake2bVector{Input: hex.EncodeToString([]byte(input)), Digest: hex.EncodeToString(digest[:])})
+	// Block boundaries (BLAKE2b's block is 128 bytes; the last block is
+	// compressed with the final flag, so 127/128/129 and 256/257 differ in
+	// which block carries it), plus multi-block inputs. Byte patterns are
+	// i%251 so the vectors are reproducible from a one-line script.
+	blake2bInputs := [][]byte{[]byte(""), []byte("abc"), []byte(strings.Repeat("a", 300))}
+	for _, n := range []int{127, 128, 129, 256, 257, 1000} {
+		input := make([]byte, n)
+		for i := range input {
+			input[i] = byte(i % 251)
+		}
+		blake2bInputs = append(blake2bInputs, input)
+	}
+	for _, input := range blake2bInputs {
+		digest := blake2b.Sum256(input)
+		out.Blake2b256 = append(out.Blake2b256, blake2bVector{Input: hex.EncodeToString(input), Digest: hex.EncodeToString(digest[:])})
 	}
 
 	extrinsicSeed := make([]byte, ed25519.SeedSize)
