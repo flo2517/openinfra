@@ -44,7 +44,7 @@ func (r *memoryRepository) CreateOrGet(_ context.Context, candidate Workload, ma
 	}
 	active := 0
 	for _, w := range r.byRequest {
-		if w.OwnerID == candidate.OwnerID && w.State != "STOPPED" && w.State != "FAILED" {
+		if w.OwnerID == candidate.OwnerID && w.State != "STOPPED" && w.State != "COMPLETED" && w.State != "FAILED" {
 			active++
 		}
 	}

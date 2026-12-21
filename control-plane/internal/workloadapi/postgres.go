@@ -223,7 +223,7 @@ func (r *PostgresRepository) CreateOrGet(ctx context.Context, candidate Workload
 	}
 
 	var active int64
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM workloads WHERE owner_id=$1 AND state NOT IN ('STOPPED','FAILED')`, candidate.OwnerID).Scan(&active); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM workloads WHERE owner_id=$1 AND state NOT IN ('STOPPED','COMPLETED','FAILED')`, candidate.OwnerID).Scan(&active); err != nil {
 		return Workload{}, err
 	}
 	if active >= int64(maxActive) {

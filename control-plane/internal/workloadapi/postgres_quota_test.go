@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -39,7 +40,7 @@ func quotaCandidate(owner string) workloadapi.Workload {
 func countActiveWorkloads(t *testing.T, ctx context.Context, pool *pgxpool.Pool, owner string) int {
 	t.Helper()
 	var n int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM workloads WHERE owner_id=$1 AND state NOT IN ('STOPPED','FAILED')`, owner).Scan(&n); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM workloads WHERE owner_id=$1 AND state NOT IN ('STOPPED','COMPLETED','FAILED')`, owner).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	return n
@@ -95,8 +96,9 @@ func TestPostgresQuotaRaceNeverOvercommits(t *testing.T) {
 	}
 }
 
-// TestPostgresQuotaCountsOnlyNonTerminalWorkloads checks that a STOPPED or
-// FAILED workload releases its slot, and a STOPPING one still holds it.
+// TestPostgresQuotaCountsOnlyNonTerminalWorkloads checks that a STOPPED,
+// COMPLETED or FAILED workload releases its slot, and a STOPPING one still
+// holds it.
 func TestPostgresQuotaCountsOnlyNonTerminalWorkloads(t *testing.T) {
 	ctx, pool := newCapacityTestPool(t)
 	repository := workloadapi.NewPostgresRepository(pool)
@@ -132,6 +134,7 @@ func TestPostgresQuotaCountsOnlyNonTerminalWorkloads(t *testing.T) {
 	if got := countActiveWorkloads(t, ctx, pool, owner); got != limit {
 		t.Fatalf("active=%d, want %d", got, limit)
 	}
+
 }
 
 // TestPostgresQuotaReplayAtLimitDoesNotConsumeOrRefuse checks that an
@@ -195,5 +198,33 @@ func TestPostgresCreateOrGetRejectsAnInvalidLimitOrMissingOwner(t *testing.T) {
 	noOwner := quotaCandidate("")
 	if _, err := repository.CreateOrGet(ctx, noOwner, 16); err == nil {
 		t.Fatal("submission without an owner accepted")
+	}
+}
+
+// TestPostgresQuotaTreatsCompletedAsTerminal checks that a workload which ran
+// to completion does not hold a slot. COMPLETED needs a provider, lease and
+// container under the schema's CHECK constraints, so the row is seeded whole.
+func TestPostgresQuotaTreatsCompletedAsTerminal(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	repository := workloadapi.NewPostgresRepository(pool)
+	owner := insertOwner(t, ctx, pool)
+	const limit = 1
+
+	provider := strings.Repeat("ab", 32)
+	insertProvider(t, ctx, pool, provider)
+	leaseID := time.Now().UnixNano() % 1_000_000_000_000
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO workloads (workload_id, request_id, owner_id, request_hash, definition, image, state,
+		                        provider_id, lease_id, container_id, reserved_cpu_millicores, reserved_ram_mb, reserved_storage_gb)
+		VALUES ($1,$2,$3,$4,$5,$6,'COMPLETED',$7,$8,'container-completed',100,64,1)`,
+		uuid.NewString(), uuid.NewString(), owner, make([]byte, 32), []byte{1},
+		"example.invalid/image@sha256:"+fmt.Sprintf("%064d", 0), provider, leaseID); err != nil {
+		t.Fatal(err)
+	}
+	if got := countActiveWorkloads(t, ctx, pool, owner); got != 0 {
+		t.Fatalf("active=%d after a COMPLETED workload, want 0", got)
+	}
+	if _, err := repository.CreateOrGet(ctx, quotaCandidate(owner), limit); err != nil {
+		t.Fatalf("a COMPLETED workload must not hold the only slot: %v", err)
 	}
 }

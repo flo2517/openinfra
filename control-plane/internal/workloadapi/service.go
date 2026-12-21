@@ -35,7 +35,8 @@ var (
 	// the same transaction that inserts the new row (see
 	// PostgresRepository.CreateOrGet), so parallel submissions from one
 	// owner cannot overshoot the limit. Terminal workloads (STOPPED,
-	// FAILED) do not count, so stopping or failing one frees a slot.
+	// COMPLETED, FAILED) do not count, so finishing, stopping or failing
+	// one frees a slot.
 	ErrQuotaExceeded = errors.New("workload quota exceeded")
 	digestImage      = regexp.MustCompile(`^[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$`)
 	// ADR-033 §4: exactly 64 lowercase hex characters, matching
