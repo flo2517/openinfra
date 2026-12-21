@@ -3,12 +3,15 @@ package faucet
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
 )
 
 type fakeFunder struct {
@@ -17,7 +20,7 @@ type fakeFunder struct {
 	err   error
 }
 
-func (f *fakeFunder) FundAccount(_ context.Context, _ [32]byte, amount uint64) error {
+func (f *fakeFunder) TransferConfirmed(_ context.Context, _ [32]byte, amount uint64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.err != nil {
@@ -94,7 +97,7 @@ func TestQuotaResetsOnTheNextUTCDay(t *testing.T) {
 
 func TestFailedTransferDoesNotUseTheQuota(t *testing.T) {
 	clock := &fakeClock{t: time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)}
-	funder := &fakeFunder{err: errors.New("node unreachable")}
+	funder := &fakeFunder{err: fmt.Errorf("%w: node unreachable", blockchainbridge.ErrTransferNotSent)}
 	f := newFaucet(t, funder, clock)
 
 	if _, err := f.Grant(context.Background(), addr(1)); err == nil {
@@ -118,6 +121,10 @@ func TestNewRejectsBadConfiguration(t *testing.T) {
 	}
 	if _, err := New(&fakeFunder{}, Config{PerRequest: 5, DailyLimit: 4}, clock.now); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("limit below one request: %v", err)
+	}
+	negative := Config{PerRequest: 1, DailyLimit: 1, GlobalDailyLimit: 1, TransferTimeout: -time.Second}
+	if _, err := New(&fakeFunder{}, negative, clock.now); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("negative time limit: %v", err)
 	}
 }
 

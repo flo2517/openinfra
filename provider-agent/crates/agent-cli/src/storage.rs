@@ -203,6 +203,7 @@ mod tests {
             total_storage_gb: 100,
             available_storage_gb: 40,
             virtualization_capable: false,
+            gpu: Default::default(),
         };
         reserve(&mut resources, 10 * GB, 4 * GB);
         assert_eq!(resources.total_storage_gb, 90);
