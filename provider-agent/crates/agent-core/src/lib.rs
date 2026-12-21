@@ -6,6 +6,7 @@ pub mod float;
 pub mod identity;
 pub mod local_state;
 pub mod observation;
+pub mod queue_entry;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
