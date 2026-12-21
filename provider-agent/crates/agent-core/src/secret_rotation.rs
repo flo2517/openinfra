@@ -161,6 +161,53 @@ impl VersionStore for MemoryVersions {
     }
 }
 
+/// Sled-backed version store (ADR-051 §4 step 3: "persisted in sled as a
+/// number"). It holds only the last applied version per (lease, secret), 8 bytes
+/// little-endian, and nothing else: never a value or a name. `persist` flushes
+/// before returning, so a version the Agent reports applied survives a restart.
+pub struct SledVersions {
+    tree: sled::Tree,
+}
+
+impl SledVersions {
+    /// Open (or create) the version tree inside the Agent's sled database
+    /// directory at `path`. The directory is separate from the workload state
+    /// so that secret versions never share a file with values.
+    pub fn open(path: &Path) -> Result<Self, Failed> {
+        let db = sled::open(path).map_err(|_| Failed)?;
+        let tree = db.open_tree("secret_versions").map_err(|_| Failed)?;
+        Ok(Self { tree })
+    }
+
+    fn key(lease_id: u64, secret_id: &[u8; 32]) -> [u8; 40] {
+        let mut k = [0u8; 40];
+        k[..8].copy_from_slice(&lease_id.to_le_bytes());
+        k[8..].copy_from_slice(secret_id);
+        k
+    }
+}
+
+impl VersionStore for SledVersions {
+    fn last_applied(&self, lease_id: u64, secret_id: &[u8; 32]) -> u64 {
+        match self.tree.get(Self::key(lease_id, secret_id)) {
+            Ok(Some(bytes)) if bytes.len() == 8 => {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&bytes);
+                u64::from_le_bytes(b)
+            }
+            _ => 0,
+        }
+    }
+
+    fn persist(&self, lease_id: u64, secret_id: &[u8; 32], version: u64) -> Result<(), Failed> {
+        self.tree
+            .insert(Self::key(lease_id, secret_id), &version.to_le_bytes())
+            .map_err(|_| Failed)?;
+        self.tree.flush().map_err(|_| Failed)?;
+        Ok(())
+    }
+}
+
 /// A file-backed mount: `<root>/<lease_id>/<secret_name>`, written with a temp
 /// file, `fsync`, then `rename`. The file is owner-only (0600).
 pub struct FileMount {
@@ -428,5 +475,55 @@ mod tests {
         assert!(!valid_name(".hidden"));
         assert!(!valid_name(""));
         assert!(valid_name("db-password.v2"));
+    }
+
+    #[test]
+    fn replay_is_still_refused_after_an_agent_restart() {
+        let k = tsi();
+        let pk = k.public_key();
+        let root = tmpdir("restart");
+        let db_dir = root.join("state");
+        let mount = FileMount { root: root.clone() };
+        let v2 = signed(&k, 2, 1000, b"v2");
+        {
+            let versions = SledVersions::open(&db_dir).unwrap();
+            accept_update(
+                &ctx(&pk, 900),
+                &versions,
+                &PassOpener { fail: false },
+                &mount,
+                "db-password",
+                &v2,
+            )
+            .unwrap();
+        }
+        // The Agent restarts: the sled database is closed and opened again.
+        let versions = SledVersions::open(&db_dir).unwrap();
+        assert_eq!(versions.last_applied(LEASE, &v2.secret_id), 2);
+        let replay = signed(&k, 2, 1000, b"replayed");
+        assert_eq!(
+            accept_update(
+                &ctx(&pk, 900),
+                &versions,
+                &PassOpener { fail: false },
+                &mount,
+                "db-password",
+                &replay
+            ),
+            Err(Refusal::StaleVersion)
+        );
+        assert_eq!(fs::read(root.join("7").join("db-password")).unwrap(), b"v2");
+        let v3 = signed(&k, 3, 1000, b"v3");
+        assert_eq!(
+            accept_update(
+                &ctx(&pk, 900),
+                &versions,
+                &PassOpener { fail: false },
+                &mount,
+                "db-password",
+                &v3
+            ),
+            Ok(3)
+        );
     }
 }
