@@ -519,9 +519,9 @@ through the existing `docker-socket-proxy` allow-list (ADR-034 security notes), 
 first Go release with `crypto/mldsa` (ADR-050 §Context, unconfirmed there). (e) The exact ADR-055 open questions
 3–10, which were read only in part. No code was built or run. This ADR changes documentation only.
 
-## Amendment 1 (Proposed): exact byte layout, reader rules and the sealed format
+## Amendment 1 (Accepted): exact byte layout, reader rules and the sealed format
 
-Status: Proposed. Not accepted. It is written so that a second implementation (the Rust Agent, another provider) reproduces the same bytes. Implemented in `control-plane/pkg/tenantsnapshot` (#349: format in PR #497, manifest signature in PR #498). §3.1 and §3.2 give the rules; this amendment gives the bytes and the reader's obligations. The body formula of §3.3 is superseded by D below.
+Status: Accepted by the repository owner on 2026-12-21, with every extended attribute refused in v1 (open decision R3 on namespaces stays open). It is written so that a second implementation (the Rust Agent, another provider) reproduces the same bytes. Implemented in `control-plane/pkg/tenantsnapshot` (#349: format in PR #497, manifest signature in PR #498). §3.1 and §3.2 give the rules; this amendment gives the bytes and the reader's obligations. The body formula of §3.3 is superseded by D below.
 
 All integers are little-endian unless marked big-endian. `‖` is concatenation.
 
