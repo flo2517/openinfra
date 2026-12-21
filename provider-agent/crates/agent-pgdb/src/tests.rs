@@ -185,3 +185,92 @@ async fn backup_is_an_explicit_stub() {
         Err(PgError::NotImplemented(_))
     ));
 }
+
+mod rotation {
+    use super::*;
+    use crate::rotate::{rotate, RoleAdmin, RotationPaths};
+
+    #[derive(Default)]
+    struct Admin {
+        calls: Mutex<Vec<String>>,
+        fail_alter_once: Mutex<bool>,
+    }
+
+    #[async_trait]
+    impl RoleAdmin for Admin {
+        async fn alter_password(&self, user: &str, _pw: &str) -> Result<(), PgError> {
+            let mut fail = self.fail_alter_once.lock().unwrap();
+            if *fail {
+                *fail = false;
+                return Err(PgError::Refused(
+                    "simulated crash after the secret step".into(),
+                ));
+            }
+            self.calls.lock().unwrap().push(format!("alter:{user}"));
+            Ok(())
+        }
+        async fn end_sessions(&self, user: &str) -> Result<(), PgError> {
+            self.calls.lock().unwrap().push(format!("end:{user}"));
+            Ok(())
+        }
+    }
+
+    fn paths(tag: &str) -> (RotationPaths, std::path::PathBuf) {
+        let dir =
+            std::path::PathBuf::from("/dev/shm").join(format!("pgrot-{tag}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (
+            RotationPaths {
+                password_file: dir.join("pw"),
+                state_file: dir.join("state"),
+            },
+            dir,
+        )
+    }
+
+    #[tokio::test]
+    async fn rotation_runs_all_steps_in_order_and_clears_state() {
+        let (p, dir) = paths("ok");
+        let admin = Admin::default();
+        rotate(&admin, &p, "tenant", "new-pw").await.unwrap();
+        assert_eq!(std::fs::read_to_string(&p.password_file).unwrap(), "new-pw");
+        assert_eq!(
+            *admin.calls.lock().unwrap(),
+            vec!["alter:tenant", "end:tenant"]
+        );
+        assert!(!p.state_file.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn crash_after_the_secret_step_resumes_without_repeating_it() {
+        let (p, dir) = paths("crash");
+        let admin = Admin::default();
+        *admin.fail_alter_once.lock().unwrap() = true;
+        assert!(rotate(&admin, &p, "tenant", "new-pw").await.is_err());
+        // The secret is written and the step is recorded; the role is not changed yet.
+        assert_eq!(std::fs::read_to_string(&p.password_file).unwrap(), "new-pw");
+        assert_eq!(
+            std::fs::read_to_string(&p.state_file).unwrap(),
+            "secret-written"
+        );
+        // Resume: the secret step is not repeated, the role change and session end run.
+        rotate(&admin, &p, "tenant", "new-pw").await.unwrap();
+        assert_eq!(
+            *admin.calls.lock().unwrap(),
+            vec!["alter:tenant", "end:tenant"]
+        );
+        assert!(!p.state_file.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_empty_password_is_refused_before_any_step() {
+        let (p, dir) = paths("empty");
+        let admin = Admin::default();
+        assert!(rotate(&admin, &p, "tenant", "").await.is_err());
+        assert!(!p.password_file.exists());
+        assert!(admin.calls.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

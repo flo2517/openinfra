@@ -193,5 +193,7 @@ pub async fn backup(_instance: &PgInstance) -> Result<(), PgError> {
     ))
 }
 
+pub mod rotate;
+
 #[cfg(test)]
 mod tests;
