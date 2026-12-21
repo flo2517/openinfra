@@ -39,23 +39,29 @@ type Admitted struct {
 	// ReplicaSet is the replica set commitment the check used. The node keeps
 	// it so it can re-check the commitment without the owner.
 	ReplicaSet [32]byte
-	// AdmittedAt is the finalized height of the last check, the admission's
-	// own check or its last renewal.
+	// AdmittedAt is the finalized height of the last successful check, the
+	// admission's own check or its last renewal.
 	AdmittedAt uint64
+	// lapsed is set for good when the admission is refused for a reason that
+	// cannot recover on its own.
+	lapsed error
 }
 
 // RenewEvery is how old, in finalized blocks, an admission gets before the
-// node re-reads the chain and renews it (about 100 blocks, roughly 5 minutes).
-// The renewal needs no owner: the node compares the chain's commitment with
-// the policy it stored. The admission lapses only when that read fails or the
-// commitment, or the queue's retired flag, no longer matches.
+// node re-reads the chain and renews it. The renewal needs no owner.
 const RenewEvery = 100
+
+// LapseAfter is the age, in finalized blocks since the last successful check,
+// at which an admission lapses for good if the chain still cannot be read.
+// A read failure before this point keeps the admission and is retried.
+const LapseAfter = 300
 
 var (
 	ErrUnknownQueue    = errors.New("queue is not in the registry")
 	ErrRetired         = errors.New("queue is retired")
 	ErrCommitment      = errors.New("policy and replica set do not match the on-chain commitment")
 	ErrChainUnreadable = errors.New("the registry cannot be read; refusing")
+	ErrLapsed          = errors.New("the admission has lapsed; the owner must re-admit")
 )
 
 // Admit checks a policy the owner handed over. The owner must be the policy's
@@ -92,11 +98,20 @@ func Admit(chain Chain, queueID []byte, policy tenantclient.QueuePolicy, replica
 		ReplicaSet: replicaSet, AdmittedAt: height}, nil
 }
 
-// Current returns nil while the admission holds. Once it is RenewEvery blocks
-// old, Current re-reads the chain and renews it against the stored policy. It
-// refuses when the chain cannot be read, when the queue is unknown or retired,
-// or when the commitment no longer matches.
+// Current returns nil while the admission holds.
+//
+// Once the last successful check is RenewEvery blocks old, Current re-reads the
+// chain and renews the admission against the stored policy. Then:
+//   - a changed commitment, a retired queue or an unknown queue lapses the
+//     admission at once, for good;
+//   - a read failure keeps the admission and is retried on the next call, until
+//     LapseAfter blocks have passed since the last successful check, when it
+//     lapses for good;
+//   - an unreadable head refuses this call, since the age cannot be checked.
 func (a *Admitted) Current(chain Chain) error {
+	if a.lapsed != nil {
+		return a.lapsed
+	}
 	height, err := chain.FinalizedHeight()
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrChainUnreadable, err)
@@ -104,6 +119,23 @@ func (a *Admitted) Current(chain Chain) error {
 	if height < a.AdmittedAt+RenewEvery {
 		return nil
 	}
+	if err := a.renew(chain, height); err != nil {
+		if errors.Is(err, ErrChainUnreadable) {
+			if height >= a.AdmittedAt+LapseAfter {
+				a.lapsed = fmt.Errorf("%w: no successful check since block %d", ErrLapsed, a.AdmittedAt)
+				return a.lapsed
+			}
+			return nil
+		}
+		a.lapsed = err
+		return err
+	}
+	return nil
+}
+
+// renew re-reads the queue record and compares its commitment with the stored
+// policy. Only a read failure is ErrChainUnreadable; anything else is final.
+func (a *Admitted) renew(chain Chain, height uint64) error {
 	rec, err := chain.Queue(tenantclient.QueueIDHash(a.Policy.Owner, a.QueueID))
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrChainUnreadable, err)

@@ -166,7 +166,7 @@ func TestNoRereadBeforeRenewEvery(t *testing.T) {
 	}
 }
 
-// Lapse 1: the commitment changed on chain (owner's new policy not yet admitted).
+// Lapse: the commitment changed on chain (owner's new policy not yet admitted).
 func TestRenewalRefusesChangedCommitment(t *testing.T) {
 	f := newFixture(t)
 	a, err := Admit(f.chain, f.queueID, f.policy, f.replicas)
@@ -183,7 +183,7 @@ func TestRenewalRefusesChangedCommitment(t *testing.T) {
 	}
 }
 
-// Lapse 2: the queue is retired.
+// Lapse: the queue is retired.
 func TestRenewalRefusesRetiredQueue(t *testing.T) {
 	f := newFixture(t)
 	a, err := Admit(f.chain, f.queueID, f.policy, f.replicas)
@@ -200,7 +200,7 @@ func TestRenewalRefusesRetiredQueue(t *testing.T) {
 	}
 }
 
-// Lapse 3: the queue is no longer in the registry.
+// Lapse: the queue is no longer in the registry.
 func TestRenewalRefusesUnknownQueue(t *testing.T) {
 	f := newFixture(t)
 	a, err := Admit(f.chain, f.queueID, f.policy, f.replicas)
@@ -214,8 +214,8 @@ func TestRenewalRefusesUnknownQueue(t *testing.T) {
 	}
 }
 
-// Lapse 4: the chain cannot be read, at the head or at the queue record.
-func TestRenewalRefusesUnreadableChain(t *testing.T) {
+// A failed read at the renewal point keeps the admission; a later read renews it.
+func TestReadFailureAtRenewalIsRetried(t *testing.T) {
 	f := newFixture(t)
 	a, err := Admit(f.chain, f.queueID, f.policy, f.replicas)
 	if err != nil {
@@ -223,12 +223,76 @@ func TestRenewalRefusesUnreadableChain(t *testing.T) {
 	}
 	f.chain.height = a.AdmittedAt + RenewEvery
 	f.chain.failQueue = true
-	if err := a.Current(f.chain); !errors.Is(err, ErrChainUnreadable) {
-		t.Fatalf("unreadable queue record must refuse, got %v", err)
+	if err := a.Current(f.chain); err != nil {
+		t.Fatalf("one failed read at block 100 must not stop the queue: %v", err)
+	}
+	if a.AdmittedAt != 1000 {
+		t.Fatalf("a failed read must not move AdmittedAt, got %d", a.AdmittedAt)
+	}
+	f.chain.height = a.AdmittedAt + RenewEvery + 50
+	f.chain.failQueue = false
+	if err := a.Current(f.chain); err != nil {
+		t.Fatalf("the retry succeeds: %v", err)
+	}
+	if a.AdmittedAt != 1150 {
+		t.Fatalf("the successful retry renews from its height, got %d", a.AdmittedAt)
+	}
+}
+
+// Reads failing all the way to LapseAfter lapse the admission for good, even if they recover later.
+func TestReadFailuresLapseForGoodAtLapseAfter(t *testing.T) {
+	f := newFixture(t)
+	a, err := Admit(f.chain, f.queueID, f.policy, f.replicas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.chain.failQueue = true
+	f.chain.height = a.AdmittedAt + LapseAfter - 1
+	if err := a.Current(f.chain); err != nil {
+		t.Fatalf("just before LapseAfter the admission holds: %v", err)
+	}
+	f.chain.height = a.AdmittedAt + LapseAfter
+	if err := a.Current(f.chain); !errors.Is(err, ErrLapsed) {
+		t.Fatalf("want lapse at LapseAfter, got %v", err)
 	}
 	f.chain.failQueue = false
+	if err := a.Current(f.chain); !errors.Is(err, ErrLapsed) {
+		t.Fatalf("a lapse is for good, even after the chain reads again: %v", err)
+	}
+}
+
+// An unreadable head refuses the call, since the age cannot be checked.
+func TestUnreadableHeadRefuses(t *testing.T) {
+	f := newFixture(t)
+	a, err := Admit(f.chain, f.queueID, f.policy, f.replicas)
+	if err != nil {
+		t.Fatal(err)
+	}
 	f.chain.fail = true
 	if err := a.Current(f.chain); !errors.Is(err, ErrChainUnreadable) {
 		t.Fatalf("unreadable head must refuse, got %v", err)
+	}
+}
+
+// A changed commitment lapses at once and stays lapsed when the chain matches again.
+func TestChangedCommitmentLapsesForGood(t *testing.T) {
+	f := newFixture(t)
+	a, err := Admit(f.chain, f.queueID, f.policy, f.replicas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := tenantclient.QueueIDHash(f.owner, f.queueID)
+	good := f.chain.records[id]
+	bad := good
+	bad.Commitment = [32]byte{0xEE}
+	f.chain.records[id] = bad
+	f.chain.height = a.AdmittedAt + RenewEvery
+	if err := a.Current(f.chain); !errors.Is(err, ErrCommitment) {
+		t.Fatalf("want commitment refusal, got %v", err)
+	}
+	f.chain.records[id] = good
+	f.chain.height++
+	if err := a.Current(f.chain); !errors.Is(err, ErrCommitment) {
+		t.Fatalf("the lapse must stick after the chain matches again: %v", err)
 	}
 }

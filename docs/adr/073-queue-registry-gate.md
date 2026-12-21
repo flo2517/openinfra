@@ -67,7 +67,7 @@ What exists, read from `main` (2894e2d or later):
 
 ## Amendment 1: hash definitions and vectors (Proposed, 2026-12-21)
 
-Status: **Proposed**. It is not accepted, and nothing merges on it before the pallet's turn in the runtime merge order.
+Status: **Accepted 2026-12-21, decided by the coordinator under Florian's delegation.** Nothing merges on it before the pallet's turn in the runtime merge order.
 
 The coordinator decided the hash function for the two registry values. ADR-060 §5 names the commitment's fields but not the function, and the registry needs both values fixed before `tenantctl queue create` can compute them.
 
@@ -96,10 +96,11 @@ The client reads the replica set from a file (one hex provider id per line) and 
 - An unknown queue, a retired queue, a policy that does not match the commitment, and a chain that cannot be read are all refusals. The node fails closed.
 - Append requires a producer listed in the admitted policy. Receive, Ack and dead-letter reads require a consumer listed in it.
 - Changing the owner, producer or consumer lists needs a new on-chain commitment. `update_commitment` already exists as call index 1 of the queue-registry pallet, so the pallet can make the change and no pallet change is needed. The node then needs the owner to hand it the new policy and replica set, and the node re-admits against the new commitment. An admission made against the old commitment does not pass the new check.
-- **Renewal, no owner needed.** An admission that is 100 finalized blocks old (`RenewEvery`) is renewed by the node itself on its next request. The node re-reads the queue's record and recomputes the commitment from the policy and replica set it stored. The owner does not need to be online.
-- **Lapse.** The admission lapses, and the node refuses, only when the chain cannot be read, the queue is unknown or retired, or the commitment no longer matches. Nothing else lapses it.
-- **Maximum delay: 100 finalized blocks.** A change to the lists is seen at the next renewal, which is at most 100 finalized blocks after the change is final. Renewal is checked on requests, so an idle queue is not re-read until it is used.
+- **Renewal, no owner needed.** An admission whose last successful check is 100 finalized blocks old (`RenewEvery`) is renewed by the node on its next request. The node re-reads the queue's record and recomputes the commitment from the policy and replica set it stored. The owner does not need to be online.
+- **Read failures.** A failed read at the renewal point keeps the admission and is retried on the next request. If no read succeeds until 300 finalized blocks (`LapseAfter`) after the last successful check, the admission lapses for good, and the owner must re-admit. A lapse does not undo itself when the chain reads again.
+- **Immediate lapse.** A changed commitment, a retired queue or an unknown queue lapses the admission at once, for good.
+- **Maximum delay.** A change to the lists is seen at the next renewal. The normal delay is therefore at most 100 finalized blocks. The worst case is 300 finalized blocks, when reads keep failing from the renewal point onward. An unreadable head refuses the call, because the age cannot be checked.
 
-Implementation state: `internal/queueregistry` (Admit, Current with renewal, AllowsProducer, AllowsConsumer, and the fake-chain tests for each lapse case) and the node gate on Append, Receive, Ack and dead-letter reads are on `claude/queue-create`. The owner-setup command that feeds the admission store is not built yet.
+Implementation state: `internal/queueregistry` (Admit, Current with renewal and the lapse rules, AllowsProducer, AllowsConsumer, with fake-chain tests for each rule) and the node gate on Append, Receive, Ack and dead-letter reads are on `claude/queue-create`. The owner-setup command that feeds the admission store is not built yet.
 
 Vectors shared by Go and Rust: `control-plane/pkg/tenantclient/testdata/queue-registry-vectors.json`. The Go test `TestQueueHashVectors` and the Rust test `shared_vectors_match_go` (pallet branch) both check them. The values were also computed with an independent Python implementation, and the two agree.
