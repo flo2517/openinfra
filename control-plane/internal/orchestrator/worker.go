@@ -38,6 +38,11 @@ type PersistentStore interface {
 	ClaimNext(context.Context, string, time.Duration) (workloadapi.Workload, error)
 	BeginScheduling(context.Context, workloadapi.Workload) error
 	AssignLease(context.Context, workloadapi.Workload, string, [32]byte, workloadapi.ProviderCapacity) (uint64, error)
+	// AssignOnChainLease is AssignLease's counterpart for a placement the
+	// CHAIN decided (ADR-038 §7, issue #50): the provider and lease id come
+	// from pallet-scheduling's finalized decision, so there is no off-chain
+	// capacity check.
+	AssignOnChainLease(ctx context.Context, item workloadapi.Workload, providerID string, leaseID uint64, resourceHash [32]byte) error
 	// MarkLeased's blockHash is the finalized block at which
 	// EnsureLeaseActive observed this lease Active on-chain -- persisted
 	// so every later Mark* call for this workload can anchor its own
@@ -60,6 +65,19 @@ type LeaseRegistrar interface {
 	EnsureLeaseActive(context.Context, uint64, [32]byte, [32]byte, uint32) (blockchainbridge.FinalizedLease, error)
 	EnsureLeaseCompleted(context.Context, uint64) (blockchainbridge.FinalizedLease, error)
 }
+
+// OnChainScheduler is the orchestrator's view of pallet-scheduling (ADR-038
+// §7): the chain, not this process, decides which provider runs a workload.
+// *blockchainbridge.Registrar implements it.
+type OnChainScheduler interface {
+	// OnChainSchedulingEnabled reads the chain-side rollback flag from
+	// finalized storage (ADR-038 §8).
+	OnChainSchedulingEnabled(context.Context) (bool, error)
+	// ScheduleWorkload returns the chain's decision for the request, only
+	// once it is visible in finalized storage. Idempotent per workload hash.
+	ScheduleWorkload(context.Context, blockchainbridge.ScheduleRequest) (blockchainbridge.ScheduledDecision, error)
+}
+
 type AgentDispatcher interface {
 	DeployAndConfirm(context.Context, agentmanager.RegisteredProvider, *agentv1.DeployRequest) (string, error)
 	StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error
@@ -143,6 +161,10 @@ type Worker struct {
 	workerID            string
 	claimDuration       time.Duration
 	retryPolicy         RetryPolicy
+	// onChain is the optional on-chain scheduling path (ADR-038 §7/§8): nil
+	// means the Control-Plane-side flag is off and SCHEDULING always ranks
+	// off-chain.
+	onChain OnChainScheduler
 }
 
 // RetryPolicy bounds how many times retry() re-queues a workload in its
@@ -203,6 +225,16 @@ func NewWorker(store PersistentStore, directory ProviderDirectory, leases LeaseR
 // backoff wait) without widening NewWorker's already-five-argument
 // signature.
 func (w *Worker) SetRetryPolicy(policy RetryPolicy) { w.retryPolicy = policy.withDefaults() }
+
+// SetOnChainScheduler enables the on-chain SCHEDULING path (ADR-038 §7,
+// issue #50) -- the Control-Plane-side half of §8's two-flag rollback.
+// Leaving it unset (nil, the default every existing deployment and test has)
+// keeps SCHEDULING on the proven off-chain ranker, byte for byte. When set,
+// the path additionally requires the chain-side flag
+// (pallet-scheduling's OnChainSchedulingEnabled, read from finalized
+// storage on every decision): BOTH must agree for the chain to decide, and
+// either being off falls back to the ranker -- never a hard failure.
+func (w *Worker) SetOnChainScheduler(scheduler OnChainScheduler) { w.onChain = scheduler }
 
 // SetOverlay enables the optional WireGuard overlay. It is intentionally a
 // setter to keep existing worker tests and deployments that lack CAP_NET_ADMIN
@@ -268,6 +300,11 @@ func (w *Worker) processOne(ctx context.Context) error {
 		definition, err := decodeDefinition(item.Definition)
 		if err != nil {
 			return w.retry(ctx, item, "INVALID_DEFINITION", err)
+		}
+		// ADR-038 §7/§8: when both rollback flags agree, the CHAIN picks the
+		// provider and this worker only executes the finalized decision.
+		if handled, err := w.scheduleOnChain(ctx, item, definition); handled {
+			return err
 		}
 		providers, err := w.directory.ListSchedulableProviders(ctx)
 		if err != nil {
@@ -353,7 +390,12 @@ func (w *Worker) processOne(ctx context.Context) error {
 		// so the two "when does this workload's authorization end"
 		// values can never independently drift.
 		definitionExpiry := time.Now().UTC().Add(time.Duration(definition.DurationSeconds) * time.Second)
-		request := &agentv1.DeployRequest{WorkloadId: item.WorkloadID, LeaseId: item.LeaseID, Image: item.Image, Limits: &agentv1.ResourceLimits{CpuCores: definition.Requirements.Cpu, MemoryMb: definition.Requirements.RamMb, EgressMbps: workloadEgressMbps(definition)}, LeaseEnd: timestamppb.New(definitionExpiry)}
+		// ADR-044 §3 check 2: the EXACT definition bytes hashed into the lease's
+		// resource_hash (canonicalResourceHash in LEASE_PENDING). A verify-mode
+		// Agent re-derives the hash from this field and refuses the push as
+		// workload_definition_missing when it is empty, so it must travel with
+		// every push, not only for Agents that skip verification.
+		request := &agentv1.DeployRequest{WorkloadId: item.WorkloadID, LeaseId: item.LeaseID, Image: item.Image, WorkloadDefinition: item.Definition, Limits: &agentv1.ResourceLimits{CpuCores: definition.Requirements.Cpu, MemoryMb: definition.Requirements.RamMb, EgressMbps: workloadEgressMbps(definition)}, LeaseEnd: timestamppb.New(definitionExpiry)}
 		// ADR-033 §9 / issues #166/#168: a VM-flavored workload carries its
 		// qcow2 reference via a sibling VmSpec message, not `Image` (which
 		// the Agent's Docker path would otherwise misinterpret as an OCI

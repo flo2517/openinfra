@@ -34,10 +34,9 @@
 #          asserted three ways: the watcher's convergence log line for the
 #          lease_id, the Control Plane's view (RUNNING, one container on this
 #          Agent), and Docker (exactly one container for the workload).
-#          NOT live-reachable yet: this row runs AFTER row 4 (which kills
-#          Agent A), and row 4 cannot complete on the current off-chain path
-#          (see row 4's context requirement, issue #281) -- so a full run is
-#          blocked before this row until the on-chain follow-up lands.
+#          Requires OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED=true
+#          when starting the dev stack; Compose passes it to the Control Plane
+#          and defaults it to false. See row 4's #281 context requirement.
 #   row 4  restart resumes from chain state -- Phase A: the Agent is killed
 #          LITERALLY (SIGKILL) between local RUNNING (the sled record the
 #          executor persisted before deploy returned) and the on-chain
@@ -48,16 +47,13 @@
 #          CONTEXT REQUIREMENT (issue #281, filed from PR #280's finding (a)):
 #          the confirmation extrinsic (confirm_deployed_by_provider) requires
 #          a ScheduledLeases[lease_id] record, which only the ON-CHAIN
-#          scheduling path (schedule_workload, gated by OnChainSchedulingEnabled
-#          -- a root flip sequenced behind #252/#253) creates. The Control
-#          Plane's current off-chain path (create_lease via pallet-lease, no
-#          schedule_workload) leaves NO record, so the marker CANNOT land and
-#          this row cannot complete on the off-chain path today. The assertion
-#          below stays EXACT (no mock, no weakening): it is live-runnable the
-#          day the flag is ON and schedule_workload creates the record (#281's
-#          sequencing). Until then, a full suite run is blocked at this row --
-#          which is also why row 3 (below, runs AFTER this row kills Agent A)
-#          is not live-reachable yet either.
+#          scheduling path (schedule_workload, gated by OnChainSchedulingEnabled)
+#          creates. The dev-up target enables the chain flag after funding.
+#          The orchestrator flag is a separate opt-in.
+#          Run OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED=true make dev-up
+#          so Compose passes it to the Control Plane. The variable defaults to
+#          false, and without it the off-chain create_lease path leaves no
+#          ScheduledLeases record. Assertions below remain exact.
 #   row 5  off-mode equivalence -- STRUCTURAL, not self-provable from inside
 #          this suite: it modifies no existing suite, and the dev-stack
 #          wiring is opt-in/default-off (the Compose Agent keeps
@@ -224,17 +220,9 @@ wait_until 180 1 "agent A enqueued the deploy confirmation (executor succeeded, 
   || { cat "$agent_a_dir/start.log" >&2 || true; fail "agent A never enqueued a confirmation (the verified deploy did not succeed?)"; }
 
 # --- row 4: the literal kill, the restart, the exactly-once confirmation -----
-# CONTEXT REQUIREMENT (issue #281, from PR #280's finding (a)): the
-# confirmation this row waits for ("deploy confirmation landed on chain",
-# below) requires confirm_deployed_by_provider to SUCCEED, and that extrinsic
-# requires a ScheduledLeases[lease_id] record -- created only by the ON-CHAIN
-# scheduling path (schedule_workload, gated by OnChainSchedulingEnabled, a
-# root flip sequenced behind #252/#253). The Control Plane's current off-chain
-# path (create_lease, no schedule_workload) leaves NO record, so the marker
-# cannot land and this row fails at the wait below on the off-chain path. The
-# assertion is deliberately NOT gated/mocked/weakened: it stays exact for the
-# day the flag is ON and the record exists (#281). Until then a full run is
-# blocked here -- and with it row 3 (which runs after this row kills Agent A).
+# Both scheduling flags must be on (see row 4 above, #281). The off-chain
+# create_lease path leaves no ScheduledLeases record, so the restarted Agent
+# cannot confirm that lease. Keep the confirmation assertion unconditional.
 agent_a_pid="$(cat "$agent_a_dir/agent.pid")"
 kill -9 "$agent_a_pid"
 wait "$agent_a_pid" 2>/dev/null || true

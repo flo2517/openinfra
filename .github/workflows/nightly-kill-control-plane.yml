@@ -29,7 +29,16 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Prepare environment file
-        run: cp .env.example .env
+        run: |
+          local_uid="$(id -u)"
+          local_gid="$(id -g)"
+          echo "LOCAL_UID=$local_uid" >> "$GITHUB_ENV"
+          echo "LOCAL_GID=$local_gid" >> "$GITHUB_ENV"
+          # Match the runner UID/GID so services can read 0600 bridge keys.
+          sed \
+            -e "s/^LOCAL_UID=.*/LOCAL_UID=$local_uid/" \
+            -e "s/^LOCAL_GID=.*/LOCAL_GID=$local_gid/" \
+            .env.example > .env
 
       - name: Bring up the dev stack
         run: make dev-up

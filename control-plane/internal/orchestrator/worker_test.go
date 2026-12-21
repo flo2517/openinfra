@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -423,6 +424,38 @@ func TestDeployingCarriesLeaseEndIntoTheDeployRequest(t *testing.T) {
 	}
 }
 
+// TestDeployingCarriesTheHashedDefinitionIntoTheDeployRequest pins ADR-044 §3
+// check 2's Control Plane half: the pushed DeployRequest carries the exact
+// definition bytes the lease's resource_hash was computed over, so a
+// verify-mode Agent can re-derive that hash. Without it the Agent refuses
+// every push as workload_definition_missing.
+func TestDeployingCarriesTheHashedDefinitionIntoTheDeployRequest(t *testing.T) {
+	definition, err := proto.Marshal(&sharedv1.WorkloadDefinition{
+		Requirements:    &sharedv1.ResourceRequirements{Cpu: 1, RamMb: 256},
+		DurationSeconds: 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := workloadapi.Workload{WorkloadID: "workload", State: "DEPLOYING", Definition: definition, Image: "registry.example/app:1", ProviderID: "provider", LeaseID: "42", Version: 1}
+	store := &recordingStore{item: item}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052"}}
+	dispatcher := &capturingDispatcher{}
+	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
+	if err := worker.processOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if dispatcher.request == nil {
+		t.Fatal("no DeployRequest captured")
+	}
+	if !bytes.Equal(dispatcher.request.WorkloadDefinition, definition) {
+		t.Fatalf("WorkloadDefinition = %x, want the stored definition bytes %x", dispatcher.request.WorkloadDefinition, definition)
+	}
+	if got, want := canonicalResourceHash(dispatcher.request.WorkloadDefinition, dispatcher.request.Image), canonicalResourceHash(definition, item.Image); got != want {
+		t.Fatalf("the request's (definition, image) hash %x != the lease commitment %x", got, want)
+	}
+}
+
 // TestDeployingBuildsAVmFlavoredDeployRequestWhenRequiresVmIsSet covers
 // ADR-033 §9 / issues #166/#168's orchestrator-side dispatch: a workload
 // whose definition.constraints.requires_vm is true must reach the Agent
@@ -646,6 +679,13 @@ type recordingStore struct {
 	item                workloadapi.Workload
 	action, claimWorker string
 	mutated             workloadapi.Workload
+	onChain             onChainAssignment
+}
+
+type onChainAssignment struct {
+	providerID   string
+	leaseID      uint64
+	resourceHash [32]byte
 }
 
 func (s *recordingStore) ClaimNext(_ context.Context, workerID string, _ time.Duration) (workloadapi.Workload, error) {
@@ -663,6 +703,11 @@ func (s *recordingStore) BeginScheduling(_ context.Context, item workloadapi.Wor
 func (s *recordingStore) AssignLease(_ context.Context, item workloadapi.Workload, _ string, _ [32]byte, _ workloadapi.ProviderCapacity) (uint64, error) {
 	s.record("assign-lease", item)
 	return 42, nil
+}
+func (s *recordingStore) AssignOnChainLease(_ context.Context, item workloadapi.Workload, providerID string, leaseID uint64, resourceHash [32]byte) error {
+	s.record("assign-onchain-lease", item)
+	s.onChain = onChainAssignment{providerID: providerID, leaseID: leaseID, resourceHash: resourceHash}
+	return nil
 }
 func (s *recordingStore) MarkLeased(_ context.Context, item workloadapi.Workload, _ uint64, _ [32]byte) error {
 	s.record("mark-leased", item)

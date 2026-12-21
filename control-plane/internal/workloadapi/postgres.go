@@ -737,6 +737,103 @@ func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, pro
 	return leaseID, nil
 }
 
+// AssignOnChainLease commits this workload to the provider and lease the
+// CHAIN decided (ADR-038 §7, issue #50): pallet-scheduling's
+// schedule_workload already picked the provider, reserved its capacity in the
+// on-chain ledger and created the lease in one atomic dispatch, so -- unlike
+// AssignLease -- there is no Go-side capacity ceiling to check here (the
+// on-chain ledger is the arbiter; a second, Postgres-side ceiling would be a
+// second source of truth that can only drift). Postgres stays authoritative
+// for the workload's LIFECYCLE state, not for which provider it runs on.
+//
+// leaseID is the chain-assigned id (pallet-scheduling's partitioned space),
+// not a nextval of workload_lease_id_seq; resourceHash is the lease's
+// resource_hash as finalized on-chain. The transition is the same
+// SCHEDULING -> LEASE_PENDING CAS AssignLease performs, guarded by the claim
+// (version, worker id, unexpired lease), so a worker that lost its claim
+// while the chain call was in flight gets ErrConflict -- and the next claimant
+// replays the SAME decision (schedule_workload is idempotent per workload
+// hash), never a different one.
+func (r *PostgresRepository) AssignOnChainLease(ctx context.Context, item Workload, providerID string, leaseID uint64, resourceHash [32]byte) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	command, err := tx.Exec(ctx, `
+		UPDATE workloads
+		SET state='LEASE_PENDING', provider_id=$2, lease_id=$3, resource_hash=$4,
+		    version=version+1, updated_at=now(), worker_id=NULL, worker_lease_until=NULL
+		WHERE workload_id=$1 AND state='SCHEDULING' AND version=$5 AND worker_id=$6 AND worker_lease_until>now()`,
+		item.WorkloadID, providerID, int64(leaseID), resourceHash[:], item.Version, item.WorkerID)
+	if err != nil {
+		return err
+	}
+	if command.RowsAffected() != 1 {
+		return ErrConflict
+	}
+	// Same event as AssignLease's, same pre-anchor caveat: the on-chain
+	// decision is final, but this workload's chain_anchor is only
+	// established at MarkLeased (the Active observation).
+	if err := r.appendEvent(ctx, tx, item, "LEASE_PENDING", []byte(providerID)); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// OnChainLeaseFirstID is the first lease id of pallet-scheduling's
+// partitioned id space (blockchain/pallets/scheduling's LEASE_ID_SPACE_BASE,
+// 1 << 32): every lease the CHAIN allocated is at or above it, every
+// off-chain (Postgres-sequence) lease below. The migration's partial index
+// hard-codes the same number.
+const OnChainLeaseFirstID uint64 = 1 << 32
+
+// FailedLease is a FAILED workload whose on-chain scheduling reservation has
+// not yet been released.
+type FailedLease struct {
+	WorkloadID string
+	LeaseID    uint64
+}
+
+// ListFailedOnChainLeases returns up to limit FAILED workloads holding a
+// chain-allocated lease whose capacity reservation the janitor has not
+// finished with (lease_released_at IS NULL), oldest failure first.
+func (r *PostgresRepository) ListFailedOnChainLeases(ctx context.Context, limit int) ([]FailedLease, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT workload_id, lease_id
+		FROM workloads
+		WHERE state = 'FAILED' AND lease_id >= $1 AND lease_released_at IS NULL
+		ORDER BY updated_at
+		LIMIT $2`, int64(OnChainLeaseFirstID), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var leases []FailedLease
+	for rows.Next() {
+		var lease FailedLease
+		var leaseID int64
+		if err := rows.Scan(&lease.WorkloadID, &leaseID); err != nil {
+			return nil, err
+		}
+		lease.LeaseID = uint64(leaseID)
+		leases = append(leases, lease)
+	}
+	return leases, rows.Err()
+}
+
+// MarkLeaseReleased records that the janitor is finished with the workload's
+// on-chain lease. Idempotent; only a FAILED workload is ever marked.
+func (r *PostgresRepository) MarkLeaseReleased(ctx context.Context, workloadID string) error {
+	_, err := r.pool.Exec(ctx, `
+		UPDATE workloads SET lease_released_at = now()
+		WHERE workload_id = $1 AND state = 'FAILED' AND lease_released_at IS NULL`, workloadID)
+	return err
+}
+
 // isSerializationFailure reports whether err is Postgres SQLSTATE 40001, the
 // error a Serializable transaction can surface on *any* statement -- not
 // only at COMMIT -- once it detects a read/write conflict with a concurrent

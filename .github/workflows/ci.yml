@@ -508,6 +508,9 @@ jobs:
         # same "safe local-development placeholders only" data `make
         # dev-up` itself relies on, nothing CI-specific to generate.
         run: cp .env.example .env
+      - name: Check on-chain scheduling Compose wiring
+        if: steps.guard.outputs.run == 'true'
+        run: deployments/tests/onchain-scheduling-compose.sh
       - name: Start Postgres via the real Compose stack
         if: steps.guard.outputs.run == 'true'
         # This suite deliberately drives against the actual Compose
@@ -594,7 +597,11 @@ jobs:
           # regenerates and compares THOSE committed bytes, so a change
           # to them must exercise this job too (issue #291's review,
           # 2026-12-09: otherwise the lockstep is only checked by chance).
-          if grep -qE "^(blockchain|provider-agent/crates/agent-chain/testdata)/" "${CHANGED_FILE}"; then
+          # PLUS control-plane/internal/scheduler/testdata/**: the scoring-
+          # parity vectors (ADR-038 §7, issue #50) are read by this
+          # workspace's pallet-scheduling tests too, so a vectors-only
+          # change must run this job as well as the control-plane one.
+          if grep -qE "^(blockchain|provider-agent/crates/agent-chain/testdata|control-plane/internal/scheduler/testdata)/" "${CHANGED_FILE}"; then
             echo "Relevant paths changed: running in full."
             echo "run=true" >> "${GITHUB_OUTPUT}"
             exit 0
