@@ -81,6 +81,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "put-envelope" {
 		return runPutEnvelope(args[1:])
 	}
+	if len(args) > 0 && args[0] == "secret-update" {
+		return runSecretUpdate(args[1:])
+	}
 	if len(args) > 0 && args[0] == "status" {
 		return runStatus(args[1:])
 	}
