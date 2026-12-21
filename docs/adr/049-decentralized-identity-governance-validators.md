@@ -871,3 +871,123 @@ release), so the bridge keeps a named, opt-in convenience: `CONTROL_PLANE_ACTIVA
 by default and set only in the dev compose stack; the bond gate is unchanged (an unbonded provider is still refused).
 It dies by itself when `StatusOrigin` drops its root arm (the extrinsic is then refused), which is the end state
 this ADR keeps as the goal: every production Agent has a chain source and activates itself.
+
+## Amendment 3: provider verification by governance, and the end of `StatusOrigin` (Accepted, 2026-12-21)
+
+Status: **accepted by Florian, 2026-12-21** (« ok » to the three recommendations of issue #337's
+decision round, then « ok alors go »). The runtime and Control Plane change is its own code PR,
+tracked in #337; no code ships with this amendment. It supersedes the first bullet of Decision §3
+and the `StatusOrigin` and `LeaseOrigin` rows of §2.
+
+### What changes
+
+Decision §3 kept `Registered → Verified` "CP-delegated, transitionally" on `StatusOrigin`, and the
+#401 amendment kept a root arm on `Verified → Active` as a rollback fallback. Both leave the
+Control Plane's sudo key in the provider lifecycle, which ADR-043 §3 (kill test K1) and the
+objective of a network without a privileged operator contradict. After this amendment:
+
+1. **`Registered → Verified` is a governance act.** A provider's verification is
+   `set_status(provider, Verified)` run by an executed governance proposal (§1): proposed by an
+   active validator, approved by two thirds of the `ActiveValidatorSet`, executed after
+   `ExecutionDelay`. A new `Config::VerificationOrigin` carries it. It is `GovernanceOrRoot` for
+   one release (§8's rollback rule) and governance-only after that.
+2. **`StatusOrigin` is removed.** The `Verified → Active` arm is deleted: the provider's own
+   `activate()` (bond-gated, #401) is the only way to `Active`. Every other edge keeps
+   `AdjudicationOrigin` (§3's third bullet). `valid_transition` is unchanged.
+3. **The Control Plane signs no `Sudo::sudo` call any more.** The bridge keeps its ordinary
+   signed submissions (for example `create_lease` as a custodial tenant's `consumer`). The
+   `CONTROL_PLANE_ACTIVATE_ON_BEHALF` fallback of the #401 amendment is deleted with the arm that
+   made it work: the extrinsic it submitted is refused from then on, which is the end state that
+   amendment named.
+4. **The sudo key leaves the bridge.** Once the runtime change of this amendment, the
+   `RegistrationOrigin` removal (slice 2) and the lease change (ADR-045 Amendment 2) have landed,
+   the reason Amendment 2's item (a) gave for keeping the key on the bridge is gone, and governance
+   rotates it to the independent emergency key (Amendment 2, item 3). That rotation is an
+   operational step, not a runtime change. The emergency key keeps `Root` for the bounded
+   emergency set (§2) and for the one-release rollback arms; it is held by no Portal.
+
+### What "Verified" means once governance owns it
+
+`Verified` attests that the provider's identity ceremony was satisfied. The ceremony itself
+(`BeginJoin`/`CompleteJoin`: the provider proves control of its Ed25519 key by signing a
+challenge) stays an off-chain act at a Portal, and any Portal can run it (the multi-portal design of ADR-064, proposed in #416). What changes is
+who may turn the result into a chain fact: not the Portal, but the validator quorum. A voting
+validator checks the Portal's published ceremony record (the signed challenge is verifiable by
+anyone), that the account is `Registered`, and that it holds the bond it will need to activate. The
+proposal carries only the `set_status` call, as Amendment 1 item 3 requires, so the evidence stays
+off-chain for now; binding it on-chain is the job of the attestation step below.
+
+`Verified` alone grants no scheduling power: the provider must still bond and call `activate()`
+(§3), so the stake at risk, not the vote, is what stands behind a provider's work. A captured
+quorum can therefore verify sybils but not make them schedulable for free, and it is the same
+two-thirds collusion Threat model §1 already states.
+
+### Consequences, answered
+
+- **Throughput and latency.** Each admission costs a proposal, a vote and the timelock: at least
+  `VotingPeriod` plus `ExecutionDelay` (about a day), and at most
+  `MaxActiveProposalsPerValidator = 4` verification proposals in flight per validator. The owner
+  deferred a two-speed lane to a later amendment (Status table, « Threshold »); this amendment
+  does not reopen that. The pallet has no batching, so one proposal verifies one provider.
+- **Censorship.** A provider cannot verify itself, and validators may decline to verify it. The
+  mitigation is the one §1 gives for every governed act: any validator may propose, votes are
+  public and attributable, and the validator set is open and bonded. A provider refused by a
+  majority has no remedy inside the MVP; the attestation step below is meant to lower that bar.
+- **Kill test K1 (ADR-043).** A provider joins "using only its own key and a chain node" plus the
+  validators' verification, which are not a Control Plane. The runner for K1 starts with no Control
+  Plane and drives propose, vote and execute from the validator keys.
+- **The local development stack.** `make dev-up` and the E2E suites must verify the provider they
+  create, and a one-day timelock cannot run in a suite. See the open question.
+- **Join sequence.** Agent registers (slice 2) and bonds, the Portal records the ceremony, a
+  validator proposes `Verified`, the validators vote, anyone executes after the timelock, the Agent
+  sees `Verified` in finalized state and activates itself. The Portal's role shrinks to the
+  ceremony record and to waiting on finalized status.
+
+### The next step: attestation by validators
+
+Per-provider proposals are the bridge, not the destination. The step after this amendment replaces
+the proposal with an **attestation**: each active validator submits a signed, bonded statement
+about the provider's identity ceremony, and a threshold of distinct active validators inside a
+window makes the provider `Verified` with no proposal and no timelock. It is a new `EnsureOrigin`
+behind the same `VerificationOrigin` slot, so the runtime's call sites do not change again. Its
+design (what is attested, the window, the slashing of a false attestation, how the evidence is
+bound on-chain) is its own amendment and is not decided here.
+
+### Effect on the rest of this ADR
+
+- **§2.** The `StatusOrigin` row reads: *split, with `Registered → Verified` on `VerificationOrigin`
+  (governance), `Verified → Active` self-service only, and the other edges on `AdjudicationOrigin`.*
+  The `LeaseOrigin` row reads: *removed by ADR-045 Amendment 2; its `Disputed → Completed` exit
+  uses the same governance origin as `DisputeOrigin`.*
+- **§3.** The first bullet ("`Registered → Verified` stays CP-delegated, transitionally") is
+  replaced by item 1 above. The closing sentence ("the CP keeps the `register_provider_for` +
+  `Verified` steps") no longer holds; `register_provider_for` was retired by slice 2.
+- **Amendment 2, item (a).** The condition it gave for moving the sudo key is met by this
+  amendment's item 4.
+
+### Tests required (additions)
+
+1. `set_status(Verified)` by root on a `Registered` provider succeeds during the rollback release
+   and is refused after `VerificationOrigin` becomes governance-only; by a signed account: refused.
+2. The same call through a governance proposal (two thirds, timelock respected) succeeds; before
+   the timelock: `TimelockActive`.
+3. `set_status(Active)` from `Verified`, by root or by governance: refused (only `activate()`
+   makes a provider `Active`); `StatusOrigin` no longer appears in
+   `blockchain/runtime/src/lib.rs`.
+4. A `Verified` provider with no bond cannot `activate()` (unchanged); a verified-and-bonded
+   provider activates itself.
+5. The Control Plane's bridge test asserts it submits no `Sudo` extrinsic on any join path, and
+   the join flow of suite 60 verifies the provider through a governance proposal.
+6. A provider whose proposal is rejected or expired stays `Registered` and can be proposed again.
+
+### Open question for the repository owner
+
+1. **How the dev stack and E2E suites verify a provider in seconds, not a day.** The governance
+   periods are runtime constants (`GovernanceVotingPeriod`, `GovernanceExecutionDelay`), not
+   chain-spec values. **Recommended answer:** a `fast-governance` Cargo feature that shortens both
+   to a few blocks, built only for the local testnet image (`deployments/local`); the default and
+   release builds never enable it, a runtime test pins the default constants, and a dev bootstrap
+   step submits the proposal and votes with the genesis-seeded dev validators. The alternative,
+   keeping a root arm on `Registered → Verified` for the dev chain only, keeps a sudo key on the
+   bridge and so postpones item 4. The first runtime change follows the recommended answer unless
+   the owner picks the alternative.

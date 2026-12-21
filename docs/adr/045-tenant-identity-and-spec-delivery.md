@@ -21,6 +21,14 @@ code PR, tracked in #300 item 1 — no code ships with this amendment, per
 issue #300's own rule (« à rédiger en Proposed et à faire accepter par le
 propriétaire »).
 
+**Amendment 2 (Accepted, 2026-12-21).** The last root-gated call in the lease lifecycle,
+`update_lease_state` under `LeaseOrigin`, is replaced by signed transitions: the provider activates
+its own lease, the consumer completes or disputes it, anyone expires it after the deadline, and the
+exit from a dispute is governance. The repository owner accepted it explicitly, in-session on
+2026-12-21 (« ok », then « ok alors go »; issue #337). It supersedes §5's closing sentence and §7's
+root-gated lease transitions; the runtime change is the next code PR and no code ships with this
+amendment.
+
 This is the ADR that ADR-043 §5 names as the Stage 1 gate **"Tenant on-chain identity and
 workload-spec delivery"**. It lifts no `AGENTS.md` prohibition; it adds a mechanism.
 
@@ -414,6 +422,151 @@ consumer (the bridge) signs.
   would be a first-write-wins-from-anyone window, i.e. the gap re-opened.
   Rollback = revert the mailbox + tenantctl change; the Agent is
   unaffected either way (it verifies envelopes, never signatures).
+
+## Amendment 2 — the signed lease lifecycle: `LeaseOrigin` removed (Accepted, 2026-12-21)
+
+*Accepted by the repository owner, in-session on 2026-12-21: « ok » to the three recommendations of
+issue #337's decision round, the first being the signed path below, then « ok alors go ». The
+runtime and Control Plane change is its own code PR, tracked in #337; no code ships with this
+amendment. The rule below does not widen what any actor may do to a lease it is not a party to: it
+replaces one root key with the signature of the party each transition already concerns.*
+
+### The gap
+
+After ADR-047 and ADR-044, one root-gated call is left in the lease lifecycle:
+`update_lease_state` (pallet-lease, call_index 1), authorized by `LeaseOrigin = EnsureRoot`. It is
+the only way a lease becomes `Active` (`Created → Active`), the only way it is `Expired` or
+`Disputed`, and the only exit from `Disputed`. Everything else already has a signed path:
+`create_lease` and `schedule_workload` (the consumer), `request_completion` (§5, the consumer),
+`abandon_unstarted_lease` (permissionless after `DeploymentTimeout`, ADR-038 §2) and
+`confirm_deployed_by_provider` (the provider, ADR-044). In production that root key is the Control
+Plane bridge's sudo key. While it is needed, kill tests K3 to K5 (ADR-043 §3, "Lease lifecycle")
+cannot pass: a network whose leases only move when one operator's key says so is not a network
+without a Control Plane. ADR-043 §3 and ADR-049 §2 both already call this origin transitional and
+name the destination: *"transitions authorized by the tenant's or provider's own signature
+instead of `LeaseOrigin = EnsureRoot`; timeouts permissionless."* This amendment fixes that
+destination, transition by transition.
+
+### The rule
+
+| Transition | Who authorizes it | Call (names are indicative) | Conditions |
+|---|---|---|---|
+| `Created → Active` | the lease's **provider**, by its signature | `activate_lease(lease_id)` | lease is `Created`; `now < end`; the signer is `lease.provider` |
+| `Active → Completed` | the lease's **consumer** | `request_completion(lease_id)` | unchanged (§5) |
+| `Active → Expired` | **anyone**, signed (fee-paying) | `expire_lease(lease_id)` | lease is `Active`; `now >= end` (the check `update_lease_state` already makes) |
+| `Active → Disputed` | the lease's **consumer** | `dispute_lease(lease_id, reason_hash)` | lease is `Active`; the signer is `lease.consumer` |
+| `Disputed → Completed` | **governance** (ADR-049 §2, the same origin as escrow's `DisputeOrigin`) | `resolve_lease_dispute(lease_id)` | lease is `Disputed` |
+| `Created → (removed)` | **anyone**, after `DeploymentTimeout` | `abandon_unstarted_lease` | unchanged (ADR-038 §2) |
+
+Then `update_lease_state` and `Config::LeaseOrigin` are **removed**, not re-gated: call_index 1 is
+retired and never reused (the convention the retired resource-market calls follow), no root arm
+remains for any lease transition, and the table above is the whole lifecycle. Every transition into
+a terminal state keeps firing `apply_terminal_effects` exactly as today (release of committed
+capacity, terminal block, delivery locators), and every transition emits the existing
+`LeaseStateChanged` event, so indexers and the Agent's ADR-044 §6 terminal-state watch keep working
+unchanged. The runtime moves to the next `spec_version` and `transaction_version` (calls were
+removed and added), and the Go side (`blockchainbridge/registrar.go`, the `networkvalidator` fake
+chain) is aligned in the same change.
+
+### What each row buys, and what it does not
+
+- **`activate_lease` is the provider's own statement that it started the workload.** It carries
+  the same trust as `confirm_deployed_by_provider` (ADR-044), which the Agent already signs with
+  its identity key: the provider is the only party that knows whether the container runs. A
+  provider that activates without deploying harms only itself: the tenant stops its lease with
+  `request_completion` at any time, rewards require the confirmation marker and a tenant-paid
+  escrow (ADR-047 §4 and Amendment 1), and ADR-047's validator challenges measure real
+  availability. A provider that never activates leaves a `Created` lease, which
+  `abandon_unstarted_lease` releases after `DeploymentTimeout` as before; `activate_lease` after
+  that point finds no lease and fails. Whether the Agent submits `activate_lease` and
+  `confirm_deployed_by_provider` as two calls or the runtime change folds the activation into the
+  confirmation is implementation latitude; the rule that fixes the signer (the provider) does not
+  move.
+- **`expire_lease` is permissionless because it decides nothing.** The deadline is fixed at
+  creation and the pallet already refuses the move before `end`; the caller only supplies the
+  extrinsic. It stays a signed call: the caller pays the fee (ADR-046), so there is no unsigned
+  surface, and both parties have a reason to submit it, since reward settlement needs a terminal
+  lease (ADR-047 §4) and capacity release needs it too.
+- **`dispute_lease` is the tenant's.** Florian's decision is that the tenant opens the dispute.
+  `Active` only, as today. The lease's `Disputed` state is a hold flag, not the money decision:
+  the tenant's recourse over funds remains `dispute_escrow` (escrow pallet), which has its own
+  post-settlement window. So a tenant that loses the race against a permissionless `expire_lease`
+  at the deadline loses nothing it could not already claim through the escrow.
+- **`Disputed → Completed` goes to governance, not to a party.** Letting either party leave a
+  dispute it is in would void it. ADR-049 §2 already migrates adjudication (`DisputeOrigin`,
+  `SuspensionOrigin`, `SlashAppealOrigin`) to the validator quorum; this exit is the same kind of
+  act and uses the same origin (`GovernanceOrRoot`, root arm removed with the others after one
+  release, ADR-049 §8). A governance proposal that resolves the escrow and one that completes the
+  lease are the two halves of one adjudication, and nothing here makes them atomic.
+- **The custodial path needs no root.** For a lease the Control Plane created on a custodial
+  tenant's behalf, the bridge account IS the `consumer` (ADR-038, Context: the bridge signs `create_lease`), so
+  it completes and disputes such leases with the same signed calls any tenant uses. §5's closing
+  sentence ("the root-gated `update_lease_state` remains for the custodial path") is superseded:
+  there is no longer a root-gated path to remain.
+
+### Effect on the push (Control Plane dispatched) path
+
+In today's flow the Control Plane makes the lease `Active` *before* it dispatches the deploy.
+With provider activation the order becomes: lease created, deploy dispatched, the Agent confirms
+its own deployment, the Agent submits `activate_lease`, and the Control Plane (a Portal) waits for
+`Active` in finalized state before reporting the workload `RUNNING`. That is the "real status only
+after the Agent confirms" rule the Control Plane already follows, with the Agent's signature as the
+evidence instead of the bridge's sudo call. Every Agent mode that can submit transactions (the
+Agent already submits `announce_offer` at the end of `join` in any `chain_mode`) submits
+`activate_lease`; the Control Plane's `EnsureLeaseActive` stops submitting a transition and becomes
+"create the lease, then wait for the provider's activation". An Agent that cannot submit
+transactions cannot start a lease, which is the point: no operator key is left that could do it
+for it.
+
+### Rollout and rollback (ADR-012 §7, ADR-043 §7)
+
+The network is a local testnet, so there is no deployed lease to migrate: the calls are added and
+`update_lease_state` is removed in one runtime upgrade, with no transition knob (a knob would be a
+root arm kept alive). Rollback is a convenience path that is re-enabled at a Portal or an Agent,
+never a root authority put back into the runtime. Public networks stay gated by #230, as for every
+other signer-facing change in this ADR.
+
+### Effect on the rest of this ADR (on acceptance)
+
+- **§5.** Its last sentence (the root-gated `update_lease_state` remains for the custodial path)
+  is replaced by the paragraph above.
+- **§7.** "Root-gated lease transitions ... keep working" is true only until the runtime change of
+  this amendment lands; after it, only the signed rows of the table exist.
+- **Threat model.** New rows: *a tenant disputes to hold a provider's capacity* (bounded: a lease
+  can enter `Disputed` once, only while `Active`, only by a signer that holds the lease; the hold
+  lasts until governance resolves it, and the open question below names the backstop) and *a
+  provider activates a lease it did not start* (bounded by the tenant's stop, the confirmation
+  marker, the escrow conditions and validator challenges, as above). "A third party moves a
+  lease" disappears: no transition remains that an uninvolved party can force, except
+  `expire_lease` after the deadline, which only records a fact the chain already knows.
+- **Tests required**, additions:
+  1. `activate_lease` by the provider moves `Created → Active`; by any other account, by the
+     consumer, and by root: refused (`NotTheProvider` or the origin error).
+  2. `activate_lease` on a non-`Created` lease, and at or after `end`: refused.
+  3. `expire_lease` before `end`: refused; after `end` by an unrelated account: `Active → Expired`
+     with `apply_terminal_effects` run exactly once; a replay: refused (strict transition, as
+     `request_completion`).
+  4. `dispute_lease` by the consumer moves `Active → Disputed` and emits the reason hash; by the
+     provider, by a third party and by root: refused; on a non-`Active` lease: refused.
+  5. `resolve_lease_dispute` by a signed account: refused; through a governance proposal
+     (timelock respected): `Disputed → Completed` with terminal effects once.
+  6. `update_lease_state` no longer exists in the runtime metadata, and `LeaseOrigin` no longer
+     appears in `blockchain/runtime/src/lib.rs`.
+  7. The Control Plane lease flow of suite 60 passes with no `Sudo` call in the bridge's lease
+     path (an assertion on the submitted extrinsics), and the kill test K3 to K5 rows run with the
+     Control Plane absent.
+  8. The Agent's call encodings for `activate_lease` are pinned against the runtime's golden
+     fixtures, as `confirm_deployed_by_provider` and `abandon_unstarted_lease` already are.
+
+### Open question for the repository owner
+
+1. **A backstop for a lease held in `Disputed`.** A tenant can hold a provider's committed capacity
+   past `end` by disputing, until governance acts (about three hours of voting plus the one-day
+   timelock at the earliest). **Recommended answer: none for now.** The hold needs a lease the
+   tenant pays fees for, the money question lives in the escrow, and governance resolution is
+   already the accepted exit. If testnet evidence shows disputes used to squat capacity, a later
+   amendment adds a long permissionless completion (for example a fixed number of blocks after
+   `end`), still without deciding who is paid.
 
 ## Verification
 
