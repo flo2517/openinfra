@@ -24,8 +24,14 @@ pub mod openinfra {
             tonic::include_proto!("openinfra.controlplane.v1");
         }
     }
+    pub mod attestation {
+        pub mod v1 {
+            tonic::include_proto!("openinfra.attestation.v1");
+        }
+    }
 }
 
+pub mod attestation_service;
 pub mod providerevents;
 pub mod secrets;
 pub mod specdelivery;
@@ -2870,7 +2876,11 @@ mod tests {
         }
     }
 
-    fn workload_record(workload_id: &str, lease_id: &str, phase: WorkloadPhase) -> WorkloadRecord {
+    pub(crate) fn workload_record(
+        workload_id: &str,
+        lease_id: &str,
+        phase: WorkloadPhase,
+    ) -> WorkloadRecord {
         WorkloadRecord {
             workload_id: workload_id.to_string(),
             lease_id: lease_id.to_string(),

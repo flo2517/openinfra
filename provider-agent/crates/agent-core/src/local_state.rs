@@ -35,6 +35,7 @@ const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const EVENT_HEAD_TREE: &str = "event_heads";
 const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
+const ATTESTATION_ENTRY_TREE: &str = "attestation_entries";
 const METERING_TREE: &str = "metering-cursors-v1";
 
 #[derive(Debug, Error)]
@@ -325,6 +326,7 @@ pub struct LocalState {
     metering: sled::Tree,
     event_heads: sled::Tree,
     pending_attestations: sled::Tree,
+    attestation_entries: sled::Tree,
     workload_lock: Mutex<()>,
 }
 
@@ -335,7 +337,9 @@ impl LocalState {
         let metering = database.open_tree(METERING_TREE)?;
         let event_heads = database.open_tree(EVENT_HEAD_TREE)?;
         let pending_attestations = database.open_tree(PENDING_ATTESTATION_TREE)?;
+        let attestation_entries = database.open_tree(ATTESTATION_ENTRY_TREE)?;
         Ok(Self {
+            attestation_entries,
             database,
             workloads,
             metering,
@@ -383,6 +387,45 @@ impl LocalState {
         self.pending_attestations.remove(id.to_be_bytes())?;
         self.database.flush()?;
         Ok(())
+    }
+
+    /// Keeps one accepted attestation entry, encoded, so a tenant can read
+    /// its workload's chain later. Keys are subject, then sequence, so one
+    /// subject's entries are a contiguous range. Durable when it returns.
+    pub fn record_attestation_entry(
+        &self,
+        subject_id: &[u8],
+        sequence: u64,
+        encoded: &[u8],
+    ) -> Result<(), LocalStateError> {
+        self.attestation_entries
+            .insert(attestation_entry_key(subject_id, sequence), encoded)?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// Up to `limit` entries of one subject with sequence greater than
+    /// `after_sequence`, oldest first.
+    pub fn attestation_entries(
+        &self,
+        subject_id: &[u8],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, Vec<u8>)>, LocalStateError> {
+        let prefix = attestation_subject_prefix(subject_id);
+        let start = attestation_entry_key(subject_id, after_sequence.saturating_add(1));
+        let mut out = Vec::new();
+        for item in self.attestation_entries.range(start..) {
+            let (key, value) = item?;
+            if !key.starts_with(&prefix) || out.len() >= limit {
+                break;
+            }
+            let sequence_bytes: [u8; 8] = key[prefix.len()..]
+                .try_into()
+                .map_err(|_| LocalStateError::CorruptEventHead("attestation entry key".into()))?;
+            out.push((u64::from_be_bytes(sequence_bytes), value.to_vec()));
+        }
+        Ok(out)
     }
 
     /// Every pending attestation, oldest first.
@@ -1328,6 +1371,20 @@ fn event_head_key(subject_type: &str, subject_id: &[u8]) -> Vec<u8> {
     key
 }
 
+/// The first bytes of every key for one subject: a 2-byte length, then the id.
+fn attestation_subject_prefix(subject_id: &[u8]) -> Vec<u8> {
+    let mut prefix = Vec::with_capacity(2 + subject_id.len());
+    prefix.extend_from_slice(&(subject_id.len() as u16).to_be_bytes());
+    prefix.extend_from_slice(subject_id);
+    prefix
+}
+
+fn attestation_entry_key(subject_id: &[u8], sequence: u64) -> Vec<u8> {
+    let mut key = attestation_subject_prefix(subject_id);
+    key.extend_from_slice(&sequence.to_be_bytes());
+    key
+}
+
 fn describe_key(key: &[u8]) -> String {
     String::from_utf8_lossy(key).replace('\0', ":")
 }
@@ -1335,6 +1392,37 @@ fn describe_key(key: &[u8]) -> String {
 #[cfg(test)]
 mod event_head_tests {
     use super::*;
+
+    #[test]
+    fn attestation_entries_page_per_subject_in_sequence_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = LocalState::open(dir.path()).unwrap();
+        for sequence in 1..=3u64 {
+            state
+                .record_attestation_entry(b"p:w1", sequence, format!("e{sequence}").as_bytes())
+                .unwrap();
+        }
+        state
+            .record_attestation_entry(b"p:w10", 1, b"other")
+            .unwrap();
+        state
+            .record_attestation_entry(b"p:w1", 9, b"skip-free")
+            .unwrap();
+
+        let first = state.attestation_entries(b"p:w1", 0, 2).unwrap();
+        assert_eq!(
+            first.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        let second = state.attestation_entries(b"p:w1", 2, 2).unwrap();
+        assert_eq!(
+            second.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            vec![3, 9]
+        );
+        assert!(state.attestation_entries(b"p:w1", 9, 2).unwrap().is_empty());
+        // A subject whose id is a prefix of another's never reads the other's entries.
+        assert_eq!(state.attestation_entries(b"p:w", 0, 10).unwrap().len(), 0);
+    }
 
     #[test]
     fn pending_attestations_survive_a_restart_in_order_until_removed() {

@@ -1,0 +1,31 @@
+syntax = "proto3";
+package openinfra.attestation.v1;
+
+option go_package = "github.com/openinfra/network/protocol/generated/go/attestation/v1;attestationv1";
+
+import "openinfra/shared/v1/shared.proto";
+
+// ADR-039 Amendment 1 (issue #339): a tenant reads the attestation chain of
+// its own workloads from the provider's Agent. Served on the tenant listener
+// behind the ADR-067 caller gate, never on the Portal listener. The account
+// comes from the verified caller, never from this request body.
+service AttestationService {
+  rpc GetAttestationChain(GetAttestationChainRequest) returns (GetAttestationChainResponse);
+}
+
+message GetAttestationChainRequest {
+  string workload_id = 1;
+  // The lease the workload runs under. The caller must be its consumer.
+  uint64 lease_id = 2;
+  // Return entries with sequence greater than this. 0 starts at the beginning.
+  uint64 after_sequence = 3;
+  // At most 100. 0 means 50.
+  uint32 page_size = 4;
+}
+
+message GetAttestationChainResponse {
+  repeated openinfra.shared.v1.EventEnvelope entries = 1;
+  // Pass as after_sequence for the next page. Meaningful when has_more is set.
+  uint64 next_after_sequence = 2;
+  bool has_more = 3;
+}

@@ -56,6 +56,15 @@ pub trait EventHeadStore: Send + Sync {
     fn remove_pending(&self, id: u64) -> Result<()>;
     /// Every pending request, oldest first.
     fn pending(&self) -> Result<Vec<(u64, Vec<u8>)>>;
+    /// Keeps an accepted entry, encoded, for the tenant read. Durable when it returns.
+    fn record_entry(&self, subject_id: &[u8], sequence: u64, encoded: &[u8]) -> Result<()>;
+    /// Up to `limit` accepted entries of one subject after `after_sequence`.
+    fn entries(
+        &self,
+        subject_id: &[u8],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, Vec<u8>)>>;
 
     /// `None` when no entry has been accepted for the subject yet. An error
     /// (for example a corrupt stored value) must never read as `None`.
@@ -81,6 +90,19 @@ impl EventHeadStore for LocalState {
 
     fn pending(&self) -> Result<Vec<(u64, Vec<u8>)>> {
         Ok(self.pending_attestations()?)
+    }
+
+    fn record_entry(&self, subject_id: &[u8], sequence: u64, encoded: &[u8]) -> Result<()> {
+        Ok(self.record_attestation_entry(subject_id, sequence, encoded)?)
+    }
+
+    fn entries(
+        &self,
+        subject_id: &[u8],
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, Vec<u8>)>> {
+        Ok(self.attestation_entries(subject_id, after_sequence, limit)?)
     }
 
     fn head(&self, subject_type: &str, subject_id: &[u8]) -> Result<Option<(u64, [u8; 32])>> {
@@ -230,10 +252,12 @@ impl Signer {
         };
         let signed = sign_entry(&*self.identity, &fields).await?;
         let envelope = envelope_for(&signed, &fields, now_timestamp());
+        let encoded = prost::Message::encode_to_vec(&envelope);
         self.submitter.submit(envelope).await?;
-        // The Control Plane has the entry. If this write fails, the next
-        // attempt reuses the sequence and the Control Plane rejects the
-        // duplicate, so the error is surfaced rather than hidden.
+        // The Control Plane has the entry. Keep it for the tenant read, then
+        // advance. If either write fails, the next attempt reuses the sequence
+        // and the Control Plane rejects the duplicate, so the error is surfaced.
+        self.heads.record_entry(&subject_id, sequence, &encoded)?;
         self.heads
             .advance(PROVIDER_ATTESTED, &subject_id, sequence, signed.event_id)?;
         Ok(signed)
@@ -511,6 +535,7 @@ mod tests {
     }
 
     type HeadMap = HashMap<(String, Vec<u8>), (u64, [u8; 32])>;
+    type StoredEntry = (Vec<u8>, u64, Vec<u8>);
 
     /// Keeps heads in memory. Can be told to fail reads.
     #[derive(Default)]
@@ -518,6 +543,7 @@ mod tests {
         heads: Mutex<HeadMap>,
         unreadable: Mutex<bool>,
         pending: Mutex<Vec<(u64, Vec<u8>)>>,
+        entries: Mutex<Vec<StoredEntry>>,
     }
 
     impl EventHeadStore for MemoryHeads {
@@ -560,6 +586,29 @@ mod tests {
         }
         fn pending(&self) -> Result<Vec<(u64, Vec<u8>)>> {
             Ok(self.pending.lock().unwrap().clone())
+        }
+        fn record_entry(&self, subject_id: &[u8], sequence: u64, encoded: &[u8]) -> Result<()> {
+            self.entries
+                .lock()
+                .unwrap()
+                .push((subject_id.to_vec(), sequence, encoded.to_vec()));
+            Ok(())
+        }
+        fn entries(
+            &self,
+            subject_id: &[u8],
+            after_sequence: u64,
+            limit: usize,
+        ) -> Result<Vec<(u64, Vec<u8>)>> {
+            Ok(self
+                .entries
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(id, sequence, _)| id == subject_id && *sequence > after_sequence)
+                .take(limit)
+                .map(|(_, sequence, encoded)| (*sequence, encoded.clone()))
+                .collect())
         }
     }
 
