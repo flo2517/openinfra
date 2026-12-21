@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Hook for suite 70 (run by suite 91): ADR-043 §2 K6 and K7, issue #338.
+#
+# Runs while the lease is still on chain and the Agent is still up. Suite 70
+# passes the lease, provider, workload, Agent endpoint and chain RPC in
+# E2E_HOOK_* (see suite 70's hook block). It drives the chain with no Control
+# Plane in the path, through cmd/killchain, and writes one KEY=VALUE line per
+# fact to $E2E_HOOK_RESULT_FILE:
+#
+#   K7_STATUS / K7_NOTE   pass | fail | non disponible
+#   K6_STATUS / K6_NOTE   pass | fail | non disponible
+#
+# K7 (settlement): the Agent's signed usage summary is fetched directly over
+# mTLS; complete_and_payout is submitted with the registrar's account (the
+# call is permissionless, ADR-029 §4.2); the finalized escrow state must read
+# Settled within the bound.
+#
+# K6 (rewards): before and after settle_provider_reward the lease's provider
+# reward points are read; pass when the points rise and a reputation vector
+# exists. Stated limit: this does not drive validator challenges or round
+# closure (no committee in the single-validator dev stack, #361).
+#
+# Never calls `fail`: the caller (suite 91) reads the result file.
+
+set -uo pipefail
+: "${E2E_HOOK_RESULT_FILE:?E2E_HOOK_RESULT_FILE must name the result file}"
+: "${E2E_BIN_DIR:?E2E_BIN_DIR must be set}"
+repo_root="${E2E_REPO_ROOT:?E2E_REPO_ROOT must be set}"
+key_file="$repo_root/deployments/local/certs/bridge-key.pem"
+certs="$repo_root/deployments/local/certs"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+k7_status="non disponible"; k7_note=""
+k6_status="non disponible"; k6_note=""
+record() { printf '%s=%s\n' "$1" "$2" >>"$E2E_HOOK_RESULT_FILE"; }
+
+if ! (cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/killchain" ./cmd/killchain) >"$work/build.log" 2>&1; then
+  k7_note="could not build cmd/killchain (see $work/build.log)"; k6_note="$k7_note"
+  record K7_STATUS "$k7_status"; record K7_NOTE "$k7_note"
+  record K6_STATUS "$k6_status"; record K6_NOTE "$k6_note"
+  exit 0
+fi
+kc="$E2E_BIN_DIR/killchain"
+lease="$E2E_HOOK_LEASE"
+
+# --- K7 -------------------------------------------------------------------
+state_before="$("$kc" escrow-state -rpc "$E2E_HOOK_CHAIN_RPC" -key "$key_file" -lease "$lease" 2>"$work/state.err")"
+rc=$?
+if [[ $rc -eq 3 ]]; then
+  k7_note="lease $lease has no escrow record on chain: the off-chain create path is not the escrow path"
+elif [[ $rc -ne 0 ]]; then
+  k7_status="fail"; k7_note="escrow-state failed: $(tr '\n' ' ' <"$work/state.err")"
+elif "$kc" fetch-usage -agent "$E2E_HOOK_AGENT_ENDPOINT" -provider "$E2E_HOOK_PROVIDER" \
+      -workload "$E2E_HOOK_WORKLOAD" -cert "$certs/client.crt" -client-key "$certs/client.key" \
+      -ca "$certs/ca.crt" -summary "$work/summary.json" >"$work/usage.out" 2>&1; then
+  if ! settle_out="$("$kc" settle-escrow -rpc "$E2E_HOOK_CHAIN_RPC" -key "$key_file" -lease "$lease" \
+        -summary "$work/summary.json" 2>&1)"; then
+    k7_status="fail"; k7_note="settle-escrow was refused: $settle_out"
+  else
+    k7_status="fail"; k7_note="settle-escrow submitted ($settle_out) but the escrow never read Settled"
+    for _ in $(seq 1 40); do
+      state_after="$("$kc" escrow-state -rpc "$E2E_HOOK_CHAIN_RPC" -key "$key_file" -lease "$lease" 2>/dev/null)" || state_after=""
+      if [[ "$state_after" == "Settled" ]]; then
+        k7_status="pass"; k7_note="the Agent's signed usage summary (fetched with no Control Plane) settled escrow for lease $lease: $state_before -> Settled"
+        break
+      fi
+      sleep 3
+    done
+  fi
+else
+  k7_status="fail"; k7_note="could not fetch the signed usage summary from the Agent: $(tr '\n' ' ' <"$work/usage.out")"
+fi
+record K7_STATUS "$k7_status"; record K7_NOTE "$k7_note"
+
+# --- K6 -------------------------------------------------------------------
+points_before="$("$kc" reward -rpc "$E2E_HOOK_CHAIN_RPC" -provider "$E2E_HOOK_PROVIDER" 2>/dev/null)" || points_before=""
+if settle_reward_out="$("$kc" settle-reward -rpc "$E2E_HOOK_CHAIN_RPC" -key "$key_file" -lease "$lease" 2>&1)"; then
+  points_after=""
+  for _ in $(seq 1 40); do
+    points_after="$("$kc" reward -rpc "$E2E_HOOK_CHAIN_RPC" -provider "$E2E_HOOK_PROVIDER" 2>/dev/null)" || points_after=""
+    if [[ -n "$points_before" && -n "$points_after" && "$points_after" -gt "$points_before" ]]; then
+      break
+    fi
+    sleep 3
+  done
+  if [[ -n "$points_before" && -n "$points_after" && "$points_after" -gt "$points_before" ]] \
+      && "$kc" reputation -rpc "$E2E_HOOK_CHAIN_RPC" -provider "$E2E_HOOK_PROVIDER" >/dev/null 2>&1; then
+    k6_status="pass"
+    k6_note="settle_provider_reward for lease $lease raised the provider's reward points $points_before -> $points_after and a reputation vector exists. Not asserted: validator challenges and round closure (#361)."
+  else
+    k6_status="fail"
+    k6_note="settle_provider_reward submitted ($settle_reward_out) but reward points did not rise ($points_before -> ${points_after:-unreadable})"
+  fi
+else
+  k6_status="fail"; k6_note="settle_provider_reward was refused: $settle_reward_out"
+fi
+record K6_STATUS "$k6_status"; record K6_NOTE "$k6_note"
+exit 0
