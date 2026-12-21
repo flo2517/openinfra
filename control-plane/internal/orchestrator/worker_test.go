@@ -733,6 +733,10 @@ func (s *recordingStore) MarkStopped(_ context.Context, item workloadapi.Workloa
 	s.record("mark-stopped", item)
 	return nil
 }
+func (s *recordingStore) MarkStoppedWithoutLease(_ context.Context, item workloadapi.Workload) error {
+	s.record("mark-stopped-without-lease", item)
+	return nil
+}
 
 type staticDirectory []agentmanager.SchedulableProvider
 

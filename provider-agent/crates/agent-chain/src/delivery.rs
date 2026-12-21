@@ -99,8 +99,9 @@
 //!
 //! **Bounds.** Per delivery attempt: one pass over ≤2 on-chain locators +
 //! the operator-configured mailboxes, each GET bounded by the HTTP client's
-//! timeout and a 256 KiB body cap, the whole attempt wrapped in
-//! [`DELIVERY_ATTEMPT_TIMEOUT`]. Nothing here is durable state: a restart
+//! timeout and a 256 KiB body cap, finding the spec wrapped in
+//! [`DELIVERY_ATTEMPT_TIMEOUT`] (the deploy hook is not: the executor
+//! bounds its own steps). Nothing here is durable state: a restart
 //! re-discovers from the chain (the watcher's J5 discipline).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -119,9 +120,9 @@ use crate::verifier::{ChainError, ChainVerifier};
 /// the client enforces it again because the mailbox is untrusted).
 pub const MAX_ENVELOPE_BYTES: usize = 256 * 1024;
 
-/// The whole-delivery-attempt bound: a slow or hanging mailbox must not
-/// stall the watcher's scan cycle. On expiry the attempt ends as "nothing
-/// yet" (loudly logged) and the next cycle retries.
+/// The bound on finding one lease's spec (not on deploying it): a slow or
+/// hanging mailbox must not stall the watcher's scan cycle. On expiry the
+/// attempt ends as "nothing yet" (loudly logged) and the next cycle retries.
 pub const DELIVERY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Per-HTTP-request bound (connect + headers + a ≤256 KiB body).
@@ -195,6 +196,14 @@ pub struct DeliveryOptions {
     /// The hostname resolver; `None` = [`SystemHostResolver`]. Tests mock
     /// it (the DNS-rebinding test answers "public then private").
     pub resolver: Option<Arc<dyn HostResolver>>,
+}
+
+/// How the bounded half of an attempt ended.
+enum Fetched {
+    /// A verified spec, ready for the deploy hook.
+    Verified(Box<VerifiedSpec>),
+    /// Nothing to deploy this time.
+    Settled(DeliveryOutcome),
 }
 
 /// The delivery component: the Agent's mailbox client + envelope opener +
@@ -276,10 +285,16 @@ impl SpecDelivery {
     /// targets the verified finalized head; every mailbox answer is
     /// untrusted input (bounded, hash-verified).
     pub async fn try_deliver(&self, lease_id: u64) -> Result<DeliveryOutcome, ChainError> {
-        let attempt =
-            tokio::time::timeout(DELIVERY_ATTEMPT_TIMEOUT, self.try_deliver_inner(lease_id)).await;
-        match attempt {
-            Ok(result) => result,
+        // The bound covers finding the spec only. The deploy hook runs
+        // outside it: an image pull takes longer, and dropping a deploy
+        // half way would leave it unfinished.
+        let fetch =
+            tokio::time::timeout(DELIVERY_ATTEMPT_TIMEOUT, self.fetch_verified_spec(lease_id))
+                .await;
+        let verified = match fetch {
+            Ok(Ok(Fetched::Verified(verified))) => *verified,
+            Ok(Ok(Fetched::Settled(outcome))) => return Ok(outcome),
+            Ok(Err(error)) => return Err(error),
             Err(_elapsed) => {
                 warn!(
                     lease_id,
@@ -287,12 +302,18 @@ impl SpecDelivery {
                     "spec delivery attempt timed out (a slow or hanging mailbox); retrying \
                      on the next cycle"
                 );
-                Ok(DeliveryOutcome::Nothing)
+                return Ok(DeliveryOutcome::Nothing);
             }
+        };
+        match self.handler.on_verified_spec(verified).await {
+            Ok(()) => Ok(DeliveryOutcome::Handled),
+            Err(reason) => Ok(DeliveryOutcome::Refused(format!(
+                "deploy hook refused: {reason}"
+            ))),
         }
     }
 
-    async fn try_deliver_inner(&self, lease_id: u64) -> Result<DeliveryOutcome, ChainError> {
+    async fn fetch_verified_spec(&self, lease_id: u64) -> Result<Fetched, ChainError> {
         // -- 1. The finalized lease: exists, live, term not run. (The
         // provider check ran in the watcher's discovery; re-reading the
         // lease here is for resource_hash + term + state.)
@@ -302,20 +323,20 @@ impl SpecDelivery {
             None => {
                 // Removed between discovery and this read (an abandonment
                 // landed): nothing to deliver for.
-                return Ok(DeliveryOutcome::Nothing);
+                return Ok(Fetched::Settled(DeliveryOutcome::Nothing));
             }
         };
         if !matches!(lease.state, LeaseState::Created | LeaseState::Active) {
-            return Ok(DeliveryOutcome::Refused(format!(
+            return Ok(Fetched::Settled(DeliveryOutcome::Refused(format!(
                 "lease is {:?} (terminal or disputed): no spec delivery",
                 lease.state
-            )));
+            ))));
         }
         if head.number >= u64::from(lease.end) {
-            return Ok(DeliveryOutcome::Refused(format!(
+            return Ok(Fetched::Settled(DeliveryOutcome::Refused(format!(
                 "lease term ran (head {} >= end {}): no spec delivery",
                 head.number, lease.end
-            )));
+            ))));
         }
 
         // -- 2. The ScheduledLeases record: the on-chain path's capacity
@@ -323,9 +344,9 @@ impl SpecDelivery {
         let scheduled = match self.verifier.read_scheduled(lease_id).await? {
             Some(record) => record,
             None => {
-                return Ok(DeliveryOutcome::Refused(
+                return Ok(Fetched::Settled(DeliveryOutcome::Refused(
                     "ScheduledLeases record gone (abandoned?): no spec delivery".into(),
-                ));
+                )));
             }
         };
 
@@ -354,7 +375,7 @@ impl SpecDelivery {
             // channel this Agent knows -- the timeout owns the fail-closed
             // path. Nothing to poll (and nothing logged per cycle: the
             // watcher's awaiting-spec log already names the lease).
-            return Ok(DeliveryOutcome::Nothing);
+            return Ok(Fetched::Settled(DeliveryOutcome::Nothing));
         }
 
         let genesis = self.verifier.signing_genesis_hash().await?;
@@ -486,12 +507,7 @@ impl SpecDelivery {
                         "spec delivered and verified: envelope opened under the bound info, \
                          spec_hash_v2 matches the finalized lease's resource_hash"
                     );
-                    return match self.handler.on_verified_spec(verified).await {
-                        Ok(()) => Ok(DeliveryOutcome::Handled),
-                        Err(reason) => Ok(DeliveryOutcome::Refused(format!(
-                            "deploy hook refused: {reason}"
-                        ))),
-                    };
+                    return Ok(Fetched::Verified(Box::new(verified)));
                 }
                 Fetch::None => continue,
                 Fetch::Gone => {
@@ -529,13 +545,13 @@ impl SpecDelivery {
         // owner review's audit requirement); pure absence everywhere is the
         // withholding state the timeout owns.
         if saw_mismatch {
-            return Ok(DeliveryOutcome::Refused(format!(
+            return Ok(Fetched::Settled(DeliveryOutcome::Refused(format!(
                 "no candidate delivered a matching spec; per-candidate failures: {} -- \
                  refusing (the lease stays tracked until the DeploymentTimeout abandons it)",
                 failures.join("; ")
-            )));
+            ))));
         }
-        Ok(DeliveryOutcome::Nothing)
+        Ok(Fetched::Settled(DeliveryOutcome::Nothing))
     }
 
     /// The lease's on-chain `DeliveryLocators` (the `schedule_workload`
@@ -1352,6 +1368,117 @@ mod tests {
             self.specs.lock().unwrap().push(verified);
             Ok(())
         }
+    }
+
+    /// A deploy hook that takes longer than the delivery bound. The clock
+    /// is paused only once the hook runs, after the real socket I/O.
+    struct SlowHandler {
+        finished: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl VerifiedSpecHandler for SlowHandler {
+        async fn on_verified_spec(&self, _verified: VerifiedSpec) -> Result<(), String> {
+            tokio::time::pause();
+            tokio::time::sleep(DELIVERY_ATTEMPT_TIMEOUT * 3).await;
+            self.finished
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// A chain with one live scheduled lease committing to `spec`, plus the
+    /// Agent's key and the tenant's envelope for it.
+    fn scheduled_lease(
+        lease_id: u64,
+        spec: &[u8],
+    ) -> (Arc<crate::testutil::TestChain>, PrivateKey, Vec<u8>) {
+        let private = PrivateKey::from_seed(&[0x11; 32]).expect("test seed");
+        let info = hybridkem::envelope_info(&[0xaa; 32], lease_id);
+        let envelope = hybridkem::seal(&private.public_key(), &info, spec).expect("seal");
+        let chain = Arc::new(crate::testutil::TestChain::new());
+        chain.with_lease(
+            lease_id,
+            &Lease {
+                provider: [0x11; 32],
+                consumer: [0x22; 32],
+                resource_hash: codec::spec_hash_v2(spec),
+                start: 90,
+                end: 5000,
+                state: LeaseState::Active,
+            },
+        );
+        chain.with_scheduled(
+            lease_id,
+            &SchedulingRecord {
+                workload_id_hash: [0x44; 32],
+                provider: [0x11; 32],
+                cpu: 1000,
+                ram: 512,
+                storage: 10,
+                scheduled_at: 90,
+            },
+        );
+        chain.storage.lock().unwrap().insert(
+            codec::timestamp_now_storage_key(),
+            1_700_000_000_000u64.to_le_bytes().to_vec(),
+        );
+        (chain, private, envelope)
+    }
+
+    #[tokio::test]
+    async fn a_deploy_may_outlast_the_delivery_bound() {
+        let lease_id = 7u64;
+        let (chain, private, envelope) = scheduled_lease(lease_id, &[0xa5; 64]);
+        let port = spawn_mailbox("200 OK", envelope).await;
+        let handler = Arc::new(SlowHandler {
+            finished: std::sync::atomic::AtomicBool::new(false),
+        });
+        let delivery = SpecDelivery::new(
+            chain as Arc<dyn ChainVerifier>,
+            private,
+            vec![format!("http://127.0.0.1:{port}")],
+            Arc::clone(&handler) as Arc<dyn VerifiedSpecHandler>,
+        )
+        .expect("delivery builds");
+
+        let outcome = delivery.try_deliver(lease_id).await.expect("attempt");
+        assert!(matches!(outcome, DeliveryOutcome::Handled), "{outcome:?}");
+        assert!(handler.finished.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn hanging_mailboxes_end_the_attempt_at_the_bound() {
+        let lease_id = 7u64;
+        let (chain, private, _envelope) = scheduled_lease(lease_id, &[0xa5; 64]);
+        // Accepted by the OS backlog, never answered.
+        let mut listeners = Vec::new();
+        let mut mailboxes = Vec::new();
+        for _ in 0..3 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            mailboxes.push(format!(
+                "http://127.0.0.1:{}",
+                listener.local_addr().expect("addr").port()
+            ));
+            listeners.push(listener);
+        }
+        let handler = Arc::new(RecordingHandler {
+            specs: Mutex::new(Vec::new()),
+        });
+        let delivery = SpecDelivery::new(
+            chain as Arc<dyn ChainVerifier>,
+            private,
+            mailboxes,
+            Arc::clone(&handler) as Arc<dyn VerifiedSpecHandler>,
+        )
+        .expect("delivery builds");
+
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let outcome = delivery.try_deliver(lease_id).await.expect("attempt");
+        assert!(matches!(outcome, DeliveryOutcome::Nothing), "{outcome:?}");
+        assert!(started.elapsed() <= DELIVERY_ATTEMPT_TIMEOUT + Duration::from_secs(1));
+        assert!(handler.specs.lock().unwrap().is_empty());
     }
 
     /// The minimal HTTP/1.1 responder (the pull.rs fixture's shape): every
