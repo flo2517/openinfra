@@ -668,20 +668,17 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                         "container_id": container_id,
                     })
                     .to_string();
-                    let attested = match req.lease_id.parse::<u64>() {
-                        Ok(lease_id) => {
-                            emitter
-                                .attest(&req.workload_id, lease_id, "RUNNING", payload.as_bytes())
-                                .await
-                        }
-                        Err(_) => Err(anyhow::anyhow!("lease_id is not a u64")),
-                    };
-                    if let Err(e) = attested {
-                        error!(
+                    match req.lease_id.parse::<u64>() {
+                        Ok(lease_id) => emitter.record(
+                            &req.workload_id,
+                            lease_id,
+                            "RUNNING",
+                            payload.into_bytes(),
+                        ),
+                        Err(_) => error!(
                             workload_id = %req.workload_id,
-                            error = %e,
-                            "provider attestation for deploy not submitted; the chain did not advance"
-                        );
+                            "deploy succeeded but lease_id is not a u64: not attested"
+                        ),
                     }
                 }
                 Ok(Response::new(DeployResponse {
@@ -983,21 +980,12 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                     (self.provider_events.as_ref(), attested_lease)
                 {
                     let payload = serde_json::json!({ "state": "STOPPED" }).to_string();
-                    if let Err(e) = emitter
-                        .attest(
-                            &attested_workload_id,
-                            lease_id,
-                            "STOPPED",
-                            payload.as_bytes(),
-                        )
-                        .await
-                    {
-                        error!(
-                            workload_id = %attested_workload_id,
-                            error = %e,
-                            "provider attestation for stop not submitted; the chain did not advance"
-                        );
-                    }
+                    emitter.record(
+                        &attested_workload_id,
+                        lease_id,
+                        "STOPPED",
+                        payload.into_bytes(),
+                    );
                 }
                 Ok(Response::new(StopResponse {
                     success: true,
@@ -1673,10 +1661,32 @@ mod tests {
         }
     }
 
+    /// Waits until `expected` envelopes have arrived, or a short deadline passes.
+    /// Attestations are queued, so the RPC can return before they are sent.
+    async fn settle(events: &RecordingEvents, expected: usize) {
+        for _ in 0..200 {
+            if events.0.lock().unwrap().len() >= expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // A short extra pause so an unexpected extra envelope would show up.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
     fn attesting_server(
         executor: Arc<dyn Executor>,
         event_bus: mpsc::Sender<AgentEvent>,
         events: Arc<RecordingEvents>,
+    ) -> (AgentGrpcServer, tempfile::TempDir) {
+        attesting_server_with(executor, event_bus, events, Arc::new(FixedLeaseAnchors))
+    }
+
+    fn attesting_server_with(
+        executor: Arc<dyn Executor>,
+        event_bus: mpsc::Sender<AgentEvent>,
+        events: Arc<RecordingEvents>,
+        anchors: Arc<dyn crate::providerevents::LeaseAnchorSource>,
     ) -> (AgentGrpcServer, tempfile::TempDir) {
         let (identity, identity_dir) = test_identity();
         let state_dir = tempfile::tempdir().expect("tempdir");
@@ -1688,7 +1698,7 @@ mod tests {
             "provider-a".to_string(),
             events,
             local_state.clone(),
-            Arc::new(FixedLeaseAnchors),
+            anchors,
         ));
         let server = AgentGrpcServer {
             config: AgentConfig::default(),
@@ -1732,6 +1742,7 @@ mod tests {
         assert!(response.success);
         assert_eq!(response.container_id, "container-1");
 
+        settle(&events, 1).await;
         let sent = events.0.lock().unwrap();
         assert_eq!(sent.len(), 1, "one attestation for one successful deploy");
         assert_eq!(sent[0].event_type, "RUNNING");
@@ -1741,6 +1752,102 @@ mod tests {
             serde_json::from_slice(&sent[0].payload).expect("payload is JSON");
         assert_eq!(payload["state"], "RUNNING");
         assert_eq!(payload["container_id"], "container-1");
+    }
+
+    /// Refuses every anchor, as a lease that is not finalized yet would be.
+    struct RefusingAnchors;
+
+    #[async_trait::async_trait]
+    impl crate::providerevents::LeaseAnchorSource for RefusingAnchors {
+        async fn anchor_for_lease(
+            &self,
+            _lease_id: u64,
+        ) -> anyhow::Result<agent_core::eventlog::ChainAnchor> {
+            anyhow::bail!("lease is not finalized on chain")
+        }
+    }
+
+    /// Never answers, as a stalled RPC would not.
+    struct StalledAnchors;
+
+    #[async_trait::async_trait]
+    impl crate::providerevents::LeaseAnchorSource for StalledAnchors {
+        async fn anchor_for_lease(
+            &self,
+            _lease_id: u64,
+        ) -> anyhow::Result<agent_core::eventlog::ChainAnchor> {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            anyhow::bail!("unreachable in the test")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_anchor_does_not_fail_the_deploy() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server_with(
+            Arc::new(NoopExecutor),
+            event_bus,
+            events.clone(),
+            Arc::new(RefusingAnchors),
+        );
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdDeploy { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Ok("container-1".to_string()));
+            }
+        });
+        let response = provider_agent_service_server::ProviderAgentService::deploy(
+            &server,
+            Request::new(deploy_request(
+                "workload-9",
+                "9",
+                "busybox:1.36",
+                Vec::new(),
+                None,
+            )),
+        )
+        .await
+        .expect("deploy")
+        .into_inner();
+        assert!(response.success);
+        settle(&events, 0).await;
+        assert!(events.0.lock().unwrap().is_empty(), "nothing attested");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_anchor_does_not_delay_the_stop() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server_with(
+            Arc::new(NoopExecutor),
+            event_bus,
+            events.clone(),
+            Arc::new(StalledAnchors),
+        );
+        server
+            .local_state
+            .reserve_workload(&workload_record("w1", "9", WorkloadPhase::Running), 8)
+            .expect("reserve workload");
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdStop { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Ok(()));
+            }
+        });
+        let started = std::time::Instant::now();
+        let response = provider_agent_service_server::ProviderAgentService::stop(
+            &server,
+            Request::new(StopRequest {
+                workload_id: "w1".to_string(),
+            }),
+        )
+        .await
+        .expect("stop")
+        .into_inner();
+        assert!(response.success);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the stop must not wait on the anchor read"
+        );
     }
 
     #[tokio::test]
@@ -1768,6 +1875,7 @@ mod tests {
         .into_inner();
         assert!(response.success);
 
+        settle(&events, 1).await;
         let sent = events.0.lock().unwrap();
         assert_eq!(sent.len(), 1, "one attestation for one successful stop");
         assert_eq!(sent[0].event_type, "STOPPED");
