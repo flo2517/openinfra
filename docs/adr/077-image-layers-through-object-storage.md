@@ -2,8 +2,10 @@
 
 ## Status
 
-Proposed (2026-12-21). Not accepted. It authorizes no code. It is written so the repository owner can
-decide once, on the questions in "Decisions for the owner" below. Refs #345, Refs #58.
+Accepted, decided by the coordinator under Florian's delegation of 2026-12-21. Florian's card answer
+on 2026-12-21 picked option A (the local OCI mirror) for question 1; the coordinator settled the other
+choices with the recommended options. It authorizes slice L0 only (section 6), and the decisions can be
+revisited. Refs #345, Refs #58.
 
 **Numbering note.** `073` to `076` are taken (`073`, `075` on `main`; `074` by ADR-074; `076` by the open
 PR #503). `077` was the next free number when this was written.
@@ -138,12 +140,12 @@ digest, which Stage 0 already verifies. It never switches to an unverified pull.
 
 ## Decisions for the owner
 
-1. **How does Docker get the layers?** Chosen by the owner on 2026-12-21: option A. Option B is simpler but weakens the Stage 0 check.
+1. **How does Docker get the layers?** Option A was picked on Florian's card answer on 2026-12-21. Option B is simpler but weakens the Stage 0 check.
    - **A. Local OCI mirror in the Agent (recommended).** Keeps the digest check strict. Adds one loopback listener and a small distribution-API server.
    - **B. `docker load` from a tar.** Less code. The loaded image has no repository digest, so the Stage 0 check must be relaxed to the image config digest, which is weaker.
    - **C. Keep the public registry; use storage only as a backup.** No new code. The #345 criterion "deploys with no central registry" stays unmet.
-2. **Maximum image size.** Proposed 16 GiB total per image. Confirm or change.
-3. **Is G8 field 16 approved** (the layer locator in the spec)? It is the only proto change this ADR implies.
+2. **Maximum image size.** 16 GiB total per image, the recommended default (decided by the coordinator; revisitable).
+3. **Field 16 (the layer locator in the spec).** Not yet built. It is the only proto change this ADR implies, and L2 needs it.
 
 ## Consequences
 
