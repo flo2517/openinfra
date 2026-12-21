@@ -259,6 +259,55 @@ fn sync_dir(dir: &Path) -> Result<(), Failed> {
         .map_err(|_| Failed)
 }
 
+/// Where the Agent pulls the newest pending update for a (lease, secret) from:
+/// the mailbox's `GET /secret-updates/{lease}/{secret_id}` (ADR-044 Phase B
+/// pull). `Ok(None)` means nothing is pending. An `Err` is a transport failure,
+/// and the caller keeps the last applied value.
+pub trait UpdateSource {
+    fn fetch(&self, lease_id: u64, secret_id: &[u8; 32]) -> Result<Option<Update>, Failed>;
+}
+
+/// What one sync of one secret did. None of the variants carries a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncOutcome {
+    /// Nothing pending: the workload keeps its current value.
+    NothingPending,
+    /// The mailbox could not be reached: the last applied value stays.
+    SourceUnavailable,
+    /// An update was applied at this version.
+    Applied(u64),
+    /// An update was refused by the step named in the code.
+    Refused(Refusal),
+}
+
+/// One pull-and-apply for one secret of one lease. The secret's identifier is
+/// derived from its name in the Agent's own verified spec, so the mailbox never
+/// chooses which secret is rotated.
+pub fn sync_secret(
+    ctx: &Context<'_>,
+    source: &dyn UpdateSource,
+    versions: &dyn VersionStore,
+    opener: &dyn EnvelopeOpener,
+    mount: &dyn SecretMount,
+    lease_id: u64,
+    secret_name: &str,
+) -> SyncOutcome {
+    let secret_id = secret_update::secret_id(secret_name);
+    let update = match source.fetch(lease_id, &secret_id) {
+        Ok(Some(update)) => update,
+        Ok(None) => return SyncOutcome::NothingPending,
+        Err(_) => return SyncOutcome::SourceUnavailable,
+    };
+    // The mailbox's copy must name the secret and lease this Agent asked for.
+    if update.lease_id != lease_id || update.secret_id != secret_id {
+        return SyncOutcome::Refused(Refusal::BadSignature);
+    }
+    match accept_update(ctx, versions, opener, mount, secret_name, &update) {
+        Ok(version) => SyncOutcome::Applied(version),
+        Err(refusal) => SyncOutcome::Refused(refusal),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,6 +316,7 @@ mod tests {
 
     const GENESIS: [u8; 32] = [0x11; 32];
     const LEASE: u64 = 7;
+    const ENVELOPE: &[u8] = b"sealed-envelope-bytes";
 
     /// The opener in tests returns the envelope as-is, and refuses when told to.
     struct PassOpener {
@@ -525,5 +575,118 @@ mod tests {
             ),
             Ok(3)
         );
+    }
+
+    struct FixedSource(Option<Update>);
+    impl UpdateSource for FixedSource {
+        fn fetch(&self, _lease: u64, _sid: &[u8; 32]) -> Result<Option<Update>, Failed> {
+            Ok(self.0.clone())
+        }
+    }
+    struct DownSource;
+    impl UpdateSource for DownSource {
+        fn fetch(&self, _lease: u64, _sid: &[u8; 32]) -> Result<Option<Update>, Failed> {
+            Err(Failed)
+        }
+    }
+
+    #[test]
+    fn sync_applies_a_pending_update_and_reports_its_version() {
+        let k = tsi();
+        let pk = k.public_key();
+        let root = tmpdir("sync-ok");
+        let mount = FileMount { root: root.clone() };
+        let versions = MemoryVersions::default();
+        let u = signed(&k, 1, 1000, b"pulled");
+        let src = FixedSource(Some(u));
+        let out = sync_secret(
+            &ctx(&pk, 900),
+            &src,
+            &versions,
+            &PassOpener { fail: false },
+            &mount,
+            LEASE,
+            "db-password",
+        );
+        assert_eq!(out, SyncOutcome::Applied(1));
+        assert_eq!(
+            fs::read(root.join("7").join("db-password")).unwrap(),
+            b"pulled"
+        );
+    }
+
+    #[test]
+    fn sync_with_nothing_pending_or_mailbox_down_keeps_the_last_value() {
+        let k = tsi();
+        let pk = k.public_key();
+        let root = tmpdir("sync-keep");
+        let mount = FileMount { root: root.clone() };
+        let versions = MemoryVersions::default();
+        let first = signed(&k, 1, 1000, b"kept");
+        let out = sync_secret(
+            &ctx(&pk, 900),
+            &FixedSource(Some(first)),
+            &versions,
+            &PassOpener { fail: false },
+            &mount,
+            LEASE,
+            "db-password",
+        );
+        assert_eq!(out, SyncOutcome::Applied(1));
+        let none = sync_secret(
+            &ctx(&pk, 900),
+            &FixedSource(None),
+            &versions,
+            &PassOpener { fail: false },
+            &mount,
+            LEASE,
+            "db-password",
+        );
+        assert_eq!(none, SyncOutcome::NothingPending);
+        let down = sync_secret(
+            &ctx(&pk, 900),
+            &DownSource,
+            &versions,
+            &PassOpener { fail: false },
+            &mount,
+            LEASE,
+            "db-password",
+        );
+        assert_eq!(down, SyncOutcome::SourceUnavailable);
+        assert_eq!(
+            fs::read(root.join("7").join("db-password")).unwrap(),
+            b"kept"
+        );
+    }
+
+    #[test]
+    fn sync_refuses_an_update_for_another_lease_or_secret() {
+        let k = tsi();
+        let pk = k.public_key();
+        let root = tmpdir("sync-mismatch");
+        let mount = FileMount { root };
+        let versions = MemoryVersions::default();
+        // A signed update for lease 9 served on lease 7's path.
+        let sid = secret_update::secret_id("db-password");
+        let d = secret_update::signing_digest(&GENESIS, 9, &sid, 1, 1000, ENVELOPE);
+        let sig = k.sign(secret_update::COMPOSITE_CONTEXT, &d).unwrap();
+        let wrong = Update {
+            lease_id: 9,
+            secret_id: sid,
+            version: 1,
+            not_after_block: 1000,
+            envelope: ENVELOPE.to_vec(),
+            signature: sig,
+        };
+        let out = sync_secret(
+            &ctx(&pk, 900),
+            &FixedSource(Some(wrong)),
+            &versions,
+            &PassOpener { fail: false },
+            &mount,
+            LEASE,
+            "db-password",
+        );
+        assert_eq!(out, SyncOutcome::Refused(Refusal::BadSignature));
     }
 }
