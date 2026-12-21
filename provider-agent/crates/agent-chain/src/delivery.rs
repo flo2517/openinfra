@@ -900,16 +900,16 @@ impl HostResolver for SystemHostResolver {
 /// mailbox still sees the URL the tenant named), and its path prefix (a
 /// base may carry one) is preserved in the URL.
 #[derive(Debug, Clone)]
-struct DialTarget {
+pub(crate) struct DialTarget {
     /// `http://ip:port` (IPv6 bracketed): the URL origin the socket
     /// connects to -- the checked IP, verbatim.
-    base: String,
+    pub(crate) base: String,
     /// The locator's path prefix ("" when none): kept between the origin
     /// and `/envelopes/{id}` exactly as the configured URL carried it.
-    path: String,
+    pub(crate) path: String,
     /// The locator's original authority (`host` or `host:port`): the
     /// `Host` header of the GET.
-    host_header: String,
+    pub(crate) host_header: String,
 }
 
 /// Resolves + policy-checks one on-chain locator and returns its dial
@@ -919,7 +919,7 @@ struct DialTarget {
 /// refuses the locator in full), and the FIRST answer is what gets
 /// dialled -- the hostname is never handed to the HTTP client, so a
 /// second, rebound, DNS answer can never reach the socket.
-async fn resolve_locator_target(
+pub(crate) async fn resolve_locator_target(
     resolver: &dyn HostResolver,
     allow_non_public_locators_dev: bool,
     base: &str,
