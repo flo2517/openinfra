@@ -22,9 +22,31 @@ pub const ORDER_CONTEXT: &str = "openinfra-snapshot-order-v2";
 pub const CONSISTENCY_CRASH: u8 = 1;
 /// Pauses the workload for the pass. Not implemented (ADR-057 §9 stage 3).
 pub const CONSISTENCY_QUIESCED: u8 = 2;
-/// The longest an order may stay valid after the Agent sees it, in blocks (one
-/// day at the 6-second block time). A design choice for the owner's review.
-pub const MAX_ORDER_LIFETIME_BLOCKS: u64 = 14_400;
+/// The chain's block time: Aura's slot duration, twice the 1500 ms minimum
+/// period (blockchain/runtime, `SlotDuration = MinimumPeriodTimesTwo`).
+pub const BLOCK_TIME_SECS: u64 = 3;
+/// The longest an order may stay valid after the Agent sees it: 12 hours at
+/// the block time above. A design choice for the owner's review.
+pub const MAX_ORDER_LIFETIME_BLOCKS: u64 = 12 * 3600 / BLOCK_TIME_SECS;
+/// The label of the DEK wrapper (security review O3): its own domain, bound to
+/// the chain, lease, volume and snapshot, so no other envelope opens as one.
+pub const DEK_WRAP_DOMAIN: &[u8] = b"openinfra-snapshot-dek-wrap-v1\0";
+
+/// The HPKE info of an order's DEK wrapper.
+pub fn dek_wrap_info(
+    chain_genesis: &[u8; 32],
+    lease_id: u64,
+    volume_id: &[u8; 32],
+    snapshot_id: &[u8; 32],
+) -> Vec<u8> {
+    let mut info = Vec::with_capacity(DEK_WRAP_DOMAIN.len() + 32 * 3 + 8);
+    info.extend_from_slice(DEK_WRAP_DOMAIN);
+    info.extend_from_slice(chain_genesis);
+    info.extend_from_slice(&lease_id.to_le_bytes());
+    info.extend_from_slice(volume_id);
+    info.extend_from_slice(snapshot_id);
+    info
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum OrderError {

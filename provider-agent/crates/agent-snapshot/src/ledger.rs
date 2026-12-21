@@ -21,6 +21,8 @@ pub enum LedgerError {
     Io(#[from] io::Error),
     #[error("ledger line {line} is malformed")]
     Corrupt { line: usize },
+    #[error("snapshots are refused until block {until_block} after a lost ledger")]
+    Quarantined { until_block: u64 },
     #[error("sequence {got} is not above {last} for lease {lease}")]
     NotIncreasing { lease: u64, got: u64, last: u64 },
 }
@@ -192,5 +194,133 @@ mod tests {
         m.record(1, 2).unwrap();
         assert!(m.record(1, 2).is_err());
         m.record(1, 3).unwrap();
+    }
+}
+
+/// The marker that says a ledger was created here. Written with the ledger on
+/// first start; a ledger missing while the marker exists means the file was lost.
+pub const MARKER_FILE: &str = "snapshot-replay.marker";
+/// Written on loss: the block at which the loss was noticed plus the order
+/// lifetime, after which every order that could be replayed has expired.
+pub const LOSS_FILE: &str = "snapshot-replay.lost";
+pub const LEDGER_FILE: &str = "snapshot-replay.ledger";
+
+/// Opens the ledger in `dir`, guarding against loss (coordinator rule). A first
+/// start creates the marker and the ledger. A ledger missing while the marker
+/// exists is a loss: the block of the loss is recorded and snapshots are refused
+/// until `MAX_ORDER_LIFETIME_BLOCKS` have passed. Then a new, empty ledger starts.
+///
+/// Limit: a copy of the whole state directory taken before a sequence was
+/// recorded still carries its ledger and marker, and this check cannot see it.
+/// Only the order's expiry bounds that case.
+pub fn open_guarded(dir: &Path, now_block: u64) -> Result<FileLedger, LedgerError> {
+    use crate::order::MAX_ORDER_LIFETIME_BLOCKS;
+    std::fs::create_dir_all(dir)?;
+    let ledger_path = dir.join(LEDGER_FILE);
+    let marker = dir.join(MARKER_FILE);
+    let loss = dir.join(LOSS_FILE);
+
+    if loss.exists() {
+        let text = std::fs::read_to_string(&loss)?;
+        let until: u64 = text
+            .trim()
+            .parse()
+            .map_err(|_| LedgerError::Corrupt { line: 0 })?;
+        if now_block < until {
+            return Err(LedgerError::Quarantined { until_block: until });
+        }
+        std::fs::remove_file(&loss)?;
+        sync_dir(dir)?;
+        // Every order that could be replayed has expired: start afresh.
+        std::fs::remove_file(&ledger_path).ok();
+    } else if !ledger_path.exists() && marker.exists() {
+        let until = now_block.saturating_add(MAX_ORDER_LIFETIME_BLOCKS);
+        write_durable(&loss, until.to_string().as_bytes())?;
+        return Err(LedgerError::Quarantined { until_block: until });
+    }
+
+    let ledger = FileLedger::open(&ledger_path)?;
+    if !marker.exists() {
+        write_durable(&marker, b"openinfra snapshot replay ledger\n")?;
+    }
+    Ok(ledger)
+}
+
+fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), LedgerError> {
+    let tmp = path.with_extension("tmp");
+    let mut f = File::create(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+fn sync_dir(dir: &Path) -> Result<(), LedgerError> {
+    Ok(File::open(dir)?.sync_all()?)
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use crate::order::MAX_ORDER_LIFETIME_BLOCKS;
+
+    fn state_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("guard-{name}-{nanos}"))
+    }
+
+    #[test]
+    fn first_start_creates_the_marker_and_the_ledger() {
+        let dir = state_dir("first");
+        let mut l = open_guarded(&dir, 10).expect("first start");
+        l.record(7, 1).unwrap();
+        assert!(dir.join(MARKER_FILE).exists());
+        assert!(dir.join(LEDGER_FILE).exists());
+        assert!(!dir.join(LOSS_FILE).exists());
+    }
+
+    #[test]
+    fn a_lost_ledger_with_a_marker_quarantines_until_the_order_lifetime_passes() {
+        let dir = state_dir("lost");
+        {
+            let mut l = open_guarded(&dir, 10).unwrap();
+            l.record(7, 5).unwrap();
+        }
+        std::fs::remove_file(dir.join(LEDGER_FILE)).unwrap(); // the loss
+        let until = 100 + MAX_ORDER_LIFETIME_BLOCKS;
+        match open_guarded(&dir, 100) {
+            Err(LedgerError::Quarantined { until_block }) => assert_eq!(until_block, until),
+            other => panic!("expected quarantine, got {:?}", other.map(|_| ())),
+        }
+        // Still refused just before the lifetime has passed, and the record survives restarts.
+        assert!(matches!(
+            open_guarded(&dir, until - 1),
+            Err(LedgerError::Quarantined { .. })
+        ));
+        // After the lifetime: a new, empty ledger.
+        let mut fresh = open_guarded(&dir, until).expect("after the lifetime");
+        assert_eq!(fresh.last_sequence(7), None);
+        fresh.record(7, 1).unwrap();
+        assert!(!dir.join(LOSS_FILE).exists());
+    }
+
+    #[test]
+    fn a_missing_marker_is_a_first_start_not_a_loss() {
+        let dir = state_dir("nomarker");
+        {
+            let mut l = open_guarded(&dir, 10).unwrap();
+            l.record(7, 2).unwrap();
+        }
+        std::fs::remove_file(dir.join(MARKER_FILE)).unwrap();
+        let l = open_guarded(&dir, 20).expect("an existing ledger opens");
+        assert_eq!(l.last_sequence(7), Some(2));
+        assert!(dir.join(MARKER_FILE).exists());
     }
 }

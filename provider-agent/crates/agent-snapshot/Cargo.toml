@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 agent-chain = { path = "../agent-chain" }
+zeroize = "1"
 agent-core = { path = "../agent-core" }
 libc = "0.2"
 sha2 = "0.10"

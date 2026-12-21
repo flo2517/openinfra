@@ -12,9 +12,10 @@ use thiserror::Error;
 
 use crate::archive::{self, ArchiveError};
 use agent_chain::hybridkem;
+use zeroize::Zeroize;
 
 use crate::ledger::{LedgerError, ReplayLedger};
-use crate::order::{self, Expected, OrderError, SnapshotOrder, CONSISTENCY_CRASH};
+use crate::order::{self, dek_wrap_info, Expected, OrderError, SnapshotOrder, CONSISTENCY_CRASH};
 use crate::seal::{ChunkInfo, ChunkSink, SealWriter, Summary};
 
 pub const ENABLED_ENV: &str = "OPENINFRA_AGENT_SNAPSHOTS_ENABLED";
@@ -49,21 +50,24 @@ pub struct PassInputs<'a> {
     pub expected: Expected<'a>,
 }
 
-/// Opens the order's DEK wrapper. The wrapper is an ADR-045 §3 envelope to the
-/// provider, under `envelope_info(chain, lease)`, so it opens only for this lease
-/// on this chain. The plaintext must be exactly 32 bytes.
+/// Opens the order's DEK wrapper, sealed to the provider under the snapshot's
+/// own label (`dek_wrap_info`). It opens only for this chain, lease, volume and
+/// snapshot. The plaintext must be exactly 32 bytes; the opened buffer is zeroed.
 pub fn unwrap_dek(
     provider: &hybridkem::PrivateKey,
     order: &SnapshotOrder,
 ) -> Result<[u8; 32], SnapshotError> {
-    let info = hybridkem::envelope_info(&order.chain_genesis, order.lease_id);
-    let plain = hybridkem::open(provider, &info, &order.dek_wrapper)
+    let info = dek_wrap_info(
+        &order.chain_genesis,
+        order.lease_id,
+        &order.volume_id,
+        &order.snapshot_id,
+    );
+    let mut plain = hybridkem::open(provider, &info, &order.dek_wrapper)
         .map_err(|e| SnapshotError::DekUnwrap(e.to_string()))?;
-    let dek: [u8; 32] = plain
-        .as_slice()
-        .try_into()
-        .map_err(|_| SnapshotError::DekUnwrap("the DEK is not 32 bytes".into()))?;
-    Ok(dek)
+    let dek: Result<[u8; 32], _> = plain.as_slice().try_into();
+    plain.zeroize();
+    dek.map_err(|_| SnapshotError::DekUnwrap("the DEK is not 32 bytes".into()))
 }
 
 /// Draws a fresh pass salt from the OS random source.
@@ -126,7 +130,20 @@ pub(crate) fn run_snapshot_with_salt(
     // Durable before the pass starts; a failure here refuses the pass.
     ledger.record(order.lease_id, order.sequence)?;
 
-    let mut writer = SealWriter::new(&dek, order.snapshot_id, pass_salt, sink)?;
+    let mut dek = dek;
+    let result = seal_pass(&dek, order, pass_salt, volume_root, sink);
+    dek.zeroize();
+    result
+}
+
+fn seal_pass(
+    dek: &[u8; 32],
+    order: &SnapshotOrder,
+    pass_salt: [u8; 32],
+    volume_root: &Path,
+    sink: &mut dyn ChunkSink,
+) -> Result<Summary, SnapshotError> {
+    let mut writer = SealWriter::new(dek, order.snapshot_id, pass_salt, sink)?;
     archive::archive_to(volume_root, &mut writer)?;
     Ok(writer.finish()?)
 }
@@ -162,9 +179,9 @@ mod tests {
         hybridkem::generate_keypair().expect("provider keypair")
     }
 
-    /// The DEK sealed to the provider for one lease, as the tenant client does.
-    fn wrap(ppub: &PublicKey, lease: u64, dek: &[u8; 32]) -> Vec<u8> {
-        let info = hybridkem::envelope_info(&GENESIS, lease);
+    /// The DEK sealed to the provider for one snapshot, as the tenant client does.
+    fn wrap(ppub: &PublicKey, lease: u64, snap: &[u8; 32], dek: &[u8; 32]) -> Vec<u8> {
+        let info = dek_wrap_info(&GENESIS, lease, &VOLUME, snap);
         hybridkem::seal(ppub, &info, dek).expect("seal")
     }
 
@@ -189,7 +206,7 @@ mod tests {
             sequence: seq,
             consistency: CONSISTENCY_CRASH,
             expires_at_block: 1000,
-            dek_wrapper: wrap(ppub, lease, &DEK),
+            dek_wrapper: wrap(ppub, lease, &snap, &DEK),
             tenant_public_key: key.public_key(),
             signature: Vec::new(),
         };
@@ -574,7 +591,7 @@ mod tests {
         let pub_key = key.public_key();
         let (ppub, ppriv) = provider();
         let mut order = order_for(&key, &ppub, 7, [13; 32], 1);
-        order.dek_wrapper = wrap(&ppub, 8, &DEK); // sealed for lease 8, signed for 7
+        order.dek_wrapper = wrap(&ppub, 8, &[13; 32], &DEK); // sealed for lease 8, signed for 7
         order.signature = key.sign(ORDER_CONTEXT, &order.signed_message()).unwrap();
         let inputs = PassInputs {
             provider: &ppriv,
@@ -600,7 +617,7 @@ mod tests {
         let pub_key = key.public_key();
         let (ppub, ppriv) = provider();
         let mut order = order_for(&key, &ppub, 7, [14; 32], 1);
-        let info = hybridkem::envelope_info(&GENESIS, 7);
+        let info = dek_wrap_info(&GENESIS, 7, &VOLUME, &[14; 32]);
         order.dek_wrapper = hybridkem::seal(&ppub, &info, &[1u8; 31]).unwrap();
         order.signature = key.sign(ORDER_CONTEXT, &order.signed_message()).unwrap();
         let inputs = PassInputs {
