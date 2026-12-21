@@ -1,0 +1,33 @@
+# Object storage, tenant side (ADR-068)
+
+`tenantctl object` stores encrypted objects on storage nodes that providers run inside their Agent ([setup](provider-agent.md#storage-node-adr-068), [design](../docs/adr/068-storage-nodes-and-encrypted-objects.md), issue #58). It is meant for test networks: **no node promises to keep anything** and nothing is paid. Keep your own copy of whatever you cannot lose.
+
+## Set up once
+
+```bash
+tenantctl keystore new --out storage.key   # the storage client key; use one that is not your wallet
+tenantctl object key --key storage.key     # its public half: ask each node operator to list it
+tenantctl secrets init --root root.seed    # the secrets root, if you have none
+```
+
+## Use
+
+```bash
+chain=http://127.0.0.1:9944                # your own node; a remote one needs --trust-rpc
+nodes=<account>@<host>:<port>,<account>@<host>:<port>,<account>@<host>:<port>
+base="--index index.json --key storage.key --chain $chain"
+
+tenantctl object put    $base --root root.seed --nodes $nodes --name report --file report.pdf
+tenantctl object get    $base --root root.seed --name report --out report.pdf
+tenantctl object ls     --index index.json
+tenantctl object audit  $base --name report
+tenantctl object repair $base --nodes $nodes --name report
+tenantctl object rm     $base --name report
+```
+
+- `<account>` is the provider's account. The client reads that account's key from the finalized registry and accepts no other certificate; a suspended or removed provider is refused.
+- `put` writes three copies on three accounts and succeeds with two. Objects are at most 256 MiB.
+- **Back up the index.** It holds the only copy of each object's wrapped key: without it the objects are lost, even with the secrets root.
+- Nodes see ciphertext, its padded size, your storage public key and your address.
+- `audit` asks each holder for one random part of the object. It catches a lost copy, but a partly damaged one only by chance. `repair` reads every copy in full, and replaces those that are missing or wrong.
+- `rm` destroys the object's key in the index first, then asks the holders to delete. A holder that is down keeps bytes nobody can read.
