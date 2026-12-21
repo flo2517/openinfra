@@ -105,6 +105,9 @@ fn io_err(what: &'static str) -> ArchiveError {
 /// DEK with one snapshot ID must not seal two passes (Amendment 1 §C).
 pub struct SealWriter<'a> {
     aead: ChaCha20Poly1305,
+    /// The per-pass block key, wiped when the writer is dropped. Never read.
+    #[allow(dead_code)]
+    key: zeroize::Zeroizing<[u8; 32]>,
     id: [u8; 32],
     block: [u8; BLOCK_SIZE],
     filled: usize,
@@ -132,10 +135,12 @@ impl<'a> SealWriter<'a> {
         let hk = Hkdf::<Sha256>::new(Some(&pass_salt), dek);
         let mut key = [0u8; 32];
         hk.expand(&info, &mut key).map_err(|_| io_err("hkdf"))?;
+        zeroize::Zeroize::zeroize(&mut info);
         let chunk_buf = Vec::with_capacity(BLOCKS_PER_CHUNK * SEALED_BLOCK);
         let buffer_bytes = chunk_buf.capacity() + BLOCK_SIZE;
         Ok(Self {
             aead: ChaCha20Poly1305::new((&key).into()),
+            key: zeroize::Zeroizing::new(key),
             id,
             block: [0u8; BLOCK_SIZE],
             filled: 0,
