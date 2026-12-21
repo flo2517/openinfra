@@ -57,6 +57,58 @@ export function encodeSchedulingScheduleWorkloadCall(args: { workloadIdHash: Uin
   ]);
 }
 
+/** Scheduling::abandon_unstarted_lease: pallet 19, call 1. */
+export function encodeSchedulingAbandonUnstartedLeaseCall(args: { leaseId: bigint }): Uint8Array {
+  return concatAll([
+    Uint8Array.of(19, 1),
+    leBytes(args.leaseId, 8),
+  ]);
+}
+
+/** Scheduling::confirm_deployed: pallet 19, call 2. */
+export function encodeSchedulingConfirmDeployedCall(args: { leaseId: bigint }): Uint8Array {
+  return concatAll([
+    Uint8Array.of(19, 2),
+    leBytes(args.leaseId, 8),
+  ]);
+}
+
+/** Scheduling::set_on_chain_scheduling: pallet 19, call 3. */
+export function encodeSchedulingSetOnChainSchedulingCall(args: { enabled: boolean }): Uint8Array {
+  return concatAll([
+    Uint8Array.of(19, 3),
+    Uint8Array.of(args.enabled ? 1 : 0),
+  ]);
+}
+
+/** Scheduling::confirm_deployed_by_provider: pallet 19, call 4. */
+export function encodeSchedulingConfirmDeployedByProviderCall(args: { leaseId: bigint }): Uint8Array {
+  return concatAll([
+    Uint8Array.of(19, 4),
+    leBytes(args.leaseId, 8),
+  ]);
+}
+
+/** Lease::create_lease: pallet 12, call 0. */
+export function encodeLeaseCreateLeaseCall(args: { leaseId: bigint; provider: Uint8Array; resourceHash: Uint8Array; duration: number }): Uint8Array {
+  return concatAll([
+    Uint8Array.of(12, 0),
+    leBytes(args.leaseId, 8),
+    fixedBytes(args.provider, 32),
+    fixedBytes(args.resourceHash, 32),
+    leBytes(args.duration, 4),
+  ]);
+}
+
+/** Lease::update_lease_state: pallet 12, call 1. */
+export function encodeLeaseUpdateLeaseStateCall(args: { leaseId: bigint; newState: 0 | 1 | 2 | 3 | 4 }): Uint8Array {
+  return concatAll([
+    Uint8Array.of(12, 1),
+    leBytes(args.leaseId, 8),
+    Uint8Array.of(args.newState),
+  ]);
+}
+
 /** Lease::request_completion: pallet 12, call 2. */
 export function encodeLeaseRequestCompletionCall(args: { leaseId: bigint }): Uint8Array {
   return concatAll([

@@ -16,8 +16,18 @@ const types = graph.types;
 // The calls the SDK encodes, looked up by pallet and call name.
 const WANTED = [
   ["Scheduling", "schedule_workload"],
+  ["Scheduling", "abandon_unstarted_lease"],
+  ["Scheduling", "confirm_deployed"],
+  ["Scheduling", "set_on_chain_scheduling"],
+  ["Scheduling", "confirm_deployed_by_provider"],
+  ["Lease", "create_lease"],
+  ["Lease", "update_lease_state"],
   ["Lease", "request_completion"],
 ];
+
+// An enum whose variants carry no data is one byte: the variant index.
+const isUnitEnum = (t) => t.kind === "variant" && t.variants.every((v) => v.fields.length === 0);
+const enumMembers = (t) => t.variants.map((v) => v.index).join(" | ");
 
 const PRIMITIVE_TS = {
   bool: "boolean", u8: "number", u16: "number", u32: "number", u64: "bigint", u128: "bigint",
@@ -48,6 +58,9 @@ function typeName(id) {
     case "array":
     case "sequence":
       return isU8(t.of) ? "Uint8Array" : `${typeName(t.of)}[]`;
+    case "variant":
+      if (!isUnitEnum(t)) throw new Error(`enum ${t.path} has data-carrying variants, not supported`);
+      return enumMembers(t);
     case "composite":
       if (isUnit(t)) return "null";
       if (isWrapper(t)) {
@@ -71,6 +84,9 @@ function encoderBody(id, value) {
     }
     case "compact":
       return `compact(BigInt(${value}))`;
+    case "variant":
+      if (!isUnitEnum(t)) throw new Error(`enum ${t.path} has data-carrying variants, not supported`);
+      return `Uint8Array.of(${value})`;
     case "array":
       if (isU8(t.of)) return `fixedBytes(${value}, ${t.len})`;
       return `concatAll(${value}.map((item: ${typeName(t.of)}) => ${encoderBody(t.of, "item")}))`;
