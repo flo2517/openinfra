@@ -1,29 +1,35 @@
 #!/usr/bin/env bash
 # Suite 76: ADR-051 stage 2 -- signed SecretUpdate with live rotation, on a
-# running pull-mode Agent with secret_sync enabled. Rows, reported one by one:
+# running pull-mode Agent. Rows, reported one by one:
 #
-#   row 1  a tenant submits a workload with one secret (v1), tenantctl submit
-#          --tsi-seed --secret. The Agent deploys it. The host file and the
-#          container's /run/openinfra/secrets/db both hold v1.
-#   row 2  tenantctl secret-update writes version 2. Within a few sync
-#          intervals the host file and the container both hold v2.
-#   row 3  a replay of version 2 with another value is refused. The host file
-#          and the container still hold v2.
+#   row 1  setting OFF. A tenant submits a workload with one secret (v1). The
+#          Agent deploys it: the host file and the container's
+#          /run/openinfra/secrets/db both hold v1. Over three and a half sync
+#          intervals, the counting forwarder sees ZERO /secret-updates/
+#          requests. This is the "off by default" check on the running Agent.
+#   row 2  setting ON (Agent restarted). tenantctl secret-update writes v2. The
+#          sync pass applies it: host file and container hold v2, with no
+#          restart of the workload. The forwarder now counts requests, which is
+#          the positive control for row 1.
+#   row 3  a replay of v2 with another value is refused. Host file and container
+#          still hold v2.
+#   row 4  an update posted under a DIFFERENT wallet (the consumer) is refused by
+#          the mailbox (403). Host file and container still hold v2.
+#   row 5  the Agent restarts. The latest value (v2) survives the restart on the
+#          host file and in the container.
 #
-# Not covered here: the "setting off" row. The mailbox does not log requests,
-# and the shared fixture starts the Agent on a fixed mailbox port, so a count
-# of requests needs a fixture hook first. The settings test covers the default.
+# Setup: the shared fixture is tests/e2e/lib/delivery_fixture.sh (moved from suite
+# 70, unchanged). The Agent's sync setting is taken from the environment, which
+# start_chain_mode_agent inherits (its agent start runs in a subshell of this
+# script). OPENINFRA_AGENT_SECRETS_DIR is a /dev/shm tmpfs directory, so no
+# compose file changes. E2E_AGENT_MAILBOX_URL sends the Agent's mailbox traffic
+# through the counting forwarder (tests/e2e/lib/count_secret_updates.py), which
+# forwards every request to the fixture's mailbox on 28081 (the fixture's fixed
+# port).
 #
-# The Agent is started with OPENINFRA_SECRET_SYNC_ENABLED=true and a 10 s
-# interval (the floor). OPENINFRA_AGENT_SECRETS_DIR points at a tmpfs
-# directory, so no compose file changes.
-#
-# Assumption to confirm on the first run: start_chain_mode_agent inherits the
-# environment of this script, so the two exports below reach the Agent.
-#
-# STATUS: NOT RUN. Written from the code (executor mount path, tenantctl flags,
-# the shared fixture), checked for syntax only. The first real run is the E2E
-# queue's.
+# STATUS: NOT RUN. Written from the code (executor mount path /run/openinfra/secrets,
+# tenantctl flags checked with `tenantctl submit -h` and `secret-update -h`), and
+# checked for syntax only. The first real run is the E2E queue's.
 
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -56,7 +62,7 @@ if [[ "$chain_spec_version" != "$tenant_spec_version" || "$chain_tx_version" != 
 fi
 log "runtime version gate passed (spec=$chain_spec_version tx=$chain_tx_version -- the delivery runtime)"
 
-export OPENINFRA_SECRET_SYNC_ENABLED=true
+export OPENINFRA_SECRET_SYNC_ENABLED=false
 export OPENINFRA_SECRET_SYNC_INTERVAL_SECS=10
 secrets_dir="/dev/shm/oi-e2e-76-$(uuidgen)"
 mkdir -p "$secrets_dir"
@@ -64,18 +70,54 @@ chmod 700 "$secrets_dir"
 register_cleanup "rm -rf \"$secrets_dir\""
 export OPENINFRA_AGENT_SECRETS_DIR="$secrets_dir"
 
+# The counting forwarder sits in front of the fixture's mailbox (28081, fixed in
+# the fixture). It must listen before the Agent starts, so it starts here.
+count_port=28091
+count_file="$(mktemp)"
+register_cleanup "rm -f \"$count_file\""
+python3 "$repo_root/tests/e2e/lib/count_secret_updates.py" "$count_port" 28081 "$count_file" &
+count_pid=$!
+register_cleanup "kill $count_pid >/dev/null 2>&1 || true"
+wait_until 10 1 "the counting forwarder to listen" \
+  bash -c "exec 3<>/dev/tcp/127.0.0.1/$count_port" \
+  || fail "the counting forwarder did not start on $count_port"
+export E2E_AGENT_MAILBOX_URL="http://127.0.0.1:${count_port}"
+
 # --- the shared delivery fixture (tests/e2e/lib/delivery_fixture.sh) ----------
 . "$repo_root/tests/e2e/lib/delivery_fixture.sh"
 
-# --- the TSI seed (64 bytes, the composite seed file) and the secret values ---
+# --- seeds and values ----------------------------------------------------------
 tsi_seed="$test_dir/tsi.seed"
 head -c 64 /dev/urandom >"$tsi_seed"
 chmod 600 "$tsi_seed"
+other_wallet="$test_dir/other-wallet.key"
+head -c 32 /dev/urandom >"$other_wallet"
+chmod 600 "$other_wallet"
 printf 'value-one' >"$test_dir/db-v1"
 printf 'value-two' >"$test_dir/db-v2"
 printf 'replayed-value' >"$test_dir/db-replay"
+printf 'forged-value' >"$test_dir/db-forged"
 
-# --- row 1: submit with a secret, deploy, the mount holds v1 -------------------
+restart_agent() {
+  local pid
+  pid="$(cat "$agent_dir/agent.pid" 2>/dev/null || true)"
+  [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
+  [[ -n "$pid" ]] && wait "$pid" 2>/dev/null || true
+  eval "$(agent_server_tls_env)"
+  ( cd "$agent_dir" || exit 1
+    exec "$E2E_BIN_DIR/agent-cli" start >>"$agent_dir/start.log" 2>&1
+  ) &
+  local new_pid=$!
+  echo "$new_pid" >"$agent_dir/agent.pid"
+  register_cleanup "kill $new_pid >/dev/null 2>&1 || true; wait $new_pid 2>/dev/null || true"
+  wait_until 15 1 "heartbeat TTL after the Agent restart" heartbeat_ttl_positive "$provider_id" \
+    || fail "the Agent did not report a heartbeat after restart"
+}
+
+host_file_for() { echo "$secrets_dir/$1/db"; }
+container_db() { docker exec "openinfra-$1" cat /run/openinfra/secrets/db 2>/dev/null || true; }
+
+# --- row 1: setting OFF: submit with a secret, deploy, then no sync requests ---
 row1_workload="$(uuidgen)"
 row1_out="$test_dir/row1.out"
 set +e
@@ -103,16 +145,20 @@ row1_provider="$(sed -n 's/^provider: *//p' "$row1_out" | head -1)"
 wait_until 180 3 "the Agent to deploy the workload with its secret (start.log)" \
   grep -q "pull-path deploy succeeded from a verified tenant-signed spec" "$agent_dir/start.log" \
   || fail "row 1: the Agent never deployed the workload with a secret (see $agent_dir/start.log)"
-
-host_file="$secrets_dir/$row1_workload/db"
+host_file="$(host_file_for "$row1_workload")"
 wait_until 60 2 "the host secret file to appear" test -f "$host_file" \
   || fail "row 1: no host secret file at $host_file"
 [[ "$(cat "$host_file")" == "value-one" ]] || fail "row 1: the host file does not hold v1"
-container_value="$(docker exec "openinfra-${row1_workload}" cat /run/openinfra/secrets/db 2>/dev/null || true)"
-[[ "$container_value" == "value-one" ]] || fail "row 1: the container does not see v1 at /run/openinfra/secrets/db (got '$container_value')"
-log "row 1: the workload runs with secret db=v1, mounted read-only at /run/openinfra/secrets/db"
+[[ "$(container_db "$row1_workload")" == "value-one" ]] || fail "row 1: the container does not see v1 at /run/openinfra/secrets/db"
 
-# --- row 2: rotation to version 2 reaches the host file and the container -----
+sleep 35
+off_requests="$(grep -c "/secret-updates/" "$count_file" || true)"
+[[ "$off_requests" == "0" ]] || fail "row 1 (setting off): the Agent made $off_requests /secret-updates/ request(s) with secret_sync disabled"
+log "row 1: deployed with secret v1 (host file and container); setting OFF made 0 /secret-updates/ requests in 35 s"
+
+# --- row 2: restart with the setting ON; v2 is applied without restarting the workload ---
+export OPENINFRA_SECRET_SYNC_ENABLED=true
+restart_agent
 "$E2E_BIN_DIR/tenantctl" secret-update \
   --wallet "$tenant_seed" \
   --tsi-seed "$tsi_seed" \
@@ -125,31 +171,47 @@ log "row 1: the workload runs with secret db=v1, mounted read-only at /run/openi
   --version 2 \
   --not-after 1000000000 \
   || fail "row 2: tenantctl secret-update (version 2) failed"
-
 wait_until 120 3 "the host secret file to hold v2 (the sync pass applies it)" \
   bash -c "[[ \"\$(cat '$host_file')\" == value-two ]]" \
   || fail "row 2: the Agent did not apply version 2 within 120 s (see $agent_dir/start.log)"
-container_value="$(docker exec "openinfra-${row1_workload}" cat /run/openinfra/secrets/db 2>/dev/null || true)"
-[[ "$container_value" == "value-two" ]] || fail "row 2: the container does not see v2 (got '$container_value')"
-log "row 2: version 2 is live in the mount, without a restart"
+[[ "$(container_db "$row1_workload")" == "value-two" ]] || fail "row 2: the container does not see v2"
+on_requests="$(grep -c "/secret-updates/" "$count_file" || true)"
+[[ "$on_requests" -gt 0 ]] || fail "row 2: the counting forwarder saw no requests with the setting on (the counter is not a valid control)"
+log "row 2: version 2 is live in the mount without restarting the workload ($on_requests sync requests counted)"
 
-# --- row 3: a replay of version 2 is refused, the value stays v2 --------------
+# --- row 3: a replay of version 2 is refused ---------------------------------
 "$E2E_BIN_DIR/tenantctl" secret-update \
-  --wallet "$tenant_seed" \
-  --tsi-seed "$tsi_seed" \
-  --chain "$chain_rpc" \
-  --mailbox "http://127.0.0.1:${mailbox_port}" \
-  --lease-id "$row1_lease" \
-  --provider "$row1_provider" \
-  --secret-name db \
-  --value-file "$test_dir/db-replay" \
-  --version 2 \
-  --not-after 1000000000 \
+  --wallet "$tenant_seed" --tsi-seed "$tsi_seed" --chain "$chain_rpc" \
+  --mailbox "http://127.0.0.1:${mailbox_port}" --lease-id "$row1_lease" \
+  --provider "$row1_provider" --secret-name db \
+  --value-file "$test_dir/db-replay" --version 2 --not-after 1000000000 \
   || fail "row 3: tenantctl secret-update (replay) could not post the replay"
 sleep 30
 [[ "$(cat "$host_file")" == "value-two" ]] || fail "row 3: a replayed version 2 changed the host file"
-container_value="$(docker exec "openinfra-${row1_workload}" cat /run/openinfra/secrets/db 2>/dev/null || true)"
-[[ "$container_value" == "value-two" ]] || fail "row 3: a replay changed the container's value (got '$container_value')"
+[[ "$(container_db "$row1_workload")" == "value-two" ]] || fail "row 3: a replayed version 2 changed the container"
 log "row 3: a replay of version 2 was refused; the value stayed v2"
 
-echo "suite 76 rows 1-3: reported above. Not run in this session."
+# --- row 4: an update under a different wallet is refused by the mailbox -----
+set +e
+forged_out="$("$E2E_BIN_DIR/tenantctl" secret-update \
+  --wallet "$other_wallet" --tsi-seed "$tsi_seed" --chain "$chain_rpc" \
+  --mailbox "http://127.0.0.1:${mailbox_port}" --lease-id "$row1_lease" \
+  --provider "$row1_provider" --secret-name db \
+  --value-file "$test_dir/db-forged" --version 3 --not-after 1000000000 2>&1)"
+forged_rc=$?
+set -e
+[[ "$forged_rc" != "0" ]] || fail "row 4: an update under a different wallet was accepted by the mailbox"
+grep -q "403" <<<"$forged_out" || log "row 4: note: the refusal did not name 403 (output: $forged_out)"
+sleep 30
+[[ "$(cat "$host_file")" == "value-two" ]] || fail "row 4: a wrong-wallet update changed the host file"
+[[ "$(container_db "$row1_workload")" == "value-two" ]] || fail "row 4: a wrong-wallet update changed the container"
+log "row 4: an update under a different wallet was refused; the value stayed v2"
+
+# --- row 5: the latest value survives an Agent restart -----------------------
+restart_agent
+sleep 15
+[[ "$(cat "$host_file")" == "value-two" ]] || fail "row 5: the host file lost v2 across the Agent restart"
+[[ "$(container_db "$row1_workload")" == "value-two" ]] || fail "row 5: the container lost v2 across the Agent restart"
+log "row 5: the latest value (v2) survives an Agent restart"
+
+echo "suite 76 rows 1-5: reported above. Not run in this session."
