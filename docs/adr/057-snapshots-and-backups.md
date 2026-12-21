@@ -637,7 +637,7 @@ The anchor is supplied by the verifier from its own source. The manifest never s
 
 **Vectors.** A pinned manifest encoding is a requirement before a second implementation relies on it. Until then, the Go round-trip tests stand in (`TestManifestEncodeDecodeRoundTrip`, `TestOpenSnapshotHappyPath`).
 
-**Restore limits (review E1, E2, E3).** A snapshot with a setuid or setgid mode is refused, not stripped, because the mode is hashed. Its record count is bounded at 2^20 before any write. A link's mode must be 0777.
+**Restore limits (review E1, E2, E3).** A snapshot with a setuid or setgid mode is refused, not stripped, because the mode is hashed. Its record count is bounded at 2^20 before any write. A link's mode must be 0777. The archiver applies the same two bounds when it writes, so a volume with a setuid or setgid file, or with 2^20 records or more (counting the root and not the end marker), is refused before any chunk is sealed: such a volume cannot be snapshotted in v1, and no snapshot is produced that restore would refuse.
 
 ## Amendment 3 (Proposed): v1 storage of sealed chunks, packed objects, tenant-client restore
 

@@ -64,7 +64,15 @@ pub fn run_snapshot(
     volume_root: &Path,
     sink: &mut dyn ChunkSink,
 ) -> Result<Summary, SnapshotError> {
-    run_snapshot_with_salt(enabled, order, inputs, fresh_pass_salt(), ledger, volume_root, sink)
+    run_snapshot_with_salt(
+        enabled,
+        order,
+        inputs,
+        fresh_pass_salt(),
+        ledger,
+        volume_root,
+        sink,
+    )
 }
 
 /// The pass with a fixed salt. For the vector tests only; production code calls
@@ -117,7 +125,12 @@ mod tests {
         CompositeKeyPair::generate(ParamSet::Composite65).expect("keygen")
     }
 
-    fn signed(key: &CompositeKeyPair, id: [u8; 32], sequence: u64, consistency: u8) -> SnapshotOrder {
+    fn signed(
+        key: &CompositeKeyPair,
+        id: [u8; 32],
+        sequence: u64,
+        consistency: u8,
+    ) -> SnapshotOrder {
         let mut o = SnapshotOrder {
             snapshot_id: id,
             sequence,
@@ -148,11 +161,21 @@ mod tests {
         let key = tenant();
         let order = signed(&key, [1; 32], 1, CONSISTENCY_CRASH);
         let pub_key = key.public_key();
-        let inputs = PassInputs { dek: &DEK, lease_tenant_key: &pub_key };
+        let inputs = PassInputs {
+            dek: &DEK,
+            lease_tenant_key: &pub_key,
+        };
         let mut sink = Collected::default();
         let mut ledger = MemoryLedger::default();
-        let err = run_snapshot(false, &order, &inputs, &mut ledger, std::path::Path::new("/nonexistent"), &mut sink)
-            .unwrap_err();
+        let err = run_snapshot(
+            false,
+            &order,
+            &inputs,
+            &mut ledger,
+            std::path::Path::new("/nonexistent"),
+            &mut sink,
+        )
+        .unwrap_err();
         assert!(matches!(err, SnapshotError::Disabled));
         assert!(sink.chunks.is_empty());
         assert_eq!(ledger.last_sequence(&[1; 32]), None);
@@ -164,11 +187,18 @@ mod tests {
         let bob = tenant();
         let order = signed(&bob, [2; 32], 1, CONSISTENCY_CRASH);
         let alice_pub = alice.public_key();
-        let inputs = PassInputs { dek: &DEK, lease_tenant_key: &alice_pub };
+        let inputs = PassInputs {
+            dek: &DEK,
+            lease_tenant_key: &alice_pub,
+        };
         let mut sink = Collected::default();
         let mut ledger = MemoryLedger::default();
-        let err = run_snapshot(true, &order, &inputs, &mut ledger, &volume(), &mut sink).unwrap_err();
-        assert!(matches!(err, SnapshotError::Order(OrderError::WrongTenant)), "{err:?}");
+        let err =
+            run_snapshot(true, &order, &inputs, &mut ledger, &volume(), &mut sink).unwrap_err();
+        assert!(
+            matches!(err, SnapshotError::Order(OrderError::WrongTenant)),
+            "{err:?}"
+        );
         assert!(sink.chunks.is_empty());
     }
 
@@ -178,11 +208,18 @@ mod tests {
         let mut order = signed(&key, [3; 32], 1, CONSISTENCY_CRASH);
         order.sequence = 2;
         let pub_key = key.public_key();
-        let inputs = PassInputs { dek: &DEK, lease_tenant_key: &pub_key };
+        let inputs = PassInputs {
+            dek: &DEK,
+            lease_tenant_key: &pub_key,
+        };
         let mut sink = Collected::default();
         let mut ledger = MemoryLedger::default();
-        let err = run_snapshot(true, &order, &inputs, &mut ledger, &volume(), &mut sink).unwrap_err();
-        assert!(matches!(err, SnapshotError::Order(OrderError::BadSignature)), "{err:?}");
+        let err =
+            run_snapshot(true, &order, &inputs, &mut ledger, &volume(), &mut sink).unwrap_err();
+        assert!(
+            matches!(err, SnapshotError::Order(OrderError::BadSignature)),
+            "{err:?}"
+        );
         assert_eq!(ledger.last_sequence(&[3; 32]), None);
     }
 
@@ -190,14 +227,39 @@ mod tests {
     fn refuses_a_replayed_sequence_and_records_the_first_use() {
         let key = tenant();
         let pub_key = key.public_key();
-        let inputs = PassInputs { dek: &DEK, lease_tenant_key: &pub_key };
+        let inputs = PassInputs {
+            dek: &DEK,
+            lease_tenant_key: &pub_key,
+        };
         let mut ledger = MemoryLedger::default();
         let root = volume();
         let first = signed(&key, [4; 32], 5, CONSISTENCY_CRASH);
-        run_snapshot(true, &first, &inputs, &mut ledger, &root, &mut Collected::default()).expect("first pass");
+        run_snapshot(
+            true,
+            &first,
+            &inputs,
+            &mut ledger,
+            &root,
+            &mut Collected::default(),
+        )
+        .expect("first pass");
         assert_eq!(ledger.last_sequence(&[4; 32]), Some(5));
-        let again = run_snapshot(true, &first, &inputs, &mut ledger, &root, &mut Collected::default()).unwrap_err();
-        assert!(matches!(again, SnapshotError::Order(OrderError::Replay { got: 5, last: 5 })), "{again:?}");
+        let again = run_snapshot(
+            true,
+            &first,
+            &inputs,
+            &mut ledger,
+            &root,
+            &mut Collected::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                again,
+                SnapshotError::Order(OrderError::Replay { got: 5, last: 5 })
+            ),
+            "{again:?}"
+        );
     }
 
     #[test]
@@ -205,9 +267,20 @@ mod tests {
         let key = tenant();
         let order = signed(&key, [5; 32], 1, CONSISTENCY_QUIESCED);
         let pub_key = key.public_key();
-        let inputs = PassInputs { dek: &DEK, lease_tenant_key: &pub_key };
+        let inputs = PassInputs {
+            dek: &DEK,
+            lease_tenant_key: &pub_key,
+        };
         let mut ledger = MemoryLedger::default();
-        let err = run_snapshot(true, &order, &inputs, &mut ledger, &volume(), &mut Collected::default()).unwrap_err();
+        let err = run_snapshot(
+            true,
+            &order,
+            &inputs,
+            &mut ledger,
+            &volume(),
+            &mut Collected::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, SnapshotError::QuiescedNotSupported));
         assert_eq!(ledger.last_sequence(&[5; 32]), None);
     }
@@ -216,12 +289,16 @@ mod tests {
     fn pass_seals_the_volume_and_reports_its_content_root() {
         let key = tenant();
         let pub_key = key.public_key();
-        let inputs = PassInputs { dek: &DEK, lease_tenant_key: &pub_key };
+        let inputs = PassInputs {
+            dek: &DEK,
+            lease_tenant_key: &pub_key,
+        };
         let mut ledger = MemoryLedger::default();
         let root = volume();
         let order = signed(&key, [6; 32], 1, CONSISTENCY_CRASH);
         let mut sink = Collected::default();
-        let summary = run_snapshot(true, &order, &inputs, &mut ledger, &root, &mut sink).expect("pass");
+        let summary =
+            run_snapshot(true, &order, &inputs, &mut ledger, &root, &mut sink).expect("pass");
         let stream = archive::archive_directory(&root).expect("archive");
         assert_eq!(summary.stream_len, stream.len() as u64);
         assert_eq!(summary.content_root, hash::content_root(&stream));

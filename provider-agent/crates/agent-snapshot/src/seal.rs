@@ -98,7 +98,7 @@ fn aad(id: &[u8; 32], index: u64) -> Vec<u8> {
 }
 
 fn io_err(what: &'static str) -> ArchiveError {
-    ArchiveError::Io(io::Error::new(io::ErrorKind::Other, what))
+    ArchiveError::Io(io::Error::other(what))
 }
 
 /// One pass of sealing. `pass_salt` must be fresh for every pass, and one
@@ -231,7 +231,7 @@ impl Write for SealWriter<'_> {
             buf = &buf[take..];
             if self.filled == BLOCK_SIZE {
                 self.seal_block()
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                    .map_err(|e| io::Error::other(e.to_string()))?;
             }
         }
         Ok(total)

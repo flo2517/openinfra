@@ -75,13 +75,38 @@ fn fstatat_nofollow(dirfd: RawFd, name: &CStr) -> io::Result<libc::stat> {
     Ok(st)
 }
 
-fn openat_nofollow(dirfd: RawFd, name: &CStr, dir: bool) -> io::Result<OwnedFd> {
-    let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+/// Opens a child for reading, but only if it is a regular file (`dir` false) or
+/// a directory (`dir` true). The type is decided on an `O_PATH` handle, which
+/// never opens a FIFO, device or socket, so a swapped entry cannot block the
+/// pass (security review A1). Returns `None` when the child is another type.
+/// The read descriptor is the same inode, reopened through `/proc/self/fd`.
+fn open_read(dirfd: RawFd, name: &CStr, dir: bool) -> io::Result<Option<OwnedFd>> {
+    let p = cvt(unsafe {
+        libc::openat(
+            dirfd,
+            name.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    })?;
+    let p = unsafe { OwnedFd::from_raw_fd(p) };
+    let want = if dir { libc::S_IFDIR } else { libc::S_IFREG };
+    let pst = fstat(p.as_raw_fd())?;
+    if pst.st_mode & libc::S_IFMT != want {
+        return Ok(None);
+    }
+    let link = CString::new(format!("/proc/self/fd/{}", p.as_raw_fd()))
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let mut flags = libc::O_RDONLY | libc::O_CLOEXEC;
     if dir {
         flags |= libc::O_DIRECTORY;
     }
-    let fd = cvt(unsafe { libc::openat(dirfd, name.as_ptr(), flags) })?;
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    let fd = cvt(unsafe { libc::open(link.as_ptr(), flags) })?;
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let st = fstat(fd.as_raw_fd())?;
+    if (st.st_dev, st.st_ino) != (pst.st_dev, pst.st_ino) || st.st_mode & libc::S_IFMT != want {
+        return Ok(None);
+    }
+    Ok(Some(fd))
 }
 
 /// Number of extended attributes; a filesystem without xattrs counts as zero.
@@ -134,13 +159,15 @@ fn readlinkat(dirfd: RawFd, name: &CStr) -> io::Result<Vec<u8>> {
 
 /// Names of the entries of the directory open at dirfd, without "." and "..".
 /// The descriptor is duplicated, so dirfd stays usable.
-fn list_dir(dirfd: RawFd) -> io::Result<Vec<Vec<u8>>> {
+/// Fails with `TooLarge` as soon as more than `max` names have been read
+/// (security review A3), so a huge directory is never held in memory.
+fn list_dir_limited(dirfd: RawFd, max: usize) -> Result<Vec<Vec<u8>>, ArchiveError> {
     let dup = cvt(unsafe { libc::dup(dirfd) })?;
     let dir = unsafe { libc::fdopendir(dup) };
     if dir.is_null() {
         let e = last_errno();
         unsafe { libc::close(dup) };
-        return Err(e);
+        return Err(e.into());
     }
     let mut names = Vec::new();
     loop {
@@ -151,6 +178,10 @@ fn list_dir(dirfd: RawFd) -> io::Result<Vec<Vec<u8>>> {
         }
         let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
         if name != b"." && name != b".." {
+            if names.len() >= max {
+                unsafe { libc::closedir(dir) };
+                return Err(ArchiveError::TooLarge);
+            }
             names.push(name.to_vec());
         }
     }
@@ -158,7 +189,7 @@ fn list_dir(dirfd: RawFd) -> io::Result<Vec<Vec<u8>>> {
     let raw = err.raw_os_error().unwrap_or(0);
     unsafe { libc::closedir(dir) };
     if raw != 0 {
-        return Err(err);
+        return Err(err.into());
     }
     Ok(names)
 }
@@ -232,6 +263,7 @@ fn same_stat(a: &libc::stat, b: &libc::stat) -> bool {
 }
 
 /// Writes one record header; the data (if any) follows from the caller.
+#[allow(clippy::too_many_arguments)] // the eight record fields of ARCHIVE_V1
 fn write_header(
     out: &mut dyn Write,
     path: &[u8],
@@ -258,6 +290,38 @@ struct Walk<'a> {
     out: &'a mut dyn Write,
     total: u64,
     buf: Vec<u8>,
+    records: u64,
+    max_records: u64,
+}
+
+/// Records one archive may hold, one below the restore bound of 2^20 (ADR-057
+/// Amendment 2, restore limits). A stream the restore would refuse is never written.
+pub const MAX_RECORDS: u64 = 1 << 20;
+const SETID_BITS: u32 = 0o6000;
+
+/// The one place a record header is written. It refuses what restore refuses
+/// (setuid and setgid modes, too many records), so the writer cannot produce a
+/// snapshot that can never be restored (security review W1).
+#[allow(clippy::too_many_arguments)] // the eight record fields of ARCHIVE_V1
+fn emit(
+    w: &mut Walk,
+    path: &[u8],
+    kind: Kind,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    mtime: i64,
+    data_len: u64,
+) -> Result<(), ArchiveError> {
+    if mode & SETID_BITS != 0 {
+        return Err(unsupported(path, "setuid or setgid mode"));
+    }
+    if w.records >= w.max_records {
+        return Err(ArchiveError::TooLarge);
+    }
+    w.records += 1;
+    write_header(w.out, path, kind, mode, uid, gid, mtime, data_len)?;
+    Ok(())
 }
 
 fn changed(path: &[u8]) -> ArchiveError {
@@ -304,7 +368,7 @@ fn write_record(
     let st = child.st;
     match st.st_mode & libc::S_IFMT {
         libc::S_IFDIR => {
-            let fd = openat_nofollow(dirfd, &cname, true)?;
+            let fd = open_read(dirfd, &cname, true)?.ok_or_else(|| changed(&path))?;
             let fst = fstat(fd.as_raw_fd())?;
             if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino)
                 || fst.st_mode & libc::S_IFMT != libc::S_IFDIR
@@ -314,8 +378,8 @@ fn write_record(
             if xattr_count_fd(fd.as_raw_fd())? > 0 {
                 return Err(unsupported(&path, "extended attributes"));
             }
-            write_header(
-                w.out,
+            emit(
+                w,
                 &path,
                 Kind::Dir,
                 fst.st_mode & MAX_MODE,
@@ -328,7 +392,7 @@ fn write_record(
             Ok(())
         }
         libc::S_IFREG => {
-            let fd = openat_nofollow(dirfd, &cname, false)?;
+            let fd = open_read(dirfd, &cname, false)?.ok_or_else(|| changed(&path))?;
             let fst = fstat(fd.as_raw_fd())?;
             if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino)
                 || fst.st_mode & libc::S_IFMT != libc::S_IFREG
@@ -349,8 +413,8 @@ fn write_record(
             if w.total > MAX_TOTAL {
                 return Err(ArchiveError::TooLarge);
             }
-            write_header(
-                w.out,
+            emit(
+                w,
                 &path,
                 Kind::File,
                 fst.st_mode & MAX_MODE,
@@ -401,8 +465,8 @@ fn write_record(
             if w.total > MAX_TOTAL {
                 return Err(ArchiveError::TooLarge);
             }
-            write_header(
-                w.out,
+            emit(
+                w,
                 &path,
                 Kind::Symlink,
                 st.st_mode & MAX_MODE,
@@ -432,7 +496,7 @@ fn walk_subtree(
     let recorded = child.recorded.ok_or_else(|| changed(&path))?;
     let cname = CString::new(child.name.clone())
         .map_err(|_| ArchiveError::PathRejected(String::from_utf8_lossy(&path).into_owned()))?;
-    let fd = openat_nofollow(dirfd, &cname, true)?;
+    let fd = open_read(dirfd, &cname, true)?.ok_or_else(|| changed(&path))?;
     let fst = fstat(fd.as_raw_fd())?;
     if !same_stat(&recorded, &fst) {
         return Err(changed(&path));
@@ -451,10 +515,7 @@ fn walk(
     if depth > MAX_DEPTH {
         return Err(unsupported(dir_path, "directory nesting too deep"));
     }
-    let names = list_dir(dirfd)?;
-    if names.len() > MAX_DIR_ENTRIES {
-        return Err(ArchiveError::TooLarge);
-    }
+    let names = list_dir_limited(dirfd, MAX_DIR_ENTRIES)?;
     let mut children: Vec<Child> = Vec::with_capacity(names.len());
     for name in names {
         let cname = CString::new(name.clone())
@@ -495,6 +556,14 @@ fn walk(
 /// must be a real directory. Memory is bounded by one read buffer and one
 /// directory listing; the walk fails closed on any change it can see.
 pub fn archive_to(root: &Path, out: &mut dyn Write) -> Result<(), ArchiveError> {
+    archive_to_limited(root, out, MAX_RECORDS)
+}
+
+fn archive_to_limited(
+    root: &Path,
+    out: &mut dyn Write,
+    max_records: u64,
+) -> Result<(), ArchiveError> {
     let c =
         CString::new(root.as_os_str().as_bytes()).map_err(|_| ArchiveError::RootNotDirectory)?;
     let fd = cvt(unsafe {
@@ -512,8 +581,15 @@ pub fn archive_to(root: &Path, out: &mut dyn Write) -> Result<(), ArchiveError> 
     if xattr_count_fd(root_fd.as_raw_fd())? > 0 {
         return Err(unsupported(ROOT_PATH, "extended attributes"));
     }
-    write_header(
+    let mut w = Walk {
         out,
+        total: 0,
+        buf: vec![0u8; READ_BUF],
+        records: 0,
+        max_records,
+    };
+    emit(
+        &mut w,
         ROOT_PATH,
         Kind::Dir,
         st.st_mode & MAX_MODE,
@@ -522,11 +598,6 @@ pub fn archive_to(root: &Path, out: &mut dyn Write) -> Result<(), ArchiveError> 
         st.st_mtime,
         0,
     )?;
-    let mut w = Walk {
-        out,
-        total: 0,
-        buf: vec![0u8; READ_BUF],
-    };
     walk(&mut w, root_fd.as_raw_fd(), &[], &st, 0)?;
     w.out.write_all(&[0, 0])?;
     Ok(())
@@ -588,6 +659,12 @@ pub fn encode(entries: &[Entry]) -> Result<Vec<u8>, ArchiveError> {
         if e.mode & !MAX_MODE != 0 {
             return Err(ArchiveError::PathRejected("mode out of range".into()));
         }
+        if e.mode & SETID_BITS != 0 {
+            return Err(unsupported(&e.path, "setuid or setgid mode"));
+        }
+        if i as u64 >= MAX_RECORDS {
+            return Err(ArchiveError::TooLarge);
+        }
         out.extend_from_slice(&(e.path.len() as u16).to_le_bytes());
         out.extend_from_slice(&e.path);
         out.push(e.kind as u8);
@@ -600,4 +677,138 @@ pub fn encode(entries: &[Entry]) -> Result<Vec<u8>, ArchiveError> {
     }
     out.extend_from_slice(&[0, 0]);
     Ok(out)
+}
+
+#[cfg(test)]
+mod review_tests {
+    //! Tests for the security review fixes A1, A3 and W1 (on the archiver PR).
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn fresh_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!("arch-{tag}-{nanos}"));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Writes its bytes to nothing; on the first write it swaps a file that the
+    /// walk has listed but not yet read for a named pipe.
+    struct SwapOnFirstWrite {
+        root: PathBuf,
+        swapped: bool,
+    }
+
+    impl Write for SwapOnFirstWrite {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !self.swapped {
+                self.swapped = true;
+                let victim = self.root.join("z.bin");
+                std::fs::remove_file(&victim)?;
+                let c = CString::new(victim.as_os_str().as_bytes()).unwrap();
+                let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+                assert_eq!(rc, 0, "mkfifo");
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a1_fifo_swapped_in_during_the_pass_is_refused_quickly() {
+        let root = fresh_dir("a1");
+        std::fs::write(root.join("a.txt"), vec![1u8; 100]).unwrap();
+        std::fs::write(root.join("z.bin"), vec![2u8; 100]).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let r = root.clone();
+        std::thread::spawn(move || {
+            let mut out = SwapOnFirstWrite {
+                root: r,
+                swapped: false,
+            };
+            let res = archive_to(&root, &mut out);
+            let _ = tx.send(res.is_err());
+        });
+        // Before the fix the open of the FIFO blocks for ever and this times out.
+        let refused = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the pass must not block on a FIFO");
+        assert!(refused, "a swapped FIFO must fail the pass");
+    }
+
+    #[test]
+    fn a3_listing_limit_is_checked_while_reading() {
+        let root = fresh_dir("a3");
+        for i in 0..5 {
+            std::fs::write(root.join(format!("f{i}")), b"x").unwrap();
+        }
+        let c = CString::new(root.as_os_str().as_bytes()).unwrap();
+        let open = || {
+            let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+            assert!(fd >= 0);
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        };
+        // A fresh descriptor per listing: the offset is shared by the dup.
+        let err = list_dir_limited(open().as_raw_fd(), 3).unwrap_err();
+        assert!(matches!(err, ArchiveError::TooLarge), "{err:?}");
+        assert_eq!(list_dir_limited(open().as_raw_fd(), 5).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn w1_setuid_mode_is_refused_at_archive_time() {
+        let root = fresh_dir("w1a");
+        let f = root.join("suid");
+        std::fs::write(&f, b"x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        let err = archive_directory(&root).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ArchiveError::Unsupported {
+                    why: "setuid or setgid mode",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn w1_record_limit_is_refused_at_archive_time() {
+        let root = fresh_dir("w1b");
+        for n in ["a", "b", "c"] {
+            std::fs::write(root.join(n), b"x").unwrap();
+        }
+        // Root plus three files is four records: a limit of three must refuse.
+        let mut out = Vec::new();
+        let err = archive_to_limited(&root, &mut out, 3).unwrap_err();
+        assert!(matches!(err, ArchiveError::TooLarge), "{err:?}");
+        let mut out = Vec::new();
+        archive_to_limited(&root, &mut out, 4).expect("four records fit a limit of four");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn w1_encode_refuses_setuid_and_the_record_bound() {
+        let root = Entry {
+            path: ROOT_PATH.to_vec(),
+            kind: Kind::Dir,
+            mode: 0o4755,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            data: Vec::new(),
+        };
+        let err = encode(&[root]).unwrap_err();
+        assert!(matches!(err, ArchiveError::Unsupported { .. }), "{err:?}");
+    }
 }
