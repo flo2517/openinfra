@@ -48,7 +48,8 @@ type Config struct {
 	// every operation that talks to a node, and so is Keys.
 	Key  ed25519.PrivateKey
 	Keys KeyResolver
-	// Timeout bounds the exchange of one blob with one node. Zero: 10 minutes.
+	// Timeout bounds the exchange of one blob with one node. Zero: 10 minutes
+	// plus 10 seconds per MiB of the blob, so that a slow link can finish.
 	Timeout time.Duration
 }
 
@@ -66,9 +67,6 @@ func Open(config Config) (*Store, error) {
 		return nil, errors.New("tenantobjects: an index path is required")
 	}
 	store := &Store{indexPath: config.IndexPath, root: config.Root, timeout: config.Timeout}
-	if store.timeout == 0 {
-		store.timeout = 10 * time.Minute
-	}
 	if config.Key != nil {
 		if config.Keys == nil {
 			return nil, errors.New("tenantobjects: a node key resolver is required to talk to nodes")
@@ -129,6 +127,14 @@ func distinctAccounts(nodes []NodeAddress) int {
 	return len(seen)
 }
 
+// bound is the time one node gets to exchange a blob of size bytes.
+func (s *Store) bound(size uint64) time.Duration {
+	if s.timeout > 0 {
+		return s.timeout
+	}
+	return 10*time.Minute + time.Duration(size/LeafSize)*10*time.Second
+}
+
 // sealed is an object encrypted into a temporary file, ready to upload.
 type sealed struct {
 	file *os.File
@@ -143,7 +149,7 @@ func (s *sealed) close() {
 }
 
 func (s *Store) upload(ctx context.Context, address NodeAddress, blob *sealed) error {
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	ctx, cancel := context.WithTimeout(ctx, s.bound(blob.size))
 	defer cancel()
 	n, err := s.dialer.dial(ctx, address)
 	if err != nil {
@@ -317,7 +323,7 @@ func (s *Store) download(ctx context.Context, holder string, e entry, id Hash, k
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	ctx, cancel := context.WithTimeout(ctx, s.bound(blobSize(e.Size)))
 	defer cancel()
 	n, err := s.dialer.dial(ctx, address)
 	if err != nil {
@@ -547,7 +553,7 @@ func (s *Store) Repair(ctx context.Context, name string, candidates []NodeAddres
 // fetch writes a verified copy of the blob from one node into blob's file.
 // Every copy that passes is the same bytes, so a later one may overwrite it.
 func (s *Store) fetch(ctx context.Context, address NodeAddress, blob *sealed) error {
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	ctx, cancel := context.WithTimeout(ctx, s.bound(blob.size))
 	defer cancel()
 	n, err := s.dialer.dial(ctx, address)
 	if err != nil {

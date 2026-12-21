@@ -26,7 +26,7 @@ tenantctl object rm     $base --name report
 ```
 
 - `<account>` is the provider's account. The client reads that account's key from the finalized registry and accepts no other certificate; a suspended or removed provider is refused.
-- `put` writes three copies on three accounts and succeeds with two. Objects are at most 256 MiB.
+- `put` writes three copies on three accounts and succeeds with two. Objects are at most 256 MiB. A node gives an upload 15 minutes, so a 256 MiB object needs about 2.4 Mbit/s for each copy. A download that runs past that bound is finished one leaf at a time.
 - **Back up the index.** It holds the only copy of each object's wrapped key: without it the objects are lost, even with the secrets root.
 - Nodes see ciphertext, its padded size, your storage public key and your address.
 - `audit` asks each holder for one random part of the object. It catches a lost copy, but a partly damaged one only by chance. `repair` reads every copy in full, and replaces those that are missing or wrong.

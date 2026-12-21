@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
 
 	storagev1 "github.com/openinfra/network/protocol/generated/go/storage/v1"
 
@@ -222,6 +224,11 @@ func (n *node) get(ctx context.Context, id Hash, size uint64, accept func(index,
 	}
 	for index := uint64(0); index < count; index++ {
 		message, err := stream.Recv()
+		// The node bounds a whole download. Unless it is this client's own
+		// time that ran out, the rest is fetched leaf by leaf.
+		if status.Code(err) == codes.DeadlineExceeded && ctx.Err() == nil {
+			return n.rest(ctx, id, leaves, size, index, accept)
+		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return ErrCorrupt
@@ -242,6 +249,27 @@ func (n *node) get(ctx context.Context, id Hash, size uint64, accept func(index,
 			return ErrCorrupt
 		}
 		return err
+	}
+	return nil
+}
+
+// rest downloads the leaves from index on, one call each, and checks each
+// against the hashes get has already tied to id.
+func (n *node) rest(ctx context.Context, id Hash, leaves []Hash, size, index uint64,
+	accept func(index, count uint64, leaf []byte) error) error {
+	count := uint64(len(leaves))
+	for ; index < count; index++ {
+		response, err := n.client.ChallengeBlob(ctx, &storagev1.ChallengeBlobRequest{BlobId: id[:], LeafIndex: index})
+		if err != nil {
+			return err
+		}
+		want := min(uint64(LeafSize), size-index*LeafSize)
+		if uint64(len(response.Leaf)) != want || LeafHash(response.Leaf) != leaves[index] {
+			return ErrCorrupt
+		}
+		if err := accept(index, count, response.Leaf); err != nil {
+			return err
+		}
 	}
 	return nil
 }

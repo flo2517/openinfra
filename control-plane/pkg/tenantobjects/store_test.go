@@ -39,6 +39,9 @@ type fakeNode struct {
 	clients  []ed25519.PublicKey
 
 	refusePuts bool
+	// cutAfter ends a download as the node's time bound does, after that many
+	// leaves. Zero: never.
+	cutAfter int
 	// damage flips a byte of every blob served.
 	damage bool
 
@@ -168,7 +171,10 @@ func (n *fakeNode) GetBlob(request *storagev1.GetBlobRequest, stream storagev1.S
 	if err := stream.Send(&storagev1.GetBlobResponse{Part: &storagev1.GetBlobResponse_Header{Header: header}}); err != nil {
 		return err
 	}
-	for _, leaf := range leaves {
+	for i, leaf := range leaves {
+		if n.cutAfter > 0 && i == n.cutAfter {
+			return status.Error(codes.DeadlineExceeded, "the download took too long")
+		}
 		if err := stream.Send(&storagev1.GetBlobResponse{Part: &storagev1.GetBlobResponse_Leaf{Leaf: leaf}}); err != nil {
 			return err
 		}
@@ -461,6 +467,31 @@ func TestANodeWithAnotherKeyOrNotRegisteredIsRefused(t *testing.T) {
 	}
 	if f.nodes[0].received.Len() != 0 || f.nodes[2].received.Len() != 0 {
 		t.Fatal("a refused node was sent data")
+	}
+}
+
+func TestGetFetchesTheRestOfACutDownloadLeafByLeaf(t *testing.T) {
+	f := newFixture(t, 3)
+	plain := pattern(2*LeafSize + 5)
+	result, err := f.store.Put(context.Background(), "n", bytes.NewReader(plain), f.addresses(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, holder := range result.Holders {
+		node := f.node(holder)
+		node.set(func() { node.cutAfter = 1 })
+	}
+	back, failed, err := f.get(t, "n")
+	if err != nil || !bytes.Equal(back, plain) || len(failed) != 0 {
+		t.Fatalf("%v, %v", failed, err)
+	}
+	// A leaf fetched on its own is checked like a streamed one.
+	for _, holder := range result.Holders {
+		node := f.node(holder)
+		node.set(func() { node.damage = true })
+	}
+	if _, _, err := f.get(t, "n"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("got %v", err)
 	}
 }
 
