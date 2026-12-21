@@ -412,7 +412,7 @@ if [[ "$row1_stop_rc" != "0" ]]; then
   tail -30 "$agent_dir/start.log" >&2 || true
   fail "row 1 K5: the tenant's signed stop did not complete (rc=$row1_stop_rc; see $row1_stop_out)"
 fi
-grep -q "state: Completed (finalized)" "$row1_stop_out" || fail "row 1 K5: tenantctl stop did not report the finalized Completed state (see $row1_stop_out)"
+grep -q "Completed on the finalized head" "$row1_stop_out" || fail "row 1 K5: tenantctl stop did not report the finalized Completed state (see $row1_stop_out)"
 log "row 1 K5: the tenant's signed stop finalized (lease $row1_lease Completed, Control Plane still stopped)"
 
 # The Agent removes the container: the workload's container must be gone
