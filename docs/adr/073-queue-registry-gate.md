@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. It authorizes no runtime change until accepted. It is the gate that ADR-060 §5, §9 and Out of scope
+Accepted 2026-12-21 by Florian, option 1 (minimal pallet, commitments only). It authorizes the runtime PR that follows, not a runtime change by itself. It is the gate that ADR-060 §5, §9 and Out of scope
 name for any on-chain queue registry. It unblocks the separate dead-letter queue (ADR-060 amendment 1) and the
 Stage Q3 pub/sub topics. Refs #351.
 
