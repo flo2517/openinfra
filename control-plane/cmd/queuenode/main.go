@@ -5,6 +5,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -23,17 +24,37 @@ import (
 	"github.com/openinfra/network/internal/queuestore"
 )
 
+// leaseStateActive is the Active state byte of pallet_lease (see the bridge's
+// registrar: leaseStateActive = 1).
+const leaseStateActive = 1
+
 // chainLeases answers LeaseChecker from pallet_lease::Leases at the finalized
-// head. The consumer is bytes 32..64 of the 105-byte lease record. A missing
-// lease or any failed read answers false, so the node refuses.
+// head. A lease is usable only when all of these hold, and otherwise the node
+// refuses: the record is the 105-byte form, it names this provider, its state
+// is Active, and the finalized height has not reached its end block. The
+// consumer is bytes 32..64. A missing lease or any failed read refuses too.
 type chainLeases struct {
-	reader *queueregistry.ChainReader
+	reader   *queueregistry.ChainReader
+	provider [32]byte
 }
 
 func (l chainLeases) Consumer(id uint64) ([32]byte, bool) {
 	var out [32]byte
 	raw, found, err := l.reader.StorageAtFinalized(blockchainbridge.LeaseStorageKey(id))
 	if err != nil || !found || len(raw) != 105 {
+		return out, false
+	}
+	var provider [32]byte
+	copy(provider[:], raw[0:32])
+	if provider != l.provider {
+		return out, false
+	}
+	if raw[104] != leaseStateActive {
+		return out, false
+	}
+	end := binary.LittleEndian.Uint32(raw[100:104])
+	height, err := l.reader.FinalizedHeight()
+	if err != nil || height >= uint64(end) {
 		return out, false
 	}
 	copy(out[:], raw[32:64])
@@ -78,7 +99,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		return fmt.Errorf("--provider-hex: %w", err)
 	}
 	reader := queueregistry.NewChainReader(queueregistry.NewHTTPRPC(*chainRPC), *pallet)
-	leases := chainLeases{reader: reader}
+	leases := chainLeases{reader: reader, provider: provider}
 	// The chain must be readable before anything is admitted or bound.
 	height, err := reader.FinalizedHeight()
 	if err != nil {

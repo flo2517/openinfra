@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,10 +53,11 @@ func TestUnreadableChainRefusesToStart(t *testing.T) {
 	}
 }
 
-// fakeChain answers the finalized head, its header and lease storage. A lease
-// key missing from leases answers null; failing makes every call fail.
+// fakeChain answers the finalized head, its header at height, and lease
+// storage. A key missing from leases answers null; failing makes every call fail.
 type fakeChain struct {
 	leases  map[string][]byte
+	height  string
 	failing bool
 }
 
@@ -66,7 +69,7 @@ func (f *fakeChain) Call(method string, params ...any) (json.RawMessage, error) 
 	case "chain_getFinalizedHead":
 		return json.RawMessage(`"0xfinal"`), nil
 	case "chain_getHeader":
-		return json.RawMessage(`{"number":"0x10"}`), nil
+		return json.RawMessage(fmt.Sprintf(`{"number":%q}`, f.height)), nil
 	case "state_getStorage":
 		if params[1] != "0xfinal" {
 			return nil, fmt.Errorf("storage at %v, want the finalized block", params[1])
@@ -75,39 +78,84 @@ func (f *fakeChain) Call(method string, params ...any) (json.RawMessage, error) 
 		if !ok {
 			return json.RawMessage("null"), nil
 		}
-		return json.Marshal("0x" + fmt.Sprintf("%x", v))
+		return json.Marshal("0x" + hex.EncodeToString(v))
 	}
 	return nil, fmt.Errorf("unexpected %s", method)
 }
 
+var (
+	testProvider = [32]byte{0x11}
+	testConsumer = byte(0xcd)
+)
+
 // leaseRecord is provider(32) consumer(32) resource(32) start(4) end(4) state(1).
-func leaseRecord(consumer byte) []byte {
+func leaseRecord(provider [32]byte, consumer byte, end uint32, state byte) []byte {
 	rec := make([]byte, 105)
+	copy(rec[0:32], provider[:])
 	rec[32] = consumer
-	rec[104] = 1
+	binary.LittleEndian.PutUint32(rec[100:104], end)
+	rec[104] = state
 	return rec
 }
 
-// The consumer comes from the finalized lease record, read at the finalized block.
-func TestLeaseConsumerComesFromTheChain(t *testing.T) {
-	fc := &fakeChain{leases: map[string][]byte{blockchainbridge.LeaseStorageKey(7): leaseRecord(0xcd)}}
-	l := chainLeases{reader: queueregistry.NewChainReader(fc, "")}
-	if c, ok := l.Consumer(7); !ok || c[0] != 0xcd {
-		t.Fatalf("lease 7 = %x %v", c[:1], ok)
-	}
-	if _, ok := l.Consumer(8); ok {
-		t.Fatal("a lease the chain does not hold must not be accepted")
+func leasesWith(rec []byte) *fakeChain {
+	return &fakeChain{height: "0x10", leases: map[string][]byte{blockchainbridge.LeaseStorageKey(7): rec}}
+}
+
+func checkerOver(f *fakeChain) chainLeases {
+	return chainLeases{reader: queueregistry.NewChainReader(f, ""), provider: testProvider}
+}
+
+// A live lease for this provider, not yet at its end block, gives its consumer.
+func TestLiveLeaseGivesItsConsumer(t *testing.T) {
+	c, ok := checkerOver(leasesWith(leaseRecord(testProvider, testConsumer, 0x20, leaseStateActive))).Consumer(7)
+	if !ok || c[0] != testConsumer {
+		t.Fatalf("live lease = %x %v", c[:1], ok)
 	}
 }
 
-// A failed or malformed read refuses: the node never trusts a lease it could not read.
-func TestLeaseReadFailureRefuses(t *testing.T) {
-	down := chainLeases{reader: queueregistry.NewChainReader(&fakeChain{failing: true}, "")}
-	if _, ok := down.Consumer(7); ok {
+// A lease the chain does not hold is refused.
+func TestMissingLeaseIsRefused(t *testing.T) {
+	if _, ok := checkerOver(&fakeChain{height: "0x10"}).Consumer(7); ok {
+		t.Fatal("a lease the chain does not hold must be refused")
+	}
+}
+
+// A lease that names another provider is refused.
+func TestLeaseOfAnotherProviderIsRefused(t *testing.T) {
+	other := [32]byte{0x22}
+	if _, ok := checkerOver(leasesWith(leaseRecord(other, testConsumer, 0x20, leaseStateActive))).Consumer(7); ok {
+		t.Fatal("a lease that names another provider must be refused")
+	}
+}
+
+// A lease whose state is not Active is refused.
+func TestNotLiveLeaseIsRefused(t *testing.T) {
+	for _, state := range []byte{0, 2, 3} {
+		if _, ok := checkerOver(leasesWith(leaseRecord(testProvider, testConsumer, 0x20, state))).Consumer(7); ok {
+			t.Fatalf("a lease in state %d must be refused", state)
+		}
+	}
+}
+
+// A lease whose end block the finalized height has reached is refused.
+func TestEndedLeaseIsRefused(t *testing.T) {
+	// finalized height 0x10 = 16; end 16 is reached, end 17 is not.
+	if _, ok := checkerOver(leasesWith(leaseRecord(testProvider, testConsumer, 0x10, leaseStateActive))).Consumer(7); ok {
+		t.Fatal("a lease whose end block is reached must be refused")
+	}
+	if _, ok := checkerOver(leasesWith(leaseRecord(testProvider, testConsumer, 0x11, leaseStateActive))).Consumer(7); !ok {
+		t.Fatal("a lease one block past the finalized height must still be usable")
+	}
+}
+
+// A failed read or a wrong-length record is refused.
+func TestLeaseReadFailureIsRefused(t *testing.T) {
+	if _, ok := checkerOver(&fakeChain{failing: true}).Consumer(7); ok {
 		t.Fatal("an unreadable chain must refuse the lease")
 	}
-	bad := &fakeChain{leases: map[string][]byte{blockchainbridge.LeaseStorageKey(7): make([]byte, 60)}}
-	if _, ok := (chainLeases{reader: queueregistry.NewChainReader(bad, "")}).Consumer(7); ok {
-		t.Fatal("a lease record of the wrong length must refuse")
+	short := leasesWith(make([]byte, 60))
+	if _, ok := checkerOver(short).Consumer(7); ok {
+		t.Fatal("a lease record of the wrong length must be refused")
 	}
 }
