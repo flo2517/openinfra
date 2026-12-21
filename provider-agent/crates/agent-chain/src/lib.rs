@@ -45,6 +45,7 @@ pub mod hybridkem;
 pub mod offer;
 pub mod pull;
 pub mod register;
+pub mod secret_opener;
 pub mod source_light;
 pub mod source_operator;
 pub mod ss58;
