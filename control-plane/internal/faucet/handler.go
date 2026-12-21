@@ -43,7 +43,7 @@ func Handler(f *Faucet) http.Handler {
 		case err == nil:
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(grantResponse{Granted: granted})
-		case errors.Is(err, ErrQuotaExceeded):
+		case errors.Is(err, ErrQuotaExceeded), errors.Is(err, ErrGlobalQuotaExceeded):
 			http.Error(w, err.Error(), http.StatusTooManyRequests)
 		default:
 			http.Error(w, "the transfer failed, try again later", http.StatusBadGateway)
