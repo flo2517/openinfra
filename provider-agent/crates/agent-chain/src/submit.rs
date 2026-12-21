@@ -67,7 +67,7 @@
 //!   lease is terminal, there is nothing left to confirm. The Agent's own
 //!   rescan skips non-Active leases for the same reason.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -341,7 +341,18 @@ pub(crate) async fn sign_and_submit(
     account: &[u8; 32],
     call: &[u8],
 ) -> Result<(), ChainError> {
-    let nonce = verifier.account_nonce(account).await?;
+    // One extrinsic in flight per account (the rule stated above): when the
+    // source keeps a ledger, it is held from the nonce read through the
+    // submission, so two loops of this Agent (publication, bond, activation,
+    // offer, the confirmation worker) never sign the same nonce. Released
+    // before any caller waits for finality -- the wait is each caller's own.
+    let mut ledger = match verifier.submit_ledger() {
+        Some(ledger) => Some(ledger.0.lock().await),
+        None => None,
+    };
+    let chain_nonce = verifier.account_nonce(account).await?;
+    let last_submitted = ledger.as_ref().and_then(|map| map.get(account).copied());
+    let nonce = select_nonce(chain_nonce, last_submitted, Instant::now());
     let genesis = verifier.signing_genesis_hash().await?;
     let version = verifier.runtime_version().await?;
     // ADR-046/#230 (the #277 review note): the mortal era, anchored at
@@ -396,7 +407,43 @@ pub(crate) async fn sign_and_submit(
     // operator_node relays over JSON-RPC to the operator's own node. No
     // separate RPC client exists on either path (design §4.2).
     verifier.submit_extrinsic(&extrinsic).await?;
+    if let Some(map) = ledger.as_mut() {
+        map.insert(*account, (nonce, Instant::now()));
+    }
     Ok(())
+}
+
+/// How long a submitted nonce shadows the chain's view of the account's
+/// nonce. The mortal era lives 64 finalized-head blocks (about 3.5 minutes
+/// at the testnet's 3 s blocks), so past this window the extrinsic is dead
+/// whether or not it was ever included.
+const SUBMITTED_NONCE_TTL: Duration = Duration::from_secs(240);
+
+/// Per-source record of the last nonce this process submitted for each
+/// account, and when. Each real source owns one (see
+/// [`ChainVerifier::submit_ledger`](crate::verifier::ChainVerifier::submit_ledger)),
+/// so the Agent's loops, which share one source and one account, see each
+/// other's submissions. The chain's nonce read cannot see a submission that
+/// has not landed yet, so without this two loops reading it together would
+/// sign the same nonce.
+#[derive(Default)]
+pub struct SubmitLedger(tokio::sync::Mutex<HashMap<[u8; 32], (u64, Instant)>>);
+
+/// The nonce to sign with. The chain's view is the floor; while this
+/// process's last submission is inside [`SUBMITTED_NONCE_TTL`], the next
+/// free nonce is one past it, because that submission may not be visible
+/// in the chain's read yet.
+pub(crate) fn select_nonce(
+    chain_nonce: u64,
+    last_submitted: Option<(u64, Instant)>,
+    now: Instant,
+) -> u64 {
+    match last_submitted {
+        Some((submitted, at)) if now.saturating_duration_since(at) < SUBMITTED_NONCE_TTL => {
+            chain_nonce.max(submitted + 1)
+        }
+        _ => chain_nonce,
+    }
 }
 
 /// The sequential worker behind [`ConfirmationSubmitter`]: one confirmation
@@ -1234,5 +1281,41 @@ mod tests {
             .expect("account")
             .verify(&payload, &Signature::from_bytes(&signature))
             .expect("signature verifies against the Agent's key");
+    }
+}
+
+#[cfg(test)]
+mod nonce_selection_tests {
+    use super::{select_nonce, SUBMITTED_NONCE_TTL};
+    use std::time::Instant;
+
+    #[test]
+    fn without_a_recent_submission_the_chain_view_is_the_nonce() {
+        let now = Instant::now();
+        assert_eq!(select_nonce(7, None, now), 7);
+    }
+
+    #[test]
+    fn a_pending_submission_the_chain_does_not_show_yet_is_not_reused() {
+        // Submitted nonce 7, the chain still reads 7: the next free nonce is 8.
+        let now = Instant::now();
+        assert_eq!(select_nonce(7, Some((7, now)), now), 8);
+    }
+
+    #[test]
+    fn a_chain_already_past_the_submission_wins() {
+        // Submitted 7 and the chain now reads 9 (more pool or block activity):
+        // never move backwards onto a consumed nonce.
+        let now = Instant::now();
+        assert_eq!(select_nonce(9, Some((7, now)), now), 9);
+    }
+
+    #[test]
+    fn an_expired_submission_no_longer_shadows_the_chain() {
+        // Past the mortal era the extrinsic is dead; a stale record must not
+        // skip a nonce the chain still expects.
+        let then = Instant::now();
+        let later = then + SUBMITTED_NONCE_TTL + std::time::Duration::from_secs(1);
+        assert_eq!(select_nonce(7, Some((7, then)), later), 7);
     }
 }
