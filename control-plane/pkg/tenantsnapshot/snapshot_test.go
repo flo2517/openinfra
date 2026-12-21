@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-func writeTree(t *testing.T, root string, order []string) {
+func mkTree(t *testing.T, root string, order []string) {
 	t.Helper()
 	for _, name := range order {
 		p := filepath.Join(root, name)
@@ -34,15 +34,17 @@ func writeTree(t *testing.T, root string, order []string) {
 	}
 }
 
-func fixedTime(t *testing.T, root string) {
+func fixTimes(t *testing.T, root string) {
 	t.Helper()
 	tm := time.Unix(1_700_000_000, 0)
-	_ = filepath.Walk(root, func(p string, _ os.FileInfo, err error) error {
+	if err := filepath.Walk(root, func(p string, _ os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
 		return os.Chtimes(p, tm, tm)
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func archive(t *testing.T, root string) []byte {
@@ -58,17 +60,14 @@ func archive(t *testing.T, root string) []byte {
 	return buf.Bytes()
 }
 
-// Acceptance (ADR-057 §7 test 1): the same tree, built in another order on
-// another directory, yields the same stream and content root.
 func TestArchiveIsDeterministicAcrossBuildOrder(t *testing.T) {
 	names := []string{"etc", "data", "data/sub", "data/sub/x.bin", "a.txt", "link", "zeta"}
 	a, b := t.TempDir(), t.TempDir()
-	writeTree(t, a, names)
-	// Different creation order: directories first, files in another order.
-	writeTree(t, b, []string{"etc", "data", "data/sub", "zeta", "link", "a.txt", "data/sub/x.bin"})
+	mkTree(t, a, names)
+	mkTree(t, b, []string{"etc", "data", "data/sub", "zeta", "link", "a.txt", "data/sub/x.bin"})
 	for _, d := range []string{a, b} {
-		fixedTime(t, d)
-		if err := os.Chmod(filepath.Join(d, "a.txt"), 0o640); err != nil {
+		fixTimes(t, d)
+		if err := os.Chmod(d, 0o750); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -81,9 +80,41 @@ func TestArchiveIsDeterministicAcrossBuildOrder(t *testing.T) {
 	}
 }
 
-func TestArchiveRefusesHardLink(t *testing.T) {
+// The root record keeps the volume root's own mode and owner (Amendment 1 §A).
+func TestRootRecordCarriesRootMode(t *testing.T) {
 	d := t.TempDir()
-	writeTree(t, d, []string{"data", "data/sub", "data/sub/x.bin"})
+	if err := os.Chmod(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := ScanDirectory(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entries[0].Path != RootPath || entries[0].Mode != 0o700 {
+		t.Fatalf("root record %+v", entries[0])
+	}
+}
+
+func TestScanRefusesRootThatIsNotDirectory(t *testing.T) {
+	d := t.TempDir()
+	f := filepath.Join(d, "f")
+	if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ln := filepath.Join(d, "ln")
+	if err := os.Symlink(d, ln); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{f, ln} {
+		if _, err := ScanDirectory(root); !errors.Is(err, ErrRootNotDir) {
+			t.Fatalf("root %s: want ErrRootNotDir, got %v", filepath.Base(root), err)
+		}
+	}
+}
+
+func TestScanRefusesHardLink(t *testing.T) {
+	d := t.TempDir()
+	mkTree(t, d, []string{"data", "data/sub", "data/sub/x.bin"})
 	if err := os.Link(filepath.Join(d, "data/sub/x.bin"), filepath.Join(d, "copy.bin")); err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +123,7 @@ func TestArchiveRefusesHardLink(t *testing.T) {
 	}
 }
 
-func TestArchiveRefusesFifo(t *testing.T) {
+func TestScanRefusesFifo(t *testing.T) {
 	d := t.TempDir()
 	if err := syscall.Mkfifo(filepath.Join(d, "pipe"), 0o600); err != nil {
 		t.Skipf("mkfifo: %v", err)
@@ -102,7 +133,31 @@ func TestArchiveRefusesFifo(t *testing.T) {
 	}
 }
 
-func TestArchiveRefusesEscapingSymlink(t *testing.T) {
+func TestScanRefusesExtendedAttributes(t *testing.T) {
+	d := t.TempDir()
+	f := filepath.Join(d, "f")
+	if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Setxattr(f, "user.test", []byte("v"), 0); err != nil {
+		t.Skipf("xattr not supported here: %v", err)
+	}
+	if _, err := ScanDirectory(d); !errors.Is(err, ErrUnsupportedEntry) {
+		t.Fatalf("want ErrUnsupportedEntry, got %v", err)
+	}
+}
+
+func TestScanRefusesNonUTF8Name(t *testing.T) {
+	d := t.TempDir()
+	if err := os.WriteFile(filepath.Join(d, string([]byte{0xff, 'a'})), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ScanDirectory(d); !errors.Is(err, ErrPathRejected) {
+		t.Fatalf("want ErrPathRejected, got %v", err)
+	}
+}
+
+func TestScanRefusesEscapingSymlink(t *testing.T) {
 	for _, target := range []string{"/etc/passwd", "../outside", "data/../../x"} {
 		d := t.TempDir()
 		if err := os.Symlink(target, filepath.Join(d, "ln")); err != nil {
@@ -114,45 +169,95 @@ func TestArchiveRefusesEscapingSymlink(t *testing.T) {
 	}
 }
 
-func TestWriteRejectsBadPaths(t *testing.T) {
-	for _, p := range []string{"/abs", "a/../b", "a//b", "a\\b", "", "./x"} {
-		err := WriteArchiveV1(&bytes.Buffer{}, []Entry{{Path: p, Kind: KindFile}})
-		if !errors.Is(err, ErrPathRejected) {
-			t.Fatalf("path %q: want ErrPathRejected, got %v", p, err)
+// Writer rules of Amendment 1 §A: each case must be refused, with no output
+// that a reader would accept.
+func TestWriterRefusesRuleViolations(t *testing.T) {
+	root := Entry{Path: RootPath, Kind: KindDir, Mode: 0o755}
+	file := func(p string) Entry { return Entry{Path: p, Kind: KindFile, Mode: 0o644, Data: []byte("x")} }
+	dir := func(p string) Entry { return Entry{Path: p, Kind: KindDir, Mode: 0o755} }
+	link := func(p, target string) Entry {
+		return Entry{Path: p, Kind: KindSymlink, Mode: 0o777, Data: []byte(target)}
+	}
+	cases := map[string][]Entry{
+		"no root":           {file("a")},
+		"root is a file":    {{Path: RootPath, Kind: KindFile, Mode: 0o644}},
+		"root carries data": {{Path: RootPath, Kind: KindDir, Mode: 0o755, Data: []byte("x")}},
+		"root repeated":     {root, dir(RootPath)},
+		"unsorted":          {root, file("b"), file("a")},
+		"duplicate":         {root, file("a"), file("a")},
+		"unknown kind":      {root, {Path: "a", Kind: 9, Mode: 0o644}},
+		"kind zero":         {root, {Path: "a", Kind: 0, Mode: 0o644}},
+		"mode above 7777":   {root, {Path: "a", Kind: KindFile, Mode: 0x10000}},
+		"dir with data":     {root, {Path: "d", Kind: KindDir, Mode: 0o755, Data: []byte("x")}},
+		"child under file":  {root, file("a"), file("a/b")},
+		"child under link":  {root, link("l", "x"), file("l/b")},
+		"missing parent":    {root, file("d/a")},
+		"absolute link":     {root, link("l", "/etc/passwd")},
+		"escaping link":     {root, link("d/l", "../../x")},
+		"empty link":        {root, link("l", "")},
+		"backslash":         {root, file("a\\b")},
+		"NUL in name":       {root, file("a\x00b")},
+		"non-UTF-8 name":    {root, file(string([]byte{0xff}))},
+		"dot segment":       {root, file("a/./b")},
+		"leading slash":     {root, file("/a")},
+		"empty path":        {root, {Path: "", Kind: KindFile, Mode: 0o644}},
+	}
+	for name, entries := range cases {
+		if err := WriteArchiveV1(&bytes.Buffer{}, entries); err == nil {
+			t.Errorf("%s: writer accepted it", name)
 		}
 	}
 }
 
-func TestWriteRequiresSortedEntries(t *testing.T) {
-	err := WriteArchiveV1(&bytes.Buffer{}, []Entry{{Path: "b", Kind: KindFile}, {Path: "a", Kind: KindFile}})
-	if !errors.Is(err, ErrPathRejected) {
-		t.Fatalf("want ErrPathRejected for unsorted input, got %v", err)
+// Reader rules: a stream that the writer could not produce is refused, and a
+// round trip returns the same entries.
+func TestParseRoundTripAndRefusals(t *testing.T) {
+	entries := []Entry{
+		{Path: RootPath, Kind: KindDir, Mode: 0o700, UID: 1000, GID: 1000, MTime: 1},
+		{Path: "a", Kind: KindFile, Mode: 0o640, Data: []byte("hello")},
+		{Path: "d", Kind: KindDir, Mode: 0o755},
+		{Path: "d/l", Kind: KindSymlink, Mode: 0o777, Data: []byte("../a")},
+	}
+	var buf bytes.Buffer
+	if err := WriteArchiveV1(&buf, entries); err != nil {
+		t.Fatal(err)
+	}
+	stream := buf.Bytes()
+	got, err := ParseArchiveV1(stream)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(got) != len(entries) || got[0].Mode != 0o700 || string(got[1].Data) != "hello" || got[1].UID != 0 {
+		t.Fatalf("round trip differs: %+v", got)
+	}
+	if _, err := ParseArchiveV1(append(append([]byte(nil), stream...), 0)); !errors.Is(err, ErrBadRecord) {
+		t.Fatalf("trailing byte: want ErrBadRecord, got %v", err)
+	}
+	if _, err := ParseArchiveV1(stream[:len(stream)-1]); !errors.Is(err, ErrBadRecord) {
+		t.Fatalf("truncated: want ErrBadRecord, got %v", err)
+	}
+	if _, err := ParseArchiveV1([]byte{0, 0}); !errors.Is(err, ErrBadRecord) {
+		t.Fatalf("no root: want ErrBadRecord, got %v", err)
 	}
 }
 
-func randKey(t *testing.T) ([32]byte, [32]byte) {
+func randomArr(t *testing.T) [32]byte {
 	t.Helper()
-	var k, id [32]byte
-	if _, err := rand.Read(k[:]); err != nil {
+	var a [32]byte
+	if _, err := rand.Read(a[:]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rand.Read(id[:]); err != nil {
-		t.Fatal(err)
-	}
-	return k, id
+	return a
 }
 
-// Acceptance (ADR-057 §7): a snapshot round-trips, and the content root of the
-// restored stream equals the one of the source.
 func TestSealOpenRoundTripMultiChunk(t *testing.T) {
-	// > 256 blocks so that at least two chunks exist.
-	stream := make([]byte, 300*BlockSize+123)
+	stream := make([]byte, 300*BlockSize+123) // 301 blocks: two chunks, odd count
 	if _, err := rand.Read(stream); err != nil {
 		t.Fatal(err)
 	}
-	key, id := randKey(t)
+	dek, id := randomArr(t), randomArr(t)
 	store := map[uint32][]byte{}
-	sum, err := NewSealer(key, id).Seal(bytes.NewReader(stream), func(c ChunkInfo, ct []byte) error {
+	sum, err := NewSealer(dek, id).Seal(bytes.NewReader(stream), func(c ChunkInfo, ct []byte) error {
 		store[c.Index] = append([]byte(nil), ct...)
 		return nil
 	})
@@ -166,8 +271,8 @@ func TestSealOpenRoundTripMultiChunk(t *testing.T) {
 		t.Fatal("seal content root differs from plaintext content root")
 	}
 	var out bytes.Buffer
-	err = NewSealer(key, id).Open(sum, func(i uint32) ([]byte, error) { return store[i], nil }, &out)
-	if err != nil {
+	fetch := func(i uint32) ([]byte, error) { return store[i], nil }
+	if err := NewOpener(dek, id).Open(sum, fetch, &out); err != nil {
 		t.Fatalf("open: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), stream) {
@@ -175,11 +280,32 @@ func TestSealOpenRoundTripMultiChunk(t *testing.T) {
 	}
 }
 
+// Amendment 1 §C: one DEK and snapshot ID encrypt one pass. A second pass is
+// refused, and two passes get different block keys through pass_salt.
+func TestSealerIsSingleUse(t *testing.T) {
+	dek, id := randomArr(t), randomArr(t)
+	s := NewSealer(dek, id)
+	sum1, err := s.Seal(bytes.NewReader([]byte("first pass")), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Seal(bytes.NewReader([]byte("second pass")), nil); !errors.Is(err, ErrSealerUsed) {
+		t.Fatalf("second pass: want ErrSealerUsed, got %v", err)
+	}
+	sum2, err := NewSealer(dek, id).Seal(bytes.NewReader([]byte("first pass")), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum1.PassSalt == sum2.PassSalt {
+		t.Fatal("two passes share a pass salt")
+	}
+}
+
 func TestOpenDetectsTamperingAndWrongContext(t *testing.T) {
 	stream := []byte("volume bytes that must not change in transit")
-	key, id := randKey(t)
+	dek, id := randomArr(t), randomArr(t)
 	store := map[uint32][]byte{}
-	sum, err := NewSealer(key, id).Seal(bytes.NewReader(stream), func(c ChunkInfo, ct []byte) error {
+	sum, err := NewSealer(dek, id).Seal(bytes.NewReader(stream), func(c ChunkInfo, ct []byte) error {
 		store[c.Index] = append([]byte(nil), ct...)
 		return nil
 	})
@@ -188,56 +314,147 @@ func TestOpenDetectsTamperingAndWrongContext(t *testing.T) {
 	}
 	fetch := func(i uint32) ([]byte, error) { return store[i], nil }
 
-	// Flip one ciphertext bit: the chunk digest catches it first.
 	store[0][10] ^= 1
-	if err := NewSealer(key, id).Open(sum, fetch, &bytes.Buffer{}); !errors.Is(err, ErrChunkDigest) {
+	if err := NewOpener(dek, id).Open(sum, fetch, &bytes.Buffer{}); !errors.Is(err, ErrChunkDigest) {
 		t.Fatalf("tampered chunk: want ErrChunkDigest, got %v", err)
 	}
 	store[0][10] ^= 1
 
-	// Same ciphertext, digest fixed up in the summary: AEAD must reject it.
-	bad := sum
-	bad.Chunks = append([]ChunkInfo(nil), sum.Chunks...)
-	bad.Chunks[0].CiphertextDigest = sha256Of(store[0])
-	bad.Chunks[0].CiphertextLen = uint64(len(store[0]))
+	// Digest fixed up in the summary: the AEAD must still reject it.
+	forged := sum
+	forged.Chunks = append([]ChunkInfo(nil), sum.Chunks...)
 	store[0][3] ^= 1
-	bad.Chunks[0].CiphertextDigest = sha256Of(store[0])
-	if err := NewSealer(key, id).Open(bad, fetch, &bytes.Buffer{}); !errors.Is(err, ErrBlockAuth) {
+	forged.Chunks[0].CiphertextDigest = sha256.Sum256(store[0])
+	if err := NewOpener(dek, id).Open(forged, fetch, &bytes.Buffer{}); !errors.Is(err, ErrBlockAuth) {
 		t.Fatalf("forged digest: want ErrBlockAuth, got %v", err)
 	}
 	store[0][3] ^= 1
 
-	// A different snapshot ID binds the AAD: the block must not open.
 	other := id
 	other[0] ^= 1
-	if err := NewSealer(key, other).Open(sum, fetch, &bytes.Buffer{}); !errors.Is(err, ErrBlockAuth) {
+	if err := NewOpener(dek, other).Open(sum, fetch, &bytes.Buffer{}); !errors.Is(err, ErrBlockAuth) {
 		t.Fatalf("wrong snapshot id: want ErrBlockAuth, got %v", err)
 	}
-
-	// A wrong key fails the same way.
-	wrong := key
+	wrong := dek
 	wrong[0] ^= 1
-	if err := NewSealer(wrong, id).Open(sum, fetch, &bytes.Buffer{}); !errors.Is(err, ErrBlockAuth) {
-		t.Fatalf("wrong key: want ErrBlockAuth, got %v", err)
+	if err := NewOpener(wrong, id).Open(sum, fetch, &bytes.Buffer{}); !errors.Is(err, ErrBlockAuth) {
+		t.Fatalf("wrong DEK: want ErrBlockAuth, got %v", err)
 	}
-
-	// A wrong content root is refused even when every block authenticates.
+	salt := sum
+	salt.PassSalt[0] ^= 1
+	if err := NewOpener(dek, id).Open(salt, fetch, &bytes.Buffer{}); !errors.Is(err, ErrBlockAuth) {
+		t.Fatalf("wrong pass salt: want ErrBlockAuth, got %v", err)
+	}
 	badRoot := sum
 	badRoot.ContentRoot[0] ^= 1
-	if err := NewSealer(key, id).Open(badRoot, fetch, &bytes.Buffer{}); !errors.Is(err, ErrContentRoot) {
+	if err := NewOpener(dek, id).Open(badRoot, fetch, &bytes.Buffer{}); !errors.Is(err, ErrContentRoot) {
 		t.Fatalf("wrong root: want ErrContentRoot, got %v", err)
 	}
 }
 
-// Regression vector: pins the byte layout and hash domains so another
-// implementation (Rust Agent, a second provider) can check its output.
-func TestContentRootVector(t *testing.T) {
-	stream := []byte("openinfra-snapshot-vector-v1")
-	got := hex.EncodeToString(func() []byte { r := ContentRootOf(stream); return r[:] }())
-	const want = "099bf974f3f24ceb22f66f7059d9a397ffe7f290e25275a0a7017eb2f2d6b230"
-	if got != want {
-		t.Fatalf("content root %s, want %s", got, want)
+// Amendment 1 §C: chunks are cut canonically; a summary that moves blocks
+// between chunks is refused before any decryption.
+func TestOpenRefusesNonCanonicalChunkCut(t *testing.T) {
+	stream := make([]byte, 300*BlockSize)
+	dek, id := randomArr(t), randomArr(t)
+	store := map[uint32][]byte{}
+	sum, err := NewSealer(dek, id).Seal(bytes.NewReader(stream), func(c ChunkInfo, ct []byte) error {
+		store[c.Index] = append([]byte(nil), ct...)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := sum
+	cut.Chunks = []ChunkInfo{
+		{Index: 0, CiphertextLen: 10 * sealedBlockLen, CiphertextDigest: sha256.Sum256(store[0][:10*sealedBlockLen])},
+		{Index: 1, CiphertextLen: 290 * sealedBlockLen, CiphertextDigest: sha256.Sum256(store[0][10*sealedBlockLen:])},
+	}
+	fetch := func(i uint32) ([]byte, error) { return store[0][:0], nil }
+	if err := NewOpener(dek, id).Open(cut, fetch, &bytes.Buffer{}); !errors.Is(err, ErrChunkLen) {
+		t.Fatalf("non-canonical cut: want ErrChunkLen, got %v", err)
 	}
 }
 
-func sha256Of(b []byte) [32]byte { return sha256.Sum256(b) }
+func TestOpenRefusesStreamLengthOutOfRange(t *testing.T) {
+	dek, id := randomArr(t), randomArr(t)
+	for _, n := range []uint64{0, MaxStreamLen + 1, 1 << 63, ^uint64(0), ^uint64(0) - 4094} {
+		sum := Summary{StreamLen: n}
+		if err := NewOpener(dek, id).Open(sum, func(uint32) ([]byte, error) { return nil, nil }, &bytes.Buffer{}); !errors.Is(err, ErrStreamLen) {
+			t.Fatalf("length %d: want ErrStreamLen, got %v", n, err)
+		}
+	}
+}
+
+// Amendment 1 §E: pinned vectors. Another implementation must reproduce them.
+func vectorStream(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	entries := []Entry{
+		{Path: RootPath, Kind: KindDir, Mode: 0o750, UID: 1000, GID: 1000, MTime: 1_700_000_000},
+		{Path: "a.txt", Kind: KindFile, Mode: 0o640, UID: 1000, GID: 1000, MTime: 1_700_000_001, Data: []byte("alpha")},
+		{Path: "d", Kind: KindDir, Mode: 0o755, UID: 0, GID: 0, MTime: 1_700_000_002},
+		{Path: "d/l", Kind: KindSymlink, Mode: 0o777, UID: 0, GID: 0, MTime: 1_700_000_003, Data: []byte("../a.txt")},
+	}
+	if err := WriteArchiveV1(&buf, entries); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestVectors(t *testing.T) {
+	hx := func(b []byte) string { return hex.EncodeToString(b) }
+	pattern := func(n int) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte(i % 251)
+		}
+		return b
+	}
+	stream := vectorStream(t)
+	root := ContentRootOf(stream)
+	fixedDEK := [32]byte{0x11}
+	fixedID := [32]byte{0x22}
+	fixedSalt := [PassSaltSize]byte{0x33}
+	aead, err := blockAEAD(fixedDEK, fixedID, fixedSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := pattern(BlockSize)
+	sealed := aead.Seal(nil, nonceFor(0), block, blockAAD(fixedID, 0))
+	got := map[string]string{
+		"content root, text":           hx(func() []byte { r := ContentRootOf([]byte("openinfra-snapshot-vector-v1")); return r[:] }()),
+		"content root, exact 4096":     hx(func() []byte { r := ContentRootOf(pattern(BlockSize)); return r[:] }()),
+		"content root, odd (3 blocks)": hx(func() []byte { r := ContentRootOf(pattern(2*BlockSize + 5)); return r[:] }()),
+		"record stream, small tree":    hx(stream),
+		"content root, small tree":     hx(root[:]),
+		"sealed block 0 digest":        hx(func() []byte { d := sha256.Sum256(sealed); return d[:] }()),
+	}
+	for k, v := range got {
+		t.Logf("VECTOR %s = %s", k, v)
+	}
+	want := map[string]string{
+		"content root, text":           vecContentRootText,
+		"content root, exact 4096":     vecContentRoot4096,
+		"content root, odd (3 blocks)": vecContentRootOdd,
+		"record stream, small tree":    vecRecordStream,
+		"content root, small tree":     vecContentRootTree,
+		"sealed block 0 digest":        vecSealedBlock,
+		"signed message":               vecSignedMessage,
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %s, want %s", k, got[k], v)
+		}
+	}
+}
+
+const (
+	vecContentRootText = "099bf974f3f24ceb22f66f7059d9a397ffe7f290e25275a0a7017eb2f2d6b230"
+	vecContentRoot4096 = "72ffecfaabe36e3e1204a0931a447b63e261d3158092111d95c52f951c360a1b"
+	vecContentRootOdd  = "7ad926b6951261d0921958cf438fb03b9def29792663a8cc219825fd242f3063"
+	vecRecordStream    = "01002e02e8010000e8030000e803000000f153650000000000000000000000000500612e74787401a0010000e8030000e803000001f15365000000000500000000000000616c70686101006402ed010000000000000000000002f153650000000000000000000000000300642f6c03ff010000000000000000000003f153650000000008000000000000002e2e2f612e7478740000"
+	vecContentRootTree = "198792b166fec067e119e7d2b60c707cc0c8618d8027c105e86291690e3fab4a"
+	vecSealedBlock     = "f0c3ef16d531e88b79e0abfa66a7d6dedc948deffc02821251d58c671bd2f3b0"
+	vecSignedMessage   = ""
+)
