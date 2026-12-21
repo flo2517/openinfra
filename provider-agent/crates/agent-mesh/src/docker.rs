@@ -2,16 +2,22 @@
 
 use std::collections::HashMap;
 
-use bollard::Docker;
+use bollard::{Docker, API_DEFAULT_VERSION};
 
 use crate::helper::{Container, Containers};
+
+/// The daemon's own root-owned socket. Not configurable: whoever answers on
+/// it decides which process the helper takes for a container.
+const DOCKER_SOCKET: &str = "/var/run/docker.sock";
+const DOCKER_TIMEOUT_SECONDS: u64 = 10;
 
 pub struct DockerContainers(Docker);
 
 impl DockerContainers {
-    /// Honours `DOCKER_HOST`, like any Docker client.
+    /// Ignores `DOCKER_HOST`, unlike a Docker client.
     pub fn connect() -> Result<Self, bollard::errors::Error> {
-        Docker::connect_with_local_defaults().map(Self)
+        Docker::connect_with_unix(DOCKER_SOCKET, DOCKER_TIMEOUT_SECONDS, API_DEFAULT_VERSION)
+            .map(Self)
     }
 }
 
@@ -29,7 +35,14 @@ impl Containers for DockerContainers {
                     .config
                     .and_then(|config| config.labels)
                     .unwrap_or_default();
-                Ok(Some(Container { pid, labels }))
+                let host = found.host_config.unwrap_or_default();
+                Ok(Some(Container {
+                    pid,
+                    labels,
+                    network_mode: host.network_mode.unwrap_or_default(),
+                    privileged: host.privileged.unwrap_or_default(),
+                    cap_add: host.cap_add.unwrap_or_default(),
+                }))
             }
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
@@ -77,6 +90,25 @@ mod tests {
         assert!(running.pid.is_some_and(|pid| pid > 0));
         assert_eq!(running.labels["openinfra.lease_id"], "7");
         assert_eq!(running.labels["openinfra.managed"], "true");
+        assert_eq!(running.network_mode, "none");
+        assert!(!running.privileged && running.cap_add.is_empty());
+        let shared = format!("container:{id}");
+        let other = docker(&[
+            "create",
+            "--network",
+            &shared,
+            "--cap-add",
+            "NET_ADMIN",
+            "--privileged",
+            &image,
+            "sleep",
+            "600",
+        ]);
+        let read = containers.inspect(&other).await.unwrap().expect("exists");
+        docker(&["rm", &other]);
+        assert_eq!(read.network_mode, shared);
+        assert!(read.privileged);
+        assert!(read.cap_add.iter().any(|c| c.ends_with("NET_ADMIN")));
 
         docker(&["kill", &id]);
         let stopped = containers.inspect(&id).await.unwrap().expect("exists");
