@@ -765,8 +765,15 @@ type WorkloadDefinition struct {
 	Requirements    *ResourceRequirements  `protobuf:"bytes,3,opt,name=requirements,proto3" json:"requirements,omitempty"`
 	Constraints     *WorkloadConstraints   `protobuf:"bytes,4,opt,name=constraints,proto3" json:"constraints,omitempty"`
 	DurationSeconds int32                  `protobuf:"varint,5,opt,name=duration_seconds,json=durationSeconds,proto3" json:"duration_seconds,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// ADR-056 §1: a replica of a service group. Empty means "not a replica"
+	// (every existing workload). Set on every replica of one group, so that
+	// identical replicas can be told apart and do not collapse into one lease.
+	ReplicaGroupId string `protobuf:"bytes,6,opt,name=replica_group_id,json=replicaGroupId,proto3" json:"replica_group_id,omitempty"`
+	// ADR-056 §1: zero-based position of this replica within its group.
+	// Only meaningful when replica_group_id is set.
+	ReplicaIndex  uint32 `protobuf:"varint,7,opt,name=replica_index,json=replicaIndex,proto3" json:"replica_index,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *WorkloadDefinition) Reset() {
@@ -830,6 +837,20 @@ func (x *WorkloadDefinition) GetConstraints() *WorkloadConstraints {
 func (x *WorkloadDefinition) GetDurationSeconds() int32 {
 	if x != nil {
 		return x.DurationSeconds
+	}
+	return 0
+}
+
+func (x *WorkloadDefinition) GetReplicaGroupId() string {
+	if x != nil {
+		return x.ReplicaGroupId
+	}
+	return ""
+}
+
+func (x *WorkloadDefinition) GetReplicaIndex() uint32 {
+	if x != nil {
+		return x.ReplicaIndex
 	}
 	return 0
 }
@@ -1581,14 +1602,16 @@ const file_openinfra_shared_v1_shared_proto_rawDesc = "" +
 	"\anetwork\x18\x03 \x01(\x02R\anetwork\x12\"\n" +
 	"\favailability\x18\x04 \x01(\x02R\favailability\x12 \n" +
 	"\vreliability\x18\x05 \x01(\x02R\vreliability\x12\x16\n" +
-	"\x06global\x18\x06 \x01(\x02R\x06global\"\xbb\x02\n" +
+	"\x06global\x18\x06 \x01(\x02R\x06global\"\x8a\x03\n" +
 	"\x12WorkloadDefinition\x12\x1f\n" +
 	"\vworkload_id\x18\x01 \x01(\tR\n" +
 	"workloadId\x12>\n" +
 	"\aprofile\x18\x02 \x01(\x0e2$.openinfra.shared.v1.WorkloadProfileR\aprofile\x12M\n" +
 	"\frequirements\x18\x03 \x01(\v2).openinfra.shared.v1.ResourceRequirementsR\frequirements\x12J\n" +
 	"\vconstraints\x18\x04 \x01(\v2(.openinfra.shared.v1.WorkloadConstraintsR\vconstraints\x12)\n" +
-	"\x10duration_seconds\x18\x05 \x01(\x05R\x0fdurationSeconds\"\xb9\x01\n" +
+	"\x10duration_seconds\x18\x05 \x01(\x05R\x0fdurationSeconds\x12(\n" +
+	"\x10replica_group_id\x18\x06 \x01(\tR\x0ereplicaGroupId\x12#\n" +
+	"\rreplica_index\x18\a \x01(\rR\freplicaIndex\"\xb9\x01\n" +
 	"\x14ResourceRequirements\x12\x10\n" +
 	"\x03cpu\x18\x01 \x01(\x02R\x03cpu\x12\x15\n" +
 	"\x06ram_mb\x18\x02 \x01(\x03R\x05ramMb\x12\x1d\n" +

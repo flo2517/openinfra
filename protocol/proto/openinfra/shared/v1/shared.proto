@@ -126,6 +126,13 @@ message WorkloadDefinition {
   ResourceRequirements requirements = 3;
   WorkloadConstraints constraints = 4;
   int32 duration_seconds = 5;
+  // ADR-056 §1: a replica of a service group. Empty means "not a replica"
+  // (every existing workload). Set on every replica of one group, so that
+  // identical replicas can be told apart and do not collapse into one lease.
+  string replica_group_id = 6;
+  // ADR-056 §1: zero-based position of this replica within its group.
+  // Only meaningful when replica_group_id is set.
+  uint32 replica_index = 7;
 }
 
 enum WorkloadProfile {
