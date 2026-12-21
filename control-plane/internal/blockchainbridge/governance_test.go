@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -261,13 +262,15 @@ type govProposal struct {
 type govTestChain struct {
 	t *testing.T
 
-	mu       sync.Mutex
-	chain    string
-	height   uint64
-	tick     uint64
-	active   [][32]byte
-	members  map[[32]byte]uint32 // Governance::Members
-	provider map[[32]byte]byte
+	mu      sync.Mutex
+	chain   string
+	height  uint64
+	tick    uint64
+	active  [][32]byte
+	members map[[32]byte]uint32 // Governance::Members
+	// suspended holds the accounts whose validator record reads Suspended.
+	suspended map[[32]byte]bool
+	provider  map[[32]byte]byte
 
 	nextID    uint32
 	proposals map[uint32]*govProposal
@@ -294,8 +297,8 @@ func newGovTestChain(t *testing.T, validators [][32]byte) *govTestChain {
 		members[validator] = 0
 	}
 	return &govTestChain{
-		members: members,
-		t:       t, chain: "OpenInfra Development", height: 100, tick: 1,
+		members: members, suspended: map[[32]byte]bool{},
+		t: t, chain: "OpenInfra Development", height: 100, tick: 1,
 		active: validators, provider: map[[32]byte]byte{},
 		proposals:    map[uint32]*govProposal{},
 		votingPeriod: 20, execDelay: 5, execWindow: 50,
@@ -334,6 +337,28 @@ func (c *govTestChain) isActive(a [32]byte) bool {
 		}
 	}
 	return false
+}
+
+// electorateSize is the threshold's denominator on proposal id.
+func (c *govTestChain) electorateSize(id uint32) int {
+	size := len(c.electorate(id))
+	if size >= governanceMinActiveValidators {
+		return size
+	}
+	for account, first := range c.members {
+		if c.suspended[account] && first <= id {
+			size++
+		}
+	}
+	return size
+}
+
+// suspend takes account out of the active set, as the pallet does.
+func (c *govTestChain) suspend(account [32]byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.active = slices.DeleteFunc(slices.Clone(c.active), func(a [32]byte) bool { return a == account })
+	c.suspended[account] = true
 }
 
 // electorate is the active validators admitted before proposal id.
@@ -408,6 +433,12 @@ func (c *govTestChain) dispatch(method string, params []json.RawMessage) (any, e
 			"stateRoot":      c.hashAt(0),
 			"extrinsicsRoot": c.hashAt(0),
 		}, nil
+	case "state_getKeysPaged":
+		var keys []string
+		for account := range c.members {
+			keys = append(keys, governanceMemberStorageKey(account))
+		}
+		return keys, nil
 	case "state_getStorage":
 		var key string
 		if err := json.Unmarshal(params[0], &key); err != nil {
@@ -452,6 +483,13 @@ func (c *govTestChain) storage(key string) (any, error) {
 			out = append(out, v[:]...)
 		}
 		return "0x" + hex.EncodeToString(out), nil
+	case len(raw) == 80 && bytes.Equal(raw[:32], pfx("NetworkValidator", "Validators")):
+		var account [32]byte
+		copy(account[:], raw[48:])
+		if !c.suspended[account] {
+			return nil, nil
+		}
+		return "0x" + hex.EncodeToString(encodeValidatorRecordForTest(1, 0, 1000, 42)), nil
 	case len(raw) == 80 && bytes.Equal(raw[:32], pfx("Governance", "Members")):
 		var account [32]byte
 		copy(account[:], raw[48:])
@@ -566,7 +604,7 @@ func (c *govTestChain) applyGovernance(record *govSubmission, signer [32]byte, c
 				approvals++
 			}
 		}
-		if approve && approvals > 0 && approvals*3 >= 2*len(electorate) {
+		if approve && approvals > 0 && approvals*3 >= 2*c.electorateSize(id) {
 			p.approved = true
 			p.executableAt = uint32(c.height) + c.execDelay
 			p.expiresAt = p.executableAt + c.execWindow
@@ -904,6 +942,35 @@ func TestVerifyProviderIsIdempotentAndResumesALiveProposal(t *testing.T) {
 	again, err := f.run(t)
 	if err != nil || again.Outcome != VerifyOutcomeAlreadyVerified {
 		t.Fatalf("rerun: %+v, %v", again, err)
+	}
+}
+
+func TestVerifyProviderWorksWithOneOfThreeSuspended(t *testing.T) {
+	f := newGovFixture(t, 3)
+	f.chain.suspend(f.keys[2].account)
+	f.opts.Validators = f.signers[:2]
+	result, err := f.run(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Outcome != VerifyOutcomeVerified {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+	if votes := f.chain.submissions("vote"); len(votes) != 2 {
+		t.Fatalf("both active validators must vote, got %+v", votes)
+	}
+}
+
+func TestVerifyProviderReportsAHaltWithTwoOfThreeSuspended(t *testing.T) {
+	f := newGovFixture(t, 3)
+	f.chain.suspend(f.keys[1].account)
+	f.chain.suspend(f.keys[2].account)
+	f.opts.Validators = f.signers[:1]
+	if _, err := f.run(t); err == nil || !strings.Contains(err.Error(), "halted") {
+		t.Fatalf("want a halted-governance error, got %v", err)
+	}
+	if got := f.chain.submissions(""); len(got) != 0 {
+		t.Fatalf("nothing may be submitted, got %+v", got)
 	}
 }
 

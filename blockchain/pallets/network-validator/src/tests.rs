@@ -1372,7 +1372,7 @@ fn only_the_provider_or_a_committee_member_may_dispute() {
 }
 
 #[test]
-fn a_suspended_committee_member_may_not_dispute() {
+fn a_suspended_committee_member_can_neither_attest_nor_dispute() {
     new_test_ext().execute_with(|| {
         clear_recorded();
         register_validators(8);
@@ -1381,6 +1381,19 @@ fn a_suspended_committee_member_may_not_dispute() {
             RuntimeOrigin::root(),
             assigned[1]
         ));
+        assert_noop!(
+            submit(assigned[1], ScoreDimension::Compute, 5_000),
+            crate::Error::<Test>::NotAnActiveValidator
+        );
+        assert_noop!(
+            NetworkValidator::close_round(
+                RuntimeOrigin::signed(assigned[1]),
+                PROVIDER,
+                ROUND,
+                ScoreDimension::Compute
+            ),
+            crate::Error::<Test>::NotAnActiveValidator
+        );
         assert_noop!(
             NetworkValidator::dispute_round(
                 RuntimeOrigin::signed(assigned[1]),

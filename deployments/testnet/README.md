@@ -29,9 +29,8 @@ Nothing in this directory carries secrets. Keys and the raw chain spec go under
    Write the accounts admitted to governance at genesis into
    `material/governance-members.txt`, one 32-byte account in hex per line, at
    least three (ADR-049 Amendment 4). Choose operators you can reach: with no
-   sudo key, only two thirds of them can admit anyone else. The chain refuses
-   an exit or suspension that would leave fewer than three, but not a lost key:
-   three members tolerate one lost key, and six tolerate two.
+   sudo key, only two thirds of them can admit anyone else. Three members
+   tolerate one lost key or suspension, and six tolerate two.
 2. Build the node and export the raw spec:
    ```bash
    cd blockchain

@@ -184,9 +184,9 @@ impl<AccountId> ValidatorRewards<AccountId> for () {
     }
 }
 
-/// What depends on a validator staying: asked before one leaves the active
-/// set, and told when it begins to exit so that anything granted to it as a
-/// sitting validator ends there.
+/// What depends on a validator staying: asked before one exits of its own
+/// accord, and told when it begins to exit so that anything granted to it as
+/// a sitting validator ends there. Suspension never asks.
 pub trait ValidatorDeparture<AccountId> {
     /// False if the chain cannot spare `validator`.
     fn may_leave(validator: &AccountId) -> bool;
@@ -1046,13 +1046,9 @@ pub mod pallet {
         /// Force-suspend a validator (dispute resolution / detected
         /// misbehavior). `SuspensionOrigin`-gated; not self-service.
         #[pallet::call_index(3)]
-        #[pallet::weight(T::WeightInfo::suspend().saturating_add(T::Departure::weight()))]
+        #[pallet::weight(T::WeightInfo::suspend())]
         pub fn suspend(origin: OriginFor<T>, validator: T::AccountId) -> DispatchResult {
             T::SuspensionOrigin::ensure_origin(origin)?;
-            ensure!(
-                T::Departure::may_leave(&validator),
-                Error::<T>::ValidatorRequired
-            );
             Validators::<T>::try_mutate(&validator, |maybe_record| -> DispatchResult {
                 let record = maybe_record.as_mut().ok_or(Error::<T>::NotRegistered)?;
                 ensure!(

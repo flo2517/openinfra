@@ -435,9 +435,8 @@ type verifier struct {
 //  1. refuses any chain that is not a dev chain spec (before signing anything);
 //  2. reads the provider's finalized status: Registered proceeds, Verified or
 //     Active is a no-op, anything else is an error;
-//  3. checks the governance electorate, the admitted validators of the active
-//     set (>= 3, every signer in it, enough signers to reach two thirds),
-//     before submitting anything;
+//  3. checks the governance electorate (>= 3 counted, every signer able to
+//     vote, enough signers to reach two thirds) before submitting anything;
 //  4. resumes an identical live proposal if one exists, else the first validator
 //     submits Governance.propose(ProviderRegistry.set_status(provider, Verified))
 //     and the new proposal id is read from finalized storage;
@@ -528,16 +527,13 @@ func (v *verifier) checkValidators(ctx context.Context, view finalizedView) (int
 	if err != nil {
 		return 0, fmt.Errorf("read NetworkValidator.ActiveValidatorSet: %w", err)
 	}
-	if len(active) < governanceMinActiveValidators {
-		return 0, fmt.Errorf("the ActiveValidatorSet has %d validators; governance is inert below %d (register the dev validators first: deployments/scripts/bootstrap-network-validators.sh)", len(active), governanceMinActiveValidators)
-	}
 	next, err := view.nextProposalID(ctx)
 	if err != nil {
 		return 0, err
 	}
 	isActive := make(map[[32]byte]bool, len(active))
 	admitted := make(map[[32]byte]uint32, len(active))
-	electorate := 0
+	voters := 0
 	for _, account := range active {
 		isActive[account] = true
 		first, found, err := v.rpc.GovernanceMembership(ctx, account, view.head)
@@ -546,7 +542,7 @@ func (v *verifier) checkValidators(ctx context.Context, view finalizedView) (int
 		}
 		if found && first <= next {
 			admitted[account] = first
-			electorate++
+			voters++
 		}
 	}
 	for _, validator := range v.opts.Validators {
@@ -557,8 +553,19 @@ func (v *verifier) checkValidators(ctx context.Context, view finalizedView) (int
 			return 0, fmt.Errorf("validator key %x is not admitted to governance (ADR-049 Amendment 4): the sitting validators admit it with Governance.admit_validator, or it is listed at genesis", validator.Account())
 		}
 	}
+	electorate := voters
+	if voters < governanceMinActiveValidators {
+		suspended, err := v.rpc.suspendedGovernanceMembers(ctx, next, view.head)
+		if err != nil {
+			return 0, err
+		}
+		electorate += suspended
+	}
 	if electorate < governanceMinActiveValidators {
-		return 0, fmt.Errorf("%d of the %d active validators are admitted to governance; it is inert below %d", electorate, len(active), governanceMinActiveValidators)
+		return 0, fmt.Errorf("%d of the %d active validators are admitted to governance; it is inert below %d (register the dev validators first: deployments/scripts/bootstrap-network-validators.sh)", voters, len(active), governanceMinActiveValidators)
+	}
+	if voters*3 < electorate*2 {
+		return 0, fmt.Errorf("governance is halted: %d of the %d admitted validators can vote, fewer than two thirds", voters, electorate)
 	}
 	// approvals * 3 >= 2 * electorate  <=>  approvals >= ceil(2 * electorate / 3).
 	required := (2*electorate + 2) / 3
@@ -566,7 +573,7 @@ func (v *verifier) checkValidators(ctx context.Context, view finalizedView) (int
 		return 0, fmt.Errorf("%d validator key(s) supplied but two thirds of the %d admitted validators is %d approvals: supply at least %d keys", len(v.opts.Validators), electorate, required, required)
 	}
 	v.admitted = admitted
-	v.opts.logf("%d active validators, %d admitted to governance; %d approvals required; %d validator keys supplied", len(active), electorate, required, len(v.opts.Validators))
+	v.opts.logf("%d active validators, %d of an electorate of %d can vote; %d approvals required; %d validator keys supplied", len(active), voters, electorate, required, len(v.opts.Validators))
 	return required, nil
 }
 

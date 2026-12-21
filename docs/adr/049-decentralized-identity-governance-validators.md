@@ -1040,16 +1040,35 @@ from the bonded validator set, but bonding alone no longer gives a vote.
   governance origin alone, so it runs as an executed proposal of the sitting validators. Neither
   `Root` nor a signed account can call it.
 - A new member votes only on proposals created after its admission.
-- Asking to exit (`request_exit`) ends the admission. A suspension does not: the account stops
-  counting while it is inactive and counts again when it is active.
+- Asking to exit (`request_exit`) ends the admission. A suspension does not.
+- `remove_member(validator)` (`call_index` 5), also governance only, ends the admission of a member
+  that is not active. It is refused while that member still counts in the electorate (§2).
+- At most `MaxVotes` members are held.
 
 ### 2. The electorate of a proposal
 
-A proposal's electorate is the active validators admitted before it was created. The two-thirds
-threshold and the bootstrap floor (`MinActiveValidators`, 3) apply to that electorate, at each
-vote and again at `execute`. Elsewhere in this ADR, "two thirds of `ActiveValidatorSet`" now reads
-as two thirds of the proposal's electorate. Committee work (challenges, evidence, rounds) is
-unchanged and needs no admission.
+A proposal's voters are the active validators admitted before it was created. Its electorate is
+those voters and, **while they are fewer than `MinActiveValidators` (3), the suspended validators
+admitted before it as well**. A suspended validator has no vote and cannot propose, and the votes it
+cast on open proposals stop counting.
+
+The two-thirds threshold and the floor of 3 apply to the electorate, at each vote and again at
+`execute`. When the voters are fewer than two thirds of the electorate, governance is **halted**
+(`Halted`): nothing can be proposed, voted or executed. So while fewer than 3 can vote, a suspension
+never lowers the number of approvals needed.
+
+With three members and one suspended, the other two agreeing still pass proposals, including
+admitting a replacement; once three are active the suspended one no longer counts and can be
+removed. Proposals made before the replacement was admitted then fall below the floor and have to be
+made again. With two of three suspended, governance halts.
+
+This rule was added while implementing the amendment, for the owner to confirm with its review. It
+changes how §1's floor counts: two active validators and one suspended one are enough, where §1
+required three active.
+
+Elsewhere in this ADR, "two thirds of `ActiveValidatorSet`" now reads as two thirds of the
+proposal's electorate. Committee work (challenges, evidence, rounds) is unchanged and needs no
+admission.
 
 ### 3. Bootstrap and existing chains
 
@@ -1061,20 +1080,21 @@ unchanged and needs no admission.
   change needs `make dev-clean`.
 - **A running chain** admits, at the upgrade, the validators that are active then.
 
-### 4. Three admitted validators stay
+### 4. Leaving and suspension
 
-This rule was added while implementing the amendment, for the owner to confirm with its review.
-
-- `request_exit` and `suspend` are refused (`ValidatorRequired`) when they would leave fewer than
-  `MinActiveValidators` admitted, active validators. This holds for every origin, and also while
-  fewer than that have registered. A validator that is not admitted leaves freely.
-- The chain cannot refuse the other losses: lost keys, operators who stop voting, and a bond slashed
-  to zero. Recovery from those is not decided here.
+- `request_exit` is refused (`ValidatorRequired`) when it would leave fewer than
+  `MinActiveValidators` admitted, active validators, or when the caller is a suspended member that
+  still counts. A validator that is not admitted leaves freely.
+- `suspend` and slashing are never refused for governance's sake: a validator that must be stopped
+  is stopped. A suspended validator can submit no evidence, close and dispute no round, and neither
+  propose nor vote.
+- Lost keys and operators who stop voting are not suspensions. If more than a third of the
+  electorate cannot vote, governance cannot recover by itself; that recovery is not decided here.
 
 ### Consequences
 
-- The sitting members decide who joins them. On a chain without a sudo key, if fewer than two thirds
-  of them can still vote, or fewer than three remain, no proposal can pass and governance cannot
-  recover by itself. Keeping more than three members is therefore an operating rule.
-- With exactly three admitted validators, none of them can exit before a fourth is admitted.
+- The sitting members decide who joins them. On a chain without a sudo key, a halted governance
+  cannot reinstate anyone. Keeping more than three members is therefore an operating rule.
+- With exactly three active admitted validators, none of them can exit before a fourth is admitted.
+- A suspension is itself a proposal, so stopping a validator takes the vote and the timelock.
 - Admission does not change who may hold one of the `MaxValidators` seats.

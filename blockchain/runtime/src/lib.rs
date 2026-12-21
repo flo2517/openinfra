@@ -2357,10 +2357,20 @@ impl pallet_governance::ValidatorSet<interface::AccountId> for GovernanceValidat
     fn active() -> alloc::vec::Vec<interface::AccountId> {
         pallet_network_validator::ActiveValidatorSet::<Runtime>::get().into_inner()
     }
+
+    fn is_suspended(who: &interface::AccountId) -> bool {
+        pallet_network_validator::Validators::<Runtime>::get(who).is_some_and(|record| {
+            matches!(
+                record.status,
+                pallet_network_validator::ValidatorStatus::Suspended
+            )
+        })
+    }
 }
 
 /// Governance's hold on the validator set (ADR-049 Amendment 4): an admitted
-/// validator it cannot spare stays, and an exiting one loses its admission.
+/// validator it cannot spare may not exit, and an exiting one loses its
+/// admission.
 pub struct GovernanceMembershipBridge;
 impl pallet_network_validator::ValidatorDeparture<interface::AccountId>
     for GovernanceMembershipBridge
@@ -2451,6 +2461,9 @@ impl pallet_governance::WeightInfo for GovernanceWeightInfo {
         Weight::from_parts(35_600_000, 9_153 + 25_600)
             .saturating_add(db.reads(8 + 258))
             .saturating_add(db.writes(5))
+            // Counting suspended members: the member map and one record each.
+            .saturating_add(Weight::from_parts(0, 30_000))
+            .saturating_add(db.reads(512))
     }
 
     fn vote() -> Weight {
@@ -2458,6 +2471,9 @@ impl pallet_governance::WeightInfo for GovernanceWeightInfo {
         Weight::from_parts(611_700_000 + 289_000_000, 35_098 + 17_000)
             .saturating_add(db.reads(177 + 85 + 2))
             .saturating_add(db.writes(3))
+            // Counting suspended members: the member map and one record each.
+            .saturating_add(Weight::from_parts(0, 30_000))
+            .saturating_add(db.reads(512))
     }
 
     fn execute() -> Weight {
@@ -2465,6 +2481,9 @@ impl pallet_governance::WeightInfo for GovernanceWeightInfo {
         Weight::from_parts(610_300_000 + 289_000_000, 32_413 + 17_000)
             .saturating_add(db.reads(178 + 85 + 2))
             .saturating_add(db.writes(4))
+            // Counting suspended members: the member map and one record each.
+            .saturating_add(Weight::from_parts(0, 30_000))
+            .saturating_add(db.reads(512))
     }
 
     fn expire() -> Weight {
@@ -2478,6 +2497,13 @@ impl pallet_governance::WeightInfo for GovernanceWeightInfo {
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         Weight::from_parts(35_600_000, 9_153)
             .saturating_add(db.reads(4))
+            .saturating_add(db.writes(2))
+    }
+
+    fn remove_member() -> Weight {
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(324_600_000, 34_753)
+            .saturating_add(db.reads(260))
             .saturating_add(db.writes(2))
     }
 }
@@ -3133,10 +3159,11 @@ mod tests {
     }
 
     /// ADR-049 Amendment 4, through the real pallets: the sudo key cannot
-    /// admit a validator, an exit ends the admission, and neither an exit nor
-    /// a suspension can leave fewer than three admitted validators.
+    /// admit a validator, an exit ends the admission, three admitted
+    /// validators cannot exit, and one of them can still be suspended without
+    /// stopping governance.
     #[test]
-    fn admission_is_governance_only_and_three_admitted_validators_stay() {
+    fn admission_is_governance_only_and_a_suspension_still_counts() {
         use frame_support::{assert_noop, assert_ok, traits::Currency as _};
         let mut ext = sp_io::TestExternalities::default();
         ext.execute_with(|| {
@@ -3169,17 +3196,32 @@ mod tests {
                 &accounts[0]
             ));
 
-            // Three admitted: none may, by exit or by suspension.
+            // Three admitted: none may exit.
             assert_noop!(
                 NetworkValidator::request_exit(signed(1)),
                 pallet_network_validator::Error::<Runtime>::ValidatorRequired
             );
-            for origin in [RuntimeOrigin::root(), governance()] {
-                assert_noop!(
-                    NetworkValidator::suspend(origin, accounts[1].clone()),
-                    pallet_network_validator::Error::<Runtime>::ValidatorRequired
-                );
-            }
+
+            // One can be suspended. It loses its voice and still counts, so
+            // the other two go on governing and it cannot exit meanwhile.
+            assert_ok!(NetworkValidator::suspend(governance(), accounts[1].clone()));
+            let remark = || {
+                Box::new(RuntimeCall::System(frame_system::Call::remark {
+                    remark: Vec::new(),
+                }))
+            };
+            assert_noop!(
+                Governance::propose(signed(1), remark()),
+                pallet_governance::Error::<Runtime>::NotActiveValidator
+            );
+            let id = pallet_governance::NextProposalId::<Runtime>::get();
+            assert_eq!(Governance::electorate(id).len(), 2);
+            assert_eq!(Governance::electorate_size(id, 2), 3);
+            assert_ok!(Governance::propose(signed(2), remark()));
+            assert_noop!(
+                NetworkValidator::request_exit(signed(1)),
+                pallet_network_validator::Error::<Runtime>::ValidatorRequired
+            );
 
             // A validator that was never admitted is free to go.
             assert_ok!(NetworkValidator::request_exit(signed(4)));
