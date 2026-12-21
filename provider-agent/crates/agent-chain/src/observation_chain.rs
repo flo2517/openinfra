@@ -76,6 +76,15 @@ pub trait BatchStore {
     fn get(&self, name: &str) -> Result<Option<Vec<u8>>, ChainError>;
 }
 
+impl<T: BatchStore + ?Sized> BatchStore for std::sync::Arc<T> {
+    fn put(&self, name: &str, bytes: &[u8]) -> Result<(), ChainError> {
+        (**self).put(name, bytes)
+    }
+    fn get(&self, name: &str) -> Result<Option<Vec<u8>>, ChainError> {
+        (**self).get(name)
+    }
+}
+
 /// The object name of a batch: lease, stream and first sequence, 20 digits, so a
 /// listing is in sequence order. The Go reader lists the same prefix.
 pub fn object_name(lease_id: u64, stream: Stream, first_sequence: u64) -> String {
