@@ -23,6 +23,7 @@ func putSecret(server http.Handler, leaseID uint64, sid [32]byte, version uint64
 	req.Header.Set(SecretVersionHeader, strconv.FormatUint(version, 10))
 	req.Header.Set(SecretNotAfterHeader, "1000")
 	req.Header.Set(ConsumerSignatureHdr, hex.EncodeToString(signature))
+	req.Header.Set(SecretTSISignatureHdr, hex.EncodeToString(tsiStub()))
 	rec := httptest.NewRecorder()
 	server.ServeHTTP(rec, req)
 	return rec
@@ -48,8 +49,8 @@ func TestSecretUpdateAcceptedFromActiveLeaseConsumer(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body %q", rec.Code, rec.Body.String())
 	}
-	if v, got, ok := server.secrets.Get(5, secretTestSID()); !ok || v != 1 || !bytes.Equal(got, body) {
-		t.Fatalf("pending update not stored: (%d, ok=%v)", v, ok)
+	if pending, ok := server.secrets.Get(5, secretTestSID()); !ok || pending.Version != 1 || !bytes.Equal(pending.Envelope, body) {
+		t.Fatalf("pending update not stored: ok=%v", ok)
 	}
 }
 
@@ -70,7 +71,7 @@ func TestSecretUpdateRefusedUnlessLeaseIsActive(t *testing.T) {
 			if rec.Code != http.StatusConflict {
 				t.Fatalf("state %d: status = %d, want 409", state, rec.Code)
 			}
-			if _, _, ok := server.secrets.Get(5, secretTestSID()); ok {
+			if _, ok := server.secrets.Get(5, secretTestSID()); ok {
 				t.Fatalf("state %d: an update was stored for a non-Active lease", state)
 			}
 		})
@@ -87,7 +88,7 @@ func TestSecretUpdateForgedHighVersionIsRefused(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403", rec.Code)
 	}
-	if _, _, ok := server.secrets.Get(5, secretTestSID()); ok {
+	if _, ok := server.secrets.Get(5, secretTestSID()); ok {
 		t.Fatal("a forged update was stored")
 	}
 }
@@ -129,7 +130,7 @@ func TestSecretUpdateChainUnavailableRefuses(t *testing.T) {
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503 (fail closed)", rec.Code)
 	}
-	if _, _, ok := server.secrets.Get(5, secretTestSID()); ok {
+	if _, ok := server.secrets.Get(5, secretTestSID()); ok {
 		t.Fatal("stored while the chain was unavailable")
 	}
 }
@@ -163,5 +164,53 @@ func TestSecretUpdateGetServesTheNewestPendingUpdate(t *testing.T) {
 	}
 	if rec := getSecret(h, 5, secretTestSID()); rec.Header().Get(SecretVersionHeader) != "4" {
 		t.Fatal("a stale PUT replaced the pending update")
+	}
+}
+
+// The Agent verifies the TSI signature itself, so the mailbox must hand back
+// the deadline and the TSI signature exactly as the tenant sent them.
+func TestSecretUpdateGetReturnsDeadlineAndTSISignatureUnchanged(t *testing.T) {
+	server, validator, _, _ := testServer(t)
+	validator.withLease(5, LeaseStateActive, false)
+	h := server.Handler()
+	body := validEnvelope()
+	tsi := tsiStub()
+	tsi[0] = 0xAB
+	req := httptest.NewRequest(http.MethodPut, secretPath(5, secretTestSID()), bytes.NewReader(body))
+	req.Header.Set(SecretVersionHeader, "6")
+	req.Header.Set(SecretNotAfterHeader, "4242")
+	req.Header.Set(ConsumerSignatureHdr, hex.EncodeToString(secretupdate.SignConsumer(testKey(), testGenesis, 5, secretTestSID(), 6, 4242, body)))
+	req.Header.Set(SecretTSISignatureHdr, hex.EncodeToString(tsi))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d: %s", rec.Code, rec.Body.String())
+	}
+	got := getSecret(h, 5, secretTestSID())
+	if got.Header().Get(SecretNotAfterHeader) != "4242" {
+		t.Fatalf("not-after = %q", got.Header().Get(SecretNotAfterHeader))
+	}
+	if got.Header().Get(SecretTSISignatureHdr) != hex.EncodeToString(tsi) {
+		t.Fatal("TSI signature was altered in transit")
+	}
+}
+
+// A TSI signature of any other length is refused before anything is stored.
+func TestSecretUpdateRefusesMalformedTSISignature(t *testing.T) {
+	server, validator, _, _ := testServer(t)
+	validator.withLease(5, LeaseStateActive, false)
+	body := validEnvelope()
+	req := httptest.NewRequest(http.MethodPut, secretPath(5, secretTestSID()), bytes.NewReader(body))
+	req.Header.Set(SecretVersionHeader, "1")
+	req.Header.Set(SecretNotAfterHeader, "1000")
+	req.Header.Set(ConsumerSignatureHdr, hex.EncodeToString(consumerSecretSig(5, secretTestSID(), 1, body)))
+	req.Header.Set(SecretTSISignatureHdr, hex.EncodeToString(make([]byte, 64)))
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+	if _, ok := server.secrets.Get(5, secretTestSID()); ok {
+		t.Fatal("a malformed update was stored")
 	}
 }

@@ -43,8 +43,20 @@ type secretKey struct {
 }
 
 type pendingUpdate struct {
-	version uint64
-	body    []byte
+	version       uint64
+	notAfterBlock uint64
+	tsiSignature  []byte
+	envelope      []byte
+}
+
+// PendingSecretUpdate is what the Agent pulls: the version, the deadline, the
+// composite TSI signature and the sealed envelope, exactly as the tenant sent
+// them. The mailbox never edits any of them.
+type PendingSecretUpdate struct {
+	Version       uint64
+	NotAfterBlock uint64
+	TSISignature  []byte
+	Envelope      []byte
 }
 
 // SecretUpdateStore holds the newest pending update per (lease, secret).
@@ -61,8 +73,8 @@ func NewSecretUpdateStore() *SecretUpdateStore {
 // Put stores body as the pending update for (leaseID, secretID) at version.
 // It refuses a version that is not strictly greater than the one held, a body
 // over the size bound, and a new secret beyond the per-lease count.
-func (s *SecretUpdateStore) Put(leaseID uint64, secretID [32]byte, version uint64, body []byte) error {
-	if len(body) > MaxSecretUpdateBytes {
+func (s *SecretUpdateStore) Put(leaseID uint64, secretID [32]byte, version, notAfterBlock uint64, tsiSignature, envelope []byte) error {
+	if len(envelope) > MaxSecretUpdateBytes {
 		return ErrUpdateTooLarge
 	}
 	s.mu.Lock()
@@ -75,24 +87,30 @@ func (s *SecretUpdateStore) Put(leaseID uint64, secretID [32]byte, version uint6
 	} else if s.countLocked(leaseID) >= MaxSecretsPerLease {
 		return ErrTooManySecrets
 	}
-	stored := make([]byte, len(body))
-	copy(stored, body)
-	s.updates[key] = pendingUpdate{version: version, body: stored}
+	s.updates[key] = pendingUpdate{
+		version:       version,
+		notAfterBlock: notAfterBlock,
+		tsiSignature:  append([]byte(nil), tsiSignature...),
+		envelope:      append([]byte(nil), envelope...),
+	}
 	return nil
 }
 
-// Get returns the pending update for (leaseID, secretID): its version, a copy
-// of its body, and whether one is held.
-func (s *SecretUpdateStore) Get(leaseID uint64, secretID [32]byte) (uint64, []byte, bool) {
+// Get returns a copy of the pending update for (leaseID, secretID), and whether
+// one is held.
+func (s *SecretUpdateStore) Get(leaseID uint64, secretID [32]byte) (PendingSecretUpdate, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	held, ok := s.updates[secretKey{leaseID: leaseID, secretID: secretID}]
 	if !ok {
-		return 0, nil, false
+		return PendingSecretUpdate{}, false
 	}
-	stored := make([]byte, len(held.body))
-	copy(stored, held.body)
-	return held.version, stored, true
+	return PendingSecretUpdate{
+		Version:       held.version,
+		NotAfterBlock: held.notAfterBlock,
+		TSISignature:  append([]byte(nil), held.tsiSignature...),
+		Envelope:      append([]byte(nil), held.envelope...),
+	}, true
 }
 
 // DeleteLease removes every pending update for leaseID. It is idempotent, and

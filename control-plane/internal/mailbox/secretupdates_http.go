@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/secretupdate"
 )
 
@@ -43,6 +44,7 @@ const (
 	SecretVersionHeader   = "X-OpenInfra-Secret-Version"
 	SecretNotAfterHeader  = "X-OpenInfra-Secret-Not-After"
 	ConsumerSignatureHdr  = "X-OpenInfra-Consumer-Signature"
+	SecretTSISignatureHdr = "X-OpenInfra-Secret-TSI-Signature"
 	secretUpdatesPathBase = "/secret-updates/"
 )
 
@@ -93,6 +95,11 @@ func (s *Server) putSecretUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, ErrBadSignature.Error())
 		return
 	}
+	tsiSig, err := hex.DecodeString(strings.TrimPrefix(r.Header.Get(SecretTSISignatureHdr), "0x"))
+	if err != nil || !validTSISignatureLen(len(tsiSig)) {
+		writeError(w, http.StatusBadRequest, "mailbox: "+SecretTSISignatureHdr+" must be a composite TSI signature (hex)")
+		return
+	}
 	body, err := readBoundedBody(r, MaxSecretUpdateBytes)
 	if err != nil {
 		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
@@ -123,7 +130,7 @@ func (s *Server) putSecretUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "mailbox: the signature does not verify against the lease's consumer")
 		return
 	}
-	if err := s.secrets.Put(leaseID, sid, version, body); err != nil {
+	if err := s.secrets.Put(leaseID, sid, version, notAfter, tsiSig, body); err != nil {
 		switch err {
 		case ErrUpdateStale:
 			writeError(w, http.StatusConflict, err.Error())
@@ -151,13 +158,21 @@ func (s *Server) getSecretUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	version, body, ok := s.secrets.Get(leaseID, sid)
+	pending, ok := s.secrets.Get(leaseID, sid)
 	if !ok {
 		writeError(w, http.StatusNotFound, "mailbox: no pending secret update for this lease and secret")
 		return
 	}
-	w.Header().Set(SecretVersionHeader, strconv.FormatUint(version, 10))
+	w.Header().Set(SecretVersionHeader, strconv.FormatUint(pending.Version, 10))
+	w.Header().Set(SecretNotAfterHeader, strconv.FormatUint(pending.NotAfterBlock, 10))
+	w.Header().Set(SecretTSISignatureHdr, hex.EncodeToString(pending.TSISignature))
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
+	_, _ = w.Write(pending.Envelope)
+}
+
+// validTSISignatureLen accepts exactly one composite signature size: the
+// Ed25519 half plus ML-DSA-65 or ML-DSA-87 (ADR-050 §1).
+func validTSISignatureLen(n int) bool {
+	return n == compositesig.Composite65.SignatureSize() || n == compositesig.Composite87.SignatureSize()
 }
