@@ -595,7 +595,9 @@ impl LocalState {
             if existing.as_ref() == encoded.as_slice() {
                 return Ok(());
             }
-            return Err(LocalStateError::RotationBindingConflict(lease_id.to_string()));
+            return Err(LocalStateError::RotationBindingConflict(
+                lease_id.to_string(),
+            ));
         }
         self.rotations.insert(lease_id.as_bytes(), encoded)?;
         self.rotations.flush()?;
@@ -1321,9 +1323,13 @@ mod rotation_binding_tests {
         {
             let state = LocalState::open(&path).expect("open");
             assert_eq!(state.rotation_binding("lease-1").unwrap(), None);
-            state.store_rotation_binding("lease-1", &binding(7)).unwrap();
+            state
+                .store_rotation_binding("lease-1", &binding(7))
+                .unwrap();
             // The same binding again is a no-op.
-            state.store_rotation_binding("lease-1", &binding(7)).unwrap();
+            state
+                .store_rotation_binding("lease-1", &binding(7))
+                .unwrap();
             // A different key for the same lease is refused, never replaced.
             assert!(matches!(
                 state.store_rotation_binding("lease-1", &binding(8)),
