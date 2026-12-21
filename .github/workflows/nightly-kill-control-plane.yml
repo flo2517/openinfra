@@ -72,6 +72,11 @@ jobs:
       - name: Bring up the dev stack
         env:
           BUILDX_CACHE_DIR: ${{ runner.temp }}/buildx-cache
+          # Compose 5 builds through bake by default, and bake refuses the
+          # local cache directory without an fs entitlement (run 50854086793:
+          # "additional privileges requested"). Classic `docker buildx build`
+          # takes the same cache flags without that entitlement.
+          COMPOSE_BAKE: "false"
         run: |
           mkdir -p "$BUILDX_CACHE_DIR"
           make dev-up COMPOSE_EXTRA="-f deployments/docker-compose.ci-cache.yml"
