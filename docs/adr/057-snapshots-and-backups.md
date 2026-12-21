@@ -667,7 +667,7 @@ Status: Accepted, decided by the coordinator under the owner's delegation of 202
 
 ## Amendment 4 (Proposed): the snapshot order, its replay rule and its ledger
 
-Status: Proposed. Not accepted. It fixes the bytes of the tenant's order (§4.1 step 1), which §4.1 does not give, and the rules an Agent applies before it reads the volume. Implementation: `provider-agent/crates/agent-snapshot/src/order.rs`, `ledger.rs`, `run.rs` (local, not wired to any caller yet).
+Status: Accepted 2026-12-21, decided by the coordinator under the repository owner's delegation. It fixes the bytes of the tenant's order (§4.1 step 1), which §4.1 does not give, and the rules an Agent applies before it reads the volume. Implementation: `provider-agent/crates/agent-snapshot/src/order.rs`, `ledger.rs`, `run.rs` (the archiver PR; not wired to any caller yet).
 
 **Signed message.** The tenant signs, with its composite key under the context `openinfra-snapshot-order-v2`:
 
@@ -697,6 +697,6 @@ The order carries `dek_wrapper`, the snapshot DEK sealed to the provider (ADR-04
 
 **Ledger, marker and loss.** The ledger is an append-only file of `"<lease_id> <sequence>\n"` lines, synced before a pass starts. A failed record refuses the pass. On load, bytes after the last newline are dropped, since they were never synced. A malformed complete line fails the open. A marker file, written with the first ledger, tells a first start from a lost file. If the ledger is missing while the marker exists, the Agent records the block at which it noticed the loss plus `MAX_ORDER_LIFETIME_BLOCKS` in a loss file, refuses snapshots until that block, and then starts an empty ledger. By then every order that could be replayed has expired.
 
-**Limit.** A copy of the whole state directory taken before a sequence was recorded still carries its ledger and marker, and the Agent cannot see it. Only the order's expiry bounds a replay from such a copy, to at most 12 hours after the Agent first sees the order. The ledger is local to the Agent's state directory and is not replicated.
+**Limits.** (a) A copy of the whole state directory taken before a sequence was recorded still carries its ledger and marker, and the Agent cannot see it. (b) Deleting the marker and the ledger together looks like a first start, and the Agent cannot tell it from one. In both cases only the order's expiry bounds a replay, to at most 12 hours after the Agent first sees the order. The guard needs a finalized height from its caller and refuses to open without one. The ledger is local to the Agent's state directory and is not replicated.
 
 **Not decided here.** The value of the expiry cap and of the block time (design choices for the owner's review; the block time is taken from the runtime's slot duration), and how the Agent learns the finalized block height it compares with. Wiring rules, not yet written: one ledger writer per state directory (file lock), one pass at a time per lease, and a minimum interval between accepted orders, because each accepted order costs a full pass.
