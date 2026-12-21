@@ -1,0 +1,52 @@
+{
+  "leaf_bytes": 1048576,
+  "blob": "byte i is i mod 251",
+  "vectors": [
+    {
+      "size": 1,
+      "blob_id": "96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7",
+      "path_index": 0,
+      "path": []
+    },
+    {
+      "size": 1048576,
+      "blob_id": "f4e53704c07aef05b5b12a89d6c1e54292fa7d9d8c3ee431c40b6f6ef6d19280",
+      "path_index": 0,
+      "path": []
+    },
+    {
+      "size": 1048577,
+      "blob_id": "c782cd77b0f9139f9d7fab306f384a6cab7f6c65426252d0f67ef5aadffcc3f3",
+      "path_index": 1,
+      "path": [
+        "f4e53704c07aef05b5b12a89d6c1e54292fa7d9d8c3ee431c40b6f6ef6d19280"
+      ]
+    },
+    {
+      "size": 2097157,
+      "blob_id": "69017930f60e393d7e6f3e37f7634777e1d50d0eddba8f8777bb2d11f0e5a44e",
+      "path_index": 2,
+      "path": [
+        "1661cb740559458c2a1dce898f8f510ea07d28501f983c733aec692565131eb7"
+      ]
+    },
+    {
+      "size": 3145728,
+      "blob_id": "062d9057692524803edcdf17d4b5465325bbb35d99cc9c65907aa4f0dfa4449c",
+      "path_index": 1,
+      "path": [
+        "f4e53704c07aef05b5b12a89d6c1e54292fa7d9d8c3ee431c40b6f6ef6d19280",
+        "eff5a4ce2d94f327c9dc3df962c7a293b9dd39731f7ad77cf9c000ae46893633"
+      ]
+    },
+    {
+      "size": 5242887,
+      "blob_id": "a8cf7b705ecfcbad9ea17052bd5ea6b41c5e02466f6268f2492b786854fa6b1e",
+      "path_index": 4,
+      "path": [
+        "d203c17b7d0f137b4d44989ba9c70a54cb553d612ab84b2e87d95df63e6ce637",
+        "b70f08b29c8bc80f288233ea601ba8396567682f18ca787267d5c695ec190f78"
+      ]
+    }
+  ]
+}
