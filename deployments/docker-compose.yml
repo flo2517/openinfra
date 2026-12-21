@@ -216,6 +216,7 @@ services:
       # unset (the Agent's own activate() is the path), and it stops working by
       # itself once the runtime drops StatusOrigin's root arm.
       CONTROL_PLANE_ACTIVATE_ON_BEHALF: "true"
+      OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED: "${OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED:-false}"
       CONTROL_PLANE_GRPC_ADDR: 0.0.0.0:50051
       CONTROL_PLANE_HTTP_ADDR: 0.0.0.0:8080
       OPENINFRA_DEV_DASHBOARD_INSECURE: "true"
