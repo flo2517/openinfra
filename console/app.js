@@ -5,6 +5,7 @@ import { describeStatus, parseFinalizedHeader } from './src/chain-status.js';
 import { connectChain } from './src/light-client.js';
 import { listProviders } from './src/catalogue.js';
 import { RESOURCE_MARKET_BOUNDS } from './src/bounds.js';
+import { NETWORK_CONFIGURED } from './src/network-config.js';
 
 const statusElement = document.getElementById('status');
 const bodyElement = document.getElementById('catalogue-body');
@@ -41,6 +42,12 @@ function renderCatalogue(result) {
 }
 
 async function main() {
+  if (!NETWORK_CONFIGURED) {
+    document.getElementById('network-notice').hidden = false;
+    renderStatus({ state: 'error', text: 'Aucun réseau configuré : la console ne se connecte à rien.' });
+    catalogueStatus.textContent = 'Catalogue indisponible sans réseau configuré.';
+    return;
+  }
   let chainSpec;
   try {
     const response = await fetch('./chain-spec.json', { cache: 'no-store' });

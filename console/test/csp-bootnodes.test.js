@@ -1,23 +1,38 @@
-// The page may connect only to the bootnodes it is configured with (ADR-063 §7).
-// No wss: wildcard. Every origin in config/bootnodes.json must appear in connect-src.
+// The page may connect only to configured bootnodes (ADR-063 §7). The list lives
+// in config/bootnodes.json; scripts/sync-network.mjs writes the CSP and the
+// network module from it. These tests check the rule, the sync, and a sample list.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { validateOrigins, cspLine, applyCsp, networkConfigModule } from '../scripts/sync-network.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const html = readFileSync(join(root, 'index.html'), 'utf8');
-const bootnodes = JSON.parse(readFileSync(join(root, 'config', 'bootnodes.json'), 'utf8'));
-const connectSrc = html.match(/connect-src([^;"]*)/)[1].trim().split(/\s+/);
+const SAMPLE = ['wss://boot-a.example.org:443', 'wss://boot-b.example.org'];
 
-test('connect-src has no wss: wildcard', () => {
-  assert.ok(!connectSrc.includes('wss:') && !connectSrc.includes('ws:'), connectSrc.join(' '));
+test('the committed files are in step with config/bootnodes.json', () => {
+  const origins = validateOrigins(JSON.parse(readFileSync(join(root, 'config', 'bootnodes.json'), 'utf8')));
+  const html = readFileSync(join(root, 'index.html'), 'utf8');
+  assert.equal(applyCsp(html, origins), html, 'index.html CSP is stale: run node scripts/sync-network.mjs');
+  assert.equal(readFileSync(join(root, 'src', 'network-config.js'), 'utf8'), networkConfigModule(origins));
 });
 
-test('every configured bootnode origin is listed in connect-src', () => {
-  for (const origin of bootnodes) {
-    assert.ok(/^wss:\/\/[^*\s/]+$/.test(origin), `bad origin ${origin}`);
-    assert.ok(connectSrc.includes(origin), `${origin} missing from connect-src`);
+test('a sample list puts exactly those origins into connect-src, with no wss: wildcard', () => {
+  const line = cspLine(SAMPLE);
+  assert.match(line, /connect-src 'self' wss:\/\/boot-a\.example\.org:443 wss:\/\/boot-b\.example\.org;/);
+  assert.ok(!/connect-src[^;]*\bwss:(?!\/)/.test(line), 'wildcard wss: must never appear');
+});
+
+test('applyCsp rewrites only the marked block', () => {
+  const html = '<head>\n  <!-- sync-network:begin -->\n  old\n  <!-- sync-network:end -->\n<p>keep</p>';
+  const out = applyCsp(html, SAMPLE);
+  assert.ok(out.includes('connect-src \'self\' wss://boot-a.example.org:443'));
+  assert.ok(out.endsWith('<p>keep</p>'));
+});
+
+test('validateOrigins refuses wildcards, paths, plain ws and non-arrays', () => {
+  for (const bad of [['wss://*.example.org'], ['wss://host/path'], ['ws://127.0.0.1:30335'], ['https://x'], 'wss://x']) {
+    assert.throws(() => validateOrigins(bad), /bootnode|array/, JSON.stringify(bad));
   }
 });
