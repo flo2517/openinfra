@@ -1,0 +1,38 @@
+//! The storage node of a Provider Agent (ADR-068, slice 1 of issue #58).
+//!
+//! A tenant's client connects directly to the node over TLS 1.3 with both sides
+//! authenticated by Ed25519 keys, and stores, reads, audits and deletes blobs.
+//! A blob is ciphertext the node cannot open: encryption, key wrapping and the
+//! object index all stay on the tenant's machine (ADR-068 §4 and §5).
+//!
+//! - [`merkle`]: the blob identifier and the audit paths;
+//! - [`store`]: the files on disk, the quotas, the atomic writes;
+//! - [`service`]: the `openinfra.storage.v1` gRPC service;
+//! - [`server`]: the listener and its TLS policy.
+//!
+//! The node **promises no retention**. It takes no payment and serves only the
+//! tenant keys its operator lists.
+
+mod limit;
+pub mod merkle;
+pub mod server;
+pub mod service;
+pub mod store;
+
+// The generated server trait returns `tonic::Status`, an external type.
+#[allow(clippy::result_large_err)]
+pub mod storagev1 {
+    tonic::include_proto!("openinfra.storage.v1");
+}
+
+/// The smallest blob a node accepts: the smallest object of ADR-068 §4, 64 KiB
+/// of padded plaintext in one chunk with its 16-byte tag.
+pub const MIN_BLOB_BYTES: u64 = 64 * 1024 + 16;
+
+/// The largest blob slice 1 accepts: 256 MiB of plaintext (ADR-068 §4), cut
+/// into chunks of 1 MiB minus 16 bytes, each with its 16-byte tag.
+pub const MAX_BLOB_BYTES: u64 = {
+    let plaintext = 256 * 1024 * 1024u64;
+    let chunk = merkle::LEAF_BYTES as u64 - 16;
+    plaintext + plaintext.div_ceil(chunk) * 16
+};
