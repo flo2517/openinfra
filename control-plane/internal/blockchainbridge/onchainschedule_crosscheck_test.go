@@ -5,10 +5,10 @@ import (
 	"testing"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
-	"github.com/openinfra/network/internal/tenantclient"
+	"github.com/openinfra/network/pkg/tenantclient"
 )
 
-// The bridge's schedule_workload encoder and internal/tenantclient's were
+// The bridge's schedule_workload encoder and pkg/tenantclient's were
 // written independently (the tenant client cannot be imported by the bridge:
 // it imports the bridge). Pinning them against each other, for the one shape
 // both can produce (v2, no delivery locators), makes a drift in either a

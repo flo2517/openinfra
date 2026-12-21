@@ -1,0 +1,111 @@
+// Cross-language checks: every value here must equal what the Go encoders
+// produced into sdk/vectors/tenant-vectors.json (see
+// control-plane/pkg/tenantclient/sdk_vectors_test.go).
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  compact,
+  encodeRequestCompletion,
+  encodeScheduleWorkload,
+  envelopeDigest,
+  fromHex,
+  publicKeyFromSeed,
+  signEnvelope,
+  toHex,
+} from "../src/index.js";
+
+interface Vectors {
+  compact: { value: number; hex: string }[];
+  request_completion: { lease_id: number; call: string }[];
+  schedule_workload: {
+    name: string;
+    spec_hash: string;
+    profile: number;
+    cpu_millicores: number;
+    ram_mb: number;
+    storage_gb: number;
+    zone: string;
+    min_reputation_bps: number;
+    requires_vm: boolean;
+    duration_blocks: number;
+    locators: string[];
+    call: string;
+  }[];
+  envelope: {
+    seed: string;
+    pubkey: string;
+    genesis: string;
+    lease_id: number;
+    envelope: string;
+    digest: string;
+    signature: string;
+  }[];
+}
+
+// dist/test -> sdk/vectors
+const here = dirname(fileURLToPath(import.meta.url));
+const vectors: Vectors = JSON.parse(
+  readFileSync(join(here, "..", "..", "..", "vectors", "tenant-vectors.json"), "utf8"),
+);
+
+test("compact matches the Go encoder for every vector", () => {
+  for (const v of vectors.compact) {
+    assert.equal(toHex(compact(BigInt(v.value))), v.hex, `compact(${v.value})`);
+  }
+});
+
+test("request_completion matches the Go encoder", () => {
+  for (const v of vectors.request_completion) {
+    assert.equal(toHex(encodeRequestCompletion(BigInt(v.lease_id))), v.call, `lease ${v.lease_id}`);
+  }
+});
+
+test("schedule_workload matches the Go encoder byte for byte", () => {
+  for (const v of vectors.schedule_workload) {
+    const call = encodeScheduleWorkload({
+      specHashHex: v.spec_hash,
+      profile: v.profile,
+      cpuMillicores: v.cpu_millicores,
+      ramMB: BigInt(v.ram_mb),
+      storageGB: BigInt(v.storage_gb),
+      zone: v.zone,
+      minReputationBps: v.min_reputation_bps,
+      requiresVM: v.requires_vm,
+      durationBlocks: v.duration_blocks,
+      locators: v.locators,
+    });
+    assert.equal(toHex(call), v.call, v.name);
+  }
+});
+
+test("schedule_workload refuses a third locator", () => {
+  assert.throws(() =>
+    encodeScheduleWorkload({
+      specHashHex: "00".repeat(32),
+      profile: 1,
+      cpuMillicores: 1,
+      ramMB: 1n,
+      storageGB: 1n,
+      zone: "",
+      minReputationBps: 0,
+      requiresVM: false,
+      durationBlocks: 1,
+      locators: ["a", "b", "c"],
+    }),
+  );
+});
+
+test("the envelope digest and signature match the Go signer", () => {
+  for (const v of vectors.envelope) {
+    const seed = fromHex(v.seed);
+    const genesis = fromHex(v.genesis);
+    const envelope = fromHex(v.envelope);
+    assert.equal(toHex(publicKeyFromSeed(seed)), v.pubkey, "public key");
+    assert.equal(toHex(envelopeDigest(genesis, BigInt(v.lease_id), envelope)), v.digest, "digest");
+    assert.equal(toHex(signEnvelope(seed, genesis, BigInt(v.lease_id), envelope)), v.signature, "signature");
+  }
+});
