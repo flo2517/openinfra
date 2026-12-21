@@ -626,4 +626,159 @@ mod tests {
             .collect();
         assert!(matches!(decoded[2], MetricRecord::Alarm(_)));
     }
+
+    /// The Go side reads this file (control-plane/internal/observationbatch). The
+    /// keys in it are test keys, not real identities.
+    const GO_VECTOR_PATH: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../control-plane/internal/observationbatch/testdata/observation_batch_v1.json"
+    );
+
+    fn stream_from_name(name: &str) -> Stream {
+        match name {
+            "stdout" => Stream::Stdout,
+            "stderr" => Stream::Stderr,
+            "metrics" => Stream::Metrics,
+            other => panic!("unknown stream name {other}"),
+        }
+    }
+
+    fn batch_to_json(
+        sealed: &SealedBatch,
+        records: &[Record],
+        gaps: &[GapRecord],
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "lease_id": sealed.header.lease_id,
+            "stream": sealed.header.stream.as_str(),
+            "first_sequence": sealed.header.first_sequence,
+            "last_sequence": sealed.header.last_sequence,
+            "envelope_hex": hex::encode(&sealed.envelope),
+            "digest_hex": hex::encode(sealed.digest),
+            "signature_hex": hex::encode(&sealed.signature),
+            "records": records.iter().map(|r| serde_json::json!({
+                "sequence": r.sequence,
+                "received_at_ms": r.received_at_ms,
+                "payload_hex": hex::encode(&r.payload),
+            })).collect::<Vec<_>>(),
+            "gaps": gaps.iter().map(|g| serde_json::json!({
+                "first_sequence": g.first_sequence,
+                "last_sequence": g.last_sequence,
+                "dropped_records": g.dropped_records,
+                "dropped_bytes": g.dropped_bytes,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Regenerates the Go vector: `cargo test -p agent-chain write_go_vector -- --ignored`.
+    #[test]
+    #[ignore = "regenerates control-plane/internal/observationbatch/testdata"]
+    fn write_go_vector() {
+        use agent_core::alarm::{AlarmEvaluator, AlarmRule, Operator};
+        use agent_core::observation::{BufferLimits, LeaseBuffer};
+        use agent_core::tenant_metrics::MetricPipeline;
+
+        let (pk, sk, signer) = keys();
+
+        // Stdout batch with a gap in the middle.
+        let stdout_records = vec![record(0, b"hello"), record(2, SECRET_LINE)];
+        let stdout_gaps = vec![gap()];
+        let stdout_sealed = seal_batch(
+            &pk,
+            &GENESIS,
+            &signer,
+            header(42),
+            &stdout_records,
+            &stdout_gaps,
+        )
+        .unwrap();
+
+        // Metrics batch from the pipeline: two samples and one firing transition.
+        let buffer = LeaseBuffer::new(
+            "42",
+            BufferLimits {
+                max_bytes: 4_096,
+                max_age_ms: 600_000,
+            },
+        )
+        .unwrap();
+        let alarms = AlarmEvaluator::new(vec![AlarmRule {
+            name: "cpu-high".into(),
+            metric: "cpu_millicores".into(),
+            operator: Operator::GreaterThan,
+            threshold: 800,
+            window_samples: 2,
+        }])
+        .unwrap();
+        let mut pipeline = MetricPipeline::new(buffer, alarms);
+        pipeline.record_sample("cpu_millicores", 900, 1).unwrap();
+        pipeline.record_sample("cpu_millicores", 950, 2).unwrap();
+        let metric_records = pipeline.take_records();
+        let metrics_header = BatchHeader {
+            lease_id: 42,
+            stream: Stream::Metrics,
+            first_sequence: 0,
+            last_sequence: 2,
+        };
+        let metrics_sealed =
+            seal_batch(&pk, &GENESIS, &signer, metrics_header, &metric_records, &[]).unwrap();
+
+        let vector = serde_json::json!({
+            "format": "openinfra-observation-go-vector-v1",
+            "genesis_hex": hex::encode(GENESIS),
+            "recipient_seed_hex": hex::encode(sk.to_bytes()),
+            "signer_public_key_hex": hex::encode(signer.public_key()),
+            "batches": [
+                batch_to_json(&stdout_sealed, &stdout_records, &stdout_gaps),
+                batch_to_json(&metrics_sealed, &metric_records, &[]),
+            ],
+        });
+        std::fs::write(
+            GO_VECTOR_PATH,
+            serde_json::to_string_pretty(&vector).unwrap() + "\n",
+        )
+        .unwrap();
+    }
+
+    /// The committed Go vector must still open and verify on the Rust side.
+    #[test]
+    fn committed_go_vector_opens_in_rust() {
+        let text = std::fs::read_to_string(GO_VECTOR_PATH).unwrap();
+        let vector: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let genesis: [u8; 32] = hex::decode(vector["genesis_hex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let sk = hybridkem::PrivateKey::from_seed(
+            &hex::decode(vector["recipient_seed_hex"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let signer_pub = hex::decode(vector["signer_public_key_hex"].as_str().unwrap()).unwrap();
+
+        for batch in vector["batches"].as_array().unwrap() {
+            let sealed = SealedBatch {
+                header: BatchHeader {
+                    lease_id: batch["lease_id"].as_u64().unwrap(),
+                    stream: stream_from_name(batch["stream"].as_str().unwrap()),
+                    first_sequence: batch["first_sequence"].as_u64().unwrap(),
+                    last_sequence: batch["last_sequence"].as_u64().unwrap(),
+                },
+                envelope: hex::decode(batch["envelope_hex"].as_str().unwrap()).unwrap(),
+                digest: hex::decode(batch["digest_hex"].as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+                signature: hex::decode(batch["signature_hex"].as_str().unwrap()).unwrap(),
+            };
+            let opened = open_batch(&sk, &genesis, &signer_pub, &sealed).unwrap();
+            let expected: Vec<Vec<u8>> = batch["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| hex::decode(r["payload_hex"].as_str().unwrap()).unwrap())
+                .collect();
+            let got: Vec<Vec<u8>> = opened.records.iter().map(|r| r.payload.clone()).collect();
+            assert_eq!(got, expected);
+        }
+    }
 }
