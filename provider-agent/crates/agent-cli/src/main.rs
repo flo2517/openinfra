@@ -2130,9 +2130,8 @@ fn spawn_secret_sync(
     config: &agent_core::AgentConfig,
 ) -> Result<()> {
     use agent_chain::secret_round::{
-        backoff_ms, mailbox_sources, sync_pass, LeaseFailures, LeasePass, LeaseSources, SyncPolicy,
+        mailbox_sources, sync_pass, LeaseSources, SyncPolicy, SyncState,
     };
-    use agent_core::secret_rotation::SyncOutcome;
     use std::collections::HashMap;
 
     let versions_path = PathBuf::from(format!(
@@ -2149,8 +2148,7 @@ fn spawn_secret_sync(
     let policy = SyncPolicy::default();
 
     tokio::spawn(async move {
-        let mut failures = LeaseFailures::default();
-        let mut next_attempt: HashMap<u64, std::time::Instant> = HashMap::new();
+        let mut state = SyncState::new(policy);
         let mut ticker = tokio::time::interval(interval);
         loop {
             ticker.tick().await;
@@ -2168,12 +2166,8 @@ fn spawn_secret_sync(
                     continue;
                 }
             };
-            let now = std::time::Instant::now();
             // A lease still in backoff is left out of this pass.
-            let due: Vec<_> = bindings
-                .into_iter()
-                .filter(|(lease, _)| !next_attempt.get(lease).is_some_and(|at| *at > now))
-                .collect();
+            let due = state.due(bindings, std::time::Instant::now());
             let mut sources: LeaseSources = HashMap::new();
             for (lease, _) in &due {
                 let onchain = delivery.onchain_locators(*lease).await.unwrap_or_default();
@@ -2215,28 +2209,7 @@ fn spawn_secret_sync(
                 },
             )
             .await;
-            for (lease, pass) in results {
-                let failed = match pass {
-                    LeasePass::Skipped(_) => true,
-                    LeasePass::Synced(entries) => entries.iter().any(|entry| {
-                        matches!(
-                            entry.outcome,
-                            SyncOutcome::SourceUnavailable | SyncOutcome::Refused(_)
-                        )
-                    }),
-                };
-                if failed {
-                    let count = failures.record_failure(lease);
-                    let delay = backoff_ms(&policy, count, u64::from(count).wrapping_mul(7919));
-                    next_attempt.insert(
-                        lease,
-                        std::time::Instant::now() + std::time::Duration::from_millis(delay),
-                    );
-                } else {
-                    failures.record_success(lease);
-                    next_attempt.remove(&lease);
-                }
-            }
+            state.record(&results, std::time::Instant::now());
         }
     });
     Ok(())

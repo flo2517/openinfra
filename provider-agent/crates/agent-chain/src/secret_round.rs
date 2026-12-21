@@ -176,6 +176,67 @@ impl LeaseFailures {
     }
 }
 
+/// The loop's memory between passes: which leases are in backoff, and until
+/// when. A lease is due when it is not in backoff. A failed pass for a lease
+/// extends its backoff; a clean pass clears it. Other leases are unaffected.
+pub struct SyncState {
+    policy: SyncPolicy,
+    failures: LeaseFailures,
+    next_attempt: std::collections::HashMap<u64, std::time::Instant>,
+}
+
+impl SyncState {
+    pub fn new(policy: SyncPolicy) -> Self {
+        Self {
+            policy,
+            failures: LeaseFailures::default(),
+            next_attempt: std::collections::HashMap::new(),
+        }
+    }
+
+    /// The bindings whose lease is not in backoff at `now`, in order.
+    pub fn due(
+        &self,
+        bindings: Vec<(u64, agent_core::local_state::RotationBinding)>,
+        now: std::time::Instant,
+    ) -> Vec<(u64, agent_core::local_state::RotationBinding)> {
+        bindings
+            .into_iter()
+            .filter(|(lease, _)| !self.in_backoff(*lease, now))
+            .collect()
+    }
+
+    pub fn in_backoff(&self, lease_id: u64, now: std::time::Instant) -> bool {
+        self.next_attempt.get(&lease_id).is_some_and(|at| *at > now)
+    }
+
+    /// Fold one pass's results into the backoff state.
+    pub fn record(&mut self, results: &[(u64, LeasePass)], now: std::time::Instant) {
+        for (lease, pass) in results {
+            let failed = match pass {
+                LeasePass::Skipped(_) => true,
+                LeasePass::Synced(entries) => entries.iter().any(|entry| {
+                    matches!(
+                        entry.outcome,
+                        agent_core::secret_rotation::SyncOutcome::SourceUnavailable
+                            | agent_core::secret_rotation::SyncOutcome::Refused(_)
+                    )
+                }),
+            };
+            if failed {
+                let count = self.failures.record_failure(*lease);
+                let jitter = u64::from(count).wrapping_mul(7919) ^ *lease;
+                let delay = backoff_ms(&self.policy, count, jitter);
+                self.next_attempt
+                    .insert(*lease, now + std::time::Duration::from_millis(delay));
+            } else {
+                self.failures.record_success(*lease);
+                self.next_attempt.remove(lease);
+            }
+        }
+    }
+}
+
 /// One lease's outcome in a sync pass, for each of its secrets.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PassEntry {
@@ -654,5 +715,288 @@ mod tests {
         )
         .await;
         assert!(sources.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    //! The pass end to end over a real local HTTP mailbox: lease 1 rotates from
+    //! version 1 to version 2 across passes, a replay of version 2 is refused,
+    //! and lease 2's update is signed by the wrong key so it is always refused
+    //! and backs off. Envelopes are really sealed with the Agent's X-Wing key.
+
+    use super::*;
+    use crate::hybridkem;
+    use crate::secret_opener::ProviderEnvelopeOpener;
+    use agent_core::composite::{CompositeKeyPair, ParamSet};
+    use agent_core::secret_rotation::{
+        Failed, MemoryVersions, SecretMount, SyncOutcome, UpdateSource,
+    };
+    use agent_core::secret_update;
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const GENESIS: [u8; 32] = [9; 32];
+    const NOT_AFTER: u64 = 1_000;
+
+    struct FixedChain;
+    impl ChainFacts for FixedChain {
+        async fn finalized_head_number(&self) -> Result<u64, String> {
+            Ok(5)
+        }
+        fn genesis(&self) -> Option<[u8; 32]> {
+            Some(GENESIS)
+        }
+    }
+
+    /// Records every write the Agent makes, for the assertions.
+    #[derive(Default)]
+    struct Writes(Mutex<Vec<(u64, String, Vec<u8>)>>);
+
+    struct MountHandle(Arc<Writes>);
+    impl SecretMount for MountHandle {
+        fn write_atomic(&self, lease: u64, name: &str, value: &[u8]) -> Result<(), Failed> {
+            self.0
+                 .0
+                .lock()
+                .unwrap()
+                .push((lease, name.to_string(), value.to_vec()));
+            Ok(())
+        }
+    }
+
+    fn tsi(seed: u8) -> CompositeKeyPair {
+        CompositeKeyPair::from_seed(ParamSet::Composite65, &[seed; 64]).unwrap()
+    }
+
+    /// A signed, sealed update: the value is sealed to `recipient` under the
+    /// update's own info, and the TSI signs the digest over the envelope.
+    fn signed_update(
+        signer: &CompositeKeyPair,
+        recipient: &hybridkem::PublicKey,
+        lease: u64,
+        name: &str,
+        version: u64,
+        value: &[u8],
+    ) -> (Vec<u8>, Vec<u8>) {
+        let sid = secret_update::secret_id(name);
+        let info = secret_update::info(&GENESIS, lease, &sid, version);
+        let envelope = hybridkem::seal(recipient, &info, value).expect("seal");
+        let digest =
+            secret_update::signing_digest(&GENESIS, lease, &sid, version, NOT_AFTER, &envelope);
+        let signature = signer
+            .sign(secret_update::COMPOSITE_CONTEXT, &digest)
+            .expect("sign");
+        (envelope, signature)
+    }
+
+    fn http_reply(headers: &[(&str, String)], body: &[u8]) -> Vec<u8> {
+        let mut head = String::from("HTTP/1.1 200 OK\r\n");
+        for (key, value) in headers {
+            head.push_str(&format!("{key}: {value}\r\n"));
+        }
+        head.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        ));
+        let mut bytes = head.into_bytes();
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    fn update_reply(
+        tsi_public: &[u8],
+        signer: &CompositeKeyPair,
+        recipient: &hybridkem::PublicKey,
+        lease: u64,
+        version: u64,
+        value: &[u8],
+    ) -> Vec<u8> {
+        let (envelope, signature) = signed_update(signer, recipient, lease, "db", version, value);
+        http_reply(
+            &[
+                ("x-openinfra-secret-version", version.to_string()),
+                ("x-openinfra-secret-not-after", NOT_AFTER.to_string()),
+                ("x-openinfra-secret-tsi-signature", hex::encode(&signature)),
+            ],
+            &envelope,
+        )
+    }
+
+    /// A mailbox on 127.0.0.1 that answers each request from `served`, keyed by
+    /// the request path. Unknown paths get 404.
+    fn mailbox(served: Arc<Mutex<HashMap<String, Vec<u8>>>>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if stream.read(&mut byte).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    head.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&head).to_string();
+                let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let reply = served
+                    .lock()
+                    .unwrap()
+                    .get(&path)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    });
+                let _ = stream.write_all(&reply);
+            }
+        });
+        port
+    }
+
+    fn path(lease: u64) -> String {
+        format!(
+            "/mb/secret-updates/{lease}/{}",
+            hex::encode(secret_update::secret_id("db"))
+        )
+    }
+
+    async fn sources_for(port: u16, leases: &[u64]) -> LeaseSources {
+        let locator = format!("http://127.0.0.1:{port}/mb");
+        let mut sources: LeaseSources = HashMap::new();
+        for lease in leases {
+            sources.insert(
+                *lease,
+                mailbox_sources(
+                    &crate::delivery::SystemHostResolver,
+                    true,
+                    std::slice::from_ref(&locator),
+                    &[],
+                    Duration::from_secs(5),
+                    256 * 1024,
+                )
+                .await,
+            );
+        }
+        sources
+    }
+
+    #[tokio::test]
+    async fn one_lease_rotates_one_fails_and_backoff_stays_per_lease() {
+        let (recipient, private) = hybridkem::generate_keypair().unwrap();
+        let good = tsi(0x42);
+        let wrong = tsi(0x43);
+        let served = Arc::new(Mutex::new(HashMap::new()));
+        // Lease 1: version 1 is published. Lease 2: signed by the wrong key.
+        served.lock().unwrap().insert(
+            path(1),
+            update_reply(&good.public_key(), &good, &recipient, 1, 1, b"v1"),
+        );
+        served.lock().unwrap().insert(
+            path(2),
+            update_reply(&good.public_key(), &wrong, &recipient, 2, 1, b"forged"),
+        );
+        let port = mailbox(Arc::clone(&served));
+        let bindings = vec![
+            (
+                1,
+                agent_core::local_state::RotationBinding {
+                    tsi_public_key: good.public_key(),
+                    secret_names: vec!["db".into()],
+                },
+            ),
+            (
+                2,
+                agent_core::local_state::RotationBinding {
+                    tsi_public_key: good.public_key(),
+                    secret_names: vec!["db".into()],
+                },
+            ),
+        ];
+        let opener = ProviderEnvelopeOpener::new(private);
+        let versions = MemoryVersions::default();
+        let writes = Arc::new(Writes::default());
+        let mut state = SyncState::new(SyncPolicy {
+            max_parallel_leases: 4,
+            base_backoff_ms: 1_000,
+            max_backoff_ms: 8_000,
+        });
+        let t0 = Instant::now();
+
+        // Pass 1: lease 1 applies v1, lease 2 is refused.
+        let due = state.due(bindings.clone(), t0);
+        let results = sync_pass(
+            &FixedChain,
+            GENESIS,
+            &due,
+            sources_for(port, &[1, 2]).await,
+            &versions,
+            &opener,
+            &|_| Box::new(MountHandle(Arc::clone(&writes))) as Box<dyn SecretMount>,
+        )
+        .await;
+        state.record(&results, t0);
+        assert_eq!(
+            *writes.0.lock().unwrap(),
+            vec![(1, "db".to_string(), b"v1".to_vec())]
+        );
+        assert!(state.in_backoff(2, t0), "the failing lease must back off");
+        assert!(!state.in_backoff(1, t0), "the rotating lease must not");
+
+        // Rotation: the mailbox now holds version 2 for lease 1.
+        served.lock().unwrap().insert(
+            path(1),
+            update_reply(&good.public_key(), &good, &recipient, 1, 2, b"v2"),
+        );
+        let t1 = t0 + Duration::from_secs(60);
+        let due = state.due(bindings.clone(), t1);
+        assert_eq!(due.len(), 2, "both leases are past their backoff");
+        let results = sync_pass(
+            &FixedChain,
+            GENESIS,
+            &due,
+            sources_for(port, &[1, 2]).await,
+            &versions,
+            &opener,
+            &|_| Box::new(MountHandle(Arc::clone(&writes))) as Box<dyn SecretMount>,
+        )
+        .await;
+        state.record(&results, t1);
+        assert_eq!(
+            writes.0.lock().unwrap().last().unwrap(),
+            &(1, "db".to_string(), b"v2".to_vec())
+        );
+        assert_eq!(writes.0.lock().unwrap().len(), 2, "lease 2 wrote nothing");
+
+        // Replay: the same version 2 again is refused, and nothing is written.
+        let t2 = t1 + Duration::from_secs(60);
+        let due = state.due(bindings, t2);
+        let results = sync_pass(
+            &FixedChain,
+            GENESIS,
+            &due,
+            sources_for(port, &[1, 2]).await,
+            &versions,
+            &opener,
+            &|_| Box::new(MountHandle(Arc::clone(&writes))) as Box<dyn SecretMount>,
+        )
+        .await;
+        let replayed = results.iter().find(|(lease, _)| *lease == 1).unwrap();
+        match &replayed.1 {
+            LeasePass::Synced(entries) => {
+                assert!(
+                    matches!(entries[0].outcome, SyncOutcome::Refused(_)),
+                    "a replayed version must be refused, got {:?}",
+                    entries[0].outcome
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(writes.0.lock().unwrap().len(), 2, "replay wrote nothing");
     }
 }
