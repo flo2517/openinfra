@@ -242,16 +242,20 @@ func Link(sealed Sealed) [32]byte {
 	return out
 }
 
-// Chain verifies one stream's batches in order. The first batch carries 32 zero
-// bytes; every later batch carries the Link of the batch before it. A break is
-// refused and the chain does not advance. The chain shows a gap or a reordering in
-// the middle of a log, not a cut at the end, so a reader reports the last verified
-// sequence and its age rather than claiming the log is complete.
+// Chain verifies one stream's batches in order. A batch that starts at sequence 0
+// carries 32 zero bytes, and a zero link anywhere else is refused. Every other batch
+// carries the Link of the batch before it. A reader that joins mid-stream, after
+// older batches were removed, takes its first batch as the starting point and
+// reports that it knows nothing before it. A break is refused and the chain does
+// not advance. The chain shows a gap or a reordering in the middle of a log, not a
+// cut at the end, so a reader reports the verified range and its age rather than
+// claiming the log is complete.
 type Chain struct {
 	started          bool
 	lease            uint64
 	stream           Stream
 	last             [32]byte
+	firstSequence    uint64
 	lastSequence     uint64
 	lastReceivedAtMs uint64
 	hasRecords       bool
@@ -267,17 +271,14 @@ func (c *Chain) Accept(recipient *hybridkem.PrivateKey, genesis [32]byte, signer
 	if err != nil {
 		return Opened{}, err
 	}
-	want := [32]byte{}
-	if c.started {
-		want = c.last
-	}
-	if opened.PreviousDigest != want {
+	if !linkAllowed(c.started, c.last, sealed.Header.FirstSequence, opened.PreviousDigest) {
 		return Opened{}, ErrChainBreak
 	}
 	if !c.started {
 		c.started = true
 		c.lease = sealed.Header.LeaseID
 		c.stream = sealed.Header.Stream
+		c.firstSequence = sealed.Header.FirstSequence
 	}
 	c.last = Link(sealed)
 	c.lastSequence = opened.Header.LastSequence
@@ -292,4 +293,26 @@ func (c *Chain) Accept(recipient *hybridkem.PrivateKey, genesis [32]byte, signer
 // received. ok is false until a record has been verified.
 func (c *Chain) Verified() (lastSequence, receivedAtMs uint64, ok bool) {
 	return c.lastSequence, c.lastReceivedAtMs, c.hasRecords
+}
+
+// Coverage describes what the chain has verified: from which sequence, and whether
+// that is the stream's start. When fromStart is false, nothing before from is known.
+func (c *Chain) Coverage() (from uint64, fromStart bool, ok bool) {
+	return c.firstSequence, c.firstSequence == 0, c.started
+}
+
+// linkAllowed is the chain rule, as a pure function. Once the chain has started, a
+// batch must carry its predecessor's link. Before that, a batch starting at sequence
+// 0 must carry the zero link, and a batch starting later is a starting point and
+// may carry any link except the zero one. A zero link anywhere else is refused.
+func linkAllowed(started bool, last [32]byte, firstSequence uint64, link [32]byte) bool {
+	zero := [32]byte{}
+	switch {
+	case started:
+		return link == last
+	case firstSequence == 0:
+		return link == zero
+	default:
+		return link != zero
+	}
 }

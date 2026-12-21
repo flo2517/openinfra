@@ -334,16 +334,47 @@ func TestChainAcceptsTheRustVectorPerStream(t *testing.T) {
 	}
 }
 
-// A first batch that carries a link is refused: the chain has no predecessor.
-func TestChainRefusesAContinuationAsFirst(t *testing.T) {
+// A batch that starts mid-stream is a starting point: the reader accepts it and
+// reports that nothing before it is known, rather than claiming a complete log.
+func TestChainAcceptsAMidStreamStartingPoint(t *testing.T) {
 	v, sk, genesis, signer := loadVector(t)
-	continuation := v.Batches[2]
 	var chain Chain
-	if _, err := chain.Accept(sk, genesis, signer, sealedOf(t, continuation)); !errors.Is(err, ErrChainBreak) {
-		t.Fatalf("err = %v, want ErrChainBreak", err)
+	if _, err := chain.Accept(sk, genesis, signer, sealedOf(t, v.Batches[2])); err != nil {
+		t.Fatalf("starting point: %v", err)
 	}
-	if _, _, ok := chain.Verified(); ok {
-		t.Fatal("a refused batch must not advance the chain")
+	from, fromStart, ok := chain.Coverage()
+	if !ok || from != 3 || fromStart {
+		t.Fatalf("coverage = (%d, fromStart=%v, ok=%v), want verified from 3 with nothing known before", from, fromStart, ok)
+	}
+}
+
+// The rule itself, checked directly: the zero link is only for a stream's start.
+func TestLinkAllowedRule(t *testing.T) {
+	zero := [32]byte{}
+	var link [32]byte
+	link[0] = 7
+	var last [32]byte
+	last[0] = 9
+	cases := []struct {
+		name     string
+		started  bool
+		first    uint64
+		linkWant [32]byte
+		link     [32]byte
+		ok       bool
+	}{
+		{"start at 0 with zero link", false, 0, zero, zero, true},
+		{"start at 0 with a link", false, 0, zero, link, false},
+		{"mid-stream starting point with a link", false, 3, zero, link, true},
+		{"mid-stream starting point with zero link", false, 3, zero, zero, false},
+		{"continuation with predecessor link", true, 4, last, last, true},
+		{"continuation with wrong link", true, 4, last, link, false},
+		{"continuation with zero link", true, 4, last, zero, false},
+	}
+	for _, c := range cases {
+		if got := linkAllowed(c.started, c.linkWant, c.first, c.link); got != c.ok {
+			t.Errorf("%s: allowed = %v, want %v", c.name, got, c.ok)
+		}
 	}
 }
 
