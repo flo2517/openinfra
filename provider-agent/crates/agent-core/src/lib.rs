@@ -4,6 +4,7 @@ pub mod endpoint_pool;
 pub mod errors;
 pub mod float;
 pub mod identity;
+pub mod image_signature;
 pub mod local_state;
 
 use serde::{Deserialize, Serialize};
