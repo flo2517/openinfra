@@ -239,12 +239,27 @@
 //! all, so a short release can never draw on the payer's OTHER escrows'
 //! reservation.
 
+//! # Lease parties, usage bounds, held payouts (ADR-029 Amendment 1)
+//!
+//! * An escrow belongs to the lease's two parties: [`Pallet::fund_escrow`]
+//!   takes the lease's `consumer` as payer and its `provider` as payee.
+//! * A statement is billed for at most the escrow's [`UsageLimits`] over
+//!   the chain time elapsed since funding ([`BillingTerms`]).
+//! * A charge stays reserved on the payer's account until the dispute
+//!   window after it has closed ([`PayoutHolds`], released by
+//!   [`Pallet::release_payout`] or by the next statement).
+//! * The provider signs whether a statement is the lease's last one
+//!   ([`MeteringSummary::final_statement`]).
+//!
+//! Both maps are additive: an escrow funded before them carries no
+//! [`BillingTerms`] (its usage is billed as signed) and no held charge.
+
 extern crate alloc;
 
 pub use pallet::*;
 
 use frame_support::{
-    traits::{BalanceStatus, ConstU32, Currency, EnsureOrigin, Get, ReservableCurrency},
+    traits::{BalanceStatus, ConstU32, Currency, EnsureOrigin, Get, ReservableCurrency, UnixTime},
     weights::Weight,
     BoundedVec, Hashable,
 };
@@ -264,7 +279,7 @@ pub type LeaseId = u64;
 /// shipped contract (ADR-029 Sec6) this pallet aligns to (#234, option
 /// A). Pinned cross-language by agent-api's and
 /// `control-plane/internal/metering/signing_test.go`'s shared fixture.
-pub const METERING_SIGNING_DOMAIN: &[u8] = b"openinfra-metering-v1\0";
+pub const METERING_SIGNING_DOMAIN: &[u8] = b"openinfra-metering-v2\0";
 
 /// Appends `value`'s canonical decimal ASCII encoding (no leading
 /// zeros, no sign; `0` encodes as `b"0"`) to `payload`, behind its
@@ -313,21 +328,59 @@ impl<AccountId> ProviderKeyLookup<AccountId> for () {
     }
 }
 
-/// Narrow, read-only sanity check that a lease id exists at all --
-/// deliberately **not** a check that the caller matches
-/// `pallet-lease::Leases::consumer` (ADR-029 Sec3: every lease's consumer
-/// today is the Control Plane bridge account, so that check would make the
-/// bridge account the custodian of every tenant's escrow). Advisory only,
-/// like `ProviderInspector`'s permissive default elsewhere in this
-/// workspace, so a runtime that hasn't wired this yet (e.g. this pallet's
-/// own unit tests) still exercises every other check.
-pub trait LeaseExists {
-    fn exists(lease_id: LeaseId) -> bool;
+/// The resources a lease committed on-chain, where it has such a record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LeaseResources {
+    pub cpu_millicores: u32,
+    pub ram_mb: u64,
+    pub storage_gb: u64,
 }
 
-impl LeaseExists for () {
-    fn exists(_: LeaseId) -> bool {
-        true
+/// What [`Pallet::fund_escrow`] needs to know about a lease: its two
+/// parties and, for a scheduled lease, its committed resources.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeaseView<AccountId> {
+    pub provider: AccountId,
+    pub consumer: AccountId,
+    pub resources: Option<LeaseResources>,
+}
+
+/// Narrow, read-only view of a lease, so this pallet keeps no compile
+/// dependency on `pallet-lease` or `pallet-scheduling`. The `()` impl
+/// knows no lease, so an unwired runtime can fund nothing.
+pub trait LeaseInspector<AccountId> {
+    fn lease(lease_id: LeaseId) -> Option<LeaseView<AccountId>>;
+}
+
+impl<AccountId> LeaseInspector<AccountId> for () {
+    fn lease(_: LeaseId) -> Option<LeaseView<AccountId>> {
+        None
+    }
+}
+
+/// The counters of one statement, after the escrow's limits.
+struct Usage {
+    cpu_core_seconds: u64,
+    ram_mb_seconds: u64,
+    storage_gb_seconds: u64,
+    network_mb: u64,
+}
+
+impl Usage {
+    /// Bound each counter by `limits` over `window` seconds. Rounds down, so
+    /// a statement never bills more than the limits allow.
+    fn bound(&mut self, limits: &UsageLimits, window: u64) {
+        let cpu = u64::from(limits.cpu_millicores).saturating_mul(window) / 1_000;
+        self.cpu_core_seconds = self.cpu_core_seconds.min(cpu);
+        self.ram_mb_seconds = self
+            .ram_mb_seconds
+            .min(limits.ram_mb.saturating_mul(window));
+        self.storage_gb_seconds = self
+            .storage_gb_seconds
+            .min(limits.storage_gb.saturating_mul(window));
+        self.network_mb = self
+            .network_mb
+            .min(limits.network_mb_per_second.saturating_mul(window));
     }
 }
 
@@ -392,6 +445,7 @@ pub trait WeightInfo {
     /// Issue #271: the `DisputeOrigin`-gated release of a legacy-
     /// quarantined escrow's reserved remainder.
     fn release_quarantined_escrow() -> Weight;
+    fn release_payout() -> Weight;
 }
 
 impl WeightInfo for () {
@@ -423,6 +477,9 @@ impl WeightInfo for () {
         Weight::from_parts(10_000, 0)
     }
     fn release_quarantined_escrow() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+    fn release_payout() -> Weight {
         Weight::from_parts(10_000, 0)
     }
 }
@@ -490,9 +547,11 @@ pub mod pallet {
         /// Backs signature verification in [`Pallet::complete_and_payout`];
         /// the runtime wires this to `pallet-provider-registry::Providers`.
         type ProviderKeyLookup: ProviderKeyLookup<Self::AccountId>;
-        /// Backs the sanity check in [`Pallet::fund_escrow`]; the runtime
-        /// wires this to `pallet-lease::Leases`.
-        type LeaseExists: LeaseExists;
+        /// Backs the party and resource checks in [`Pallet::fund_escrow`];
+        /// the runtime wires this to `pallet-lease` and `pallet-scheduling`.
+        type LeaseInspector: LeaseInspector<Self::AccountId>;
+        /// Chain time, for [`BillingTerms`].
+        type UnixTime: UnixTime;
         /// Backs the dispute-loss consequence in
         /// [`Pallet::resolve_dispute`]; the runtime wires this to
         /// `pallet-reputation`.
@@ -581,6 +640,92 @@ pub mod pallet {
         /// Smallest `Currency` unit per network MB; the same rate applies
         /// to egress and ingress (ADR-029 Sec4.2).
         pub network_mb: u64,
+    }
+
+    /// The most a lease may be billed per second of chain time, committed at
+    /// [`Pallet::fund_escrow`]. For a scheduled lease, CPU, RAM and storage
+    /// are the lease's own on-chain figures; bandwidth is not one of them,
+    /// so the payer always states it here (`0`: network is not billed).
+    #[derive(
+        Clone,
+        Copy,
+        Decode,
+        DecodeWithMemTracking,
+        Encode,
+        Eq,
+        MaxEncodedLen,
+        PartialEq,
+        Debug,
+        TypeInfo,
+    )]
+    pub struct UsageLimits {
+        pub cpu_millicores: u32,
+        pub ram_mb: u64,
+        pub storage_gb: u64,
+        /// Egress and ingress together.
+        pub network_mb_per_second: u64,
+    }
+
+    /// An escrow's usage bound and how much of the elapsed time it has
+    /// already billed.
+    #[derive(
+        Clone,
+        Copy,
+        Decode,
+        DecodeWithMemTracking,
+        Encode,
+        Eq,
+        MaxEncodedLen,
+        PartialEq,
+        Debug,
+        TypeInfo,
+    )]
+    pub struct BillingTerms {
+        pub limits: UsageLimits,
+        /// Chain time at funding, Unix seconds.
+        pub funded_at_secs: u64,
+        /// Seconds already billed; never more than the time elapsed since
+        /// `funded_at_secs`, whatever periods the statements claim.
+        pub billed_seconds: u64,
+    }
+
+    /// Charged, still reserved on the payer, payable after `release_at`.
+    #[derive(
+        Clone,
+        Copy,
+        Decode,
+        DecodeWithMemTracking,
+        Encode,
+        Eq,
+        MaxEncodedLen,
+        PartialEq,
+        Debug,
+        TypeInfo,
+    )]
+    pub struct Tranche<Balance, BlockNumber> {
+        pub amount: Balance,
+        pub release_at: BlockNumber,
+    }
+
+    /// An escrow's held charges, in two tranches so that a steady stream of
+    /// statements cannot postpone its own payout: `older` keeps the date it
+    /// got; later charges collect in `newer`, whose date moves with each,
+    /// until `older` is paid and `newer` takes its place.
+    #[derive(
+        Clone,
+        Copy,
+        Decode,
+        DecodeWithMemTracking,
+        Encode,
+        Eq,
+        MaxEncodedLen,
+        PartialEq,
+        Debug,
+        TypeInfo,
+    )]
+    pub struct PayoutHold<Balance, BlockNumber> {
+        pub older: Tranche<Balance, BlockNumber>,
+        pub newer: Option<Tranche<Balance, BlockNumber>>,
     }
 
     #[derive(
@@ -862,6 +1007,10 @@ pub mod pallet {
         pub network_ingress_mb: u64,
         /// Reserved; priced at 0 and not charged in v1 (ADR-029 Sec1/Sec11).
         pub gpu_seconds: u64,
+        /// The provider states that the workload is over and nothing is left
+        /// to report: [`Pallet::complete_and_payout`] takes only such a
+        /// statement, [`Pallet::stream_settle`] only the others.
+        pub final_statement: bool,
         /// Ed25519 signature over [`Pallet::metering_signing_payload`] of
         /// every field above -- the Agent's canonical signing bytes, not a
         /// SCALE encoding of this struct -- by the Provider Agent's
@@ -924,6 +1073,25 @@ pub mod pallet {
     #[pallet::getter(fn legacy_quarantine)]
     pub type LegacyQuarantine<T: Config> =
         StorageMap<_, Blake2_128Concat, LeaseId, QuarantinedEscrow<T>, OptionQuery>;
+
+    /// Each escrow's usage bound (ADR-029 Amendment 1). Absent only for an
+    /// escrow funded before the map existed.
+    #[pallet::storage]
+    #[pallet::getter(fn billing_terms)]
+    pub type EscrowTerms<T: Config> =
+        StorageMap<_, Blake2_128Concat, LeaseId, BillingTerms, OptionQuery>;
+
+    /// Charges not yet paid out (ADR-029 Amendment 1). Absent when nothing
+    /// is held.
+    #[pallet::storage]
+    #[pallet::getter(fn payout_hold)]
+    pub type PayoutHolds<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        LeaseId,
+        PayoutHold<BalanceOf<T>, BlockNumberFor<T>>,
+        OptionQuery,
+    >;
 
     /// Emergency circuit breaker (ADR-029 Sec10). While `true`, no new
     /// escrow can be funded and no existing escrow can change state --
@@ -996,6 +1164,13 @@ pub mod pallet {
         EscrowRefunded {
             lease_id: LeaseId,
             payer: T::AccountId,
+            amount: BalanceOf<T>,
+        },
+        /// Held charges left the payer's reserve: `amount` is the gross
+        /// figure, split between provider and protocol fee.
+        PayoutReleased {
+            lease_id: LeaseId,
+            provider: T::AccountId,
             amount: BalanceOf<T>,
         },
         EscrowDisputed {
@@ -1243,16 +1418,31 @@ pub mod pallet {
         /// quarantined), or it was already released (releases are
         /// one-shot: the entry is removed on release).
         QuarantinedEscrowNotFound,
+        /// `provider` is not the lease's provider.
+        NotLeaseProvider,
+        /// The caller of `fund_escrow` is not the lease's consumer.
+        NotLeaseConsumer,
+        /// The CPU, RAM or storage limits differ from the figures the
+        /// scheduled lease committed.
+        UsageLimitsMismatch,
+        /// `complete_and_payout` needs a statement signed as final.
+        StatementNotFinal,
+        /// `stream_settle` does not take a final statement.
+        StatementIsFinal,
+        /// No held charge of this escrow is past its release date.
+        NothingToRelease,
+        /// Held charges wait for the dispute to be resolved.
+        PayoutUnderDispute,
     }
 
     #[pallet::call]
     impl<T: Config> Pallet<T> {
         /// Reserve `max_charge` from the caller's **own** free balance and
-        /// open an escrow for `lease_id`. Permissionless: any signed
-        /// account with sufficient free balance may fund an escrow, and
-        /// that account -- not `pallet-lease`'s `consumer` -- becomes this
-        /// escrow's `payer` (ADR-029 Sec3). Funds never leave the payer's
-        /// account or enter a pooled account; they are merely earmarked.
+        /// open an escrow for `lease_id`. The caller must be the lease's
+        /// `consumer` and `provider` its provider (ADR-029 Amendment 1).
+        /// Funds never leave the payer's account or enter a pooled account;
+        /// they are merely earmarked. `limits` bounds what each second of
+        /// chain time can be billed (see [`UsageLimits`]).
         #[pallet::call_index(0)]
         #[pallet::weight(T::WeightInfo::fund_escrow())]
         pub fn fund_escrow(
@@ -1262,6 +1452,7 @@ pub mod pallet {
             max_charge: BalanceOf<T>,
             price: PriceSchedule,
             metering_schema_version: u16,
+            limits: UsageLimits,
         ) -> DispatchResult {
             let payer = ensure_signed(origin)?;
             ensure!(!EscrowPaused::<T>::get(), Error::<T>::Paused);
@@ -1273,10 +1464,17 @@ pub mod pallet {
                 max_charge >= T::MinEscrowAmount::get(),
                 Error::<T>::EscrowBelowMinimum
             );
-            ensure!(
-                T::LeaseExists::exists(lease_id),
-                Error::<T>::LeaseDoesNotExist
-            );
+            let lease = T::LeaseInspector::lease(lease_id).ok_or(Error::<T>::LeaseDoesNotExist)?;
+            ensure!(lease.provider == provider, Error::<T>::NotLeaseProvider);
+            ensure!(lease.consumer == payer, Error::<T>::NotLeaseConsumer);
+            if let Some(resources) = lease.resources {
+                ensure!(
+                    limits.cpu_millicores == resources.cpu_millicores
+                        && limits.ram_mb == resources.ram_mb
+                        && limits.storage_gb == resources.storage_gb,
+                    Error::<T>::UsageLimitsMismatch
+                );
+            }
             // Reserve-contamination guard: a registered Network Validator
             // (any status) may not also become an escrow payer, since both
             // pallets reserve against the same untagged per-account balance
@@ -1316,6 +1514,14 @@ pub mod pallet {
                     last_streamed_at: None,
                 },
             );
+            EscrowTerms::<T>::insert(
+                lease_id,
+                BillingTerms {
+                    limits,
+                    funded_at_secs: T::UnixTime::now().as_secs(),
+                    billed_seconds: 0,
+                },
+            );
             PayerOpenEscrowCount::<T>::mutate(&payer, |count| *count = count.saturating_add(1));
 
             Self::deposit_event(Event::EscrowFunded {
@@ -1328,8 +1534,9 @@ pub mod pallet {
             Ok(())
         }
 
-        /// Verify a provider-signed [`MeteringSummary`] on-chain and pay
-        /// out exactly the charge it computes to, capped by `max_charge`.
+        /// Close an escrow on the provider's final [`MeteringSummary`]:
+        /// hold the charge it computes to (at most `max_charge`) until the
+        /// dispute window closes, and return the rest to the payer.
         /// Permissionless: any relayer holding the signed evidence --
         /// including but not limited to the Control Plane bridge account or
         /// the provider itself -- may submit it (ADR-029 Sec4.2/Sec9).
@@ -1343,6 +1550,7 @@ pub mod pallet {
             let _submitter = ensure_signed(origin)?;
             ensure!(!EscrowPaused::<T>::get(), Error::<T>::Paused);
             ensure!(evidence.lease_id == lease_id, Error::<T>::LeaseIdMismatch);
+            ensure!(evidence.final_statement, Error::<T>::StatementNotFinal);
 
             let mut escrow = Escrows::<T>::get(lease_id).ok_or(Error::<T>::EscrowNotFound)?;
             ensure!(
@@ -1357,49 +1565,21 @@ pub mod pallet {
             // relative to `cumulative_charged`, which stays zero for a
             // non-streamed escrow, so this reduces to exactly the
             // pre-streaming `charged_amount <= escrow.max_charge` check.
-            let charged_amount = Self::verify_and_charge(&escrow, &evidence)?;
+            let (charged_amount, terms) = Self::verify_and_charge(lease_id, &escrow, &evidence)?;
             let remaining_cap = escrow.max_charge.saturating_sub(escrow.cumulative_charged);
             ensure!(
                 charged_amount <= remaining_cap,
                 Error::<T>::ChargedAmountExceedsCap
             );
+            // Refuse a settlement that could not be paid out later (no
+            // treasury configured) now, while nothing has changed.
+            Self::split_fee(charged_amount)?;
+            Self::release_matured(lease_id, &escrow)?;
+            Self::hold_charge(lease_id, charged_amount);
+            if let Some(terms) = terms {
+                EscrowTerms::<T>::insert(lease_id, terms);
+            }
 
-            let (provider_amount, fee_amount, treasury_account) = Self::split_fee(charged_amount)?;
-            if !provider_amount.is_zero() {
-                let shortfall = T::Currency::repatriate_reserved(
-                    &escrow.payer,
-                    &escrow.provider,
-                    provider_amount,
-                    BalanceStatus::Free,
-                )
-                .map_err(|_| Error::<T>::ReserveAccountingInconsistent)?;
-                ensure!(
-                    shortfall.is_zero(),
-                    Error::<T>::ReserveAccountingInconsistent
-                );
-            }
-            if !fee_amount.is_zero() {
-                // `split_fee` only ever returns a nonzero `fee_amount`
-                // alongside `Some(treasury_account)` -- see its own
-                // doc comment.
-                let treasury = treasury_account.ok_or(Error::<T>::TreasuryAccountNotConfigured)?;
-                let shortfall = T::Currency::repatriate_reserved(
-                    &escrow.payer,
-                    &treasury,
-                    fee_amount,
-                    BalanceStatus::Free,
-                )
-                .map_err(|_| Error::<T>::ReserveAccountingInconsistent)?;
-                ensure!(
-                    shortfall.is_zero(),
-                    Error::<T>::ReserveAccountingInconsistent
-                );
-                Self::deposit_event(Event::ProtocolFeeCollected {
-                    lease_id,
-                    fee_amount,
-                    treasury_account: treasury,
-                });
-            }
             // Streaming: the remainder returned to the payer is measured
             // against `remaining_cap`, not the escrow's full `max_charge`
             // -- what was already streamed in earlier periods has already
@@ -1428,7 +1608,10 @@ pub mod pallet {
             escrow.last_period_end_block = Some(now);
             escrow.settled_at = Some(now);
             let provider = escrow.provider.clone();
-            Self::decrement_payer_open_count(&escrow.payer);
+            // The payer's slot stays open while a charge is still reserved.
+            if !PayoutHolds::<T>::contains_key(lease_id) {
+                Self::decrement_payer_open_count(&escrow.payer);
+            }
             Escrows::<T>::insert(lease_id, escrow);
 
             Self::deposit_event(Event::EscrowSettled {
@@ -1485,11 +1668,14 @@ pub mod pallet {
                 );
             }
 
+            // Charges already held stay reserved for the provider.
             escrow.state = EscrowState::Refunded;
             escrow.settled_at = Some(now);
             let amount = remaining;
             let payer = escrow.payer.clone();
-            Self::decrement_payer_open_count(&escrow.payer);
+            if !PayoutHolds::<T>::contains_key(lease_id) {
+                Self::decrement_payer_open_count(&escrow.payer);
+            }
             Escrows::<T>::insert(lease_id, escrow);
 
             Self::deposit_event(Event::EscrowRefunded {
@@ -1547,6 +1733,13 @@ pub mod pallet {
                 EscrowState::Disputed => return Err(Error::<T>::AlreadyDisputed.into()),
             }
 
+            // What is past its release date is no longer contested: pay it
+            // out before freezing the rest. Best effort, so that an escrow
+            // whose payment fails can still be brought to governance.
+            let _ = frame_support::storage::with_storage_layer(|| {
+                Self::release_matured(lease_id, &escrow)
+            });
+
             escrow.state = EscrowState::Disputed;
             escrow.disputed_once = true;
             Escrows::<T>::insert(lease_id, escrow);
@@ -1575,97 +1768,39 @@ pub mod pallet {
                 escrow.state == EscrowState::Disputed,
                 Error::<T>::NotDisputed
             );
-            // Whether this escrow's `max_charge` is still actually reserved
-            // for `payer` (never yet released by complete_and_payout/
-            // refund_escrow): decided before any mutation below, since this
-            // call itself sets `settled_at` at the end and it's the only
-            // signal left once a `Completed`/`Refunded` escrow is disputed
-            // again within `DisputeWindow` (ADR-029 Sec4.4) -- that path's
-            // funds were already released the first time it settled, so
-            // `PayerOpenEscrowCount` must not be decremented a second time
-            // for it here.
-            let funds_still_reserved = escrow.settled_at.is_none();
             let max_charge = escrow.max_charge;
-            // Streaming (issue #51): what genuinely remains reserved for
-            // *this* escrow, net of every period already paid out via
-            // `stream_settle`/`complete_and_payout`. Zero when nothing has
-            // streamed, so every formula below that uses this instead of
-            // `max_charge` reduces to the pre-streaming one exactly as
-            // `complete_and_payout`'s own generalization does.
-            let remaining_cap = max_charge.saturating_sub(escrow.cumulative_charged);
+            let held = Self::held_amount(lease_id);
+            // What has already reached the provider (or the fee treasury).
+            let released = escrow.cumulative_charged.saturating_sub(held);
+            // What is still reserved for *this* escrow. Before settlement,
+            // everything not yet paid out; after it, only the held charges
+            // (the rest went back to the payer). The currency's reserved
+            // balance is account-wide, so this figure must never be read
+            // from it: that would draw on the payer's other escrows.
+            let reserved = if escrow.settled_at.is_none() {
+                max_charge.saturating_sub(released)
+            } else {
+                held
+            };
+            // Whether this escrow still occupies a slot in
+            // `PayerOpenEscrowCount`.
+            let counted = escrow.settled_at.is_none() || !held.is_zero();
+            // A confirmed shortfall on the account (see the module doc
+            // comment's reserve-contamination note): pay what is actually
+            // there, take no fee, and report the rest.
+            let short = T::Currency::reserved_balance(&escrow.payer) < reserved;
 
-            // Fail-safe for a confirmed, irrecoverable reserve shortfall
-            // (see the PR description for the mechanism): unlike
-            // `complete_and_payout`/`refund_escrow`, which still fail
-            // closed (`Error::ReserveAccountingInconsistent`) on *any*
-            // inconsistency between this escrow's own `max_charge`
-            // bookkeeping and what is actually reserved on-chain for
-            // `payer`, this root-gated path tolerates it: it pays out
-            // whatever is actually available, in the same priority order
-            // the normal path already uses (`PayProvider` pays the
-            // provider first, any leftover reservation returns to the
-            // payer; `RefundPayer` returns whatever remains to the payer),
-            // and reports the unrecoverable remainder as `shortfall` rather
-            // than erroring the whole call. When nothing is actually short
-            // -- every case any test before this fix could ever reach --
-            // `paid`/`returned` are numerically identical to the nominal
-            // `amount`/`remainder` this call always produced before, so
-            // this is a strict superset of the previous behavior, not a
-            // change to it.
             let (provider_amount, payer_amount, final_state, shortfall) = match outcome {
                 DisputeOutcome::PayProvider(amount) => {
                     ensure!(amount <= max_charge, Error::<T>::PayoutExceedsCap);
-                    // Streaming: governance adjudicates a *lifetime* total
-                    // for the provider (same meaning `amount` always had),
-                    // but may never adjudicate below what this escrow has
-                    // already irreversibly streamed on verified evidence --
-                    // that money already left this pallet's reach (see the
-                    // module doc comment's slashing-seam section). Only the
-                    // still-reserved `remaining_cap` is ever actually
-                    // movable by this call.
-                    ensure!(
-                        amount >= escrow.cumulative_charged,
-                        Error::<T>::PayoutBelowAlreadyStreamed
-                    );
-                    let incremental = amount.saturating_sub(escrow.cumulative_charged);
-                    // Escrow-scoped fix for the account-level shortfall
-                    // finding: if this escrow's funds were *already*
-                    // released before this dispute was even raised (it
-                    // reached `Disputed` from `Completed`/`Refunded`, i.e.
-                    // `funds_still_reserved` is false -- the legitimate
-                    // once-only post-completion dispute ADR-029 Sec4.4
-                    // allows), then by definition none of `max_charge` is
-                    // reserved for *this* escrow anymore: it was already
-                    // fully repatriated/unreserved by the
-                    // `complete_and_payout`/`refund_escrow` call that
-                    // originally settled it. `T::Currency::reserved_balance`
-                    // has no per-escrow tag (the pallet's fundamental
-                    // limitation, see the module doc comment) -- it can
-                    // only ever report the payer's *account-wide* reserved
-                    // balance, which at this point belongs entirely to the
-                    // payer's *other* open escrows. Attempting any transfer
-                    // here would silently draw on those unrelated escrows'
-                    // funds instead of this one's (the exact double-payment
-                    // mechanism the finding demonstrated) -- so no transfer
-                    // is attempted at all, and the full adjudicated amount
-                    // is reported as an honest write-off instead.
-                    if !funds_still_reserved {
-                        (
-                            Zero::zero(),
-                            Zero::zero(),
-                            EscrowState::Completed,
-                            max_charge,
-                        )
-                    } else if T::Currency::reserved_balance(&escrow.payer) < remaining_cap {
-                        // Fail-safe path: confirmed shortfall. No protocol
-                        // fee is taken; whatever is actually available is
-                        // paid to the provider first, exactly as this
-                        // fail-safe behaved before ADR-030 existed. Bounded
-                        // by `remaining_cap`/`incremental` (streaming,
-                        // issue #51), not the escrow's full `max_charge`/
-                        // `amount` -- anything already streamed has already
-                        // left the reservation and is not part of what this
-                        // call could possibly still be short on.
+                    // `amount` is the provider's lifetime total: never less
+                    // than what already left the reserve, never more than
+                    // that plus what is still reserved.
+                    ensure!(amount >= released, Error::<T>::PayoutBelowAlreadyStreamed);
+                    let incremental = amount.saturating_sub(released);
+                    ensure!(incremental <= reserved, Error::<T>::PayoutExceedsCap);
+                    let remainder = reserved.saturating_sub(incremental);
+                    let (paid, returned) = if short {
                         let unmoved = T::Currency::repatriate_reserved(
                             &escrow.payer,
                             &escrow.provider,
@@ -1673,128 +1808,42 @@ pub mod pallet {
                             BalanceStatus::Free,
                         )
                         .map_err(|_| Error::<T>::ReserveAccountingInconsistent)?;
-                        let paid = incremental.saturating_sub(unmoved);
-                        let remainder = remaining_cap.saturating_sub(incremental);
-                        let mut returned = Zero::zero();
-                        if !remainder.is_zero() {
-                            let unreleased = T::Currency::unreserve(&escrow.payer, remainder);
-                            returned = remainder.saturating_sub(unreleased);
-                        }
-                        let shortfall = remaining_cap.saturating_sub(paid.saturating_add(returned));
-                        (paid, returned, EscrowState::Completed, shortfall)
-                    } else {
-                        // Normal path: reserved funds are fully intact, so
-                        // apply the identical ADR-030 fee split
-                        // `complete_and_payout` uses, and fail closed on
-                        // any inconsistency exactly like that path does --
-                        // governance affirming delivery is the same "value
-                        // was actually delivered" condition as on-chain
-                        // verified completion, so the same split applies
-                        // to the adjudicated amount. Applied to
-                        // `incremental`, not the full lifetime `amount`:
-                        // any portion already streamed already paid its fee
-                        // at the time it streamed (`stream_settle`'s own
-                        // `split_fee` call) -- taxing it again here would
-                        // double-charge the fee on that portion.
-                        let (paid_to_provider, fee_amount, treasury_account) =
-                            Self::split_fee(incremental)?;
-                        if !paid_to_provider.is_zero() {
-                            let shortfall = T::Currency::repatriate_reserved(
-                                &escrow.payer,
-                                &escrow.provider,
-                                paid_to_provider,
-                                BalanceStatus::Free,
-                            )
-                            .map_err(|_| Error::<T>::ReserveAccountingInconsistent)?;
-                            ensure!(
-                                shortfall.is_zero(),
-                                Error::<T>::ReserveAccountingInconsistent
-                            );
-                        }
-                        if !fee_amount.is_zero() {
-                            let treasury =
-                                treasury_account.ok_or(Error::<T>::TreasuryAccountNotConfigured)?;
-                            let shortfall = T::Currency::repatriate_reserved(
-                                &escrow.payer,
-                                &treasury,
-                                fee_amount,
-                                BalanceStatus::Free,
-                            )
-                            .map_err(|_| Error::<T>::ReserveAccountingInconsistent)?;
-                            ensure!(
-                                shortfall.is_zero(),
-                                Error::<T>::ReserveAccountingInconsistent
-                            );
-                            Self::deposit_event(Event::ProtocolFeeCollected {
-                                lease_id,
-                                fee_amount,
-                                treasury_account: treasury,
-                            });
-                        }
-                        // Equal to `max_charge.saturating_sub(amount)` --
-                        // `remaining_cap - incremental == (max_charge -
-                        // cumulative_charged) - (amount - cumulative_charged)
-                        // == max_charge - amount` -- expressed this way so
-                        // it visibly shares the same `remaining_cap`/
-                        // `incremental` pair the two branches above use.
-                        let remainder = remaining_cap.saturating_sub(incremental);
-                        if !remainder.is_zero() {
-                            let unreleased = T::Currency::unreserve(&escrow.payer, remainder);
-                            ensure!(
-                                unreleased.is_zero(),
-                                Error::<T>::ReserveAccountingInconsistent
-                            );
-                        }
-                        // `provider_amount` in `DisputeResolved` below
-                        // reports what the provider actually received, net
-                        // of the fee -- not the full adjudicated `amount`
-                        // -- so the event stays truthful about the real
-                        // on-chain transfer (ADR-030's fee is a split of
-                        // `amount`, not an add-on, so `paid_to_provider` is
-                        // the correct value here, matching `EscrowSettled`
-                        // reporting `charged_amount` as the payer's total
-                        // charge rather than the provider's net receipt).
+                        let unreleased = T::Currency::unreserve(&escrow.payer, remainder);
                         (
-                            paid_to_provider,
-                            remainder,
-                            EscrowState::Completed,
-                            Zero::zero(),
+                            incremental.saturating_sub(unmoved),
+                            remainder.saturating_sub(unreleased),
                         )
-                    }
+                    } else {
+                        // The fee applies to what is paid now; what was
+                        // released earlier already paid its own.
+                        let paid = Self::pay_from_reserve(
+                            lease_id,
+                            &escrow.payer,
+                            &escrow.provider,
+                            incremental,
+                        )?;
+                        Self::return_to_payer(&escrow.payer, remainder)?;
+                        (paid, remainder)
+                    };
+                    let shortfall = if short {
+                        reserved.saturating_sub(paid.saturating_add(returned))
+                    } else {
+                        Zero::zero()
+                    };
+                    (paid, returned, EscrowState::Completed, shortfall)
                 }
                 DisputeOutcome::RefundPayer => {
                     // ADR-029 Sec5: the provider was found in the wrong --
-                    // apply the bounded reliability penalty regardless of
-                    // whether any currency actually moves below (the
-                    // dispute's finding of fault is independent of what
-                    // could be recovered). A rejected dispute
-                    // (`PayProvider`) applies no penalty to either side.
+                    // apply the bounded reliability penalty whether or not
+                    // any currency still moves.
                     T::ReputationPenalty::apply(&escrow.provider, T::ReliabilityPenaltyBps::get())?;
-                    if !funds_still_reserved {
-                        // Same escrow-scoping fix as the `PayProvider` arm
-                        // above: this escrow's own funds are already fully
-                        // released (it was disputed after already reaching
-                        // `Completed`/`Refunded`), so `unreserve` here would
-                        // only ever be able to draw on the payer's *other*
-                        // open escrows' reserved balance. No transfer is
-                        // attempted; the full `max_charge` is written off.
-                        (
-                            Zero::zero(),
-                            Zero::zero(),
-                            EscrowState::Refunded,
-                            max_charge,
-                        )
-                    } else {
-                        // Streaming: only the unstreamed remainder is
-                        // returned -- what already streamed to the
-                        // provider on verified evidence cannot be clawed
-                        // back by a `RefundPayer` finding (same boundary as
-                        // the `PayProvider` arm above; see the module doc
-                        // comment's slashing-seam section).
-                        let unreleased = T::Currency::unreserve(&escrow.payer, remaining_cap);
-                        let returned = remaining_cap.saturating_sub(unreleased);
-                        (Zero::zero(), returned, EscrowState::Refunded, unreleased)
-                    }
+                    let unreleased = T::Currency::unreserve(&escrow.payer, reserved);
+                    (
+                        Zero::zero(),
+                        reserved.saturating_sub(unreleased),
+                        EscrowState::Refunded,
+                        unreleased,
+                    )
                 }
             };
 
@@ -1807,7 +1856,8 @@ pub mod pallet {
             // `max_charge - cumulative_charged` reads as zero for any
             // future observer, matching every other terminal exit path.
             escrow.cumulative_charged = max_charge;
-            if funds_still_reserved {
+            PayoutHolds::<T>::remove(lease_id);
+            if counted {
                 Self::decrement_payer_open_count(&escrow.payer);
             }
             let payer = escrow.payer.clone();
@@ -1908,6 +1958,7 @@ pub mod pallet {
             let _submitter = ensure_signed(origin)?;
             ensure!(!EscrowPaused::<T>::get(), Error::<T>::Paused);
             ensure!(evidence.lease_id == lease_id, Error::<T>::LeaseIdMismatch);
+            ensure!(!evidence.final_statement, Error::<T>::StatementIsFinal);
 
             let mut escrow = Escrows::<T>::get(lease_id).ok_or(Error::<T>::EscrowNotFound)?;
             ensure!(
@@ -1915,7 +1966,7 @@ pub mod pallet {
                 Error::<T>::EscrowNotFunded
             );
 
-            let period_charge = Self::verify_and_charge(&escrow, &evidence)?;
+            let (period_charge, terms) = Self::verify_and_charge(lease_id, &escrow, &evidence)?;
             let remaining_cap = escrow.max_charge.saturating_sub(escrow.cumulative_charged);
 
             // Explicit degradation (module doc comment): cap the payout at
@@ -1931,38 +1982,11 @@ pub mod pallet {
                 (period_charge, false)
             };
 
-            let (provider_amount, fee_amount, treasury_account) = Self::split_fee(this_charge)?;
-            if !provider_amount.is_zero() {
-                let shortfall = T::Currency::repatriate_reserved(
-                    &escrow.payer,
-                    &escrow.provider,
-                    provider_amount,
-                    BalanceStatus::Free,
-                )
-                .map_err(|_| Error::<T>::ReserveAccountingInconsistent)?;
-                ensure!(
-                    shortfall.is_zero(),
-                    Error::<T>::ReserveAccountingInconsistent
-                );
-            }
-            if !fee_amount.is_zero() {
-                let treasury = treasury_account.ok_or(Error::<T>::TreasuryAccountNotConfigured)?;
-                let shortfall = T::Currency::repatriate_reserved(
-                    &escrow.payer,
-                    &treasury,
-                    fee_amount,
-                    BalanceStatus::Free,
-                )
-                .map_err(|_| Error::<T>::ReserveAccountingInconsistent)?;
-                ensure!(
-                    shortfall.is_zero(),
-                    Error::<T>::ReserveAccountingInconsistent
-                );
-                Self::deposit_event(Event::ProtocolFeeCollected {
-                    lease_id,
-                    fee_amount,
-                    treasury_account: treasury,
-                });
+            Self::split_fee(this_charge)?;
+            Self::release_matured(lease_id, &escrow)?;
+            Self::hold_charge(lease_id, this_charge);
+            if let Some(terms) = terms {
+                EscrowTerms::<T>::insert(lease_id, terms);
             }
 
             let evidence_hash = evidence.blake2_256();
@@ -1981,12 +2005,14 @@ pub mod pallet {
             let exhausted = cumulative_charged == escrow.max_charge;
             if capped {
                 escrow.state = EscrowState::Degraded;
-                escrow.settled_at = Some(now);
-                Self::decrement_payer_open_count(&escrow.payer);
             } else if exhausted {
                 escrow.state = EscrowState::Completed;
+            }
+            if capped || exhausted {
                 escrow.settled_at = Some(now);
-                Self::decrement_payer_open_count(&escrow.payer);
+                if !PayoutHolds::<T>::contains_key(lease_id) {
+                    Self::decrement_payer_open_count(&escrow.payer);
+                }
             }
             // Otherwise the escrow stays `Funded`: no `settled_at`, still
             // counted as an open escrow for `PayerOpenEscrowCount`.
@@ -2094,6 +2120,24 @@ pub mod pallet {
             });
             Ok(())
         }
+
+        /// Pay out the charges of an escrow whose dispute window has closed.
+        /// Permissionless: the amounts and the accounts come from the
+        /// record, never from the caller.
+        #[pallet::call_index(10)]
+        #[pallet::weight(T::WeightInfo::release_payout())]
+        pub fn release_payout(origin: OriginFor<T>, lease_id: LeaseId) -> DispatchResult {
+            let _submitter = ensure_signed(origin)?;
+            ensure!(!EscrowPaused::<T>::get(), Error::<T>::Paused);
+            let escrow = Escrows::<T>::get(lease_id).ok_or(Error::<T>::EscrowNotFound)?;
+            ensure!(
+                escrow.state != EscrowState::Disputed,
+                Error::<T>::PayoutUnderDispute
+            );
+            let released = Self::release_matured(lease_id, &escrow)?;
+            ensure!(!released.is_zero(), Error::<T>::NothingToRelease);
+            Ok(())
+        }
     }
 
     impl<T: Config> Pallet<T> {
@@ -2116,6 +2160,7 @@ pub mod pallet {
         ///   ++ be_u64(network_egress_mb)
         ///   ++ be_u64(network_ingress_mb)
         ///   ++ be_u64(gpu_seconds)
+        ///   ++ u8(final_statement)                 (0 or 1)
         /// ```
         ///
         /// Byte-for-byte identical to what the Provider Agent signs
@@ -2144,7 +2189,8 @@ pub mod pallet {
                     + 4
                     + 20 // max decimal digits of a u64 lease_id (+ length prefix accounted below)
                     + 9 * 8 // sequence + two period endpoints + six usage counters
-                    + 4,
+                    + 4
+                    + 1,
             );
             payload.extend_from_slice(METERING_SIGNING_DOMAIN);
             payload.extend_from_slice(&(evidence.workload_id.len() as u32).to_be_bytes());
@@ -2165,6 +2211,7 @@ pub mod pallet {
             payload.extend_from_slice(&evidence.network_egress_mb.to_be_bytes());
             payload.extend_from_slice(&evidence.network_ingress_mb.to_be_bytes());
             payload.extend_from_slice(&evidence.gpu_seconds.to_be_bytes());
+            payload.push(u8::from(evidence.final_statement));
             payload
         }
 
@@ -2175,15 +2222,18 @@ pub mod pallet {
         /// checks, and the new period-overlap check (see
         /// [`Error::MeteringPeriodOverlap`]'s doc comment), ending with
         /// [`Self::compute_charge`]. Returns the *period's own* charge,
-        /// uncapped by anything escrow-specific -- callers apply their own
+        /// bounded by the escrow's usage limits (and the billing record to
+        /// store if the caller accepts it) but not by `max_charge` --
+        /// callers apply their own
         /// cap semantics (`complete_and_payout` errors on over-cap,
         /// `stream_settle` caps-and-degrades; see the module doc comment).
         /// One source of truth for every check both extrinsics must apply
         /// identically, so they cannot silently drift apart.
         fn verify_and_charge(
+            lease_id: LeaseId,
             escrow: &EscrowRecord<T>,
             evidence: &MeteringSummary,
-        ) -> Result<BalanceOf<T>, DispatchError> {
+        ) -> Result<(BalanceOf<T>, Option<BillingTerms>), DispatchError> {
             ensure!(
                 evidence.metering_schema_version == escrow.metering_schema_version,
                 Error::<T>::MeteringSchemaVersionMismatch
@@ -2219,7 +2269,169 @@ pub mod pallet {
                 Error::<T>::MeteringPeriodOverlap
             );
 
-            Self::compute_charge(&escrow.price, evidence)
+            let mut usage = Usage {
+                cpu_core_seconds: evidence.cpu_core_seconds,
+                ram_mb_seconds: evidence.ram_mb_seconds,
+                storage_gb_seconds: evidence.storage_gb_seconds,
+                network_mb: evidence
+                    .network_egress_mb
+                    .checked_add(evidence.network_ingress_mb)
+                    .ok_or(Error::<T>::ArithmeticOverflow)?,
+            };
+            let terms = EscrowTerms::<T>::get(lease_id).map(|mut terms| {
+                let unbilled = T::UnixTime::now()
+                    .as_secs()
+                    .saturating_sub(terms.funded_at_secs)
+                    .saturating_sub(terms.billed_seconds);
+                let window = period_len.min(unbilled);
+                usage.bound(&terms.limits, window);
+                terms.billed_seconds = terms.billed_seconds.saturating_add(window);
+                terms
+            });
+
+            Ok((Self::compute_charge(&escrow.price, &usage)?, terms))
+        }
+
+        /// The sum of an escrow's held charges.
+        fn held_amount(lease_id: LeaseId) -> BalanceOf<T> {
+            PayoutHolds::<T>::get(lease_id)
+                .map(|hold| {
+                    hold.older.amount.saturating_add(
+                        hold.newer
+                            .map(|tranche| tranche.amount)
+                            .unwrap_or_else(Zero::zero),
+                    )
+                })
+                .unwrap_or_else(Zero::zero)
+        }
+
+        /// Hold `amount`, already reserved on the payer, until the dispute
+        /// window starting now has closed.
+        fn hold_charge(lease_id: LeaseId, amount: BalanceOf<T>) {
+            if amount.is_zero() {
+                return;
+            }
+            let release_at =
+                frame_system::Pallet::<T>::block_number().saturating_add(T::DisputeWindow::get());
+            PayoutHolds::<T>::mutate(lease_id, |maybe_hold| match maybe_hold {
+                Some(hold) => {
+                    let earlier = hold
+                        .newer
+                        .map(|tranche| tranche.amount)
+                        .unwrap_or_else(Zero::zero);
+                    hold.newer = Some(Tranche {
+                        amount: earlier.saturating_add(amount),
+                        release_at,
+                    });
+                }
+                None => {
+                    *maybe_hold = Some(PayoutHold {
+                        older: Tranche { amount, release_at },
+                        newer: None,
+                    });
+                }
+            });
+        }
+
+        /// Pay out every held charge past its release date and return their
+        /// sum (zero if none is). Frees the payer's slot when this empties
+        /// an already-settled escrow.
+        fn release_matured(
+            lease_id: LeaseId,
+            escrow: &EscrowRecord<T>,
+        ) -> Result<BalanceOf<T>, DispatchError> {
+            let Some(hold) = PayoutHolds::<T>::get(lease_id) else {
+                return Ok(Zero::zero());
+            };
+            let now = frame_system::Pallet::<T>::block_number();
+            if now <= hold.older.release_at {
+                return Ok(Zero::zero());
+            }
+            let mut due = hold.older.amount;
+            let kept = match hold.newer {
+                Some(newer) if now > newer.release_at => {
+                    due = due.saturating_add(newer.amount);
+                    None
+                }
+                newer => newer,
+            };
+
+            Self::pay_from_reserve(lease_id, &escrow.payer, &escrow.provider, due)?;
+            match kept {
+                Some(older) => {
+                    PayoutHolds::<T>::insert(lease_id, PayoutHold { older, newer: None })
+                }
+                None => {
+                    PayoutHolds::<T>::remove(lease_id);
+                    if escrow.settled_at.is_some() {
+                        Self::decrement_payer_open_count(&escrow.payer);
+                    }
+                }
+            }
+            Self::deposit_event(Event::PayoutReleased {
+                lease_id,
+                provider: escrow.provider.clone(),
+                amount: due,
+            });
+            Ok(due)
+        }
+
+        /// Move `gross` out of the payer's reserve: the protocol fee to the
+        /// treasury, the rest to the provider. Returns the provider's share.
+        /// Fails closed if the reserve no longer holds the amount.
+        fn pay_from_reserve(
+            lease_id: LeaseId,
+            payer: &T::AccountId,
+            provider: &T::AccountId,
+            gross: BalanceOf<T>,
+        ) -> Result<BalanceOf<T>, DispatchError> {
+            let (provider_amount, fee_amount, treasury_account) = Self::split_fee(gross)?;
+            if !provider_amount.is_zero() {
+                let shortfall = T::Currency::repatriate_reserved(
+                    payer,
+                    provider,
+                    provider_amount,
+                    BalanceStatus::Free,
+                )
+                .map_err(|_| Error::<T>::ReserveAccountingInconsistent)?;
+                ensure!(
+                    shortfall.is_zero(),
+                    Error::<T>::ReserveAccountingInconsistent
+                );
+            }
+            if !fee_amount.is_zero() {
+                // `split_fee` only ever returns a nonzero `fee_amount`
+                // alongside `Some(treasury_account)`.
+                let treasury = treasury_account.ok_or(Error::<T>::TreasuryAccountNotConfigured)?;
+                let shortfall = T::Currency::repatriate_reserved(
+                    payer,
+                    &treasury,
+                    fee_amount,
+                    BalanceStatus::Free,
+                )
+                .map_err(|_| Error::<T>::ReserveAccountingInconsistent)?;
+                ensure!(
+                    shortfall.is_zero(),
+                    Error::<T>::ReserveAccountingInconsistent
+                );
+                Self::deposit_event(Event::ProtocolFeeCollected {
+                    lease_id,
+                    fee_amount,
+                    treasury_account: treasury,
+                });
+            }
+            Ok(provider_amount)
+        }
+
+        fn return_to_payer(payer: &T::AccountId, amount: BalanceOf<T>) -> DispatchResult {
+            if !amount.is_zero() {
+                let unreleased = T::Currency::unreserve(payer, amount);
+                ensure!(
+                    unreleased.is_zero(),
+                    Error::<T>::ReserveAccountingInconsistent
+                );
+            }
+            Ok(())
         }
 
         /// `cpu_core_seconds * price.cpu_core_second + ram_mb_seconds *
@@ -2233,25 +2445,22 @@ pub mod pallet {
         /// through `AtLeast32BitUnsigned`.
         fn compute_charge(
             price: &PriceSchedule,
-            evidence: &MeteringSummary,
+            usage: &Usage,
         ) -> Result<BalanceOf<T>, DispatchError> {
-            let cpu = evidence
+            let cpu = usage
                 .cpu_core_seconds
                 .checked_mul(price.cpu_core_second)
                 .ok_or(Error::<T>::ArithmeticOverflow)?;
-            let ram = evidence
+            let ram = usage
                 .ram_mb_seconds
                 .checked_mul(price.ram_mb_second)
                 .ok_or(Error::<T>::ArithmeticOverflow)?;
-            let storage = evidence
+            let storage = usage
                 .storage_gb_seconds
                 .checked_mul(price.storage_gb_second)
                 .ok_or(Error::<T>::ArithmeticOverflow)?;
-            let network_mb = evidence
-                .network_egress_mb
-                .checked_add(evidence.network_ingress_mb)
-                .ok_or(Error::<T>::ArithmeticOverflow)?;
-            let network = network_mb
+            let network = usage
+                .network_mb
                 .checked_mul(price.network_mb)
                 .ok_or(Error::<T>::ArithmeticOverflow)?;
             let total: u64 = cpu

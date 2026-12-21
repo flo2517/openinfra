@@ -932,6 +932,16 @@ async fn handle_start(dev: bool) -> Result<()> {
                 config.chain.bond_fee_float,
                 Arc::clone(&local_state),
             );
+            // ADR-029 Amendment 1: the Agent collects its own held escrow
+            // charges once their hold ends (release_payout), within the
+            // configured daily fee budget.
+            agent_chain::payout::spawn_payout_loop(
+                Arc::clone(verifier),
+                identity_manager.clone(),
+                account,
+                Arc::clone(&local_state),
+                config.chain.payout_release_daily_limit,
+            );
             // ADR-049 stage C (issue #401): the provider's own `activate()`,
             // submitted once Verified and bonded -- the Control Plane no
             // longer makes a provider Active.

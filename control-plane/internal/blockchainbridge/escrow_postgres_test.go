@@ -178,6 +178,40 @@ func TestClaimQueuedIsExclusiveBetweenWorkers(t *testing.T) {
 		t.Fatalf("claimed row evidence signature length = %d, want 64", len(winner.Evidence.Signature))
 	}
 }
+
+// TestClaimQueuedHoldsTheClosingRowBehindEarlierPeriods: the closing
+// settlement ends the escrow, so it is not claimable while an earlier
+// period of the same lease is still queued or in flight.
+func TestClaimQueuedHoldsTheClosingRowBehindEarlierPeriods(t *testing.T) {
+	ctx, f := newSettlementFixture(t)
+	earlier := f.seedSettlement(t, 42, 1, settlementKindStream, settlementStatusQueued, 0, 0)
+	closing := f.seedSettlement(t, 42, 2, settlementKindTerminal, settlementStatusQueued, 0, 0)
+	store := &settlementStore{pool: f.pool}
+
+	for _, step := range []string{"earlier queued", "earlier submitting"} {
+		claimed, err := store.claimQueued(ctx, 4, time.Minute)
+		if err != nil {
+			t.Fatalf("%s: claim: %v", step, err)
+		}
+		for _, row := range claimed {
+			if row.Settlement.SettlementID == closing {
+				t.Fatalf("%s: closing row claimed too early", step)
+			}
+		}
+	}
+
+	if err := store.setStatus(ctx, earlier, settlementStatusFinalized, ""); err != nil {
+		t.Fatalf("finalize earlier row: %v", err)
+	}
+	claimed, err := store.claimQueued(ctx, 4, time.Minute)
+	if err != nil {
+		t.Fatalf("claim after finalization: %v", err)
+	}
+	if len(claimed) != 1 || claimed[0].Settlement.SettlementID != closing {
+		t.Fatalf("claimed %+v, want exactly the closing row", claimed)
+	}
+}
+
 func TestClaimQueuedReturnsEvidenceWithRow(t *testing.T) {
 	ctx, f := newSettlementFixture(t)
 	settlementID := f.seedSettlement(t, 42, 1, settlementKindStream, settlementStatusQueued, 0, 0)

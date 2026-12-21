@@ -77,6 +77,7 @@ mod fixture_values {
     pub const LEASE_PROVIDER: [u8; 32] = [0x11; 32];
     pub const LEASE_CONSUMER: [u8; 32] = [0x22; 32];
     pub const LEASE_RESOURCE_HASH: [u8; 32] = [0x33; 32];
+    pub const PAYOUT_RELEASE_AT: u32 = 700;
     pub const LEASE_START: u32 = 100;
     pub const LEASE_END: u32 = 200;
     // Lease state: Active (the pallet's discriminant 1 -- the only state a
@@ -268,6 +269,45 @@ fn regenerate_fixtures() -> Vec<(&'static str, Vec<u8>)> {
         .expect("two locators fit the bound"),
     });
 
+    // 8. ADR-029 Amendment 1: what the Agent reads and signs to collect a
+    //    held payout. Every optional field is set, so each width is pinned,
+    //    and the state is `Disputed`, the one variant the Agent acts on.
+    let escrow_record = pallet_escrow::EscrowRecord::<Runtime> {
+        payer: interface::AccountId::from(LEASE_CONSUMER),
+        provider: interface::AccountId::from(LEASE_PROVIDER),
+        lease_id: FIXTURE_LEASE_ID,
+        max_charge: 1_000,
+        price: pallet_escrow::PriceSchedule {
+            cpu_core_second: 1,
+            ram_mb_second: 2,
+            storage_gb_second: 3,
+            network_mb: 4,
+        },
+        metering_schema_version: 1,
+        last_evidence_sequence: 5,
+        state: pallet_escrow::EscrowState::Disputed,
+        funded_at: LEASE_START,
+        settled_at: Some(LEASE_END),
+        disputed_once: true,
+        cumulative_charged: 300,
+        last_period_end: 1_700_000_000,
+        last_period_end_block: Some(LEASE_END),
+        last_streamed_at: Some(LEASE_END),
+    };
+    let payout_hold = pallet_escrow::PayoutHold {
+        older: pallet_escrow::Tranche {
+            amount: 200u64,
+            release_at: PAYOUT_RELEASE_AT,
+        },
+        newer: Some(pallet_escrow::Tranche {
+            amount: 100u64,
+            release_at: PAYOUT_RELEASE_AT + 10,
+        }),
+    };
+    let release_call = RuntimeCall::Escrow(pallet_escrow::Call::release_payout {
+        lease_id: FIXTURE_LEASE_ID,
+    });
+
     vec![
         ("lease.bin", lease.encode()),
         ("scheduling_record.bin", record.encode()),
@@ -279,6 +319,21 @@ fn regenerate_fixtures() -> Vec<(&'static str, Vec<u8>)> {
         ("call_abandon_unstarted_lease.bin", abandon_call.encode()),
         ("call_activate_lease.bin", activate_call.encode()),
         ("call_schedule_workload.bin", schedule_call.encode()),
+        ("escrow_record.bin", escrow_record.encode()),
+        ("payout_hold.bin", payout_hold.encode()),
+        ("call_release_payout.bin", release_call.encode()),
+        (
+            "storage_key_escrow.bin",
+            pallet_escrow::Escrows::<Runtime>::hashed_key_for(FIXTURE_LEASE_ID),
+        ),
+        (
+            "storage_key_payout_hold.bin",
+            pallet_escrow::PayoutHolds::<Runtime>::hashed_key_for(FIXTURE_LEASE_ID),
+        ),
+        (
+            "storage_key_escrow_paused.bin",
+            pallet_escrow::EscrowPaused::<Runtime>::hashed_key().to_vec(),
+        ),
         // 6. The `Blake2_128Concat` enumeration prefixes `pull.rs` walks
         //    (the two lease maps) plus the confirmation map's prefix.
         (

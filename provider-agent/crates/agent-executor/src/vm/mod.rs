@@ -771,6 +771,7 @@ impl Executor for VmExecutor {
             network_egress_mb: 0,
             network_ingress_mb: 0,
             gpu_seconds: 0,
+            final_statement: period.is_final(record.phase, now),
         })
     }
 }

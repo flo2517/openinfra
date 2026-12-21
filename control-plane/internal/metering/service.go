@@ -157,7 +157,10 @@ type AcceptRequest struct {
 	SchemaVersion                                  uint32
 	CPUCoreSeconds, RAMMBSeconds, StorageGBSeconds uint64
 	NetworkEgressMB, NetworkIngressMB, GPUSeconds  uint64
-	Signature                                      []byte
+	// FinalStatement is the signed closing-statement flag (ADR-029
+	// Amendment 1); it decides the settlement kind.
+	FinalStatement bool
+	Signature      []byte
 	// CompositeSignature is the VERIFIED ADR-050 composite signature, nil
 	// when the Agent sent none or the provider has no registered composite
 	// key to verify it against.
@@ -307,6 +310,7 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 		NetworkEgressMB:    summary.NetworkEgressMb,
 		NetworkIngressMB:   summary.NetworkIngressMb,
 		GPUSeconds:         summary.GpuSeconds,
+		FinalStatement:     summary.FinalStatement,
 		Signature:          response.Signature,
 		CompositeSignature: compositeSignature,
 		EvidenceHash:       hash,

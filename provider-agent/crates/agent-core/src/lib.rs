@@ -699,6 +699,18 @@ pub struct ChainSettings {
     /// unifying the reporting after #298 merges is the named follow-up.
     #[serde(default = "default_bond_fee_float")]
     pub bond_fee_float: u64,
+    /// ADR-029 Amendment 1: the fee budget of the Agent's `release_payout`
+    /// calls, which pay this provider's held escrow charges once their hold
+    /// ends: at most this many calls per 28 800 finalized blocks (one day),
+    /// each costing a few base units. `0` disables the calls; anyone may
+    /// still submit them. Active in `chain_mode = verify|pull` only, like the
+    /// Agent's other provider-signed writes.
+    #[serde(default = "default_payout_release_daily_limit")]
+    pub payout_release_daily_limit: u32,
+}
+
+fn default_payout_release_daily_limit() -> u32 {
+    20
 }
 
 fn default_encryption_key_path() -> PathBuf {
@@ -766,6 +778,7 @@ impl Default for ChainSettings {
             encryption_key_path: default_encryption_key_path(),
             bond_amount: None,
             bond_fee_float: default_bond_fee_float(),
+            payout_release_daily_limit: default_payout_release_daily_limit(),
         }
     }
 }

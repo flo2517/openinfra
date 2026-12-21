@@ -329,7 +329,7 @@ func TestPostgresAcceptanceEnqueuesSettlementOutboxRow(t *testing.T) {
 		t.Fatalf("outbox lease/sequence = %d/%d, want 42/1", leaseID, sequence)
 	}
 	if kind != "stream" {
-		t.Fatalf("outbox kind = %s, want stream (slice 1 enqueues stream only)", kind)
+		t.Fatalf("outbox kind = %s, want stream (not a final statement)", kind)
 	}
 	if chargeTotal != int64(result.TotalAmount) {
 		t.Fatalf("outbox charge_total = %d, want the accepted charge %d", chargeTotal, result.TotalAmount)
@@ -339,6 +339,34 @@ func TestPostgresAcceptanceEnqueuesSettlementOutboxRow(t *testing.T) {
 	}
 	if evidenceID != result.EvidenceID {
 		t.Fatalf("outbox evidence_id = %s, want %s", evidenceID, result.EvidenceID)
+	}
+}
+
+// TestPostgresFinalStatementEnqueuesTheClosingSettlement: the signed flag
+// is stored with the evidence and makes the outbox row terminal (ADR-029
+// Amendment 1).
+func TestPostgresFinalStatementEnqueuesTheClosingSettlement(t *testing.T) {
+	ctx, f := newPostgresFixture(t)
+	response := f.signedResponse(1, uint64(f.now.Unix()))
+	response.Summary.FinalStatement = true
+	response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+
+	result, err := f.service.RecordUsage(ctx, f.providerID, response)
+	if err != nil || result.Outcome != OutcomeAccepted {
+		t.Fatalf("acceptance: outcome=%s err=%v", result.Outcome, err)
+	}
+	var (
+		kind  string
+		final bool
+	)
+	if err := f.pool.QueryRow(ctx, `
+		SELECT es.kind, me.final_statement
+		FROM escrow_settlements es JOIN metering_evidence me USING (evidence_id)
+		WHERE es.evidence_id = $1`, result.EvidenceID).Scan(&kind, &final); err != nil {
+		t.Fatalf("read outbox row: %v", err)
+	}
+	if kind != "terminal" || !final {
+		t.Fatalf("outbox kind/final_statement = %s/%t, want terminal/true", kind, final)
 	}
 }
 

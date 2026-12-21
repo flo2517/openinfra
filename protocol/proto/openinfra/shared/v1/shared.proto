@@ -324,4 +324,7 @@ message MeteringSummary {
   uint64 network_ingress_mb = 11;
   // Reserved: priced at 0 and not charged in v1 (ADR-029 §1/§11).
   uint64 gpu_seconds = 12;
+  // True on the last statement of a stopped workload (ADR-029 Amendment 1).
+  // Part of the signed bytes: the chain accepts it only on the closing call.
+  bool final_statement = 13;
 }

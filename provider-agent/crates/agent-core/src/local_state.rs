@@ -41,6 +41,10 @@ const FUNCTION_TREE: &str = "functions-v1";
 /// ADR-051 §4: per-lease rotation binding (TSI public key and secret names),
 /// written at deploy so a restarted Agent can still verify SecretUpdates.
 const ROTATION_TREE: &str = "secret-rotation-bindings-v1";
+// ADR-029 Amendment 1: the Agent's own record of the release_payout calls it
+// sent, so a restart neither re-sends one that may still land nor resets the
+// fee budget. Keys are scoped to the chain's genesis.
+const PAYOUT_TREE: &str = "payout-release-v1";
 
 #[derive(Debug, Error)]
 pub enum LocalStateError {
@@ -345,6 +349,16 @@ pub struct MeteringPeriod {
     pub period_end: u64,
 }
 
+impl MeteringPeriod {
+    /// Whether this is the closing statement of its workload (ADR-029
+    /// Amendment 1): the workload is stopped and the period has caught up
+    /// with `now`. A stopped workload with a long backlog stays periodic
+    /// until its last period.
+    pub fn is_final(&self, phase: WorkloadPhase, now: u64) -> bool {
+        phase == WorkloadPhase::Stopped && self.period_end >= now
+    }
+}
+
 fn encode_metering_cursor(next_sequence: u64, period_start: u64) -> [u8; 16] {
     let mut bytes = [0u8; 16];
     bytes[..8].copy_from_slice(&next_sequence.to_be_bytes());
@@ -372,6 +386,32 @@ pub struct RotationBinding {
     pub secret_names: Vec<String>,
 }
 
+/// The last `release_payout` this Agent sent for one lease's held charge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PayoutAttempt {
+    /// The hold's date (block) the call was sent for.
+    pub release_at: u32,
+    /// Calls sent for that date so far.
+    pub attempts: u32,
+    /// Finalized block the latest call was built on.
+    pub submitted_at_block: u64,
+}
+
+/// Calls sent inside the current budget window.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct PayoutBudget {
+    window_start: u64,
+    sent: u32,
+}
+
+fn payout_key(genesis_hash: &[u8; 32], lease_id: Option<u64>) -> Vec<u8> {
+    let mut key = genesis_hash.to_vec();
+    if let Some(lease_id) = lease_id {
+        key.extend_from_slice(&lease_id.to_be_bytes());
+    }
+    key
+}
+
 pub struct LocalState {
     database: sled::Db,
     workloads: sled::Tree,
@@ -381,6 +421,7 @@ pub struct LocalState {
     event_heads: sled::Tree,
     event_outbox: sled::Tree,
     pending_attestations: sled::Tree,
+    payouts: sled::Tree,
     workload_lock: Mutex<()>,
 }
 
@@ -394,6 +435,7 @@ impl LocalState {
         let event_heads = database.open_tree(EVENT_HEAD_TREE)?;
         let event_outbox = database.open_tree(EVENT_OUTBOX_TREE)?;
         let pending_attestations = database.open_tree(PENDING_ATTESTATION_TREE)?;
+        let payouts = database.open_tree(PAYOUT_TREE)?;
         Ok(Self {
             database,
             workloads,
@@ -403,6 +445,7 @@ impl LocalState {
             event_heads,
             event_outbox,
             pending_attestations,
+            payouts,
             workload_lock: Mutex::new(()),
         })
     }
@@ -609,6 +652,70 @@ impl LocalState {
                 Err(_) => continue,
             }
         }
+    }
+
+    pub fn payout_attempt(
+        &self,
+        genesis_hash: &[u8; 32],
+        lease_id: u64,
+    ) -> Result<Option<PayoutAttempt>, LocalStateError> {
+        self.payouts
+            .get(payout_key(genesis_hash, Some(lease_id)))?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(LocalStateError::from))
+            .transpose()
+    }
+
+    /// Records a `release_payout` call durably, BEFORE it is sent: a crash
+    /// in between costs one attempt, never a second fee. Returns `false`, and
+    /// records nothing, once `limit` calls were recorded in the current
+    /// window of `window_blocks`. The payout loop is the only writer.
+    pub fn record_payout_submission(
+        &self,
+        genesis_hash: &[u8; 32],
+        lease_id: u64,
+        release_at: u32,
+        block: u64,
+        window_blocks: u64,
+        limit: u32,
+    ) -> Result<bool, LocalStateError> {
+        let budget_key = payout_key(genesis_hash, None);
+        let mut budget = match self.payouts.get(&budget_key)? {
+            Some(bytes) => serde_json::from_slice::<PayoutBudget>(&bytes)?,
+            None => PayoutBudget {
+                window_start: block,
+                sent: 0,
+            },
+        };
+        if block.saturating_sub(budget.window_start) >= window_blocks {
+            budget = PayoutBudget {
+                window_start: block,
+                sent: 0,
+            };
+        }
+        if budget.sent >= limit {
+            return Ok(false);
+        }
+        budget.sent += 1;
+        let previous = self.payout_attempt(genesis_hash, lease_id)?;
+        let attempts = match previous {
+            Some(previous) if previous.release_at == release_at => {
+                previous.attempts.saturating_add(1)
+            }
+            _ => 1,
+        };
+        let attempt = PayoutAttempt {
+            release_at,
+            attempts,
+            submitted_at_block: block,
+        };
+        self.payouts
+            .insert(budget_key, serde_json::to_vec(&budget)?)?;
+        self.payouts.insert(
+            payout_key(genesis_hash, Some(lease_id)),
+            serde_json::to_vec(&attempt)?,
+        )?;
+        self.payouts.flush()?;
+        Ok(true)
     }
 
     pub fn next_heartbeat_sequence(&self) -> Result<u64, LocalStateError> {
@@ -1069,6 +1176,26 @@ mod tests {
     /// open to succeed. If the retry loop, the deadline, or the contention
     /// match ever breaks -- including sled rewording its error -- this
     /// test fails immediately instead of the reopen tests flaking.
+    #[test]
+    fn only_a_caught_up_period_of_a_stopped_workload_is_final() {
+        let period = MeteringPeriod {
+            sequence: 3,
+            period_start: 100,
+            period_end: 200,
+        };
+        assert!(period.is_final(WorkloadPhase::Stopped, 200));
+        // A backlog remains: still a periodic statement.
+        assert!(!period.is_final(WorkloadPhase::Stopped, 201));
+        for phase in [
+            WorkloadPhase::Running,
+            WorkloadPhase::Stopping,
+            WorkloadPhase::Failed,
+            WorkloadPhase::Lost,
+        ] {
+            assert!(!period.is_final(phase, 200));
+        }
+    }
+
     #[test]
     fn open_local_state_waits_out_a_briefly_held_db_lock() {
         let directory = tempfile::tempdir().expect("temporary directory");

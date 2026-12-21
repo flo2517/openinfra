@@ -502,8 +502,11 @@ const (
 	// provider's own activate() is the only way to Active). No call is added,
 	// removed or re-encoded, so transaction_version is unchanged. The Control
 	// Plane's EnsureActive is READ-ONLY from here on: it signs no Sudo::sudo.
-	supportedSpecVersion        = 28
-	supportedTransactionVersion = 17
+	// spec_version 28 -> 29, transaction_version 17 -> 18 (ADR-029 Amendment
+	// 1): pallet-escrow's fund_escrow takes usage limits, MeteringSummary
+	// gains final_statement and release_payout is added.
+	supportedSpecVersion        = 29
+	supportedTransactionVersion = 18
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0

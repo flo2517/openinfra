@@ -122,7 +122,7 @@ const BANDWIDTH_RATE_LIMIT_MAX_CALLS: u32 = 10;
 // hand-rolled encoding, not a proto marshal, for the same reason
 // SolveChallenge/MeasureBandwidth already use one (agreement no longer
 // depends on prost and protobuf-go producing byte-identical output).
-const METERING_DOMAIN: &[u8] = b"openinfra-metering-v1\0";
+const METERING_DOMAIN: &[u8] = b"openinfra-metering-v2\0";
 /// ADR-050 stage 1: composite signature context of metering evidence; must
 /// equal the Control Plane's metering.CompositeContext.
 const METERING_COMPOSITE_CONTEXT: &str = "openinfra/metering/v1";
@@ -200,6 +200,9 @@ pub struct UsageSample {
     pub network_egress_mb: u64,
     pub network_ingress_mb: u64,
     pub gpu_seconds: u64,
+    /// True on the last statement of a stopped workload (ADR-029 Amendment
+    /// 1): the chain accepts it only on the closing settlement call.
+    pub final_statement: bool,
 }
 
 #[async_trait]
@@ -425,6 +428,7 @@ fn bandwidth_signed_bytes(
 ///   ++ be_u64(network_egress_mb)
 ///   ++ be_u64(network_ingress_mb)
 ///   ++ be_u64(gpu_seconds)
+///   ++ u8(final_statement)  (0 or 1)
 /// ```
 ///
 /// `workload_id`/`lease_id` are variable-length and get an explicit
@@ -439,7 +443,8 @@ fn metering_signed_bytes(summary: &MeteringSummary) -> Vec<u8> {
             + 4
             + summary.lease_id.len()
             + 8 * 8
-            + 4,
+            + 4
+            + 1,
     );
     signed.extend_from_slice(METERING_DOMAIN);
     signed.extend_from_slice(&(summary.workload_id.len() as u32).to_be_bytes());
@@ -456,6 +461,7 @@ fn metering_signed_bytes(summary: &MeteringSummary) -> Vec<u8> {
     signed.extend_from_slice(&summary.network_egress_mb.to_be_bytes());
     signed.extend_from_slice(&summary.network_ingress_mb.to_be_bytes());
     signed.extend_from_slice(&summary.gpu_seconds.to_be_bytes());
+    signed.push(u8::from(summary.final_statement));
     signed
 }
 
@@ -920,6 +926,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             network_egress_mb: sample.network_egress_mb,
             network_ingress_mb: sample.network_ingress_mb,
             gpu_seconds: sample.gpu_seconds,
+            final_statement: sample.final_statement,
         };
         let signed = metering_signed_bytes(&summary);
         let signature = self
@@ -2458,6 +2465,7 @@ mod tests {
             network_egress_mb: 0,
             network_ingress_mb: 0,
             gpu_seconds: 0,
+            final_statement: false,
         }
     }
 
@@ -2628,10 +2636,11 @@ mod tests {
             network_egress_mb: 512,
             network_ingress_mb: 256,
             gpu_seconds: 0,
+            final_statement: false,
         };
         let signed = metering_signed_bytes(&summary);
 
-        const EXPECTED_WIRE_BYTES_HEX: &str = "6f70656e696e6672612d6d65746572696e672d7631000000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa00000000000000000064000000000000020000000000000001000000000000000000";
+        const EXPECTED_WIRE_BYTES_HEX: &str = "6f70656e696e6672612d6d65746572696e672d7632000000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa0000000000000000006400000000000002000000000000000100000000000000000000";
         assert_eq!(
             hex::encode(&signed),
             EXPECTED_WIRE_BYTES_HEX,
@@ -2663,9 +2672,9 @@ mod tests {
         );
         assert_eq!(
             hex::encode(&signature),
-            "58698a07b133dae02aad9eda2d3ce20991cfeae5fcad6b380f7fe0074233826\
-             f7181d50929242193ffb3ef0dd8dd0ec717143282e3e6798534f64678342b74\
-             0e"
+            "02f87a1c084c12d8a49f8dfb1069e06c49eee2758816481bdfcfa0fa7d87178\
+             1a72f8378c5b992be85078b7bb87bce8f6fa9a1a09db1f75681ac3e1f30d239\
+             00"
         );
     }
 

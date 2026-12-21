@@ -28,6 +28,13 @@ Run manually (against a real database, never against `$POSTGRES_DB` in the
 Compose dev stack unless you mean it) with `psql -f`, applying each block in
 the order below, top to bottom.
 
+## 000031_metering_final_statement.sql
+```sql
+ALTER TABLE metering_evidence DROP COLUMN IF EXISTS final_statement;
+```
+Rolling back loses which evidence rows were signed as final. Their signatures
+cover the flag, so those rows can no longer be re-verified or settled.
+
 ## 000029_workload_lease_release.sql
 ```sql
 DROP INDEX IF EXISTS workloads_failed_onchain_lease_idx;

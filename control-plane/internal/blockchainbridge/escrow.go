@@ -543,6 +543,7 @@ type settlementEvidence struct {
 	NetworkIngressMB      int64
 	GPUSeconds            int64
 	MeteringSchemaVersion int32
+	FinalStatement        bool
 }
 
 // claimedSettlement is a claimed outbox row joined with its evidence.
@@ -575,6 +576,13 @@ func (s *settlementStore) claimQueued(ctx context.Context, limit int, backoff ti
 			SELECT settlement_id FROM escrow_settlements
 			WHERE status = $1
 			  AND (attempts = 0 OR updated_at <= now() - $2::bigint * interval '1 microsecond' - random() * $5::bigint * interval '1 microsecond')
+			  -- The closing settlement ends the escrow, so it waits for the
+			  -- lease's earlier periods to leave the queue.
+			  AND (kind <> $6 OR NOT EXISTS (
+				SELECT 1 FROM escrow_settlements AS earlier
+				WHERE earlier.lease_id = escrow_settlements.lease_id
+				  AND earlier.sequence < escrow_settlements.sequence
+				  AND earlier.status IN ($1, $4)))
 			ORDER BY created_at
 			FOR UPDATE SKIP LOCKED
 			LIMIT $3
@@ -586,7 +594,7 @@ func (s *settlementStore) claimQueued(ctx context.Context, limit int, backoff ti
 		RETURNING es.settlement_id, es.lease_id, es.sequence, es.evidence_id, es.kind, es.period_start,
 		          es.period_end, es.charge_total, es.onchain_start, es.onchain_end, es.status, es.tx_hash,
 		          es.block_number, es.block_hash, es.attempts, es.last_error, es.created_at, es.updated_at`,
-		settlementStatusQueued, backoff.Microseconds(), limit, settlementStatusSubmitting, (backoff / 2).Microseconds())
+		settlementStatusQueued, backoff.Microseconds(), limit, settlementStatusSubmitting, (backoff / 2).Microseconds(), settlementKindTerminal)
 	if err != nil {
 		return nil, err
 	}
@@ -627,12 +635,12 @@ func (s *settlementStore) evidenceFor(ctx context.Context, evidenceID string) (s
 	var evidence settlementEvidence
 	err := s.pool.QueryRow(ctx, `
 		SELECT workload_id, lease_id, sequence, signature, cpu_core_seconds, ram_mb_seconds, storage_gb_seconds,
-		       network_egress_mb, network_ingress_mb, gpu_seconds, metering_schema_version
+		       network_egress_mb, network_ingress_mb, gpu_seconds, metering_schema_version, final_statement
 		FROM metering_evidence
 		WHERE evidence_id = $1`, evidenceID).
 		Scan(&evidence.WorkloadID, &evidence.LeaseID, &evidence.Sequence, &evidence.Signature, &evidence.CPUCoreSeconds,
 			&evidence.RAMMBSeconds, &evidence.StorageGBSeconds, &evidence.NetworkEgressMB,
-			&evidence.NetworkIngressMB, &evidence.GPUSeconds, &evidence.MeteringSchemaVersion)
+			&evidence.NetworkIngressMB, &evidence.GPUSeconds, &evidence.MeteringSchemaVersion, &evidence.FinalStatement)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return settlementEvidence{}, fmt.Errorf("settlement references missing evidence %s", evidenceID)
 	}
@@ -1185,6 +1193,13 @@ func buildOnchainSummary(settlement EscrowSettlement, evidence settlementEvidenc
 			"evidence row (lease %d, sequence %d) does not match the settlement row (lease %d, sequence %d)",
 			evidence.LeaseID, evidence.Sequence, settlement.LeaseID, settlement.Sequence)
 	}
+	// The chain accepts a final statement only on complete_and_payout and a
+	// periodic one only on stream_settle (ADR-029 Amendment 1). The flag is
+	// signed, so a mismatch cannot be fixed here.
+	if evidence.FinalStatement != (settlement.Kind == settlementKindTerminal) {
+		return OnchainMeteringSummary{}, fmt.Errorf(
+			"settlement kind %q does not match evidence final_statement=%t", settlement.Kind, evidence.FinalStatement)
+	}
 	if len(evidence.Signature) != ed25519.SignatureSize {
 		return OnchainMeteringSummary{}, fmt.Errorf("evidence signature is %d bytes, want %d", len(evidence.Signature), ed25519.SignatureSize)
 	}
@@ -1229,6 +1244,7 @@ func buildOnchainSummary(settlement EscrowSettlement, evidence settlementEvidenc
 		NetworkEgressMB:       encoded[3],
 		NetworkIngressMB:      encoded[4],
 		GPUSeconds:            encoded[5],
+		FinalStatement:        evidence.FinalStatement,
 		MeteringSchemaVersion: uint16(evidence.MeteringSchemaVersion),
 		Signature:             signature,
 	}, nil

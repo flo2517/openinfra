@@ -1,5 +1,8 @@
 use crate as pallet_escrow;
-use crate::{DisputeOutcome, EscrowState, LeaseId, MeteringSummary, PriceSchedule};
+use crate::{
+    DisputeOutcome, EscrowState, LeaseId, LeaseResources, LeaseView, MeteringSummary,
+    PriceSchedule, UsageLimits,
+};
 use frame_support::{
     assert_noop, assert_ok, derive_impl, parameter_types,
     traits::{ConstU32, ConstU64, Currency, ReservableCurrency},
@@ -61,10 +64,10 @@ const FIXTURE_EGRESS: u64 = 512;
 const FIXTURE_INGRESS: u64 = 256;
 const FIXTURE_GPU: u64 = 0;
 const FIXTURE_SCHEMA_VERSION: u16 = 1;
-const FIXTURE_WIRE_BYTES_HEX: &str = "6f70656e696e6672612d6d65746572696e672d7631000000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa00000000000000000064000000000000020000000000000001000000000000000000";
+const FIXTURE_WIRE_BYTES_HEX: &str = "6f70656e696e6672612d6d65746572696e672d7632000000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa0000000000000000006400000000000002000000000000000100000000000000000000";
 const FIXTURE_PUBLIC_KEY_HEX: &str =
     "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
-const FIXTURE_SIGNATURE_HEX: &str = "58698a07b133dae02aad9eda2d3ce20991cfeae5fcad6b380f7fe0074233826f7181d50929242193ffb3ef0dd8dd0ec717143282e3e6798534f64678342b740e";
+const FIXTURE_SIGNATURE_HEX: &str = "02f87a1c084c12d8a49f8dfb1069e06c49eee2758816481bdfcfa0fa7d871781a72f8378c5b992be85078b7bb87bce8f6fa9a1a09db1f75681ac3e1f30d23900";
 
 /// The provider's real, registered signing key -- deterministic so tests
 /// are reproducible.
@@ -163,15 +166,80 @@ fn set_bonded_provider(account: u64, bonded: bool) {
     });
 }
 
-pub struct TestLeaseExists;
-impl crate::LeaseExists for TestLeaseExists {
-    fn exists(_: LeaseId) -> bool {
-        LEASE_EXISTS.with(|value| *value.borrow())
+/// Every lease is `PAYER`'s with `PROVIDER`, without a scheduling record,
+/// unless a test says otherwise through [`set_lease`].
+pub struct TestLeaseInspector;
+impl crate::LeaseInspector<u64> for TestLeaseInspector {
+    fn lease(lease_id: LeaseId) -> Option<LeaseView<u64>> {
+        if !LEASE_EXISTS.with(|value| *value.borrow()) {
+            return None;
+        }
+        Some(
+            LEASES
+                .with(|leases| leases.borrow().get(&lease_id).cloned())
+                .unwrap_or(LeaseView {
+                    provider: PROVIDER,
+                    consumer: PAYER,
+                    resources: None,
+                }),
+        )
     }
+}
+
+thread_local! {
+    static LEASES: std::cell::RefCell<std::collections::BTreeMap<LeaseId, LeaseView<u64>>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    static FIXED_NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static RUNNING_NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn set_lease(lease_id: LeaseId, view: LeaseView<u64>) {
+    LEASES.with(|leases| leases.borrow_mut().insert(lease_id, view));
+}
+
+/// Chain time. Unless a test pins it with [`set_now`], every read is a long
+/// while after the previous one, so the elapsed-time bound never applies to
+/// the tests that are about something else.
+pub struct TestTime;
+impl frame_support::traits::UnixTime for TestTime {
+    fn now() -> core::time::Duration {
+        core::time::Duration::from_secs(FIXED_NOW.get().unwrap_or_else(|| {
+            let next = RUNNING_NOW.get() + 1_000_000;
+            RUNNING_NOW.set(next);
+            next
+        }))
+    }
+}
+
+fn set_now(secs: u64) {
+    FIXED_NOW.set(Some(secs));
 }
 
 fn set_lease_exists(value: bool) {
     LEASE_EXISTS.with(|cell| *cell.borrow_mut() = value);
+}
+
+fn unlimited() -> UsageLimits {
+    UsageLimits {
+        cpu_millicores: u32::MAX,
+        ram_mb: u64::MAX,
+        storage_gb: u64::MAX,
+        network_mb_per_second: u64::MAX,
+    }
+}
+
+/// Move past the dispute window of everything charged so far.
+fn pass_dispute_window() {
+    System::set_block_number(System::block_number() + DisputeWindow::get() + 1);
+}
+
+/// Pay out an escrow's held charges once their window has closed.
+fn release(lease_id: LeaseId) {
+    pass_dispute_window();
+    assert_ok!(Escrow::release_payout(
+        RuntimeOrigin::signed(OTHER),
+        lease_id
+    ));
 }
 
 pub struct RecordingReputationPenalty;
@@ -188,6 +256,9 @@ fn penalties() -> Vec<(u64, u16)> {
 
 fn reset_fixtures() {
     set_lease_exists(true);
+    LEASES.with(|leases| leases.borrow_mut().clear());
+    FIXED_NOW.set(None);
+    RUNNING_NOW.set(0);
     PENALTIES.with(|cell| cell.borrow_mut().clear());
     REGISTERED_VALIDATORS.with(|set| set.borrow_mut().clear());
     BONDED_PROVIDERS.with(|set| set.borrow_mut().clear());
@@ -212,7 +283,8 @@ parameter_types! {
 impl crate::Config for Test {
     type Currency = Balances;
     type ProviderKeyLookup = TestProviderKeyLookup;
-    type LeaseExists = TestLeaseExists;
+    type LeaseInspector = TestLeaseInspector;
+    type UnixTime = TestTime;
     type ReputationPenalty = RecordingReputationPenalty;
     type ValidatorInspector = TestValidatorInspector;
     type ProviderBondInspector = TestProviderBondInspector;
@@ -285,6 +357,7 @@ fn fund(max_charge: u64) -> sp_runtime::DispatchResult {
         max_charge,
         price(),
         1,
+        unlimited(),
     )
 }
 
@@ -316,6 +389,7 @@ fn signed_evidence(
         network_ingress_mb: ingress,
         gpu_seconds: gpu,
         metering_schema_version: schema_version,
+        final_statement: true,
         signature: [0u8; 64],
     };
     let payload = Escrow::metering_signing_payload(&evidence);
@@ -339,6 +413,14 @@ fn bounded_workload_id(workload_id: &str) -> BoundedVec<u8, ConstU32<64>> {
 /// charged_amount = 10*2 + 20*1 + 5*3 + (3+2)*5 = 20+20+15+25 = 80.
 fn normal_evidence() -> MeteringSummary {
     signed_evidence(&provider_pair(), LEASE, 1, 0, 10, 10, 20, 5, 3, 2, 100, 1)
+}
+
+/// The same statement, signed as periodic: what `stream_settle` takes.
+fn periodic(mut evidence: MeteringSummary) -> MeteringSummary {
+    evidence.final_statement = false;
+    let payload = Escrow::metering_signing_payload(&evidence);
+    evidence.signature = provider_pair().sign(&payload).0;
+    evidence
 }
 
 // ---------------------------------------------------------------------
@@ -378,6 +460,14 @@ fn fund_escrow_rejects_below_minimum() {
 #[test]
 fn fund_escrow_rejects_insufficient_free_balance() {
     new_test_ext().execute_with(|| {
+        set_lease(
+            LEASE,
+            LeaseView {
+                provider: PROVIDER,
+                consumer: UNFUNDED,
+                resources: None,
+            },
+        );
         assert_noop!(
             Escrow::fund_escrow(
                 RuntimeOrigin::signed(UNFUNDED),
@@ -385,7 +475,8 @@ fn fund_escrow_rejects_insufficient_free_balance() {
                 PROVIDER,
                 1_000_000,
                 price(),
-                1
+                1,
+                unlimited()
             ),
             crate::Error::<Test>::InsufficientFreeBalance
         );
@@ -404,7 +495,15 @@ fn fund_escrow_rejects_nonexistent_lease() {
 fn fund_escrow_rejects_unsigned_origin() {
     new_test_ext().execute_with(|| {
         assert_noop!(
-            Escrow::fund_escrow(RuntimeOrigin::none(), LEASE, PROVIDER, 200, price(), 1),
+            Escrow::fund_escrow(
+                RuntimeOrigin::none(),
+                LEASE,
+                PROVIDER,
+                200,
+                price(),
+                1,
+                unlimited()
+            ),
             DispatchError::BadOrigin
         );
     });
@@ -432,6 +531,7 @@ fn complete_and_payout_pays_provider_and_refunds_remainder() {
             normal_evidence()
         ));
         // charged_amount = 80, remainder = 120.
+        release(LEASE);
         assert_eq!(Balances::free_balance(PROVIDER), 1_000_080);
         assert_eq!(Balances::reserved_balance(PAYER), 0);
         assert_eq!(Balances::free_balance(PAYER), 999_920);
@@ -553,7 +653,8 @@ fn complete_and_payout_rejects_sequence_replay() {
             PROVIDER,
             1_000,
             price(),
-            1
+            1,
+            unlimited()
         ));
         let replay = signed_evidence(&provider_pair(), OTHER_LEASE, 5, 0, 10, 1, 1, 1, 1, 1, 0, 1);
         // sequence 5 was already consumed on LEASE, but each escrow tracks
@@ -585,7 +686,8 @@ fn complete_and_payout_rejects_lease_id_mismatch() {
             PROVIDER,
             200,
             price(),
-            1
+            1,
+            unlimited()
         ));
         // Evidence genuinely signed for OTHER_LEASE, replayed against LEASE.
         let evidence =
@@ -660,6 +762,14 @@ fn complete_and_payout_rejects_schema_version_mismatch() {
 #[test]
 fn complete_and_payout_rejects_unregistered_provider() {
     new_test_ext().execute_with(|| {
+        set_lease(
+            LEASE,
+            LeaseView {
+                provider: OTHER,
+                consumer: PAYER,
+                resources: None,
+            },
+        );
         // Fund an escrow naming a provider ProviderKeyLookup has no key for.
         assert_ok!(Escrow::fund_escrow(
             RuntimeOrigin::signed(PAYER),
@@ -667,7 +777,8 @@ fn complete_and_payout_rejects_unregistered_provider() {
             OTHER,
             200,
             price(),
-            1
+            1,
+            unlimited()
         ));
         let evidence = signed_evidence(&provider_pair(), LEASE, 1, 0, 10, 1, 1, 1, 1, 1, 0, 1);
         assert_noop!(
@@ -680,7 +791,18 @@ fn complete_and_payout_rejects_unregistered_provider() {
 #[test]
 fn complete_and_payout_rejects_multiplication_overflow() {
     new_test_ext().execute_with(|| {
-        assert_ok!(fund(1_000));
+        assert_ok!(Escrow::fund_escrow(
+            RuntimeOrigin::signed(PAYER),
+            LEASE,
+            PROVIDER,
+            1_000,
+            PriceSchedule {
+                cpu_core_second: u64::MAX,
+                ..price()
+            },
+            1,
+            unlimited()
+        ));
         let evidence = signed_evidence(
             &provider_pair(),
             LEASE,
@@ -863,6 +985,7 @@ fn fund_other_lease() -> sp_runtime::DispatchResult {
         200,
         price(),
         1,
+        unlimited(),
     )
 }
 
@@ -1160,6 +1283,7 @@ fn complete_and_payout_exact_max_charge_leaves_no_remainder() {
             LEASE,
             normal_evidence()
         ));
+        release(LEASE);
         assert_eq!(Balances::free_balance(PROVIDER), 1_000_080);
         assert_eq!(Balances::reserved_balance(PAYER), 0);
         assert_eq!(Balances::free_balance(PAYER), 999_920);
@@ -1224,7 +1348,8 @@ fn invariant_total_balance_conserved_and_charge_plus_remainder_equals_max_charge
                 PROVIDER,
                 max_charge,
                 price(),
-                1
+                1,
+                unlimited()
             ));
             let evidence = signed_evidence(
                 &provider_pair(),
@@ -1245,6 +1370,11 @@ fn invariant_total_balance_conserved_and_charge_plus_remainder_equals_max_charge
                 lease_id,
                 evidence
             ));
+
+            pass_dispute_window();
+            if crate::PayoutHolds::<Test>::contains_key(lease_id) {
+                release(lease_id);
+            }
 
             let total_after = Balances::free_balance(PAYER)
                 + Balances::reserved_balance(PAYER)
@@ -1373,6 +1503,7 @@ fn complete_and_payout_decrements_payer_open_escrow_count() {
             LEASE,
             normal_evidence()
         ));
+        release(LEASE);
         assert_eq!(crate::PayerOpenEscrowCount::<Test>::get(PAYER), 0);
     });
 }
@@ -1417,7 +1548,8 @@ fn redispute_after_completion_does_not_double_decrement_payer_open_escrow_count(
             normal_evidence()
         ));
         // Already decremented by complete_and_payout.
-        assert_eq!(crate::PayerOpenEscrowCount::<Test>::get(PAYER), 0);
+        // The held charge keeps the slot open.
+        assert_eq!(crate::PayerOpenEscrowCount::<Test>::get(PAYER), 1);
         System::set_block_number(1 + DisputeWindow::get());
         assert_ok!(Escrow::dispute_escrow(
             RuntimeOrigin::signed(PAYER),
@@ -1655,15 +1787,16 @@ fn dispute_of_normally_completed_escrow_cannot_double_pay_from_unrelated_escrow(
             LEASE,
             normal_evidence()
         ));
-        assert_eq!(Balances::free_balance(PROVIDER), 1_000_080);
-        assert_eq!(Balances::reserved_balance(PAYER), 0);
+        // The charge is held, the remainder is back with the payer.
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000_000);
+        assert_eq!(Balances::reserved_balance(PAYER), 80);
 
         // PAYER has a second, entirely unrelated, still-open escrow B
         // (OTHER_LEASE) with its own 200 reserved -- this is exactly the
         // account-wide balance the buggy shortfall check could mistake for
         // "A still has funds available."
         assert_ok!(fund_other_lease());
-        assert_eq!(Balances::reserved_balance(PAYER), 200);
+        assert_eq!(Balances::reserved_balance(PAYER), 280);
 
         // Within the legitimate post-completion dispute window, dispute A
         // -- allowed exactly once, by design (ADR-029 Sec4.4).
@@ -1710,23 +1843,12 @@ fn dispute_of_normally_completed_escrow_cannot_double_pay_from_unrelated_escrow(
             Escrow::escrows(LEASE).unwrap().state,
             EscrowState::Completed
         );
-        let found = System::events().into_iter().any(|record| {
-            matches!(
-                record.event,
-                RuntimeEvent::Escrow(crate::Event::EscrowShortfallWrittenOff {
-                    lease_id: LEASE,
-                    payer: PAYER,
-                    provider: PROVIDER,
-                    expected_total: 200,
-                    provider_amount: 0,
-                    payer_amount: 0,
-                    shortfall: 200,
-                })
-            )
-        });
         assert!(
-            found,
-            "EscrowShortfallWrittenOff was not emitted for A's post-completion dispute"
+            !System::events().into_iter().any(|record| matches!(
+                record.event,
+                RuntimeEvent::Escrow(crate::Event::EscrowShortfallWrittenOff { .. })
+            )),
+            "nothing was short"
         );
     });
 }
@@ -1772,23 +1894,12 @@ fn dispute_of_normally_refunded_escrow_does_not_drain_unrelated_escrow() {
         // what could be recovered.
         assert_eq!(penalties(), vec![(PROVIDER, ReliabilityPenaltyBps::get())]);
 
-        let found = System::events().into_iter().any(|record| {
-            matches!(
-                record.event,
-                RuntimeEvent::Escrow(crate::Event::EscrowShortfallWrittenOff {
-                    lease_id: LEASE,
-                    payer: PAYER,
-                    provider: PROVIDER,
-                    expected_total: 200,
-                    provider_amount: 0,
-                    payer_amount: 0,
-                    shortfall: 200,
-                })
-            )
-        });
         assert!(
-            found,
-            "EscrowShortfallWrittenOff was not emitted for A's post-refund dispute"
+            !System::events().into_iter().any(|record| matches!(
+                record.event,
+                RuntimeEvent::Escrow(crate::Event::EscrowShortfallWrittenOff { .. })
+            )),
+            "nothing of the refunded escrow was expected to be reserved"
         );
     });
 }
@@ -1956,6 +2067,7 @@ fn complete_and_payout_applies_default_fee_to_treasury_and_provider() {
             LEASE,
             fee_evidence(LEASE, 1, 5_000)
         ));
+        release(LEASE);
         assert_eq!(Balances::free_balance(PROVIDER), 1_000_000 + 9_900);
         assert_eq!(Balances::free_balance(TREASURY), 1 + 100);
         assert_eq!(Balances::reserved_balance(PAYER), 0);
@@ -1991,6 +2103,7 @@ fn fee_at_hard_cap_computes_correctly() {
             LEASE,
             fee_evidence(LEASE, 1, 5_000)
         ));
+        release(LEASE);
         assert_eq!(Balances::free_balance(PROVIDER), 1_000_000 + 8_000);
         assert_eq!(Balances::free_balance(TREASURY), 1 + 2_000);
     });
@@ -2028,6 +2141,7 @@ fn zero_fee_sends_full_amount_to_provider_and_emits_no_fee_event() {
             LEASE,
             normal_evidence()
         ));
+        release(LEASE);
         assert_eq!(Balances::free_balance(PROVIDER), 1_000_080);
         assert_eq!(Balances::free_balance(TREASURY), 1);
         let fee_event_found = System::events().into_iter().any(|record| {
@@ -2313,7 +2427,8 @@ fn invariant_provider_amount_plus_fee_amount_equals_charged_amount_across_fee_bp
                 PROVIDER,
                 20_000,
                 price(),
-                1
+                1,
+                unlimited()
             ));
             let evidence = fee_evidence(lease_id, 1, 5_000); // charged_amount = 10_000
             assert_ok!(Escrow::complete_and_payout(
@@ -2322,6 +2437,7 @@ fn invariant_provider_amount_plus_fee_amount_equals_charged_amount_across_fee_bp
                 evidence
             ));
 
+            release(lease_id);
             let provider_amount = Balances::free_balance(PROVIDER) - 1_000_000;
             // TREASURY starts genesis-funded at 1 (ExistentialDeposit) so
             // `repatriate_reserved` accepts it as a beneficiary; subtract
@@ -2360,7 +2476,7 @@ fn stream_evidence(
     period_end: u64,
     cpu: u64,
 ) -> MeteringSummary {
-    signed_evidence(
+    periodic(signed_evidence(
         &provider_pair(),
         lease_id,
         sequence,
@@ -2373,7 +2489,23 @@ fn stream_evidence(
         0,
         0,
         1,
-    )
+    ))
+}
+
+/// [`stream_evidence`], signed as the lease's final statement.
+fn last_statement(
+    lease_id: LeaseId,
+    sequence: u64,
+    period_start: u64,
+    period_end: u64,
+    cpu: u64,
+) -> MeteringSummary {
+    let mut evidence = stream_evidence(lease_id, sequence, period_start, period_end, cpu);
+    evidence.final_statement = true;
+    evidence.signature = provider_pair()
+        .sign(&Escrow::metering_signing_payload(&evidence))
+        .0;
+    evidence
 }
 
 #[test]
@@ -2386,6 +2518,7 @@ fn stream_settle_pays_period_and_leaves_escrow_funded() {
             LEASE,
             evidence
         ));
+        release(LEASE);
         assert_eq!(Balances::free_balance(PROVIDER), 1_000_020);
         assert_eq!(Balances::reserved_balance(PAYER), 980);
         let escrow = Escrow::escrows(LEASE).unwrap();
@@ -2441,6 +2574,7 @@ fn stream_settle_accumulates_across_multiple_periods() {
             LEASE,
             stream_evidence(LEASE, 2, 10, 20, 5) // charge 10
         ));
+        release(LEASE);
         assert_eq!(Balances::free_balance(PROVIDER), 1_000_030);
         assert_eq!(Balances::reserved_balance(PAYER), 970);
         let escrow = Escrow::escrows(LEASE).unwrap();
@@ -2458,7 +2592,10 @@ fn stream_settle_accumulates_across_multiple_periods() {
 fn stream_settle_rejects_forged_signature() {
     new_test_ext().execute_with(|| {
         assert_ok!(fund(1_000));
-        let forged = signed_evidence(&forged_pair(), LEASE, 1, 0, 10, 10, 0, 0, 0, 0, 0, 1);
+        let mut forged = stream_evidence(LEASE, 1, 0, 10, 10);
+        forged.signature = forged_pair()
+            .sign(&Escrow::metering_signing_payload(&forged))
+            .0;
         assert_noop!(
             Escrow::stream_settle(RuntimeOrigin::signed(OTHER), LEASE, forged),
             crate::Error::<Test>::InvalidSignature
@@ -2567,7 +2704,20 @@ fn stream_settle_rejects_lease_id_mismatch() {
 fn stream_settle_rejects_schema_version_mismatch() {
     new_test_ext().execute_with(|| {
         assert_ok!(fund(1_000));
-        let evidence = signed_evidence(&provider_pair(), LEASE, 1, 0, 10, 10, 0, 0, 0, 0, 0, 2);
+        let evidence = periodic(signed_evidence(
+            &provider_pair(),
+            LEASE,
+            1,
+            0,
+            10,
+            10,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+        ));
         assert_noop!(
             Escrow::stream_settle(RuntimeOrigin::signed(OTHER), LEASE, evidence),
             crate::Error::<Test>::MeteringSchemaVersionMismatch
@@ -2578,15 +2728,24 @@ fn stream_settle_rejects_schema_version_mismatch() {
 #[test]
 fn stream_settle_rejects_unregistered_provider() {
     new_test_ext().execute_with(|| {
+        set_lease(
+            LEASE,
+            LeaseView {
+                provider: OTHER,
+                consumer: PAYER,
+                resources: None,
+            },
+        );
         assert_ok!(Escrow::fund_escrow(
             RuntimeOrigin::signed(PAYER),
             LEASE,
             OTHER, // not registered in TestProviderKeyLookup
             1_000,
             price(),
-            1
+            1,
+            unlimited()
         ));
-        let evidence = signed_evidence(&provider_pair(), LEASE, 1, 0, 10, 10, 0, 0, 0, 0, 0, 1);
+        let evidence = stream_evidence(LEASE, 1, 0, 10, 10);
         assert_noop!(
             Escrow::stream_settle(RuntimeOrigin::signed(OTHER), LEASE, evidence),
             crate::Error::<Test>::ProviderKeyNotFound
@@ -2659,6 +2818,7 @@ fn stream_settle_caps_and_degrades_when_period_exceeds_remaining_cap() {
             LEASE,
             evidence
         ));
+        release(LEASE);
         assert_eq!(Balances::free_balance(PROVIDER), 1_000_050);
         assert_eq!(Balances::reserved_balance(PAYER), 0);
         let escrow = Escrow::escrows(LEASE).unwrap();
@@ -2703,6 +2863,7 @@ fn stream_settle_decrements_payer_open_escrow_count_when_degraded() {
             LEASE,
             stream_evidence(LEASE, 1, 0, 10, 100)
         ));
+        release(LEASE);
         assert_eq!(crate::PayerOpenEscrowCount::<Test>::get(PAYER), 0);
     });
 }
@@ -2740,6 +2901,7 @@ fn stream_settle_exact_cap_completes_without_degrading() {
         let escrow = Escrow::escrows(LEASE).unwrap();
         assert_eq!(escrow.state, EscrowState::Completed);
         assert_eq!(escrow.cumulative_charged, 20);
+        release(LEASE);
         assert_eq!(Balances::reserved_balance(PAYER), 0);
         let found_degraded = System::events().into_iter().any(|record| {
             matches!(
@@ -2772,6 +2934,7 @@ fn stream_settle_applies_fee_split_to_each_period() {
             LEASE,
             stream_evidence(LEASE, 1, 0, 10, 100) // charge 200, fee 20, provider 180
         ));
+        release(LEASE);
         assert_eq!(Balances::free_balance(PROVIDER), 1_000_180);
         assert_eq!(Balances::free_balance(TREASURY) - 1, 20);
         assert_eq!(Escrow::escrows(LEASE).unwrap().cumulative_charged, 200);
@@ -2792,7 +2955,7 @@ fn complete_and_payout_finalizes_a_streamed_escrow_and_refunds_true_remainder() 
             stream_evidence(LEASE, 1, 0, 10, 10) // charge 20
         ));
         // Lease ends / terminates early: one final settlement call.
-        let final_evidence = stream_evidence(LEASE, 2, 10, 15, 5); // charge 10
+        let final_evidence = last_statement(LEASE, 2, 10, 15, 5); // charge 10
         assert_ok!(Escrow::complete_and_payout(
             RuntimeOrigin::signed(OTHER),
             LEASE,
@@ -2800,6 +2963,7 @@ fn complete_and_payout_finalizes_a_streamed_escrow_and_refunds_true_remainder() 
         ));
         // Total charged across the stream: 20 + 10 = 30; remainder 970
         // returned to the payer.
+        release(LEASE);
         assert_eq!(Balances::free_balance(PROVIDER), 1_000_030);
         assert_eq!(Balances::reserved_balance(PAYER), 0);
         assert_eq!(Balances::free_balance(PAYER), 999_970);
@@ -2821,7 +2985,7 @@ fn complete_and_payout_after_streaming_settles_exactly_once() {
         assert_ok!(Escrow::complete_and_payout(
             RuntimeOrigin::signed(OTHER),
             LEASE,
-            stream_evidence(LEASE, 2, 10, 15, 5)
+            last_statement(LEASE, 2, 10, 15, 5)
         ));
         assert_noop!(
             Escrow::stream_settle(
@@ -2835,7 +2999,7 @@ fn complete_and_payout_after_streaming_settles_exactly_once() {
             Escrow::complete_and_payout(
                 RuntimeOrigin::signed(OTHER),
                 LEASE,
-                stream_evidence(LEASE, 3, 15, 20, 1)
+                last_statement(LEASE, 3, 15, 20, 1)
             ),
             crate::Error::<Test>::EscrowNotFunded
         );
@@ -2855,7 +3019,7 @@ fn complete_and_payout_after_streaming_rejects_charge_exceeding_remaining_cap() 
             LEASE,
             stream_evidence(LEASE, 1, 0, 10, 10) // charge 20, remaining_cap now 10
         ));
-        let too_much = stream_evidence(LEASE, 2, 10, 20, 10); // charge 20 > remaining 10
+        let too_much = last_statement(LEASE, 2, 10, 20, 10); // charge 20 > remaining 10
         assert_noop!(
             Escrow::complete_and_payout(RuntimeOrigin::signed(OTHER), LEASE, too_much),
             crate::Error::<Test>::ChargedAmountExceedsCap
@@ -2882,9 +3046,12 @@ fn refund_escrow_after_streaming_refunds_only_the_unstreamed_remainder() {
         ));
         System::set_block_number(1 + RefundWindow::get());
         assert_ok!(Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE));
-        assert_eq!(Balances::reserved_balance(PAYER), 0);
+        // The charge already made stays reserved for the provider.
+        assert_eq!(Balances::reserved_balance(PAYER), 20);
         // Only the unstreamed 980 comes back -- the 20 already streamed to
         // the provider stays with the provider.
+        release(LEASE);
+        assert_eq!(Balances::reserved_balance(PAYER), 0);
         assert_eq!(Balances::free_balance(PAYER), 999_980);
         assert_eq!(Balances::free_balance(PROVIDER), 1_000_020);
         let escrow = Escrow::escrows(LEASE).unwrap();
@@ -3026,9 +3193,7 @@ fn resolve_dispute_after_degraded_never_double_pays() {
             LEASE,
             stream_evidence(LEASE, 1, 0, 10, 100) // charge 200, caps at 50, Degraded
         ));
-        assert_eq!(Balances::free_balance(PROVIDER), 1_000_050);
-        assert_eq!(Balances::reserved_balance(PAYER), 0);
-
+        assert_eq!(Balances::reserved_balance(PAYER), 50);
         assert_ok!(Escrow::dispute_escrow(
             RuntimeOrigin::signed(PAYER),
             LEASE,
@@ -3039,34 +3204,16 @@ fn resolve_dispute_after_degraded_never_double_pays() {
             LEASE,
             DisputeOutcome::PayProvider(50)
         ));
-
-        assert_eq!(
-            Balances::free_balance(PROVIDER),
-            1_000_050,
-            "provider must not be paid a second time for a charge already streamed in full"
-        );
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000_050);
         assert_eq!(Balances::reserved_balance(PAYER), 0);
         assert_eq!(
             Escrow::escrows(LEASE).unwrap().state,
             EscrowState::Completed
         );
-        let found = System::events().into_iter().any(|record| {
-            matches!(
-                record.event,
-                RuntimeEvent::Escrow(crate::Event::EscrowShortfallWrittenOff {
-                    lease_id: LEASE,
-                    payer: PAYER,
-                    provider: PROVIDER,
-                    expected_total: 50,
-                    provider_amount: 0,
-                    payer_amount: 0,
-                    shortfall: 50,
-                })
-            )
-        });
-        assert!(
-            found,
-            "EscrowShortfallWrittenOff was not emitted for the post-Degraded dispute"
+        pass_dispute_window();
+        assert_noop!(
+            Escrow::release_payout(RuntimeOrigin::signed(OTHER), LEASE),
+            crate::Error::<Test>::NothingToRelease
         );
     });
 }
@@ -3080,9 +3227,6 @@ fn resolve_dispute_refund_payer_after_degraded_never_double_refunds() {
             LEASE,
             stream_evidence(LEASE, 1, 0, 10, 100) // charge 200, caps at 50, Degraded
         ));
-        assert_eq!(Balances::free_balance(PAYER), 999_950);
-        assert_eq!(Balances::reserved_balance(PAYER), 0);
-
         assert_ok!(Escrow::dispute_escrow(
             RuntimeOrigin::signed(PAYER),
             LEASE,
@@ -3093,31 +3237,14 @@ fn resolve_dispute_refund_payer_after_degraded_never_double_refunds() {
             LEASE,
             DisputeOutcome::RefundPayer
         ));
-
-        assert_eq!(
-            Balances::free_balance(PAYER),
-            999_950,
-            "payer must not be refunded a second time for funds already streamed to the provider"
-        );
+        assert_eq!(Balances::free_balance(PAYER), 1_000_000);
         assert_eq!(Balances::reserved_balance(PAYER), 0);
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000_000);
         assert_eq!(Escrow::escrows(LEASE).unwrap().state, EscrowState::Refunded);
-        let found = System::events().into_iter().any(|record| {
-            matches!(
-                record.event,
-                RuntimeEvent::Escrow(crate::Event::EscrowShortfallWrittenOff {
-                    lease_id: LEASE,
-                    payer: PAYER,
-                    provider: PROVIDER,
-                    expected_total: 50,
-                    provider_amount: 0,
-                    payer_amount: 0,
-                    shortfall: 50,
-                })
-            )
-        });
-        assert!(
-            found,
-            "EscrowShortfallWrittenOff was not emitted for the post-Degraded dispute"
+        pass_dispute_window();
+        assert_noop!(
+            Escrow::release_payout(RuntimeOrigin::signed(OTHER), LEASE),
+            crate::Error::<Test>::NothingToRelease
         );
     });
 }
@@ -3162,6 +3289,7 @@ fn resolve_dispute_pay_provider_rejects_amount_below_already_streamed() {
             LEASE,
             stream_evidence(LEASE, 1, 0, 10, 10) // charge 20
         ));
+        release(LEASE);
         assert_ok!(Escrow::dispute_escrow(
             RuntimeOrigin::signed(PAYER),
             LEASE,
@@ -3187,6 +3315,7 @@ fn resolve_dispute_refund_payer_after_streaming_keeps_streamed_payout_and_refund
             LEASE,
             stream_evidence(LEASE, 1, 0, 10, 10) // charge 20
         ));
+        release(LEASE);
         assert_ok!(Escrow::dispute_escrow(
             RuntimeOrigin::signed(PAYER),
             LEASE,
@@ -3234,6 +3363,7 @@ fn stream_settle_same_evidence_applied_in_two_independent_forks_never_double_acc
                 LEASE,
                 evidence
             ));
+            release(LEASE);
             assert_eq!(Balances::free_balance(PROVIDER), 1_000_020);
             assert_eq!(Escrow::escrows(LEASE).unwrap().cumulative_charged, 20);
         });
@@ -3268,7 +3398,7 @@ fn invariant_streaming_conserves_total_balance_across_scenarios() {
             assert_ok!(Escrow::complete_and_payout(
                 RuntimeOrigin::signed(OTHER),
                 LEASE,
-                stream_evidence(LEASE, 3, 20, 25, 1)
+                last_statement(LEASE, 3, 20, 25, 1)
             ));
         },
         || {
@@ -3407,8 +3537,9 @@ fn off_chain_signed_bytes(
     egress: u64,
     ingress: u64,
     gpu: u64,
+    final_statement: bool,
 ) -> Vec<u8> {
-    const OFF_CHAIN_DOMAIN: &[u8] = b"openinfra-metering-v1\0";
+    const OFF_CHAIN_DOMAIN: &[u8] = b"openinfra-metering-v2\0";
     let lease_id_string = lease_id.to_string();
     let mut signed = Vec::new();
     signed.extend_from_slice(OFF_CHAIN_DOMAIN);
@@ -3426,6 +3557,7 @@ fn off_chain_signed_bytes(
     signed.extend_from_slice(&egress.to_be_bytes());
     signed.extend_from_slice(&ingress.to_be_bytes());
     signed.extend_from_slice(&gpu.to_be_bytes());
+    signed.push(u8::from(final_statement));
     signed
 }
 
@@ -3445,6 +3577,7 @@ fn fixture_evidence() -> MeteringSummary {
         network_ingress_mb: FIXTURE_INGRESS,
         gpu_seconds: FIXTURE_GPU,
         metering_schema_version: FIXTURE_SCHEMA_VERSION,
+        final_statement: false,
         signature: [0u8; 64],
     }
 }
@@ -3479,9 +3612,10 @@ fn metering_signing_payload_matches_the_pinned_off_chain_fixture() {
                 FIXTURE_EGRESS,
                 FIXTURE_INGRESS,
                 FIXTURE_GPU,
+                false,
             )
         );
-        assert_eq!(crate::METERING_SIGNING_DOMAIN, b"openinfra-metering-v1\0");
+        assert_eq!(crate::METERING_SIGNING_DOMAIN, b"openinfra-metering-v2\0");
     });
 }
 
@@ -3510,6 +3644,7 @@ fn stream_settle_accepts_an_evidence_signed_with_the_off_chain_layout() {
             FIXTURE_EGRESS,
             FIXTURE_INGRESS,
             FIXTURE_GPU,
+            false,
         );
         assert_eq!(to_hex(&payload), FIXTURE_WIRE_BYTES_HEX);
         let signature = pair.sign(&payload);
@@ -3531,6 +3666,7 @@ fn stream_settle_accepts_an_evidence_signed_with_the_off_chain_layout() {
             20_000_000,
             price(),
             FIXTURE_SCHEMA_VERSION,
+            unlimited()
         ));
 
         let mut evidence = fixture_evidence();
@@ -3540,6 +3676,7 @@ fn stream_settle_accepts_an_evidence_signed_with_the_off_chain_layout() {
             LEASE,
             evidence
         ));
+        release(LEASE);
         assert_eq!(
             Balances::free_balance(PROVIDER),
             1_000_000 + fixture_charge,
@@ -3560,8 +3697,21 @@ fn complete_and_payout_accepts_an_evidence_signed_with_the_off_chain_layout() {
         // Signed with the off-chain algorithm, not the pallet's builder:
         // same charge as `normal_evidence` (80), but the bytes come from
         // the Agent-side layout.
-        let payload =
-            off_chain_signed_bytes(TEST_WORKLOAD_ID, LEASE, 1, 0, 10, 1, 10, 20, 5, 3, 2, 0);
+        let payload = off_chain_signed_bytes(
+            TEST_WORKLOAD_ID,
+            LEASE,
+            1,
+            0,
+            10,
+            1,
+            10,
+            20,
+            5,
+            3,
+            2,
+            0,
+            true,
+        );
         let mut evidence = MeteringSummary {
             workload_id: bounded_workload_id(TEST_WORKLOAD_ID),
             lease_id: LEASE,
@@ -3575,6 +3725,7 @@ fn complete_and_payout_accepts_an_evidence_signed_with_the_off_chain_layout() {
             network_ingress_mb: 2,
             gpu_seconds: 0,
             metering_schema_version: 1,
+            final_statement: true,
             signature: [0u8; 64],
         };
         evidence.signature = provider_pair().sign(&payload).0;
@@ -3583,6 +3734,7 @@ fn complete_and_payout_accepts_an_evidence_signed_with_the_off_chain_layout() {
             LEASE,
             evidence
         ));
+        release(LEASE);
         assert_eq!(Balances::free_balance(PROVIDER), 1_000_080);
     });
 }
@@ -3620,6 +3772,7 @@ fn rejects_the_legacy_pre_234_scale_tuple_signature() {
             network_ingress_mb: 2,
             gpu_seconds: 0,
             metering_schema_version: 1,
+            final_statement: true,
             signature: [0u8; 64],
         };
         evidence.signature = provider_pair().sign(&legacy_payload).0;
@@ -3630,7 +3783,14 @@ fn rejects_the_legacy_pre_234_scale_tuple_signature() {
             crate::Error::<Test>::InvalidSignature
         );
         assert_noop!(
-            Escrow::stream_settle(RuntimeOrigin::signed(OTHER), LEASE, evidence),
+            Escrow::stream_settle(
+                RuntimeOrigin::signed(OTHER),
+                LEASE,
+                MeteringSummary {
+                    final_statement: false,
+                    ..evidence
+                }
+            ),
             crate::Error::<Test>::InvalidSignature
         );
     });
@@ -3640,8 +3800,21 @@ fn rejects_the_legacy_pre_234_scale_tuple_signature() {
 fn rejects_a_workload_id_swapped_after_signing() {
     new_test_ext().execute_with(|| {
         assert_ok!(fund(1_000));
-        let payload =
-            off_chain_signed_bytes(TEST_WORKLOAD_ID, LEASE, 1, 0, 10, 1, 10, 20, 5, 3, 2, 0);
+        let payload = off_chain_signed_bytes(
+            TEST_WORKLOAD_ID,
+            LEASE,
+            1,
+            0,
+            10,
+            1,
+            10,
+            20,
+            5,
+            3,
+            2,
+            0,
+            true,
+        );
         let mut evidence = MeteringSummary {
             workload_id: bounded_workload_id(TEST_WORKLOAD_ID),
             lease_id: LEASE,
@@ -3655,6 +3828,7 @@ fn rejects_a_workload_id_swapped_after_signing() {
             network_ingress_mb: 2,
             gpu_seconds: 0,
             metering_schema_version: 1,
+            final_statement: true,
             signature: [0u8; 64],
         };
         evidence.signature = provider_pair().sign(&payload).0;
@@ -3789,7 +3963,7 @@ fn quarantined_escrow_cannot_stream_settle() {
     new_test_ext().execute_with(|| {
         assert_ok!(fund(1_000));
         quarantine_escrow(LEASE);
-        let evidence = signed_evidence(
+        let evidence = periodic(signed_evidence(
             &provider_pair(),
             LEASE,
             1,
@@ -3802,7 +3976,7 @@ fn quarantined_escrow_cannot_stream_settle() {
             2,
             0,
             1,
-        );
+        ));
         assert_noop!(
             Escrow::stream_settle(RuntimeOrigin::signed(OTHER), LEASE, evidence),
             crate::Error::<Test>::EscrowNotFound
@@ -3949,6 +4123,7 @@ fn release_quarantined_escrow_terminal_state_releases_nothing_and_does_not_doubl
             500,
             price(),
             1,
+            unlimited()
         ));
         assert_eq!(crate::PayerOpenEscrowCount::<Test>::get(PAYER), 2);
 
@@ -3960,6 +4135,7 @@ fn release_quarantined_escrow_terminal_state_releases_nothing_and_does_not_doubl
             LEASE,
             evidence
         ));
+        release(LEASE);
         quarantine_escrow(LEASE);
         assert_eq!(crate::PayerOpenEscrowCount::<Test>::get(PAYER), 1);
 
@@ -4126,6 +4302,7 @@ fn release_quarantined_escrow_fails_closed_on_reserve_shortfall() {
             500,
             price(),
             1,
+            unlimited()
         ));
         quarantine_escrow(LEASE);
 
@@ -4338,5 +4515,393 @@ fn refund_escrow_does_not_move_last_period_end_block() {
         let escrow = Escrow::escrows(LEASE).unwrap();
         assert_eq!(escrow.last_period_end_block, Some(3));
         assert_eq!(escrow.state, EscrowState::Refunded);
+    });
+}
+
+// ---------------------------------------------------------------------
+// ADR-029 Amendment 1: lease parties, usage limits, held payouts, final
+// statements
+// ---------------------------------------------------------------------
+
+fn fund_as(payer: u64, payee: u64, limits: UsageLimits) -> sp_runtime::DispatchResult {
+    Escrow::fund_escrow(
+        RuntimeOrigin::signed(payer),
+        LEASE,
+        payee,
+        100_000,
+        price(),
+        1,
+        limits,
+    )
+}
+
+/// One core, 10 MB of RAM, 2 GB of storage, 1 MB/s of network.
+fn small_limits() -> UsageLimits {
+    UsageLimits {
+        cpu_millicores: 1_000,
+        ram_mb: 10,
+        storage_gb: 2,
+        network_mb_per_second: 1,
+    }
+}
+
+/// A periodic statement claiming far more than [`small_limits`] allows.
+fn greedy(sequence: u64, period_start: u64, period_end: u64) -> MeteringSummary {
+    periodic(signed_evidence(
+        &provider_pair(),
+        LEASE,
+        sequence,
+        period_start,
+        period_end,
+        1_000_000,
+        1_000_000,
+        1_000_000,
+        1_000_000,
+        1_000_000,
+        0,
+        1,
+    ))
+}
+
+fn stream(evidence: MeteringSummary) -> sp_runtime::DispatchResult {
+    Escrow::stream_settle(RuntimeOrigin::signed(OTHER), LEASE, evidence)
+}
+
+fn release_call() -> sp_runtime::DispatchResult {
+    Escrow::release_payout(RuntimeOrigin::signed(OTHER), LEASE)
+}
+
+/// price() over `seconds` at [`small_limits`]: cpu 1*2, ram 10*1,
+/// storage 2*3, network 1*5 per second.
+const SMALL_LIMITS_PER_SECOND: u64 = 2 + 10 + 6 + 5;
+
+#[test]
+fn fund_escrow_takes_only_the_lease_consumer_as_payer() {
+    new_test_ext().execute_with(|| {
+        assert_noop!(
+            fund_as(OTHER, PROVIDER, unlimited()),
+            crate::Error::<Test>::NotLeaseConsumer
+        );
+        assert_ok!(fund_as(PAYER, PROVIDER, unlimited()));
+    });
+}
+
+#[test]
+fn fund_escrow_takes_only_the_lease_provider_as_payee() {
+    new_test_ext().execute_with(|| {
+        assert_noop!(
+            fund_as(PAYER, OTHER, unlimited()),
+            crate::Error::<Test>::NotLeaseProvider
+        );
+    });
+}
+
+#[test]
+fn fund_escrow_takes_a_scheduled_leases_own_resources() {
+    new_test_ext().execute_with(|| {
+        set_lease(
+            LEASE,
+            LeaseView {
+                provider: PROVIDER,
+                consumer: PAYER,
+                resources: Some(LeaseResources {
+                    cpu_millicores: 1_000,
+                    ram_mb: 10,
+                    storage_gb: 2,
+                }),
+            },
+        );
+        for wrong in [
+            UsageLimits {
+                cpu_millicores: 999,
+                ..small_limits()
+            },
+            UsageLimits {
+                ram_mb: 11,
+                ..small_limits()
+            },
+            UsageLimits {
+                storage_gb: 0,
+                ..small_limits()
+            },
+        ] {
+            assert_noop!(
+                fund_as(PAYER, PROVIDER, wrong),
+                crate::Error::<Test>::UsageLimitsMismatch
+            );
+        }
+        // Bandwidth is not a scheduled resource: the payer states it.
+        assert_ok!(fund_as(
+            PAYER,
+            PROVIDER,
+            UsageLimits {
+                network_mb_per_second: 7,
+                ..small_limits()
+            }
+        ));
+    });
+}
+
+#[test]
+fn a_statement_is_billed_for_at_most_the_time_elapsed_since_funding() {
+    new_test_ext().execute_with(|| {
+        set_now(5_000);
+        assert_ok!(fund_as(PAYER, PROVIDER, small_limits()));
+        // No time has passed: nothing can be billed, whatever is claimed.
+        assert_ok!(stream(greedy(1, 0, 3_600)));
+        assert_eq!(Escrow::escrows(LEASE).unwrap().cumulative_charged, 0);
+
+        // 100 s later, a statement claiming an hour is billed for 100 s.
+        set_now(5_100);
+        assert_ok!(stream(greedy(2, 3_600, 7_200)));
+        assert_eq!(
+            Escrow::escrows(LEASE).unwrap().cumulative_charged,
+            100 * SMALL_LIMITS_PER_SECOND
+        );
+        assert_eq!(Escrow::billing_terms(LEASE).unwrap().billed_seconds, 100);
+
+        // The same 100 s cannot be billed again.
+        assert_ok!(stream(greedy(3, 7_200, 10_800)));
+        assert_eq!(
+            Escrow::escrows(LEASE).unwrap().cumulative_charged,
+            100 * SMALL_LIMITS_PER_SECOND
+        );
+    });
+}
+
+#[test]
+fn a_statement_is_billed_for_at_most_its_own_period() {
+    new_test_ext().execute_with(|| {
+        set_now(5_000);
+        assert_ok!(fund_as(PAYER, PROVIDER, small_limits()));
+        set_now(50_000);
+        assert_ok!(stream(greedy(1, 0, 10)));
+        assert_eq!(
+            Escrow::escrows(LEASE).unwrap().cumulative_charged,
+            10 * SMALL_LIMITS_PER_SECOND
+        );
+    });
+}
+
+#[test]
+fn usage_within_the_limits_is_billed_as_signed() {
+    new_test_ext().execute_with(|| {
+        set_now(5_000);
+        assert_ok!(fund_as(PAYER, PROVIDER, small_limits()));
+        set_now(6_000);
+        // 10*2 + 20*1 + 5*3 + (3+2)*5 = 80
+        let mut evidence = normal_evidence();
+        evidence.period_end = 100;
+        assert_ok!(stream(periodic(evidence)));
+        assert_eq!(Escrow::escrows(LEASE).unwrap().cumulative_charged, 80);
+    });
+}
+
+#[test]
+fn an_escrow_without_billing_terms_is_billed_as_signed() {
+    new_test_ext().execute_with(|| {
+        set_now(5_000);
+        assert_ok!(fund_as(PAYER, PROVIDER, small_limits()));
+        // The shape of an escrow funded before the map existed.
+        crate::EscrowTerms::<Test>::remove(LEASE);
+        assert_ok!(stream(periodic(normal_evidence())));
+        assert_eq!(Escrow::escrows(LEASE).unwrap().cumulative_charged, 80);
+    });
+}
+
+#[test]
+fn each_settlement_call_takes_only_its_own_kind_of_statement() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        assert_noop!(
+            Escrow::complete_and_payout(
+                RuntimeOrigin::signed(PROVIDER),
+                LEASE,
+                periodic(normal_evidence())
+            ),
+            crate::Error::<Test>::StatementNotFinal
+        );
+        assert_noop!(
+            stream(normal_evidence()),
+            crate::Error::<Test>::StatementIsFinal
+        );
+    });
+}
+
+#[test]
+fn the_final_flag_is_covered_by_the_signature() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        let mut flipped = periodic(normal_evidence());
+        flipped.final_statement = true;
+        assert_noop!(
+            Escrow::complete_and_payout(RuntimeOrigin::signed(OTHER), LEASE, flipped),
+            crate::Error::<Test>::InvalidSignature
+        );
+    });
+}
+
+#[test]
+fn a_charge_is_paid_only_after_the_dispute_window() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        assert_ok!(Escrow::complete_and_payout(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            normal_evidence()
+        ));
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000_000);
+        assert_eq!(Balances::reserved_balance(PAYER), 80);
+
+        // The last block of the window.
+        System::set_block_number(1 + DisputeWindow::get());
+        assert_noop!(release_call(), crate::Error::<Test>::NothingToRelease);
+        System::set_block_number(2 + DisputeWindow::get());
+        assert_ok!(release_call());
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000_080);
+        assert_eq!(Balances::reserved_balance(PAYER), 0);
+        assert!(Escrow::payout_hold(LEASE).is_none());
+        assert_eq!(crate::PayerOpenEscrowCount::<Test>::get(PAYER), 0);
+        assert_noop!(release_call(), crate::Error::<Test>::NothingToRelease);
+    });
+}
+
+#[test]
+fn a_steady_stream_does_not_postpone_its_own_payout() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(100_000));
+        // One statement every 3 blocks, a window of 10: the first charge
+        // keeps its date and is paid by a later statement.
+        for i in 0..10u64 {
+            System::set_block_number(1 + 3 * i);
+            assert_ok!(stream(stream_evidence(
+                LEASE,
+                i + 1,
+                i * 10,
+                (i + 1) * 10,
+                10
+            )));
+        }
+        // Block 28. Charges of blocks 1 to 13 are paid; later ones are held.
+        let paid = Balances::free_balance(PROVIDER) - 1_000_000;
+        assert!(paid >= 4 * 20, "paid {paid}");
+        assert_eq!(Balances::reserved_balance(PAYER), 100_000 - paid);
+        pass_dispute_window();
+        assert_ok!(release_call());
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000_000 + 10 * 20);
+    });
+}
+
+#[test]
+fn a_dispute_returns_a_held_charge_to_the_payer() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        assert_ok!(Escrow::complete_and_payout(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            normal_evidence()
+        ));
+        assert_ok!(Escrow::dispute_escrow(
+            RuntimeOrigin::signed(PAYER),
+            LEASE,
+            [1u8; 32]
+        ));
+        System::set_block_number(100);
+        assert_noop!(release_call(), crate::Error::<Test>::PayoutUnderDispute);
+        assert_ok!(Escrow::resolve_dispute(
+            RuntimeOrigin::root(),
+            LEASE,
+            DisputeOutcome::RefundPayer
+        ));
+        assert_eq!(Balances::free_balance(PAYER), 1_000_000);
+        assert_eq!(Balances::reserved_balance(PAYER), 0);
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000_000);
+        assert!(Escrow::payout_hold(LEASE).is_none());
+        assert_eq!(crate::PayerOpenEscrowCount::<Test>::get(PAYER), 0);
+    });
+}
+
+#[test]
+fn a_dispute_cannot_raise_a_closed_escrows_total() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        assert_ok!(Escrow::complete_and_payout(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            normal_evidence()
+        ));
+        assert_ok!(Escrow::dispute_escrow(
+            RuntimeOrigin::signed(PROVIDER),
+            LEASE,
+            [1u8; 32]
+        ));
+        assert_noop!(
+            Escrow::resolve_dispute(
+                RuntimeOrigin::root(),
+                LEASE,
+                DisputeOutcome::PayProvider(81)
+            ),
+            crate::Error::<Test>::PayoutExceedsCap
+        );
+        assert_ok!(Escrow::resolve_dispute(
+            RuntimeOrigin::root(),
+            LEASE,
+            DisputeOutcome::PayProvider(30)
+        ));
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000_030);
+        assert_eq!(Balances::free_balance(PAYER), 999_970);
+        assert_eq!(Balances::reserved_balance(PAYER), 0);
+    });
+}
+
+#[test]
+fn a_dispute_pays_what_is_past_its_window_before_freezing_the_rest() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        assert_ok!(stream(stream_evidence(LEASE, 1, 0, 10, 10)));
+        pass_dispute_window();
+        assert_ok!(Escrow::dispute_escrow(
+            RuntimeOrigin::signed(PAYER),
+            LEASE,
+            [1u8; 32]
+        ));
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000_020);
+        assert_ok!(Escrow::resolve_dispute(
+            RuntimeOrigin::root(),
+            LEASE,
+            DisputeOutcome::RefundPayer
+        ));
+        assert_eq!(Balances::free_balance(PAYER), 999_980);
+        assert_eq!(Balances::reserved_balance(PAYER), 0);
+    });
+}
+
+#[test]
+fn a_refund_leaves_held_charges_for_the_provider() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        assert_ok!(stream(stream_evidence(LEASE, 1, 0, 10, 10)));
+        System::set_block_number(1 + RefundWindow::get());
+        assert_ok!(Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE));
+        assert_eq!(Balances::reserved_balance(PAYER), 20);
+        assert_eq!(crate::PayerOpenEscrowCount::<Test>::get(PAYER), 1);
+        release(LEASE);
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000_020);
+        assert_eq!(crate::PayerOpenEscrowCount::<Test>::get(PAYER), 0);
+    });
+}
+
+#[test]
+fn release_payout_is_refused_while_paused_or_unsigned() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        assert_ok!(stream(stream_evidence(LEASE, 1, 0, 10, 10)));
+        pass_dispute_window();
+        assert_noop!(
+            Escrow::release_payout(RuntimeOrigin::none(), LEASE),
+            DispatchError::BadOrigin
+        );
+        assert_ok!(Escrow::set_paused(RuntimeOrigin::root(), true));
+        assert_noop!(release_call(), crate::Error::<Test>::Paused);
     });
 }

@@ -683,3 +683,77 @@ usage fee — explicitly deferred to a follow-up ADR, §8), ADR-012 (§2 trust/t
 classification, §4 replay-protection convention, §6 gate table — no gate applies), ADR-014
 (wallet-based login — extended, not replaced, by this ADR's need for real extrinsic signing),
 ADR-018 (slashing precedent this ADR's dispute-consequence design follows).
+
+## Amendment 1 (2026-12-21): lease parties, usage bounds, held payouts, final statements
+
+### Status
+
+Proposed. The repository owner approved the direction on 2026-12-21; the text is reviewed with the
+pull request that implements it. It supersedes the parts of §3, §4 and §6 named below. Everything
+else in this ADR stands.
+
+### 1. An escrow belongs to the lease's parties
+
+`fund_escrow` requires the caller to be the lease's `consumer` and the `provider` argument to be the
+lease's `provider` (`NotLeaseConsumer`, `NotLeaseProvider`). This replaces §3's decoupling of `payer`
+from `consumer`. The `LeaseExists` check becomes a read-only `LeaseInspector` returning the lease's
+parties and, when the scheduler placed it on-chain, its reserved resources.
+
+Consequence: a lease the Control Plane created from its own account can only be funded by that
+account. A tenant funds its own escrow for a lease it holds on-chain (for example one it created with
+`schedule_workload`).
+
+### 2. A charge is bounded by the funded limits and elapsed chain time
+
+The payer declares `UsageLimits` at funding: CPU millicores, RAM MB, storage GB and network MB per
+second. For a lease with on-chain resources, the CPU, RAM and storage limits must equal them
+(`UsageLimitsMismatch`). Bandwidth is not scheduled on-chain, so it is the payer's declaration alone.
+
+Each statement is billed over a window of `min(period_end - period_start, chain seconds since
+funding - seconds already billed)`, and each counter is capped at its limit times that window. The
+chain clock is `pallet-timestamp`. The limits and the billed seconds are stored in a new map,
+`EscrowTerms`.
+
+### 3. A charge is held until the dispute window ends
+
+`stream_settle` and `complete_and_payout` record the charge but leave it reserved on the payer's
+account. It is paid to the provider once more than `DisputeWindow` blocks have passed, by the next
+settlement call or by the new signed call `release_payout`, which anyone may submit. The protocol
+fee (ADR-030) applies at the rate in force when the amount is paid.
+
+Each escrow holds at most two tranches in a new map, `PayoutHolds`: the older one keeps its date,
+later charges join the newer one and move its date to that of the latest charge.
+
+`release_payout` pays only the provider recorded in the escrow, so who submits it changes nothing but
+who pays the transaction fee. The normal caller is that provider's Agent, in `chain_mode` `verify`
+or `pull`: no Control Plane or other central service has to be available for a payout. It reads the
+hold from finalized state, records each attempt in local state before sending it, re-sends only
+after the call's mortal era has ended, slows to one attempt a day after three for the same hold, and
+sends at most `chain.payout_release_daily_limit` calls a day (default 20, 0 disables). The pallet
+removes a tranche in the call that pays it, so a repeated call cannot pay twice. The Agent does not
+depend on its disk to find what it is owed: at start-up and then about once an hour it walks
+`PayoutHolds` (at most 1024 keys a minute, resuming where it stopped) for escrows that name its
+account. An Agent that lost its disk therefore collects its held charges once its identity key is
+restored. Without that key the amounts still go to the old account, which only its key can spend.
+
+A refund returns only what has not been charged. A dispute freezes held charges: `PayProvider(amount)`
+is the provider's total for the escrow, bounded below by what was already paid and above by what is
+still reserved, and `RefundPayer` returns the held charges too. A disputed escrow releases nothing
+until it is resolved. A settled escrow keeps counting as open for the payer until its last held
+charge is paid.
+
+### 4. The signed summary says whether it is final
+
+`MeteringSummary` gains `final_statement`, set by the Provider Agent on the last statement of a
+stopped workload. `complete_and_payout` requires it to be true (`StatementNotFinal`) and
+`stream_settle` requires it to be false (`StatementIsFinal`). The flag is part of the signed bytes,
+appended after `gpu_seconds`, and the signing domain becomes `openinfra-metering-v2`. A statement
+signed under v1 is no longer accepted.
+
+### 5. Upgrade
+
+The runtime change bumps `spec_version`, and `transaction_version` because `fund_escrow` and
+`MeteringSummary` change shape. `EscrowRecord` is unchanged and the two new maps are additive, so
+there is no storage migration. An escrow funded before the upgrade has no terms: its statements are
+billed as signed, and its new charges are held like any other. The Provider Agent, the Control Plane
+and the runtime must be upgraded together, since statements signed with v1 are refused.

@@ -19,7 +19,8 @@ import (
 // MeteringSummary, #234's layout): workload_id as a compact-length-
 // prefixed byte string, then every integer fixed-width little-endian in
 // declaration order -- lease, sequence, the two Unix-second period
-// endpoints, u16 schema, six usage counters, trailing 64-byte signature.
+// endpoints, u16 schema, six usage counters, the final_statement bool,
+// trailing 64-byte signature.
 var goldenSummary = OnchainMeteringSummary{
 	WorkloadID:            "22222222-2222-2222-2222-222222222222",
 	LeaseID:               0x0102030405060708,
@@ -45,9 +46,9 @@ func goldenSignature() [64]byte {
 }
 
 // goldenSummaryEncoding is the hand-computed SCALE encoding of
-// goldenSummary: 183 bytes = 1 (compact(36)) + 36 (workload_id) +
+// goldenSummary: 184 bytes = 1 (compact(36)) + 36 (workload_id) +
 // 8+8+8+8 (lease, sequence, period_start, period_end) + 2 (schema) +
-// 6*8 (counters) + 64 (signature).
+// 6*8 (counters) + 1 (final_statement) + 64 (signature).
 var goldenSummaryEncoding = []byte{
 	0x90, // compact(36): workload_id's SCALE length prefix
 	// workload_id "22222222-2222-2222-2222-222222222222"
@@ -67,6 +68,7 @@ var goldenSummaryEncoding = []byte{
 	0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // network_egress_mb
 	0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // network_ingress_mb
 	0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // gpu_seconds
+	0x00, // final_statement false
 	0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
 	0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
 	0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
@@ -114,13 +116,13 @@ func TestCanonicalSigningBytesMatchTheOffChainFixture(t *testing.T) {
 		NetworkIngressMB:      256,
 		GPUSeconds:            0,
 	}
-	const wantHex = "6f70656e696e6672612d6d65746572696e672d7631000000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa00000000000000000064000000000000020000000000000001000000000000000000"
+	const wantHex = "6f70656e696e6672612d6d65746572696e672d7632000000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa0000000000000000006400000000000002000000000000000100000000000000000000"
 
 	// Built exactly the way the pallet's metering_signing_payload builds
 	// it from this tuple (the mirror of agent-api's metering_signed_bytes
 	// and internal/metering's signedBytes).
 	var signed []byte
-	signed = append(signed, "openinfra-metering-v1\x00"...)
+	signed = append(signed, "openinfra-metering-v2\x00"...)
 	signed = binary.BigEndian.AppendUint32(signed, uint32(len(summary.WorkloadID)))
 	signed = append(signed, summary.WorkloadID...)
 	leaseIDString := strconv.FormatUint(summary.LeaseID, 10)
@@ -136,6 +138,7 @@ func TestCanonicalSigningBytesMatchTheOffChainFixture(t *testing.T) {
 	} {
 		signed = binary.BigEndian.AppendUint64(signed, counter)
 	}
+	signed = append(signed, 0) // final_statement: false
 	if got := hex.EncodeToString(signed); got != wantHex {
 		t.Fatalf("canonical signing bytes drifted from the pinned cross-language "+
 			"fixture -- update agent-api, internal/metering and this fixture "+
@@ -326,13 +329,13 @@ func TestEncodeMeteringSummaryFieldOrder(t *testing.T) {
 	if got := binary.LittleEndian.Uint16(encoded[69:71]); uint64(got) != uint64(goldenSummary.MeteringSchemaVersion) {
 		t.Fatalf("metering_schema_version = %d, want %d", got, goldenSummary.MeteringSchemaVersion)
 	}
-	if !bytes.Equal(encoded[119:], goldenSummary.Signature[:]) {
+	if !bytes.Equal(encoded[120:], goldenSummary.Signature[:]) {
 		t.Fatal("signature is not the trailing 64 bytes")
 	}
 	if uint64(len(encoded)) != uint64(meteringSummaryEncodedLength(goldenSummary.WorkloadID)) ||
-		meteringSummaryEncodedLength(goldenSummary.WorkloadID) != 183 {
-		t.Fatalf("encoded length = %d; the tuple must be 183 bytes for a 36-byte "+
-			"workload_id (1+36+8+8+8+8+2+48+64)", len(encoded))
+		meteringSummaryEncodedLength(goldenSummary.WorkloadID) != 184 {
+		t.Fatalf("encoded length = %d; the tuple must be 184 bytes for a 36-byte "+
+			"workload_id (1+36+8+8+8+8+2+48+1+64)", len(encoded))
 	}
 }
 

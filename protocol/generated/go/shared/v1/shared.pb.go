@@ -1429,9 +1429,12 @@ type MeteringSummary struct {
 	NetworkEgressMb  uint64 `protobuf:"varint,10,opt,name=network_egress_mb,json=networkEgressMb,proto3" json:"network_egress_mb,omitempty"`
 	NetworkIngressMb uint64 `protobuf:"varint,11,opt,name=network_ingress_mb,json=networkIngressMb,proto3" json:"network_ingress_mb,omitempty"`
 	// Reserved: priced at 0 and not charged in v1 (ADR-029 §1/§11).
-	GpuSeconds    uint64 `protobuf:"varint,12,opt,name=gpu_seconds,json=gpuSeconds,proto3" json:"gpu_seconds,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	GpuSeconds uint64 `protobuf:"varint,12,opt,name=gpu_seconds,json=gpuSeconds,proto3" json:"gpu_seconds,omitempty"`
+	// True on the last statement of a stopped workload (ADR-029 Amendment 1).
+	// Part of the signed bytes: the chain accepts it only on the closing call.
+	FinalStatement bool `protobuf:"varint,13,opt,name=final_statement,json=finalStatement,proto3" json:"final_statement,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *MeteringSummary) Reset() {
@@ -1548,6 +1551,13 @@ func (x *MeteringSummary) GetGpuSeconds() uint64 {
 	return 0
 }
 
+func (x *MeteringSummary) GetFinalStatement() bool {
+	if x != nil {
+		return x.FinalStatement
+	}
+	return false
+}
+
 var File_openinfra_shared_v1_shared_proto protoreflect.FileDescriptor
 
 const file_openinfra_shared_v1_shared_proto_rawDesc = "" +
@@ -1659,7 +1669,7 @@ const file_openinfra_shared_v1_shared_proto_rawDesc = "" +
 	"\fpayload_hash\x18\f \x01(\fR\vpayloadHash\x12*\n" +
 	"\x11signer_public_key\x18\r \x01(\fR\x0fsignerPublicKey\x12'\n" +
 	"\x0fsignature_bytes\x18\x0e \x01(\fR\x0esignatureBytes\x12/\n" +
-	"\x13composite_signature\x18\x0f \x01(\fR\x12compositeSignature\"\xdc\x03\n" +
+	"\x13composite_signature\x18\x0f \x01(\fR\x12compositeSignature\"\x85\x04\n" +
 	"\x0fMeteringSummary\x12\x1f\n" +
 	"\vworkload_id\x18\x01 \x01(\tR\n" +
 	"workloadId\x12\x19\n" +
@@ -1676,7 +1686,8 @@ const file_openinfra_shared_v1_shared_proto_rawDesc = "" +
 	" \x01(\x04R\x0fnetworkEgressMb\x12,\n" +
 	"\x12network_ingress_mb\x18\v \x01(\x04R\x10networkIngressMb\x12\x1f\n" +
 	"\vgpu_seconds\x18\f \x01(\x04R\n" +
-	"gpuSeconds*\xc3\x01\n" +
+	"gpuSeconds\x12'\n" +
+	"\x0ffinal_statement\x18\r \x01(\bR\x0efinalStatement*\xc3\x01\n" +
 	"\n" +
 	"NodeStatus\x12\x1b\n" +
 	"\x17NODE_STATUS_UNSPECIFIED\x10\x00\x12\x17\n" +

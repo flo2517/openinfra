@@ -139,13 +139,14 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 			evidence_id, provider_id, workload_id, lease_id, sequence, period_start, period_end,
 			metering_schema_version, cpu_core_seconds, ram_mb_seconds, storage_gb_seconds,
 			network_egress_mb, network_ingress_mb, gpu_seconds, signature, evidence_hash,
-			composite_signature
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+			composite_signature, final_statement
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
 		evidenceID, request.ProviderID, request.WorkloadID, request.LeaseID, int64(request.Sequence),
 		request.PeriodStart, request.PeriodEnd, int32(request.SchemaVersion),
 		int64(request.CPUCoreSeconds), int64(request.RAMMBSeconds), int64(request.StorageGBSeconds),
 		int64(request.NetworkEgressMB), int64(request.NetworkIngressMB), int64(request.GPUSeconds),
 		request.Signature, request.EvidenceHash[:], nilIfEmpty(request.CompositeSignature),
+		request.FinalStatement,
 	)
 	if err != nil {
 		return Result{}, err
@@ -177,9 +178,8 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 	// acceptance. UNIQUE (lease_id, sequence) + ON CONFLICT DO NOTHING
 	// makes a retried/duplicated acceptance a structural no-op for the
 	// outbox (the chain's own sequence dedupe is the second, independent
-	// layer). kind is 'terminal' when the lease's workload is STOPPING in
-	// this same transaction (issue #237: evidence accepted while the
-	// workload stops is its last period), otherwise 'stream'.
+	// layer). The signed final_statement flag decides the kind: the chain
+	// accepts a final statement only through complete_and_payout.
 	//
 	// The lease_id > 0 guard exists because metering_evidence admits
 	// lease_id >= 0 (a workload not yet leased can in principle carry
@@ -191,17 +191,18 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 	// dropped from billing; they simply never enter the chain-relay
 	// queue, because the chain has nothing to settle them against.
 	if request.LeaseID > 0 {
+		kind := "stream"
+		if request.FinalStatement {
+			kind = "terminal"
+		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO escrow_settlements (
 				settlement_id, lease_id, sequence, evidence_id, kind,
 				period_start, period_end, charge_total
-			) VALUES ($1,$2,$3,$4,
-				CASE WHEN EXISTS (SELECT 1 FROM workloads WHERE lease_id = $2 AND state = 'STOPPING')
-				     THEN 'terminal' ELSE 'stream' END,
-				$5,$6,$7)
+			) VALUES ($1,$2,$3,$4,$8,$5,$6,$7)
 			ON CONFLICT (lease_id, sequence) DO NOTHING`,
 			uuid.NewString(), request.LeaseID, int64(request.Sequence), evidenceID,
-			request.PeriodStart, request.PeriodEnd, int64(request.Charge.TotalAmount),
+			request.PeriodStart, request.PeriodEnd, int64(request.Charge.TotalAmount), kind,
 		); err != nil {
 			return Result{}, err
 		}

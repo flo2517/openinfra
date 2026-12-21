@@ -99,7 +99,10 @@ type OnchainMeteringSummary struct {
 	NetworkEgressMB       uint64
 	NetworkIngressMB      uint64
 	GPUSeconds            uint64
-	Signature             [64]byte
+	// FinalStatement marks the closing statement (ADR-029 Amendment 1):
+	// complete_and_payout requires it, stream_settle refuses it.
+	FinalStatement bool
+	Signature      [64]byte
 }
 
 // OnchainPriceSchedule mirrors pallet_escrow's PriceSchedule: the four
@@ -113,9 +116,9 @@ type OnchainPriceSchedule struct {
 
 // meteringSummaryFixedEncodedLength is OnchainMeteringSummary's
 // fixed-width SCALE tail: lease u64, sequence u64, period_start u64,
-// period_end u64, schema u16, six usage counters (u64 each), signature
-// [u8; 64]. The workload_id prefix (compact length + bytes) is variable.
-const meteringSummaryFixedEncodedLength = 8 + 8 + 8 + 8 + 2 + 8*6 + 64
+// period_end u64, schema u16, six usage counters (u64 each), the
+// final_statement bool, signature [u8; 64]. The workload_id prefix (compact length + bytes) is variable.
+const meteringSummaryFixedEncodedLength = 8 + 8 + 8 + 8 + 2 + 8*6 + 1 + 64
 
 // meteringSummaryEncodedLength is OnchainMeteringSummary's full SCALE
 // width for a given workload_id. Documented here so callers (and tests)
@@ -174,6 +177,11 @@ func EncodeMeteringSummary(summary OnchainMeteringSummary) []byte {
 	encoded = binary.LittleEndian.AppendUint64(encoded, summary.NetworkEgressMB)
 	encoded = binary.LittleEndian.AppendUint64(encoded, summary.NetworkIngressMB)
 	encoded = binary.LittleEndian.AppendUint64(encoded, summary.GPUSeconds)
+	if summary.FinalStatement {
+		encoded = append(encoded, 1)
+	} else {
+		encoded = append(encoded, 0)
+	}
 	encoded = append(encoded, summary.Signature[:]...)
 	return encoded
 }

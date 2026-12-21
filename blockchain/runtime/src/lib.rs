@@ -433,7 +433,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // supply changes and sudo_as. The block-counted windows are derived from
     // BLOCK_TIME_MS and doubled, so they last the approved durations.
     // Abandoning a lease that already ended no longer releases capacity.
-    spec_version: 28,
+    // ADR-029 Amendment 1: bumped 28 -> 29, transaction_version 17 -> 18.
+    // fund_escrow takes usage limits, MeteringSummary gains final_statement
+    // and release_payout is added.
+    spec_version: 29,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -595,7 +598,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // vocabulary the bridge does not speak. No EXISTING call is
     // re-encoded. The agent-chain build constants are synced to 20/12 in
     // this same PR.
-    transaction_version: 17,
+    transaction_version: 18,
     system_version: 1,
 };
 
@@ -2467,12 +2470,28 @@ impl pallet_escrow::ProviderKeyLookup<interface::AccountId> for ProviderKeyLooku
     }
 }
 
-/// Narrow, read-only sanity check that a lease id exists -- deliberately
-/// not a check against `pallet-lease`'s `consumer` field (ADR-029 §3).
-pub struct LeaseExistsBridge;
-impl pallet_escrow::LeaseExists for LeaseExistsBridge {
-    fn exists(lease_id: pallet_escrow::LeaseId) -> bool {
-        pallet_openinfra_lease::Leases::<Runtime>::contains_key(lease_id)
+/// Read-only view of a lease for escrow (ADR-029 Amendment 1): its parties
+/// from `pallet-lease`, and the reserved resources from `pallet-scheduling`
+/// when the lease was placed on-chain.
+pub struct EscrowLeaseInspectorBridge;
+impl pallet_escrow::LeaseInspector<interface::AccountId> for EscrowLeaseInspectorBridge {
+    fn lease(
+        lease_id: pallet_escrow::LeaseId,
+    ) -> Option<pallet_escrow::LeaseView<interface::AccountId>> {
+        let lease = pallet_openinfra_lease::Leases::<Runtime>::get(lease_id)?;
+        let resources =
+            pallet_scheduling::ScheduledLeases::<Runtime>::get(lease_id).map(|record| {
+                pallet_escrow::LeaseResources {
+                    cpu_millicores: record.cpu,
+                    ram_mb: record.ram,
+                    storage_gb: record.storage,
+                }
+            });
+        Some(pallet_escrow::LeaseView {
+            provider: lease.provider,
+            consumer: lease.consumer,
+            resources,
+        })
     }
 }
 
@@ -2522,7 +2541,9 @@ impl pallet_escrow::Config for Runtime {
     // backing Network Validator stake -- no new asset pallet.
     type Currency = Balances;
     type ProviderKeyLookup = ProviderKeyLookupBridge;
-    type LeaseExists = LeaseExistsBridge;
+    type LeaseInspector = EscrowLeaseInspectorBridge;
+    // The chain clock bounds how much usage a statement can charge.
+    type UnixTime = Timestamp;
     type ReputationPenalty = EscrowReputationPenaltyBridge;
     // Reserve-contamination fix: fund_escrow must not accept a payer who
     // is currently a registered Network Validator.
@@ -3761,7 +3782,9 @@ mod tests {
                     lease_id
                 )
             );
-            // The tenant funds the escrow for the lease's provider.
+            // The tenant funds the escrow for the lease's provider. The chain
+            // clock (milliseconds) bounds what a statement may charge.
+            pallet_timestamp::Now::<Runtime>::put(1_700_000_000_000);
             assert_ok!(pallet_escrow::Pallet::<Runtime>::fund_escrow(
                 RuntimeOrigin::signed(tenant.clone()),
                 lease_id,
@@ -3774,10 +3797,18 @@ mod tests {
                     network_mb: 5,
                 },
                 1,
+                // The reserved resources of the scheduled lease above.
+                pallet_escrow::UsageLimits {
+                    cpu_millicores: 1_000,
+                    ram_mb: 100,
+                    storage_gb: 10,
+                    network_mb_per_second: 0,
+                },
             ));
             // Block 10: the (only) period settles through
             // complete_and_payout -- 10 cpu core-seconds at 2 = 20.
             System::set_block_number(10);
+            pallet_timestamp::Now::<Runtime>::put(1_700_000_010_000);
             let mut evidence = pallet_escrow::MeteringSummary {
                 workload_id: BoundedVec::try_from(b"settle-fixture".to_vec()).unwrap(),
                 lease_id,
@@ -3791,6 +3822,7 @@ mod tests {
                 network_egress_mb: 0,
                 network_ingress_mb: 0,
                 gpu_seconds: 0,
+                final_statement: true,
                 signature: [0u8; 64],
             };
             let payload = pallet_escrow::Pallet::<Runtime>::metering_signing_payload(&evidence);
@@ -4138,6 +4170,22 @@ mod tests {
                 submit(&committee[0], round, 5_000, 0x06),
                 pallet_network_validator::Error::<Runtime>::RoundAlreadyClosed
             );
+        });
+    }
+
+    /// ADR-029 Amendment 1: the Provider Agent does not send `release_payout`
+    /// for less than 5 units, on the premise that the call costs no more.
+    #[test]
+    fn release_payout_fee_stays_within_the_agents_minimum_amount() {
+        use frame_support::dispatch::GetDispatchInfo;
+
+        sp_io::TestExternalities::default().execute_with(|| {
+            let call = RuntimeCall::Escrow(pallet_escrow::Call::release_payout { lease_id: 1 });
+            let info = call.get_dispatch_info();
+            // Longer than the signed extrinsic, so the bound is conservative.
+            let len = 200;
+            let fee = pallet_transaction_payment::Pallet::<Runtime>::compute_fee(len, &info, 0);
+            assert!(fee <= 5, "release_payout costs {fee}");
         });
     }
 
@@ -5606,6 +5654,16 @@ mod tests {
         }
     }
 
+    /// Usage limits for the guard tests below; they never settle usage.
+    fn guard_limits() -> pallet_escrow::UsageLimits {
+        pallet_escrow::UsageLimits {
+            cpu_millicores: 1_000,
+            ram_mb: 1_000,
+            storage_gb: 100,
+            network_mb_per_second: 100,
+        }
+    }
+
     /// End-to-end reproduction of the reserve-balance contamination
     /// finding's exact attack shape, exercised against the real runtime
     /// wiring (not a pallet-level mock): register an account as a Network
@@ -5641,7 +5699,7 @@ mod tests {
         ext.execute_with(|| {
             System::set_block_number(1);
 
-            // Satisfy fund_escrow's LeaseExists sanity check directly --
+            // Satisfy fund_escrow's lease checks directly --
             // this test is about the validator/payer guard, not lease
             // creation's own provider-eligibility flow.
             let lease_id: pallet_escrow::LeaseId = 1;
@@ -5677,6 +5735,7 @@ mod tests {
                     MinEscrowAmount::get() + 100,
                     price,
                     1,
+                    guard_limits(),
                 ),
                 pallet_escrow::Error::<Runtime>::PayerIsRegisteredValidator
             );
@@ -5704,6 +5763,7 @@ mod tests {
                 MinEscrowAmount::get() + 100,
                 price,
                 1,
+                guard_limits(),
             ));
             assert_noop!(
                 NetworkValidator::register_validator(
@@ -5795,6 +5855,7 @@ mod tests {
                     MinEscrowAmount::get() + 100,
                     price,
                     1,
+                    guard_limits(),
                 ),
                 pallet_escrow::Error::<Runtime>::PayerIsBondedProvider
             );
@@ -5847,6 +5908,7 @@ mod tests {
                 MinEscrowAmount::get() + 100,
                 price,
                 1,
+                guard_limits(),
             ));
             assert_noop!(
                 ProviderRegistry::bond_stake(

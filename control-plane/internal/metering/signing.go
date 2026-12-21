@@ -16,7 +16,7 @@ import (
 
 // meteringDomain must match agent-api's METERING_DOMAIN byte-for-byte --
 // a mismatch here means every metering signature fails verification.
-const meteringDomain = "openinfra-metering-v1\x00"
+const meteringDomain = "openinfra-metering-v2\x00"
 
 // CompositeContext is the ADR-050 composite signature context of metering
 // evidence; the Agent (agent-api) uses the same literal.
@@ -44,10 +44,11 @@ const CompositeContext = "openinfra/metering/v1"
 //	  ++ be_u64(network_egress_mb)
 //	  ++ be_u64(network_ingress_mb)
 //	  ++ be_u64(gpu_seconds)
+//	  ++ u8(final_statement)  (0 or 1)
 func signedBytes(summary *sharedv1.MeteringSummary) []byte {
 	workloadID := []byte(summary.WorkloadId)
 	leaseID := []byte(summary.LeaseId)
-	signed := make([]byte, 0, len(meteringDomain)+4+len(workloadID)+4+len(leaseID)+8*8+4)
+	signed := make([]byte, 0, len(meteringDomain)+4+len(workloadID)+4+len(leaseID)+8*8+4+1)
 	signed = append(signed, meteringDomain...)
 	signed = appendU32Prefixed(signed, workloadID)
 	signed = appendU32Prefixed(signed, leaseID)
@@ -61,6 +62,11 @@ func signedBytes(summary *sharedv1.MeteringSummary) []byte {
 	signed = appendU64(signed, summary.NetworkEgressMb)
 	signed = appendU64(signed, summary.NetworkIngressMb)
 	signed = appendU64(signed, summary.GpuSeconds)
+	if summary.FinalStatement {
+		signed = append(signed, 1)
+	} else {
+		signed = append(signed, 0)
+	}
 	return signed
 }
 
