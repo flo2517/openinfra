@@ -103,8 +103,15 @@ func testProvider() agentmanager.SchedulableProvider {
 // drive to RUNNING.
 type successfulLeases struct{}
 
-func (successfulLeases) EnsureLeaseActive(_ context.Context, leaseID uint64, provider, resourceHash [32]byte, _ uint32) (blockchainbridge.FinalizedLease, error) {
+func (successfulLeases) EnsureLeaseCreated(_ context.Context, leaseID uint64, provider, resourceHash [32]byte, _ uint32) (blockchainbridge.FinalizedLease, error) {
 	return blockchainbridge.FinalizedLease{LeaseID: leaseID, Provider: provider, ResourceHash: resourceHash}, nil
+}
+
+// WaitLeaseActive models the provider's activate_lease already being
+// finalized when the orchestrator looks (ADR-045 Amendment 2); the nova
+// layer under test does not exercise the wait itself.
+func (successfulLeases) WaitLeaseActive(_ context.Context, leaseID uint64, provider, resourceHash [32]byte, _ uint32) (blockchainbridge.FinalizedLease, error) {
+	return blockchainbridge.FinalizedLease{LeaseID: leaseID, Provider: provider, ResourceHash: resourceHash, State: 1}, nil
 }
 func (successfulLeases) EnsureLeaseCompleted(_ context.Context, leaseID uint64) (blockchainbridge.FinalizedLease, error) {
 	return blockchainbridge.FinalizedLease{LeaseID: leaseID}, nil

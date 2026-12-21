@@ -230,7 +230,7 @@ func encodeResolveDisputeCall(provider [32]byte, round uint64, dimension ScoreDi
 // Registrar's own account as the sudo key -- SubmitDirect's sibling for
 // the SuspensionOrigin/EnsureRoot-gated calls this package needs
 // (ResolveDispute today), mirroring the exact sudo-wrapping
-// EnsureActive/EnsureLeaseActive already use, just factored out instead
+// EnsureActive already uses, just factored out instead
 // of inlined per multi-step call site.
 func (r *Registrar) SubmitSudo(ctx context.Context, call []byte) error {
 	r.mu.Lock()
@@ -265,8 +265,8 @@ func (r *Registrar) SubmitSudo(ctx context.Context, call []byte) error {
 // RequestExit/WithdrawUnbonded build on it; so can tooling/tests that need
 // to submit a directly-signed extrinsic this package has no named wrapper
 // for yet), factored out so it isn't duplicated per call the way
-// EnsureActive/EnsureLeaseActive each inline it for their own multi-step
-// sudo-wrapped sequences.
+// EnsureActive inlines it for its own multi-step
+// sudo-wrapped sequence.
 func (r *Registrar) SubmitDirect(ctx context.Context, call []byte) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

@@ -1046,11 +1046,14 @@ enum PreDeployRefusal {
     /// Control-Plane-pushes-another-provider's-lease case, ADR-044's threat
     /// table).
     LeaseProviderMismatch,
-    /// Check 1: the lease state is not Active -- only Active authorizes
-    /// deployment (design §3.3's J3 strictness: both lease paths pass
-    /// EnsureLeaseActive before dispatch, so every legitimate push finds an
-    /// Active lease).
-    LeaseNotActive(String),
+    /// Check 1: the lease state is neither `Created` nor `Active` -- a
+    /// `Completed`, `Expired` or `Disputed` lease authorizes nothing. Since
+    /// ADR-045 Amendment 2 the lease is still `Created` when the push
+    /// arrives (the Control Plane no longer activates it with a root key;
+    /// the Agent's own provider-signed `activate_lease` follows the local
+    /// RUNNING), so `Created | Active` both pass, exactly as the pull path
+    /// already accepts them.
+    LeaseNotLive(String),
     /// Check 1: the finalized block number is at or past the lease's `end`.
     LeaseExpired { finalized: u64, end: u32 },
     /// Check 2: `workload_definition` is empty -- the field is the hashed
@@ -1096,7 +1099,7 @@ impl PreDeployRefusal {
             Self::VerificationError(_) => "verification_error",
             Self::LeaseAbsent(_) => "lease_absent",
             Self::LeaseProviderMismatch => "lease_provider_mismatch",
-            Self::LeaseNotActive(_) => "lease_not_active",
+            Self::LeaseNotLive(_) => "lease_not_live",
             Self::LeaseExpired { .. } => "lease_expired",
             Self::WorkloadDefinitionMissing => "workload_definition_missing",
             Self::ResourceHashMismatch(_) => "resource_hash_mismatch",
@@ -1116,7 +1119,7 @@ impl PreDeployRefusal {
             Self::LeaseProviderMismatch => {
                 "the finalized lease names a different provider than this Agent".to_string()
             }
-            Self::LeaseNotActive(reason) => reason.clone(),
+            Self::LeaseNotLive(reason) => reason.clone(),
             Self::LeaseExpired { finalized, end } => {
                 format!("finalized block {finalized} is at or past the lease's end ({end})")
             }
@@ -1183,7 +1186,7 @@ async fn run_predeploy_verification(
     // The on-chain lease id: DeployRequest.lease_id carries the decimal
     // string of the u64 the Control Plane's bridge registered (the
     // orchestrator itself parses it with strconv.ParseUint before
-    // EnsureLeaseActive). An unparseable id can never match a finalized
+    // dispatching). An unparseable id can never match a finalized
     // lease: folded into lease_absent with the reason named.
     let lease_id: u64 = req.lease_id.parse().map_err(|_| {
         PreDeployRefusal::LeaseAbsent(format!(
@@ -1208,9 +1211,16 @@ async fn run_predeploy_verification(
     if lease.provider != *account {
         return Err(PreDeployRefusal::LeaseProviderMismatch);
     }
-    if lease.state != agent_chain::codec::LeaseState::Active {
-        return Err(PreDeployRefusal::LeaseNotActive(format!(
-            "lease state is {:?}: only Active authorizes deployment",
+    // ADR-045 Amendment 2: `Created` is live too -- the provider activates
+    // the lease itself after the workload is RUNNING (submit.rs), so the
+    // Control Plane's push finds it `Created`. Only terminal/disputed
+    // states are refused.
+    if !matches!(
+        lease.state,
+        agent_chain::codec::LeaseState::Created | agent_chain::codec::LeaseState::Active
+    ) {
+        return Err(PreDeployRefusal::LeaseNotLive(format!(
+            "lease state is {:?}: only a Created or Active lease authorizes deployment",
             lease.state
         )));
     }
@@ -2834,9 +2844,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lease_that_is_not_active_is_refused_by_name() {
-        // Only Active authorizes deployment (design §3.3's J3 strictness:
-        // both lease paths pass EnsureLeaseActive before dispatch).
+    async fn a_created_lease_passes_check_one_and_deploys() {
+        // ADR-045 Amendment 2: the Control Plane no longer activates the
+        // lease before dispatching, so the push finds it `Created`. Check 1
+        // accepts it (the Agent's own provider-signed `activate_lease`
+        // follows the local RUNNING); the deploy reaches the executor.
         let (identity, _dir) = test_identity();
         let account = account_of(&identity).await;
         let definition = definition(2.0, 4096, None);
@@ -2844,14 +2856,15 @@ mod tests {
         lease.state = LeaseState::Created;
         let chain = Arc::new(MockChain::new());
         chain.with_lease(7, &lease);
-        let (server, _receiver, _state_dir) = verify_test_server(
+        let (server, receiver, _state_dir) = verify_test_server(
             identity,
             Some(chain as Arc<dyn ChainVerifier>),
             None,
             AgentConfig::default(),
         );
-        let status = expect_named_refusal(
-            &server,
+        let response = drive_deploy(
+            server,
+            receiver,
             Request::new(deploy_request(
                 "workload-7",
                 "7",
@@ -2859,14 +2872,52 @@ mod tests {
                 definition,
                 None,
             )),
-            "lease_not_active",
         )
-        .await;
-        assert!(
-            status.message().contains("Created"),
-            "the actual state is named: {}",
-            status.message()
-        );
+        .await
+        .expect("a Created lease authorizes the push");
+        assert!(response.success);
+    }
+
+    #[tokio::test]
+    async fn a_terminal_or_disputed_lease_is_refused_by_name() {
+        // Completed, Expired and Disputed authorize nothing: refused as
+        // lease_not_live with the actual state named.
+        for state in [
+            LeaseState::Completed,
+            LeaseState::Expired,
+            LeaseState::Disputed,
+        ] {
+            let (identity, _dir) = test_identity();
+            let account = account_of(&identity).await;
+            let definition = definition(2.0, 4096, None);
+            let mut lease = lease_for(account, &definition, "busybox:1.36");
+            lease.state = state;
+            let chain = Arc::new(MockChain::new());
+            chain.with_lease(7, &lease);
+            let (server, _receiver, _state_dir) = verify_test_server(
+                identity,
+                Some(chain as Arc<dyn ChainVerifier>),
+                None,
+                AgentConfig::default(),
+            );
+            let status = expect_named_refusal(
+                &server,
+                Request::new(deploy_request(
+                    "workload-7",
+                    "7",
+                    "busybox:1.36",
+                    definition,
+                    None,
+                )),
+                "lease_not_live",
+            )
+            .await;
+            assert!(
+                status.message().contains(&format!("{state:?}")),
+                "the actual state is named: {}",
+                status.message()
+            );
+        }
     }
 
     #[tokio::test]

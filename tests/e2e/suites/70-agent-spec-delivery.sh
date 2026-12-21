@@ -392,6 +392,36 @@ fi
 log "row 1: exactly one container for $row1_workload (Docker)"
 echo "row 1  submission with no Control Plane: PASS (tenant-signed schedule_workload -> mailbox -> Agent pull-deploy -> on-chain confirmation; CP stopped for the whole row)"
 
+# --- row 1, K5: the tenant stops its own running workload (ADR-043 K5, ADR-045
+# §5) with the Control Plane STILL stopped. The stop is the tenant's own signed
+# request_completion (`tenantctl stop`); the Agent, watching the finalized
+# lease, must stop and remove the container. `tenantctl stop` itself returns
+# only once the FINALIZED lease reads Completed. The lease was activated by
+# the Agent (`activate_lease`, ADR-045 Amendment 2), not by the Control Plane.
+row1_stop_out="$test_dir/tenant-row1-stop.out"
+set +e
+"$E2E_BIN_DIR/tenantctl" stop \
+  --wallet "$tenant_seed" \
+  --chain "$chain_rpc" \
+  --lease-id "$row1_lease" \
+  --wait-secs 120 >"$row1_stop_out" 2>&1
+row1_stop_rc=$?
+set -e
+if [[ "$row1_stop_rc" != "0" ]]; then
+  cat "$row1_stop_out" >&2
+  tail -30 "$agent_dir/start.log" >&2 || true
+  fail "row 1 K5: the tenant's signed stop did not complete (rc=$row1_stop_rc; see $row1_stop_out)"
+fi
+grep -q "Completed on the finalized head" "$row1_stop_out" || fail "row 1 K5: tenantctl stop did not report the finalized Completed state (see $row1_stop_out)"
+log "row 1 K5: the tenant's signed stop finalized (lease $row1_lease Completed, Control Plane still stopped)"
+
+# The Agent removes the container: the workload's container must be gone
+# (not merely stopped), bounded at 120 s.
+wait_until 120 3 "the Agent to remove the container of the stopped workload" \
+  bash -c "[[ -z \"\$(docker ps -a --filter name=openinfra-${row1_workload} --format '{{.ID}}')\" ]]" \
+  || { tail -30 "$agent_dir/start.log" >&2 || true; fail "row 1 K5: the Agent did not remove the container for $row1_workload after the tenant's stop (see $agent_dir/start.log)"; }
+echo "row 1 K5  tenant-signed stop with no Control Plane: PASS (request_completion signed by the consumer -> finalized Completed -> Agent removed the container)"
+
 # --- row 2: mismatched spec refused ------------------------------------------
 # Schedule a lease committing spec A (tenantctl --no-deliver: sealed, not
 # PUT), then PUT spec B's envelope (specseal -- a DIFFERENT image => a

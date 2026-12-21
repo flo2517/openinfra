@@ -81,21 +81,19 @@
 //!    "nothing usable here" -- only the CHAIN decides a lease is confirmed
 //!    or terminal, and the watcher's state guard reads it every cycle.
 //!
-//! **J3, stated (pull.rs's module doc names the boundary).** The push
-//! path's check 1 requires `Active`; an on-chain-scheduled lease is created
-//! `Created` and today only the Control Plane's bridge activates it -- the
-//! authority ADR-043 removes. This module does NOT require `Active` for the
-//! pull path, and the reasoning is the one pull.rs's doc asks the DEPLOY
-//! trigger to settle: J3 guards the PUSH path against a compromised Control
-//! Plane activating-or-not a lease at will; the pull path has no Control
-//! Plane in the loop. What authorizes a pull deploy instead is stronger: a
-//! FINALIZED `schedule_workload` decision that atomically reserved the
-//! provider's capacity and created the lease (ADR-038 §2's atomicity), read
-//! at the verified finalized head, naming this Agent, with the spec
-//! commitment matching. A `Created`-state on-chain-scheduled lease IS the
-//! chain's commitment; requiring a CP-signed activation would re-introduce
-//! the very authority this path exists to remove. The runtime's own
-//! confirmation gate agrees (OQ6: Created is confirmable).
+//! **J3, stated (pull.rs's module doc names the boundary).** Since ADR-045
+//! Amendment 2 (issue #337) the push path's check 1 accepts `Created | Active`
+//! too: an on-chain-scheduled lease is created `Created` and the PROVIDER
+//! activates it itself (`activate_lease`, signed by the Agent after the
+//! workload is RUNNING -- submit.rs), no longer the Control Plane's root-key
+//! bridge. This module therefore never needed `Active` for the pull path, and
+//! the reasoning is the one pull.rs's doc asks the DEPLOY trigger to settle:
+//! what authorizes a pull deploy is a FINALIZED `schedule_workload` decision
+//! that atomically reserved the provider's capacity and created the lease
+//! (ADR-038 §2's atomicity), read at the verified finalized head, naming this
+//! Agent, with the spec commitment matching. A `Created`-state on-chain-
+//! scheduled lease IS the chain's commitment. The runtime's own confirmation
+//! gate agrees (OQ6: Created is confirmable).
 //!
 //! **Bounds.** Per delivery attempt: one pass over ≤2 on-chain locators +
 //! the operator-configured mailboxes, each GET bounded by the HTTP client's

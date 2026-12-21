@@ -64,9 +64,11 @@ func (r *PostgresRepository) SetEventLog(eventLog *eventlog.PostgresRepository, 
 
 // chainAnchorFromItem builds ADR-039 §5's ChainAnchor from whatever this
 // workload's row already carries: LeaseBlockHash is set once, by
-// MarkLeased, the moment EnsureLeaseActive first confirms the lease
-// Active in finalized storage, and every later Mark* call for the same
-// workload_id reads it back from the already-loaded Workload rather than
+// MarkLeased, the moment EnsureLeaseCreated first confirms the lease
+// (Created, or already Active) in finalized storage -- since ADR-045
+// Amendment 2 the provider's own activate_lease comes later, after the
+// Agent's deploy, and does not move this anchor -- and every later Mark*
+// call for the same workload_id reads it back from the already-loaded Workload rather than
 // re-deriving it -- see LeaseBlockHash's own doc comment (service.go) and
 // migration 000024's identical reasoning on workloads.lease_block_hash.
 // Returns nil before a lease exists (LeaseID == "") -- ADR-039 §5's
@@ -795,8 +797,8 @@ func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, pro
 	// event (LEASE_PENDING) is emitted the instant an off-chain lease_id
 	// is assigned, before the corresponding chain extrinsic exists --
 	// worker.go's LEASE_PENDING case is what actually submits
-	// create_lease/update_lease_state and confirms Active in finalized
-	// storage. So this event's chain_anchor is nil (item.LeaseID is still
+	// create_lease and confirms the lease in finalized
+	// storage (the provider's own activate_lease follows the deploy). So this event's chain_anchor is nil (item.LeaseID is still
 	// "" at this point, see chainAnchorFromItem); MarkLeased below is the
 	// first WorkloadLifecycle event with a real anchor.
 	if err := r.appendEvent(ctx, tx, item, "LEASE_PENDING", []byte(providerID)); err != nil {
@@ -924,8 +926,8 @@ func isSerializationFailure(err error) bool {
 
 // MarkLeased additionally persists blockHash into workloads.lease_block_hash
 // -- the finalized block at which worker.go's LEASE_PENDING case observed
-// this lease's on-chain Active state (blockchainbridge.FinalizedLease.
-// FinalizedBlockHash from EnsureLeaseActive). Every later Mark* call for
+// this lease on-chain (Created or Active) (blockchainbridge.FinalizedLease.
+// FinalizedBlockHash from EnsureLeaseCreated). Every later Mark* call for
 // this workload_id reads this column back (via chainAnchorFromItem) to
 // build its own event_log entry's chain_anchor, so this is the one call
 // site that actually establishes ADR-039 §5's anchor for a workload's

@@ -35,7 +35,7 @@ package blockchainbridge
 // Confirmation is storage-based, not event-based: after finality the
 // relay point-reads pallet-escrow's Escrows map at the finalized head
 // (last_evidence_sequence / state) -- the same decode-the-finalized-
-// storage approach EnsureLeaseActive/EnsureLeaseCompleted already use.
+// storage approach EnsureLeaseCreated/EnsureLeaseCompleted already use.
 // The design's "narrow event reader for EscrowStreamed/EscrowDegraded"
 // is satisfied observably (EscrowStreamed <=> last_evidence_sequence
 // advanced; EscrowDegraded <=> state == Degraded) without walking
