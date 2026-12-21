@@ -65,7 +65,7 @@ limit in a probe container and refuses deploys if the write succeeds.
 | `overlay2` on XFS mounted with `pquota` | enforced | enforced |
 | `btrfs` or `zfs` storage driver | enforced | not enforced, so refused |
 | `overlay2` on ext4 (the usual default, WSL included) | refused by Docker | not enforced |
-| containerd image store (default of new Docker Engine 29 installs) | may be silently ignored | depends on the filesystem |
+| containerd image store (default of new Docker Engine 29 installs), on ext4 | silently ignored (seen on 29.9.3) | not enforced |
 
 Both must be enforced, so the supported setup is the first one. On WSL it means Docker Engine inside the distribution with its
 data directory on an XFS volume. Docker Desktop manages its own disk and is not supported.

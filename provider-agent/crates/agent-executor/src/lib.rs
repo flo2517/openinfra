@@ -5675,6 +5675,112 @@ mod tests {
         assert_eq!(outcome.is_ok(), expected == "enforced");
     }
 
+    /// ADR-079 §4, on a host that enforces quotas: a deployed workload is
+    /// stopped at its limit in its own filesystem, in a tenant volume and in
+    /// the volume its image declares, and leaves no anonymous volume behind.
+    /// Opt-in: `OPENINFRA_TEST_QUOTA_IMAGE` names, by digest, an image with `sh`
+    /// and `dd`, a command that keeps running and `VOLUME /cache`. Needs the
+    /// network policy loaded and the probe image variable below.
+    #[tokio::test]
+    async fn docker_integration_a_deployed_workload_cannot_write_past_its_quota() {
+        let (Ok(image), Ok(probe_image)) = (
+            std::env::var("OPENINFRA_TEST_QUOTA_IMAGE"),
+            std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE"),
+        ) else {
+            return;
+        };
+        let directory = tempfile::tempdir().expect("directory");
+        let settings = ExecutorSettings {
+            max_workloads: 1,
+            max_cpu_cores: 1.0,
+            max_memory_mb: 256,
+            max_container_disk_mb: 16,
+            max_volume_disk_mb: 16,
+            isolation_probe_image: probe_image,
+            ..Default::default()
+        };
+        let executor = DockerExecutor::connect(
+            Arc::new(LocalState::open(directory.path()).expect("state")),
+            settings,
+        )
+        .await
+        .expect("connect Docker");
+        let docker = Docker::connect_with_local_defaults().expect("Docker client");
+        let volumes = || async {
+            docker
+                .list_volumes::<String>(None)
+                .await
+                .expect("list volumes")
+                .volumes
+                .unwrap_or_default()
+                .len()
+        };
+        let before = volumes().await;
+
+        let mut request = volume_request("/data");
+        request.image = image;
+        request.limits = Some(ResourceLimits {
+            cpu_cores: 0.5,
+            memory_mb: 192,
+            egress_mbps: 0,
+            gpu_count: 0,
+        });
+        let container_id = executor.deploy(request.clone()).await.expect("deploy");
+
+        for directory in ["", "/data", "/cache"] {
+            for (megabytes, fits) in [(1, true), (64, false)] {
+                let exec = docker
+                    .create_exec(
+                        &container_id,
+                        bollard::exec::CreateExecOptions {
+                            cmd: Some(vec![
+                                "sh".to_string(),
+                                "-c".to_string(),
+                                format!(
+                                    "dd if=/dev/zero of={directory}/blob bs=1M count={megabytes}"
+                                ),
+                            ]),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("create exec");
+                docker.start_exec(&exec.id, None).await.expect("start exec");
+                let code = loop {
+                    let state = docker.inspect_exec(&exec.id).await.expect("inspect exec");
+                    if state.running != Some(true) {
+                        if let Some(code) = state.exit_code {
+                            break code;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                };
+                assert_eq!(code == 0, fits, "{megabytes} MiB in {directory}/");
+            }
+        }
+
+        let inspected = docker
+            .inspect_container(&container_id, None)
+            .await
+            .expect("inspect container");
+        let log = inspected
+            .host_config
+            .and_then(|host| host.log_config)
+            .and_then(|log| log.config)
+            .expect("log options");
+        assert_eq!(log.get("max-size").map(String::as_str), Some(LOG_MAX_SIZE));
+
+        Executor::stop(&executor, &request.workload_id)
+            .await
+            .expect("stop");
+        // Only the tenant's named volume is left; remove it.
+        assert_eq!(volumes().await, before + 1);
+        Executor::delete_volume(&executor, &request.volumes[0].volume_id)
+            .await
+            .expect("delete volume");
+        assert_eq!(volumes().await, before);
+    }
+
     /// ADR-079: the probe passes only on a host that has the policy loaded.
     /// Opt-in: needs a real Docker daemon on this host, root and `nft`, and
     /// `OPENINFRA_TEST_ISOLATION_PROBE_IMAGE` naming an image with `sh`,
