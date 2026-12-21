@@ -608,7 +608,7 @@ signature      := compositesig.Sign(ctx = "openinfra-snapshot-manifest-v1", msg 
 
 ## Amendment 2 (Proposed): fixed manifest encoding (closes ADR-055 G8 for snapshots)
 
-Status: Proposed. Not accepted. Written for the security review's condition M1: the verifier must decode the summary from the very bytes that were signed, and must not take it from the caller. A protobuf message would need a consumer analysis and a canonical-encoding rule; a fixed byte layout needs neither, so this amendment uses one. Implementation: `control-plane/pkg/tenantsnapshot/manifest_v1.go` (`ManifestV1.Encode`, `DecodeManifestV1`, `OpenSnapshot`).
+Status: Accepted by the repository owner on 2026-12-21 (decision card answer). Written for the security review's condition M1: the verifier must decode the summary from the very bytes that were signed, and must not take it from the caller. A protobuf message would need a consumer analysis and a canonical-encoding rule; a fixed byte layout needs neither, so this amendment uses one. Implementation: `control-plane/pkg/tenantsnapshot/manifest_v1.go` (`ManifestV1.Encode`, `DecodeManifestV1`, `OpenSnapshot`).
 
 **Layout (little-endian).** Fields in this order, no optional fields:
 
@@ -641,7 +641,7 @@ The anchor is supplied by the verifier from its own source. The manifest never s
 
 ## Amendment 3 (Proposed): v1 storage of sealed chunks, packed objects, tenant-client restore
 
-Status: Proposed. Not accepted. It is a deviation from ADR-057 §2 and needs the owner's decision. Implementation: `pkg/tenantsnapshot/upload.go` and `packed.go` (local, not in PR #517).
+Status: Accepted, decided by the coordinator under the owner's delegation of 2026-12-21 (the recommended option). It is a deviation from ADR-057 §2. Implementation: `pkg/tenantsnapshot/upload.go` and `packed.go` (the tenant service is on `claude/project-thread-g0fdo8-packing`; the ADR text is on this branch).
 
 **Decision requested.** Whether v1 restores snapshots only through the tenant's own client. Recommended: yes. Restore to another provider is a separate ADR (below).
 
