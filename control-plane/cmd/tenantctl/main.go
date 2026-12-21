@@ -99,7 +99,7 @@ func run(args []string) error {
 
 	flags := flag.NewFlagSet("tenantctl submit", flag.ExitOnError)
 	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file (the wallet that signs the request and becomes the lease's consumer)")
-	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint")
+	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint; a comma-separated list is tried in order with bounded failover (ADR-064 §4)")
 	mailboxesRaw := flags.String("mailboxes", "", "comma-separated mailbox locators (at most two, ADR-045 §4): the delivery argument AND the PUT targets")
 	image := flags.String("image", "", "the workload image (OCI reference)")
 	workloadID := flags.String("workload-id", "", "the workload id (a UUID -- the contract internal/workloadapi enforces and the Agent's deploy gate checks; default: a random uuid)")
@@ -207,7 +207,11 @@ func run(args []string) error {
 		workload = newWorkloadID()
 	}
 
-	client, err := tenantclient.NewClient(*chainRPC, seed, &http.Client{Timeout: 15 * time.Second})
+	chainEndpoints, err := tenantclient.ParseEndpoints(*chainRPC)
+	if err != nil {
+		return fmt.Errorf("--chain: %w", err)
+	}
+	client, err := tenantclient.NewFailoverClient(chainEndpoints, seed, &http.Client{Timeout: 15 * time.Second})
 	if err != nil {
 		return err
 	}
@@ -371,7 +375,7 @@ func runLoginSign(args []string, out io.Writer) error {
 func runPutEnvelope(args []string) error {
 	flags := flag.NewFlagSet("tenantctl put-envelope", flag.ExitOnError)
 	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file (the lease's consumer -- the signer)")
-	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint (the signature binds its genesis)")
+	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint, or a comma-separated list tried in order (the signature binds its genesis)")
 	mailboxURL := flags.String("mailbox", "", "the mailbox locator to PUT to (the base URL; the path is the mailbox's fixed surface)")
 	leaseID := flags.Uint64("lease-id", 0, "the lease id the envelope binds to (the signature binds it)")
 	envelopePath := flags.String("envelope", "", "the sealed envelope file (raw bytes -- exactly what gets signed and PUT)")
@@ -414,7 +418,11 @@ func runPutEnvelope(args []string) error {
 		return errors.New("the envelope file is empty")
 	}
 
-	client, err := tenantclient.NewClient(*chainRPC, seed, &http.Client{Timeout: 15 * time.Second})
+	chainEndpoints, err := tenantclient.ParseEndpoints(*chainRPC)
+	if err != nil {
+		return fmt.Errorf("--chain: %w", err)
+	}
+	client, err := tenantclient.NewFailoverClient(chainEndpoints, seed, &http.Client{Timeout: 15 * time.Second})
 	if err != nil {
 		return err
 	}

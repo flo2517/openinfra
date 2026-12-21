@@ -419,8 +419,23 @@ func (c *Client) SignAndSubmit(
 	payload := signingPayload(call, nonce, version, genesis, anchor)
 	signature := ed25519.Sign(c.privateKey, payload)
 	extrinsic := BuildSignedExtrinsic(c.account, call, nonce, signature, anchor)
-	return c.rpc.SubmitExtrinsic(ctx, "0x"+hex.EncodeToString(extrinsic))
+	hash, err := c.rpc.SubmitExtrinsic(ctx, "0x"+hex.EncodeToString(extrinsic))
+	var rpcError *blockchainbridge.RPCError
+	if errors.As(err, &rpcError) && rpcError.Code == poolAlreadyImportedCode {
+		// The pool already holds this exact extrinsic, which is what a
+		// failover resubmission looks like after the first node accepted it
+		// and its answer was lost (ADR-064 §4): the hash covers the signed
+		// bytes, so "already imported" means ours. The hash is computed
+		// locally, as the node would have returned it.
+		digest := blake2b.Sum256(extrinsic)
+		return "0x" + hex.EncodeToString(digest[:]), nil
+	}
+	return hash, err
 }
+
+// poolAlreadyImportedCode is the JSON-RPC error code Substrate's transaction
+// pool returns for an extrinsic whose hash it already holds.
+const poolAlreadyImportedCode = 1013
 
 // SignEnvelope signs an envelope for PutEnvelope (ADR-045 Amendment 1,
 // issue #300 item 1) and returns the wire shape (scheme tag ++ 64-byte
