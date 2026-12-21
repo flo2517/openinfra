@@ -21,14 +21,15 @@ epoch-fenced failover decided by a tenant-side operator, a tenant-held data key,
 with signed manifests. ADR-058 also says that no implementation may start before this gate is accepted,
 and that the gate depends on three other decisions:
 
-| Dependency | Status at drafting | Needed for |
+| Dependency | Status (checked 2026-12-21 against `main` and GitHub) | Still missing for this gate |
 |---|---|---|
-| ADR-051 tenant secrets and key management | Proposed (stage 2 code merged on `main`; verify the ADR status before relying on it) | Tenant key custody and the DEK wrap (ADR-058 §6) |
-| ADR-055 object and block storage | Proposed, on branch `claude/adr-055-object-and-block-storage` | Replicated-volume fencing primitive (G4) and backup object store (§5) |
-| P2P mesh gate (ADR-058 calls it ADR-020; the mesh ADR in flight is ADR-065, PR #447) | Not accepted | Replication network, K8 of the kill test |
+| ADR-051 tenant secrets and key management | Accepted 2026-12-18 (`docs/adr/051-*.md`). Its acceptance authorizes no implementation | Each gate it names must still be met before a database uses its key hierarchy (DEK wrap, ADR-058 §6). Stage 1 code is reported merged; check each named gate before relying on it |
+| ADR-055 object and block storage | Proposed, on branch `claude/adr-055-object-and-block-storage`, not on `main` | Acceptance of ADR-055, including G4 (the shared replicated-volume fencing primitive) and G3 (tenant key custody). This is the main blocker |
+| P2P mesh (ADR-065, PR #447) | **Not accepted.** PR #447 is open and unmerged. No ADR-065 file exists on `main` | Acceptance of the mesh ADR (ADR-058 calls the gate ADR-020). This gate is needed for K8 and for any replication network |
+| ADR-068 storage nodes (#58) | Accepted and merged (PR #453). Authorizes slices 1 to 3 of #58 only | Nothing for this gate. Its client (PR #488, not merged) is only needed for database backups |
 
-ADR-057 (snapshots and backups) is not a dependency. ADR-068 (storage nodes, accepted) covers only
-slices 1 to 3 of #58 and does not cover database replication.
+ADR-057 (snapshots and backups) is not a dependency. ADR-068 covers only slices 1 to 3 of #58 and
+does not cover database replication.
 
 ## Decision
 
@@ -75,7 +76,7 @@ and the mesh gate are all accepted.** The export path must exist before any grou
 ## Verification
 
 This draft was checked against `docs/adr/058-managed-databases.md` (full read), the numbering policy in
-`docs/adr/012-decentralization-roadmap-and-trust-boundaries.md` (submission order), and the branch list
-on `origin` (073 claimed). ADR-051, ADR-055 and the mesh ADR were not re-read for this draft; their
-statuses are as ADR-058 records them and must be checked before acceptance. No build or test was run:
-this is a docs-only change.
+`docs/adr/012-decentralization-roadmap-and-trust-boundaries.md` (submission order), the branch list on
+`origin` (073 claimed), the Status sections of ADR-051 and ADR-068 on `main`, and GitHub PRs #447 (open)
+and #453 (merged). ADR-055 was not re-read on its branch for this draft. No build or test was run: this
+is a docs-only change.
