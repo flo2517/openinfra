@@ -9,6 +9,14 @@ Nothing in this directory carries secrets. Keys and the raw chain spec go under
 
 ## Steps
 
+0. Create the faucet's own Ed25519 account, which holds the reserve:
+   ```bash
+   openssl genpkey -algorithm ed25519 -out material/faucet/signer.pem
+   openssl pkey -in material/faucet/signer.pem -pubout -outform DER | tail -c 32 | xxd -p -c 64
+   ```
+   Put the printed hex in `material/allocation.txt` as `<hex> 1000000`, and set
+   `OPENINFRA_PUBLIC_TESTNET_ALLOCATION_FILE` and `OPENINFRA_PUBLIC_TESTNET_ALLOCATION_CAP=1000000`
+   when you export the spec in step 2.
 1. Write one authority per line into `material/authorities.txt`:
    `<aura sr25519 public key hex> <grandpa ed25519 public key hex>`, 32 bytes each.
    Lines starting with `#` are ignored.
@@ -35,6 +43,9 @@ Nothing in this directory carries secrets. Keys and the raw chain spec go under
 
 - The chain spec has no sudo key and no genesis balances. Allocation waits for the
   decision in ADR-059 Q11.
-- Only the boot node publishes a port (30333). Authorities expose RPC on no port.
+- The boot node publishes its peer port (30333) and JSON-RPC (9944), both on the host.
+  The RPC is on loopback only. Authorities expose no port.
+- The faucet serves a page on http://127.0.0.1:8090 and grants 1 000 per address per UTC
+  day, with 100 000 per day in total. Its account is the genesis allocation below.
 - The existing `deployments/local/blockchain-testnet/` stack uses dev seeds and is
   for local use only. Do not reuse its keys here.
