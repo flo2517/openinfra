@@ -391,9 +391,9 @@ file references were checked against the worktree at `645b49f` as listed in Cont
 `origin/claude/adr-055-object-and-block-storage` does not exist on the remote (`git ls-remote` returned no
 refs), and ADR-055 is not on `main`. This ADR does not depend on its content.
 
-## Amendment 1 (Proposed, 2026-12-21): dead-letter representation
+## Amendment 1 (Accepted, 2026-12-21): dead-letter representation
 
-Proposed by the implementer of Stage Q1 (PR #472). It needs the owner's decision before it applies. Refs #351.
+Proposed by the implementer of Stage Q1 (PR #472). Accepted by the repository owner on 2026-12-21, option 1: keep the marker through Stage Q2, and revisit a separate dead-letter queue with the queue registry gate. Refs #351.
 
 §7 says a message that reaches `max_receives` "moves to a dead-letter queue (a normal queue with its own id and
 retention)". Implementing that needs a queue with its own id, and creating a queue is what the queue registry does.
