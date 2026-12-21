@@ -42,6 +42,7 @@ func runLogs(args []string) error {
 	index := flags.String("index", "", "the tenant's object index (with --from-storage)")
 	root := flags.String("root", "", "the tenant's secrets root file (with --from-storage)")
 	key := flags.String("key", "", "the wallet seed file, for the storage client key (with --from-storage)")
+	strict := flags.Bool("strict", false, "exit 3 when a gap is declared, 4 when the stream has no closing record (for scripts)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -125,14 +126,58 @@ func runLogs(args []string) error {
 	if err != nil {
 		return err
 	}
-	return printVerifiedLogs(os.Stdout, observationKey, genesis, composite, batches, time.Now())
+	report, err := reportVerifiedLogs(os.Stdout, observationKey, genesis, composite, batches, time.Now())
+	if err != nil {
+		return err
+	}
+	if *strict {
+		return report.strictError()
+	}
+	return nil
+}
+
+// logReport is what the reader knows about a stream after reading it.
+type logReport struct {
+	// Gaps are the ranges every verified batch declared as not recorded, in order.
+	Gaps []observationbatch.Gap
+	// ClosingRecord is whether the stream says it ended. The batch format has no
+	// closing record yet (ADR-053 Amendment 4), so it is always false.
+	ClosingRecord bool
+}
+
+// exitCodeError lets a script tell the reasons apart: 3 for a declared gap, 4 for a
+// stream with no closing record.
+type exitCodeError struct {
+	code int
+	msg  string
+}
+
+func (e exitCodeError) Error() string { return e.msg }
+
+// strictError is nil only when the stream is complete: no gap and a closing record.
+func (r logReport) strictError() error {
+	if len(r.Gaps) > 0 {
+		return exitCodeError{code: 3, msg: fmt.Sprintf("%d declared gap(s) in the stream", len(r.Gaps))}
+	}
+	if !r.ClosingRecord {
+		return exitCodeError{code: 4, msg: "the stream has no closing record, so it is not complete"}
+	}
+	return nil
 }
 
 // printVerifiedLogs opens the batches in order, prints the records, and reports the
 // verified coverage. A break stops the read: the batches after it are not shown.
 func printVerifiedLogs(out io.Writer, key *hybridkem.PrivateKey, genesis [32]byte, signer []byte, batches []observationbatch.Sealed, now time.Time) error {
+	_, err := reportVerifiedLogs(out, key, genesis, signer, batches, now)
+	return err
+}
+
+// reportVerifiedLogs prints the same as printVerifiedLogs, and returns what it found
+// about the stream: its declared gaps and whether it has a closing record.
+func reportVerifiedLogs(out io.Writer, key *hybridkem.PrivateKey, genesis [32]byte, signer []byte, batches []observationbatch.Sealed, now time.Time) (logReport, error) {
 	var chain observationbatch.Chain
 	var breakErr error
+	var report logReport
 	for _, sealed := range batches {
 		opened, err := chain.Accept(key, genesis, signer, sealed)
 		if err != nil {
@@ -141,6 +186,11 @@ func printVerifiedLogs(out io.Writer, key *hybridkem.PrivateKey, genesis [32]byt
 		}
 		for _, record := range opened.Records {
 			fmt.Fprintf(out, "%d\t%s\n", record.Sequence, record.Payload)
+		}
+		for _, gap := range opened.Gaps {
+			report.Gaps = append(report.Gaps, gap)
+			fmt.Fprintf(out, "declared gap: sequences %d through %d were not recorded (%d records, %d bytes dropped)\n",
+				gap.FirstSequence, gap.LastSequence, gap.DroppedRecords, gap.DroppedBytes)
 		}
 	}
 	from, fromStart, started := chain.Coverage()
@@ -157,7 +207,12 @@ func printVerifiedLogs(out io.Writer, key *hybridkem.PrivateKey, genesis [32]byt
 		age := now.Sub(time.UnixMilli(int64(receivedAtMs))).Round(time.Second)
 		fmt.Fprintf(out, "last verified record was received %s ago; the log is not claimed to be complete\n", age)
 	}
-	return breakErr
+	if breakErr == nil {
+		// The format has no closing record yet: the stream ends without one, and
+		// the reader does not show it as complete.
+		fmt.Fprintln(out, "no closing record: the stream ends without one, so it is not shown as complete")
+	}
+	return report, breakErr
 }
 
 // readSealedBatches reads the lease's batches of one stream from dir, sorted by
