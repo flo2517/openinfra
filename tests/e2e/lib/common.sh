@@ -43,7 +43,10 @@ export E2E_RUN_ID="$run_id"
 suite_name="$(basename "${BASH_SOURCE[1]:-suite}" .sh)"
 
 log() {
-  printf '[%s] %s\n' "$suite_name" "$*"
+  # stderr, not stdout: the start_* helpers are called as $(...) and return
+  # their provider id on stdout, so a progress line on stdout would be
+  # captured into the id (issue-free regression seen on #430's suite 60).
+  printf '[%s] %s\n' "$suite_name" "$*" >&2
 }
 
 fail() {
