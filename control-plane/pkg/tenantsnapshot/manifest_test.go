@@ -97,11 +97,19 @@ func TestManifestRefusesOtherParameterSet(t *testing.T) {
 
 // Amendment 1 §E: pinned signed message.
 func TestSignedMessageVector(t *testing.T) {
-	msg := SignedMessage([32]byte{0x44}, [32]byte{0x22}, []byte("manifest"))
+	msg := SignedMessage(filled(0x44), filled(0x22), []byte("manifest"))
 	got := hex.EncodeToString(msg[:])
 	t.Logf("VECTOR signed message = %s", got)
-	const want = "ff0f2d55d184f6554ca742f40d038f9cb649600b569072729511e10e0ed7436f"
+	const want = "4e6bb50448327b769e71f6f97ddef8d01910c900c31e34e6a811111b65aaf778"
 	if got != want {
 		t.Errorf("signed message %s, want %s", got, want)
 	}
+}
+
+func filled(b byte) [32]byte {
+	var a [32]byte
+	for i := range a {
+		a[i] = b
+	}
+	return a
 }

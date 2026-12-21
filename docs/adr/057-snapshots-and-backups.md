@@ -542,7 +542,9 @@ Writer and reader rules (a reader refuses any stream that breaks one):
 - `kind` is 1 (regular file, `data` = content), 2 (directory, `dataLen` 0), or 3 (symbolic link, `data` = link text, 1 to 4096 bytes, not absolute, not escaping the volume by lexical join). Any other value is refused.
 - `mode` is within `0o7777` (permission bits and setuid, setgid, sticky).
 - A stream ends at the end record: no byte may follow it, and a stream is never empty, since the root record is always present.
+- Link rule, as an algorithm: the link text is non-empty, at most 4096 bytes, valid UTF-8, with no NUL byte and no leading `/`. Let `segments` start as the segments of the directory part of the record path (empty for a top-level record). For each segment of the link text: an empty or `.` segment is skipped; `..` pops the last element of `segments` and is refused if none is left; any other segment is pushed. The link is inside the volume exactly when this succeeds.
 - Refused on the writer side, with no partial output: hard links, devices, FIFOs, sockets, and any extended attribute. Extended attributes are detected by `llistxattr` on the tenant side.
+- **Open decision for the owner (R3):** v1 refuses an entry with an extended attribute in any namespace. On SELinux hosts every file carries `security.selinux`, so every snapshot of such a host would be refused. Choose which namespaces are host-managed and ignored (for example `security.selinux`), and the rule for them, before the first real volume is snapshotted. Until then the refusal stands, so the failure is closed.
 - Limits: `dataLen` ≤ 2^40 bytes per record.
 
 Known gap: names that are valid on Linux but not UTF-8 are refused, so a snapshot of such a volume fails closed. Names containing `\` are refused for the same reason (a Windows-side extractor could misread them).
@@ -599,7 +601,7 @@ signature      := compositesig.Sign(ctx = "openinfra-snapshot-manifest-v1", msg 
 | content root, odd count (3 blocks) | `pattern(2·4096 + 5)` | `7ad926b6951261d0921958cf438fb03b9def29792663a8cc219825fd242f3063` |
 | record stream, small tree | the entries of `vectorStream` in the test: root, `a.txt`, `d/`, symlink `d/l` | `01002e02e8010000e8030000e803000000f153650000000000000000000000000500612e74787401a0010000e8030000e803000001f15365000000000500000000000000616c70686101006402ed010000000000000000000002f153650000000000000000000000000300642f6c03ff010000000000000000000003f153650000000008000000000000002e2e2f612e7478740000` |
 | content root, small tree | the stream above | `198792b166fec067e119e7d2b60c707cc0c8618d8027c105e86291690e3fab4a` |
-| sealed block 0 digest | DEK = 32 bytes of `0x11`, id = 32 bytes of `0x22`, pass_salt = 32 bytes of `0x33`, block = `pattern(4096)`, index 0, AAD per C | `f0c3ef16d531e88b79e0abfa66a7d6dedc948deffc02821251d58c671bd2f3b0` |
-| signed message | chain_genesis = 32 bytes of `0x44`, id = 32 bytes of `0x22`, manifest bytes `"manifest"` | `ff0f2d55d184f6554ca742f40d038f9cb649600b569072729511e10e0ed7436f` |
+| sealed block 0 digest | DEK = 32 bytes of `0x11`, id = 32 bytes of `0x22`, pass_salt = 32 bytes of `0x33`, block = `pattern(4096)`, index 0, AAD per C | `cfa3ba22a2ff4d4ed5571e6ba86543d16d7ba3791989ad8abbdbaf8d78462a09` |
+| signed message | chain_genesis = 32 bytes of `0x44`, id = 32 bytes of `0x22`, manifest bytes `"manifest"` | `4e6bb50448327b769e71f6f97ddef8d01910c900c31e34e6a811111b65aaf778` |
 
 **F. Open points, not decided here.** Extraction rules on restore (ADR-057 §5) are a separate slice, with their own conditions: the stream is hostile input; links are never resolved while writing; the volume is mounted only after the content root is verified. The Agent-side archiver must open the volume by handle, not by path. Restore output is staging until `Open` returns nil.
