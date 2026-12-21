@@ -16,6 +16,9 @@ tokio = { version = "1.0", features = ["full"] }
 async-trait = "0.1"
 sled = "0.34"
 hex = "0.4"
+# ADR-060 Stage Q0 (queue_entry.rs): SHA-256 for the canonical entry and
+# message-id hashes. sha2 0.10.9 is already in the lockfile.
+sha2 = "0.10"
 # ADR-050 stage 1 composite signatures: ML-DSA via aws-lc-rs (already in the
 # workspace through rustls), short id via blake2-rfc (already used by agent-chain).
 aws-lc-rs = "1.18"
