@@ -1,0 +1,222 @@
+package main
+
+// `tenantctl secret-update` (ADR-051 §4, Stage 2): seal a new value of one
+// deploy-time secret to the provider's key, sign the update twice (the lease
+// consumer's wallet signature for the mailbox, and the tenant's composite TSI
+// signature for the Agent), and PUT it to one mailbox.
+//
+//	tenantctl secret-update --wallet <seed> --tsi-seed <file> --chain <json-rpc> \
+//	    --mailbox <url> --lease-id <n> --provider <hex32> --secret-name <name> \
+//	    --value-file <file> --version <n> --not-after <block>
+//
+// The value is sealed to the provider's published encryption key (HPKE X-Wing,
+// info from secretupdate.Info), so it never reaches the mailbox or the chain in
+// clear. The mailbox authenticates the PUT as the lease consumer and keeps the
+// newest version; the Agent verifies the TSI signature, the deadline and the
+// version before it opens anything (ADR-051 §4). Prints the mailbox's HTTP
+// status and exits 0 only on a 2xx.
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/hybridkem"
+	"github.com/openinfra/network/internal/secretupdate"
+	"github.com/openinfra/network/pkg/tenantclient"
+)
+
+// MaxSecretValueBytes is ADR-051 Q2's per-value bound.
+const MaxSecretValueBytes = 64 * 1024
+
+// secretUpdateRequest is what buildSecretUpdate produces: the sealed envelope,
+// both signatures and the wire fields the mailbox PUT carries.
+type secretUpdateRequest struct {
+	SecretID      [32]byte
+	Version       uint64
+	NotAfterBlock uint64
+	Envelope      []byte
+	ConsumerSig   []byte
+	TSISig        []byte
+}
+
+// buildSecretUpdate seals value to the provider and signs the update. It holds
+// no network state, so it is testable on its own.
+func buildSecretUpdate(
+	genesis [32]byte,
+	leaseID uint64,
+	secretName string,
+	version, notAfterBlock uint64,
+	value []byte,
+	providerEncKey *hybridkem.PublicKey,
+	consumerKey ed25519.PrivateKey,
+	tsiKey *compositesig.PrivateKey,
+) (secretUpdateRequest, error) {
+	if len(value) == 0 || len(value) > MaxSecretValueBytes {
+		return secretUpdateRequest{}, fmt.Errorf("the secret value must be 1 to %d bytes", MaxSecretValueBytes)
+	}
+	sid := secretupdate.SecretID(secretName)
+	info := secretupdate.Info(genesis, leaseID, sid, version)
+	envelope, err := hybridkem.Seal(providerEncKey, info, value)
+	if err != nil {
+		return secretUpdateRequest{}, fmt.Errorf("seal the value to the provider: %w", err)
+	}
+	tsiSig, err := secretupdate.Sign(tsiKey, genesis, leaseID, sid, version, notAfterBlock, envelope)
+	if err != nil {
+		return secretUpdateRequest{}, fmt.Errorf("sign the update with the TSI: %w", err)
+	}
+	// The consumer signature covers the TSI signature too (ADR-051 Stage 2 note).
+	return secretUpdateRequest{
+		SecretID:      sid,
+		Version:       version,
+		NotAfterBlock: notAfterBlock,
+		Envelope:      envelope,
+		ConsumerSig:   secretupdate.SignConsumer(consumerKey, genesis, leaseID, sid, version, notAfterBlock, envelope, tsiSig),
+		TSISig:        tsiSig,
+	}, nil
+}
+
+// secretUpdatePath is the mailbox's surface for one (lease, secret).
+func secretUpdatePath(leaseID uint64, sid [32]byte) string {
+	return "/secret-updates/" + strconv.FormatUint(leaseID, 10) + "/" + hex.EncodeToString(sid[:])
+}
+
+// putSecretUpdate PUTs one signed update to the mailbox and returns the status.
+func putSecretUpdate(ctx context.Context, client *http.Client, mailboxURL string, leaseID uint64, req secretUpdateRequest) (int, error) {
+	url := strings.TrimRight(mailboxURL, "/") + secretUpdatePath(leaseID, req.SecretID)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(req.Envelope))
+	if err != nil {
+		return 0, err
+	}
+	httpReq.Header.Set("Content-Type", "application/octet-stream")
+	httpReq.Header.Set("X-OpenInfra-Secret-Version", strconv.FormatUint(req.Version, 10))
+	httpReq.Header.Set("X-OpenInfra-Secret-Not-After", strconv.FormatUint(req.NotAfterBlock, 10))
+	httpReq.Header.Set("X-OpenInfra-Consumer-Signature", hex.EncodeToString(req.ConsumerSig))
+	httpReq.Header.Set("X-OpenInfra-Secret-TSI-Signature", hex.EncodeToString(req.TSISig))
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode, nil
+}
+
+func runSecretUpdate(args []string) error {
+	flags := flag.NewFlagSet("tenantctl secret-update", flag.ExitOnError)
+	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file (the lease's consumer; signs for the mailbox)")
+	tsiPath := flags.String("tsi-seed", "", "the tenant's 64-byte composite TSI seed file (ADR-050 §1; signs for the Agent)")
+	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint, or a comma-separated list (binds the genesis and reads the provider's key)")
+	mailboxURL := flags.String("mailbox", "", "the mailbox base URL")
+	leaseID := flags.Uint64("lease-id", 0, "the lease id the update binds to")
+	providerHex := flags.String("provider", "", "the lease's provider account, 32 bytes as hex (its published encryption key seals the value)")
+	secretName := flags.String("secret-name", "", "the secret's name, as it was deployed")
+	valuePath := flags.String("value-file", "", "the new value, raw bytes (at most 64 KiB)")
+	version := flags.Uint64("version", 0, "the new version, strictly greater than the one the Agent last applied")
+	notAfter := flags.Uint64("not-after", 0, "the block number after which the Agent must refuse this update")
+	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are not verified against finalized headers (ADR-062 §4 Stage A)")
+	flags.Usage = func() {
+		fmt.Fprintln(os.Stderr, "usage: tenantctl secret-update --wallet <seed> --tsi-seed <file> --chain <json-rpc> --mailbox <url> --lease-id <n> --provider <hex32> --secret-name <name> --value-file <file> --version <n> --not-after <block>")
+		flags.PrintDefaults()
+	}
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	var missing []string
+	for name, v := range map[string]string{"--wallet": *walletPath, "--tsi-seed": *tsiPath, "--chain": *chainRPC, "--mailbox": *mailboxURL, "--provider": *providerHex, "--secret-name": *secretName, "--value-file": *valuePath} {
+		if v == "" {
+			missing = append(missing, name)
+		}
+	}
+	if *leaseID == 0 {
+		missing = append(missing, "--lease-id")
+	}
+	if *version == 0 {
+		missing = append(missing, "--version")
+	}
+	if *notAfter == 0 {
+		missing = append(missing, "--not-after")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("missing required flags: %s", strings.Join(missing, ", "))
+	}
+	provider, err := hex.DecodeString(strings.TrimPrefix(*providerHex, "0x"))
+	if err != nil || len(provider) != 32 {
+		return errors.New("--provider must be 32 bytes as hex")
+	}
+	seed, err := loadWalletSeed(*walletPath)
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(seed)
+	tsiSeed, err := compositesig.ReadSeedFile(*tsiPath)
+	if err != nil {
+		return fmt.Errorf("read the TSI seed: %w", err)
+	}
+	tsiKey, err := compositesig.NewPrivateKey(compositesig.Composite65, tsiSeed)
+	if err != nil {
+		return fmt.Errorf("the TSI seed: %w", err)
+	}
+	value, err := os.ReadFile(*valuePath)
+	if err != nil {
+		return fmt.Errorf("read the value file: %w", err)
+	}
+	defer zeroBytes(value)
+
+	chainEndpoints, err := tenantclient.ParseEndpoints(*chainRPC)
+	if err != nil {
+		return fmt.Errorf("--chain: %w", err)
+	}
+	if err := checkChainTrust(chainEndpoints, *trustRPC, os.Stderr); err != nil {
+		return err
+	}
+	client, err := tenantclient.NewFailoverClient(chainEndpoints, seed, &http.Client{Timeout: 15 * time.Second})
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	genesis, err := client.GenesisHash(ctx)
+	if err != nil {
+		return fmt.Errorf("read the chain's genesis (the signatures bind it): %w", err)
+	}
+	var providerID [32]byte
+	copy(providerID[:], provider)
+	encBytes, found, err := client.EncryptionKey(ctx, providerID)
+	if err != nil {
+		return fmt.Errorf("read the provider's encryption key: %w", err)
+	}
+	if !found {
+		return errors.New("the provider has no published encryption key: a value cannot be sealed to it")
+	}
+	providerKey, err := hybridkem.NewPublicKey(encBytes)
+	if err != nil {
+		return fmt.Errorf("the provider's encryption key: %w", err)
+	}
+
+	req, err := buildSecretUpdate(genesis, *leaseID, *secretName, *version, *notAfter, value, providerKey, ed25519.NewKeyFromSeed(seed), tsiKey)
+	if err != nil {
+		return err
+	}
+	status, err := putSecretUpdate(ctx, client.HTTPClient(), *mailboxURL, *leaseID, req)
+	if err != nil {
+		return fmt.Errorf("put the secret update: %w", err)
+	}
+	fmt.Printf("HTTP %d\n", status)
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("the mailbox refused the secret update (HTTP %d)", status)
+	}
+	return nil
+}
