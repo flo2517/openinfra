@@ -56,6 +56,9 @@ type Config struct {
 	Retention       time.Duration
 	// Now is injected for tests. Nil means time.Now.
 	Now func() time.Time
+	// BlockHeight returns the finalized block height. Leases are measured in
+	// blocks (ADR-060 §2), never in wall time. Lease calls fail without it.
+	BlockHeight func() uint64
 }
 
 // Stored is one record read back from the store.
@@ -95,6 +98,8 @@ type Store struct {
 	mu     sync.Mutex
 	chains map[string]*chain // key: queueHex/producerHex
 	queues map[string]int64  // queueHex -> bytes
+	leases map[leaseKey]*leaseState
+	lfiles map[string]*os.File // queueHex -> leases.log
 	closed bool
 }
 
@@ -120,8 +125,13 @@ func Open(cfg Config) (*Store, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	s := &Store{cfg: cfg, chains: map[string]*chain{}, queues: map[string]int64{}}
+	s := &Store{cfg: cfg, chains: map[string]*chain{}, queues: map[string]int64{},
+		leases: map[leaseKey]*leaseState{}, lfiles: map[string]*os.File{}}
 	if err := s.load(); err != nil {
+		s.Close()
+		return nil, err
+	}
+	if err := s.loadLeases(); err != nil {
 		s.Close()
 		return nil, err
 	}
@@ -295,6 +305,9 @@ func (s *Store) Close() {
 			}
 		}
 	}
+	for _, f := range s.lfiles {
+		_ = f.Close()
+	}
 }
 
 // activeSegment returns the newest segment with room for n more bytes,
@@ -348,6 +361,9 @@ func (s *Store) load() error {
 			return err
 		}
 		for _, pd := range pdirs {
+			if !pd.IsDir() {
+				continue // leases.log and other queue-level files
+			}
 			if err := s.loadChain(qd.Name(), pd.Name()); err != nil {
 				return err
 			}
