@@ -218,15 +218,17 @@ func run(args []string) error {
 	// leaves this process and is never logged (ADR-051 §3, ADR-050 §1).
 	var tsiPublicKey []byte
 	if *tsiSeedPath != "" {
-		tsiSeed, err := compositesig.ReadSeedFile(*tsiSeedPath)
+		tsiSeed, err := compositesig.ReadCompositeSeedFile(*tsiSeedPath)
 		if err != nil {
 			return fmt.Errorf("read --tsi-seed: %w", err)
 		}
+		defer zeroBytes(tsiSeed)
 		tsiKey, err := compositesig.NewPrivateKey(compositesig.Composite65, tsiSeed)
 		if err != nil {
 			return fmt.Errorf("derive the TSI key from --tsi-seed: %w", err)
 		}
 		tsiPublicKey = tsiKey.PublicKey()
+		tsiKey.Wipe()
 	} else if len(secrets) > 0 {
 		fmt.Fprintln(os.Stderr, "warning: --secret without --tsi-seed: this workload's secrets cannot be rotated")
 	}
