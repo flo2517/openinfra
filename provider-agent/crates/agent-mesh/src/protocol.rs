@@ -8,8 +8,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+use zeroize::Zeroizing;
 
 use crate::secret::Key;
 
@@ -17,6 +18,7 @@ use crate::secret::Key;
 pub const MAX_MESSAGE: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Peer {
     pub public_key: Key,
     pub slot: u8,
@@ -61,6 +63,32 @@ pub struct Response {
     pub handshakes: Vec<Handshake>,
 }
 
+/// Reads up to the first newline, the end of the stream or [`MAX_MESSAGE`]
+/// bytes, into one buffer that is wiped when dropped. A request holds keys, so
+/// nothing else may buffer it.
+pub(crate) async fn read_line(
+    stream: &mut (impl AsyncRead + Unpin),
+) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let mut buffer = Zeroizing::new(vec![0u8; MAX_MESSAGE as usize]);
+    let mut length = 0;
+    while length < buffer.len() {
+        let read = stream.read(&mut buffer[length..]).await?;
+        let end = buffer[length..length + read]
+            .iter()
+            .position(|&b| b == b'\n');
+        if let Some(end) = end {
+            length += end + 1;
+            break;
+        }
+        if read == 0 {
+            break;
+        }
+        length += read;
+    }
+    buffer.truncate(length);
+    Ok(buffer)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CallError {
     #[error("mesh helper unreachable: {0}")]
@@ -90,14 +118,13 @@ impl HelperClient {
     pub async fn call(&self, request: &Request) -> Result<Vec<Handshake>, CallError> {
         let exchange = async {
             let mut stream = UnixStream::connect(&self.socket).await?;
-            let mut line = serde_json::to_vec(request)?;
+            // Sized up front: growing would leave copies of the keys behind.
+            let mut line = Zeroizing::new(Vec::with_capacity(MAX_MESSAGE as usize));
+            serde_json::to_writer(&mut *line, request)?;
             line.push(b'\n');
             stream.write_all(&line).await?;
-            let mut reply = String::new();
-            BufReader::new(stream.take(MAX_MESSAGE))
-                .read_line(&mut reply)
-                .await?;
-            let response: Response = serde_json::from_str(&reply)?;
+            let reply = read_line(&mut stream).await?;
+            let response: Response = serde_json::from_slice(&reply)?;
             match response.error {
                 Some(error) => Err(CallError::Refused(error)),
                 None => Ok(response.handshakes),
