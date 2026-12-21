@@ -37,6 +37,10 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 
 ### 4. Abuse and amplification
 
+*Slice 1 note (local, 2026-12-21).* The loopback slice bounds connections in total and per source address (defaults 256 and 16), and closes a connection after one minute with no bytes in either direction. These bounds need no product choice. The rate limits in open question 5 remain open.
+
+*Slice 1 note (local, 2026-12-21).* New connections are spread round-robin over the routable replicas, in ascending lease order. A connection stays on the replica it was given until it ends. Load-aware spreading is not part of this slice.
+
 - Each gateway rate-limits per source address and per route. Limits are local policy, but a route's declared maximum is in the signed spec and the gateway enforces it.
 - A gateway never forwards to an address that is not a route's Agent endpoint, so it cannot be used to reach a third party (#54 amplification criterion).
 - The gateway does not authenticate public clients. Public traffic is public. Authentication of tenant-only paths is ADR-067's job, not this ADR's.
@@ -49,6 +53,8 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 ### 6. Degraded state is explicit
 
 - A route with zero live replicas, or no gateway for a workload, is an **explicit error** returned to the public client (503 with an error code). It is never a silent empty success and never reported as healthy (AGENTS.md: no success before confirmation).
+
+*Slice 1 note (local, 2026-12-21, still Proposed).* This applies to an HTTP route only. A pass-through TCP route cannot send an error answer without reading the protocol, which §2 forbids. Such a route closes the connection and records the reason in the gateway's own log and counters. An explicit error answer is required only when an HTTP mode exists.
 
 ### 7. Phases
 
@@ -91,5 +97,5 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 1. **Gateway registry shape**: a new pallet with a bond (recommended), or a field on the provider registry? Recommendation: new pallet, to keep the provider and gateway roles separate.
 2. **Revocation bound**: confirm "2 finalized blocks plus one table refresh", or give a number.
 3. **Metadata**: accept that a gateway sees the SNI or route key, or require ECH (not yet standard for every client)?
-4. **Gate order**: confirm G1 waits for ADR-065, not only for this ADR.
+4. **Gate order**: *Settled by the coordinator, 2026-12-21:* ADR-065 is accepted, so G1 needs only this ADR accepted.
 5. **Public-facing rate limits**: values are product choices.
