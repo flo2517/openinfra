@@ -794,6 +794,9 @@ async fn handle_start(dev: bool) -> Result<()> {
                      DEV/E2E opt-in only -- never set this in production"
                 );
             }
+            let sync_key = encryption_keypair
+                .as_ref()
+                .map(|(private, _)| private.clone());
             let delivery = match encryption_keypair {
                 Some((private, _public)) => {
                     let handler = Arc::new(agent_api::specdelivery::SpecDeliveryHandler::new(
@@ -822,6 +825,25 @@ async fn handle_start(dev: bool) -> Result<()> {
                 }
                 None => None,
             };
+            // ADR-051 §4: the secret-sync pass, off by default. It shares the
+            // delivery component (on-chain locators) and the Agent's X-Wing key.
+            if config.secret_sync.enabled {
+                match (delivery.clone(), sync_key.clone()) {
+                    (Some(sync_delivery), Some(key)) => {
+                        spawn_secret_sync(
+                            Arc::clone(verifier),
+                            sync_delivery,
+                            key,
+                            Arc::clone(&local_state),
+                            &config,
+                        )?;
+                    }
+                    _ => warn!(
+                        "secret_sync.enabled is set, but this Agent has no encryption key or \
+                         delivery component: the secret-sync pass is not running"
+                    ),
+                }
+            }
             // ADR-043 K5: the terminal-lease sweep stops containers through the
             // same executor the gRPC Stop uses.
             agent_chain::pull::PullWatcher::spawn_with_terminal_stop(
@@ -2095,6 +2117,129 @@ fn control_plane_client_identity(state: &LocalState) -> Result<Option<(String, S
     Ok(state
         .leaf_certificate()?
         .map(|leaf| (leaf.certificate_pem, leaf.private_key_pem)))
+}
+
+/// ADR-051 §4: start the secret-sync pass. Runs one lease at a time on the
+/// configured interval, with per-lease backoff after a failure. The task ends
+/// with the Agent process, like the other pull-mode loops.
+fn spawn_secret_sync(
+    verifier: Arc<dyn agent_chain::verifier::ChainVerifier>,
+    delivery: Arc<agent_chain::delivery::SpecDelivery>,
+    key: agent_chain::hybridkem::PrivateKey,
+    local_state: Arc<agent_core::local_state::LocalState>,
+    config: &agent_core::AgentConfig,
+) -> Result<()> {
+    use agent_chain::secret_round::{
+        backoff_ms, mailbox_sources, sync_pass, LeaseFailures, LeasePass, LeaseSources, SyncPolicy,
+    };
+    use agent_core::secret_rotation::SyncOutcome;
+    use std::collections::HashMap;
+
+    let versions_path = PathBuf::from(format!(
+        "{}-secret-versions",
+        config.executor.state_path.display()
+    ));
+    let versions = agent_core::secret_rotation::SledVersions::open(&versions_path)
+        .map_err(|_| anyhow::anyhow!("secret-sync: the version store could not be opened"))?;
+    let opener = agent_chain::secret_opener::ProviderEnvelopeOpener::new(key);
+    let secrets_dir = config.executor.secrets_dir.clone();
+    let mailboxes = config.chain.mailboxes.clone();
+    let allow_dev = config.chain.allow_non_public_locators_dev;
+    let interval = std::time::Duration::from_secs(config.secret_sync.effective_interval_secs());
+    let policy = SyncPolicy::default();
+
+    tokio::spawn(async move {
+        let mut failures = LeaseFailures::default();
+        let mut next_attempt: HashMap<u64, std::time::Instant> = HashMap::new();
+        let mut ticker = tokio::time::interval(interval);
+        loop {
+            ticker.tick().await;
+            let configured_genesis = match verifier.genesis_hash() {
+                Some(genesis) => genesis,
+                None => {
+                    warn!("secret-sync: the chain reports no genesis: pass skipped");
+                    continue;
+                }
+            };
+            let bindings = match local_state.rotation_bindings() {
+                Ok(bindings) => bindings,
+                Err(_) => {
+                    warn!("secret-sync: the rotation bindings could not be read: pass skipped");
+                    continue;
+                }
+            };
+            let now = std::time::Instant::now();
+            // A lease still in backoff is left out of this pass.
+            let due: Vec<_> = bindings
+                .into_iter()
+                .filter(|(lease, _)| !next_attempt.get(lease).is_some_and(|at| *at > now))
+                .collect();
+            let mut sources: LeaseSources = HashMap::new();
+            for (lease, _) in &due {
+                let onchain = delivery.onchain_locators(*lease).await.unwrap_or_default();
+                let list = mailbox_sources(
+                    &agent_chain::delivery::SystemHostResolver,
+                    allow_dev,
+                    &onchain,
+                    &mailboxes,
+                    std::time::Duration::from_secs(10),
+                    256 * 1024,
+                )
+                .await;
+                sources.insert(*lease, list);
+            }
+            let mount_base = secrets_dir.clone();
+            let state_for_mount = Arc::clone(&local_state);
+            let results = sync_pass(
+                verifier.as_ref(),
+                configured_genesis,
+                &due,
+                sources,
+                &versions,
+                &opener,
+                &|_lease| {
+                    Box::new(agent_executor::secret_store::LeaseSecretMount {
+                        store: agent_executor::secret_store::SecretStore::new(mount_base.clone()),
+                        workload_for_lease: {
+                            let state = Arc::clone(&state_for_mount);
+                            move |lease_id: u64| {
+                                state
+                                    .workloads_for_lease(&lease_id.to_string())
+                                    .ok()?
+                                    .into_iter()
+                                    .next()
+                                    .map(|record| record.workload_id)
+                            }
+                        },
+                    }) as Box<dyn agent_core::secret_rotation::SecretMount>
+                },
+            )
+            .await;
+            for (lease, pass) in results {
+                let failed = match pass {
+                    LeasePass::Skipped(_) => true,
+                    LeasePass::Synced(entries) => entries.iter().any(|entry| {
+                        matches!(
+                            entry.outcome,
+                            SyncOutcome::SourceUnavailable | SyncOutcome::Refused(_)
+                        )
+                    }),
+                };
+                if failed {
+                    let count = failures.record_failure(lease);
+                    let delay = backoff_ms(&policy, count, u64::from(count).wrapping_mul(7919));
+                    next_attempt.insert(
+                        lease,
+                        std::time::Instant::now() + std::time::Duration::from_millis(delay),
+                    );
+                } else {
+                    failures.record_success(lease);
+                    next_attempt.remove(&lease);
+                }
+            }
+        }
+    });
+    Ok(())
 }
 
 /// ADR-043 K5: the pull watcher's terminal-lease sweep stops a container
