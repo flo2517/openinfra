@@ -28,6 +28,17 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
+      # dev-up's Network Validator bootstrap runs `go run` on the host (the
+      # Makefile's GO), so the toolchain must be installed explicitly rather
+      # than assumed to be in the runner image (#338).
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: control-plane/go.mod
+          cache-dependency-path: |
+            control-plane/go.sum
+            protocol/generated/go/go.sum
+
       - name: Prepare environment file
         run: |
           local_uid="$(id -u)"
