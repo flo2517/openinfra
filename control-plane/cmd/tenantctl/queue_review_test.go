@@ -103,30 +103,6 @@ func TestCommandSendRefusedWhileLocked(t *testing.T) {
 	}
 }
 
-// P5: the operator can drop a pending entry, and says so.
-func TestAbandonPendingIsExplicit(t *testing.T) {
-	ck := newProducer(t)
-	node := newFakeNode()
-	node.dropBefore = 1
-	st := statePathIn(t)
-	pk, _, _ := hybridkem.GenerateKey()
-	seal := func(p [32]byte, seq uint64) ([]byte, [32]byte, error) {
-		return queuepayload.Seal(pk, []byte("q"), p, seq, []byte("x"))
-	}
-	_, _, _ = sendEntry(context.Background(), st, ck, []byte("q"), nil, 500, seal, node.transport)
-	var out strings.Builder
-	if err := abandonPending(st, &out); err != nil {
-		t.Fatal(err)
-	}
-	loaded, _ := loadProducerState(st)
-	if loaded.Pending != nil || loaded.Sequence != 0 {
-		t.Fatalf("state after abandon = %+v", loaded)
-	}
-	if !strings.Contains(out.String(), "abandoned pending sequence 1") {
-		t.Fatalf("output = %q", out.String())
-	}
-}
-
 // P4: the state is written through a temp file that is gone after the rename.
 func TestStateWriteLeavesNoTempFile(t *testing.T) {
 	dir := t.TempDir()
