@@ -418,3 +418,58 @@ func nilIfEmpty(b []byte) []byte {
 	}
 	return b
 }
+
+// ErrNotSubjectOwner is the rejection reason SubmitProviderSigned records
+// when a provider signs an entry for a subject it does not hold (for a
+// WORKLOAD_LIFECYCLE subject: a workload whose provider_id is not the
+// submitting provider's).
+var ErrNotSubjectOwner = errors.New("eventlog: provider does not hold this subject")
+
+// ErrSubjectTypeNotProviderSignable is the rejection reason
+// SubmitProviderSigned records for a subject class that providers may not
+// yet append to. Only WORKLOAD_LIFECYCLE is accepted from a provider in
+// this slice (ADR-039 §3); LEASE_CORRELATION and METERING_EVIDENCE keep
+// their own write paths.
+var ErrSubjectTypeNotProviderSignable = errors.New("eventlog: this subject type does not accept provider-signed entries")
+
+// SubmitProviderSigned is the Control Plane's ingest path for a Provider
+// Agent's signed entry (ADR-039 §3, issue #339). Within one transaction
+// it checks that the subject is a WORKLOAD_LIFECYCLE workload held by
+// providerID, then delegates the signature, signer, and hash-chain checks
+// to AppendProviderSigned. Rejections are quarantined in
+// event_log_rejections and returned as *ErrRejected, and nothing is
+// committed. The Control Plane never signs the entry itself. A replay of an
+// already-stored entry is an idempotent success (ADR-039 §4).
+func (r *PostgresRepository) SubmitProviderSigned(ctx context.Context, providerID string, entry Entry, expectedSigner [32]byte) error {
+	reject := func(reason error) error {
+		if err := r.RecordRejection(ctx, Rejection{SubjectType: entry.SubjectType, SubjectID: entry.SubjectID, Sequence: &entry.Sequence, EventID: &entry.EventID, Reason: reason.Error()}); err != nil {
+			slog.Error("eventlog: failed to record a provider-signed rejection; the audit trail for this rejected entry is lost",
+				"subject_type", string(entry.SubjectType), "sequence", entry.Sequence, "reason", reason.Error(), "error", err)
+		}
+		return &ErrRejected{Reason: reason}
+	}
+	if entry.SubjectType != SubjectWorkloadLifecycle {
+		return reject(ErrSubjectTypeNotProviderSignable)
+	}
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return fmt.Errorf("eventlog: begin provider-signed append: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var owned bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workloads WHERE workload_id::text = $1 AND provider_id = $2)`, string(entry.SubjectID), providerID).Scan(&owned); err != nil {
+		return fmt.Errorf("eventlog: check subject ownership: %w", err)
+	}
+	if !owned {
+		return reject(ErrNotSubjectOwner)
+	}
+	if err := r.AppendProviderSigned(ctx, tx, entry, expectedSigner); err != nil {
+		// AppendProviderSigned has already recorded its own rejection on the
+		// pool, so the transaction must not commit anything else.
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("eventlog: commit provider-signed append: %w", err)
+	}
+	return nil
+}

@@ -54,6 +54,27 @@ service ControlPlaneService {
   // of this RPC's scope for this PR (see internal/eventlog's doc
   // comment).
   rpc SubscribeEvents(SubscribeEventsRequest) returns (stream SubscribeEventsResponse);
+
+  // SubmitProviderEvent (ADR-039 §3, issue #339 / K9) accepts one event
+  // log entry that a Provider Agent signed with its own identity key. The
+  // Control Plane verifies it against the provider's registered key and
+  // the subject's ownership, then appends it through
+  // eventlog.PostgresRepository.AppendProviderSigned. It never signs the
+  // entry itself. A rejected entry is quarantined and returned as
+  // FAILED_PRECONDITION, not silently dropped (ADR-039 §6).
+  rpc SubmitProviderEvent(SubmitProviderEventRequest) returns (SubmitProviderEventResponse);
+}
+
+message SubmitProviderEventRequest {
+  // The provider that claims to have signed the envelope. Its registered
+  // Ed25519 key is the only signer accepted for this request.
+  string provider_id = 1;
+  openinfra.shared.v1.EventEnvelope envelope = 2;
+}
+
+message SubmitProviderEventResponse {
+  // Lowercase hex of the stored event_id.
+  string event_id = 1;
 }
 
 message SubscribeEventsRequest {
