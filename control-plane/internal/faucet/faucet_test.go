@@ -33,7 +33,7 @@ func (c *fakeClock) now() time.Time { return c.t }
 
 func newFaucet(t *testing.T, funder Funder, clock *fakeClock) *Faucet {
 	t.Helper()
-	f, err := New(funder, Config{PerRequest: 100, DailyLimit: 250}, clock.now)
+	f, err := New(funder, Config{PerRequest: 100, DailyLimit: 250, GlobalDailyLimit: 1000}, clock.now)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -173,5 +173,47 @@ func TestHandlerStatusCodes(t *testing.T) {
 	req()
 	if rec := req(); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("over the daily limit: status = %d, want 429", rec.Code)
+	}
+}
+
+func TestGlobalDailyLimitCapsAllAddresses(t *testing.T) {
+	clock := &fakeClock{t: time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)}
+	f, err := New(&fakeFunder{}, Config{PerRequest: 100, DailyLimit: 200, GlobalDailyLimit: 300}, clock.now)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	for i := byte(1); i <= 3; i++ {
+		if _, err := f.Grant(context.Background(), addr(i)); err != nil {
+			t.Fatalf("address %d within the global cap: %v", i, err)
+		}
+	}
+	// Each address is far under its own quota, but the faucet total is 300.
+	if _, err := f.Grant(context.Background(), addr(4)); !errors.Is(err, ErrGlobalQuotaExceeded) {
+		t.Fatalf("fourth address error = %v, want ErrGlobalQuotaExceeded", err)
+	}
+}
+
+func TestGlobalDailyLimitResetsOnTheNextUTCDay(t *testing.T) {
+	clock := &fakeClock{t: time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)}
+	f, err := New(&fakeFunder{}, Config{PerRequest: 100, DailyLimit: 200, GlobalDailyLimit: 100}, clock.now)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := f.Grant(context.Background(), addr(1)); err != nil {
+		t.Fatalf("first grant: %v", err)
+	}
+	if _, err := f.Grant(context.Background(), addr(2)); !errors.Is(err, ErrGlobalQuotaExceeded) {
+		t.Fatalf("second grant error = %v, want ErrGlobalQuotaExceeded", err)
+	}
+	clock.t = time.Date(2026, 12, 22, 0, 1, 0, 0, time.UTC)
+	if _, err := f.Grant(context.Background(), addr(2)); err != nil {
+		t.Fatalf("grant after midnight UTC must succeed: %v", err)
+	}
+}
+
+func TestNewRejectsGlobalLimitBelowOneRequest(t *testing.T) {
+	clock := &fakeClock{t: time.Now()}
+	if _, err := New(&fakeFunder{}, Config{PerRequest: 5, DailyLimit: 5, GlobalDailyLimit: 4}, clock.now); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("global limit below one request: %v", err)
 	}
 }

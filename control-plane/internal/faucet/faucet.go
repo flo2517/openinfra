@@ -30,10 +30,16 @@ type Funder interface {
 type Config struct {
 	PerRequest uint64
 	DailyLimit uint64
+	// GlobalDailyLimit caps the total granted across all addresses per UTC
+	// day, so a script that creates many accounts cannot empty the reserve.
+	GlobalDailyLimit uint64
 }
 
 // ErrQuotaExceeded means the address has used its daily quota.
 var ErrQuotaExceeded = errors.New("faucet: daily quota for this address is used up")
+
+// ErrGlobalQuotaExceeded means the faucet's total for the day is used up.
+var ErrGlobalQuotaExceeded = errors.New("faucet: the daily total for the faucet is used up")
 
 // ErrInvalidConfig means the configuration cannot grant anything sensible.
 var ErrInvalidConfig = errors.New("faucet: invalid configuration")
@@ -47,6 +53,9 @@ type Faucet struct {
 
 	mu      sync.Mutex
 	granted map[string]uint64 // key: UTC day + address hex
+	// globalDay and globalUsed track the faucet-wide total for globalDay.
+	globalDay  string
+	globalUsed uint64
 }
 
 // New builds a faucet. A nil now uses the wall clock.
@@ -59,6 +68,9 @@ func New(funder Funder, cfg Config, now func() time.Time) (*Faucet, error) {
 	}
 	if cfg.DailyLimit < cfg.PerRequest {
 		return nil, fmt.Errorf("%w: daily limit must cover one request", ErrInvalidConfig)
+	}
+	if cfg.GlobalDailyLimit < cfg.PerRequest {
+		return nil, fmt.Errorf("%w: global daily limit must cover one request", ErrInvalidConfig)
 	}
 	if now == nil {
 		now = time.Now
@@ -77,17 +89,26 @@ func (f *Faucet) Grant(ctx context.Context, dest [32]byte) (uint64, error) {
 	key := day + ":" + hex.EncodeToString(dest[:])
 	f.pruneOtherDays(day)
 
+	if f.globalDay != day {
+		f.globalDay = day
+		f.globalUsed = 0
+	}
 	used := f.granted[key]
 	if used+f.cfg.PerRequest > f.cfg.DailyLimit {
 		return 0, ErrQuotaExceeded
 	}
+	if f.globalUsed+f.cfg.PerRequest > f.cfg.GlobalDailyLimit {
+		return 0, ErrGlobalQuotaExceeded
+	}
 	f.granted[key] = used + f.cfg.PerRequest
+	f.globalUsed += f.cfg.PerRequest
 	if err := f.funder.FundAccount(ctx, dest, f.cfg.PerRequest); err != nil {
 		if used == 0 {
 			delete(f.granted, key)
 		} else {
 			f.granted[key] = used
 		}
+		f.globalUsed -= f.cfg.PerRequest
 		return 0, fmt.Errorf("faucet: transfer: %w", err)
 	}
 	return f.cfg.PerRequest, nil
