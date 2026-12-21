@@ -21,6 +21,7 @@ var ErrNoBlockSource = errors.New("lease calls need Config.BlockHeight")
 const (
 	leaseKindLeased byte = 1
 	leaseKindAcked  byte = 2
+	leaseKindDead   byte = 3 // moved to the dead letters of one consumer (ADR-060 §7)
 )
 
 type leaseKey struct {
@@ -34,6 +35,7 @@ type leaseState struct {
 	deadline uint64 // block height at which the lease expires
 	receives uint32
 	acked    bool
+	dead     bool
 }
 
 func (s *Store) leasePath(qh string) string {
@@ -117,6 +119,10 @@ func (s *Store) applyLease(key leaseKey, st leaseState) {
 		cur.acked = true
 		return
 	}
+	if st.dead {
+		cur.dead = true
+		return
+	}
 	cur.deadline = st.deadline
 	cur.receives = st.receives
 }
@@ -158,8 +164,9 @@ func parseLease(b []byte, qh string) (leaseKey, leaseState, int, error) {
 		deadline: binary.BigEndian.Uint64(body[73:81]),
 		receives: binary.BigEndian.Uint32(body[81:85]),
 		acked:    kind == leaseKindAcked,
+		dead:     kind == leaseKindDead,
 	}
-	if kind != leaseKindLeased && kind != leaseKindAcked {
+	if kind != leaseKindLeased && kind != leaseKindAcked && kind != leaseKindDead {
 		return leaseKey{}, leaseState{}, 0, fmt.Errorf("unknown lease kind %d", kind)
 	}
 	return key, st, 4 + leaseBodyLen + 4, nil
@@ -167,6 +174,10 @@ func parseLease(b []byte, qh string) (leaseKey, leaseState, int, error) {
 
 // writeLease appends one fsynced lease record and applies it.
 func (s *Store) writeLease(key leaseKey, kind byte, st leaseState) error {
+	// The flags follow the record kind, so the in-memory state and a replay
+	// of the log agree.
+	st.acked = kind == leaseKindAcked
+	st.dead = kind == leaseKindDead
 	f, err := s.leaseFile(key.queue)
 	if err != nil {
 		return err
@@ -189,9 +200,14 @@ func (s *Store) writeLease(key leaseKey, kind byte, st leaseState) error {
 }
 
 // Receive leases the lowest sequence of a producer's chain that this consumer
-// has not acked and that is not under a live lease. The lease runs for
-// visibilityBlocks finalized blocks. A message received maxReceives times is
-// skipped; the dead-letter queue (ADR-060 §7) is not built yet.
+// has not acked, has not dead-lettered, and that is not under a live lease.
+// The lease runs for visibilityBlocks finalized blocks. A message that has
+// already been received maxReceives times is moved to this consumer's dead
+// letters (signed lease-log record, ADR-060 §7) and not redelivered.
+
+// Note: this is a marker in the lease log, not a separate dead-letter queue
+// with its own queue id. A separate queue would need the producer to re-sign
+// the message under the new queue id, which ADR-060 does not yet define.
 func (s *Store) Receive(queueID []byte, producer, consumer [32]byte, visibilityBlocks uint64, maxReceives uint32) (Stored, error) {
 	if s.cfg.BlockHeight == nil {
 		return Stored{}, ErrNoBlockSource
@@ -207,14 +223,19 @@ func (s *Store) Receive(queueID []byte, producer, consumer [32]byte, visibilityB
 	for seq := c.firstSeq; seq <= c.tipSeq; seq++ {
 		lk := leaseKey{queue: qh, producer: producer, consumer: consumer, seq: seq}
 		st := s.leases[lk]
-		if st != nil && st.acked {
+		if st != nil && (st.acked || st.dead) {
 			continue
 		}
 		if st != nil && now < st.deadline {
 			continue // still leased
 		}
 		if st != nil && st.receives >= maxReceives {
-			continue // dead-letter pending (ADR-060 Q4)
+			// ADR-060 Q4: move to the dead letters. The record stays in the
+			// store; only this consumer's state changes.
+			if err := s.writeLease(lk, leaseKindDead, *st); err != nil {
+				return Stored{}, err
+			}
+			continue
 		}
 		next := leaseState{deadline: now + visibilityBlocks, receives: 1}
 		if st != nil {
@@ -249,8 +270,30 @@ func (s *Store) Ack(queueID []byte, producer, consumer [32]byte, sequence uint64
 	if st == nil {
 		return errors.New("ack without a lease")
 	}
+	if st.dead {
+		return errors.New("message is dead-lettered for this consumer")
+	}
 	if st.acked {
 		return nil
 	}
 	return s.writeLease(lk, leaseKindAcked, *st)
+}
+
+// DeadLetters lists the sequences moved to this consumer's dead letters, in
+// order. A dead-lettered record is still in the store until retention.
+func (s *Store) DeadLetters(queueID []byte, producer, consumer [32]byte) []uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	qh, key := chainKey(queueID, producer)
+	c := s.chains[key]
+	if c == nil {
+		return nil
+	}
+	var out []uint64
+	for seq := c.firstSeq; seq <= c.tipSeq; seq++ {
+		if st := s.leases[leaseKey{queue: qh, producer: producer, consumer: consumer, seq: seq}]; st != nil && st.dead {
+			out = append(out, seq)
+		}
+	}
+	return out
 }
