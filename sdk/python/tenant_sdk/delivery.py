@@ -19,7 +19,7 @@ from typing import Optional
 
 from .calls import ScheduleParams, encode_schedule_workload
 from .hpke_seal import PUBLIC_KEY_SIZE
-from .storage import RpcCall
+from .storage import RpcCall, decode_lease, lease_storage_key
 from .submit import submit_call
 from .xxhash import twox128
 
@@ -56,8 +56,8 @@ def encryption_key(rpc: RpcCall, provider: bytes) -> Optional[bytes]:
 
 def put_envelope(locator: str, lease_id: int, envelope: bytes, signature: bytes, timeout: float = 30.0) -> int:
     """PUTs the envelope to one locator; returns the HTTP status (the caller decides what each means)."""
-    if not 0 <= lease_id < 1 << 64:
-        raise DeliveryError("the lease id must fit in a u64")
+    if not _is_lease_id(lease_id):
+        raise DeliveryError("the lease id must be an integer in u64 (a bool is not one)")
     url = f"{locator.rstrip('/')}/envelopes/{lease_id}"
     request = urllib.request.Request(
         url,
@@ -75,3 +75,31 @@ def put_envelope(locator: str, lease_id: int, envelope: bytes, signature: bytes,
 def submit_schedule(rpc: RpcCall, consumer_seed: bytes, params: ScheduleParams, expected_genesis: bytes) -> str:
     """Signs and submits schedule_workload for the spec in params; returns the extrinsic hash."""
     return submit_call(rpc, consumer_seed, encode_schedule_workload(params), expected_genesis)
+
+
+def _is_lease_id(value: object) -> bool:
+    # bool is an int subclass in Python; a True lease id is not a lease id.
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 1 << 64
+
+
+def sealing_key_for_lease(rpc: RpcCall, lease_id: int) -> tuple[bytes, bytes]:
+    """(provider, public key) for a lease, both read at the finalized head.
+
+    The provider is the one the lease names in finalized chain state, never a caller's choice: a spec sealed
+    to a provider the lease does not name would go to the wrong machine. A lease that does not exist, or a
+    provider with no published key (not eligible for v2), is refused loudly, as tenantclient does.
+    """
+    if not _is_lease_id(lease_id):
+        raise DeliveryError("the lease id must be an integer in u64 (a bool is not one)")
+    head = rpc("chain_getFinalizedHead", [])
+    raw = rpc("state_getStorage", ["0x" + lease_storage_key(lease_id).hex(), head])
+    if raw is None:
+        raise DeliveryError(f"lease {lease_id} does not exist at the finalized head")
+    lease = decode_lease(bytes.fromhex(raw[2:]))
+    key_raw = rpc("state_getStorage", ["0x" + encryption_keys_storage_key(lease.provider).hex(), head])
+    if key_raw is None:
+        raise DeliveryError(f"provider {lease.provider.hex()} (lease {lease_id}) has no published encryption key")
+    value = bytes.fromhex(key_raw[2:])
+    if len(value) != PUBLIC_KEY_SIZE:
+        raise DeliveryError(f"EncryptionKeys is {len(value)} bytes, expected {PUBLIC_KEY_SIZE}")
+    return lease.provider, value
