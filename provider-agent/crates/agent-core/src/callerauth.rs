@@ -39,6 +39,9 @@ pub const SCHEME_ED25519: u8 = 0;
 pub const SCHEME_SR25519: u8 = 1;
 /// Substrate's signing context, which wallets and Polkadot.js sign with.
 pub const SR25519_CONTEXT: &[u8] = b"substrate";
+/// Hard ceiling on the request TTL. The restart fence uses this constant, not
+/// the configured TTL, so lowering the configuration cannot widen the fence.
+pub const MAX_TTL_CEILING_SECS: u64 = 300;
 /// Wire length of the signature: one scheme tag byte and 64 signature bytes.
 pub const SIGNATURE_WIRE_LEN: usize = 65;
 
@@ -104,18 +107,23 @@ pub trait FinalizedLeases: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallerAuthConfig {
     pub enabled: bool,
-    /// Largest allowed `expires_at - now`, which bounds nonce retention.
+    /// Largest allowed `expires_at - now`, which bounds nonce retention. Capped
+    /// at [`MAX_TTL_CEILING_SECS`].
     pub max_ttl_secs: u64,
-    /// Upper bound on remembered nonces.
+    /// Upper bound on remembered nonces, across all callers.
     pub max_nonces: usize,
+    /// Upper bound on remembered nonces for one caller account, so one caller
+    /// cannot fill the cache and refuse the others.
+    pub max_nonces_per_account: usize,
 }
 
 impl Default for CallerAuthConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            max_ttl_secs: 300,
+            max_ttl_secs: MAX_TTL_CEILING_SECS,
             max_nonces: 100_000,
+            max_nonces_per_account: 1_000,
         }
     }
 }
@@ -152,6 +160,8 @@ pub enum CallerAuthError {
     Replay,
     #[error("nonce cache is full")]
     NonceCacheFull,
+    #[error("this caller has too many outstanding requests")]
+    AccountNonceLimit,
     #[error("finalized lease read failed: {0}")]
     ChainRead(String),
 }
@@ -203,10 +213,11 @@ pub fn verify_signature(
 /// A remembered request: (account, provider, method, lease, nonce).
 type NonceKey = ([u8; 32], [u8; 32], String, u64, [u8; NONCE_LEN]);
 
-/// Remembered nonces: key -> expiry.
+/// Remembered nonces: key -> expiry, plus a count per caller account.
 #[derive(Default)]
 struct NonceCache {
     seen: HashMap<NonceKey, u64>,
+    per_account: HashMap<[u8; 32], usize>,
 }
 
 /// The Agent-side verifier. Holds the Agent's provider account, the time it
@@ -218,19 +229,27 @@ struct NonceCache {
 /// fence refuses every request that could have been issued before the restart.
 /// The cost is that requests issued in the `max_ttl_secs` window just before a
 /// restart are refused too, and the caller retries.
+///
+/// Clock: the verifier keeps the highest `now` it has seen, so a clock that
+/// steps back cannot revive an expired request. The Agent's clock must be
+/// synced (NTP or equivalent); a clock that starts behind the real time widens
+/// the window that the fence covers.
 pub struct CallerVerifier {
     config: CallerAuthConfig,
     agent_account: [u8; 32],
     started_at: u64,
+    high_water: std::sync::atomic::AtomicU64,
     nonces: Mutex<NonceCache>,
 }
 
 impl CallerVerifier {
-    pub fn new(config: CallerAuthConfig, agent_account: [u8; 32], started_at: u64) -> Self {
+    pub fn new(mut config: CallerAuthConfig, agent_account: [u8; 32], started_at: u64) -> Self {
+        config.max_ttl_secs = config.max_ttl_secs.min(MAX_TTL_CEILING_SECS);
         Self {
             config,
             agent_account,
             started_at,
+            high_water: std::sync::atomic::AtomicU64::new(started_at),
             nonces: Mutex::new(NonceCache::default()),
         }
     }
@@ -265,13 +284,19 @@ impl CallerVerifier {
         if req.provider != self.agent_account {
             return Err(CallerAuthError::WrongProvider);
         }
+        let prev = self
+            .high_water
+            .fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+        let now = prev.max(now);
         if now >= req.expires_at {
             return Err(CallerAuthError::Expired);
         }
         if req.expires_at - now > self.config.max_ttl_secs {
             return Err(CallerAuthError::TtlTooLong);
         }
-        if req.expires_at.saturating_sub(self.config.max_ttl_secs) < self.started_at {
+        // Latest possible issue time is expires_at - ceiling. At or before the
+        // start, the request may predate it, so it is refused.
+        if req.expires_at.saturating_sub(MAX_TTL_CEILING_SECS) <= self.started_at {
             return Err(CallerAuthError::PredatesStart);
         }
         verify_signature(req, body, genesis_hash)?;
@@ -290,8 +315,15 @@ impl CallerVerifier {
             return Err(CallerAuthError::NotConsumer);
         }
 
-        let mut cache = self.nonces.lock().unwrap_or_else(|p| p.into_inner());
-        cache.seen.retain(|_, expires_at| *expires_at > now);
+        let mut guard = self.nonces.lock().unwrap_or_else(|p| p.into_inner());
+        let NonceCache { seen, per_account } = &mut *guard;
+        seen.retain(|key, expires_at| {
+            let keep = *expires_at > now;
+            if !keep {
+                release(per_account, &key.0);
+            }
+            keep
+        });
         let key = (
             req.account,
             req.provider,
@@ -299,14 +331,29 @@ impl CallerVerifier {
             req.lease_id,
             req.nonce,
         );
-        if cache.seen.contains_key(&key) {
+        if seen.contains_key(&key) {
             return Err(CallerAuthError::Replay);
         }
-        if cache.seen.len() >= self.config.max_nonces {
+        if seen.len() >= self.config.max_nonces {
             return Err(CallerAuthError::NonceCacheFull);
         }
-        cache.seen.insert(key, req.expires_at);
+        let count = per_account.get(&req.account).copied().unwrap_or(0);
+        if count >= self.config.max_nonces_per_account {
+            return Err(CallerAuthError::AccountNonceLimit);
+        }
+        seen.insert(key, req.expires_at);
+        *per_account.entry(req.account).or_insert(0) += 1;
         Ok(())
+    }
+}
+
+/// Decrements an account's remembered-nonce count, dropping the entry at zero.
+fn release(per_account: &mut HashMap<[u8; 32], usize>, account: &[u8; 32]) {
+    if let Some(count) = per_account.get_mut(account) {
+        *count -= 1;
+        if *count == 0 {
+            per_account.remove(account);
+        }
     }
 }
 
@@ -712,5 +759,104 @@ mod tests {
         assert_eq!(check(&v, &first, b"b", &genesis(), 500, &leases), Ok(()));
         // After the first expires at 600, its slot is free again.
         assert_eq!(check(&v, &second, b"b", &genesis(), 700, &leases), Ok(()));
+    }
+
+    #[test]
+    fn a_request_expiring_exactly_at_the_fence_is_refused() {
+        let v = CallerVerifier::new(
+            CallerAuthConfig {
+                enabled: true,
+                ..CallerAuthConfig::default()
+            },
+            AGENT,
+            600,
+        );
+        // Expires at 900: the latest issue time is 600, the start itself.
+        let edge = signed(7, [17; NONCE_LEN], 900, b"body");
+        let leases = table(edge.account, true);
+        assert_eq!(
+            check(&v, &edge, b"body", &genesis(), 700, &leases),
+            Err(CallerAuthError::PredatesStart)
+        );
+    }
+
+    #[test]
+    fn lowering_the_configured_ttl_does_not_narrow_the_fence() {
+        let v = CallerVerifier::new(
+            CallerAuthConfig {
+                enabled: true,
+                max_ttl_secs: 60,
+                ..CallerAuthConfig::default()
+            },
+            AGENT,
+            600,
+        );
+        // Could have been issued at 400 with the full ceiling TTL, before start.
+        let old = signed(7, [18; NONCE_LEN], 700, b"body");
+        let leases = table(old.account, true);
+        assert_eq!(
+            check(&v, &old, b"body", &genesis(), 650, &leases),
+            Err(CallerAuthError::PredatesStart)
+        );
+    }
+
+    #[test]
+    fn a_clock_that_steps_back_cannot_revive_an_expired_request() {
+        let v = enabled();
+        let fresh = signed(7, [19; NONCE_LEN], 1_000, b"b");
+        let leases = table(fresh.account, true);
+        assert_eq!(check(&v, &fresh, b"b", &genesis(), 900, &leases), Ok(()));
+        // The clock now reads 800, but the verifier has seen 900.
+        let late = signed(7, [20; NONCE_LEN], 900, b"b");
+        assert_eq!(
+            check(&v, &late, b"b", &genesis(), 800, &leases),
+            Err(CallerAuthError::Expired)
+        );
+    }
+
+    #[test]
+    fn one_caller_cannot_fill_the_cache_for_others() {
+        let v = CallerVerifier::new(
+            CallerAuthConfig {
+                enabled: true,
+                max_nonces_per_account: 1,
+                ..CallerAuthConfig::default()
+            },
+            AGENT,
+            0,
+        );
+        let first = signed(7, [21; NONCE_LEN], 1_000, b"b");
+        let second = signed(7, [22; NONCE_LEN], 1_000, b"b");
+        let leases = table(first.account, true);
+        assert_eq!(check(&v, &first, b"b", &genesis(), 800, &leases), Ok(()));
+        assert_eq!(
+            check(&v, &second, b"b", &genesis(), 800, &leases),
+            Err(CallerAuthError::AccountNonceLimit)
+        );
+        // A different caller on another lease is not affected.
+        let other_key = SigningKey::from_bytes(&[2u8; 32]);
+        let other_account = other_key.verifying_key().to_bytes();
+        let d = digest(&genesis(), &AGENT, METHOD, 8, &[23; NONCE_LEN], 1_000, b"b");
+        let mut sig = vec![SCHEME_ED25519];
+        sig.extend_from_slice(&other_key.sign(&d).to_bytes());
+        let other = CallerRequest {
+            account: other_account,
+            provider: AGENT,
+            method: METHOD.to_string(),
+            lease_id: 8,
+            nonce: [23; NONCE_LEN],
+            expires_at: 1_000,
+            signature: sig,
+        };
+        let mut m = HashMap::new();
+        m.insert(
+            8,
+            LeaseView {
+                provider: AGENT,
+                consumer: other_account,
+                active: true,
+            },
+        );
+        assert_eq!(check(&v, &other, b"b", &genesis(), 800, &Table(m)), Ok(()));
     }
 }
