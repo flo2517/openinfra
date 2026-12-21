@@ -319,6 +319,33 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  # ADR-073: loads the workload network policy in the Docker host's network
+  # namespace and reloads it, so a firewall reload does not leave the host
+  # without it. It holds NET_ADMIN over the host network and nothing else; the
+  # Agents only check the result, and refuse to deploy without it.
+  workload-network-policy:
+    build:
+      context: ..
+      dockerfile: provider-agent/Dockerfile
+    entrypoint: ["/usr/local/bin/openinfra-agent", "network-policy", "apply", "--watch", "10"]
+    network_mode: host
+    user: "0:0"
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      OPENINFRA_WORKLOAD_ALLOW: ${PROVIDER_AGENT_WORKLOAD_ALLOW:-}
+    healthcheck:
+      test: ["CMD", "nft", "list", "table", "inet", "openinfra_isolation"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
   provider-agent:
     build:
       context: ..
@@ -371,6 +398,8 @@ services:
       control-plane:
         condition: service_healthy
       docker-socket-proxy:
+        condition: service_healthy
+      workload-network-policy:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "/usr/local/bin/openinfra-agent-healthcheck"]
@@ -456,6 +485,8 @@ services:
         condition: service_healthy
       docker-socket-proxy:
         condition: service_healthy
+      workload-network-policy:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "/usr/local/bin/openinfra-agent-healthcheck"]
       interval: 5s
@@ -512,6 +543,8 @@ services:
       control-plane:
         condition: service_healthy
       docker-socket-proxy:
+        condition: service_healthy
+      workload-network-policy:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "/usr/local/bin/openinfra-agent-healthcheck"]

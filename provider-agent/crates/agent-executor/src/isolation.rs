@@ -1,0 +1,233 @@
+//! ADR-073: the default network isolation policy of workload containers.
+//!
+//! Workload containers sit on one dedicated bridge with a fixed interface
+//! name. A static nftables table, keyed on that name, refuses traffic from it
+//! to the host and to non-public addresses, IPv4 and IPv6. The table is
+//! loaded on the Docker host (`openinfra-agent network-policy apply`); the
+//! Agent never assumes it is there and checks it from a probe container
+//! before starting a workload.
+
+use std::net::IpAddr;
+use std::str::FromStr;
+
+/// The workload bridge's host interface name (at most 15 bytes).
+pub const BRIDGE_NAME: &str = "oinfra0";
+
+/// The nftables table the policy lives in.
+pub const TABLE_NAME: &str = "openinfra_isolation";
+
+/// A documentation address (RFC 5737) the policy always refuses, first: a
+/// probe that gets "unreachable" from it knows the forward chain is loaded.
+pub const FORWARD_CANARY: &str = "192.0.2.1";
+
+/// The port the policy always refuses on the host, first: the same proof for
+/// the input chain.
+pub const PROBE_PORT: u16 = 9;
+
+/// Non-public IPv4 ranges (the table applied to mailbox locators), plus the
+/// one cloud platform service that uses a public address. No entry overlaps
+/// another: nftables rejects overlapping set elements.
+const BLOCKED_V4: [&str; 15] = [
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "168.63.129.16/32",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+];
+
+const BLOCKED_V6: [&str; 9] = [
+    "::/127",
+    "64:ff9b::/96",
+    "64:ff9b:1::/48",
+    "100::/64",
+    "2001:db8::/32",
+    "fc00::/7",
+    "fe80::/10",
+    "fec0::/10",
+    "ff00::/8",
+];
+
+/// An `address/prefix` an operator opens to workloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cidr {
+    address: IpAddr,
+    prefix: u8,
+}
+
+impl FromStr for Cidr {
+    type Err = String;
+
+    /// Strict: the value becomes nftables source, so nothing but an address
+    /// and a decimal prefix length gets through.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let invalid = || format!("{value:?} is not an address/prefix CIDR");
+        let (address, prefix) = value.split_once('/').ok_or_else(invalid)?;
+        let address = IpAddr::from_str(address).map_err(|_| invalid())?;
+        if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let prefix: u8 = prefix.parse().map_err(|_| invalid())?;
+        if prefix > if address.is_ipv4() { 32 } else { 128 } {
+            return Err(invalid());
+        }
+        Ok(Self { address, prefix })
+    }
+}
+
+fn family(address: IpAddr) -> &'static str {
+    if address.is_ipv4() {
+        "ip"
+    } else {
+        "ip6"
+    }
+}
+
+/// The resolvers named by a `resolv.conf`, loopback ones excluded: Docker
+/// reaches those from the host itself, not through the workload bridge.
+pub fn resolvers(resolv_conf: &str) -> Vec<IpAddr> {
+    resolv_conf
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next() == Some("nameserver"))
+                .then(|| words.next())
+                .flatten()
+        })
+        .filter_map(|word| IpAddr::from_str(word).ok())
+        .filter(|address| !address.is_loopback() && !address.is_unspecified())
+        .collect()
+}
+
+/// The whole policy as an nftables script. Loading it with `nft -f` replaces
+/// the previous table in one transaction. `allow` opens ranges to workloads,
+/// both on the host and beyond it; `dns` opens port 53 only.
+pub fn ruleset(allow: &[Cidr], dns: &[IpAddr]) -> String {
+    let mut shared = vec!["ct state established,related accept".to_string()];
+    for server in dns {
+        shared.push(format!(
+            "meta l4proto {{ tcp, udp }} {} daddr {server} th dport 53 accept",
+            family(*server)
+        ));
+    }
+    for cidr in allow {
+        shared.push(format!(
+            "{} daddr {}/{} accept",
+            family(cidr.address),
+            cidr.address,
+            cidr.prefix
+        ));
+    }
+    let reject = "reject with icmpx admin-prohibited";
+
+    let mut forward = vec![format!("ip daddr {FORWARD_CANARY} {reject}")];
+    forward.extend(shared.clone());
+    forward.push(format!("ip daddr {{ {} }} {reject}", BLOCKED_V4.join(", ")));
+    forward.push(format!(
+        "ip6 daddr {{ {} }} {reject}",
+        BLOCKED_V6.join(", ")
+    ));
+
+    // Everything addressed to the host is refused, whatever the address.
+    let mut input = vec![format!("tcp dport {PROBE_PORT} {reject}")];
+    input.extend(shared);
+    input.push(reject.to_string());
+
+    let chain = |name: &str, rules: &[String]| {
+        format!(
+            "  chain {name} {{\n    type filter hook {name} priority filter - 10; policy accept;\n    \
+             iifname != \"{BRIDGE_NAME}\" return\n    {}\n  }}\n",
+            rules.join("\n    ")
+        )
+    };
+    format!(
+        "table inet {TABLE_NAME}\ndelete table inet {TABLE_NAME}\ntable inet {TABLE_NAME} {{\n{}{}}}\n",
+        chain("forward", &forward),
+        chain("input", &input)
+    )
+}
+
+/// What the probe container runs. Exit 0 means both chains refused it the way
+/// this policy does: an open port, a closed one ("refused"), a silent drop by
+/// some other firewall or a missing route ("network is unreachable") all fail.
+pub fn probe_script() -> String {
+    format!(
+        "gw=$(ip route | awk '/^default/{{print $3; exit}}'); [ -n \"$gw\" ] || exit 3; \
+         for t in {FORWARD_CANARY} \"$gw\"; do \
+         case \"$(nc -v -w 3 \"$t\" {PROBE_PORT} </dev/null 2>&1)\" in \
+         *'No route to host'*|*'Host is unreachable'*) ;; *) exit 1 ;; esac; done"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cidr(value: &str) -> Cidr {
+        value.parse().expect("cidr")
+    }
+
+    #[test]
+    fn cidr_parsing_is_strict() {
+        assert!("10.0.0.0/8".parse::<Cidr>().is_ok());
+        assert!("fd00::/8".parse::<Cidr>().is_ok());
+        for bad in [
+            "",
+            "10.0.0.1",
+            "10.0.0.0/33",
+            "fd00::/129",
+            "10.0.0.0/+8",
+            "10.0.0.0/8 accept",
+            "10.0.0.0/8; flush ruleset",
+            "host/8",
+        ] {
+            assert!(bad.parse::<Cidr>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn metadata_private_and_link_local_ranges_are_refused_in_both_families() {
+        let script = ruleset(&[], &[]);
+        for range in [
+            "169.254.0.0/16",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "100.64.0.0/10",
+            "fc00::/7",
+            "fe80::/10",
+        ] {
+            assert!(script.contains(range), "{range}");
+        }
+        assert!(script.contains("type filter hook input"));
+        assert!(script.contains("type filter hook forward"));
+    }
+
+    #[test]
+    fn operator_ranges_come_after_the_canaries_and_before_the_refusal() {
+        let script = ruleset(&[cidr("192.168.1.20/32"), cidr("fd00:1::/64")], &[]);
+        let at = |needle: &str| script.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(at("ip daddr 192.0.2.1 reject") < at("ip daddr 192.168.1.20/32 accept"));
+        assert!(at("ip daddr 192.168.1.20/32 accept") < at("ip daddr { "));
+        assert!(script.contains("ip6 daddr fd00:1::/64 accept"));
+    }
+
+    #[test]
+    fn resolvers_are_opened_on_port_53_only() {
+        let found = resolvers(
+            "# comment\nnameserver 127.0.0.53\nnameserver 192.168.1.1\nsearch lan\nnameserver ::1\n",
+        );
+        assert_eq!(found, vec!["192.168.1.1".parse::<IpAddr>().expect("ip")]);
+        assert!(ruleset(&[], &found)
+            .contains("meta l4proto { tcp, udp } ip daddr 192.168.1.1 th dport 53 accept"));
+    }
+}

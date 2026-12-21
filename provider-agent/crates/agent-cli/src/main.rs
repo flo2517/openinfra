@@ -1,6 +1,7 @@
 mod channel_binding;
 mod float;
 mod mtls;
+mod network_policy;
 mod pki;
 mod storage;
 
@@ -130,6 +131,10 @@ enum Commands {
     /// to answer "which account do I fund?" for the dev funding script
     /// (deployments/scripts/fund-dev-providers.sh).
     Account,
+    /// ADR-073: the network policy that keeps workloads away from the host,
+    /// its local network and cloud metadata.
+    #[command(subcommand)]
+    NetworkPolicy(network_policy::NetworkPolicyCommand),
 }
 
 /// The config `init` writes (ADR-044 Amendment 2). `pull` is the default
@@ -179,7 +184,24 @@ async fn handle_doctor() -> Result<()> {
     println!("Identity: {}", if identity_ok { "OK" } else { "MISSING" });
     println!("Config: {}", if config_ok { "OK" } else { "MISSING" });
     println!("Docker: {}", if docker_ok { "OK" } else { "UNAVAILABLE" });
+    println!("Network isolation: {}", isolation_status().await);
     Ok(())
+}
+
+/// ADR-073: runs the same probe a deploy runs.
+async fn isolation_status() -> String {
+    use agent_executor::ContainerEngine;
+    let image = load_config()
+        .map(|config| config.executor.isolation_probe_image)
+        .unwrap_or_else(|_| agent_core::default_isolation_probe_image());
+    let outcome = match agent_executor::BollardEngine::connect() {
+        Ok(engine) => engine.with_probe_image(image).verify_isolation().await,
+        Err(error) => Err(error),
+    };
+    match outcome {
+        Ok(()) => "OK".to_string(),
+        Err(error) => format!("NOT ENFORCED ({error})"),
+    }
 }
 
 /// Derives the Agent's 32-byte chain account from its identity key: the
@@ -2092,6 +2114,7 @@ async fn main() -> Result<()> {
         Commands::Bond { amount } => handle_bond(amount).await?,
         Commands::Register => handle_register().await?,
         Commands::Account => handle_account().await?,
+        Commands::NetworkPolicy(command) => network_policy::run(command).await?,
         Commands::Status => error!("status is not implemented"),
     }
     Ok(())

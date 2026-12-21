@@ -8,6 +8,21 @@ The Agent listens on `127.0.0.1:50052` at the host boundary and advertises `http
 
 ADR-025 §3 gives the Agent process `CAP_NET_ADMIN` (`cap_add: [NET_ADMIN]` in `docker-compose.yml`, added back after `cap_drop: ALL`) so it can run `tc qdisc replace ... tbf` against the host side of a workload's veth pair, enforcing that workload's reserved egress rate as a fourth quota alongside the CPU/memory/PID limits Docker's own `HostConfig` already applies. This is a standing capability increase for the Agent's own process, explicitly signed off (see the ADR's Status line) rather than self-accepted, because it is new privilege over host networking, not just the Docker socket access the Agent already had via the proxy. It does **not** extend to the workload containers the Agent creates: their own `HostConfig` keeps `cap_drop: ALL` / `no-new-privileges` independently, applied by `agent-executor` per container, unaffected by this Compose-level grant to the Agent's own process.
 
+## Workload network isolation
+
+Workloads reach the internet, not the provider: by default the host, private and link-local ranges
+(cloud metadata included) are refused ([ADR-073](../docs/adr/073-workload-isolation.md)). The Agent
+refuses to deploy until the policy is loaded on the Docker host.
+
+- **Compose:** the `workload-network-policy` service loads it and reloads it every 10 seconds. Open
+  ranges with `PROVIDER_AGENT_WORKLOAD_ALLOW` in `.env` (comma-separated CIDRs).
+- **Agent run natively:** `sudo openinfra-agent network-policy apply --watch 10`, under your service
+  manager. `--allow CIDR` (repeatable) opens a range; `network-policy print` shows the rules.
+- **Check:** `openinfra-agent doctor` prints `Network isolation: OK`.
+
+The Agent probes with a small pinned busybox image (`executor.isolation_probe_image`), pulled on
+first use. A host without registry access needs it loaded beforehand.
+
 ## Docker boundary
 
 The Agent does **not** mount `/var/run/docker.sock`. A dedicated, digest-pinned socket proxy exposes only Docker container, image, info, version, ping, and required `POST` endpoints on the internal `docker-executor` network. Only the Agent joins that network; the Control Plane and other services cannot reach the proxy. The proxy alone mounts the socket. This reduces accidental API exposure but is not a complete authorization boundary: Docker container creation can still imply host-level impact, and access to the Docker socket remains root-equivalent. The proxy also needs a writable container layer to render its HAProxy configuration at boot. Do not expose port `2375`, reuse this development configuration on an untrusted host, or attach unrelated services to `docker-executor`.
