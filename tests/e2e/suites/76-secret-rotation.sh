@@ -201,7 +201,6 @@ forged_out="$("$E2E_BIN_DIR/tenantctl" secret-update \
 forged_rc=$?
 set -e
 [[ "$forged_rc" != "0" ]] || fail "row 4: an update under a different wallet was accepted by the mailbox"
-grep -q "403" <<<"$forged_out" || log "row 4: note: the refusal did not name 403 (output: $forged_out)"
 sleep 30
 [[ "$(cat "$host_file")" == "value-two" ]] || fail "row 4: a wrong-wallet update changed the host file"
 [[ "$(container_db "$row1_workload")" == "value-two" ]] || fail "row 4: a wrong-wallet update changed the container"
