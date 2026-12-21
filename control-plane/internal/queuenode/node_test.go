@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -327,5 +329,63 @@ func TestReplayCacheDropsExpiredEntries(t *testing.T) {
 	f.start(t)
 	if n := len(f.node.replay.seen); n != 0 {
 		t.Fatalf("expired replay entries kept after restart: %d", n)
+	}
+}
+
+func TestTornTailToleratedOnStart(t *testing.T) {
+	dir := t.TempDir()
+	// One complete record, then a partial line with no newline (crash mid-write).
+	log := "aa 2000\nbb 20"
+	if err := os.WriteFile(filepath.Join(dir, "replay.log"), []byte(log), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := openReplayCache(dir, 1000)
+	if err != nil {
+		t.Fatalf("start with torn tail: %v", err)
+	}
+	defer c.close()
+	if len(c.seen) != 1 || c.seen["aa"] != 2000 {
+		t.Fatalf("want only the complete record, got %v", c.seen)
+	}
+	// The partial line is gone from disk, so the next append starts a fresh line.
+	data, _ := os.ReadFile(filepath.Join(dir, "replay.log"))
+	if string(data) != "aa 2000\n" {
+		t.Fatalf("log not truncated to the last newline: %q", data)
+	}
+	if err := c.take("cc", 3000, 1000); err != nil {
+		t.Fatal(err)
+	}
+	c.close()
+	c2, err := openReplayCache(dir, 1000)
+	if err != nil {
+		t.Fatalf("restart after append: %v", err)
+	}
+	defer c2.close()
+	if len(c2.seen) != 2 {
+		t.Fatalf("append after torn tail glued onto the partial line: %v", c2.seen)
+	}
+}
+
+func TestExpiredKeysPrunedWhileRunning(t *testing.T) {
+	c, err := openReplayCache(t.TempDir(), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.close()
+	if err := c.take("short", 1100, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.take("long", 5000, 1000); err != nil {
+		t.Fatal(err)
+	}
+	// No restart: a later request sweeps the expired key from memory.
+	if err := c.take("third", 6000, 1200); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.seen["short"]; ok {
+		t.Fatal("expired key still held in memory while running")
+	}
+	if len(c.seen) != 2 {
+		t.Fatalf("want 2 live keys, got %d", len(c.seen))
 	}
 }
