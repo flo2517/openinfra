@@ -3,7 +3,7 @@ pub mod container_stats;
 pub mod gpu_assignment;
 pub mod observation_logs;
 mod rate_limit;
-mod secret_store;
+pub mod secret_store;
 mod security_group;
 pub mod usage_meter;
 pub mod vm;
