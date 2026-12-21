@@ -40,8 +40,10 @@ func runKeystore(args []string) error {
 		return runKeystoreNew(args[1:])
 	case "migrate":
 		return runKeystoreMigrate(args[1:])
+	case "observation":
+		return runKeystoreObservation(args[1:])
 	default:
-		return fmt.Errorf("unknown keystore command %q (want new or migrate)", args[0])
+		return fmt.Errorf("unknown keystore command %q (want new, migrate or observation)", args[0])
 	}
 }
 
