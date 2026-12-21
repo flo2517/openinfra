@@ -12,3 +12,4 @@
 
 pub mod archive;
 pub mod hash;
+pub mod seal;

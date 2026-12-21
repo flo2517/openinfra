@@ -2,7 +2,7 @@
 
 use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -215,115 +215,286 @@ fn unsupported(path: &[u8], why: &'static str) -> ArchiveError {
     }
 }
 
-/// Walks the directory open at dirfd. Every child is opened relative to its
-/// parent with O_NOFOLLOW; its type is decided on the descriptor.
-fn walk(
+/// Limits of the walk: depth of open directory descriptors, and entries per
+/// directory (the listing of one directory is the only thing held in memory).
+pub const MAX_DEPTH: usize = 128;
+pub const MAX_DIR_ENTRIES: usize = 1 << 16;
+const READ_BUF: usize = 64 * 1024;
+
+fn same_stat(a: &libc::stat, b: &libc::stat) -> bool {
+    a.st_dev == b.st_dev
+        && a.st_ino == b.st_ino
+        && a.st_size == b.st_size
+        && a.st_mtime == b.st_mtime
+        && a.st_mtime_nsec == b.st_mtime_nsec
+        && a.st_ctime == b.st_ctime
+        && a.st_ctime_nsec == b.st_ctime_nsec
+}
+
+/// Writes one record header; the data (if any) follows from the caller.
+fn write_header(
+    out: &mut dyn Write,
+    path: &[u8],
+    kind: Kind,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    mtime: i64,
+    data_len: u64,
+) -> io::Result<()> {
+    let mut h = Vec::with_capacity(2 + path.len() + 29);
+    h.extend_from_slice(&(path.len() as u16).to_le_bytes());
+    h.extend_from_slice(path);
+    h.push(kind as u8);
+    h.extend_from_slice(&mode.to_le_bytes());
+    h.extend_from_slice(&uid.to_le_bytes());
+    h.extend_from_slice(&gid.to_le_bytes());
+    h.extend_from_slice(&mtime.to_le_bytes());
+    h.extend_from_slice(&data_len.to_le_bytes());
+    out.write_all(&h)
+}
+
+struct Walk<'a> {
+    out: &'a mut dyn Write,
+    total: u64,
+    buf: Vec<u8>,
+}
+
+fn changed(path: &[u8]) -> ArchiveError {
+    ArchiveError::Changed(String::from_utf8_lossy(path).into_owned())
+}
+
+struct Child {
+    name: Vec<u8>,
+    st: libc::stat,
+    /// Stat of a directory as recorded when its record was written.
+    recorded: Option<libc::stat>,
+}
+
+/// One step of the walk. A directory has two events: its record, at the key
+/// of its name, and its subtree, at the key "name/". Every path under the
+/// directory sorts between those two keys, so emitting the events in key
+/// order produces ARCHIVE_V1 order without holding a subtree in memory.
+#[derive(Clone, Copy)]
+enum Event {
+    Record(usize),
+    Subtree(usize),
+}
+
+fn child_path(dir_path: &[u8], name: &[u8]) -> Result<Vec<u8>, ArchiveError> {
+    let mut path = dir_path.to_vec();
+    if !dir_path.is_empty() {
+        path.push(b'/');
+    }
+    path.extend_from_slice(name);
+    validate_path(&path)?;
+    Ok(path)
+}
+
+/// Writes the record of one child (a file, a link, or a directory's own record).
+fn write_record(
+    w: &mut Walk,
     dirfd: RawFd,
-    prefix: &[u8],
-    out: &mut Vec<Entry>,
-    total: &mut u64,
+    dir_path: &[u8],
+    child: &mut Child,
 ) -> Result<(), ArchiveError> {
-    for name in list_dir(dirfd)? {
-        let mut path = prefix.to_vec();
-        if !prefix.is_empty() {
-            path.push(b'/');
+    let path = child_path(dir_path, &child.name)?;
+    let cname = CString::new(child.name.clone())
+        .map_err(|_| ArchiveError::PathRejected(String::from_utf8_lossy(&path).into_owned()))?;
+    let st = child.st;
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFDIR => {
+            let fd = openat_nofollow(dirfd, &cname, true)?;
+            let fst = fstat(fd.as_raw_fd())?;
+            if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino)
+                || fst.st_mode & libc::S_IFMT != libc::S_IFDIR
+            {
+                return Err(changed(&path));
+            }
+            if xattr_count_fd(fd.as_raw_fd())? > 0 {
+                return Err(unsupported(&path, "extended attributes"));
+            }
+            write_header(
+                w.out,
+                &path,
+                Kind::Dir,
+                fst.st_mode & MAX_MODE,
+                fst.st_uid,
+                fst.st_gid,
+                fst.st_mtime,
+                0,
+            )?;
+            child.recorded = Some(fst);
+            Ok(())
         }
-        path.extend_from_slice(&name);
-        validate_path(&path)?;
+        libc::S_IFREG => {
+            let fd = openat_nofollow(dirfd, &cname, false)?;
+            let fst = fstat(fd.as_raw_fd())?;
+            if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino)
+                || fst.st_mode & libc::S_IFMT != libc::S_IFREG
+            {
+                return Err(changed(&path));
+            }
+            if fst.st_nlink > 1 {
+                return Err(unsupported(&path, "hard link"));
+            }
+            if xattr_count_fd(fd.as_raw_fd())? > 0 {
+                return Err(unsupported(&path, "extended attributes"));
+            }
+            let size = fst.st_size as u64;
+            if size > MAX_FILE {
+                return Err(ArchiveError::TooLarge);
+            }
+            w.total = w.total.checked_add(size).ok_or(ArchiveError::TooLarge)?;
+            if w.total > MAX_TOTAL {
+                return Err(ArchiveError::TooLarge);
+            }
+            write_header(
+                w.out,
+                &path,
+                Kind::File,
+                fst.st_mode & MAX_MODE,
+                fst.st_uid,
+                fst.st_gid,
+                fst.st_mtime,
+                size,
+            )?;
+            let mut f = File::from(fd);
+            let mut remaining = size;
+            while remaining > 0 {
+                let want = remaining.min(READ_BUF as u64) as usize;
+                let n = f.read(&mut w.buf[..want])?;
+                if n == 0 {
+                    return Err(changed(&path)); // the file shrank under the reader
+                }
+                w.out.write_all(&w.buf[..n])?;
+                remaining -= n as u64;
+            }
+            // The file must end exactly here, and must not have changed.
+            if f.read(&mut w.buf[..1])? != 0 {
+                return Err(changed(&path));
+            }
+            let after = fstat(f.as_raw_fd())?;
+            if !same_stat(&fst, &after) {
+                return Err(changed(&path));
+            }
+            Ok(())
+        }
+        libc::S_IFLNK => {
+            let target = readlinkat(dirfd, &cname)?;
+            if !link_stays_inside(&path, &target) {
+                return Err(ArchiveError::OutsideVolume(
+                    String::from_utf8_lossy(&path).into_owned(),
+                ));
+            }
+            if xattr_count_link(dirfd, &cname)? > 0 {
+                return Err(unsupported(&path, "extended attributes"));
+            }
+            let again = fstatat_nofollow(dirfd, &cname)?;
+            if !same_stat(&st, &again) {
+                return Err(changed(&path));
+            }
+            w.total = w
+                .total
+                .checked_add(target.len() as u64)
+                .ok_or(ArchiveError::TooLarge)?;
+            if w.total > MAX_TOTAL {
+                return Err(ArchiveError::TooLarge);
+            }
+            write_header(
+                w.out,
+                &path,
+                Kind::Symlink,
+                st.st_mode & MAX_MODE,
+                st.st_uid,
+                st.st_gid,
+                st.st_mtime,
+                target.len() as u64,
+            )?;
+            w.out.write_all(&target)?;
+            Ok(())
+        }
+        _ => Err(unsupported(&path, "device, fifo or socket")),
+    }
+}
+
+/// Walks the subtree of one directory child, reopened by name. It must still
+/// be the directory whose record was written, and the walk ends by checking
+/// that the directory did not change while its children were written.
+fn walk_subtree(
+    w: &mut Walk,
+    dirfd: RawFd,
+    dir_path: &[u8],
+    child: &Child,
+    depth: usize,
+) -> Result<(), ArchiveError> {
+    let path = child_path(dir_path, &child.name)?;
+    let recorded = child.recorded.ok_or_else(|| changed(&path))?;
+    let cname = CString::new(child.name.clone())
+        .map_err(|_| ArchiveError::PathRejected(String::from_utf8_lossy(&path).into_owned()))?;
+    let fd = openat_nofollow(dirfd, &cname, true)?;
+    let fst = fstat(fd.as_raw_fd())?;
+    if !same_stat(&recorded, &fst) {
+        return Err(changed(&path));
+    }
+    walk(w, fd.as_raw_fd(), &path, &fst, depth)
+}
+
+/// Walks the directory open at dirfd, whose own stat is `dst`.
+fn walk(
+    w: &mut Walk,
+    dirfd: RawFd,
+    dir_path: &[u8],
+    dst: &libc::stat,
+    depth: usize,
+) -> Result<(), ArchiveError> {
+    if depth > MAX_DEPTH {
+        return Err(unsupported(dir_path, "directory nesting too deep"));
+    }
+    let names = list_dir(dirfd)?;
+    if names.len() > MAX_DIR_ENTRIES {
+        return Err(ArchiveError::TooLarge);
+    }
+    let mut children: Vec<Child> = Vec::with_capacity(names.len());
+    for name in names {
         let cname = CString::new(name.clone())
-            .map_err(|_| ArchiveError::PathRejected(String::from_utf8_lossy(&path).into_owned()))?;
+            .map_err(|_| ArchiveError::PathRejected(String::from_utf8_lossy(&name).into_owned()))?;
         let st = fstatat_nofollow(dirfd, &cname)?;
-        match st.st_mode & libc::S_IFMT {
-            libc::S_IFDIR => {
-                let fd = openat_nofollow(dirfd, &cname, true)?;
-                let fst = fstat(fd.as_raw_fd())?;
-                if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino)
-                    || fst.st_mode & libc::S_IFMT != libc::S_IFDIR
-                {
-                    return Err(ArchiveError::Changed(
-                        String::from_utf8_lossy(&path).into_owned(),
-                    ));
-                }
-                if xattr_count_fd(fd.as_raw_fd())? > 0 {
-                    return Err(unsupported(&path, "extended attributes"));
-                }
-                out.push(Entry {
-                    path: path.clone(),
-                    kind: Kind::Dir,
-                    mode: fst.st_mode & MAX_MODE,
-                    uid: fst.st_uid,
-                    gid: fst.st_gid,
-                    mtime: fst.st_mtime,
-                    data: Vec::new(),
-                });
-                walk(fd.as_raw_fd(), &path, out, total)?;
-            }
-            libc::S_IFREG => {
-                let fd = openat_nofollow(dirfd, &cname, false)?;
-                let fst = fstat(fd.as_raw_fd())?;
-                if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino)
-                    || fst.st_mode & libc::S_IFMT != libc::S_IFREG
-                {
-                    return Err(ArchiveError::Changed(
-                        String::from_utf8_lossy(&path).into_owned(),
-                    ));
-                }
-                if fst.st_nlink > 1 {
-                    return Err(unsupported(&path, "hard link"));
-                }
-                if xattr_count_fd(fd.as_raw_fd())? > 0 {
-                    return Err(unsupported(&path, "extended attributes"));
-                }
-                let mut data = Vec::new();
-                File::from(fd).take(MAX_FILE + 1).read_to_end(&mut data)?;
-                if data.len() as u64 > MAX_FILE {
-                    return Err(ArchiveError::TooLarge);
-                }
-                *total += data.len() as u64;
-                if *total > MAX_TOTAL {
-                    return Err(ArchiveError::TooLarge);
-                }
-                out.push(Entry {
-                    path,
-                    kind: Kind::File,
-                    mode: fst.st_mode & MAX_MODE,
-                    uid: fst.st_uid,
-                    gid: fst.st_gid,
-                    mtime: fst.st_mtime,
-                    data,
-                });
-            }
-            libc::S_IFLNK => {
-                let target = readlinkat(dirfd, &cname)?;
-                if !link_stays_inside(&path, &target) {
-                    return Err(ArchiveError::OutsideVolume(
-                        String::from_utf8_lossy(&path).into_owned(),
-                    ));
-                }
-                if xattr_count_link(dirfd, &cname)? > 0 {
-                    return Err(unsupported(&path, "extended attributes"));
-                }
-                *total += target.len() as u64;
-                out.push(Entry {
-                    path,
-                    kind: Kind::Symlink,
-                    mode: st.st_mode & MAX_MODE,
-                    uid: st.st_uid,
-                    gid: st.st_gid,
-                    mtime: st.st_mtime,
-                    data: target,
-                });
-            }
-            _ => return Err(unsupported(&path, "device, fifo or socket")),
+        children.push(Child {
+            name,
+            st,
+            recorded: None,
+        });
+    }
+    let mut events: Vec<(Vec<u8>, Event)> = Vec::with_capacity(children.len() * 2);
+    for (i, c) in children.iter().enumerate() {
+        events.push((c.name.clone(), Event::Record(i)));
+        if c.st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            let mut key = c.name.clone();
+            key.push(b'/');
+            events.push((key, Event::Subtree(i)));
         }
+    }
+    events.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (_, ev) in events {
+        match ev {
+            Event::Record(i) => write_record(w, dirfd, dir_path, &mut children[i])?,
+            Event::Subtree(i) => walk_subtree(w, dirfd, dir_path, &children[i], depth + 1)?,
+        }
+    }
+    // A child added, removed or renamed during the walk changes the directory.
+    let end = fstat(dirfd)?;
+    if !same_stat(dst, &end) {
+        return Err(changed(dir_path));
     }
     Ok(())
 }
 
-/// Archives the volume at root into an ARCHIVE_V1 stream. Root must be a real
-/// directory (not a symlink, not a file). The result is sorted like the Go
-/// writer: the root first, then every other path in byte order.
-pub fn archive_directory(root: &Path) -> Result<Vec<u8>, ArchiveError> {
+/// Streams the ARCHIVE_V1 record stream of the volume at root into out. Root
+/// must be a real directory. Memory is bounded by one read buffer and one
+/// directory listing; the walk fails closed on any change it can see.
+pub fn archive_to(root: &Path, out: &mut dyn Write) -> Result<(), ArchiveError> {
     let c =
         CString::new(root.as_os_str().as_bytes()).map_err(|_| ArchiveError::RootNotDirectory)?;
     let fd = cvt(unsafe {
@@ -341,22 +512,31 @@ pub fn archive_directory(root: &Path) -> Result<Vec<u8>, ArchiveError> {
     if xattr_count_fd(root_fd.as_raw_fd())? > 0 {
         return Err(unsupported(ROOT_PATH, "extended attributes"));
     }
-    let mut entries = Vec::new();
-    let mut total = 0u64;
-    walk(root_fd.as_raw_fd(), &[], &mut entries, &mut total)?;
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    let mut all = Vec::with_capacity(entries.len() + 1);
-    all.push(Entry {
-        path: ROOT_PATH.to_vec(),
-        kind: Kind::Dir,
-        mode: st.st_mode & MAX_MODE,
-        uid: st.st_uid,
-        gid: st.st_gid,
-        mtime: st.st_mtime,
-        data: Vec::new(),
-    });
-    all.extend(entries);
-    encode(&all)
+    write_header(
+        out,
+        ROOT_PATH,
+        Kind::Dir,
+        st.st_mode & MAX_MODE,
+        st.st_uid,
+        st.st_gid,
+        st.st_mtime,
+        0,
+    )?;
+    let mut w = Walk {
+        out,
+        total: 0,
+        buf: vec![0u8; READ_BUF],
+    };
+    walk(&mut w, root_fd.as_raw_fd(), &[], &st, 0)?;
+    w.out.write_all(&[0, 0])?;
+    Ok(())
+}
+
+/// Archives the volume into a plain byte vector (tests and small volumes).
+pub fn archive_directory(root: &Path) -> Result<Vec<u8>, ArchiveError> {
+    let mut out = Vec::new();
+    archive_to(root, &mut out)?;
+    Ok(out)
 }
 
 /// Writes the record stream for entries, which must already be in the order
