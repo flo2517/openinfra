@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -467,7 +468,18 @@ func (r *PostgresRepository) SubmitProviderSigned(ctx context.Context, providerI
 		}
 		return &ErrRejected{Reason: reason}
 	}
-	if entry.SubjectType != SubjectWorkloadLifecycle {
+	workloadID := string(entry.SubjectID)
+	switch entry.SubjectType {
+	case SubjectWorkloadLifecycle:
+	case SubjectProviderAttested:
+		// subject_id is "<provider_id>:<workload_id>". Only the submitting
+		// provider may write its own chain, whatever workload it names.
+		prefix, rest, found := strings.Cut(string(entry.SubjectID), ":")
+		if !found || prefix != providerID {
+			return reject(ErrNotSubjectOwner)
+		}
+		workloadID = rest
+	default:
 		return reject(ErrSubjectTypeNotProviderSignable)
 	}
 	if entry.ChainAnchor != nil {
@@ -488,7 +500,7 @@ func (r *PostgresRepository) SubmitProviderSigned(ctx context.Context, providerI
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	var owned bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workloads WHERE workload_id::text = $1 AND provider_id = $2)`, string(entry.SubjectID), providerID).Scan(&owned); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workloads WHERE workload_id::text = $1 AND provider_id = $2)`, workloadID, providerID).Scan(&owned); err != nil {
 		return fmt.Errorf("eventlog: check subject ownership: %w", err)
 	}
 	if !owned {

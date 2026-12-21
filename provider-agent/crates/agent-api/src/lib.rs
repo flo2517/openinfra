@@ -549,6 +549,17 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             return Err(Status::invalid_argument(message));
         }
 
+        // ADR-051 §3: the TSI public key decides who may rotate a tenant's
+        // secrets, so it is honoured only from the consumer-signed sealed spec.
+        // A push-path DeployRequest that names one is refused, never stored.
+        if let Err(message) = secrets::refuse_custodial_tsi(&req.tsi_public_key) {
+            warn!(
+                workload_id = %req.workload_id,
+                "deploy refused: TSI key on the push path"
+            );
+            return Err(Status::invalid_argument(message));
+        }
+
         // Issue #228 Phase A slice 2 (ADR-044 §3, design §3.1): the chain
         // verification runs strictly AFTER the disconnect gate above and
         // BEFORE the CmdDeploy event -- before the executor is called, for

@@ -89,7 +89,7 @@ type loc struct {
 
 type segment struct {
 	path   string
-	f      *os.File
+	f      fsFile
 	size   int64
 	count  int
 	newest int64 // unix seconds of the newest record
@@ -113,7 +113,7 @@ type Store struct {
 	chains map[string]*chain // key: queueHex/producerHex
 	queues map[string]int64  // queueHex -> bytes
 	leases map[leaseKey]*leaseState
-	lfiles map[string]*os.File // queueHex -> leases.log
+	lfiles map[string]fsFile // queueHex -> leases.log
 	trunc  []TruncationReport
 	closed bool
 }
@@ -149,7 +149,7 @@ func Open(cfg Config) (*Store, error) {
 		cfg.Now = time.Now
 	}
 	s := &Store{cfg: cfg, chains: map[string]*chain{}, queues: map[string]int64{},
-		leases: map[leaseKey]*leaseState{}, lfiles: map[string]*os.File{}}
+		leases: map[leaseKey]*leaseState{}, lfiles: map[string]fsFile{}}
 	if err := s.load(); err != nil {
 		s.Close()
 		return nil, err
@@ -294,7 +294,7 @@ func (s *Store) Sweep() (int, error) {
 			if err := seg.f.Close(); err != nil {
 				return removed, err
 			}
-			if err := os.Remove(seg.path); err != nil {
+			if err := fsys.Remove(seg.path); err != nil {
 				return removed, err
 			}
 			var freed int64
@@ -347,7 +347,7 @@ func (s *Store) activeSegment(c *chain, qh string, producer [32]byte, n int64) (
 		return nil, err
 	}
 	path := filepath.Join(dir, fmt.Sprintf("%08d.log", len(c.segs)+1))
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := fsys.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -376,7 +376,7 @@ func (s *Store) readLoc(l loc) (Stored, error) {
 // load rebuilds every chain from its segment files.
 func (s *Store) load() error {
 	root := filepath.Join(s.cfg.Dir, "queue")
-	qdirs, err := os.ReadDir(root)
+	qdirs, err := fsys.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -384,7 +384,7 @@ func (s *Store) load() error {
 		return err
 	}
 	for _, qd := range qdirs {
-		pdirs, err := os.ReadDir(filepath.Join(root, qd.Name()))
+		pdirs, err := fsys.ReadDir(filepath.Join(root, qd.Name()))
 		if err != nil {
 			return err
 		}
@@ -412,7 +412,7 @@ func (s *Store) loadChain(qh, ph string) error {
 	var producer [32]byte
 	copy(producer[:], pkb)
 	dir := filepath.Join(s.cfg.Dir, "queue", qh, ph)
-	names, err := os.ReadDir(dir)
+	names, err := fsys.ReadDir(dir)
 	if err != nil {
 		return err
 	}
@@ -445,11 +445,11 @@ func (s *Store) loadChain(qh, ph string) error {
 // newest segment is a torn tail and is truncated. Anywhere else it is
 // ErrCorrupt.
 func (s *Store) loadSegment(c *chain, path string, last bool) (*segment, error) {
-	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	f, err := fsys.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	data, err := io.ReadAll(f)
+	data, err := readWhole(f)
 	if err != nil {
 		_ = f.Close()
 		return nil, err
@@ -661,7 +661,7 @@ func decodeBody(body []byte) (Stored, error) {
 func mkdirDurable(dir string) error {
 	var missing []string
 	for d := dir; ; d = filepath.Dir(d) {
-		if _, err := os.Stat(d); err == nil {
+		if _, err := fsys.Stat(d); err == nil {
 			break
 		}
 		missing = append(missing, d)
@@ -669,7 +669,7 @@ func mkdirDurable(dir string) error {
 			break
 		}
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := fsys.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	for _, d := range missing {
@@ -682,12 +682,7 @@ func mkdirDurable(dir string) error {
 
 // syncDir fsyncs a directory, so a created or renamed entry in it is durable.
 func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	return fsys.SyncDir(dir)
 }
 
 // Chain returns every retained record of one producer's chain, in sequence
@@ -709,4 +704,18 @@ func (s *Store) Chain(queueID []byte, producer [32]byte) ([]Stored, error) {
 		out = append(out, rec)
 	}
 	return out, nil
+}
+
+// readWhole reads a file's full contents through the file layer.
+func readWhole(f fsFile) ([]byte, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, fi.Size())
+	n, err := f.ReadAt(buf, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	return buf[:n], nil
 }

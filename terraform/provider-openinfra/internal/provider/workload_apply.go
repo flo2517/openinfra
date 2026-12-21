@@ -1,0 +1,277 @@
+package provider
+
+import (
+	"context"
+	"crypto/rand"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/openinfra/network/pkg/tenantclient"
+	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
+)
+
+// The apply path (ADR-062 §7). Create signs and submits with the tenant's
+// own wallet and waits for the finalized decision. Read and Delete talk to
+// the chain only. None of them calls a Control Plane.
+
+const (
+	defaultProfile = 1
+	submitWait     = 120 * time.Second
+	pollEvery      = time.Second
+	chainTimeout   = 15 * time.Second
+)
+
+// workloadModel mirrors the schema. Only public values and the wallet path
+// are stored; the seed and the passphrase never are.
+type workloadModel struct {
+	ID             types.String `tfsdk:"id"`
+	WalletPath     types.String `tfsdk:"wallet_path"`
+	Chain          types.String `tfsdk:"chain"`
+	Mailboxes      types.List   `tfsdk:"mailboxes"`
+	Image          types.String `tfsdk:"image"`
+	CPUMillicores  types.Int64  `tfsdk:"cpu_millicores"`
+	RAMMB          types.Int64  `tfsdk:"ram_mb"`
+	StorageGB      types.Int64  `tfsdk:"storage_gb"`
+	DurationBlocks types.Int64  `tfsdk:"duration_blocks"`
+	Zone           types.String `tfsdk:"zone"`
+	LeaseID        types.Int64  `tfsdk:"lease_id"`
+	SpecHash       types.String `tfsdk:"spec_hash"`
+}
+
+func (r *WorkloadResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var m workloadModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	var mailboxes []string
+	resp.Diagnostics.Append(m.Mailboxes.ElementsAs(ctx, &mailboxes, false)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	endpoints, err := tenantclient.ParseEndpoints(m.Chain.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload chain", err.Error())
+		return
+	}
+	for _, endpoint := range endpoints {
+		if err := requireLoopbackChain(endpoint); err != nil {
+			resp.Diagnostics.AddError("openinfra_workload chain", err.Error())
+			return
+		}
+	}
+	seed, warning, err := loadSeed(m.WalletPath.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload wallet", err.Error())
+		return
+	}
+	defer zeroSeed(seed)
+	if warning != "" {
+		resp.Diagnostics.AddWarning("openinfra_workload wallet", warning)
+	}
+
+	workloadID, err := newWorkloadID()
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload id", err.Error())
+		return
+	}
+	client, err := tenantclient.NewFailoverClient(endpoints, seed, &http.Client{Timeout: chainTimeout})
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload chain client", err.Error())
+		return
+	}
+	genesis, err := client.GenesisHash(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload chain", err.Error())
+		return
+	}
+	salt, err := currentSalt.Salt(seed, genesis, workloadID)
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload salt", err.Error())
+		return
+	}
+	// BuildSpecBytes replaces an empty salt with a random one, which the tenant
+	// could not reproduce. Refuse anything but the derived 32 bytes before Submit.
+	if len(salt) != 32 {
+		resp.Diagnostics.AddError("openinfra_workload salt", "the spec salt must be 32 bytes")
+		return
+	}
+	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
+		Spec: tenantclient.SpecInputs{
+			WorkloadID: workloadID,
+			Image:      m.Image.ValueString(),
+			CPUCores:   float32(m.CPUMillicores.ValueInt64()) / 1000.0,
+			MemoryMB:   m.RAMMB.ValueInt64(),
+			Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
+		},
+		Salt: salt,
+		Params: tenantclient.ScheduleParams{
+			Profile:          defaultProfile,
+			CPUMillicores:    uint32(m.CPUMillicores.ValueInt64()),
+			RAMMB:            uint64(m.RAMMB.ValueInt64()),
+			StorageGB:        uint64(m.StorageGB.ValueInt64()),
+			Zone:             m.Zone.ValueString(),
+			DurationBlocks:   uint32(m.DurationBlocks.ValueInt64()),
+			DeliveryLocators: mailboxes,
+		},
+		WaitTimeout:  submitWait,
+		PollInterval: pollEvery,
+	})
+
+	m.ID = types.StringValue(workloadID)
+	if result.LeaseID != 0 {
+		// A scheduled lease is recorded even when delivery failed, so the
+		// tenant can retry or stop it instead of losing track of it.
+		m.LeaseID = types.Int64Value(int64(result.LeaseID))
+		m.SpecHash = types.StringValue(fmt.Sprintf("%x", result.SpecHash))
+		resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
+	}
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload submit", err.Error())
+		return
+	}
+	if result.LeaseID == 0 {
+		resp.Diagnostics.AddError("openinfra_workload submit", "the chain did not return a lease")
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
+}
+
+func (r *WorkloadResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var m workloadModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() || m.LeaseID.IsNull() {
+		return
+	}
+	endpoints, err := tenantclient.ParseEndpoints(m.Chain.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload chain", err.Error())
+		return
+	}
+	for _, endpoint := range endpoints {
+		if err := requireLoopbackChain(endpoint); err != nil {
+			resp.Diagnostics.AddError("openinfra_workload chain", err.Error())
+			return
+		}
+	}
+	// Reads need no key: the finalized Leases entry is public. The zero seed
+	// only satisfies the client constructor and never signs.
+	client, err := tenantclient.NewFailoverClient(endpoints, make([]byte, 32), &http.Client{Timeout: chainTimeout})
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload chain client", err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, chainTimeout)
+	defer cancel()
+	lease, found, err := client.Lease(ctx, uint64(m.LeaseID.ValueInt64()))
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload read", err.Error())
+		return
+	}
+	// A lease that is gone or has ended (drift) is removed from state, so the
+	// next plan creates a new workload. Created and Active keep the resource.
+	if !found || leaseEnded(lease.State) {
+		resp.State.RemoveResource(ctx)
+	}
+}
+
+// Lease states of pallet_lease (the byte at offset 104 of Leases[id]).
+const (
+	leaseStateCreated   byte = 0
+	leaseStateActive    byte = 1
+	leaseStateCompleted byte = 2
+	leaseStateExpired   byte = 3
+	leaseStateDisputed  byte = 4
+)
+
+// leaseEnded reports a lease that no longer runs. Created and Active are
+// still running or about to: a fresh Create must not look ended.
+func leaseEnded(state byte) bool {
+	switch state {
+	case leaseStateCompleted, leaseStateExpired, leaseStateDisputed:
+		return true
+	}
+	return false
+}
+
+// ImportState is not supported: the spec (image, mailboxes, wallet path) is
+// not on chain, so an import could not fill the arguments and the next plan
+// would replace the workload. Destroy and create again instead.
+func (r *WorkloadResource) ImportState(_ context.Context, _ resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	resp.Diagnostics.AddError("openinfra_workload import", "import is not supported: the spec is not on chain, so the arguments cannot be recovered; destroy the workload and create it again")
+}
+
+func (r *WorkloadResource) Update(_ context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse) {
+	resp.Diagnostics.AddError("openinfra_workload update", "every argument forces replacement; an in-place update is not supported")
+}
+
+func (r *WorkloadResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var m workloadModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() || m.LeaseID.IsNull() {
+		return
+	}
+	endpoints, err := tenantclient.ParseEndpoints(m.Chain.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload chain", err.Error())
+		return
+	}
+	for _, endpoint := range endpoints {
+		if err := requireLoopbackChain(endpoint); err != nil {
+			resp.Diagnostics.AddError("openinfra_workload chain", err.Error())
+			return
+		}
+	}
+	seed, warning, err := loadSeed(m.WalletPath.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload wallet", err.Error())
+		return
+	}
+	defer zeroSeed(seed)
+	if warning != "" {
+		resp.Diagnostics.AddWarning("openinfra_workload wallet", warning)
+	}
+	client, err := tenantclient.NewFailoverClient(endpoints, seed, &http.Client{Timeout: chainTimeout})
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload chain client", err.Error())
+		return
+	}
+	// A lease that already ended needs no completion. Asking again would fail
+	// and leave the resource stuck in state, so destroy checks it first.
+	readCtx, cancel := context.WithTimeout(ctx, chainTimeout)
+	lease, found, err := client.Lease(readCtx, uint64(m.LeaseID.ValueInt64()))
+	cancel()
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload read", err.Error())
+		return
+	}
+	if !found || leaseEnded(lease.State) {
+		resp.Diagnostics.AddWarning("openinfra_workload stop", "the lease has already ended on chain; nothing to stop")
+		return
+	}
+	if err := client.RequestCompletion(ctx, uint64(m.LeaseID.ValueInt64()), submitWait); err != nil {
+		resp.Diagnostics.AddError("openinfra_workload stop", err.Error())
+	}
+}
+
+// newWorkloadID mints a uuid-v4-shaped workload id, the shape the Agent's
+// deploy gate accepts.
+func newWorkloadID() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate the workload id: %w", err)
+	}
+	raw[6] = (raw[6] & 0x0f) | 0x40
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", raw[0:4], raw[4:6], raw[6:8], raw[8:10], raw[10:16]), nil
+}
+
+func zeroSeed(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}

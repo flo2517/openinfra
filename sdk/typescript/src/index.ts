@@ -12,3 +12,4 @@ export {
   MAX_DELIVERY_LOCATORS,
 } from "./calls.js";
 export { envelopeDigest, signEnvelope, publicKeyFromSeed, DOMAIN_PREFIX, SCHEME_ED25519 } from "./envelope.js";
+export { deriveSpecSalt, SALT_INFO_PREFIX } from "./salt.js";
