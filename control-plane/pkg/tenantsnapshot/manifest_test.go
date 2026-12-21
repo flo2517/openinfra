@@ -100,7 +100,7 @@ func TestSignedMessageVector(t *testing.T) {
 	msg := SignedMessage([32]byte{0x44}, [32]byte{0x22}, []byte("manifest"))
 	got := hex.EncodeToString(msg[:])
 	t.Logf("VECTOR signed message = %s", got)
-	const want = ""
+	const want = "ff0f2d55d184f6554ca742f40d038f9cb649600b569072729511e10e0ed7436f"
 	if got != want {
 		t.Errorf("signed message %s, want %s", got, want)
 	}

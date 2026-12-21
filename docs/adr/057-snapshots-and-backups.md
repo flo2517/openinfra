@@ -519,46 +519,66 @@ through the existing `docker-socket-proxy` allow-list (ADR-034 security notes), 
 first Go release with `crypto/mldsa` (ADR-050 §Context, unconfirmed there). (e) The exact ADR-055 open questions
 3–10, which were read only in part. No code was built or run. This ADR changes documentation only.
 
-## Amendment 1 (Proposed): exact byte layout of ARCHIVE_V1 and the sealed format
+## Amendment 1 (Proposed): exact byte layout, reader rules and the sealed format
 
-Status: Proposed. Not accepted. Written so that a second implementation (the Rust Agent, another provider) can reproduce the same bytes. Implemented in `control-plane/pkg/tenantsnapshot` (slice 0 of #349, PR #497; manifest signing on the following slice). §3.1 and §3.2 give the rules; this amendment gives the bytes. Where they differ, the bytes here are what the code does and what a vector pins.
+Status: Proposed. Not accepted. It is written so that a second implementation (the Rust Agent, another provider) reproduces the same bytes. Implemented in `control-plane/pkg/tenantsnapshot` (#349: format in PR #497, manifest signature in PR #498). §3.1 and §3.2 give the rules; this amendment gives the bytes and the reader's obligations. The body formula of §3.3 is superseded by D below.
 
-All integers are little-endian unless noted. `‖` is concatenation.
+All integers are little-endian unless marked big-endian. `‖` is concatenation.
 
-**A. ARCHIVE_V1 record stream (§3.1).** Entries sorted by byte-wise path, strictly increasing, no duplicates.
+**A. ARCHIVE_V1 record stream (§3.1).**
 
 ```
+stream := root-record ‖ record* ‖ end
+root-record := record with path "."  (kind 2, dataLen 0); always the first record
 record := u16 pathLen | path[pathLen] | u8 kind | u32 mode | u32 uid | u32 gid | i64 mtime | u64 dataLen | data[dataLen]
-end    := u16 0
+end    := u16 0                      (the stream ends here; no byte may follow)
 ```
 
-- `path`: UTF-8 bytes, relative to the volume root, `/` separated; no leading `/`, no `\`, no empty, `.` or `..` segment; pathLen ≤ 65535.
-- `kind`: 1 = regular file (`data` = content), 2 = directory (`dataLen` = 0), 3 = symbolic link (`data` = link text, must resolve inside the volume: not absolute, not escaping with `..`).
-- `mode`: permission bits and setuid/setgid/sticky (`0o7777`) only.
-- `uid`, `gid`: numeric owner and group. `mtime`: seconds since the Unix epoch.
-- A stream always ends with `end`, so it is never empty.
-- Refused, with an explicit error and no partial output: hard links (link count > 1), devices, FIFOs, sockets, and any extended attribute (the scanner for extended attributes is a gap; see Known gaps below).
+Writer and reader rules (a reader refuses any stream that breaks one):
 
-**B. Stream blocks and hashes (§3.2).** The stream is cut into blocks of `BlockSize = 4096` bytes. The last block is zero-padded. `stream_len` is the unpadded length.
+- `path` of the root is `.`. Other paths: UTF-8, no NUL byte, no `\`, not starting with `/`, every segment non-empty and not `.` or `..`; pathLen ≤ 4096.
+- Paths after the root are strictly increasing in byte order, with no duplicates.
+- The parent of every record is an earlier record of kind 2 (directory). The root is the parent of top-level records.
+- `kind` is 1 (regular file, `data` = content), 2 (directory, `dataLen` 0), or 3 (symbolic link, `data` = link text, 1 to 4096 bytes, not absolute, not escaping the volume by lexical join). Any other value is refused.
+- `mode` is within `0o7777` (permission bits and setuid, setgid, sticky).
+- A stream ends at the end record: no byte may follow it, and a stream is never empty, since the root record is always present.
+- Refused on the writer side, with no partial output: hard links, devices, FIFOs, sockets, and any extended attribute. Extended attributes are detected by `llistxattr` on the tenant side.
+- Limits: `dataLen` ≤ 2^40 bytes per record.
+
+Known gap: names that are valid on Linux but not UTF-8 are refused, so a snapshot of such a volume fails closed. Names containing `\` are refused for the same reason (a Windows-side extractor could misread them).
+
+**B. Blocks and hashes (§3.2).** Unchanged. The stream is cut into 4096-byte blocks, the last zero-padded; `stream_len` is the unpadded length.
 
 ```
-leaf_i       := SHA-256("openinfra-snapshot-leaf-v1\0" ‖ u64_le(i) ‖ block_i)        (block_i padded to 4096)
-node         := SHA-256("openinfra-snapshot-node-v1\0" ‖ left ‖ right)
-tree_root    := fold the leaves pairwise, level by level; an odd last node is promoted unchanged
+leaf_i       := SHA-256("openinfra-snapshot-leaf-v1\0" ‖ u64_le(i) ‖ block_i)
+node         := SHA-256("openinfra-snapshot-node-v1\0" ‖ left ‖ right)     (odd node promoted unchanged)
 content_root := SHA-256("openinfra-snapshot-root-v1\0" ‖ tree_root ‖ u64_le(stream_len))
 ```
 
-**C. Block encryption and chunks (§3.2).** Each block is sealed with ChaCha20-Poly1305 under the snapshot DEK (32 bytes), used once per snapshot.
+A reader refuses a non-zero byte in the padding of the last block.
+
+**C. Block keys, nonces and chunks (§3.2, changed).**
+
+- Each pass has a fresh `pass_salt` (32 random bytes), stored in the manifest as the field `pass_salt`. It is distinct from the commitment `salt` of §4.3.
+- The block key is derived per pass:
 
 ```
-nonce_i := u64_le(i) ‖ 0x00000000          (12 bytes)
-aad_i   := "openinfra-snapshot-block-v1\0" ‖ snapshot_id[32] ‖ u64_le(i)
-sealed_i := AEAD_Seal(DEK, nonce_i, block_i, aad_i)     (4096 + 16 bytes)
+block_key := HKDF-SHA256(ikm = DEK, salt = pass_salt, info = "openinfra-snapshot-block-key-v1\0" ‖ snapshot_id[32], L = 32)
 ```
 
-A chunk is up to 256 consecutive sealed blocks, concatenated in order (the last chunk may be shorter). `ciphertext_digest` = SHA-256 of the chunk ciphertext; `ciphertext_len` = its byte length. Chunk `index` starts at 0 and increases by one.
+- A sealer is single-use: one DEK and one snapshot ID encrypt one pass. A retry is a new order with a new DEK and snapshot ID. The opening side has its own type and cannot seal.
+- Each block is sealed with ChaCha20-Poly1305 under `block_key`:
 
-**D. Manifest signature (§3.3).** The manifest bytes are the encoded manifest as stored. Its encoding stays open until the protobuf surface is accepted (ADR-055 G8).
+```
+nonce_i  := u64_le(i) ‖ 0x00000000       (12 bytes; i is the global block index, from 0)
+aad_i    := "openinfra-snapshot-block-v1\0" ‖ snapshot_id[32] ‖ u64_le(i)
+sealed_i := AEAD_Seal(block_key, nonce_i, block_i, aad_i)      (4096 + 16 bytes)
+```
+
+- Chunks: every chunk holds exactly 256 consecutive sealed blocks, except the last, which holds the rest. Its `ciphertext_len` is `blocks × 4112`. Its `ciphertext_digest` is SHA-256 of the chunk ciphertext. A reader checks the length of every chunk against this cut before it decrypts anything, and refuses a manifest that cuts differently.
+- Bounds: `1 ≤ stream_len ≤ 2^40`. A reader refuses other values before any count is computed.
+
+**D. Manifest signature (§3.3, changed).** The manifest bytes are the encoded manifest as stored. Its encoding stays open until the protobuf surface is accepted (ADR-055 G8).
 
 ```
 manifest_hash  := SHA-256(manifest_bytes)
@@ -566,8 +586,20 @@ signed_message := SHA-256("openinfra-snapshot-sig-v1\0" ‖ chain_genesis[32] �
 signature      := compositesig.Sign(ctx = "openinfra-snapshot-manifest-v1", msg = signed_message)
 ```
 
-`compositesig` is the composite Ed25519 + ML-DSA-65 construction of ADR-050 §1 (`control-plane/internal/compositesig`, Rust mirror in `agent-core`). It signs its own domain-separated message around `signed_message`, so a half cannot be replayed on its own. A signature valid under only one half is refused. `tenant_key_id` = blake2b-256 of the composite public key.
+- `compositesig` is the ADR-050 §1 composite construction (`control-plane/internal/compositesig`, Rust mirror in `agent-core`). Both halves sign the framed message `"openinfra-composite-v1\0" ‖ paramset(1) ‖ len(ctx) (u16 big-endian) ‖ ctx ‖ message`. The Ed25519 half signs that framed message, not the bare `signed_message`. The big-endian length is the only big-endian field in this format.
+- Only `Composite65` (Ed25519 + ML-DSA-65) is accepted for a snapshot manifest. A signature valid under one half only is refused.
+- Anchors: the verifier takes `tenant_key_id` (blake2b-256 of the composite public key) from its own anchor, never from the manifest, and takes `chain_genesis` and `snapshot_id` from one source compared with the manifest.
 
-**E. Test vector.** `ContentRootOf("openinfra-snapshot-vector-v1")` = `099bf974f3f24ceb22f66f7059d9a397ffe7f290e25275a0a7017eb2f2d6b230`. The Go test `TestContentRootVector` pins it. A Rust implementation must reproduce the same value.
+**E. Pinned vectors.** The Go tests `TestVectors` and `TestSignedMessageVector` pin these values; a Rust implementation must reproduce them.
 
-**Known gaps in this amendment.** Extended attributes are not yet detected (fail-closed is required by §3.1). The composite signature context string is this repository's choice, as ADR-050 left the context open.
+| Name | Input | Output |
+|---|---|---|
+| content root, text | `openinfra-snapshot-vector-v1` | `099bf974f3f24ceb22f66f7059d9a397ffe7f290e25275a0a7017eb2f2d6b230` |
+| content root, exact block | `pattern(4096)`, `pattern(i) = i mod 251` | `72ffecfaabe36e3e1204a0931a447b63e261d3158092111d95c52f951c360a1b` |
+| content root, odd count (3 blocks) | `pattern(2·4096 + 5)` | `7ad926b6951261d0921958cf438fb03b9def29792663a8cc219825fd242f3063` |
+| record stream, small tree | the entries of `vectorStream` in the test: root, `a.txt`, `d/`, symlink `d/l` | `01002e02e8010000e8030000e803000000f153650000000000000000000000000500612e74787401a0010000e8030000e803000001f15365000000000500000000000000616c70686101006402ed010000000000000000000002f153650000000000000000000000000300642f6c03ff010000000000000000000003f153650000000008000000000000002e2e2f612e7478740000` |
+| content root, small tree | the stream above | `198792b166fec067e119e7d2b60c707cc0c8618d8027c105e86291690e3fab4a` |
+| sealed block 0 digest | DEK = 32 bytes of `0x11`, id = 32 bytes of `0x22`, pass_salt = 32 bytes of `0x33`, block = `pattern(4096)`, index 0, AAD per C | `f0c3ef16d531e88b79e0abfa66a7d6dedc948deffc02821251d58c671bd2f3b0` |
+| signed message | chain_genesis = 32 bytes of `0x44`, id = 32 bytes of `0x22`, manifest bytes `"manifest"` | `ff0f2d55d184f6554ca742f40d038f9cb649600b569072729511e10e0ed7436f` |
+
+**F. Open points, not decided here.** Extraction rules on restore (ADR-057 §5) are a separate slice, with their own conditions: the stream is hostile input; links are never resolved while writing; the volume is mounted only after the content root is verified. The Agent-side archiver must open the volume by handle, not by path. Restore output is staging until `Open` returns nil.
