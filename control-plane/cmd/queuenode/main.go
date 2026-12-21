@@ -1,11 +1,10 @@
 // Command queuenode runs one queue node (ADR-060 Amendment 2). It is off by
 // default: nothing binds unless --enable is passed. It admits each queue from
-// an owner's setup bundle, checked against the finalized chain, and serves
-// loopback gRPC only.
+// an owner's setup bundle, checked against the finalized chain, reads leases
+// from the finalized chain, and serves loopback gRPC only.
 package main
 
 import (
-	"bufio"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -15,55 +14,30 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/queuenode"
 	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/internal/queuestore"
 )
 
-// fileLeases maps lease ids to consumer accounts, from a file of
-// "lease_id=consumer_hex" lines. Until the lease pallet is read on chain, this
-// file is the only source of leases, and the node says so at start-up.
-type fileLeases map[uint64][32]byte
-
-func (l fileLeases) Consumer(id uint64) ([32]byte, bool) {
-	c, ok := l[id]
-	return c, ok
+// chainLeases answers LeaseChecker from pallet_lease::Leases at the finalized
+// head. The consumer is bytes 32..64 of the 105-byte lease record. A missing
+// lease or any failed read answers false, so the node refuses.
+type chainLeases struct {
+	reader *queueregistry.ChainReader
 }
 
-func readLeases(path string) (fileLeases, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
+func (l chainLeases) Consumer(id uint64) ([32]byte, bool) {
+	var out [32]byte
+	raw, found, err := l.reader.StorageAtFinalized(blockchainbridge.LeaseStorageKey(id))
+	if err != nil || !found || len(raw) != 105 {
+		return out, false
 	}
-	defer f.Close()
-	out := fileLeases{}
-	sc := bufio.NewScanner(f)
-	for n := 1; sc.Scan(); n++ {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			return nil, fmt.Errorf("%s:%d: want lease_id=consumer_hex", path, n)
-		}
-		id, err := strconv.ParseUint(strings.TrimSpace(k), 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("%s:%d: lease id: %w", path, n, err)
-		}
-		raw, err := hex.DecodeString(strings.TrimSpace(v))
-		if err != nil || len(raw) != 32 {
-			return nil, fmt.Errorf("%s:%d: consumer must be 32 bytes of hex", path, n)
-		}
-		var c [32]byte
-		copy(c[:], raw)
-		out[id] = c
-	}
-	return out, sc.Err()
+	copy(out[:], raw[32:64])
+	return out, true
 }
 
 type bundleFlags []string
@@ -84,7 +58,6 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	replayDir := fs.String("replay-dir", "", "replay cache directory (required)")
 	genesisHex := fs.String("genesis-hex", "", "chain genesis hash, 32 bytes hex (required)")
 	providerHex := fs.String("provider-hex", "", "this node's provider account, 32 bytes hex (required)")
-	leasesFile := fs.String("leases-file", "", "lease_id=consumer_hex lines (required until the lease pallet is read)")
 	var bundles bundleFlags
 	fs.Var(&bundles, "bundle", "an owner's setup bundle file (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -93,8 +66,8 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	if !*enable {
 		return errors.New("the queue node is disabled; pass --enable to start it")
 	}
-	if *chainRPC == "" || *storeDir == "" || *replayDir == "" || *genesisHex == "" || *providerHex == "" || *leasesFile == "" {
-		return errors.New("missing required flags: --chain-rpc, --store-dir, --replay-dir, --genesis-hex, --provider-hex and --leases-file")
+	if *chainRPC == "" || *storeDir == "" || *replayDir == "" || *genesisHex == "" || *providerHex == "" {
+		return errors.New("missing required flags: --chain-rpc, --store-dir, --replay-dir, --genesis-hex, --provider-hex")
 	}
 	genesis, err := hex32(*genesisHex)
 	if err != nil {
@@ -104,11 +77,8 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	if err != nil {
 		return fmt.Errorf("--provider-hex: %w", err)
 	}
-	leases, err := readLeases(*leasesFile)
-	if err != nil {
-		return err
-	}
 	reader := queueregistry.NewChainReader(queueregistry.NewHTTPRPC(*chainRPC), *pallet)
+	leases := chainLeases{reader: reader}
 	// The chain must be readable before anything is admitted or bound.
 	height, err := reader.FinalizedHeight()
 	if err != nil {
@@ -160,7 +130,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		return err
 	}
 	defer node.Close()
-	fmt.Fprintf(out, "queue node serving on %s (leases from %s, which is not the chain)\n", node.Addr(), *leasesFile)
+	fmt.Fprintf(out, "queue node serving on %s (leases read from the finalized chain)\n", node.Addr())
 	<-stop
 	return nil
 }

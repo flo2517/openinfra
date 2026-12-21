@@ -193,3 +193,28 @@ func (c *ChainReader) Queue(queueIDHash [32]byte) (Record, error) {
 	}
 	return DecodeRecord(b)
 }
+
+// StorageAtFinalized reads a raw storage key at the finalized block. The
+// second result is false when the key holds nothing. Any failure is an error.
+func (c *ChainReader) StorageAtFinalized(key string) ([]byte, bool, error) {
+	hash, _, err := c.finalized()
+	if err != nil {
+		return nil, false, err
+	}
+	raw, err := c.RPC.Call("state_getStorage", key, hash)
+	if err != nil {
+		return nil, false, err
+	}
+	if string(raw) == "null" {
+		return nil, false, nil
+	}
+	var v string
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, false, fmt.Errorf("state_getStorage: %w", err)
+	}
+	b, err := hex.DecodeString(strings.TrimPrefix(v, "0x"))
+	if err != nil {
+		return nil, false, errors.New("state_getStorage: bad hex")
+	}
+	return b, true, nil
+}

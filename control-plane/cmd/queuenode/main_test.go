@@ -2,12 +2,17 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/queueregistry"
 )
 
 // Off by default: without --enable nothing is read and nothing is bound.
@@ -34,15 +39,10 @@ func TestUnreadableChainRefusesToStart(t *testing.T) {
 	}))
 	defer srv.Close()
 	dir := t.TempDir()
-	leases := filepath.Join(dir, "leases.txt")
-	if err := writeFile(leases, "1="+strings.Repeat("ab", 32)+"\n"); err != nil {
-		t.Fatal(err)
-	}
 	args := []string{
 		"--enable", "--chain-rpc", srv.URL,
 		"--store-dir", filepath.Join(dir, "store"), "--replay-dir", filepath.Join(dir, "replay"),
 		"--genesis-hex", strings.Repeat("00", 32), "--provider-hex", strings.Repeat("11", 32),
-		"--leases-file", leases,
 		"--bundle", filepath.Join(dir, "missing.json"),
 	}
 	err := run(args, &bytes.Buffer{}, make(chan struct{}))
@@ -51,29 +51,63 @@ func TestUnreadableChainRefusesToStart(t *testing.T) {
 	}
 }
 
-// Lease file: good lines parse, a bad consumer is refused.
-func TestReadLeases(t *testing.T) {
-	dir := t.TempDir()
-	good := filepath.Join(dir, "good.txt")
-	if err := writeFile(good, "# comment\n7="+strings.Repeat("cd", 32)+"\n"); err != nil {
-		t.Fatal(err)
+// fakeChain answers the finalized head, its header and lease storage. A lease
+// key missing from leases answers null; failing makes every call fail.
+type fakeChain struct {
+	leases  map[string][]byte
+	failing bool
+}
+
+func (f *fakeChain) Call(method string, params ...any) (json.RawMessage, error) {
+	if f.failing {
+		return nil, errors.New("node down")
 	}
-	l, err := readLeases(good)
-	if err != nil {
-		t.Fatal(err)
+	switch method {
+	case "chain_getFinalizedHead":
+		return json.RawMessage(`"0xfinal"`), nil
+	case "chain_getHeader":
+		return json.RawMessage(`{"number":"0x10"}`), nil
+	case "state_getStorage":
+		if params[1] != "0xfinal" {
+			return nil, fmt.Errorf("storage at %v, want the finalized block", params[1])
+		}
+		v, ok := f.leases[params[0].(string)]
+		if !ok {
+			return json.RawMessage("null"), nil
+		}
+		return json.Marshal("0x" + fmt.Sprintf("%x", v))
 	}
+	return nil, fmt.Errorf("unexpected %s", method)
+}
+
+// leaseRecord is provider(32) consumer(32) resource(32) start(4) end(4) state(1).
+func leaseRecord(consumer byte) []byte {
+	rec := make([]byte, 105)
+	rec[32] = consumer
+	rec[104] = 1
+	return rec
+}
+
+// The consumer comes from the finalized lease record, read at the finalized block.
+func TestLeaseConsumerComesFromTheChain(t *testing.T) {
+	fc := &fakeChain{leases: map[string][]byte{blockchainbridge.LeaseStorageKey(7): leaseRecord(0xcd)}}
+	l := chainLeases{reader: queueregistry.NewChainReader(fc, "")}
 	if c, ok := l.Consumer(7); !ok || c[0] != 0xcd {
-		t.Fatalf("lease 7 = %v %v", c, ok)
+		t.Fatalf("lease 7 = %x %v", c[:1], ok)
 	}
-	bad := filepath.Join(dir, "bad.txt")
-	if err := writeFile(bad, "7=zz\n"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := readLeases(bad); err == nil {
-		t.Fatal("a consumer that is not 32 bytes of hex must be refused")
+	if _, ok := l.Consumer(8); ok {
+		t.Fatal("a lease the chain does not hold must not be accepted")
 	}
 }
 
-func writeFile(path, s string) error {
-	return os.WriteFile(path, []byte(s), 0o600)
+// A failed or malformed read refuses: the node never trusts a lease it could not read.
+func TestLeaseReadFailureRefuses(t *testing.T) {
+	down := chainLeases{reader: queueregistry.NewChainReader(&fakeChain{failing: true}, "")}
+	if _, ok := down.Consumer(7); ok {
+		t.Fatal("an unreadable chain must refuse the lease")
+	}
+	bad := &fakeChain{leases: map[string][]byte{blockchainbridge.LeaseStorageKey(7): make([]byte, 60)}}
+	if _, ok := (chainLeases{reader: queueregistry.NewChainReader(bad, "")}).Consumer(7); ok {
+		t.Fatal("a lease record of the wrong length must refuse")
+	}
 }
