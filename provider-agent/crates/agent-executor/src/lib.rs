@@ -531,6 +531,24 @@ impl BollardEngine {
     }
 }
 
+/// Set on every workload container. No GPU is ever allocated to a workload
+/// yet, but on a host whose default Docker runtime is NVIDIA's an image
+/// could otherwise select devices through its own environment (CUDA base
+/// images set `all`). `void` makes that runtime behave like `runc`, and a
+/// container's configured environment overrides the image's.
+const NO_GPU_ENV: &str = "NVIDIA_VISIBLE_DEVICES=void";
+
+/// The create request for one workload container.
+fn container_config(spec: &ContainerSpec, host_config: HostConfig) -> Config<String> {
+    Config {
+        image: Some(spec.image.clone()),
+        labels: Some(spec.labels.clone()),
+        env: Some(vec![NO_GPU_ENV.to_string()]),
+        host_config: Some(host_config),
+        ..Default::default()
+    }
+}
+
 #[async_trait]
 impl ContainerEngine for BollardEngine {
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
@@ -603,12 +621,7 @@ impl ContainerEngine for BollardEngine {
             },
             ..Default::default()
         };
-        let config = Config {
-            image: Some(spec.image.clone()),
-            labels: Some(spec.labels.clone()),
-            host_config: Some(host_config),
-            ..Default::default()
-        };
+        let config = container_config(spec, host_config);
         let options = CreateContainerOptions {
             name: spec.name.clone(),
             platform: None,
@@ -4741,6 +4754,32 @@ mod tests {
             .remove_container(&container_id, None)
             .await
             .expect("clean up the container this test created");
+    }
+}
+
+#[cfg(test)]
+mod container_config_tests {
+    use super::*;
+
+    #[test]
+    fn every_container_is_created_without_gpu_visibility() {
+        let spec = ContainerSpec {
+            name: "w".to_string(),
+            image: "image@sha256:0".to_string(),
+            labels: HashMap::new(),
+            memory_bytes: 1,
+            nano_cpus: 1,
+            pids_limit: 1,
+            egress_mbps: 0,
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            secrets_dir: None,
+        };
+        let config = container_config(&spec, HostConfig::default());
+        assert_eq!(
+            config.env,
+            Some(vec!["NVIDIA_VISIBLE_DEVICES=void".to_string()])
+        );
     }
 }
 
