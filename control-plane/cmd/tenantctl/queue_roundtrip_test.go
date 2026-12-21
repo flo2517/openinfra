@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"os"
@@ -21,10 +20,8 @@ import (
 
 // Round trip through the real loopback queue node (gRPC, signed headers,
 // composite producer signature): send, a crash after the node stored the
-// entry, the resend, receive and ack. Opening the sealed body on the consumer
-// side is NOT checked here: ReceiveResponse does not carry payload_hash, which
-// the consumer needs for the HPKE info. That gap is proposed as an ADR-060
-// amendment.
+// entry, the resend, receive with the consumer's checks (opens the body and
+// verifies the producer's signature against the pinned key), and ack.
 func TestRoundTripThroughTheNodeWithCrashAndResend(t *testing.T) {
 	dir := t.TempDir()
 	seed := bytes.Repeat([]byte{7}, 32)
@@ -39,12 +36,16 @@ func TestRoundTripThroughTheNodeWithCrashAndResend(t *testing.T) {
 	provider := [32]byte{9, 9}
 	addr, _ := startNode(t, consumer, genesis, provider)
 
-	pk, _, err := hybridkem.GenerateKey()
+	pk, sk, err := hybridkem.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
 	keyFile := filepath.Join(dir, "consumer.hex")
 	if err := os.WriteFile(keyFile, []byte(hex.EncodeToString(pk.Bytes())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	privFile := filepath.Join(dir, "consumer.priv")
+	if err := os.WriteFile(privFile, []byte(hex.EncodeToString(sk.Bytes())), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	queueID := []byte("orders-live")
@@ -112,17 +113,21 @@ func TestRoundTripThroughTheNodeWithCrashAndResend(t *testing.T) {
 		t.Fatalf("second send output = %q", out.String())
 	}
 
-	// Receive sequence 1 as the consumer, check what the producer signed.
-	var rr queuev1.ReceiveResponse
-	if err := callQueue(qf, "Receive", &queuev1.ReceiveRequest{QueueId: queueID, ProducerKey: producer[:],
-		VisibilityBlocks: 10, MaxReceives: 3}, &rr); err != nil {
+	// Receive sequence 1 through the command: the consumer opens the body and
+	// checks the producer's signature against the pinned key.
+	pubFile := filepath.Join(dir, "producer.pub")
+	if err := os.WriteFile(pubFile, []byte(hex.EncodeToString(ck.PublicKey())), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if rr.Sequence != 1 {
-		t.Fatalf("received sequence %d, want 1", rr.Sequence)
+	out.Reset()
+	recv := []string{"--wallet", wallet, "--agent", addr, "--genesis-hex", qf.genesisHex,
+		"--provider-hex", qf.providerHex, "--lease-id", "7", "--queue-id-hex", queueHex,
+		"--producer-hex", qf.producerHex, "--consumer-private-file", privFile, "--producer-pub-file", pubFile}
+	if err := runQueueReceive(recv, &out); err != nil {
+		t.Fatal(err)
 	}
-	if len(rr.Ciphertext) == 0 || sha256.Sum256(rr.Ciphertext) == ([32]byte{}) {
-		t.Fatal("received an empty body")
+	if !strings.Contains(out.String(), `"sequence":1`) || !strings.Contains(out.String(), `"plaintext":"order #1"`) {
+		t.Fatalf("receive output = %q", out.String())
 	}
 
 	// Ack it, then sequence 2 is next.

@@ -472,9 +472,7 @@ holds only ciphertext (§10).
 - **Replication** of the Q1 store across real nodes is wired (ADR-070 quorum over StoreNode) but off by default, and
   no endpoint carries it yet.
 
-## Amendment 3: sealing, payload_hash, and what a consumer needs to open (Proposed, 2026-12-21)
-
-Status: **Proposed**. Nothing merges on it until the coordinator accepts it.
+## Amendment 3: sealing, payload_hash, and what a consumer needs to open (Accepted 2026-12-21, decided by the coordinator under Florian's delegation)
 
 **What exists.** `tenantctl queue send` seals the plaintext itself (`internal/queuepayload`): X-Wing HPKE to the consumer's hybrid key, with its own context labels.
 
@@ -482,8 +480,18 @@ Status: **Proposed**. Nothing merges on it until the coordinator accepts it.
 - The salt travels inside the sealed body, never in the entry. A plain hash of a low-entropy message could be guessed by anyone who sees the entry, so the salt is what stops that.
 - The HPKE info is `"openinfra-queue-seal-v1\0" || u32le(len(queue_id)) || queue_id || message_id`, where `message_id` is the ADR-060 §Entry id, which depends on `payload_hash`.
 
-**The gap this amendment closes.** The consumer cannot open a body today. The HPKE info needs `message_id`, which needs `payload_hash`, but `ReceiveResponse` carries only `sequence`, `ciphertext` and `signature`. Without `payload_hash` the consumer can neither derive the info nor check the commitment.
+**The gap this amendment closes.** The consumer could not open a body. The HPKE info needs `message_id`, which needs `payload_hash`, and the signature check needs the rest of the signed core. `ReceiveResponse` carried only `sequence`, `ciphertext` and `signature`.
 
-**Proposed.** Add `bytes payload_hash = 4;` (32 bytes) to `ReceiveResponse`. The node already holds it in the store and returns it on Receive. The change is additive: old readers ignore field 4, and the signed entry is unchanged.
+**Accepted.** `ReceiveResponse` gains these fields. They are additive: old readers ignore them, and the signed entry is unchanged.
 
-**Not decided here.** Where a consumer publishes its hybrid public key. Until the registry (ADR-073) exists, the tenant passes it as a file.
+| Field | Type | Why the consumer needs it |
+|---|---|---|
+| `payload_hash = 4` | bytes, 32 | HPKE info and the salted commitment |
+| `prev_entry_hash = 5` | bytes, 32 | rebuilds the signed core |
+| `group = 6` | bytes | rebuilds the signed core |
+| `ciphertext_hash = 7` | bytes, 32 | rebuilds the signed core, and checks the body |
+| `deadline = 8` | uint64 | rebuilds the signed core |
+
+**Consumer checks, in order.** The node is trusted for none of these. The consumer pins the producer's composite public key. It then: (1) checks that the pinned key's short id is the producer it asked for; (2) checks that the body hashes to `ciphertext_hash`; (3) rebuilds the entry core from the requested queue and producer and the returned fields, and verifies the producer's composite signature with the pinned key; (4) opens the body and checks the salted `payload_hash`. Only then does it print the plaintext. It never acknowledges on an error. `tenantctl queue receive` implements this with `--consumer-private-file` and `--producer-pub-file`, and the tests alter each field as a lying node would.
+
+**Not decided here.** Where a consumer publishes its hybrid public key, and where a producer's key is published for pinning. Until the registry (ADR-073) exists, both are files.

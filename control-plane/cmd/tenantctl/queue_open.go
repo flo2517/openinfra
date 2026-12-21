@@ -1,0 +1,108 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/hybridkem"
+	"github.com/openinfra/network/internal/queueentry"
+	"github.com/openinfra/network/internal/queuepayload"
+	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
+)
+
+// openReceived is the consumer's check of one Receive answer (ADR-060
+// Amendment 3). The node is not trusted for anything it returns. The consumer:
+//
+//  1. checks that the pinned producer key is the producer it asked for;
+//  2. checks that the ciphertext hashes to the entry's ciphertext_hash;
+//  3. rebuilds the entry core from the requested queue and producer and the
+//     returned fields, and verifies the producer's composite signature with the
+//     pinned key;
+//  4. opens the body with its own hybrid key, and checks the salted payload_hash.
+//
+// Only after all four does it return the plaintext. The caller prints it and
+// never acknowledges on an error.
+func openReceived(resp *queuev1.ReceiveResponse, queueID []byte, producer [32]byte,
+	pinnedPub []byte, sk *hybridkem.PrivateKey) ([]byte, error) {
+	if compositesig.ShortID(pinnedPub) != producer {
+		return nil, errors.New("the pinned producer key is not the producer asked for")
+	}
+	if len(resp.PayloadHash) != 32 || len(resp.PrevEntryHash) != 32 || len(resp.CiphertextHash) != 32 {
+		return nil, errors.New("the answer lacks a 32-byte entry field")
+	}
+	if sha256.Sum256(resp.Ciphertext) != [32]byte(resp.CiphertextHash) {
+		return nil, errors.New("the body does not match the entry's ciphertext_hash")
+	}
+	e := queueentry.Entry{
+		QueueID: queueID, ProducerKey: producer, Sequence: resp.Sequence,
+		PrevEntryHash: [32]byte(resp.PrevEntryHash), Group: resp.Group,
+		PayloadHash: [32]byte(resp.PayloadHash), CiphertextHash: [32]byte(resp.CiphertextHash),
+		Deadline: resp.Deadline,
+	}
+	core, err := queueentry.CoreBytes(e)
+	if err != nil {
+		return nil, err
+	}
+	if err := compositesig.Verify(pinnedPub, queueProducerContext, core, resp.Signature); err != nil {
+		return nil, fmt.Errorf("the producer's signature does not verify: %w", err)
+	}
+	plaintext, err := queuepayload.Open(sk, queueID, producer, resp.Sequence, e.PayloadHash, resp.Ciphertext)
+	if err != nil {
+		return nil, err
+	}
+	return plaintext, nil
+}
+
+// readPinnedProducerKey reads the producer's composite public key, pinned by
+// the consumer: hex in a file.
+func readPinnedProducerKey(path string) ([]byte, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read --producer-pub-file: %w", err)
+	}
+	b, err := hex.DecodeString(strings.Join(strings.Fields(string(raw)), ""))
+	if err != nil {
+		return nil, errors.New("--producer-pub-file must hold hex")
+	}
+	if _, err := compositesig.ParamSetOfPublicKey(b); err != nil {
+		return nil, fmt.Errorf("--producer-pub-file: %w", err)
+	}
+	return b, nil
+}
+
+// readConsumerPrivateKey reads the consumer's hybrid private key: hex in a file
+// that no group or other user can read, like the wallet.
+func readConsumerPrivateKey(path string) (*hybridkem.PrivateKey, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("read --consumer-private-file: %w", err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("--consumer-private-file has mode %04o; it must not be readable by group or others (chmod 600)", info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	b, err := hex.DecodeString(strings.Join(strings.Fields(string(raw)), ""))
+	if err != nil {
+		return nil, errors.New("--consumer-private-file must hold hex")
+	}
+	return hybridkem.NewPrivateKey(b)
+}
+
+// writeOpened prints the plaintext only after openReceived succeeded.
+func writeOpened(out io.Writer, sequence uint64, plaintext []byte) error {
+	return json.NewEncoder(out).Encode(map[string]any{
+		"sequence":  sequence,
+		"plaintext": string(bytes.Clone(plaintext)),
+	})
+}
