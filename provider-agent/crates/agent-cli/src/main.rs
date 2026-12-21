@@ -1968,6 +1968,14 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     if let Some(value) = parse_env::<std::path::PathBuf>("OPENINFRA_AGENT_SECRETS_DIR")? {
         config.executor.secrets_dir = value;
     }
+    // ADR-051 §4: the secret-sync pass. Off unless set; the interval is floored
+    // by SecretSyncSettings::effective_interval_secs.
+    if let Some(value) = parse_env("OPENINFRA_SECRET_SYNC_ENABLED")? {
+        config.secret_sync.enabled = value;
+    }
+    if let Some(value) = parse_env("OPENINFRA_SECRET_SYNC_INTERVAL_SECS")? {
+        config.secret_sync.interval_secs = value;
+    }
     // ADR-033 §7 / issue #168 point 4: the operator's explicit,
     // separate-from-hardware-capability opt-in to running VM workloads at
     // all -- see ExecutorSettings::vm_enabled's own doc comment for why
