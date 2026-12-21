@@ -169,8 +169,9 @@ func (WorkloadState) EnumDescriptor() ([]byte, []int) {
 
 type SubmitProviderEventRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The provider that claims to have signed the envelope. Its registered
-	// Ed25519 key is the only signer accepted for this request.
+	// The provider that signed the envelope. It must equal the identity on
+	// the caller's verified mTLS client certificate, or the request is refused.
+	// The registered Ed25519 key of that provider is the only signer accepted.
 	ProviderId    string            `protobuf:"bytes,1,opt,name=provider_id,json=providerId,proto3" json:"provider_id,omitempty"`
 	Envelope      *v1.EventEnvelope `protobuf:"bytes,2,opt,name=envelope,proto3" json:"envelope,omitempty"`
 	unknownFields protoimpl.UnknownFields

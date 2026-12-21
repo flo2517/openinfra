@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/openinfra/network/internal/eventlog"
+	"github.com/openinfra/network/internal/pki"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 	"google.golang.org/grpc/codes"
@@ -25,23 +26,35 @@ type ProviderEventSink interface {
 func (s *Service) SetProviderEventSink(sink ProviderEventSink) { s.providerEvents = sink }
 
 // SubmitProviderEvent accepts one event log entry that a Provider Agent
-// signed with its own identity key. The signer the Control Plane checks
-// against is the provider's registered key, read from the registry for
-// request.provider_id. It is never taken from the envelope. The entry is
-// then checked for subject ownership, signature, and hash chain, and
-// appended by the sink, which never signs anything itself.
+// signed with its own identity key. The calling provider is the identity on
+// the verified mTLS client certificate (pki.PeerIdentity), the same binding
+// RenewCertificate uses. The request body must name that same provider, and
+// a mismatch is refused. The expected signer is that provider's registered
+// key, read from the registry. It is never taken from the envelope. The
+// entry is then checked for subject ownership, signature, and hash chain by
+// the sink, which never signs anything itself.
 func (s *Service) SubmitProviderEvent(ctx context.Context, request *controlplanev1.SubmitProviderEventRequest) (*controlplanev1.SubmitProviderEventResponse, error) {
 	if s.providerEvents == nil {
 		return nil, status.Error(codes.Unavailable, "provider event ingest is unavailable")
 	}
-	if request.GetProviderId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "provider_id is required")
+	if s.ca == nil {
+		return nil, status.Error(codes.Unavailable, "certificate identity is unavailable")
+	}
+	peerProviderID, _, chainVerified, ok := pki.PeerIdentity(ctx, s.ca)
+	if !ok {
+		return nil, status.Error(codes.Unauthenticated, "no client certificate identity on this connection")
+	}
+	if !chainVerified {
+		return nil, status.Error(codes.Unauthenticated, "event submission requires a connection authenticated with a previously issued leaf certificate")
+	}
+	if request.GetProviderId() != peerProviderID {
+		return nil, status.Error(codes.Unauthenticated, "provider_id does not match this connection's certificate identity")
 	}
 	entry, err := envelopeToEntry(request.GetEnvelope())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	identity, err := s.repository.ProviderIdentity(ctx, request.GetProviderId())
+	identity, err := s.repository.ProviderIdentity(ctx, peerProviderID)
 	if err != nil {
 		return nil, repositoryError(err)
 	}
@@ -53,7 +66,7 @@ func (s *Service) SubmitProviderEvent(ctx context.Context, request *controlplane
 	}
 	var expectedSigner [32]byte
 	copy(expectedSigner[:], identity.PublicKey)
-	if err := s.providerEvents.SubmitProviderSigned(ctx, request.GetProviderId(), entry, expectedSigner); err != nil {
+	if err := s.providerEvents.SubmitProviderSigned(ctx, peerProviderID, entry, expectedSigner); err != nil {
 		var rejected *eventlog.ErrRejected
 		if errors.As(err, &rejected) {
 			return nil, status.Error(codes.FailedPrecondition, rejected.Error())

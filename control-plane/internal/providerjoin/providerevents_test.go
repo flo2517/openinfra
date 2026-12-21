@@ -4,11 +4,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"errors"
+	"math/big"
 	"testing"
+	"time"
 
 	"github.com/openinfra/network/internal/eventlog"
+	"github.com/openinfra/network/internal/pki"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 	"google.golang.org/grpc/codes"
@@ -64,13 +70,27 @@ func activeIdentity(key byte) ProviderIdentity {
 	return ProviderIdentity{PublicKey: bytes.Repeat([]byte{key}, 32), Status: sharedv1.NodeStatus_NODE_STATUS_ACTIVE}
 }
 
-func newProviderEventService(identity ProviderIdentity, lookupErr error, sink ProviderEventSink) *Service {
+// newProviderEventService wires a CA so the handler can resolve the caller's
+// identity from its mTLS certificate. The returned context is authenticated as
+// callerID, using a leaf issued by that CA.
+func newProviderEventService(t *testing.T, identity ProviderIdentity, lookupErr error, sink ProviderEventSink) (*Service, *pki.CA) {
+	t.Helper()
+	ca := newFixtureCA(t)
 	repository := identityRepository{memoryRepository: newMemoryRepository(), identity: identity, err: lookupErr}
 	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service.SetCertificateAuthority(ca)
 	if sink != nil {
 		service.SetProviderEventSink(sink)
 	}
-	return service
+	return service, ca
+}
+
+// authenticatedContext returns a context whose mTLS peer certificate is a
+// leaf the CA issued to providerID, the same binding a real Agent presents.
+func authenticatedContext(t *testing.T, ca *pki.CA, providerID string) context.Context {
+	t.Helper()
+	cert, _ := issueTestLeaf(t, ca, providerID, time.Now(), time.Hour)
+	return leafPeerContext(cert)
 }
 
 func requireCode(t *testing.T, err error, want codes.Code) {
@@ -81,17 +101,52 @@ func requireCode(t *testing.T, err error, want codes.Code) {
 }
 
 func TestSubmitProviderEventRequiresConfiguredSink(t *testing.T) {
-	service := newProviderEventService(activeIdentity(1), nil, nil)
-	_, err := service.SubmitProviderEvent(context.Background(), &controlplanev1.SubmitProviderEventRequest{ProviderId: "p", Envelope: validEnvelope(1)})
+	service, ca := newProviderEventService(t, activeIdentity(1), nil, nil)
+	_, err := service.SubmitProviderEvent(authenticatedContext(t, ca, "p"), &controlplanev1.SubmitProviderEventRequest{ProviderId: "p", Envelope: validEnvelope(1)})
 	requireCode(t, err, codes.Unavailable)
+}
+
+func TestSubmitProviderEventRequiresAuthenticatedCertificate(t *testing.T) {
+	sink := &recordingSink{}
+	service, _ := newProviderEventService(t, activeIdentity(1), nil, sink)
+	// No peer certificate at all: the body's provider_id must not be enough.
+	_, err := service.SubmitProviderEvent(context.Background(), &controlplanev1.SubmitProviderEventRequest{ProviderId: "provider-a", Envelope: validEnvelope(1)})
+	requireCode(t, err, codes.Unauthenticated)
+	if sink.calls != 0 {
+		t.Fatalf("sink was called without a client certificate")
+	}
+}
+
+func TestSubmitProviderEventRefusesBodyNamingAnotherProvider(t *testing.T) {
+	sink := &recordingSink{}
+	service, ca := newProviderEventService(t, activeIdentity(1), nil, sink)
+	// The certificate is provider-a's. The body names provider-b, so refuse
+	// even though provider-b is a real, active provider.
+	ctx := authenticatedContext(t, ca, "provider-a")
+	_, err := service.SubmitProviderEvent(ctx, &controlplanev1.SubmitProviderEventRequest{ProviderId: "provider-b", Envelope: validEnvelope(1)})
+	requireCode(t, err, codes.Unauthenticated)
+	if sink.calls != 0 {
+		t.Fatalf("sink was called for a body that names a different provider")
+	}
+}
+
+func TestSubmitProviderEventRequiresChainVerifiedCertificate(t *testing.T) {
+	sink := &recordingSink{}
+	service, _ := newProviderEventService(t, activeIdentity(1), nil, sink)
+	// A self-signed certificate that the CA did not issue must not count.
+	_, err := service.SubmitProviderEvent(leafPeerContext(selfSignedCertificate(t, "provider-a")), &controlplanev1.SubmitProviderEventRequest{ProviderId: "provider-a", Envelope: validEnvelope(1)})
+	requireCode(t, err, codes.Unauthenticated)
+	if sink.calls != 0 {
+		t.Fatalf("sink was called for an unverified certificate")
+	}
 }
 
 func TestSubmitProviderEventUsesRegisteredKeyNotEnvelopeKey(t *testing.T) {
 	sink := &recordingSink{}
-	service := newProviderEventService(activeIdentity(1), nil, sink)
+	service, ca := newProviderEventService(t, activeIdentity(1), nil, sink)
 	// The envelope claims a different signer. The Control Plane must still
 	// check against the registered key, so the sink gets the registry key.
-	response, err := service.SubmitProviderEvent(context.Background(), &controlplanev1.SubmitProviderEventRequest{ProviderId: "provider-a", Envelope: validEnvelope(9)})
+	response, err := service.SubmitProviderEvent(authenticatedContext(t, ca, "provider-a"), &controlplanev1.SubmitProviderEventRequest{ProviderId: "provider-a", Envelope: validEnvelope(9)})
 	if err != nil {
 		t.Fatalf("SubmitProviderEvent() error = %v", err)
 	}
@@ -114,13 +169,13 @@ func TestSubmitProviderEventUsesRegisteredKeyNotEnvelopeKey(t *testing.T) {
 
 func TestSubmitProviderEventRejectsUnknownOrInactiveProvider(t *testing.T) {
 	sink := &recordingSink{}
-	service := newProviderEventService(ProviderIdentity{}, ErrProviderNotFound, sink)
-	_, err := service.SubmitProviderEvent(context.Background(), &controlplanev1.SubmitProviderEventRequest{ProviderId: "missing", Envelope: validEnvelope(1)})
+	service, ca := newProviderEventService(t, ProviderIdentity{}, ErrProviderNotFound, sink)
+	_, err := service.SubmitProviderEvent(authenticatedContext(t, ca, "missing"), &controlplanev1.SubmitProviderEventRequest{ProviderId: "missing", Envelope: validEnvelope(1)})
 	requireCode(t, err, codes.NotFound)
 
 	inactive := ProviderIdentity{PublicKey: bytes.Repeat([]byte{1}, 32), Status: sharedv1.NodeStatus_NODE_STATUS_PENDING}
-	service = newProviderEventService(inactive, nil, sink)
-	_, err = service.SubmitProviderEvent(context.Background(), &controlplanev1.SubmitProviderEventRequest{ProviderId: "pending", Envelope: validEnvelope(1)})
+	service, ca = newProviderEventService(t, inactive, nil, sink)
+	_, err = service.SubmitProviderEvent(authenticatedContext(t, ca, "pending"), &controlplanev1.SubmitProviderEventRequest{ProviderId: "pending", Envelope: validEnvelope(1)})
 	requireCode(t, err, codes.FailedPrecondition)
 	if sink.calls != 0 {
 		t.Fatalf("sink was called %d times for a provider that is not active", sink.calls)
@@ -140,10 +195,10 @@ func TestSubmitProviderEventRejectsMalformedEnvelope(t *testing.T) {
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
 			sink := &recordingSink{}
-			service := newProviderEventService(activeIdentity(1), nil, sink)
+			service, ca := newProviderEventService(t, activeIdentity(1), nil, sink)
 			envelope := validEnvelope(1)
 			mutate(envelope)
-			_, err := service.SubmitProviderEvent(context.Background(), &controlplanev1.SubmitProviderEventRequest{ProviderId: "p", Envelope: envelope})
+			_, err := service.SubmitProviderEvent(authenticatedContext(t, ca, "p"), &controlplanev1.SubmitProviderEventRequest{ProviderId: "p", Envelope: envelope})
 			requireCode(t, err, codes.InvalidArgument)
 			if sink.calls != 0 {
 				t.Fatalf("sink was called for a malformed envelope")
@@ -154,16 +209,41 @@ func TestSubmitProviderEventRejectsMalformedEnvelope(t *testing.T) {
 
 func TestSubmitProviderEventMapsRejectionToFailedPrecondition(t *testing.T) {
 	sink := &recordingSink{err: &eventlog.ErrRejected{Reason: errors.New("sequence is not the next expected value")}}
-	service := newProviderEventService(activeIdentity(1), nil, sink)
-	_, err := service.SubmitProviderEvent(context.Background(), &controlplanev1.SubmitProviderEventRequest{ProviderId: "p", Envelope: validEnvelope(1)})
+	service, ca := newProviderEventService(t, activeIdentity(1), nil, sink)
+	_, err := service.SubmitProviderEvent(authenticatedContext(t, ca, "p"), &controlplanev1.SubmitProviderEventRequest{ProviderId: "p", Envelope: validEnvelope(1)})
 	requireCode(t, err, codes.FailedPrecondition)
 }
 
 func TestSubmitProviderEventSurfacesStorageFailureAsInternal(t *testing.T) {
 	sink := &recordingSink{err: errors.New("connection reset")}
-	service := newProviderEventService(activeIdentity(1), nil, sink)
-	_, err := service.SubmitProviderEvent(context.Background(), &controlplanev1.SubmitProviderEventRequest{ProviderId: "p", Envelope: validEnvelope(1)})
+	service, ca := newProviderEventService(t, activeIdentity(1), nil, sink)
+	_, err := service.SubmitProviderEvent(authenticatedContext(t, ca, "p"), &controlplanev1.SubmitProviderEventRequest{ProviderId: "p", Envelope: validEnvelope(1)})
 	requireCode(t, err, codes.Internal)
+}
+
+// selfSignedCertificate is a bootstrap-style certificate: the subject names
+// providerID, but no CA signed it, so the handler must not trust it.
+func selfSignedCertificate(t *testing.T, providerID string) *x509.Certificate {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: providerID},
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, pub, priv)
+	if err != nil {
+		t.Fatalf("create self-signed certificate: %v", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parse self-signed certificate: %v", err)
+	}
+	return cert
 }
 
 // vectorEntry is the fixed entry the Go and Rust encoders both check

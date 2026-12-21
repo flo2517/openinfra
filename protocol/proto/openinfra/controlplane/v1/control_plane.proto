@@ -66,8 +66,9 @@ service ControlPlaneService {
 }
 
 message SubmitProviderEventRequest {
-  // The provider that claims to have signed the envelope. Its registered
-  // Ed25519 key is the only signer accepted for this request.
+  // The provider that signed the envelope. It must equal the identity on
+  // the caller's verified mTLS client certificate, or the request is refused.
+  // The registered Ed25519 key of that provider is the only signer accepted.
   string provider_id = 1;
   openinfra.shared.v1.EventEnvelope envelope = 2;
 }
