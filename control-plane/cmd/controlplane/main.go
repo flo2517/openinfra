@@ -250,6 +250,12 @@ func run() error {
 	}
 	if eventLogEnabled {
 		workloadRepository.SetEventLog(eventLogRepository, registrar)
+		// ADR-043 K9 trust anchor: an observer (cmd/observe) must be given
+		// this key out-of-band; it is never read from the exported log file.
+		// Logged once at startup so an operator or the E2E suite can compare
+		// it with the signer of an exported log.
+		eventSignerKey := registrar.PublicKey()
+		slog.Info("event-log signer public key (K9 trust anchor for cmd/observe)", "ed25519_public_key", hex.EncodeToString(eventSignerKey[:]))
 	}
 	// Constructed once and shared: the gRPC ControlPlaneService server
 	// (via providerjoin.Service.SetWorkloadService below) and the
@@ -271,10 +277,26 @@ func run() error {
 	// `max_vm_workloads`/`vm_enabled` already use on the Agent side of
 	// this same ADR.
 	workloadService.SetVMImageAllowlist(splitNonEmpty(envOrDefault("VM_IMAGE_ALLOWLIST", "")))
+	// Per-owner ceiling on non-terminal workloads (REQUESTED through
+	// STOPPING). Parsed strictly: a malformed or non-positive value stops
+	// startup, because silently falling back or treating 0 as unlimited
+	// would weaken the quota without anyone noticing.
+	maxActiveWorkloads, err := envIntStrict("TENANT_MAX_ACTIVE_WORKLOADS", workloadapi.DefaultMaxActiveWorkloadsPerOwner)
+	if err != nil {
+		return err
+	}
+	if err := workloadService.SetMaxActiveWorkloads(maxActiveWorkloads); err != nil {
+		return fmt.Errorf("TENANT_MAX_ACTIVE_WORKLOADS: %w", err)
+	}
 	providerRepository := providerjoin.NewPostgresRepository(pool)
 	service := providerjoin.NewService(providerRepository, providerjoin.NewRedisHeartbeatStore(redisClient), registrar)
 	service.SetWorkloadService(workloadService)
 	service.SetEventExporter(eventLogRepository)
+	// ADR-039 §3 / issue #339: accept Provider Agent-signed event entries.
+	service.SetProviderEventSink(eventLogRepository)
+	// ADR-039 §5: verify each provider-signed entry's chain anchor against the
+	// finalized canonical chain before storing it.
+	eventLogRepository.SetChainAnchorChecker(blockchainbridge.NewChainAnchorVerifier(chainClient))
 	// ADR-013 §3: push the current active-validator allowlist to Agents on
 	// every heartbeat. chainClient already implements ValidatorSource via
 	// RPCClient.LatestActiveNetworkValidators; a read failure degrades to
@@ -431,6 +453,7 @@ func run() error {
 		releaseRepository = releaseRepository.WithTrustedCompositePublicKey(frontendReleaseCompositeKey)
 	}
 	dashboardServer := dashboard.New(pool, redisClient, chainClient, walletService, userRepository, authLimiter, workloadService).
+		WithUserLimiter(limiter).
 		WithAllowedOrigins(allowedOrigins).
 		WithFrontendReleases(releaseRepository).
 		WithFrontendReleaseTrustKey(frontendReleaseTrustedKey).
@@ -463,7 +486,7 @@ func run() error {
 	openstackTokenRateLimit := envIntOrDefault("OPENSTACK_TOKEN_RATE_LIMIT_PER_MINUTE", 30)
 	openstackTokenLimiter := ratelimit.NewRedisLimiter(redisClient, openstackTokenRateLimit, 60)
 	openstackAPIServer := &http.Server{
-		Handler:           openstackapi.New(pool, userRepository, projects.NewPostgresRepository(pool), workloadService, workloadRepository, directory, agentClient, openstackAPIBaseURL, openstackTokenLimiter).Handler(),
+		Handler:           openstackapi.New(pool, userRepository, projects.NewPostgresRepository(pool), workloadService, workloadRepository, directory, agentClient, openstackAPIBaseURL, openstackTokenLimiter, limiter).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
@@ -725,6 +748,21 @@ func splitNonEmpty(csv string) []string {
 		}
 	}
 	return result
+}
+
+// envIntStrict is envIntOrDefault for a setting where a malformed value must
+// stop startup rather than fall back: an unset variable returns fallback,
+// and anything set must parse as an integer.
+func envIntStrict(name string, fallback int) (int, error) {
+	value, ok := os.LookupEnv(name)
+	if !ok || value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer, got %q", name, value)
+	}
+	return parsed, nil
 }
 
 func envIntOrDefault(name string, fallback int) int {

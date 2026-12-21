@@ -103,6 +103,7 @@ struct FakeState {
     /// states along pallet-lease's transition table to exercise the
     /// gate.
     lease_states: std::collections::HashMap<u64, pallet_openinfra_lease::LeaseState>,
+    closed_leases: Vec<u64>,
 }
 
 thread_local! {
@@ -245,6 +246,9 @@ impl LeaseCreator<u64, u64> for FakeLease {
     }
     fn lease_state(lease_id: u64) -> Option<pallet_openinfra_lease::LeaseState> {
         STATE.with(|s| s.borrow().lease_states.get(&lease_id).copied())
+    }
+    fn close_unstarted_lease(lease_id: u64) {
+        STATE.with(|s| s.borrow_mut().closed_leases.push(lease_id));
     }
 }
 
@@ -1068,6 +1072,8 @@ fn a_confirmed_deployment_is_never_abandonable() {
         ));
         let lease_id = Scheduling::scheduled_workload(hash).unwrap().lease_id;
 
+        set_lease_state(lease_id, pallet_openinfra_lease::LeaseState::Active);
+
         // confirm_deployed is root-gated (a signed caller cannot fake it).
         assert_noop!(
             Scheduling::confirm_deployed(RuntimeOrigin::signed(42), lease_id),
@@ -1418,7 +1424,10 @@ fn schedule_for_provider_1(hash: &[u8; 32]) -> u64 {
         SPEC_VERSION_V1,
         BoundedDelivery::default(),
     ));
-    Scheduling::scheduled_workload(hash).unwrap().lease_id
+    let lease_id = Scheduling::scheduled_workload(hash).unwrap().lease_id;
+    // The provider has activated the lease, as it does before confirming.
+    set_lease_state(lease_id, pallet_openinfra_lease::LeaseState::Active);
+    lease_id
 }
 
 #[test]
@@ -1593,25 +1602,38 @@ fn set_lease_state(lease_id: u64, state: pallet_openinfra_lease::LeaseState) {
 }
 
 #[test]
-fn an_active_lease_is_confirmable() {
-    // The Created case is the default every confirmation test above runs
-    // against (the fake's create_lease inserts Created, as the real
-    // pallet-lease does); Active is the other half of the alive set.
+fn a_lease_that_never_started_is_refused_by_both_writers_and_stays_abandonable() {
+    // Only a started lease is confirmable; an unstarted one keeps its
+    // abandonment path.
     reset_fakes();
     new_test_ext().execute_with(|| {
         System::set_block_number(1);
         seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
         let hash = [95u8; 32];
         let lease_id = schedule_for_provider_1(&hash);
-        set_lease_state(lease_id, pallet_openinfra_lease::LeaseState::Active);
+        set_lease_state(lease_id, pallet_openinfra_lease::LeaseState::Created);
 
-        System::set_block_number(7);
-        assert_ok!(Scheduling::confirm_deployed_by_provider(
-            RuntimeOrigin::signed(1),
+        assert_noop!(
+            Scheduling::confirm_deployed_by_provider(RuntimeOrigin::signed(1), lease_id),
+            pallet_scheduling::Error::<Test>::LeaseNotStarted
+        );
+        assert_noop!(
+            Scheduling::confirm_deployed(RuntimeOrigin::root(), lease_id),
+            pallet_scheduling::Error::<Test>::LeaseNotStarted
+        );
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 0);
+
+        // Past the window it is released, and closed for activation.
+        System::set_block_number(100);
+        assert_ok!(Scheduling::abandon_unstarted_lease(
+            RuntimeOrigin::signed(7),
             lease_id
         ));
-        assert_eq!(Scheduling::deploy_confirmation(lease_id), 7);
-        assert_eq!(deploy_confirmed_events(), vec![(lease_id, 7)]);
+        assert_eq!(committed(1), (0, 0, 0));
+        assert_eq!(
+            STATE.with(|s| s.borrow().closed_leases.clone()),
+            vec![lease_id]
+        );
     });
 }
 

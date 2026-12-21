@@ -60,6 +60,9 @@ type PersistentStore interface {
 	MarkDeploying(context.Context, workloadapi.Workload, uint64) error
 	MarkRunning(context.Context, workloadapi.Workload, string) error
 	MarkStopped(context.Context, workloadapi.Workload, uint64) error
+	// MarkStoppedWithoutLease is MarkStopped for a stop requested before
+	// any lease was recorded on the workload.
+	MarkStoppedWithoutLease(context.Context, workloadapi.Workload) error
 }
 type ProviderDirectory interface {
 	ListSchedulableProviders(context.Context) ([]agentmanager.SchedulableProvider, error)
@@ -343,7 +346,7 @@ func (w *Worker) processOne(ctx context.Context) error {
 	case "LEASE_PENDING":
 		leaseID, err := strconv.ParseUint(item.LeaseID, 10, 64)
 		if err != nil {
-			return fmt.Errorf("parse persisted lease id: %w", err)
+			return w.retry(ctx, item, "INVALID_LEASE_ID", fmt.Errorf("parse persisted lease id: %w", err))
 		}
 		providerKey, err := w.providerKey(ctx, item.ProviderID)
 		if err != nil {
@@ -351,7 +354,7 @@ func (w *Worker) processOne(ctx context.Context) error {
 		}
 		definition, err := decodeDefinition(item.Definition)
 		if err != nil {
-			return err
+			return w.retry(ctx, item, "INVALID_DEFINITION", err)
 		}
 		duration := uint32((time.Duration(definition.DurationSeconds)*time.Second + w.blockTime - 1) / w.blockTime)
 		leaseCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -377,7 +380,7 @@ func (w *Worker) processOne(ctx context.Context) error {
 	case "LEASED":
 		leaseID, err := strconv.ParseUint(item.LeaseID, 10, 64)
 		if err != nil {
-			return err
+			return w.retry(ctx, item, "INVALID_LEASE_ID", fmt.Errorf("parse persisted lease id: %w", err))
 		}
 		return w.store.MarkDeploying(ctx, item, leaseID)
 	case "DEPLOYING":
@@ -387,7 +390,7 @@ func (w *Worker) processOne(ctx context.Context) error {
 		}
 		definition, err := decodeDefinition(item.Definition)
 		if err != nil {
-			return err
+			return w.retry(ctx, item, "INVALID_DEFINITION", err)
 		}
 		// A retry means the preceding Deploy result may have been lost. Query
 		// Agent state first; Deploy itself remains idempotent and returns the
@@ -523,9 +526,15 @@ func (w *Worker) processOne(ctx context.Context) error {
 		}
 		return w.store.MarkRunning(ctx, item, containerID)
 	case "STOPPING":
+		// Stopped before a lease was recorded: nothing was dispatched to an
+		// Agent, and there is no lease or capacity reservation to release
+		// from this row.
+		if item.LeaseID == "" {
+			return w.store.MarkStoppedWithoutLease(ctx, item)
+		}
 		leaseID, err := strconv.ParseUint(item.LeaseID, 10, 64)
 		if err != nil {
-			return err
+			return w.retry(ctx, item, "INVALID_LEASE_ID", fmt.Errorf("parse persisted lease id: %w", err))
 		}
 		provider, err := w.provider(ctx, item.ProviderID)
 		if err != nil {

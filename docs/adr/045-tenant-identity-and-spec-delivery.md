@@ -101,10 +101,10 @@ in the Portal's API. It is not removed by this ADR.
 
 ### 2. Full-spec commitment: `openinfra-spec-v2`
 
-A new protobuf message, `WorkloadSpec` (in `shared.proto`), carries everything the Agent needs to run
-the workload: the `WorkloadDefinition`, the image, `runtime`, `vm`, `volumes`, `security_context`,
-a reserved field for environment and secret material (none exists today), and a **32-byte random
-salt**.
+The spec carries everything the Agent needs to run the workload: the image, `runtime`, `vm`, `volumes`,
+`security_context`, the secret material, and a **32-byte random salt**. The encoding is as built, not
+as first drafted: `spec_bytes = salt(32) ‖ proto3-encoded DeployRequest`, with no `WorkloadSpec`
+message (Amendment 3, which also lists the secret field).
 
 The commitment is:
 
@@ -144,12 +144,13 @@ The tenant cannot encrypt to a provider before the chain has chosen one. The flo
 4. The envelope is delivered (§4); the Agent decrypts it, recomputes `spec_hash`, compares it with
    the finalized lease's `resource_hash`, and runs the ADR-044 checks.
 
-**Encryption.** HPKE (RFC 9180), base mode, X25519 + HKDF-SHA256 + ChaCha20-Poly1305. The HPKE `info`
+**Encryption.** HPKE (RFC 9180), base mode, X-Wing (hybrid X25519 + ML-KEM-768, ADR-050 §2) +
+HKDF-SHA256 + ChaCha20-Poly1305 (Amendment 3). The HPKE `info`
 binds the envelope to its context: `"openinfra-spec-envelope-v2\0" || genesis_hash || lease_id`. An
 envelope encrypted for one lease therefore cannot be replayed into another lease or another chain.
 
-**A dedicated provider encryption key.** The provider publishes an X25519 public key on-chain through
-a new provider-signed call in `pallet-provider-registry` (`set_encryption_key`), stored next to
+**A dedicated provider encryption key.** The provider publishes an X-Wing public key (Amendment 3) on-chain
+through a new provider-signed call in `pallet-provider-registry` (`set_encryption_key`), stored next to
 `public_key`. It is separate from the Ed25519 identity key, so signing and encryption keys can be
 rotated independently. A provider without an encryption key is **not eligible** for tenant-signed
 (v2) workloads; the custodial v1 path is unaffected.
@@ -507,8 +508,9 @@ chain) is aligned in the same change.
 ### Effect on the push (Control Plane dispatched) path
 
 In today's flow the Control Plane makes the lease `Active` *before* it dispatches the deploy.
-With provider activation the order becomes: lease created, deploy dispatched, the Agent confirms
-its own deployment, the Agent submits `activate_lease`, and the Control Plane (a Portal) waits for
+With provider activation the order becomes: lease created, deploy dispatched, the Agent deploys,
+submits `activate_lease`, then confirms its own deployment (only a started lease can be
+confirmed), and the Control Plane (a Portal) waits for
 `Active` in finalized state before reporting the workload `RUNNING`. That is the "real status only
 after the Agent confirms" rule the Control Plane already follows, with the Agent's signature as the
 evidence instead of the bridge's sudo call. Every Agent mode that can submit transactions (the
@@ -567,6 +569,49 @@ other signer-facing change in this ADR.
    already the accepted exit. If testnet evidence shows disputes used to squat capacity, a later
    amendment adds a long permissionless completion (for example a fixed number of blocks after
    `end`), still without deciding who is paid.
+
+## Amendment 3 — the spec encoding and the encryption KEM match the code (Accepted, 2026-12-18)
+
+Accepted by the repository owner as ADR-062 Q11 (spec message) and ADR-051 Q12 (ADR-045 wording), on
+2026-12-18. This amendment writes that decision into the text. It changes no code, no commitment and no
+on-chain data.
+
+### The gap
+
+§2 describes a `WorkloadSpec` protobuf message in `shared.proto`, with a reserved field for
+environment and secret material. No such message exists. §3 names X25519 as the envelope KEM. The
+code uses X-Wing. Both are stale text, not a design change.
+
+### The rule
+
+1. **Spec encoding.** `spec_bytes = salt(32) ‖ proto3-encoded DeployRequest`, the pinned form in
+   `control-plane/internal/tenantclient/spec.go` (`BuildSpecBytes`) and read by
+   `provider-agent/crates/agent-api/src/specdelivery.rs`. The salt is random, as §2 says. The
+   commitment `spec_hash = sha256("openinfra-spec-v2\0" || spec_bytes)` is unchanged, so existing
+   golden vectors stay valid.
+2. **The secret field** is `DeployRequest.secrets` (`protocol/proto/openinfra/agent/v1/agent.proto`,
+   field 12), which ADR-051 §3 defines. No environment field exists, and none is added by this
+   amendment. Secret material is therefore committed through the same salted hash, never on chain.
+3. **Envelope KEM.** X-Wing (hybrid X25519 + ML-KEM-768, ADR-050 §2), in base mode, with HKDF-SHA256
+   and ChaCha20-Poly1305. The `info` string in §3 is unchanged. The Agent code is
+   `provider-agent/crates/agent-chain/src/hybridkem.rs` and its Go mirror
+   `control-plane/internal/hybridkem/hybridkem.go`. Both use the 1216-byte X-Wing public key.
+4. **Provider encryption key.** Wherever §3 says "X25519 public key", read "X-Wing public key". The
+   key stays separate from the Ed25519 identity key (§3, unchanged).
+
+### What this buys, and what it does not
+
+It makes the written spec match the tested code, so the CLI and the SDKs can be built against it
+(ADR-062). It does not change what the chain stores, the commitment, or who can read the spec. The
+custodial v1 path is unaffected.
+
+### Effect on the rest of this ADR (on acceptance)
+
+- §2's `WorkloadSpec` description is superseded by rule 1 above. §2's commitment formula stands.
+- §3's KEM and key type are superseded by rules 3 and 4.
+- Implementation work: none. The code already matches. The one check left is that the on-chain
+  `set_encryption_key` field is sized for 1216 bytes. That check belongs to the next runtime PR and is
+  not made here.
 
 ## Verification
 

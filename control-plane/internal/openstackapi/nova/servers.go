@@ -332,6 +332,10 @@ func submitWorkloadError(err error) (httpStatus int, faultName, message string) 
 		return http.StatusBadRequest, "badRequest", grpcErr.Message()
 	case codes.AlreadyExists:
 		return http.StatusConflict, "conflictingRequest", "server creation conflict"
+	case codes.ResourceExhausted:
+		// The per-owner active-workload quota (workloadapi.ErrQuotaExceeded).
+		// Nova's own quota refusal is a 403 "forbidden", so mirror that.
+		return http.StatusForbidden, "forbidden", grpcErr.Message()
 	default:
 		return http.StatusServiceUnavailable, "computeFault", "workload submission unavailable"
 	}

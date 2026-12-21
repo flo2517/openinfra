@@ -211,6 +211,28 @@ message SecretFile {
   bytes value = 2;
 }
 
+// ADR-051 §4 (Stage 2): one signed secret update for a running lease. Sent to
+// the mailbox by the tenant and read by the Agent. Only the envelope carries
+// secret material. Every other field is public to the mailbox and must hold
+// no value.
+//
+// Byte layouts are fixed by control-plane/internal/secretupdate and
+// provider-agent agent-core secret_update: `secret_id` is sha256 of the secret
+// name (32 bytes); `lease_id`, `version` and `not_after_block` are plain
+// integer counts (not units of bytes); `envelope` is the HPKE X-Wing sealed
+// payload, at most 64 KiB plus framing; `signature` is the composite
+// Ed25519 + ML-DSA TSI signature over the digest (ADR-050 §1). Verification
+// uses the TSI public key from the Agent's own verified spec, never a key
+// the mailbox supplies.
+message SecretUpdate {
+  uint64 lease_id = 1;
+  bytes secret_id = 2;
+  uint64 version = 3;
+  uint64 not_after_block = 4;
+  bytes envelope = 5;
+  bytes signature = 6;
+}
+
 enum Runtime {
   RUNTIME_UNSPECIFIED = 0;
   RUNTIME_CONTAINER = 1;

@@ -26,6 +26,7 @@ type memoryRepository struct {
 	byBeginID  map[string]Challenge
 	byID       map[string]Challenge
 	completion map[string]Completion
+	revoked    map[string]bool
 }
 
 func (r *memoryRepository) ProviderIdentity(_ context.Context, providerID string) (ProviderIdentity, error) {
@@ -38,6 +39,9 @@ func (r *memoryRepository) ProviderIdentity(_ context.Context, providerID string
 }
 
 func (r *memoryRepository) ActivateProvider(_ context.Context, providerID string, _ ChainFinalization) (Completion, error) {
+	if r.revoked[providerID] {
+		return Completion{}, ErrProviderRevoked
+	}
 	for requestID, completion := range r.completion {
 		if completion.ProviderID == providerID {
 			completion.Status = sharedv1.NodeStatus_NODE_STATUS_ACTIVE
@@ -104,6 +108,7 @@ func newMemoryRepository() *memoryRepository {
 		byBeginID:  make(map[string]Challenge),
 		byID:       make(map[string]Challenge),
 		completion: make(map[string]Completion),
+		revoked:    make(map[string]bool),
 	}
 }
 
@@ -128,6 +133,9 @@ func (r *memoryRepository) GetChallenge(_ context.Context, id string) (Challenge
 }
 
 func (r *memoryRepository) CompleteJoin(_ context.Context, completion Completion) (Completion, error) {
+	if r.revoked[completion.ProviderID] {
+		return Completion{}, ErrProviderRevoked
+	}
 	if stored, ok := r.completion[completion.RequestID]; ok {
 		if stored.Challenge.ChallengeID != completion.Challenge.ChallengeID || stored.RequestHash != completion.RequestHash {
 			return Completion{}, ErrConflict

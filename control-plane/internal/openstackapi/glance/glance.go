@@ -229,6 +229,11 @@ func (s *Server) createImage(w http.ResponseWriter, r *http.Request) {
 		osauth.WriteError(w, http.StatusBadRequest, "Bad Request", `visibility must be "private" or "public"`)
 		return
 	}
+	// A public image is readable by every project, so only an operator may
+	// publish one (operator-provided base images are the intended use).
+	if visibility == VisibilityPublic && !osauth.RequireOperatorAdmin(w, r, "only an operator may create a public image") {
+		return
+	}
 	if request.Size != nil && *request.Size <= 0 {
 		osauth.WriteError(w, http.StatusBadRequest, "Bad Request", "size must be positive when present")
 		return

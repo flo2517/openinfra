@@ -405,6 +405,20 @@ pub mod pallet {
             // no result to ignore.
             T::OnLeaseTerminal::release_scheduling(lease_id);
         }
+
+        /// Ends the term of a lease that never started, so that
+        /// `activate_lease` refuses it (`LeaseEnded`). Called when its
+        /// scheduling record is abandoned (ADR-045 Amendment 2: after that
+        /// there is no lease left to activate). A no-op unless `Created`;
+        /// the record itself is kept, as every lease record is.
+        pub fn close_unstarted(lease_id: LeaseId) {
+            let now = frame_system::Pallet::<T>::block_number();
+            Leases::<T>::mutate_extant(lease_id, |lease| {
+                if lease.state == LeaseState::Created && lease.end > now {
+                    lease.end = now;
+                }
+            });
+        }
     }
 
     #[pallet::call]
