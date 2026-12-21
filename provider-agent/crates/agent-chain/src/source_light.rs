@@ -75,6 +75,9 @@ pub struct LightClientSource {
     /// [`ChainVerifier::signing_genesis_hash`] reads and caches it on first
     /// use, refusing with `NotSynced` until the chain answers.
     signing_genesis: Mutex<Option<[u8; 32]>>,
+    /// The Agent's provider-signed submissions through this source (see
+    /// [`crate::submit::SubmitLedger`]).
+    submit_ledger: crate::submit::SubmitLedger,
 }
 
 impl LightClientSource {
@@ -215,6 +218,7 @@ impl LightClientSource {
             next_id: std::sync::atomic::AtomicU64::new(1),
             tracker,
             signing_genesis: Mutex::new(None),
+            submit_ledger: crate::submit::SubmitLedger::default(),
         })
     }
 
@@ -307,6 +311,10 @@ impl LightClientSource {
 impl ChainVerifier for LightClientSource {
     fn source_name(&self) -> &'static str {
         "light_client"
+    }
+
+    fn submit_ledger(&self) -> Option<&crate::submit::SubmitLedger> {
+        Some(&self.submit_ledger)
     }
 
     async fn finalized_head(&self) -> Result<FinalizedHead, ChainError> {

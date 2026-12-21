@@ -37,6 +37,7 @@ const (
 	// by the connection's 32-byte exporter value.
 	JoinBoundCompositeContext = "openinfra/join-tls/v1"
 	heartbeatDomain           = "openinfra-heartbeat-v1\x00"
+	completeTLSKeyDomain      = "openinfra-join-tls-key-v1\x00"
 	defaultChallengeTTL       = 2 * time.Minute
 	defaultHeartbeatInterval  = 15 * time.Second
 	defaultHeartbeatTTL       = 45 * time.Second
@@ -54,6 +55,9 @@ var (
 	ErrCompositeKeyMismatch = errors.New("a different composite key is already registered for this provider")
 	ErrProviderNotFound     = errors.New("provider not found")
 	ErrHeartbeatReplay      = errors.New("heartbeat sequence is not increasing")
+	// ErrProviderRevoked: REVOKED is final. No join or chain reconciliation
+	// moves a provider out of it (ADR-027 §4).
+	ErrProviderRevoked = errors.New("provider is revoked")
 )
 
 type Challenge struct {
@@ -98,6 +102,8 @@ type ProviderIdentity struct {
 type Repository interface {
 	CreateOrGetChallenge(context.Context, Challenge) (Challenge, error)
 	GetChallenge(context.Context, string) (Challenge, error)
+	// CompleteJoin and ActivateProvider return ErrProviderRevoked, and change
+	// nothing, for a revoked provider.
 	CompleteJoin(context.Context, Completion) (Completion, error)
 	ActivateProvider(context.Context, string, ChainFinalization) (Completion, error)
 	ProviderIdentity(context.Context, string) (ProviderIdentity, error)
@@ -170,6 +176,7 @@ type Service struct {
 	channelBinding func(context.Context) ([]byte, error)
 	renewalNonces  RenewalNonceStore
 	eventExporter  EventExporter
+	providerEvents ProviderEventSink
 }
 
 func (s *Service) SetWorkloadService(workloads WorkloadService) { s.workloads = workloads }
@@ -421,6 +428,12 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 		if s.ca == nil {
 			return nil, status.Error(codes.Unavailable, "certificate issuance is unavailable")
 		}
+		// A certificate is only issued while the challenge is live, including
+		// on a retry answered from the stored completion. now was read before
+		// registration, so a slow first join still gets its certificate.
+		if !now.Before(challenge.ExpiresAt) {
+			return nil, repositoryError(ErrChallengeExpired)
+		}
 		issued, err := s.ca.IssueLeaf(completed.ProviderID, ed25519.PublicKey(request.TlsPublicKey), now, pki.DefaultLeafTTL)
 		if err != nil {
 			slog.Error("leaf certificate issuance failed", "provider_id", completed.ProviderID, "error", err)
@@ -438,6 +451,9 @@ func (s *Service) ReportHeartbeat(ctx context.Context, request *controlplanev1.R
 	}
 	if err := validateHeartbeat(request, s.now().UTC()); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := s.checkHeartbeatPeer(ctx, request.Payload.ProviderId); err != nil {
+		return nil, err
 	}
 	identity, err := s.repository.ProviderIdentity(ctx, request.Payload.ProviderId)
 	if err != nil {
@@ -472,6 +488,31 @@ func (s *Service) ReportHeartbeat(ctx context.Context, request *controlplanev1.R
 		NextHeartbeatSeconds: uint32(s.heartbeatInterval / time.Second),
 		ActiveValidators:     s.activeValidators(ctx),
 	}, nil
+}
+
+// checkHeartbeatPeer requires a heartbeat sent with a CA-issued provider
+// certificate to name the provider that certificate was issued to. Issued
+// certificates carry the provider_id as their Common Name. A CA-signed
+// certificate with any other name is an operator-provisioned static identity
+// (ADR-027 §6, e.g. the dev stack's client.crt) and names no provider.
+// Self-signed bootstrap connections never reach this RPC: pki's interceptor
+// limits them to BeginJoin and CompleteJoin.
+func (s *Service) checkHeartbeatPeer(ctx context.Context, providerID string) error {
+	if s.ca == nil {
+		return nil
+	}
+	peerID, _, chainVerified, ok := pki.PeerIdentity(ctx, s.ca)
+	if ok && chainVerified && isProviderID(peerID) && peerID != providerID {
+		return status.Error(codes.Unauthenticated, "provider_id does not match this connection's certificate identity")
+	}
+	return nil
+}
+
+// isProviderID reports whether value has the shape of a provider_id: the
+// lowercase hexadecimal SHA-256 of the identity key.
+func isProviderID(value string) bool {
+	decoded, err := hex.DecodeString(value)
+	return err == nil && len(decoded) == sha256.Size && hex.EncodeToString(decoded) == value
 }
 
 // activeValidators reads the current active Network Validator set for the
@@ -715,6 +756,13 @@ func completeRequestHash(request *controlplanev1.CompleteJoinRequest, capabiliti
 	}
 	var result [32]byte
 	copy(result[:], hash.Sum(nil))
+	// Applied over the fixed-width digest so it cannot be confused with the
+	// variable-length fields above, and only when present, so a request
+	// without a TLS key keeps the same hash across a deploy.
+	if len(request.TlsPublicKey) > 0 {
+		input := append([]byte(completeTLSKeyDomain), result[:]...)
+		result = sha256.Sum256(append(input, request.TlsPublicKey...))
+	}
 	return result
 }
 
@@ -722,6 +770,8 @@ func repositoryError(err error) error {
 	switch {
 	case errors.Is(err, ErrConflict), errors.Is(err, ErrChallengeConsumed):
 		return status.Error(codes.AlreadyExists, err.Error())
+	case errors.Is(err, ErrProviderRevoked):
+		return status.Error(codes.PermissionDenied, err.Error())
 	case errors.Is(err, ErrCompositeKeyMismatch):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, ErrChallengeNotFound):

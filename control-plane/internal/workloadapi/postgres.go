@@ -462,9 +462,22 @@ func (r *PostgresRepository) MarkRunning(ctx context.Context, item Workload, con
 	return tx.Commit(ctx)
 }
 
-const markStoppedSQL = `UPDATE workloads SET state='STOPPED',version=version+1,updated_at=now(),next_attempt_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='STOPPING' AND lease_id=$2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
+const markStoppedSQL = `UPDATE workloads SET state='STOPPED',version=version+1,updated_at=now(),next_attempt_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='STOPPING' AND lease_id IS NOT DISTINCT FROM $2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
 
 func (r *PostgresRepository) MarkStopped(ctx context.Context, item Workload, leaseID uint64) error {
+	return r.markStopped(ctx, item, &leaseID)
+}
+
+// MarkStoppedWithoutLease completes a stop requested before a lease was
+// recorded. It applies only while the row's lease_id is still NULL, and
+// records the same events as MarkStopped.
+func (r *PostgresRepository) MarkStoppedWithoutLease(ctx context.Context, item Workload) error {
+	return r.markStopped(ctx, item, nil)
+}
+
+// markStopped is the shared STOPPING -> STOPPED transition; a nil leaseID
+// matches only a row with no lease.
+func (r *PostgresRepository) markStopped(ctx context.Context, item Workload, leaseID *uint64) error {
 	if r.eventLog == nil {
 		command, err := r.pool.Exec(ctx, markStoppedSQL, item.WorkloadID, leaseID, item.Version, item.WorkerID)
 		if err != nil {

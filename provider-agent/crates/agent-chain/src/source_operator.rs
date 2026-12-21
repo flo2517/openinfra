@@ -215,6 +215,9 @@ pub struct OperatorNodeSource {
     /// Without it, a frozen node (best == finalized, both old) passes a
     /// block-count-only gate and slice 2 would act on a stale view.
     tracker: Arc<Mutex<FinalityTracker>>,
+    /// The Agent's provider-signed submissions through this source (see
+    /// [`crate::submit::SubmitLedger`]).
+    submit_ledger: crate::submit::SubmitLedger,
 }
 
 impl OperatorNodeSource {
@@ -245,6 +248,7 @@ impl OperatorNodeSource {
             max_finality_stale: Duration::from_secs(settings.max_finality_stale_secs),
             next_id: AtomicU64::new(1),
             tracker: Arc::new(Mutex::new(FinalityTracker::new())),
+            submit_ledger: crate::submit::SubmitLedger::default(),
         };
         let genesis = source
             .rpc("chain_getBlockHash", serde_json::json!([0]))
@@ -516,6 +520,10 @@ fn parse_account_index(value: &serde_json::Value) -> Result<u64, ChainError> {
 impl ChainVerifier for OperatorNodeSource {
     fn source_name(&self) -> &'static str {
         "operator_node"
+    }
+
+    fn submit_ledger(&self) -> Option<&crate::submit::SubmitLedger> {
+        Some(&self.submit_ledger)
     }
 
     async fn finalized_head(&self) -> Result<FinalizedHead, ChainError> {
@@ -910,6 +918,7 @@ mod tests {
             max_finality_stale: Duration::from_secs(60),
             next_id: AtomicU64::new(1),
             tracker: Arc::new(Mutex::new(FinalityTracker::new())),
+            submit_ledger: crate::submit::SubmitLedger::default(),
         };
         let head = source.finalized_head().await.expect("finalized head");
         assert_eq!(head.hash[0], 0x01);
@@ -970,6 +979,7 @@ mod tests {
             max_finality_stale: Duration::from_secs(60),
             next_id: AtomicU64::new(1),
             tracker: Arc::new(Mutex::new(FinalityTracker::new())),
+            submit_ledger: crate::submit::SubmitLedger::default(),
         };
         let lag = source.lag_status().await.expect("lag status");
         assert_eq!(lag.finalized.number, 42, "the finalized head's number");

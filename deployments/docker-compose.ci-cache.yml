@@ -1,0 +1,54 @@
+# CI-only build cache for the nightly kill-Control-Plane job (#338).
+#
+# Layered on top of docker-compose.yml by the workflow through
+# COMPOSE_EXTRA (see the Makefile). It makes each image build read and write a
+# BuildKit local cache under $BUILDX_CACHE_DIR, which the workflow restores and
+# saves with actions/cache, so a warm run does not recompile the Rust and Go
+# sources from scratch. Each writing service gets its own directory so that
+# concurrent exports never share an index. Local developers do not use this file.
+services:
+  blockchain-node:
+    build:
+      cache_from:
+        - type=local,src=${BUILDX_CACHE_DIR}/blockchain-node
+      cache_to:
+        - type=local,dest=${BUILDX_CACHE_DIR}/blockchain-node,mode=max
+
+  control-plane:
+    build:
+      cache_from:
+        - type=local,src=${BUILDX_CACHE_DIR}/control-plane
+      cache_to:
+        - type=local,dest=${BUILDX_CACHE_DIR}/control-plane,mode=max
+
+  networkvalidator:
+    build:
+      cache_from:
+        - type=local,src=${BUILDX_CACHE_DIR}/control-plane
+
+  networkvalidator-2:
+    build:
+      cache_from:
+        - type=local,src=${BUILDX_CACHE_DIR}/control-plane
+
+  networkvalidator-3:
+    build:
+      cache_from:
+        - type=local,src=${BUILDX_CACHE_DIR}/control-plane
+
+  provider-agent:
+    build:
+      cache_from:
+        - type=local,src=${BUILDX_CACHE_DIR}/provider-agent
+      cache_to:
+        - type=local,dest=${BUILDX_CACHE_DIR}/provider-agent,mode=max
+
+  provider-agent-2:
+    build:
+      cache_from:
+        - type=local,src=${BUILDX_CACHE_DIR}/provider-agent
+
+  provider-agent-3:
+    build:
+      cache_from:
+        - type=local,src=${BUILDX_CACHE_DIR}/provider-agent

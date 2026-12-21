@@ -415,7 +415,10 @@ skipping them (`AGENTS.md`):
    interface through bollard? Which bollard version and which toolkit version are pinned? **Not
    verified in this repository.** The implementation must confirm it.
 5. **Device discovery.** Which discovery API does the Agent use, and what does it do when the driver
-   is present but the runtime is not? **Not verified.**
+   is present but the runtime is not? **Not verified.** Provisional (slice 1, PR #461): the Agent
+   lists devices with `nvidia-smi --query-gpu=index,name,memory.total`, behind the `GpuProbe` trait in
+   `agent-inventory::gpu`, chosen by the coordinator and not yet confirmed by the owner. Any probe error
+   reports zero devices. Confirm or replace before slice 3 ships.
 7. **Sharing.** Does MIG or time-slicing ever ship, and under which ADR?
 8. **Multi-GPU topology.** Is a request for `N > 1` devices on one host allowed to require NVLink or
    a specific interconnect? If so, `gpu_class` or a topology field is needed.
