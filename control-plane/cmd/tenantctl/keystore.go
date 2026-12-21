@@ -15,6 +15,7 @@ import (
 
 	"github.com/openinfra/network/internal/tenantkeystore"
 	"github.com/openinfra/network/pkg/tenantclient"
+	"github.com/openinfra/network/pkg/tenantwallet"
 )
 
 // Wallet seeds are read through loadWalletSeed (ADR-062 §3.1-§3.2):
@@ -23,36 +24,10 @@ import (
 //   - a legacy raw 32-byte seed still works, with a warning, until
 //     `tenantctl keystore migrate` replaces it.
 
-// loadWalletSeed returns the 32-byte seed at path. The caller zeroes it.
+// loadWalletSeed returns the 32-byte seed at path. The caller zeroes it. The
+// rules live in pkg/tenantwallet, shared with the Terraform provider.
 func loadWalletSeed(path string) ([]byte, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, fmt.Errorf("read the wallet seed: %w", err)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("wallet file %s has mode %04o; it must not be readable by group or others (chmod 600)",
-			path, info.Mode().Perm())
-	}
-	blob, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read the wallet seed: %w", err)
-	}
-	if tenantkeystore.IsEncrypted(blob) {
-		pass, err := promptPassphrase("Keystore passphrase: ")
-		if err != nil {
-			return nil, err
-		}
-		defer zeroBytes(pass)
-		return tenantkeystore.Open(blob, pass)
-	}
-	if len(blob) != tenantkeystore.SeedLen {
-		return nil, fmt.Errorf("%s is neither a tenant keystore nor a %d-byte seed", path, tenantkeystore.SeedLen)
-	}
-	fmt.Fprintf(os.Stderr, "tenantctl: warning: %s is a plaintext seed; run `tenantctl keystore migrate --wallet %s` to encrypt it\n", path, path)
-	seed := make([]byte, len(blob))
-	copy(seed, blob)
-	zeroBytes(blob)
-	return seed, nil
+	return tenantwallet.LoadSeed(path, promptPassphrase, os.Stderr)
 }
 
 // runKeystore dispatches `tenantctl keystore new|migrate`.

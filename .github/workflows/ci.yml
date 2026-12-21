@@ -601,7 +601,7 @@ jobs:
           # parity vectors (ADR-038 §7, issue #50) are read by this
           # workspace's pallet-scheduling tests too, so a vectors-only
           # change must run this job as well as the control-plane one.
-          if grep -qE "^(blockchain|provider-agent/crates/agent-chain/testdata|control-plane/internal/scheduler/testdata)/" "${CHANGED_FILE}"; then
+          if grep -qE "^(blockchain|sdk/metadata|provider-agent/crates/agent-chain/testdata|control-plane/internal/scheduler/testdata)/" "${CHANGED_FILE}"; then
             echo "Relevant paths changed: running in full."
             echo "run=true" >> "${GITHUB_OUTPUT}"
             exit 0
@@ -678,9 +678,48 @@ jobs:
         # dependency graph pulls in unrelated polkadot-sdk WASM/PolkaVM
         # test-fixture crates that do not tolerate SKIP_WASM_BUILD, so it
         # must not be set for "Check node compilation" below.
+        # OPENINFRA_METADATA_OUT makes dump_runtime_metadata write the built
+        # runtime's metadata for the comparison step below -- no second build.
         env:
           SKIP_WASM_BUILD: "1"
+          OPENINFRA_METADATA_OUT: ${{ runner.temp }}/runtime-metadata.hex
         run: cargo test --workspace --exclude openinfra-node --locked
+      - name: Compare the runtime metadata with the committed copy
+        if: steps.guard.outputs.run == 'true'
+        env:
+          EXPORTED: ${{ runner.temp }}/runtime-metadata.hex
+        run: |
+          COMMITTED=sdk/metadata/runtime-metadata.hex
+          if [ ! -f "${EXPORTED}" ]; then
+            echo "::error::dump_runtime_metadata did not write ${EXPORTED}"
+            exit 1
+          fi
+          if ! cmp -s "${EXPORTED}" "${COMMITTED}"; then
+            echo "::error::${COMMITTED} differs from the runtime built from this commit (ADR-062 §5)."
+            echo "Refresh it from the repository root:"
+            echo "  cd blockchain && OPENINFRA_METADATA_OUT=\"\$PWD/../${COMMITTED}\" cargo test -p openinfra-runtime dump_runtime_metadata"
+            echo "Or copy the runtime-metadata artifact from this run over ${COMMITTED}."
+            exit 1
+          fi
+          # The call manifest is generated from the same metadata (ADR-062 §5).
+          # It is compared too, so a call index or argument change fails here.
+          MANIFEST=sdk/metadata/tenant-calls.json
+          (cd blockchain && cargo run -q --locked -p tenant-codegen -- "${EXPORTED}") > "${RUNNER_TEMP}/tenant-calls.json"
+          if ! cmp -s "${RUNNER_TEMP}/tenant-calls.json" "${MANIFEST}"; then
+            echo "::error::${MANIFEST} differs from the manifest generated from this runtime (ADR-062 §5)."
+            echo "Refresh both files from the repository root:"
+            echo "  cd blockchain && OPENINFRA_METADATA_OUT=\"\$PWD/../${COMMITTED}\" cargo test -p openinfra-runtime dump_runtime_metadata"
+            echo "  cargo run -q -p tenant-codegen -- ../${COMMITTED} > ../${MANIFEST}"
+            exit 1
+          fi
+          echo "Runtime metadata and the call manifest match."
+      - name: Upload the runtime metadata
+        if: always() && steps.guard.outputs.run == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: runtime-metadata
+          path: ${{ runner.temp }}/runtime-metadata.hex
+          if-no-files-found: error
       - name: Check runtime builds for no_std (wasm32)
         if: steps.guard.outputs.run == 'true'
         working-directory: blockchain
