@@ -605,3 +605,62 @@ signature      := compositesig.Sign(ctx = "openinfra-snapshot-manifest-v1", msg 
 | signed message | chain_genesis = 32 bytes of `0x44`, id = 32 bytes of `0x22`, manifest bytes `"manifest"` | `4e6bb50448327b769e71f6f97ddef8d01910c900c31e34e6a811111b65aaf778` |
 
 **F. Open points, not decided here.** Extraction rules on restore (ADR-057 §5) are a separate slice, with their own conditions: the stream is hostile input; links are never resolved while writing; the volume is mounted only after the content root is verified. The Agent-side archiver must open the volume by handle, not by path. Restore output is staging until `Open` returns nil.
+
+## Amendment 2 (Proposed): fixed manifest encoding (closes ADR-055 G8 for snapshots)
+
+Status: Accepted by the repository owner on 2026-12-21 (decision card answer). Written for the security review's condition M1: the verifier must decode the summary from the very bytes that were signed, and must not take it from the caller. A protobuf message would need a consumer analysis and a canonical-encoding rule; a fixed byte layout needs neither, so this amendment uses one. Implementation: `control-plane/pkg/tenantsnapshot/manifest_v1.go` (`ManifestV1.Encode`, `DecodeManifestV1`, `OpenSnapshot`).
+
+**Layout (little-endian).** Fields in this order, no optional fields:
+
+```
+magic[8] "OISNAPMF" | u16 format=1 | snapshot_id[32] | chain_genesis[32] | tenant_key_id[32]
+| u16 tsi_len | tsi_pub[tsi_len]            (Composite65 public key, 1984 bytes)
+| u8 serialization=1 (ARCHIVE_V1) | u32 block_size=4096 | u64 stream_len
+| content_root[32] | pass_salt[32] | commit_salt[32] | u64 created_at_block
+| u8 consistency (1 CRASH_CONSISTENT, 2 QUIESCED) | u8 reserved=0
+| u32 chunk_count | chunk_count × (u32 index | ciphertext_digest[32] | u64 ciphertext_len)
+```
+
+- `parent_snapshot_id` is absent in v1. Incremental snapshots need their own format version.
+- A decoder refuses: a wrong magic or format, a `tsi_len` of 0 or above 4096, a serialization other than 1, a block size other than 4096, `stream_len` of 0 or above 2^40, a consistency other than 1 or 2, a non-zero reserved byte, a `chunk_count` other than the canonical cut of `stream_len`, a chunk whose index is not its position, and trailing bytes. The encoder applies the same rules.
+- The encoding is canonical: one manifest has exactly one byte string, so the signature over those bytes is unambiguous.
+- Manifest bytes hold the content root and the chunk digests. They must stay encrypted at rest (the manifest is confidential, ADR-012 §3).
+
+**Verification (one entry point, `OpenSnapshot`).** In this order:
+
+1. Verify the composite signature over `SignedMessage(anchor.genesis, anchor.snapshot_id, manifest_bytes)` (Amendment 1 §D) with the anchor's tenant key id and public key. Nothing is decoded before this succeeds.
+2. Decode the manifest bytes (refusals above).
+3. Compare the decoded tenant key, public key, genesis and snapshot ID with the anchor. A mismatch is refused.
+4. Open the chunks with the summary taken from the decoded fields, not from anywhere else (Amendment 1 §C).
+
+The anchor is supplied by the verifier from its own source. The manifest never supplies it.
+
+**Vectors.** A pinned manifest encoding is a requirement before a second implementation relies on it. Until then, the Go round-trip tests stand in (`TestManifestEncodeDecodeRoundTrip`, `TestOpenSnapshotHappyPath`).
+
+**Restore limits (review E1, E2, E3).** A snapshot with a setuid or setgid mode is refused, not stripped, because the mode is hashed. Its record count is bounded at 2^20 before any write. A link's mode must be 0777.
+
+## Amendment 3 (Proposed): v1 storage of sealed chunks, packed objects, tenant-client restore
+
+Status: Accepted, decided by the coordinator under the owner's delegation of 2026-12-21 (the recommended option). It is a deviation from ADR-057 §2. Implementation: `pkg/tenantsnapshot/upload.go` and `packed.go` (the tenant service is on `claude/project-thread-g0fdo8-packing`; the ADR text is on this branch).
+
+**Decision requested.** Whether v1 restores snapshots only through the tenant's own client. Recommended: yes. Restore to another provider is a separate ADR (below).
+
+**Layout.** Sealed chunks are stored with the storage client's ordinary `Put`, not one per object. Each object holds up to 63 consecutive sealed chunks, concatenated in index order: 63 × 1,052,672 bytes = 66,060,096 bytes, just under 64 MiB, so the padding is about 1%. Objects are named `snapshots/<snapshot_id>/objects/<object number>`. The location of chunk `i` is derived from its index: object `i / 63`, offset `(i mod 63) × 1,052,672`. The manifest does not change. The manifest is written after the objects, and its signature after the manifest, so a snapshot without a manifest is never complete.
+
+**What this means in practice.**
+
+- Restoring a snapshot, on the same or on another provider, requires the tenant's client to be online. The client reads the storage index, the secrets root and the objects, then gives the provider the sealed bytes or the plaintext to verify.
+- Moving a volume to another provider is therefore a tenant action that the tenant's client carries out. The provider cannot do it alone.
+- Snapshot creation is unchanged. It needs the tenant's client too, because the tenant signs the manifest.
+
+**What is not solved.**
+
+- **Double encryption (cost, not a weakness).** Each chunk is encrypted once by the snapshot layer and once by the storage client, with two keys, both AEAD. The measured cost on 64 MiB here: the snapshot seal runs at about 494 MB/s, one emulated second AEAD layer at about 874 MB/s (order of magnitude only; the storage client's own format may differ).
+- **Provider-to-provider restore (D3).** A storage node serves a blob only to the storage key that wrote it. Another provider cannot fetch a snapshot, even with the locations and the outer key. That needs a tenant-signed read authorization in the node protocol, which needs its own ADR (ADR-068 amendment or a new ADR). It is out of v1.
+
+**Alternatives considered.**
+
+- (a) An entry point in the storage client for already-sealed bytes. It removes the double encryption, but needs an ADR-068 amendment: the client must not be able to tell ciphertext from plaintext, and the snapshot layer then owns padding (nodes refuse blobs under 65,552 bytes), key freshness and erasure. It does not solve provider-to-provider restore. Not chosen for v1: it changes the storage layer for no gain in v1.
+- (b) Packed objects through the ordinary `Put`, as above. Chosen.
+
+**Next ADR (not written here).** Provider-to-provider restore: a tenant-signed read authorization for storage nodes, and the restore order that carries it.
