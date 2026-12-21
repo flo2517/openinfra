@@ -7,6 +7,7 @@ pub mod identity;
 pub mod local_state;
 pub mod observation;
 pub mod queue_entry;
+pub mod secret_update;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
