@@ -23,6 +23,8 @@ sha2 = "0.10"
 # workspace through rustls), short id via blake2-rfc (already used by agent-chain).
 aws-lc-rs = "1.18"
 blake2-rfc = "0.2"
+# ADR-067 caller-request digest (SHA-256, same major as agent-api and agent-chain).
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

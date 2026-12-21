@@ -1,3 +1,4 @@
+pub mod callerauth;
 pub mod composite;
 pub mod disconnect;
 pub mod endpoint_pool;
