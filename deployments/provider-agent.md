@@ -78,6 +78,30 @@ In `pull` mode the Agent also runs the **delivery side** of [ADR-045](../docs/ad
 - **The tenant side.** `control-plane/cmd/tenantctl` is the tenant's own client (it runs tenant-side and holds the tenant's Ed25519 wallet seed — "a Portal never signs for the tenant", ADR-045 §1): it builds the spec (the pinned serialization: 32-byte salt ‖ proto3-encoded `DeployRequest` — `pkg/tenantclient/spec.go`), computes the v2 commitment (`blockchainbridge.CanonicalSpecHashV2`, #291's formula), signs + submits `schedule_workload(spec_hash, …, delivery)`, waits for the finalized decision, reads the provider's published key, seals, signs the envelope for PutEnvelope with the same key (ADR-045 Amendment 1 — one signing serves every locator: the signature binds genesis + lease_id + the envelope's hash), and PUTs the signed envelope to every locator. A retry after a partial delivery re-runs with the **same `--salt-hex`** (the same bytes are the same request — ADR-038 §2's idempotency; a 409 on re-PUT means already delivered). `tenantctl put-envelope --wallet … --chain … --mailbox … --lease-id … --envelope <file>` signs + PUTs an **already-sealed** envelope (the E2E suite's mismatch row uses it).
 - **E2E coverage.** `tests/e2e/suites/70-agent-spec-delivery.sh` carries the #229 ACs: submission with **no Control Plane running** (the suite stops it; the tenant signs, the mailbox delivers, the Agent deploys and confirms — asserted at tenantctl's report, the Agent's log, the on-chain confirmation marker, and the container count), **mismatched spec refused** (a sealed-but-undelivered spec A, a delivered spec B, the Agent's `SPEC HASH MISMATCH` refusal + no container), and **withheld spec fails closed** (a dead locator: the lease stays awaiting, nothing deploys, nothing releases early — the timeout→abandon→release half is proven by agent-chain's pull.rs integration tests, the full ~3.4 h E2E wait being a named residual outside every suite's budget). The suite is gated on the stack and on the delivery runtime being deployed (it fails loudly, by name, otherwise — the same posture as suite 60's blocked rows).
 
+## Storage node (ADR-068)
+
+The Agent can hold tenants' encrypted blobs ([ADR-068](../docs/adr/068-storage-nodes-and-encrypted-objects.md), slice 1 of #58). It is **off by default**, meant for test networks, takes no payment and **promises no retention**. It only ever stores ciphertext. The tenant client is the next slice, so nothing in the repository talks to it yet apart from its tests.
+
+```yaml
+storage:
+  enabled: true
+  listen_address: 0.0.0.0:50060   # default 127.0.0.1:50060
+  quota_bytes: 100000000000       # total held by the node
+  max_concurrent_streams: 16
+  tenants:                        # the only clients served
+    - public_key: "<64 hex digits: the tenant's Ed25519 storage client key>"
+      quota_bytes: 10000000000
+  # path: /var/lib/openinfra-storage   # default: <executor.state_path>-storage
+```
+
+- Both sides authenticate with TLS 1.3 (X25519MLKEM768 or X25519, Ed25519 only). The node's certificate is over the Agent's identity key, so a client can compare it with the provider's `public_key` in the finalized registry. No certificate authority or Control Plane is involved.
+- A mistake in the section (unknown key, zero quota, no tenant, a port already in use) stops the Agent's start.
+- The quota is subtracted from the storage capacity the Agent advertises. The figures are read at each heartbeat; the on-chain offer is read once at start.
+- Quotas count disk use: each blob counts its size and its leaf cache, rounded up to 4 KiB. A blob below 65,552 bytes (the smallest object) is refused. A held blob can be sent again to repair it even when the quota is full, one at a time per tenant.
+- The node shares the Agent's process, so it bounds itself: 8 connections and, with several tenants, half of the streams per tenant; 128 connections in total; 8 pending handshakes per source address. Tenants behind one address share that last limit.
+- Blobs are files under `<path>/blobs/<tenant key>/<blob id>`. Removing a tenant from the list stops serving their blobs but does not delete them: delete the tenant's directory to reclaim the space.
+- To turn it off, set `enabled: false` and restart.
+
 ## Operations
 
 ```bash
