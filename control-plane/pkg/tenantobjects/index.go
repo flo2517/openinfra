@@ -1,12 +1,14 @@
 package tenantobjects
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 // The index is the tenant's only record of its objects (ADR-068 §5).
@@ -20,11 +22,32 @@ type entry struct {
 	Size uint64 `json:"size"`
 	// Holders are the nodes that confirmed the blob, as <account>@<host:port>.
 	Holders []string `json:"holders"`
+	// Modified is when the object was put, in Unix seconds; 0 if unknown.
+	Modified int64 `json:"modified,omitempty"`
 }
 
 type index struct {
 	Version int              `json:"version"`
 	Objects map[string]entry `json:"objects"`
+	// Leftovers are blobs some node may hold that no object names: what an
+	// interrupted put or an unconfirmed deletion leaves. Without them the
+	// tenant could not name those blobs again, and they would count against its
+	// quota for good.
+	Leftovers []leftover `json:"leftovers,omitempty"`
+}
+
+type leftover struct {
+	BlobID []byte   `json:"blob_id"`
+	Nodes  []string `json:"nodes"`
+}
+
+// setLeftover records that nodes may still hold blob; with no node, it forgets
+// the blob.
+func (i *index) setLeftover(blob []byte, nodes []string) {
+	i.Leftovers = slices.DeleteFunc(i.Leftovers, func(l leftover) bool { return bytes.Equal(l.BlobID, blob) })
+	if len(nodes) > 0 {
+		i.Leftovers = append(i.Leftovers, leftover{BlobID: slices.Clone(blob), Nodes: slices.Clone(nodes)})
+	}
 }
 
 // ErrLocked means another process holds the index, or one died holding it.
@@ -93,8 +116,24 @@ func (i index) save(path string) error {
 	if err == nil {
 		err = os.Rename(temporary.Name(), path)
 	}
+	if err == nil {
+		err = syncDirectory(filepath.Dir(path))
+	}
 	if err != nil {
 		return fmt.Errorf("tenantobjects: write the index: %w", err)
 	}
 	return nil
+}
+
+// syncDirectory makes a rename in directory survive a crash.
+func syncDirectory(directory string) error {
+	handle, err := os.Open(directory)
+	if err != nil {
+		return err
+	}
+	err = handle.Sync()
+	if closeErr := handle.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }

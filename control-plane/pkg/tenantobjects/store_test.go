@@ -38,7 +38,8 @@ type fakeNode struct {
 	received bytes.Buffer
 	clients  []ed25519.PublicKey
 
-	refusePuts bool
+	refusePuts    bool
+	refuseDeletes bool
 	// cutAfter ends a download as the node's time bound does, after that many
 	// leaves. Zero: never.
 	cutAfter int
@@ -211,6 +212,12 @@ func inclusionPath(leaves []Hash, index int) []Hash {
 }
 
 func (n *fakeNode) DeleteBlob(ctx context.Context, request *storagev1.DeleteBlobRequest) (*storagev1.DeleteBlobResponse, error) {
+	n.mu.Lock()
+	refuse := n.refuseDeletes
+	n.mu.Unlock()
+	if refuse {
+		return nil, status.Error(codes.Unavailable, "not now")
+	}
 	n.record(ctx, request)
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -492,6 +499,41 @@ func TestGetFetchesTheRestOfACutDownloadLeafByLeaf(t *testing.T) {
 	}
 	if _, _, err := f.get(t, "n"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestWhatCouldNotBeDeletedIsKeptAndPruned(t *testing.T) {
+	f := newFixture(t, 3)
+	ctx := context.Background()
+	result, err := f.store.Put(ctx, "n", strings.NewReader("first"), f.addresses(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	down := f.node(result.Holders[0])
+	down.set(func() { down.refuseDeletes = true })
+	failed, err := f.store.Remove(ctx, "n")
+	if err != nil || len(failed) != 1 {
+		t.Fatalf("%v, %v", failed, err)
+	}
+	pruned, err := f.store.Prune(ctx)
+	if err != nil || pruned.Cleared != 0 || len(pruned.Failures) != 1 {
+		t.Fatalf("%+v, %v", pruned, err)
+	}
+	down.set(func() { down.refuseDeletes = false })
+	pruned, err = f.store.Prune(ctx)
+	if err != nil || pruned.Cleared != 1 || len(pruned.Failures) != 0 {
+		t.Fatalf("%+v, %v", pruned, err)
+	}
+	if held := down.count(); held != 0 {
+		t.Fatalf("%d blobs left", held)
+	}
+	// Nothing is left to ask for, and a stored object is never pruned.
+	if _, err := f.store.Put(ctx, "kept", strings.NewReader("second"), f.addresses(), false); err != nil {
+		t.Fatal(err)
+	}
+	pruned, err = f.store.Prune(ctx)
+	if err != nil || pruned.Cleared != 0 || down.count() != 1 {
+		t.Fatalf("%+v, %v", pruned, err)
 	}
 }
 
