@@ -11,6 +11,8 @@ use std::path::Path;
 use thiserror::Error;
 
 use crate::archive::{self, ArchiveError};
+use agent_chain::hybridkem;
+
 use crate::ledger::{LedgerError, ReplayLedger};
 use crate::order::{self, Expected, OrderError, SnapshotOrder, CONSISTENCY_CRASH};
 use crate::seal::{ChunkInfo, ChunkSink, SealWriter, Summary};
@@ -29,6 +31,8 @@ pub enum SnapshotError {
     QuiescedNotSupported,
     #[error("replay ledger: {0}")]
     Ledger(#[from] LedgerError),
+    #[error("DEK wrapper did not open: {0}")]
+    DekUnwrap(String),
 }
 
 /// Reads the on/off flag. Anything but "1" or "true" means off.
@@ -36,12 +40,30 @@ pub fn enabled_from_env() -> bool {
     matches!(std::env::var(ENABLED_ENV).as_deref(), Ok("1") | Ok("true"))
 }
 
-/// What the pass needs besides the order: the DEK the caller unwrapped from the
-/// order's wrapper, and what the Agent expects of the order. The pass salt is
-/// drawn inside [`run_snapshot`] (security review A2).
+/// What the pass needs besides the order: the provider's encryption key (the
+/// one published on chain, for ADR-045 §3 envelopes), and what the Agent expects
+/// of the order. The pass salt is drawn inside [`run_snapshot`] (security review
+/// A2).
 pub struct PassInputs<'a> {
-    pub dek: &'a [u8; 32],
+    pub provider: &'a hybridkem::PrivateKey,
     pub expected: Expected<'a>,
+}
+
+/// Opens the order's DEK wrapper. The wrapper is an ADR-045 §3 envelope to the
+/// provider, under `envelope_info(chain, lease)`, so it opens only for this lease
+/// on this chain. The plaintext must be exactly 32 bytes.
+pub fn unwrap_dek(
+    provider: &hybridkem::PrivateKey,
+    order: &SnapshotOrder,
+) -> Result<[u8; 32], SnapshotError> {
+    let info = hybridkem::envelope_info(&order.chain_genesis, order.lease_id);
+    let plain = hybridkem::open(provider, &info, &order.dek_wrapper)
+        .map_err(|e| SnapshotError::DekUnwrap(e.to_string()))?;
+    let dek: [u8; 32] = plain
+        .as_slice()
+        .try_into()
+        .map_err(|_| SnapshotError::DekUnwrap("the DEK is not 32 bytes".into()))?;
+    Ok(dek)
 }
 
 /// Draws a fresh pass salt from the OS random source.
@@ -99,10 +121,12 @@ pub(crate) fn run_snapshot_with_salt(
         return Err(SnapshotError::QuiescedNotSupported);
     }
     order::check_replay(ledger, order)?;
+    // Unwrap before the sequence is recorded: a bad wrapper must not burn one.
+    let dek = unwrap_dek(inputs.provider, order)?;
     // Durable before the pass starts; a failure here refuses the pass.
     ledger.record(order.lease_id, order.sequence)?;
 
-    let mut writer = SealWriter::new(inputs.dek, order.snapshot_id, pass_salt, sink)?;
+    let mut writer = SealWriter::new(&dek, order.snapshot_id, pass_salt, sink)?;
     archive::archive_to(volume_root, &mut writer)?;
     Ok(writer.finish()?)
 }
@@ -126,6 +150,7 @@ mod tests {
     use crate::hash;
     use crate::ledger::MemoryLedger;
     use crate::order::{CONSISTENCY_QUIESCED, ORDER_CONTEXT};
+    use agent_chain::hybridkem::{self, PrivateKey, PublicKey};
     use agent_core::composite::{CompositeKeyPair, ParamSet};
 
     const GENESIS: [u8; 32] = [0x41; 32];
@@ -133,12 +158,28 @@ mod tests {
     const VOLUME: [u8; 32] = [0x43; 32];
     const DEK: [u8; 32] = [0x11; 32];
 
+    fn provider() -> (PublicKey, PrivateKey) {
+        hybridkem::generate_keypair().expect("provider keypair")
+    }
+
+    /// The DEK sealed to the provider for one lease, as the tenant client does.
+    fn wrap(ppub: &PublicKey, lease: u64, dek: &[u8; 32]) -> Vec<u8> {
+        let info = hybridkem::envelope_info(&GENESIS, lease);
+        hybridkem::seal(ppub, &info, dek).expect("seal")
+    }
+
     fn tenant() -> CompositeKeyPair {
         CompositeKeyPair::generate(ParamSet::Composite65).expect("keygen")
     }
 
     /// An order for `lease`, signed by `key`, valid until block 1000.
-    fn order_for(key: &CompositeKeyPair, lease: u64, snap: [u8; 32], seq: u64) -> SnapshotOrder {
+    fn order_for(
+        key: &CompositeKeyPair,
+        ppub: &PublicKey,
+        lease: u64,
+        snap: [u8; 32],
+        seq: u64,
+    ) -> SnapshotOrder {
         let mut o = SnapshotOrder {
             chain_genesis: GENESIS,
             provider_id: PROVIDER,
@@ -148,7 +189,7 @@ mod tests {
             sequence: seq,
             consistency: CONSISTENCY_CRASH,
             expires_at_block: 1000,
-            dek_wrapper: vec![9u8; 48],
+            dek_wrapper: wrap(ppub, lease, &DEK),
             tenant_public_key: key.public_key(),
             signature: Vec::new(),
         };
@@ -182,10 +223,11 @@ mod tests {
     #[test]
     fn disabled_by_default_refuses_before_any_read() {
         let key = tenant();
+        let (ppub, ppriv) = provider();
         let pub_key = key.public_key();
-        let order = order_for(&key, 7, [1; 32], 1);
+        let order = order_for(&key, &ppub, 7, [1; 32], 1);
         let inputs = PassInputs {
-            dek: &DEK,
+            provider: &ppriv,
             expected: expected(&pub_key, 7, 10),
         };
         let mut sink = Collected::default();
@@ -207,11 +249,12 @@ mod tests {
     #[test]
     fn refuses_an_order_from_another_tenant() {
         let alice = tenant();
+        let (ppub, ppriv) = provider();
         let bob = tenant();
         let alice_pub = alice.public_key();
-        let order = order_for(&bob, 7, [2; 32], 1);
+        let order = order_for(&bob, &ppub, 7, [2; 32], 1);
         let inputs = PassInputs {
-            dek: &DEK,
+            provider: &ppriv,
             expected: expected(&alice_pub, 7, 10),
         };
         let mut ledger = MemoryLedger::default();
@@ -233,12 +276,13 @@ mod tests {
     #[test]
     fn refuses_an_order_moved_to_another_lease_or_provider() {
         let key = tenant();
+        let (ppub, ppriv) = provider();
         let pub_key = key.public_key();
-        let order = order_for(&key, 7, [3; 32], 1);
+        let order = order_for(&key, &ppub, 7, [3; 32], 1);
         let mut ledger = MemoryLedger::default();
         // Same signed order, presented for lease 8: the signature covers lease 7.
         let inputs = PassInputs {
-            dek: &DEK,
+            provider: &ppriv,
             expected: expected(&pub_key, 8, 10),
         };
         let err = run_snapshot(
@@ -258,7 +302,7 @@ mod tests {
         let mut exp = expected(&pub_key, 7, 10);
         exp.provider_id = [0x99; 32];
         let inputs = PassInputs {
-            dek: &DEK,
+            provider: &ppriv,
             expected: exp,
         };
         let err = run_snapshot(
@@ -279,11 +323,12 @@ mod tests {
     #[test]
     fn refuses_a_swapped_dek_wrapper() {
         let key = tenant();
+        let (ppub, ppriv) = provider();
         let pub_key = key.public_key();
-        let mut order = order_for(&key, 7, [4; 32], 1);
+        let mut order = order_for(&key, &ppub, 7, [4; 32], 1);
         order.dek_wrapper = vec![0xEE; 48]; // a relay's wrapper, same signature
         let inputs = PassInputs {
-            dek: &DEK,
+            provider: &ppriv,
             expected: expected(&pub_key, 7, 10),
         };
         let mut ledger = MemoryLedger::default();
@@ -306,10 +351,11 @@ mod tests {
     #[test]
     fn refuses_an_expired_order() {
         let key = tenant();
+        let (ppub, ppriv) = provider();
         let pub_key = key.public_key();
-        let order = order_for(&key, 7, [5; 32], 1); // expires at 1000
+        let order = order_for(&key, &ppub, 7, [5; 32], 1); // expires at 1000
         let inputs = PassInputs {
-            dek: &DEK,
+            provider: &ppriv,
             expected: expected(&pub_key, 7, 1001),
         };
         let mut ledger = MemoryLedger::default();
@@ -331,14 +377,15 @@ mod tests {
     #[test]
     fn refuses_a_replayed_sequence_on_the_same_lease() {
         let key = tenant();
+        let (ppub, ppriv) = provider();
         let pub_key = key.public_key();
         let inputs = PassInputs {
-            dek: &DEK,
+            provider: &ppriv,
             expected: expected(&pub_key, 7, 10),
         };
         let mut ledger = MemoryLedger::default();
         let root = volume();
-        let first = order_for(&key, 7, [6; 32], 5);
+        let first = order_for(&key, &ppub, 7, [6; 32], 5);
         run_snapshot(
             true,
             &first,
@@ -371,12 +418,13 @@ mod tests {
     fn another_lease_cannot_burn_this_leases_sequence() {
         // Security review O2: a second lease uses the same snapshot ID first.
         let key = tenant();
+        let (ppub, ppriv) = provider();
         let pub_key = key.public_key();
         let mut ledger = MemoryLedger::default();
         let root = volume();
-        let other = order_for(&key, 8, [7; 32], 100);
+        let other = order_for(&key, &ppub, 8, [7; 32], 100);
         let inputs_other = PassInputs {
-            dek: &DEK,
+            provider: &ppriv,
             expected: expected(&pub_key, 8, 10),
         };
         run_snapshot(
@@ -388,9 +436,9 @@ mod tests {
             &mut Collected::default(),
         )
         .expect("lease 8");
-        let mine = order_for(&key, 7, [7; 32], 1);
+        let mine = order_for(&key, &ppub, 7, [7; 32], 1);
         let inputs = PassInputs {
-            dek: &DEK,
+            provider: &ppriv,
             expected: expected(&pub_key, 7, 10),
         };
         run_snapshot(
@@ -407,12 +455,13 @@ mod tests {
     #[test]
     fn quiesced_is_refused_until_stage_three() {
         let key = tenant();
+        let (ppub, ppriv) = provider();
         let pub_key = key.public_key();
-        let mut order = order_for(&key, 7, [8; 32], 1);
+        let mut order = order_for(&key, &ppub, 7, [8; 32], 1);
         order.consistency = CONSISTENCY_QUIESCED;
         order.signature = key.sign(ORDER_CONTEXT, &order.signed_message()).unwrap();
         let inputs = PassInputs {
-            dek: &DEK,
+            provider: &ppriv,
             expected: expected(&pub_key, 7, 10),
         };
         let mut ledger = MemoryLedger::default();
@@ -432,14 +481,15 @@ mod tests {
     #[test]
     fn pass_seals_the_volume_and_reports_its_content_root() {
         let key = tenant();
+        let (ppub, ppriv) = provider();
         let pub_key = key.public_key();
         let inputs = PassInputs {
-            dek: &DEK,
+            provider: &ppriv,
             expected: expected(&pub_key, 7, 10),
         };
         let mut ledger = MemoryLedger::default();
         let root = volume();
-        let order = order_for(&key, 7, [9; 32], 1);
+        let order = order_for(&key, &ppub, 7, [9; 32], 1);
         let mut sink = Collected::default();
         let summary =
             run_snapshot(true, &order, &inputs, &mut ledger, &root, &mut sink).expect("pass");
@@ -453,12 +503,13 @@ mod tests {
     #[test]
     fn refuses_an_expiry_too_far_ahead() {
         let key = tenant();
+        let (ppub, ppriv) = provider();
         let pub_key = key.public_key();
-        let mut order = order_for(&key, 7, [10; 32], 1);
+        let mut order = order_for(&key, &ppub, 7, [10; 32], 1);
         order.expires_at_block = 10 + crate::order::MAX_ORDER_LIFETIME_BLOCKS + 1;
         order.signature = key.sign(ORDER_CONTEXT, &order.signed_message()).unwrap();
         let inputs = PassInputs {
-            dek: &DEK,
+            provider: &ppriv,
             expected: expected(&pub_key, 7, 10),
         };
         let mut ledger = MemoryLedger::default();
@@ -481,23 +532,24 @@ mod tests {
     fn an_older_sequence_under_a_new_snapshot_id_is_refused() {
         // Strictly increasing per lease, whatever the snapshot ID.
         let key = tenant();
+        let (ppub, ppriv) = provider();
         let pub_key = key.public_key();
         let mut ledger = MemoryLedger::default();
         let root = volume();
         let inputs = PassInputs {
-            dek: &DEK,
+            provider: &ppriv,
             expected: expected(&pub_key, 7, 10),
         };
         run_snapshot(
             true,
-            &order_for(&key, 7, [11; 32], 5),
+            &order_for(&key, &ppub, 7, [11; 32], 5),
             &inputs,
             &mut ledger,
             &root,
             &mut Collected::default(),
         )
         .expect("first");
-        let older = order_for(&key, 7, [12; 32], 3);
+        let older = order_for(&key, &ppub, 7, [12; 32], 3);
         let err = run_snapshot(
             true,
             &older,
@@ -514,6 +566,57 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn a_wrapper_for_another_lease_does_not_open_and_burns_no_sequence() {
+        let key = tenant();
+        let pub_key = key.public_key();
+        let (ppub, ppriv) = provider();
+        let mut order = order_for(&key, &ppub, 7, [13; 32], 1);
+        order.dek_wrapper = wrap(&ppub, 8, &DEK); // sealed for lease 8, signed for 7
+        order.signature = key.sign(ORDER_CONTEXT, &order.signed_message()).unwrap();
+        let inputs = PassInputs {
+            provider: &ppriv,
+            expected: expected(&pub_key, 7, 10),
+        };
+        let mut ledger = MemoryLedger::default();
+        let err = run_snapshot(
+            true,
+            &order,
+            &inputs,
+            &mut ledger,
+            &volume(),
+            &mut Collected::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SnapshotError::DekUnwrap(_)), "{err:?}");
+        assert_eq!(ledger.last_sequence(7), None);
+    }
+
+    #[test]
+    fn a_dek_of_the_wrong_length_is_refused() {
+        let key = tenant();
+        let pub_key = key.public_key();
+        let (ppub, ppriv) = provider();
+        let mut order = order_for(&key, &ppub, 7, [14; 32], 1);
+        let info = hybridkem::envelope_info(&GENESIS, 7);
+        order.dek_wrapper = hybridkem::seal(&ppub, &info, &[1u8; 31]).unwrap();
+        order.signature = key.sign(ORDER_CONTEXT, &order.signed_message()).unwrap();
+        let inputs = PassInputs {
+            provider: &ppriv,
+            expected: expected(&pub_key, 7, 10),
+        };
+        let err = run_snapshot(
+            true,
+            &order,
+            &inputs,
+            &mut MemoryLedger::default(),
+            &volume(),
+            &mut Collected::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SnapshotError::DekUnwrap(_)), "{err:?}");
     }
 
     #[test]
