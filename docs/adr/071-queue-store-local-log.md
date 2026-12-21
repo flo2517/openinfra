@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. It authorizes no code until accepted. It is the storage gate that ADR-060 §4 and its Out of scope
+Accepted (by the repository owner, 2026-12-21, via the project's decision card: option 1, segment files reusing ADR-068's transport and quota). Acceptance lifts the storage gate for Stage Q1 only; the store ships off by default. It is the storage gate that ADR-060 §4 and its Out of scope
 section say a queue store needs under ADR-012 §6, and it is the gate for Stage Q1 (one node, one replica,
 labelled non-durable). Refs #351.
 
