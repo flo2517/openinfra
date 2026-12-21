@@ -258,7 +258,7 @@ agent_server_tls_env() {
   cat <<EOF
 export AGENT_TLS_CERT_FILE="$repo_root/deployments/local/certs/agent-server.crt"
 export AGENT_TLS_KEY_FILE="$repo_root/deployments/local/certs/agent-server.key"
-export AGENT_TLS_CLIENT_CA_FILE="$repo_root/deployments/local/certs/ca.crt"
+export OPENINFRA_AGENT_PORTAL_KEYS_FILE="$repo_root/deployments/local/certs/portal-public.hex"
 EOF
 }
 
