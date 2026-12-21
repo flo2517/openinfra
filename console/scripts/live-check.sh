@@ -37,53 +37,37 @@ image="${OPENINFRA_PLAYWRIGHT_IMAGE:-mcr.microsoft.com/playwright:v1.63.0-jammy@
 [[ "$image" =~ @sha256:[0-9a-f]{64}$ ]] || fail "set OPENINFRA_PLAYWRIGHT_IMAGE to a Playwright image pinned by digest (name@sha256:<64 hex>)"
 command -v docker >/dev/null || fail "docker is required"
 
-health="$(curl -sS -m 5 -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}' "$rpc" || true)"
-grep -q '"result"' <<<"$health" || fail "the dev node does not answer system_health at $rpc (is the stack up?)"
-
 identity="$(docker compose -f "$compose_file" logs blockchain-node 2>&1 \
   | grep -o 'Local node identity is: [1-9A-HJ-NP-Za-km-z]*' | tail -1 | awk '{print $NF}')"
-[[ -n "$identity" ]] || fail "no 'Local node identity' line in the blockchain-node log"
+[[ -n "$identity" ]] || fail "no 'Local node identity' line in the blockchain-node log (is the stack up?)"
 
 work="$(mktemp -d)"
-server_pid=""
-cleanup() {
-  [[ -n "$server_pid" ]] && kill "$server_pid" 2>/dev/null || true
-  rm -rf "$work"
-}
+cleanup() { rm -rf "$work" 2>/dev/null || true; }
 trap cleanup EXIT
 
-# A copy of the console, without node_modules.
+# A copy of the console (without node_modules), and the node's raw chain spec. Both
+# come from the dev stack's own binary, through docker only. Everything else runs in
+# the container.
 mkdir -p "$work/console"
 tar -C "$console_dir" --exclude=node_modules -cf - . | tar -C "$work/console" -xf -
+docker compose -f "$compose_file" exec -T blockchain-node \
+  openinfra-node export-chain-spec --chain openinfra-dev --raw > "$work/chain-spec-raw.json" \
+  || fail "could not export the dev chain spec from the blockchain-node container"
+[[ -s "$work/chain-spec-raw.json" ]] || fail "the exported chain spec is empty"
 
-# The chain spec with the dev node as its boot node. The export script validates the
-# boot node against ADR-048 and writes the Agent-format spec, which the browser reads too.
-"$repo_dir/deployments/scripts/export-agent-chain-spec.sh" \
-  --chain openinfra-dev \
-  --boot-node "/ip4/127.0.0.1/tcp/$ws_port/ws/p2p/$identity" \
-  --rpc-endpoint "$rpc" \
-  --out "$work/console/chain-spec.json" \
-  "${export_args[@]}"
-
-# The one bootnode the page may dial is the loopback ws listener.
-printf '["ws://127.0.0.1:%s"]\n' "$ws_port" > "$work/console/config/bootnodes.json"
-node "$work/console/scripts/sync-network.mjs"
-
-(cd "$work/console" && python3 -m http.server "$serve_port" --bind 127.0.0.1 >"$work/http.log" 2>&1) &
-server_pid=$!
-sleep 1
-
-# The browser check runs inside the pinned Playwright image on the host network.
-# The check's package (playwright-core, exact version, lockfile) is installed inside
-# the container with npm ci, so nothing is installed on the host. Mounts are read-only.
+# The browser check runs in the pinned Playwright image on the host network. The
+# check's package (playwright-core, exact version, lockfile) is installed inside the
+# container with npm ci. The container also does the boot-node injection, the network
+# sync, the static server and the browser check. The work dir is mounted read-write
+# only so the copy can be rewritten; the check script is read-only.
 set +e
 docker run --rm --network host --ipc=host \
-  -v "$work/console:/site:ro" \
+  --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v "$work:/work" \
   -v "$here/live-check:/pkg:ro" \
   "$image" \
-  sh -c 'cp -r /pkg /tmp/check && cd /tmp/check && npm ci --ignore-scripts --no-audit --no-fund >/tmp/npm.log 2>&1 || { cat /tmp/npm.log; exit 3; }; exec node live-check.mjs "$1"' _ \
-  "http://127.0.0.1:$serve_port/index.html"
+  sh -c 'cp -r /pkg /tmp/check && cd /tmp/check && npm ci --ignore-scripts --no-audit --no-fund >/tmp/npm.log 2>&1 || { cat /tmp/npm.log; exit 3; }; exec node run.mjs /work "$1" "$2" "$3"' _ \
+  "$serve_port" "$ws_port" "$identity"
 check_status=$?
 set -e
 

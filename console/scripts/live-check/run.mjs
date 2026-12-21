@@ -1,0 +1,89 @@
+#!/usr/bin/env node
+// Container entry point for the live check (ADR-063). Runs inside the pinned
+// Playwright image, so the host needs only bash and Docker. It:
+//   1. checks the dev node answers system_health,
+//   2. writes the dev node's bootnode into the chain spec copied from the host,
+//   3. writes config/bootnodes.json and runs the network sync,
+//   4. serves the console copy on loopback,
+//   5. opens the page in Chromium and requires at least one provider offer.
+// Usage: node run.mjs <work-dir> <serve-port> <ws-port> <identity>
+// The work dir holds console/ (a copy) and chain-spec-raw.json (from the host).
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { join, extname, normalize } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { chromium } from 'playwright-core';
+
+const [workDir, servePortArg, wsPortArg, identity] = process.argv.slice(2);
+if (!workDir || !servePortArg || !wsPortArg || !identity) {
+  console.error('usage: node run.mjs <work-dir> <serve-port> <ws-port> <node-identity>');
+  process.exit(2);
+}
+const servePort = Number(servePortArg);
+const wsPort = Number(wsPortArg);
+const consoleDir = join(workDir, 'console');
+const fail = (message) => {
+  console.error('FAIL: ' + message);
+  process.exit(1);
+};
+
+// 1. The node answers system_health (RPC on loopback, published by the dev stack).
+const health = await fetch('http://127.0.0.1:9944', {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'system_health', params: [] }),
+}).catch((error) => fail('the dev node does not answer system_health: ' + error.message));
+if (!health.ok) fail('system_health returned HTTP ' + health.status);
+
+// 2. The chain spec: the node's raw spec with the dev node as its one boot node.
+const raw = JSON.parse(readFileSync(join(workDir, 'chain-spec-raw.json'), 'utf8'));
+const bootNode = `/ip4/127.0.0.1/tcp/${wsPort}/ws/p2p/${identity}`;
+if (!/^\/ip4\/127\.0\.0\.1\/tcp\/\d+\/ws\/p2p\/[1-9A-HJ-NP-Za-km-z]+$/.test(bootNode)) fail('bad boot node multiaddr');
+raw.bootNodes = [bootNode];
+writeFileSync(join(consoleDir, 'chain-spec.json'), JSON.stringify(raw));
+
+// 3. The one bootnode the page may dial, and the files generated from it.
+writeFileSync(join(consoleDir, 'config', 'bootnodes.json'), JSON.stringify([`ws://127.0.0.1:${wsPort}`]) + '\n');
+const sync = spawnSync('node', [join(consoleDir, 'scripts', 'sync-network.mjs')], { encoding: 'utf8' });
+if (sync.status !== 0) fail('network sync failed: ' + (sync.stderr || sync.stdout));
+
+// 4. Static server for the console copy, on loopback only.
+const types = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json', '.css': 'text/css', '.wasm': 'application/wasm' };
+const server = createServer((request, response) => {
+  const path = request.url.split('?')[0];
+  const file = join(consoleDir, normalize(path === '/' ? '/index.html' : path));
+  if (!file.startsWith(consoleDir) || !existsSync(file)) {
+    response.writeHead(404).end();
+    return;
+  }
+  response.writeHead(200, { 'content-type': types[extname(file)] || 'application/octet-stream' });
+  response.end(readFileSync(file));
+});
+await new Promise((resolve) => server.listen(servePort, '127.0.0.1', resolve));
+
+// 5. The browser check.
+const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+let exitCode = 1;
+try {
+  const page = await browser.newPage();
+  const pageErrors = [];
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  await page.goto(`http://127.0.0.1:${servePort}/index.html`);
+  await page.waitForSelector('#catalogue-body tr', { timeout: 180_000 }).catch(() => {});
+  const rows = await page.locator('#catalogue-body tr').count();
+  const state = await page.getAttribute('#status', 'data-state');
+  console.log(`status: ${state}: ${await page.textContent('#status')}`);
+  console.log(`catalogue: ${await page.textContent('#catalogue-status')}`);
+  console.log(`rows: ${rows}`);
+  if (pageErrors.length) console.log('page errors: ' + pageErrors.join(' | '));
+  if (rows < 1) console.error('FAIL: no provider offer appeared in the catalogue');
+  else if (state === 'error' || pageErrors.length) console.error('FAIL: the page reported an error');
+  else {
+    console.log('PASS: first offer: ' + (await page.locator('#catalogue-body tr').first().textContent()));
+    exitCode = 0;
+  }
+} finally {
+  await browser.close();
+  server.close();
+}
+process.exit(exitCode);
