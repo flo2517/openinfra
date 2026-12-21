@@ -6,17 +6,18 @@
 //! call nothing. The rule is deny-by-default on the request path, so an RPC
 //! added later is Portal-only until it is listed here.
 
-use crate::mtls::{extract_ed25519_raw_public_key, ValidatorAllowlist};
+use crate::mtls::{extract_ed25519_raw_public_key, LivePortalKeys, ValidatorAllowlist};
 use agent_core::{AgentConfig, ChainMode, PortalKeys};
 use anyhow::{Context as _, Result};
 use std::convert::Infallible;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tonic::body::BoxBody;
 use tonic::codegen::{http, BoxFuture, Service};
 use tonic::server::NamedService;
 use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
 use tonic::Status;
-use tracing::warn;
+use tracing::{error, info, warn};
 
 /// The RPCs a Network Validator needs (ADR-013 §3, ADR-015).
 const VALIDATOR_RPCS: [&str; 3] = [
@@ -49,16 +50,63 @@ pub fn startup_portal_keys(config: &AgentConfig) -> Result<PortalKeys> {
     Ok(portals)
 }
 
+/// How often a running Agent re-reads its Portal keys.
+const RELOAD_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Longest request path written to the log.
+const LOGGED_PATH_CHARS: usize = 128;
+
+/// Applies one re-read of the configuration to the running set. A source that
+/// cannot be read or parsed empties the set until the next good read: an
+/// operator removing a key must never keep it active because of a typo
+/// elsewhere in the same file. `last_error` keeps each problem to one log line.
+fn apply_reload(
+    portals: &LivePortalKeys,
+    loaded: Result<PortalKeys>,
+    last_error: &mut Option<String>,
+) {
+    match loaded {
+        Ok(keys) => {
+            *last_error = None;
+            if portals.replace(keys) {
+                info!(portal_keys = portals.len(), "Portal keys changed");
+            }
+        }
+        Err(problem) => {
+            portals.replace(PortalKeys::default());
+            let problem = format!("{problem:#}");
+            if last_error.as_ref() != Some(&problem) {
+                error!(error = %problem, "cannot read the Portal keys: every Portal RPC is refused until this is fixed");
+                *last_error = Some(problem);
+            }
+        }
+    }
+}
+
+/// Keeps `portals` in step with what `load` reads.
+pub fn spawn_reload(
+    portals: LivePortalKeys,
+    load: impl Fn() -> Result<PortalKeys> + Send + 'static,
+) {
+    tokio::spawn(async move {
+        let mut last_error = None;
+        loop {
+            tokio::time::sleep(RELOAD_INTERVAL).await;
+            apply_reload(&portals, load(), &mut last_error);
+        }
+    });
+}
+
 /// Wraps the gRPC service with the caller check.
 #[derive(Clone)]
 pub struct Authorized<S> {
     inner: S,
-    portals: PortalKeys,
+    portals: LivePortalKeys,
     validators: ValidatorAllowlist,
 }
 
 impl<S> Authorized<S> {
-    pub fn new(inner: S, portals: PortalKeys, validators: ValidatorAllowlist) -> Self {
+    pub fn new(inner: S, portals: LivePortalKeys, validators: ValidatorAllowlist) -> Self {
         Self {
             inner,
             portals,
@@ -66,8 +114,9 @@ impl<S> Authorized<S> {
         }
     }
 
-    /// The validator allowlist is read on every request, so a validator that
-    /// leaves the active set loses access on connections it already holds.
+    /// Both key sets are read on every request, so a removed Portal key or a
+    /// validator that leaves the active set loses access on connections it
+    /// already holds.
     fn permits(&self, caller: Option<[u8; 32]>, path: &str) -> bool {
         match caller {
             Some(key) if self.portals.contains(&key) => true,
@@ -102,10 +151,14 @@ where
         if self.permits(caller_key(&request), request.uri().path()) {
             return Box::pin(self.inner.call(request));
         }
-        warn!(
-            path = request.uri().path(),
-            "RPC refused: caller not authorized"
-        );
+        // The path is the caller's text: log a bounded prefix of it.
+        let path: String = request
+            .uri()
+            .path()
+            .chars()
+            .take(LOGGED_PATH_CHARS)
+            .collect();
+        warn!(%path, "RPC refused: caller not authorized");
         Box::pin(async {
             Ok(Status::permission_denied("caller is not authorized for this RPC").into_http())
         })
@@ -206,7 +259,7 @@ mod tests {
         server_certificate_pem: String,
     }
 
-    async fn start_agent(portals: PortalKeys, validators: ValidatorAllowlist) -> Agent {
+    async fn start_agent(portals: LivePortalKeys, validators: ValidatorAllowlist) -> Agent {
         install_default_crypto_provider();
         let key = key_pair();
         let certificate = CertificateParams::new(vec!["agent.local".to_string()])
@@ -273,7 +326,7 @@ mod tests {
         let self_signed = client("portal", None);
         let ca_issued = client("portal-next", Some((&ca_certificate, &ca_key)));
         let agent = start_agent(
-            PortalKeys::from_iter([self_signed.raw_key, ca_issued.raw_key]),
+            PortalKeys::from_iter([self_signed.raw_key, ca_issued.raw_key]).into(),
             ValidatorAllowlist::new(),
         )
         .await;
@@ -294,7 +347,7 @@ mod tests {
         let provider = client(&"ab".repeat(32), Some((&ca_certificate, &ca_key)));
         let unpinned = client("portal", None);
         let agent = start_agent(
-            PortalKeys::from_iter([portal.raw_key]),
+            PortalKeys::from_iter([portal.raw_key]).into(),
             ValidatorAllowlist::new(),
         )
         .await;
@@ -312,7 +365,7 @@ mod tests {
         let validator = client("network-validator", None);
         let validators = ValidatorAllowlist::new();
         validators.set([validator.raw_key]);
-        let agent = start_agent(PortalKeys::default(), validators.clone()).await;
+        let agent = start_agent(LivePortalKeys::default(), validators.clone()).await;
         let channel = channel(&agent, Some(&validator));
         for rpc in all_rpcs() {
             let expected = if VALIDATOR_RPCS.contains(&rpc.as_str()) {
@@ -334,7 +387,7 @@ mod tests {
         // The layer stands on its own, whatever the TLS verifier let through.
         let layer = Authorized::new(
             (),
-            PortalKeys::from_iter([[1; 32]]),
+            PortalKeys::from_iter([[1; 32]]).into(),
             ValidatorAllowlist::new(),
         );
         for rpc in all_rpcs() {
@@ -382,5 +435,53 @@ mod tests {
             1
         );
         assert!(startup_portal_keys(&config(ChainMode::Off, &["nonsense"])).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_removed_key_stops_working_without_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("portal-keys");
+        let old = client("portal", None);
+        let new = client("portal-next", None);
+        let mut settings = config(ChainMode::Off, &[]).control_plane;
+        settings.portal_keys_file = Some(file.clone());
+        let load = || settings.load_portal_keys().map_err(anyhow::Error::from);
+        let write = |keys: &[&Client]| {
+            let lines: Vec<String> = keys.iter().map(|c| hex::encode(c.raw_key)).collect();
+            std::fs::write(&file, lines.join("\n")).unwrap();
+        };
+
+        write(&[&old]);
+        let portals = LivePortalKeys::from(load().unwrap());
+        let agent = start_agent(portals.clone(), ValidatorAllowlist::new()).await;
+        let old_channel = channel(&agent, Some(&old));
+        let rpc = format!("/{SERVICE}/Stop");
+        assert_eq!(call(&old_channel, &rpc).await, Code::Unimplemented);
+
+        // Rotation: the next key is added, then the old one removed.
+        let mut last_error = None;
+        write(&[&old, &new]);
+        apply_reload(&portals, load(), &mut last_error);
+        let new_channel = channel(&agent, Some(&new));
+        assert_eq!(call(&new_channel, &rpc).await, Code::Unimplemented);
+        write(&[&new]);
+        apply_reload(&portals, load(), &mut last_error);
+        // Refused on the connection it already holds, and on a new one.
+        assert_eq!(call(&old_channel, &rpc).await, Code::PermissionDenied);
+        assert_ne!(
+            call(&channel(&agent, Some(&old)), &rpc).await,
+            Code::Unimplemented
+        );
+        assert_eq!(call(&new_channel, &rpc).await, Code::Unimplemented);
+
+        // An unreadable source keeps nobody, and a repaired one restores.
+        std::fs::write(&file, "not a key").unwrap();
+        apply_reload(&portals, load(), &mut last_error);
+        assert_eq!(call(&new_channel, &rpc).await, Code::PermissionDenied);
+        assert!(last_error.is_some());
+        write(&[&new]);
+        apply_reload(&portals, load(), &mut last_error);
+        assert_eq!(call(&new_channel, &rpc).await, Code::Unimplemented);
+        assert!(last_error.is_none());
     }
 }

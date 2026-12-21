@@ -10,7 +10,8 @@ The Agent takes commands only from the Portal keys its operator configured, and 
 
 - Ask each Portal operator for the Portal key: `controlplane-admin portal-key` on the Portal host (it reads `AGENT_CLIENT_TLS_CERT_FILE`; the Control Plane also logs the key at start). With only the certificate file, `openssl x509 -in client.crt -noout -pubkey | openssl pkey -pubin -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n'` gives the same value.
 - List it in `config.yaml` under `control_plane.portal_keys`, or put one key per line in a file named by `control_plane.portal_keys_file` or `OPENINFRA_AGENT_PORTAL_KEYS_FILE`.
-- To rotate, add the new key beside the old one, restart the Agent, switch the Portal's certificate, then remove the old key.
+- To rotate, add the new key beside the old one, switch the Portal's certificate, then remove the old key. The running Agent re-reads its keys every 5 seconds; to revoke a key, remove it. An unreadable or malformed source pins no key until it is fixed. If the key file is bind-mounted alone into a container, edit it in place: replacing it leaves the container on the old file.
+- Every listed Portal has the same rights over the node, including stopping workloads and deleting volumes that another Portal placed.
 
 **Upgrading an existing Agent:** add the key before restarting on the new version. Without one, an Agent in `chain_mode: off` or `verify` refuses to start, and one in `pull` mode refuses every Portal command. `AGENT_TLS_CLIENT_CA_FILE` is no longer read. The local Compose stack needs nothing: `make dev-up` writes `deployments/local/certs/portal-public.hex` and the Agents read it.
 
