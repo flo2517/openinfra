@@ -41,7 +41,7 @@ func TestRestoreRoundTripPreservesTree(t *testing.T) {
 	entries := ownEntries(
 		Entry{Path: "a.txt", Kind: KindFile, Mode: 0o640, Data: []byte("alpha")},
 		Entry{Path: "d", Kind: KindDir, Mode: 0o755},
-		Entry{Path: "d/b.bin", Kind: KindFile, Mode: 0o4755, Data: bytes.Repeat([]byte{7}, 9000)},
+		Entry{Path: "d/b.bin", Kind: KindFile, Mode: 0o755, Data: bytes.Repeat([]byte{7}, 9000)},
 		Entry{Path: "d/l", Kind: KindSymlink, Mode: 0o777, Data: []byte("b.bin")},
 	)
 	stream, root := streamOf(t, entries)
@@ -59,13 +59,12 @@ func TestRestoreRoundTripPreservesTree(t *testing.T) {
 	if len(got) != len(entries) {
 		t.Fatalf("restored %d records, want %d", len(got), len(entries))
 	}
-	// setuid survives: owner is applied before mode.
 	st, err := os.Stat(filepath.Join(dst, "d", "b.bin"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Mode()&os.ModeSetuid == 0 {
-		t.Fatal("setuid bit lost")
+	if st.Mode().Perm() != 0o755 {
+		t.Fatalf("mode %v", st.Mode())
 	}
 	if st.ModTime().Unix() != 1_700_000_100 {
 		t.Fatalf("mtime %v", st.ModTime())
@@ -154,5 +153,21 @@ func TestRestoreRefusesChildUnderLink(t *testing.T) {
 	names, _ := os.ReadDir(dst)
 	if len(names) != 0 {
 		t.Fatal("something was written for a refused stream")
+	}
+}
+
+// Review E1: a setuid file is refused before any write.
+func TestRestoreRefusesSetuid(t *testing.T) {
+	stream, root := streamOf(t, ownEntries(Entry{Path: "s", Kind: KindFile, Mode: 0o4755, Data: []byte("x")}))
+	dst := freshTarget(t)
+	if err := os.Mkdir(dst, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := RestoreStream(stream, dst, root); !errors.Is(err, ErrBadRecord) {
+		t.Fatalf("want ErrBadRecord, got %v", err)
+	}
+	names, _ := os.ReadDir(dst)
+	if len(names) != 0 {
+		t.Fatal("something was written for a setuid snapshot")
 	}
 }

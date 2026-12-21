@@ -29,6 +29,10 @@ var (
 //     written under a link;
 //   - owner is applied before mode, and times last, deepest entries first, so
 //     an ancestor's mode never blocks a later step;
+//   - setuid and setgid modes are refused, and the record count is bounded,
+//     both before any write. dst should sit under a directory that only the
+//     restoring user can enter, and dst should be mounted nosuid,nodev
+//     (review E1); that is a deployment rule, not something this package enforces;
 //   - after extraction the tree is re-archived and its content root compared
 //     with wantRoot. Only a match counts as restored.
 //
@@ -38,6 +42,13 @@ func RestoreStream(stream []byte, dst string, wantRoot [32]byte) error {
 	entries, err := ParseArchiveV1(stream)
 	if err != nil {
 		return err
+	}
+	// Review E1: a restored setuid or setgid file would be a privilege on the
+	// host. Such a snapshot is refused, not stripped, because the mode is hashed.
+	for _, e := range entries {
+		if e.Mode&0o6000 != 0 {
+			return fmt.Errorf("%w: setuid or setgid at %q", ErrBadRecord, e.Path)
+		}
 	}
 	if ContentRootOf(stream) != wantRoot {
 		return ErrContentRoot

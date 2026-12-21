@@ -47,6 +47,9 @@ const (
 	MaxLinkLen     = 4096
 	maxModeBits    = 0o7777
 	maxRecordBytes = 1 << 40
+	// MaxEntries bounds the records of one snapshot: restore allocates one
+	// inode per record, so the count is checked before any write (review E2).
+	MaxEntries = 1 << 20
 )
 
 // Entry is one record of the volume tree. Data is the file content for
@@ -246,6 +249,9 @@ func checkEntries(entries []Entry) error {
 		case KindDir:
 			dirs[e.Path] = true
 		case KindSymlink:
+			if e.Mode != 0o777 {
+				return fmt.Errorf("%w: link %q mode must be 0777", ErrBadRecord, e.Path)
+			}
 			if len(e.Data) == 0 || !linkStaysInside(e.Path, string(e.Data)) {
 				return fmt.Errorf("%w: link %q", ErrOutsideVolume, e.Path)
 			}
@@ -304,6 +310,9 @@ func ParseArchiveV1(stream []byte) ([]Entry, error) {
 		return nil
 	}
 	for {
+		if len(out) >= MaxEntries {
+			return nil, fmt.Errorf("%w: more than %d records", ErrBadRecord, MaxEntries)
+		}
 		if err := need(2); err != nil {
 			return nil, err
 		}

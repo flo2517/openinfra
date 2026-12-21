@@ -605,3 +605,53 @@ signature      := compositesig.Sign(ctx = "openinfra-snapshot-manifest-v1", msg 
 | signed message | chain_genesis = 32 bytes of `0x44`, id = 32 bytes of `0x22`, manifest bytes `"manifest"` | `4e6bb50448327b769e71f6f97ddef8d01910c900c31e34e6a811111b65aaf778` |
 
 **F. Open points, not decided here.** Extraction rules on restore (ADR-057 §5) are a separate slice, with their own conditions: the stream is hostile input; links are never resolved while writing; the volume is mounted only after the content root is verified. The Agent-side archiver must open the volume by handle, not by path. Restore output is staging until `Open` returns nil.
+
+## Amendment 2 (Proposed): fixed manifest encoding (closes ADR-055 G8 for snapshots)
+
+Status: Proposed. Not accepted. Written for the security review's condition M1: the verifier must decode the summary from the very bytes that were signed, and must not take it from the caller. A protobuf message would need a consumer analysis and a canonical-encoding rule; a fixed byte layout needs neither, so this amendment uses one. Implementation: `control-plane/pkg/tenantsnapshot/manifest_v1.go` (`ManifestV1.Encode`, `DecodeManifestV1`, `OpenSnapshot`).
+
+**Layout (little-endian).** Fields in this order, no optional fields:
+
+```
+magic[8] "OISNAPMF" | u16 format=1 | snapshot_id[32] | chain_genesis[32] | tenant_key_id[32]
+| u16 tsi_len | tsi_pub[tsi_len]            (Composite65 public key, 1984 bytes)
+| u8 serialization=1 (ARCHIVE_V1) | u32 block_size=4096 | u64 stream_len
+| content_root[32] | pass_salt[32] | commit_salt[32] | u64 created_at_block
+| u8 consistency (1 CRASH_CONSISTENT, 2 QUIESCED) | u8 reserved=0
+| u32 chunk_count | chunk_count × (u32 index | ciphertext_digest[32] | u64 ciphertext_len)
+```
+
+- `parent_snapshot_id` is absent in v1. Incremental snapshots need their own format version.
+- A decoder refuses: a wrong magic or format, a `tsi_len` of 0 or above 4096, a serialization other than 1, a block size other than 4096, `stream_len` of 0 or above 2^40, a consistency other than 1 or 2, a non-zero reserved byte, a `chunk_count` other than the canonical cut of `stream_len`, a chunk whose index is not its position, and trailing bytes. The encoder applies the same rules.
+- The encoding is canonical: one manifest has exactly one byte string, so the signature over those bytes is unambiguous.
+- Manifest bytes hold the content root and the chunk digests. They must stay encrypted at rest (the manifest is confidential, ADR-012 §3).
+
+**Verification (one entry point, `OpenSnapshot`).** In this order:
+
+1. Verify the composite signature over `SignedMessage(anchor.genesis, anchor.snapshot_id, manifest_bytes)` (Amendment 1 §D) with the anchor's tenant key id and public key. Nothing is decoded before this succeeds.
+2. Decode the manifest bytes (refusals above).
+3. Compare the decoded tenant key, public key, genesis and snapshot ID with the anchor. A mismatch is refused.
+4. Open the chunks with the summary taken from the decoded fields, not from anywhere else (Amendment 1 §C).
+
+The anchor is supplied by the verifier from its own source. The manifest never supplies it.
+
+**Vectors.** A pinned manifest encoding is a requirement before a second implementation relies on it. Until then, the Go round-trip tests stand in (`TestManifestEncodeDecodeRoundTrip`, `TestOpenSnapshotHappyPath`).
+
+**Restore limits (review E1, E2, E3).** A snapshot with a setuid or setgid mode is refused, not stripped, because the mode is hashed. Its record count is bounded at 2^20 before any write. A link's mode must be 0777.
+
+## Amendment 3 (Proposed): storage of sealed chunks as ordinary objects
+
+Status: Proposed. Not accepted. It is a deviation from ADR-057 §2 and needs the owner's decision. The current implementation (`control-plane/pkg/tenantsnapshot/upload.go`, not in this PR) writes each sealed chunk as an ordinary object of the storage client, through the storage client's `Put`, which encrypts it again.
+
+**What it does.** Objects are named `snapshots/<snapshot_id>/chunks/<index>`. The manifest is written after the chunks, and its signature after the manifest, so a snapshot without a manifest is never complete.
+
+**Consequences, stated plainly.**
+
+- **D1, encryption.** The chunk is encrypted twice, once by the snapshot layer and once by the storage client, with two keys. This is not a cryptographic weakness: each layer is an AEAD under its own key.
+- **D2, storage cost.** The storage client pads each object to a power of two (#488). A full sealed chunk is 256 × 4112 = 1,052,672 bytes, just above 2^20 = 1,048,576, so it is stored as 2 MiB on each of the three nodes: about 6 MiB of storage for 1 MiB of volume data. Chunks of 255 blocks (1,048,320 bytes) would fit under 2^20 and remove most of the padding; that changes the cut and therefore the format, so it must be decided before any snapshot exists.
+- **D3, portability.** Another provider can no longer fetch and verify a snapshot on its own (ADR-057 §5). The objects are only readable with the tenant's storage index and secrets root, which a restoring provider does not hold. The goal of a snapshot that restores on any provider is weakened unless the restore order carries the per-chunk locations and the outer key, or the tenant's client streams the restore.
+- **Cost, measured.** On 64 MiB, here: the snapshot seal runs at about 494 MB/s (136 ms per pass), and one emulated second AEAD layer at about 874 MB/s (77 ms). This is an order-of-magnitude emulation, not the storage client's own format; the real cost needs a measurement with #488.
+
+**Alternative that avoids D2 and D3.** An entry point in the storage client that accepts already-sealed bytes, so that the snapshot's own chunk digest is the storage identity (ADR-055 §2) and each chunk is encrypted once. It changes the storage client (#488) and waits for that PR.
+
+**Recommendation.** Accept the alternative as the target. Until it exists, keep the third way only for tests, not for production snapshots, and do not present the third way as the portable format. Decide D3 explicitly: either the restore order carries locations and the outer key, or v1 restores only through the tenant's client.
