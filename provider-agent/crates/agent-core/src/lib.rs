@@ -5,6 +5,7 @@ pub mod errors;
 pub mod float;
 pub mod identity;
 pub mod local_state;
+pub mod queue_entry;
 pub mod secret_update;
 
 use serde::{Deserialize, Serialize};
