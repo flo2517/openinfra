@@ -36,6 +36,9 @@ type fixture struct {
 	producer *compositesig.PrivateKey
 	queueID  []byte
 	now      time.Time
+	store    *queuestore.Store
+	replay   string
+	leases   fakeLeases
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -63,10 +66,21 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(st.Close)
-	leases := fakeLeases{7: f.account}
+	f.store = st
+	f.leases = fakeLeases{7: f.account}
+	f.replay = t.TempDir()
+	f.start(t)
+	return f
+}
+
+// start (re)creates the node over the same store and replay directory, as a
+// restart would.
+func (f *fixture) start(t *testing.T) {
+	t.Helper()
 	n, err := New(Config{
-		Enabled: true, ListenAddr: "127.0.0.1:0", Store: st, Leases: leases,
+		Enabled: true, ListenAddr: "127.0.0.1:0", Store: f.store, Leases: f.leases,
 		Genesis: f.genesis, Provider: f.provider, Now: func() time.Time { return f.now },
+		ReplayDir: f.replay,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -77,7 +91,6 @@ func newFixture(t *testing.T) *fixture {
 	t.Cleanup(func() { _ = n.Close() })
 	f.node = n
 	f.url = "http://" + n.Addr()
-	return f
 }
 
 // sign builds the signed headers for one request and posts it.
@@ -256,5 +269,63 @@ func TestExpiredRequestRefused(t *testing.T) {
 	req, _ := callerauth.Sign(f.caller, f.genesis, f.provider, MethodAppend, 0, [16]byte{4}, uint64(f.now.Unix()), body)
 	if c := status(t, f.send(t, "/queue/append", req, body)); c != http.StatusForbidden {
 		t.Fatalf("expired: want 403, got %d", c)
+	}
+}
+
+func TestReplayedReceiveRefused(t *testing.T) {
+	f := newFixture(t)
+	body, e, _ := f.appendBody(t, 1, [32]byte{}, []byte("ct"))
+	f.post(t, "/queue/append", MethodAppend, body, f.caller, 0)
+	rb, _ := json.Marshal(receiveBody{QueueID: f.queueID, ProducerKey: e.ProducerKey, VisibilityBlocks: 10, MaxReceives: 3})
+	req, _ := callerauth.Sign(f.caller, f.genesis, f.provider, MethodReceive, 7, [16]byte{9}, uint64(f.now.Add(time.Minute).Unix()), rb)
+	if c := status(t, f.send(t, "/queue/receive", req, rb)); c != http.StatusOK {
+		t.Fatalf("first receive: want 200, got %d", c)
+	}
+	if c := status(t, f.send(t, "/queue/receive", req, rb)); c != http.StatusForbidden {
+		t.Fatalf("replayed receive: want 403, got %d", c)
+	}
+}
+
+func TestReplayRefusedAfterRestart(t *testing.T) {
+	f := newFixture(t)
+	body, e, _ := f.appendBody(t, 1, [32]byte{}, []byte("ct"))
+	f.post(t, "/queue/append", MethodAppend, body, f.caller, 0)
+	rb, _ := json.Marshal(receiveBody{QueueID: f.queueID, ProducerKey: e.ProducerKey, VisibilityBlocks: 10, MaxReceives: 3})
+	rr, _ := callerauth.Sign(f.caller, f.genesis, f.provider, MethodReceive, 7, [16]byte{6}, uint64(f.now.Add(time.Minute).Unix()), rb)
+	if c := status(t, f.send(t, "/queue/receive", rr, rb)); c != http.StatusOK {
+		t.Fatalf("receive before ack: want 200, got %d", c)
+	}
+	ab, _ := json.Marshal(ackBody{QueueID: f.queueID, ProducerKey: e.ProducerKey, Sequence: 1})
+	req, _ := callerauth.Sign(f.caller, f.genesis, f.provider, MethodAck, 7, [16]byte{8}, uint64(f.now.Add(time.Minute).Unix()), ab)
+	if c := status(t, f.send(t, "/queue/ack", req, ab)); c != http.StatusOK {
+		t.Fatalf("first ack: want 200, got %d", c)
+	}
+	// Restart: stop the node, start a new one over the same replay directory.
+	if err := f.node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.start(t)
+	if c := status(t, f.send(t, "/queue/ack", req, ab)); c != http.StatusForbidden {
+		t.Fatalf("replayed ack after restart: want 403, got %d", c)
+	}
+}
+
+func TestReplayCacheDropsExpiredEntries(t *testing.T) {
+	f := newFixture(t)
+	body, e, _ := f.appendBody(t, 1, [32]byte{}, []byte("ct"))
+	f.post(t, "/queue/append", MethodAppend, body, f.caller, 0)
+	rb, _ := json.Marshal(receiveBody{QueueID: f.queueID, ProducerKey: e.ProducerKey, VisibilityBlocks: 10, MaxReceives: 3})
+	req, _ := callerauth.Sign(f.caller, f.genesis, f.provider, MethodReceive, 7, [16]byte{7}, uint64(f.now.Add(time.Minute).Unix()), rb)
+	if c := status(t, f.send(t, "/queue/receive", req, rb)); c != http.StatusOK {
+		t.Fatalf("receive: want 200, got %d", c)
+	}
+	// Past the request's expiry the key is no longer needed; it is pruned on load.
+	if err := f.node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.now = f.now.Add(2 * time.Minute)
+	f.start(t)
+	if n := len(f.node.replay.seen); n != 0 {
+		t.Fatalf("expired replay entries kept after restart: %d", n)
 	}
 }

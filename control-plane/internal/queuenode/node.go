@@ -58,6 +58,9 @@ type Config struct {
 	Genesis [32]byte
 	// Provider is the receiving Agent's provider account (audience).
 	Provider [32]byte
+	// ReplayDir holds the replay cache for Receive and Ack. It must be set;
+	// the cache survives restarts (ADR-060 Amendment 2 follow-up).
+	ReplayDir string
 	// Now is injected for tests. Nil means time.Now.
 	Now func() time.Time
 }
@@ -65,6 +68,7 @@ type Config struct {
 // Node serves the four queue operations over loopback HTTP.
 type Node struct {
 	cfg      Config
+	replay   *replayCache
 	listener net.Listener
 	server   *http.Server
 }
@@ -73,6 +77,7 @@ var (
 	ErrDisabled    = errors.New("queuenode: disabled (ADR-060 Amendment 2: off by default)")
 	ErrNotLoopback = errors.New("queuenode: listen address must be loopback")
 	ErrNoStore     = errors.New("queuenode: store and lease checker are required")
+	ErrNoReplayDir = errors.New("queuenode: a replay directory is required")
 )
 
 // New validates the config and returns a node that is not yet listening.
@@ -91,10 +96,17 @@ func New(cfg Config) (*Node, error) {
 	if ip == nil || !ip.IsLoopback() {
 		return nil, ErrNotLoopback
 	}
+	if cfg.ReplayDir == "" {
+		return nil, ErrNoReplayDir
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Node{cfg: cfg}, nil
+	rc, err := openReplayCache(cfg.ReplayDir, uint64(cfg.Now().Unix()))
+	if err != nil {
+		return nil, fmt.Errorf("queuenode: replay cache: %w", err)
+	}
+	return &Node{cfg: cfg, replay: rc}, nil
 }
 
 // Start binds the loopback listener and serves in the background.
@@ -124,10 +136,13 @@ func (n *Node) Addr() string {
 
 // Close stops the listener.
 func (n *Node) Close() error {
-	if n.server == nil {
-		return nil
+	if n.server != nil {
+		_ = n.server.Close()
 	}
-	return n.server.Close()
+	if n.replay != nil {
+		return n.replay.close()
+	}
+	return nil
 }
 
 // envelope carries the signed request. Headers hold the request fields; the
@@ -203,6 +218,17 @@ func (n *Node) handle(method string, op func(envelope) (any, int, error)) http.H
 		if err := callerauth.Verify(env.req, n.cfg.Genesis, env.body); err != nil {
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
+		}
+		if replayRoutes[method] {
+			now := uint64(n.cfg.Now().Unix())
+			if err := n.replay.take(replayKey(env.req), env.req.ExpiresAt, now); err != nil {
+				code := http.StatusInternalServerError
+				if errors.Is(err, ErrReplayed) {
+					code = http.StatusForbidden
+				}
+				http.Error(w, err.Error(), code)
+				return
+			}
 		}
 		out, code, err := op(env)
 		if err != nil {
