@@ -424,6 +424,24 @@ async fn handle_start(dev: bool) -> Result<()> {
     // bond and never a config that only fails later at bond time.
     let bond_amount = agent_chain::bond::resolve_bond_amount(config.chain.bond_amount)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
+    // ADR-053 Amendment 4 (#343): the observation pipeline is off by default. No store
+    // backend is built into the Agent yet, so an enabled pipeline is refused at startup
+    // instead of running with nowhere to put its batches.
+    if config.observation.enabled {
+        anyhow::bail!(
+            "observation.enabled is set, but this Agent has no observation store backend yet \
+             (ADR-053 Amendment 4); set it to false"
+        );
+    }
+    // ADR-053 Amendment 4 (#343): the observation pipeline is off by default. No store
+    // backend is built into the Agent yet, so an enabled pipeline is refused at startup
+    // instead of running with nowhere to put its batches.
+    if config.observation.enabled {
+        anyhow::bail!(
+            "observation.enabled is set, but this Agent has no observation store backend yet \
+             (ADR-053 Amendment 4); set it to false"
+        );
+    }
     // Issue #228 Phase A (ADR-044 §8, design §7.2/§7.3): build the chain
     // verifier from config at startup. `chain_mode = off` (the default)
     // builds nothing and changes nothing -- today's behaviour exactly
