@@ -19,7 +19,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 pub use bandwidth::WorkloadBandwidth;
 use bollard::container::{
-    Config, CreateContainerOptions, RemoveContainerOptions, StopContainerOptions,
+    Config, CreateContainerOptions, MemoryStatsStats, RemoveContainerOptions, StopContainerOptions,
 };
 use bollard::image::CreateImageOptions;
 use bollard::models::{DeviceRequest, HostConfig};
@@ -155,8 +155,10 @@ pub struct ContainerObservation {
 pub struct ContainerUsage {
     /// Total CPU time the container has used, in nanoseconds.
     pub cpu_total_ns: u64,
-    /// Memory the container holds now, in bytes.
-    pub memory_bytes: u64,
+    /// Working set now, in bytes: usage minus reclaimable file cache, never
+    /// below zero (see `usage_counters`). `None` when Docker reports no cache
+    /// breakdown, so memory is not billed for that sample.
+    pub memory_bytes: Option<u64>,
 }
 
 #[async_trait]
@@ -838,9 +840,28 @@ impl ContainerEngine for BollardEngine {
             return Ok(None);
         };
         let reading = reading.map_err(container_error)?;
+        // Billing rule (to confirm by Florian): memory is the working set,
+        // usage minus reclaimable file cache, so the kernel's page cache is
+        // never billed to a tenant. Without the cache breakdown nothing is
+        // recorded for memory, and the gap is reported instead.
+        let memory_bytes = match (reading.memory_stats.usage, reading.memory_stats.stats) {
+            (Some(usage), Some(MemoryStatsStats::V1(v1))) => {
+                Some(usage.saturating_sub(v1.total_inactive_file))
+            }
+            (Some(usage), Some(MemoryStatsStats::V2(v2))) => {
+                Some(usage.saturating_sub(v2.inactive_file))
+            }
+            _ => {
+                warn!(
+                    container_id,
+                    "memory cache breakdown missing; memory not metered for this sample"
+                );
+                None
+            }
+        };
         Ok(Some(ContainerUsage {
             cpu_total_ns: reading.cpu_stats.cpu_usage.total_usage,
-            memory_bytes: reading.memory_stats.usage.unwrap_or(0),
+            memory_bytes,
         }))
     }
 

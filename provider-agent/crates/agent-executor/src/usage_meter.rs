@@ -49,7 +49,7 @@ pub fn observe(
     previous: Option<UsageMeter>,
     now: u64,
     cpu_total_ns: u64,
-    memory_bytes: u64,
+    memory_bytes: Option<u64>,
 ) -> (UsageMeter, PeriodUsage) {
     let Some(prev) = previous else {
         return (
@@ -76,7 +76,8 @@ pub fn observe(
     ) {
         CounterDelta::Advanced(delta_ns) => (
             u128::from(delta_ns),
-            memory_byte_ms(memory_bytes, interval_ms as u64),
+            // No working-set reading means no RAM integral for this interval.
+            memory_bytes.map_or(0, |bytes| memory_byte_ms(bytes, interval_ms as u64)),
         ),
         // Restarted between samples: nothing is billed for this interval.
         CounterDelta::Reset => (0, 0),
@@ -116,16 +117,16 @@ mod tests {
 
     #[test]
     fn first_sample_sets_baseline_and_bills_nothing() {
-        let (meter, usage) = observe(None, 100, 5 * SECOND_NS, 64 * MB);
+        let (meter, usage) = observe(None, 100, 5 * SECOND_NS, Some(64 * MB));
         assert_eq!(usage, PeriodUsage::default());
         assert_eq!(meter.last_cpu_total_ns, 5 * SECOND_NS);
     }
 
     #[test]
     fn cpu_bills_whole_core_seconds_between_samples() {
-        let (m1, _) = observe(None, 100, 0, 0);
+        let (m1, _) = observe(None, 100, 0, Some(0));
         // 2.5 core-seconds of CPU over 10 s: billed 2 whole core-seconds.
-        let (_, usage) = observe(Some(m1), 110, SECOND_NS * 5 / 2, 0);
+        let (_, usage) = observe(Some(m1), 110, SECOND_NS * 5 / 2, Some(0));
         assert_eq!(usage.cpu_core_seconds, 2);
     }
 
@@ -133,10 +134,10 @@ mod tests {
     fn cumulative_floor_does_not_drift_across_periods() {
         // Four periods of 0.5 core-seconds each: the floors give 0,1,1,2 total 2,
         // not the 0 a per-period floor would give.
-        let mut meter = observe(None, 0, 0, 0).0;
+        let mut meter = observe(None, 0, 0, Some(0)).0;
         let mut billed = 0;
         for period in 1..=4u64 {
-            let (next, usage) = observe(Some(meter), period * 10, period * SECOND_NS / 2, 0);
+            let (next, usage) = observe(Some(meter), period * 10, period * SECOND_NS / 2, Some(0));
             billed += usage.cpu_core_seconds;
             meter = next;
         }
@@ -145,28 +146,36 @@ mod tests {
 
     #[test]
     fn ram_bills_mb_seconds_from_the_later_reading() {
-        let (m1, _) = observe(None, 0, 0, 0);
+        let (m1, _) = observe(None, 0, 0, Some(0));
         // 100 MB held for 10 s, sampled at the end.
-        let (_, usage) = observe(Some(m1), 10, 0, 100 * MB);
+        let (_, usage) = observe(Some(m1), 10, 0, Some(100 * MB));
         assert_eq!(usage.ram_mb_seconds, 1000);
     }
 
     #[test]
     fn restart_bills_no_cpu_or_ram_for_its_interval() {
-        let (m1, _) = observe(None, 0, 50 * SECOND_NS, 0);
+        let (m1, _) = observe(None, 0, 50 * SECOND_NS, Some(0));
         // Counter went backwards: the container restarted.
-        let (m2, usage) = observe(Some(m1), 10, SECOND_NS, 100 * MB);
+        let (m2, usage) = observe(Some(m1), 10, SECOND_NS, Some(100 * MB));
         assert_eq!(usage, PeriodUsage::default());
         // Billing resumes from the new baseline.
-        let (_, usage) = observe(Some(m2), 20, 3 * SECOND_NS, 0);
+        let (_, usage) = observe(Some(m2), 20, 3 * SECOND_NS, Some(0));
         assert_eq!(usage.cpu_core_seconds, 2);
     }
 
     #[test]
+    fn missing_cache_breakdown_bills_cpu_but_no_ram() {
+        let (m1, _) = observe(None, 0, 0, Some(0));
+        let (_, usage) = observe(Some(m1), 10, 2 * SECOND_NS, None);
+        assert_eq!(usage.cpu_core_seconds, 2);
+        assert_eq!(usage.ram_mb_seconds, 0);
+    }
+
+    #[test]
     fn a_missed_sample_is_billed_by_the_next_one() {
-        let (m1, _) = observe(None, 0, 0, 0);
+        let (m1, _) = observe(None, 0, 0, Some(0));
         // The sample at t=10 never happened; t=20 carries the full 3 core-seconds.
-        let (_, usage) = observe(Some(m1), 20, 3 * SECOND_NS, 0);
+        let (_, usage) = observe(Some(m1), 20, 3 * SECOND_NS, Some(0));
         assert_eq!(usage.cpu_core_seconds, 3);
     }
 }
