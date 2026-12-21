@@ -47,7 +47,8 @@ The slice adds **no runtime change, no chain write, no database and no Control P
   concurrent streams. Exceeding one is an explicit `RESOURCE_EXHAUSTED` error.
 - The unused part of the storage quota is subtracted from the storage capacity the Agent advertises, so the
   same disk is not offered twice.
-- Blobs are plain files under `<state_dir>/storage/blobs/<tenant_key>/<blob_id>`. The file system is the
+- Blobs are plain files under `<storage directory>/blobs/<tenant_key>/<blob_id>`, by default beside the
+  Agent's state directory. The file system is the
   index. A file of leaf hashes beside a blob is a cache, rebuilt from the blob.
 - A write goes to a temporary file, is verified against `blob_id`, is synced, then renamed. A failed or
   partial upload leaves nothing behind.

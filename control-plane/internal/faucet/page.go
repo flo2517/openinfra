@@ -46,6 +46,8 @@ form.addEventListener("submit", async (event) => {
     if (response.ok) {
       const body = JSON.parse(text);
       result.textContent = "Jetons accordés : " + body.granted;
+    } else if (response.status === 504) {
+      result.textContent = "Transfert non confirmé : vérifiez le solde avant de redemander.";
     } else {
       result.textContent = "Refusé (" + response.status + ") : " + text.trim();
     }

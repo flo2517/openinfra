@@ -56,11 +56,27 @@ message ResourceCapability {
   bool virtualization_capable = 10;
 }
 
+// One GPU device the Agent positively enumerated on its host (ADR-054 §3.2).
+// device_ref is an Agent-local opaque index, never a PCI bus address or a
+// vendor UUID: those are stable hardware identifiers and stay on the Agent
+// (ADR-054 §9).
+message GpuDevice {
+  string model = 1;
+  int64 vram_total_mb = 2;
+  string device_ref = 3;
+}
+
 message GPUCapability {
   string model = 1;
   int64 vram_total_mb = 2;
   int64 vram_available_mb = 3;
+  // Authoritative device count. When `devices` is present it must have
+  // exactly `count` entries. An Agent that predates `devices` leaves
+  // count at 0, which readers treat as "no GPU verified" (fail closed).
   int32 count = 4;
+  // Per-device inventory (ADR-054 §3.2, slice 1). Informational for now:
+  // no placement or assignment decision reads it yet.
+  repeated GpuDevice devices = 5;
 }
 
 // Bandwidth describes a provider's advertised network capacity (on
