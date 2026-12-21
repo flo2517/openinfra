@@ -80,7 +80,10 @@ fi
 
 # ADR-062 §7: the state holds no wallet key, passphrase or spec salt. The
 # passphrase is checked by value; the state must not contain it.
-if grep -q -F -- "$OPENINFRA_KEYSTORE_PASSPHRASE" "$state_file"; then
+# The passphrase goes through a file, not a grep argument, so it never shows in
+# the process list. An empty passphrase is refused above.
+printf '%s' "$OPENINFRA_KEYSTORE_PASSPHRASE" > "$work/passphrase"
+if grep -q -F -f "$work/passphrase" "$state_file"; then
   echo "E2E FAIL: the keystore passphrase is in the Terraform state" >&2
   exit 1
 fi

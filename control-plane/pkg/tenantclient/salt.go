@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"github.com/google/uuid"
 )
 
 // SaltInfoPrefix labels the derived spec salt (ADR-062 §7, ADR-045 Amendment 4).
@@ -25,6 +26,11 @@ func DeriveSpecSalt(seed []byte, genesis [32]byte, workloadID string) ([]byte, e
 	}
 	if err := ValidateWorkloadID(workloadID); err != nil {
 		return nil, fmt.Errorf("tenantclient: derive the spec salt: %w", err)
+	}
+	// Only the canonical spelling derives a salt. uuid.Parse accepts upper case,
+	// no hyphens, braces and urn:uuid:, and each spelling would give another salt.
+	if parsed, err := uuid.Parse(workloadID); err != nil || parsed.String() != workloadID {
+		return nil, errors.New("tenantclient: the spec salt needs the canonical lower-case UUID")
 	}
 	if len(workloadID) > 255 {
 		return nil, errors.New("tenantclient: workload id is too long for the salt derivation")

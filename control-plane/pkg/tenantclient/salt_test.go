@@ -69,3 +69,19 @@ func TestDeriveSpecSaltPinnedVector(t *testing.T) {
 		t.Fatalf("salt = %x, want %s", got, want)
 	}
 }
+
+// Only the canonical spelling of a workload id derives a salt: another
+// spelling of the same UUID would give another salt for the same workload.
+func TestDeriveSpecSaltRefusesNonCanonicalSpellings(t *testing.T) {
+	seed := bytes.Repeat([]byte{7}, 32)
+	for _, id := range []string{
+		"11111111-1111-4111-8111-11111111111A",
+		"{11111111-1111-4111-8111-111111111111}",
+		"urn:uuid:11111111-1111-4111-8111-111111111111",
+		"111111111111411181111111111111111",
+	} {
+		if _, err := DeriveSpecSalt(seed, testGenesis, id); err == nil {
+			t.Fatalf("non-canonical id %q derived a salt", id)
+		}
+	}
+}
