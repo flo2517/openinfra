@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Suite 70-multi-portal: ADR-064 §8 slice 4 (issue #34) -- several Control
+# Suite 75-multi-portal: ADR-064 §8 slice 4 (issue #34) -- several Control
 # Plane replicas on one PostgreSQL, the singleton gate's holder killed, and a
 # Byzantine relay / replay checked against a verify-mode Agent.
 #
