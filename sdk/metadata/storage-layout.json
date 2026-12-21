@@ -1,0 +1,13 @@
+{
+  "metadata_version": 14,
+  "runtime_spec_version": 25,
+  "constants": {
+    "ResourceMarket.MaxCapabilitiesLen": 256,
+    "ResourceMarket.MaxZoneLen": 64
+  },
+  "storage": {
+    "ResourceMarket.Offers": {"hashers": ["Blake2_128Concat"], "value": "ResourceOffer", "fields": [{"name": "cpu", "type": "u32"}, {"name": "ram", "type": "u64"}, {"name": "storage", "type": "u64"}, {"name": "capabilities", "type": "BoundedVec"}, {"name": "zone", "type": "BoundedVec"}, {"name": "virtualization_capable", "type": "bool"}]},
+    "ResourceMarket.Committed": {"hashers": ["Blake2_128Concat"], "value": "CapacityCommitment", "fields": [{"name": "cpu", "type": "u32"}, {"name": "ram", "type": "u64"}, {"name": "storage", "type": "u64"}]},
+    "Lease.Leases": {"hashers": ["Blake2_128Concat"], "value": "Lease", "fields": [{"name": "provider", "type": "AccountId32"}, {"name": "consumer", "type": "AccountId32"}, {"name": "resource_hash", "type": "[u8; 32]"}, {"name": "start", "type": "u32"}, {"name": "end", "type": "u32"}, {"name": "state", "type": "LeaseState"}]}
+  }
+}
