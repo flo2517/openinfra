@@ -78,6 +78,10 @@ type SpecInputs struct {
 	// because the whole sealed spec must fit one mailbox envelope, against the
 	// room the envelope's own overhead leaves (ErrSpecTooLarge).
 	Secrets []tenantsecrets.Secret
+	// ImageSignatures are the tenant's signatures over Image's digest
+	// (ADR-052 §4). They ride in the sealed spec, so the spec_hash commits to
+	// them. Optional: an unsigned spec encodes to its pre-change bytes.
+	ImageSignatures []*agentv1.ImageSignature
 }
 
 // ErrSpecTooLarge is returned when a spec carrying secrets would not fit one
@@ -135,7 +139,8 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 			MemoryMb:   inputs.MemoryMB,
 			EgressMbps: inputs.EgressMbps,
 		},
-		Runtime: inputs.Runtime,
+		Runtime:         inputs.Runtime,
+		ImageSignatures: inputs.ImageSignatures,
 		// lease_id / lease_end / scheduling_block_hash: deliberately empty
 		// -- the Agent overwrites them from the finalized chain (the module
 		// doc's chain-fills-the-lease-sourced-fields rule).

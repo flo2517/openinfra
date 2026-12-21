@@ -21,30 +21,52 @@ const MLDSASeedSize = SeedSize - 32
 // key): the seed is as sensitive as the Ed25519 key it extends, so a loosely
 // protected one is treated as already disclosed rather than used.
 func ReadSeedFile(path string) ([]byte, error) {
+	return readSeedFile(path, MLDSASeedSize, "ML-DSA seed file")
+}
+
+// ReadCompositeSeedFile returns the full 64-byte composite seed
+// (ed25519_seed || mldsa_seed) stored at path, with the same mode, type and
+// size checks as ReadSeedFile. Use it for a standalone composite key file;
+// the bridge's identity file holds only the ML-DSA half.
+func ReadCompositeSeedFile(path string) ([]byte, error) {
+	return readSeedFile(path, SeedSize, "composite seed file")
+}
+
+// CreateCompositeSeedFile durably creates path with a full 64-byte composite
+// seed, mode 0600, failing without touching an existing file (see
+// CreateSeedFile).
+func CreateCompositeSeedFile(path string, seed []byte) error {
+	if len(seed) != SeedSize {
+		return fmt.Errorf("compositesig: composite seed must be %d bytes, got %d", SeedSize, len(seed))
+	}
+	return CreateSeedFile(path, seed)
+}
+
+func readSeedFile(path string, size int, what string) ([]byte, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
-		return nil, fmt.Errorf("open ML-DSA seed file: %w", err)
+		return nil, fmt.Errorf("open %s: %w", what, err)
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("stat ML-DSA seed file: %w", err)
+		return nil, fmt.Errorf("stat %s: %w", what, err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("ML-DSA seed file %s is not a regular file", path)
+		return nil, fmt.Errorf("%s %s is not a regular file", what, path)
 	}
 	if perm := info.Mode().Perm(); perm&0o077 != 0 {
-		return nil, fmt.Errorf("ML-DSA seed file %s has mode %#o: it must not be accessible by group or others (chmod 600)", path, perm)
+		return nil, fmt.Errorf("%s %s has mode %#o: it must not be accessible by group or others (chmod 600)", what, path, perm)
 	}
-	seed, err := io.ReadAll(io.LimitReader(file, 64))
+	seed, err := io.ReadAll(io.LimitReader(file, int64(size)+1))
 	if err != nil {
-		return nil, fmt.Errorf("read ML-DSA seed file: %w", err)
+		return nil, fmt.Errorf("read %s: %w", what, err)
 	}
-	if len(seed) != MLDSASeedSize {
-		return nil, fmt.Errorf("ML-DSA seed file must be exactly %d bytes, got %d", MLDSASeedSize, len(seed))
+	if len(seed) != size {
+		return nil, fmt.Errorf("%s must be exactly %d bytes, got %d", what, size, len(seed))
 	}
 	return seed, nil
 }

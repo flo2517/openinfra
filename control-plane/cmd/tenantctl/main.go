@@ -89,12 +89,16 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "keystore" {
 		return runKeystore(args[1:])
 	}
+	if len(args) > 0 && args[0] == "image-key" {
+		return runImageKey(args[1:], os.Stdout)
+	}
 	if len(args) == 0 || args[0] != "submit" {
 		fmt.Fprintln(os.Stderr, `usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]`)
 		fmt.Fprintln(os.Stderr, "   or: tenantctl account --wallet <seed-file>   (prints the tenant's chain account -- fund it first: deployments/scripts/fund-dev-providers.sh)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl login-sign --wallet <seed-file> --nonce <hex>   (signs a dashboard login challenge -- ADR-014 Amendment 1)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl put-envelope --wallet <seed-file> --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file>   (signs + PUTs an already-sealed envelope -- ADR-045 Amendment 1)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl keystore new --out <file> | tenantctl keystore migrate --wallet <seed-file>   (encrypted wallet keystore, ADR-062 §3.2)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl image-key new --out <file>   (the tenant's composite key for signing workload images -- ADR-052 §4)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl secrets init|phrase|recover --root <seed-file>   (the tenant secrets root of ADR-051: create it, show its recovery phrase, or rebuild it from the phrase)")
 		if len(args) > 0 {
 			return fmt.Errorf("unknown subcommand %q (only `submit`, `account`, `login-sign`, `put-envelope`, `keystore` and `secrets` exist)", args[0])
@@ -104,6 +108,7 @@ func run(args []string) error {
 
 	flags := flag.NewFlagSet("tenantctl submit", flag.ExitOnError)
 	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file (the wallet that signs the request and becomes the lease's consumer)")
+	imageKeyPath := flags.String("image-key", "", "optional: the composite image signing key (tenantctl image-key new); signs the image digest into the spec (ADR-052 §4)")
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint; a comma-separated list is tried in order with bounded failover (ADR-064 §4)")
 	mailboxesRaw := flags.String("mailboxes", "", "comma-separated mailbox locators (at most two, ADR-045 §4): the delivery argument AND the PUT targets")
 	image := flags.String("image", "", "the workload image, pinned as name@sha256:<digest> (a tag is refused)")
@@ -209,6 +214,18 @@ func run(args []string) error {
 		fmt.Printf("spec salt (hex -- SAVE IT: a retry needs the SAME bytes): %s\n", hex.EncodeToString(salt))
 	}
 
+	var imageSignatures []*agentv1.ImageSignature
+	if *imageKeyPath != "" {
+		imageKey, err := tenantclient.LoadImageSigningKey(*imageKeyPath)
+		if err != nil {
+			return err
+		}
+		signature, err := tenantclient.SignImageDigest(imageKey, *image)
+		if err != nil {
+			return err
+		}
+		imageSignatures = append(imageSignatures, signature)
+	}
 	secrets, err := readSecretFlags(secretFlags)
 	if err != nil {
 		return err
@@ -240,6 +257,9 @@ func run(args []string) error {
 			EgressMbps: int32(*egressMbps),
 			Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
 			Secrets:    secrets,
+			// ADR-052 §4: carried and committed by spec_hash, not enforced
+			// by the Agent yet (Stage 2).
+			ImageSignatures: imageSignatures,
 		},
 		Salt: salt,
 		Params: tenantclient.ScheduleParams{
