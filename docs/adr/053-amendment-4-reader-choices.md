@@ -93,12 +93,21 @@ version, any overrun, and trailing bytes, and bounds the envelope and signature 
 - `previous_digest` is the digest of the previous batch on the same stream: sha256 of that batch's header
   tail, envelope, digest and signature. It is inside the encrypted plaintext, so it is covered by the
   signature through the envelope digest.
-- The first batch of a stream carries 32 zero bytes at sequence 1 only. Every later batch carries the
+- The first batch of a stream carries 32 zero bytes, and it starts at sequence 0 only. Every later batch carries the
   digest of its predecessor.
 - The Agent keeps the last digest durably. After a restart it either continues the chain from that digest,
   or opens a new stream id that says so. It never silently restarts the chain at zero.
 - The chain of digests shows a gap or a reordering in the middle of a log, not a cut at the end. The
   reader reports the last verified sequence and its age, and does not claim the log is complete.
+- Shutdown never waits on a store beyond bounded attempts, so a dead store cannot hang the Agent's exit.
+  A batch that was attempted stays in its pending file, and the next start puts it. The Agent records
+  the last sequence it was offered in a marker beside the chain state. On the next start, every sequence
+  up to that marker that is not recorded is declared as one gap in the first batch. Its record count is
+  exact; its byte count is zero, because the bytes are unknown. Nothing is silent.
+- Sequences offered after the last clean shutdown are covered only if the producer keeps numbering the
+  stream after a crash. The first record after a restart then declares the jump. If no record arrives,
+  the stream is marked open, and the reader reports it as ending without a closing record. It never shows
+  such a stream as complete.
 
 ## Limits written down
 
@@ -112,3 +121,6 @@ version, any overrun, and trailing bytes, and bounds the envelope and signature 
 - Choice 2 adds a keystore key kind, with a migration step for existing keystores.
 - Choices 3 and 4 use the chain, so the reader is tested against the chain client's fake, not a live node.
 - Reading logs still depends on ADR-068 for retention (Amendment 3).
+- The Agent's pipeline is wired off by default (`observation.enabled = false`). Startup refuses to enable
+  it until a store backend exists. The Go reader does not yet read the open-stream marker: it still needs
+  to report a stream that ends without a closing record.
