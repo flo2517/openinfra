@@ -145,47 +145,6 @@ fn decode_public_key(hex_key: &str) -> Result<[u8; 32], IdentityError> {
         .map_err(|_| IdentityError::InvalidKey)
 }
 
-/// The last entry this Agent signed for one subject, so the next entry can
-/// carry the right sequence and prev_event_hash (ADR-039 §2). Sequence 1 has
-/// no head and uses all-zero prev_event_hash.
-#[derive(Debug, Default)]
-pub struct EventChain {
-    heads: std::collections::HashMap<(String, Vec<u8>), (u64, [u8; 32])>,
-}
-
-impl EventChain {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The (sequence, prev_event_hash) the next entry for this subject must use.
-    pub fn next_position(&self, subject_type: &str, subject_id: &[u8]) -> (u64, [u8; 32]) {
-        match self
-            .heads
-            .get(&(subject_type.to_string(), subject_id.to_vec()))
-        {
-            Some((sequence, event_id)) => (sequence + 1, *event_id),
-            None => (1, [0u8; 32]),
-        }
-    }
-
-    /// Records a signed entry as the new head. Call this only after the entry
-    /// has been durably accepted or definitively refused, so a failed send can
-    /// be retried at the same position.
-    pub fn advance(
-        &mut self,
-        subject_type: &str,
-        subject_id: &[u8],
-        sequence: u64,
-        event_id: [u8; 32],
-    ) {
-        self.heads.insert(
-            (subject_type.to_string(), subject_id.to_vec()),
-            (sequence, event_id),
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,19 +287,5 @@ mod tests {
             &signed.signer_public_key,
         );
         assert!(key.verify(&other, &sig).is_err());
-    }
-
-    #[test]
-    fn chain_starts_at_one_with_zero_prev_and_links_after_advance() {
-        let mut chain = EventChain::new();
-        let (sequence, prev) = chain.next_position("WORKLOAD_LIFECYCLE", b"w1");
-        assert_eq!(sequence, 1);
-        assert_eq!(prev, [0u8; 32]);
-        chain.advance("WORKLOAD_LIFECYCLE", b"w1", 1, [7u8; 32]);
-        let (sequence, prev) = chain.next_position("WORKLOAD_LIFECYCLE", b"w1");
-        assert_eq!(sequence, 2);
-        assert_eq!(prev, [7u8; 32]);
-        // Another subject is unaffected.
-        assert_eq!(chain.next_position("WORKLOAD_LIFECYCLE", b"w2").0, 1);
     }
 }

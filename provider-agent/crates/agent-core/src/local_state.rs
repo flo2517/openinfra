@@ -33,6 +33,7 @@ const BOND_SATISFIED_KEY_PREFIX: &[u8] = b"bond_satisfied_observed/genesis/";
 // Pre-#331 unkeyed key. Read only by legacy_bond_satisfied_marker_present (#355).
 const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
 const WORKLOAD_TREE: &str = "workloads-v1";
+const EVENT_HEAD_TREE: &str = "event_heads";
 const METERING_TREE: &str = "metering-cursors-v1";
 const FUNCTION_TREE: &str = "functions-v1";
 /// ADR-051 §4: per-lease rotation binding (TSI public key and secret names),
@@ -51,6 +52,10 @@ pub enum LocalStateError {
     CorruptSequence,
     #[error("heartbeat sequence overflow")]
     SequenceOverflow,
+    #[error("stored event-log head for {0} is corrupt")]
+    CorruptEventHead(String),
+    #[error("event-log head for {0} would move out of order")]
+    EventHeadOutOfOrder(String),
     #[error("metering sequence overflow for workload {0}")]
     MeteringSequenceOverflow(String),
     #[error("stored metering cursor for workload {0} is corrupt")]
@@ -352,6 +357,7 @@ pub struct LocalState {
     metering: sled::Tree,
     functions: sled::Tree,
     rotations: sled::Tree,
+    event_heads: sled::Tree,
     workload_lock: Mutex<()>,
 }
 
@@ -362,14 +368,66 @@ impl LocalState {
         let metering = database.open_tree(METERING_TREE)?;
         let functions = database.open_tree(FUNCTION_TREE)?;
         let rotations = database.open_tree(ROTATION_TREE)?;
+        let event_heads = database.open_tree(EVENT_HEAD_TREE)?;
         Ok(Self {
             database,
             workloads,
             metering,
             functions,
             rotations,
+            event_heads,
             workload_lock: Mutex::new(()),
         })
+    }
+
+    /// ADR-039 Amendment 1 (issue #339): the head of this Agent's own event
+    /// chain for one subject, as (sequence, event_id). `None` means no entry
+    /// has been accepted yet. A stored value of the wrong shape is an error,
+    /// never a silent restart at sequence 1.
+    pub fn event_head(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+    ) -> Result<Option<(u64, [u8; 32])>, LocalStateError> {
+        let key = event_head_key(subject_type, subject_id);
+        let Some(value) = self.event_heads.get(&key)? else {
+            return Ok(None);
+        };
+        if value.len() != 8 + 32 {
+            return Err(LocalStateError::CorruptEventHead(describe_key(&key)));
+        }
+        let mut sequence = [0u8; 8];
+        sequence.copy_from_slice(&value[..8]);
+        let mut event_id = [0u8; 32];
+        event_id.copy_from_slice(&value[8..]);
+        Ok(Some((u64::from_be_bytes(sequence), event_id)))
+    }
+
+    /// Records the accepted head for one subject and flushes it to disk
+    /// before returning (sled's flush is an fsync). The head may only move
+    /// forward by exactly one sequence, so a replayed or skipped advance is
+    /// refused.
+    pub fn advance_event_head(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+        sequence: u64,
+        event_id: [u8; 32],
+    ) -> Result<(), LocalStateError> {
+        let key = event_head_key(subject_type, subject_id);
+        let expected_previous = match self.event_head(subject_type, subject_id)? {
+            Some((previous, _)) => previous.checked_add(1),
+            None => Some(1),
+        };
+        if expected_previous != Some(sequence) {
+            return Err(LocalStateError::EventHeadOutOfOrder(describe_key(&key)));
+        }
+        let mut value = Vec::with_capacity(8 + 32);
+        value.extend_from_slice(&sequence.to_be_bytes());
+        value.extend_from_slice(&event_id);
+        self.event_heads.insert(key, value)?;
+        self.database.flush()?;
+        Ok(())
     }
 
     /// Reserves the next monotonic sequence and bounded usage window for
@@ -1448,5 +1506,79 @@ mod rotation_binding_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = LocalState::open(dir.path().join("state")).expect("open");
         assert_eq!(state.rotation_binding("never-deployed").unwrap(), None);
+    }
+}
+
+fn event_head_key(subject_type: &str, subject_id: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(subject_type.len() + 1 + subject_id.len());
+    key.extend_from_slice(subject_type.as_bytes());
+    key.push(0);
+    key.extend_from_slice(subject_id);
+    key
+}
+
+fn describe_key(key: &[u8]) -> String {
+    String::from_utf8_lossy(key).replace('\0', ":")
+}
+
+#[cfg(test)]
+mod event_head_tests {
+    use super::*;
+
+    #[test]
+    fn heads_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let state = LocalState::open(dir.path()).unwrap();
+            state
+                .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 1, [1u8; 32])
+                .unwrap();
+            state
+                .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 2, [2u8; 32])
+                .unwrap();
+        }
+        let state = LocalState::open(dir.path()).unwrap();
+        assert_eq!(
+            state.event_head("PROVIDER_ATTESTED", b"p:w1").unwrap(),
+            Some((2, [2u8; 32]))
+        );
+        assert_eq!(
+            state.event_head("PROVIDER_ATTESTED", b"p:w2").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_head_moves_only_one_sequence_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = LocalState::open(dir.path()).unwrap();
+        assert!(state
+            .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 2, [1u8; 32])
+            .is_err());
+        state
+            .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 1, [1u8; 32])
+            .unwrap();
+        assert!(state
+            .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 1, [9u8; 32])
+            .is_err());
+        assert_eq!(
+            state.event_head("PROVIDER_ATTESTED", b"p:w1").unwrap(),
+            Some((1, [1u8; 32]))
+        );
+    }
+
+    #[test]
+    fn a_corrupt_stored_head_is_an_error_not_a_fresh_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = LocalState::open(dir.path()).unwrap();
+        let key = event_head_key("PROVIDER_ATTESTED", b"p:w1");
+        state.event_heads.insert(key, vec![0u8; 5]).unwrap();
+        assert!(matches!(
+            state.event_head("PROVIDER_ATTESTED", b"p:w1"),
+            Err(LocalStateError::CorruptEventHead(_))
+        ));
+        assert!(state
+            .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 1, [1u8; 32])
+            .is_err());
     }
 }

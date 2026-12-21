@@ -1,23 +1,31 @@
-//! ADR-039 §3 / ADR-076 (issue #339): the Agent's own signed event log.
+//! ADR-039 Amendment 1 (issue #339): the Agent's own signed event log.
 //!
 //! The Agent attests deploy and stop outcomes on its own per-provider chain,
 //! subject `PROVIDER_ATTESTED`, keyed by `"<provider_id>:<workload_id>"`. The
 //! Control Plane appends to a different chain, WORKLOAD_LIFECYCLE, so the two
 //! writers never share a sequence. Each entry is signed with the Agent's
-//! identity key and sent through a `EventSubmitter` to `SubmitProviderEvent`.
-//! A failed submission leaves the chain where it was, so the same position is
-//! retried later.
+//! identity key, carries a chain anchor naming a lease that is on chain at a
+//! finalized block (ADR-039 §5), and is sent through an `EventSubmitter` to
+//! `SubmitProviderEvent`.
+//!
+//! The chain head for each subject is kept durably (`EventHeadStore`, backed
+//! by LocalState in production), so a restart continues the chain. The head
+//! advances only after the Control Plane has accepted the entry, so a failed
+//! submission is retried at the same position. A head that cannot be read is
+//! an error, and nothing is signed.
 
-use agent_core::eventlog::{sign_entry, ChainAnchor, EntryFields, EventChain, SignedEntry};
+use agent_chain::ChainVerifier;
+use agent_core::eventlog::{sign_entry, ChainAnchor, EntryFields, SignedEntry};
 use agent_core::identity::IdentityManager;
-use anyhow::Result;
+use agent_core::local_state::LocalState;
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::openinfra::shared::v1 as sharedv1;
 
-/// The subject class for Agent attestations (ADR-076).
+/// The subject class for Agent attestations (ADR-039 Amendment 1).
 pub const PROVIDER_ATTESTED: &str = "PROVIDER_ATTESTED";
 
 /// Sends one envelope to the Control Plane. agent-cli implements this over
@@ -27,14 +35,86 @@ pub trait EventSubmitter: Send + Sync {
     async fn submit(&self, envelope: sharedv1::EventEnvelope) -> Result<()>;
 }
 
+/// The accepted head of one subject's chain: (sequence, event_id).
+pub trait EventHeadStore: Send + Sync {
+    /// `None` when no entry has been accepted for the subject yet. An error
+    /// (for example a corrupt stored value) must never read as `None`.
+    fn head(&self, subject_type: &str, subject_id: &[u8]) -> Result<Option<(u64, [u8; 32])>>;
+    /// Records a new head. Durable when it returns.
+    fn advance(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+        sequence: u64,
+        event_id: [u8; 32],
+    ) -> Result<()>;
+}
+
+impl EventHeadStore for LocalState {
+    fn head(&self, subject_type: &str, subject_id: &[u8]) -> Result<Option<(u64, [u8; 32])>> {
+        Ok(self.event_head(subject_type, subject_id)?)
+    }
+
+    fn advance(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+        sequence: u64,
+        event_id: [u8; 32],
+    ) -> Result<()> {
+        Ok(self.advance_event_head(subject_type, subject_id, sequence, event_id)?)
+    }
+}
+
+/// Produces the chain anchor for a lease (ADR-039 §5).
+#[async_trait]
+pub trait LeaseAnchorSource: Send + Sync {
+    /// Fails when the lease is not on chain, or the chain cannot be read. The
+    /// Agent then does not attest, because an anchor it cannot justify would
+    /// be refused by the Control Plane.
+    async fn anchor_for_lease(&self, lease_id: u64) -> Result<ChainAnchor>;
+}
+
+/// Anchors on the chain verifier's finalized head.
+pub struct ChainLeaseAnchors {
+    verifier: Arc<dyn ChainVerifier>,
+}
+
+impl ChainLeaseAnchors {
+    pub fn new(verifier: Arc<dyn ChainVerifier>) -> Self {
+        Self { verifier }
+    }
+}
+
+#[async_trait]
+impl LeaseAnchorSource for ChainLeaseAnchors {
+    async fn anchor_for_lease(&self, lease_id: u64) -> Result<ChainAnchor> {
+        // Order matters. A lease present at finalized head F1 is still present
+        // at any later finalized head F2 >= F1, so reading the head after the
+        // lease gives an anchor at which the lease exists.
+        if self.verifier.read_lease(lease_id).await?.is_none() {
+            return Err(anyhow!(
+                "lease {lease_id} is not on chain at the finalized head"
+            ));
+        }
+        let head = self.verifier.finalized_head().await?;
+        Ok(ChainAnchor {
+            lease_id,
+            block_hash: head.hash,
+        })
+    }
+}
+
 /// Signs and sends this Agent's attestations, one chain per workload.
 pub struct ProviderEventEmitter {
     identity: Arc<dyn IdentityManager>,
     provider_id: String,
     submitter: Arc<dyn EventSubmitter>,
+    heads: Arc<dyn EventHeadStore>,
+    anchors: Arc<dyn LeaseAnchorSource>,
     /// Held across the whole attest call, so two attestations for this Agent
     /// cannot read the same head and sign the same sequence.
-    chain: AsyncMutex<EventChain>,
+    gate: AsyncMutex<()>,
 }
 
 impl ProviderEventEmitter {
@@ -42,12 +122,16 @@ impl ProviderEventEmitter {
         identity: Arc<dyn IdentityManager>,
         provider_id: String,
         submitter: Arc<dyn EventSubmitter>,
+        heads: Arc<dyn EventHeadStore>,
+        anchors: Arc<dyn LeaseAnchorSource>,
     ) -> Self {
         Self {
             identity,
             provider_id,
             submitter,
-            chain: AsyncMutex::new(EventChain::new()),
+            heads,
+            anchors,
+            gate: AsyncMutex::new(()),
         }
     }
 
@@ -56,20 +140,28 @@ impl ProviderEventEmitter {
         format!("{}:{}", self.provider_id, workload_id).into_bytes()
     }
 
-    /// Signs one attestation for `workload_id` and submits it. The chain
-    /// advances only after the Control Plane has accepted the entry, so a
-    /// failed submission is retried at the same sequence. Returns the signed
-    /// event_id.
+    /// Signs one attestation for `workload_id` under `lease_id` and submits
+    /// it. Returns the signed entry.
     pub async fn attest(
         &self,
         workload_id: &str,
+        lease_id: u64,
         event_type: &str,
         payload: &[u8],
-        chain_anchor: Option<ChainAnchor>,
     ) -> Result<SignedEntry> {
         let subject_id = self.subject_id(workload_id);
-        let mut chain = self.chain.lock().await;
-        let (sequence, prev_event_hash) = chain.next_position(PROVIDER_ATTESTED, &subject_id);
+        let _gate = self.gate.lock().await;
+
+        let (sequence, prev_event_hash) = match self.heads.head(PROVIDER_ATTESTED, &subject_id)? {
+            Some((previous, event_id)) => (
+                previous
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("attestation sequence overflow"))?,
+                event_id,
+            ),
+            None => (1, [0u8; 32]),
+        };
+        let anchor = self.anchors.anchor_for_lease(lease_id).await?;
         let fields = EntryFields {
             subject_type: PROVIDER_ATTESTED,
             subject_id: &subject_id,
@@ -77,12 +169,16 @@ impl ProviderEventEmitter {
             prev_event_hash,
             event_type,
             payload,
-            chain_anchor,
+            chain_anchor: Some(anchor),
         };
         let signed = sign_entry(&*self.identity, &fields).await?;
         let envelope = envelope_for(&signed, &fields, now_timestamp());
         self.submitter.submit(envelope).await?;
-        chain.advance(PROVIDER_ATTESTED, &subject_id, sequence, signed.event_id);
+        // The Control Plane has the entry. If this write fails, the next
+        // attempt reuses the sequence and the Control Plane rejects the
+        // duplicate, so the error is surfaced rather than hidden.
+        self.heads
+            .advance(PROVIDER_ATTESTED, &subject_id, sequence, signed.event_id)?;
         Ok(signed)
     }
 }
@@ -132,6 +228,7 @@ mod tests {
     use super::*;
     use agent_core::errors::IdentityError;
     use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
+    use std::collections::HashMap;
     use std::sync::Mutex;
 
     struct SeedIdentity(SigningKey);
@@ -180,11 +277,79 @@ mod tests {
         }
     }
 
-    fn emitter(submitter: Arc<RecordingSubmitter>) -> ProviderEventEmitter {
+    type HeadMap = HashMap<(String, Vec<u8>), (u64, [u8; 32])>;
+
+    /// Keeps heads in memory. Can be told to fail reads.
+    #[derive(Default)]
+    struct MemoryHeads {
+        heads: Mutex<HeadMap>,
+        unreadable: Mutex<bool>,
+    }
+
+    impl EventHeadStore for MemoryHeads {
+        fn head(&self, subject_type: &str, subject_id: &[u8]) -> Result<Option<(u64, [u8; 32])>> {
+            if *self.unreadable.lock().unwrap() {
+                anyhow::bail!("stored head is corrupt");
+            }
+            Ok(self
+                .heads
+                .lock()
+                .unwrap()
+                .get(&(subject_type.to_string(), subject_id.to_vec()))
+                .copied())
+        }
+        fn advance(
+            &self,
+            subject_type: &str,
+            subject_id: &[u8],
+            sequence: u64,
+            event_id: [u8; 32],
+        ) -> Result<()> {
+            self.heads.lock().unwrap().insert(
+                (subject_type.to_string(), subject_id.to_vec()),
+                (sequence, event_id),
+            );
+            Ok(())
+        }
+    }
+
+    /// Anchors every lease at one fixed block, or refuses when told to.
+    struct FixedAnchors {
+        refuse: bool,
+    }
+
+    #[async_trait]
+    impl LeaseAnchorSource for FixedAnchors {
+        async fn anchor_for_lease(&self, lease_id: u64) -> Result<ChainAnchor> {
+            if self.refuse {
+                anyhow::bail!("lease not on chain");
+            }
+            Ok(ChainAnchor {
+                lease_id,
+                block_hash: [7u8; 32],
+            })
+        }
+    }
+
+    fn emitter_with(
+        submitter: Arc<RecordingSubmitter>,
+        heads: Arc<dyn EventHeadStore>,
+        anchors: Arc<dyn LeaseAnchorSource>,
+    ) -> ProviderEventEmitter {
         ProviderEventEmitter::new(
             Arc::new(SeedIdentity(SigningKey::from_bytes(&[0x42u8; 32]))),
             "provider-a".to_string(),
             submitter,
+            heads,
+            anchors,
+        )
+    }
+
+    fn emitter(submitter: Arc<RecordingSubmitter>) -> ProviderEventEmitter {
+        emitter_with(
+            submitter,
+            Arc::new(MemoryHeads::default()),
+            Arc::new(FixedAnchors { refuse: false }),
         )
     }
 
@@ -193,11 +358,11 @@ mod tests {
         let submitter = Arc::new(RecordingSubmitter::default());
         let emitter = emitter(submitter.clone());
         let first = emitter
-            .attest("w1", "RUNNING", br#"{"state":"RUNNING"}"#, None)
+            .attest("w1", 9, "RUNNING", br#"{"state":"RUNNING"}"#)
             .await
             .unwrap();
         let second = emitter
-            .attest("w1", "STOPPED", br#"{"state":"STOPPED"}"#, None)
+            .attest("w1", 9, "STOPPED", br#"{"state":"STOPPED"}"#)
             .await
             .unwrap();
 
@@ -216,7 +381,7 @@ mod tests {
     async fn the_signature_verifies_over_the_submitted_fields() {
         let submitter = Arc::new(RecordingSubmitter::default());
         let emitter = emitter(submitter.clone());
-        emitter.attest("w1", "RUNNING", b"{}", None).await.unwrap();
+        emitter.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
         let envelope = submitter.sent.lock().unwrap()[0].clone();
 
         let core = agent_core::eventlog::core_bytes(
@@ -228,7 +393,11 @@ mod tests {
             &envelope.payload_hash.clone().try_into().unwrap(),
         );
         let signer: [u8; 32] = envelope.signer_public_key.clone().try_into().unwrap();
-        let message = agent_core::eventlog::signed_bytes(&core, None, &signer);
+        let anchor = envelope.chain_anchor.clone().map(|a| ChainAnchor {
+            lease_id: a.lease_id,
+            block_hash: a.block_hash.try_into().unwrap(),
+        });
+        let message = agent_core::eventlog::signed_bytes(&core, anchor, &signer);
         let key = VerifyingKey::from_bytes(&signer).unwrap();
         let sig = ed25519_dalek::Signature::from_slice(&envelope.signature_bytes).unwrap();
         assert!(key.verify(&message, &sig).is_ok());
@@ -239,10 +408,10 @@ mod tests {
         let submitter = Arc::new(RecordingSubmitter::default());
         let emitter = emitter(submitter.clone());
         *submitter.fail.lock().unwrap() = true;
-        assert!(emitter.attest("w1", "RUNNING", b"{}", None).await.is_err());
+        assert!(emitter.attest("w1", 9, "RUNNING", b"{}").await.is_err());
 
         *submitter.fail.lock().unwrap() = false;
-        emitter.attest("w1", "RUNNING", b"{}", None).await.unwrap();
+        emitter.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
         // The failed attempt did not consume sequence 1.
         assert_eq!(submitter.sent.lock().unwrap()[0].sequence, 1);
     }
@@ -251,10 +420,81 @@ mod tests {
     async fn each_workload_has_its_own_chain() {
         let submitter = Arc::new(RecordingSubmitter::default());
         let emitter = emitter(submitter.clone());
-        emitter.attest("w1", "RUNNING", b"{}", None).await.unwrap();
-        emitter.attest("w2", "RUNNING", b"{}", None).await.unwrap();
+        emitter.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+        emitter.attest("w2", 9, "RUNNING", b"{}").await.unwrap();
         let sent = submitter.sent.lock().unwrap();
         assert_eq!(sent[1].sequence, 1);
         assert_eq!(sent[1].prev_event_hash, vec![0u8; 32]);
+    }
+
+    #[tokio::test]
+    async fn the_anchor_names_the_lease_and_its_finalized_block() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let emitter = emitter(submitter.clone());
+        emitter.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+        let sent = submitter.sent.lock().unwrap();
+        let anchor = sent[0].chain_anchor.clone().expect("anchor present");
+        assert_eq!(anchor.lease_id, 9);
+        assert_eq!(anchor.block_hash, vec![7u8; 32]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_anchor_means_nothing_is_signed_or_sent() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let heads = Arc::new(MemoryHeads::default());
+        let emitter = emitter_with(
+            submitter.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: true }),
+        );
+        assert!(emitter.attest("w1", 9, "RUNNING", b"{}").await.is_err());
+        assert!(submitter.sent.lock().unwrap().is_empty());
+        assert!(heads.heads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_head_refuses_to_sign() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let heads = Arc::new(MemoryHeads::default());
+        *heads.unreadable.lock().unwrap() = true;
+        let emitter = emitter_with(
+            submitter.clone(),
+            heads,
+            Arc::new(FixedAnchors { refuse: false }),
+        );
+        assert!(emitter.attest("w1", 9, "RUNNING", b"{}").await.is_err());
+        assert!(submitter.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restarted_agent_continues_the_chain_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let first_event = {
+            let state = Arc::new(LocalState::open(dir.path()).unwrap());
+            let emitter = emitter_with(
+                submitter.clone(),
+                state,
+                Arc::new(FixedAnchors { refuse: false }),
+            );
+            emitter.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+            emitter
+                .attest("w1", 9, "STOPPED", b"{}")
+                .await
+                .unwrap()
+                .event_id
+        };
+
+        let state = Arc::new(LocalState::open(dir.path()).unwrap());
+        let emitter = emitter_with(
+            submitter.clone(),
+            state,
+            Arc::new(FixedAnchors { refuse: false }),
+        );
+        emitter.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+
+        let sent = submitter.sent.lock().unwrap();
+        assert_eq!(sent[2].sequence, 3);
+        assert_eq!(sent[2].prev_event_hash, first_event.to_vec());
     }
 }

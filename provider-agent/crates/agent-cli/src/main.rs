@@ -1197,14 +1197,18 @@ async fn handle_start(dev: bool) -> Result<()> {
     let tenant_seed = identity_manager.ed25519_seed();
     // The function sweep reads finalized lease state through the same verifier.
     let function_sweep_chain = chain_verifier.clone();
-    // ADR-076 (issue #339): attest deploy and stop outcomes on this Agent's own
-    // chain, once it has joined. Before join there is no provider id to sign for.
-    // Off by default: the Agent sends nothing new until this is set to true.
-    let provider_events = provider_events_enabled()
-        .then(|| config.agent.id.clone())
-        .flatten()
-        .map(|provider_id| {
-            Arc::new(agent_api::providerevents::ProviderEventEmitter::new(
+    // ADR-039 Amendment 1 (issue #339): attest deploy and stop outcomes on this
+    // Agent's own chain, once it has joined. Before join there is no provider id
+    // to sign for. Each attestation names a lease that is on chain, so without a
+    // chain verifier there is nothing to anchor to and nothing is attested.
+    // Off by default: the Agent sends nothing new until the flag is set.
+    let provider_events = match (
+        provider_events_enabled(),
+        config.agent.id.clone(),
+        chain_verifier.clone(),
+    ) {
+        (true, Some(provider_id), Some(verifier)) => Some(Arc::new(
+            agent_api::providerevents::ProviderEventEmitter::new(
                 identity_manager.clone(),
                 provider_id,
                 Arc::new(event_emit::ControlPlaneSubmitter {
@@ -1212,8 +1216,12 @@ async fn handle_start(dev: bool) -> Result<()> {
                     dev,
                     state: Arc::clone(&local_state),
                 }),
-            ))
-        });
+                local_state.clone(),
+                Arc::new(agent_api::providerevents::ChainLeaseAnchors::new(verifier)),
+            ),
+        )),
+        _ => None,
+    };
     let server = AgentGrpcServer {
         config,
         event_bus,
