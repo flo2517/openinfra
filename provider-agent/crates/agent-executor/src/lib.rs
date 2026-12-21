@@ -26,8 +26,10 @@ pub use rate_limit::{CommandRunner, RateLimiter, SystemCommandRunner};
 pub use secret_store::{SecretStore, SECRETS_MOUNT_PATH};
 pub use security_group::SecurityGroupEnforcer;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -192,6 +194,48 @@ pub trait ContainerEngine: Send + Sync {
 /// `openinfra-{workload_id}` already uses.
 pub fn docker_volume_name(volume_id: &str) -> String {
     format!("openinfra-volume-{volume_id}")
+}
+
+/// Container directories a volume may not cover: kernel interfaces, system
+/// configuration and the Agent's own mounts (`/var/run` is the usual alias
+/// of `/run`).
+const RESERVED_MOUNT_PATHS: [&str; 6] = [
+    "/sys",
+    "/proc",
+    "/dev",
+    "/etc",
+    "/run/openinfra",
+    "/var/run/openinfra",
+];
+
+/// Normalises a requested volume mount path (repeated separators, `.` and
+/// `..`) and refuses `/` and anything at or under a reserved directory.
+fn volume_mount_path(requested: &str) -> Result<String, ExecutorError> {
+    if requested.len() > 255 || !requested.starts_with('/') || requested.contains('\0') {
+        return Err(ExecutorError::InvalidRequest(
+            "volumes[].mount_path must be a non-empty absolute path".to_string(),
+        ));
+    }
+    let mut parts = Vec::new();
+    for part in requested.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            name => parts.push(name),
+        }
+    }
+    let path = format!("/{}", parts.join("/"));
+    let reserved = RESERVED_MOUNT_PATHS
+        .iter()
+        .any(|reserved| Path::new(&path).starts_with(reserved));
+    if path == "/" || reserved {
+        return Err(ExecutorError::InvalidRequest(format!(
+            "volumes[].mount_path {path} is a reserved directory"
+        )));
+    }
+    Ok(path)
 }
 
 /// ADR-035 §3: validates and converts one wire `agent_api::proto::
@@ -614,7 +658,7 @@ impl ContainerEngine for BollardEngine {
         self.docker
             .stop_container(container_id, Some(StopContainerOptions { t: 10 }))
             .await
-            .map_err(|error| ExecutorError::Engine(error.to_string()))
+            .map_err(container_error)
     }
 
     async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError> {
@@ -622,7 +666,7 @@ impl ContainerEngine for BollardEngine {
             .docker
             .inspect_container(container_id, None)
             .await
-            .map_err(|error| ExecutorError::Engine(error.to_string()))?;
+            .map_err(container_error)?;
         let state = response.state.unwrap_or_default();
         Ok(ContainerObservation {
             running: state.running.unwrap_or(false),
@@ -643,7 +687,7 @@ impl ContainerEngine for BollardEngine {
                 }),
             )
             .await
-            .map_err(|error| ExecutorError::Engine(error.to_string()))
+            .map_err(container_error)
     }
 
     async fn bandwidth(&self, container_id: &str) -> Result<WorkloadBandwidth, ExecutorError> {
@@ -755,38 +799,91 @@ impl ContainerEngine for BollardEngine {
     }
 }
 
-/// Recursively overwrites every regular file under `root` with
-/// zero-bytes of its own existing length, in place -- the mechanism
-/// behind `BollardEngine::remove_volume_securely` (see that method's doc
-/// comment for the guarantee this provides and does not provide). A
-/// containerized Agent without direct host filesystem access to
+/// Overwrites every regular file under `root` with zero-bytes, in place --
+/// the mechanism behind `BollardEngine::remove_volume_securely` (see that
+/// method's doc comment for the guarantee this provides and does not
+/// provide). A containerized Agent without direct host filesystem access to
 /// `root` (e.g. `docker-socket-proxy`-fronted deployments, see
-/// `connect_docker`'s doc comment on that exact limitation for a
-/// different operation) will fail this step -- surfaced as a real error
-/// by the caller, never silently skipped, so a deployment missing this
-/// prerequisite finds out at delete time rather than believing secure
-/// deletion happened when it did not.
+/// `connect_docker`'s doc comment on that exact limitation for a different
+/// operation) does not see the directory and overwrites nothing.
+///
+/// Only regular files are written; symlinks and special files are left
+/// alone.
 fn overwrite_directory_contents(root: &Path) -> std::io::Result<()> {
     if !root.exists() {
         return Ok(());
     }
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            overwrite_directory_contents(&path)?;
-        } else if file_type.is_file() {
-            let length = entry.metadata()?.len();
-            let zeros = vec![0u8; length as usize];
-            std::fs::write(&path, zeros)?;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                pending.push(entry.path());
+            } else if file_type.is_file() {
+                overwrite_file(&entry.path())?;
+            }
         }
-        // Symlinks and other special file types are left untouched --
-        // overwriting through a symlink risks writing outside the
-        // volume's own backing directory entirely, which would be worse
-        // than leaving that one entry's target unoverwritten.
     }
     Ok(())
+}
+
+/// The most memory one file's overwrite uses.
+const WIPE_CHUNK_BYTES: u64 = 1024 * 1024;
+
+/// Zeroes the allocated parts of one regular file in bounded chunks. Holes
+/// are skipped: they store nothing, and writing them would allocate the
+/// file's whole apparent length.
+fn overwrite_file(path: &Path) -> std::io::Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Ok(());
+    }
+    let length = metadata.len();
+    let zeros = vec![0u8; length.min(WIPE_CHUNK_BYTES) as usize];
+    let mut offset = 0;
+    while let Some((start, end)) = next_data_extent(&file, offset, length)? {
+        let mut position = start;
+        while position < end {
+            let chunk = (end - position).min(WIPE_CHUNK_BYTES) as usize;
+            file.write_all_at(&zeros[..chunk], position)?;
+            position += chunk as u64;
+        }
+        offset = end;
+    }
+    Ok(())
+}
+
+/// The next allocated `[start, end)` range at or after `from`.
+fn next_data_extent(
+    file: &std::fs::File,
+    from: u64,
+    length: u64,
+) -> std::io::Result<Option<(u64, u64)>> {
+    if from >= length {
+        return Ok(None);
+    }
+    let seek = |offset: u64, whence: libc::c_int| {
+        // SAFETY: lseek only takes a file descriptor this function borrows.
+        let result = unsafe { libc::lseek(file.as_raw_fd(), offset as libc::off_t, whence) };
+        u64::try_from(result).map_err(|_| std::io::Error::last_os_error())
+    };
+    let start = match seek(from, libc::SEEK_DATA) {
+        Ok(start) => start,
+        // No data left: the rest of the file is a hole.
+        Err(error) if error.raw_os_error() == Some(libc::ENXIO) => return Ok(None),
+        // A filesystem that cannot report extents: treat it all as data.
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+            return Ok(Some((from, length)))
+        }
+        Err(error) => return Err(error),
+    };
+    let end = seek(start, libc::SEEK_HOLE)?;
+    Ok(Some((start, end.min(length))))
 }
 
 /// Docker's API reports container timestamps as RFC3339 strings (not a
@@ -803,12 +900,26 @@ fn parse_docker_timestamp(value: &str) -> Result<SystemTime, ExecutorError> {
         })
 }
 
+/// Tells "this container does not exist" apart from other engine failures.
+fn container_error(error: bollard::errors::Error) -> ExecutorError {
+    match error {
+        bollard::errors::Error::DockerResponseServerError {
+            status_code: 404,
+            message,
+        } => ExecutorError::NotFound(message),
+        other => ExecutorError::Engine(other.to_string()),
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ExecutorError {
     #[error("invalid deployment request: {0}")]
     InvalidRequest(String),
     #[error("container engine failed: {0}")]
     Engine(String),
+    /// The engine has no container or VM for this handle.
+    #[error("no such container or VM: {0}")]
+    NotFound(String),
     #[error("local workload state failed: {0}")]
     State(#[from] LocalStateError),
     #[error("container {0} did not reach the required state")]
@@ -828,6 +939,40 @@ pub struct DockerExecutor {
     /// ADR-051: where this executor materializes a workload's secrets.
     secret_store: SecretStore,
     operation_lock: Mutex<()>,
+    /// Volumes whose deletion is in progress: no deploy may mount them.
+    deleting_volumes: VolumeSet,
+}
+
+type VolumeSet = Arc<std::sync::Mutex<HashSet<String>>>;
+
+fn lock_volume_set(set: &VolumeSet) -> std::sync::MutexGuard<'_, HashSet<String>> {
+    set.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Holds one volume name in the deleting set until dropped.
+struct VolumeDeletion {
+    set: VolumeSet,
+    name: String,
+}
+
+impl VolumeDeletion {
+    fn begin(set: &VolumeSet, name: &str) -> Result<Self, ExecutorError> {
+        if !lock_volume_set(set).insert(name.to_string()) {
+            return Err(ExecutorError::InvalidRequest(
+                "this volume is already being deleted".to_string(),
+            ));
+        }
+        Ok(Self {
+            set: Arc::clone(set),
+            name: name.to_string(),
+        })
+    }
+}
+
+impl Drop for VolumeDeletion {
+    fn drop(&mut self) {
+        lock_volume_set(&self.set).remove(&self.name);
+    }
 }
 
 impl DockerExecutor {
@@ -842,6 +987,7 @@ impl DockerExecutor {
             secret_store: SecretStore::new(settings.secrets_dir.clone()),
             settings,
             operation_lock: Mutex::new(()),
+            deleting_volumes: VolumeSet::default(),
         };
         executor.recover().await?;
         Ok(executor)
@@ -860,6 +1006,7 @@ impl DockerExecutor {
             secret_store: SecretStore::new(settings.secrets_dir.clone()),
             settings,
             operation_lock: Mutex::new(()),
+            deleting_volumes: VolumeSet::default(),
         })
     }
 
@@ -870,6 +1017,28 @@ impl DockerExecutor {
         if let Err(error) = self.secret_store.erase(workload_id) {
             error!(%workload_id, %error, "failed to erase the workload's secrets");
         }
+    }
+
+    async fn stop_and_remove(&self, container_id: &str) -> Result<(), ExecutorError> {
+        self.engine.stop(container_id).await?;
+        let observation = self.engine.inspect(container_id).await?;
+        if observation.running {
+            return Err(ExecutorError::StateConfirmation(container_id.to_string()));
+        }
+        self.engine.remove(container_id).await
+    }
+
+    fn refuse_volumes_being_deleted(&self, mounts: &[VolumeMount]) -> Result<(), ExecutorError> {
+        let deleting = lock_volume_set(&self.deleting_volumes);
+        if mounts
+            .iter()
+            .any(|mount| deleting.contains(&mount.volume_name))
+        {
+            return Err(ExecutorError::InvalidRequest(
+                "a requested volume is being deleted".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn validate_settings(settings: &ExecutorSettings) -> Result<(), ExecutorError> {
@@ -1156,7 +1325,7 @@ impl DockerExecutor {
         // scheme check above already applies. Two attachments requesting
         // the same in-container mount_path is rejected outright: Docker
         // itself would only silently honor one of them.
-        let mut mount_paths = std::collections::HashSet::with_capacity(request.volumes.len());
+        let mut mount_paths = HashSet::with_capacity(request.volumes.len());
         let mut volume_mounts = Vec::with_capacity(request.volumes.len());
         for attachment in &request.volumes {
             if Uuid::parse_str(&attachment.volume_id).is_err() {
@@ -1164,22 +1333,15 @@ impl DockerExecutor {
                     "volumes[].volume_id must be a UUID".to_string(),
                 ));
             }
-            if attachment.mount_path.is_empty()
-                || attachment.mount_path.len() > 255
-                || !attachment.mount_path.starts_with('/')
-            {
-                return Err(ExecutorError::InvalidRequest(
-                    "volumes[].mount_path must be a non-empty absolute path".to_string(),
-                ));
-            }
-            if !mount_paths.insert(attachment.mount_path.clone()) {
+            let mount_path = volume_mount_path(&attachment.mount_path)?;
+            if !mount_paths.insert(mount_path.clone()) {
                 return Err(ExecutorError::InvalidRequest(
                     "volumes[] must not mount two volumes at the same path".to_string(),
                 ));
             }
             volume_mounts.push(agent_core::local_state::VolumeMount {
                 volume_name: docker_volume_name(&attachment.volume_id),
-                mount_path: attachment.mount_path.clone(),
+                mount_path,
                 read_only: attachment.read_only,
             });
         }
@@ -1234,6 +1396,11 @@ impl DockerExecutor {
 
     async fn recover(&self) -> Result<(), ExecutorError> {
         for mut record in self.state.workloads()? {
+            // A stopped workload's container is already gone: there is
+            // nothing to inspect, and it must not come back as Lost.
+            if record.phase == WorkloadPhase::Stopped {
+                continue;
+            }
             let Some(container_id) = record.container_id.as_deref() else {
                 if record.phase.consumes_capacity() {
                     record.phase = WorkloadPhase::Failed;
@@ -1335,15 +1502,14 @@ impl DockerExecutor {
     /// the exact clock-skew boundary deterministically rather than racing
     /// the real clock.
     ///
-    /// Only `Starting`/`Running` records are considered: `Provisioning`
-    /// has no container yet (nothing to stop), and
-    /// `Stopping`/`Stopped`/`Failed`/`Lost` already fall outside
-    /// `WorkloadPhase::consumes_capacity` -- there is nothing left
-    /// authorized to keep running for them either. A record with no
-    /// persisted `lease_end` (only possible for one written before this
-    /// field existed) is left alone -- see `WorkloadRecord::lease_end`'s
-    /// doc comment for why guessing one would violate this ADR's
-    /// never-fabricate principle.
+    /// Every container record except `Stopped`/`Failed` is considered:
+    /// `Provisioning` (an unfinished deploy), `Stopping` (a stop that has
+    /// not been confirmed) and `Lost` (a container that could not be
+    /// inspected) may all still hold a slot or a running container. A
+    /// record with no persisted `lease_end` (only possible for one written
+    /// before this field existed) is left alone -- see
+    /// `WorkloadRecord::lease_end`'s doc comment for why guessing one would
+    /// violate this ADR's never-fabricate principle.
     ///
     /// Returns the workload_ids actually stopped this pass, for the
     /// caller to log. A single workload's `stop()` failure is logged and
@@ -1362,10 +1528,9 @@ impl DockerExecutor {
             .unwrap_or(0);
         let mut stopped = Vec::new();
         for record in self.state.workloads()? {
-            if !matches!(
-                record.phase,
-                WorkloadPhase::Starting | WorkloadPhase::Running
-            ) {
+            if record.runtime != WorkloadRuntime::Container
+                || matches!(record.phase, WorkloadPhase::Stopped | WorkloadPhase::Failed)
+            {
                 continue;
             }
             let Some(lease_end) = record.lease_end else {
@@ -1464,10 +1629,21 @@ impl Executor for DockerExecutor {
     async fn deploy(&self, request: DeployRequest) -> Result<String> {
         let _guard = self.operation_lock.lock().await;
         let (candidate, mut spec) = self.deployment(&request)?;
+        self.refuse_volumes_being_deleted(&candidate.volume_mounts)?;
         let reservation = self
             .state
             .reserve_workload(&candidate, self.settings.max_workloads)?;
         let mut record = self.state.workload(&candidate.workload_id)?;
+        if reservation == Reservation::Existing
+            && record.phase == WorkloadPhase::Stopped
+            && record.container_id.is_none()
+        {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "workload {} was already stopped",
+                record.workload_id
+            ))
+            .into());
+        }
 
         if reservation == Reservation::Existing {
             if let Some(container_id) = record.container_id.clone() {
@@ -1521,7 +1697,11 @@ impl Executor for DockerExecutor {
                 // one layer up here so every `ContainerEngine`
                 // implementation gets it for free.
                 for mount in &spec.volume_mounts {
-                    self.engine.ensure_volume(&mount.volume_name).await?;
+                    if let Err(error) = self.engine.ensure_volume(&mount.volume_name).await {
+                        record.phase = WorkloadPhase::Failed;
+                        self.state.store_workload(&record)?;
+                        return Err(error.into());
+                    }
                 }
                 // ADR-051 §3: the sealed spec's secrets are written to the
                 // workload's memory-backed secret directory BEFORE the
@@ -1546,6 +1726,8 @@ impl Executor for DockerExecutor {
                     Ok(container_id) => container_id,
                     Err(error) => {
                         self.erase_secrets(&record.workload_id);
+                        record.phase = WorkloadPhase::Failed;
+                        self.state.store_workload(&record)?;
                         return Err(error.into());
                     }
                 };
@@ -1562,6 +1744,12 @@ impl Executor for DockerExecutor {
             }
         };
 
+        // A retried record may still say Failed or Lost: it takes its slot,
+        // and becomes subject to lease expiry, before the container runs.
+        if record.phase != WorkloadPhase::Starting {
+            record.phase = WorkloadPhase::Starting;
+            self.state.store_workload(&record)?;
+        }
         if let Err(error) = self.engine.start(&container_id).await {
             record.phase = WorkloadPhase::Failed;
             self.state.store_workload(&record)?;
@@ -1617,30 +1805,34 @@ impl Executor for DockerExecutor {
             Err(LocalStateError::WorkloadNotFound(_)) => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        if matches!(record.phase, WorkloadPhase::Stopped | WorkloadPhase::Failed) {
+        if record.runtime != WorkloadRuntime::Container {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "workload {workload_id} is not a container workload"
+            ))
+            .into());
+        }
+        if record.phase == WorkloadPhase::Stopped {
             return Ok(());
         }
-        let container_id = record.container_id.clone().ok_or_else(|| {
-            ExecutorError::StateConfirmation(format!("workload {workload_id} has no container"))
-        })?;
+        let Some(container_id) = record.container_id.clone() else {
+            // Nothing was created (the deploy failed or never finished):
+            // there is only the record to close.
+            self.erase_secrets(workload_id);
+            record.phase = WorkloadPhase::Stopped;
+            self.state.store_workload(&record)?;
+            return Ok(());
+        };
+        if record.phase == WorkloadPhase::Failed {
+            return Ok(());
+        }
         record.phase = WorkloadPhase::Stopping;
         self.state.store_workload(&record)?;
-        self.engine.stop(&container_id).await?;
-        let observation = self.engine.inspect(&container_id).await?;
-        if observation.running {
-            return Err(ExecutorError::StateConfirmation(container_id).into());
+        // Issue #17: a stopped container is also removed, or it stays on the
+        // host forever. A container that no longer exists is already both.
+        match self.stop_and_remove(&container_id).await {
+            Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+            Err(error) => return Err(error.into()),
         }
-        // Issue #17: this used to end at the inspect() above, leaving a
-        // stopped-but-never-removed container on the host forever -- a
-        // real, unbounded resource leak (confirmed live: an E2E stop
-        // never observed the container actually disappear, no matter how
-        // long it waited) with no user-visible signal that anything was
-        // wrong, since WorkloadPhase::Stopped/capacity accounting never
-        // depended on the container object still existing. Removing it
-        // here is the same idempotent, force-remove call deploy()'s own
-        // persistence-failure cleanup path already uses (see `remove`'s
-        // call site above in this file).
-        self.engine.remove(&container_id).await?;
         // ADR-051 §5: the secrets are erased once the container that mounted
         // them is gone (idempotent: a workload without secrets has no
         // directory).
@@ -1754,9 +1946,37 @@ impl Executor for DockerExecutor {
                 ExecutorError::InvalidRequest("volume_id must be a UUID".to_string()).into(),
             );
         }
-        self.engine
-            .remove_volume_securely(&docker_volume_name(volume_id))
-            .await?;
+        let volume_name = docker_volume_name(volume_id);
+        let deletion = {
+            // Under the deploy/stop lock, so no deploy can take the volume
+            // between this check and the reservation of its name.
+            let _guard = self.operation_lock.lock().await;
+            let in_use = self.state.workloads()?.iter().any(|record| {
+                (record.phase.consumes_capacity() || record.phase == WorkloadPhase::Lost)
+                    && record
+                        .volume_mounts
+                        .iter()
+                        .any(|mount| mount.volume_name == volume_name)
+            });
+            if in_use {
+                return Err(ExecutorError::InvalidRequest(
+                    "volume is in use by a workload".to_string(),
+                )
+                .into());
+            }
+            VolumeDeletion::begin(&self.deleting_volumes, &volume_name)?
+        };
+        // Its own task: a cancelled caller must not release the name while
+        // the wipe is still running.
+        let engine = Arc::clone(&self.engine);
+        tokio::spawn(async move {
+            let _deletion = deletion;
+            engine.remove_volume_securely(&volume_name).await
+        })
+        .await
+        .map_err(|error| {
+            ExecutorError::Engine(format!("volume deletion task failed: {error}"))
+        })??;
         Ok(())
     }
 }
@@ -1909,11 +2129,27 @@ mod tests {
         // Every volume name `remove_volume_securely` was called with, in
         // order -- lets tests assert secure deletion actually ran.
         removed_volumes: StdMutex<Vec<String>>,
+        // Set to make create() / ensure_volume() fail.
+        fail_create: std::sync::atomic::AtomicBool,
+        fail_ensure_volume: std::sync::atomic::AtomicBool,
+        // Set to make stop() fail, leaving the container running.
+        fail_stop: std::sync::atomic::AtomicBool,
+    }
+
+    fn set(flag: &std::sync::atomic::AtomicBool, value: bool) {
+        flag.store(value, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn is_set(flag: &std::sync::atomic::AtomicBool) -> bool {
+        flag.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     #[async_trait]
     impl ContainerEngine for FakeEngine {
         async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
+            if is_set(&self.fail_create) {
+                return Err(ExecutorError::Engine("image pull failed".to_string()));
+            }
             self.created
                 .lock()
                 .expect("created lock")
@@ -1948,6 +2184,17 @@ mod tests {
         }
 
         async fn stop(&self, container_id: &str) -> Result<(), ExecutorError> {
+            if is_set(&self.fail_stop) {
+                return Err(ExecutorError::Engine("daemon unavailable".to_string()));
+            }
+            if !self
+                .observations
+                .lock()
+                .expect("observations lock")
+                .contains_key(container_id)
+            {
+                return Err(ExecutorError::NotFound(container_id.to_string()));
+            }
             self.stopped
                 .lock()
                 .expect("stopped lock")
@@ -2035,6 +2282,9 @@ mod tests {
         }
 
         async fn ensure_volume(&self, name: &str) -> Result<(), ExecutorError> {
+            if is_set(&self.fail_ensure_volume) {
+                return Err(ExecutorError::Engine("volume create failed".to_string()));
+            }
             self.volumes
                 .lock()
                 .expect("volumes lock")
@@ -2156,6 +2406,347 @@ mod tests {
             ..Default::default()
         };
         DockerExecutor::with_engine(engine, open_local_state(path), settings).expect("executor")
+    }
+
+    fn volume_request(mount_path: &str) -> DeployRequest {
+        DeployRequest {
+            volumes: vec![agent_api::proto::VolumeAttachment {
+                volume_id: Uuid::new_v4().to_string(),
+                mount_path: mount_path.to_string(),
+                read_only: false,
+            }],
+            ..request(Uuid::new_v4(), Uuid::new_v4())
+        }
+    }
+
+    fn phase(executor: &DockerExecutor, workload_id: &str) -> WorkloadPhase {
+        executor.state.workload(workload_id).expect("record").phase
+    }
+
+    const AFTER_LEASE_END: Duration = Duration::from_secs(4_102_445_000);
+
+    #[tokio::test]
+    async fn a_failed_create_frees_the_slot_and_can_be_retried() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let first = request(Uuid::new_v4(), Uuid::new_v4());
+        set(&engine.fail_create, true);
+        assert!(executor.deploy(first.clone()).await.is_err());
+        assert_eq!(phase(&executor, &first.workload_id), WorkloadPhase::Failed);
+
+        set(&engine.fail_create, false);
+        let second = request(Uuid::new_v4(), Uuid::new_v4());
+        executor.deploy(second.clone()).await.expect("free slot");
+        // The retry needs a slot of its own again.
+        assert!(executor.deploy(first.clone()).await.is_err());
+        Executor::stop(&executor, &second.workload_id)
+            .await
+            .expect("stop");
+        executor.deploy(first.clone()).await.expect("retry");
+        assert_eq!(phase(&executor, &first.workload_id), WorkloadPhase::Running);
+    }
+
+    #[tokio::test]
+    async fn a_failed_volume_setup_frees_the_slot() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let failing = volume_request("/data");
+        set(&engine.fail_ensure_volume, true);
+        assert!(executor.deploy(failing.clone()).await.is_err());
+        assert_eq!(
+            phase(&executor, &failing.workload_id),
+            WorkloadPhase::Failed
+        );
+        executor
+            .deploy(request(Uuid::new_v4(), Uuid::new_v4()))
+            .await
+            .expect("free slot");
+    }
+
+    #[tokio::test]
+    async fn stop_closes_a_record_without_a_container() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        set(&engine.fail_create, true);
+        assert!(executor.deploy(request.clone()).await.is_err());
+
+        Executor::stop(&executor, &request.workload_id)
+            .await
+            .expect("stop");
+        let status = executor
+            .get_status(&request.workload_id)
+            .await
+            .expect("status");
+        assert_eq!(status.state, State::Completed as i32);
+
+        // A stopped workload is not brought up by a late deploy.
+        set(&engine.fail_create, false);
+        assert!(executor.deploy(request).await.is_err());
+        assert!(engine.created.lock().expect("created").is_empty());
+    }
+
+    #[tokio::test]
+    async fn expiry_reclaims_an_unfinished_deploy() {
+        let directory = tempfile::tempdir().expect("directory");
+        let executor = executor(Arc::new(FakeEngine::default()), directory.path(), 1);
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        let (candidate, _) = executor.deployment(&request).expect("candidate");
+        executor
+            .state
+            .reserve_workload(&candidate, 1)
+            .expect("reserve");
+
+        let stopped = executor
+            .enforce_lease_expiry(UNIX_EPOCH + AFTER_LEASE_END)
+            .await
+            .expect("expiry");
+        assert_eq!(stopped, vec![request.workload_id.clone()]);
+        assert_eq!(
+            phase(&executor, &request.workload_id),
+            WorkloadPhase::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn expiry_retries_a_stop_that_failed() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        executor.deploy(request.clone()).await.expect("deploy");
+        let now = UNIX_EPOCH + AFTER_LEASE_END;
+
+        set(&engine.fail_stop, true);
+        assert!(executor
+            .enforce_lease_expiry(now)
+            .await
+            .expect("expiry")
+            .is_empty());
+        assert_eq!(
+            phase(&executor, &request.workload_id),
+            WorkloadPhase::Stopping
+        );
+
+        set(&engine.fail_stop, false);
+        assert_eq!(
+            executor.enforce_lease_expiry(now).await.expect("expiry"),
+            vec![request.workload_id.clone()]
+        );
+    }
+
+    #[tokio::test]
+    async fn expiry_stops_a_lost_workload() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 2);
+        let present = request(Uuid::new_v4(), Uuid::new_v4());
+        let gone = request(Uuid::new_v4(), Uuid::new_v4());
+        executor.deploy(present.clone()).await.expect("deploy");
+        let gone_container = executor.deploy(gone.clone()).await.expect("deploy");
+        for request in [&present, &gone] {
+            let mut record = executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record");
+            record.phase = WorkloadPhase::Lost;
+            executor.state.store_workload(&record).expect("store");
+        }
+        engine
+            .observations
+            .lock()
+            .expect("observations")
+            .remove(&gone_container);
+
+        let stopped = executor
+            .enforce_lease_expiry(UNIX_EPOCH + AFTER_LEASE_END)
+            .await
+            .expect("expiry");
+        assert_eq!(stopped.len(), 2, "{stopped:?}");
+        assert_eq!(engine.stopped.lock().expect("stopped").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn expiry_and_stop_leave_vm_records_to_the_vm_backend() {
+        let directory = tempfile::tempdir().expect("directory");
+        let executor = executor(Arc::new(FakeEngine::default()), directory.path(), 1);
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        let (mut candidate, _) = executor.deployment(&request).expect("candidate");
+        candidate.runtime = WorkloadRuntime::Vm;
+        candidate.vm_handle = Some("/nonexistent.sock".to_string());
+        executor
+            .state
+            .reserve_workload(&candidate, 1)
+            .expect("reserve");
+
+        assert!(executor
+            .enforce_lease_expiry(UNIX_EPOCH + AFTER_LEASE_END)
+            .await
+            .expect("expiry")
+            .is_empty());
+        assert!(Executor::stop(&executor, &request.workload_id)
+            .await
+            .is_err());
+        assert_eq!(
+            phase(&executor, &request.workload_id),
+            WorkloadPhase::Provisioning
+        );
+    }
+
+    #[tokio::test]
+    async fn reserved_directories_cannot_be_mounted_over() {
+        let directory = tempfile::tempdir().expect("directory");
+        let executor = executor(Arc::new(FakeEngine::default()), directory.path(), 32);
+        for path in [
+            "/",
+            "//",
+            "/.",
+            "/data/..",
+            "/sys",
+            "/sys/class/net",
+            "//sys",
+            "/data/../sys",
+            "/../proc",
+            "/proc/1",
+            "/dev/shm",
+            "/etc",
+            "/etc/",
+            "/run/openinfra",
+            "/run/./openinfra/secrets",
+            "/var/run/openinfra",
+            "data",
+        ] {
+            assert!(
+                executor.deployment(&volume_request(path)).is_err(),
+                "{path} must be refused"
+            );
+        }
+        for (path, normalised) in [
+            ("/data", "/data"),
+            ("/data/", "/data"),
+            ("/var//lib/./app", "/var/lib/app"),
+            ("/system", "/system"),
+            ("/etcd", "/etcd"),
+            ("/run/app", "/run/app"),
+        ] {
+            let (record, _) = executor
+                .deployment(&volume_request(path))
+                .unwrap_or_else(|error| panic!("{path}: {error}"));
+            assert_eq!(record.volume_mounts[0].mount_path, normalised);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_volume_in_use_is_not_deleted() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = volume_request("/data");
+        let volume_id = request.volumes[0].volume_id.clone();
+        executor.deploy(request.clone()).await.expect("deploy");
+
+        assert!(Executor::delete_volume(&executor, &volume_id)
+            .await
+            .is_err());
+        assert!(engine.removed_volumes.lock().expect("removed").is_empty());
+
+        Executor::stop(&executor, &request.workload_id)
+            .await
+            .expect("stop");
+        Executor::delete_volume(&executor, &volume_id)
+            .await
+            .expect("delete");
+        assert_eq!(engine.removed_volumes.lock().expect("removed").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn recovery_leaves_stopped_workloads_stopped() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let request = volume_request("/data");
+        {
+            let executor = executor(engine.clone(), directory.path(), 1);
+            executor.deploy(request.clone()).await.expect("deploy");
+            Executor::stop(&executor, &request.workload_id)
+                .await
+                .expect("stop");
+        }
+        // The stopped container no longer exists.
+        engine.observations.lock().expect("observations").clear();
+        let restarted = executor(engine.clone(), directory.path(), 1);
+        restarted.recover().await.expect("recover");
+
+        assert_eq!(
+            phase(&restarted, &request.workload_id),
+            WorkloadPhase::Stopped
+        );
+        Executor::delete_volume(&restarted, &request.volumes[0].volume_id)
+            .await
+            .expect("delete");
+    }
+
+    #[tokio::test]
+    async fn a_volume_being_deleted_cannot_be_mounted() {
+        let directory = tempfile::tempdir().expect("directory");
+        let executor = executor(Arc::new(FakeEngine::default()), directory.path(), 1);
+        let request = volume_request("/data");
+        let name = docker_volume_name(&request.volumes[0].volume_id);
+
+        let deletion = VolumeDeletion::begin(&executor.deleting_volumes, &name).expect("begin");
+        assert!(VolumeDeletion::begin(&executor.deleting_volumes, &name).is_err());
+        assert!(executor.deploy(request.clone()).await.is_err());
+        drop(deletion);
+        executor.deploy(request).await.expect("deploy");
+    }
+
+    #[test]
+    fn overwrite_zeroes_files_and_does_not_follow_symlinks() {
+        let outside = tempfile::tempdir().expect("outside");
+        let target = outside.path().join("target");
+        fs::write(&target, b"keep me").expect("target");
+
+        let volume = tempfile::tempdir().expect("volume");
+        let nested = volume.path().join("a/b");
+        fs::create_dir_all(&nested).expect("dirs");
+        let large = nested.join("large");
+        let length = WIPE_CHUNK_BYTES as usize * 2 + 17;
+        fs::write(&large, vec![7u8; length]).expect("large");
+        std::os::unix::fs::symlink(&target, volume.path().join("file-link")).expect("link");
+        std::os::unix::fs::symlink(outside.path(), volume.path().join("dir-link")).expect("link");
+
+        overwrite_directory_contents(volume.path()).expect("overwrite");
+        assert_eq!(fs::read(&large).expect("read"), vec![0u8; length]);
+        assert_eq!(fs::read(&target).expect("read"), b"keep me");
+        // The open itself refuses a symlink, whatever the listing said.
+        assert!(overwrite_file(&volume.path().join("file-link")).is_err());
+    }
+
+    #[test]
+    fn overwrite_leaves_holes_unallocated() {
+        use std::os::unix::fs::MetadataExt;
+        let volume = tempfile::tempdir().expect("volume");
+        let sparse = volume.path().join("sparse");
+        let file = fs::File::create(&sparse).expect("create");
+        // Much larger than what is actually stored.
+        let length = 1u64 << 32;
+        file.set_len(length).expect("set_len");
+        file.write_all_at(b"secret", length / 2).expect("write");
+        drop(file);
+
+        overwrite_directory_contents(volume.path()).expect("overwrite");
+
+        let metadata = fs::metadata(&sparse).expect("metadata");
+        assert_eq!(metadata.len(), length);
+        assert!(metadata.blocks() * 512 < 4 * 1024 * 1024);
+        let mut read = [1u8; 6];
+        fs::File::open(&sparse)
+            .expect("open")
+            .read_exact_at(&mut read, length / 2)
+            .expect("read");
+        assert_eq!(read, [0u8; 6]);
     }
 
     #[tokio::test]
