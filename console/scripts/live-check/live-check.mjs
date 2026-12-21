@@ -1,13 +1,10 @@
 #!/usr/bin/env node
 // Headless check for the console's live catalogue: opens the page, waits until
 // the light client has listed at least one provider offer, and fails otherwise.
-// Usage: node live-check.mjs http://127.0.0.1:PORT/index.html
-// Needs the Playwright install that is pre-installed on the container (or NODE_PATH
-// pointing at a global `playwright`). Launches the pinned Chromium if present.
-import { createRequire } from 'node:module';
-
-const require = createRequire(import.meta.url);
-const { chromium } = require('playwright');
+// Usage (inside the pinned Playwright image): node live-check.mjs http://127.0.0.1:PORT/index.html
+// The package is playwright-core, pinned exactly in package.json and package-lock.json
+// and installed with `npm ci` inside the container. Its version must match the image tag.
+import { chromium } from 'playwright-core';
 
 const url = process.argv[2];
 if (!url) {
@@ -15,13 +12,8 @@ if (!url) {
   process.exit(2);
 }
 
+// The image ships the browsers (PLAYWRIGHT_BROWSERS_PATH); no executablePath needed.
 const launchOptions = { headless: true, args: ['--no-sandbox'] };
-try {
-  require('node:fs').accessSync('/opt/pw-browsers/chromium');
-  launchOptions.executablePath = '/opt/pw-browsers/chromium';
-} catch {
-  // use Playwright's own browser
-}
 
 const browser = await chromium.launch(launchOptions);
 try {

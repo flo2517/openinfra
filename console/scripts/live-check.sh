@@ -14,8 +14,10 @@
 # no Chromium. The container shares the host's network (loopback), so it reaches the
 # console server and the dev node's ws listener.
 #
-# Required: OPENINFRA_PLAYWRIGHT_IMAGE=mcr.microsoft.com/playwright:<tag>@sha256:<64 hex>
-# Get the digest with: docker buildx imagetools inspect mcr.microsoft.com/playwright:<tag>
+# Required: OPENINFRA_PLAYWRIGHT_IMAGE, pinned by digest. The current pin is
+#   mcr.microsoft.com/playwright:v1.63.0-jammy@sha256:167d0506cfbe3c294fb214b2d11737326eeee028aa611fa1ba538e5057675847
+# It must match the playwright-core version in scripts/live-check/package.json (1.63.0).
+# To pin another tag: docker buildx imagetools inspect mcr.microsoft.com/playwright:<tag>
 #
 # Usage: console/scripts/live-check.sh [--node-bin PATH | --node-image IMAGE]
 set -euo pipefail
@@ -31,7 +33,7 @@ export_args=("$@")
 
 fail() { echo "live-check: $*" >&2; exit 1; }
 
-image="${OPENINFRA_PLAYWRIGHT_IMAGE:-}"
+image="${OPENINFRA_PLAYWRIGHT_IMAGE:-mcr.microsoft.com/playwright:v1.63.0-jammy@sha256:167d0506cfbe3c294fb214b2d11737326eeee028aa611fa1ba538e5057675847}"
 [[ "$image" =~ @sha256:[0-9a-f]{64}$ ]] || fail "set OPENINFRA_PLAYWRIGHT_IMAGE to a Playwright image pinned by digest (name@sha256:<64 hex>)"
 command -v docker >/dev/null || fail "docker is required"
 
@@ -73,13 +75,14 @@ server_pid=$!
 sleep 1
 
 # The browser check runs inside the pinned Playwright image on the host network.
-# Only the console copy and the check script are mounted, read-only.
+# The check's package (playwright-core, exact version, lockfile) is installed inside
+# the container with npm ci, so nothing is installed on the host. Mounts are read-only.
 set +e
 docker run --rm --network host --ipc=host \
   -v "$work/console:/site:ro" \
-  -v "$here/live-check.mjs:/check/live-check.mjs:ro" \
+  -v "$here/live-check:/pkg:ro" \
   "$image" \
-  sh -c 'NODE_PATH="$(npm root -g)" exec node /check/live-check.mjs "$1"' _ \
+  sh -c 'cp -r /pkg /tmp/check && cd /tmp/check && npm ci --ignore-scripts --no-audit --no-fund >/tmp/npm.log 2>&1 || { cat /tmp/npm.log; exit 3; }; exec node live-check.mjs "$1"' _ \
   "http://127.0.0.1:$serve_port/index.html"
 check_status=$?
 set -e
