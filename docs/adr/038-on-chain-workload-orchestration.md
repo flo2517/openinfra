@@ -790,9 +790,9 @@ on-chain), ADR-036 (provider bonding/`ProviderStatus::Active` — the eligibilit
 on-chain scheduling reuses unchanged, and the new-pallet/numbering-note precedent this document's
 own structure follows), ADR-037 (partial-gate-fulfillment precedent for #62, §9).
 
-## Amendment 1 (Proposed): replica-group anti-affinity for ADR-056 Phase 1
+## Amendment 1 (Accepted 2026-12-21): replica-group anti-affinity for ADR-056 Phase 1
 
-**Status: Proposed, not accepted.** This amendment lifts nothing by itself. It is the ADR-038 amendment gate that ADR-056 §4 (Phase 1, static replica set) names. No runtime code for it may land before the repository owner accepts it. Written for issue #348 (Refs #348), ADR-056 Decisions Q2.
+**Status: Accepted by the repository owner on 2026-12-21.** This acceptance clears the ADR-038 amendment gate that ADR-056 §4 (Phase 1, static replica set) names. Runtime code for it waits until #433, #441 and the P2P mesh pallet have landed, with spec and tx versions agreed in the K8 mesh thread. Written for issue #348 (Refs #348), ADR-056 Decisions Q2.
 
 ### Problem
 
