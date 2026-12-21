@@ -13,6 +13,7 @@ import {
   encodeScheduleWorkload,
   envelopeDigest,
   fromHex,
+  deriveSpecSalt,
   publicKeyFromSeed,
   signEnvelope,
   toHex,
@@ -44,6 +45,7 @@ interface Vectors {
     digest: string;
     signature: string;
   }[];
+  spec_salt: { seed: string; genesis: string; workload_id: string; salt: string }[];
 }
 
 // dist/test -> sdk/vectors
@@ -108,4 +110,17 @@ test("the envelope digest and signature match the Go signer", () => {
     assert.equal(toHex(envelopeDigest(genesis, BigInt(v.lease_id), envelope)), v.digest, "digest");
     assert.equal(toHex(signEnvelope(seed, genesis, BigInt(v.lease_id), envelope)), v.signature, "signature");
   }
+});
+
+test("the derived spec salt equals the Go vectors and refuses a non-canonical id", () => {
+  assert.ok(vectors.spec_salt.length >= 2, "the vector file has spec salt cases");
+  for (const v of vectors.spec_salt) {
+    const got = deriveSpecSalt(fromHex(v.seed), fromHex(v.genesis), v.workload_id);
+    assert.equal(toHex(got), v.salt, `salt for ${v.workload_id}`);
+  }
+  const first = vectors.spec_salt[0];
+  assert.throws(
+    () => deriveSpecSalt(fromHex(first.seed), fromHex(first.genesis), first.workload_id.replace(/-/g, "")),
+    RangeError,
+  );
 });

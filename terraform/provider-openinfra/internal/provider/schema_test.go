@@ -18,7 +18,7 @@ func TestSecretNamedAttributesAreWriteOnlyOrSensitive(t *testing.T) {
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("schema diagnostics: %v", resp.Diagnostics)
 	}
-	secretLike := []string{"secret", "password", "token", "seed", "private", "key"}
+	secretLike := []string{"secret", "password", "passphrase", "token", "seed", "private", "key"}
 	for name, attr := range resp.Schema.Attributes {
 		if !anyContains(name, secretLike) {
 			continue
@@ -34,6 +34,11 @@ func TestSecretNamedAttributesAreWriteOnlyOrSensitive(t *testing.T) {
 	}
 	if _, ok := resp.Schema.Attributes["wallet_path"]; !ok {
 		t.Fatal("wallet_path is missing: the wallet is referenced by path, never by content")
+	}
+	for _, forbidden := range []string{"passphrase", "wallet_key", "seed", "salt"} {
+		if _, ok := resp.Schema.Attributes[forbidden]; ok {
+			t.Errorf("attribute %q would put a secret or a blinding value in state", forbidden)
+		}
 	}
 	if _, ok := resp.Schema.Attributes["wallet"]; ok {
 		t.Fatal("a wallet attribute would put the seed or its contents in state")

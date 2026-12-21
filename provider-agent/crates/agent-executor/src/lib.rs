@@ -4860,6 +4860,7 @@ mod routing_tests {
         DeployRequest {
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
+            tsi_public_key: Vec::new(),
             image: "busybox:1.36".to_string(),
             limits: Some(agent_api::proto::ResourceLimits {
                 cpu_cores: 1.0,
@@ -4884,6 +4885,7 @@ mod routing_tests {
         DeployRequest {
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
+            tsi_public_key: Vec::new(),
             image: String::new(),
             limits: Some(agent_api::proto::ResourceLimits {
                 cpu_cores: 2.0,

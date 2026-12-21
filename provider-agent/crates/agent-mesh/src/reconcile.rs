@@ -1,0 +1,375 @@
+//! ADR-065 §6: from the finalized membership of a lease's network and the peer
+//! records received, the peer set the lease should have right now.
+//!
+//! Pure: the caller reads the chain and the mailboxes, verifies each record's
+//! signature and decrypts it, then applies the result through the helper.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
+
+use crate::protocol::{Handshake, Peer};
+use crate::secret::Key;
+
+/// A handshake older than this means unreachable (ADR-065 §6).
+pub const UNREACHABLE_AFTER_SECS: u64 = 180;
+
+/// A member of the network, as finalized state has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub lease_id: u64,
+    pub slot: u8,
+    /// The key the lease's provider published, if any.
+    pub wg_public_key: Option<Key>,
+    /// Created or Active.
+    pub open: bool,
+    pub end_block: u64,
+}
+
+/// A peer record whose signature and decryption already succeeded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerRecord {
+    pub sender_lease_id: u64,
+    pub wg_public_key: Key,
+    pub endpoint: Option<SocketAddr>,
+    pub preshared_key: Key,
+    pub sequence: u64,
+    pub deadline_block: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RecordError {
+    #[error("sequence not greater than the last accepted")]
+    Replayed,
+    #[error("deadline block passed")]
+    Expired,
+    #[error("key differs from the one on-chain")]
+    KeyMismatch,
+    #[error("endpoint refused: {0}")]
+    Endpoint(&'static str),
+}
+
+/// The records accepted so far, and each sender's highest sequence.
+#[derive(Debug, Default)]
+pub struct RecordBook {
+    records: BTreeMap<u64, PeerRecord>,
+    sequences: BTreeMap<u64, u64>,
+}
+
+impl RecordBook {
+    /// Restores the sequences saved before a restart, so that an old record
+    /// cannot be replayed into the new process.
+    pub fn with_sequences(sequences: BTreeMap<u64, u64>) -> Self {
+        Self {
+            records: BTreeMap::new(),
+            sequences,
+        }
+    }
+
+    /// What the caller persists.
+    pub fn sequences(&self) -> &BTreeMap<u64, u64> {
+        &self.sequences
+    }
+
+    /// `refuse_endpoint` gives the reason an address may not be dialled, or
+    /// `None`. The Agent passes its non-public address rule.
+    pub fn accept(
+        &mut self,
+        record: PeerRecord,
+        sender: &Member,
+        finalized_block: u64,
+        refuse_endpoint: impl Fn(IpAddr) -> Option<&'static str>,
+    ) -> Result<(), RecordError> {
+        if record.deadline_block <= finalized_block {
+            return Err(RecordError::Expired);
+        }
+        if sender.lease_id != record.sender_lease_id
+            || sender.wg_public_key.as_ref() != Some(&record.wg_public_key)
+        {
+            return Err(RecordError::KeyMismatch);
+        }
+        let last = self.sequences.get(&record.sender_lease_id);
+        if last.is_some_and(|&last| record.sequence <= last) {
+            return Err(RecordError::Replayed);
+        }
+        if let Some(reason) = record.endpoint.and_then(|e| refuse_endpoint(e.ip())) {
+            return Err(RecordError::Endpoint(reason));
+        }
+        self.sequences
+            .insert(record.sender_lease_id, record.sequence);
+        self.records.insert(record.sender_lease_id, record);
+        Ok(())
+    }
+}
+
+/// The finalized view the decision is taken on. Never built from best-block.
+pub struct View<'a> {
+    pub own_lease_id: u64,
+    pub finalized_block: u64,
+    /// How many blocks old the finalized head is.
+    pub finality_lag: u64,
+    pub max_finality_lag: u64,
+    /// The members of the own lease's network; empty if it is in none.
+    pub members: &'a [Member],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerState {
+    Configured,
+    NoKey,
+    NoRecord,
+    KeyMismatch,
+    RecordExpired,
+    LeaseEnded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Desired {
+    /// The own lease has left or ended: remove the interface and the key.
+    Detach,
+    /// The chain view is too old to trust: keep the interface, drop every
+    /// peer. Workloads keep running.
+    Stale,
+    Peers {
+        peers: Vec<Peer>,
+        states: Vec<(u64, PeerState)>,
+    },
+}
+
+fn live(member: &Member, block: u64) -> bool {
+    member.open && block < member.end_block
+}
+
+pub fn desired(view: &View<'_>, book: &RecordBook) -> Desired {
+    let block = view.finalized_block;
+    // Expiry holds even on a stale view: the end block is already known, and
+    // at least `block + finality_lag` has passed.
+    let now = block.saturating_add(view.finality_lag);
+    let own = view
+        .members
+        .iter()
+        .find(|m| m.lease_id == view.own_lease_id);
+    if !own.is_some_and(|own| live(own, now)) {
+        return Desired::Detach;
+    }
+    if view.finality_lag > view.max_finality_lag {
+        return Desired::Stale;
+    }
+    let mut peers = Vec::new();
+    let mut states = Vec::new();
+    for member in view.members {
+        if member.lease_id == view.own_lease_id {
+            continue;
+        }
+        let state = match (&member.wg_public_key, book.records.get(&member.lease_id)) {
+            _ if !live(member, now) => PeerState::LeaseEnded,
+            (None, _) => PeerState::NoKey,
+            (Some(_), None) => PeerState::NoRecord,
+            (Some(key), Some(record)) if record.wg_public_key != *key => PeerState::KeyMismatch,
+            (Some(_), Some(record)) if record.deadline_block <= now => PeerState::RecordExpired,
+            (Some(key), Some(record)) => {
+                peers.push(Peer {
+                    public_key: key.clone(),
+                    slot: member.slot,
+                    endpoint: record.endpoint,
+                    preshared_key: Some(record.preshared_key.clone()),
+                });
+                PeerState::Configured
+            }
+        };
+        states.push((member.lease_id, state));
+    }
+    Desired::Peers { peers, states }
+}
+
+/// Whether a configured peer is actually connected. Never reported as
+/// connected without a recent handshake.
+pub fn reachable(handshake: Option<&Handshake>, now_unix: u64) -> bool {
+    handshake
+        .and_then(|h| h.at)
+        .is_some_and(|at| now_unix.saturating_sub(at) <= UNREACHABLE_AFTER_SECS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OWN: u64 = 1;
+    const OTHER: u64 = 2;
+
+    fn member(lease_id: u64, slot: u8) -> Member {
+        Member {
+            lease_id,
+            slot,
+            wg_public_key: Some(Key([lease_id as u8; 32])),
+            open: true,
+            end_block: 1_000,
+        }
+    }
+
+    fn record(sequence: u64) -> PeerRecord {
+        PeerRecord {
+            sender_lease_id: OTHER,
+            wg_public_key: Key([OTHER as u8; 32]),
+            endpoint: Some("203.0.113.9:51820".parse().unwrap()),
+            preshared_key: Key([5; 32]),
+            sequence,
+            deadline_block: 500,
+        }
+    }
+
+    fn any_address(_: IpAddr) -> Option<&'static str> {
+        None
+    }
+
+    fn view(members: &[Member]) -> View<'_> {
+        View {
+            own_lease_id: OWN,
+            finalized_block: 100,
+            finality_lag: 2,
+            max_finality_lag: 20,
+            members,
+        }
+    }
+
+    fn book() -> RecordBook {
+        let mut book = RecordBook::default();
+        book.accept(record(1), &member(OTHER, 1), 100, any_address)
+            .unwrap();
+        book
+    }
+
+    fn peer_states(desired: Desired) -> (usize, Vec<(u64, PeerState)>) {
+        match desired {
+            Desired::Peers { peers, states } => (peers.len(), states),
+            other => panic!("expected peers, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_member_with_key_and_record_is_configured() {
+        let members = [member(OWN, 0), member(OTHER, 1)];
+        let Desired::Peers { peers, states } = desired(&view(&members), &book()) else {
+            panic!("expected peers");
+        };
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].slot, 1);
+        assert_eq!(peers[0].preshared_key, Some(Key([5; 32])));
+        assert_eq!(states, vec![(OTHER, PeerState::Configured)]);
+    }
+
+    #[test]
+    fn a_lease_in_no_network_or_ended_is_detached() {
+        assert_eq!(desired(&view(&[]), &book()), Desired::Detach);
+        let outsider = [member(OTHER, 1)];
+        assert_eq!(desired(&view(&outsider), &book()), Desired::Detach);
+        let mut own = member(OWN, 0);
+        own.end_block = 102;
+        let members = [own, member(OTHER, 1)];
+        assert_eq!(desired(&view(&members), &book()), Desired::Detach);
+    }
+
+    #[test]
+    fn revocation_and_expiry_drop_the_peer() {
+        // Left the network: it is simply no longer a member.
+        let alone = [member(OWN, 0)];
+        assert_eq!(peer_states(desired(&view(&alone), &book())).0, 0);
+
+        // Past its end block, with no terminal transition written.
+        let mut other = member(OTHER, 1);
+        other.end_block = 102;
+        let members = [member(OWN, 0), other];
+        assert_eq!(
+            peer_states(desired(&view(&members), &book())),
+            (0, vec![(OTHER, PeerState::LeaseEnded)])
+        );
+
+        // Key rotated on-chain since the record.
+        let mut rotated = member(OTHER, 1);
+        rotated.wg_public_key = Some(Key([9; 32]));
+        let members = [member(OWN, 0), rotated];
+        assert_eq!(
+            peer_states(desired(&view(&members), &book())),
+            (0, vec![(OTHER, PeerState::KeyMismatch)])
+        );
+
+        // The record's own deadline.
+        let members = [member(OWN, 0), member(OTHER, 1)];
+        let mut late = view(&members);
+        late.finalized_block = 498;
+        assert_eq!(
+            peer_states(desired(&late, &book())),
+            (0, vec![(OTHER, PeerState::RecordExpired)])
+        );
+    }
+
+    #[test]
+    fn a_stale_view_drops_every_peer() {
+        let members = [member(OWN, 0), member(OTHER, 1)];
+        let mut stale = view(&members);
+        stale.finality_lag = 20;
+        assert_eq!(peer_states(desired(&stale, &book())).0, 1);
+        stale.finality_lag = 21;
+        assert_eq!(desired(&stale, &book()), Desired::Stale);
+    }
+
+    #[test]
+    fn missing_key_or_record_is_reported_not_configured() {
+        let mut keyless = member(OTHER, 1);
+        keyless.wg_public_key = None;
+        let members = [member(OWN, 0), keyless];
+        assert_eq!(
+            peer_states(desired(&view(&members), &book())),
+            (0, vec![(OTHER, PeerState::NoKey)])
+        );
+        let members = [member(OWN, 0), member(OTHER, 1)];
+        assert_eq!(
+            peer_states(desired(&view(&members), &RecordBook::default())),
+            (0, vec![(OTHER, PeerState::NoRecord)])
+        );
+    }
+
+    #[test]
+    fn records_are_refused_when_replayed_expired_forged_or_private() {
+        let sender = member(OTHER, 1);
+        let mut book = book();
+        assert_eq!(
+            book.accept(record(1), &sender, 100, any_address),
+            Err(RecordError::Replayed)
+        );
+        assert_eq!(
+            book.accept(record(2), &sender, 500, any_address),
+            Err(RecordError::Expired)
+        );
+        // A peer advertising a key it does not hold on-chain.
+        let mut forged = record(2);
+        forged.wg_public_key = Key([8; 32]);
+        assert_eq!(
+            book.accept(forged, &sender, 100, any_address),
+            Err(RecordError::KeyMismatch)
+        );
+        assert_eq!(
+            book.accept(record(2), &sender, 100, |_| Some("private")),
+            Err(RecordError::Endpoint("private"))
+        );
+        // A refused record consumes no sequence number.
+        assert_eq!(book.accept(record(2), &sender, 100, any_address), Ok(()));
+        // Nor does a restart reopen the old ones.
+        let mut restarted = RecordBook::with_sequences(book.sequences().clone());
+        assert_eq!(
+            restarted.accept(record(2), &sender, 100, any_address),
+            Err(RecordError::Replayed)
+        );
+    }
+
+    #[test]
+    fn only_a_recent_handshake_counts_as_reachable() {
+        let at = |at| Handshake {
+            public_key: Key([0; 32]),
+            at,
+        };
+        assert!(reachable(Some(&at(Some(1_000))), 1_180));
+        assert!(!reachable(Some(&at(Some(1_000))), 1_181));
+        assert!(!reachable(Some(&at(None)), 1_000));
+        assert!(!reachable(None, 1_000));
+    }
+}
