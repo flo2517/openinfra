@@ -693,4 +693,8 @@ The order carries `dek_wrapper`, the snapshot DEK sealed to the provider (ADR-04
 
 **Ledger.** The highest sequence per lease is an append-only file of `"<lease_id> <sequence>\n"` lines. A record is synced to disk before the pass starts. A failed record refuses the pass. On load, bytes after the last newline are dropped: they were never synced, so no pass started under them. A malformed complete line fails the open, and the Agent refuses to snapshot rather than guess. The ledger is local to the Agent's state directory and is not replicated.
 
-**Not decided here.** Unwrapping `dek_wrapper`; the value of the expiry cap (a design choice to review); how the Agent learns the finalized block height it compares with.
+**DEK unwrapping.** After the checks above and before the sequence is recorded, the Agent opens `dek_wrapper` with the provider's encryption key under `envelope_info(chain_genesis, lease_id)` (ADR-045 §3). The plaintext must be exactly 32 bytes. A wrapper that does not open, or is not 32 bytes, refuses the pass and burns no sequence. A wrapper sealed for another lease or chain does not open.
+
+**Ledger loss or restore from an old copy.** If the ledger file is lost, or the state directory is restored from a copy older than the last recorded sequence, the Agent forgets sequences it had used. An order signed for a lease and not yet expired could then be accepted again. The expiry cap bounds this: an order is valid for at most 14,400 blocks from the moment the Agent sees it, so the replay window is at most one day of blocks after the Agent first saw the order. The Agent must not treat a missing ledger as empty for a lease that has an active lease record; this rule is not implemented yet and is required before the pass is enabled.
+
+**Not decided here.** The value of the expiry cap (a design choice for the owner's review), and how the Agent learns the finalized block height it compares with.
