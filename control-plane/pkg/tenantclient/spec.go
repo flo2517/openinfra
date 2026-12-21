@@ -78,6 +78,11 @@ type SpecInputs struct {
 	// because the whole sealed spec must fit one mailbox envelope, against the
 	// room the envelope's own overhead leaves (ErrSpecTooLarge).
 	Secrets []tenantsecrets.Secret
+	// TSIPublicKey is the tenant's composite TSI public key (ADR-051 §3, ADR-050
+	// §1). It rides the sealed spec, so the Agent learns it only from a spec the
+	// consumer signed, and it lets the Agent verify later SecretUpdates. Empty
+	// means the workload cannot rotate.
+	TSIPublicKey []byte
 }
 
 // ErrSpecTooLarge is returned when a spec carrying secrets would not fit one
@@ -150,6 +155,9 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 				Value: secret.Value,
 			})
 		}
+	}
+	if len(inputs.TSIPublicKey) > 0 {
+		request.TsiPublicKey = append([]byte(nil), inputs.TSIPublicKey...)
 	}
 	payload, err := proto.Marshal(request)
 	if err != nil {
