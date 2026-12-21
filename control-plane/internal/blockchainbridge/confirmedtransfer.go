@@ -146,15 +146,10 @@ func (r *Registrar) findFinalized(ctx context.Context, next *uint64, hash [32]by
 		if !found {
 			return nil, fmt.Errorf("finalized block %d has no hash", *next)
 		}
-		// A node answers chain_getBlock with the block nested under
-		// "block", next to its justifications.
-		var signed struct {
-			Block Block `json:"block"`
-		}
-		if err := r.rpc.call(ctx, "chain_getBlock", []any{blockHash}, &signed); err != nil {
+		block, err := r.rpc.Block(ctx, blockHash)
+		if err != nil {
 			return nil, err
 		}
-		block := signed.Block
 		for _, encoded := range block.Extrinsics {
 			raw, err := decodeHex(encoded)
 			if err != nil {
