@@ -87,6 +87,9 @@ type Opened struct {
 	Header  Header
 	Records []Record
 	Gaps    []Gap
+	// PreviousDigest is the link to the previous batch of this stream, or 32 zero
+	// bytes for the stream's first batch (ADR-053 Amendment 4).
+	PreviousDigest [32]byte
 }
 
 var (
@@ -193,6 +196,10 @@ func decode(plaintext []byte) (Opened, error) {
 		FirstSequence: msg.GetFirstSequence(),
 		LastSequence:  msg.GetLastSequence(),
 	}}
+	if len(msg.GetPreviousDigest()) != 32 {
+		return Opened{}, fmt.Errorf("%w: previous_digest is %d bytes, want 32", ErrMalformed, len(msg.GetPreviousDigest()))
+	}
+	copy(out.PreviousDigest[:], msg.GetPreviousDigest())
 	for _, r := range msg.GetRecords() {
 		out.Records = append(out.Records, Record{
 			Sequence:     r.GetSequence(),
@@ -216,4 +223,73 @@ func decode(plaintext []byte) (Opened, error) {
 		})
 	}
 	return out, nil
+}
+
+// ErrChainBreak is returned when a batch does not link to the batch before it on
+// its stream, or when it belongs to another lease or stream than the chain.
+var ErrChainBreak = errors.New("observationbatch: batch does not link to the previous batch on its stream")
+
+// Link is the value the next batch of a stream carries as previous_digest: sha256
+// over this batch's header tail, envelope, digest and signature (ADR-053 Amendment 4).
+func Link(sealed Sealed) [32]byte {
+	hasher := sha256.New()
+	hasher.Write(headerTail(sealed.Header))
+	hasher.Write(sealed.Envelope)
+	hasher.Write(sealed.Digest[:])
+	hasher.Write(sealed.Signature)
+	var out [32]byte
+	copy(out[:], hasher.Sum(nil))
+	return out
+}
+
+// Chain verifies one stream's batches in order. The first batch carries 32 zero
+// bytes; every later batch carries the Link of the batch before it. A break is
+// refused and the chain does not advance. The chain shows a gap or a reordering in
+// the middle of a log, not a cut at the end, so a reader reports the last verified
+// sequence and its age rather than claiming the log is complete.
+type Chain struct {
+	started          bool
+	lease            uint64
+	stream           Stream
+	last             [32]byte
+	lastSequence     uint64
+	lastReceivedAtMs uint64
+	hasRecords       bool
+}
+
+// Accept opens sealed and checks that it links to the chain. A batch that fails the
+// open or the link is returned as an error, and the chain stays where it was.
+func (c *Chain) Accept(recipient *hybridkem.PrivateKey, genesis [32]byte, signerPublicKey []byte, sealed Sealed) (Opened, error) {
+	if c.started && (sealed.Header.LeaseID != c.lease || sealed.Header.Stream != c.stream) {
+		return Opened{}, ErrChainBreak
+	}
+	opened, err := Open(recipient, genesis, signerPublicKey, sealed)
+	if err != nil {
+		return Opened{}, err
+	}
+	want := [32]byte{}
+	if c.started {
+		want = c.last
+	}
+	if opened.PreviousDigest != want {
+		return Opened{}, ErrChainBreak
+	}
+	if !c.started {
+		c.started = true
+		c.lease = sealed.Header.LeaseID
+		c.stream = sealed.Header.Stream
+	}
+	c.last = Link(sealed)
+	c.lastSequence = opened.Header.LastSequence
+	if n := len(opened.Records); n > 0 {
+		c.lastReceivedAtMs = opened.Records[n-1].ReceivedAtMs
+		c.hasRecords = true
+	}
+	return opened, nil
+}
+
+// Verified reports the last verified sequence and when its last record was
+// received. ok is false until a record has been verified.
+func (c *Chain) Verified() (lastSequence, receivedAtMs uint64, ok bool) {
+	return c.lastSequence, c.lastReceivedAtMs, c.hasRecords
 }

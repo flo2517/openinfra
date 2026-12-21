@@ -76,6 +76,25 @@ pub struct OpenedBatch {
     pub header: BatchHeader,
     pub records: Vec<Record>,
     pub gaps: Vec<GapRecord>,
+    /// ADR-053 Amendment 4: the link to the previous batch of this stream, or
+    /// [`NO_PREVIOUS_LINK`] for the first batch. The reader checks it against the
+    /// previous batch's [`batch_link`].
+    pub previous_digest: [u8; 32],
+}
+
+/// The `previous_digest` a stream's first batch carries (32 zero bytes).
+pub const NO_PREVIOUS_LINK: [u8; 32] = [0; 32];
+
+/// ADR-053 Amendment 4: the link the next batch of a stream carries: sha256 over
+/// this batch's header tail, envelope, digest and signature.
+pub fn batch_link(sealed: &SealedBatch) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(header_tail(&sealed.header));
+    hasher.update(&sealed.envelope);
+    hasher.update(sealed.digest);
+    hasher.update(&sealed.signature);
+    let out: [u8; 32] = hasher.finalize().into();
+    out
 }
 
 #[derive(Debug, Error)]
@@ -109,8 +128,30 @@ pub fn seal_batch(
     records: &[Record],
     gaps: &[GapRecord],
 ) -> Result<SealedBatch, SealError> {
+    seal_batch_linked(
+        recipient,
+        genesis_hash,
+        signer,
+        header,
+        &NO_PREVIOUS_LINK,
+        records,
+        gaps,
+    )
+}
+
+/// Seals a batch that continues a stream: `previous_digest` is the [`batch_link`]
+/// of the stream's previous batch, or [`NO_PREVIOUS_LINK`] for its first.
+pub fn seal_batch_linked(
+    recipient: &PublicKey,
+    genesis_hash: &[u8; GENESIS_HASH_LEN],
+    signer: &CompositeKeyPair,
+    header: BatchHeader,
+    previous_digest: &[u8; 32],
+    records: &[Record],
+    gaps: &[GapRecord],
+) -> Result<SealedBatch, SealError> {
     validate_batch(&header, records, gaps)?;
-    let plaintext = encode(&header, records, gaps)?;
+    let plaintext = encode(&header, previous_digest, records, gaps)?;
     let info = info(genesis_hash, &header);
     let envelope = hybridkem::seal(recipient, &info, &plaintext).map_err(SealError::Recipient)?;
     let digest = digest_of(&envelope, &header);
@@ -151,7 +192,7 @@ pub fn open_batch(
     let info = info(genesis_hash, &sealed.header);
     let plaintext = hybridkem::open(recipient, &info, &sealed.envelope).map_err(SealError::Open)?;
 
-    let (header, records, gaps) = decode(&plaintext)?;
+    let (header, records, gaps, previous_digest) = decode(&plaintext)?;
     if header != sealed.header {
         return Err(SealError::Malformed(
             "decoded header differs from the sealed header",
@@ -161,6 +202,7 @@ pub fn open_batch(
         header,
         records,
         gaps,
+        previous_digest,
     })
 }
 
@@ -266,6 +308,7 @@ fn stream_from_proto(value: i32) -> Result<Stream, SealError> {
 
 fn encode(
     header: &BatchHeader,
+    previous_digest: &[u8; 32],
     records: &[Record],
     gaps: &[GapRecord],
 ) -> Result<Vec<u8>, SealError> {
@@ -280,6 +323,7 @@ fn encode(
         stream: stream_to_proto(header.stream) as i32,
         first_sequence: header.first_sequence,
         last_sequence: header.last_sequence,
+        previous_digest: previous_digest.to_vec(),
         records: records
             .iter()
             .map(|r| proto::Record {
@@ -306,9 +350,12 @@ fn encode(
     Ok(bytes)
 }
 
+/// A decoded batch: header, records, gaps and the ADR-053 Amendment 4 link.
+type DecodedBatch = (BatchHeader, Vec<Record>, Vec<GapRecord>, [u8; 32]);
+
 /// Checks the size limits before decoding, then decodes and checks the contract
 /// rules: the version, the stream values, and that every gap is on the batch's stream.
-fn decode(bytes: &[u8]) -> Result<(BatchHeader, Vec<Record>, Vec<GapRecord>), SealError> {
+fn decode(bytes: &[u8]) -> Result<DecodedBatch, SealError> {
     if bytes.len() > MAX_PLAINTEXT_BYTES {
         return Err(SealError::Malformed("plaintext exceeds the 1 MiB limit"));
     }
@@ -355,7 +402,12 @@ fn decode(bytes: &[u8]) -> Result<(BatchHeader, Vec<Record>, Vec<GapRecord>), Se
             dropped_bytes: g.dropped_bytes,
         });
     }
-    Ok((header, records, gaps))
+    let previous_digest: [u8; 32] = message
+        .previous_digest
+        .as_slice()
+        .try_into()
+        .map_err(|_| SealError::Malformed("previous_digest is not 32 bytes"))?;
+    Ok((header, records, gaps, previous_digest))
 }
 
 #[cfg(test)]
@@ -559,6 +611,7 @@ mod tests {
             stream,
             first_sequence: 0,
             last_sequence: 2,
+            previous_digest: vec![0; 32],
             records: vec![proto::Record {
                 sequence: 0,
                 received_at_ms: 1,
@@ -582,7 +635,7 @@ mod tests {
             proto::Stream::Stdout as i32,
             proto::Stream::Stdout as i32,
         );
-        let (header, records, gaps) = decode(&bytes).unwrap();
+        let (header, records, gaps, _) = decode(&bytes).unwrap();
         assert_eq!(header.stream, Stream::Stdout);
         assert_eq!(records.len(), 1);
         assert_eq!(gaps.len(), 1);
@@ -701,6 +754,7 @@ mod tests {
 
     fn batch_to_json(
         sealed: &SealedBatch,
+        previous: &[u8; 32],
         records: &[Record],
         gaps: &[GapRecord],
     ) -> serde_json::Value {
@@ -709,6 +763,7 @@ mod tests {
             "stream": sealed.header.stream.as_str(),
             "first_sequence": sealed.header.first_sequence,
             "last_sequence": sealed.header.last_sequence,
+            "previous_digest_hex": hex::encode(previous),
             "envelope_hex": hex::encode(&sealed.envelope),
             "digest_hex": hex::encode(sealed.digest),
             "signature_hex": hex::encode(&sealed.signature),
@@ -779,14 +834,35 @@ mod tests {
         let metrics_sealed =
             seal_batch(&pk, &GENESIS, &signer, metrics_header, &metric_records, &[]).unwrap();
 
+        // A second stdout batch that continues the first: it carries the first's link.
+        let continuation_records = vec![record(3, b"after the first batch")];
+        let continuation_header = BatchHeader {
+            lease_id: 42,
+            stream: Stream::Stdout,
+            first_sequence: 3,
+            last_sequence: 3,
+        };
+        let stdout_link = batch_link(&stdout_sealed);
+        let continuation_sealed = seal_batch_linked(
+            &pk,
+            &GENESIS,
+            &signer,
+            continuation_header,
+            &stdout_link,
+            &continuation_records,
+            &[],
+        )
+        .unwrap();
+
         let vector = serde_json::json!({
             "format": "openinfra-observation-go-vector-v1",
             "genesis_hex": hex::encode(GENESIS),
             "recipient_seed_hex": hex::encode(sk.to_bytes()),
             "signer_public_key_hex": hex::encode(signer.public_key()),
             "batches": [
-                batch_to_json(&stdout_sealed, &stdout_records, &stdout_gaps),
-                batch_to_json(&metrics_sealed, &metric_records, &[]),
+                batch_to_json(&stdout_sealed, &NO_PREVIOUS_LINK, &stdout_records, &stdout_gaps),
+                batch_to_json(&metrics_sealed, &NO_PREVIOUS_LINK, &metric_records, &[]),
+                batch_to_json(&continuation_sealed, &stdout_link, &continuation_records, &[]),
             ],
         });
         std::fs::write(
@@ -794,6 +870,36 @@ mod tests {
             serde_json::to_string_pretty(&vector).unwrap() + "\n",
         )
         .unwrap();
+    }
+
+    /// Amendment 4: a continuation opens with the link of the batch before it, and
+    /// that link is what `batch_link` computes over the predecessor.
+    #[test]
+    fn continuation_opens_with_the_link_of_its_predecessor() {
+        let (pk, sk, signer) = keys();
+        let first_records = vec![record(0, b"one")];
+        let first = seal_batch(&pk, &GENESIS, &signer, header(42), &first_records, &[]).unwrap();
+        let link = batch_link(&first);
+        let next_header = BatchHeader {
+            lease_id: 42,
+            stream: Stream::Stdout,
+            first_sequence: 1,
+            last_sequence: 1,
+        };
+        let next = seal_batch_linked(
+            &pk,
+            &GENESIS,
+            &signer,
+            next_header,
+            &link,
+            &[record(1, b"two")],
+            &[],
+        )
+        .unwrap();
+        let opened = open_batch(&sk, &GENESIS, &signer.public_key(), &next).unwrap();
+        assert_eq!(opened.previous_digest, link);
+        let first_opened = open_batch(&sk, &GENESIS, &signer.public_key(), &first).unwrap();
+        assert_eq!(first_opened.previous_digest, NO_PREVIOUS_LINK);
     }
 
     /// The committed Go vector must still open and verify on the Rust side.
@@ -827,6 +933,11 @@ mod tests {
                 signature: hex::decode(batch["signature_hex"].as_str().unwrap()).unwrap(),
             };
             let opened = open_batch(&sk, &genesis, &signer_pub, &sealed).unwrap();
+            let previous: [u8; 32] = hex::decode(batch["previous_digest_hex"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(opened.previous_digest, previous);
             let expected: Vec<Vec<u8>> = batch["records"]
                 .as_array()
                 .unwrap()
