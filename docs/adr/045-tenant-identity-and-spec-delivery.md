@@ -633,17 +633,19 @@ Accepted by the repository owner as ADR-062 Q4, by choosing the recommended opti
 
 ### The rule
 
-1. **Derivation.** `salt = HKDF-SHA256(IKM = seed, salt = empty, info = "openinfra-spec-salt-v1" ‖ workload_id, L = 32)`, per RFC 5869, where:
+1. **Derivation.** `salt = HKDF-SHA256(IKM = seed, salt = empty, info = "openinfra-spec-salt-v1\0" ‖ genesis_hash ‖ u8(len(workload_id)) ‖ workload_id, L = 32)`, per RFC 5869, where the label ends with a NUL byte like every other domain label here, the genesis is the chain's block-0 hash (no cross-chain reuse of a salt), and the length byte fixes the field boundary. The pinned vector in `control-plane/pkg/tenantclient` is the reference for the CLI and the TypeScript SDK. Where:
    - `seed` is the tenant's 32-byte Ed25519 seed (the wallet key of ADR-062 §3). It is the input keying material, not a password. The keystore's passphrase is never an input (ADR-062 §3.2 wraps the seed; the derivation uses the unwrapped seed).
    - `empty` means a salt of HashLen zero bytes, as RFC 5869 §2.2 defines.
-   - `workload_id` is the canonical lower-case UUID the tenant validates (`tenantclient.ValidateWorkloadID`), as its UTF-8 bytes, appended to the label with no separator.
+   - `workload_id` is the canonical lower-case UUID the tenant validates (`tenantclient.ValidateWorkloadID`), as its UTF-8 bytes, after its one-byte length.
+   - `genesis_hash` is the 32-byte block-0 hash of the chain the workload is submitted to.
    - The derivation is implemented once, in `control-plane/pkg/tenantclient` (`DeriveSpecSalt`), and pinned to the RFC 5869 test case 1 vector.
 2. **Why two workloads never share a salt.** Each workload has its own `workload_id`. HKDF-SHA256 behaves as a pseudorandom function on the label, so two different ids give unrelated salts, and the same key gives the same salt only for the same id. Two workloads therefore share a salt only if the tenant reuses an id. The rule that stops that is the tenant's: an id names one workload, and every tenant tool generates a fresh UUID for each new workload.
 3. **Retries.** A retry with the same seed and the same `workload_id` derives the same salt and so the same spec bytes and commitment (ADR-038 §2). A retry therefore needs the seed and the id, and nothing else. Nothing about the salt is stored, so Terraform state, the CLI's files and the chain hold no salt.
 4. **Key rotation.** A rotation (ADR-049 §4) gives the tenant a new key, and the new key derives different salts. It does not change any committed spec: a lease already scheduled keeps its `spec_hash`, and the Agent already holds the envelope. Two consequences follow:
    - A retry of a delivery begun before the rotation needs the **old** seed, to re-derive the old salt. The tenant keeps the old seed until every lease scheduled under it is delivered or finalized.
    - After the rotation, new workloads use the new seed, and their salts are unrelated to the old ones.
-5. **Hiding after a key compromise.** The salt hides a spec only while the seed stays secret. Someone with the seed can derive the salts of that key's workloads and test guessed specs against the committed hashes. So a compromised key weakens the hiding of its own workloads, and a rotation (rule 4) limits the exposure to the workloads scheduled under the old key.
+5. **One workload id, one spec.** A workload id names one spec. The same seed, chain, id and spec give the same salt and so the same on-chain hash; a retry of the same workload is safe, and a new spec needs a new id. Workload ids are stored on chain, so a later seed compromise reveals every past salt for those ids, not only the current workload's.
+6. **Hiding after a key compromise.** The salt hides a spec only while the seed stays secret. Someone with the seed can derive the salts of that key's workloads and test guessed specs against the committed hashes. So a compromised key weakens the hiding of its own workloads, and a rotation (rule 4) limits the exposure to the workloads scheduled under the old key.
 
 ### Where this applies
 

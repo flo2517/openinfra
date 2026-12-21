@@ -79,15 +79,25 @@ func (r *WorkloadResource) Create(ctx context.Context, req resource.CreateReques
 		resp.Diagnostics.AddError("openinfra_workload id", err.Error())
 		return
 	}
-	salt, err := currentSalt.Salt(seed, workloadID)
+	client, err := tenantclient.NewFailoverClient(endpoints, seed, &http.Client{Timeout: chainTimeout})
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload chain client", err.Error())
+		return
+	}
+	genesis, err := client.GenesisHash(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload chain", err.Error())
+		return
+	}
+	salt, err := currentSalt.Salt(seed, genesis, workloadID)
 	if err != nil {
 		resp.Diagnostics.AddError("openinfra_workload salt", err.Error())
 		return
 	}
-
-	client, err := tenantclient.NewFailoverClient(endpoints, seed, &http.Client{Timeout: chainTimeout})
-	if err != nil {
-		resp.Diagnostics.AddError("openinfra_workload chain client", err.Error())
+	// BuildSpecBytes replaces an empty salt with a random one, which the tenant
+	// could not reproduce. Refuse anything but the derived 32 bytes before Submit.
+	if len(salt) != 32 {
+		resp.Diagnostics.AddError("openinfra_workload salt", "the spec salt must be 32 bytes")
 		return
 	}
 	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{

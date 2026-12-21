@@ -1,24 +1,21 @@
 package provider
 
-import "errors"
+import "github.com/openinfra/network/pkg/tenantclient"
 
-// saltSource supplies the 32-byte spec salt for one workload. The choice of
-// implementation is ADR-062 Q4 (derive from the key, or keep a random salt
-// out of state). Until that is decided, the only implementation refuses, so
-// no spec is sealed with a salt the tenant cannot reproduce.
+// saltSource supplies the 32-byte spec salt for one workload. The decision
+// (ADR-062 Q4, accepted: derive from the key) makes the salt a function of the
+// tenant key and the workload id, so state never holds it and a retry
+// reproduces the spec bytes.
 type saltSource interface {
-	Salt(seed []byte, workloadID string) ([]byte, error)
+	Salt(seed []byte, genesis [32]byte, workloadID string) ([]byte, error)
 }
 
-var errSaltDecisionPending = errors.New("openinfra_workload create: the spec salt is not decided yet (ADR-062 Q4); no workload is submitted until it is")
+// derivedSalt is the accepted salt source.
+type derivedSalt struct{}
 
-// pendingSalt is the current saltSource.
-type pendingSalt struct{}
-
-func (pendingSalt) Salt([]byte, string) ([]byte, error) {
-	return nil, errSaltDecisionPending
+func (derivedSalt) Salt(seed []byte, genesis [32]byte, workloadID string) ([]byte, error) {
+	return tenantclient.DeriveSpecSalt(seed, genesis, workloadID)
 }
 
-// currentSalt is the salt source Create uses. Changing it is the only edit
-// the Q4 decision needs in the apply path.
-var currentSalt saltSource = pendingSalt{}
+// currentSalt is the salt source Create uses.
+var currentSalt saltSource = derivedSalt{}
