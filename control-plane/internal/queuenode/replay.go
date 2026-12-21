@@ -151,4 +151,4 @@ func putU64(b []byte, v uint64) {
 
 // replayRoutes are the operations that consume a signed request: Receive and
 // Ack. (Append is idempotent by entry hash, so a replayed Append is stored once.)
-var replayRoutes = map[string]bool{MethodReceive: true, MethodAck: true}
+var replayRoutes = map[string]bool{PathReceive: true, PathAck: true}

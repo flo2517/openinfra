@@ -1,24 +1,28 @@
 package queuenode
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
 	"github.com/openinfra/network/internal/callerauth"
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/queueentry"
 	"github.com/openinfra/network/internal/queuestore"
+	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 )
 
 type fakeLeases map[uint64][32]byte
@@ -30,7 +34,7 @@ func (f fakeLeases) Consumer(id uint64) ([32]byte, bool) {
 
 type fixture struct {
 	node     *Node
-	url      string
+	conn     *grpc.ClientConn
 	genesis  [32]byte
 	provider [32]byte
 	caller   ed25519.PrivateKey
@@ -76,7 +80,7 @@ func newFixture(t *testing.T) *fixture {
 }
 
 // start (re)creates the node over the same store and replay directory, as a
-// restart would.
+// restart would, and dials it over loopback.
 func (f *fixture) start(t *testing.T) {
 	t.Helper()
 	n, err := New(Config{
@@ -90,45 +94,48 @@ func (f *fixture) start(t *testing.T) {
 	if err := n.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = n.Close() })
 	f.node = n
-	f.url = "http://" + n.Addr()
+	conn, err := grpc.NewClient(n.Addr(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.ForceCodec(RawCodec())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.conn = conn
+	t.Cleanup(func() { _ = conn.Close(); _ = n.Close() })
 }
 
-// sign builds the signed headers for one request and posts it.
-func (f *fixture) post(t *testing.T, route, method string, body []byte, signer ed25519.PrivateKey, lease uint64) *http.Response {
+// signed builds the metadata and invokes one method with a request signed by
+// signer over the exact frame. It returns the response or the gRPC error.
+func (f *fixture) signed(t *testing.T, path string, msg proto.Message, resp proto.Message, signer ed25519.PrivateKey, lease uint64) error {
 	t.Helper()
+	body, err := proto.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	nonce := [callerauth.NonceLen]byte{byte(lease), 1}
-	req, err := callerauth.Sign(signer, f.genesis, f.provider, method, lease, nonce, uint64(f.now.Add(time.Minute).Unix()), body)
+	req, err := callerauth.Sign(signer, f.genesis, f.provider, path, lease, nonce, uint64(f.now.Add(time.Minute).Unix()), frameOf(body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return f.send(t, route, req, body)
+	return f.send(t, path, req, body, resp)
 }
 
-func (f *fixture) send(t *testing.T, route string, req callerauth.Request, body []byte) *http.Response {
+func (f *fixture) send(t *testing.T, path string, req callerauth.Request, body []byte, resp proto.Message) error {
 	t.Helper()
-	hr, err := http.NewRequest(http.MethodPost, f.url+route, bytes.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	hr.Header.Set("X-OI-Method", req.Method)
-	hr.Header.Set("X-OI-Account", hex.EncodeToString(req.Account[:]))
-	hr.Header.Set("X-OI-Provider", hex.EncodeToString(req.Provider[:]))
-	hr.Header.Set("X-OI-Nonce", hex.EncodeToString(req.Nonce[:]))
-	hr.Header.Set("X-OI-Body-Hash", hex.EncodeToString(req.BodyHash[:]))
-	hr.Header.Set("X-OI-Lease-ID", fmt.Sprint(req.LeaseID))
-	hr.Header.Set("X-OI-Expires-At", fmt.Sprint(req.ExpiresAt))
-	hr.Header.Set("X-OI-Signature", hex.EncodeToString(req.Signature))
-	resp, err := http.DefaultClient.Do(hr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { resp.Body.Close() })
-	return resp
+	md := metadata.Pairs(
+		hdrAccount, hex.EncodeToString(req.Account[:]),
+		hdrProvider, hex.EncodeToString(req.Provider[:]),
+		hdrNonce, hex.EncodeToString(req.Nonce[:]),
+		hdrLeaseID, fmt.Sprint(req.LeaseID),
+		hdrExpiresAt, fmt.Sprint(req.ExpiresAt),
+		hdrSignature, hex.EncodeToString(req.Signature),
+	)
+	ctx := metadata.NewOutgoingContext(t.Context(), md)
+	return f.conn.Invoke(ctx, path, body, resp)
 }
 
-func (f *fixture) appendBody(t *testing.T, seq uint64, prev [32]byte, ct []byte) ([]byte, queueentry.Entry, []byte) {
+func (f *fixture) appendReq(t *testing.T, seq uint64, prev [32]byte, ct []byte) (*queuev1.AppendRequest, queueentry.Entry) {
 	t.Helper()
 	ctHash := sha256.Sum256(ct)
 	e := queueentry.Entry{
@@ -140,25 +147,32 @@ func (f *fixture) appendBody(t *testing.T, seq uint64, prev [32]byte, ct []byte)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sig, err := f.producer.Sign("openinfra-queue-entry-v1", core)
+	sig, err := f.producer.Sign(appendContext, core)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := json.Marshal(appendBody{
-		QueueID: e.QueueID, ProducerKey: e.ProducerKey, Sequence: seq, PrevEntryHash: prev,
-		Group: e.Group, PayloadHash: e.PayloadHash, CiphertextHash: ctHash, Deadline: e.Deadline,
-		CompositePublic: f.producer.PublicKey(), ProducerSignature: sig, Ciphertext: ct,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b, e, sig
+	return &queuev1.AppendRequest{
+		QueueId: e.QueueID, ProducerKey: e.ProducerKey[:], Sequence: seq,
+		PrevEntryHash: prev[:], Group: e.Group, PayloadHash: e.PayloadHash[:],
+		CiphertextHash: ctHash[:], Deadline: e.Deadline,
+		CompositePublicKey: f.producer.PublicKey(), ProducerSignature: sig, Ciphertext: ct,
+	}, e
 }
 
-func status(t *testing.T, r *http.Response) int {
+func (f *fixture) appendOK(t *testing.T, seq uint64, prev [32]byte, ct []byte) queueentry.Entry {
 	t.Helper()
-	io.Copy(io.Discard, r.Body)
-	return r.StatusCode
+	req, e := f.appendReq(t, seq, prev, ct)
+	if err := f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, f.caller, 0); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	return e
+}
+
+func wantCode(t *testing.T, err error, want codes.Code, what string) {
+	t.Helper()
+	if status.Code(err) != want {
+		t.Fatalf("%s: want %v, got %v (%v)", what, want, status.Code(err), err)
+	}
 }
 
 func TestDisabledNodeNeverBinds(t *testing.T) { // E6
@@ -169,7 +183,7 @@ func TestDisabledNodeNeverBinds(t *testing.T) { // E6
 
 func TestNonLoopbackAddressRefused(t *testing.T) {
 	f := newFixture(t)
-	_, err := New(Config{Enabled: true, ListenAddr: "0.0.0.0:0", Store: f.node.cfg.Store, Leases: fakeLeases{}})
+	_, err := New(Config{Enabled: true, ListenAddr: "0.0.0.0:0", Store: f.store, Leases: fakeLeases{}, ReplayDir: t.TempDir()})
 	if err != ErrNotLoopback {
 		t.Fatalf("want ErrNotLoopback, got %v", err)
 	}
@@ -177,151 +191,122 @@ func TestNonLoopbackAddressRefused(t *testing.T) {
 
 func TestHappyPathAppendReceiveAck(t *testing.T) {
 	f := newFixture(t)
-	body, e, _ := f.appendBody(t, 1, [32]byte{}, []byte("ciphertext-1"))
-	if c := status(t, f.post(t, "/queue/append", MethodAppend, body, f.caller, 0)); c != http.StatusOK {
-		t.Fatalf("append status %d", c)
+	e := f.appendOK(t, 1, [32]byte{}, []byte("ciphertext-1"))
+	rr := &queuev1.ReceiveRequest{QueueId: f.queueID, ProducerKey: e.ProducerKey[:], VisibilityBlocks: 10, MaxReceives: 3}
+	var rresp queuev1.ReceiveResponse
+	if err := f.signed(t, PathReceive, rr, &rresp, f.caller, 7); err != nil {
+		t.Fatalf("receive: %v", err)
 	}
-	rb, _ := json.Marshal(receiveBody{QueueID: f.queueID, ProducerKey: e.ProducerKey, VisibilityBlocks: 10, MaxReceives: 3})
-	resp := f.post(t, "/queue/receive", MethodReceive, rb, f.caller, 7)
-	if c := status(t, resp); c != http.StatusOK {
-		t.Fatalf("receive status %d", c)
+	if string(rresp.Ciphertext) != "ciphertext-1" || rresp.Sequence != 1 {
+		t.Fatalf("receive returned %+v", &rresp)
 	}
-	ab, _ := json.Marshal(ackBody{QueueID: f.queueID, ProducerKey: e.ProducerKey, Sequence: 1})
-	if c := status(t, f.post(t, "/queue/ack", MethodAck, ab, f.caller, 7)); c != http.StatusOK {
-		t.Fatalf("ack status %d", c)
+	ar := &queuev1.AckRequest{QueueId: f.queueID, ProducerKey: e.ProducerKey[:], Sequence: 1}
+	if err := f.signed(t, PathAck, ar, &queuev1.AckResponse{}, f.caller, 7); err != nil {
+		t.Fatalf("ack: %v", err)
 	}
 }
 
 func TestE1ForgedEd25519SignatureRefused(t *testing.T) {
 	f := newFixture(t)
-	body, _, _ := f.appendBody(t, 1, [32]byte{}, []byte("ct"))
+	req, _ := f.appendReq(t, 1, [32]byte{}, []byte("ct"))
+	body, _ := proto.Marshal(req)
 	_, other, _ := ed25519.GenerateKey(rand.Reader)
-	// Signed by a key that is not the account in the request header.
-	req, err := callerauth.Sign(other, f.genesis, f.provider, MethodAppend, 0, [16]byte{1}, uint64(f.now.Add(time.Minute).Unix()), body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Account = f.account
-	if c := status(t, f.send(t, "/queue/append", req, body)); c != http.StatusForbidden {
-		t.Fatalf("forged signature: want 403, got %d", c)
-	}
+	// Signed by another key, but presented under the lease consumer's account.
+	sreq, _ := callerauth.Sign(other, f.genesis, f.provider, PathAppend, 0, [16]byte{1}, uint64(f.now.Add(time.Minute).Unix()), frameOf(body))
+	sreq.Account = f.account
+	err := f.send(t, PathAppend, sreq, body, &queuev1.AppendResponse{})
+	wantCode(t, err, codes.PermissionDenied, "forged signature")
 }
 
 func TestE2MissingCompositeComponentRefused(t *testing.T) {
 	f := newFixture(t)
-	ct := []byte("ct")
-	ctHash := sha256.Sum256(ct)
-	e := queueentry.Entry{QueueID: f.queueID, ProducerKey: f.producer.ShortID(), Sequence: 1,
-		Group: []byte("g"), CiphertextHash: ctHash, Deadline: 1000}
-	core, _ := queueentry.CoreBytes(e)
-	sig, _ := f.producer.Sign("openinfra-queue-entry-v1", core)
+	req, _ := f.appendReq(t, 1, [32]byte{}, []byte("ct"))
 	// Keep only the Ed25519 half: the ML-DSA component is missing.
-	b, _ := json.Marshal(appendBody{QueueID: e.QueueID, ProducerKey: e.ProducerKey, Sequence: 1, Group: e.Group,
-		CiphertextHash: ctHash, Deadline: 1000, CompositePublic: f.producer.PublicKey(),
-		ProducerSignature: sig[:64], Ciphertext: ct})
-	if c := status(t, f.post(t, "/queue/append", MethodAppend, b, f.caller, 0)); c != http.StatusForbidden {
-		t.Fatalf("missing component: want 403, got %d", c)
-	}
+	req.ProducerSignature = req.ProducerSignature[:64]
+	err := f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, f.caller, 0)
+	wantCode(t, err, codes.PermissionDenied, "missing composite component")
 }
 
 func TestE3PublicKeyNotMatchingProducerRefused(t *testing.T) {
 	f := newFixture(t)
-	body, _, _ := f.appendBody(t, 1, [32]byte{}, []byte("ct"))
-	var b appendBody
-	_ = json.Unmarshal(body, &b)
+	req, _ := f.appendReq(t, 1, [32]byte{}, []byte("ct"))
 	other, _ := compositesig.GenerateKey(compositesig.Composite65)
-	b.CompositePublic = other.PublicKey()
-	mutated, _ := json.Marshal(b)
-	if c := status(t, f.post(t, "/queue/append", MethodAppend, mutated, f.caller, 0)); c != http.StatusForbidden {
-		t.Fatalf("wrong public key: want 403, got %d", c)
-	}
+	req.CompositePublicKey = other.PublicKey()
+	err := f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, f.caller, 0)
+	wantCode(t, err, codes.PermissionDenied, "wrong public key")
 }
 
 func TestE4NonConsumerReceiveRefused(t *testing.T) {
 	f := newFixture(t)
-	body, e, _ := f.appendBody(t, 1, [32]byte{}, []byte("ct"))
-	f.post(t, "/queue/append", MethodAppend, body, f.caller, 0)
+	e := f.appendOK(t, 1, [32]byte{}, []byte("ct"))
 	// Lease 7 belongs to f.account; a different, validly signed caller is refused.
 	_, stranger, _ := ed25519.GenerateKey(rand.Reader)
-	rb, _ := json.Marshal(receiveBody{QueueID: f.queueID, ProducerKey: e.ProducerKey, VisibilityBlocks: 10, MaxReceives: 3})
-	if c := status(t, f.post(t, "/queue/receive", MethodReceive, rb, stranger, 7)); c != http.StatusForbidden {
-		t.Fatalf("non-consumer receive: want 403, got %d", c)
-	}
+	rr := &queuev1.ReceiveRequest{QueueId: f.queueID, ProducerKey: e.ProducerKey[:], VisibilityBlocks: 10, MaxReceives: 3}
+	err := f.signed(t, PathReceive, rr, &queuev1.ReceiveResponse{}, stranger, 7)
+	wantCode(t, err, codes.PermissionDenied, "non-consumer receive")
 }
 
 func TestE5RequestSignedForAnotherMethodRefused(t *testing.T) {
 	f := newFixture(t)
-	body, _, _ := f.appendBody(t, 1, [32]byte{}, []byte("ct"))
-	// Signed for Ack, presented to the Append route.
-	req, _ := callerauth.Sign(f.caller, f.genesis, f.provider, MethodAck, 0, [16]byte{2}, uint64(f.now.Add(time.Minute).Unix()), body)
-	if c := status(t, f.send(t, "/queue/append", req, body)); c != http.StatusForbidden {
-		t.Fatalf("replay across methods: want 403, got %d", c)
-	}
-	// Signed for Append but the method header rewritten to Ack: the signature no longer verifies.
-	req2, _ := callerauth.Sign(f.caller, f.genesis, f.provider, MethodAppend, 0, [16]byte{3}, uint64(f.now.Add(time.Minute).Unix()), body)
-	req2.Method = MethodAck
-	if c := status(t, f.send(t, "/queue/ack", req2, body)); c != http.StatusForbidden {
-		t.Fatalf("rewritten method: want 403, got %d", c)
-	}
+	req, _ := f.appendReq(t, 1, [32]byte{}, []byte("ct"))
+	body, _ := proto.Marshal(req)
+	// Signed for Ack, presented to the Append path.
+	sreq, _ := callerauth.Sign(f.caller, f.genesis, f.provider, PathAck, 0, [16]byte{2}, uint64(f.now.Add(time.Minute).Unix()), frameOf(body))
+	err := f.send(t, PathAppend, sreq, body, &queuev1.AppendResponse{})
+	wantCode(t, err, codes.PermissionDenied, "replay across methods")
 }
 
 func TestExpiredRequestRefused(t *testing.T) {
 	f := newFixture(t)
-	body, _, _ := f.appendBody(t, 1, [32]byte{}, []byte("ct"))
-	req, _ := callerauth.Sign(f.caller, f.genesis, f.provider, MethodAppend, 0, [16]byte{4}, uint64(f.now.Unix()), body)
-	if c := status(t, f.send(t, "/queue/append", req, body)); c != http.StatusForbidden {
-		t.Fatalf("expired: want 403, got %d", c)
-	}
+	req, _ := f.appendReq(t, 1, [32]byte{}, []byte("ct"))
+	body, _ := proto.Marshal(req)
+	sreq, _ := callerauth.Sign(f.caller, f.genesis, f.provider, PathAppend, 0, [16]byte{4}, uint64(f.now.Unix()), frameOf(body))
+	err := f.send(t, PathAppend, sreq, body, &queuev1.AppendResponse{})
+	wantCode(t, err, codes.PermissionDenied, "expired request")
 }
 
 func TestReplayedReceiveRefused(t *testing.T) {
 	f := newFixture(t)
-	body, e, _ := f.appendBody(t, 1, [32]byte{}, []byte("ct"))
-	f.post(t, "/queue/append", MethodAppend, body, f.caller, 0)
-	rb, _ := json.Marshal(receiveBody{QueueID: f.queueID, ProducerKey: e.ProducerKey, VisibilityBlocks: 10, MaxReceives: 3})
-	req, _ := callerauth.Sign(f.caller, f.genesis, f.provider, MethodReceive, 7, [16]byte{9}, uint64(f.now.Add(time.Minute).Unix()), rb)
-	if c := status(t, f.send(t, "/queue/receive", req, rb)); c != http.StatusOK {
-		t.Fatalf("first receive: want 200, got %d", c)
+	e := f.appendOK(t, 1, [32]byte{}, []byte("ct"))
+	rr := &queuev1.ReceiveRequest{QueueId: f.queueID, ProducerKey: e.ProducerKey[:], VisibilityBlocks: 10, MaxReceives: 3}
+	body, _ := proto.Marshal(rr)
+	sreq, _ := callerauth.Sign(f.caller, f.genesis, f.provider, PathReceive, 7, [16]byte{9}, uint64(f.now.Add(time.Minute).Unix()), frameOf(body))
+	if err := f.send(t, PathReceive, sreq, body, &queuev1.ReceiveResponse{}); err != nil {
+		t.Fatalf("first receive: %v", err)
 	}
-	if c := status(t, f.send(t, "/queue/receive", req, rb)); c != http.StatusForbidden {
-		t.Fatalf("replayed receive: want 403, got %d", c)
-	}
+	err := f.send(t, PathReceive, sreq, body, &queuev1.ReceiveResponse{})
+	wantCode(t, err, codes.PermissionDenied, "replayed receive")
 }
 
 func TestReplayRefusedAfterRestart(t *testing.T) {
 	f := newFixture(t)
-	body, e, _ := f.appendBody(t, 1, [32]byte{}, []byte("ct"))
-	f.post(t, "/queue/append", MethodAppend, body, f.caller, 0)
-	rb, _ := json.Marshal(receiveBody{QueueID: f.queueID, ProducerKey: e.ProducerKey, VisibilityBlocks: 10, MaxReceives: 3})
-	rr, _ := callerauth.Sign(f.caller, f.genesis, f.provider, MethodReceive, 7, [16]byte{6}, uint64(f.now.Add(time.Minute).Unix()), rb)
-	if c := status(t, f.send(t, "/queue/receive", rr, rb)); c != http.StatusOK {
-		t.Fatalf("receive before ack: want 200, got %d", c)
+	e := f.appendOK(t, 1, [32]byte{}, []byte("ct"))
+	rr := &queuev1.ReceiveRequest{QueueId: f.queueID, ProducerKey: e.ProducerKey[:], VisibilityBlocks: 10, MaxReceives: 3}
+	if err := f.signed(t, PathReceive, rr, &queuev1.ReceiveResponse{}, f.caller, 7); err != nil {
+		t.Fatalf("receive before ack: %v", err)
 	}
-	ab, _ := json.Marshal(ackBody{QueueID: f.queueID, ProducerKey: e.ProducerKey, Sequence: 1})
-	req, _ := callerauth.Sign(f.caller, f.genesis, f.provider, MethodAck, 7, [16]byte{8}, uint64(f.now.Add(time.Minute).Unix()), ab)
-	if c := status(t, f.send(t, "/queue/ack", req, ab)); c != http.StatusOK {
-		t.Fatalf("first ack: want 200, got %d", c)
+	ar := &queuev1.AckRequest{QueueId: f.queueID, ProducerKey: e.ProducerKey[:], Sequence: 1}
+	body, _ := proto.Marshal(ar)
+	sreq, _ := callerauth.Sign(f.caller, f.genesis, f.provider, PathAck, 7, [16]byte{8}, uint64(f.now.Add(time.Minute).Unix()), frameOf(body))
+	if err := f.send(t, PathAck, sreq, body, &queuev1.AckResponse{}); err != nil {
+		t.Fatalf("first ack: %v", err)
 	}
 	// Restart: stop the node, start a new one over the same replay directory.
 	if err := f.node.Close(); err != nil {
 		t.Fatal(err)
 	}
 	f.start(t)
-	if c := status(t, f.send(t, "/queue/ack", req, ab)); c != http.StatusForbidden {
-		t.Fatalf("replayed ack after restart: want 403, got %d", c)
-	}
+	err := f.send(t, PathAck, sreq, body, &queuev1.AckResponse{})
+	wantCode(t, err, codes.PermissionDenied, "replayed ack after restart")
 }
 
 func TestReplayCacheDropsExpiredEntries(t *testing.T) {
 	f := newFixture(t)
-	body, e, _ := f.appendBody(t, 1, [32]byte{}, []byte("ct"))
-	f.post(t, "/queue/append", MethodAppend, body, f.caller, 0)
-	rb, _ := json.Marshal(receiveBody{QueueID: f.queueID, ProducerKey: e.ProducerKey, VisibilityBlocks: 10, MaxReceives: 3})
-	req, _ := callerauth.Sign(f.caller, f.genesis, f.provider, MethodReceive, 7, [16]byte{7}, uint64(f.now.Add(time.Minute).Unix()), rb)
-	if c := status(t, f.send(t, "/queue/receive", req, rb)); c != http.StatusOK {
-		t.Fatalf("receive: want 200, got %d", c)
+	e := f.appendOK(t, 1, [32]byte{}, []byte("ct"))
+	rr := &queuev1.ReceiveRequest{QueueId: f.queueID, ProducerKey: e.ProducerKey[:], VisibilityBlocks: 10, MaxReceives: 3}
+	if err := f.signed(t, PathReceive, rr, &queuev1.ReceiveResponse{}, f.caller, 7); err != nil {
+		t.Fatalf("receive: %v", err)
 	}
-	// Past the request's expiry the key is no longer needed; it is pruned on load.
 	if err := f.node.Close(); err != nil {
 		t.Fatal(err)
 	}
