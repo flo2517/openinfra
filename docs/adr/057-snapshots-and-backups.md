@@ -518,3 +518,56 @@ through the existing `docker-socket-proxy` allow-list (ADR-034 security notes), 
 (c) The exact deterministic archive behaviour of the Rust and Go tar libraries on the target providers. (d) The
 first Go release with `crypto/mldsa` (ADR-050 §Context, unconfirmed there). (e) The exact ADR-055 open questions
 3–10, which were read only in part. No code was built or run. This ADR changes documentation only.
+
+## Amendment 1 (Proposed): exact byte layout of ARCHIVE_V1 and the sealed format
+
+Status: Proposed. Not accepted. Written so that a second implementation (the Rust Agent, another provider) can reproduce the same bytes. Implemented in `control-plane/pkg/tenantsnapshot` (slice 0 of #349, PR #497; manifest signing on the following slice). §3.1 and §3.2 give the rules; this amendment gives the bytes. Where they differ, the bytes here are what the code does and what a vector pins.
+
+All integers are little-endian unless noted. `‖` is concatenation.
+
+**A. ARCHIVE_V1 record stream (§3.1).** Entries sorted by byte-wise path, strictly increasing, no duplicates.
+
+```
+record := u16 pathLen | path[pathLen] | u8 kind | u32 mode | u32 uid | u32 gid | i64 mtime | u64 dataLen | data[dataLen]
+end    := u16 0
+```
+
+- `path`: UTF-8 bytes, relative to the volume root, `/` separated; no leading `/`, no `\`, no empty, `.` or `..` segment; pathLen ≤ 65535.
+- `kind`: 1 = regular file (`data` = content), 2 = directory (`dataLen` = 0), 3 = symbolic link (`data` = link text, must resolve inside the volume: not absolute, not escaping with `..`).
+- `mode`: permission bits and setuid/setgid/sticky (`0o7777`) only.
+- `uid`, `gid`: numeric owner and group. `mtime`: seconds since the Unix epoch.
+- A stream always ends with `end`, so it is never empty.
+- Refused, with an explicit error and no partial output: hard links (link count > 1), devices, FIFOs, sockets, and any extended attribute (the scanner for extended attributes is a gap; see Known gaps below).
+
+**B. Stream blocks and hashes (§3.2).** The stream is cut into blocks of `BlockSize = 4096` bytes. The last block is zero-padded. `stream_len` is the unpadded length.
+
+```
+leaf_i       := SHA-256("openinfra-snapshot-leaf-v1\0" ‖ u64_le(i) ‖ block_i)        (block_i padded to 4096)
+node         := SHA-256("openinfra-snapshot-node-v1\0" ‖ left ‖ right)
+tree_root    := fold the leaves pairwise, level by level; an odd last node is promoted unchanged
+content_root := SHA-256("openinfra-snapshot-root-v1\0" ‖ tree_root ‖ u64_le(stream_len))
+```
+
+**C. Block encryption and chunks (§3.2).** Each block is sealed with ChaCha20-Poly1305 under the snapshot DEK (32 bytes), used once per snapshot.
+
+```
+nonce_i := u64_le(i) ‖ 0x00000000          (12 bytes)
+aad_i   := "openinfra-snapshot-block-v1\0" ‖ snapshot_id[32] ‖ u64_le(i)
+sealed_i := AEAD_Seal(DEK, nonce_i, block_i, aad_i)     (4096 + 16 bytes)
+```
+
+A chunk is up to 256 consecutive sealed blocks, concatenated in order (the last chunk may be shorter). `ciphertext_digest` = SHA-256 of the chunk ciphertext; `ciphertext_len` = its byte length. Chunk `index` starts at 0 and increases by one.
+
+**D. Manifest signature (§3.3).** The manifest bytes are the encoded manifest as stored. Its encoding stays open until the protobuf surface is accepted (ADR-055 G8).
+
+```
+manifest_hash  := SHA-256(manifest_bytes)
+signed_message := SHA-256("openinfra-snapshot-sig-v1\0" ‖ chain_genesis[32] ‖ snapshot_id[32] ‖ manifest_hash)
+signature      := compositesig.Sign(ctx = "openinfra-snapshot-manifest-v1", msg = signed_message)
+```
+
+`compositesig` is the composite Ed25519 + ML-DSA-65 construction of ADR-050 §1 (`control-plane/internal/compositesig`, Rust mirror in `agent-core`). It signs its own domain-separated message around `signed_message`, so a half cannot be replayed on its own. A signature valid under only one half is refused. `tenant_key_id` = blake2b-256 of the composite public key.
+
+**E. Test vector.** `ContentRootOf("openinfra-snapshot-vector-v1")` = `099bf974f3f24ceb22f66f7059d9a397ffe7f290e25275a0a7017eb2f2d6b230`. The Go test `TestContentRootVector` pins it. A Rust implementation must reproduce the same value.
+
+**Known gaps in this amendment.** Extended attributes are not yet detected (fail-closed is required by §3.1). The composite signature context string is this repository's choice, as ADR-050 left the context open.
