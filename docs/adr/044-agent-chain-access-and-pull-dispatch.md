@@ -480,3 +480,26 @@ Read for this document: `docs/adr/043-control-plane-optional-end-state.md` (full
 `protocol/proto/openinfra/agent/v1/agent.proto:82-97`, and `blockchain/pallets/scheduling/src/lib.rs`
 on branch `feat/onchain-scheduling-slice-1b-pallet-scheduling` (`:95-106,326-333,385-434,438-470,
 526-699`). That branch is not merged; line numbers refer to its head at the time of writing.
+
+## Amendment 3 — read the epoch record for replicated volumes and databases (Proposed, 2026-12-21)
+
+Status: **Proposed.** Not in force until the repository owner accepts it. Refs #350, ADR-058 §10, ADR-076.
+
+**Why.** A member of a replicated volume or managed-database group must verify, against finalized state,
+which epoch is current before it accepts a write (ADR-058 §5.3, ADR-076 §4). That is one storage read the
+Agent does not do today, so §2's list must grow. AGENTS.md requires an accepted ADR for any other chain read.
+
+**Change to §2 (reads).** Add one row:
+
+| Storage | Used for |
+|---|---|
+| `pallet-epoch::Epochs[resource_id]` (name settled by ADR-076) | the current finalized epoch and its writer account, for replicated volumes and database groups the Agent is a member of |
+
+**Scope limits.**
+- Finalized state only, never best-block, as in §2.
+- Read only for resources whose group definition names this Agent's account. No other epoch is read.
+- No new write. Epoch records are written only by the tenant's signed key (ADR-076 §2); the Agent never writes one.
+- Same finality rule as §1: a member that cannot verify finality refuses writes and reports degraded.
+
+**Tests required before code.** A read for a resource the Agent is not a member of returns nothing and
+writes nothing. A read below finality is refused. The Agent refuses writes when the read fails (fail closed).
