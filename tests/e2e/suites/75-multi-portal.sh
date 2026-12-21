@@ -85,10 +85,17 @@ register_cleanup "${compose[*]} start control-plane >/dev/null 2>&1 || true"
 rep_b_dir="$(mktemp -d)"
 rep_c_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$rep_b_dir\" \"$rep_c_dir\""
+# Each replica also binds its own OpenStack API listener. The default
+# (127.0.0.1:8087) is the port Compose publishes, and two replicas on it fail
+# with "address already in use". Export a per-replica value so the helper's
+# subshell inherits it; 8097/8098 are unpublished.
+export OPENSTACK_API_HTTP_ADDR=127.0.0.1:8097
 pid_b="$(start_extra_controlplane_worker "$rep_b_dir" 50091 8091)" \
   || fail "replica B did not start"
+export OPENSTACK_API_HTTP_ADDR=127.0.0.1:8098
 pid_c="$(start_extra_controlplane_worker "$rep_c_dir" 50092 8092)" \
   || fail "replica C did not start"
+unset OPENSTACK_API_HTTP_ADDR
 log "replica B (pid $pid_b) and replica C (pid $pid_c) are up"
 
 wait_until 90 2 "a replica takes a singleton loop" \
