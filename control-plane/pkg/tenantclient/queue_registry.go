@@ -2,7 +2,10 @@ package tenantclient
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+
+	"golang.org/x/crypto/blake2b"
 )
 
 // pallet-queue-registry (ADR-073): the runtime index is fixed at 24 for the
@@ -53,4 +56,41 @@ func (c *Client) RegisterQueue(ctx context.Context, queueIDHash, commitment [32]
 		return "", fmt.Errorf("submit register queue: %w", err)
 	}
 	return hash, nil
+}
+
+// Domain labels for the queue registry hashes (ADR-073 Amendment 1, Proposed).
+// Blake2b-256 of label || fields. Every variable-length field is preceded by
+// its length as a u32 little-endian; the fixed 32-byte fields are not.
+const (
+	QueueIDDomain         = "openinfra/queue-id/v1"
+	QueueCommitmentDomain = "openinfra/queue-commitment/v1"
+)
+
+// appendLenPrefixed appends the u32 little-endian length of b, then b.
+func appendLenPrefixed(out, b []byte) []byte {
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(b)))
+	return append(out, b...)
+}
+
+// QueueIDHash is queue_id_hash = blake2b-256("openinfra/queue-id/v1" ||
+// owner_account || len(queue_id) || queue_id). The owner is part of the
+// preimage, so the same name under two owners gives two registry entries.
+func QueueIDHash(owner [32]byte, queueID []byte) [32]byte {
+	buf := []byte(QueueIDDomain)
+	buf = append(buf, owner[:]...)
+	buf = appendLenPrefixed(buf, queueID)
+	return blake2b.Sum256(buf)
+}
+
+// QueueCommitment is commitment = blake2b-256("openinfra/queue-commitment/v1"
+// || len(queue_id) || queue_id || owner_account || replica_set_commitment ||
+// policy_hash). ADR-060 §5 names the fields; the two 32-byte inputs are fixed
+// by the amendment, not invented here.
+func QueueCommitment(queueID []byte, owner, replicaSet, policy [32]byte) [32]byte {
+	buf := []byte(QueueCommitmentDomain)
+	buf = appendLenPrefixed(buf, queueID)
+	buf = append(buf, owner[:]...)
+	buf = append(buf, replicaSet[:]...)
+	buf = append(buf, policy[:]...)
+	return blake2b.Sum256(buf)
 }
