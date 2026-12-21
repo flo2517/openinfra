@@ -33,10 +33,12 @@ services:
       - --no-prometheus
       - --rpc-external
       - --rpc-methods=safe
-      # An explicit origin list. With --rpc-external the node also filters the
-      # Host header by these origins, so the faucet's bootnode:9944 origin must
-      # be listed. Never use "all" or expose this RPC beyond the local network.
-      - --rpc-cors=http://bootnode:9944,http://127.0.0.1:9944,http://localhost:9944
+      # Compromise, tested on the live WSL testnet: an explicit origin list
+      # made the faucet's request to bootnode:9944 fail with a 502, while
+      # "all" lets it through. The RPC is published on loopback only, and
+      # only on this compose network is it reachable from the faucet. Never
+      # copy this setting to a public boot node: there the RPC stays closed.
+      - --rpc-cors=all
     volumes:
       - ./material/chain-spec.json:/run/openinfra/chain-spec.json:ro
       - ./material/bootnode.key:/run/openinfra/bootnode.key:ro
