@@ -13,8 +13,8 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/openinfra/network/internal/tenantclient"
 	"github.com/openinfra/network/internal/tenantkeystore"
+	"github.com/openinfra/network/pkg/tenantclient"
 )
 
 // Wallet seeds are read through loadWalletSeed (ADR-062 §3.1-§3.2):
