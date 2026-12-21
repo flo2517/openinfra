@@ -3410,6 +3410,20 @@ mod tests {
         let image = "busybox:1.36";
         let chain = Arc::new(MockChain::new());
         chain.with_lease(7, &lease_for(account, &definition, image));
+        // An on-chain-scheduled lease: the confirmation is keyed on this
+        // record (an off-chain create_lease lease has none and is never
+        // confirmed -- the worker skips it).
+        chain.with_scheduled(
+            7,
+            &SchedulingRecord {
+                workload_id_hash: [0x44; 32],
+                provider: account,
+                cpu: 2000,
+                ram: 4096,
+                storage: 10,
+                scheduled_at: 42,
+            },
+        );
         let submitter = Arc::new(ConfirmationSubmitter::with_timing(
             Arc::clone(&chain) as Arc<dyn ChainVerifier>,
             Arc::clone(&identity),

@@ -66,6 +66,13 @@
 //!   and the bounded attempts expire into the named residual above -- the
 //!   lease is terminal, there is nothing left to confirm. The Agent's own
 //!   rescan skips non-Active leases for the same reason.
+//! - `confirm_deployed_by_provider` is keyed on `ScheduledLeases[lease_id]`
+//!   (`UnknownLease` otherwise), a record only on-chain scheduling writes. A
+//!   lease created by the off-chain `create_lease` path has none, so the
+//!   worker reads the record first and, when it is absent, logs the cause
+//!   and submits nothing (a failed dispatch keeps its fee and no retry can
+//!   succeed). Such a lease stays unconfirmed; that is the dev stack's
+//!   default until `OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED=true`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -153,6 +160,13 @@ enum Outcome {
     /// the last error, when the final attempt failed rather than merely
     /// timing out.
     Pending(Option<ChainError>),
+    /// The lease has no `ScheduledLeases` record at the finalized head: it
+    /// was created by the off-chain `create_lease` path, and
+    /// `confirm_deployed_by_provider` can only fail `UnknownLease` for it
+    /// (the pallet keys the confirmation on that record). Nothing is
+    /// submitted: a failed dispatch keeps its fee (ADR-046 §2) and no retry
+    /// can change the outcome.
+    NotScheduledOnChain,
 }
 
 /// The single-flight provider-signed confirmation queue (design §4).
@@ -469,6 +483,18 @@ impl ConfirmationWorker {
                         "deploy confirmation landed on chain (DeployConfirmations re-read from verified finalized state)"
                     );
                 }
+                Outcome::NotScheduledOnChain => {
+                    warn!(
+                        lease_id,
+                        "deploy confirmation skipped: the lease has no ScheduledLeases record \
+                         at the finalized head (it was created by the off-chain create_lease \
+                         path, not by on-chain scheduling), so confirm_deployed_by_provider \
+                         would fail UnknownLease and keep its fee. The workload keeps running; \
+                         only an on-chain-scheduled lease (Control Plane started with \
+                         OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED=true and the chain \
+                         flag on) can be confirmed"
+                    );
+                }
                 Outcome::Pending(last_error) => {
                     warn!(
                         lease_id,
@@ -494,6 +520,8 @@ impl ConfirmationWorker {
         for attempt in 1..=self.timing.max_attempts.max(1) {
             match self.attempt(lease_id).await {
                 Ok(Outcome::Confirmed(block)) => return Outcome::Confirmed(block),
+                // Final: no retry can create the record the pallet keys on.
+                Ok(Outcome::NotScheduledOnChain) => return Outcome::NotScheduledOnChain,
                 Ok(Outcome::Pending(_)) => {
                     // Submitted and relayed, but the marker did not appear
                     // within the bounded wait: back off and try again (the
@@ -521,6 +549,15 @@ impl ConfirmationWorker {
         // second extrinsic.
         if let Some(block) = self.confirmed_block(lease_id).await? {
             return Ok(Outcome::Confirmed(block));
+        }
+
+        // `confirm_deployed_by_provider` requires `ScheduledLeases[lease_id]`
+        // (UnknownLease otherwise, fee kept). Only the on-chain scheduling
+        // path writes it, in the same dispatch that creates the lease, so a
+        // finalized lease without the record never gets one. Refuse to burn
+        // the bounded attempts (and fees) on an extrinsic that cannot succeed.
+        if self.verifier.read_scheduled(lease_id).await?.is_none() {
+            return Ok(Outcome::NotScheduledOnChain);
         }
 
         sign_and_submit(
@@ -604,6 +641,7 @@ mod tests {
         storage: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
         nonce: std::sync::atomic::AtomicU64,
         submissions: Mutex<Vec<Vec<u8>>>,
+        unscheduled: Mutex<std::collections::HashSet<u64>>,
         confirm_on_submit: bool,
         fail_reads: bool,
         finalized_number: u64,
@@ -615,6 +653,7 @@ mod tests {
                 storage: Mutex::new(HashMap::new()),
                 nonce: std::sync::atomic::AtomicU64::new(0),
                 submissions: Mutex::new(Vec::new()),
+                unscheduled: Mutex::new(std::collections::HashSet::new()),
                 confirm_on_submit: true,
                 fail_reads: false,
                 finalized_number: 100,
@@ -626,6 +665,14 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(codec::leases_storage_key(lease_id), lease.encode());
+            self
+        }
+
+        /// Turns the lease into an off-chain `create_lease` one: no
+        /// `ScheduledLeases` record. Every other lease reads as on-chain
+        /// scheduled (the pallet keys the confirmation on that record).
+        fn without_schedule_record(&self, lease_id: u64) -> &Self {
+            self.unscheduled.lock().unwrap().insert(lease_id);
             self
         }
 
@@ -702,7 +749,27 @@ mod tests {
             if self.fail_reads {
                 return Err(ChainError::NotSynced("mock: reads disabled".into()));
             }
-            Ok(self.storage.lock().unwrap().get(key).cloned())
+            if let Some(stored) = self.storage.lock().unwrap().get(key) {
+                return Ok(Some(stored.clone()));
+            }
+            if key.starts_with(&codec::scheduled_leases_map_prefix()) {
+                let lease_id =
+                    u64::from_le_bytes(key[key.len() - 8..].try_into().expect("8-byte key"));
+                if !self.unscheduled.lock().unwrap().contains(&lease_id) {
+                    return Ok(Some(
+                        codec::SchedulingRecord {
+                            workload_id_hash: [0x11; 32],
+                            provider: [0x22; 32],
+                            cpu: 100,
+                            ram: 64,
+                            storage: 1,
+                            scheduled_at: 90,
+                        }
+                        .encode(),
+                    ));
+                }
+            }
+            Ok(None)
         }
 
         async fn read_storage_keys_paged(
@@ -1042,6 +1109,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lease_without_a_scheduling_record_is_never_submitted() {
+        // The off-chain create_lease path leaves no ScheduledLeases record;
+        // confirm_deployed_by_provider would fail UnknownLease and keep its
+        // fee, so the worker submits nothing and does not burn its attempts.
+        let (identity, account, _dir) = test_identity(0x56);
+        let chain = Arc::new(MockChain::new());
+        let lease = chain.active_lease(account, [0x33; 32]);
+        chain.with_lease(12, &lease).without_schedule_record(12);
+
+        let submitter = ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            fast_timing(),
+        );
+        assert!(submitter.enqueue(12));
+        wait_drained(&submitter).await;
+        assert_eq!(chain.submission_count(), 0, "no doomed extrinsic is signed");
+        assert_eq!(chain.confirmation(12), 0);
+    }
+
+    #[tokio::test]
     async fn rescan_skips_terminal_absent_unparseable_and_stopped_records() {
         let (identity, account, _dir) = test_identity(0x55);
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1179,6 +1268,24 @@ mod tests {
                     // test bypasses).
                     r#"{"jsonrpc":"2.0","id":3,"result":{"specVersion":14,"transactionVersion":7}}"#
                         .to_string()
+                } else if request.contains("state_getStorage")
+                    && request.contains(&hex::encode(codec::scheduled_leases_map_prefix()))
+                {
+                    // The lease was scheduled on chain: the confirmation is
+                    // keyed on this record (UnknownLease without it).
+                    let record = codec::SchedulingRecord {
+                        workload_id_hash: [0x11; 32],
+                        provider: [0x22; 32],
+                        cpu: 100,
+                        ram: 64,
+                        storage: 1,
+                        scheduled_at: 90,
+                    }
+                    .encode();
+                    format!(
+                        r#"{{"jsonrpc":"2.0","id":4,"result":"0x{}"}}"#,
+                        hex::encode(record)
+                    )
                 } else if request.contains("state_getStorage") {
                     // Unconfirmed: the marker key has no value.
                     r#"{"jsonrpc":"2.0","id":4,"result":null}"#.to_string()
