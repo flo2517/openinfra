@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -11,12 +13,16 @@ func TestQueueCreateRefusesBadInputBeforeWallet(t *testing.T) {
 	var out bytes.Buffer
 	err := runQueueCreate([]string{"--wallet", "/nonexistent", "--chain", "http://127.0.0.1:9944"}, &out)
 	if err == nil || !strings.Contains(err.Error(), "missing required flags") {
-		t.Fatalf("missing hashes: got %v", err)
+		t.Fatalf("missing inputs: got %v", err)
 	}
-	err = runQueueCreate([]string{"--wallet", "/nonexistent", "--chain", "http://127.0.0.1:9944",
-		"--replica-set-commitment-hex", "zz", "--policy-hash-hex", strings.Repeat("22", 32)}, &out)
-	if err == nil || !strings.Contains(err.Error(), "--replica-set-commitment-hex") {
-		t.Fatalf("bad hex: got %v", err)
+	dir := t.TempDir()
+	replicas := filepath.Join(dir, "replicas.txt")
+	policy := filepath.Join(dir, "policy.txt")
+	os.WriteFile(replicas, []byte("zz\n"), 0o600)
+	os.WriteFile(policy, []byte("replication_factor=5\nwrite_quorum=3\nretention_days=14\nmax_receives=3\n"), 0o600)
+	_, _, err = readReplicaAndPolicy(replicas, policy)
+	if err == nil || !strings.Contains(err.Error(), "--replicas-file") {
+		t.Fatalf("bad replica line: got %v", err)
 	}
 	if _, err := queueIDBytes("abcd"); err == nil {
 		t.Fatal("a short queue id must be refused")

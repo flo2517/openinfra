@@ -25,24 +25,20 @@ func runQueueCreate(args []string, out io.Writer) error {
 	walletPath := fs.String("wallet", "", "the tenant's wallet seed file or keystore (the queue's owner)")
 	chainRPC := fs.String("chain", "", "the chain's JSON-RPC endpoint (loopback, or remote with --trust-rpc)")
 	queueIDHex := fs.String("queue-id-hex", "", "optional 32-byte random queue id; generated when empty")
-	replicaSetHex := fs.String("replica-set-commitment-hex", "", "the replica set commitment, 32 bytes (ADR-070 R=5, W=3)")
-	policyHex := fs.String("policy-hash-hex", "", "the queue policy hash, 32 bytes")
+	replicasFile := fs.String("replicas-file", "", "the replica set: one provider id (64 hex chars) per line; sorted and hashed here, duplicates refused")
+	policyFile := fs.String("policy-file", "", "the policy: key=value lines for replication_factor, write_quorum, retention_days, max_receives")
 	trustRPC := fs.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (prints a warning on every run)")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: tenantctl queue create --wallet <seed-file> --chain <json-rpc> --replica-set-commitment-hex <hex32> --policy-hash-hex <hex32> [--queue-id-hex <hex32>] [--trust-rpc]")
+		fmt.Fprintln(os.Stderr, "usage: tenantctl queue create --wallet <seed-file> --chain <json-rpc> --replicas-file <file> --policy-file <file> [--queue-id-hex <hex32>] [--trust-rpc]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *walletPath == "" || *chainRPC == "" || *replicaSetHex == "" || *policyHex == "" {
-		return errors.New("missing required flags: --wallet, --chain, --replica-set-commitment-hex and --policy-hash-hex")
+	if *walletPath == "" || *chainRPC == "" || *replicasFile == "" || *policyFile == "" {
+		return errors.New("missing required flags: --wallet, --chain, --replicas-file and --policy-file")
 	}
-	replicaSet, err := parseHex32Flag("--replica-set-commitment-hex", *replicaSetHex)
-	if err != nil {
-		return err
-	}
-	policy, err := parseHex32Flag("--policy-hash-hex", *policyHex)
+	replicaSet, policy, err := readReplicaAndPolicy(*replicasFile, *policyFile)
 	if err != nil {
 		return err
 	}
@@ -99,12 +95,33 @@ func queueIDBytes(raw string) ([]byte, error) {
 	return id, nil
 }
 
-func parseHex32Flag(name, raw string) ([32]byte, error) {
-	var out [32]byte
-	b, err := hex.DecodeString(raw)
-	if err != nil || len(b) != 32 {
-		return out, fmt.Errorf("%s must be 32 bytes of hex", name)
+// readReplicaAndPolicy reads the two commitment inputs from their files and
+// returns their 32-byte hashes (ADR-073 Amendment 1).
+func readReplicaAndPolicy(replicasPath, policyPath string) ([32]byte, [32]byte, error) {
+	var zero [32]byte
+	rawReplicas, err := os.ReadFile(replicasPath)
+	if err != nil {
+		return zero, zero, fmt.Errorf("read --replicas-file: %w", err)
 	}
-	copy(out[:], b)
-	return out, nil
+	ids, err := tenantclient.ParseReplicaList(string(rawReplicas))
+	if err != nil {
+		return zero, zero, fmt.Errorf("--replicas-file: %w", err)
+	}
+	replicaSet, err := tenantclient.ReplicaSetCommitment(ids)
+	if err != nil {
+		return zero, zero, err
+	}
+	rawPolicy, err := os.ReadFile(policyPath)
+	if err != nil {
+		return zero, zero, fmt.Errorf("read --policy-file: %w", err)
+	}
+	p, err := tenantclient.ParsePolicyList(string(rawPolicy))
+	if err != nil {
+		return zero, zero, fmt.Errorf("--policy-file: %w", err)
+	}
+	policy, err := tenantclient.PolicyHash(p)
+	if err != nil {
+		return zero, zero, err
+	}
+	return replicaSet, policy, nil
 }

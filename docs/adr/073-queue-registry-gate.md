@@ -81,6 +81,12 @@ commitment    = blake2b-256("openinfra/queue-commitment/v1"    || len(queue_id) 
                                                               || replica_set_commitment || policy_hash)
 ```
 
-`replica_set_commitment` and `policy_hash` are 32-byte values the owner supplies. Their own derivation is not fixed here: the replica set rule belongs to ADR-070, and the policy hash is still to be defined.
+Both inputs are now defined.
 
-Vectors shared by Go and Rust: `control-plane/pkg/tenantclient/testdata/queue-registry-vectors.json`. The Go test `TestQueueHashVectors` checks them. The values were also computed with an independent Python implementation, and the two agree.
+**Policy.** `policy_hash = blake2b-256("openinfra/queue-policy/v1" || u32le(len(P)) || P)`, where `P` is the canonical protobuf wire encoding of the policy: fields in ascending number order, each a varint, zero values omitted. Field numbers are fixed by this amendment: 1 `replication_factor`, 2 `write_quorum`, 3 `retention_days`, 4 `max_receives`. Refused: quorum of zero or above the replication factor, and a zero count. The defaults of ADR-070 and ADR-060 are R=5, W=3, 14 days.
+
+**Replica set.** `replica_set_commitment = blake2b-256("openinfra/queue-replica-set/v1" || u32le(n) || id_1 || ... || id_n)`, where the 32-byte provider ids are sorted ascending. Refused: an empty set and a duplicate provider. The commitment does not depend on the order given.
+
+The client reads the replica set from a file (one hex provider id per line) and the policy from a file (`key=value` lines). It hashes both itself.
+
+Vectors shared by Go and Rust: `control-plane/pkg/tenantclient/testdata/queue-registry-vectors.json`. The Go test `TestQueueHashVectors` and the Rust test `shared_vectors_match_go` (pallet branch) both check them. The values were also computed with an independent Python implementation, and the two agree.
