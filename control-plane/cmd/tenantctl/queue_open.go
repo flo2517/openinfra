@@ -1,8 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -102,7 +102,7 @@ func readConsumerPrivateKey(path string) (*hybridkem.PrivateKey, error) {
 // writeOpened prints the plaintext only after openReceived succeeded.
 func writeOpened(out io.Writer, sequence uint64, plaintext []byte) error {
 	return json.NewEncoder(out).Encode(map[string]any{
-		"sequence":  sequence,
-		"plaintext": string(bytes.Clone(plaintext)),
+		"sequence":         sequence,
+		"plaintext_base64": base64.StdEncoding.EncodeToString(plaintext),
 	})
 }
