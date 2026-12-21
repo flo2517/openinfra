@@ -10,6 +10,7 @@ use std::fs::File;
 use std::future::Future;
 use std::ops::RangeInclusive;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +26,7 @@ use crate::secret::Key;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Seconds (ADR-065 §7).
 const KEEPALIVE: &str = "25";
 
@@ -185,7 +187,7 @@ impl<C: Containers> Helper<C> {
         container_id: &str,
     ) -> Result<Option<Namespace>, String> {
         check_container_id(container_id)?;
-        let Some(container) = self.containers.inspect(container_id).await? else {
+        let Some(container) = self.inspect(container_id).await? else {
             return Ok(None);
         };
         check_owned(&container, lease_id)?;
@@ -195,11 +197,27 @@ impl<C: Containers> Helper<C> {
         let handle = File::open(format!("/proc/{pid}/ns/net"))
             .map_err(|error| format!("cannot open the container namespace: {error}"))?;
         // The handle is the container's only if the PID still is.
-        let still = self.containers.inspect(container_id).await?;
+        let still = self.inspect(container_id).await?;
         if still.and_then(|c| c.pid) != Some(pid) {
             return Err("container restarted while being inspected".into());
         }
+        // A container on the host network has no namespace of its own: the
+        // tunnel would land on the provider host itself.
+        let inode = |found: std::io::Result<std::fs::Metadata>| {
+            found
+                .map(|metadata| metadata.ino())
+                .map_err(|error| format!("cannot identify a network namespace: {error}"))
+        };
+        if inode(handle.metadata())? == inode(std::fs::metadata("/proc/self/ns/net"))? {
+            return Err("container shares the host network namespace".into());
+        }
         Ok(Some(Namespace { handle }))
+    }
+
+    async fn inspect(&self, id: &str) -> Result<Option<Container>, String> {
+        tokio::time::timeout(INSPECT_TIMEOUT, self.containers.inspect(id))
+            .await
+            .map_err(|_| "inspecting the container timed out".to_string())?
     }
 
     pub async fn handle(&self, request: Request) -> Response {
@@ -270,10 +288,10 @@ impl<C: Containers> Helper<C> {
             "/dev/stdin",
         ];
 
-        if run_in(&ns, &["ip", "link", "show", "dev", &name], None)
+        let fresh = run_in(&ns, &["ip", "link", "show", "dev", &name], None)
             .await
-            .is_err()
-        {
+            .is_err();
+        if fresh {
             // A leftover of an interrupted attach would block the name.
             let _ = run(&["ip", "link", "del", "dev", &name], None).await;
             match &self.link {
@@ -297,13 +315,24 @@ impl<C: Containers> Helper<C> {
             // Already attached: only the key or port may have changed.
             run_in(&ns, &configure, Some(key.as_bytes())).await?;
         }
-        run_in(
-            &ns,
-            &["ip", "addr", "replace", &address, "dev", &name],
-            None,
-        )
-        .await?;
-        run_in(&ns, &["ip", "link", "set", &name, "up"], None).await?;
+        let up = async {
+            run_in(
+                &ns,
+                &["ip", "addr", "replace", &address, "dev", &name],
+                None,
+            )
+            .await?;
+            run_in(&ns, &["ip", "link", "set", &name, "up"], None).await
+        }
+        .await;
+        if let Err(error) = up {
+            // A new interface that cannot come up (a port already taken) is
+            // removed rather than left half configured.
+            if fresh {
+                let _ = run_in(&ns, &["ip", "link", "del", "dev", &name], None).await;
+            }
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -424,4 +453,129 @@ async fn answer<C: Containers>(
     let mut reply = serde_json::to_vec(&response)?;
     reply.push(b'\n');
     stream.write_all(&reply).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Answers every id with the same container.
+    struct One(Container);
+
+    impl Containers for One {
+        async fn inspect(&self, _id: &str) -> Result<Option<Container>, String> {
+            Ok(Some(self.0.clone()))
+        }
+    }
+
+    const ID: &str = "0123456789ab";
+
+    fn container(managed: &str, lease: &str) -> Container {
+        Container {
+            // This test process: in the "host" namespace by definition.
+            pid: Some(std::process::id()),
+            labels: HashMap::from([
+                ("openinfra.managed".into(), managed.into()),
+                ("openinfra.lease_id".into(), lease.into()),
+            ]),
+        }
+    }
+
+    /// Every case here is refused before any command runs, so none needs root.
+    async fn refusal(container: Container, request: Request) -> String {
+        let helper = Helper::new(One(container), 51820..=51999, LinkKind::Kernel);
+        helper.handle(request).await.error.expect("refused")
+    }
+
+    fn attach(container_id: &str, slot: u8, listen_port: u16) -> Request {
+        Request::Attach {
+            lease_id: 7,
+            container_id: container_id.into(),
+            slot,
+            listen_port,
+            private_key: Key([1; 32]),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_leases_own_managed_container_is_touched() {
+        let unmanaged = refusal(container("false", "7"), attach(ID, 0, 51820)).await;
+        assert!(unmanaged.contains("not managed"), "{unmanaged}");
+        let other = refusal(container("true", "8"), attach(ID, 0, 51820)).await;
+        assert!(other.contains("this lease"), "{other}");
+        let detach = Request::Detach {
+            lease_id: 7,
+            container_id: ID.into(),
+        };
+        let other = refusal(container("true", "8"), detach).await;
+        assert!(other.contains("this lease"), "{other}");
+    }
+
+    #[tokio::test]
+    async fn a_container_on_the_host_network_is_refused() {
+        let error = refusal(container("true", "7"), attach(ID, 0, 51820)).await;
+        assert!(error.contains("host network namespace"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn arguments_out_of_bounds_are_refused() {
+        let owned = || container("true", "7");
+        for id in ["", "short", "../../etc/passwd", "--help-me-please"] {
+            let error = refusal(owned(), attach(id, 0, 51820)).await;
+            assert!(error.contains("container id"), "{id}: {error}");
+        }
+        let error = refusal(owned(), attach(ID, 16, 51820)).await;
+        assert!(error.contains("slot"), "{error}");
+        let error = refusal(owned(), attach(ID, 0, 53)).await;
+        assert!(error.contains("port"), "{error}");
+
+        let peer = |key, slot| Peer {
+            public_key: Key([key; 32]),
+            slot,
+            endpoint: None,
+            preshared_key: None,
+        };
+        for peers in [
+            vec![peer(1, 16)],
+            vec![peer(1, 2), peer(2, 2)],
+            vec![peer(1, 2), peer(1, 3)],
+            (0..16).map(|n| peer(n, n)).collect(),
+        ] {
+            let request = Request::SetPeers {
+                lease_id: 7,
+                container_id: ID.into(),
+                peers,
+            };
+            let error = refusal(owned(), request).await;
+            assert!(error.contains("peer"), "{error}");
+        }
+    }
+
+    #[test]
+    fn handshakes_are_read_from_wg_output() {
+        let key = Key([3; 32]).to_base64();
+        let parsed = parse_handshakes(&format!("{key}\t0\n{key}\t17\ngarbage\n"));
+        assert_eq!(parsed.len(), 2);
+        assert_eq!((parsed[0].at, parsed[1].at), (None, Some(17)));
+    }
+
+    #[tokio::test]
+    async fn a_caller_with_another_uid_is_not_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("mesh.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let uid = std::fs::metadata(&socket).unwrap().uid();
+        let helper = Arc::new(Helper::new(
+            One(container("true", "7")),
+            51820..=51999,
+            LinkKind::Kernel,
+        ));
+        tokio::spawn(serve(helper, listener, uid + 1));
+        let client = crate::protocol::HelperClient::new(&socket);
+        let error = client.call(&attach(ID, 0, 51820)).await.unwrap_err();
+        assert!(
+            !matches!(error, crate::protocol::CallError::Refused(_)),
+            "the request was processed: {error}"
+        );
+    }
 }

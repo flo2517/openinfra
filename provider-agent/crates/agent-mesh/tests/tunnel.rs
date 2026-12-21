@@ -3,6 +3,9 @@
 //! that it also runs on kernels without the WireGuard module):
 //!
 //! `cargo test -p agent-mesh --test tunnel -- --ignored`
+//!
+//! `OPENINFRA_MESH_TEST_IMAGE=<image with sleep>` runs it between two Docker
+//! containers, and `OPENINFRA_MESH_TEST_LINK=kernel` on the kernel module.
 
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
@@ -11,40 +14,81 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_mesh::addressing::interface_name;
+use agent_mesh::docker::DockerContainers;
 use agent_mesh::helper::{serve, Container, Containers, Helper, LinkKind};
 use agent_mesh::keys::KeyStore;
 use agent_mesh::protocol::{CallError, HelperClient, Peer, Request};
 use agent_mesh::secret::Key;
 use tokio::net::UnixListener;
 
-const ID_A: &str = "aaaaaaaaaaaa";
-const ID_B: &str = "bbbbbbbbbbbb";
 const LEASE_A: u64 = 9_000_001;
 const LEASE_B: u64 = 9_000_002;
 
-/// A process alone in its own network namespace: all a container is here.
-struct Netns(Child);
+fn image() -> Option<String> {
+    std::env::var("OPENINFRA_MESH_TEST_IMAGE").ok()
+}
 
-impl Netns {
-    fn new() -> Self {
-        let child = Command::new("unshare")
-            .args(["--net", "sleep", "600"])
-            .stdin(Stdio::null())
-            .spawn()
-            .expect("unshare");
-        let own = std::fs::metadata("/proc/self/ns/net").unwrap().ino();
-        let theirs = format!("/proc/{}/ns/net", child.id());
-        let started = Instant::now();
-        while std::fs::metadata(&theirs).map(|m| m.ino()).unwrap_or(own) == own {
-            assert!(started.elapsed() < Duration::from_secs(5), "no namespace");
-            std::thread::sleep(Duration::from_millis(10));
+fn docker(args: &[&str]) -> String {
+    let output = Command::new("docker").args(args).output().expect("docker");
+    assert!(output.status.success(), "docker {args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+/// A running workload in its own network namespace: a bare process, or a real
+/// labelled Docker container.
+struct Workload {
+    id: String,
+    pid: u32,
+    process: Option<Child>,
+}
+
+impl Workload {
+    fn start(fake_id: &str, lease_id: u64) -> Self {
+        match image() {
+            Some(image) => {
+                let id = docker(&[
+                    "run",
+                    "-d",
+                    "--label",
+                    "openinfra.managed=true",
+                    "--label",
+                    &format!("openinfra.lease_id={lease_id}"),
+                    &image,
+                    "sleep",
+                    "600",
+                ]);
+                let pid = docker(&["inspect", "-f", "{{.State.Pid}}", &id]);
+                Workload {
+                    id,
+                    pid: pid.parse().unwrap(),
+                    process: None,
+                }
+            }
+            None => {
+                let child = Command::new("unshare")
+                    .args(["--net", "sleep", "600"])
+                    .stdin(Stdio::null())
+                    .spawn()
+                    .expect("unshare");
+                let own = std::fs::metadata("/proc/self/ns/net").unwrap().ino();
+                let theirs = format!("/proc/{}/ns/net", child.id());
+                let started = Instant::now();
+                while std::fs::metadata(&theirs).map(|m| m.ino()).unwrap_or(own) == own {
+                    assert!(started.elapsed() < Duration::from_secs(5), "no namespace");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Workload {
+                    id: fake_id.into(),
+                    pid: child.id(),
+                    process: Some(child),
+                }
+            }
         }
-        Netns(child)
     }
 
     fn succeeds(&self, argv: &[&str]) -> bool {
         Command::new("nsenter")
-            .arg(format!("--net=/proc/{}/ns/net", self.0.id()))
+            .arg(format!("--net=/proc/{}/ns/net", self.pid))
             .args(argv)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -58,29 +102,55 @@ impl Netns {
     }
 }
 
-impl Drop for Netns {
+impl Drop for Workload {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        match &mut self.process {
+            Some(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            None => {
+                docker(&["rm", "-f", &self.id]);
+            }
+        }
     }
 }
 
-struct Fake(HashMap<String, Container>);
+/// `kernel` runs what a provider host runs.
+fn link_kind() -> LinkKind {
+    match std::env::var("OPENINFRA_MESH_TEST_LINK").as_deref() {
+        Ok("kernel") => LinkKind::Kernel,
+        _ => LinkKind::Userspace("wireguard-go".into()),
+    }
+}
 
-impl Containers for Fake {
+enum Source {
+    Fake(HashMap<String, Container>),
+    Docker(DockerContainers),
+}
+
+impl Containers for Source {
     async fn inspect(&self, id: &str) -> Result<Option<Container>, String> {
-        Ok(self.0.get(id).cloned())
+        match self {
+            Source::Fake(known) => Ok(known.get(id).cloned()),
+            Source::Docker(docker) => docker.inspect(id).await,
+        }
     }
 }
 
-fn container(netns: &Netns, lease_id: u64) -> Container {
-    Container {
-        pid: Some(netns.0.id()),
-        labels: HashMap::from([
+fn source(workloads: [(&Workload, u64); 2]) -> Source {
+    if image().is_some() {
+        return Source::Docker(DockerContainers::connect().unwrap());
+    }
+    let known = workloads.into_iter().map(|(workload, lease_id)| {
+        let labels = HashMap::from([
             ("openinfra.managed".into(), "true".into()),
             ("openinfra.lease_id".into(), lease_id.to_string()),
-        ]),
-    }
+        ]);
+        let pid = Some(workload.pid);
+        (workload.id.clone(), Container { pid, labels })
+    });
+    Source::Fake(known.collect())
 }
 
 fn peer(public_key: Key, slot: u8, port: u16) -> Peer {
@@ -95,87 +165,79 @@ fn peer(public_key: Key, slot: u8, port: u16) -> Peer {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root, ip, wg, nsenter, ping and wireguard-go"]
 async fn two_namespaces_reach_each_other_until_the_peer_is_removed() {
-    let (a, b) = (Netns::new(), Netns::new());
+    let a = Workload::start("aaaaaaaaaaaa", LEASE_A);
+    let b = Workload::start("bbbbbbbbbbbb", LEASE_B);
     let dir = tempfile::tempdir().unwrap();
     let keys = KeyStore::open(dir.path().join("keys")).unwrap();
-    let containers = Fake(HashMap::from([
-        (ID_A.to_string(), container(&a, LEASE_A)),
-        (ID_B.to_string(), container(&b, LEASE_B)),
-    ]));
-    let helper = Arc::new(Helper::new(
-        containers,
-        51820..=51999,
-        LinkKind::Userspace("wireguard-go".into()),
-    ));
+    let containers = source([(&a, LEASE_A), (&b, LEASE_B)]);
+    let helper = Arc::new(Helper::new(containers, 51820..=51999, link_kind()));
     let socket = dir.path().join("mesh.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let uid = std::fs::metadata(&socket).unwrap().uid();
     tokio::spawn(serve(helper, listener, uid));
     let client = HelperClient::new(&socket);
 
-    let attach = |lease_id, container_id: &str, slot, listen_port| Request::Attach {
+    let attach = |lease_id, workload: &Workload, slot, listen_port| Request::Attach {
         lease_id,
-        container_id: container_id.into(),
+        container_id: workload.id.clone(),
         slot,
         listen_port,
         private_key: keys.private_key(lease_id).unwrap(),
     };
-    let set_peers = |lease_id, container_id: &str, peers| Request::SetPeers {
+    let set_peers = |lease_id, workload: &Workload, peers| Request::SetPeers {
         lease_id,
-        container_id: container_id.into(),
+        container_id: workload.id.clone(),
         peers,
+    };
+    let detach = |lease_id, workload: &Workload| Request::Detach {
+        lease_id,
+        container_id: workload.id.clone(),
     };
 
     // Another lease's container is not the caller's to touch.
-    let refused = client.call(&attach(LEASE_A, ID_B, 0, 51901)).await;
+    let refused = client.call(&attach(LEASE_A, &b, 0, 51901)).await;
     assert!(matches!(refused, Err(CallError::Refused(_))), "{refused:?}");
 
-    client.call(&attach(LEASE_A, ID_A, 0, 51901)).await.unwrap();
-    client.call(&attach(LEASE_B, ID_B, 1, 51902)).await.unwrap();
+    client.call(&attach(LEASE_A, &a, 0, 51901)).await.unwrap();
+    // A port already taken leaves nothing behind, and can be retried.
+    let taken = client.call(&attach(LEASE_B, &b, 1, 51901)).await;
+    assert!(matches!(taken, Err(CallError::Refused(_))), "{taken:?}");
+    let name_b = interface_name(LEASE_B);
+    assert!(!b.succeeds(&["ip", "link", "show", "dev", &name_b]));
+    client.call(&attach(LEASE_B, &b, 1, 51902)).await.unwrap();
     // Idempotent, as after an Agent restart.
-    client.call(&attach(LEASE_A, ID_A, 0, 51901)).await.unwrap();
+    client.call(&attach(LEASE_A, &a, 0, 51901)).await.unwrap();
 
     let public_a = keys.public_key(LEASE_A).unwrap();
     let public_b = keys.public_key(LEASE_B).unwrap();
     let to_b = vec![peer(public_b.clone(), 1, 51902)];
     client
-        .call(&set_peers(LEASE_A, ID_A, to_b.clone()))
+        .call(&set_peers(LEASE_A, &a, to_b.clone()))
         .await
         .unwrap();
     client
-        .call(&set_peers(LEASE_B, ID_B, vec![peer(public_a, 0, 51901)]))
+        .call(&set_peers(LEASE_B, &b, vec![peer(public_a, 0, 51901)]))
         .await
         .unwrap();
 
     assert!(a.reaches("10.254.0.2"), "A does not reach B");
     assert!(b.reaches("10.254.0.1"), "B does not reach A");
-    let handshakes = client.call(&set_peers(LEASE_A, ID_A, to_b)).await.unwrap();
+    let handshakes = client.call(&set_peers(LEASE_A, &a, to_b)).await.unwrap();
     assert_eq!(handshakes.len(), 1);
     assert_eq!(handshakes[0].public_key, public_b);
     assert!(handshakes[0].at.is_some());
 
     // Revocation: A drops the peer, and traffic stops both ways.
     client
-        .call(&set_peers(LEASE_A, ID_A, Vec::new()))
+        .call(&set_peers(LEASE_A, &a, Vec::new()))
         .await
         .unwrap();
     assert!(!a.reaches("10.254.0.2"), "A still reaches B");
     assert!(!b.reaches("10.254.0.1"), "B still reaches A");
 
-    let detach = Request::Detach {
-        lease_id: LEASE_A,
-        container_id: ID_A.into(),
-    };
-    client.call(&detach).await.unwrap();
-    client.call(&detach).await.unwrap();
-    let name = interface_name(LEASE_A);
-    assert!(!a.succeeds(&["ip", "link", "show", "dev", &name]));
-
-    client
-        .call(&Request::Detach {
-            lease_id: LEASE_B,
-            container_id: ID_B.into(),
-        })
-        .await
-        .unwrap();
+    client.call(&detach(LEASE_A, &a)).await.unwrap();
+    client.call(&detach(LEASE_A, &a)).await.unwrap();
+    let name_a = interface_name(LEASE_A);
+    assert!(!a.succeeds(&["ip", "link", "show", "dev", &name_a]));
+    client.call(&detach(LEASE_B, &b)).await.unwrap();
 }
