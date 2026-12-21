@@ -1,0 +1,18 @@
+[package]
+name = "agent-pgdb"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+agent-api = { path = "../agent-api" }
+agent-core = { path = "../agent-core" }
+agent-executor = { path = "../agent-executor" }
+async-trait = "0.1"
+uuid = { version = "1", features = ["v4"] }
+rand = "0.8"
+hex = "0.4"
+thiserror = "1.0"
+tokio = { version = "1.0", features = ["full"] }
+
+[dev-dependencies]
