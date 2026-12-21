@@ -567,16 +567,29 @@ node_genesis_hash() {
 # Compares SHA-256 digests (the WASM is megabytes). Prints a message and returns
 # 1 on a mismatch, so the caller fails before any Agent is started.
 spec_code_matches_node() {
-  local spec="$1" genesis_hash node_code_hex spec_digest node_digest
+  local spec="$1" genesis_hash spec_digest node_digest rpc_error
   genesis_hash="$(node_genesis_hash)"
-  [[ -n "$genesis_hash" ]] || { log "cannot read the running node's genesis hash (is blockchain-node up on 127.0.0.1:9944?)"; return 1; }
-  node_code_hex="$(curl -sf -H 'content-type: application/json' \
+  if [[ -z "$genesis_hash" ]]; then
+    log "CANNOT CHECK GENESIS: the running node did not answer chain_getBlockHash(0) on 127.0.0.1:9944 (is blockchain-node up?). This is not a mismatch."
+    return 1
+  fi
+  # The WASM is megabytes: it is piped through stdin, never passed as an
+  # argument (a single argument over 128 KiB fails, which produced an empty
+  # digest and a false mismatch). A node RPC error (for example a pruned block
+  # 0 state) is reported on its own, distinct from a mismatch.
+  node_digest="$(curl -sf -H 'content-type: application/json' \
     --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"state_getStorage\",\"params\":[\"0x3a636f6465\",\"$genesis_hash\"]}" \
-    http://127.0.0.1:9944/ | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["result"] or "")')"
-  [[ -n "$node_code_hex" ]] || { log "the running node returned no :code at its genesis"; return 1; }
-  spec_digest="$(python3 -I -c 'import json,sys,hashlib; spec=json.load(open(sys.argv[1])); print(hashlib.sha256(bytes.fromhex(spec["genesis"]["raw"]["top"]["0x3a636f6465"][2:])).hexdigest())' "$spec")" \
-    || { log "the exported spec has no :code in genesis.raw.top"; return 1; }
-  node_digest="$(python3 -I -c 'import sys,hashlib; print(hashlib.sha256(bytes.fromhex(sys.argv[1][2:])).hexdigest())' "$node_code_hex")"
+    http://127.0.0.1:9944/ \
+    | python3 -I -c 'import json,sys,hashlib
+r=json.load(sys.stdin)
+if "error" in r or not r.get("result"):
+    sys.exit("rpc: " + json.dumps(r.get("error", "no :code result")))
+print(hashlib.sha256(bytes.fromhex(r["result"][2:])).hexdigest())')" \
+    || { log "CANNOT CHECK GENESIS: the node's :code at genesis could not be read (state_getStorage at $genesis_hash). This is not a mismatch; see the RPC error above."; return 1; }
+  spec_digest="$(python3 -I -c 'import json,sys,hashlib
+spec=json.load(open(sys.argv[1]))
+print(hashlib.sha256(bytes.fromhex(spec["genesis"]["raw"]["top"]["0x3a636f6465"][2:])).hexdigest())' "$spec")" \
+    || { log "CANNOT CHECK GENESIS: the exported spec has no :code in genesis.raw.top. This is not a mismatch."; return 1; }
   if [[ "$spec_digest" != "$node_digest" ]]; then
     log "GENESIS MISMATCH: the exported chain spec's runtime (:code sha256 $spec_digest) is not the running node's (sha256 $node_digest, genesis $genesis_hash). The node's chain volume kept an older genesis. Run make dev-clean after the build, then make dev-up again."
     return 1
