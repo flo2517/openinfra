@@ -301,6 +301,18 @@ fn volume_mount_path(requested: &str) -> Result<String, ExecutorError> {
 /// (e.g. `str::parse::<u8>` alone would silently accept a leading `+`,
 /// which this deliberately does not by checking every byte is an ASCII
 /// digit first).
+/// ADR-052 §1: a container image is valid only as `name@sha256:<64 lowercase
+/// hex>`. Returns the name and the digest, or `None` for a tag-only,
+/// digest-less, or malformed reference.
+fn pinned_image_parts(image: &str) -> Option<(&str, &str)> {
+    let (name, digest) = image.rsplit_once("@sha256:")?;
+    let well_formed = digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    (!name.is_empty() && well_formed).then_some((name, digest))
+}
+
 fn is_valid_cidr(value: &str) -> bool {
     let Some((address, prefix_len)) = value.split_once('/') else {
         return false;
@@ -488,6 +500,44 @@ impl BollardEngine {
                     "timed out after {IMAGE_PULL_TIMEOUT:?} pulling image {image}"
                 ))
             })?
+    }
+
+    /// ADR-052 Stage 0: ensures the local Docker store holds `image` under
+    /// exactly its pinned digest. Pulls by `name@sha256:<digest>` when the
+    /// digest is absent, then requires the local image's `RepoDigests` to
+    /// contain that digest. A local image that matches by name but not by
+    /// digest is refused, never used.
+    async fn ensure_pinned_image_present(&self, image: &str) -> Result<(), ExecutorError> {
+        let (_, digest) = pinned_image_parts(image).ok_or_else(|| {
+            ExecutorError::InvalidRequest(
+                "image must be pinned as name@sha256:<64 lowercase hex>".to_string(),
+            )
+        })?;
+        match self.docker.inspect_image(image).await {
+            Ok(_) => {}
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => self.pull_image(image).await?,
+            Err(error) => return Err(ExecutorError::Engine(error.to_string())),
+        }
+        let local = self
+            .docker
+            .inspect_image(image)
+            .await
+            .map_err(|error| ExecutorError::Engine(error.to_string()))?;
+        let expected = format!("@sha256:{digest}");
+        let matches = local
+            .repo_digests
+            .unwrap_or_default()
+            .iter()
+            .any(|repo_digest| repo_digest.ends_with(&expected));
+        if matches {
+            Ok(())
+        } else {
+            Err(ExecutorError::Engine(format!(
+                "local image for {image} does not carry the pinned digest; refusing to create"
+            )))
+        }
     }
 
     /// Resolves `container_id`'s host-visible PID via Docker inspect --
@@ -705,38 +755,18 @@ impl ContainerEngine for BollardEngine {
             name: spec.name.clone(),
             platform: None,
         };
-        match self
-            .docker
-            .create_container(Some(options.clone()), config.clone())
+        // ADR-052 Stage 0 (issue #345): the image must be present locally
+        // under the pinned digest before the container is created. This
+        // replaces the former unpinned pull-on-404 retry (#154): a 404 on
+        // create no longer triggers a pull by whatever reference the spec
+        // names. Pulls now happen only here, by `name@sha256:<digest>`,
+        // and Docker verifies layer content against that digest on pull.
+        self.ensure_pinned_image_present(&spec.image).await?;
+        self.docker
+            .create_container(Some(options), config)
             .await
-        {
-            Ok(response) => Ok(response.id),
-            // Issue #154: confirmed live -- a workload with a valid, correctly
-            // pinned image reference stuck retrying forever because the
-            // Agent never pulls an image it doesn't already have cached.
-            // `status_code == 404` (not a message-substring match) is
-            // bollard's own structured signal for exactly this case
-            // (bollard::errors::Error::DockerResponseServerError). Pull once,
-            // bounded, then retry create() exactly once -- a second 404
-            // after a successful pull, or a pull failure/timeout, is
-            // surfaced as-is and not retried again here: distinguishing
-            // "wasn't cached yet" (this fixes it) from "genuinely doesn't
-            // exist" or "registry unreachable" (must still fail loudly, not
-            // loop). The orchestrator's own bounded-retry budget (#138) is
-            // the outer safety net for a reference that's really bad, not
-            // this.
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404, ..
-            }) => {
-                self.pull_image(&spec.image).await?;
-                self.docker
-                    .create_container(Some(options), config)
-                    .await
-                    .map(|response| response.id)
-                    .map_err(|error| ExecutorError::Engine(error.to_string()))
-            }
-            Err(error) => Err(ExecutorError::Engine(error.to_string())),
-        }
+            .map(|response| response.id)
+            .map_err(|error| ExecutorError::Engine(error.to_string()))
     }
 
     async fn start(&self, container_id: &str) -> Result<(), ExecutorError> {
@@ -1396,6 +1426,13 @@ impl DockerExecutor {
             return Err(ExecutorError::InvalidRequest(
                 "image must be a non-empty Docker reference without whitespace or URL scheme"
                     .to_string(),
+            ));
+        }
+        // ADR-052 §1 / Stage 0: tag-only references are refused on the Agent
+        // path, because a tag can move after the spec is signed.
+        if pinned_image_parts(&request.image).is_none() {
+            return Err(ExecutorError::InvalidRequest(
+                "image must be pinned as name@sha256:<64 lowercase hex>, not a tag".to_string(),
             ));
         }
         let limits = request.limits.as_ref().ok_or_else(|| {
@@ -2515,7 +2552,9 @@ mod tests {
         DeployRequest {
             workload_id: workload_id.to_string(),
             lease_id: lease_id.to_string(),
-            image: "busybox:1.36".to_string(),
+            image:
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                    .to_string(),
             limits: Some(ResourceLimits {
                 gpu_count: 0,
                 cpu_cores: 1.5,
@@ -3222,7 +3261,9 @@ mod tests {
         let first = request(Uuid::new_v4(), Uuid::new_v4());
         executor.deploy(first.clone()).await.expect("first");
         let mut conflict = first;
-        conflict.image = "alpine:3.22".to_string();
+        conflict.image =
+            "alpine@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                .to_string();
         assert!(executor.deploy(conflict).await.is_err());
         assert!(executor
             .deploy(request(Uuid::new_v4(), Uuid::new_v4()))
@@ -4679,7 +4720,7 @@ mod tests {
     /// that case), while this test sets an explicit `Cmd` on both probe
     /// containers via raw bollard (see `probe_reachability` below) and
     /// instead needs BusyBox's `nc` applet specifically (e.g.
-    /// `busybox:1.36`, the same image `request()`'s tests default to).
+    /// `busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111`, the same image `request()`'s tests default to).
     /// One shared var could not satisfy both requirements at once.
     ///
     /// The two probe containers are created directly via bollard (not
@@ -4943,7 +4984,10 @@ mod tests {
         let suffix = Uuid::new_v4();
         let veth_probe_name = format!("openinfra-test-veth-probe-{suffix}");
         let veth_probe_config = Config {
-            image: Some("busybox:1.36".to_string()),
+            image: Some(
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                    .to_string(),
+            ),
             cmd: Some(vec!["sleep".to_string(), "30".to_string()]),
             host_config: Some(HostConfig {
                 security_opt: Some(vec!["no-new-privileges:true".to_string()]),
@@ -5198,7 +5242,9 @@ mod routing_tests {
             lease_id: Uuid::new_v4().to_string(),
             tsi_public_key: Vec::new(),
             image_layers: None,
-            image: "busybox:1.36".to_string(),
+            image:
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                    .to_string(),
             limits: Some(agent_api::proto::ResourceLimits {
                 gpu_count: 0,
                 cpu_cores: 1.0,
@@ -5435,5 +5481,50 @@ mod env_guard_tests {
         assert!(check_env(&["A-B=1".to_string()]).is_err());
         assert!(check_env(&["A=1".to_string(), "B=2".to_string()]).is_ok());
         assert!(check_env(&[]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod image_pinning_tests {
+    use super::pinned_image_parts;
+
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn accepts_name_pinned_by_lowercase_sha256_digest() {
+        let image = format!("registry.example/library/busybox@sha256:{DIGEST}");
+        assert_eq!(
+            pinned_image_parts(&image),
+            Some(("registry.example/library/busybox", DIGEST))
+        );
+    }
+
+    #[test]
+    fn accepts_tag_plus_digest_form() {
+        let image = format!("busybox:1.36@sha256:{DIGEST}");
+        assert_eq!(pinned_image_parts(&image), Some(("busybox:1.36", DIGEST)));
+    }
+
+    #[test]
+    fn refuses_tag_only_references() {
+        assert_eq!(pinned_image_parts("busybox:1.36"), None);
+        assert_eq!(pinned_image_parts("busybox"), None);
+    }
+
+    #[test]
+    fn refuses_short_uppercase_or_empty_digests() {
+        assert_eq!(
+            pinned_image_parts(&format!("busybox@sha256:{}", "a".repeat(63))),
+            None
+        );
+        assert_eq!(
+            pinned_image_parts(&format!("busybox@sha256:{}", "A".repeat(64))),
+            None
+        );
+        assert_eq!(
+            pinned_image_parts(&format!("busybox@sha256:{}", "g".repeat(64))),
+            None
+        );
+        assert_eq!(pinned_image_parts(&format!("@sha256:{DIGEST}")), None);
     }
 }
