@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. It waits for the repository owner. It authorizes nothing until accepted. Refs #58.
+Accepted (by the repository owner, 2026-12-21, via the project's decision card, as written). Refs #58.
 
 It settles the on-chain part of gate G1 of [ADR-055](055-object-and-block-storage.md), which is slice 4 of
 [ADR-068](068-storage-nodes-and-encrypted-objects.md) §9, and ADR-055 open question 15. It changes one rule
