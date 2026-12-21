@@ -26,6 +26,7 @@ pub mod openinfra {
     }
 }
 
+pub mod providerevents;
 pub mod secrets;
 pub mod specdelivery;
 
@@ -254,6 +255,10 @@ pub struct AgentGrpcServer {
     /// to tell this Agent's own deployments from foreign ones. The executor
     /// writes it (before `deploy` returns); the server only reads.
     pub local_state: Arc<LocalState>,
+    /// ADR-076 (issue #339): signs and submits this Agent's deploy and stop
+    /// attestations. `None` when the Agent has not joined (no provider id), so
+    /// nothing is attested.
+    pub provider_events: Option<Arc<providerevents::ProviderEventEmitter>>,
 }
 
 /// Sentinel key for a MeasureBandwidth caller this handler could not
@@ -653,6 +658,27 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                         }
                     }
                 }
+                // ADR-076 (issue #339): attest the running state on the Agent's own
+                // chain. Awaited inline so attestations for one workload keep the
+                // order they were produced in. A failed submission is logged and
+                // does not fail the deploy, which has already happened.
+                if let Some(emitter) = self.provider_events.as_ref() {
+                    let payload = serde_json::json!({
+                        "state": "RUNNING",
+                        "container_id": container_id,
+                    })
+                    .to_string();
+                    if let Err(e) = emitter
+                        .attest(&req.workload_id, "RUNNING", payload.as_bytes(), None)
+                        .await
+                    {
+                        error!(
+                            workload_id = %req.workload_id,
+                            error = %e,
+                            "provider attestation for deploy not submitted; the chain did not advance"
+                        );
+                    }
+                }
                 Ok(Response::new(DeployResponse {
                     success: true,
                     container_id,
@@ -926,6 +952,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
 
         let (tx, rx) = oneshot::channel();
 
+        let attested_workload_id = req.workload_id.clone();
         let event = AgentEvent::CmdStop {
             workload_id: req.workload_id,
             responder: tx,
@@ -937,10 +964,27 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         }
 
         match tokio::time::timeout(Duration::from_secs(30), rx).await {
-            Ok(Ok(Ok(_))) => Ok(Response::new(StopResponse {
-                success: true,
-                error: "".to_string(),
-            })),
+            Ok(Ok(Ok(_))) => {
+                // ADR-076 (issue #339): attest the stop on the Agent's own chain.
+                // See the deploy hook for why this is awaited and non-fatal.
+                if let Some(emitter) = self.provider_events.as_ref() {
+                    let payload = serde_json::json!({ "state": "STOPPED" }).to_string();
+                    if let Err(e) = emitter
+                        .attest(&attested_workload_id, "STOPPED", payload.as_bytes(), None)
+                        .await
+                    {
+                        error!(
+                            workload_id = %attested_workload_id,
+                            error = %e,
+                            "provider attestation for stop not submitted; the chain did not advance"
+                        );
+                    }
+                }
+                Ok(Response::new(StopResponse {
+                    success: true,
+                    error: "".to_string(),
+                }))
+            }
             Ok(Ok(Err(e))) => Ok(Response::new(StopResponse {
                 success: false,
                 error: e,
@@ -1566,6 +1610,7 @@ mod tests {
             chain: None,
             confirmations: None,
             local_state,
+            provider_events: None,
         };
         (server, dir)
     }
@@ -1578,6 +1623,141 @@ mod tests {
     /// by observing the request actually reach the event bus (not
     /// short-circuited by the disconnected-mode check), not merely by
     /// inspecting DisconnectState directly.
+    /// Records every envelope the Agent submits, as the Control Plane would see it.
+    #[derive(Default)]
+    struct RecordingEvents(std::sync::Mutex<Vec<crate::openinfra::shared::v1::EventEnvelope>>);
+
+    #[async_trait::async_trait]
+    impl crate::providerevents::EventSubmitter for RecordingEvents {
+        async fn submit(
+            &self,
+            envelope: crate::openinfra::shared::v1::EventEnvelope,
+        ) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push(envelope);
+            Ok(())
+        }
+    }
+
+    fn attesting_server(
+        executor: Arc<dyn Executor>,
+        event_bus: mpsc::Sender<AgentEvent>,
+        events: Arc<RecordingEvents>,
+    ) -> (AgentGrpcServer, tempfile::TempDir) {
+        let (identity, identity_dir) = test_identity();
+        let state_dir = tempfile::tempdir().expect("tempdir");
+        let local_state = Arc::new(
+            agent_core::local_state::LocalState::open(state_dir.path()).expect("open state"),
+        );
+        let emitter = Arc::new(crate::providerevents::ProviderEventEmitter::new(
+            identity.clone(),
+            "provider-a".to_string(),
+            events,
+        ));
+        let server = AgentGrpcServer {
+            config: AgentConfig::default(),
+            event_bus,
+            identity_manager: identity,
+            inventory_manager: Arc::new(InventoryManager::new()),
+            executor,
+            bandwidth_rate_limiter: BandwidthRateLimiter::new(),
+            disconnect_state: DisconnectState::new(),
+            chain: None,
+            confirmations: None,
+            local_state,
+            provider_events: Some(emitter),
+        };
+        (server, identity_dir)
+    }
+
+    #[tokio::test]
+    async fn a_successful_deploy_is_attested_as_running() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdDeploy { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Ok("container-1".to_string()));
+            }
+        });
+        let response = provider_agent_service_server::ProviderAgentService::deploy(
+            &server,
+            Request::new(deploy_request(
+                "workload-9",
+                "9",
+                "busybox:1.36",
+                Vec::new(),
+                None,
+            )),
+        )
+        .await
+        .expect("deploy")
+        .into_inner();
+        assert!(response.success);
+        assert_eq!(response.container_id, "container-1");
+
+        let sent = events.0.lock().unwrap();
+        assert_eq!(sent.len(), 1, "one attestation for one successful deploy");
+        assert_eq!(sent[0].event_type, "RUNNING");
+        assert_eq!(sent[0].subject_id, b"provider-a:workload-9".to_vec());
+        assert_eq!(sent[0].sequence, 1);
+        let payload: serde_json::Value =
+            serde_json::from_slice(&sent[0].payload).expect("payload is JSON");
+        assert_eq!(payload["state"], "RUNNING");
+        assert_eq!(payload["container_id"], "container-1");
+    }
+
+    #[tokio::test]
+    async fn a_successful_stop_is_attested_on_the_agents_own_chain() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdStop { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Ok(()));
+            }
+        });
+        let response = provider_agent_service_server::ProviderAgentService::stop(
+            &server,
+            Request::new(StopRequest {
+                workload_id: "w1".to_string(),
+            }),
+        )
+        .await
+        .expect("stop")
+        .into_inner();
+        assert!(response.success);
+
+        let sent = events.0.lock().unwrap();
+        assert_eq!(sent.len(), 1, "one attestation for one successful stop");
+        assert_eq!(sent[0].event_type, "STOPPED");
+        assert_eq!(sent[0].subject_type, "PROVIDER_ATTESTED");
+        assert_eq!(sent[0].subject_id, b"provider-a:w1".to_vec());
+        assert_eq!(sent[0].sequence, 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_stop_is_not_attested() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdStop { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Err("no such workload".to_string()));
+            }
+        });
+        let response = provider_agent_service_server::ProviderAgentService::stop(
+            &server,
+            Request::new(StopRequest {
+                workload_id: "w1".to_string(),
+            }),
+        )
+        .await
+        .expect("stop")
+        .into_inner();
+        assert!(!response.success);
+        assert!(events.0.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn deploy_is_allowed_below_the_disconnect_threshold() {
         let (identity, _dir) = test_identity();
@@ -1597,6 +1777,7 @@ mod tests {
             chain: None,
             confirmations: None,
             local_state,
+            provider_events: None,
         });
         server.disconnect_state.record_failure();
         server.disconnect_state.record_failure();
@@ -1722,6 +1903,7 @@ mod tests {
             chain: None,
             confirmations: None,
             local_state,
+            provider_events: None,
         });
         for _ in 0..agent_core::disconnect::DISCONNECT_THRESHOLD {
             server.disconnect_state.record_failure();
@@ -2612,6 +2794,7 @@ mod tests {
             chain,
             confirmations,
             local_state,
+            provider_events: None,
         };
         (server, receiver, dir)
     }

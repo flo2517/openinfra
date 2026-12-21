@@ -1,6 +1,5 @@
 mod authz;
 mod channel_binding;
-#[allow(dead_code)] // wired by the deploy/stop emission change, see event_emit.rs
 mod event_emit;
 mod float;
 mod mtls;
@@ -878,6 +877,19 @@ async fn handle_start(dev: bool) -> Result<()> {
     }
 
     let addr: SocketAddr = config.agent.listen_address.parse()?;
+    // ADR-076 (issue #339): attest deploy and stop outcomes on this Agent's own
+    // chain, once it has joined. Before join there is no provider id to sign for.
+    let provider_events = config.agent.id.clone().map(|provider_id| {
+        Arc::new(agent_api::providerevents::ProviderEventEmitter::new(
+            identity_manager.clone(),
+            provider_id,
+            Arc::new(event_emit::ControlPlaneSubmitter {
+                config: config.clone(),
+                dev,
+                state: Arc::clone(&local_state),
+            }),
+        ))
+    });
     let server = AgentGrpcServer {
         config,
         event_bus,
@@ -892,6 +904,7 @@ async fn handle_start(dev: bool) -> Result<()> {
         chain: chain_verifier,
         confirmations: confirmation_submitter,
         local_state: Arc::clone(&local_state),
+        provider_events,
     };
 
     // tonic's default per-message limit (4 MiB, both directions) predates
