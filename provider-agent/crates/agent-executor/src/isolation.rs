@@ -140,6 +140,9 @@ pub fn ruleset(allow: &[Cidr], dns: &[IpAddr]) -> String {
     // Everything addressed to the host is refused, whatever the address.
     let mut input = vec![format!("tcp dport {PROBE_PORT} {reject}")];
     input.extend(shared);
+    // Without these a bridge with IPv6 could not resolve its own gateway, and
+    // lose the internet with it.
+    input.push("icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept".to_string());
     input.push(reject.to_string());
 
     let chain = |name: &str, rules: &[String]| {
@@ -210,6 +213,7 @@ mod tests {
         }
         assert!(script.contains("type filter hook input"));
         assert!(script.contains("type filter hook forward"));
+        assert!(script.contains("icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept"));
     }
 
     #[test]
