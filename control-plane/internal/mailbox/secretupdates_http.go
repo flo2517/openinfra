@@ -125,7 +125,7 @@ func (s *Server) putSecretUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "mailbox: the chain genesis is unavailable; refusing")
 		return
 	}
-	if !secretupdate.VerifyConsumer(genesis, leaseID, sid, version, notAfter, body, facts.Consumer, raw) {
+	if !secretupdate.VerifyConsumer(genesis, leaseID, sid, version, notAfter, body, tsiSig, facts.Consumer, raw) {
 		s.log.Warn("SecretUpdate PUT refused: the signature does not verify against the lease's consumer", "lease_id", leaseID)
 		writeError(w, http.StatusForbidden, "mailbox: the signature does not verify against the lease's consumer")
 		return

@@ -30,7 +30,7 @@ func putSecret(server http.Handler, leaseID uint64, sid [32]byte, version uint64
 }
 
 func consumerSecretSig(leaseID uint64, sid [32]byte, version uint64, body []byte) []byte {
-	return secretupdate.SignConsumer(testKey(), testGenesis, leaseID, sid, version, 1000, body)
+	return secretupdate.SignConsumer(testKey(), testGenesis, leaseID, sid, version, 1000, body, tsiStub())
 }
 
 func otherKey() ed25519.PrivateKey {
@@ -83,7 +83,7 @@ func TestSecretUpdateForgedHighVersionIsRefused(t *testing.T) {
 	validator.withLease(5, LeaseStateActive, false)
 	attacker := secretupdate.SignConsumer(
 		// a key other than the lease consumer's
-		otherKey(), testGenesis, 5, secretTestSID(), 1<<40, 1000, validEnvelope())
+		otherKey(), testGenesis, 5, secretTestSID(), 1<<40, 1000, validEnvelope(), tsiStub())
 	rec := putSecret(server.Handler(), 5, secretTestSID(), 1<<40, validEnvelope(), attacker)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403", rec.Code)
@@ -179,7 +179,7 @@ func TestSecretUpdateGetReturnsDeadlineAndTSISignatureUnchanged(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPut, secretPath(5, secretTestSID()), bytes.NewReader(body))
 	req.Header.Set(SecretVersionHeader, "6")
 	req.Header.Set(SecretNotAfterHeader, "4242")
-	req.Header.Set(ConsumerSignatureHdr, hex.EncodeToString(secretupdate.SignConsumer(testKey(), testGenesis, 5, secretTestSID(), 6, 4242, body)))
+	req.Header.Set(ConsumerSignatureHdr, hex.EncodeToString(secretupdate.SignConsumer(testKey(), testGenesis, 5, secretTestSID(), 6, 4242, body, tsi)))
 	req.Header.Set(SecretTSISignatureHdr, hex.EncodeToString(tsi))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -212,5 +212,29 @@ func TestSecretUpdateRefusesMalformedTSISignature(t *testing.T) {
 	}
 	if _, ok := server.secrets.Get(5, secretTestSID()); ok {
 		t.Fatal("a malformed update was stored")
+	}
+}
+
+// A valid consumer PUT with a swapped TSI signature is refused, so nobody can
+// resend the tenant's update with another TSI signature and displace it.
+func TestSecretUpdateRefusesSwappedTSISignature(t *testing.T) {
+	server, validator, _, _ := testServer(t)
+	validator.withLease(5, LeaseStateActive, false)
+	body := validEnvelope()
+	sig := consumerSecretSig(5, secretTestSID(), 2, body)
+	swapped := make([]byte, 64+3309)
+	swapped[0] = 0xEE
+	req := httptest.NewRequest(http.MethodPut, secretPath(5, secretTestSID()), bytes.NewReader(body))
+	req.Header.Set(SecretVersionHeader, "2")
+	req.Header.Set(SecretNotAfterHeader, "1000")
+	req.Header.Set(ConsumerSignatureHdr, hex.EncodeToString(sig))
+	req.Header.Set(SecretTSISignatureHdr, hex.EncodeToString(swapped))
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	if _, ok := server.secrets.Get(5, secretTestSID()); ok {
+		t.Fatal("the swapped copy was stored")
 	}
 }
