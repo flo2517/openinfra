@@ -16,10 +16,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/envelopesig"
+	"github.com/openinfra/network/internal/tenantsecrets"
+	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 )
 
 type compactVector struct {
@@ -64,7 +67,27 @@ type specSaltVector struct {
 	Salt       string `json:"salt"`
 }
 
+type specSecretVector struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// specPayloadVector pins BuildSpecBytes's payload (the proto3 DeployRequest
+// after the 32-byte salt), byte for byte, for the TypeScript and Python encoders.
+type specPayloadVector struct {
+	Name       string             `json:"name"`
+	WorkloadID string             `json:"workload_id"`
+	Image      string             `json:"image"`
+	CPUCores   float32            `json:"cpu_cores"`
+	MemoryMB   int64              `json:"memory_mb"`
+	EgressMbps int32              `json:"egress_mbps"`
+	Runtime    int32              `json:"runtime"`
+	Secrets    []specSecretVector `json:"secrets"`
+	Payload    string             `json:"payload"`
+}
+
 type sdkVectors struct {
+	SpecPayload       []specPayloadVector       `json:"spec_payload"`
 	Compact           []compactVector           `json:"compact"`
 	RequestCompletion []requestCompletionVector `json:"request_completion"`
 	ScheduleWorkload  []scheduleVector          `json:"schedule_workload"`
@@ -167,6 +190,34 @@ func buildSDKVectors(t *testing.T) sdkVectors {
 			Salt:       hex.EncodeToString(salt),
 		})
 	}
+
+	longImage := "registry.example/" + strings.Repeat("a", 200) + ":1.0"
+	payloadCases := []specPayloadVector{
+		{Name: "defaults-only", WorkloadID: "11111111-1111-4111-8111-111111111111",
+			Image: "docker.io/library/nginx:1.27"},
+		{Name: "fractional-cpu-and-secrets", WorkloadID: "22222222-2222-4222-8222-222222222222",
+			Image: "docker.io/library/nginx:1.27", CPUCores: 1.5, MemoryMB: 2048, EgressMbps: 100,
+			Runtime: int32(agentv1.Runtime_RUNTIME_CONTAINER),
+			Secrets: []specSecretVector{{Name: "api-token", Value: "s3cr3t"}, {Name: "db.pass", Value: "hunter2"}}},
+		{Name: "long-image-big-memory", WorkloadID: "33333333-3333-4333-8333-333333333333",
+			Image: longImage, CPUCores: 0.25, MemoryMB: 1 << 40, Runtime: int32(agentv1.Runtime_RUNTIME_CONTAINER)},
+	}
+	for i := range payloadCases {
+		c := &payloadCases[i]
+		secrets := make([]tenantsecrets.Secret, 0, len(c.Secrets))
+		for _, sec := range c.Secrets {
+			secrets = append(secrets, tenantsecrets.Secret{Name: sec.Name, Value: []byte(sec.Value)})
+		}
+		spec, err := BuildSpecBytes(SpecInputs{
+			WorkloadID: c.WorkloadID, Image: c.Image, CPUCores: c.CPUCores, MemoryMB: c.MemoryMB,
+			EgressMbps: c.EgressMbps, Runtime: agentv1.Runtime(c.Runtime), Secrets: secrets,
+		}, make([]byte, SaltLen))
+		if err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		c.Payload = hex.EncodeToString(spec[SaltLen:])
+	}
+	out.SpecPayload = payloadCases
 	return out
 }
 

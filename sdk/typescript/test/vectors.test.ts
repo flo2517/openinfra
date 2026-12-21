@@ -20,6 +20,17 @@ import {
 } from "../src/index.js";
 
 interface Vectors {
+  spec_payload: {
+    name: string;
+    workload_id: string;
+    image: string;
+    cpu_cores: number;
+    memory_mb: number;
+    egress_mbps: number;
+    runtime: number;
+    secrets: { name: string; value: string }[] | null;
+    payload: string;
+  }[];
   compact: { value: number; hex: string }[];
   request_completion: { lease_id: number; call: string }[];
   schedule_workload: {
@@ -123,4 +134,21 @@ test("the derived spec salt equals the Go vectors and refuses a non-canonical id
     () => deriveSpecSalt(fromHex(first.seed), fromHex(first.genesis), first.workload_id.replace(/-/g, "")),
     RangeError,
   );
+});
+
+test("the DeployRequest payload equals the Go encoder for every spec vector", async () => {
+  const { encodeSpecPayload } = await import("../src/deployRequest.js");
+  assert.ok(vectors.spec_payload.length >= 3, "the vector file has spec payload cases");
+  for (const v of vectors.spec_payload) {
+    const got = encodeSpecPayload({
+      workloadId: v.workload_id,
+      image: v.image,
+      cpuCores: v.cpu_cores,
+      memoryMb: BigInt(v.memory_mb),
+      egressMbps: v.egress_mbps,
+      runtime: v.runtime,
+      secrets: (v.secrets ?? []).map((s) => ({ name: s.name, value: new TextEncoder().encode(s.value) })),
+    });
+    assert.equal(toHex(got), v.payload, `payload for ${v.name}`);
+  }
 });
