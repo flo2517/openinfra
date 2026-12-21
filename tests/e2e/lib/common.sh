@@ -560,41 +560,29 @@ node_genesis_hash() {
     http://127.0.0.1:9944/ 2>/dev/null | sed -n 's/.*"result":"\(0x[0-9a-f]\{64\}\)".*/\1/p'
 }
 
-# spec_code_matches_node <spec_path> -- compares the runtime WASM (the ":code"
-# storage key, 0x3a636f6465) in the exported spec with the running node's own
-# ":code" at block 0. A node that kept an older genesis in its chain volume has
-# an older runtime, so an exported spec from the current image cannot match it.
-# Compares SHA-256 digests (the WASM is megabytes). Prints a message and returns
-# 1 on a mismatch, so the caller fails before any Agent is started.
-spec_code_matches_node() {
-  local spec="$1" genesis_hash spec_digest node_digest rpc_error
-  genesis_hash="$(node_genesis_hash)"
-  if [[ -z "$genesis_hash" ]]; then
-    log "CANNOT CHECK GENESIS: the running node did not answer chain_getBlockHash(0) on 127.0.0.1:9944 (is blockchain-node up?). This is not a mismatch."
+# genesis_matches_agent <start_log> -- after an Agent has started, compares the
+# genesis block hash it loaded from its spec with the running node's
+# chain_getBlockHash(0). The block hash is never pruned, unlike state (a
+# :code read at genesis fails once the node has pruned it). Three outcomes,
+# kept distinct: match (0), a real mismatch (1, GENESIS MISMATCH), and
+# unreadable (1, CANNOT CHECK GENESIS).
+genesis_matches_agent() {
+  local start_log="$1" node agent
+  node="$(node_genesis_hash)"
+  if [[ -z "$node" ]]; then
+    log "CANNOT CHECK GENESIS: the running node did not answer chain_getBlockHash(0) on 127.0.0.1:9944. This is not a mismatch."
     return 1
   fi
-  # The WASM is megabytes: it is piped through stdin, never passed as an
-  # argument (a single argument over 128 KiB fails, which produced an empty
-  # digest and a false mismatch). A node RPC error (for example a pruned block
-  # 0 state) is reported on its own, distinct from a mismatch.
-  node_digest="$(curl -sf -H 'content-type: application/json' \
-    --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"state_getStorage\",\"params\":[\"0x3a636f6465\",\"$genesis_hash\"]}" \
-    http://127.0.0.1:9944/ \
-    | python3 -I -c 'import json,sys,hashlib
-r=json.load(sys.stdin)
-if "error" in r or not r.get("result"):
-    sys.exit("rpc: " + json.dumps(r.get("error", "no :code result")))
-print(hashlib.sha256(bytes.fromhex(r["result"][2:])).hexdigest())')" \
-    || { log "CANNOT CHECK GENESIS: the node's :code at genesis could not be read (state_getStorage at $genesis_hash). This is not a mismatch; see the RPC error above."; return 1; }
-  spec_digest="$(python3 -I -c 'import json,sys,hashlib
-spec=json.load(open(sys.argv[1]))
-print(hashlib.sha256(bytes.fromhex(spec["genesis"]["raw"]["top"]["0x3a636f6465"][2:])).hexdigest())' "$spec")" \
-    || { log "CANNOT CHECK GENESIS: the exported spec has no :code in genesis.raw.top. This is not a mismatch."; return 1; }
-  if [[ "$spec_digest" != "$node_digest" ]]; then
-    log "GENESIS MISMATCH: the exported chain spec's runtime (:code sha256 $spec_digest) is not the running node's (sha256 $node_digest, genesis $genesis_hash). The node's chain volume kept an older genesis. Run make dev-clean after the build, then make dev-up again."
+  agent="$(agent_genesis_hash "$start_log")"
+  if [[ -z "$agent" ]]; then
+    log "CANNOT CHECK GENESIS: the Agent's log in $start_log names no genesis hash. This is not a mismatch."
     return 1
   fi
-  log "exported chain spec's runtime matches the running node's genesis ($genesis_hash)"
+  if [[ "$node" != "$agent" ]]; then
+    log "GENESIS MISMATCH: the running node's genesis is $node, the Agent's chain spec gives $agent. The Agent cannot peer with the node. Run make dev-clean after the build, then make dev-up again."
+    return 1
+  fi
+  log "the Agent's chain spec genesis matches the running node ($node)"
 }
 
 # agent_genesis_hash <start_log> -- the genesis hash an Agent's light client
@@ -639,8 +627,7 @@ export_dev_chain_spec() {
     --chain openinfra-dev \
     --node-image "$node_image" \
     --boot-node "$boot_node" \
-    --out "$out" || return 1
-  spec_code_matches_node "$out"
+    --out "$out"
 }
 
 # start_chain_verify_agent <work_dir> <listen_port> <chain_spec_path> <pid_file>
@@ -788,6 +775,13 @@ start_chain_mode_agent() {
   local agent_pid=$!
   echo "$agent_pid" >"$pid_file"
   register_cleanup "kill $agent_pid >/dev/null 2>&1 || true; wait $agent_pid 2>/dev/null || true"
+  # The genesis gate runs once the Agent has logged its spec's genesis, before
+  # its join can time out for 15 minutes with no peer.
+  if wait_until 60 2 "the Agent's genesis line" grep -q -i "genesis" "$work_dir/start.log"; then
+    genesis_matches_agent "$work_dir/start.log" || return 1
+  else
+    log "CANNOT CHECK GENESIS: the Agent logged no genesis line within 60s; the join will show the outcome"
+  fi
 
   if ! wait_until 15 1 "heartbeat TTL for $provider_id" heartbeat_ttl_positive "$provider_id"; then
     log "${mode} agent in $work_dir never reported a live heartbeat"
