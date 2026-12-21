@@ -650,7 +650,7 @@ Accepted by the repository owner as ADR-062 Q4, by choosing the recommended opti
 ### Where this applies
 
 - The Terraform provider (ADR-062 §7) derives the salt through `DeriveSpecSalt`, and nothing in its state carries a salt.
-- The CLI (`tenantctl submit`) still draws a random salt today and accepts `--salt-hex`. Moving it to derivation is a follow-up change to the CLI, and until it lands, a random salt remains valid under §2's commitment. A retry with `--salt-hex` stays a valid retry.
+- `tenantctl submit` derives the salt by this rule (rule 1) from the seed, the chain's genesis and the workload id. `--salt-hex` remains an explicit override for a salt the tenant keeps; a retry with the same bytes stays a valid retry. A random salt drawn before this amendment stays valid under §2's commitment.
 - The commitment `spec_hash = sha256("openinfra-spec-v2\0" ‖ spec_bytes)` is unchanged, so every existing golden vector stays valid.
 
 ### What this does not change
