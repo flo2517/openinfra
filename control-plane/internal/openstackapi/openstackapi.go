@@ -51,6 +51,7 @@ import (
 	"github.com/openinfra/network/internal/openstackapi/keystone"
 	"github.com/openinfra/network/internal/openstackapi/neutron"
 	"github.com/openinfra/network/internal/openstackapi/nova"
+	"github.com/openinfra/network/internal/openstackapi/osauth"
 	"github.com/openinfra/network/internal/projects"
 	"github.com/openinfra/network/internal/userauth"
 	"github.com/openinfra/network/internal/workloadapi"
@@ -108,8 +109,17 @@ type Server struct {
 // dispatch (ADR-034 §6) reaches the Agent through the identical mTLS
 // client every other Agent-bound call already does, not a second,
 // independently-configured connection.
-func New(pool *pgxpool.Pool, users userauth.Repository, projectsRepo projects.Repository, workloads *workloadapi.Service, workloadStore *workloadapi.PostgresRepository, directory *agentmanager.Directory, agentClient *agentmanager.Client, baseURL string, limiter RateLimiter) *Server {
+func New(pool *pgxpool.Pool, users userauth.Repository, projectsRepo projects.Repository, workloads *workloadapi.Service, workloadStore *workloadapi.PostgresRepository, directory *agentmanager.Directory, agentClient *agentmanager.Client, baseURL string, limiter RateLimiter, userLimiter RateLimiter) *Server {
 	audit := newAuditRecorder(pool)
+	// Every token-authenticated OpenStack call (except Keystone's own token
+	// issuance and validation) spends the caller's per-user budget. userLimiter
+	// is the same per-user limiter the gRPC interceptor uses, so the budget is
+	// shared across surfaces. A nil userLimiter disables this, which is only
+	// for tests that do not exercise the limit.
+	tenantUsers := osauth.TokenAuthenticator(users)
+	if userLimiter != nil {
+		tenantUsers = osauth.RateLimitedAuthenticator{Next: users, Limiter: userLimiter}
+	}
 	volumeDispatcher := agentmanager.NewVolumeDeleteDispatcher(agentClient, agentmanager.NewPostgresRegistry(pool))
 	// Constructed once and shared between glance.Server and nova.Server
 	// (nova.New's images argument) below: both must see the identical
@@ -120,11 +130,11 @@ func New(pool *pgxpool.Pool, users userauth.Repository, projectsRepo projects.Re
 	return &Server{
 		pool:     pool,
 		keystone: keystone.New(users, projectsRepo, baseURL, audit),
-		nova:     nova.New(pool, users, projectsRepo, workloads, workloadStore, directory, glanceRepo, nova.DefaultFlavors),
-		neutron: neutron.New(users, neutron.NewPostgresBandwidthRepository(pool), neutron.NewPostgresUsageRepository(pool), directory,
+		nova:     nova.New(pool, tenantUsers, projectsRepo, workloads, workloadStore, directory, glanceRepo, nova.DefaultFlavors),
+		neutron: neutron.New(tenantUsers, neutron.NewPostgresBandwidthRepository(pool), neutron.NewPostgresUsageRepository(pool), directory,
 			neutron.NewPostgresNetworkRepository(pool), neutron.NewPostgresPortRepository(pool), neutron.NewPostgresSecurityGroupRepository(pool), workloadStore),
-		glance:  glance.New(users, glanceRepo, glance.AuditRecorder(audit)),
-		cinder:  cinder.New(users, cinder.NewPostgresRepository(pool), workloadStore, volumeDispatcher, cinder.AuditRecorder(audit)),
+		glance:  glance.New(tenantUsers, glanceRepo, glance.AuditRecorder(audit)),
+		cinder:  cinder.New(tenantUsers, cinder.NewPostgresRepository(pool), workloadStore, volumeDispatcher, cinder.AuditRecorder(audit)),
 		limiter: limiter,
 	}
 }

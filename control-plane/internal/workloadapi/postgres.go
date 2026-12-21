@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -182,21 +183,84 @@ func (r *PostgresRepository) appendTerminalSnapshot(ctx context.Context, tx pgx.
 	return err
 }
 
-func (r *PostgresRepository) CreateOrGet(ctx context.Context, candidate Workload) (Workload, error) {
-	command, err := r.pool.Exec(ctx, `INSERT INTO workloads (workload_id, request_id, owner_id, project_id, request_hash, definition, image, vm_image_sha256, state, created_at, updated_at, reserved_cpu_millicores, reserved_ram_mb, reserved_storage_gb, reserved_ingress_mbps, reserved_egress_mbps) VALUES ($1,$2,$3,$4,$5,$6,$7,NULLIF($8,''),$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT DO NOTHING`, candidate.WorkloadID, candidate.RequestID, candidate.OwnerID, nullableID(candidate.ProjectID), candidate.RequestHash[:], candidate.Definition, candidate.Image, candidate.VmImageSha256, candidate.State, candidate.CreatedAt, candidate.UpdatedAt, candidate.ReservedCPUMillicores, candidate.ReservedRAMMB, candidate.ReservedStorageGB, candidate.ReservedIngressMbps, candidate.ReservedEgressMbps)
+func (r *PostgresRepository) CreateOrGet(ctx context.Context, candidate Workload, maxActive int) (Workload, error) {
+	if maxActive < 1 {
+		return Workload{}, fmt.Errorf("max active workloads per owner must be at least 1, got %d", maxActive)
+	}
+	if candidate.OwnerID == "" {
+		return Workload{}, errors.New("workload owner is required")
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Workload{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Serialize every submission by this owner. The replay lookup, the
+	// active-count check and the insert below must form one unit: without
+	// the lock, two parallel submissions could both count 15 active rows
+	// and both insert the 16th. The lock is transaction-scoped, so it is
+	// released on commit or rollback, and it is taken before any row is
+	// read, so a replay from the same owner also waits for the first
+	// submission to commit. The key is namespaced so it cannot collide
+	// with other advisory-lock users in this database.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "workloadapi.quota:"+candidate.OwnerID); err != nil {
+		return Workload{}, err
+	}
+
+	// An idempotent replay never consumes quota: a retried submission
+	// that already committed returns the stored row even at the limit.
+	existing, err := scanWorkload(tx.QueryRow(ctx, selectWorkload+` WHERE request_id=$1`, candidate.RequestID))
+	switch {
+	case err == nil:
+		if err := replayError(existing, candidate); err != nil {
+			return Workload{}, err
+		}
+		return existing, nil
+	case errors.Is(err, ErrNotFound):
+	default:
+		return Workload{}, err
+	}
+
+	var active int64
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM workloads WHERE owner_id=$1 AND state NOT IN ('STOPPED','COMPLETED','FAILED')`, candidate.OwnerID).Scan(&active); err != nil {
+		return Workload{}, err
+	}
+	if active >= int64(maxActive) {
+		return Workload{}, fmt.Errorf("%w: owner already has %d active workloads (limit %d)", ErrQuotaExceeded, active, maxActive)
+	}
+
+	command, err := tx.Exec(ctx, `INSERT INTO workloads (workload_id, request_id, owner_id, project_id, request_hash, definition, image, vm_image_sha256, state, created_at, updated_at, reserved_cpu_millicores, reserved_ram_mb, reserved_storage_gb, reserved_ingress_mbps, reserved_egress_mbps) VALUES ($1,$2,$3,$4,$5,$6,$7,NULLIF($8,''),$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT DO NOTHING`, candidate.WorkloadID, candidate.RequestID, candidate.OwnerID, nullableID(candidate.ProjectID), candidate.RequestHash[:], candidate.Definition, candidate.Image, candidate.VmImageSha256, candidate.State, candidate.CreatedAt, candidate.UpdatedAt, candidate.ReservedCPUMillicores, candidate.ReservedRAMMB, candidate.ReservedStorageGB, candidate.ReservedIngressMbps, candidate.ReservedEgressMbps)
 	if err != nil {
 		return Workload{}, err
 	}
 	if command.RowsAffected() == 1 {
+		if err := tx.Commit(ctx); err != nil {
+			return Workload{}, err
+		}
 		return candidate, nil
 	}
-	stored, err := r.byRequestID(ctx, candidate.RequestID)
+	// The insert conflicted with a row the lookup above did not see: a
+	// concurrent request from another owner reusing this request_id, or a
+	// reused workload_id. Resolve it exactly as a replay, and let the
+	// deferred rollback discard the transaction.
+	stored, err := scanWorkload(tx.QueryRow(ctx, selectWorkload+` WHERE request_id=$1`, candidate.RequestID))
 	if errors.Is(err, ErrNotFound) {
 		return Workload{}, ErrConflict
 	}
 	if err != nil {
 		return Workload{}, err
 	}
+	if err := replayError(stored, candidate); err != nil {
+		return Workload{}, err
+	}
+	return stored, nil
+}
+
+// replayError decides whether stored, the row already holding
+// candidate.RequestID, is an idempotent replay of candidate. It returns nil
+// only for a true replay; anything else is ErrConflict.
+func replayError(stored, candidate Workload) error {
 	// The owner_id/project_id comparisons matter as much as the others:
 	// request_id is globally unique, not per-tenant, so without them a
 	// second tenant (or a second project) who happens to reuse (or guess)
@@ -204,9 +268,9 @@ func (r *PostgresRepository) CreateOrGet(ctx context.Context, candidate Workload
 	// workload_id/definition/image as if it were an idempotent replay of
 	// their own call.
 	if stored.RequestHash != candidate.RequestHash || stored.WorkloadID != candidate.WorkloadID || stored.OwnerID != candidate.OwnerID || stored.ProjectID != candidate.ProjectID || !bytes.Equal(stored.Definition, candidate.Definition) || stored.Image != candidate.Image || stored.VmImageSha256 != candidate.VmImageSha256 {
-		return Workload{}, ErrConflict
+		return ErrConflict
 	}
-	return stored, nil
+	return nil
 }
 
 // nullableID converts an empty-string ID (this package's convention for

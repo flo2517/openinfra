@@ -95,6 +95,25 @@ func scopedToken(t *testing.T, ctx context.Context, server testServer, projectNa
 	return key.Raw, project.ProjectID
 }
 
+// operatorScopedToken creates an operator_admin user holding a key scoped
+// to projectID. Publishing a public image is an operator-only action, so
+// the tests that need a public image create it with this credential.
+func operatorScopedToken(t *testing.T, ctx context.Context, server testServer, projectID string) string {
+	t.Helper()
+	user, err := server.users.CreateUser(ctx, "operator-"+uuid.NewString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.users.SetRole(ctx, user.UserID, userauth.RoleOperatorAdmin); err != nil {
+		t.Fatal(err)
+	}
+	key, err := server.users.CreateAPIKeyForProject(ctx, user.UserID, projectID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key.Raw
+}
+
 // unscopedToken creates a user with a plain, unscoped API key -- used to
 // prove every glance route rejects a token with no project scope.
 func unscopedToken(t *testing.T, ctx context.Context, server testServer) string {
@@ -317,10 +336,10 @@ func TestGetImageDeniesCrossProjectAccessToAPrivateImage(t *testing.T) {
 // image IS visible cross-project.
 func TestGetImageAllowsCrossProjectAccessToAPublicImage(t *testing.T) {
 	ctx, server := newTestServer(t)
-	ownerToken, _ := scopedToken(t, ctx, server, "alpha")
+	_, ownerProject := scopedToken(t, ctx, server, "alpha")
 	otherToken, _ := scopedToken(t, ctx, server, "beta")
 
-	createRecorder := doRequest(t, server, http.MethodPost, "/v2/images", ownerToken,
+	createRecorder := doRequest(t, server, http.MethodPost, "/v2/images", operatorScopedToken(t, ctx, server, ownerProject),
 		createImageBody("public-image", "https://example.invalid/public.qcow2", validDigest, glance.VisibilityPublic))
 	var created imageBody
 	if err := json.Unmarshal(createRecorder.Body.Bytes(), &created); err != nil {
@@ -340,7 +359,7 @@ func TestListImagesReturnsOwnImagesAndOtherProjectsPublicImages(t *testing.T) {
 
 	doRequest(t, server, http.MethodPost, "/v2/images", ownerToken,
 		createImageBody("owner-private", "https://example.invalid/1.qcow2", validDigest, glance.VisibilityPrivate))
-	doRequest(t, server, http.MethodPost, "/v2/images", ownerToken,
+	doRequest(t, server, http.MethodPost, "/v2/images", operatorScopedToken(t, ctx, server, ownerProjectID),
 		createImageBody("owner-public", "https://example.invalid/2.qcow2", validDigest, glance.VisibilityPublic))
 
 	recorder := doRequest(t, server, http.MethodGet, "/v2/images", otherToken, nil)
@@ -400,10 +419,10 @@ func TestDeleteImageRemovesAnOwnedImage(t *testing.T) {
 // owning project may ever delete its own image.
 func TestDeleteImageDeniesCrossProjectDeletionOfAPublicImage(t *testing.T) {
 	ctx, server := newTestServer(t)
-	ownerToken, _ := scopedToken(t, ctx, server, "alpha")
+	ownerToken, ownerProject := scopedToken(t, ctx, server, "alpha")
 	otherToken, _ := scopedToken(t, ctx, server, "beta")
 
-	createRecorder := doRequest(t, server, http.MethodPost, "/v2/images", ownerToken,
+	createRecorder := doRequest(t, server, http.MethodPost, "/v2/images", operatorScopedToken(t, ctx, server, ownerProject),
 		createImageBody("public-image", "https://example.invalid/public.qcow2", validDigest, glance.VisibilityPublic))
 	var created imageBody
 	if err := json.Unmarshal(createRecorder.Body.Bytes(), &created); err != nil {
@@ -437,5 +456,49 @@ func TestListImagesRejectsAnUnauthenticatedRequest(t *testing.T) {
 	recorder := doRequest(t, server, http.MethodGet, "/v2/images", "", nil)
 	if recorder.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusUnauthorized)
+	}
+}
+
+// TestOnlyAnOperatorMayPublishAPublicImage checks the public-image policy:
+// a tenant cannot create a public image, an operator_readonly credential
+// cannot either (it has no write routes), an operator_admin can, and a
+// tenant can still register a private one.
+func TestOnlyAnOperatorMayPublishAPublicImage(t *testing.T) {
+	ctx, server := newTestServer(t)
+	tenantToken, projectID := scopedToken(t, ctx, server, "alpha")
+
+	recorder := doRequest(t, server, http.MethodPost, "/v2/images", tenantToken,
+		createImageBody("tenant-public", "https://example.invalid/t.qcow2", validDigest, glance.VisibilityPublic))
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("tenant publishing a public image: status=%d body=%s, want 403", recorder.Code, recorder.Body.String())
+	}
+
+	recorder = doRequest(t, server, http.MethodPost, "/v2/images", tenantToken,
+		createImageBody("tenant-private", "https://example.invalid/p.qcow2", validDigest, glance.VisibilityPrivate))
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("tenant registering a private image: status=%d body=%s, want 201", recorder.Code, recorder.Body.String())
+	}
+
+	readOnly, err := server.users.CreateUser(ctx, "readonly-"+uuid.NewString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.users.SetRole(ctx, readOnly.UserID, userauth.RoleOperatorReadOnly); err != nil {
+		t.Fatal(err)
+	}
+	readOnlyKey, err := server.users.CreateAPIKeyForProject(ctx, readOnly.UserID, projectID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder = doRequest(t, server, http.MethodPost, "/v2/images", readOnlyKey.Raw,
+		createImageBody("readonly-public", "https://example.invalid/r.qcow2", validDigest, glance.VisibilityPublic))
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("operator_readonly publishing a public image: status=%d, want 403", recorder.Code)
+	}
+
+	recorder = doRequest(t, server, http.MethodPost, "/v2/images", operatorScopedToken(t, ctx, server, projectID),
+		createImageBody("operator-public", "https://example.invalid/o.qcow2", validDigest, glance.VisibilityPublic))
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("operator_admin publishing a public image: status=%d body=%s, want 201", recorder.Code, recorder.Body.String())
 	}
 }
