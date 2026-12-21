@@ -40,6 +40,8 @@ const ROTATION_TREE: &str = "secret-rotation-bindings-v1";
 
 #[derive(Debug, Error)]
 pub enum LocalStateError {
+    #[error("a rotation binding is stored under a key that is not a lease id")]
+    CorruptRotationKey,
     #[error("a different rotation binding is already stored for lease {0}")]
     RotationBindingConflict(String),
     #[error("local state storage failed: {0}")]
@@ -598,6 +600,21 @@ impl LocalState {
         self.rotations.insert(lease_id.as_bytes(), encoded)?;
         self.rotations.flush()?;
         Ok(())
+    }
+
+    /// Every stored rotation binding, with its lease id. A key that is not a
+    /// lease id is an error: the tree is written only by `store_rotation_binding`.
+    pub fn rotation_bindings(&self) -> Result<Vec<(u64, RotationBinding)>, LocalStateError> {
+        let mut bindings = Vec::new();
+        for entry in self.rotations.iter() {
+            let (key, value) = entry?;
+            let lease_id = std::str::from_utf8(&key)
+                .ok()
+                .and_then(|text| text.parse::<u64>().ok())
+                .ok_or_else(|| LocalStateError::CorruptRotationKey)?;
+            bindings.push((lease_id, serde_json::from_slice(&value)?));
+        }
+        Ok(bindings)
     }
 
     /// The lease's rotation binding, or `None` for a lease deployed without
@@ -1318,6 +1335,17 @@ mod rotation_binding_tests {
             reopened.rotation_binding("lease-1").unwrap(),
             Some(binding(7))
         );
+    }
+
+    #[test]
+    fn every_binding_is_listed_with_its_lease_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = LocalState::open(dir.path().join("state")).expect("open");
+        state.store_rotation_binding("12", &binding(1)).unwrap();
+        state.store_rotation_binding("34", &binding(2)).unwrap();
+        let mut listed = state.rotation_bindings().unwrap();
+        listed.sort_by_key(|(lease, _)| *lease);
+        assert_eq!(listed, vec![(12, binding(1)), (34, binding(2))]);
     }
 
     #[test]
