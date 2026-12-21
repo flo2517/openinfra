@@ -118,3 +118,59 @@ func TestLeaseCallsNeedBlockSource(t *testing.T) {
 		t.Fatalf("want ErrNoBlockSource, got %v", err)
 	}
 }
+
+func TestDeadLetterAfterMaxReceives(t *testing.T) { // ADR-060 Q4 / T9
+	dir := t.TempDir()
+	block := uint64(0)
+	s, _ := Open(leaseCfg(dir, &block))
+	es, cts, sigs := seq(t, 1, 1, [32]byte{})
+	appendAll(t, s, es, cts, sigs)
+	for i := 0; i < 2; i++ { // receive twice, each lease expires after 1 block
+		if _, err := s.Receive(queueID, producer(), consumer, 1, 2); err != nil {
+			t.Fatalf("receive %d: %v", i+1, err)
+		}
+		block += 2
+	}
+	if _, err := s.Receive(queueID, producer(), consumer, 1, 2); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("third receive must dead-letter, not deliver: %v", err)
+	}
+	if dl := s.DeadLetters(queueID, producer(), consumer); len(dl) != 1 || dl[0] != 1 {
+		t.Fatalf("want dead letter [1], got %v", dl)
+	}
+	if _, err := s.Get(queueID, producer(), 1); err != nil {
+		t.Fatalf("a dead-lettered record must stay in the store: %v", err)
+	}
+	if err := s.Ack(queueID, producer(), consumer, 1); err == nil {
+		t.Fatal("ack of a dead letter must be refused")
+	}
+	s.Close()
+
+	s2, _ := Open(leaseCfg(dir, &block))
+	defer s2.Close()
+	block += 100
+	if dl := s2.DeadLetters(queueID, producer(), consumer); len(dl) != 1 {
+		t.Fatalf("dead letter lost across restart: %v", dl)
+	}
+	if _, err := s2.Receive(queueID, producer(), consumer, 1, 2); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a dead letter must never be redelivered after restart: %v", err)
+	}
+}
+
+func TestAckedMessageNotRedeliveredInSameSession(t *testing.T) {
+	dir := t.TempDir()
+	block := uint64(0)
+	s, _ := Open(leaseCfg(dir, &block))
+	defer s.Close()
+	es, cts, sigs := seq(t, 1, 1, [32]byte{})
+	appendAll(t, s, es, cts, sigs)
+	if _, err := s.Receive(queueID, producer(), consumer, 1, 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Ack(queueID, producer(), consumer, 1); err != nil {
+		t.Fatal(err)
+	}
+	block = 100 // the old lease has long expired
+	if _, err := s.Receive(queueID, producer(), consumer, 1, 5); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("an acked message was redelivered in the same session: %v", err)
+	}
+}
