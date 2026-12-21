@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. Not accepted. Refs #146 (real per-container metrics), #147 (metering wiring), #20 (metering ledger, ADR-029), #343 (tenant observation, ADR-053), #342 (GPU, ADR-054). It changes no code. It lifts no `AGENTS.md` prohibition by itself.
+Accepted as written, 2026-12-21, by the repository owner's decision (card): "Accepter ADR-078 tel quel". The three open questions at the end are not settled by that acceptance. Each one changes what a tenant or provider is paid, so they are still open and are listed there. Refs #146 (real per-container metrics), #147 (metering wiring), #20 (metering ledger, ADR-029), #343 (tenant observation, ADR-053), #342 (GPU, ADR-054). It changes no code. It lifts no `AGENTS.md` prohibition by itself.
 
 **Numbering note.** `073` is the queue registry gate and `075` the tenant database gate, both on main. `076` and `077` are on open branches. `074` is reserved. This file takes `078`.
 
