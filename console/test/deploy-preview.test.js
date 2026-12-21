@@ -1,0 +1,70 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { validateDeployForm, summarize, preview } from '../src/deploy-preview.js';
+
+const GOOD = {
+  specHashHex: '11'.repeat(32),
+  profile: 1,
+  cpuMillicores: '2000',
+  ramMB: '4096',
+  storageGB: '10',
+  zone: 'eu-1',
+  minReputationBps: '5000',
+  requiresVM: false,
+  durationBlocks: '100',
+  locators: ['mbox://a'],
+};
+
+test('a valid form becomes ScheduleParams with numbers and bigints', () => {
+  const result = validateDeployForm(GOOD);
+  assert.equal(result.ok, true);
+  assert.equal(result.params.cpuMillicores, 2000);
+  assert.equal(result.params.ramMB, 4096n);
+  assert.equal(result.params.durationBlocks, 100);
+});
+
+test('every bad field is reported, not just the first', () => {
+  const result = validateDeployForm({ ...GOOD, specHashHex: 'zz', cpuMillicores: '0', minReputationBps: '20000', locators: ['a', 'b', 'c'] });
+  assert.equal(result.ok, false);
+  assert.equal(result.errors.length, 4);
+});
+
+test('an over-long locator is refused before any encoder runs', () => {
+  const result = validateDeployForm({ ...GOOD, locators: ['x'.repeat(129)] });
+  assert.equal(result.ok, false);
+  assert.match(result.errors[0], /128 octets/);
+});
+
+test('negative or non-numeric sizes are refused', () => {
+  assert.equal(validateDeployForm({ ...GOOD, ramMB: '-1' }).ok, false);
+  assert.equal(validateDeployForm({ ...GOOD, storageGB: 'dix' }).ok, false);
+});
+
+test('the summary states every argument in plain terms', () => {
+  const lines = summarize(validateDeployForm(GOOD).params);
+  assert.equal(lines[0], 'Appel : Scheduling::schedule_workload');
+  assert.ok(lines.includes('CPU : 2000 millicores'));
+  assert.ok(lines.includes('Localisateurs de livraison : mbox://a'));
+});
+
+test('preview passes the validated params to the injected encoder and returns its hex', () => {
+  let seen = null;
+  const fakeEncoder = (params) => {
+    seen = params;
+    return new Uint8Array([0x13, 0x00, 0xff]);
+  };
+  const result = preview(GOOD, fakeEncoder);
+  assert.equal(result.ok, true);
+  assert.equal(result.callHex, '1300ff');
+  assert.equal(seen.ramMB, 4096n);
+});
+
+test('preview never calls the encoder for an invalid form', () => {
+  let called = false;
+  const result = preview({ ...GOOD, cpuMillicores: '0' }, () => {
+    called = true;
+    return new Uint8Array();
+  });
+  assert.equal(result.ok, false);
+  assert.equal(called, false);
+});
