@@ -2,8 +2,10 @@
 
 ## Status
 
-Proposed. Written for the coordinator to decide, with a recommendation for each choice. Not accepted,
-and it authorizes no implementation. Refs #343.
+Accepted 2026-12-21, decided by the coordinator under Florian's delegation of 2026-12-21 (a purely
+technical choice; Florian answered "Oui" to the question whether the coordinator may accept purely
+technical ADRs). Accepts all four recommendations below, with the two precisions in "Precisions".
+This acceptance authorizes the reader's implementation locally only. Refs #343.
 
 ## Context
 
@@ -75,6 +77,20 @@ is the only source the tenant can trust for which provider holds a lease.
 
 To check before building: the current tenantctl chain client has no provider-key read. `SubmitVerifiedProof`
 takes the key as an argument from its caller, so the read is new code and needs its own test.
+
+## Precisions
+
+- `previous_digest` covers the whole previous signed batch: its header and its sealed bytes. It is itself
+  under the batch's signature. The fields repeated outside the header in `SealedBatch` are hints only; a
+  mismatch with the signed header is refused.
+- The chain of digests shows a gap or a reordering in the middle of a log, not a cut at the end. The
+  reader therefore reports the last verified sequence and its age, and does not claim the log is complete.
+
+## Limits written down
+
+- Memory is metered as the working set (usage minus reclaimable file cache), a billing rule to confirm
+  by Florian. When Docker reports no cache breakdown, the sample records no RAM and logs a warning. No
+  Prometheus counter is raised for it yet.
 
 ## Consequences
 
