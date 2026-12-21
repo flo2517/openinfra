@@ -413,3 +413,15 @@ Options, with the recommendation first:
    as opaque bytes, so the original producer signature is not re-made. Needs the queue registry gate first.
 3. **Drop dead-lettering; leave a skipped message in the store with no marker.** Simplest, but loses the signed record of
    the move, and a consumer cannot tell a skipped message from one that was never delivered.
+
+## Known gaps (recorded 2026-12-21)
+
+- **Power-loss durability is untested.** The store's fsync-before-ack is tested only against a SIGKILL of a process
+  (ADR-071 S1). A power loss or kernel crash needs a VM with a device-mapper fault target (dm-flakey) or a crash
+  harness. Neither ran in the build environment, so no test claims power-loss safety.
+- **Separate dead-letter queue** waits for the queue registry gate (ADR-073). Until it is accepted, dead letters are
+  the per-consumer marker of amendment 1.
+- **Endpoint** for queue receive and ack is prepared (`control-plane/internal/queueapi`, not registered on any
+  listener). Wiring it waits for #476 conditions C5 to C7.
+- **Replication** of the Q1 store across real nodes is wired (ADR-070 quorum over StoreNode) but off by default, and
+  no endpoint carries it yet.
