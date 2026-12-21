@@ -28,6 +28,21 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use sha2::{Digest as _, Sha256};
 
 /// NUL-terminated domain prefix of the caller-request digest.
+/// Largest request body the gate reads before it can refuse a request
+/// (ADR-067 Amendment 2, L1). A larger body is refused unread past this point.
+pub const TENANT_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// The tenant account and lease the tenant gate verified for a request. The
+/// gate inserts it into the request's extensions before the handler runs, so a
+/// handler never trusts an account or lease the caller states in the body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedTenant {
+    /// The consumer account the signature verified.
+    pub account: [u8; 32],
+    /// The lease the signed header named and the consumer holds.
+    pub lease_id: u64,
+}
+
 pub const DOMAIN_PREFIX: &[u8] = b"openinfra-caller-request-v1\0";
 /// Length of a request nonce.
 pub const NONCE_LEN: usize = 16;
@@ -164,6 +179,8 @@ pub enum CallerAuthError {
     AccountNonceLimit,
     #[error("finalized lease read failed: {0}")]
     ChainRead(String),
+    #[error("too many refused requests from this caller; try again later")]
+    RateLimited,
 }
 
 /// Checks only the signature over the signed fields and the body, with no
@@ -355,6 +372,164 @@ fn release(per_account: &mut HashMap<[u8; 32], usize>, account: &[u8; 32]) {
             per_account.remove(account);
         }
     }
+}
+
+/// How one RPC is authorized (ADR-027 Amendment 1, ADR-067). Anything not in
+/// the table is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Authorizer {
+    /// A pinned Portal key on the connection (the gRPC layer's check).
+    Portal,
+    /// An active Network Validator key on the connection, for challenge RPCs.
+    Validator,
+    /// A tenant caller's signed request (this module's verifier).
+    TenantSignedRequest,
+}
+
+/// A table entry is invalid: its path is malformed or listed twice.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum PolicyError {
+    #[error("rpc path {0:?} must be /<service>/<method>")]
+    BadPath(String),
+    #[error("rpc path {0:?} is listed more than once")]
+    Duplicate(String),
+}
+
+/// Checks an RPC policy table once at start-up, failing closed. Paths are full
+/// gRPC paths (`/package.Service/Method`), so they are unique across services
+/// (ADR-067 condition C5).
+pub fn validate_rpc_policy(entries: &[(&str, Authorizer)]) -> Result<(), PolicyError> {
+    let mut seen = std::collections::HashSet::new();
+    for (path, _) in entries {
+        let well_formed = path
+            .strip_prefix('/')
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(service, method)| {
+                !service.is_empty() && !method.is_empty() && !method.contains('/')
+            });
+        if !well_formed {
+            return Err(PolicyError::BadPath((*path).to_string()));
+        }
+        if !seen.insert(*path) {
+            return Err(PolicyError::Duplicate((*path).to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// The authorizer for a path, or `None` (deny) when the path is not listed.
+pub fn authorizer_for(entries: &[(&str, Authorizer)], path: &str) -> Option<Authorizer> {
+    entries
+        .iter()
+        .find(|(listed, _)| *listed == path)
+        .map(|(_, auth)| *auth)
+}
+
+/// A rate-limit key for the source of a request: the IPv6 /64 prefix, or the
+/// IPv4 address mapped into 16 bytes. The storage listener uses the same
+/// granularity, so one host cannot escape by changing its interface suffix.
+pub type SourceKey = [u8; 16];
+
+/// The limiter key for a peer address (IPv6 truncated to its /64).
+pub fn source_key(ip: std::net::IpAddr) -> SourceKey {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+        std::net::IpAddr::V6(v6) => {
+            let mut out = [0u8; 16];
+            out[..8].copy_from_slice(&v6.octets()[..8]);
+            out
+        }
+    }
+}
+
+/// Fixed-window limit on refused requests, keyed by source address. Only a
+/// refused request counts, so a forged request cannot lock out the account it
+/// names: a per-account count is kept only after a signature verifies (see the
+/// per-account nonce limit in [`CallerVerifier`]).
+///
+/// Bounded: when the table is full and nothing has expired, new sources are
+/// refused (fail closed).
+pub struct FailureLimiter {
+    max_failures: u32,
+    window_secs: u64,
+    max_keys: usize,
+    windows: Mutex<HashMap<SourceKey, (u64, u32)>>,
+}
+
+impl FailureLimiter {
+    pub fn new(max_failures: u32, window_secs: u64, max_keys: usize) -> Self {
+        Self {
+            max_failures,
+            window_secs,
+            max_keys,
+            windows: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether `source` may make another attempt at `now`.
+    pub fn allows(&self, source: &SourceKey, now: u64) -> bool {
+        let mut windows = self.windows.lock().unwrap_or_else(|p| p.into_inner());
+        match windows.get(source) {
+            Some((start, count)) if now.saturating_sub(*start) < self.window_secs => {
+                *count < self.max_failures
+            }
+            Some(_) => true,
+            None => {
+                // A new source needs a free key (G6): a full table refuses it,
+                // after expired windows are dropped. Fail closed.
+                if windows.len() >= self.max_keys {
+                    let window_secs = self.window_secs;
+                    windows.retain(|_, (start, _)| now.saturating_sub(*start) < window_secs);
+                }
+                windows.len() < self.max_keys
+            }
+        }
+    }
+
+    /// Records one refused attempt from `source` at `now`.
+    pub fn record_failure(&self, source: &SourceKey, now: u64) {
+        let mut windows = self.windows.lock().unwrap_or_else(|p| p.into_inner());
+        if !windows.contains_key(source) && windows.len() >= self.max_keys {
+            let window_secs = self.window_secs;
+            windows.retain(|_, (start, _)| now.saturating_sub(*start) < window_secs);
+            if windows.len() >= self.max_keys {
+                return;
+            }
+        }
+        let entry = windows.entry(*source).or_insert((now, 0));
+        if now.saturating_sub(entry.0) >= self.window_secs {
+            *entry = (now, 0);
+        }
+        entry.1 = entry.1.saturating_add(1);
+    }
+}
+
+/// Authorizes one tenant-signed request for `expected_method`. The source
+/// limit is checked first; a refused request counts against its source only.
+/// The claimed account is never counted here, so a forged request naming a
+/// victim cannot block the victim.
+#[allow(clippy::too_many_arguments)]
+pub async fn authorize_tenant(
+    verifier: &CallerVerifier,
+    limiter: &FailureLimiter,
+    source: &SourceKey,
+    req: &CallerRequest,
+    body: &[u8],
+    genesis_hash: &[u8; 32],
+    expected_method: &str,
+    now: u64,
+    leases: &dyn FinalizedLeases,
+) -> Result<(), CallerAuthError> {
+    if !limiter.allows(source, now) {
+        return Err(CallerAuthError::RateLimited);
+    }
+    let outcome = verifier
+        .verify(req, body, genesis_hash, expected_method, now, leases)
+        .await;
+    if outcome.is_err() {
+        limiter.record_failure(source, now);
+    }
+    outcome
 }
 
 #[cfg(test)]
@@ -858,5 +1033,217 @@ mod tests {
             },
         );
         assert_eq!(check(&v, &other, b"b", &genesis(), 800, &Table(m)), Ok(()));
+    }
+
+    const POLICY: [(&str, Authorizer); 2] = [
+        (
+            "/openinfra.agent.v1.ProviderAgentService/Deploy",
+            Authorizer::Portal,
+        ),
+        (
+            "/openinfra.tenant.v1.Invoke/Call",
+            Authorizer::TenantSignedRequest,
+        ),
+    ];
+
+    #[test]
+    fn a_well_formed_policy_validates() {
+        assert_eq!(validate_rpc_policy(&POLICY), Ok(()));
+    }
+
+    #[test]
+    fn a_duplicate_or_malformed_path_fails_closed() {
+        let dup = [POLICY[0], POLICY[0]];
+        assert!(matches!(
+            validate_rpc_policy(&dup),
+            Err(PolicyError::Duplicate(_))
+        ));
+        for bad in ["Deploy", "/only-service", "//Deploy", "/a/b/c", "/svc/"] {
+            assert!(
+                matches!(
+                    validate_rpc_policy(&[(bad, Authorizer::Portal)]),
+                    Err(PolicyError::BadPath(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unlisted_path_is_denied() {
+        assert_eq!(
+            authorizer_for(&POLICY, "/openinfra.agent.v1.ProviderAgentService/Deploy"),
+            Some(Authorizer::Portal)
+        );
+        assert_eq!(
+            authorizer_for(&POLICY, "/openinfra.agent.v1.ProviderAgentService/Stop"),
+            None
+        );
+        assert_eq!(authorizer_for(&POLICY, "Deploy"), None);
+    }
+
+    #[test]
+    fn repeated_failures_lock_a_claimed_key_for_the_window_only() {
+        let limiter = FailureLimiter::new(2, 60, 16);
+        let key: SourceKey = [4u8; 16];
+        assert!(limiter.allows(&key, 100));
+        limiter.record_failure(&key, 100);
+        limiter.record_failure(&key, 101);
+        assert!(!limiter.allows(&key, 102));
+        assert!(limiter.allows(&key, 160));
+    }
+
+    #[test]
+    fn a_full_limiter_refuses_new_keys_rather_than_growing() {
+        let limiter = FailureLimiter::new(1, 60, 1);
+        limiter.record_failure(&[5u8; 16], 100);
+        limiter.record_failure(&[6u8; 16], 100);
+        // The table is full, so a new source is refused (G6: fail closed).
+        assert!(!limiter.allows(&[6u8; 16], 100));
+        assert!(!limiter.allows(&[5u8; 16], 100));
+    }
+
+    #[tokio::test]
+    async fn authorize_tenant_limits_repeated_bad_signatures_from_one_source() {
+        let v = enabled();
+        let limiter = FailureLimiter::new(1, 60, 16);
+        let source: SourceKey = [40; 16];
+        let mut bad = signed(7, [30; NONCE_LEN], 1_000, b"b");
+        bad.signature[1] ^= 1;
+        let leases = table(bad.account, true);
+        let first = authorize_tenant(
+            &v,
+            &limiter,
+            &source,
+            &bad,
+            b"b",
+            &genesis(),
+            METHOD,
+            800,
+            &leases,
+        )
+        .await;
+        assert_eq!(first, Err(CallerAuthError::BadSignature));
+        let second = authorize_tenant(
+            &v,
+            &limiter,
+            &source,
+            &bad,
+            b"b",
+            &genesis(),
+            METHOD,
+            801,
+            &leases,
+        )
+        .await;
+        assert_eq!(second, Err(CallerAuthError::RateLimited));
+    }
+
+    #[tokio::test]
+    async fn forged_requests_naming_a_victim_do_not_lock_the_victim_out() {
+        let v = enabled();
+        let limiter = FailureLimiter::new(2, 60, 16);
+        let victim = signed(7, [50; NONCE_LEN], 1_000, b"b");
+        let leases = table(victim.account, true);
+        // An attacker, from one source, sends many forged requests naming the victim's account.
+        let attacker: SourceKey = source_key("2001:db8:1::1".parse().unwrap());
+        for n in 0..5u8 {
+            let mut forged = signed(7, [60 + n; NONCE_LEN], 1_000, b"b");
+            forged.signature[1] ^= 1;
+            let _ = authorize_tenant(
+                &v,
+                &limiter,
+                &attacker,
+                &forged,
+                b"b",
+                &genesis(),
+                METHOD,
+                800,
+                &leases,
+            )
+            .await;
+        }
+        // The attacker's source is now limited.
+        let again = signed(7, [70; NONCE_LEN], 1_000, b"b");
+        assert_eq!(
+            authorize_tenant(
+                &v,
+                &limiter,
+                &attacker,
+                &again,
+                b"b",
+                &genesis(),
+                METHOD,
+                800,
+                &leases
+            )
+            .await,
+            Err(CallerAuthError::RateLimited)
+        );
+        // The victim, from its own source, is not affected and is accepted.
+        let real_source: SourceKey = source_key("2001:db8:2::9".parse().unwrap());
+        assert_eq!(
+            authorize_tenant(
+                &v,
+                &limiter,
+                &real_source,
+                &victim,
+                b"b",
+                &genesis(),
+                METHOD,
+                800,
+                &leases
+            )
+            .await,
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn ipv6_sources_share_a_slash_64() {
+        let a = source_key("2001:db8:1:2::1".parse().unwrap());
+        let b = source_key("2001:db8:1:2:ffff::7".parse().unwrap());
+        let other = source_key("2001:db8:1:3::1".parse().unwrap());
+        assert_eq!(a, b);
+        assert_ne!(a, other);
+    }
+
+    #[tokio::test]
+    async fn authorize_tenant_accepts_a_good_request_and_counts_nothing() {
+        let v = enabled();
+        let limiter = FailureLimiter::new(1, 60, 16);
+        let source: SourceKey = [41; 16];
+        let good = signed(7, [31; NONCE_LEN], 1_000, b"b");
+        let leases = table(good.account, true);
+        assert_eq!(
+            authorize_tenant(
+                &v,
+                &limiter,
+                &source,
+                &good,
+                b"b",
+                &genesis(),
+                METHOD,
+                800,
+                &leases
+            )
+            .await,
+            Ok(())
+        );
+        assert!(limiter.allows(&source, 801));
+    }
+
+    #[test]
+    fn a_full_table_refuses_a_new_source_rather_than_letting_it_through() {
+        // G6: with every key in use and no window expired, an unknown source is refused.
+        let limiter = FailureLimiter::new(3, 60, 2);
+        limiter.record_failure(&[1; 16], 100);
+        limiter.record_failure(&[2; 16], 100);
+        assert!(
+            !limiter.allows(&[3; 16], 100),
+            "an unknown source must not get through a full table"
+        );
+        // Once the windows have expired, the table frees up and the source is admitted.
+        assert!(limiter.allows(&[3; 16], 200));
     }
 }

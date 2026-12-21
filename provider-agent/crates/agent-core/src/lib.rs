@@ -37,6 +37,17 @@ pub struct AgentConfig {
     /// config written before this field existed changes nothing.
     #[serde(default)]
     pub storage: StorageSettings,
+    /// ADR-067: tenant-signed RPCs. Off by default; with it off, a tenant RPC
+    /// is refused like any unlisted RPC. Enabling it needs a chain source.
+    #[serde(default)]
+    pub tenant_callers: TenantCallersSettings,
+}
+
+/// Settings for tenant-signed RPCs (ADR-067 §7's serving side).
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct TenantCallersSettings {
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 /// The storage node of ADR-068 §2: tenants' encrypted blobs on this
@@ -629,6 +640,7 @@ impl Default for AgentConfig {
             executor: ExecutorSettings::default(),
             chain: ChainSettings::default(),
             storage: StorageSettings::default(),
+            tenant_callers: TenantCallersSettings::default(),
         }
     }
 }

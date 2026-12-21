@@ -466,6 +466,27 @@ async fn handle_start(dev: bool) -> Result<()> {
     } else {
         None
     };
+
+    // ADR-067: tenant-signed RPCs are off unless the operator enables them.
+    // Enabling them needs the chain source the lease reads come from.
+    let tenant_gate = match (
+        config.tenant_callers.enabled,
+        chain_verifier.clone(),
+        chain_account,
+    ) {
+        (false, _, _) => None,
+        (true, Some(chain), Some(provider)) => {
+            let started_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            info!("tenant-signed RPCs are enabled (ADR-067)");
+            Some(authz::build_tenant_gate(chain, provider, started_at).await?)
+        }
+        (true, _, _) => anyhow::bail!(
+            "tenant_callers.enabled needs a chain source: set chain_mode to verify or pull"
+        ),
+    };
     // ADR-046 §2 (issue #230, owner directive 2026-12-09): the
     // operational-float monitor. Fees are charged up front on every
     // extrinsic and refunded on a duty's first success; an Agent whose free
@@ -933,12 +954,17 @@ async fn handle_start(dev: bool) -> Result<()> {
         )
         .await?;
         info!(%addr, portal_keys = portals.len(), "gRPC server listening with mandatory mTLS (pinned Portal keys and active Network Validator keys)");
+        // One gate around the whole router: every registered service sits behind
+        // it, and a method reaches a handler only if a policy table lists it.
+        // ADR-067: one caller gate around the whole router. Tenant RPCs are
+        // listed in TENANT_RPCS; with tenant_callers off, none is listed.
+        let mut layer = authz::GateLayer::new(portals, validator_allowlist);
+        if let Some(gate) = tenant_gate {
+            layer = layer.with_shared_tenant_gate(Arc::new(gate));
+        }
         tonic::transport::Server::builder()
-            .add_service(authz::Authorized::new(
-                service,
-                portals,
-                validator_allowlist,
-            ))
+            .layer(layer)
+            .add_service(service)
             .serve_with_incoming(incoming)
             .await?;
     }
