@@ -1,7 +1,7 @@
 package queuenode
 
 import (
-	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -20,12 +20,17 @@ var ErrReplayed = errors.New("queuenode: request was already accepted (replay)")
 
 // replayCache refuses a second acceptance of the same signed Receive or Ack.
 // It survives restarts: every accepted key is appended to a file and fsynced
-// before the operation runs, and entries past their expiry are dropped on load.
+// before the operation runs. Expired keys are dropped on load and while the
+// node runs. An unterminated last line left by a crash mid-write is dropped on
+// load, so a partial record never blocks start-up; corruption anywhere else
+// still refuses to start.
 type replayCache struct {
 	mu   sync.Mutex
 	path string
 	seen map[string]uint64 // key -> expiry (unix seconds)
 	f    *os.File
+	// lastPrune is the last time expired keys were swept.
+	lastPrune uint64
 }
 
 func openReplayCache(dir string, now uint64) (*replayCache, error) {
@@ -45,19 +50,30 @@ func openReplayCache(dir string, now uint64) (*replayCache, error) {
 }
 
 func (c *replayCache) load(now uint64) error {
-	f, err := os.Open(c.path)
+	data, err := os.ReadFile(c.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		parts := strings.Fields(sc.Text())
+	// A crash mid-write can leave an unterminated last line. It is not an
+	// accepted request, so drop it and keep the node starting. Truncate the
+	// file too, so the next append does not glue onto the partial line.
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		keep := bytes.LastIndexByte(data, '\n') + 1
+		if err := os.Truncate(c.path, int64(keep)); err != nil {
+			return err
+		}
+		data = data[:keep]
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.Fields(line)
 		if len(parts) != 2 {
-			return fmt.Errorf("queuenode: replay log is corrupt: %q", sc.Text())
+			return fmt.Errorf("queuenode: replay log is corrupt: %q", line)
 		}
 		exp, err := strconv.ParseUint(parts[1], 10, 64)
 		if err != nil {
@@ -67,13 +83,28 @@ func (c *replayCache) load(now uint64) error {
 			c.seen[parts[0]] = exp
 		}
 	}
-	return sc.Err()
+	return nil
+}
+
+// prune drops keys whose request has expired. It runs while the node is up,
+// so memory stays bounded by the unexpired requests, not by history.
+// Caller holds c.mu.
+func (c *replayCache) prune(now uint64) {
+	for k, exp := range c.seen {
+		if exp <= now {
+			delete(c.seen, k)
+		}
+	}
+	c.lastPrune = now
 }
 
 // take records the key if it is new and unexpired, durably, before returning nil.
 func (c *replayCache) take(key string, expiresAt, now uint64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if now > c.lastPrune {
+		c.prune(now)
+	}
 	if exp, ok := c.seen[key]; ok && exp > now {
 		return ErrReplayed
 	}
