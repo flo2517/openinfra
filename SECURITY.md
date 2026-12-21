@@ -2,7 +2,23 @@
 
 ## Reporting
 
-Do not open a public issue for a suspected vulnerability. Report it privately to the repository maintainers through the hosting platform's private security advisory channel. Include affected revisions, impact, reproduction steps, and any suggested mitigation. Maintainers should acknowledge receipt before discussing disclosure timing.
+Do not open a public issue for a suspected vulnerability. Report it privately with GitHub's "Report a vulnerability" button, on the repository's Security tab. If that button is not there, open an issue that only asks for a private contact, with no detail about the problem.
+
+Include the affected revision, the impact, the steps to reproduce and any mitigation you suggest.
+
+## What to expect
+
+These are targets of a small project, not guarantees:
+
+- an acknowledgement within 3 working days;
+- a first assessment, with a severity, within 10 working days;
+- a fix or a mitigation plan before the details are published. Please give us up to 90 days, and tell us first if you intend to publish sooner.
+
+We credit reporters in the fix unless they prefer not to be named. There is no bug bounty at present.
+
+## Testing rules
+
+Test on your own deployment (`make dev-up` starts one). On a deployment run by someone else, including a public testnet, do not test without that operator's permission, do not degrade the service, do not read, change or delete other people's data, and stop at the first proof of the problem. We will not take action against good-faith research that follows these rules; we cannot authorise testing of other operators' machines.
 
 ## Scope
 
