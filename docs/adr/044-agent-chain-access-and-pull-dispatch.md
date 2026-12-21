@@ -481,9 +481,9 @@ Read for this document: `docs/adr/043-control-plane-optional-end-state.md` (full
 on branch `feat/onchain-scheduling-slice-1b-pallet-scheduling` (`:95-106,326-333,385-434,438-470,
 526-699`). That branch is not merged; line numbers refer to its head at the time of writing.
 
-## Amendment 3 — read the epoch record for replicated volumes and databases (Proposed, 2026-12-21)
+## Amendment 3 — read the epoch record for replicated volumes and databases (Accepted, 2026-12-21)
 
-Status: **Proposed.** Not in force until the repository owner accepts it. Refs #350, ADR-058 §10, ADR-076.
+Status: **Accepted** by the repository owner, 2026-12-21, via the project's decision card (recommended option). Refs #350, ADR-058 §10, ADR-076.
 
 **Why.** A member of a replicated volume or managed-database group must verify, against finalized state,
 which epoch is current before it accepts a write (ADR-058 §5.3, ADR-076 §4). That is one storage read the

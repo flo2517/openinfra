@@ -2,9 +2,9 @@
 
 ## Status
 
-Proposed, 2026-12-21. Owner decision recorded: the on-chain epoch record is chosen for ADR-055 G4 (decision card, 2026-12-21). This document is the gate that decision requires before any runtime change. Refs #350, #53-related mesh work is out of scope here. Refs #58.
+Accepted by the repository owner, 2026-12-21, via the project's decision card: the recommended option (a dedicated `pallet-epoch`, on-chain epoch record) was accepted. Refs #350, #58.
 
-Authorizes no code. It changes no runtime, no proto and no Compose service.
+Acceptance authorizes the runtime change described below, but the runtime PR waits for its turn in the runtime queue and for ADR-065 (mesh) to be merged. Nothing else changes: no proto and no Compose service.
 
 ## Context
 
@@ -36,6 +36,6 @@ ADR-058 §5 needs one rule that stops two copies of the same database from accep
 
 ## Open items
 
-- Pallet placement (new vs extension): owner to pick when this gate is submitted.
-- ADR-044 scope change: needs its own amendment.
-- Mesh gate (ADR-065, PR #447) is still unaccepted; replication traffic depends on it.
+- Pallet placement: accepted as a dedicated `pallet-epoch` (recommended option).
+- ADR-044 scope change: Amendment 3 (accepted 2026-12-21, see ADR-044).
+- Mesh gate (ADR-065): accepted by the owner, merging via PR #502.
