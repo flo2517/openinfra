@@ -46,6 +46,10 @@ const (
 	SubjectWorkloadLifecycle SubjectType = "WORKLOAD_LIFECYCLE"
 	SubjectLeaseCorrelation  SubjectType = "LEASE_CORRELATION"
 	SubjectMeteringEvidence  SubjectType = "METERING_EVIDENCE"
+	// SubjectProviderAttested is ADR-039 Amendment 1's per-provider subject: a Provider
+	// Agent's attestations about one workload. Its subject_id is
+	// "<provider_id>:<workload_id>", and that provider alone writes its chain.
+	SubjectProviderAttested SubjectType = "PROVIDER_ATTESTED"
 )
 
 // ChainAnchor is ADR-039 §5's ChainAnchor{lease_id, block_hash}: a

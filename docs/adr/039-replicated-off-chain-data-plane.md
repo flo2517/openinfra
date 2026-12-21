@@ -724,3 +724,41 @@ domain-separated canonical-encoding convention reused directly), ADR-038 (the "v
 consensus-state placement" decentralization principle this ADR applies to the operational event
 history instead of scheduling decisions, and `scheduling_block_hash`'s precedent generalized by
 §5's `chain_anchor`).
+
+## Amendment 1 — provider-attested subject class (Accepted, 2026-12-21)
+
+### Status
+
+Accepted by the repository owner in the project thread on 2026-12-21, choosing this option over sharing the workload chain or deferring Agent emission. This amends §1 (subject classes) and §3 (who signs what). It does not change §2, §4, §5, or §6.
+
+### Context
+
+§3 says Agent-attested facts (deploy and stop outcomes, metering evidence) are signed by the Provider Agent's own identity key. Issue #339 (K9) needs that to exist, so that any party can rebuild a workload's state without the Control Plane.
+
+The sequence is per (subject_type, subject_id). The Control Plane already appends its own signed entries to each workload's `WORKLOAD_LIFECYCLE` chain (`workloadapi`'s Mark* writes). If the Agent also wrote there, its sequence numbers would collide with the Control Plane's entries, and one side would be rejected. Neither can see the other's head.
+
+PR #456 added ingest for provider-signed entries. It accepts only `WORKLOAD_LIFECYCLE`, so it cannot carry Agent attestations without this amendment.
+
+### Decision
+
+1. **A fourth subject class, `PROVIDER_ATTESTED`.** Its `subject_id` is the UTF-8 bytes of `"<provider_id>:<workload_id>"`. Only that provider writes that chain, so sequence and prev_event_hash are unambiguous.
+2. **Ingest rule.** `SubmitProviderSigned` accepts `PROVIDER_ATTESTED` only when the `provider_id` prefix of `subject_id` equals the submitting provider. It also requires that provider to hold the workload (`workloads.provider_id`), the same check `WORKLOAD_LIFECYCLE` already has. Signature, signer, hash-chain, and anchor checks are unchanged.
+3. **Schema.** Migration `000030` widens `event_log.subject_type`'s CHECK constraint to include `PROVIDER_ATTESTED`. `ROLLBACK.md` has the inverse.
+4. **Agent chain heads.** The Agent keeps a head per subject and advances it only after the Control Plane accepts the entry, so a failed submission retries at the same position. Heads are persisted to disk (see the Agent note below).
+
+### Consequences
+
+- The Control Plane's `WORKLOAD_LIFECYCLE` chain and each provider's `PROVIDER_ATTESTED` chain have one writer each. No sequence collides across them.
+- A witness follows two chains per workload to rebuild its full history. This is the cost of separate writers.
+- Attestations on the Agent side carry no ChainAnchor until the Agent knows the lease's creation block. `DeployRequest.scheduling_block_hash` is the scheduling decision's block, not the lease's creation block, so it is not used as an anchor. Ingest accepts unanchored entries. This is a named gap.
+
+### Tests required
+
+- An owning provider's attestation is stored (Postgres).
+- An attestation whose provider prefix names another provider is refused and recorded (Postgres).
+- Workload ownership is still required (the `WORKLOAD_LIFECYCLE` cases cover the shared path).
+- Agent: sequence and prev_event_hash link per workload; a failed submission does not consume a sequence; a stored head that is corrupt makes signing refuse rather than restart at sequence 1.
+
+### Open questions
+
+- Should `PROVIDER_ATTESTED` entries carry ADR-050 composite signatures? Today they are dropped at ingest, as for all provider-signed entries.
