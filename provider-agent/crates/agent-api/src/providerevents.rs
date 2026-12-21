@@ -21,8 +21,9 @@ use agent_core::local_state::LocalState;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::openinfra::shared::v1 as sharedv1;
 
@@ -36,8 +37,26 @@ pub trait EventSubmitter: Send + Sync {
     async fn submit(&self, envelope: sharedv1::EventEnvelope) -> Result<()>;
 }
 
-/// The accepted head of one subject's chain: (sequence, event_id).
+/// Production retry delays for one attestation: about half a minute in total.
+const DEFAULT_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+];
+
+/// The Agent's durable event state: each subject's accepted head, and the
+/// attestation requests that have not yet been accepted by the Control Plane.
 pub trait EventHeadStore: Send + Sync {
+    /// Persists one attestation request before it is queued. Durable when it
+    /// returns; the returned id orders the requests.
+    fn push_pending(&self, record: &[u8]) -> Result<u64>;
+    /// Removes a request once the Control Plane has accepted its entry.
+    fn remove_pending(&self, id: u64) -> Result<()>;
+    /// Every pending request, oldest first.
+    fn pending(&self) -> Result<Vec<(u64, Vec<u8>)>>;
+
     /// `None` when no entry has been accepted for the subject yet. An error
     /// (for example a corrupt stored value) must never read as `None`.
     fn head(&self, subject_type: &str, subject_id: &[u8]) -> Result<Option<(u64, [u8; 32])>>;
@@ -52,6 +71,18 @@ pub trait EventHeadStore: Send + Sync {
 }
 
 impl EventHeadStore for LocalState {
+    fn push_pending(&self, record: &[u8]) -> Result<u64> {
+        Ok(self.push_pending_attestation(record)?)
+    }
+
+    fn remove_pending(&self, id: u64) -> Result<()> {
+        Ok(self.remove_pending_attestation(id)?)
+    }
+
+    fn pending(&self) -> Result<Vec<(u64, Vec<u8>)>> {
+        Ok(self.pending_attestations()?)
+    }
+
     fn head(&self, subject_type: &str, subject_id: &[u8]) -> Result<Option<(u64, [u8; 32])>> {
         Ok(self.event_head(subject_type, subject_id)?)
     }
@@ -106,12 +137,49 @@ impl LeaseAnchorSource for ChainLeaseAnchors {
     }
 }
 
-/// Everything one attestation needs. Owned by the worker once queued.
+/// One attestation request. `id` is its durable pending record.
 struct Job {
+    id: u64,
     workload_id: String,
     lease_id: u64,
-    event_type: &'static str,
+    event_type: String,
     payload: Vec<u8>,
+}
+
+/// Encodes a request for the pending store. The payload is JSON text.
+fn encode_job(
+    workload_id: &str,
+    lease_id: u64,
+    event_type: &str,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    let payload =
+        std::str::from_utf8(payload).map_err(|_| anyhow!("attestation payload is not UTF-8"))?;
+    Ok(serde_json::to_vec(&serde_json::json!({
+        "workload_id": workload_id,
+        "lease_id": lease_id,
+        "event_type": event_type,
+        "payload": payload,
+    }))?)
+}
+
+fn decode_job(id: u64, bytes: &[u8]) -> Result<Job> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    let text = |key: &str| {
+        value[key]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("pending attestation {id} has no {key}"))
+    };
+    Ok(Job {
+        id,
+        workload_id: text("workload_id")?,
+        lease_id: value["lease_id"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("pending attestation {id} has no lease_id"))?,
+        event_type: text("event_type")?,
+        payload: text("payload")?.into_bytes(),
+    })
 }
 
 /// The signing state, shared by the worker and direct callers.
@@ -184,13 +252,35 @@ pub struct ProviderEventEmitter {
 }
 
 impl ProviderEventEmitter {
-    /// Must be called inside a Tokio runtime: it starts the worker.
+    /// Must be called inside a Tokio runtime: it starts the worker. Requests
+    /// still pending from an earlier run are queued first, oldest first.
     pub fn new(
         identity: Arc<dyn IdentityManager>,
         provider_id: String,
         submitter: Arc<dyn EventSubmitter>,
         heads: Arc<dyn EventHeadStore>,
         anchors: Arc<dyn LeaseAnchorSource>,
+    ) -> Self {
+        Self::with_retry_delays(
+            identity,
+            provider_id,
+            submitter,
+            heads,
+            anchors,
+            DEFAULT_RETRY_DELAYS.to_vec(),
+        )
+    }
+
+    /// As `new`, with the delays between in-place retries of one attestation.
+    /// After the last delay fails, the request stays pending and is retried at
+    /// the next start.
+    pub fn with_retry_delays(
+        identity: Arc<dyn IdentityManager>,
+        provider_id: String,
+        submitter: Arc<dyn EventSubmitter>,
+        heads: Arc<dyn EventHeadStore>,
+        anchors: Arc<dyn LeaseAnchorSource>,
+        retry_delays: Vec<Duration>,
     ) -> Self {
         let signer = Arc::new(Signer {
             identity,
@@ -201,19 +291,69 @@ impl ProviderEventEmitter {
             gate: AsyncMutex::new(()),
         });
         let (jobs, mut queue) = mpsc::unbounded_channel::<Job>();
+        match signer.heads.pending() {
+            Ok(items) => {
+                for (id, bytes) in items {
+                    match decode_job(id, &bytes) {
+                        Ok(job) => {
+                            let _ = jobs.send(job);
+                        }
+                        Err(e) => error!(
+                            pending = id,
+                            error = %e,
+                            "pending attestation could not be decoded; it is kept, not replayed"
+                        ),
+                    }
+                }
+            }
+            Err(e) => error!(error = %e, "pending attestations could not be read at start"),
+        }
         let worker = Arc::clone(&signer);
         tokio::spawn(async move {
             while let Some(job) = queue.recv().await {
-                if let Err(e) = worker
-                    .attest(&job.workload_id, job.lease_id, job.event_type, &job.payload)
-                    .await
-                {
-                    error!(
-                        workload_id = %job.workload_id,
-                        event_type = job.event_type,
-                        error = %e,
-                        "attestation not recorded; the workload is unaffected"
-                    );
+                let mut attempt = 0usize;
+                loop {
+                    match worker
+                        .attest(
+                            &job.workload_id,
+                            job.lease_id,
+                            &job.event_type,
+                            &job.payload,
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            if let Err(e) = worker.heads.remove_pending(job.id) {
+                                error!(
+                                    pending = job.id,
+                                    error = %e,
+                                    "attestation accepted but its pending record could not be removed; it will be sent again at the next start"
+                                );
+                            }
+                            break;
+                        }
+                        Err(e) => {
+                            if let Some(delay) = retry_delays.get(attempt) {
+                                attempt += 1;
+                                warn!(
+                                    workload_id = %job.workload_id,
+                                    attempt,
+                                    error = %e,
+                                    "attestation failed; retrying"
+                                );
+                                tokio::time::sleep(*delay).await;
+                                continue;
+                            }
+                            error!(
+                                workload_id = %job.workload_id,
+                                event_type = %job.event_type,
+                                attempts = attempt + 1,
+                                error = %e,
+                                "attestation not accepted; it stays pending and is retried at the next start"
+                            );
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -225,23 +365,36 @@ impl ProviderEventEmitter {
         self.signer.subject_id(workload_id)
     }
 
-    /// Queues an attestation for `workload_id` under `lease_id`. Returns at
-    /// once; failures are logged by the worker and never reach the caller.
-    pub fn record(
-        &self,
-        workload_id: &str,
-        lease_id: u64,
-        event_type: &'static str,
-        payload: Vec<u8>,
-    ) {
+    /// Persists an attestation request, then queues it. Returns at once. A
+    /// request that cannot be persisted is logged as an error and not recorded;
+    /// the workload itself is unaffected.
+    pub fn record(&self, workload_id: &str, lease_id: u64, event_type: &str, payload: Vec<u8>) {
+        let encoded = match encode_job(workload_id, lease_id, event_type, &payload) {
+            Ok(encoded) => encoded,
+            Err(e) => {
+                error!(workload_id, error = %e, "attestation not recorded");
+                return;
+            }
+        };
+        let id = match self.signer.heads.push_pending(&encoded) {
+            Ok(id) => id,
+            Err(e) => {
+                error!(workload_id, error = %e, "attestation could not be persisted; not recorded");
+                return;
+            }
+        };
         let job = Job {
+            id,
             workload_id: workload_id.to_string(),
             lease_id,
-            event_type,
+            event_type: event_type.to_string(),
             payload,
         };
         if self.jobs.send(job).is_err() {
-            error!(workload_id, "attestation worker has stopped; not recorded");
+            error!(
+                workload_id,
+                "attestation worker has stopped; it stays pending until the next start"
+            );
         }
     }
 
@@ -342,11 +495,13 @@ mod tests {
     struct RecordingSubmitter {
         sent: Mutex<Vec<sharedv1::EventEnvelope>>,
         fail: Mutex<bool>,
+        attempts: Mutex<usize>,
     }
 
     #[async_trait]
     impl EventSubmitter for RecordingSubmitter {
         async fn submit(&self, envelope: sharedv1::EventEnvelope) -> Result<()> {
+            *self.attempts.lock().unwrap() += 1;
             if *self.fail.lock().unwrap() {
                 anyhow::bail!("control plane unreachable");
             }
@@ -362,6 +517,7 @@ mod tests {
     struct MemoryHeads {
         heads: Mutex<HeadMap>,
         unreadable: Mutex<bool>,
+        pending: Mutex<Vec<(u64, Vec<u8>)>>,
     }
 
     impl EventHeadStore for MemoryHeads {
@@ -388,6 +544,22 @@ mod tests {
                 (sequence, event_id),
             );
             Ok(())
+        }
+        fn push_pending(&self, record: &[u8]) -> Result<u64> {
+            let mut pending = self.pending.lock().unwrap();
+            let id = pending.last().map_or(1, |(id, _)| id + 1);
+            pending.push((id, record.to_vec()));
+            Ok(id)
+        }
+        fn remove_pending(&self, id: u64) -> Result<()> {
+            self.pending
+                .lock()
+                .unwrap()
+                .retain(|(pending, _)| *pending != id);
+            Ok(())
+        }
+        fn pending(&self) -> Result<Vec<(u64, Vec<u8>)>> {
+            Ok(self.pending.lock().unwrap().clone())
         }
     }
 
@@ -554,6 +726,91 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         LocalState::open(path).expect("reopen state")
+    }
+
+    /// Waits until the worker has made `attempts` submissions, then a moment
+    /// longer so any extra attempt would show.
+    async fn wait_for_attempts(submitter: &RecordingSubmitter, attempts: usize) {
+        for _ in 0..200 {
+            if *submitter.attempts.lock().unwrap() >= attempts {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    #[tokio::test]
+    async fn a_request_persisted_before_a_crash_is_sent_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        // The crash: the request was persisted, then the process died before
+        // the worker sent it.
+        {
+            let state = LocalState::open(dir.path()).unwrap();
+            let encoded = encode_job("w1", 9, "RUNNING", br#"{"state":"RUNNING"}"#).unwrap();
+            state.push_pending_attestation(&encoded).unwrap();
+        }
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let state = Arc::new(reopen(dir.path()).await);
+        let _emitter = emitter_with(
+            submitter.clone(),
+            state.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        );
+        wait_for_attempts(&submitter, 1).await;
+
+        let sent = submitter.sent.lock().unwrap();
+        assert_eq!(
+            sent.len(),
+            1,
+            "the pending request is sent after the restart"
+        );
+        assert_eq!(sent[0].event_type, "RUNNING");
+        assert_eq!(sent[0].subject_id, b"provider-a:w1".to_vec());
+        assert!(state.pending_attestations().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_attestation_that_keeps_failing_stays_pending_until_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let failing = Arc::new(RecordingSubmitter::default());
+        *failing.fail.lock().unwrap() = true;
+        {
+            let state = Arc::new(LocalState::open(dir.path()).unwrap());
+            let emitter = ProviderEventEmitter::with_retry_delays(
+                Arc::new(SeedIdentity(SigningKey::from_bytes(&[0x42u8; 32]))),
+                "provider-a".to_string(),
+                failing.clone(),
+                state.clone(),
+                Arc::new(FixedAnchors { refuse: false }),
+                vec![Duration::ZERO, Duration::ZERO],
+            );
+            emitter.record("w1", 9, "STOPPED", br#"{"state":"STOPPED"}"#.to_vec());
+            wait_for_attempts(&failing, 3).await;
+            assert_eq!(
+                *failing.attempts.lock().unwrap(),
+                3,
+                "one try and two retries"
+            );
+            assert_eq!(
+                state.pending_attestations().unwrap().len(),
+                1,
+                "kept, not dropped"
+            );
+        }
+
+        let working = Arc::new(RecordingSubmitter::default());
+        let state = Arc::new(reopen(dir.path()).await);
+        let _emitter = emitter_with(
+            working.clone(),
+            state.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        );
+        wait_for_attempts(&working, 1).await;
+        let sent = working.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].event_type, "STOPPED");
+        assert!(state.pending_attestations().unwrap().is_empty());
     }
 
     #[tokio::test]
