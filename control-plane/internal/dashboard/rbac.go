@@ -44,6 +44,19 @@ func (s *Server) requireRole(minRole string, next http.HandlerFunc) http.Handler
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "insufficient role"})
 			return
 		}
+		// The per-user budget is checked after authentication and role, so
+		// an unauthenticated caller cannot use it to lock out a real user.
+		if s.userLimiter != nil {
+			allowed, err := s.userLimiter.Allow(ctx, user.UserID)
+			if err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "rate limiter unavailable"})
+				return
+			}
+			if !allowed {
+				writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
+				return
+			}
+		}
 		// The resolved user is threaded through context rather than
 		// re-derived: userauth.PostgresRepository.Authenticate is a write
 		// (it bumps api_keys.last_used_at), not a read, so a handler that

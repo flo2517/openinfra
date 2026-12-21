@@ -106,7 +106,9 @@ func TestGetNetworkFromAnotherProjectIsNotFoundUnlessShared(t *testing.T) {
 
 	// A shared network, by contrast, must be visible (read-only) to the
 	// other project -- ADR-035 §4's "read-attach, not co-write".
-	_, sharedBody := doJSON(t, server.handler, "POST", "/v2.0/networks", ownerToken, map[string]any{
+	// Created by an operator: only operator_admin may create a shared network.
+	operatorToken := mintOperatorToken(t, ctx, server, ownerProject)
+	_, sharedBody := doJSON(t, server.handler, "POST", "/v2.0/networks", operatorToken, map[string]any{
 		"network": map[string]any{"name": "shared-net", "shared": true},
 	})
 	sharedNetworkID := sharedBody["network"].(map[string]any)["id"].(string)
@@ -127,9 +129,16 @@ func TestOnlyTheOwningProjectMayAddASubnetToAScrutinizedSharedNetwork(t *testing
 	otherProject := createTestProject(t, ctx, server.pool)
 	otherToken := mintProjectScopedToken(t, ctx, server.pool, server.users, otherProject)
 
-	_, netBody := doJSON(t, server.handler, "POST", "/v2.0/networks", ownerToken, map[string]any{
+	// Only an operator may create a shared network (see
+	// TestOnlyAnOperatorMayCreateASharedNetwork), so the owning project's
+	// shared network is created with an operator_admin credential.
+	operatorToken := mintOperatorToken(t, ctx, server, ownerProject)
+	status0, netBody := doJSON(t, server.handler, "POST", "/v2.0/networks", operatorToken, map[string]any{
 		"network": map[string]any{"name": "shared-net", "shared": true},
 	})
+	if status0 != http.StatusCreated {
+		t.Fatalf("operator creating the shared network: got %d: %v", status0, netBody)
+	}
 	networkID := netBody["network"].(map[string]any)["id"].(string)
 
 	status, body := doJSON(t, server.handler, "POST", "/v2.0/subnets", otherToken, map[string]any{

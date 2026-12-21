@@ -16,11 +16,69 @@ package osauth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/openinfra/network/internal/userauth"
 )
+
+// ErrRateLimited is what RateLimitedAuthenticator returns once a caller has
+// spent its per-user request budget. RequireToken answers it with 429, not
+// the generic 401, so a well-behaved client can back off.
+var ErrRateLimited = errors.New("rate limit exceeded")
+
+// ErrRateLimiterUnavailable is returned when the limiter cannot be
+// consulted. Like every other limiter in this codebase it fails closed.
+var ErrRateLimiterUnavailable = errors.New("rate limiter unavailable")
+
+// RateLimiter is the shape internal/ratelimit.RedisLimiter satisfies.
+type RateLimiter interface {
+	Allow(ctx context.Context, key string) (bool, error)
+}
+
+// RateLimitedAuthenticator wraps Next so that every token it verifies also
+// spends one unit of the owning user's per-user request budget. The key is
+// the user ID, so the budget is shared with the gRPC interceptor and the
+// dashboard -- the same per-user ceiling USER_API_RATE_LIMIT_PER_MINUTE
+// already sets for gRPC. It is applied to every token-authenticated call,
+// mirroring the gRPC interceptor, which also limits every method rather
+// than only writes.
+type RateLimitedAuthenticator struct {
+	Next    TokenAuthenticator
+	Limiter RateLimiter
+}
+
+// AuthenticateScoped implements TokenAuthenticator. A token that does not
+// verify is returned unchanged, so the budget is spent only by real users.
+func (a RateLimitedAuthenticator) AuthenticateScoped(ctx context.Context, hash [32]byte) (userauth.User, *string, error) {
+	user, projectID, err := a.Next.AuthenticateScoped(ctx, hash)
+	if err != nil {
+		return userauth.User{}, nil, err
+	}
+	allowed, err := a.Limiter.Allow(ctx, user.UserID)
+	if err != nil {
+		return userauth.User{}, nil, ErrRateLimiterUnavailable
+	}
+	if !allowed {
+		return userauth.User{}, nil, ErrRateLimited
+	}
+	return user, projectID, nil
+}
+
+// RequireOperatorAdmin reports whether the caller's identity holds the
+// operator_admin role (ADR-016). Write-capable operators are the only ones
+// who may create resources that other tenants share. operator_readonly has
+// no write routes, so it is not a grant here. On refusal it writes a 403
+// with message and returns false.
+func RequireOperatorAdmin(w http.ResponseWriter, r *http.Request, message string) bool {
+	identity, ok := FromContext(r.Context())
+	if !ok || !userauth.RoleSatisfies(identity.Role, userauth.RoleOperatorAdmin) {
+		WriteError(w, http.StatusForbidden, "Forbidden", message)
+		return false
+	}
+	return true
+}
 
 // Identity is what RequireToken resolves a valid token to, and attaches
 // to the request context for the wrapped handler to read via
@@ -75,6 +133,14 @@ func RequireToken(users TokenAuthenticator, next http.HandlerFunc) http.HandlerF
 			return
 		}
 		user, projectID, err := users.AuthenticateScoped(r.Context(), userauth.HashAPIKey(raw))
+		if errors.Is(err, ErrRateLimited) {
+			WriteError(w, http.StatusTooManyRequests, "Too Many Requests", "The request rate limit for this user has been exceeded. Retry later.")
+			return
+		}
+		if errors.Is(err, ErrRateLimiterUnavailable) {
+			WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "The rate limiter is unavailable.")
+			return
+		}
 		if err != nil {
 			// Every failure reason (unknown, revoked, expired, repository
 			// unavailable) is surfaced identically -- the same
