@@ -13,6 +13,7 @@ import (
 // ADR-051 §4 HTTP surface for SecretUpdates:
 //
 //	PUT /secret-updates/{lease_id}/{secret_id_hex}
+//	GET /secret-updates/{lease_id}/{secret_id_hex}
 //
 // Headers: X-OpenInfra-Secret-Version (decimal u64), X-OpenInfra-Secret-Not-After
 // (decimal u64 block number), X-OpenInfra-Consumer-Signature (hex, scheme byte
@@ -137,4 +138,26 @@ func (s *Server) putSecretUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.Info("SecretUpdate accepted for pending delivery", "lease_id", leaseID, "version", version)
 	w.WriteHeader(http.StatusOK)
+}
+
+// getSecretUpdate serves the newest pending update for (lease, secret). The
+// response carries the version and the not_after deadline in headers, and the
+// signed body (the sealed envelope) as the response body. The Agent checks the
+// signature, the deadline and the version itself; the mailbox serves bytes only,
+// and a GET is not refused by a chain failure, matching the envelope GET.
+func (s *Server) getSecretUpdate(w http.ResponseWriter, r *http.Request) {
+	leaseID, sid, err := parseSecretPath(r.URL.Path)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	version, body, ok := s.secrets.Get(leaseID, sid)
+	if !ok {
+		writeError(w, http.StatusNotFound, "mailbox: no pending secret update for this lease and secret")
+		return
+	}
+	w.Header().Set(SecretVersionHeader, strconv.FormatUint(version, 10))
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
 }

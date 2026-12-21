@@ -398,12 +398,15 @@ func NewServer(store *Store, validator ChainValidator, log Logger) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(secretUpdatesPathBase, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPut {
-			w.Header().Set("Allow", "PUT")
-			writeError(w, http.StatusMethodNotAllowed, "mailbox supports PUT on secret updates only")
-			return
+		switch r.Method {
+		case http.MethodPut:
+			s.putSecretUpdate(w, r)
+		case http.MethodGet:
+			s.getSecretUpdate(w, r)
+		default:
+			w.Header().Set("Allow", "GET, PUT")
+			writeError(w, http.StatusMethodNotAllowed, "mailbox supports GET and PUT on secret updates only")
 		}
-		s.putSecretUpdate(w, r)
 	})
 	mux.HandleFunc("/envelopes/", func(w http.ResponseWriter, r *http.Request) {
 		leaseID, err := leaseIDFromPath(r.URL.Path)

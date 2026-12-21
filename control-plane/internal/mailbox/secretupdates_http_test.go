@@ -133,3 +133,35 @@ func TestSecretUpdateChainUnavailableRefuses(t *testing.T) {
 		t.Fatal("stored while the chain was unavailable")
 	}
 }
+
+func getSecret(h http.Handler, leaseID uint64, sid [32]byte) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, secretPath(leaseID, sid), nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+// The Agent pulls the newest pending update: version in a header, the signed
+// body unchanged. A missing one is 404, and a stale PUT never replaces it.
+func TestSecretUpdateGetServesTheNewestPendingUpdate(t *testing.T) {
+	server, validator, _, _ := testServer(t)
+	validator.withLease(5, LeaseStateActive, false)
+	h := server.Handler()
+	if rec := getSecret(h, 5, secretTestSID()); rec.Code != http.StatusNotFound {
+		t.Fatalf("empty GET status = %d, want 404", rec.Code)
+	}
+	body := validEnvelope()
+	if rec := putSecret(h, 5, secretTestSID(), 4, body, consumerSecretSig(5, secretTestSID(), 4, body)); rec.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d", rec.Code)
+	}
+	rec := getSecret(h, 5, secretTestSID())
+	if rec.Code != http.StatusOK || rec.Header().Get(SecretVersionHeader) != "4" || !bytes.Equal(rec.Body.Bytes(), body) {
+		t.Fatalf("GET = %d, version %q", rec.Code, rec.Header().Get(SecretVersionHeader))
+	}
+	if rec := putSecret(h, 5, secretTestSID(), 3, body, consumerSecretSig(5, secretTestSID(), 3, body)); rec.Code != http.StatusConflict {
+		t.Fatalf("stale PUT status = %d, want 409", rec.Code)
+	}
+	if rec := getSecret(h, 5, secretTestSID()); rec.Header().Get(SecretVersionHeader) != "4" {
+		t.Fatal("a stale PUT replaced the pending update")
+	}
+}
