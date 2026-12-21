@@ -1,0 +1,776 @@
+//! The Agent's durable batch writer for tenant observation (ADR-053 Amendment 4).
+//!
+//! Off by default: a writer built with `enabled: false` writes nothing and returns
+//! [`ChainError::Disabled`]. When enabled, each batch is written in this order:
+//!
+//! 1. Seal the batch, linked to the stream's last batch (`previous_digest`).
+//! 2. Persist the sealed bytes in a pending file (write-ahead), atomically.
+//! 3. Put the object in the store under its name.
+//! 4. Advance the chain state (last sequence and link), atomically, then remove
+//!    the pending file.
+//!
+//! A restart at any point resumes from the files. If it stops after step 2, the
+//! pending bytes are put again: the name is the same and the bytes are identical,
+//! so the store accepts the re-put and the chain cannot fork. If it stops after
+//! step 3, the same happens, and step 4 is applied. A batch's sequence must
+//! follow the stream's last sequence exactly, so the writer never skips a range
+//! silently: a dropped range is a gap record inside a batch, or the write is refused.
+//! The state file is created explicitly, and a missing state file is an error, so
+//! a lost state never restarts a stream at zero.
+//!
+//! The on-disk sealed form is the fixed layout in the Go reader
+//! (`control-plane/internal/observationbatch/sealedfile.go`): magic `OISB`, version
+//! 1, lease, stream (0 stdout, 1 stderr, 2 metrics), first and last sequence, the
+//! envelope and the signature with 32-bit lengths, and the digest.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use agent_core::composite::CompositeKeyPair;
+use agent_core::observation::{GapRecord, Record, Stream};
+use thiserror::Error;
+
+use crate::hybridkem::PublicKey;
+use crate::observation_seal::{
+    batch_link, seal_batch_linked, BatchHeader, SealError, SealedBatch, NO_PREVIOUS_LINK,
+};
+
+const MAGIC: &[u8] = b"OISB";
+const SEALED_VERSION: u8 = 1;
+const STATE_FILE: &str = "chain.json";
+const PENDING_FILE: &str = "pending.sealed";
+
+#[derive(Debug, Error)]
+pub enum ChainError {
+    #[error("the observation writer is disabled")]
+    Disabled,
+    #[error("no chain state for this stream: create it explicitly; a missing state never restarts a stream at zero")]
+    NoState,
+    #[error("a chain state already exists for this stream")]
+    StateExists,
+    #[error("the batch does not belong to this stream: {0}")]
+    Mismatch(&'static str),
+    #[error("the batch starts at sequence {got}, the stream expects {expected}")]
+    Gap { expected: u64, got: u64 },
+    #[error("object {0} already exists with different bytes: refusing a fork")]
+    Conflict(String),
+    #[error("store: {0}")]
+    Store(String),
+    #[error("malformed sealed batch: {0}")]
+    Malformed(&'static str),
+    #[error("seal: {0}")]
+    Seal(#[from] SealError),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("state: {0}")]
+    State(#[from] serde_json::Error),
+}
+
+/// Where sealed batches are put. A put of identical bytes under an existing name
+/// succeeds (this is what makes recovery idempotent); different bytes are a conflict.
+pub trait BatchStore {
+    fn put(&self, name: &str, bytes: &[u8]) -> Result<(), ChainError>;
+    fn get(&self, name: &str) -> Result<Option<Vec<u8>>, ChainError>;
+}
+
+/// The object name of a batch: lease, stream and first sequence, 20 digits, so a
+/// listing is in sequence order. The Go reader lists the same prefix.
+pub fn object_name(lease_id: u64, stream: Stream, first_sequence: u64) -> String {
+    format!(
+        "observation/{lease_id}/{}/{first_sequence:020}.sealed",
+        stream.as_str()
+    )
+}
+
+fn stream_byte(stream: Stream) -> u8 {
+    match stream {
+        Stream::Stdout => 0,
+        Stream::Stderr => 1,
+        Stream::Metrics => 2,
+    }
+}
+
+fn stream_from_byte(byte: u8) -> Result<Stream, ChainError> {
+    match byte {
+        0 => Ok(Stream::Stdout),
+        1 => Ok(Stream::Stderr),
+        2 => Ok(Stream::Metrics),
+        _ => Err(ChainError::Malformed("unknown stream")),
+    }
+}
+
+/// Encodes a sealed batch in the fixed layout the Go reader parses.
+pub fn encode_sealed(sealed: &SealedBatch) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        4 + 1 + 8 + 1 + 8 + 8 + 4 + sealed.envelope.len() + 32 + 4 + sealed.signature.len(),
+    );
+    out.extend_from_slice(MAGIC);
+    out.push(SEALED_VERSION);
+    out.extend_from_slice(&sealed.header.lease_id.to_le_bytes());
+    out.push(stream_byte(sealed.header.stream));
+    out.extend_from_slice(&sealed.header.first_sequence.to_le_bytes());
+    out.extend_from_slice(&sealed.header.last_sequence.to_le_bytes());
+    out.extend_from_slice(&(sealed.envelope.len() as u32).to_le_bytes());
+    out.extend_from_slice(&sealed.envelope);
+    out.extend_from_slice(&sealed.digest);
+    out.extend_from_slice(&(sealed.signature.len() as u32).to_le_bytes());
+    out.extend_from_slice(&sealed.signature);
+    out
+}
+
+/// Decodes the fixed layout, refusing any other version, any overrun, and trailing bytes.
+pub fn decode_sealed(bytes: &[u8]) -> Result<SealedBatch, ChainError> {
+    let mut at = 0usize;
+    let mut take = |n: usize| -> Result<&[u8], ChainError> {
+        let end = at
+            .checked_add(n)
+            .filter(|end| *end <= bytes.len())
+            .ok_or(ChainError::Malformed("truncated"))?;
+        let slice = &bytes[at..end];
+        at = end;
+        Ok(slice)
+    };
+    if take(4)? != MAGIC {
+        return Err(ChainError::Malformed("bad magic"));
+    }
+    if take(1)?[0] != SEALED_VERSION {
+        return Err(ChainError::Malformed("unsupported version"));
+    }
+    let lease_id = u64::from_le_bytes(take(8)?.try_into().unwrap());
+    let stream = stream_from_byte(take(1)?[0])?;
+    let first_sequence = u64::from_le_bytes(take(8)?.try_into().unwrap());
+    let last_sequence = u64::from_le_bytes(take(8)?.try_into().unwrap());
+    let envelope_len = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
+    let envelope = take(envelope_len)?.to_vec();
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(take(32)?);
+    let signature_len = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
+    let signature = take(signature_len)?.to_vec();
+    if at != bytes.len() {
+        return Err(ChainError::Malformed("trailing bytes"));
+    }
+    Ok(SealedBatch {
+        header: BatchHeader {
+            lease_id,
+            stream,
+            first_sequence,
+            last_sequence,
+        },
+        envelope,
+        digest,
+        signature,
+    })
+}
+
+/// A fake or local store for tests and for wiring before the storage client is in place.
+#[derive(Default)]
+pub struct MemoryStore {
+    objects: Mutex<HashMap<String, Vec<u8>>>,
+    fail_next_put: Mutex<bool>,
+}
+
+impl MemoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The next put fails once, as a crash or a dropped connection would.
+    pub fn fail_next_put(&self) {
+        *self.fail_next_put.lock().unwrap() = true;
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.objects.lock().unwrap().keys().cloned().collect();
+        names.sort();
+        names
+    }
+}
+
+impl BatchStore for MemoryStore {
+    fn put(&self, name: &str, bytes: &[u8]) -> Result<(), ChainError> {
+        {
+            let mut fail = self.fail_next_put.lock().unwrap();
+            if *fail {
+                *fail = false;
+                return Err(ChainError::Store("injected failure".into()));
+            }
+        }
+        let mut objects = self.objects.lock().unwrap();
+        match objects.get(name) {
+            Some(existing) if existing.as_slice() == bytes => Ok(()),
+            Some(_) => Err(ChainError::Conflict(name.to_string())),
+            None => {
+                objects.insert(name.to_string(), bytes.to_vec());
+                Ok(())
+            }
+        }
+    }
+
+    fn get(&self, name: &str) -> Result<Option<Vec<u8>>, ChainError> {
+        Ok(self.objects.lock().unwrap().get(name).cloned())
+    }
+}
+
+/// The durable state of one stream's chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChainState {
+    lease_id: u64,
+    stream: Stream,
+    started: bool,
+    last_sequence: u64,
+    last_link: [u8; 32],
+}
+
+impl ChainState {
+    fn next_sequence(&self) -> u64 {
+        if self.started {
+            self.last_sequence + 1
+        } else {
+            0
+        }
+    }
+
+    fn link(&self) -> [u8; 32] {
+        if self.started {
+            self.last_link
+        } else {
+            NO_PREVIOUS_LINK
+        }
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "lease_id": self.lease_id,
+            "stream": self.stream.as_str(),
+            "started": self.started,
+            "last_sequence": self.last_sequence,
+            "last_link_hex": hex::encode(self.last_link),
+        })
+    }
+
+    fn from_json(value: &serde_json::Value) -> Result<Self, ChainError> {
+        let stream = match value["stream"].as_str() {
+            Some("stdout") => Stream::Stdout,
+            Some("stderr") => Stream::Stderr,
+            Some("metrics") => Stream::Metrics,
+            _ => return Err(ChainError::Malformed("state stream")),
+        };
+        let link = hex::decode(value["last_link_hex"].as_str().unwrap_or_default())
+            .map_err(|_| ChainError::Malformed("state link"))?;
+        let last_link: [u8; 32] = link
+            .try_into()
+            .map_err(|_| ChainError::Malformed("state link length"))?;
+        Ok(Self {
+            lease_id: value["lease_id"]
+                .as_u64()
+                .ok_or(ChainError::Malformed("state lease"))?,
+            stream,
+            started: value["started"]
+                .as_bool()
+                .ok_or(ChainError::Malformed("state started"))?,
+            last_sequence: value["last_sequence"]
+                .as_u64()
+                .ok_or(ChainError::Malformed("state sequence"))?,
+            last_link,
+        })
+    }
+}
+
+/// Writes a file atomically: a temporary file in the same directory, synced, then renamed.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChainError> {
+    let dir = path
+        .parent()
+        .ok_or(ChainError::Malformed("no parent directory"))?;
+    let tmp = dir.join(format!(
+        ".{}.tmp",
+        path.file_name().unwrap().to_string_lossy()
+    ));
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Creates the chain state for a stream, explicitly. Refuses an existing state.
+pub fn create_stream(dir: &Path, lease_id: u64, stream: Stream) -> Result<(), ChainError> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join(STATE_FILE);
+    if path.exists() {
+        return Err(ChainError::StateExists);
+    }
+    let state = ChainState {
+        lease_id,
+        stream,
+        started: false,
+        last_sequence: 0,
+        last_link: NO_PREVIOUS_LINK,
+    };
+    write_atomic(&path, state.to_json().to_string().as_bytes())
+}
+
+/// What one written batch left behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenBatch {
+    pub name: String,
+    pub first_sequence: u64,
+    pub last_sequence: u64,
+    /// The link the next batch of this stream carries.
+    pub link: [u8; 32],
+}
+
+/// The Agent's batch writer for one stream.
+pub struct BatchWriter<S: BatchStore> {
+    store: S,
+    dir: PathBuf,
+    enabled: bool,
+    recipient: PublicKey,
+    genesis: [u8; 32],
+    signer: CompositeKeyPair,
+    state: ChainState,
+    #[cfg(test)]
+    fail_next_state_save: bool,
+}
+
+impl<S: BatchStore> BatchWriter<S> {
+    /// Opens the stream's writer from its state directory, then finishes any batch
+    /// that a crash left pending. Refuses a missing state.
+    pub fn open(
+        store: S,
+        dir: PathBuf,
+        enabled: bool,
+        recipient: PublicKey,
+        genesis: [u8; 32],
+        signer: CompositeKeyPair,
+    ) -> Result<Self, ChainError> {
+        let path = dir.join(STATE_FILE);
+        if !path.exists() {
+            return Err(ChainError::NoState);
+        }
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let state = ChainState::from_json(&value)?;
+        let mut writer = Self {
+            store,
+            dir,
+            enabled,
+            recipient,
+            genesis,
+            signer,
+            state,
+            #[cfg(test)]
+            fail_next_state_save: false,
+        };
+        if enabled {
+            writer.recover()?;
+        }
+        Ok(writer)
+    }
+
+    fn pending_path(&self) -> PathBuf {
+        self.dir.join(PENDING_FILE)
+    }
+
+    /// Writes `state` durably. The in-memory state changes only after this succeeds.
+    fn save_state(&mut self, state: &ChainState) -> Result<(), ChainError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_state_save) {
+            return Err(ChainError::Store("injected state failure".into()));
+        }
+        write_atomic(
+            &self.dir.join(STATE_FILE),
+            state.to_json().to_string().as_bytes(),
+        )
+    }
+
+    /// Finishes a pending batch: put its bytes (idempotent), advance the state, remove
+    /// the pending file. A pending batch already reflected in the state is only removed.
+    fn recover(&mut self) -> Result<(), ChainError> {
+        let path = self.pending_path();
+        if !path.exists() {
+            return Ok(());
+        }
+        let sealed = decode_sealed(&fs::read(&path)?)?;
+        let header = sealed.header;
+        if header.lease_id != self.state.lease_id || header.stream != self.state.stream {
+            return Err(ChainError::Mismatch(
+                "pending batch belongs to another stream",
+            ));
+        }
+        let next = self.state.next_sequence();
+        if header.first_sequence < next {
+            fs::remove_file(&path)?;
+            return Ok(());
+        }
+        if header.first_sequence > next {
+            return Err(ChainError::Gap {
+                expected: next,
+                got: header.first_sequence,
+            });
+        }
+        let name = object_name(header.lease_id, header.stream, header.first_sequence);
+        self.store.put(&name, &encode_sealed(&sealed))?;
+        let advanced = ChainState {
+            started: true,
+            last_sequence: header.last_sequence,
+            last_link: batch_link(&sealed),
+            ..self.state.clone()
+        };
+        self.save_state(&advanced)?;
+        self.state = advanced;
+        fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    /// Seals, stores and records one batch. The batch must start exactly where the
+    /// stream left off (sequence 0 for a new stream).
+    pub fn write(
+        &mut self,
+        header: BatchHeader,
+        records: &[Record],
+        gaps: &[GapRecord],
+    ) -> Result<WrittenBatch, ChainError> {
+        if !self.enabled {
+            return Err(ChainError::Disabled);
+        }
+        if header.lease_id != self.state.lease_id || header.stream != self.state.stream {
+            return Err(ChainError::Mismatch(
+                "header is for another lease or stream",
+            ));
+        }
+        let expected = self.state.next_sequence();
+        if header.first_sequence != expected {
+            return Err(ChainError::Gap {
+                expected,
+                got: header.first_sequence,
+            });
+        }
+        let sealed = seal_batch_linked(
+            &self.recipient,
+            &self.genesis,
+            &self.signer,
+            header,
+            &self.state.link(),
+            records,
+            gaps,
+        )?;
+        write_atomic(&self.pending_path(), &encode_sealed(&sealed))?;
+        self.recover()?;
+        Ok(WrittenBatch {
+            name: object_name(header.lease_id, header.stream, header.first_sequence),
+            first_sequence: header.first_sequence,
+            last_sequence: header.last_sequence,
+            link: self.state.last_link,
+        })
+    }
+
+    /// The last recorded sequence and link, if any batch has been recorded.
+    pub fn recorded(&self) -> Option<(u64, [u8; 32])> {
+        self.state
+            .started
+            .then_some((self.state.last_sequence, self.state.last_link))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hybridkem::{generate_keypair, PrivateKey};
+    use crate::observation_seal::open_batch;
+    use agent_core::composite::ParamSet;
+
+    const GENESIS: [u8; 32] = [0x33; 32];
+    const LEASE: u64 = 42;
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        recipient: PublicKey,
+        secret: PrivateKey,
+        signer: CompositeKeyPair,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let (recipient, secret) = generate_keypair().unwrap();
+        let signer = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        Fixture {
+            dir,
+            recipient,
+            secret,
+            signer,
+        }
+    }
+
+    fn header(first: u64, last: u64) -> BatchHeader {
+        BatchHeader {
+            lease_id: LEASE,
+            stream: Stream::Stdout,
+            first_sequence: first,
+            last_sequence: last,
+        }
+    }
+
+    fn record(sequence: u64) -> Record {
+        Record {
+            stream: Stream::Stdout,
+            sequence,
+            received_at_ms: 1_000 + sequence,
+            payload: format!("line {sequence}").into_bytes(),
+        }
+    }
+
+    fn open_writer(
+        f: &Fixture,
+        store: MemoryStore,
+        enabled: bool,
+    ) -> Result<BatchWriter<MemoryStore>, ChainError> {
+        // A second key pair of the same shape stands in for the Agent's signer on reopen:
+        // the writer must sign with the same key, so the test reuses the fixture's signer.
+        let signer = CompositeKeyPair::from_seed(ParamSet::Composite65, &f.signer.seed()).unwrap();
+        BatchWriter::open(
+            store,
+            f.dir.path().to_path_buf(),
+            enabled,
+            f.recipient.clone(),
+            GENESIS,
+            signer,
+        )
+    }
+
+    fn stored(store: &MemoryStore, name: &str) -> SealedBatch {
+        decode_sealed(&store.get(name).unwrap().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_writer_is_disabled_by_default_and_writes_nothing() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let mut writer = open_writer(&f, MemoryStore::new(), false).unwrap();
+        assert!(matches!(
+            writer.write(header(0, 0), &[record(0)], &[]),
+            Err(ChainError::Disabled)
+        ));
+        assert!(!f.dir.path().join(PENDING_FILE).exists());
+    }
+
+    #[test]
+    fn a_missing_state_is_refused_so_a_stream_never_restarts_at_zero() {
+        let f = fixture();
+        assert!(matches!(
+            open_writer(&f, MemoryStore::new(), true),
+            Err(ChainError::NoState)
+        ));
+    }
+
+    #[test]
+    fn two_batches_chain_and_each_opens_with_the_link_of_its_predecessor() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let store = MemoryStore::new();
+        let mut writer = open_writer(&f, store, true).unwrap();
+        let first = writer
+            .write(header(0, 1), &[record(0), record(1)], &[])
+            .unwrap();
+        let second = writer.write(header(2, 2), &[record(2)], &[]).unwrap();
+        assert_eq!(first.name, object_name(LEASE, Stream::Stdout, 0));
+        assert_eq!(second.first_sequence, 2);
+
+        let store = writer.store;
+        let opened_first = open_batch(
+            &f.secret,
+            &GENESIS,
+            &f.signer.public_key(),
+            &stored(&store, &first.name),
+        )
+        .unwrap();
+        assert_eq!(opened_first.previous_digest, NO_PREVIOUS_LINK);
+        let opened_second = open_batch(
+            &f.secret,
+            &GENESIS,
+            &f.signer.public_key(),
+            &stored(&store, &second.name),
+        )
+        .unwrap();
+        assert_eq!(opened_second.previous_digest, first.link);
+    }
+
+    #[test]
+    fn a_crash_after_the_pending_write_is_finished_on_restart() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let store = MemoryStore::new();
+        store.fail_next_put();
+        let mut writer = open_writer(&f, store, true).unwrap();
+        assert!(writer.write(header(0, 0), &[record(0)], &[]).is_err());
+        assert!(
+            f.dir.path().join(PENDING_FILE).exists(),
+            "the sealed batch is persisted before the put"
+        );
+        assert!(writer.recorded().is_none());
+
+        // Restart: a new writer finishes the pending batch.
+        let store = writer.store;
+        let mut restarted = open_writer(&f, store, true).unwrap();
+        assert!(!f.dir.path().join(PENDING_FILE).exists());
+        assert_eq!(restarted.recorded().map(|(seq, _)| seq), Some(0));
+        assert_eq!(
+            restarted.store.names(),
+            vec![object_name(LEASE, Stream::Stdout, 0)]
+        );
+
+        // The next batch continues from the recovered link.
+        let next = restarted.write(header(1, 1), &[record(1)], &[]).unwrap();
+        let opened = open_batch(
+            &f.secret,
+            &GENESIS,
+            &f.signer.public_key(),
+            &stored(&restarted.store, &next.name),
+        )
+        .unwrap();
+        let recovered = stored(&restarted.store, &object_name(LEASE, Stream::Stdout, 0));
+        assert_eq!(opened.previous_digest, batch_link(&recovered));
+    }
+
+    #[test]
+    fn a_crash_after_the_put_and_before_the_state_is_recorded_does_not_fork() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let mut writer = open_writer(&f, MemoryStore::new(), true).unwrap();
+        writer.fail_next_state_save = true;
+        assert!(writer.write(header(0, 0), &[record(0)], &[]).is_err());
+        // The object is stored, but the state still says nothing was recorded.
+        assert_eq!(writer.store.names().len(), 1);
+        assert!(writer.recorded().is_none());
+
+        // Restart: the same bytes are put again (accepted, identical), and the state advances.
+        let mut restarted = open_writer(&f, writer.store, true).unwrap();
+        assert_eq!(
+            restarted.store.names().len(),
+            1,
+            "no second object: the re-put is identical"
+        );
+        assert_eq!(restarted.recorded().map(|(seq, _)| seq), Some(0));
+        let link0 = restarted.recorded().unwrap().1;
+        let next = restarted.write(header(1, 1), &[record(1)], &[]).unwrap();
+        assert_eq!(next.first_sequence, 1);
+        let opened = open_batch(
+            &f.secret,
+            &GENESIS,
+            &f.signer.public_key(),
+            &stored(&restarted.store, &next.name),
+        )
+        .unwrap();
+        assert_eq!(opened.previous_digest, link0);
+    }
+
+    #[test]
+    fn a_gap_in_sequence_is_refused_and_nothing_is_written() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let mut writer = open_writer(&f, MemoryStore::new(), true).unwrap();
+        writer.write(header(0, 0), &[record(0)], &[]).unwrap();
+        let before = writer.store.names();
+        assert!(matches!(
+            writer.write(header(5, 5), &[record(5)], &[]),
+            Err(ChainError::Gap {
+                expected: 1,
+                got: 5
+            })
+        ));
+        assert_eq!(writer.store.names(), before);
+        assert!(!f.dir.path().join(PENDING_FILE).exists());
+    }
+
+    #[test]
+    fn a_new_stream_must_start_at_sequence_zero() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let mut writer = open_writer(&f, MemoryStore::new(), true).unwrap();
+        assert!(matches!(
+            writer.write(header(3, 3), &[record(3)], &[]),
+            Err(ChainError::Gap {
+                expected: 0,
+                got: 3
+            })
+        ));
+    }
+
+    #[test]
+    fn an_object_with_different_bytes_is_a_refused_fork() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let store = MemoryStore::new();
+        store
+            .put(
+                &object_name(LEASE, Stream::Stdout, 0),
+                b"someone else's bytes",
+            )
+            .unwrap();
+        let mut writer = open_writer(&f, store, true).unwrap();
+        assert!(matches!(
+            writer.write(header(0, 0), &[record(0)], &[]),
+            Err(ChainError::Conflict(_))
+        ));
+        assert!(
+            writer.recorded().is_none(),
+            "a conflict must not advance the chain"
+        );
+    }
+
+    #[test]
+    fn the_sealed_layout_round_trips_and_refuses_damage() {
+        let f = fixture();
+        let sealed = seal_batch_linked(
+            &f.recipient,
+            &GENESIS,
+            &f.signer,
+            header(0, 0),
+            &NO_PREVIOUS_LINK,
+            &[record(0)],
+            &[],
+        )
+        .unwrap();
+        let bytes = encode_sealed(&sealed);
+        assert_eq!(decode_sealed(&bytes).unwrap(), sealed);
+        assert!(decode_sealed(&bytes[..bytes.len() - 1]).is_err());
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(decode_sealed(&trailing).is_err());
+        let mut version = bytes;
+        version[4] = 9;
+        assert!(decode_sealed(&version).is_err());
+    }
+
+    const GO_SEALED_PATH: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../control-plane/internal/observationbatch/testdata/sealed_rust_v1.bin"
+    );
+
+    /// Writes a sealed file the Go reader must parse back byte for byte:
+    /// `cargo test -p agent-chain write_go_sealed_file -- --ignored`. Test keys only.
+    #[test]
+    #[ignore = "regenerates control-plane/internal/observationbatch/testdata"]
+    fn write_go_sealed_file() {
+        let recipient = PrivateKey::from_seed(&[0x11; 32]).unwrap().public_key();
+        let signer = CompositeKeyPair::from_seed(ParamSet::Composite65, &[0x22; 64]).unwrap();
+        let sealed = seal_batch_linked(
+            &recipient,
+            &GENESIS,
+            &signer,
+            header(0, 1),
+            &NO_PREVIOUS_LINK,
+            &[record(0), record(1)],
+            &[],
+        )
+        .unwrap();
+        fs::write(GO_SEALED_PATH, encode_sealed(&sealed)).unwrap();
+    }
+}
