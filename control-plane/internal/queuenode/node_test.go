@@ -107,7 +107,7 @@ func newFixture(t *testing.T) *fixture {
 	f.store = st
 	f.leases = fakeLeases{7: f.account}
 	f.admissions = admitFor(f.queueID, f.producer.PublicKey(), f.account)
-	f.registry = fakeRegistry{height: 1000}
+	f.registry = fakeRegistry{height: 500}
 	f.replay = t.TempDir()
 	f.start(t)
 	return f

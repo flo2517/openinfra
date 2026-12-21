@@ -79,3 +79,24 @@ func TestQ1UnlistedConsumerReceiveRefused(t *testing.T) {
 	err := f.signed(t, PathReceive, rr, &queuev1.ReceiveResponse{}, f.caller, 7)
 	wantCode(t, err, codes.PermissionDenied, "receive by an unlisted consumer")
 }
+
+// Amendment 4: an entry whose deadline is at or below the finalized height is refused.
+func TestAppendPastItsDeadlineRefused(t *testing.T) {
+	f := newFixture(t)
+	f.registry = fakeRegistry{height: 1000}
+	f.start(t)
+	req, _ := f.appendReq(t, 1, [32]byte{}, []byte("ct")) // deadline 1000
+	err := f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, f.caller, 7)
+	wantCode(t, err, codes.FailedPrecondition, "append at the deadline")
+}
+
+// An unreadable chain refuses the append. The admission reads the same chain,
+// so it refuses first; either refusal is a refusal.
+func TestAppendWithUnreadableHeightRefused(t *testing.T) {
+	f := newFixture(t)
+	f.registry = failingRegistry{}
+	f.start(t)
+	req, _ := f.appendReq(t, 1, [32]byte{}, []byte("ct"))
+	err := f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, f.caller, 7)
+	wantCode(t, err, codes.PermissionDenied, "append with an unreadable height")
+}

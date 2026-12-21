@@ -423,6 +423,16 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	// ADR-060 Amendment 4: an entry whose deadline is at or below the finalized
+	// height is refused. No node can accept it after that, which is what makes
+	// an abandon of a pending entry final. The height must be readable.
+	height, err := n.cfg.Registry.FinalizedHeight()
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, "the finalized height cannot be read; refusing")
+	}
+	if e.Deadline <= height {
+		return nil, status.Error(codes.FailedPrecondition, "the entry's deadline has passed")
+	}
 	// E2: a missing or short component fails here.
 	if err := compositesig.Verify(b.CompositePublicKey, appendContext, core, b.ProducerSignature); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
