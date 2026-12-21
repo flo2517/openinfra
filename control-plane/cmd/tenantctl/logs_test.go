@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -143,5 +144,43 @@ func TestReadSealedBatchesFiltersByLeaseAndStream(t *testing.T) {
 func TestObservationObjectPrefix(t *testing.T) {
 	if got := observationObjectPrefix(42, "stdout"); got != "observation/42/stdout/" {
 		t.Fatalf("prefix = %q", got)
+	}
+}
+
+// The committed vector (written by the Rust Agent's write_go_vector) declares sequence 1
+// as a gap in its first batch. The reader must say so, with the same counts.
+func TestLogsReportsTheDeclaredGapOfTheSharedVector(t *testing.T) {
+	v, sk, genesis, signer := loadLogsVector(t)
+	var out bytes.Buffer
+	report, err := reportVerifiedLogs(&out, sk, genesis, signer, []observationbatch.Sealed{v.sealed(t, 0), v.sealed(t, 2)}, time.Now())
+	if err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	want := "declared gap: sequences 1 through 1 were not recorded (1 records, 4 bytes dropped)"
+	if !strings.Contains(out.String(), want) {
+		t.Fatalf("declared gap not reported; want %q in:\n%s", want, out.String())
+	}
+	if len(report.Gaps) != 1 || report.Gaps[0].FirstSequence != 1 || report.Gaps[0].DroppedBytes != 4 {
+		t.Fatalf("report gaps = %+v", report.Gaps)
+	}
+	if !strings.Contains(out.String(), "no closing record") {
+		t.Fatalf("a stream without a closing record must say so:\n%s", out.String())
+	}
+}
+
+// --strict: a declared gap is exit 3, and a stream with no closing record is exit 4.
+func TestStrictExitCodesSeparateGapsFromAnOpenStream(t *testing.T) {
+	gapped := logReport{Gaps: []observationbatch.Gap{{FirstSequence: 1, LastSequence: 1}}}
+	var ec exitCodeError
+	if err := gapped.strictError(); !errors.As(err, &ec) || ec.code != 3 {
+		t.Fatalf("a declared gap must exit 3, got %v", err)
+	}
+	open := logReport{}
+	if err := open.strictError(); !errors.As(err, &ec) || ec.code != 4 {
+		t.Fatalf("no closing record must exit 4, got %v", err)
+	}
+	closed := logReport{ClosingRecord: true}
+	if err := closed.strictError(); err != nil {
+		t.Fatalf("a complete stream must pass --strict, got %v", err)
 	}
 }
