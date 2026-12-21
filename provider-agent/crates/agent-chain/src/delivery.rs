@@ -558,7 +558,7 @@ impl SpecDelivery {
     /// its trailing NULs, validated like an operator-configured mailbox. A
     /// locator that fails validation is skipped loudly (chain data is
     /// untrusted input like any mailbox answer).
-    async fn onchain_locators(&self, lease_id: u64) -> Result<Vec<String>, ChainError> {
+    pub async fn onchain_locators(&self, lease_id: u64) -> Result<Vec<String>, ChainError> {
         let value = self
             .verifier
             .read_storage_finalized(&codec::delivery_locators_storage_key(lease_id))
