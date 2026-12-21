@@ -162,7 +162,7 @@ func (f *fixture) appendReq(t *testing.T, seq uint64, prev [32]byte, ct []byte) 
 func (f *fixture) appendOK(t *testing.T, seq uint64, prev [32]byte, ct []byte) queueentry.Entry {
 	t.Helper()
 	req, e := f.appendReq(t, seq, prev, ct)
-	if err := f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, f.caller, 0); err != nil {
+	if err := f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, f.caller, 7); err != nil {
 		t.Fatalf("append: %v", err)
 	}
 	return e
@@ -212,7 +212,7 @@ func TestE1ForgedEd25519SignatureRefused(t *testing.T) {
 	body, _ := proto.Marshal(req)
 	_, other, _ := ed25519.GenerateKey(rand.Reader)
 	// Signed by another key, but presented under the lease consumer's account.
-	sreq, _ := callerauth.Sign(other, f.genesis, f.provider, PathAppend, 0, [16]byte{1}, uint64(f.now.Add(time.Minute).Unix()), frameOf(body))
+	sreq, _ := callerauth.Sign(other, f.genesis, f.provider, PathAppend, 7, [16]byte{1}, uint64(f.now.Add(time.Minute).Unix()), frameOf(body))
 	sreq.Account = f.account
 	err := f.send(t, PathAppend, sreq, body, &queuev1.AppendResponse{})
 	wantCode(t, err, codes.PermissionDenied, "forged signature")
@@ -223,7 +223,7 @@ func TestE2MissingCompositeComponentRefused(t *testing.T) {
 	req, _ := f.appendReq(t, 1, [32]byte{}, []byte("ct"))
 	// Keep only the Ed25519 half: the ML-DSA component is missing.
 	req.ProducerSignature = req.ProducerSignature[:64]
-	err := f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, f.caller, 0)
+	err := f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, f.caller, 7)
 	wantCode(t, err, codes.PermissionDenied, "missing composite component")
 }
 
@@ -232,7 +232,7 @@ func TestE3PublicKeyNotMatchingProducerRefused(t *testing.T) {
 	req, _ := f.appendReq(t, 1, [32]byte{}, []byte("ct"))
 	other, _ := compositesig.GenerateKey(compositesig.Composite65)
 	req.CompositePublicKey = other.PublicKey()
-	err := f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, f.caller, 0)
+	err := f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, f.caller, 7)
 	wantCode(t, err, codes.PermissionDenied, "wrong public key")
 }
 
@@ -260,7 +260,7 @@ func TestExpiredRequestRefused(t *testing.T) {
 	f := newFixture(t)
 	req, _ := f.appendReq(t, 1, [32]byte{}, []byte("ct"))
 	body, _ := proto.Marshal(req)
-	sreq, _ := callerauth.Sign(f.caller, f.genesis, f.provider, PathAppend, 0, [16]byte{4}, uint64(f.now.Unix()), frameOf(body))
+	sreq, _ := callerauth.Sign(f.caller, f.genesis, f.provider, PathAppend, 7, [16]byte{4}, uint64(f.now.Unix()), frameOf(body))
 	err := f.send(t, PathAppend, sreq, body, &queuev1.AppendResponse{})
 	wantCode(t, err, codes.PermissionDenied, "expired request")
 }
