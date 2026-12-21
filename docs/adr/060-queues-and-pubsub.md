@@ -497,3 +497,29 @@ holds only ciphertext (§10).
 **What a lying node can still do (remains after this amendment).** The consumer keeps no record between receives, so a node can replay an old, validly signed entry of the same queue and producer, reorder entries, or withhold them. Signatures and hashes don't prevent that. A per-queue record of the last accepted sequence and entry hash is the next step. On `claude/queue-create` the consumer keeps that record (`queue_consumer.go`): an opened entry must continue the last acknowledged one, so replay, a skipped sequence and a fork are refused, and ack needs an opened sequence. The record is local to the consumer; it detects these cases and does not prevent them. Nothing in this amendment can be proven against a lying node: the consumer and the producer can only check what the node returns, never that the node stored, kept or delivered a given entry. A node that holds a fork at a sequence can be detected by a producer's resend, not prevented. The sender's recovery from a lost reply (a pending entry that is kept, never dropped, and probed before any new entry is signed) is in the recovery PR; in this PR a stuck pending entry stays stuck, and `--abandon-pending` is removed. The entry's `deadline` is signed but not checked or shown to the consumer yet. The signed core binds the queue id only, so queue ids must be unique across the chain until the registry (ADR-073, policy amendment) binds the owner.
 
 **Not decided here.** Where a consumer publishes its hybrid public key, and where a producer's key is published for pinning. Until the registry (ADR-073) exists, both are files.
+
+## Amendment 4: held-entry query and recovery of a pending send (Proposed, 2026-12-21)
+
+Status: **Proposed**. Nothing merges on it, and no code for it is written yet, until the coordinator accepts it and the security review has read it.
+
+**Problem.** A producer's send can end with a lost reply, so the entry may or may not be on the node. The sender keeps the entry pending. Today a pending entry can be resent but never dropped, so a stuck entry stays stuck. The node's gate (expiry, lease, signature) runs before its duplicate check, so a refusal does not show whether the node holds the entry. A refusal therefore cannot prove absence, and no error code can be used to abandon an entry.
+
+**Query.** A new read-only RPC, `HeldEntry`, answers what the node holds at one sequence of one producer's chain:
+
+- Request fields: `queue_id`, `producer_key` (short id), `sequence`, the node's `genesis` and `provider` (bound to the node), `valid_until` (at most 300 seconds ahead), and the producer's composite signature over all of them under the context `openinfra-queue-query-v1`.
+- The node checks the signature against the producer key the request names, checks the binding to its genesis and provider, and checks `valid_until` against its own clock. It does not check the queue lease or the entry's expiry. Both are needed so that the query works after the entry has expired.
+- Answer: either `nothing` at that sequence, or `held` with the stored entry's digest (the entry hash of ADR-060 Amendment 3, the core hash). It never returns the payload, the ciphertext, or the signature.
+- Only the producer's key can ask, so no one else can probe a queue. The node rate-limits queries per producer key and per source, like its other calls.
+
+**Recovery, on the client.** For a pending entry at sequence S, the client asks every replica in the policy's replica set (ADR-073 Amendment 1, the replica list the owner set up):
+
+1. If any replica holds S with the same digest as the pending entry, the entry was sent. The client clears the pending state and moves on.
+2. If a replica holds S with a different digest, the client stops and reports a fork. It does not sign anything new at S.
+3. If every replica answers `nothing`, and the pending entry's signed `deadline` is at or below the finalized height that each replica reports in its answer, the entry can no longer be accepted by any node. The client then abandons S and keeps the abandoned entry bytes in the state, so the abandon can be checked later.
+4. If any replica does not answer, the client keeps refusing and names the replica that did not answer.
+
+**Node rule this needs.** A node refuses `Append` for an entry whose `deadline` is at or below its own finalized height. The rule is new, and it is what makes step 3 safe: after the deadline, no node can accept the entry, so "nothing" at every replica is final for that entry. Until the rule is built, abandon is not allowed.
+
+**What this does not prove.** Nothing can be proven against a lying node. A node that holds an entry and answers `nothing`, or answers a fork, is not detected by this query alone. The client can only refuse when replicas disagree, when a replica is silent, or when a deadline has not yet passed. Quorum across the replica set is the only protection against one node lying, and the policy's write quorum is what it relies on.
+
+**Limits.** The query is rate-bounded, it returns a digest and not the entry, and its signature covers the node, queue, producer, sequence and validity. These limits are what the security review must read before the PR.
