@@ -225,6 +225,9 @@ func (n *Node) serviceDesc() *grpc.ServiceDesc {
 // must be this route's (E5), the request must be fresh, the caller signature
 // must verify over the exact frame (E1), and a Receive or Ack must not be a
 // replay. Only then does the operation run.
+// maxRequestLifetimeSeconds is the Agent's ceiling on a signed request's life.
+const maxRequestLifetimeSeconds = 300
+
 func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request) (proto.Message, error)) grpc.MethodHandler {
 	return func(_ any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
 		var msg []byte
@@ -243,12 +246,30 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 		if req.Provider != n.cfg.Provider {
 			return nil, status.Error(codes.PermissionDenied, "request is for a different provider")
 		}
-		if uint64(n.cfg.Now().Unix()) >= req.ExpiresAt {
+		now := uint64(n.cfg.Now().Unix())
+		if now >= req.ExpiresAt {
 			return nil, status.Error(codes.PermissionDenied, "request expired")
+		}
+		// Q2: the Agent's ceiling. A request may not live longer than this, so
+		// its replay record is bounded too.
+		if req.ExpiresAt-now > maxRequestLifetimeSeconds {
+			return nil, status.Error(codes.PermissionDenied, "request lifetime exceeds the 300 s ceiling")
 		}
 		frame := frameOf(msg)
 		req.BodyHash = sha256.Sum256(frame)
 		if err := callerauth.Verify(req, n.cfg.Genesis, frame); err != nil {
+			return nil, status.Error(codes.PermissionDenied, err.Error())
+		}
+		// Q3: the lease is checked before any replay record is written, so a
+		// refused stranger cannot fill the replay log. Append needs a known lease;
+		// Receive, Ack and DeadLetters need the caller to be its consumer.
+		if path == PathAppend {
+			// Producers append under a lease they hold; the queue registry (Q1)
+			// will decide which producers a queue accepts.
+			if _, ok := n.cfg.Leases.Consumer(req.LeaseID); !ok {
+				return nil, status.Error(codes.PermissionDenied, "append needs a known lease")
+			}
+		} else if err := n.leaseConsumer(req); err != nil {
 			return nil, status.Error(codes.PermissionDenied, err.Error())
 		}
 		if replayPaths[path] {
