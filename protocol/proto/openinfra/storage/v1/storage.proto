@@ -1,0 +1,86 @@
+syntax = "proto3";
+
+// The storage-node protocol of ADR-068: a tenant's client talks directly to a
+// Provider Agent that serves storage, over mutually authenticated TLS 1.3.
+// A node only ever holds ciphertext. No Control Plane takes part.
+package openinfra.storage.v1;
+
+option go_package = "github.com/openinfra/network/protocol/generated/go/storage/v1;storagev1";
+
+// Blobs are namespaced by the tenant key of the TLS client certificate, so no
+// request names a tenant.
+//
+// A blob_id is the Merkle tree hash (RFC 6962 leaf and node prefixes, SHA-256)
+// of the blob cut into leaves of 1 MiB (ADR-068 §4). The last leaf may be
+// shorter. An empty blob is not allowed.
+service StorageNodeService {
+  // Stores a blob. The first message is the header, the others are data.
+  // The node keeps the blob only if the data has exactly the declared size and
+  // hashes to blob_id. Storing a blob that is already held succeeds.
+  rpc PutBlob(stream PutBlobRequest) returns (PutBlobResponse);
+  // Returns a blob. The first message carries the size and the leaf hashes, the
+  // others carry one leaf each, in order.
+  rpc GetBlob(GetBlobRequest) returns (stream GetBlobResponse);
+  // ADR-068 §7: returns one leaf and its inclusion path (RFC 6962 §2.1.1), for
+  // the tenant's audit. It is not a promise of retention.
+  rpc ChallengeBlob(ChallengeBlobRequest) returns (ChallengeBlobResponse);
+  // Deletes the caller's blob. Deleting a blob that is not held succeeds.
+  rpc DeleteBlob(DeleteBlobRequest) returns (DeleteBlobResponse);
+}
+
+message PutBlobHeader {
+  // 32 bytes.
+  bytes blob_id = 1;
+  uint64 size_bytes = 2;
+}
+
+message PutBlobRequest {
+  oneof part {
+    PutBlobHeader header = 1;
+    // At most 1 MiB. Chunks need not follow leaf boundaries.
+    bytes data = 2;
+  }
+}
+
+message PutBlobResponse {
+  bytes blob_id = 1;
+  uint64 size_bytes = 2;
+}
+
+message GetBlobRequest {
+  bytes blob_id = 1;
+}
+
+message GetBlobHeader {
+  uint64 size_bytes = 1;
+  // One 32-byte hash per leaf. The client rebuilds blob_id from them and then
+  // checks each leaf as it arrives.
+  repeated bytes leaf_hashes = 2;
+}
+
+message GetBlobResponse {
+  oneof part {
+    GetBlobHeader header = 1;
+    bytes leaf = 2;
+  }
+}
+
+message ChallengeBlobRequest {
+  bytes blob_id = 1;
+  uint64 leaf_index = 2;
+}
+
+message ChallengeBlobResponse {
+  bytes leaf = 1;
+  // Sibling hashes from the leaf up to the root, 32 bytes each.
+  repeated bytes path = 2;
+}
+
+message DeleteBlobRequest {
+  bytes blob_id = 1;
+}
+
+message DeleteBlobResponse {
+  // False when the node did not hold the blob.
+  bool deleted = 1;
+}

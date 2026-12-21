@@ -11,7 +11,7 @@ package blockchainbridge
 // (spec_version 1: the workload_id_hash is worker.go's
 // canonicalResourceHash, no encryption-key eligibility rule, no mailbox
 // delivery; ADR-045's tenant-signed v2 path is the tenant's own client,
-// internal/tenantclient) and then READS the decision back from FINALIZED
+// pkg/tenantclient) and then READS the decision back from FINALIZED
 // storage. It never chooses, biases or overrides the provider: the lease
 // it goes on to activate and dispatch against is the one the chain named.
 //
@@ -50,7 +50,7 @@ const (
 	SpecVersionCustodialV1 = 1
 	// SpecVersionTenantV2 is the tenant-signed path (SPEC_VERSION_V2). The
 	// bridge never submits it; the constant exists so the encoder is
-	// shared and its output can be pinned against internal/tenantclient's
+	// shared and its output can be pinned against pkg/tenantclient's
 	// independent encoder.
 	SpecVersionTenantV2 = 2
 
@@ -124,7 +124,7 @@ type ScheduledDecision struct {
 //	  ++ duration(u32 LE) ++ spec_version(1) ++ delivery: compact(0)
 //
 // Pinned against the committed runtime-metadata fixtures and against
-// internal/tenantclient's independently written encoder by the drift tests.
+// pkg/tenantclient's independently written encoder by the drift tests.
 func EncodeScheduleWorkloadCall(req ScheduleRequest, specVersion uint8) ([]byte, error) {
 	if req.DurationBlocks == 0 || req.DurationBlocks > maxScheduleDurationBlocks {
 		return nil, fmt.Errorf("schedule duration must be between 1 and %d blocks", maxScheduleDurationBlocks)

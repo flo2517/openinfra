@@ -92,6 +92,7 @@ dependencies = [
  "agent-core",
  "agent-executor",
  "agent-inventory",
+ "agent-storage",
  "agent-tls",
  "anyhow",
  "async-trait",
@@ -128,14 +129,17 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "rand 0.8.7",
+ "schnorrkel",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.10.9",
  "sled",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -172,6 +176,34 @@ dependencies = [
  "libc",
  "sysinfo",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "agent-storage"
+version = "0.1.0"
+dependencies = [
+ "agent-core",
+ "agent-tls",
+ "anyhow",
+ "hex",
+ "hyper-util",
+ "prost",
+ "protoc-bin-vendored",
+ "rcgen",
+ "rustls",
+ "rustls-pemfile",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tonic",
+ "tonic-build",
+ "tower-service",
+ "tracing",
+ "x509-parser",
 ]
 
 [[package]]
@@ -1686,6 +1718,7 @@ version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ea1015b5a70616b688dc230cfe50c8af89d972cb132d5a622814d29773b10b9"
 dependencies = [
+ "rand 0.8.7",
  "rand_core 0.6.4",
 ]
 

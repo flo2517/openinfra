@@ -2,7 +2,7 @@
 // for PutEnvelope (issue #300 item 1): the mailbox accepts an envelope only
 // when the PUT carries a signature by the finalized lease's `consumer`, and
 // this package is the SINGLE place the signed message and the signature's
-// wire shape live -- the tenant side (internal/tenantclient, cmd/tenantctl)
+// wire shape live -- the tenant side (pkg/tenantclient, cmd/tenantctl)
 // signs with it, the mailbox (internal/mailbox) verifies with it, so the two
 // cannot drift by re-implementing the formula.
 //

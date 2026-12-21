@@ -1,0 +1,83 @@
+package blockchainbridge
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// anchorChain is the read surface ChainAnchorVerifier needs from a Substrate
+// node. *RPCClient implements it.
+type anchorChain interface {
+	FinalizedHead(ctx context.Context) (string, error)
+	HeaderAt(ctx context.Context, hash string) (Header, error)
+	BlockHashAt(ctx context.Context, number uint64) (string, bool, error)
+	Storage(ctx context.Context, key, blockHash string) ([]byte, bool, error)
+}
+
+// ChainAnchorVerifier answers ADR-039 §5's question for eventlog's chain
+// anchors: does pallet_lease::Leases[lease_id] exist at exactly this block
+// hash, and is that block finalized on the canonical chain? It fails closed.
+// An RPC error is returned as an error, never as "not anchored" or "anchored".
+type ChainAnchorVerifier struct {
+	chain anchorChain
+}
+
+// NewChainAnchorVerifier builds a verifier over a Substrate node client.
+func NewChainAnchorVerifier(chain anchorChain) *ChainAnchorVerifier {
+	return &ChainAnchorVerifier{chain: chain}
+}
+
+// LeaseExistsAtBlock reports whether leaseID is a finalized lease at
+// blockHash. It returns false, with no error, when the block is above the
+// finalized head, when it is not the canonical block at its height, or when
+// the lease is absent at that block.
+func (v *ChainAnchorVerifier) LeaseExistsAtBlock(leaseID uint64, blockHash [32]byte) (bool, error) {
+	ctx := context.Background()
+	hash := "0x" + hex.EncodeToString(blockHash[:])
+	header, err := v.chain.HeaderAt(ctx, hash)
+	if err != nil {
+		return false, fmt.Errorf("read anchor block header: %w", err)
+	}
+	height, err := parseHeight(header.Number)
+	if err != nil {
+		return false, err
+	}
+	finalizedHash, err := v.chain.FinalizedHead(ctx)
+	if err != nil {
+		return false, fmt.Errorf("read finalized head: %w", err)
+	}
+	finalized, err := v.chain.HeaderAt(ctx, finalizedHash)
+	if err != nil {
+		return false, fmt.Errorf("read finalized header: %w", err)
+	}
+	finalizedHeight, err := parseHeight(finalized.Number)
+	if err != nil {
+		return false, err
+	}
+	if height > finalizedHeight {
+		return false, nil
+	}
+	canonical, found, err := v.chain.BlockHashAt(ctx, height)
+	if err != nil {
+		return false, fmt.Errorf("read canonical block hash: %w", err)
+	}
+	if !found || !strings.EqualFold(canonical, hash) {
+		return false, nil
+	}
+	value, exists, err := v.chain.Storage(ctx, LeaseStorageKey(leaseID), hash)
+	if err != nil {
+		return false, fmt.Errorf("read lease at anchor block: %w", err)
+	}
+	return exists && len(value) > 0, nil
+}
+
+func parseHeight(number string) (uint64, error) {
+	height, err := strconv.ParseUint(strings.TrimPrefix(number, "0x"), 16, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse block number %q: %w", number, err)
+	}
+	return height, nil
+}

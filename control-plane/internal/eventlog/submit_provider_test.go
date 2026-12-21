@@ -1,0 +1,154 @@
+package eventlog_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/openinfra/network/internal/eventlog"
+)
+
+// anchorStub answers the ADR-039 §5 anchor question with a fixed result.
+type anchorStub struct {
+	anchored bool
+	err      error
+}
+
+func (a anchorStub) LeaseExistsAtBlock(uint64, [32]byte) (bool, error) { return a.anchored, a.err }
+
+// seedProviderWorkload registers a provider with signer's key and a RUNNING
+// workload held by it. It returns the workload id as the event subject.
+func seedProviderWorkload(t *testing.T, ctx context.Context, pool *pgxpool.Pool, providerID string, signer testSigner) string {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO providers (provider_id, public_key, protocol_version, agent_version, agent_endpoint, capabilities, status, registered_at)
+		VALUES ($1, $2, '1', '0.1.0', '', '{}', 0, now())`, providerID, publicKeyBytes(signer)); err != nil {
+		t.Fatalf("seed provider: %v", err)
+	}
+	ownerID := uuid.NewString()
+	if _, err := pool.Exec(ctx, `INSERT INTO users (user_id, display_name) VALUES ($1, 'eventlog-test-owner')`, ownerID); err != nil {
+		t.Fatalf("seed owner: %v", err)
+	}
+	workloadID := uuid.NewString()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO workloads (workload_id, request_id, owner_id, request_hash, definition, image, state,
+		                        provider_id, lease_id, container_id)
+		VALUES ($1,$2,$3,$4,$5,'test-image','RUNNING',$6,nextval('workload_lease_id_seq'),'container-1')`,
+		workloadID, uuid.NewString(), ownerID, bytes.Repeat([]byte{0x01}, 32), []byte("definition"), providerID); err != nil {
+		t.Fatalf("seed workload: %v", err)
+	}
+	return workloadID
+}
+
+func publicKeyBytes(signer testSigner) []byte {
+	key := signer.PublicKey()
+	return key[:]
+}
+
+func countRows(t *testing.T, ctx context.Context, pool *pgxpool.Pool, query string) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(ctx, query).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func providerEntry(t *testing.T, signer testSigner, subjectID string, anchor *eventlog.ChainAnchor) eventlog.Entry {
+	t.Helper()
+	return eventlog.Sign(signer, eventlog.SubjectWorkloadLifecycle, []byte(subjectID), 1, eventlog.ZeroHash, "RUNNING", []byte(`{"state":"RUNNING"}`), anchor)
+}
+
+// TestSubmitProviderSignedStoresAnOwnedAnchoredEntry is the happy path the
+// quarantine cases below are measured against.
+func TestSubmitProviderSignedStoresAnOwnedAnchoredEntry(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	workloadID := seedProviderWorkload(t, ctx, pool, "provider-a", signer)
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+
+	entry := providerEntry(t, signer, workloadID, &eventlog.ChainAnchor{LeaseID: 7})
+	if err := repository.SubmitProviderSigned(ctx, "provider-a", entry, signer.PublicKey()); err != nil {
+		t.Fatalf("SubmitProviderSigned() = %v, want nil", err)
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log`); n != 1 {
+		t.Fatalf("event_log rows = %d, want 1", n)
+	}
+}
+
+// TestSubmitProviderSignedQuarantinesAnUnfinalizedAnchor checks that an
+// anchor the chain does not confirm is recorded and nothing is stored.
+func TestSubmitProviderSignedQuarantinesAnUnfinalizedAnchor(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	workloadID := seedProviderWorkload(t, ctx, pool, "provider-a", signer)
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: false})
+
+	entry := providerEntry(t, signer, workloadID, &eventlog.ChainAnchor{LeaseID: 7})
+	err := repository.SubmitProviderSigned(ctx, "provider-a", entry, signer.PublicKey())
+	var rejected *eventlog.ErrRejected
+	if !errors.As(err, &rejected) || !errors.Is(rejected.Reason, eventlog.ErrAnchorNotFinalized) {
+		t.Fatalf("SubmitProviderSigned() = %v, want ErrRejected(ErrAnchorNotFinalized)", err)
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log`); n != 0 {
+		t.Fatalf("event_log rows = %d after a quarantined anchor, want 0", n)
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log_rejections`); n != 1 {
+		t.Fatalf("event_log_rejections rows = %d, want 1", n)
+	}
+}
+
+// TestSubmitProviderSignedFailsClosedWhenTheAnchorCannotBeChecked checks that
+// a node outage stores nothing and records no rejection, since the entry was
+// never judged.
+func TestSubmitProviderSignedFailsClosedWhenTheAnchorCannotBeChecked(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	workloadID := seedProviderWorkload(t, ctx, pool, "provider-a", signer)
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{err: errors.New("node unreachable")})
+
+	entry := providerEntry(t, signer, workloadID, &eventlog.ChainAnchor{LeaseID: 7})
+	err := repository.SubmitProviderSigned(ctx, "provider-a", entry, signer.PublicKey())
+	if !errors.Is(err, eventlog.ErrAnchorCheckUnavailable) {
+		t.Fatalf("SubmitProviderSigned() = %v, want ErrAnchorCheckUnavailable", err)
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log`); n != 0 {
+		t.Fatalf("event_log rows = %d, want 0", n)
+	}
+}
+
+// TestSubmitProviderSignedRefusesAnotherProvidersWorkload checks that a
+// provider cannot append to a workload it does not hold. The refusal is
+// recorded as a rejection, and nothing is stored.
+func TestSubmitProviderSignedRefusesAnotherProvidersWorkload(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	owner := newTestSigner(t)
+	workloadID := seedProviderWorkload(t, ctx, pool, "provider-a", owner)
+	intruder := newTestSigner(t)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO providers (provider_id, public_key, protocol_version, agent_version, agent_endpoint, capabilities, status, registered_at)
+		VALUES ('provider-b', $1, '1', '0.1.0', '', '{}', 0, now())`, publicKeyBytes(intruder)); err != nil {
+		t.Fatalf("seed second provider: %v", err)
+	}
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+
+	entry := providerEntry(t, intruder, workloadID, &eventlog.ChainAnchor{LeaseID: 7})
+	err := repository.SubmitProviderSigned(ctx, "provider-b", entry, intruder.PublicKey())
+	var rejected *eventlog.ErrRejected
+	if !errors.As(err, &rejected) || !errors.Is(rejected.Reason, eventlog.ErrNotSubjectOwner) {
+		t.Fatalf("SubmitProviderSigned() = %v, want ErrRejected(ErrNotSubjectOwner)", err)
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log`); n != 0 {
+		t.Fatalf("event_log rows = %d after a refused append, want 0", n)
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log_rejections`); n != 1 {
+		t.Fatalf("event_log_rejections rows = %d, want 1", n)
+	}
+}
