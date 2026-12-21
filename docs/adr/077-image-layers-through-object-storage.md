@@ -2,10 +2,9 @@
 
 ## Status
 
-Accepted, decided by the coordinator under Florian's delegation of 2026-12-21. Florian's card answer
-on 2026-12-21 picked option A (the local OCI mirror) for question 1; the coordinator settled the other
-choices with the recommended options. It authorizes slice L0 only (section 6), and the decisions can be
-revisited. Refs #345, Refs #58.
+Accepted. The transport was chosen by Florian on a card answer on 2026-12-21 (option A, the local OCI
+mirror). The size limit and the field number were decided by the coordinator under Florian's delegation
+of 2026-12-21, with the recommended options. It authorizes slice L0 only (section 6). Refs #345, Refs #58.
 
 **Numbering note.** `073` to `076` are taken (`073`, `075` on `main`; `074` by ADR-074; `076` by the open
 PR #503). `077` was the next free number when this was written.
@@ -79,7 +78,7 @@ each blob's digest itself, which is a second check on the content.
 | Q2 who may publish | The tenant only. Unchanged. |
 | Q3 trust roots | None beyond the tenant's own signature (ADR-052 Stage 2 policy). Unchanged. |
 | Q5 private layers | Each layer is encrypted with the ADR-068 seal under the tenant's root, so a storage node holds ciphertext only. No new layer encryption scheme. |
-| Q6 maximum size and cache | Maximum image size is a per-node setting. Default proposed: 16 GiB total. The cache holds only digests still referenced by a live lease, evicted least recently used. |
+| Q6 maximum size and cache | Maximum image size is a provider setting. Default: 16 GiB total. The cache holds only digests still referenced by a live lease, evicted least recently used. |
 | Q9 transport | Direct connections to the chosen storage nodes, authenticated by their node keys (ADR-068 §3). Peer-to-peer is not in this ADR. |
 
 ### 5. Gates before code
@@ -93,7 +92,7 @@ each blob's digest itself, which is a second check on the content.
 | G5 workload presentation of a volume | No. Nothing new is attached to the workload. | The mirror is local to the Agent. |
 | G6 writer failure and migration | No. | No writer is involved. |
 | G7 payments and escrow | Only for paid nodes. | Excluded from the first version. |
-| G8 new `protocol/proto` surface | **Yes, one field.** A layer locator in the spec (layer digests and node addresses) is new spec content. It takes the next free `DeployRequest` field after 15, which is 16. The mirror is HTTP, not proto. | Reserved numbers 13 to 15 are in use (see project memory). |
+| G8 new `protocol/proto` surface | **Yes, one field.** A layer locator in the spec (layer digests and node addresses) is new spec content. It takes DeployRequest field 17, because field 16 is taken by #520. The mirror is HTTP, not proto. | Fields 13 to 15 are in use (see project memory). |
 
 So after this ADR, the open gates for this slice are: G8 for one field, G3 for rotation and recovery, and G2
 and G7 only if a paid node is ever allowed. None of them blocks the tenant-run case.
@@ -104,7 +103,7 @@ and G7 only if a paid node is ever allowed. None of them blocks the tenant-run c
 |---|---|---|
 | L0 | Agent loopback mirror serving digests from the local layer store. No storage node yet. Tests with a fake store. | This ADR accepted. |
 | L1 | Layer store backed by `tenantobjects`: put, split, reassemble, verify. | ADR-068 slices 2 and 3 on `main`. |
-| L2 | Deploy path: spec locator (field 16), fetch, verify, mirror, then `create` by digest. Stage 0 check stays on. | G8 field decided; L1 passing on a three-node test network. |
+| L2 | Deploy path: spec locator (field 17), fetch, verify, mirror, then `create` by digest. Stage 0 check stays on. | G8 field decided; L1 passing on a three-node test network. |
 | L3 | Peer and mirror sources, behind a flag. | Separate transport ADR (ADR-052 open question 9). |
 
 **Rollback.** Each stage keeps the previous one operable. Turning a stage off returns to direct pull by
@@ -144,8 +143,8 @@ digest, which Stage 0 already verifies. It never switches to an unverified pull.
    - **A. Local OCI mirror in the Agent (recommended).** Keeps the digest check strict. Adds one loopback listener and a small distribution-API server.
    - **B. `docker load` from a tar.** Less code. The loaded image has no repository digest, so the Stage 0 check must be relaxed to the image config digest, which is weaker.
    - **C. Keep the public registry; use storage only as a backup.** No new code. The #345 criterion "deploys with no central registry" stays unmet.
-2. **Maximum image size.** 16 GiB total per image, the recommended default (decided by the coordinator; revisitable).
-3. **Field 16 (the layer locator in the spec).** Not yet built. It is the only proto change this ADR implies, and L2 needs it.
+2. **Maximum image size.** A provider setting, with a default of 16 GiB total per image. Decided by the coordinator under Florian's delegation; revisitable.
+3. **The layer locator in the spec.** Not yet built. It is the only proto change this ADR implies. It takes DeployRequest field 17, because field 16 is taken by #520 (TSI public key). Decided by the coordinator under Florian's delegation.
 
 ## Consequences
 
