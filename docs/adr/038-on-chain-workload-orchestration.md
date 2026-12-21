@@ -789,3 +789,54 @@ execution backend — `virtualization_capable`'s existing fail-closed convention
 on-chain), ADR-036 (provider bonding/`ProviderStatus::Active` — the eligibility gate this ADR's
 on-chain scheduling reuses unchanged, and the new-pallet/numbering-note precedent this document's
 own structure follows), ADR-037 (partial-gate-fulfillment precedent for #62, §9).
+
+## Amendment 1 (Proposed): replica-group anti-affinity for ADR-056 Phase 1
+
+**Status: Proposed, not accepted.** This amendment lifts nothing by itself. It is the ADR-038 amendment gate that ADR-056 §4 (Phase 1, static replica set) names. No runtime code for it may land before the repository owner accepts it. Written for issue #348 (Refs #348), ADR-056 Decisions Q2.
+
+### Problem
+
+1. **Collapse.** Replicas with identical templates hash to one `workload_id_hash`, and `ScheduledWorkloads` returns the same `lease_id` for all of them (§2 idempotency). `WorkloadDefinition` now carries `replica_group_id` and `replica_index` (PR for ADR-056 §1), so the tenant can make each replica's definition distinct. The custodial v1 path (`canonicalResourceHash` over definition, `0x00`, image) hashes those bytes, so distinct replicas then get distinct hashes. The v2 tenant spec hash is salted per spec and already distinct, but a salt does not express that two replicas belong to one group.
+2. **No group primitive.** Today `schedule_workload` places one workload. Placing N replicas as N separate calls cannot guarantee distinct providers: each call sees the capacity the previous one committed, but nothing binds the N results to one group, and a partial success leaves a smaller group with no explicit failure.
+
+### Decision
+
+**A new `schedule_replica_group` entry point in `pallet-scheduling`**, not a change to `schedule_workload`. The single-workload signature and storage stay unchanged (ADR-038 §2 precedent).
+
+```rust
+pub fn schedule_replica_group(
+    origin: OriginFor<T>,
+    group_commitment: [u8; 32],          // hash of the signed group spec (ADR-056 §1), idempotency key
+    replica_hashes: BoundedVec<[u8; 32], MaxReplicasPerGroup>, // one workload_id_hash per replica_index, in index order
+    requirements: BoundedRequirements,   // same shape as schedule_workload, shared by all replicas
+) -> DispatchResult
+```
+
+- **Anti-affinity rule:** the N replicas land on N distinct providers. The placement is the same deterministic function as §1 (eligible set, `rank.go` scoring, `AccountId` total order), applied greedily: take the best eligible provider not yet chosen, N times. A provider that is already chosen for this group is excluded.
+- **All or nothing:** if fewer than N distinct eligible providers exist, the dispatch fails with `Error::InsufficientDistinctProviders` and writes nothing. No smaller group is ever created silently (ADR-056 Decisions Q2).
+- **Atomicity:** the N `create_lease` calls and the `ScheduledWorkloads` entries commit in one dispatch (§2 atomicity rule).
+- **Idempotency:** `group_commitment` keys a `ScheduledGroups: StorageMap<[u8; 32], BoundedVec<LeaseId, MaxReplicasPerGroup>>`. A repeated call with the same commitment returns the existing leases (`Ok`), as §2 does for one workload. A repeated call with a different replica set for the same commitment is refused.
+- **Bounds:** `MaxReplicasPerGroup` is a runtime constant. Its value is ADR-056 open question 5 (product choice). Until it is decided, this amendment proposes **8** as a placeholder, to be confirmed by the owner. The scan is bounded by the existing bounded-selection rule (§3) times N.
+- **Weights:** measured benchmark required (`scheduling-benchmarks`), not derived.
+- **Zones:** not in this amendment. ADR-056 open question 2 (distinct zones as well as providers) stays open.
+
+### Consequences
+
+- Runtime change: a `spec_version` bump on any runtime change, and the Go mirror (`internal/blockchainbridge`) follows, per `#255` rules. Call encoding changes add a `transaction_version` bump.
+- Replica placement is reproducible by any observer from finalized state (ADR-038 §1 principle), so no caller names a provider.
+- Phase 1 is complete when this amendment is accepted and the proto change is in place. Routing (Phase 2) and scaling (Phase 3a) remain gated (ADR-056 §4).
+
+### Tests required (for the implementing PR)
+
+1. Two replicas with identical templates but different `replica_index` produce two leases.
+2. N replicas land on N distinct providers when the finalized offers allow it.
+3. Fewer than N eligible providers: the call fails, and no lease or `ScheduledGroups` entry is written.
+4. Repeating the same `group_commitment` returns the same leases; a different replica set under the same commitment is refused.
+5. Placement is identical across two runs from the same finalized state (determinism).
+6. Replica count above `MaxReplicasPerGroup` is refused.
+7. Benchmarks: weight is measured and bounded for the maximum N.
+
+### Open questions for the accepting reviewer
+
+1. Confirm `MaxReplicasPerGroup` (placeholder 8).
+2. Confirm the group entry point is a new extrinsic, not a loop of `schedule_workload` calls by the tenant (the recommendation here).

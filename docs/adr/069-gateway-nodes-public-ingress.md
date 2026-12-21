@@ -1,0 +1,95 @@
+# ADR-069: Gateway nodes for public workload ingress (#54)
+
+## Status
+
+Proposed. Not accepted. Refs #54 (gateway nodes), #348 (ADR-056, replica routing), #352 (ADR-066, on-demand invocation). Written at the coordinator's request, after the Phase 1 gate in ADR-038 Amendment 1 (Proposed). This document lifts no `AGENTS.md` prohibition and changes no code.
+
+**Numbering note.** `065` is ADR-065 (P2P mesh, PR #447), `066` is ADR-066 (on-demand invocation, PR #448), `067` is ADR-067 (caller-to-Agent authentication, proposed in #448's branch), and `068` is reserved for decentralized storage (#453). This file takes `069`.
+
+**Gate.** Issue #54 cites "ADR-017", which does not exist in `docs/adr/`. The gate that ADR-012 §6 actually names for Stage 2 is the P2P mesh (ADR-020, not accepted; ADR-065 is its proposal). Acceptance of this ADR is therefore not enough: gateways reach private workloads over the mesh, so ADR-065 must be accepted first. Transport and the caller check are taken from ADR-067 and are not redefined here.
+
+## Context
+
+A workload today has no public address. Its provider does not expose a port to the internet by design (ADR-006, ADR-012). ADR-012 §1 names a **gateway node** as a separate role: it terminates public ingress and routes into the private mesh. ADR-012 §2 trusts a gateway for reachability only. Its threat row (ADR-012 §2, gateway) is: traffic interception, selective blackholing, metadata harvesting. ADR-043 §1 forbids a Portal from being on a required packet path, so a gateway is not a Portal.
+
+Replica routing (ADR-056 §2–§3) needs exactly this role: a public address for a replica group, with traffic spread over live replicas by a pure function of finalized state and signed observations.
+
+## Decision
+
+### 1. Roles and trust
+
+- A gateway is a provider-like operator that runs the gateway process. It is **not** a Control Plane and holds no authority over leases (ADR-043).
+- A gateway can drop or delay traffic. It cannot read or alter tenant traffic undetected (#54 acceptance criteria).
+- Gateways are a **separate registry**, not providers. Each gateway is bonded, with a public endpoint and a transport key, in a new on-chain registry (`pallet-gateway-registry`, a new pallet following the ADR-029/036 precedent). Recommendation: a bond, so gateway misbehaviour is slashable by the same machinery as providers (#54 acceptance: accountability). The pallet's shape is an open question below, not decided here.
+
+### 2. Traffic is passed through, not terminated
+
+- The gateway **does not terminate TLS**. It reads only the SNI (or the route key) and forwards the TCP stream to the Agent-hosted endpoint. The tenant's certificate and keys stay with the tenant's workload.
+- This is the only way to meet the #54 rule that a malicious gateway cannot read or alter traffic. A terminating gateway would hold plaintext.
+- A **browser-facing** certificate is RSA (ADR-048: RSA only for browser-facing HTTPS). Ed25519 and NIST curves are not used on this path.
+- Gateway-to-Agent transport uses ADR-067 §1: the Agent's key is read from finalized chain state and pinned. The gateway never trusts a CA.
+
+### 3. Routing is authorized by a finalized lease
+
+- A route exists only if (a) the lease is `Active` on finalized chain state, and (b) the tenant has declared public ingress for that workload in a signed spec revision (the opt-in that ADR-012 §2's gateway row names).
+- The route table is derived (ADR-056 §3): each gateway rebuilds it from finalized state and signed observations. Two gateways given the same inputs produce the same table, and any party can recompute it.
+- **Revocation bound:** a lease that leaves `Active`, or a revoked caller key (ADR-067 §4), removes the route at the next finalized read. The bound is stated as an open question (the recommended value: at most 2 finalized blocks plus one table refresh).
+
+### 4. Abuse and amplification
+
+- Each gateway rate-limits per source address and per route. Limits are local policy, but a route's declared maximum is in the signed spec and the gateway enforces it.
+- A gateway never forwards to an address that is not a route's Agent endpoint, so it cannot be used to reach a third party (#54 amplification criterion).
+- The gateway does not authenticate public clients. Public traffic is public. Authentication of tenant-only paths is ADR-067's job, not this ADR's.
+
+### 5. Blackholing and detection
+
+- Selective blackholing is detected by recomputation: any party compares the gateway's served table with the table derived from finalized state (ADR-056 §3 pattern). A mismatch is an observation signed by the observer, and it feeds the gateway's reputation like a provider's.
+- Availability of each gateway is measured by signed probes and attributed to the gateway's key, so reputation and penalties apply (#54 accountability criterion).
+
+### 6. Degraded state is explicit
+
+- A route with zero live replicas, or no gateway for a workload, is an **explicit error** returned to the public client (503 with an error code). It is never a silent empty success and never reported as healthy (AGENTS.md: no success before confirmation).
+
+### 7. Phases
+
+| Phase | Scope | Gate |
+|---|---|---|
+| G1 | Gateway registry on chain, static route per workload (one replica, tenant-declared) | ADR-069 accepted and ADR-065 accepted |
+| G2 | Replica group routing (ADR-056 Phase 2) | G1, plus ADR-038 Amendment 1 accepted |
+| G3 | Gateway selection and failover between gateways | G2 and a measured availability record |
+
+## Threat model (summary)
+
+| Threat | Mitigation |
+|---|---|
+| Gateway reads tenant plaintext | Pass-through, no termination (§2) |
+| Gateway alters traffic undetected | The stream is end-to-end TLS to the tenant's certificate; alteration fails the handshake |
+| Selective blackholing | Recomputed tables and signed probes (§5) |
+| Metadata harvesting (SNI, timing) | Unchanged and disclosed: a gateway sees the route key. Not solved here (open question) |
+| Gateway as amplifier | Forwards only to route endpoints (§4) |
+| Revoked lease still routed | Finalized read removes the route (§3) |
+
+## Tests required (for the implementing PRs)
+
+1. Ingress to a healthy workload succeeds end to end, with the gateway never holding plaintext (captured traffic is ciphertext).
+2. Gateway failure: the public client fails over to a second gateway (G3).
+3. A lease leaving `Active` removes the route within the stated bound.
+4. A gateway forwarding to an address outside the route is refused.
+5. Abusive public traffic is rate-limited without affecting other routes.
+6. A route with zero live replicas returns the explicit error, never 200.
+
+## Out of scope
+
+- The P2P mesh itself (ADR-065, ADR-020).
+- Name resolution and DNS (#55).
+- Caller authentication for tenant-only paths (ADR-067).
+- Replica placement and anti-affinity (ADR-038 Amendment 1).
+- Pricing and bandwidth fees (ADR-046, ADR-059).
+
+## Open questions for the accepting reviewer
+
+1. **Gateway registry shape**: a new pallet with a bond (recommended), or a field on the provider registry? Recommendation: new pallet, to keep the provider and gateway roles separate.
+2. **Revocation bound**: confirm "2 finalized blocks plus one table refresh", or give a number.
+3. **Metadata**: accept that a gateway sees the SNI or route key, or require ECH (not yet standard for every client)?
+4. **Gate order**: confirm G1 waits for ADR-065, not only for this ADR.
+5. **Public-facing rate limits**: values are product choices.
