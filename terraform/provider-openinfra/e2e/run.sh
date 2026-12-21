@@ -13,14 +13,10 @@
 #   OPENINFRA_E2E_MAILBOX mailbox listen address (default 127.0.0.1:28081)
 set -euo pipefail
 
-# Both digests are pinned. golang's is filled in before the first run; the
-# script refuses to run while it is still the placeholder.
-GO_IMAGE="docker.io/library/golang@sha256:PIN_GOLANG_DIGEST_BEFORE_FIRST_RUN"
+# Both digests are pinned. The golang digest is the one the repo's Dockerfiles
+# already use; the Terraform digest is hashicorp/terraform:1.9.8.
+GO_IMAGE="docker.io/library/golang@sha256:d1bc0f00c05a24cd683dedbfc646002be4721ad993f09ea3f3188e55c2bfe319"
 TF_IMAGE="docker.io/hashicorp/terraform@sha256:18f9986038bbaf02cf49db9c09261c778161c51dcc7fb7e355ae8938459428cd"
-
-case "$GO_IMAGE" in
-  *PIN_GOLANG_DIGEST*) echo "E2E refused: the golang image digest is not pinned yet (see run.sh)" >&2; exit 2 ;;
-esac
 
 chain="${OPENINFRA_E2E_CHAIN:-http://127.0.0.1:9944/}"
 mailbox_addr="${OPENINFRA_E2E_MAILBOX:-127.0.0.1:28081}"
@@ -78,7 +74,10 @@ account="$(printf '%s\n' "$passphrase" | docker run --rm -i -v "$bin:/bin-ro:ro"
 [ "${#account}" = "64" ] || { echo "E2E FAIL: the account is not 64 hex characters" >&2; exit 1; }
 
 # 4. Fund the account on the dev chain (dev-only script; refuses non-dev chains).
-docker run --rm --network host -v "$repo_root:/src:ro" -e SUBSTRATE_RPC_URL="$chain" \
+# The funder key is the dev stack's own key, generated under deployments/local/
+# (gitignored, so it is read from this checkout and never copied). The script
+# refuses any chain that is not a dev spec, and the chain is loopback above.
+docker run --rm --network host -v "$repo_root:/src:ro" -e GO=go -e SUBSTRATE_RPC_URL="$chain" \
   "$GO_IMAGE" bash /src/deployments/scripts/fund-dev-providers.sh "$account:e2e-terraform" \
   || { echo "E2E FAIL: funding the throwaway account failed" >&2; exit 1; }
 
