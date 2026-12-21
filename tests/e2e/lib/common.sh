@@ -552,6 +552,58 @@ blockchain_node_peer_id() {
   echo "$peer_id"
 }
 
+# node_genesis_hash -- the running dev node's genesis block hash (chain_getBlockHash
+# at height 0), from its JSON-RPC on loopback. Empty when the node does not answer.
+node_genesis_hash() {
+  curl -sf -H 'content-type: application/json' \
+    --data '{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[0]}' \
+    http://127.0.0.1:9944/ 2>/dev/null | sed -n 's/.*"result":"\(0x[0-9a-f]\{64\}\)".*/\1/p'
+}
+
+# spec_code_matches_node <spec_path> -- compares the runtime WASM (the ":code"
+# storage key, 0x3a636f6465) in the exported spec with the running node's own
+# ":code" at block 0. A node that kept an older genesis in its chain volume has
+# an older runtime, so an exported spec from the current image cannot match it.
+# Compares SHA-256 digests (the WASM is megabytes). Prints a message and returns
+# 1 on a mismatch, so the caller fails before any Agent is started.
+spec_code_matches_node() {
+  local spec="$1" genesis_hash node_code_hex spec_digest node_digest
+  genesis_hash="$(node_genesis_hash)"
+  [[ -n "$genesis_hash" ]] || { log "cannot read the running node's genesis hash (is blockchain-node up on 127.0.0.1:9944?)"; return 1; }
+  node_code_hex="$(curl -sf -H 'content-type: application/json' \
+    --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"state_getStorage\",\"params\":[\"0x3a636f6465\",\"$genesis_hash\"]}" \
+    http://127.0.0.1:9944/ | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["result"] or "")')"
+  [[ -n "$node_code_hex" ]] || { log "the running node returned no :code at its genesis"; return 1; }
+  spec_digest="$(python3 -I -c 'import json,sys,hashlib; spec=json.load(open(sys.argv[1])); print(hashlib.sha256(bytes.fromhex(spec["genesis"]["raw"]["top"]["0x3a636f6465"][2:])).hexdigest())' "$spec")" \
+    || { log "the exported spec has no :code in genesis.raw.top"; return 1; }
+  node_digest="$(python3 -I -c 'import sys,hashlib; print(hashlib.sha256(bytes.fromhex(sys.argv[1][2:])).hexdigest())' "$node_code_hex")"
+  if [[ "$spec_digest" != "$node_digest" ]]; then
+    log "GENESIS MISMATCH: the exported chain spec's runtime (:code sha256 $spec_digest) is not the running node's (sha256 $node_digest, genesis $genesis_hash). The node's chain volume kept an older genesis. Run make dev-clean after the build, then make dev-up again."
+    return 1
+  fi
+  log "exported chain spec's runtime matches the running node's genesis ($genesis_hash)"
+}
+
+# agent_genesis_hash <start_log> -- the genesis hash an Agent's light client
+# printed at startup (smoldot initializes with it), ANSI-stripped. Empty when
+# the log has none yet.
+agent_genesis_hash() {
+  log_grep "$1" -o 'genesis[^0-9a-fx]*0x[0-9a-f]\{64\}' 2>/dev/null | tail -1 | grep -o '0x[0-9a-f]\{64\}' | tail -1
+}
+
+# genesis_mismatch_diagnostic <start_log> -- prints both genesis hashes and fails
+# loudly when an Agent's light client and the running node disagree on genesis.
+# A light client on another genesis never gets a peer (0 peers, no finalized
+# head), so this is the usual cause of a join that times out with no submit.
+genesis_mismatch_diagnostic() {
+  local node agent
+  node="$(node_genesis_hash)"
+  agent="$(agent_genesis_hash "$1")"
+  if [[ -n "$node" && -n "$agent" && "$node" != "$agent" ]]; then
+    log "GENESIS MISMATCH: the running node's genesis is $node, but the Agent's chain spec gives $agent. The Agent cannot peer with the node. Check that the exported spec came from the node's own image (export_dev_chain_spec), or run make dev-clean to reset the chain volume."
+  fi
+}
+
 export_dev_chain_spec() {
   # export_dev_chain_spec <out_path> <boot_multiaddr>
   # Exports the Agent's chain spec for the dev stack's chain (openinfra-dev
@@ -564,13 +616,18 @@ export_dev_chain_spec() {
   # mode is residual #274 (node-side gap), named here and in
   # deployments/provider-agent.md.
   local out="$1" boot_node="$2" node_image
-  node_image="$(docker inspect --format '{{.Config.Image}}' "$("${compose[@]}" ps -q blockchain-node)" 2>/dev/null)"
+  # The image ID of the container that is RUNNING, not its tag: a built
+  # service's tag moves on every rebuild, so a tag can name a newer image
+  # than the node that serves the chain, and a spec exported from it would
+  # carry a different runtime and genesis (suite 60's genesis mismatch).
+  node_image="$(docker inspect --format '{{.Image}}' "$("${compose[@]}" ps -q blockchain-node)" 2>/dev/null)"
   [[ -n "$node_image" ]] || { log "cannot determine the running blockchain-node image"; return 1; }
   "$repo_root/deployments/scripts/export-agent-chain-spec.sh" \
     --chain openinfra-dev \
     --node-image "$node_image" \
     --boot-node "$boot_node" \
-    --out "$out"
+    --out "$out" || return 1
+  spec_code_matches_node "$out"
 }
 
 # start_chain_verify_agent <work_dir> <listen_port> <chain_spec_path> <pid_file>
