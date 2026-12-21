@@ -16,10 +16,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/envelopesig"
+	"golang.org/x/crypto/blake2b"
 )
 
 type compactVector struct {
@@ -64,7 +66,32 @@ type specSaltVector struct {
 	Salt       string `json:"salt"`
 }
 
+type blake2bVector struct {
+	Input  string `json:"input"`
+	Digest string `json:"digest"`
+}
+
+// extrinsicVector pins the signing payload, the signature and the signed
+// extrinsic that tenantclient builds (the mortal era, ADR-046 §1).
+type extrinsicVector struct {
+	Name         string `json:"name"`
+	Seed         string `json:"seed"`
+	Account      string `json:"account"`
+	Genesis      string `json:"genesis"`
+	Call         string `json:"call"`
+	Nonce        uint64 `json:"nonce"`
+	SpecVersion  uint32 `json:"spec_version"`
+	TxVersion    uint32 `json:"transaction_version"`
+	AnchorNumber uint64 `json:"anchor_number"`
+	AnchorHash   string `json:"anchor_hash"`
+	SigningInput string `json:"signing_payload"`
+	Signature    string `json:"signature"`
+	Extrinsic    string `json:"extrinsic"`
+}
+
 type sdkVectors struct {
+	Blake2b256        []blake2bVector           `json:"blake2b_256"`
+	Extrinsic         []extrinsicVector         `json:"extrinsic"`
 	Compact           []compactVector           `json:"compact"`
 	RequestCompletion []requestCompletionVector `json:"request_completion"`
 	ScheduleWorkload  []scheduleVector          `json:"schedule_workload"`
@@ -155,6 +182,61 @@ func buildSDKVectors(t *testing.T) sdkVectors {
 		Signature: hex.EncodeToString(wire),
 	}}
 
+	for _, input := range []string{"", "abc", strings.Repeat("a", 300)} {
+		digest := blake2b.Sum256([]byte(input))
+		out.Blake2b256 = append(out.Blake2b256, blake2bVector{Input: hex.EncodeToString([]byte(input)), Digest: hex.EncodeToString(digest[:])})
+	}
+
+	extrinsicSeed := make([]byte, ed25519.SeedSize)
+	for i := range extrinsicSeed {
+		extrinsicSeed[i] = byte(0x40 + i)
+	}
+	extrinsicKey := ed25519.NewKeyFromSeed(extrinsicSeed)
+	var account [32]byte
+	copy(account[:], extrinsicKey.Public().(ed25519.PublicKey))
+	var extGenesis [32]byte
+	for i := range extGenesis {
+		extGenesis[i] = 0xAB
+	}
+	extCases := []struct {
+		name       string
+		call       []byte
+		nonce      uint64
+		version    blockchainbridge.RuntimeVersion
+		anchorNum  uint64
+		anchorHash byte
+	}{
+		{"request-completion-short", EncodeRequestCompletionCall(7), 3,
+			blockchainbridge.RuntimeVersion{SpecVersion: 1, TransactionVersion: 1}, 1000, 0x22},
+		{"schedule-workload-hashed", mustScheduleCall(t, schedules[0]), 5,
+			blockchainbridge.RuntimeVersion{SpecVersion: 2, TransactionVersion: 4}, 1 << 20, 0x33},
+	}
+	for _, c := range extCases {
+		var anchorHash [32]byte
+		for i := range anchorHash {
+			anchorHash[i] = c.anchorHash
+		}
+		anchor := blockchainbridge.EraAnchor{Number: c.anchorNum, Hash: anchorHash}
+		signingInput := (&Client{}).SigningPayload(c.call, c.nonce, c.version, extGenesis, anchor)
+		signature := ed25519.Sign(extrinsicKey, signingInput)
+		extrinsic := BuildSignedExtrinsic(account, c.call, c.nonce, signature, anchor)
+		out.Extrinsic = append(out.Extrinsic, extrinsicVector{
+			Name:         c.name,
+			Seed:         hex.EncodeToString(extrinsicSeed),
+			Account:      hex.EncodeToString(account[:]),
+			Genesis:      hex.EncodeToString(extGenesis[:]),
+			Call:         hex.EncodeToString(c.call),
+			Nonce:        c.nonce,
+			SpecVersion:  c.version.SpecVersion,
+			TxVersion:    c.version.TransactionVersion,
+			AnchorNumber: c.anchorNum,
+			AnchorHash:   hex.EncodeToString(anchorHash[:]),
+			SigningInput: hex.EncodeToString(signingInput),
+			Signature:    hex.EncodeToString(signature),
+			Extrinsic:    hex.EncodeToString(extrinsic),
+		})
+	}
+
 	for _, id := range []string{"11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"} {
 		salt, err := DeriveSpecSalt(seed, genesis, id)
 		if err != nil {
@@ -167,7 +249,25 @@ func buildSDKVectors(t *testing.T) sdkVectors {
 			Salt:       hex.EncodeToString(salt),
 		})
 	}
+
 	return out
+}
+
+// mustScheduleCall encodes one schedule vector's call.
+func mustScheduleCall(t *testing.T, s scheduleVector) []byte {
+	t.Helper()
+	raw, _ := hex.DecodeString(s.SpecHash)
+	var hash [32]byte
+	copy(hash[:], raw)
+	call, err := EncodeScheduleWorkloadCall(ScheduleParams{
+		SpecHash: hash, Profile: s.Profile, CPUMillicores: s.CPUMillicores, RAMMB: s.RAMMB,
+		StorageGB: s.StorageGB, Zone: s.Zone, MinReputationBps: s.MinReputationBps,
+		RequiresVM: s.RequiresVM, DurationBlocks: s.DurationBlocks, DeliveryLocators: s.Locators,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return call
 }
 
 func TestSDKVectors(t *testing.T) {
