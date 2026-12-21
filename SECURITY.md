@@ -10,8 +10,8 @@ Include the affected revision, the impact, the steps to reproduce and any mitiga
 
 These are targets of a small project, not guarantees:
 
-- an acknowledgement within 3 working days;
-- a first assessment, with a severity, within 10 working days;
+- an acknowledgement within 7 days;
+- a first assessment, with a severity, within 30 days;
 - a fix or a mitigation plan before the details are published. Please give us up to 90 days, and tell us first if you intend to publish sooner.
 
 We credit reporters in the fix unless they prefer not to be named. There is no bug bounty at present.
