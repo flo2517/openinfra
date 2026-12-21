@@ -138,3 +138,10 @@ func TestReadSealedBatchesFiltersByLeaseAndStream(t *testing.T) {
 		t.Fatalf("another lease returned %d batches, err %v", len(other), err)
 	}
 }
+
+// The object name prefix is what the sink's layout promises: lease, then stream.
+func TestObservationObjectPrefix(t *testing.T) {
+	if got := observationObjectPrefix(42, "stdout"); got != "observation/42/stdout/" {
+		t.Fatalf("prefix = %q", got)
+	}
+}
