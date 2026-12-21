@@ -8,11 +8,14 @@ pub mod float;
 pub mod identity;
 pub mod local_state;
 pub mod observation;
+pub mod portal_keys;
 pub mod queue_entry;
 pub mod secret_update;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+pub use portal_keys::{PortalKeyError, PortalKeys};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AgentConfig {
@@ -127,9 +130,22 @@ pub struct ControlPlaneSettings {
     /// sequence with bounded failover (see `endpoint_pool`).
     #[serde(default)]
     pub endpoints: Vec<String>,
+    /// ADR-027 Amendment 1: the Ed25519 public keys (64 hex characters) of the
+    /// Portals this Agent takes commands from. Several keys cover several
+    /// Portals (ADR-064) and key rotation.
+    #[serde(default)]
+    pub portal_keys: Vec<String>,
+    /// An optional file with one more such key per line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portal_keys_file: Option<PathBuf>,
 }
 
 impl ControlPlaneSettings {
+    /// The pinned Portal keys from `portal_keys` and `portal_keys_file`.
+    pub fn load_portal_keys(&self) -> Result<PortalKeys, PortalKeyError> {
+        PortalKeys::load(&self.portal_keys, self.portal_keys_file.as_deref())
+    }
+
     /// The ordered endpoint list the Agent tries. `endpoints` wins when set;
     /// otherwise the list is the one-item `endpoint`.
     pub fn endpoint_list(&self) -> Vec<String> {
@@ -599,6 +615,8 @@ impl Default for AgentConfig {
             control_plane: ControlPlaneSettings {
                 endpoint: "https://127.0.0.1:50051".to_string(),
                 endpoints: Vec::new(),
+                portal_keys: Vec::new(),
+                portal_keys_file: None,
             },
             executor: ExecutorSettings::default(),
             chain: ChainSettings::default(),
@@ -619,6 +637,8 @@ mod control_plane_settings_tests {
         ControlPlaneSettings {
             endpoint: endpoint.to_string(),
             endpoints: endpoints.iter().map(|e| e.to_string()).collect(),
+            portal_keys: Vec::new(),
+            portal_keys_file: None,
         }
     }
 
