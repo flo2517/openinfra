@@ -12,6 +12,10 @@ This ADR authorizes no implementation by itself; like ADR-012, it is a roadmap d
 changes what the gate ADRs must aim for. Each gate in §5 still needs its own accepted ADR before
 any code lands.
 
+**Amendment 1 (Accepted, 2026-12-21).** The destinations of §3's *Lease lifecycle* and *Provider join*
+rows are fixed by ADR-045 Amendment 2 and ADR-049 Amendment 3 (signed lease transitions;
+`Registered → Verified` by governance). It is recorded at the end of this document.
+
 **Origin.** Written in response to the repository owner's question of 2026-12-08, while reviewing
 the open decentralization ADRs (040, 041, 042): *« le but final c'est de plus avoir de control plane
 non ? comment faudrait faire ? »*. Read against the repository, the answer was "that is the intent,
@@ -335,3 +339,27 @@ origins at `blockchain/runtime/src/lib.rs:377-378,395,437,458,467,560,659,661,66
 `protocol/proto/openinfra/controlplane/v1/control_plane.proto` and
 `protocol/proto/openinfra/agent/v1/agent.proto`; the package list under `control-plane/internal/`
 and `control-plane/cmd/`.
+
+## Amendment 1: signed lease lifecycle and governed verification (Accepted, 2026-12-21)
+
+Status: **accepted by Florian, 2026-12-21** (« ok » to the three recommendations of issue #337's
+decision round, then « ok alors go »). This amendment edits no code and no other gate: it fixes the
+destination of two rows of §3 that this ADR left as direction only, now that the gates they named
+(ADR-044, ADR-045, ADR-049) are accepted.
+
+- **Lease lifecycle (§3, kill tests K3 to K5).** The mechanism is ADR-045 Amendment 2: the provider
+  activates its own lease, the consumer completes or disputes it, anyone expires it after the
+  deadline, and the exit from a dispute is governance. `LeaseOrigin` is removed from the runtime,
+  with no root arm kept.
+- **Provider join (§3, kill test K1).** The `Registered → Verified` step is a governance act, not a
+  Control Plane act: ADR-049 Amendment 3 puts it on a validator-quorum proposal now and names the
+  validator attestation as the later replacement. The Control Plane signs no `Sudo` call after
+  this, and the sudo key leaves the bridge for the independent emergency key (ADR-049 Amendment 2).
+  The kill test K1 runner therefore includes the validators in the chain it keeps, and nothing else.
+- **Stage 1 exit.** With these two and the already merged self-service registration and offer
+  paths, the three transitional root origins this ADR §3 and ADR-049 §2 list (`RegistrationOrigin`,
+  `AnnounceOrigin`, `LeaseOrigin`) are gone, and `StatusOrigin` is gone with them. What remains root
+  is the bounded emergency set of §6, held by the emergency key and by no Portal.
+- **Rollback (§7).** Unchanged in rule: re-enabling a convenience path at a Portal or an Agent, never
+  re-granting an authority removed from the runtime. The one-release root arms ADR-049 §8 keeps on
+  the migrated origins are the only exception, and they are held by the emergency key.
