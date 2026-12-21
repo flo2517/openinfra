@@ -372,3 +372,13 @@ Not verified, and stated as such:
 - Issues #58, #59 and #229 were not read. Their scope is taken from this ADR's references only.
 - The ADR-045 line cited by ADR-050 (`045:128`) has moved to line 139 in this tree. This ADR cites the
   current line.
+
+## Stage 2 implementation note: the consumer signature on a PUT
+
+ADR-051 §4 fixes the TSI signature and the envelope, but not the mailbox PUT's own authentication. The implementation fixes it as follows (`control-plane/internal/secretupdate/consumer.go`):
+
+```
+digest = sha256("openinfra-secret-update-consumer-v1\0" || genesis || lease_id || secret_id || version || not_after_block || sha256(envelope) || sha256(tsi_signature))
+```
+
+The lease consumer signs this digest with the ADR-045 Amendment 1 wallet scheme. It covers the TSI signature, so a valid PUT cannot be resent with another TSI signature and displace the tenant's update. The mailbox checks it; the Agent does not need it. The digest names no mailbox, so one signed update can be posted to several mailboxes (see the handler's doc comment in `control-plane/internal/mailbox/secretupdates_http.go`).
