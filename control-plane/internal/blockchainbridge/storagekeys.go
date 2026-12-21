@@ -3,7 +3,7 @@ package blockchainbridge
 // Exported storage-key derivations and SCALE primitives for the components
 // OUTSIDE the bridge that read the same finalized chain storage: the #229
 // slice 2 mailbox service (internal/mailbox validates PutEnvelope against
-// Leases/DeployConfirmations) and the tenant client (internal/tenantclient
+// Leases/DeployConfirmations) and the tenant client (pkg/tenantclient
 // reads ScheduledWorkloads/Leases/EncryptionKeys after signing
 // schedule_workload). The bridge's own encoders stay private and untouched
 // (registrar.go); this file is their reusable, vector-pinned surface -- the
