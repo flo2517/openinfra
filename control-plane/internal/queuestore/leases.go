@@ -43,7 +43,7 @@ func (s *Store) leasePath(qh string) string {
 }
 
 // leaseFile opens (or returns) the lease log for a queue. The caller holds s.mu.
-func (s *Store) leaseFile(qh string) (*os.File, error) {
+func (s *Store) leaseFile(qh string) (fsFile, error) {
 	if f := s.lfiles[qh]; f != nil {
 		return f, nil
 	}
@@ -51,9 +51,9 @@ func (s *Store) leaseFile(qh string) (*os.File, error) {
 	if err := mkdirDurable(qdir); err != nil {
 		return nil, err
 	}
-	_, statErr := os.Stat(s.leasePath(qh))
+	_, statErr := fsys.Stat(s.leasePath(qh))
 	created := os.IsNotExist(statErr)
-	f, err := os.OpenFile(s.leasePath(qh), os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := fsys.OpenFile(s.leasePath(qh), os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -71,7 +71,7 @@ func (s *Store) leaseFile(qh string) (*os.File, error) {
 // other damage is ErrCorrupt.
 func (s *Store) loadLeases() error {
 	root := filepath.Join(s.cfg.Dir, "queue")
-	qdirs, err := os.ReadDir(root)
+	qdirs, err := fsys.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -80,7 +80,7 @@ func (s *Store) loadLeases() error {
 	}
 	for _, qd := range qdirs {
 		path := filepath.Join(root, qd.Name(), "leases.log")
-		data, err := os.ReadFile(path)
+		data, err := fsys.ReadFile(path)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -91,7 +91,7 @@ func (s *Store) loadLeases() error {
 		for off < len(data) {
 			key, st, n, err := parseLease(data[off:], qd.Name())
 			if err != nil {
-				f, oerr := os.OpenFile(path, os.O_RDWR, 0o600)
+				f, oerr := fsys.OpenFile(path, os.O_RDWR, 0o600)
 				if oerr != nil {
 					return oerr
 				}
