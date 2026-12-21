@@ -73,11 +73,14 @@ operator choice and is not a network-wide default. Rollback is turning the flag 
 
 Acceptance of this ADR does not unblock code by itself. Before any on-demand start is enabled:
 
-1. **ADR-044 Phase B (pull dispatch)** implemented for the lease-learning path. Status not verified in
-   this document; check the ADR-044 implementation notes before relying on it.
-2. **Caller-to-Agent authentication** settled (ADR-061 §5 and Q9). The transport today is authenticated
-   by a Control-Plane-operated CA (ADR-043 §3, ADR-027 §1). The on-chain-key transport belongs to the
-   ADR-020 mesh scope, or to a narrower ADR that decides it.
+1. **ADR-044 Phase B (pull dispatch)**: present on `main` (`chain_mode = pull` in
+   `provider-agent/crates/agent-api/src/lib.rs`), and ADR-044 Amendment 2 (pull as the default) is
+   accepted on `main` as of 2026-12-19. The end-to-end behaviour was not run for this document.
+2. **Caller-to-Agent authentication** settled (ADR-061 §5 and Q9). **Not met.** The transport today is
+   authenticated by a Control-Plane-operated CA (ADR-043 §3, ADR-027 §1). The open P2P mesh ADR-065
+   (PR #447) covers peer-to-peer key exchange between workloads of one lease (`join_network`,
+   `publish_mesh_key`). It does not decide how an outside caller authenticates to an Agent, so a
+   separate ADR is still needed.
 3. **Stage 1 measured.** The reserved-lease function path (ADR-061 Stage 1) must run end to end with the
    per-invocation measurement, so cold-start cost is known before the flag is ever turned on (ADR-061 T18).
 
@@ -122,5 +125,5 @@ These extend ADR-061's test list for the on-demand path. None may be a mock of t
   `AGENTS.md` (prohibited changes, runtime orchestration row), `protocol/proto/openinfra/agent/v1/agent.proto`
   (`Deploy`).
 - Open pull requests and remote branches checked for `066` and `065`: `065` is in PR #447, `066` is unclaimed.
+- Pull dispatch checked by `git grep` on `origin/main` for `chain_mode` and ADR-044 Amendment 2. ADR-065 checked on its branch (`origin/claude/project-thread-7xfqfj`).
 - Documentation only. No build or test was run because no code changed.
-- Not verified: the ADR-044 Phase B implementation state; the ADR-020 mesh design status (ADR-065 is still in review).
