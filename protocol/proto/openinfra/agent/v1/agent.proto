@@ -202,6 +202,22 @@ message DeployRequest {
   // field -- the Agent's own spec-delivery gate refuses a spec carrying
   // secrets it cannot yet mount rather than running the workload without them.
   repeated SecretFile secrets = 12;
+  // ADR-052 §4 (issue #345): the tenant's signatures over `image`'s digest.
+  // Carried inside the spec envelope, so the spec_hash commits to them.
+  // Carried, not enforced: the Agent verifies them report-only, and refusal
+  // stays off until the tenant can sign (ADR-052 Stage 2). Empty (the
+  // default) changes nothing: an unsigned spec encodes to the same bytes it
+  // did before this field existed, so its spec_hash is unchanged.
+  repeated ImageSignature image_signatures = 13;
+}
+
+// ADR-052 §4: one publisher's signature over a container image digest.
+message ImageSignature {
+  // Composite Ed25519 + ML-DSA-65 public key of the publisher (ADR-050 §1).
+  bytes publisher_public_key = 1;
+  // Composite signature over the digest, verified by agent-core's
+  // image_signature module under its image-signature context.
+  bytes signature = 2;
 }
 
 // ADR-051 §3: one named secret value. `name` becomes a file name in the

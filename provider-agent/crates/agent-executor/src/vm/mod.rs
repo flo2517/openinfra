@@ -1238,6 +1238,7 @@ mod tests {
             workload_definition: Vec::new(),
             scheduling_block_hash: Vec::new(),
             secrets: Vec::new(),
+            image_signatures: Vec::new(),
         }
     }
 

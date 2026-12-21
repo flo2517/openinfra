@@ -3621,3 +3621,63 @@ mod tests {
         assert_eq!(response.container_id, "container-1");
     }
 }
+
+#[cfg(test)]
+mod image_signature_carrier_tests {
+    use super::proto::{DeployRequest, ImageSignature};
+    use agent_core::composite::CompositeKeyPair;
+    use agent_core::composite::ParamSet;
+    use agent_core::image_signature::{sign_image_digest, verify_image_signature};
+    use prost::Message as _;
+
+    // ADR-052 §4 carrier (issue #345): `image_signatures` is field 13 and
+    // additive. An unsigned DeployRequest must encode to the bytes it encoded
+    // to before the field existed (golden captured from the pre-change
+    // generated code and checked against the Go side), so spec_hash is
+    // unchanged for every existing spec.
+    const UNSIGNED_DEPLOY_REQUEST_GOLDEN_HEX: &str = "0a2436376535353034342d313062312d343236662d393234372d6262363830653566653063381201371a61646f636b65722e696f2f6c6962726172792f62757379626f78407368613235363a313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312a060880e2cfaa06";
+
+    fn image() -> String {
+        format!("docker.io/library/busybox@sha256:{}", "1".repeat(64))
+    }
+
+    #[test]
+    fn unsigned_deploy_request_encodes_to_pre_change_bytes() {
+        let request = DeployRequest {
+            workload_id: "67e55044-10b1-426f-9247-bb680e5fe0c8".to_string(),
+            lease_id: "7".to_string(),
+            image: image(),
+            lease_end: Some(prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 0,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            hex::encode(request.encode_to_vec()),
+            UNSIGNED_DEPLOY_REQUEST_GOLDEN_HEX
+        );
+    }
+
+    #[test]
+    fn signature_survives_the_spec_and_verifies_against_the_digest() {
+        let publisher = CompositeKeyPair::generate(ParamSet::Composite65).expect("key");
+        let digest = format!("sha256:{}", "1".repeat(64));
+        let signature = sign_image_digest(&publisher, &digest).expect("sign");
+        let request = DeployRequest {
+            image: image(),
+            image_signatures: vec![ImageSignature {
+                publisher_public_key: publisher.public_key(),
+                signature: signature.clone(),
+            }],
+            ..Default::default()
+        };
+        let decoded = DeployRequest::decode(request.encode_to_vec().as_slice()).expect("decode");
+        let carried = &decoded.image_signatures[0];
+        assert_eq!(carried.signature, signature);
+        assert_eq!(
+            verify_image_signature(&carried.publisher_public_key, &digest, &carried.signature),
+            Ok(())
+        );
+    }
+}
