@@ -1,0 +1,12 @@
+[package]
+name = "tenant-codegen"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Build-time generator: reads the runtime's SCALE metadata and writes the tenant call manifest (ADR-062 §5). Not shipped in any SDK."
+
+[dependencies]
+codec = { package = "parity-scale-codec", version = "3.7.5", features = ["std"] }
+frame-metadata = { version = "23.0.1", features = ["std", "decode"] }
+scale-info = { version = "2.11.6", features = ["std"] }

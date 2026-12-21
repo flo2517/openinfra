@@ -1,0 +1,28 @@
+{
+  "metadata_version": 14,
+  "pallets": [
+    {
+      "name": "Scheduling",
+      "index": 19,
+      "calls": [
+        {"name": "schedule_workload", "index": 0, "args": [{"name": "workload_id_hash", "type": "[u8; 32]"}, {"name": "profile", "type": "u8"}, {"name": "requirements", "type": "BoundedRequirements"}, {"name": "constraints", "type": "BoundedConstraints"}, {"name": "duration", "type": "u32"}, {"name": "spec_version", "type": "u8"}, {"name": "delivery", "type": "BoundedVec"}]},
+        {"name": "abandon_unstarted_lease", "index": 1, "args": [{"name": "lease_id", "type": "u64"}]},
+        {"name": "confirm_deployed", "index": 2, "args": [{"name": "lease_id", "type": "u64"}]},
+        {"name": "set_on_chain_scheduling", "index": 3, "args": [{"name": "enabled", "type": "bool"}]},
+        {"name": "confirm_deployed_by_provider", "index": 4, "args": [{"name": "lease_id", "type": "u64"}]}
+      ]
+    },
+    {
+      "name": "Lease",
+      "index": 12,
+      "calls": [
+        {"name": "create_lease", "index": 0, "args": [{"name": "lease_id", "type": "u64"}, {"name": "provider", "type": "AccountId32"}, {"name": "resource_hash", "type": "[u8; 32]"}, {"name": "duration", "type": "u32"}]},
+        {"name": "activate_lease", "index": 3, "args": [{"name": "lease_id", "type": "u64"}]},
+        {"name": "expire_lease", "index": 4, "args": [{"name": "lease_id", "type": "u64"}]},
+        {"name": "dispute_lease", "index": 5, "args": [{"name": "lease_id", "type": "u64"}, {"name": "reason_hash", "type": "[u8; 32]"}]},
+        {"name": "resolve_lease_dispute", "index": 6, "args": [{"name": "lease_id", "type": "u64"}]},
+        {"name": "request_completion", "index": 2, "args": [{"name": "lease_id", "type": "u64"}]}
+      ]
+    }
+  ]
+}

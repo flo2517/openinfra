@@ -21,6 +21,8 @@ mod migrations;
 // production code path.
 #[cfg(test)]
 mod golden_fixtures;
+#[cfg(test)]
+mod metadata_export;
 
 #[runtime_version]
 pub const VERSION: RuntimeVersion = RuntimeVersion {
