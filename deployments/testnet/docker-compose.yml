@@ -33,6 +33,9 @@ services:
       - --no-prometheus
       - --rpc-external
       - --rpc-methods=safe
+      # The faucet reaches this RPC as bootnode:9944. Without CORS=all the node
+      # rejects that Host header.
+      - --rpc-cors=all
     volumes:
       - ./material/chain-spec.json:/run/openinfra/chain-spec.json:ro
       - ./material/bootnode.key:/run/openinfra/bootnode.key:ro
@@ -45,7 +48,10 @@ services:
   faucet:
     image: openinfra-control-plane:testnet
     build:
-      context: ../../control-plane
+      # The control-plane Dockerfile copies protocol/ and control-plane/, so
+      # its build context is the repository root.
+      context: ../..
+      dockerfile: control-plane/Dockerfile
     restart: unless-stopped
     user: "65532:65532"
     read_only: true
