@@ -40,6 +40,8 @@ const (
 	kindLocators     // BoundedVec<[u8; 128], 2>: a compact count, then the locators
 	kindRequirements // struct BoundedRequirements
 	kindConstraints  // struct BoundedConstraints
+	kindHashes       // BoundedVec<[u8; 32]>: a compact count, then the hashes
+	kindDeliveries   // BoundedVec<BoundedDelivery>: a compact count, then one locator list per replica
 )
 
 type argSpec struct {
@@ -66,6 +68,11 @@ var manifestCalls = []callSpec{
 	{Name: "confirm_deployed", Pallet: SchedulingPalletIndex, Index: 2, Args: []argSpec{{"lease_id", kindU64}}},
 	{Name: "set_on_chain_scheduling", Pallet: SchedulingPalletIndex, Index: 3, Args: []argSpec{{"enabled", kindBool}}},
 	{Name: "confirm_deployed_by_provider", Pallet: SchedulingPalletIndex, Index: 4, Args: []argSpec{{"lease_id", kindU64}}},
+	{Name: "schedule_replica_group", Pallet: SchedulingPalletIndex, Index: 5, Args: []argSpec{
+		{"group_commitment", kindBytes32}, {"workload_id_hashes", kindHashes}, {"deliveries", kindDeliveries},
+		{"profile", kindU8}, {"requirements", kindRequirements}, {"constraints", kindConstraints},
+		{"duration", kindU32}, {"spec_version", kindU8},
+	}},
 	{Name: "create_lease", Pallet: LeasePalletIndex, Index: 0, Args: []argSpec{
 		{"lease_id", kindU64}, {"provider", kindAccount}, {"resource_hash", kindBytes32}, {"duration", kindU32},
 	}},
@@ -261,6 +268,10 @@ func readArg(r *scaleReader, kind argKind) (string, error) {
 			parts = append(parts, strconv.Quote(text))
 		}
 		return "[" + strings.Join(parts, ", ") + "]", nil
+	case kindHashes:
+		return readList(r, kindBytes32)
+	case kindDeliveries:
+		return readList(r, kindLocators)
 	case kindRequirements:
 		return readStruct(r, []argSpec{{"cpu_millicores", kindU32}, {"ram_mb", kindU64}, {"storage_gb", kindU64}})
 	case kindConstraints:
@@ -279,6 +290,27 @@ func readStruct(r *scaleReader, fields []argSpec) (string, error) {
 		parts = append(parts, f.Name+"="+v)
 	}
 	return "{" + strings.Join(parts, ", ") + "}", nil
+}
+
+// readList reads a compact count, at most one entry per replica, then that
+// many values of one kind.
+func readList(r *scaleReader, kind argKind) (string, error) {
+	n, err := r.compact()
+	if err != nil {
+		return "", err
+	}
+	if n > blockchainbridge.MaxReplicasPerGroup {
+		return "", fmt.Errorf("%d entries, at most %d replicas are allowed", n, blockchainbridge.MaxReplicasPerGroup)
+	}
+	parts := make([]string, 0, n)
+	for i := uint64(0); i < n; i++ {
+		value, err := readArg(r, kind)
+		if err != nil {
+			return "", fmt.Errorf("entry %d: %v", i, err)
+		}
+		parts = append(parts, value)
+	}
+	return "[" + strings.Join(parts, ", ") + "]", nil
 }
 
 // readText reads a compact-length byte vector and returns it as printable text.

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
 )
 
 func TestDecodeRoundTripsTheRealEncoders(t *testing.T) {
@@ -54,6 +56,38 @@ func TestDecodeRoundTripsTheRealEncoders(t *testing.T) {
 	}
 	if rc.Name != "request_completion" || len(rc.Args) != 1 || rc.Args[0].Value != "42" {
 		t.Fatalf("request_completion decoded as %+v", rc)
+	}
+}
+
+func TestDecodeReadsAReplicaGroup(t *testing.T) {
+	locator := make([]byte, LocatorLen)
+	copy(locator, "https://mailbox.example/a")
+	raw, err := blockchainbridge.EncodeScheduleReplicaGroupCall(blockchainbridge.ReplicaGroupRequest{
+		GroupCommitment:  [32]byte{0xc0},
+		WorkloadIDHashes: [][32]byte{{0x01}, {0x02}},
+		Deliveries:       [][][]byte{{locator}, {}},
+		Shared: blockchainbridge.ScheduleRequest{
+			Profile: 1, CPUMillicores: 1000, RAMMB: 100, StorageGB: 10, DurationBlocks: 100,
+		},
+	}, blockchainbridge.SpecVersionTenantV2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeCall(raw)
+	if err != nil {
+		t.Fatalf("decode schedule_replica_group: %v", err)
+	}
+	if got.Name != "schedule_replica_group" {
+		t.Fatalf("name = %s", got.Name)
+	}
+	want := map[string]string{
+		"deliveries": `[["https://mailbox.example/a"], []]`,
+		"duration":   "100",
+	}
+	for _, a := range got.Args {
+		if w, ok := want[a.Name]; ok && a.Value != w {
+			t.Errorf("%s = %q, want %q", a.Name, a.Value, w)
+		}
 	}
 }
 
@@ -195,8 +229,9 @@ func TestDecoderTableMatchesTheManifest(t *testing.T) {
 // kindTypeID maps each decoder kind to the manifest type id it reads.
 var kindTypeID = map[argKind]int{
 	kindBytes32: 1, kindU8: 2, kindU16: 56, kindU32: 4, kindU64: 6, kindBool: 9,
-	kindAccount: 0, kindLeaseState: 50, kindZoneBytes: 123, kindLocators: 64,
-	kindRequirements: 135, kindConstraints: 136,
+	kindAccount: 0, kindLeaseState: 50, kindZoneBytes: 124, kindLocators: 64,
+	kindRequirements: 136, kindConstraints: 137,
+	kindHashes: 138, kindDeliveries: 140,
 }
 
 var compositeFields = map[argKind][]argSpec{

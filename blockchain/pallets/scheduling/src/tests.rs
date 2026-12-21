@@ -61,6 +61,7 @@ impl pallet_scheduling::Config for Test {
     type SchedulingDeposit = frame_support::traits::ConstU64<10>;
     type SchedulingDepositPerHundredBytes = frame_support::traits::ConstU64<1>;
     type MaxPendingPerConsumer = ConstU32<16>;
+    type MaxReplicasPerGroup = ConstU32<4>;
     type WeightInfo = ();
 }
 
@@ -3322,5 +3323,372 @@ fn only_the_consumer_cancels_and_only_an_unstarted_lease() {
             Scheduling::cancel_unstarted_lease(RuntimeOrigin::signed(42), lease_id),
             pallet_scheduling::Error::<Test>::AlreadyDeployConfirmed
         );
+    });
+}
+
+// --- ADR-038 Amendment 1: replica-group placement ----------------------
+
+type GroupHashes = BoundedVec<[u8; 32], <Test as pallet_scheduling::Config>::MaxReplicasPerGroup>;
+type GroupDeliveries =
+    BoundedVec<BoundedDelivery, <Test as pallet_scheduling::Config>::MaxReplicasPerGroup>;
+
+fn group_hashes(hashes: &[[u8; 32]]) -> GroupHashes {
+    GroupHashes::try_from(hashes.to_vec()).expect("within MaxReplicasPerGroup")
+}
+
+fn schedule_group(
+    caller: u64,
+    commitment: [u8; 32],
+    hashes: &[[u8; 32]],
+    spec_version: u8,
+) -> frame_support::dispatch::DispatchResult {
+    Scheduling::schedule_replica_group(
+        RuntimeOrigin::signed(caller),
+        commitment,
+        group_hashes(hashes),
+        GroupDeliveries::default(),
+        PROFILE_COMPUTE_INTENSIVE,
+        req(1000, 100, 10),
+        no_constraints(),
+        100,
+        spec_version,
+    )
+}
+
+fn seed_three_providers() {
+    for id in 1..=3u64 {
+        seed_provider(id, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+    }
+}
+
+#[test]
+fn a_replica_group_places_each_replica_on_a_distinct_provider() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_three_providers();
+        let commitment = [0xC1u8; 32];
+        let hashes = [[1u8; 32], [2u8; 32], [3u8; 32]];
+        assert_ok!(schedule_group(42, commitment, &hashes, SPEC_VERSION_V1));
+
+        let record = ScheduledGroups::<Test>::get(commitment).expect("group record");
+        assert_eq!(record.consumer, 42);
+        assert_eq!(record.lease_ids.len(), 3);
+
+        let providers: std::collections::BTreeSet<u64> = hashes
+            .iter()
+            .map(|h| {
+                let (_, provider, _) = last_scheduled(h);
+                provider
+            })
+            .collect();
+        assert_eq!(
+            providers.len(),
+            3,
+            "every replica must sit on its own provider"
+        );
+
+        for (index, hash) in hashes.iter().enumerate() {
+            let (lease_id, _, _) = last_scheduled(hash);
+            assert_eq!(
+                record.lease_ids[index], lease_id,
+                "lease ids are in replica-index order"
+            );
+        }
+        assert!(System::events().into_iter().any(|e| matches!(
+            e.event,
+            RuntimeEvent::Scheduling(pallet_scheduling::Event::ReplicaGroupScheduled { .. })
+        )));
+    });
+}
+
+#[test]
+fn a_group_with_fewer_distinct_providers_than_replicas_is_refused_whole() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        // Only two providers can take a replica, but three are asked for.
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        seed_provider(2, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let commitment = [0xC2u8; 32];
+        let hashes = [[4u8; 32], [5u8; 32], [6u8; 32]];
+        assert_noop!(
+            schedule_group(42, commitment, &hashes, SPEC_VERSION_V1),
+            pallet_scheduling::Error::<Test>::InsufficientDistinctProviders
+        );
+        assert!(ScheduledGroups::<Test>::get(commitment).is_none());
+        for hash in hashes.iter() {
+            assert!(Scheduling::scheduled_workload(*hash).is_none());
+        }
+        assert_eq!(
+            committed(1),
+            (0, 0, 0),
+            "no capacity is reserved on a refusal"
+        );
+        assert_eq!(committed(2), (0, 0, 0));
+    });
+}
+
+#[test]
+fn a_replayed_group_is_an_idempotent_noop_and_reserves_nothing_twice() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_three_providers();
+        let commitment = [0xC3u8; 32];
+        let hashes = [[7u8; 32], [8u8; 32]];
+        assert_ok!(schedule_group(42, commitment, &hashes, SPEC_VERSION_V1));
+        let before = ScheduledGroups::<Test>::get(commitment).map(|r| r.lease_ids.to_vec());
+        let next_before = NextLeaseId::<Test>::get();
+
+        assert_ok!(schedule_group(42, commitment, &hashes, SPEC_VERSION_V1));
+        assert_eq!(
+            ScheduledGroups::<Test>::get(commitment).map(|r| r.lease_ids.to_vec()),
+            before
+        );
+        assert_eq!(
+            NextLeaseId::<Test>::get(),
+            next_before,
+            "no new lease ids on a replay"
+        );
+    });
+}
+
+#[test]
+fn a_commitment_reused_with_another_consumer_or_set_is_refused() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_three_providers();
+        let commitment = [0xC4u8; 32];
+        assert_ok!(schedule_group(
+            42,
+            commitment,
+            &[[9u8; 32], [10u8; 32]],
+            SPEC_VERSION_V1
+        ));
+
+        assert_noop!(
+            schedule_group(43, commitment, &[[9u8; 32], [10u8; 32]], SPEC_VERSION_V1),
+            pallet_scheduling::Error::<Test>::GroupCommitmentTaken
+        );
+        assert_noop!(
+            schedule_group(42, commitment, &[[9u8; 32], [11u8; 32]], SPEC_VERSION_V1),
+            pallet_scheduling::Error::<Test>::GroupCommitmentTaken
+        );
+    });
+}
+
+#[test]
+fn malformed_groups_are_refused_before_any_scan() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_three_providers();
+        assert_noop!(
+            schedule_group(42, [0xC5u8; 32], &[], SPEC_VERSION_V1),
+            pallet_scheduling::Error::<Test>::EmptyReplicaGroup
+        );
+        assert_noop!(
+            schedule_group(42, [0xC6u8; 32], &[[12u8; 32], [12u8; 32]], SPEC_VERSION_V1),
+            pallet_scheduling::Error::<Test>::DuplicateReplicaHash
+        );
+        assert_noop!(
+            schedule_group(42, [0xC7u8; 32], &[[13u8; 32]], 9),
+            pallet_scheduling::Error::<Test>::InvalidSpecVersion
+        );
+    });
+}
+
+#[test]
+fn a_replica_hash_already_scheduled_blocks_the_whole_group() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_three_providers();
+        let taken = [14u8; 32];
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            taken,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+            BoundedDelivery::default(),
+        ));
+        let commitment = [0xC8u8; 32];
+        assert_noop!(
+            schedule_group(42, commitment, &[[15u8; 32], taken], SPEC_VERSION_V1),
+            pallet_scheduling::Error::<Test>::WorkloadIdTaken
+        );
+        assert!(ScheduledGroups::<Test>::get(commitment).is_none());
+    });
+}
+
+// --- ADR-038 Amendment 2: tenant-signed replica groups -----------------
+
+fn schedule_group_with_deliveries(
+    caller: u64,
+    commitment: [u8; 32],
+    hashes: &[[u8; 32]],
+    deliveries: Vec<BoundedDelivery>,
+    spec_version: u8,
+) -> frame_support::dispatch::DispatchResult {
+    Scheduling::schedule_replica_group(
+        RuntimeOrigin::signed(caller),
+        commitment,
+        group_hashes(hashes),
+        GroupDeliveries::try_from(deliveries).expect("within MaxReplicasPerGroup"),
+        PROFILE_COMPUTE_INTENSIVE,
+        req(1000, 100, 10),
+        no_constraints(),
+        100,
+        spec_version,
+    )
+}
+
+#[test]
+fn a_v2_group_stores_each_replicas_own_delivery_under_its_own_lease() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        for id in 1..=3u64 {
+            seed_provider(id, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+            seed_encryption_key(id);
+        }
+        let commitment = [0xD1u8; 32];
+        let hashes = [[21u8; 32], [22u8; 32], [23u8; 32]];
+        let deliveries = vec![delivery(&[1]), delivery(&[2]), delivery(&[3])];
+        assert_ok!(schedule_group_with_deliveries(
+            42,
+            commitment,
+            &hashes,
+            deliveries.clone(),
+            SPEC_VERSION_V2
+        ));
+        for (index, hash) in hashes.iter().enumerate() {
+            assert_eq!(
+                scheduled_delivery(hash),
+                deliveries[index],
+                "replica {index} keeps its own delivery"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_v2_group_refuses_a_mismatched_or_misplaced_delivery_vector_with_nothing_written() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        for id in 1..=3u64 {
+            seed_provider(id, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+            seed_encryption_key(id);
+        }
+        let hashes = [[31u8; 32], [32u8; 32], [33u8; 32]];
+        assert_noop!(
+            schedule_group_with_deliveries(
+                42,
+                [0xD2u8; 32],
+                &hashes,
+                vec![delivery(&[1]), delivery(&[2])],
+                SPEC_VERSION_V2
+            ),
+            pallet_scheduling::Error::<Test>::DeliveriesLengthMismatch
+        );
+        assert_noop!(
+            schedule_group_with_deliveries(
+                42,
+                [0xD3u8; 32],
+                &hashes,
+                vec![delivery(&[1]), delivery(&[2]), delivery(&[3])],
+                SPEC_VERSION_V1
+            ),
+            pallet_scheduling::Error::<Test>::CustodialGroupTakesNoDelivery
+        );
+        assert!(ScheduledGroups::<Test>::get([0xD2u8; 32]).is_none());
+        assert!(Scheduling::scheduled_workload(hashes[0]).is_none());
+    });
+}
+
+#[test]
+fn a_replay_with_a_changed_delivery_is_refused() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        for id in 1..=2u64 {
+            seed_provider(id, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+            seed_encryption_key(id);
+        }
+        let commitment = [0xD4u8; 32];
+        let hashes = [[41u8; 32], [42u8; 32]];
+        assert_ok!(schedule_group_with_deliveries(
+            42,
+            commitment,
+            &hashes,
+            vec![delivery(&[1]), delivery(&[2])],
+            SPEC_VERSION_V2
+        ));
+        assert_noop!(
+            schedule_group_with_deliveries(
+                42,
+                commitment,
+                &hashes,
+                vec![delivery(&[9]), delivery(&[2])],
+                SPEC_VERSION_V2
+            ),
+            pallet_scheduling::Error::<Test>::GroupCommitmentTaken
+        );
+    });
+}
+
+/// ADR-045 Amendment 7 on a group: each replica is an ordinary lease, so the
+/// tenant can cancel one alone. The others keep their place, and a replay of
+/// the group stays a no-op rather than placing the cancelled replica again.
+#[test]
+fn one_replica_of_a_group_can_be_cancelled_alone_and_a_replay_does_not_replace_it() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(5);
+        enable_scheduling();
+        seed_three_providers();
+        let commitment = [0xC9u8; 32];
+        let hashes = [[41u8; 32], [42u8; 32], [43u8; 32]];
+        assert_ok!(schedule_group(42, commitment, &hashes, SPEC_VERSION_V1));
+        assert_eq!(Balances::free_balance(42), 999_970, "one deposit each");
+        let leases = ScheduledGroups::<Test>::get(commitment)
+            .expect("group record")
+            .lease_ids;
+        let (_, provider, _) = last_scheduled(&hashes[1]);
+
+        assert_ok!(Scheduling::cancel_unstarted_lease(
+            RuntimeOrigin::signed(42),
+            leases[1]
+        ));
+
+        assert_eq!(committed(provider), (0, 0, 0), "its capacity is released");
+        assert!(Scheduling::scheduled_lease(leases[1]).is_none());
+        for kept in [leases[0], leases[2]] {
+            assert!(Scheduling::scheduled_lease(kept).is_some());
+        }
+        assert_eq!(
+            pallet_scheduling::PendingLeases::<Test>::get(42).to_vec(),
+            vec![leases[0], leases[2]]
+        );
+
+        let next = NextLeaseId::<Test>::get();
+        assert_ok!(schedule_group(42, commitment, &hashes, SPEC_VERSION_V1));
+        assert_eq!(NextLeaseId::<Test>::get(), next, "nothing is placed again");
+        assert_eq!(committed(provider), (0, 0, 0));
     });
 }
