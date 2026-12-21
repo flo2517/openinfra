@@ -107,8 +107,11 @@ const (
 // a call removal moves transaction_version, so this pair moves with it.
 // 26/16 after ADR-045 Amendment 2 (issue #337): pallet-lease lost
 // update_lease_state and gained the signed lease calls.
+// 27/16 after ADR-049 Amendment 3 (issue #337): provider verification moves to
+// governance (VerificationOrigin) and StatusOrigin is deleted -- no call is
+// added, removed or re-encoded, so only spec_version moves.
 const (
-	SupportedSpecVersion        = 26
+	SupportedSpecVersion        = 27
 	SupportedTransactionVersion = 16
 )
 

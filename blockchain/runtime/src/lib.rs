@@ -403,7 +403,14 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // anyone after the deadline), `dispute_lease` (5, the consumer) and
     // `resolve_lease_dispute` (6, governance). A call was removed and four
     // were added, so the transaction encoding changes.
-    spec_version: 26,
+    // Issue #337 (ADR-049 Amendment 3): bumped 26 -> 27. pallet-provider-registry
+    // loses `Config::StatusOrigin`: `Registered -> Verified` moves to
+    // `VerificationOrigin` (governance or root, rollback release) and
+    // `set_status(Verified -> Active)` is refused for every origin (the
+    // provider's own `activate()` is the only way). No call is added,
+    // removed or re-encoded, so transaction_version stays 16. Also adds the
+    // `fast-governance` Cargo feature (off by default).
+    spec_version: 27,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -1376,10 +1383,13 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
 }
 
 impl pallet_provider_registry::Config for Runtime {
-    // ADR-049 stage C (issue #335): the CP-delegated edges only --
-    // Registered -> Verified and (rollback release) Verified -> Active.
-    // The provider activates itself through `activate`.
-    type StatusOrigin = frame_system::EnsureRoot<Self::AccountId>;
+    // ADR-049 Amendment 3 (issue #337): Registered -> Verified is a
+    // governance act (two thirds of the active validators + the timelock);
+    // root stays for one release as the rollback arm (ADR-049 §8).
+    // `StatusOrigin` is gone, and with it the Control Plane's root arm on
+    // Verified -> Active: the provider activates itself through `activate`
+    // and `set_status` refuses that edge for every origin.
+    type VerificationOrigin = GovernanceOrRoot;
     // ADR-049 stage C: Active -> Suspended, Suspended -> Active, -> Removed
     // go to governance (root stays one release, the rollback arm).
     type AdjudicationOrigin = GovernanceOrRoot;
@@ -2304,13 +2314,30 @@ impl pallet_governance::ValidatorSet<interface::AccountId> for GovernanceValidat
     }
 }
 
+/// ADR-049 §1 (owner decision 2026-12-08): ~3 hours at 6 s blocks.
+const GOVERNANCE_VOTING_PERIOD_BLOCKS: u32 = 1_800;
+/// ADR-049 §1 (owner decision 2026-12-08): ~1 day at 6 s blocks -- the
+/// repo's "~1 day" convention shared by ValidatorUnbondingPeriod,
+/// ProviderUnbondingPeriod and SlashAppealWindow.
+const GOVERNANCE_EXECUTION_DELAY_BLOCKS: u32 = 14_400;
+/// ADR-049 Amendment 3 (issue #337): the `fast-governance` feature shortens
+/// both periods so the local development stack and the E2E suites can verify
+/// a provider in about a minute instead of a day. It exists ONLY for the
+/// local testnet image (`deployments/docker-compose.yml` builds the node with
+/// it); the default and release builds never enable it, the public testnet
+/// compose does not pass it, and a runtime test pins the default constants.
+#[cfg(feature = "fast-governance")]
+const GOVERNANCE_VOTING_PERIOD: u32 = 30;
+#[cfg(not(feature = "fast-governance"))]
+const GOVERNANCE_VOTING_PERIOD: u32 = GOVERNANCE_VOTING_PERIOD_BLOCKS;
+#[cfg(feature = "fast-governance")]
+const GOVERNANCE_EXECUTION_DELAY: u32 = 5;
+#[cfg(not(feature = "fast-governance"))]
+const GOVERNANCE_EXECUTION_DELAY: u32 = GOVERNANCE_EXECUTION_DELAY_BLOCKS;
+
 parameter_types! {
-    // ADR-049 §1 (owner decision 2026-12-08): ~3 hours at 6 s blocks.
-    pub const GovernanceVotingPeriod: u32 = 1_800;
-    // ADR-049 §1 (owner decision 2026-12-08): ~1 day at 6 s blocks -- the
-    // repo's "~1 day" convention shared by ValidatorUnbondingPeriod,
-    // ProviderUnbondingPeriod and SlashAppealWindow.
-    pub const GovernanceExecutionDelay: u32 = 14_400;
+    pub const GovernanceVotingPeriod: u32 = GOVERNANCE_VOTING_PERIOD;
+    pub const GovernanceExecutionDelay: u32 = GOVERNANCE_EXECUTION_DELAY;
     // An implementation bound ADR-049 does not set (see the PR notes): an
     // approval is executable for one more day after the timelock, then the
     // proposal can only expire.
@@ -2842,6 +2869,29 @@ mod tests {
     use codec::Encode;
     use polkadot_sdk::sp_runtime::traits::TxBaseImplication;
 
+    /// ADR-049 Amendment 3's pin: the DEFAULT build carries ADR-049 §1's
+    /// governance periods (about 3 hours of voting, about 1 day of timelock).
+    /// Only the `fast-governance` feature, built into the local testnet image,
+    /// may shorten them.
+    #[cfg(not(feature = "fast-governance"))]
+    #[test]
+    fn the_default_build_pins_the_adr_049_governance_periods() {
+        assert_eq!(GovernanceVotingPeriod::get(), 1_800);
+        assert_eq!(GovernanceExecutionDelay::get(), 14_400);
+    }
+
+    /// The local testnet build verifies a provider in a few blocks.
+    #[cfg(feature = "fast-governance")]
+    #[test]
+    fn fast_governance_shortens_the_periods_to_a_few_blocks() {
+        assert!(GovernanceVotingPeriod::get() <= 60);
+        assert!(GovernanceExecutionDelay::get() <= 10);
+        assert!(
+            GovernanceExecutionDelay::get() > 0,
+            "the timelock never reaches zero"
+        );
+    }
+
     /// ADR-045 Amendment 2's required test 6: the retired lease call (call
     /// index 1) no longer exists in the runtime's call vocabulary, and the
     /// root lease origin no longer appears in this file's code, comments
@@ -2977,10 +3027,8 @@ mod tests {
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
-            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
-                provider.clone(),
-                pallet_provider_registry::ProviderStatus::Active
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::activate(
+                RuntimeOrigin::signed(provider.clone())
             ));
 
             // Announce an offer -- the mirror admits the provider (the
@@ -3343,10 +3391,8 @@ mod tests {
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
-            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
-                provider.clone(),
-                pallet_provider_registry::ProviderStatus::Active
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::activate(
+                RuntimeOrigin::signed(provider.clone())
             ));
             assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
                 RuntimeOrigin::signed(provider.clone()),
@@ -3586,10 +3632,8 @@ mod tests {
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
-            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
-                provider.clone(),
-                pallet_provider_registry::ProviderStatus::Active
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::activate(
+                RuntimeOrigin::signed(provider.clone())
             ));
             assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
                 RuntimeOrigin::signed(provider.clone()),
@@ -4177,10 +4221,8 @@ mod tests {
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
-            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
-                provider.clone(),
-                pallet_provider_registry::ProviderStatus::Active
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::activate(
+                RuntimeOrigin::signed(provider.clone())
             ));
             assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
                 RuntimeOrigin::signed(provider.clone()),
@@ -4455,10 +4497,8 @@ mod tests {
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
-            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
-                provider.clone(),
-                pallet_provider_registry::ProviderStatus::Active
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::activate(
+                RuntimeOrigin::signed(provider.clone())
             ));
             assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
                 RuntimeOrigin::signed(provider.clone()),
@@ -4618,10 +4658,8 @@ mod tests {
             provider.clone(),
             pallet_provider_registry::ProviderStatus::Verified
         ));
-        assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-            RuntimeOrigin::root(),
-            provider.clone(),
-            pallet_provider_registry::ProviderStatus::Active
+        assert_ok!(pallet_provider_registry::Pallet::<Runtime>::activate(
+            RuntimeOrigin::signed(provider.clone())
         ));
         assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
             RuntimeOrigin::signed(provider.clone()),
@@ -6069,11 +6107,7 @@ mod tests {
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
-            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
-                provider.clone(),
-                pallet_provider_registry::ProviderStatus::Active
-            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::activate(RuntimeOrigin::signed(provider.clone())));
             assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
                 RuntimeOrigin::signed(provider.clone()),
                 100_000, // cpu millicores -- room for the 16-lease cap test
@@ -6272,10 +6306,8 @@ mod tests {
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
-            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
-                provider.clone(),
-                pallet_provider_registry::ProviderStatus::Active
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::activate(
+                RuntimeOrigin::signed(provider.clone())
             ));
             assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
                 RuntimeOrigin::signed(provider.clone()),
@@ -6348,15 +6380,14 @@ mod tests {
 
     /// ADR-049 stage A (issue #333), end to end on the REAL runtime: the
     /// governance pallet sits at index 21 (appended -- no existing index
-    /// moved), its membership is the real `ActiveValidatorSet`, and it is
-    /// INERT. Four active validators propose, approve at exactly two
-    /// thirds (3 of 4), wait out the real `ExecutionDelay`, and execute a
-    /// call gated on `EnsureRoot` (`ProviderRegistry::set_status`) -- which
-    /// the governance origin does NOT satisfy: the proposal is consumed,
-    /// `Executed` reports `BadOrigin`, and the provider's status is
-    /// untouched. The sudo key's `Root` is still what that call needs.
+    /// moved) and its membership is the real `ActiveValidatorSet`. Four
+    /// active validators propose, approve at exactly two thirds (3 of 4),
+    /// wait out the real `ExecutionDelay` (refused with `TimelockActive`
+    /// before it), and execute `ProviderRegistry::set_status(Verified)`.
+    /// ADR-049 Amendment 3 (issue #337): that edge's `VerificationOrigin`
+    /// accepts the governance origin, so the provider becomes `Verified`.
     #[test]
-    fn governance_is_inert_on_the_real_runtime() {
+    fn governance_verifies_a_provider_on_the_real_runtime() {
         use frame_support::{assert_noop, assert_ok, BoundedVec};
         use polkadot_sdk::sp_runtime::BuildStorage;
 
@@ -6459,6 +6490,16 @@ mod tests {
             };
             assert_eq!(executable_at, 1 + GovernanceExecutionDelay::get());
 
+            // Before the timelock the proposal cannot run.
+            System::set_block_number(executable_at - 1);
+            assert_noop!(
+                Governance::execute(
+                    RuntimeOrigin::signed(interface::AccountId::from([77u8; 32])),
+                    0,
+                    Weight::MAX,
+                ),
+                pallet_governance::Error::<Runtime>::TimelockActive
+            );
             System::set_block_number(executable_at);
             assert_ok!(Governance::execute(
                 RuntimeOrigin::signed(interface::AccountId::from([77u8; 32])),
@@ -6466,29 +6507,24 @@ mod tests {
                 Weight::MAX,
             ));
 
-            // The call ran with the governance origin and was refused.
+            // ADR-049 Amendment 3: the call ran with the governance origin
+            // and VerificationOrigin accepted it.
             assert!(System::events().iter().any(|record| matches!(
                 &record.event,
-                RuntimeEvent::Governance(pallet_governance::Event::Executed {
-                    result: Err(DispatchError::BadOrigin),
-                    ..
-                })
+                RuntimeEvent::Governance(pallet_governance::Event::Executed { result: Ok(()), .. })
             )));
+            assert_eq!(
+                status_before,
+                pallet_provider_registry::ProviderStatus::Registered
+            );
             assert_eq!(
                 pallet_provider_registry::Providers::<Runtime>::get(&provider)
                     .expect("registered")
                     .status,
-                status_before,
-                "stage A is inert: the governance origin moved nothing"
+                pallet_provider_registry::ProviderStatus::Verified,
+                "the executed proposal verified the provider"
             );
             assert!(pallet_governance::Proposals::<Runtime>::get(0).is_none());
-
-            // Root is still the authority the call needs.
-            assert_ok!(ProviderRegistry::set_status(
-                RuntimeOrigin::root(),
-                provider.clone(),
-                pallet_provider_registry::ProviderStatus::Verified,
-            ));
         });
     }
 
@@ -6697,7 +6733,7 @@ mod tests {
                 RuntimeOrigin::signed(provider.clone()),
                 [3u8; 32]
             ));
-            // The CP-delegated edge stays on StatusOrigin (transitional).
+            // Registered -> Verified: root is the rollback arm of VerificationOrigin.
             assert_ok!(ProviderRegistry::set_status(
                 RuntimeOrigin::root(),
                 provider.clone(),
@@ -6747,19 +6783,37 @@ mod tests {
                 pallet_provider_registry::Error::<Runtime>::InsufficientBondForActive
             );
 
-            // Governance does not stand in for the CP's attestation edge.
+            // ADR-049 Amendment 3: governance IS what verifies a provider
+            // (Registered -> Verified); the Control Plane's old root arm is
+            // gone, and nobody -- root and governance included -- can make a
+            // Verified provider Active through `set_status`.
             assert_ok!(ProviderRegistry::register_provider(
                 RuntimeOrigin::signed(outsider.clone()),
                 [4u8; 32]
             ));
             assert_noop!(
                 ProviderRegistry::set_status(
-                    governance_origin(),
+                    RuntimeOrigin::signed(provider.clone()),
                     outsider.clone(),
                     pallet_provider_registry::ProviderStatus::Verified
                 ),
                 sp_runtime::DispatchError::BadOrigin
             );
+            assert_ok!(ProviderRegistry::set_status(
+                governance_origin(),
+                outsider.clone(),
+                pallet_provider_registry::ProviderStatus::Verified
+            ));
+            for origin in [RuntimeOrigin::root(), governance_origin()] {
+                assert_noop!(
+                    ProviderRegistry::set_status(
+                        origin,
+                        outsider.clone(),
+                        pallet_provider_registry::ProviderStatus::Active
+                    ),
+                    pallet_provider_registry::Error::<Runtime>::ActivationIsSelfService
+                );
+            }
         });
     }
 

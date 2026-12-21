@@ -17,8 +17,9 @@
 //   - resolve-dispute (ADR-013 slice 5, issue #78): pallet-network-
 //     validator's resolve_dispute extrinsic is SuspensionOrigin-gated
 //     (EnsureRoot in this runtime) -- only the Control Plane's own
-//     bridge/sudo account can call it, the same governance trust
-//     boundary provider registration's EnsureActive already uses. This is
+//     bridge/sudo account can call it (a sudo use ADR-049 Amendment 3
+//     leaves in place: it is not on the provider-join path, where
+//     EnsureActive is read-only). This is
 //     why it lives here and not in cmd/networkvalidator, which
 //     deliberately only ever signs with an ordinary validator's own
 //     account.
@@ -54,6 +55,19 @@
 //     read-back value from finalized storage, never an assumed success.
 //     make dev-up wires `--enable` in after the dev funding step,
 //     idempotently.
+//   - verify-provider (ADR-049 Amendment 3, issue #337): DEV TOOL. A provider
+//     is verified (Registered -> Verified) by a governance proposal run by
+//     the validators, never by the Control Plane. This subcommand plays the
+//     dev validators: with N validator signing key files it submits
+//     Governance.propose(ProviderRegistry.set_status(provider, Verified))
+//     signed by the first key, votes with the keys until two thirds of the
+//     active set approved, waits out the timelock on the FINALIZED head,
+//     executes, and reports the provider's status read back from finalized
+//     storage. Every extrinsic is signed by a validator key -- never
+//     sudo-wrapped, never by the bridge key. Refuses any chain that is not a
+//     dev spec (no override flag: production validators propose and vote with
+//     their own tooling). Idempotent: already Verified/Active is a no-op
+//     (exit 0), a live identical proposal is resumed. make dev-up runs it.
 //
 // Each subcommand only connects to the credential store it actually
 // needs -- user/API-key/role commands never touch the chain,
@@ -68,6 +82,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -104,6 +119,8 @@ func run(args []string) error {
 		return runFundAccount(ctx, args)
 	case "set-on-chain-scheduling":
 		return runSetOnChainScheduling(ctx, args)
+	case "verify-provider":
+		return runVerifyProvider(ctx, args)
 	default:
 		return usageError()
 	}
@@ -543,6 +560,111 @@ func runSetOnChainScheduling(ctx context.Context, args []string) error {
 	return nil
 }
 
+// runVerifyProvider is ADR-049 Amendment 3's dev verification tool -- see the
+// package doc comment. Usage:
+//
+//	controlplane-admin verify-provider <provider-hex> --validator-key <pem> [--validator-key <pem> ...]
+//	    [--timeout 10m] [--timelock-wait 10m]
+//
+// SUBSTRATE_RPC_URL names the chain; the validator keys are the PKCS#8 PEM
+// Ed25519 files networkvalidator's VALIDATOR_SIGNER_KEY_FILE takes (the dev
+// ones live under deployments/local/validators/).
+func runVerifyProvider(ctx context.Context, args []string) error {
+	const usage = "usage: controlplane-admin verify-provider <provider-hex> --validator-key <pem-file> [--validator-key <pem-file> ...] [--timeout <duration>] [--timelock-wait <duration>]"
+	var (
+		providerArg  string
+		keyFiles     []string
+		timeout      = 10 * time.Minute
+		timelockWait = 10 * time.Minute
+	)
+	rest := args[1:]
+	for i := 0; i < len(rest); i++ {
+		arg := rest[i]
+		value := func() (string, error) {
+			if i+1 >= len(rest) {
+				return "", fmt.Errorf("%s needs a value -- %s", arg, usage)
+			}
+			i++
+			return rest[i], nil
+		}
+		switch arg {
+		case "--validator-key":
+			v, err := value()
+			if err != nil {
+				return err
+			}
+			keyFiles = append(keyFiles, v)
+		case "--timeout", "--timelock-wait":
+			v, err := value()
+			if err != nil {
+				return err
+			}
+			d, err := time.ParseDuration(v)
+			if err != nil || d <= 0 {
+				return fmt.Errorf("%s %q is not a positive duration", arg, v)
+			}
+			if arg == "--timeout" {
+				timeout = d
+			} else {
+				timelockWait = d
+			}
+		default:
+			if len(arg) > 0 && arg[0] == '-' {
+				return fmt.Errorf("unknown argument %q -- %s", arg, usage)
+			}
+			if providerArg != "" {
+				return fmt.Errorf("unexpected extra argument %q -- %s", arg, usage)
+			}
+			providerArg = arg
+		}
+	}
+	if providerArg == "" || len(keyFiles) == 0 {
+		return errors.New(usage)
+	}
+	provider, err := parseAccountHex(strings.TrimPrefix(providerArg, "0x"))
+	if err != nil {
+		return fmt.Errorf("parse provider: %w", err)
+	}
+	rpcURL := os.Getenv("SUBSTRATE_RPC_URL")
+	if rpcURL == "" {
+		return errors.New("SUBSTRATE_RPC_URL is required")
+	}
+
+	chain, err := blockchainbridge.NewRPCClient(rpcURL, &http.Client{})
+	if err != nil {
+		return fmt.Errorf("configure Substrate RPC client: %w", err)
+	}
+	signers, err := blockchainbridge.ParseValidatorSigners(chain, keyFiles)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	result, err := blockchainbridge.VerifyProvider(ctx, chain, blockchainbridge.VerifyProviderOptions{
+		Provider:        provider,
+		Validators:      signers,
+		MaxTimelockWait: timelockWait,
+		Progress: func(format string, args ...any) {
+			fmt.Fprintf(os.Stderr, "controlplane-admin: verify-provider: "+format+"\n", args...)
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("verify-provider: %w", err)
+	}
+	switch result.Outcome {
+	case blockchainbridge.VerifyOutcomeAlreadyVerified:
+		fmt.Printf("provider %x is already Verified -- nothing submitted (idempotent no-op)\n", provider)
+	case blockchainbridge.VerifyOutcomeAlreadyActive:
+		fmt.Printf("provider %x is already Active -- nothing submitted (idempotent no-op)\n", provider)
+	default:
+		fmt.Printf("governance proposal %d executed\n", result.ProposalID)
+	}
+	statusName := map[byte]string{0: "Registered", 1: "Verified", 2: "Active"}[result.Status]
+	fmt.Printf("provider %x status = %s (read back from finalized storage, head %d)\n", provider, statusName, result.HeadNumber)
+	return nil
+}
+
 func parseAccountHex(value string) ([32]byte, error) {
 	var account [32]byte
 	decoded, err := hex.DecodeString(value)
@@ -568,5 +690,5 @@ func parseUpholdOrReject(value string) (bool, error) {
 }
 
 func usageError() error {
-	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> | fund-account <account-hex> <amount> | set-on-chain-scheduling --enable|--disable [--i-know-this-is-not-dev]>")
+	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> | fund-account <account-hex> <amount> | set-on-chain-scheduling --enable|--disable [--i-know-this-is-not-dev] | verify-provider <provider-hex> --validator-key <pem-file> [--validator-key <pem-file> ...] [--timeout <duration>] [--timelock-wait <duration>]>")
 }

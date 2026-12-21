@@ -6,11 +6,17 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 RUN rustup target add wasm32v1-none && rustup component add rust-src
 
+# Cargo features for the node build. Empty by default (release and the public
+# testnet). The LOCAL dev stack passes `fast-governance` (ADR-049 Amendment 3)
+# so a provider can be verified through a governance proposal in about a
+# minute; deployments/docker-compose.yml sets it, nothing else does.
+ARG NODE_FEATURES=""
+
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,id=openinfra-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=openinfra-blockchain-target,target=/src/target \
-    cargo build --locked --release -p openinfra-node \
+    cargo build --locked --release -p openinfra-node ${NODE_FEATURES:+--features "$NODE_FEATURES"} \
     && cp /src/target/release/openinfra-node /tmp/openinfra-node
 
 FROM debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241

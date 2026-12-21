@@ -27,7 +27,7 @@ impl pallet_balances::Config for Test {
 }
 
 impl pallet_provider_registry::Config for Test {
-    type StatusOrigin = frame_system::EnsureRoot<u64>;
+    type VerificationOrigin = frame_system::EnsureRoot<u64>;
     type AdjudicationOrigin = frame_system::EnsureRoot<u64>;
     type SchedulableMirror = ();
     type Currency = Balances;
@@ -78,11 +78,8 @@ fn activate(provider: u64) {
         provider,
         ProviderStatus::Verified
     ));
-    assert_ok!(ProviderRegistry::set_status(
-        RuntimeOrigin::root(),
-        provider,
-        ProviderStatus::Active
-    ));
+    // ADR-049 Amendment 3: only the provider's own `activate()` makes it Active.
+    assert_ok!(ProviderRegistry::activate(RuntimeOrigin::signed(provider)));
 }
 
 #[test]

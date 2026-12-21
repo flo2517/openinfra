@@ -128,15 +128,11 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure Substrate registrar: %w", err)
 	}
-	// ADR-049 §8 rollback convenience: let the bridge activate a Verified, bonded
-	// provider whose Agent has no chain source (the dev stack's chain_mode: off
-	// Agent). Off by default; the production end state is the Agent's own
-	// activate(). Honoured by the runtime only while StatusOrigin keeps its root
-	// arm (issue #337 removes it, which makes this fail closed).
-	if os.Getenv("CONTROL_PLANE_ACTIVATE_ON_BEHALF") == "true" {
-		registrar.SetActivateOnBehalf(true)
-		slog.Warn("CONTROL_PLANE_ACTIVATE_ON_BEHALF is on: the Control Plane will activate bonded providers whose Agent cannot (ADR-049 §8 rollback convenience)")
-	}
+	// ADR-049 Amendment 3: the registrar's provider-join path (EnsureActive) is
+	// READ-ONLY. The Control Plane neither verifies nor activates a provider: the
+	// validators verify it through a governance proposal and the provider's own
+	// activate() makes it Active. The former activate-on-behalf
+	// convenience (an env switch) is gone with the runtime arm it relied on.
 
 	// ADR-050 stage 1: give the event-log signer its composite Ed25519 +
 	// ML-DSA-65 identity, built on the same bridge-account key, with the ML-DSA

@@ -201,8 +201,9 @@ func encodeDisputeRoundCall(provider [32]byte, round uint64, dimension ScoreDime
 // method on this type, this call is SuspensionOrigin-gated in the runtime
 // (blockchain/runtime/src/lib.rs: SuspensionOrigin = EnsureRoot) -- full
 // on-chain adjudication is deferred per ADR-011 §5, so for the MVP a
-// governance/root origin decides, the same trust boundary
-// provider-registration's EnsureActive already uses. This Registrar must
+// governance/root origin decides (the Control Plane's sudo key, which
+// ADR-049 Amendment 3 keeps only for non-provider origins such as this
+// one -- provider registration's EnsureActive is read-only). This Registrar must
 // therefore be the Control Plane's own bridge/sudo account to call this
 // successfully, never an ordinary validator's account -- sudo-wrapped,
 // unlike DisputeRound/SubmitEvidence/CloseRound/RegisterValidator, which
@@ -229,9 +230,8 @@ func encodeResolveDisputeCall(provider [32]byte, round uint64, dimension ScoreDi
 // SubmitSudo signs and submits call wrapped in Sudo::sudo, using this
 // Registrar's own account as the sudo key -- SubmitDirect's sibling for
 // the SuspensionOrigin/EnsureRoot-gated calls this package needs
-// (ResolveDispute today), mirroring the exact sudo-wrapping
-// EnsureActive already uses, just factored out instead
-// of inlined per multi-step call site.
+// (ResolveDispute today). EnsureActive no longer sudo-wraps anything
+// (ADR-049 Amendment 3: it is read-only); no provider-join path uses this.
 func (r *Registrar) SubmitSudo(ctx context.Context, call []byte) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -264,9 +264,7 @@ func (r *Registrar) SubmitSudo(ctx context.Context, call []byte) error {
 // plumbing every directly-signed extrinsic needs (RegisterValidator/
 // RequestExit/WithdrawUnbonded build on it; so can tooling/tests that need
 // to submit a directly-signed extrinsic this package has no named wrapper
-// for yet), factored out so it isn't duplicated per call the way
-// EnsureActive inlines it for its own multi-step
-// sudo-wrapped sequence.
+// for yet), factored out so it isn't duplicated per call.
 func (r *Registrar) SubmitDirect(ctx context.Context, call []byte) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

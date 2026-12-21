@@ -34,7 +34,7 @@ func (e *RPCError) Error() string {
 // has this exact extrinsic (same account, same nonce, same call bytes) on a
 // cooldown from a prior submission. Confirmed live, repeatedly (issue
 // #141): a caller whose nonce is derived from *finalized* state (as
-// Registrar.EnsureActive's is) cannot escape this by simply retrying --
+// the registrar's nonce reads are) cannot escape this by simply retrying --
 // finalized state cannot advance past a transaction that is itself what's
 // blocking finalization, so an immediate retry reproduces the identical
 // extrinsic byte-for-byte and re-triggers the same ban. Callers should wait
