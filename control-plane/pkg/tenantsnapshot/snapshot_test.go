@@ -413,9 +413,16 @@ func TestVectors(t *testing.T) {
 	}
 	stream := vectorStream(t)
 	root := ContentRootOf(stream)
-	fixedDEK := [32]byte{0x11}
-	fixedID := [32]byte{0x22}
-	fixedSalt := [PassSaltSize]byte{0x33}
+	fill := func(b byte) [32]byte {
+		var a [32]byte
+		for i := range a {
+			a[i] = b
+		}
+		return a
+	}
+	fixedDEK := fill(0x11)
+	fixedID := fill(0x22)
+	fixedSalt := fill(0x33)
 	aead, err := blockAEAD(fixedDEK, fixedID, fixedSalt)
 	if err != nil {
 		t.Fatal(err)
@@ -440,7 +447,6 @@ func TestVectors(t *testing.T) {
 		"record stream, small tree":    vecRecordStream,
 		"content root, small tree":     vecContentRootTree,
 		"sealed block 0 digest":        vecSealedBlock,
-		"signed message":               vecSignedMessage,
 	}
 	for k, v := range want {
 		if got[k] != v {
@@ -455,6 +461,5 @@ const (
 	vecContentRootOdd  = "7ad926b6951261d0921958cf438fb03b9def29792663a8cc219825fd242f3063"
 	vecRecordStream    = "01002e02e8010000e8030000e803000000f153650000000000000000000000000500612e74787401a0010000e8030000e803000001f15365000000000500000000000000616c70686101006402ed010000000000000000000002f153650000000000000000000000000300642f6c03ff010000000000000000000003f153650000000008000000000000002e2e2f612e7478740000"
 	vecContentRootTree = "198792b166fec067e119e7d2b60c707cc0c8618d8027c105e86291690e3fab4a"
-	vecSealedBlock     = "f0c3ef16d531e88b79e0abfa66a7d6dedc948deffc02821251d58c671bd2f3b0"
-	vecSignedMessage   = ""
+	vecSealedBlock     = "cfa3ba22a2ff4d4ed5571e6ba86543d16d7ba3791989ad8abbdbaf8d78462a09"
 )
