@@ -60,6 +60,7 @@ func startNode(t *testing.T, consumer, genesis, provider [32]byte) (string, stri
 	node, err := queuenode.New(queuenode.Config{
 		Enabled: true, ListenAddr: "127.0.0.1:0", Store: store, Leases: queueLeases{consumer: consumer},
 		Genesis: genesis, Provider: provider, ReplayDir: filepath.Join(dir, "replay"),
+		Height: func() (uint64, error) { return 100, nil },
 	})
 	if err != nil {
 		t.Fatal(err)
