@@ -184,6 +184,7 @@ set +e
   --image "$row1_image" \
   --workload-id "$row1_workload" \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+  --zone "$zone_70" \
   --duration-blocks 20000 \
   --wait-secs 120 >"$tenant_out" 2>&1
 row1_rc=$?

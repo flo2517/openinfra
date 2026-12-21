@@ -129,6 +129,7 @@ set +e
   --workload-id "$row1_workload" \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
   --duration-blocks 20000 \
+  --zone "$zone_70" \
   --tsi-seed "$tsi_seed" \
   --secret "db=$test_dir/db-v1" \
   --wait-secs 120 >"$row1_out" 2>&1

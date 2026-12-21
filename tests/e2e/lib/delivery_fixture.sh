@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Shared delivery fixture for the ADR-045 pull-mode suites (70 and 76). Sourced,
-# never run. Moved verbatim from suite 70: the tools build, the candidate-set
-# fixture, the chain spec, the mailbox, the pull-mode Agent, the on-chain offer
-# wait, the Control Plane stop, and the tenant's funding. Callers must already
-# have set repo_root, chain_rpc, compose and the helpers from common.sh.
+# never run. Moved verbatim from suite 70 (PR #430's version): the tools build, the
+# candidate-set fixture, the chain spec, the mailbox, the pull-mode Agent in its own
+# placement zone (zone_70), the on-chain offer wait, the Control Plane stop, and the
+# tenant's funding. Callers must already have set repo_root, chain_rpc, compose and
+# the helpers from common.sh.
 # E2E_AGENT_MAILBOX_URL (empty by default) points the Agent at another mailbox,
 # such as a counting forwarder, without changing the fixture's own mailbox.
-
 # --- the suite's tools: mailbox, tenantctl, specseal ------------------------
 # Built into $E2E_BIN_DIR like chainverify (ensure_chainverify_tool's idiom):
 # only suites that need them pay the build.
@@ -77,7 +77,12 @@ log "mailbox listening on 127.0.0.1:${mailbox_port}"
 # --- the disposable PULL-mode Agent (joins through the CP, then the CP stops) --
 agent_dir="$(mktemp -d)"
 agent_port=50130
-provider_id="$(start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "${E2E_AGENT_MAILBOX_URL:-http://127.0.0.1:${mailbox_port}}")" \
+# Placement zone (suite 60's approach): the chain picks any Active candidate
+# with capacity, and stopped Compose providers stay on chain. Without a zone the
+# tenant's lease can land on another provider, and this pull Agent only discovers
+# leases naming its own account. A per-run zone limits the candidate set to it.
+zone_70="e2e-70-$(date +%s)-$RANDOM"
+provider_id="$(E2E_AGENT_ZONE="$zone_70" start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "${E2E_AGENT_MAILBOX_URL:-http://127.0.0.1:${mailbox_port}}")" \
   || fail "pull agent failed to join/start"
 log "pull agent joined as $provider_id (chain_mode: pull, mailbox http://127.0.0.1:${mailbox_port}, port $agent_port)"
 
