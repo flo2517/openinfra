@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"os"
@@ -126,7 +127,7 @@ func TestRoundTripThroughTheNodeWithCrashAndResend(t *testing.T) {
 	if err := runQueueReceive(recv, &out); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), `"sequence":1`) || !strings.Contains(out.String(), `"plaintext":"order #1"`) {
+	if !strings.Contains(out.String(), `"sequence":1`) || !strings.Contains(out.String(), `"plaintext_base64":"`+base64.StdEncoding.EncodeToString([]byte("order #1"))+`"`) {
 		t.Fatalf("receive output = %q", out.String())
 	}
 

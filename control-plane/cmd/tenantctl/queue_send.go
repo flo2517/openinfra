@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -43,6 +45,11 @@ const queueProducerContext = "openinfra-queue-entry-v1"
 const maxQueueTimeout = 60 * time.Second
 
 type producerState struct {
+	// QueueID and ProducerKey are the bytes this state belongs to, as hex. A
+	// state file that names other bytes is refused, so a spelling of the queue
+	// id can't start a second chain.
+	QueueID       string       `json:"queue_id"`
+	ProducerKey   string       `json:"producer_key"`
 	Sequence      uint64       `json:"sequence"`
 	PrevEntryHash string       `json:"prev_entry_hash"`
 	Pending       *pendingSend `json:"pending,omitempty"`
@@ -88,7 +95,46 @@ func saveProducerState(path string, st producerState) error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(path, blob, true)
+	return writeStateAtomic(path, blob)
+}
+
+// writeStateAtomic writes a temp file, syncs it, renames it over path, and syncs
+// the directory, so the rename itself is durable before the send proceeds.
+func writeStateAtomic(path string, blob []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	fail := func(err error) error {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		return fail(err)
+	}
+	if _, err := tmp.Write(blob); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // buildEntry signs one queue entry as the producer. The node verifies the same
@@ -133,6 +179,12 @@ func sendEntry(ctx context.Context, statePath string, ck *compositesig.PrivateKe
 	if err != nil {
 		return 0, "", err
 	}
+	producer := compositesig.ShortID(ck.PublicKey())
+	if st.QueueID != "" && (st.QueueID != hex.EncodeToString(queueID) || st.ProducerKey != hex.EncodeToString(producer[:])) {
+		return 0, "", errors.New("the state file belongs to another queue or producer; refusing")
+	}
+	st.QueueID = hex.EncodeToString(queueID)
+	st.ProducerKey = hex.EncodeToString(producer[:])
 	if st.Pending == nil {
 		var prev [32]byte
 		if st.PrevEntryHash != "" {
@@ -142,7 +194,6 @@ func sendEntry(ctx context.Context, statePath string, ck *compositesig.PrivateKe
 			}
 			copy(prev[:], b)
 		}
-		producer := compositesig.ShortID(ck.PublicKey())
 		seq := st.Sequence + 1
 		ciphertext, payloadHash, err := seal(producer, seq)
 		if err != nil {
@@ -180,7 +231,8 @@ func sendEntry(ctx context.Context, statePath string, ck *compositesig.PrivateKe
 		return 0, "", fmt.Errorf("sequence %d stays pending; run again to resend the same entry: %w", st.Pending.Sequence, err)
 	}
 	if result != "stored" && result != "already_stored" {
-		return 0, "", fmt.Errorf("sequence %d: unexpected answer %q; stays pending", st.Pending.Sequence, result)
+		return 0, "", fmt.Errorf("sequence %d: unexpected answer %q; stays pending. A fork (the node holds other bytes at this sequence) "+
+			"needs an operator: inspect the queue, then run with --abandon-pending to drop this entry", st.Pending.Sequence, result)
 	}
 	seq := st.Pending.Sequence
 	st.Sequence = seq
@@ -223,6 +275,8 @@ func runQueueSend(args []string, out io.Writer) error {
 	group := fs.String("group", "", "optional FIFO group name (at most 64 bytes)")
 	deadline := fs.Uint64("deadline-block", 0, "the finalized block by which the message must be consumed")
 	ttl := fs.Duration("ttl", 5*time.Minute, "how long the signed request may live (at most 5m)")
+	firstSend := fs.Bool("first-send", false, "allow the first send for this queue (no state file yet)")
+	abandon := fs.Bool("abandon-pending", false, "drop the pending entry after checking the queue (operator recovery)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -238,7 +292,20 @@ func runQueueSend(args []string, out io.Writer) error {
 		return err
 	}
 
-	statePath := *walletPath + ".queue-" + *queueIDHex + ".state"
+	// The state path is named from the decoded bytes, lower-case, so another
+	// spelling of the same id finds the same state.
+	statePath := *walletPath + ".queue-" + hex.EncodeToString(queueID) + ".state"
+	release, err := acquireSendLock(statePath)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if *abandon {
+		return abandonPending(statePath, out)
+	}
+	if _, err := os.Stat(statePath); errors.Is(err, os.ErrNotExist) && !*firstSend {
+		return errors.New("no state for this queue: pass --first-send for its first send, so a lost state file cannot restart the chain by accident")
+	}
 	st, err := loadProducerState(statePath)
 	if err != nil {
 		return err
@@ -299,6 +366,43 @@ func runQueueSend(args []string, out io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(out, "sequence: %d\nresult: %s\n", seq, result)
+	return nil
+}
+
+// acquireSendLock takes an exclusive, non-blocking lock on the state path's
+// sibling lock file. Two sends for one queue can't interleave: the second is
+// refused at once, before it reads or writes any state.
+func acquireSendLock(statePath string) (func(), error) {
+	f, err := os.OpenFile(statePath+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, errors.New("another send for this queue is running; wait for it to finish")
+	}
+	return func() {
+		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
+	}, nil
+}
+
+// abandonPending drops the pending entry after an operator has checked the
+// queue. The bytes may already be on the node; this only lets the chain move on.
+func abandonPending(statePath string, out io.Writer) error {
+	st, err := loadProducerState(statePath)
+	if err != nil {
+		return err
+	}
+	if st.Pending == nil {
+		return errors.New("nothing is pending")
+	}
+	seq := st.Pending.Sequence
+	st.Pending = nil
+	if err := saveProducerState(statePath, st); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "abandoned pending sequence %d; the chain stays at sequence %d\n", seq, st.Sequence)
 	return nil
 }
 
