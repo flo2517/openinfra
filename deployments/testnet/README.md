@@ -11,6 +11,7 @@ Nothing in this directory carries secrets. Keys and the raw chain spec go under
 
 0. Create the faucet's own Ed25519 account, which holds the reserve:
    ```bash
+   mkdir -p material/faucet
    openssl genpkey -algorithm ed25519 -out material/faucet/signer.pem
    openssl pkey -in material/faucet/signer.pem -pubout -outform DER | tail -c 32 | xxd -p -c 64
    ```
