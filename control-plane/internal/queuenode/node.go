@@ -27,6 +27,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/openinfra/network/internal/queueregistry"
 	"net"
 	"strconv"
 	"time"
@@ -95,6 +96,58 @@ type Config struct {
 	ReplayDir string
 	// Now is injected for tests. Nil means time.Now.
 	Now func() time.Time
+	// Admissions holds the queues the node has admitted (ADR-073 policy
+	// amendment). A nil store refuses every queue: nothing is served unadmitted.
+	Admissions AdmissionStore
+	// Registry is the chain read behind the admission and its freshness check.
+	// A failed read refuses.
+	Registry queueregistry.Chain
+}
+
+// AdmissionStore returns the admission for a queue, if the owner has handed
+// its policy to this node and the node has checked it.
+type AdmissionStore interface {
+	Admitted(queueID []byte) (*queueregistry.Admitted, bool)
+}
+
+// admit returns the current admission for queueID, or refuses.
+func (n *Node) admit(queueID []byte) (*queueregistry.Admitted, error) {
+	if n.cfg.Admissions == nil || n.cfg.Registry == nil {
+		return nil, errors.New("no queue admission is configured")
+	}
+	a, ok := n.cfg.Admissions.Admitted(queueID)
+	if !ok {
+		return nil, errors.New("queue is not admitted to this node")
+	}
+	if err := a.Current(n.cfg.Registry); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+// admitProducer is the Append check: the entry's producer must be listed.
+func (n *Node) admitProducer(queueID, compositePub []byte) error {
+	a, err := n.admit(queueID)
+	if err != nil {
+		return err
+	}
+	if !a.AllowsProducer(compositePub) {
+		return errors.New("producer is not listed for this queue")
+	}
+	return nil
+}
+
+// admitConsumer is the check for Receive, Ack and DeadLetters: the caller must
+// be a listed consumer.
+func (n *Node) admitConsumer(queueID []byte, account [32]byte) error {
+	a, err := n.admit(queueID)
+	if err != nil {
+		return err
+	}
+	if !a.AllowsConsumer(account) {
+		return errors.New("caller is not a listed consumer of this queue")
+	}
+	return nil
 }
 
 // Node serves the four queue operations over loopback gRPC.
@@ -355,6 +408,9 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 	if err := proto.Unmarshal(msg, &b); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	if err := n.admitProducer(b.QueueId, b.CompositePublicKey); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
 	e, err := entryOf(&b)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -419,6 +475,9 @@ func (n *Node) doReceive(msg []byte, caller callerauth.Request) (proto.Message, 
 	if err := n.leaseConsumer(caller); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
 	}
+	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
 	var pk [32]byte
 	copy(pk[:], b.ProducerKey)
 	st, err := n.cfg.Store.Receive(b.QueueId, pk, caller.Account, b.VisibilityBlocks, b.MaxReceives)
@@ -452,7 +511,13 @@ func (n *Node) doAck(msg []byte, caller callerauth.Request) (proto.Message, erro
 	if err := proto.Unmarshal(msg, &b); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
 	if err := n.leaseConsumer(caller); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
 	}
 	var pk [32]byte
@@ -468,7 +533,13 @@ func (n *Node) doDeadLetters(msg []byte, caller callerauth.Request) (proto.Messa
 	if err := proto.Unmarshal(msg, &b); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
 	if err := n.leaseConsumer(caller); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
 	}
 	var pk [32]byte

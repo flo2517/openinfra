@@ -12,6 +12,8 @@ import (
 
 	"golang.org/x/crypto/blake2b"
 	"google.golang.org/protobuf/encoding/protowire"
+
+	"github.com/openinfra/network/internal/compositesig"
 )
 
 // Queue policy and replica set (ADR-073 Amendment 1, Proposed). They feed the
@@ -28,6 +30,9 @@ const (
 	policyFieldWriteQuorum       protowire.Number = 2
 	policyFieldRetentionDays     protowire.Number = 3
 	policyFieldMaxReceives       protowire.Number = 4
+	policyFieldOwner             protowire.Number = 5
+	policyFieldProducer          protowire.Number = 6
+	policyFieldConsumer          protowire.Number = 7
 )
 
 // QueuePolicy is the queue's replication and retention policy (ADR-070: R=5,
@@ -37,7 +42,17 @@ type QueuePolicy struct {
 	WriteQuorum       uint32
 	RetentionDays     uint32
 	MaxReceives       uint32
+	// Owner is the account that registered the queue (ADR-073 Policy amendment).
+	Owner [32]byte
+	// Producers are composite public keys (ADR-050). A producer's account is
+	// its short id, blake2b-256 of the key.
+	Producers [][]byte
+	// Consumers are accounts that may receive and ack.
+	Consumers [][32]byte
 }
+
+// MaxPolicyListLen bounds the producer and consumer lists.
+const MaxPolicyListLen = 64
 
 // Validate refuses a policy the queue could not honour: quorum above the
 // replication factor, or a zero count.
@@ -51,8 +66,54 @@ func (p QueuePolicy) Validate() error {
 		return errors.New("retention must be at least 1 day")
 	case p.MaxReceives == 0:
 		return errors.New("max receives must be at least 1")
+	case p.Owner == ([32]byte{}):
+		return errors.New("owner must be set")
+	case len(p.Producers) == 0 || len(p.Producers) > MaxPolicyListLen:
+		return fmt.Errorf("producers must be 1..%d", MaxPolicyListLen)
+	case len(p.Consumers) == 0 || len(p.Consumers) > MaxPolicyListLen:
+		return fmt.Errorf("consumers must be 1..%d", MaxPolicyListLen)
+	}
+	for _, pub := range p.Producers {
+		if _, err := compositesig.ParamSetOfPublicKey(pub); err != nil {
+			return fmt.Errorf("producer key: %w", err)
+		}
+	}
+	if err := noDuplicates(p.Producers); err != nil {
+		return fmt.Errorf("producers: %w", err)
+	}
+	consumers := make([][]byte, len(p.Consumers))
+	for i := range p.Consumers {
+		if p.Consumers[i] == ([32]byte{}) {
+			return errors.New("consumer account must not be zero")
+		}
+		consumers[i] = p.Consumers[i][:]
+	}
+	if err := noDuplicates(consumers); err != nil {
+		return fmt.Errorf("consumers: %w", err)
 	}
 	return nil
+}
+
+// noDuplicates refuses a repeated entry. The order is not checked here; the
+// encoder sorts.
+func noDuplicates(items [][]byte) error {
+	sorted := make([][]byte, len(items))
+	copy(sorted, items)
+	sort.Slice(sorted, func(i, j int) bool { return bytes.Compare(sorted[i], sorted[j]) < 0 })
+	for i := 1; i < len(sorted); i++ {
+		if bytes.Equal(sorted[i], sorted[i-1]) {
+			return errors.New("duplicate entry")
+		}
+	}
+	return nil
+}
+
+// sortedCopy returns the items in ascending byte order, without changing the input.
+func sortedCopy(items [][]byte) [][]byte {
+	out := make([][]byte, len(items))
+	copy(out, items)
+	sort.Slice(out, func(i, j int) bool { return bytes.Compare(out[i], out[j]) < 0 })
+	return out
 }
 
 // CanonicalPolicy returns the protobuf wire encoding of p: fields in ascending
@@ -77,6 +138,20 @@ func CanonicalPolicy(p QueuePolicy) ([]byte, error) {
 		}
 		out = protowire.AppendTag(out, f.num, protowire.VarintType)
 		out = protowire.AppendVarint(out, uint64(f.val))
+	}
+	out = protowire.AppendTag(out, policyFieldOwner, protowire.BytesType)
+	out = protowire.AppendBytes(out, p.Owner[:])
+	for _, pub := range sortedCopy(p.Producers) {
+		out = protowire.AppendTag(out, policyFieldProducer, protowire.BytesType)
+		out = protowire.AppendBytes(out, pub)
+	}
+	consumers := make([][]byte, len(p.Consumers))
+	for i := range p.Consumers {
+		consumers[i] = p.Consumers[i][:]
+	}
+	for _, c := range sortedCopy(consumers) {
+		out = protowire.AppendTag(out, policyFieldConsumer, protowire.BytesType)
+		out = protowire.AppendBytes(out, c)
 	}
 	return out, nil
 }
@@ -138,8 +213,10 @@ func ParseReplicaList(text string) ([][32]byte, error) {
 	return out, nil
 }
 
-// ParsePolicyList reads "key=value" lines for replication_factor, write_quorum,
-// retention_days and max_receives. Every key is required.
+// ParsePolicyList reads "key=value" lines. The scalar keys (replication_factor,
+// write_quorum, retention_days, max_receives) and owner appear once. producer
+// (a hex composite public key) and consumer (a hex account) may repeat. Every
+// scalar and owner is required, and Validate checks the rest.
 func ParsePolicyList(text string) (QueuePolicy, error) {
 	var p QueuePolicy
 	seen := map[string]bool{}
@@ -152,11 +229,39 @@ func ParsePolicyList(text string) (QueuePolicy, error) {
 		if !ok {
 			return p, fmt.Errorf("policy line %d: want key=value", n+1)
 		}
-		v, err := strconv.ParseUint(strings.TrimSpace(value), 10, 32)
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		switch key {
+		case "producer":
+			pub, err := hex.DecodeString(value)
+			if err != nil {
+				return p, fmt.Errorf("policy line %d: producer must be hex", n+1)
+			}
+			p.Producers = append(p.Producers, pub)
+			continue
+		case "consumer":
+			id, err := decodeHex32Strict(value)
+			if err != nil {
+				return p, fmt.Errorf("policy line %d: consumer %w", n+1, err)
+			}
+			p.Consumers = append(p.Consumers, id)
+			continue
+		case "owner":
+			id, err := decodeHex32Strict(value)
+			if err != nil {
+				return p, fmt.Errorf("policy line %d: owner %w", n+1, err)
+			}
+			if seen[key] {
+				return p, fmt.Errorf("policy key %s given twice", key)
+			}
+			seen[key] = true
+			p.Owner = id
+			continue
+		}
+		v, err := strconv.ParseUint(value, 10, 32)
 		if err != nil {
 			return p, fmt.Errorf("policy line %d: %w", n+1, err)
 		}
-		key = strings.TrimSpace(key)
 		if seen[key] {
 			return p, fmt.Errorf("policy key %s given twice", key)
 		}
@@ -174,7 +279,7 @@ func ParsePolicyList(text string) (QueuePolicy, error) {
 			return p, fmt.Errorf("policy line %d: unknown key %q", n+1, key)
 		}
 	}
-	for _, k := range []string{"replication_factor", "write_quorum", "retention_days", "max_receives"} {
+	for _, k := range []string{"replication_factor", "write_quorum", "retention_days", "max_receives", "owner"} {
 		if !seen[k] {
 			return p, fmt.Errorf("policy is missing %s", k)
 		}

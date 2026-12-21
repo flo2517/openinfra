@@ -83,10 +83,21 @@ commitment    = blake2b-256("openinfra/queue-commitment/v1"    || len(queue_id) 
 
 Both inputs are now defined.
 
-**Policy.** `policy_hash = blake2b-256("openinfra/queue-policy/v1" || u32le(len(P)) || P)`, where `P` is the canonical protobuf wire encoding of the policy: fields in ascending number order, each a varint, zero values omitted. Field numbers are fixed by this amendment: 1 `replication_factor`, 2 `write_quorum`, 3 `retention_days`, 4 `max_receives`. Refused: quorum of zero or above the replication factor, and a zero count. The defaults of ADR-070 and ADR-060 are R=5, W=3, 14 days.
+**Policy.** `policy_hash = blake2b-256("openinfra/queue-policy/v1" || u32le(len(P)) || P)`, where `P` is the canonical protobuf wire encoding of the policy: fields in ascending number order, zero scalars omitted, repeated fields sorted ascending with no duplicates. Field numbers are fixed by this amendment: 1 `replication_factor`, 2 `write_quorum`, 3 `retention_days`, 4 `max_receives`, 5 `owner` (32-byte account), 6 `producers` (repeated composite public keys, Ed25519 plus ML-DSA-65, ADR-050), 7 `consumers` (repeated 32-byte accounts). Refused: quorum of zero or above the replication factor, a zero count, no owner, an empty or oversized (more than 64) producer or consumer list, a key that is not a valid composite key, and a duplicate in either list. The defaults of ADR-070 and ADR-060 are R=5, W=3, 14 days.
+
+The policy is canonical, so the commitment binds the whole list. A consumer can read the producers' keys from the committed policy (the coordinator's bonus, not built yet) and does not need them from the node.
 
 **Replica set.** `replica_set_commitment = blake2b-256("openinfra/queue-replica-set/v1" || u32le(n) || id_1 || ... || id_n)`, where the 32-byte provider ids are sorted ascending. Refused: an empty set and a duplicate provider. The commitment does not depend on the order given.
 
 The client reads the replica set from a file (one hex provider id per line) and the policy from a file (`key=value` lines). It hashes both itself.
+
+**Admission (Option 3 of Q1).** The owner gives the policy and the replica set to the node at setup. The node recomputes `queue_id_hash` (from the owner and the queue id it was given) and the commitment, and accepts the policy only if both equal the chain's record for that queue at a finalized block. Then:
+
+- An unknown queue, a retired queue, a policy that does not match the commitment, and a chain that cannot be read are all refusals. The node fails closed.
+- Append requires a producer listed in the admitted policy. Receive, Ack and dead-letter reads require a consumer listed in it.
+- Changing the owner, producer or consumer lists needs a new on-chain commitment. `update_commitment` already exists as call index 1 of the queue-registry pallet, so the pallet can make the change and no pallet change is needed. The node then needs the owner to hand it the new policy and replica set, and the node re-admits against the new commitment. An admission made against the old commitment does not pass the new check.
+- **Maximum delay: 300 finalized blocks.** An admission is honoured for at most 300 finalized blocks after it was made (`MaxAge`). After that the node refuses until it is re-admitted. A removed producer or consumer therefore keeps access for at most 300 finalized blocks after the change is final. If the chain cannot be read when the admission runs out, the node refuses.
+
+Implementation state: `internal/queueregistry` (Admit, Current, AllowsProducer, AllowsConsumer, and the fake-chain tests) and the node gate on Append, Receive, Ack and dead-letter reads are on `claude/queue-create`. The owner-setup command that feeds the admission store is not built yet.
 
 Vectors shared by Go and Rust: `control-plane/pkg/tenantclient/testdata/queue-registry-vectors.json`. The Go test `TestQueueHashVectors` and the Rust test `shared_vectors_match_go` (pallet branch) both check them. The values were also computed with an independent Python implementation, and the two agree.

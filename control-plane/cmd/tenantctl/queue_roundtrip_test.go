@@ -35,7 +35,7 @@ func TestRoundTripThroughTheNodeWithCrashAndResend(t *testing.T) {
 	copy(consumer[:], key.Public().(ed25519.PublicKey))
 	genesis := [32]byte{1, 2, 3}
 	provider := [32]byte{9, 9}
-	addr, _ := startNode(t, consumer, genesis, provider)
+	addr, _ := startNode(t, consumer, genesis, provider, senderPublicKey(t, wallet))
 
 	pk, sk, err := hybridkem.GenerateKey()
 	if err != nil {

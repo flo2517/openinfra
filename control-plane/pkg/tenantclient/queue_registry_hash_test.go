@@ -24,6 +24,8 @@ type queueHashVector struct {
 	} `json:"policy"`
 	PolicyCanonicalHex      string   `json:"policy_canonical_hex"`
 	PolicyHashHex           string   `json:"policy_hash_hex"`
+	ProducersHex            []string `json:"producers_hex"`
+	ConsumersHex            []string `json:"consumers_hex"`
 	ReplicaIDsHex           []string `json:"replica_ids_hex"`
 	ReplicaSetCommitmentHex string   `json:"replica_set_commitment_hex"`
 	QueueIDHashHex          string   `json:"queue_id_hash_hex"`
@@ -63,7 +65,17 @@ func TestQueueHashVectors(t *testing.T) {
 		t.Fatal("no vectors")
 	}
 	for _, v := range vectors {
-		p := QueuePolicy{v.Policy.ReplicationFactor, v.Policy.WriteQuorum, v.Policy.RetentionDays, v.Policy.MaxReceives}
+		owner := decodeHex32(t, v.OwnerHex)
+		p := QueuePolicy{
+			ReplicationFactor: v.Policy.ReplicationFactor, WriteQuorum: v.Policy.WriteQuorum,
+			RetentionDays: v.Policy.RetentionDays, MaxReceives: v.Policy.MaxReceives, Owner: owner,
+		}
+		for _, h := range v.ProducersHex {
+			p.Producers = append(p.Producers, decodeHexStrict(t, h))
+		}
+		for _, h := range v.ConsumersHex {
+			p.Consumers = append(p.Consumers, decodeHex32(t, h))
+		}
 		canonical, err := CanonicalPolicy(p)
 		if err != nil {
 			t.Fatalf("%s: %v", v.Name, err)
@@ -90,7 +102,6 @@ func TestQueueHashVectors(t *testing.T) {
 			t.Errorf("%s: replica_set_commitment = %s, want %s", v.Name, got, v.ReplicaSetCommitmentHex)
 		}
 		queueID := decodeHexStrict(t, v.QueueIDHex)
-		owner := decodeHex32(t, v.OwnerHex)
 		id := QueueIDHash(owner, queueID)
 		if got := hex.EncodeToString(id[:]); got != v.QueueIDHashHex {
 			t.Errorf("%s: queue_id_hash = %s, want %s", v.Name, got, v.QueueIDHashHex)
@@ -129,10 +140,50 @@ func TestReplicaSetIsOrderIndependent(t *testing.T) {
 }
 
 func TestPolicyValidation(t *testing.T) {
-	if _, err := CanonicalPolicy(QueuePolicy{ReplicationFactor: 3, WriteQuorum: 5, RetentionDays: 14, MaxReceives: 3}); err == nil {
+	good := validPolicy(t)
+	bad := good
+	bad.WriteQuorum = 9
+	if _, err := CanonicalPolicy(bad); err == nil {
 		t.Fatal("quorum above the replication factor must be refused")
+	}
+	dup := good
+	dup.Consumers = append(append([][32]byte(nil), good.Consumers...), good.Consumers[0])
+	if _, err := CanonicalPolicy(dup); err == nil {
+		t.Fatal("a duplicate consumer must be refused")
+	}
+	dupP := good
+	dupP.Producers = append(append([][]byte(nil), good.Producers...), good.Producers[0])
+	if _, err := CanonicalPolicy(dupP); err == nil {
+		t.Fatal("a duplicate producer must be refused")
+	}
+	noOwner := good
+	noOwner.Owner = [32]byte{}
+	if _, err := CanonicalPolicy(noOwner); err == nil {
+		t.Fatal("a policy without an owner must be refused")
 	}
 	if _, err := ParsePolicyList("replication_factor=5\nwrite_quorum=3\nretention_days=14\n"); err == nil {
 		t.Fatal("a missing key must be refused")
 	}
+}
+
+// validPolicy uses the vector producers and consumers.
+func validPolicy(t *testing.T) QueuePolicy {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "queue-registry-vectors.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors []queueHashVector
+	if err := json.Unmarshal(raw, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	v := vectors[0]
+	p := QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, Owner: decodeHex32(t, v.OwnerHex)}
+	for _, h := range v.ProducersHex {
+		p.Producers = append(p.Producers, decodeHexStrict(t, h))
+	}
+	for _, h := range v.ConsumersHex {
+		p.Consumers = append(p.Consumers, decodeHex32(t, h))
+	}
+	return p
 }

@@ -20,7 +20,7 @@ func TestQueueCreateRefusesBadInputBeforeWallet(t *testing.T) {
 	policy := filepath.Join(dir, "policy.txt")
 	os.WriteFile(replicas, []byte("zz\n"), 0o600)
 	os.WriteFile(policy, []byte("replication_factor=5\nwrite_quorum=3\nretention_days=14\nmax_receives=3\n"), 0o600)
-	_, _, err = readReplicaAndPolicy(replicas, policy)
+	_, _, _, err = readReplicaAndPolicy(replicas, policy)
 	if err == nil || !strings.Contains(err.Error(), "--replicas-file") {
 		t.Fatalf("bad replica line: got %v", err)
 	}

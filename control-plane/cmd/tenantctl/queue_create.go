@@ -38,7 +38,7 @@ func runQueueCreate(args []string, out io.Writer) error {
 	if *walletPath == "" || *chainRPC == "" || *replicasFile == "" || *policyFile == "" {
 		return errors.New("missing required flags: --wallet, --chain, --replicas-file and --policy-file")
 	}
-	replicaSet, policy, err := readReplicaAndPolicy(*replicasFile, *policyFile)
+	replicaSet, policy, policyOwner, err := readReplicaAndPolicy(*replicasFile, *policyFile)
 	if err != nil {
 		return err
 	}
@@ -63,6 +63,9 @@ func runQueueCreate(args []string, out io.Writer) error {
 		return err
 	}
 	owner := client.Account()
+	if policyOwner != owner {
+		return errors.New("--policy-file names an owner other than this wallet's account")
+	}
 	idHash := tenantclient.QueueIDHash(owner, queueID)
 	commitment := tenantclient.QueueCommitment(queueID, owner, replicaSet, policy)
 
@@ -97,31 +100,31 @@ func queueIDBytes(raw string) ([]byte, error) {
 
 // readReplicaAndPolicy reads the two commitment inputs from their files and
 // returns their 32-byte hashes (ADR-073 Amendment 1).
-func readReplicaAndPolicy(replicasPath, policyPath string) ([32]byte, [32]byte, error) {
+func readReplicaAndPolicy(replicasPath, policyPath string) ([32]byte, [32]byte, [32]byte, error) {
 	var zero [32]byte
 	rawReplicas, err := os.ReadFile(replicasPath)
 	if err != nil {
-		return zero, zero, fmt.Errorf("read --replicas-file: %w", err)
+		return zero, zero, zero, fmt.Errorf("read --replicas-file: %w", err)
 	}
 	ids, err := tenantclient.ParseReplicaList(string(rawReplicas))
 	if err != nil {
-		return zero, zero, fmt.Errorf("--replicas-file: %w", err)
+		return zero, zero, zero, fmt.Errorf("--replicas-file: %w", err)
 	}
 	replicaSet, err := tenantclient.ReplicaSetCommitment(ids)
 	if err != nil {
-		return zero, zero, err
+		return zero, zero, zero, err
 	}
 	rawPolicy, err := os.ReadFile(policyPath)
 	if err != nil {
-		return zero, zero, fmt.Errorf("read --policy-file: %w", err)
+		return zero, zero, zero, fmt.Errorf("read --policy-file: %w", err)
 	}
 	p, err := tenantclient.ParsePolicyList(string(rawPolicy))
 	if err != nil {
-		return zero, zero, fmt.Errorf("--policy-file: %w", err)
+		return zero, zero, zero, fmt.Errorf("--policy-file: %w", err)
 	}
 	policy, err := tenantclient.PolicyHash(p)
 	if err != nil {
-		return zero, zero, err
+		return zero, zero, zero, err
 	}
-	return replicaSet, policy, nil
+	return replicaSet, policy, p.Owner, nil
 }
