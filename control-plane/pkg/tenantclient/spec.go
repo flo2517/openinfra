@@ -38,6 +38,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"github.com/openinfra/network/internal/compositesig"
 
 	"github.com/google/uuid"
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
@@ -157,6 +158,9 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 		}
 	}
 	if len(inputs.TSIPublicKey) > 0 {
+		if want := compositesig.Composite65.PublicKeySize(); len(inputs.TSIPublicKey) != want {
+			return nil, fmt.Errorf("tenantclient: the TSI public key must be a %d-byte composite key, got %d bytes", want, len(inputs.TSIPublicKey))
+		}
 		request.TsiPublicKey = append([]byte(nil), inputs.TSIPublicKey...)
 	}
 	payload, err := proto.Marshal(request)

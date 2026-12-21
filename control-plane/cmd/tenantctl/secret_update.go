@@ -160,14 +160,16 @@ func runSecretUpdate(args []string) error {
 		return err
 	}
 	defer zeroBytes(seed)
-	tsiSeed, err := compositesig.ReadSeedFile(*tsiPath)
+	tsiSeed, err := compositesig.ReadCompositeSeedFile(*tsiPath)
 	if err != nil {
 		return fmt.Errorf("read the TSI seed: %w", err)
 	}
+	defer zeroBytes(tsiSeed)
 	tsiKey, err := compositesig.NewPrivateKey(compositesig.Composite65, tsiSeed)
 	if err != nil {
 		return fmt.Errorf("the TSI seed: %w", err)
 	}
+	defer tsiKey.Wipe()
 	value, err := os.ReadFile(*valuePath)
 	if err != nil {
 		return fmt.Errorf("read the value file: %w", err)
