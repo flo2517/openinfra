@@ -133,9 +133,17 @@ fi
 held_loops="$(acquisitions_in "$holder_log")"
 log "killing the gate holder (pid $holder_pid), which held: $(echo "$held_loops" | tr '\n' ' ')"
 kill -9 "$holder_pid" 2>/dev/null || true
-if kill -0 "$holder_pid" 2>/dev/null; then
-  fail "the holder (pid $holder_pid) survived SIGKILL"
-fi
+# "Dead" means gone or zombie. A zombie has already exited and closed its
+# sockets, so PostgreSQL has released its lock, but kill -0 still succeeds on
+# it until its parent reaps it. The parent here is a subshell that has exited,
+# so the process is reparented and may stay a zombie for a while (WSL init).
+holder_dead() {
+  local st
+  st="$(ps -o stat= -p "$1" 2>/dev/null | tr -d '[:space:]')"
+  [[ -z "$st" || "$st" == Z* ]]
+}
+wait_until 15 1 "the holder (pid $holder_pid) exits after SIGKILL" holder_dead "$holder_pid" \
+  || fail "the holder (pid $holder_pid) survived SIGKILL (state: $(ps -o stat= -p "$holder_pid" 2>/dev/null || echo gone))"
 
 while IFS= read -r loop; do
   [[ -n "$loop" ]] || continue
