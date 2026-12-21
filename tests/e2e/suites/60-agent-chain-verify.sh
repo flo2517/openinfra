@@ -409,8 +409,11 @@ wait_until 180 1 "agent C deployed the workload (verified push)" \
 # lease_id).
 lease_id_c="$(psql_exec "SELECT lease_id FROM workloads WHERE workload_id='$workload_id_c';" | tr -d '[:space:]')"
 [[ "$lease_id_c" =~ ^[0-9]+$ ]] || fail "the workload has no on-chain lease_id (lease_id='$lease_id_c')"
+# The logger colours structured field names, so the field is matched after
+# log_grep strips the colour codes (a raw grep for lease_id= never matches).
+converged_on_lease() { log_grep "$1" 'converged' | grep -q "lease_id=$2"; }
 wait_until 300 2 "agent C's pull watcher converged on lease $lease_id_c (push+pull -> one deployment)" \
-  bash -c "grep 'converged' '$agent_c_dir/start.log' | grep -q 'lease_id=$lease_id_c'" \
+  converged_on_lease "$agent_c_dir/start.log" "$lease_id_c" \
   || { cat "$agent_c_dir/start.log" >&2 || true; fail "agent C's watcher never converged on lease $lease_id_c (did it discover the lease at all? -- check the watcher's scan-cycle logs above)"; }
 log "row 3 (watcher half): agent C's pull watcher converged on lease $lease_id_c -- the pull side saw the finalized lease and did NOT create a second deployment"
 

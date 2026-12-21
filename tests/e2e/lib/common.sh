@@ -180,6 +180,16 @@ unique_suffix() {
   printf '%s-%s' "$run_id" "$RANDOM"
 }
 
+# log_grep <file> <grep-args...> -- grep an Agent's start log with ANSI colour
+# codes removed. The tracing logger colours structured field names, so
+# `lease_id=N` in the raw file is `\e[..mlease_id\e[..m=N`: a plain grep for
+# `lease_id=` never matches. Plain message text is unaffected.
+log_grep() {
+  local file="$1"
+  shift
+  sed -e 's/\x1b\[[0-9;]*m//g' "$file" | grep "$@"
+}
+
 heartbeat_ttl_positive() {
   # heartbeat_ttl_positive <provider_id> -- exit 0 iff Redis has a live
   # (TTL > 0) heartbeat cache entry for the provider. Argv form so it
