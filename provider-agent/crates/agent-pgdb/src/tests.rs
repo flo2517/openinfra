@@ -21,7 +21,11 @@ impl ContainerEngine for FakeEngine {
         self.created.lock().unwrap().push(spec.clone());
         Ok("c-1".into())
     }
-    async fn start(&self, _id: &str) -> Result<(), ExecutorError> {
+    async fn start(
+        &self,
+        _id: &str,
+        _mounts: agent_core::gate::StartMounts<'_>,
+    ) -> Result<(), ExecutorError> {
         self.calls.lock().unwrap().push("start".into());
         Ok(())
     }
@@ -129,6 +133,7 @@ fn instance_for(s: &PgSpec) -> PgInstance {
     PgInstance {
         container_id: "c-1".into(),
         workload_id: s.workload_id,
+        volume_name: s.volume_name.clone(),
     }
 }
 
@@ -260,6 +265,7 @@ async fn backup_is_an_explicit_stub() {
     let inst = PgInstance {
         container_id: "c".into(),
         workload_id: Uuid::new_v4(),
+        volume_name: "data".into(),
     };
     assert!(matches!(
         backup(&inst).await,

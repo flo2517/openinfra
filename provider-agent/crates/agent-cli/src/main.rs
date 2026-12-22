@@ -740,13 +740,53 @@ async fn handle_start(dev: bool) -> Result<()> {
     tokio::spawn(async move {
         run_renewal_loop(renewal_config, dev, renewal_state, renewal_identity).await;
     });
+    // A pause record a crash left is recovered before any container starts. It runs
+    // on a blocking thread, because the Docker runtime makes its own tokio runtime. A
+    // failure is logged inside, and the Agent starts anyway.
+    let pause_gate = agent_core::gate::Gate::new();
+    {
+        let state_path = config.executor.state_path.clone();
+        let gate = pause_gate.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            agent_snapshot::docker::recover_pauses_at_start(&state_path, gate)
+        })
+        .await
+        {
+            tracing::error!(error = %error, "the snapshot pause recovery task failed; the Agent starts anyway");
+        }
+    }
+    // A pause record a crash left is also recovered on a timer, so a container held
+    // by a record cannot stay paused for long. Each run is a no-op with no record.
+    {
+        let state_path = config.executor.state_path.clone();
+        let gate = pause_gate.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                let path = state_path.clone();
+                let gate = gate.clone();
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    agent_snapshot::docker::recover_pauses_at_start(&path, gate)
+                })
+                .await
+                {
+                    tracing::error!(error = %error, "the snapshot pause recovery timer task failed");
+                }
+            }
+        });
+    }
     let docker_executor = Arc::new(
-        DockerExecutor::connect(Arc::clone(&local_state), config.executor.clone())
-            .await?
-            .with_gpu_devices(enumerated_gpu_refs(
-                &config.executor,
-                &agent_inventory::NvidiaSmiProbe,
-            )),
+        DockerExecutor::connect_with_gate(
+            Arc::clone(&local_state),
+            config.executor.clone(),
+            pause_gate.clone(),
+        )
+        .await?
+        .with_gpu_devices(enumerated_gpu_refs(
+            &config.executor,
+            &agent_inventory::NvidiaSmiProbe,
+        )),
     );
     // ADR-028 §3: reuses the same 15s cadence as the heartbeat loop above
     // (no new timer). Runs unconditionally, connected or not -- see
