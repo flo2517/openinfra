@@ -713,7 +713,7 @@ start_chain_verify_agent() {
 # operator-configured mailbox). Echoes the provider_id on success, non-zero
 # on failure.
 start_chain_mode_agent() {
-  local work_dir="$1" listen_port="$2" chain_spec_path="$3" pid_file="$4" mode="$5" mailboxes_url="${6:-}" extra_section="${7:-}"
+  local work_dir="$1" listen_port="$2" chain_spec_path="$3" pid_file="$4" mode="$5" mailboxes_url="${6:-}" extra_section="${7:-}" zone="${8:-}"
   [[ "$mode" == "verify" || "$mode" == "pull" ]] || {
     log "start_chain_mode_agent: unknown chain mode '$mode' (verify|pull)"
     return 1
@@ -768,6 +768,12 @@ start_chain_mode_agent() {
       # parses it; the agent's SpecDelivery validates it at construction).
       sed -i "s|^  mailboxes: \[\]$|  mailboxes: [${mailboxes_url}]|" config.yaml
       grep -q "^  mailboxes: \[${mailboxes_url}\]$" config.yaml || { echo "config.yaml: mailboxes was not set to ${mailboxes_url}" >&2; exit 1; }
+    fi
+    if [[ -n "$zone" ]]; then
+      # ADR-026: the Agent declares a per-run zone (agent.zone, written by serde_yaml as
+      # "  zone: ''"). A workload steered to this zone (tenantctl submit --zone) can only land here.
+      sed -i "s/^  zone: ''\$/  zone: ${zone}/" config.yaml
+      grep -q "^  zone: ${zone}\$" config.yaml || { echo "config.yaml: zone was not set to ${zone}" >&2; exit 1; }
     fi
   )
 

@@ -109,7 +109,10 @@ section="$test_dir/functions-section.yaml"
 write_functions_section "$section" "$tenant_port"
 agent_dir="$test_dir/agent"
 agent_pid_file="$test_dir/agent.pid"
-provider_id="$(start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_pid_file" "pull" "http://127.0.0.1:${mailbox_port}" "$section")" \
+# The Agent declares a per-run zone, and the function's lease asks for it: no other provider can
+# take the lease, and step 1 checks the lease's provider is this Agent.
+run_zone="e2e98-$(date +%s)-$RANDOM"
+provider_id="$(start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_pid_file" "pull" "http://127.0.0.1:${mailbox_port}" "$section" "$run_zone")" \
   || fail "the functions Agent did not join and report a heartbeat"
 [[ "$provider_id" =~ ^[0-9a-f]{64}$ ]] || fail "the Agent reported no provider id"
 log "functions Agent joined as $provider_id (pull mode, tenant listener 127.0.0.1:$tenant_port)"
@@ -152,22 +155,33 @@ owner_call_not_found() {
 
 # --- step 1: the owner deploys one function under its own lease and calls it --
 submit_out="$test_dir/submit.out"
+# Failure dump: the placement decision (tenantctl's lease, provider and delivery lines) and the
+# last Agent lines, so a run that was not placed, or not served, says why.
+dump_placement() {
+  echo "--- placement decision (zone $run_zone, submit output) ---"
+  cat "$submit_out" 2>/dev/null || echo "(no submit output)"
+  echo "--- last Agent lines ($agent_dir/start.log) ---"
+  tail -n 40 "$agent_dir/start.log" 2>/dev/null || echo "(no Agent log)"
+}
 set +e
 "$E2E_BIN_DIR/tenantctl" submit \
   --wallet "$owner_seed" --chain "$chain_rpc" \
   --mailboxes "http://127.0.0.1:${mailbox_port}" \
   --function-image "$E2E_FUNCTION_IMAGE" --function-memory-mb 128 --function-max-duration-ms 5000 \
-  --workload-id "$(uuidgen)" \
+  --workload-id "$(uuidgen)" --zone "$run_zone" \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --duration-blocks 20000 \
   --wait-secs 120 >"$submit_out" 2>&1
 submit_rc=$?
 set -e
-[[ "$submit_rc" == "0" ]] || { cat "$submit_out"; fail "step 1: tenantctl submit failed (rc=$submit_rc)"; }
+[[ "$submit_rc" == "0" ]] || { dump_placement; fail "step 1: tenantctl submit failed (rc=$submit_rc)"; }
 lease="$(sed -n 's/^lease: *//p' "$submit_out" | tr -d '[:space:]')"
-[[ "$lease" =~ ^[0-9]+$ ]] || fail "step 1: tenantctl did not report a lease id (see $submit_out)"
-grep -q '^delivered:' "$submit_out" || fail "step 1: the spec envelope was not delivered (see $submit_out)"
+[[ "$lease" =~ ^[0-9]+$ ]] || { dump_placement; fail "step 1: tenantctl did not report a lease id (see $submit_out)"; }
+provider_out="$(sed -n 's/^provider: *//p' "$submit_out" | tr -d '[:space:]')"
+[[ "$provider_out" == "$provider_id" ]] \
+  || { dump_placement; fail "step 1: lease $lease went to provider '$provider_out', not this suite's Agent $provider_id (zone $run_zone)"; }
+grep -q '^delivered:' "$submit_out" || { dump_placement; fail "step 1: the spec envelope was not delivered (see $submit_out)"; }
 wait_until 180 3 "step 1: the owner's call returns ok:6869" owner_call_ok \
-  || fail "step 1: the owner's call never returned ok:6869 (last error: $(cat "$test_dir/invoke.err" 2>/dev/null))"
+  || { dump_placement; fail "step 1: the owner's call never returned ok:6869 (last error: $(cat "$test_dir/invoke.err" 2>/dev/null))"; }
 log "step 1 ok: lease $lease, owner call returned ok:6869"
 
 # --- step 2: a second tenant calling the same function and lease is refused --
