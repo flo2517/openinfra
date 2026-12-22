@@ -61,8 +61,9 @@ an image declares, and container logs are capped in size and number. The three f
 from its own data directory (`/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf`), where no limit
 applies, are read-only in the container. Failed containers and their
 anonymous volumes are removed. A container removed by someone else leaves its volumes behind: the
-Agent labels the ones it makes and removes them when the workload is stopped. A workload whose
-container is gone keeps no tenant network.
+Agent labels the ones it makes. They may be the tenant's only copy, so they stay while the lease
+runs and go when the workload is stopped or its lease ends; a named volume is never removed this
+way. A workload whose container is gone keeps no tenant network, which holds no data.
 
 A function container (ADR-061) has a read-only root, and a function image that declares a volume is
 refused. Every container, a probe included, is created through one check in the Agent: a network the

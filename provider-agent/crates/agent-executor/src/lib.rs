@@ -674,7 +674,12 @@ impl BollardEngine {
                 Err(error) => return Ok(Err(error)),
             }
         }
-        check_new_container(config.host_config.as_ref(), writes, &image_volumes)?;
+        check_new_container(
+            config.host_config.as_ref(),
+            config.networking_config.as_ref(),
+            writes,
+            &image_volumes,
+        )?;
         Ok(self
             .docker
             .create_container(Some(options), config)
@@ -1145,6 +1150,7 @@ pub(crate) enum Writes {
 /// The rules every new container meets, whoever creates it.
 fn check_new_container(
     host: Option<&HostConfig>,
+    networking: Option<&bollard::container::NetworkingConfig<String>>,
     writes: Writes,
     image_volumes: &[String],
 ) -> Result<(), ExecutorError> {
@@ -1159,6 +1165,10 @@ fn check_new_container(
     let network = host.network_mode.as_deref().unwrap_or_default();
     if start_network(network) == StartNetwork::Uncovered {
         return refused("its network is not covered by the workload network policy");
+    }
+    // Endpoints attach networks of their own, past `network_mode`.
+    if networking.is_some_and(|config| !config.endpoints_config.is_empty()) {
+        return refused("it names networks outside its host settings");
     }
     let limited = host
         .storage_opt
@@ -2785,6 +2795,8 @@ impl DockerExecutor {
                 }
                 Err(error) => {
                     warn!(workload_id = %record.workload_id, %error, "persisted container is unavailable");
+                    // Its volumes may be the tenant's only copy: they stay until
+                    // the stop, or the end of the lease (ADR-079 §4).
                     record.phase = WorkloadPhase::Lost;
                 }
             }
@@ -4125,18 +4137,9 @@ mod tests {
         assert_eq!(networks[3], None, "no verified tenant: the shared network");
     }
 
-    /// Containers are created, started and attached by the engine alone: a path
-    /// of its own would skip the policy probe, the disk quota and the tenant
-    /// grant. A new call here needs the same checks, then this count.
-    #[test]
-    fn only_the_engine_creates_and_starts_containers() {
-        // Bare names, so a call written as a path is seen too.
-        const CALLS: [&str; 4] = [
-            "create_container",
-            "start_container",
-            "restart_container",
-            "connect_network",
-        ];
+    /// How often each of `names` appears in the crates' production code, by
+    /// file: top-level test modules, `tests.rs` and comment lines are left out.
+    fn production_uses(names: &[&'static str]) -> Vec<(String, &'static str, usize)> {
         fn walk(directory: &Path, files: &mut Vec<std::path::PathBuf>) {
             for entry in fs::read_dir(directory).expect("read sources") {
                 let path = entry.expect("entry").path();
@@ -4181,19 +4184,59 @@ mod tests {
             }
             let text = fs::read_to_string(&file).expect("read");
             let production = without_test_modules(&text);
-            for call in CALLS {
+            for &name in names {
                 let count = production
                     .iter()
                     .filter(|line| !line.trim_start().starts_with("//"))
-                    .map(|line| line.matches(call).count())
+                    .map(|line| line.matches(name).count())
                     .sum::<usize>();
                 if count > 0 {
                     let file = file.strip_prefix(crates).expect("inside");
-                    found.push((file.display().to_string(), call, count));
+                    found.push((file.display().to_string(), name, count));
                 }
             }
         }
         found.sort();
+        found
+    }
+
+    /// A `TenantAccount` opens a tenant's network and images, and its
+    /// constructor takes any bytes. The callers hold a finalized lease's
+    /// consumer, or what the Agent recorded or labelled from one. A new caller
+    /// must too, then be added here.
+    #[test]
+    fn only_known_callers_name_a_tenant_account() {
+        const NAME: &str = "from_committed_lease";
+        let found: Vec<(String, usize)> = production_uses(&[NAME])
+            .into_iter()
+            .map(|(file, _, count)| (file, count))
+            .collect();
+        let expected = [
+            ("agent-chain/src/delivery.rs", 1),
+            // The definition.
+            ("agent-core/src/tenant.rs", 1),
+            ("agent-executor/src/lib.rs", 4),
+            ("agent-executor/src/tenant_network.rs", 1),
+        ];
+        assert_eq!(
+            found,
+            expected.map(|(file, count)| (file.to_string(), count))
+        );
+    }
+
+    /// Containers are created, started and attached by the engine alone: a path
+    /// of its own would skip the policy probe, the disk quota and the tenant
+    /// grant. A new call here needs the same checks, then this count.
+    #[test]
+    fn only_the_engine_creates_and_starts_containers() {
+        // Bare names, so a call written as a path is seen too.
+        const CALLS: [&str; 4] = [
+            "create_container",
+            "start_container",
+            "restart_container",
+            "connect_network",
+        ];
+        let found = production_uses(&CALLS);
         let engine = "agent-executor/src/lib.rs".to_string();
         assert_eq!(
             found,
@@ -4217,25 +4260,41 @@ mod tests {
             readonly_rootfs: Some(true),
             ..host("none")
         };
-        check_new_container(Some(&read_only), Writes::Nothing, &[]).expect("a function");
-        check_new_container(Some(&read_only), Writes::Nothing, &volume)
+        check_new_container(Some(&read_only), None, Writes::Nothing, &[]).expect("a function");
+        check_new_container(Some(&read_only), None, Writes::Nothing, &volume)
             .expect_err("an image volume has no limit");
-        check_new_container(Some(&host("none")), Writes::Nothing, &[])
+        check_new_container(Some(&host("none")), None, Writes::Nothing, &[])
             .expect_err("a writable root");
 
         let shared = host(WORKLOAD_NETWORK_NAME);
-        check_new_container(Some(&shared), Writes::Limited, &[]).expect_err("no size limit");
+        check_new_container(Some(&shared), None, Writes::Limited, &[]).expect_err("no size limit");
         let sized = HostConfig {
             storage_opt: Some(HashMap::from([("size".to_string(), "1".to_string())])),
             ..shared.clone()
         };
-        check_new_container(Some(&sized), Writes::Limited, &volume).expect("a workload");
+        check_new_container(Some(&sized), None, Writes::Limited, &volume).expect("a workload");
 
         for network in ["", "bridge", "host"] {
-            check_new_container(Some(&host(network)), Writes::Unlimited, &[])
+            check_new_container(Some(&host(network)), None, Writes::Unlimited, &[])
                 .expect_err("a network the policy does not cover");
         }
-        check_new_container(None, Writes::Unlimited, &[]).expect_err("no host settings");
+
+        let endpoints = |names: &[&str]| bollard::container::NetworkingConfig {
+            endpoints_config: names
+                .iter()
+                .map(|name| (name.to_string(), Default::default()))
+                .collect::<HashMap<String, bollard::models::EndpointSettings>>(),
+        };
+        check_new_container(Some(&sized), Some(&endpoints(&[])), Writes::Limited, &[])
+            .expect("no endpoint");
+        check_new_container(
+            Some(&sized),
+            Some(&endpoints(&["bridge"])),
+            Writes::Limited,
+            &[],
+        )
+        .expect_err("a second network");
+        check_new_container(None, None, Writes::Unlimited, &[]).expect_err("no host settings");
     }
 
     /// Against a real daemon: `docker rm` without `-v`, behind the Agent's
@@ -4283,7 +4342,9 @@ mod tests {
         };
         let (volumes_before, networks_before) = (volumes().await, networks().await);
 
-        let mut request = new_request();
+        // A named volume on one of the image's two VOLUME directories: the
+        // other gets a quota volume of the Agent's own.
+        let mut request = volume_request("/data");
         request.image = image;
         request.limits = Some(ResourceLimits {
             cpu_cores: 0.25,
@@ -4295,7 +4356,8 @@ mod tests {
             .deploy_for_tenant(request.clone(), tenant(0xc3))
             .await
             .expect("deploy");
-        assert!(volumes().await > volumes_before, "the image's volume");
+        let with_both = volumes().await;
+        assert_eq!(with_both, volumes_before + 2, "one named, one for quota");
         docker
             .remove_container(
                 &container_id,
@@ -4306,12 +4368,18 @@ mod tests {
             )
             .await
             .expect("remove behind the Agent's back");
-        assert!(volumes().await > volumes_before, "Docker keeps the volume");
+        assert_eq!(volumes().await, with_both, "Docker keeps the volumes");
 
         executor.recover().await.expect("recover");
         assert_eq!(networks().await, networks_before, "the tenant network");
+        assert_eq!(volumes().await, with_both, "kept while the lease runs");
         executor.stop(&request.workload_id).await.expect("stop");
-        assert_eq!(volumes().await, volumes_before, "the leftover volume");
+        assert_eq!(volumes().await, volumes_before + 1, "the quota volume only");
+        let named = docker_volume_name(&request.volumes[0].volume_id);
+        docker
+            .remove_volume(&named, None)
+            .await
+            .expect("the named volume is still there");
     }
 
     /// Against a real daemon: the quota test image declares a volume.
@@ -4596,13 +4664,19 @@ mod tests {
         assert!(networks_of(&engine).is_empty(), "nothing was created");
     }
 
-    #[tokio::test]
-    async fn a_lost_workload_frees_its_tenant_network_and_its_volumes_at_stop() {
-        let directory = tempfile::tempdir().expect("directory");
-        let engine = Arc::new(FakeEngine::default());
-        let request = new_request();
+    /// Deploys for a tenant, has Docker stop answering, then removes the
+    /// container behind the Agent's back.
+    async fn lose_a_workload(
+        engine: &Arc<FakeEngine>,
+        executor: &DockerExecutor,
+        lease_end: i64,
+    ) -> String {
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+        request.lease_end = Some(prost_types::Timestamp {
+            seconds: lease_end,
+            nanos: 0,
+        });
         let workload_id = request.workload_id.clone();
-        let executor = tenant_executor(engine.clone(), directory.path());
         let id = executor
             .deploy_for_tenant(request, tenant(1))
             .await
@@ -4611,10 +4685,9 @@ mod tests {
         // Docker does not answer: the workload is Lost, and keeps its network.
         set(&engine.fail_inspect, true);
         executor.recover().await.expect("recover");
-        assert!(has_network(&engine, tenant(1)));
+        assert!(has_network(engine, tenant(1)));
         set(&engine.fail_inspect, false);
 
-        // Someone removes the container behind the Agent's back.
         engine
             .observations
             .lock()
@@ -4623,15 +4696,50 @@ mod tests {
         executor.recover().await.expect("recover");
         let record = executor.state.workload(&workload_id).expect("record");
         assert_eq!(record.phase, WorkloadPhase::Lost);
-        assert!(!has_network(&engine, tenant(1)));
+        assert!(!has_network(engine, tenant(1)), "a network holds no data");
+        workload_id
+    }
+
+    fn dropped_volumes(engine: &FakeEngine) -> Vec<String> {
+        engine.dropped_volumes.lock().expect("lock").clone()
+    }
+
+    #[tokio::test]
+    async fn a_lost_workload_keeps_its_volumes_until_its_lease_ends() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let lease_end = 1_700_000_000;
+        let workload_id = lose_a_workload(&engine, &executor, lease_end).await;
+        let at = |seconds: i64| UNIX_EPOCH + Duration::from_secs(seconds as u64);
+
+        assert!(dropped_volumes(&engine).is_empty(), "at the loss");
+        executor
+            .enforce_lease_expiry(at(lease_end - 1))
+            .await
+            .expect("expiry pass");
+        assert!(dropped_volumes(&engine).is_empty(), "the lease runs");
+
+        executor
+            .enforce_lease_expiry(at(lease_end + 121))
+            .await
+            .expect("expiry pass");
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Stopped);
+        assert_eq!(dropped_volumes(&engine), [workload_id]);
+    }
+
+    #[tokio::test]
+    async fn stopping_a_lost_workload_removes_its_volumes() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let workload_id = lose_a_workload(&engine, &executor, i64::MAX / 2).await;
 
         executor.stop(&workload_id).await.expect("stop");
         let record = executor.state.workload(&workload_id).expect("record");
         assert_eq!(record.phase, WorkloadPhase::Stopped);
-        assert_eq!(
-            engine.dropped_volumes.lock().expect("lock").as_slice(),
-            [workload_id]
-        );
+        assert_eq!(dropped_volumes(&engine), [workload_id]);
     }
 
     #[tokio::test]
