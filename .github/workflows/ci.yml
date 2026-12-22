@@ -292,6 +292,9 @@ jobs:
         uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
         with:
           workspaces: provider-agent -> target
+          # Only main saves this cache. PRs and manual runs restore main's
+          # copy and never add their own entry to the repository's 10 GB pool.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Assert smoldot licence pins (issue #276 item 2)
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
@@ -687,6 +690,9 @@ jobs:
         with:
           prefix-key: v2-rust
           workspaces: blockchain -> target
+          # Only main saves this cache. PRs and manual runs restore main's
+          # copy and never add their own entry to the repository's 10 GB pool.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check formatting
         if: steps.guard.outputs.run == 'true'
         working-directory: blockchain
@@ -929,6 +935,9 @@ jobs:
           # a different set from the dev/test artifacts the other job keeps.
           prefix-key: v1-bench-rust
           workspaces: blockchain -> target
+          # Only main saves this cache. PRs and manual runs restore main's
+          # copy and never add their own entry to the repository's 10 GB pool.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the benchmarking WASM blob
         if: steps.guard.outputs.run == 'true'
         working-directory: blockchain
