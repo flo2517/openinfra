@@ -84,6 +84,10 @@ func run(args []string) error {
 		return fmt.Errorf("configure validator signer: %w", err)
 	}
 	ctx := context.Background()
+	// After a rotation the key file holds another key than the identity's own.
+	if err := registrar.ResolveIdentity(ctx); err != nil {
+		return fmt.Errorf("resolve the validator identity: %w", err)
+	}
 
 	switch args[0] {
 	case "register":
@@ -127,6 +131,11 @@ func run(args []string) error {
 			return errors.New("usage: networkvalidator run")
 		}
 		return runLoop(chain, registrar)
+	case "rotate-key":
+		if len(args) != 2 {
+			return errors.New("usage: networkvalidator rotate-key <new-key.pem>")
+		}
+		return rotateKey(ctx, chain, registrar, args[1])
 	case "dispute":
 		if len(args) != 4 {
 			return errors.New("usage: networkvalidator dispute <provider-hex> <round> <dimension>")
@@ -146,6 +155,22 @@ func run(args []string) error {
 	default:
 		return usageError()
 	}
+}
+
+// rotateKey moves the validator to the key in newKeyFile (ADR-049 Amendment 6).
+// The account, stake and record stay; the old key signs nothing any more.
+func rotateKey(ctx context.Context, chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Registrar, newKeyFile string) error {
+	next, err := blockchainbridge.NewRegistrarFromPKCS8File(chain, newKeyFile)
+	if err != nil {
+		return fmt.Errorf("read the new key: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	if err := registrar.RotateKey(ctx, next); err != nil {
+		return fmt.Errorf("rotate the key: %w", err)
+	}
+	fmt.Printf("rotated: set VALIDATOR_SIGNER_KEY_FILE to %s and restart the daemon\n", newKeyFile)
+	return nil
 }
 
 // dispute is ADR-013 slice 5's manual, explicit CLI action (deliberately
@@ -410,5 +435,5 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 }
 
 func usageError() error {
-	return errors.New("usage: networkvalidator <register <stake> | status | request-exit | withdraw | run | dispute <provider-hex> <round> <dimension> | expire-dispute <provider-hex> <round> <dimension> | propose-upgrade | approve-upgrade | reject-proposal | execute-upgrade | apply-upgrade>")
+	return errors.New("usage: networkvalidator <register <stake> | status | request-exit | withdraw | run | dispute <provider-hex> <round> <dimension> | expire-dispute <provider-hex> <round> <dimension> | rotate-key <new-key.pem> | propose-upgrade | approve-upgrade | reject-proposal | execute-upgrade | apply-upgrade>")
 }

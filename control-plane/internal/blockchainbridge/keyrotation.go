@@ -1,0 +1,155 @@
+package blockchainbridge
+
+// Key rotation (ADR-049 Amendment 6). An identity keeps its account, stake and
+// records; a new key signs for it through Keys.act_as.
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"time"
+)
+
+const (
+	keysPalletIndex     = 27
+	keysActAsCallIndex  = 0
+	keysRotateCallIndex = 1
+	// keySignatureEd25519 is the KeySignature::Ed25519 variant.
+	keySignatureEd25519 = 0
+	keyRotationDomain   = "openinfra/key-rotation/v1"
+	// keyRotationDeadlineBlocks is how long a signed rotation stays valid,
+	// under the runtime's bound of one hour.
+	keyRotationDeadlineBlocks = 200
+)
+
+// ErrNotPresentKey refuses to rotate an identity whose present key is not this
+// signer's.
+var ErrNotPresentKey = errors.New("the chain's present key for this identity is not the signer's")
+
+// ResolveIdentity makes the Registrar act for the identity its key was rotated
+// in for, if any: every call but a balance transfer is then sent through
+// act_as, and Account reports that identity. A key that was never rotated in
+// acts for itself.
+func (r *Registrar) ResolveIdentity(ctx context.Context) error {
+	head, err := r.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return err
+	}
+	value, found, err := r.rpc.Storage(ctx, MapStorageKey("Keys", "IdentityOfKey", r.account[:]), head)
+	if err != nil || !found {
+		return err
+	}
+	if len(value) != ed25519.PublicKeySize {
+		return fmt.Errorf("Keys.IdentityOfKey is %d bytes, want %d", len(value), ed25519.PublicKeySize)
+	}
+	var identity [ed25519.PublicKeySize]byte
+	copy(identity[:], value)
+	r.actsFor = &identity
+	return nil
+}
+
+// signedCall is what this signer puts in an extrinsic for call. A present key
+// signs only act_as and balance transfers, so anything else is wrapped.
+func (r *Registrar) signedCall(call []byte) []byte {
+	if r.actsFor == nil || (len(call) > 0 && call[0] == balancesPalletIndex) {
+		return call
+	}
+	wrapped := []byte{keysPalletIndex, keysActAsCallIndex}
+	wrapped = append(wrapped, r.actsFor[:]...)
+	return append(wrapped, call...)
+}
+
+// presentKey is the key that acts for identity at the finalized head.
+func (r *Registrar) presentKey(ctx context.Context, identity [32]byte) ([32]byte, error) {
+	head, err := r.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return identity, err
+	}
+	value, found, err := r.rpc.Storage(ctx, MapStorageKey("Keys", "CurrentKey", identity[:]), head)
+	if err != nil || !found {
+		return identity, err
+	}
+	if len(value) != ed25519.PublicKeySize {
+		return identity, fmt.Errorf("Keys.CurrentKey is %d bytes, want %d", len(value), ed25519.PublicKeySize)
+	}
+	var key [32]byte
+	copy(key[:], value)
+	return key, nil
+}
+
+func keyRotationMessage(genesis, identity, present, newKey [32]byte, rotations, deadline uint32) []byte {
+	message := []byte(keyRotationDomain)
+	for _, part := range [][32]byte{genesis, identity, present, newKey} {
+		message = append(message, part[:]...)
+	}
+	message = binary.LittleEndian.AppendUint32(message, rotations)
+	return binary.LittleEndian.AppendUint32(message, deadline)
+}
+
+// RotateKey moves this signer's identity to the key of next and returns once
+// the finalized chain shows it. Calling it again after an interrupted run
+// finishes it.
+func (r *Registrar) RotateKey(ctx context.Context, next *Registrar) error {
+	identity := r.Account()
+	present, err := r.presentKey(ctx, identity)
+	if err != nil {
+		return err
+	}
+	if present == next.account {
+		return nil
+	}
+	if present != r.account {
+		return ErrNotPresentKey
+	}
+
+	head, err := r.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return err
+	}
+	value, found, err := r.rpc.Storage(ctx, MapStorageKey("Keys", "Rotations", identity[:]), head)
+	if err != nil {
+		return err
+	}
+	var rotations uint32
+	if found {
+		if len(value) != 4 {
+			return fmt.Errorf("Keys.Rotations is %d bytes, want 4", len(value))
+		}
+		rotations = binary.LittleEndian.Uint32(value)
+	}
+	_, genesis, err := r.signingChain(ctx)
+	if err != nil {
+		return err
+	}
+	anchor, err := r.finalizedEraAnchor(ctx)
+	if err != nil {
+		return err
+	}
+	deadline := uint32(anchor.Number) + keyRotationDeadlineBlocks
+	signature := ed25519.Sign(next.privateKey, keyRotationMessage(genesis, identity, present, next.account, rotations, deadline))
+
+	call := []byte{keysPalletIndex, keysRotateCallIndex}
+	call = append(call, next.account[:]...)
+	call = binary.LittleEndian.AppendUint32(call, deadline)
+	call = append(call, keySignatureEd25519)
+	call = append(call, signature...)
+	if err := r.SubmitDirectPending(ctx, call); err != nil {
+		return err
+	}
+
+	ticker := time.NewTicker(r.pollInterval)
+	defer ticker.Stop()
+	for {
+		key, err := r.presentKey(ctx, identity)
+		if err == nil && key == next.account {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("the rotation was submitted but is not finalized yet, run it again: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}

@@ -70,7 +70,7 @@ func (r *Registrar) ProposeUpgrade(ctx context.Context, codeHash [32]byte, final
 		if err != nil {
 			return 0, Included{}, err
 		}
-		if found && proposal.Proposer == r.account && bytes.Equal(proposal.Call, inner) {
+		if found && proposal.Proposer == r.Account() && bytes.Equal(proposal.Call, inner) {
 			return id, included, nil
 		}
 	}
