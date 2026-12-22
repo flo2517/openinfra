@@ -2536,6 +2536,62 @@ impl pallet_escrow::ValidatorRegistrationInspector<interface::AccountId>
     }
 }
 
+/// One benchmark result: execution time and proof size as measured, reads and
+/// writes priced at the runtime's database weight.
+fn measured(ref_time: u64, proof_size: u64, reads: u64, writes: u64) -> Weight {
+    let db = <Runtime as frame_system::Config>::DbWeight::get();
+    Weight::from_parts(ref_time, proof_size).saturating_add(db.reads_writes(reads, writes))
+}
+
+/// Measured (`EscrowBench`): both payout tranches due, a protocol fee, and
+/// statements signed over the longest workload id.
+pub struct EscrowWeightInfo;
+impl pallet_escrow::WeightInfo for EscrowWeightInfo {
+    fn fund_escrow() -> Weight {
+        measured(58_670_000, 789, 13, 6)
+    }
+
+    fn stream_settle() -> Weight {
+        measured(262_092_000, 9_367, 16, 8)
+    }
+
+    fn complete_and_payout() -> Weight {
+        measured(193_859_000, 9_367, 16, 8)
+    }
+
+    fn refund_escrow() -> Weight {
+        measured(43_000_000, 444, 9, 5)
+    }
+
+    fn dispute_escrow() -> Weight {
+        measured(85_380_000, 693, 13, 8)
+    }
+
+    fn resolve_dispute() -> Weight {
+        measured(90_670_000, 833, 13, 8)
+    }
+
+    fn release_payout() -> Weight {
+        measured(98_000_000, 693, 13, 7)
+    }
+
+    fn release_quarantined_escrow() -> Weight {
+        measured(40_770_000, 889, 8, 5)
+    }
+
+    fn set_paused() -> Weight {
+        measured(8_364_000, 25, 4, 3)
+    }
+
+    fn set_fee_basis_points() -> Weight {
+        measured(10_390_000, 31, 5, 3)
+    }
+
+    fn set_treasury_account() -> Weight {
+        measured(12_020_000, 86, 5, 3)
+    }
+}
+
 impl pallet_escrow::Config for Runtime {
     // Sec2: reuses pallet_balances, the same ReservableCurrency already
     // backing Network Validator stake -- no new asset pallet.
@@ -2571,7 +2627,7 @@ impl pallet_escrow::Config for Runtime {
     type MinEscrowAmount = MinEscrowAmount;
     type ReliabilityPenaltyBps = EscrowReliabilityPenaltyBps;
     type MaxFeeBasisPoints = EscrowMaxFeeBasisPoints;
-    type WeightInfo = ();
+    type WeightInfo = EscrowWeightInfo;
 }
 
 /// Bridges `pallet-network-validator`'s closed rounds into
@@ -2752,6 +2808,7 @@ mod benches {
         [pallet_provider_registry, ProviderRegistryBench::<Runtime>]
         // ADR-049 stage A (issue #333): pallet-governance's four extrinsics.
         [pallet_governance, GovernanceBench::<Runtime>]
+        [pallet_escrow, EscrowBench::<Runtime>]
     );
 }
 
@@ -2843,6 +2900,7 @@ impl_runtime_apis! {
         ) {
             use frame_benchmarking::BenchmarkList;
             use pallet_scheduling_benchmarks::{
+                escrow::EscrowBench,
                 GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
             };
 
@@ -2861,6 +2919,7 @@ impl_runtime_apis! {
         ) -> Result<Vec<frame_benchmarking::BenchmarkBatch>, alloc::string::String> {
             use frame_benchmarking::BenchmarkBatch;
             use pallet_scheduling_benchmarks::{
+                escrow::EscrowBench,
                 GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
             };
             use sp_storage::TrackedStorageKey;
@@ -4171,6 +4230,130 @@ mod tests {
                 pallet_network_validator::Error::<Runtime>::RoundAlreadyClosed
             );
         });
+    }
+
+    /// Every call measured here has to fit in one extrinsic
+    /// with its arguments at their bounds: its declared weight plus the
+    /// signed extensions'. A call that does not is refused before it runs.
+    #[test]
+    fn every_measured_call_fits_in_a_block() {
+        use polkadot_sdk::frame_support::dispatch::{DispatchClass, GetDispatchInfo};
+        use polkadot_sdk::frame_system::limits::BlockWeights;
+        use polkadot_sdk::sp_runtime::{generic::Era, traits::TransactionExtension};
+
+        let limits: BlockWeights = <Runtime as frame_system::Config>::BlockWeights::get();
+        let max = limits
+            .get(DispatchClass::Normal)
+            .max_extrinsic
+            .expect("normal extrinsics are bounded");
+        let extensions: TxExtension = (
+            frame_system::AuthorizeCall::new(),
+            frame_system::CheckNonZeroSender::new(),
+            frame_system::CheckSpecVersion::new(),
+            frame_system::CheckTxVersion::new(),
+            frame_system::CheckGenesis::new(),
+            CheckMortalEra(Era::mortal(64, 0), core::marker::PhantomData),
+            frame_system::CheckNonce::from(0),
+            frame_system::CheckWeight::new(),
+            frame_system::WeightReclaim::new(),
+            pallet_transaction_payment::ChargeTransactionPayment::from(0),
+        );
+        let weight = |call: &RuntimeCall| {
+            call.get_dispatch_info()
+                .call_weight
+                .saturating_add(extensions.weight(call))
+        };
+
+        let who = interface::AccountId::from([1u8; 32]);
+        let hash = [1u8; 32];
+
+        let price = pallet_escrow::PriceSchedule {
+            cpu_core_second: 1,
+            ram_mb_second: 1,
+            storage_gb_second: 1,
+            network_mb: 1,
+        };
+        let statement = |final_statement| pallet_escrow::MeteringSummary {
+            workload_id: vec![b'w'; 64].try_into().expect("at the bound"),
+            lease_id: 1,
+            sequence: 1,
+            period_start: 0,
+            period_end: u64::MAX,
+            metering_schema_version: 1,
+            cpu_core_seconds: u64::MAX,
+            ram_mb_seconds: u64::MAX,
+            storage_gb_seconds: u64::MAX,
+            network_egress_mb: u64::MAX,
+            network_ingress_mb: u64::MAX,
+            gpu_seconds: u64::MAX,
+            final_statement,
+            signature: [0; 64],
+        };
+
+        let calls: Vec<RuntimeCall> = vec![
+            pallet_escrow::Call::release_payout { lease_id: 1 }.into(),
+            pallet_escrow::Call::fund_escrow {
+                lease_id: 1,
+                provider: who.clone(),
+                max_charge: u64::MAX,
+                price,
+                metering_schema_version: 1,
+                limits: pallet_escrow::UsageLimits {
+                    cpu_millicores: u32::MAX,
+                    ram_mb: u64::MAX,
+                    storage_gb: u64::MAX,
+                    network_mb_per_second: u64::MAX,
+                },
+            }
+            .into(),
+            pallet_escrow::Call::stream_settle {
+                lease_id: 1,
+                evidence: statement(false),
+            }
+            .into(),
+            pallet_escrow::Call::complete_and_payout {
+                lease_id: 1,
+                evidence: statement(true),
+            }
+            .into(),
+            pallet_escrow::Call::refund_escrow { lease_id: 1 }.into(),
+            pallet_escrow::Call::dispute_escrow {
+                lease_id: 1,
+                reason_hash: hash,
+            }
+            .into(),
+            pallet_escrow::Call::release_quarantined_escrow { lease_id: 1 }.into(),
+            pallet_escrow::Call::set_paused { paused: true }.into(),
+        ];
+        for call in &calls {
+            assert!(weight(call).all_lte(max), "{call:?}: {:?}", weight(call));
+        }
+
+        // Calls governance runs carry its own weight on top.
+        let rulings: [RuntimeCall; 3] = [
+            pallet_escrow::Call::resolve_dispute {
+                lease_id: 1,
+                outcome: pallet_escrow::DisputeOutcome::PayProvider(u64::MAX),
+            }
+            .into(),
+            pallet_escrow::Call::set_fee_basis_points { new_bps: 500 }.into(),
+            pallet_escrow::Call::set_treasury_account {
+                new_account: who.clone(),
+            }
+            .into(),
+        ];
+        for ruling in rulings {
+            let execute: RuntimeCall = pallet_governance::Call::execute {
+                proposal_id: 0,
+                call_weight_bound: ruling.get_dispatch_info().call_weight,
+            }
+            .into();
+            assert!(
+                weight(&execute).all_lte(max),
+                "{ruling:?}: {:?}",
+                weight(&execute)
+            );
+        }
     }
 
     /// ADR-029 Amendment 1: the Provider Agent does not send `release_payout`
