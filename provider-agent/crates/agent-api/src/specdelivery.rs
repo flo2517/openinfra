@@ -12,7 +12,7 @@
 //!
 //! - agent-chain's delivery component verifies what the CHANNEL can vouch
 //!   for: the envelope opens under the bound `info`, and
-//!   `spec_hash_v2(spec_bytes)` equals the finalized lease's
+//!   `spec_commitment(spec_bytes)` equals the finalized lease's
 //!   `resource_hash` (ADR-045's "the Agent refuses any spec whose hash does
 //!   not match the finalized commitment").
 //! - This hook verifies what only the deploy side can: the spec's limits
@@ -78,7 +78,7 @@ pub const BLOCK_TIME_MILLIS: u64 = 3_000;
 /// body names the decision). The salt is part of the committed bytes (the
 /// hash covers all of `spec_bytes`) but carries no deploy meaning -- the
 /// hook strips it and decodes the payload.
-pub const SPEC_SALT_LEN: usize = 32;
+pub const SPEC_SALT_LEN: usize = agent_chain::codec::SPEC_SALT_BYTES;
 
 /// The pull path's deploy hook. Constructed once per process (agent-cli,
 /// pull mode) from the executor, the confirmation queue, the chain verifier

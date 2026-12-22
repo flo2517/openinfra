@@ -106,6 +106,21 @@ impl SecretStore {
             .mode(0o700)
             .create(&self.base)
             .map_err(|e| io_error("create the secrets directory", &e))?;
+        // A base that already exists keeps its mode, so check it: a base another account can enter
+        // would expose every secret under it. Refused, never silently changed.
+        let base_mode = fs::metadata(&self.base)
+            .map_err(|e| io_error("inspect the secrets directory", &e))?
+            .permissions()
+            .mode()
+            & 0o7777;
+        if base_mode & 0o077 != 0 {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "the secrets directory {} has mode {base_mode:04o}: other accounts can reach \
+                 the secrets under it. Set it with `chmod 700 {}`",
+                self.base.display(),
+                self.base.display()
+            )));
+        }
         if self.require_memory_backed {
             let f_type = filesystem_type(&self.base)
                 .map_err(|e| io_error("inspect the secrets directory's filesystem", &e))?;
@@ -286,6 +301,19 @@ fn filesystem_type(path: &Path) -> std::io::Result<i64> {
 
 #[cfg(test)]
 mod tests {
+    /// A temporary base with owner-only mode, as a real secrets base must be.
+    fn private_tempdir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn private_tempdir_in(parent: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir_in(parent).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
     use super::*;
 
     const WORKLOAD: &str = "67e55044-10b1-426f-9247-bb680e5fe0c8";
@@ -299,7 +327,7 @@ mod tests {
 
     #[test]
     fn materialize_writes_read_only_files_with_the_exact_modes() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let store = SecretStore::allowing_disk(tmp.path().join("secrets"));
         let dir = store
             .materialize(
@@ -319,7 +347,7 @@ mod tests {
 
     #[test]
     fn erase_removes_everything_and_is_idempotent() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let store = SecretStore::allowing_disk(tmp.path());
         let dir = store
             .materialize(WORKLOAD, &[secret("a", "value")])
@@ -338,7 +366,7 @@ mod tests {
 
     #[test]
     fn a_retry_replaces_a_leftover_directory() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let store = SecretStore::allowing_disk(tmp.path());
         store.materialize(WORKLOAD, &[secret("old", "1")]).unwrap();
         let dir = store.materialize(WORKLOAD, &[secret("new", "2")]).unwrap();
@@ -348,7 +376,7 @@ mod tests {
 
     #[test]
     fn invalid_input_is_refused_and_writes_nothing() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let store = SecretStore::allowing_disk(tmp.path());
         assert!(store
             .materialize("not-a-uuid", &[secret("a", "v")])
@@ -375,7 +403,7 @@ mod tests {
         if Path::new("/dev/shm").exists() {
             let f_type = filesystem_type(Path::new("/dev/shm")).unwrap();
             assert!(is_memory_backed(f_type));
-            let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+            let dir = private_tempdir_in("/dev/shm");
             let store = SecretStore::new(dir.path());
             let out = store.materialize(WORKLOAD, &[secret("a", "v")]).unwrap();
             assert_eq!(fs::read(out.join("a")).unwrap(), b"v");
@@ -490,5 +518,41 @@ mod rotation_tests {
             b"via-lease"
         );
         assert_eq!(mount.write_atomic(8, "db-password", b"x"), Err(Failed));
+#[cfg(test)]
+mod base_mode_tests {
+    use super::*;
+
+    fn one_secret() -> Vec<SecretFile> {
+        vec![SecretFile {
+            name: "postgres_password".to_string(),
+            value: b"pw-123-abc".to_vec(),
+        }]
+    }
+
+    #[test]
+    fn a_base_other_accounts_can_enter_is_refused_and_left_unchanged() {
+        let base = std::env::temp_dir().join(format!("secret-base-open-{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+        let store = SecretStore::allowing_disk(&base);
+        let id = Uuid::new_v4().to_string();
+        let err = store.materialize(&id, &one_secret()).unwrap_err();
+        assert!(err.to_string().contains("chmod 700"), "{err}");
+        let mode = fs::metadata(&base).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o755, "the base mode must not be changed silently");
+        assert!(!store.dir_for(&id).exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_base_only_its_owner_can_enter_is_accepted() {
+        let base = std::env::temp_dir().join(format!("secret-base-owner-{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let store = SecretStore::allowing_disk(&base);
+        let id = Uuid::new_v4().to_string();
+        store.materialize(&id, &one_secret()).unwrap();
+        assert!(store.dir_for(&id).join("postgres_password").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

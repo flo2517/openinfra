@@ -133,6 +133,12 @@ pub struct ContainerSpec {
     /// ADR-054 §5: the GPUs this container may see, chosen by the Agent. Empty
     /// means no GPU.
     pub gpu_device_ids: Vec<String>,
+    /// Extra environment entries `NAME=value`, appended after the GPU guard.
+    /// Empty for every workload today. Used for non-secret settings only
+    /// (a secret is passed as a file, never here).
+    pub env: Vec<String>,
+    /// Command override. Empty keeps the image's own command.
+    pub cmd: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -565,6 +571,39 @@ impl BollardEngine {
     }
 }
 
+/// Environment names the Agent sets itself. A spec may not name them.
+const AGENT_ENV_NAMES: &[&str] = &["NVIDIA_VISIBLE_DEVICES"];
+
+/// Refuses an environment that the Agent's own guard could be overridden with: an entry without
+/// `=`, a name the Agent sets, or a duplicate name. Docker keeps the last duplicate, so a
+/// duplicate would let a spec win over the guard.
+pub(crate) fn check_env(env: &[String]) -> Result<(), ExecutorError> {
+    let mut seen = std::collections::HashSet::new();
+    for entry in env {
+        let Some((name, _)) = entry.split_once('=') else {
+            return Err(ExecutorError::InvalidRequest(
+                "environment entries must be NAME=value".to_string(),
+            ));
+        };
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(ExecutorError::InvalidRequest(
+                "environment names are ASCII letters, digits and underscores".to_string(),
+            ));
+        }
+        if AGENT_ENV_NAMES.contains(&name) {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "{name} is set by the Agent and cannot be given in a spec"
+            )));
+        }
+        if !seen.insert(name) {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "environment name {name} is given twice"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The create request for one workload container.
 fn container_config(spec: &ContainerSpec, mut host_config: HostConfig) -> Config<String> {
     // The device request and the visibility variable are set together so
@@ -573,7 +612,16 @@ fn container_config(spec: &ContainerSpec, mut host_config: HostConfig) -> Config
     Config {
         image: Some(spec.image.clone()),
         labels: Some(spec.labels.clone()),
-        env: Some(vec![gpu_visibility_env(&spec.gpu_device_ids)]),
+        env: Some(
+            std::iter::once(gpu_visibility_env(&spec.gpu_device_ids))
+                .chain(spec.env.iter().cloned())
+                .collect(),
+        ),
+        cmd: if spec.cmd.is_empty() {
+            None
+        } else {
+            Some(spec.cmd.clone())
+        },
         host_config: Some(host_config),
         ..Default::default()
     }
@@ -651,6 +699,7 @@ impl ContainerEngine for BollardEngine {
             },
             ..Default::default()
         };
+        check_env(&spec.env)?;
         let config = container_config(spec, host_config);
         let options = CreateContainerOptions {
             name: spec.name.clone(),
@@ -1510,6 +1559,8 @@ impl DockerExecutor {
                 security_group_rules,
                 secrets_dir: None,
                 gpu_device_ids: Vec::new(),
+                env: Vec::new(),
+                cmd: Vec::new(),
             },
         ))
     }
@@ -3031,6 +3082,8 @@ mod tests {
             security_group_rules: None,
             secrets_dir: None,
             gpu_device_ids: vec!["1".to_string()],
+            env: Vec::new(),
+            cmd: Vec::new(),
         };
         let config = container_config(&spec, HostConfig::default());
         assert_eq!(
@@ -3069,6 +3122,12 @@ mod tests {
     async fn deploy_materializes_secrets_mounts_them_and_stop_erases_them() {
         let directory = tempfile::tempdir().expect("directory");
         let secrets_root = tempfile::tempdir().expect("secrets root");
+        // A secrets base must be owner-only: the store refuses one other accounts can enter.
+        std::fs::set_permissions(
+            secrets_root.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("owner-only secrets root");
         let engine = Arc::new(FakeEngine::default());
         let mut executor = executor(engine.clone(), directory.path(), 2);
         executor.secret_store = SecretStore::allowing_disk(secrets_root.path());
@@ -5019,6 +5078,8 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             secrets_dir: None,
+            env: Vec::new(),
+            cmd: Vec::new(),
         };
         let container_id = engine
             .create(&spec)
@@ -5049,6 +5110,8 @@ mod container_config_tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             secrets_dir: None,
+            env: Vec::new(),
+            cmd: Vec::new(),
         };
         let config = container_config(&spec, HostConfig::default());
         assert_eq!(
@@ -5354,5 +5417,21 @@ mod routing_tests {
 
         assert_eq!(docker.stopped.lock().expect("lock").len(), 1);
         assert!(vm.stopped.lock().expect("lock").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod env_guard_tests {
+    use super::*;
+
+    #[test]
+    fn a_spec_cannot_name_the_gpu_guard_or_repeat_a_name() {
+        assert!(check_env(&["NVIDIA_VISIBLE_DEVICES=all".to_string()]).is_err());
+        assert!(check_env(&["A=1".to_string(), "A=2".to_string()]).is_err());
+        assert!(check_env(&["NOEQUALS".to_string()]).is_err());
+        assert!(check_env(&["=value".to_string()]).is_err());
+        assert!(check_env(&["A-B=1".to_string()]).is_err());
+        assert!(check_env(&["A=1".to_string(), "B=2".to_string()]).is_ok());
+        assert!(check_env(&[]).is_ok());
     }
 }

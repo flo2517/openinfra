@@ -24,7 +24,8 @@ resource "openinfra_workload" "api" {
   wallet_path     = "~/.openinfra/tenant.wallet"
   chain           = "http://127.0.0.1:9944/"
   mailboxes       = ["mailbox-locator-1"]
-  image           = "docker.io/library/nginx:1.27"
+  # nginx:1.27, pinned by digest (Amazon public registry copy of the official image)
+  image           = "public.ecr.aws/docker/library/nginx@sha256:6784fb0834aa7dbbe12e3d7471e69c290df3e6ba810dc38b34ae33d3c1c05f7d"
   cpu_millicores  = 500
   ram_mb          = 256
   storage_gb      = 1

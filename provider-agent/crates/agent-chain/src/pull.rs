@@ -1614,11 +1614,10 @@ mod tests {
         // delivery locator pointing at the mailbox.
         let lease_id = 7u64;
         let spec = {
-            // The pinned serialization's payload is opaque to the delivery
-            // component (the hook decodes it): any bytes whose v2 hash the
-            // lease commits to will do -- the commitment check is the point.
+            // The pinned serialization's payload must scan as proto3 (a valid
+            // top-level field), and the lease commits to its v2 hash.
             let mut spec = vec![0xa5u8; 32];
-            spec.extend_from_slice(b"payload-bytes-for-the-delivery-test");
+            spec.extend_from_slice(&[0x0a, 0x04, b't', b'e', b's', b't']);
             spec
         };
         let mut lease = active_lease(account);
@@ -1699,7 +1698,7 @@ mod tests {
 
     fn delivery_spec_bytes() -> Vec<u8> {
         let mut spec = vec![0xa5u8; 32];
-        spec.extend_from_slice(b"payload-bytes-for-the-delivery-test");
+        spec.extend_from_slice(&[0x0a, 0x04, b't', b'e', b's', b't']);
         spec
     }
 
