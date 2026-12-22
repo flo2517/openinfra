@@ -25,9 +25,13 @@ pub fn info(genesis: &[u8; 32], lease_id: u64, sequence: u64) -> Vec<u8> {
     out
 }
 
-/// Opens an order envelope with the provider's key. A failed open reveals nothing.
-pub fn open(key: &PrivateKey, info: &[u8], envelope: &[u8]) -> Result<Vec<u8>, ()> {
-    hybridkem::open(key, info, envelope).map_err(|_| ())
+/// A failed open. It carries no reason, so a failure reveals nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OpenFailed;
+
+/// Opens an order envelope with the provider's key.
+pub fn open(key: &PrivateKey, info: &[u8], envelope: &[u8]) -> Result<Vec<u8>, OpenFailed> {
+    hybridkem::open(key, info, envelope).map_err(|_| OpenFailed)
 }
 
 #[cfg(test)]

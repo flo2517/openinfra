@@ -536,6 +536,33 @@ mod adapter_tests {
     }
 
     #[test]
+    fn the_volume_id_matches_the_shared_vectors() {
+        // The vectors file is plain JSON with one uuid and one hex id per case. The two
+        // values are read in order from the text; the file is checked in with the tests.
+        let text = include_str!("../../../../sdk/vectors/snapshot-volume-id.json");
+        let field = |name: &str, from: usize| -> (String, usize) {
+            let key = format!("\"{name}\": \"");
+            let at = text[from..].find(&key).expect("field") + from + key.len();
+            let end = text[at..].find('"').expect("end") + at;
+            (text[at..end].to_string(), end)
+        };
+        let mut at = 0;
+        let mut count = 0;
+        while let Some(found) = text[at..].find("\"volume_uuid\": \"") {
+            let (uuid, after_uuid) = field("volume_uuid", at + found);
+            let (want, after_hex) = field("volume_id_hex", after_uuid);
+            let got: String = volume_id_of(&uuid)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(got, want, "uuid {uuid}");
+            at = after_hex;
+            count += 1;
+        }
+        assert!(count >= 3, "the vectors file has its cases");
+    }
+
+    #[test]
     fn an_active_lease_of_this_provider_is_live_and_assigned() {
         let f = facts_from_view(Some(&view(PROVIDER, true)), PROVIDER);
         assert_eq!(
