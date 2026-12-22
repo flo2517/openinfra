@@ -67,6 +67,12 @@ impl FinalityTracker {
         }
     }
 
+    /// The highest finalized number this source has trusted, once it has
+    /// seen one. A rebuilt client may not report a head below it.
+    pub(crate) fn floor(&self) -> Option<u64> {
+        self.initialized.then_some(self.last_number)
+    }
+
     /// Records an observation of the finalized head's number; returns how
     /// long ago the head last advanced (zero right after an advance).
     pub(crate) fn observe(&mut self, number: u64, now: Instant) -> Duration {

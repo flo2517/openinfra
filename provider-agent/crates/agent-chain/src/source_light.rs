@@ -25,6 +25,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_core::ChainSettings;
+use smoldot_light::platform::default::DefaultPlatform;
+use smoldot_light::{
+    AddChainConfig, AddChainConfigJsonRpc, AddChainSuccess, ChainId, Client, JsonRpcResponses,
+};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::verifier::{
@@ -50,6 +54,239 @@ const ANNOUNCED_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The client name/version smoldot reports in `system_name`/`system_version`
 /// and uses in its p2p handshake.
 const CLIENT_NAME: &str = "openinfra-agent";
+
+/// How long the embedded client may go without a usable response before the
+/// Agent rebuilds it, when the silence is timeouts. A synced client answers
+/// the Agent's reads in seconds, and one read is bounded by RPC_TIMEOUT, so
+/// five minutes of timeouts means the client is wedged.
+const WEDGE_WINDOW: Duration = Duration::from_secs(300);
+
+/// The wait before the first rebuild attempt after a failure. It doubles after
+/// each attempt up to BACKOFF_CAP, and a usable response resets it.
+const BACKOFF_FIRST: Duration = Duration::from_secs(5);
+const BACKOFF_CAP: Duration = Duration::from_secs(300);
+
+/// What the Agent answers while the client is being rebuilt, and after a
+/// one-shot command has spent its single rebuild.
+const REBUILDING_MESSAGE: &str =
+    "the light client is being rebuilt; reads are refused until it syncs again";
+const SPENT_MESSAGE: &str =
+    "the light client stopped answering and its one rebuild is spent; run the command again";
+
+/// The embedded client and the handles that drive it, kept together so a
+/// rebuild replaces all of them at once.
+struct StartedClient {
+    client: Client<DefaultPlatform, ()>,
+    chain_id: ChainId,
+    responses: JsonRpcResponses<DefaultPlatform>,
+}
+
+/// Starts a fresh embedded smoldot client for the sanitized spec. Used once at
+/// connect and again on each rebuild, always from the same spec bytes, so the
+/// genesis pin and the boot-peer census of ADR-044 Amendment 5 apply unchanged.
+fn start_client(specification: &str) -> Result<StartedClient, ChainError> {
+    let platform = DefaultPlatform::new(
+        CLIENT_NAME.to_string(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    );
+    let mut client = Client::new(platform);
+    let AddChainSuccess {
+        chain_id,
+        json_rpc_responses,
+    } = client
+        .add_chain(AddChainConfig {
+            user_data: (),
+            specification,
+            database_content: "",
+            potential_relay_chains: std::iter::empty(),
+            json_rpc: AddChainConfigJsonRpc::Enabled {
+                // The Agent is its own only JSON-RPC client: it issues
+                // requests sequentially and drains every response, so an
+                // unbounded queue cannot be abused by an untrusted party.
+                max_pending_requests: NonZero::new(u32::MAX).expect("non-zero"),
+                max_subscriptions: 8,
+            },
+        })
+        .map_err(|error| {
+            ChainError::Source(format!("smoldot rejected the chain spec: {error:?}"))
+        })?;
+    let responses = json_rpc_responses
+        .ok_or_else(|| ChainError::Source("smoldot returned no JSON-RPC endpoint".to_string()))?;
+    Ok(StartedClient {
+        client,
+        chain_id,
+        responses,
+    })
+}
+
+/// What one exchange with the embedded client told the watch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exchange {
+    /// A response with the request's id arrived.
+    Responded,
+    /// The read timed out, or smoldot refused the request.
+    Silent,
+    /// The response stream ended: the client's services are gone.
+    Ended,
+}
+
+/// One JSON-RPC exchange on the live client: send the request, then wait for
+/// the response whose id matches. Notifications and stale responses are
+/// skipped. A timeout or a closed stream is an explicit refusal for this
+/// caller, and the exchange reports what it says about the client.
+async fn send_and_wait(
+    live: &mut StartedClient,
+    request: String,
+    id: u64,
+) -> (Result<String, ChainError>, Exchange) {
+    if let Err(error) = live.client.json_rpc_request(request, live.chain_id) {
+        return (
+            Err(ChainError::Source(format!(
+                "smoldot queue rejected the request: {error:?}"
+            ))),
+            Exchange::Silent,
+        );
+    }
+    loop {
+        match tokio::time::timeout(RPC_TIMEOUT, live.responses.next()).await {
+            Err(_elapsed) => return (Err(ChainError::Timeout), Exchange::Silent),
+            // The chain was removed / the service ended.
+            Ok(None) => {
+                return (
+                    Err(ChainError::Source(
+                        "the light client's JSON-RPC service ended".to_string(),
+                    )),
+                    Exchange::Ended,
+                )
+            }
+            Ok(Some(text)) => {
+                if parse_response_id(&text) == Some(id) {
+                    return (Ok(text), Exchange::Responded);
+                }
+            }
+        }
+    }
+}
+
+/// The verdict of the watch on one exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchAction {
+    Keep,
+    /// Rebuild the embedded client now.
+    Rebuild,
+    /// Stop rebuilding: a one-shot command has spent its single rebuild.
+    GiveUp,
+}
+
+/// Decides when the embedded client must be rebuilt. A closed response stream
+/// is a sure sign and rebuilds at once, with a growing wait between attempts.
+/// Repeated timeouts rebuild only after WEDGE_WINDOW without a usable response.
+/// A usable response resets everything. A one-shot command may rebuild only
+/// `rebuild_budget` times before it gives up.
+#[derive(Debug)]
+struct WedgeWatch {
+    /// Start of the current run of timeouts, if one is open.
+    failing_since: Option<Instant>,
+    /// The earliest moment the next rebuild attempt may run.
+    next_attempt: Option<Instant>,
+    backoff: Duration,
+    rebuilds_left: Option<u32>,
+    given_up: bool,
+}
+
+impl WedgeWatch {
+    fn new(rebuild_budget: Option<u32>) -> Self {
+        Self {
+            failing_since: None,
+            next_attempt: None,
+            backoff: BACKOFF_FIRST,
+            rebuilds_left: rebuild_budget,
+            given_up: false,
+        }
+    }
+
+    /// Records one exchange and says what must happen now.
+    fn observe(&mut self, now: Instant, exchange: Exchange) -> WatchAction {
+        if self.given_up {
+            return WatchAction::Keep;
+        }
+        if exchange == Exchange::Responded {
+            self.failing_since = None;
+            self.next_attempt = None;
+            self.backoff = BACKOFF_FIRST;
+            return WatchAction::Keep;
+        }
+        let since = *self.failing_since.get_or_insert(now);
+        let due =
+            exchange == Exchange::Ended || now.saturating_duration_since(since) >= WEDGE_WINDOW;
+        if !due || self.next_attempt.is_some_and(|at| now < at) {
+            return WatchAction::Keep;
+        }
+        if self.rebuilds_left == Some(0) {
+            self.given_up = true;
+            return WatchAction::GiveUp;
+        }
+        if let Some(left) = self.rebuilds_left.as_mut() {
+            *left -= 1;
+        }
+        self.failing_since = None;
+        self.next_attempt = Some(now + self.backoff);
+        self.backoff = (self.backoff * 2).min(BACKOFF_CAP);
+        WatchAction::Rebuild
+    }
+}
+
+/// Records one exchange and carries out the watch's verdict. A rebuild tears
+/// the old chain down first (its response stream ends and smoldot's services
+/// stop) and then starts a fresh client from the same spec. If the rebuild
+/// fails, `live` stays empty: reads are refused, and the next attempt follows
+/// the backoff. Running workloads are never touched here.
+fn act_on(
+    watch: &mut WedgeWatch,
+    now: Instant,
+    exchange: Exchange,
+    live: &mut Option<StartedClient>,
+    specification: &str,
+) {
+    let action = watch.observe(now, exchange);
+    if action == WatchAction::Keep {
+        return;
+    }
+    if let Some(mut dead) = live.take() {
+        let _removed_user_data: () = dead.client.remove_chain(dead.chain_id);
+    }
+    if action == WatchAction::GiveUp {
+        tracing::error!(
+            "light client stopped answering and its one rebuild is spent; \
+             the one-shot command fails"
+        );
+        return;
+    }
+    tracing::error!(
+        "light client wedged: rebuilding the embedded client. Reads are refused \
+         until it syncs again"
+    );
+    match start_client(specification) {
+        Ok(fresh) => *live = Some(fresh),
+        Err(error) => tracing::error!(
+            %error,
+            "light client rebuild failed; the next attempt follows the backoff"
+        ),
+    }
+}
+
+/// Refuses a finalized head below the floor this source has already trusted.
+/// A rebuilt client starts from whatever its peers report, so a head that went
+/// backwards is refused rather than taken: a rebuild is not a way around the
+/// eclipse rule (ADR-044 Amendment 5).
+fn check_not_below_floor(floor: Option<u64>, number: u64) -> Result<(), ChainError> {
+    match floor {
+        Some(floor) if number < floor => Err(ChainError::Source(format!(
+            "the finalized head went backwards: #{number} is below the trusted #{floor}; refusing it"
+        ))),
+        _ => Ok(()),
+    }
+}
 
 struct RpcCommand {
     request: String,
@@ -129,94 +366,72 @@ impl LightClientSource {
         max_finality_lag: u64,
         max_finality_stale: Duration,
     ) -> Result<Self, ChainError> {
-        use smoldot_light::platform::default::DefaultPlatform;
-        use smoldot_light::{AddChainConfig, AddChainConfigJsonRpc, AddChainSuccess, Client};
+        Self::connect_with_policy(spec, expected, max_finality_lag, max_finality_stale, None).await
+    }
 
+    /// [`LightClientSource::connect_with_gates`] with the rebuild budget made
+    /// explicit: `None` for the daemon (rebuilds as often as a wedge needs),
+    /// `Some(n)` for one-shot commands (at most `n` rebuilds, then they fail
+    /// with a named message).
+    pub async fn connect_with_policy(
+        spec: ChainSpecDocument,
+        expected: ExpectedRuntimeVersion,
+        max_finality_lag: u64,
+        max_finality_stale: Duration,
+        rebuild_budget: Option<u32>,
+    ) -> Result<Self, ChainError> {
         let state_root_hash = spec.state_root_hash();
         let specification = spec.sanitized_spec_json().to_string();
 
-        let platform = DefaultPlatform::new(
-            CLIENT_NAME.to_string(),
-            env!("CARGO_PKG_VERSION").to_string(),
-        );
-        let mut client = Client::new(platform);
-        let AddChainSuccess {
-            chain_id,
-            json_rpc_responses,
-        } = client
-            .add_chain(AddChainConfig {
-                user_data: (),
-                specification: &specification,
-                database_content: "",
-                potential_relay_chains: std::iter::empty(),
-                json_rpc: AddChainConfigJsonRpc::Enabled {
-                    // The Agent is its own only JSON-RPC client: it issues
-                    // requests sequentially and drains every response, so an
-                    // unbounded queue cannot be abused by an untrusted party.
-                    max_pending_requests: NonZero::new(u32::MAX).expect("non-zero"),
-                    max_subscriptions: 8,
-                },
-            })
-            .map_err(|error| {
-                ChainError::Source(format!("smoldot rejected the chain spec: {error:?}"))
-            })?;
-        let mut responses = json_rpc_responses.ok_or_else(|| {
-            ChainError::Source("smoldot returned no JSON-RPC endpoint".to_string())
-        })?;
-
+        let mut live = Some(start_client(&specification)?);
         let (commands_tx, mut commands_rx) = mpsc::unbounded_channel();
         let tracker = Arc::new(Mutex::new(FinalityTracker::new()));
         tokio::spawn(async move {
-            // Owns the Client for the source's lifetime; every command is
-            // one JSON-RPC request whose response is matched by id and
-            // forwarded to the caller exactly once. A request that times out
-            // or whose service ends is an explicit refusal for that caller;
-            // the loop then serves the next command (smoldot-light always
-            // answers every request it is given, so a stuck response means
-            // the client itself is wedged -- every later read fails the same
-            // bounded way, and the readiness gate refuses: fail-closed, per
-            // design §3.4's no-silent-fallback rule).
+            // Owns the embedded client for the source's lifetime; every command
+            // is one JSON-RPC request whose response is matched by id and
+            // forwarded to the caller exactly once. A request that times out or
+            // whose service ends is an explicit refusal for that caller. A dead
+            // client is rebuilt in place (WedgeWatch): smoldot's background
+            // threads can stop while the response stream stays open, so a dead
+            // client must not refuse forever. Until a rebuilt client syncs,
+            // every read is refused, so the readiness gate fails closed (design
+            // §3.4).
+            let mut watch = WedgeWatch::new(rebuild_budget);
             while let Some(command) = commands_rx.recv().await {
                 let RpcCommand {
                     request,
                     id,
                     responder,
                 } = command;
-                if let Err(error) = client.json_rpc_request(request, chain_id) {
-                    let _ = responder.send(Err(ChainError::Source(format!(
-                        "smoldot queue rejected the request: {error:?}"
-                    ))));
-                    continue;
-                }
-                // One request in flight per command: wait for the response
-                // whose id matches, skipping anything else, then hand the
-                // result to the caller exactly once.
-                let response = loop {
-                    match tokio::time::timeout(RPC_TIMEOUT, responses.next()).await {
-                        Err(_elapsed) => break Err(ChainError::Timeout),
-                        // The chain was removed / the service ended.
-                        Ok(None) => {
-                            break Err(ChainError::Source(
-                                "the light client's JSON-RPC service ended".to_string(),
-                            ))
-                        }
-                        Ok(Some(text)) => {
-                            // Notifications and stale responses (id mismatch
-                            // or unparseable) are skipped: the Agent issues no
-                            // subscriptions in this slice, so any unsolicited
-                            // notification is not its concern.
-                            if parse_response_id(&text) == Some(id) {
-                                break Ok(text);
+                let (outcome, exchange) = match live.as_mut() {
+                    Some(current) => send_and_wait(current, request, id).await,
+                    None => (
+                        Err(ChainError::Source(
+                            if watch.given_up {
+                                SPENT_MESSAGE
+                            } else {
+                                REBUILDING_MESSAGE
                             }
-                        }
-                    }
+                            .to_string(),
+                        )),
+                        Exchange::Ended,
+                    ),
                 };
-                let _ = responder.send(response);
+                let _ = responder.send(outcome);
+                act_on(
+                    &mut watch,
+                    Instant::now(),
+                    exchange,
+                    &mut live,
+                    &specification,
+                );
             }
             // Channel closed: tear the chain down so smoldot's services stop.
             // The typed binding satisfies remove_chain's #[must_use] without
             // clippy::let_unit_value (the user data IS unit here).
-            let _removed_user_data: () = client.remove_chain(chain_id);
+            if let Some(mut last) = live.take() {
+                let _removed_user_data: () = last.client.remove_chain(last.chain_id);
+            }
         });
 
         Ok(Self {
@@ -312,6 +527,7 @@ impl LightClientSource {
                 .tracker
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            check_not_below_floor(tracker.floor(), head.number)?;
             tracker.observe(head.number, Instant::now());
         }
         Ok(head)
@@ -711,5 +927,174 @@ mod tests {
             "the spec pipeline must reach smoldot's parser intact and fail ONLY on the \
              missing checkpoint (the named node-side gap); got: {message}"
         );
+    }
+}
+
+#[cfg(test)]
+mod wedge_tests {
+    use super::*;
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn a_client_that_keeps_answering_is_never_rebuilt() {
+        let base = Instant::now();
+        let mut watch = WedgeWatch::new(None);
+        for step in 0..100u64 {
+            assert_eq!(
+                watch.observe(base + secs(step * 60), Exchange::Responded),
+                WatchAction::Keep
+            );
+        }
+    }
+
+    #[test]
+    fn timeouts_shorter_than_the_window_do_not_rebuild() {
+        let base = Instant::now();
+        let mut watch = WedgeWatch::new(None);
+        assert_eq!(watch.observe(base, Exchange::Silent), WatchAction::Keep);
+        assert_eq!(
+            watch.observe(base + secs(60), Exchange::Silent),
+            WatchAction::Keep
+        );
+        assert_eq!(
+            watch.observe(base + WEDGE_WINDOW - secs(1), Exchange::Silent),
+            WatchAction::Keep
+        );
+    }
+
+    #[test]
+    fn timeouts_for_the_whole_window_rebuild_the_client() {
+        let base = Instant::now();
+        let mut watch = WedgeWatch::new(None);
+        assert_eq!(watch.observe(base, Exchange::Silent), WatchAction::Keep);
+        assert_eq!(
+            watch.observe(base + WEDGE_WINDOW, Exchange::Silent),
+            WatchAction::Rebuild
+        );
+    }
+
+    #[test]
+    fn a_closed_stream_rebuilds_at_once() {
+        let base = Instant::now();
+        let mut watch = WedgeWatch::new(None);
+        assert_eq!(watch.observe(base, Exchange::Ended), WatchAction::Rebuild);
+    }
+
+    #[test]
+    fn repeated_closed_streams_wait_a_growing_delay() {
+        let base = Instant::now();
+        let mut watch = WedgeWatch::new(None);
+        // Rebuilt at +0; the next attempt may run at +5.
+        assert_eq!(watch.observe(base, Exchange::Ended), WatchAction::Rebuild);
+        assert_eq!(
+            watch.observe(base + secs(1), Exchange::Ended),
+            WatchAction::Keep
+        );
+        // Rebuilt at +5; the next attempt may run at +15 (wait doubled to 10 s).
+        assert_eq!(
+            watch.observe(base + secs(5), Exchange::Ended),
+            WatchAction::Rebuild
+        );
+        assert_eq!(
+            watch.observe(base + secs(14), Exchange::Ended),
+            WatchAction::Keep
+        );
+        // Rebuilt at +15; the next attempt may run at +35 (wait 20 s).
+        assert_eq!(
+            watch.observe(base + secs(15), Exchange::Ended),
+            WatchAction::Rebuild
+        );
+        assert_eq!(
+            watch.observe(base + secs(34), Exchange::Ended),
+            WatchAction::Keep
+        );
+    }
+
+    #[test]
+    fn the_backoff_is_capped() {
+        let base = Instant::now();
+        let mut watch = WedgeWatch::new(None);
+        let mut now = base;
+        for _ in 0..20 {
+            assert_eq!(watch.observe(now, Exchange::Ended), WatchAction::Rebuild);
+            assert!(watch.backoff <= BACKOFF_CAP);
+            now += BACKOFF_CAP;
+        }
+        assert_eq!(watch.backoff, BACKOFF_CAP);
+    }
+
+    #[test]
+    fn a_response_resets_the_backoff_and_the_window() {
+        let base = Instant::now();
+        let mut watch = WedgeWatch::new(None);
+        assert_eq!(watch.observe(base, Exchange::Ended), WatchAction::Rebuild);
+        assert_eq!(
+            watch.observe(base + secs(1), Exchange::Responded),
+            WatchAction::Keep
+        );
+        assert_eq!(watch.backoff, BACKOFF_FIRST);
+        // With the backoff reset, a closed stream rebuilds at once again.
+        assert_eq!(
+            watch.observe(base + secs(2), Exchange::Ended),
+            WatchAction::Rebuild
+        );
+    }
+
+    #[test]
+    fn a_rebuild_starts_a_fresh_window() {
+        let base = Instant::now();
+        let mut watch = WedgeWatch::new(None);
+        assert_eq!(watch.observe(base, Exchange::Silent), WatchAction::Keep);
+        assert_eq!(
+            watch.observe(base + WEDGE_WINDOW, Exchange::Silent),
+            WatchAction::Rebuild
+        );
+        // The rebuilt client times out again: its window opens at +1 s, so no
+        // second rebuild is due before WEDGE_WINDOW has passed again.
+        let again = base + WEDGE_WINDOW + secs(1);
+        assert_eq!(watch.observe(again, Exchange::Silent), WatchAction::Keep);
+        assert_eq!(
+            watch.observe(again + WEDGE_WINDOW - secs(1), Exchange::Silent),
+            WatchAction::Keep
+        );
+        assert_eq!(
+            watch.observe(again + WEDGE_WINDOW, Exchange::Silent),
+            WatchAction::Rebuild
+        );
+    }
+
+    #[test]
+    fn a_one_shot_rebuilds_once_then_gives_up() {
+        let base = Instant::now();
+        let mut watch = WedgeWatch::new(Some(1));
+        assert_eq!(watch.observe(base, Exchange::Silent), WatchAction::Keep);
+        assert_eq!(
+            watch.observe(base + WEDGE_WINDOW, Exchange::Silent),
+            WatchAction::Rebuild
+        );
+        assert!(!watch.given_up);
+        let again = base + WEDGE_WINDOW + secs(1);
+        assert_eq!(watch.observe(again, Exchange::Silent), WatchAction::Keep);
+        assert_eq!(
+            watch.observe(again + WEDGE_WINDOW, Exchange::Silent),
+            WatchAction::GiveUp
+        );
+        assert!(watch.given_up);
+        // Once it has given up, the watch says nothing more.
+        assert_eq!(
+            watch.observe(again + WEDGE_WINDOW + secs(1), Exchange::Ended),
+            WatchAction::Keep
+        );
+    }
+
+    #[test]
+    fn a_finalized_head_below_the_trusted_one_is_refused() {
+        assert!(check_not_below_floor(None, 3).is_ok());
+        assert!(check_not_below_floor(Some(10), 10).is_ok());
+        assert!(check_not_below_floor(Some(10), 11).is_ok());
+        assert!(check_not_below_floor(Some(10), 9).is_err());
     }
 }
