@@ -433,7 +433,17 @@ and a rejection re-applies it, only while the disputed round is still the latest
 
 `pallet-network-validator` moves to storage version 1: the upgrade stores the active set for the
 round in progress and the one before it. A round disputed before the upgrade has no bond and is
-settled without one.
+settled without one. No round is recorded as the latest closed one until the first close after the
+upgrade, so for a few rounds an older round closed late can write over a newer score until the
+next close.
+
+### Limits
+
+- A round takes one dispute in its life, so a friendly dispute can take the place of the
+  provider's own. Governance can still uphold it.
+- Once the validators are the governing members (ADR-049), those counted in a disputed round also
+  judge it. Abstaining is enough for the dispute to end unruled, and with a small validator set
+  they can be the missing majority. There is no recusal rule.
 
 ### Tests required
 

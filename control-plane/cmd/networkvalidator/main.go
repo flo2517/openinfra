@@ -160,7 +160,7 @@ func dispute(ctx context.Context, registrar *blockchainbridge.Registrar, provide
 	if err := registrar.DisputeRound(ctx, provider, round, dimension); err != nil {
 		return fmt.Errorf("dispute_round: %w", err)
 	}
-	fmt.Printf("dispute_round submitted for provider=%s round=%d dimension=%s; it reserves a dispute bond, returned if governance upholds the dispute and burned otherwise\n", providerHex, round, dimension)
+	fmt.Printf("dispute_round submitted for provider=%s round=%d dimension=%s; it reserves a dispute bond, burned if governance rejects the dispute and returned otherwise\n", providerHex, round, dimension)
 	return nil
 }
 

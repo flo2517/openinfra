@@ -77,6 +77,13 @@
 //! only to the account, not to this pallet's own `stake` bookkeeping -- see
 //! `pallet-escrow`'s module doc comment for the full mechanism this guards
 //! against.
+//!
+//! Separating the roles is not complete: a provider that disputes holds its
+//! dispute bond next to its provider bond, and the guard above is checked at
+//! registration only. What protects each amount is that every operation on the
+//! reserve is capped to its own recorded figure: a slash, a burn, a return and
+//! a withdrawal take at most the recorded stake or bond, and escrow moves only
+//! its own amounts.
 
 extern crate alloc;
 
