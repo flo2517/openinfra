@@ -178,6 +178,9 @@ func runQueueRecover(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if err := checkStoredGenesis(*walletPath, genesis); err != nil {
+		return err
+	}
 	pol, err := recoverPolicyLoader(*bundlePath, *chainURL, *pallet, queueID)
 	if err != nil {
 		return fmt.Errorf("refusing: the replica set and quorum are not confirmed by the finalized chain: %w", err)

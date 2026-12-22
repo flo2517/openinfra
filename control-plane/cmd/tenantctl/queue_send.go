@@ -328,6 +328,14 @@ func runQueueSend(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "sequence %d is pending: resending it\n", st.Pending.Sequence)
 	}
 
+	genesis, err := queueHex32("--genesis-hex", *genesisHex)
+	if err != nil {
+		return err
+	}
+	if err := checkStoredGenesis(*walletPath, genesis); err != nil {
+		return err
+	}
+
 	var passphrase tenantwallet.PassphraseFunc = memoPassphrase(promptPassphrase)
 	edSeed, err := tenantwallet.LoadSeed(*walletPath, passphrase, os.Stderr)
 	if err != nil {

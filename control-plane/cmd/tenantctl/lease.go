@@ -85,6 +85,7 @@ func runStatus(args []string) error {
 
 func runStop(args []string) error {
 	flags := flag.NewFlagSet("tenantctl stop", flag.ContinueOnError)
+	genesisOpts := genesisFlags(flags)
 	walletPath := flags.String("wallet", "", "the tenant's wallet seed file or keystore (the lease's consumer -- the signer)")
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint (loopback, or remote with --trust-rpc)")
 	leaseID := flags.Uint64("lease-id", 0, "the lease to stop")
@@ -119,6 +120,9 @@ func runStop(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if _, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr); err != nil {
+		return err
+	}
 	if err := client.RequestCompletion(ctx, *leaseID, time.Duration(*waitSecs)*time.Second); err != nil {
 		return err
 	}

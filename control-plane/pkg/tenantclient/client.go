@@ -151,6 +151,8 @@ type Client struct {
 	httpClient *http.Client
 	privateKey ed25519.PrivateKey
 	account    [32]byte
+	// pinned, when set, is the one chain genesis this client signs for (see PinGenesis).
+	pinned *[32]byte
 }
 
 // NewClient builds the client from a chain endpoint and the tenant's 32-byte
