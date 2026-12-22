@@ -170,24 +170,30 @@ func resolveSigningGenesis(ctx context.Context, client *tenantclient.Client, wal
 
 // checkStoredGenesis is for a command that names its genesis but does not read
 // the chain (queue send, ack, receive and recover). A wallet with a pin must name
-// that genesis. A wallet with no pin is pinned to the one named here, on first
-// use, like every other signing command. The command does not ask a node, so the
-// first named value is what the pin records: a tenant should name the genesis of
-// the network it means to use before the first send.
-func checkStoredGenesis(walletPath string, genesis [32]byte) error {
+// that genesis, unless accept re-pins it on purpose. A wallet with no pin is
+// pinned to the one named here, on first use. The command does not ask a node, so
+// the first named value is what the pin records: name the genesis of the network
+// you mean to use before the first send.
+func checkStoredGenesis(walletPath string, genesis [32]byte, accept bool) error {
 	stored, err := readGenesisPin(walletPath)
 	if err != nil {
 		return err
 	}
-	if stored != nil {
-		if *stored != genesis {
-			return fmt.Errorf("the wallet is pinned to genesis %x but the command names %x: refusing to sign", *stored, genesis)
-		}
+	if stored != nil && *stored == genesis {
 		return nil
+	}
+	if stored != nil && !accept {
+		return fmt.Errorf("the wallet is pinned to genesis %x but the command names %x: refusing to sign. "+
+			"To move this wallet to %x, run the same command again with --accept-genesis. It re-pins the wallet, so do it only for the network you mean to use",
+			*stored, genesis, genesis)
 	}
 	if err := writeGenesisPin(walletPath, genesis); err != nil {
 		return fmt.Errorf("pin the wallet to genesis %x: %w", genesis, err)
 	}
-	fmt.Fprintf(os.Stderr, "tenantctl: pinned %s to genesis %x (later runs refuse a different one)\n", walletPath, genesis)
+	if stored != nil {
+		fmt.Fprintf(os.Stderr, "tenantctl: re-pinned %s to genesis %x (--accept-genesis)\n", walletPath, genesis)
+	} else {
+		fmt.Fprintf(os.Stderr, "tenantctl: pinned %s to genesis %x (later runs refuse a different one)\n", walletPath, genesis)
+	}
 	return nil
 }

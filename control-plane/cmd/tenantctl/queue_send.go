@@ -271,6 +271,7 @@ func runQueueSend(args []string, out io.Writer) error {
 	walletPath := fs.String("wallet", "", "tenant wallet seed file or keystore (the producer's Ed25519 key)")
 	agent := fs.String("agent", "", "the Agent's loopback address (the queue RPCs are forwarded there)")
 	genesisHex := fs.String("genesis-hex", "", "the chain's genesis hash, 32 bytes of hex")
+	acceptGenesis := fs.Bool("accept-genesis", false, "re-pin this wallet to --genesis-hex (only when you mean to use that network)")
 	providerHex := fs.String("provider-hex", "", "the provider's account, 32 bytes of hex")
 	leaseID := fs.Uint64("lease-id", 0, "the lease the caller holds")
 	queueIDHex := fs.String("queue-id-hex", "", "the queue id from `queue create`, hex")
@@ -332,7 +333,7 @@ func runQueueSend(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := checkStoredGenesis(*walletPath, genesis); err != nil {
+	if err := checkStoredGenesis(*walletPath, genesis, *acceptGenesis); err != nil {
 		return err
 	}
 
@@ -355,7 +356,7 @@ func runQueueSend(args []string, out io.Writer) error {
 	}
 
 	producerKey := compositesig.ShortID(ck.PublicKey())
-	qf := &queueFlags{wallet: *walletPath, agent: *agent, genesisHex: *genesisHex,
+	qf := &queueFlags{wallet: *walletPath, agent: *agent, genesisHex: *genesisHex, acceptGenesis: *acceptGenesis,
 		providerHex: *providerHex, leaseID: *leaseID, ttl: *ttl,
 		queueID: *queueIDHex, producerHex: hex.EncodeToString(producerKey[:])}
 	if err := qf.check(); err != nil {
