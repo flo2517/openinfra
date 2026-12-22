@@ -2,6 +2,7 @@ package tenantdbkeys
 
 import (
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/pbkdf2"
 	"crypto/sha256"
 	"crypto/x509"
@@ -126,7 +127,7 @@ func TestScramVerifierMatchesThePasswordItWasMadeFrom(t *testing.T) {
 }
 
 func hmacOf(key []byte, label string) []byte {
-	mac := hmacNew(key)
+	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(label))
 	return mac.Sum(nil)
 }

@@ -19,7 +19,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"hash"
 	"io/fs"
 	"math/big"
 	"net/url"
@@ -68,8 +67,12 @@ func Generate(workloadID string, now time.Time) (Material, error) {
 	if err != nil {
 		return Material{}, fmt.Errorf("tenantdbkeys: root key: %w", err)
 	}
+	rootSerial, err := randomSerial()
+	if err != nil {
+		return Material{}, err
+	}
 	rootTemplate := &x509.Certificate{
-		SerialNumber:          randomSerial(),
+		SerialNumber:          rootSerial,
 		Subject:               pkix.Name{CommonName: "openinfra managed database root " + workloadID},
 		NotBefore:             now.Add(-time.Minute),
 		NotAfter:              now.Add(CertLifetime),
@@ -90,8 +93,12 @@ func Generate(workloadID string, now time.Time) (Material, error) {
 	if err != nil {
 		return Material{}, fmt.Errorf("tenantdbkeys: server key: %w", err)
 	}
+	serverSerial, err := randomSerial()
+	if err != nil {
+		return Material{}, err
+	}
 	serverTemplate := &x509.Certificate{
-		SerialNumber: randomSerial(),
+		SerialNumber: serverSerial,
 		Subject:      pkix.Name{CommonName: name},
 		DNSNames:     []string{name},
 		NotBefore:    now.Add(-time.Minute),
@@ -242,12 +249,12 @@ func hmacSHA256(key, data []byte) []byte {
 	return mac.Sum(nil)
 }
 
-func randomSerial() *big.Int {
+func randomSerial() (*big.Int, error) {
 	n, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))
 	if err != nil {
-		panic(fmt.Sprintf("tenantdbkeys: serial: %v", err))
+		return nil, fmt.Errorf("tenantdbkeys: serial: %w", err)
 	}
-	return n.Add(n, big.NewInt(1))
+	return n.Add(n, big.NewInt(1)), nil
 }
 
 // randomPassword is 256 random bits, base64url without padding: 43 characters, no quote or space.
@@ -258,5 +265,3 @@ func randomPassword() (string, error) {
 	}
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
-
-func hmacNew(key []byte) hash.Hash { return hmac.New(sha256.New, key) }
