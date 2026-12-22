@@ -263,12 +263,20 @@ func (x *ReceiveRequest) GetMaxReceives() uint32 {
 }
 
 type ReceiveResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Sequence      uint64                 `protobuf:"varint,1,opt,name=sequence,proto3" json:"sequence,omitempty"`
-	Ciphertext    []byte                 `protobuf:"bytes,2,opt,name=ciphertext,proto3" json:"ciphertext,omitempty"`
-	Signature     []byte                 `protobuf:"bytes,3,opt,name=signature,proto3" json:"signature,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Sequence   uint64                 `protobuf:"varint,1,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	Ciphertext []byte                 `protobuf:"bytes,2,opt,name=ciphertext,proto3" json:"ciphertext,omitempty"`
+	Signature  []byte                 `protobuf:"bytes,3,opt,name=signature,proto3" json:"signature,omitempty"` // the producer's composite signature over the entry core
+	// Entry fields the consumer needs to rebuild the signed core and to open the
+	// payload (ADR-060 Amendment 3). The consumer checks all of them; the node is
+	// not trusted for any of them.
+	PayloadHash    []byte `protobuf:"bytes,4,opt,name=payload_hash,json=payloadHash,proto3" json:"payload_hash,omitempty"`         // 32 bytes
+	PrevEntryHash  []byte `protobuf:"bytes,5,opt,name=prev_entry_hash,json=prevEntryHash,proto3" json:"prev_entry_hash,omitempty"` // 32 bytes
+	Group          []byte `protobuf:"bytes,6,opt,name=group,proto3" json:"group,omitempty"`
+	CiphertextHash []byte `protobuf:"bytes,7,opt,name=ciphertext_hash,json=ciphertextHash,proto3" json:"ciphertext_hash,omitempty"` // 32 bytes, sha256 of ciphertext
+	Deadline       uint64 `protobuf:"varint,8,opt,name=deadline,proto3" json:"deadline,omitempty"`                                  // finalized block number
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ReceiveResponse) Reset() {
@@ -320,6 +328,41 @@ func (x *ReceiveResponse) GetSignature() []byte {
 		return x.Signature
 	}
 	return nil
+}
+
+func (x *ReceiveResponse) GetPayloadHash() []byte {
+	if x != nil {
+		return x.PayloadHash
+	}
+	return nil
+}
+
+func (x *ReceiveResponse) GetPrevEntryHash() []byte {
+	if x != nil {
+		return x.PrevEntryHash
+	}
+	return nil
+}
+
+func (x *ReceiveResponse) GetGroup() []byte {
+	if x != nil {
+		return x.Group
+	}
+	return nil
+}
+
+func (x *ReceiveResponse) GetCiphertextHash() []byte {
+	if x != nil {
+		return x.CiphertextHash
+	}
+	return nil
+}
+
+func (x *ReceiveResponse) GetDeadline() uint64 {
+	if x != nil {
+		return x.Deadline
+	}
+	return 0
 }
 
 type AckRequest struct {
@@ -548,13 +591,18 @@ const file_openinfra_queue_v1_queue_proto_rawDesc = "" +
 	"\bqueue_id\x18\x01 \x01(\fR\aqueueId\x12!\n" +
 	"\fproducer_key\x18\x02 \x01(\fR\vproducerKey\x12+\n" +
 	"\x11visibility_blocks\x18\x03 \x01(\x04R\x10visibilityBlocks\x12!\n" +
-	"\fmax_receives\x18\x04 \x01(\rR\vmaxReceives\"k\n" +
+	"\fmax_receives\x18\x04 \x01(\rR\vmaxReceives\"\x91\x02\n" +
 	"\x0fReceiveResponse\x12\x1a\n" +
 	"\bsequence\x18\x01 \x01(\x04R\bsequence\x12\x1e\n" +
 	"\n" +
 	"ciphertext\x18\x02 \x01(\fR\n" +
 	"ciphertext\x12\x1c\n" +
-	"\tsignature\x18\x03 \x01(\fR\tsignature\"f\n" +
+	"\tsignature\x18\x03 \x01(\fR\tsignature\x12!\n" +
+	"\fpayload_hash\x18\x04 \x01(\fR\vpayloadHash\x12&\n" +
+	"\x0fprev_entry_hash\x18\x05 \x01(\fR\rprevEntryHash\x12\x14\n" +
+	"\x05group\x18\x06 \x01(\fR\x05group\x12'\n" +
+	"\x0fciphertext_hash\x18\a \x01(\fR\x0eciphertextHash\x12\x1a\n" +
+	"\bdeadline\x18\b \x01(\x04R\bdeadline\"f\n" +
 	"\n" +
 	"AckRequest\x12\x19\n" +
 	"\bqueue_id\x18\x01 \x01(\fR\aqueueId\x12!\n" +

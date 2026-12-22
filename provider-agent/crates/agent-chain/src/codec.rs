@@ -484,6 +484,11 @@ pub const MAX_DELIVERY_LOCATORS: usize = 2;
 /// prefixes differ).
 pub const SPEC_HASH_DOMAIN_V2: &[u8] = b"openinfra-spec-v2\0";
 
+/// ADR-058 tenant-side amendment §1: a spec carrying the database block (DeployRequest
+/// field 19) commits with the v3 domain. An Agent that only knows v2 computes a different
+/// hash, so it refuses the spec rather than running it as an ordinary workload.
+pub const SPEC_HASH_DOMAIN_V3: &[u8] = b"openinfra-spec-v3\0";
+
 /// `pallet_timestamp`'s runtime pallet name in storage keys (the chain's own
 /// clock -- the pull path's lease_end wall-clock anchor, delivery.rs).
 pub const TIMESTAMP_PALLET_NAME: &str = "Timestamp";
@@ -610,6 +615,182 @@ pub fn spec_hash_v2(spec_bytes: &[u8]) -> [u8; 32] {
     hasher.update(SPEC_HASH_DOMAIN_V2);
     hasher.update(spec_bytes);
     hasher.finalize().into()
+}
+
+/// Spec commitment with the v3 domain, used when the spec carries a database block.
+pub fn spec_hash_v3(spec_bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(SPEC_HASH_DOMAIN_V3);
+    hasher.update(spec_bytes);
+    hasher.finalize().into()
+}
+
+/// The domain a spec must be committed under: v3 when it carries a database block.
+pub fn spec_hash_for(spec_bytes: &[u8], has_database: bool) -> [u8; 32] {
+    if has_database {
+        spec_hash_v3(spec_bytes)
+    } else {
+        spec_hash_v2(spec_bytes)
+    }
+}
+
+/// Fields whose absence from an old Agent would silently drop a block (ADR-058 amendment,
+/// images field 17, serverless field 18, database field 19).
+pub const MUST_UNDERSTAND_FIELDS: &[u32] = &[17, 18, 19];
+
+/// True when a spec carries any must-understand field, so it commits under v3.
+pub fn needs_v3(present_fields: &[u32]) -> bool {
+    present_fields
+        .iter()
+        .any(|f| MUST_UNDERSTAND_FIELDS.contains(f))
+}
+
+/// A v3-aware Agent refuses the whole spec if any present must-understand field is not
+/// supported by this build. Returns the first unsupported field number.
+pub fn check_must_understand(present_fields: &[u32], supported: &[u32]) -> Result<(), u32> {
+    for f in present_fields {
+        if MUST_UNDERSTAND_FIELDS.contains(f) && !supported.contains(f) {
+            return Err(*f);
+        }
+    }
+    Ok(())
+}
+
+/// Top-level field numbers of a proto3 message, read from its raw bytes. Generated
+/// types drop unknown fields, so the Agent must check the wire bytes itself.
+/// `proto` is the encoded message (the spec's salt already removed).
+pub fn top_level_fields(proto: &[u8]) -> Result<Vec<u32>, String> {
+    fn varint(b: &[u8], i: &mut usize) -> Result<u64, String> {
+        let mut v: u64 = 0;
+        for shift in (0..64).step_by(7) {
+            let byte = *b.get(*i).ok_or("truncated varint")?;
+            *i += 1;
+            v |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+        Err("varint too long".into())
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < proto.len() {
+        let tag = varint(proto, &mut i)?;
+        let field = u32::try_from(tag >> 3).map_err(|_| "field number out of range")?;
+        if field == 0 {
+            return Err("field number 0".into());
+        }
+        out.push(field);
+        match tag & 7 {
+            0 => {
+                varint(proto, &mut i)?;
+            }
+            1 => {
+                i = i
+                    .checked_add(8)
+                    .filter(|&n| n <= proto.len())
+                    .ok_or("truncated fixed64")?
+            }
+            2 => {
+                let len =
+                    usize::try_from(varint(proto, &mut i)?).map_err(|_| "length too large")?;
+                i = i
+                    .checked_add(len)
+                    .filter(|&n| n <= proto.len())
+                    .ok_or("truncated bytes")?;
+            }
+            5 => {
+                i = i
+                    .checked_add(4)
+                    .filter(|&n| n <= proto.len())
+                    .ok_or("truncated fixed32")?
+            }
+            _ => return Err("group or reserved wire type".into()),
+        }
+    }
+    Ok(out)
+}
+
+/// The v3 Agent rule: refuse the spec if its top-level proto contains any field number this
+/// build does not know (not only the must-understand ones), so a future block cannot be
+/// dropped silently. Returns the first unknown field number.
+pub fn refuse_unknown_fields_v3(proto: &[u8], known: &[u32]) -> Result<(), String> {
+    for f in top_level_fields(proto)? {
+        if !known.contains(&f) {
+            return Err(format!("unknown field {f}: refused under spec-v3"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod spec_hash_v3_tests {
+    use super::*;
+
+    #[test]
+    fn shared_spec_hash_vectors_match() {
+        let raw = include_str!("../testdata/spec-hash-v2-v3.json");
+        let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
+        for case in doc["cases"].as_array().unwrap() {
+            let spec = hex::decode(case["spec_hex"].as_str().unwrap()).unwrap();
+            let has = case["has_database"].as_bool().unwrap();
+            assert_eq!(
+                hex::encode(spec_hash_for(&spec, has)),
+                case["hash"].as_str().unwrap(),
+                "{}",
+                case["name"]
+            );
+        }
+    }
+
+    #[test]
+    fn common_v3_vectors_match_and_unsupported_blocks_are_refused() {
+        let raw = include_str!("../testdata/spec-v3-common-vectors.json");
+        let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
+        for case in doc["cases"].as_array().unwrap() {
+            let spec = hex::decode(case["spec_hex"].as_str().unwrap()).unwrap();
+            let fields: Vec<u32> = case["must_understand_fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect();
+            let v3 = needs_v3(&fields);
+            assert_eq!(
+                hex::encode(spec_hash_for(&spec, v3)),
+                case["hash"].as_str().unwrap(),
+                "{}",
+                case["name"]
+            );
+        }
+        // A build that supports only 19 refuses a spec carrying 17, and accepts one carrying 19 alone.
+        assert_eq!(check_must_understand(&[17, 19], &[19]), Err(17));
+        assert_eq!(check_must_understand(&[19], &[19]), Ok(()));
+        assert_eq!(check_must_understand(&[], &[]), Ok(()));
+    }
+
+    #[test]
+    fn unknown_top_level_fields_are_refused_under_v3_including_20() {
+        // field 1 varint 5, field 19 bytes "D", field 20 varint 1
+        let proto = [0x08, 0x05, 0x9a, 0x01, 0x01, b'D', 0xa0, 0x01, 0x01];
+        assert_eq!(top_level_fields(&proto).unwrap(), vec![1, 19, 20]);
+        let known: Vec<u32> = (1..=19).collect();
+        assert!(refuse_unknown_fields_v3(&proto, &known)
+            .unwrap_err()
+            .contains("unknown field 20"));
+        // Without field 20 the same spec is accepted.
+        assert_eq!(refuse_unknown_fields_v3(&proto[..6], &known), Ok(()));
+        // Malformed bytes are refused, never skipped.
+        assert!(top_level_fields(&[0x0a, 0x09, 0x01]).is_err());
+    }
+
+    #[test]
+    fn an_agent_that_only_knows_v2_cannot_verify_a_database_spec() {
+        let spec = b"database-spec";
+        assert_ne!(spec_hash_v2(spec), spec_hash_v3(spec));
+        assert_eq!(spec_hash_for(spec, true), spec_hash_v3(spec));
+    }
 }
 
 // ---------------------------------------------------------------------------

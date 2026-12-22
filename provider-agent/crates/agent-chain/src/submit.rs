@@ -1040,6 +1040,7 @@ mod tests {
         phase: agent_core::local_state::WorkloadPhase,
     ) -> agent_core::local_state::WorkloadRecord {
         agent_core::local_state::WorkloadRecord {
+            gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: lease_id.to_string(),
             image: "busybox:1.36".to_string(),

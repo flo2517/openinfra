@@ -146,7 +146,7 @@ impl Drop for Node {
 async fn node(tenants: &[&Tenant], streams: usize, timeouts: Timeouts) -> Node {
     let dir = tempfile::tempdir().unwrap();
     let identity = Ed25519IdentityManager::generate(dir.path().join("identity")).unwrap();
-    let public_key = hex::decode(identity.get_public_key().await.unwrap())
+    let public_key: [u8; 32] = hex::decode(identity.get_public_key().await.unwrap())
         .unwrap()
         .try_into()
         .unwrap();
@@ -161,7 +161,7 @@ async fn node(tenants: &[&Tenant], streams: usize, timeouts: Timeouts) -> Node {
     };
     let store = Store::open(dir.path(), limits).unwrap();
     let keys: HashSet<_> = tenants.iter().map(|t| t.public_key()).collect();
-    let config = tls_config(&identity.tls_private_key_pkcs8(), keys).unwrap();
+    let config = tls_config(Arc::new(identity), public_key, keys).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let service = Service::new(store, streams, timeouts);
@@ -487,4 +487,31 @@ async fn one_tenant_cannot_open_connections_without_bound() {
         get(&mut client, id).await.unwrap_err().code(),
         Code::NotFound
     );
+}
+
+#[tokio::test]
+async fn a_download_over_its_time_bound_says_so_and_leaves_can_still_be_fetched() {
+    let tenant = Tenant::new();
+    let timeouts = Timeouts {
+        download: Duration::ZERO,
+        ..Timeouts::default()
+    };
+    let node = node(&[&tenant], 4, timeouts).await;
+    let mut client = connect(&node, Some(identity(&tenant.key))).await.unwrap();
+    let (bytes, id, _) = blob(2 * LEAF_BYTES, 0);
+    put(&mut client, &bytes, id).await.unwrap();
+
+    assert_eq!(
+        get(&mut client, id).await.unwrap_err().code(),
+        Code::DeadlineExceeded
+    );
+    let second = client
+        .challenge_blob(ChallengeBlobRequest {
+            blob_id: id.to_vec(),
+            leaf_index: 1,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(second.leaf, bytes[LEAF_BYTES..]);
 }
