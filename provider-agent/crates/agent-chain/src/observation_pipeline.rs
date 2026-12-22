@@ -938,6 +938,42 @@ mod tests {
     }
 
     #[test]
+    fn a_failing_store_is_tried_once_per_backoff_whatever_the_incoming_rate() {
+        // OW7b: records arrive as fast as the producer can offer them. The store fails every
+        // put, so the tries must follow the backoff, not the record rate.
+        let f = fixture();
+        const TRIES: u32 = 1_000;
+        let store = Arc::new(FlakyStore {
+            inner: MemoryStore::new(),
+            failures: AtomicU32::new(TRIES),
+        });
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(2),
+            &slots(),
+        )
+        .unwrap();
+        for sequence in 0..300 {
+            running.sender.offer(record(sequence));
+        }
+        thread::sleep(Duration::from_millis(300));
+        let tried = TRIES - store.failures.load(Ordering::SeqCst);
+        assert!(
+            tried >= 2,
+            "the frozen batch is retried, tried {tried} times"
+        );
+        assert!(
+            tried <= 12,
+            "one try per backoff interval, not one per record: tried {tried} times for 300 records"
+        );
+        assert_eq!(running.sender.health().refusals, u64::from(tried));
+        running.finish();
+    }
+
+    #[test]
     fn a_refused_batch_is_retried_with_its_own_bytes_and_never_declared_lost() {
         // Changed rule (ADR-053 OW1): a range that was attempted is never sealed again and
         // never declared lost. Its own bytes are retried until the store takes them.
