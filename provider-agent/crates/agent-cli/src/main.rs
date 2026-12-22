@@ -1,6 +1,8 @@
 mod authz;
 mod channel_binding;
 mod disk_waiver;
+#[allow(dead_code)] // wired by the deploy/stop emission change, see event_emit.rs
+mod event_emit;
 mod float;
 mod mtls;
 mod network_policy;
@@ -1346,6 +1348,36 @@ async fn handle_start(dev: bool) -> Result<()> {
     let tenant_seed = identity_manager.ed25519_seed();
     // The function sweep reads finalized lease state through the same verifier.
     let function_sweep_chain = chain_verifier.clone();
+    // ADR-039 Amendment 1 (issue #339): attest deploy and stop outcomes on this
+    // Agent's own chain, once it has joined. Before join there is no provider id
+    // to sign for. Each attestation names a lease that is on chain, so without a
+    // chain verifier there is nothing to anchor to and nothing is attested.
+    // Off by default: the Agent sends nothing new until the flag is set.
+    let provider_events = match (
+        provider_events_enabled(),
+        config.agent.id.clone(),
+        chain_verifier.clone(),
+    ) {
+        (true, Some(provider_id), Some(verifier)) => Some(Arc::new(
+            agent_api::providerevents::ProviderEventEmitter::new(
+                identity_manager.clone(),
+                provider_id,
+                Arc::new(event_emit::ControlPlaneSubmitter {
+                    config: config.clone(),
+                    dev,
+                    state: Arc::clone(&local_state),
+                }),
+                local_state.clone(),
+                Arc::new(agent_api::providerevents::ChainLeaseAnchors::new(verifier)),
+                Arc::new(event_emit::ControlPlaneHeadSource {
+                    config: config.clone(),
+                    dev,
+                    state: Arc::clone(&local_state),
+                }),
+            ),
+        )),
+        _ => None,
+    };
     let server = AgentGrpcServer {
         config,
         event_bus,
@@ -1360,6 +1392,7 @@ async fn handle_start(dev: bool) -> Result<()> {
         chain: chain_verifier,
         confirmations: confirmation_submitter,
         local_state: Arc::clone(&local_state),
+        provider_events,
     };
 
     // tonic's default per-message limit (4 MiB, both directions) predates
@@ -3009,6 +3042,38 @@ async fn main() -> Result<()> {
         Commands::Status => error!("status is not implemented"),
     }
     Ok(())
+}
+
+/// OPENINFRA_AGENT_ATTESTATION_ENABLED=true turns on the provider-signed
+/// deploy and stop entries (ADR-039 Amendment 1, ADR-076). Anything else
+/// leaves them off. This stays off until the Control Plane serves
+/// GetProviderSubjectHead (PR #677): the Agent reads that head at start and
+/// before its first signature for a workload, so it must be in place first.
+fn provider_events_enabled() -> bool {
+    provider_events_flag(
+        std::env::var("OPENINFRA_AGENT_ATTESTATION_ENABLED")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Only the exact value "true" turns the flag on.
+fn provider_events_flag(value: Option<&str>) -> bool {
+    value == Some("true")
+}
+
+#[cfg(test)]
+mod provider_events_flag_tests {
+    use super::provider_events_flag;
+
+    #[test]
+    fn attestation_is_off_unless_the_flag_is_exactly_true() {
+        assert!(!provider_events_flag(None));
+        assert!(!provider_events_flag(Some("")));
+        assert!(!provider_events_flag(Some("1")));
+        assert!(!provider_events_flag(Some("TRUE")));
+        assert!(provider_events_flag(Some("true")));
+    }
 }
 
 #[cfg(test)]
