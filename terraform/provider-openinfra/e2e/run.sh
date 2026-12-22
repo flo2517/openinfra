@@ -33,7 +33,7 @@ trap 'rm -rf "$work"' EXIT
 
 bin="$work/bin"
 mkdir -p "$bin"
-(cd "$provider_dir" && go build -o "$bin/terraform-provider-openinfra" .)
+(cd "$provider_dir" && go build -buildvcs=false -o "$bin/terraform-provider-openinfra" .)
 
 cat > "$work/terraformrc" <<RC
 provider_installation {
