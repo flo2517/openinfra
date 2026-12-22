@@ -42,10 +42,10 @@ pub const LIVENESS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from
 
 /// Builds the sync liveness closure over the async finalized-lease read.
 ///
-/// The closure blocks the calling thread on `handle`, so it must be called from a blocking
-/// thread (`spawn_blocking`). Called from inside an async task, tokio refuses the nested
-/// `block_on` and panics, which keeps a misuse loud instead of stalling the main loop. A read
-/// that errors or runs past `timeout` answers `Unknown`.
+/// The read is spawned on `handle`, and the caller waits for its answer on a plain channel,
+/// with `timeout` applied to the read. Whatever goes wrong answers `Unknown`: a timeout, an
+/// error, or a task that died before it sent. The closure never panics, from a blocking thread
+/// or from an async task, and it does not depend on the thread it runs on.
 pub fn liveness_closure(
     leases: std::sync::Arc<dyn FinalizedLeases>,
     handle: tokio::runtime::Handle,
@@ -53,15 +53,29 @@ pub fn liveness_closure(
     timeout: std::time::Duration,
 ) -> LeaseLiveness {
     std::sync::Arc::new(move |tenant: TenantAccount, lease: u64| {
-        let read =
-            handle.block_on(async { tokio::time::timeout(timeout, leases.lease(lease)).await });
-        let finalized = match read {
-            Ok(Ok(view)) => Ok(view),
-            Ok(Err(_)) | Err(_) => Err(()),
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let leases = std::sync::Arc::clone(&leases);
+        // The task applies the timeout itself, so an abandoned read ends with the timeout.
+        // The receiver's own timeout is a backstop with a small margin for the task to report.
+        handle.spawn(async move {
+            let read = tokio::time::timeout(timeout, leases.lease(lease)).await;
+            let finalized = match read {
+                Ok(Ok(view)) => Ok(view),
+                Ok(Err(_)) | Err(_) => Err(()),
+            };
+            // A dropped receiver means the caller gave up; nothing to do.
+            let _ = sender.send(finalized);
+        });
+        let finalized = match receiver.recv_timeout(timeout + LIVENESS_BACKSTOP_MARGIN) {
+            Ok(finalized) => finalized,
+            Err(_) => Err(()),
         };
         live_read(finalized, tenant.account(), this_provider)
     })
 }
+
+/// How much longer than the read's own timeout the caller waits before it gives up.
+const LIVENESS_BACKSTOP_MARGIN: std::time::Duration = std::time::Duration::from_millis(500);
 
 #[cfg(test)]
 mod tests {
@@ -168,8 +182,12 @@ mod bridge_tests {
         }
     }
 
+    fn tenant() -> TenantAccount {
+        TenantAccount::from_committed_lease(TENANT)
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_closure_reads_on_a_blocking_thread_and_answers_live() {
+    async fn from_a_blocking_thread_it_returns_the_real_answer() {
         let view = LeaseView::new(AGENT, TENANT, LeaseViewState::Active);
         let closure = liveness_closure(
             std::sync::Arc::new(Fixed(Some(view))),
@@ -177,12 +195,22 @@ mod bridge_tests {
             AGENT,
             LIVENESS_READ_TIMEOUT,
         );
-        let answer = tokio::task::spawn_blocking(move || {
-            closure(TenantAccount::from_committed_lease(TENANT), 9)
-        })
-        .await
-        .expect("join");
+        let answer = tokio::task::spawn_blocking(move || closure(tenant(), 9))
+            .await
+            .expect("join");
         assert_eq!(answer, LiveRead::Live);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn from_an_async_task_it_does_not_panic_and_answers() {
+        let view = LeaseView::new(AGENT, TENANT, LeaseViewState::Created);
+        let closure = liveness_closure(
+            std::sync::Arc::new(Fixed(Some(view))),
+            tokio::runtime::Handle::current(),
+            AGENT,
+            LIVENESS_READ_TIMEOUT,
+        );
+        assert_eq!(closure(tenant(), 9), LiveRead::Live);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -193,25 +221,9 @@ mod bridge_tests {
             AGENT,
             Duration::from_millis(50),
         );
-        let answer = tokio::task::spawn_blocking(move || {
-            closure(TenantAccount::from_committed_lease(TENANT), 9)
-        })
-        .await
-        .expect("join");
+        let answer = tokio::task::spawn_blocking(move || closure(tenant(), 9))
+            .await
+            .expect("join");
         assert_eq!(answer, LiveRead::Unknown);
-    }
-
-    /// Called from an async task, the closure refuses to run (tokio's nested block_on panics),
-    /// so it can never stall the main loop silently.
-    #[tokio::test]
-    #[should_panic(expected = "runtime")]
-    async fn calling_it_from_an_async_task_panics_loudly() {
-        let closure = liveness_closure(
-            std::sync::Arc::new(Fixed(None)),
-            tokio::runtime::Handle::current(),
-            AGENT,
-            LIVENESS_READ_TIMEOUT,
-        );
-        let _ = closure(TenantAccount::from_committed_lease(TENANT), 9);
     }
 }
