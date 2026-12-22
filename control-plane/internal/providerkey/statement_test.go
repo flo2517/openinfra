@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/openinfra/network/internal/compositesig"
@@ -159,5 +160,18 @@ func TestOldSingleKeyPinIsMigratedOnlyForItsKey(t *testing.T) {
 	}
 	if err := CheckPin(path, genesis, []byte{1}, old, false); err != nil {
 		t.Fatalf("after migration the pin holds: %v", err)
+	}
+}
+
+// A pin written by the previous format (version 1, the provider field's old name) is
+// refused with the version message, not read with a missing field.
+func TestPinVersionOneIsRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "provider.pin")
+	old := `{"version":1,"pins":[{"genesis_hex":"00","provider_ed25519_hex":"00","composite_public_key_hex":"00"}]}`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckPin(path, [32]byte{}, []byte{0}, []byte{1}, false); err == nil || !strings.Contains(err.Error(), "version 1") {
+		t.Fatalf("a version 1 pin must be refused with the version message: %v", err)
 	}
 }

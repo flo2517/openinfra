@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 )
 
-// pinVersion is the pin file's format. Version 1 keys each pin by genesis and provider.
-const pinVersion = 1
+// pinVersion is the pin file's format. Each pin is keyed by genesis and provider account.
+// Version 2 renamed the provider field to provider_account_hex, so a version 1 file is
+// refused with the version message rather than read with a missing field.
+const pinVersion = 2
 
 // ErrPinChanged is returned when this provider's key on this chain differs from the key
 // pinned on first use. Accepting a change is an explicit choice by the tenant.
