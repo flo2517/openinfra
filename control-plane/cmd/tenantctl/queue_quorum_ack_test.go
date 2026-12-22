@@ -53,7 +53,7 @@ func (a *ackWorld) receiveOn(t *testing.T, idx ...int) {
 	}
 }
 
-func (a *ackWorld) ack(t *testing.T, rec *consumerRecord, quorum int, fn func(replicaRef, uint64) error) error {
+func (a *ackWorld) ack(t *testing.T, rec *consumerRecord, quorum int, fn func(replicaRef, uint64, [32]byte) error) error {
 	t.Helper()
 	if fn == nil {
 		fn = ackFrom(a.w.flags, []byte("orders"), a.w.producer.ShortID())
@@ -88,7 +88,7 @@ func TestLateReplicaIsRetriedOnTheNextRun(t *testing.T) {
 	}
 	late := a.w.replicas[2].providerHex
 	var retried []string
-	accept := func(r replicaRef, seq uint64) error {
+	accept := func(r replicaRef, seq uint64, _ [32]byte) error {
 		retried = append(retried, r.providerHex)
 		return nil
 	}

@@ -35,8 +35,9 @@ type consumerRecord struct {
 
 // owedAck is one replica that owes the ack of a sequence the consumer has acknowledged at a quorum.
 type owedAck struct {
-	Sequence uint64 `json:"sequence"`
-	Replica  string `json:"replica"`
+	Sequence  uint64 `json:"sequence"`
+	Replica   string `json:"replica"`
+	EntryHash string `json:"entry_hash,omitempty"`
 }
 
 type consumerEntry struct {

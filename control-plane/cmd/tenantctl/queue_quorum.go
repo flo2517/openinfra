@@ -1,10 +1,10 @@
 package main
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 	"time"
 
 	"github.com/openinfra/network/internal/hybridkem"
@@ -88,21 +88,22 @@ func receiveFrom(f queueFlags, req *queuev1.ReceiveRequest) func(replicaRef) (*q
 	}
 }
 
-// ackFrom is the call that acknowledges one sequence on one replica. A replica
-// that missed the read has no lease on the sequence, so its ack is refused; it
-// then takes the lease by receiving its next message, which must be this
-// sequence, and the ack is sent again. A replica that holds other messages
-// first answers with a different sequence, and that is an error.
-func ackFrom(f queueFlags, queueBytes []byte, producer [32]byte) func(replicaRef, uint64) error {
-	return func(r replicaRef, seq uint64) error {
+// ackFrom is the call that acknowledges one sequence on one replica. When the
+// ack is refused, the replica may hold the entry without a lease (it missed the
+// read). It then takes the lease by receiving its next message, which must be
+// this sequence AND carry the entry hash the consumer delivered (QA3), and the
+// ack is sent again. Any other answer is an error. The refusal is not matched
+// by its text: any failed ack takes this path, and the hash decides.
+func ackFrom(f queueFlags, queueBytes []byte, producer [32]byte) func(replicaRef, uint64, [32]byte) error {
+	return func(r replicaRef, seq uint64, want [32]byte) error {
 		fr := f
 		fr.agent = r.addr
 		fr.providerHex = r.providerHex
 		ack := &queuev1.AckRequest{QueueId: queueBytes, ProducerKey: producer[:], Sequence: seq}
 		var ackResp queuev1.AckResponse
 		err := callQueue(&fr, "Ack", ack, &ackResp)
-		if err == nil || !strings.Contains(err.Error(), "ack without a lease") {
-			return err
+		if err == nil {
+			return nil
 		}
 		recv := &queuev1.ReceiveRequest{QueueId: queueBytes, ProducerKey: producer[:], VisibilityBlocks: 10, MaxReceives: 3}
 		var got queuev1.ReceiveResponse
@@ -111,6 +112,13 @@ func ackFrom(f queueFlags, queueBytes []byte, producer [32]byte) func(replicaRef
 		}
 		if got.Sequence != seq {
 			return fmt.Errorf("replica %s: its next message is %d, not %d; it cannot take the lease yet", r.providerHex, got.Sequence, seq)
+		}
+		eh, herr := receivedEntryHash(&got, queueBytes, producer)
+		if herr != nil {
+			return herr
+		}
+		if eh != want {
+			return fmt.Errorf("replica %s holds a different entry at sequence %d than the one delivered; not acknowledged", r.providerHex, seq)
 		}
 		return callQueue(&fr, "Ack", ack, &ackResp)
 	}
@@ -123,7 +131,7 @@ func ackFrom(f queueFlags, queueBytes []byte, producer [32]byte) func(replicaRef
 // a quorum the entry stays opened, so the next run finishes it and nothing moves
 // past it. Every change is saved before the function returns.
 func finishAck(recPath string, rec *consumerRecord, replicas []replicaRef, quorum int, timeout time.Duration,
-	ack func(replicaRef, uint64) error) error {
+	ack func(replicaRef, uint64, [32]byte) error) error {
 	rec.Quorum = true
 	byName := map[string]replicaRef{}
 	for _, r := range replicas {
@@ -135,7 +143,11 @@ func finishAck(recPath string, rec *consumerRecord, replicas []replicaRef, quoru
 		if !ok {
 			return fmt.Errorf("replica %s owes the ack of sequence %d and has no --replica address", o.Replica, o.Sequence)
 		}
-		if err := ack(r, o.Sequence); err != nil {
+		var want [32]byte
+		if b, err := hex.DecodeString(o.EntryHash); err == nil && len(b) == 32 {
+			copy(want[:], b)
+		}
+		if err := ack(r, o.Sequence, want); err != nil {
 			still = append(still, o)
 		}
 	}
@@ -145,6 +157,10 @@ func finishAck(recPath string, rec *consumerRecord, replicas []replicaRef, quoru
 		return saveConsumerRecord(recPath, *rec)
 	}
 	seq := rec.Delivered.Sequence
+	var deliveredHash [32]byte
+	if b, err := hex.DecodeString(rec.Delivered.EntryHash); err == nil && len(b) == 32 {
+		copy(deliveredHash[:], b)
+	}
 	accepted := map[string]bool{}
 	type res struct {
 		name string
@@ -152,7 +168,7 @@ func finishAck(recPath string, rec *consumerRecord, replicas []replicaRef, quoru
 	}
 	ch := make(chan res, len(replicas))
 	for _, r := range replicas {
-		go func(r replicaRef) { ch <- res{r.providerHex, ack(r, seq)} }(r)
+		go func(r replicaRef) { ch <- res{r.providerHex, ack(r, seq, deliveredHash)} }(r)
 	}
 	deadline := time.After(timeout)
 	for n := 0; n < len(replicas); n++ {
@@ -177,10 +193,39 @@ func finishAck(recPath string, rec *consumerRecord, replicas []replicaRef, quoru
 	}
 	for _, r := range replicas {
 		if !accepted[r.providerHex] {
-			rec.Owed = append(rec.Owed, owedAck{Sequence: seq, Replica: r.providerHex})
+			rec.Owed = append(rec.Owed, owedAck{Sequence: seq, Replica: r.providerHex, EntryHash: hex.EncodeToString(deliveredHash[:])})
 		}
 	}
 	return saveConsumerRecord(recPath, *rec)
+}
+
+// agreeingWith returns the replicas whose answer has the chosen answer's
+// sequence and entry hash, the chosen one first.
+func agreeingWith(responses []*queuev1.ReceiveResponse, queueID []byte, producer [32]byte, chosen int) []int {
+	want, err := receivedEntryHash(responses[chosen], queueID, producer)
+	if err != nil {
+		return nil
+	}
+	out := []int{chosen}
+	for i, r := range responses {
+		if i == chosen || r == nil || r.Sequence != responses[chosen].Sequence {
+			continue
+		}
+		if h, err := receivedEntryHash(r, queueID, producer); err == nil && h == want {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// firstOpenable returns the first index in idx whose answer opens, or -1.
+func firstOpenable(responses []*queuev1.ReceiveResponse, idx []int, open func(*queuev1.ReceiveResponse) error) int {
+	for _, i := range idx {
+		if responses[i] != nil && open(responses[i]) == nil {
+			return i
+		}
+	}
+	return -1
 }
 
 // receiveQuorum runs the quorum read for the consumer. It delivers only on a
@@ -214,7 +259,17 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 		receiveFrom(*f, req))
 	switch d.Verdict {
 	case queueconsume.Deliver:
-		return recordAndOpen(out, recPath, queueBytes, producer, responses[d.Chosen], pinned, sk)
+		// QA2: open from the first agreeing replica whose body and signature
+		// verify, not from whichever agreed first. A replica with the right
+		// header and a wrong body must not block the read.
+		i := firstOpenable(responses, agreeingWith(responses, queueBytes, producer, d.Chosen), func(r *queuev1.ReceiveResponse) error {
+			_, err := openReceived(r, queueBytes, producer, pinned, sk)
+			return err
+		})
+		if i < 0 {
+			return errors.New("refused: no agreeing replica returns an entry that opens")
+		}
+		return recordAndOpen(out, recPath, queueBytes, producer, responses[i], pinned, sk)
 	case queueconsume.NotDelivered:
 		return fmt.Errorf("not delivered: %s; replicas that disagree: %v; nothing is recorded or acknowledged", d.Detail, d.Disagree)
 	default:
