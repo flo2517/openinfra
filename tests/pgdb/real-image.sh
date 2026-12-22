@@ -154,7 +154,7 @@ ok "P-256-only client refused, with the server's own refusal line in its log"
 # The client network is internal (no internet), so the wheel is fetched here and installed offline there.
 mkdir -p "$WORK/wheels"
 python3 -m pip download -q --only-binary=:all: --python-version 3.12 --platform manylinux2014_x86_64 \
-  --platform manylinux_2_17_x86_64 -d "$WORK/wheels" 'psycopg[binary]' >/dev/null 2>&1 || fail "could not fetch the psycopg wheels"
+  --platform manylinux_2_17_x86_64 -d "$WORK/wheels" 'psycopg[binary]' typing-extensions >/dev/null 2>&1 || fail "could not fetch the psycopg wheels"
 PY_OUT="$(docker run --rm --network "$NET" -v "$WORK/root.pem:/root.pem:ro" -v "$WORK/wheels:/wheels:ro" -e "PGPASSWORD=$TENANT_PASSWORD" python:3.12-slim sh -c "pip install -q --no-index --find-links /wheels 'psycopg[binary]' >/tmp/pip.log 2>&1 || { tail -20 /tmp/pip.log; exit 1; }; python -c \"
 import psycopg
 with psycopg.connect('$TENANT_URL') as c:
