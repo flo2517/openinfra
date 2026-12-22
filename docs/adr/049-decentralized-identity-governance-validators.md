@@ -1209,10 +1209,12 @@ were. There is no multi-map move that can be left incomplete.
   rotated, the reverse map, the retired keys, a rotation counter and the key history.
 - `act_as(identity, call)`, signed by the present key, dispatches `call` as the identity, with an
   ordinary signed origin that carries the base call filter, in the Normal class. It refuses `act_as`
-  and `sudo` inside it, and emits `ActedAs { identity, key }` when the inner call succeeds.
+  and `sudo` inside it. It fails when the inner call fails, returning that call's error, and emits
+  `ActedAs { identity, key }` when it succeeds.
 - `rotate` and `rotate_by_signature` (submitted by anyone, carrying a signature) move an identity to a
   new key. Both need the new key's own signature over the genesis hash, the identity, the present key,
-  the new key, the counter and a bounded deadline. Signatures are sr25519 or Ed25519.
+  the new key, the counter and a bounded deadline, under a domain tag of its own. Signatures are
+  sr25519 or Ed25519.
 - There is no delay and no cancel. With one key, a cancel would be a veto for whoever holds a stolen one.
 
 ### Which key authorizes a rotation
@@ -1223,25 +1225,29 @@ The key that signs statements (`Provider.public_key`) is never enough by itself.
 - `register_provider` refuses a `public_key` that is not the signer's own account. This is part of the
   same step, before rotation relies on it.
 - A provider registered earlier with two different keys rotates only its acting key. Its statement
-  key stays as it is.
+  key stays as it is: no call changes `Provider.public_key`, so a stolen statement key has no remedy
+  there but leaving and registering again.
 - When the two are the same, the rotation replaces `Provider.public_key` and the `ProviderByKey` entry.
 
 ### What a new key must be
 
-It signs the rotation itself, has never signed an extrinsic (account nonce 0), is not retired, is no
-identity's present key, is not an identity that has rotated, is no registered `Provider.public_key`,
-and holds no provider, validator or governance record (a reaped account has nonce 0 again). For a
-provider identity it is Ed25519, the only kind statements are verified with.
+It signs the rotation itself, has account nonce 0, is not retired, is no identity's present key, is
+not an identity that has rotated, is no registered `Provider.public_key`, is not the sudo key
+account, and holds no provider, validator or governance record (a reaped account has nonce 0 again).
+For a provider identity it is Ed25519, the only kind statements are verified with. The list of records
+only keeps a new key from orphaning its own roles, so a pallet added later extends it.
 
 Identities, present keys and retired keys are three disjoint sets, checked on both paths: neither
 path accepts as identity an account that is somebody's present key or a retired key. The sudo key
 account cannot be an identity: `act_as` refuses `sudo`, so a rotated sudo account could not pause.
-It is changed with `Sudo::set_key`, through governance.
+It is changed with `Sudo::set_key`, through governance, and never to a present or a retired key.
 
 ### A retired key
 
-A transaction extension that adds no bytes refuses every extrinsic of a retired key, and lets a
-present key sign only `act_as` and balance transfers. It runs before the nonce and fee checks and
+A transaction extension that adds no bytes has three rules: a retired key signs nothing, an identity
+that has rotated signs nothing with its own account, and a present key signs only `act_as` and balance
+transfers. After the first rotation the identity's own account is therefore refused, and a second
+rotation still works. The extension runs before the nonce and fee checks and
 passes non-signed origins through. It is the only place that refuses retired keys, which holds while
 three facts do, each held by a test that fails when it stops being true: no unsigned or authorized
 call exists, no other call dispatches a call for its signer than `act_as` and `sudo`, and the only
@@ -1249,7 +1255,9 @@ signature checked inside a call reads the present key. A rotation followed by an
 key in the same block is refused. The transaction version moves with this step.
 
 The rotation returns the outgoing key's balance to the identity (not at the first rotation, where the
-identity's own account is that key), then moves a bounded amount to the new key for fees.
+identity's own account is that key), then moves a bounded amount to the new key for fees. That amount
+and the burn come from the identity's free balance. The rotation never fails for the fee amount, which
+shrinks to what is there. An identity whose balance is all held needs funds sent to it first.
 
 ### History and price
 
@@ -1263,7 +1271,7 @@ last block (an event-log anchor, an accepted statement). A date written by the s
 ### A tenant's call in a block
 
 A verifier that looks for a call of an identity in a block also looks inside `act_as`. It counts that
-call only if the extrinsic succeeded and its signer was the identity's present key at that block.
+call only if the extrinsic succeeded: the chain already refused any signer but the present key.
 
 ### Scope
 
@@ -1271,8 +1279,9 @@ Runtime, Agent and network-validator daemon together are what v3.0 needs. The Co
 and the SDKs follow in pull requests of their own. Until the Control Plane follows, `agent-cli
 rotate-key` refuses to run when a Control Plane is configured.
 
-Off chain, the old key keeps working wherever a verifier has not moved. Each of these reads the present
-key from finalized state and refuses a retired one before rotation counts as protection there: the
+Off chain, the old key keeps working wherever a verifier has not moved. Each of these reads
+`Provider.public_key` from finalized state and refuses a retired key before rotation counts as
+protection there (for a provider with two keys a rotation changes nothing off chain): the
 Control Plane, storage nodes (write and read grants), gateways (join), snapshot orders, validators'
 probes and the event-log verifier.
 
