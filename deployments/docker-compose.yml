@@ -343,13 +343,16 @@ services:
       TLS_SERVER_NAME: control-plane
       AGENT_TLS_CERT_FILE: /run/openinfra-tls/agent-server.crt
       AGENT_TLS_KEY_FILE: /run/openinfra-tls/agent-server.key
-      AGENT_TLS_CLIENT_CA_FILE: /run/openinfra-tls/ca.crt
+      OPENINFRA_AGENT_PORTAL_KEYS_FILE: /run/openinfra-tls/portal-public.hex
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     ports:
       - "127.0.0.1:${PROVIDER_AGENT_PORT:-50052}:50052"
     volumes:
       - ./local/agent:/var/lib/openinfra-agent
-      - ./local/certs:/run/openinfra-tls:ro
+      - ./local/certs/ca.crt:/run/openinfra-tls/ca.crt:ro
+      - ./local/certs/agent-server.crt:/run/openinfra-tls/agent-server.crt:ro
+      - ./local/certs/agent-server.key:/run/openinfra-tls/agent-server.key:ro
+      - ./local/certs/portal-public.hex:/run/openinfra-tls/portal-public.hex:ro
       # Issue #228 Phase A slice 3 (design §7.4, OQ5): the Agent's chain-spec
       # directory, read-only -- deployments/local/chain/ holds the generated
       # dev sudo key (already mounted this way into blockchain-node) and, once
@@ -441,13 +444,16 @@ services:
       TLS_SERVER_NAME: control-plane
       AGENT_TLS_CERT_FILE: /run/openinfra-tls/agent-server.crt
       AGENT_TLS_KEY_FILE: /run/openinfra-tls/agent-server.key
-      AGENT_TLS_CLIENT_CA_FILE: /run/openinfra-tls/ca.crt
+      OPENINFRA_AGENT_PORTAL_KEYS_FILE: /run/openinfra-tls/portal-public.hex
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     ports:
       - "127.0.0.1:${PROVIDER_AGENT_2_PORT:-50053}:50052"
     volumes:
       - ./local/agent-2:/var/lib/openinfra-agent
-      - ./local/certs:/run/openinfra-tls:ro
+      - ./local/certs/ca.crt:/run/openinfra-tls/ca.crt:ro
+      - ./local/certs/agent-server.crt:/run/openinfra-tls/agent-server.crt:ro
+      - ./local/certs/agent-server.key:/run/openinfra-tls/agent-server.key:ro
+      - ./local/certs/portal-public.hex:/run/openinfra-tls/portal-public.hex:ro
     networks:
       - default
       - docker-executor
@@ -498,13 +504,16 @@ services:
       TLS_SERVER_NAME: control-plane
       AGENT_TLS_CERT_FILE: /run/openinfra-tls/agent-server.crt
       AGENT_TLS_KEY_FILE: /run/openinfra-tls/agent-server.key
-      AGENT_TLS_CLIENT_CA_FILE: /run/openinfra-tls/ca.crt
+      OPENINFRA_AGENT_PORTAL_KEYS_FILE: /run/openinfra-tls/portal-public.hex
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     ports:
       - "127.0.0.1:${PROVIDER_AGENT_3_PORT:-50054}:50052"
     volumes:
       - ./local/agent-3:/var/lib/openinfra-agent
-      - ./local/certs:/run/openinfra-tls:ro
+      - ./local/certs/ca.crt:/run/openinfra-tls/ca.crt:ro
+      - ./local/certs/agent-server.crt:/run/openinfra-tls/agent-server.crt:ro
+      - ./local/certs/agent-server.key:/run/openinfra-tls/agent-server.key:ro
+      - ./local/certs/portal-public.hex:/run/openinfra-tls/portal-public.hex:ro
     networks:
       - default
       - docker-executor
@@ -575,7 +584,7 @@ services:
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     volumes:
       - ./local/validators:/run/openinfra-validator:ro
-      - ./local/certs:/run/openinfra-tls:ro
+      - ./local/certs/ca.crt:/run/openinfra-tls/ca.crt:ro
     networks:
       - default
     depends_on:
@@ -623,7 +632,7 @@ services:
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     volumes:
       - ./local/validators:/run/openinfra-validator:ro
-      - ./local/certs:/run/openinfra-tls:ro
+      - ./local/certs/ca.crt:/run/openinfra-tls/ca.crt:ro
     networks:
       - default
     depends_on:
@@ -661,7 +670,7 @@ services:
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     volumes:
       - ./local/validators:/run/openinfra-validator:ro
-      - ./local/certs:/run/openinfra-tls:ro
+      - ./local/certs/ca.crt:/run/openinfra-tls/ca.crt:ro
     networks:
       - default
     depends_on:
