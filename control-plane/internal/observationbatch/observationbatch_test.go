@@ -258,19 +258,41 @@ func TestDecodeRefusesGarbage(t *testing.T) {
 	}
 }
 
-// An unknown field (99, varint 1) is refused, not skipped.
-func TestDecodeRefusesAnUnknownField(t *testing.T) {
-	b := append(buildPlaintext(t, ProtoVersion, observationv1.Stream_STREAM_STDOUT, observationv1.Stream_STREAM_STDOUT), 0x98, 0x06, 0x01)
-	if _, err := decode(b); !errors.Is(err, ErrMalformed) {
-		t.Fatalf("err = %v, want ErrMalformed", err)
+// The shared negative vectors (sdk/vectors/observation-batch-negative.json) are read by
+// both the Go and the Rust tests: the base batch decodes, and each refused case is malformed.
+func TestDecodeSharedNegativeVectors(t *testing.T) {
+	raw, err := os.ReadFile("../../../sdk/vectors/observation-batch-negative.json")
+	if err != nil {
+		t.Fatalf("read vectors: %v", err)
 	}
-}
-
-// Records (field 6) as a varint is a known field with the wrong wire type, and is refused.
-func TestDecodeRefusesAKnownFieldWithTheWrongWireType(t *testing.T) {
-	b := append(buildPlaintext(t, ProtoVersion, observationv1.Stream_STREAM_STDOUT, observationv1.Stream_STREAM_STDOUT), 0x30, 0x01)
-	if _, err := decode(b); !errors.Is(err, ErrMalformed) {
-		t.Fatalf("err = %v, want ErrMalformed", err)
+	var v struct {
+		Base    string `json:"base"`
+		Refused []struct {
+			Name string `json:"name"`
+			Hex  string `json:"hex"`
+		} `json:"refused"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatalf("parse vectors: %v", err)
+	}
+	base, err := hex.DecodeString(v.Base)
+	if err != nil {
+		t.Fatalf("base hex: %v", err)
+	}
+	if _, err := decode(base); err != nil {
+		t.Fatalf("base batch must decode: %v", err)
+	}
+	if len(v.Refused) == 0 {
+		t.Fatal("no refused cases in the shared vectors")
+	}
+	for _, c := range v.Refused {
+		b, err := hex.DecodeString(c.Hex)
+		if err != nil {
+			t.Fatalf("%s: hex: %v", c.Name, err)
+		}
+		if _, err := decode(b); !errors.Is(err, ErrMalformed) {
+			t.Fatalf("%s: err = %v, want ErrMalformed", c.Name, err)
+		}
 	}
 }
 

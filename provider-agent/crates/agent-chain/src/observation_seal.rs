@@ -653,28 +653,34 @@ mod tests {
         assert!(matches!(decode(&[0xff; 9]), Err(SealError::Malformed(_))));
     }
 
+    /// The shared negative vectors (sdk/vectors/observation-batch-negative.json) are read
+    /// by both the Go and the Rust tests: the base batch decodes, and each refused case is malformed.
     #[test]
-    fn an_unknown_field_is_refused() {
-        // Field 99, varint 1: tag 0x98 0x06, value 0x01.
-        let mut bytes = message_with(
-            PROTO_VERSION,
-            proto::Stream::Stdout as i32,
-            proto::Stream::Stdout as i32,
+    fn shared_negative_vectors_are_refused_and_the_base_decodes() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../sdk/vectors/observation-batch-negative.json"
         );
-        bytes.extend_from_slice(&[0x98, 0x06, 0x01]);
-        assert!(matches!(decode(&bytes), Err(SealError::Malformed(_))));
-    }
-
-    #[test]
-    fn a_known_field_with_the_wrong_wire_type_is_refused() {
-        // Field 6 (records) as a varint: tag 0x30, value 0x01.
-        let mut bytes = message_with(
-            PROTO_VERSION,
-            proto::Stream::Stdout as i32,
-            proto::Stream::Stdout as i32,
-        );
-        bytes.extend_from_slice(&[0x30, 0x01]);
-        assert!(matches!(decode(&bytes), Err(SealError::Malformed(_))));
+        let text = std::fs::read_to_string(path).expect("read vectors");
+        let v: serde_json::Value = serde_json::from_str(&text).expect("parse vectors");
+        let unhex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+                .collect()
+        };
+        let base = unhex(v["base"].as_str().expect("base"));
+        decode(&base).expect("base batch must decode");
+        let refused = v["refused"].as_array().expect("refused");
+        assert!(!refused.is_empty());
+        for c in refused {
+            let bytes = unhex(c["hex"].as_str().expect("hex"));
+            assert!(
+                matches!(decode(&bytes), Err(SealError::Malformed(_))),
+                "{}: must be refused as malformed",
+                c["name"]
+            );
+        }
     }
 
     #[test]
