@@ -24,6 +24,7 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 
 ### 2. Traffic is passed through, not terminated
 
+- The gateway **cannot read or alter tenant content only if the client uses TLS end to end** with the tenant's workload. Without that, the pass-through still carries plaintext past the gateway, and this ADR gives no protection for it.
 - The gateway **does not terminate TLS**. It reads only the SNI (or the route key) and forwards the TCP stream to the Agent-hosted endpoint. The tenant's certificate and keys stay with the tenant's workload.
 - This is the only way to meet the #54 rule that a malicious gateway cannot read or alter traffic. A terminating gateway would hold plaintext.
 - A **browser-facing** certificate is RSA (ADR-048: RSA only for browser-facing HTTPS). Ed25519 and NIST curves are not used on this path.

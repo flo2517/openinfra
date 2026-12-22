@@ -284,3 +284,79 @@ func TestIdleConnectionIsClosed(t *testing.T) {
 		t.Fatalf("idle close took %v, want about the idle timeout", time.Since(start))
 	}
 }
+
+func TestHalfClosingClientStillReceivesTheResponse(t *testing.T) {
+	a := startReplica(t, "a")
+	clk := &clock{now: time.Unix(1_700_000_000, 0)}
+	g, _ := startGateway(t, Config{
+		Enabled: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
+		Endpoints: map[uint64]string{1: a.ln.Addr().String()},
+		Quorum:    1, Now: clk.Now,
+	})
+	observe(g, 1, true, 1, clk)
+	c, err := net.Dial("tcp", g.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	fmt.Fprintf(c, "once\n")
+	if err := c.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil || strings.TrimSpace(reply) != "a:once" {
+		t.Fatalf("half-closed client lost the response: %q %v", reply, err)
+	}
+}
+
+func TestOneWayUploadIsNotCutByTheIdleTimeout(t *testing.T) {
+	// The client streams for longer than the idle timeout while the backend
+	// stays silent. Bytes in one direction keep the connection alive; the
+	// backend receives every line.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	received := make(chan int, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		n := 0
+		sc := bufio.NewScanner(c)
+		for sc.Scan() {
+			n++
+		}
+		received <- n
+	}()
+	clk := &clock{now: time.Unix(1_700_000_000, 0)}
+	g, _ := startGateway(t, Config{
+		Enabled: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
+		Endpoints: map[uint64]string{1: ln.Addr().String()},
+		Quorum:    1, Now: clk.Now, IdleTimeout: 150 * time.Millisecond,
+	})
+	observe(g, 1, true, 1, clk)
+	c, err := net.Dial("tcp", g.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	const lines = 12 // about 300ms of traffic at 25ms intervals: twice the idle timeout
+	for i := 0; i < lines; i++ {
+		fmt.Fprintf(c, "line %d\n", i)
+		time.Sleep(25 * time.Millisecond)
+	}
+	_ = c.(*net.TCPConn).CloseWrite()
+	select {
+	case n := <-received:
+		if n != lines {
+			t.Fatalf("backend received %d of %d lines", n, lines)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("backend never finished receiving")
+	}
+}

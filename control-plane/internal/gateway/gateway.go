@@ -18,6 +18,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/openinfra/network/internal/replicaroute"
@@ -26,6 +27,9 @@ import (
 // ErrDisabled is returned by Serve when the gateway is not enabled. The default
 // configuration is disabled.
 var ErrDisabled = errors.New("gateway is disabled (ADR-069 slice 1 is off by default)")
+
+// ErrUnknownGroup is returned when no replica group is recorded for a commitment.
+var ErrUnknownGroup = errors.New("no replica group is recorded for this commitment")
 
 // ErrNotLoopback is returned when the listen address is not a loopback address.
 var ErrNotLoopback = errors.New("gateway slice 1 listens on loopback only")
@@ -195,6 +199,8 @@ func (g *Gateway) release(src string) {
 }
 
 // handle proxies one client connection to a routable replica, or closes it.
+// Each direction is copied independently, so a client that half-closes still
+// receives the response. The idle timeout counts activity in either direction.
 func (g *Gateway) handle(client net.Conn) {
 	defer client.Close()
 
@@ -223,27 +229,61 @@ func (g *Gateway) handle(client net.Conn) {
 	}
 	defer backend.Close()
 
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
+	touch := func() { lastActive.Store(time.Now().UnixNano()) }
+
+	stop := make(chan struct{})
+	go g.watchIdle(&lastActive, stop, client, backend)
+
 	done := make(chan struct{}, 2)
-	go func() { g.pump(backend, client); done <- struct{}{} }()
-	go func() { g.pump(client, backend); done <- struct{}{} }()
+	go func() { g.pump(backend, client, touch); closeWrite(backend); done <- struct{}{} }()
+	go func() { g.pump(client, backend, touch); closeWrite(client); done <- struct{}{} }()
 	<-done
+	<-done
+	close(stop)
 }
 
-// pump moves bytes from src to dst. Each read is bounded by the idle timeout,
-// so a silent connection ends instead of holding a slot forever.
-func (g *Gateway) pump(dst, src net.Conn) {
+// pump copies src to dst until src ends or fails, reporting each transfer.
+func (g *Gateway) pump(dst, src net.Conn, touch func()) {
 	buf := make([]byte, 32*1024)
 	for {
-		_ = src.SetReadDeadline(time.Now().Add(g.cfg.IdleTimeout))
 		n, err := src.Read(buf)
 		if n > 0 {
 			if _, werr := dst.Write(buf[:n]); werr != nil {
 				return
 			}
+			touch()
 		}
 		if err != nil {
 			return
 		}
+	}
+}
+
+// watchIdle closes both ends when neither direction has moved bytes for the
+// idle timeout. It checks a few times per timeout period.
+func (g *Gateway) watchIdle(lastActive *atomic.Int64, stop <-chan struct{}, client, backend net.Conn) {
+	tick := time.NewTicker(g.cfg.IdleTimeout / 4)
+	defer tick.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-tick.C:
+			if time.Since(time.Unix(0, lastActive.Load())) > g.cfg.IdleTimeout {
+				_ = client.Close()
+				_ = backend.Close()
+				return
+			}
+		}
+	}
+}
+
+// closeWrite signals end-of-stream to the peer when the connection supports it.
+func closeWrite(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.CloseWrite()
 	}
 }
 
