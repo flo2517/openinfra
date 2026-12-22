@@ -24,7 +24,7 @@ The obligations, stated so that implementations don't rediscover them:
 - Modifying smoldot itself, or adding another GPL dependency anywhere, needs a new owner decision.
   This acceptance does not extend to them.
 
-**Amendment 6 (Proposed, 2026-12-22)** reads the "stopped" and "failed" acknowledgement criterion as what exists
+**Amendment 6 (Accepted, 2026-12-22)** reads the "stopped" and "failed" acknowledgement criterion as what exists
 and names the failure-after-confirmation gap as open (see "Amendment 6" below).
 
 **Amendment 2 (Accepted, 2026-12-19)** sets the rollout end state, `pull` as the default, behind exit criteria
@@ -517,7 +517,9 @@ The pallet has no suspended or unbonding state. A gateway is either registered w
 
 The Agent reads no other gateway state and writes nothing to the chain. If the registry cannot be read or does not decode, the Agent refuses every challenge. It keeps no cache of entries and does not fall back to an unsigned answer.
 
-## Amendment 6 — what the "stopped" and "failed" acknowledgements require (Proposed, 2026-12-22)
+## Amendment 6 — what the "stopped" and "failed" acknowledgements require (Accepted, 2026-12-22)
+
+Decided by the coordinator under Florian's delegation of technical acceptances (his « Oui » of 2026-12-21; technical scope only, the money rules stay with Florian and stay open below).
 
 ### The gap
 
