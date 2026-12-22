@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Suite 85: ADR-061 Stage 1 serverless functions (one function = one reserved lease)
+# Suite 98: ADR-061 Stage 1 serverless functions (one function = one reserved lease)
 # against the real stack. Scenario, all on the tenant port kept on loopback inside
 # this suite:
 #   1. the owner deploys one digest-pinned function under its own lease and calls it
@@ -25,7 +25,7 @@ export E2E_REPO_ROOT="$repo_root"
 # The gate runs before common.sh is sourced: that file needs the stack's .env, and a
 # skipped suite must not need one.
 if [[ "${E2E_FUNCTIONS:-0}" != "1" ]]; then
-  echo "SKIP 85-serverless-functions: the functions feature is off. Set E2E_FUNCTIONS=1 with a provider Agent that has functions.enabled and tenant_listener.enabled on 127.0.0.1 to run it."
+  echo "SKIP 98-serverless-functions: the functions feature is off. Set E2E_FUNCTIONS=1 with a provider Agent that has functions.enabled and tenant_listener.enabled on 127.0.0.1 to run it."
   exit 0
 fi
 
@@ -40,4 +40,4 @@ log "functions suite: tenant listener on loopback at $tenant_listener"
 # The function block cannot be built by the tenant tooling yet (no DeployRequest
 # field 18 builder, and `tenantctl submit` has no function flag), so the deploy step
 # is not implemented here. Fail at that step; do not stub it.
-fail "85-serverless-functions: cannot deploy a function yet: tenantctl has no way to submit a DeployRequest with the function block (field 18). Implement the tenant-side builder, then the five steps in this file's header."
+fail "98-serverless-functions: cannot deploy a function yet: tenantctl has no way to submit a DeployRequest with the function block (field 18). Implement the tenant-side builder, then the five steps in this file's header."
