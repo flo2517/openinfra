@@ -44,6 +44,7 @@ func runLogs(args []string) error {
 	index := flags.String("index", "", "the tenant's object index (with --from-storage)")
 	root := flags.String("root", "", "the tenant's secrets root file (with --from-storage)")
 	key := flags.String("key", "", "the wallet seed file, for the storage client key (with --from-storage)")
+	acceptLaterStart := flags.Bool("accept-later-start", false, "accept that the stream now starts later, e.g. after retention removed its old batches (shorter or re-sealed streams still alert)")
 	raw := flags.Bool("raw", false, "print payload control bytes as they are (default: escaped, so a payload cannot forge or hide a report line)")
 	strict := flags.Bool("strict", false, "exit 3 when a gap is declared, 4 when the stream has no closing record (for scripts)")
 	if err := flags.Parse(args); err != nil {
@@ -133,7 +134,7 @@ func runLogs(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := applyProgress(progressPath(*pinPath), genesis, *leaseID, *streamName, report, os.Stderr); err != nil {
+	if err := applyProgress(progressPath(*pinPath), genesis, *leaseID, *streamName, report, *acceptLaterStart, os.Stderr); err != nil {
 		return err
 	}
 	if *strict {
