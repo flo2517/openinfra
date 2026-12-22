@@ -77,14 +77,19 @@ pub enum WorkloadPhase {
     Failed,
     Lost,
     /// A database whose lease ended: its container is gone and its secrets are wiped, but its
-    /// volume is kept until the retention deadline (ADR-075 Amendment 1). It holds its capacity
-    /// slot until the volume is wiped, so the disk is not sold twice.
+    /// volume is kept until the retention deadline (ADR-075 Amendment 1). It holds only its disk,
+    /// not a workload slot; the disk is bounded by the per-tenant cap on retained volumes.
     Retained,
 }
 
 impl WorkloadPhase {
     pub fn consumes_capacity(self) -> bool {
-        !matches!(self, Self::Stopped | Self::Failed | Self::Lost)
+        // A retained database volume holds only its disk, never a workload slot, so an ended
+        // database takes no paid capacity while its volume waits for the wipe.
+        !matches!(
+            self,
+            Self::Stopped | Self::Failed | Self::Lost | Self::Retained
+        )
     }
 }
 

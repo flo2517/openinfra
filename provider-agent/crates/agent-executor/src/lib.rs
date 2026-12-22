@@ -2264,10 +2264,19 @@ impl DockerExecutor {
     }
 
     async fn recover(&self) -> Result<(), ExecutorError> {
+        // A record left in Stopping was asked to stop before the restart: it is finished after
+        // the loop, so that a database's volume is retained as the lease end asked (ADR-075).
+        let mut resume_stop = Vec::new();
         for mut record in self.state.workloads()? {
             // A stopped workload's container is already gone: there is
             // nothing to inspect, and it must not come back as Lost.
-            if record.phase == WorkloadPhase::Stopped {
+            if record.phase == WorkloadPhase::Stopped || record.phase == WorkloadPhase::Retained {
+                continue;
+            }
+            if record.phase == WorkloadPhase::Stopping {
+                if record.runtime == WorkloadRuntime::Container && record.container_id.is_some() {
+                    resume_stop.push(record.workload_id.clone());
+                }
                 continue;
             }
             let Some(container_id) = record.container_id.as_deref() else {
@@ -2363,6 +2372,12 @@ impl DockerExecutor {
                 }
             }
             self.state.store_workload(&record)?;
+        }
+        // Stops that were under way when the Agent went down are finished now.
+        for workload_id in resume_stop {
+            if let Err(error) = self.stop(&workload_id).await {
+                warn!(%workload_id, %error, "could not finish a stop left under way; will retry on the next pass");
+            }
         }
         // Networks whose last workload went while the Agent was not looking.
         for tenant in self.engine.tenant_networks().await? {
@@ -6291,8 +6306,8 @@ mod tests {
             let record = restarted.state.workload(&workload_id).expect("record");
             assert_eq!(record.phase, WorkloadPhase::Retained);
             assert!(
-                record.phase.consumes_capacity(),
-                "a retained volume holds its slot"
+                !record.phase.consumes_capacity(),
+                "a retained volume holds only its disk, not a workload slot"
             );
             assert!(engine.removed_volumes.lock().expect("removed").is_empty());
         }
@@ -6344,6 +6359,61 @@ mod tests {
                 .phase,
             WorkloadPhase::Stopped
         );
+    }
+
+    /// ADR-075 Amendment 1: a stop that was under way when the Agent went down (the record left in
+    /// Stopping) is finished at startup, and a database's volume is retained as its lease end asked.
+    #[tokio::test]
+    async fn a_stop_left_under_way_resumes_into_retention_at_startup() {
+        use agent_core::local_state::VolumeRetention;
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let workload_id = Uuid::new_v4().to_string();
+        {
+            let executor = executor(engine.clone(), directory.path(), 2);
+            let request = request(workload_id.parse().expect("uuid"), Uuid::new_v4());
+            executor.deploy(request).await.expect("deploy");
+            executor
+                .state
+                .begin_volume_retention(
+                    &workload_id,
+                    &VolumeRetention {
+                        tenant: [7u8; 32],
+                        volume_name: "openinfra-pgdata-stop".into(),
+                        retained_until: None,
+                    },
+                )
+                .expect("pending retention");
+            // The process went down after the stop began and before it finished.
+            let mut record = executor.state.workload(&workload_id).expect("record");
+            record.phase = WorkloadPhase::Stopping;
+            executor.state.store_workload(&record).expect("store");
+        }
+
+        let restarted = executor(engine.clone(), directory.path(), 2);
+        restarted.recover().await.expect("recover");
+
+        assert_eq!(
+            restarted
+                .state
+                .workload(&workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Retained
+        );
+        let entry = restarted
+            .state
+            .volume_retentions()
+            .expect("entries")
+            .into_iter()
+            .find(|(id, _)| id == &workload_id)
+            .expect("entry")
+            .1;
+        assert!(
+            entry.retained_until.is_some(),
+            "the deadline is set by the resumed stop"
+        );
+        assert!(engine.removed_volumes.lock().expect("removed").is_empty());
     }
 
     /// The wipe is kept on disk: a volume the engine refuses to remove keeps its entry, and the
