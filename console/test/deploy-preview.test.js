@@ -68,3 +68,44 @@ test('preview never calls the encoder for an invalid form', () => {
   assert.equal(result.ok, false);
   assert.equal(called, false);
 });
+
+// CR5: a value that does not fit its wire width is refused, never truncated.
+test('the four wrap-around values from the review are refused', () => {
+  const cases = [
+    { cpuMillicores: '4294968296' },
+    { ramMB: (2n ** 64n + 512n).toString() },
+    { storageGB: (2n ** 64n + 10n).toString() },
+    { durationBlocks: '4294967396' },
+  ];
+  for (const override of cases) {
+    const result = validateDeployForm({ ...GOOD, ...override });
+    assert.equal(result.ok, false, JSON.stringify(override));
+  }
+});
+
+test('the largest values of each width are accepted', () => {
+  const result = validateDeployForm({
+    ...GOOD,
+    cpuMillicores: '4294967295',
+    ramMB: (2n ** 64n - 1n).toString(),
+    storageGB: (2n ** 64n - 1n).toString(),
+    durationBlocks: '4294967295',
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.params.cpuMillicores, 4294967295);
+  assert.equal(result.params.ramMB, 2n ** 64n - 1n);
+});
+
+test('a zone longer than the runtime bound is refused', () => {
+  const result = validateDeployForm({ ...GOOD, zone: 'z'.repeat(65) });
+  assert.equal(result.ok, false);
+  const ok = validateDeployForm({ ...GOOD, zone: 'z'.repeat(64) });
+  assert.equal(ok.ok, true);
+});
+
+test('preview never calls the encoder for a wrapped value', () => {
+  let called = false;
+  const result = preview({ ...GOOD, cpuMillicores: '4294968296' }, () => { called = true; return new Uint8Array(); });
+  assert.equal(result.ok, false);
+  assert.equal(called, false);
+});

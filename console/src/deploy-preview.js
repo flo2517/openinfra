@@ -10,6 +10,12 @@
 const HEX_32 = /^[0-9a-fA-F]{64}$/;
 export const MAX_LOCATORS = 2;
 export const MAX_LOCATOR_BYTES = 128;
+// Wire widths of the schedule_workload arguments (CR5). A value outside its width
+// is refused here: the encoder writes each number into its fixed width and drops
+// the high bytes without an error, so the page must never let one reach it.
+export const MAX_U32 = 0xffff_ffffn;
+export const MAX_U64 = 0xffff_ffff_ffff_ffffn;
+export const MAX_ZONE_BYTES = 64;
 const encoder = new TextEncoder();
 
 // validateDeployForm turns the page's raw form values into the encoder's
@@ -19,14 +25,14 @@ export function validateDeployForm(form) {
   const errors = [];
   const specHashHex = String(form.specHashHex ?? '').replace(/^0x/, '');
   if (!HEX_32.test(specHashHex)) errors.push('le hash de spécification doit faire 32 octets (64 caractères hexadécimaux)');
-  const cpu = toNonNegativeInt(form.cpuMillicores);
-  if (cpu === null || cpu === 0) errors.push('CPU : un nombre entier de millicores supérieur à 0');
+  const cpu = toNonNegativeBigInt(form.cpuMillicores);
+  if (cpu === null || cpu === 0n || cpu > MAX_U32) errors.push('CPU : un nombre entier de millicores entre 1 et 4294967295');
   const ramMB = toNonNegativeBigInt(form.ramMB);
-  if (ramMB === null || ramMB === 0n) errors.push('RAM : un nombre entier de Mo supérieur à 0');
+  if (ramMB === null || ramMB === 0n || ramMB > MAX_U64) errors.push('RAM : un nombre entier de Mo supérieur à 0 et tenant sur 64 bits');
   const storageGB = toNonNegativeBigInt(form.storageGB);
-  if (storageGB === null) errors.push('stockage : un nombre entier de Go');
-  const duration = toNonNegativeInt(form.durationBlocks);
-  if (duration === null || duration === 0) errors.push('durée : un nombre entier de blocs supérieur à 0');
+  if (storageGB === null || storageGB > MAX_U64) errors.push('stockage : un nombre entier de Go tenant sur 64 bits');
+  const duration = toNonNegativeBigInt(form.durationBlocks);
+  if (duration === null || duration === 0n || duration > MAX_U32) errors.push('durée : un nombre entier de blocs entre 1 et 4294967295');
   const minReputationBps = toNonNegativeInt(form.minReputationBps ?? 0);
   if (minReputationBps === null || minReputationBps > 10_000) errors.push('réputation minimale : entre 0 et 10000 points de base');
   const locators = Array.isArray(form.locators) ? form.locators : [];
@@ -34,19 +40,21 @@ export function validateDeployForm(form) {
   for (const locator of locators) {
     if (encoder.encode(locator).length > MAX_LOCATOR_BYTES) errors.push(`un localisateur dépasse ${MAX_LOCATOR_BYTES} octets`);
   }
+  const zone = String(form.zone ?? '');
+  if (encoder.encode(zone).length > MAX_ZONE_BYTES) errors.push(`la zone dépasse ${MAX_ZONE_BYTES} octets`);
   if (errors.length) return { ok: false, errors };
   return {
     ok: true,
     params: {
       specHashHex,
       profile: Number(form.profile ?? 0),
-      cpuMillicores: cpu,
+      cpuMillicores: Number(cpu),
       ramMB,
       storageGB,
-      zone: String(form.zone ?? ''),
+      zone,
       minReputationBps,
       requiresVM: Boolean(form.requiresVM),
-      durationBlocks: duration,
+      durationBlocks: Number(duration),
       locators: [...locators],
     },
   };
