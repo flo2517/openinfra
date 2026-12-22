@@ -159,8 +159,17 @@ grep -q "chain spec guard passed" <<<"$fund_output" || fail "the funding script 
 grep -q "funded" <<<"$fund_output" || fail "the funding script did not report funding: $fund_output"
 log "Row 2a passed: the funding script funded $account against the live dev chain"
 
-# Join: the Agent registers itself, the Control Plane verifies, hits the bond precondition,
-# the Agent bonds, the retry completes activation. The join's own log
+# ADR-049 Amendment 3: the Control Plane verifies nothing. The Agent registers
+# with its OWN key, then the validators verify the provider through a governance
+# proposal (`controlplane-admin verify-provider`, the dev validators' keys) --
+# both BEFORE the join, which then finds a Verified provider with no bond.
+register_and_verify_agent_provider "$work_dir" "$account" \
+  || fail "could not register the Agent's provider and verify it through governance"
+log "Row 2a' passed: the provider registered itself and the validators verified it by governance"
+
+# Join: the provider is already Registered and Verified (above); the join hits the
+# bond precondition, the Agent bonds, then activates with its OWN key (the Control
+# Plane only waits), and the retry completes. The join's own log
 # (tracing -> stderr, captured here) carries the bond submission lines.
 # Outer retries follow agent_join_with_retry's rationale (a client-side
 # timeout does not mean nothing was submitted server-side; wait out one
@@ -193,3 +202,4 @@ bond_submissions="$(grep -c "bond_stake submitted" "$join_log" || true)"
 log "Row 2c passed: exactly one bond_stake submission (test 1's E2E counterpart)"
 
 log "Suite 80 passed: ADR-044 Amendment 1's end-to-end promise holds"
+# proof run B: comment-only change (cache key must not change)

@@ -503,3 +503,13 @@ Agent does not do today, so §2's list must grow. AGENTS.md requires an accepted
 
 **Tests required before code.** A read for a resource the Agent is not a member of returns nothing and
 writes nothing. A read below finality is refused. The Agent refuses writes when the read fails (fail closed).
+
+## Amendment 4 — read-only access to the gateway registry (Accepted, 2026-12-22)
+
+Decided by the coordinator under Florian's delegation of technical acceptances (technical scope only; money, security posture and the project goal stay with Florian).
+
+The Agent may read, from finalized state only, one entry of `pallet-gateway::Gateways[account]`: the gateway's transport key and its bond. It uses the read for one purpose: to check the signature on a challenge that a gateway sends (ADR-069 Amendment 1, GP3b). A challenge is answered only when the entry exists and its bond is held at that finalized block. The entry must not exist (removed, deregistered) or hold a zero bond (not bonded), and in either case the challenge is refused.
+
+The pallet has no suspended or unbonding state. A gateway is either registered with its bond held, or it is not in the map. If a status field is added to the pallet later, this amendment must be revised before the Agent reads it.
+
+The Agent reads no other gateway state and writes nothing to the chain. If the registry cannot be read or does not decode, the Agent refuses every challenge. It keeps no cache of entries and does not fall back to an unsigned answer.

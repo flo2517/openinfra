@@ -42,7 +42,7 @@ pub fn memory_byte_ms(memory_bytes: u64, interval_ms: u64) -> u128 {
     u128::from(memory_bytes).saturating_mul(u128::from(interval_ms))
 }
 
-fn counter_delta(previous: u64, current: u64) -> CounterDelta {
+pub(crate) fn counter_delta(previous: u64, current: u64) -> CounterDelta {
     match current.checked_sub(previous) {
         Some(delta) => CounterDelta::Advanced(delta),
         None => CounterDelta::Reset,

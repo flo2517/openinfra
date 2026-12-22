@@ -679,3 +679,35 @@ func TestCompleteJoinMapsSelfServiceActivationToFailedPrecondition(t *testing.T)
 		t.Fatalf("error message %q must not contain \"bond\": the Agent would take the bond branch", message)
 	}
 }
+
+// TestCompleteJoinMapsGovernedVerificationToFailedPrecondition pins ADR-049
+// Amendment 3 (issue #337): a Registered provider is verified by the validators
+// through a governance proposal, not by the Control Plane. CompleteJoin answers
+// FailedPrecondition (a waiting state, not Unavailable) with a message that tells
+// the operator the validators must verify the provider -- and that matches none
+// of the substrings the Agent uses to pick its next step ("bond", "own activate",
+// "own register_provider"), so the Agent never takes a wrong branch on it.
+func TestCompleteJoinMapsGovernedVerificationToFailedPrecondition(t *testing.T) {
+	repository := newMemoryRepository()
+	registrar := &memoryRegistrar{err: fmt.Errorf("provider is Registered: %w", blockchainbridge.ErrVerificationGoverned)}
+	service := NewService(repository, newMemoryHeartbeatStore(), registrar)
+	service.now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
+	request, _ := newSignedCompleteJoinRequest(t, service)
+
+	_, err := service.CompleteJoin(context.Background(), request)
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("code = %s, want FailedPrecondition (err: %v)", status.Code(err), err)
+	}
+	message := strings.ToLower(status.Convert(err).Message())
+	if !strings.Contains(message, "validators") || !strings.Contains(message, "verify") {
+		t.Fatalf("error message %q does not tell the operator the validators must verify the provider", message)
+	}
+	for _, forbidden := range []string{"bond", "own activate", "own register_provider"} {
+		if strings.Contains(message, forbidden) {
+			t.Fatalf("error message %q must not contain %q: the Agent matches it to choose its next step", message, forbidden)
+		}
+	}
+	if message != strings.ToLower(WaitingForValidatorVerificationMessage) {
+		t.Fatalf("error message %q is not WaitingForValidatorVerificationMessage", message)
+	}
+}

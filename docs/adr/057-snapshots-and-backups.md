@@ -710,6 +710,8 @@ The order carries `dek_wrapper`, the snapshot DEK sealed to the provider (ADR-04
 
 **Not decided here.** The value of the expiry cap and of the block time (design choices for the owner's review; the block time is taken from the runtime's slot duration), and how the Agent learns the finalized block height it compares with. Wiring rules, not yet written: one ledger writer per state directory (file lock), one pass at a time per lease, and a minimum interval between accepted orders, because each accepted order costs a full pass.
 
+Tenant key at delivery (field 20, rule 5): the Agent checks the Ed25519 half of the tenant's composite key against the lease consumer, and stores the key with the workload record. The ML-DSA-65 half is vouched for only by the spec commitment that the tenant's account put on chain. Nothing proves that the tenant holds the ML-DSA key; a wrong ML-DSA half only stops the tenant from ordering its own snapshots.
+
 ## Amendment 5 (Accepted 2026-12-21, decided by the coordinator under Florian's delegation): scheduled backups and retention (v1)
 
 Status: **Accepted 2026-12-21, decided by the coordinator under Florian's delegation** (accepted with two changes, below). Scope: the tenant's client only, as the coordinator set for v1.

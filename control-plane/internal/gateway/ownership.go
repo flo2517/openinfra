@@ -95,18 +95,22 @@ func Verify(finalizedKey []byte, c Challenge, answer []byte) error {
 // with comes from finalized chain state, never from the responder. The Ed25519
 // half must equal the on-chain identity key, and the ML-DSA half must come from
 // a trusted record.
-func Answer(key *compositesig.PrivateKey, ownAddress string, ownLeases map[uint64]bool, ownGenesis, ownAccount [32]byte, c Challenge) ([]byte, error) {
+//
+// GR1: the answer covers only the host and port this Agent published for the
+// challenged lease. published maps each of the Agent's leases to its host:port.
+func Answer(key *compositesig.PrivateKey, published map[uint64]string, ownGenesis, ownAccount [32]byte, c Challenge) ([]byte, error) {
 	if c.Genesis != ownGenesis {
 		return nil, fmt.Errorf("%w: challenge names another chain's genesis", ErrProofRefused)
 	}
 	if c.Account != ownAccount {
 		return nil, fmt.Errorf("%w: challenge names another account", ErrProofRefused)
 	}
-	if c.Address != ownAddress {
-		return nil, fmt.Errorf("%w: challenge names %q, this Agent serves %q", ErrProofRefused, c.Address, ownAddress)
-	}
-	if !ownLeases[c.Lease] {
+	own, ok := published[c.Lease]
+	if !ok {
 		return nil, fmt.Errorf("%w: lease %d is not this Agent's", ErrProofRefused, c.Lease)
+	}
+	if c.Address != own {
+		return nil, fmt.Errorf("%w: challenge names %q, this Agent published %q for lease %d", ErrProofRefused, c.Address, own, c.Lease)
 	}
 	return key.Sign(ProofContext, c.Message())
 }

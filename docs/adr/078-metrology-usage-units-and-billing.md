@@ -61,6 +61,8 @@ These answers were settled after acceptance. Each one is recorded with its sourc
 3. **Restart loss** (owner's card, 2026-12-21). The loss between the last reading and a crash is bounded, and it is never billed upward, as §3 states.
 4. **Memory unit** (owner's answer, accepted by Florian on 2026-12-22, after the coordinator's proposal). Memory is billed as the working set: the usage Docker reports minus the reclaimable file cache (`inactive_file` on cgroup v2, `total_inactive_file` on v1), never below zero. The file cache is not billed, because Linux frees it as soon as an application needs the memory. A sample without that breakdown records no memory and raises a warning. Nothing is billed until the metering epoch of item 2 is set.
 
+5. **Network egress is not charged yet** (added by the coordinator, 2026-12-22, for PR #646). The egress counter is measured and signed, and the figure stays visible to the tenant. It is not charged until (a) traffic that stays on the host (between containers on the same bridge, and to the host itself) is excluded, and (b) Florian has set the network rate. The network charge has its own switch (`Epoch.NetworkCharges`), off by default, and it stays at zero while the switch is off, even when the metering epoch is set.
+
 ## Tests required (for the implementation ADR or PR)
 
 1. Cumulative rounding: periods that split one total sum to the billed value of the total.

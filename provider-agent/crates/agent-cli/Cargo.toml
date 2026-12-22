@@ -52,6 +52,9 @@ tokio-rustls = "0.26"
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower-service = "0.3"
 tokio-stream = "0.1"
+# authz.rs: ends a response stream when its caller loses access. The version
+# tonic 0.12 already uses.
+http-body = "1"
 # Parses the peer certificate's DER to extract its raw Ed25519
 # SubjectPublicKeyInfo for the allowlist check -- a real X.509 parse, not a
 # byte-offset guess, since a wrong extraction here is a security bug, not

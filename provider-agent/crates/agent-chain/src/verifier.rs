@@ -172,7 +172,11 @@ impl FinalityTracker {
 /// Active`), plus `expire_lease` (4), `dispute_lease` (5) and
 /// `resolve_lease_dispute` (6). This Agent now signs `activate_lease` itself
 /// ([`crate::submit::activate_lease_call`]).
-pub const EXPECTED_SPEC_VERSION: u32 = 26;
+/// ADR-049 Amendment 3 (issue #337): 26 -> 27 (transaction version stays 16) --
+/// pallet-provider-registry loses `StatusOrigin`; provider verification is a
+/// governance act and `set_status(Verified -> Active)` is refused for every
+/// origin. No call is re-encoded.
+pub const EXPECTED_SPEC_VERSION: u32 = 27;
 pub const EXPECTED_TRANSACTION_VERSION: u32 = 16;
 
 /// The runtime version pair an Agent build was compiled for (see

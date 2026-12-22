@@ -1,6 +1,6 @@
 // Package specdomain is the spec commitment (ADR-045 Amendment 6). The domain comes from
 // the spec's own top-level fields: a spec that carries a must-understand field (17 image
-// layers, 18 serverless function block, 19 database block) commits under the v3 domain,
+// layers, 18 serverless function block, 19 database block, 20 tenant public key) commits under the v3 domain,
 // every other spec under v2, so existing hashes do not change. Only the chosen domain is
 // computed, and a caller never picks one. The Rust Agent (agent-chain codec.rs) implements
 // the same rule and reads the same vectors.
@@ -24,7 +24,7 @@ const (
 )
 
 // MustUnderstandFields switch a spec to v3. Keep equal to MUST_UNDERSTAND_FIELDS in agent-chain.
-var MustUnderstandFields = []protowire.Number{17, 18, 19}
+var MustUnderstandFields = []protowire.Number{17, 18, 19, 20}
 
 // NeedsV3 reports whether any present top-level field is a must-understand field.
 func NeedsV3(presentFields []protowire.Number) bool {

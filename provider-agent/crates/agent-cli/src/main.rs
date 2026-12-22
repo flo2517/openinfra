@@ -1,5 +1,6 @@
 mod authz;
 mod channel_binding;
+mod disk_waiver;
 mod float;
 mod mtls;
 mod network_policy;
@@ -124,9 +125,15 @@ enum Commands {
     /// (pallet-provider-registry's `register_provider`, signed with the
     /// Agent's own key) as a ONE-SHOT, in ANY chain mode. The Control Plane no
     /// longer registers a provider on its behalf; registration alone grants
-    /// nothing (the provider still needs the Control Plane's Verified
-    /// attestation, a bond and its own `activate`). Needs a funded account.
+    /// nothing (the provider still needs the validators' governance
+    /// verification, a bond and its own `activate`). Needs a funded account.
     Register,
+    /// ADR-049 stage C/Amendment 3: activate this provider on chain
+    /// (pallet-provider-registry's `activate`, signed with the Agent's own
+    /// key) as a ONE-SHOT, in ANY chain mode. Needs the provider to be
+    /// `Verified` (by a governance proposal, ADR-049 Amendment 3) and bonded;
+    /// idempotent: an already-Active provider submits nothing.
+    Activate,
     /// Print this Agent's chain account (the hex of its identity key's
     /// public half -- the account the Control Plane registers and the
     /// provider bonds from). Purely local: no chain access, any mode. Used
@@ -170,7 +177,7 @@ async fn handle_init(chain_spec: Option<PathBuf>) -> Result<()> {
     let key_path = config.security.key_path.clone();
     info!(?key_path, "generating agent identity");
     let _identity = Ed25519IdentityManager::generate(key_path)?;
-    fs::write("config.yaml", serde_yaml::to_string(&config)?)?;
+    persist_config(&config)?;
     info!("agent initialized");
     Ok(())
 }
@@ -187,17 +194,36 @@ async fn handle_doctor() -> Result<()> {
     println!("Config: {}", if config_ok { "OK" } else { "MISSING" });
     println!("Docker: {}", if docker_ok { "OK" } else { "UNAVAILABLE" });
     println!("Network isolation: {}", isolation_status().await);
+    println!("Disk quota: {}", disk_quota_status().await);
     Ok(())
+}
+
+/// The engine `doctor` probes with: the one a deploy would use.
+fn probe_engine() -> Result<agent_executor::BollardEngine, agent_executor::ExecutorError> {
+    let image = load_config()
+        .map(|config| config.executor.isolation_probe_image)
+        .unwrap_or_else(|_| agent_core::default_isolation_probe_image());
+    Ok(agent_executor::BollardEngine::connect()?.with_probe_image(image))
+}
+
+/// ADR-079: runs the same probe a deploy runs.
+async fn disk_quota_status() -> String {
+    use agent_executor::ContainerEngine;
+    let outcome = match probe_engine() {
+        Ok(engine) => engine.verify_disk_quota().await,
+        Err(error) => Err(error),
+    };
+    match outcome {
+        Ok(()) => "OK".to_string(),
+        Err(error) => format!("NOT ENFORCED ({error})"),
+    }
 }
 
 /// ADR-079: runs the same probe a deploy runs.
 async fn isolation_status() -> String {
     use agent_executor::ContainerEngine;
-    let image = load_config()
-        .map(|config| config.executor.isolation_probe_image)
-        .unwrap_or_else(|_| agent_core::default_isolation_probe_image());
-    let outcome = match agent_executor::BollardEngine::connect() {
-        Ok(engine) => engine.with_probe_image(image).verify_isolation().await,
+    let outcome = match probe_engine() {
+        Ok(engine) => engine.verify_isolation().await,
         Err(error) => Err(error),
     };
     match outcome {
@@ -258,7 +284,7 @@ async fn handle_register() -> Result<()> {
     {
         Ok(agent_chain::register::RegisterOutcome::Registered) => {
             println!(
-                "Registered: the finalized chain now carries this provider (status Registered);                  the Control Plane attests it Verified at join, then bond and activate follow                  (ADR-049 stage D)"
+                "Registered: the finalized chain now carries this provider (status Registered);                  the validators verify it through a governance proposal (ADR-049 Amendment 3), then bond and activate follow                  (ADR-049 stage D)"
             );
             Ok(())
         }
@@ -271,6 +297,39 @@ async fn handle_register() -> Result<()> {
         Err(error) => Err(anyhow::anyhow!(
             "registration failed: {error} -- the account needs funds for the transaction fee \
              (dev: deployments/scripts/fund-dev-providers.sh $(openinfra-agent account))"
+        )),
+    }
+}
+
+/// ADR-049's one-shot activation (`agent-cli activate`): works in ANY chain
+/// mode, `off` included, through the same one-shot source construction as
+/// `bond` and `register`. The runtime refuses it unless the provider is
+/// Verified and bonded; the error then names what is missing.
+async fn handle_activate() -> Result<()> {
+    let config = load_config()?;
+    let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
+    let account = chain_account_from_identity(&identity).await?;
+    let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
+    match agent_chain::activate::activate_once(
+        verifier.as_ref(),
+        &identity,
+        &account,
+        &agent_chain::submit::SubmitTiming::default(),
+    )
+    .await
+    {
+        Ok(agent_chain::activate::ActivateOutcome::Activated) => {
+            println!("Activated: the finalized chain now carries this provider as Active");
+            Ok(())
+        }
+        Ok(agent_chain::activate::ActivateOutcome::AlreadyActive) => {
+            println!("Already active: the finalized chain carries this provider as Active; nothing submitted");
+            Ok(())
+        }
+        Err(error) => Err(anyhow::anyhow!(
+            "activation failed: {error} -- the provider must be registered, verified by the \
+             validators' governance proposal (ADR-049 Amendment 3) and bonded \
+             (`openinfra-agent register`, `openinfra-agent bond`)"
         )),
     }
 }
@@ -496,7 +555,19 @@ async fn start_image_layers_mirror(
 }
 
 async fn handle_start(dev: bool) -> Result<()> {
-    let config = load_config()?;
+    // The mTLS Agent takes its Portal keys from config.yaml, so it starts only
+    // on one that no other account can write.
+    let config = if dev {
+        load_config()?
+    } else {
+        load_trusted_config()?
+    };
+    // ADR-079: refused before anything starts.
+    disk_waiver::check_vm_backend(
+        config.executor.vm_enabled,
+        &config.control_plane.endpoint_list(),
+    )
+    .await?;
     // FI1: read before config is moved below.
     let tenant_listener_on = config.tenant_listener.enabled;
     // ADR-044 Amendment 1 rule 2 / required test 4: the configured bond
@@ -514,6 +585,15 @@ async fn handle_start(dev: bool) -> Result<()> {
     } else {
         authz::startup_portal_keys(&config)?
     });
+    // ADR-053 Amendment 4 (#343): the observation pipeline is off by default. No store
+    // backend is built into the Agent yet, so an enabled pipeline is refused at startup
+    // instead of running with nowhere to put its batches.
+    if config.observation.enabled {
+        anyhow::bail!(
+            "observation.enabled is set, but this Agent has no observation store backend yet \
+             (ADR-053 Amendment 4); set it to false"
+        );
+    }
     // Issue #228 Phase A (ADR-044 §8, design §7.2/§7.3): build the chain
     // verifier from config at startup. `chain_mode = off` (the default)
     // builds nothing and changes nothing -- today's behaviour exactly
@@ -844,10 +924,25 @@ async fn handle_start(dev: bool) -> Result<()> {
             }
         });
     }
+    let mut executor_settings = config.executor.clone();
+    if executor_settings.allow_unenforced_disk_quota_dev {
+        if disk_waiver::is_local_deployment(&config.control_plane.endpoint_list()).await {
+            warn!(
+                "executor.allow_unenforced_disk_quota_dev is SET: workloads run without a disk \
+                 quota on a host that cannot enforce one. Development only."
+            );
+        } else {
+            warn!(
+                "executor.allow_unenforced_disk_quota_dev is ignored: a Control Plane endpoint \
+                 is not local, so the disk quota is required (ADR-079)"
+            );
+            executor_settings.allow_unenforced_disk_quota_dev = false;
+        }
+    }
     let docker_executor = {
         let executor = DockerExecutor::connect_with_gate(
             Arc::clone(&local_state),
-            config.executor.clone(),
+            executor_settings,
             pause_gate.clone(),
         )
         .await?
@@ -1091,7 +1186,7 @@ async fn handle_start(dev: bool) -> Result<()> {
     // ADR-068: the storage node, on its own port with its own TLS policy,
     // in dev mode too. A node that cannot start stops the Agent's start.
     if config.storage.enabled {
-        storage::start(&config, &identity_manager).await?;
+        storage::start(&config, &identity_manager, chain_verifier.clone()).await?;
     }
 
     let addr: SocketAddr = config.agent.listen_address.parse()?;
@@ -1155,7 +1250,7 @@ async fn handle_start(dev: bool) -> Result<()> {
         .await?;
         // A removed or added key applies without a restart.
         authz::spawn_reload(portals.clone(), || {
-            Ok(load_config()?.control_plane.load_portal_keys()?)
+            Ok(load_trusted_config()?.control_plane.load_portal_keys()?)
         });
         info!(%addr, portal_keys = portals.len(), "gRPC server listening with mandatory mTLS (pinned Portal keys and active Network Validator keys)");
         // One gate around the whole router: every registered service sits behind
@@ -1498,6 +1593,28 @@ async fn handle_join(dev: bool) -> Result<()> {
                     .min(JOIN_RETRY_MAX_BACKOFF);
                 tokio::time::sleep(backoff).await;
             }
+            Err(status) if is_verification_governed_precondition(&status) => {
+                // ADR-049 Amendment 3: the validators verify the provider
+                // through a governance proposal; there is nothing for the
+                // Agent to submit. Wait on a bounded backoff and retry.
+                warn!(
+                    attempt,
+                    %status,
+                    "join is waiting for the validators to verify this provider through a \
+                     governance proposal (ADR-049 Amendment 3); retrying on a bounded backoff"
+                );
+                if attempt == JOIN_MAX_ATTEMPTS {
+                    anyhow::bail!(
+                        "join did not complete after {JOIN_MAX_ATTEMPTS} attempts: the \
+                         validators have not verified this provider yet (a governance proposal \
+                         needs two thirds of the active validators and the timelock) -- ask the \
+                         validators to verify it, then re-run `openinfra-agent join`"
+                    );
+                }
+                let backoff = (JOIN_RETRY_BASE_BACKOFF * 2u32.saturating_pow(attempt as u32 - 1))
+                    .min(JOIN_RETRY_MAX_BACKOFF);
+                tokio::time::sleep(backoff).await;
+            }
             Err(status) if is_activation_bond_precondition(&status) => {
                 warn!(
                     attempt,
@@ -1770,6 +1887,21 @@ fn is_registration_self_service_precondition(status: &tonic::Status) -> bool {
             .message()
             .to_ascii_lowercase()
             .contains("own register_provider")
+}
+
+/// Whether a failed CompleteJoin is ADR-049 Amendment 3's governed-verification
+/// wait: `FailedPrecondition` whose message says the validators must verify the
+/// provider (providerjoin's `ErrVerificationGoverned` mapping,
+/// `WaitingForValidatorVerificationMessage`). Nothing for the Agent to submit:
+/// the validators' governance proposal does it. Same deliberate message
+/// coupling as the other preconditions; the four messages are mutually
+/// exclusive (asserted by a test).
+fn is_verification_governed_precondition(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::FailedPrecondition
+        && status
+            .message()
+            .to_ascii_lowercase()
+            .contains("validators must verify")
 }
 
 /// Builds the join flow's chain source at most once per run (shared by the bond
@@ -2237,9 +2369,23 @@ fn gpu_capability(gpu: &agent_inventory::GpuInventory) -> sharedv1::GpuCapabilit
     }
 }
 
+/// Upper bound on a `config.yaml` read through `load_trusted_config`.
+const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+
 fn load_config() -> Result<AgentConfig> {
-    let contents = fs::read_to_string("config.yaml")?;
-    let mut config: AgentConfig = serde_yaml::from_str(&contents)?;
+    parse_config(&fs::read_to_string("config.yaml")?)
+}
+
+/// `load_config`, refusing a file that another account can write.
+fn load_trusted_config() -> Result<AgentConfig> {
+    parse_config(&agent_core::trusted_file::read_trusted(
+        std::path::Path::new("config.yaml"),
+        MAX_CONFIG_BYTES,
+    )?)
+}
+
+fn parse_config(contents: &str) -> Result<AgentConfig> {
+    let mut config: AgentConfig = serde_yaml::from_str(contents)?;
     config
         .control_plane
         .validate()
@@ -2271,6 +2417,15 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     }
     if let Some(value) = parse_env("OPENINFRA_AGENT_MAX_EGRESS_MBPS")? {
         config.executor.max_egress_mbps = value;
+    }
+    if let Some(value) = parse_env("OPENINFRA_AGENT_MAX_CONTAINER_DISK_MB")? {
+        config.executor.max_container_disk_mb = value;
+    }
+    if let Some(value) = parse_env("OPENINFRA_AGENT_MAX_VOLUME_DISK_MB")? {
+        config.executor.max_volume_disk_mb = value;
+    }
+    if let Some(value) = parse_env("OPENINFRA_AGENT_ALLOW_UNENFORCED_DISK_QUOTA_DEV")? {
+        config.executor.allow_unenforced_disk_quota_dev = value;
     }
     // ADR-051 §3/§5: where workload secrets are materialized (must be tmpfs).
     if let Some(value) = parse_env::<std::path::PathBuf>("OPENINFRA_AGENT_SECRETS_DIR")? {
@@ -2314,7 +2469,23 @@ where
 fn persist_config(config: &AgentConfig) -> Result<()> {
     let temporary = "config.yaml.tmp";
     fs::write(temporary, serde_yaml::to_string(config)?)?;
+    drop_shared_write(temporary)?;
     fs::rename(temporary, "config.yaml")?;
+    Ok(())
+}
+
+/// Whatever the umask, the Agent's own config.yaml must pass
+/// `load_trusted_config`. Other permission bits are left alone.
+#[cfg(unix)]
+fn drop_shared_write(path: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path)?.permissions().mode();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode & !0o022))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn drop_shared_write(_: &str) -> Result<()> {
     Ok(())
 }
 
@@ -2643,6 +2814,7 @@ async fn main() -> Result<()> {
         Commands::Heartbeat => handle_heartbeat(cli.dev).await?,
         Commands::Bond { amount } => handle_bond(amount).await?,
         Commands::Register => handle_register().await?,
+        Commands::Activate => handle_activate().await?,
         Commands::Account => handle_account().await?,
         Commands::NetworkPolicy(command) => network_policy::run(command).await?,
         Commands::Status => error!("status is not implemented"),
@@ -2801,6 +2973,21 @@ mod tests {
         assert!(!is_activation_self_service_precondition(&bond));
         assert!(is_activation_self_service_precondition(&own_activate));
         assert!(!is_activation_bond_precondition(&own_activate));
+        let governed = tonic::Status::failed_precondition(
+            "provider verification requires the validators' approval (ADR-049 Amendment 3): the \
+             validators must verify this provider through a governance proposal, then retry the \
+             join",
+        );
+        assert!(is_verification_governed_precondition(&governed));
+        assert!(!is_activation_bond_precondition(&governed));
+        assert!(!is_activation_self_service_precondition(&governed));
+        assert!(!is_registration_self_service_precondition(&governed));
+        for other in [&bond, &own_activate, &own_register] {
+            assert!(!is_verification_governed_precondition(other));
+        }
+        assert!(!is_verification_governed_precondition(
+            &tonic::Status::unavailable("the validators must verify this provider")
+        ));
         let other = tonic::Status::unavailable("provider registration is not finalized");
         assert!(!is_activation_bond_precondition(&other));
         assert!(!is_activation_self_service_precondition(&other));

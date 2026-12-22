@@ -8,6 +8,7 @@ pub mod tenant;
 pub use tenant::TenantAccount;
 pub mod alarm;
 pub mod callerauth;
+pub mod challenge_gate;
 pub mod composite;
 pub mod disconnect;
 pub mod endpoint_pool;
@@ -17,7 +18,9 @@ pub mod errors;
 pub mod eventlog;
 pub mod float;
 pub mod gate;
+pub mod gateway_ingress;
 pub mod identity;
+pub mod image_signature;
 pub mod invocation;
 pub mod invocation_service;
 pub mod local_state;
@@ -28,6 +31,7 @@ pub mod secret_pull;
 pub mod secret_rotation;
 pub mod secret_update;
 pub mod tenant_metrics;
+pub mod trusted_file;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -47,6 +51,10 @@ pub struct AgentConfig {
     /// changes nothing observable (design §7.2's boundary).
     #[serde(default)]
     pub chain: ChainSettings,
+    /// ADR-053 Amendment 4 (#343): tenant observation. Off by default; nothing is
+    /// captured, sealed or written until `enabled` is set.
+    #[serde(default)]
+    pub observation: ObservationSettings,
     /// ADR-068: the storage node. Off unless `storage.enabled` is set, so a
     /// config written before this field existed changes nothing.
     #[serde(default)]
@@ -133,6 +141,11 @@ pub struct StorageTenant {
     pub public_key: String,
     /// Bytes this tenant may hold.
     pub quota_bytes: u64,
+    /// Hex BLAKE2b-256 of the tenant's composite public key, as `tenantctl
+    /// object grant-key` prints it. Without it, no read grant of this tenant is
+    /// accepted (ADR-068 Amendment 1).
+    #[serde(default)]
+    pub grant_key_id: Option<String>,
 }
 
 impl Default for StorageSettings {
@@ -743,9 +756,21 @@ pub struct ExecutorSettings {
     pub secrets_dir: PathBuf,
     /// ADR-079: the image (pinned by digest) the Agent runs to check that
     /// the host enforces the workload network policy. It needs `sh`, `ip`,
-    /// `awk` and busybox `nc` with `-v`.
+    /// `awk`, `dd` and busybox `nc` with `-v`.
     #[serde(default = "default_isolation_probe_image")]
     pub isolation_probe_image: String,
+    /// ADR-079 §4: the most a workload container may write to its own
+    /// filesystem, MB.
+    #[serde(default = "default_max_disk_mb")]
+    pub max_container_disk_mb: i64,
+    /// ADR-079 §4: the size of each volume the Agent creates, MB.
+    #[serde(default = "default_max_disk_mb")]
+    pub max_volume_disk_mb: i64,
+    /// ADR-079 §5: **development only.** Runs workloads on a host that
+    /// cannot enforce a disk quota. `agent-cli` clears it unless every
+    /// Control Plane endpoint is a loopback or private address.
+    #[serde(default)]
+    pub allow_unenforced_disk_quota_dev: bool,
     /// ADR-033 §6/§7: the VM-workload ceiling, independent of
     /// `max_workloads` -- VMs carry meaningfully heavier per-instance
     /// overhead (a full guest kernel and its own memory footprint before
@@ -844,6 +869,10 @@ fn default_setpriv_binary() -> PathBuf {
     PathBuf::from("setpriv")
 }
 
+fn default_max_disk_mb() -> i64 {
+    10 * 1024
+}
+
 /// busybox 1.37.0 (musl), the multi-platform index digest.
 pub fn default_isolation_probe_image() -> String {
     "busybox@sha256:5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092".to_string()
@@ -872,6 +901,9 @@ impl Default for ExecutorSettings {
             max_egress_mbps: 10_000,
             secrets_dir: default_secrets_dir(),
             isolation_probe_image: default_isolation_probe_image(),
+            max_container_disk_mb: default_max_disk_mb(),
+            max_volume_disk_mb: default_max_disk_mb(),
+            allow_unenforced_disk_quota_dev: false,
             // ADR-033 §7: VM support is off by default, full stop --
             // even on hardware that would otherwise pass the KVM probe.
             max_vm_workloads: 0,
@@ -888,6 +920,32 @@ impl Default for ExecutorSettings {
             vmm_user: default_vmm_account(),
             vmm_group: default_vmm_account(),
             vmm_kvm_group: default_vmm_kvm_group(),
+        }
+    }
+}
+
+/// Tenant observation (ADR-053 Amendment 4). Off by default.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct ObservationSettings {
+    /// Set only once a store backend is built into the Agent. Until then, startup
+    /// refuses `enabled = true` rather than run without an observation store.
+    pub enabled: bool,
+    /// Records the queue holds per stream. A full queue drops and declares the record.
+    pub queue_capacity: usize,
+    /// Records per sealed batch.
+    pub batch_records: usize,
+    /// Milliseconds before a partly filled batch is written anyway.
+    pub flush_interval_ms: u64,
+}
+
+impl Default for ObservationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            queue_capacity: 1024,
+            batch_records: 64,
+            flush_interval_ms: 1000,
         }
     }
 }
@@ -916,6 +974,7 @@ impl Default for AgentConfig {
             },
             executor: ExecutorSettings::default(),
             chain: ChainSettings::default(),
+            observation: ObservationSettings::default(),
             storage: StorageSettings::default(),
             tenant_callers: TenantCallersSettings::default(),
             functions: FunctionsSettings::default(),

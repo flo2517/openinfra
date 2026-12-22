@@ -107,6 +107,7 @@ async function submitWorkload(event) {
   const ram = Number($('tenant-ram').value);
   const storage = Number($('tenant-storage').value);
   const duration = Number($('tenant-duration').value);
+  const profile = $('tenant-profile').value;
 
   warn('tenant-submit-warning', '');
   $('tenant-submit-status').hidden = true;
@@ -128,6 +129,7 @@ async function submitWorkload(event) {
         ram_mb: ram,
         storage_gb: storage,
         duration_seconds: duration,
+        profile,
       }),
     });
     const payload = await response.json().catch(() => ({}));

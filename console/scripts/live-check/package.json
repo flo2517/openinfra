@@ -1,0 +1,10 @@
+{
+  "name": "openinfra-live-check",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Headless check for the console's live catalogue. Runs inside the pinned Playwright image (ADR-063).",
+  "dependencies": {
+    "playwright-core": "1.63.0"
+  }
+}

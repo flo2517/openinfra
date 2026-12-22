@@ -11,6 +11,9 @@ The Agent takes commands only from the Portal keys its operator configured, and 
 - Ask each Portal operator for the Portal key: `controlplane-admin portal-key` on the Portal host (it reads `AGENT_CLIENT_TLS_CERT_FILE`; the Control Plane also logs the key at start). With only the certificate file, `openssl x509 -in client.crt -noout -pubkey | openssl pkey -pubin -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n'` gives the same value.
 - List it in `config.yaml` under `control_plane.portal_keys`, or put one key per line in a file named by `control_plane.portal_keys_file` or `OPENINFRA_AGENT_PORTAL_KEYS_FILE`.
 - To rotate, add the new key beside the old one, switch the Portal's certificate, then remove the old key. The running Agent re-reads its keys every 5 seconds; to revoke a key, remove it. An unreadable or malformed source pins no key until it is fixed. If the key file is bind-mounted alone into a container, edit it in place: replacing it leaves the container on the old file.
+- `config.yaml` and the key file must belong to the Agent's user or root, and group and others must not be able to write them (`chmod go-w`). Otherwise the Agent refuses to start, or drops its keys while running. Files on a Windows drive mounted in WSL (`/mnt/c`) are writable by everyone by default, so keep them on the Linux file system. An existing `config.yaml` written under a umask such as `002` needs that `chmod go-w` once when upgrading.
+- While the key file is being written in place, a read can catch it half-written; the Agent may then refuse Portals until the next read, a few seconds later. The Control Plane retries a refused deployment.
+- To stop trusting a Portal altogether, remove its key **and** its address from `control_plane.endpoints`: the Portal the Agent heartbeats to supplies the validator list.
 - Every listed Portal has the same rights over the node, including stopping workloads and deleting volumes that another Portal placed.
 
 **Upgrading an existing Agent:** add the key before restarting on the new version. Without one, an Agent in `chain_mode: off` or `verify` refuses to start, and one in `pull` mode refuses every Portal command. `AGENT_TLS_CLIENT_CA_FILE` is no longer read. The local Compose stack needs nothing: `make dev-up` writes `deployments/local/certs/portal-public.hex` and the Agents read it.
@@ -33,6 +36,42 @@ refuses to deploy until the policy is loaded on the Docker host.
 
 The Agent probes with a small pinned busybox image (`executor.isolation_probe_image`), pulled on
 first use. A host without registry access needs it loaded beforehand.
+
+## Disk quota
+
+Every workload gets a size limit on its filesystem and on each of its volumes
+(`executor.max_container_disk_mb` and `executor.max_volume_disk_mb`, 10 GiB each), and its logs are
+capped. The Agent checks that the limit really stops writes and refuses to deploy otherwise
+([ADR-079](../docs/adr/079-workload-isolation.md)). `openinfra-agent doctor` prints
+`Disk quota: OK`.
+
+Docker enforces both limits with the `overlay2` driver on XFS mounted with `pquota`. New Docker
+Engine 29 installs use the containerd image store instead (`docker info` shows the storage driver
+`overlayfs`), which accepts the size option and ignores it, on XFS too: switch to `overlay2` as
+below. Images and containers kept by the containerd store are not visible after the switch.
+
+To set that up with Docker Engine on Linux, WSL included (not Docker Desktop). Images, containers
+and volumes already in `/var/lib/docker` are hidden by the new mount: move or back up what you need
+first.
+
+```bash
+sudo apt-get install -y xfsprogs
+sudo systemctl stop docker
+sudo truncate -s 100G /var/lib/docker-xfs.img
+sudo mkfs.xfs /var/lib/docker-xfs.img
+sudo mount -o loop,pquota /var/lib/docker-xfs.img /var/lib/docker
+echo '/var/lib/docker-xfs.img /var/lib/docker xfs loop,pquota 0 0' | sudo tee -a /etc/fstab
+# /etc/docker/daemon.json:
+#   { "storage-driver": "overlay2", "features": { "containerd-snapshotter": false } }
+sudo systemctl start docker
+```
+
+**Development:** the Compose stack and the E2E suites set
+`executor.allow_unenforced_disk_quota_dev`, which lets an ext4 host run workloads. The Agent ignores
+it unless every Control Plane endpoint is local.
+
+In a workload, `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` are read-only: Docker keeps them
+outside the quota. An image that rewrites them at start fails.
 
 ## Docker boundary
 
@@ -117,6 +156,7 @@ storage:
   tenants:                        # the only clients served
     - public_key: "<64 hex digits: the tenant's Ed25519 storage client key>"
       quota_bytes: 10000000000
+      # grant_key_id: "<64 hex digits>"   # lets this tenant grant reads to other keys
   # path: /var/lib/openinfra-storage   # default: <executor.state_path>-storage
 ```
 
@@ -125,6 +165,7 @@ storage:
 - The quota is subtracted from the storage capacity the Agent advertises. The figures are read at each heartbeat; the on-chain offer is read once at start.
 - Quotas count disk use: each blob counts its size and its leaf cache, rounded up to 4 KiB. A blob below 65,552 bytes (the smallest object) is refused. A held blob can be sent again to repair it even when the quota is full, one at a time per tenant.
 - The node shares the Agent's process, so it bounds itself: 8 connections and, with several tenants, half of the streams per tenant; 128 connections in total; 8 pending handshakes per source (an IPv4 address or an IPv6 /64). Tenants behind one source share that last limit.
+- **Read grants** ([ADR-068 Amendment 1](../docs/adr/068-storage-nodes-and-encrypted-objects.md)): with `grant_key_id` (what `tenantctl object grant-key` prints), a tenant can let another key read named blobs until a date. Grants also need `chain_mode: verify` or `pull` (see above): the node reads the grant's lease on the chain at each call, serves only its provider's key while the lease runs, and reuses an answer for 6 seconds (a failed read for 1). With `chain_mode: off` it serves no grant and says so at start. When one tenant has the id and the node reads the chain, any Ed25519 key gets through the TLS handshake, and is served only with a grant that verifies. Such readers have their own bounds: 16 connections, 2 per key, 4 per source (an IPv4 address or an IPv6 /64), 8 per IPv6 /48, 2 calls at once per key, half of the node's streams in total. A connection has 5 seconds to show a valid grant; when a bound is reached, a new one replaces the oldest that has shown none. In 4 seconds a source gets at most 4 new places and a /48 at most 8, so agents that share one of these share that rate. A forged grant (malformed, another reader's, unlisted key, bad signature) ends its connection, and one whose grants get nothing more is closed after 16 minutes. Their reads are not counted against the tenant's connections or streams. A grant is served up to four times the bytes it names. Without any `grant_key_id` the node accepts the listed tenant keys only, as before. Removing the id and restarting ends every grant of that tenant.
 - Blobs are files under `<path>/blobs/<tenant key>/<blob id>`. Removing a tenant from the list stops serving their blobs but does not delete them: delete the tenant's directory to reclaim the space.
 - To turn it off, set `enabled: false` and restart.
 
