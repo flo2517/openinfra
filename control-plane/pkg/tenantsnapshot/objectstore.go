@@ -11,12 +11,14 @@ import (
 )
 
 // StoreAdapter turns the object store of #488 into the ObjectPut and ObjectGet
-// that this package's upload and download take. Every put goes to nodes with
-// replace set. A get reads the object through a temporary file in tmpDir,
-// because the store writes files, and returns its bytes.
+// that this package's upload and download take. A put never replaces an
+// existing name: a snapshot's objects are written once, so a reused snapshot ID
+// fails instead of overwriting an earlier snapshot's objects. A get reads the
+// object through a temporary file in tmpDir, because the store writes files, and
+// returns its bytes.
 func StoreAdapter(store *tenantobjects.Store, nodes []tenantobjects.NodeAddress, tmpDir string) (ObjectPut, ObjectGet) {
 	put := func(ctx context.Context, name string, source io.Reader) error {
-		if _, err := store.Put(ctx, name, source, nodes, true); err != nil {
+		if _, err := store.Put(ctx, name, source, nodes, false); err != nil {
 			return fmt.Errorf("tenantsnapshot: put %s: %w", name, err)
 		}
 		return nil
