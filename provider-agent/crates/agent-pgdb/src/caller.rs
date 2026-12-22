@@ -5,6 +5,10 @@
 use crate::{provision, validate_image, PgError, PgInstance, PgSpec, Placement};
 use agent_api::proto::DatabaseBlock;
 use agent_core::epoch_fence::{EpochFence, Observation};
+use agent_core::local_state::Reservation;
+use agent_core::local_state::{
+    LocalState, VolumeMount, WorkloadPhase, WorkloadRecord, WorkloadRuntime,
+};
 use agent_core::tenant::TenantAccount;
 use agent_executor::{ContainerEngine, DiskQuota, SecretStore, TenantNetworkPolicy};
 use uuid::Uuid;
@@ -30,6 +34,11 @@ pub struct DatabasePath<'a> {
     pub epochs: &'a dyn EpochReader,
     /// The executor's tenant network policy: the only source of a placement (ADR-079 §6).
     pub policy: &'a TenantNetworkPolicy,
+    /// The Agent's local state: a database is recorded under its lease here, so the lease-end
+    /// sweep, the capacity count and a restart see it (DP8, DP9).
+    pub state: &'a LocalState,
+    /// The Docker capacity ceiling (`max_workloads`). A database takes one slot like a workload.
+    pub max_workloads: usize,
 }
 
 /// Refuses a block while the flag is off. `Ok(false)` means the spec has no database.
@@ -119,12 +128,16 @@ fn generated_password() -> String {
 /// the finalized epoch, then provisions on the tenant's network. `tenant` must come from the
 /// verified spec (`VerifiedSpec::tenant`), never from a request field. Returns the instance and the
 /// fence that `start` checks. `Ok(None)` when the spec has no database.
+// Eight arguments: each is a distinct input the placement needs (engine, secrets, the path's
+// policy and state, the block, the lease and its end, the verified tenant, the clock).
+#[allow(clippy::too_many_arguments)]
 pub async fn place(
     engine: &dyn ContainerEngine,
     store: &SecretStore,
     path: &DatabasePath<'_>,
     block: Option<&DatabaseBlock>,
     lease_id: &str,
+    lease_end: i64,
     tenant: TenantAccount,
     now_ms: u64,
 ) -> Result<Option<(PgInstance, EpochFence<String>)>, PgError> {
@@ -140,7 +153,83 @@ pub async fn place(
     // DP5: the record must name this Agent as the writer, or nothing is created.
     fence.check_write(now_ms).map_err(PgError::Fenced)?;
     let placement = Placement::for_verified_tenant(path.policy, tenant)?;
+    // DP8/DP9: the database takes its capacity slot and its lease end before anything is created.
+    // A refused reservation creates nothing.
+    let record = database_record(block, &spec, lease_id, lease_end, &tenant);
+    match path
+        .state
+        .reserve_workload(&record, path.max_workloads)
+        .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?
+    {
+        Reservation::New => {}
+        Reservation::Existing => {
+            return Err(PgError::Refused(
+                "a database for this lease is already recorded on this Agent".into(),
+            ))
+        }
+    }
     let password = generated_password();
-    let instance = provision(engine, store, &spec, &password, &placement).await?;
-    Ok(Some((instance, fence)))
+    match provision(engine, store, &spec, &password, &placement).await {
+        Ok(instance) => {
+            let mut record = record;
+            record.container_id = Some(instance.container_id.clone());
+            record.phase = WorkloadPhase::Starting;
+            path.state.store_workload(&record).map_err(|error| {
+                PgError::Refused(format!("the database is not recorded: {error}"))
+            })?;
+            Ok(Some((instance, fence)))
+        }
+        Err(error) => {
+            // The record holds no slot after a failed create (Failed without a container).
+            let mut record = record;
+            record.phase = WorkloadPhase::Failed;
+            let _ = path.state.store_workload(&record);
+            Err(error)
+        }
+    }
+}
+
+/// The local-state record of a database: its workload id is the database key, never the id the
+/// tenant chose; its volume is the one `provision` creates.
+fn database_record(
+    block: &DatabaseBlock,
+    spec: &PgSpec,
+    lease_id: &str,
+    lease_end: i64,
+    tenant: &TenantAccount,
+) -> WorkloadRecord {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(block.image.as_bytes());
+    h.update(block.username.as_bytes());
+    h.update(block.database.as_bytes());
+    h.update(block.storage_bytes.to_be_bytes());
+    h.update(block.memory_bytes.to_be_bytes());
+    h.update(block.nano_cpus.to_be_bytes());
+    h.update(block.pids_limit.to_be_bytes());
+    h.update(&block.server_key);
+    let mut spec_hash = [0u8; 32];
+    spec_hash.copy_from_slice(&h.finalize());
+    WorkloadRecord {
+        workload_id: spec.workload_id.to_string(),
+        tenant: Some(tenant.account()),
+        lease_id: lease_id.to_string(),
+        image: block.image.clone(),
+        spec_hash,
+        container_id: None,
+        vm_handle: None,
+        runtime: WorkloadRuntime::Container,
+        phase: WorkloadPhase::Provisioning,
+        egress_mbps: 0,
+        rate_limited: false,
+        lease_end: Some(lease_end),
+        gpu_devices: Vec::new(),
+        volume_mounts: vec![VolumeMount {
+            volume_name: spec.volume_name.clone(),
+            mount_path: "/var/lib/postgresql/data".into(),
+            read_only: false,
+        }],
+        security_group_rules: None,
+        security_groups_applied: false,
+    }
 }

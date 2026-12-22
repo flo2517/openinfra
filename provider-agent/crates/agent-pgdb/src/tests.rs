@@ -851,6 +851,7 @@ mod caller_tests {
     use super::*;
     use crate::caller::{database_key, gate, place, spec_from_block, DatabasePath, EpochReader};
     use agent_api::proto::DatabaseBlock;
+    use agent_core::local_state::{LocalState, WorkloadPhase};
 
     struct Epoch(Result<Observation<String>, ()>);
     impl EpochReader for Epoch {
@@ -894,6 +895,14 @@ mod caller_tests {
         }))
     }
 
+    const LEASE_END: i64 = 1_900_000_000;
+
+    /// A fresh local state on disk for one test, leaked so the test's paths can borrow it.
+    fn fresh_state() -> &'static LocalState {
+        let dir = std::env::temp_dir().join(format!("pgdb-state-{}", Uuid::new_v4()));
+        Box::leak(Box::new(LocalState::open(&dir).expect("state")))
+    }
+
     fn path<'a>(
         enabled: bool,
         epochs: &'a Epoch,
@@ -906,6 +915,8 @@ mod caller_tests {
             max_staleness_ms: 10_000,
             epochs,
             policy,
+            state: fresh_state(),
+            max_workloads: 8,
         }
     }
 
@@ -932,6 +943,7 @@ mod caller_tests {
             &path(false, &e, &a),
             Some(&block()),
             "lease-1",
+            LEASE_END,
             TenantAccount::from_committed_lease([7u8; 32]),
             1,
         )
@@ -951,6 +963,7 @@ mod caller_tests {
             &path(true, &e, &a),
             None,
             "lease-1",
+            LEASE_END,
             TenantAccount::from_committed_lease([7u8; 32]),
             1,
         )
@@ -971,6 +984,7 @@ mod caller_tests {
             &path(true, &e, &a),
             Some(&block()),
             "lease-1",
+            LEASE_END,
             TenantAccount::from_committed_lease([7u8; 32]),
             1,
         )
@@ -996,6 +1010,7 @@ mod caller_tests {
             &path(true, &e, &a),
             Some(&block()),
             "lease-1",
+            LEASE_END,
             TenantAccount::from_committed_lease([7u8; 32]),
             1,
         )
@@ -1055,6 +1070,7 @@ mod caller_tests {
             &path(true, &other, &a),
             Some(&block()),
             "lease-1",
+            LEASE_END,
             TenantAccount::from_committed_lease([7u8; 32]),
             1,
         )
@@ -1071,5 +1087,103 @@ mod caller_tests {
         assert_eq!(database_key(&t7, "lease-1"), database_key(&t7, "lease-1"));
         assert_ne!(database_key(&t7, "lease-1"), database_key(&t8, "lease-1"));
         assert_ne!(database_key(&t7, "lease-1"), database_key(&t7, "lease-2"));
+    }
+
+    #[tokio::test]
+    async fn a_placement_is_recorded_under_its_lease_with_its_capacity_slot() {
+        let engine = FakeEngine::default();
+        let st = store("caller-record");
+        let (e, a) = (live_epoch(), policy_on());
+        let p = path(true, &e, &a);
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let key = database_key(&tenant, "lease-1").to_string();
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .unwrap();
+        let record = p.state.workload(&key).expect("recorded");
+        assert_eq!(record.lease_id, "lease-1");
+        assert_eq!(record.lease_end, Some(LEASE_END));
+        assert_eq!(record.tenant, Some(tenant.account()));
+        assert!(record.container_id.is_some());
+        assert_eq!(record.phase, WorkloadPhase::Starting);
+        assert!(record.phase.consumes_capacity());
+    }
+
+    #[tokio::test]
+    async fn a_database_takes_no_slot_beyond_max_workloads_and_creates_nothing() {
+        let engine = FakeEngine::default();
+        let st = store("caller-slot");
+        let (e, a) = (live_epoch(), policy_on());
+        let mut p = path(true, &e, &a);
+        p.max_workloads = 1;
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .unwrap();
+        let before = engine.calls.lock().unwrap().len();
+        let refused = place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-2",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await;
+        assert!(refused.is_err());
+        assert_eq!(engine.calls.lock().unwrap().len(), before);
+    }
+
+    #[tokio::test]
+    async fn a_recorded_database_survives_a_restart_with_its_lease_end() {
+        let engine = FakeEngine::default();
+        let st = store("caller-restart");
+        let (e, a) = (live_epoch(), policy_on());
+        let dir = std::env::temp_dir().join(format!("pgdb-restart-{}", Uuid::new_v4()));
+        let state = LocalState::open(&dir).expect("state");
+        let p = DatabasePath {
+            state: &state,
+            ..path(true, &e, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let key = database_key(&tenant, "lease-1").to_string();
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .unwrap();
+        drop(p);
+        drop(state);
+        let reopened = LocalState::open(&dir).expect("reopen");
+        let record = reopened.workload(&key).expect("still recorded");
+        assert_eq!(record.lease_end, Some(LEASE_END));
+        assert!(record.container_id.is_some());
     }
 }
