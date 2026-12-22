@@ -6281,6 +6281,7 @@ mod tests {
                         tenant: [7u8; 32],
                         volume_name: "openinfra-pgdata-test".into(),
                         retained_until: None,
+                        volume_bytes: 1 << 30,
                     },
                 )
                 .expect("pending retention");
@@ -6381,6 +6382,7 @@ mod tests {
                         tenant: [7u8; 32],
                         volume_name: "openinfra-pgdata-stop".into(),
                         retained_until: None,
+                        volume_bytes: 1 << 30,
                     },
                 )
                 .expect("pending retention");
@@ -6430,6 +6432,7 @@ mod tests {
                     tenant: [1u8; 32],
                     volume_name: "v".into(),
                     retained_until: None,
+                    volume_bytes: 1 << 30,
                 },
             )
             .expect("begin");
@@ -6450,8 +6453,11 @@ mod tests {
                 .retained_until,
             Some(500)
         );
+        // Only retained entries count against the disk: a pending one holds nothing yet.
+        assert_eq!(state.retained_volume_bytes().expect("bytes"), 1 << 30);
         state.end_volume_retention("w").expect("end");
         assert!(state.volume_retentions().expect("entries").is_empty());
+        assert_eq!(state.retained_volume_bytes().expect("bytes"), 0);
     }
 
     #[tokio::test]

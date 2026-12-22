@@ -196,6 +196,7 @@ pub async fn place(
                 tenant: tenant.account(),
                 volume_name: spec.volume_name.clone(),
                 retained_until: None,
+                volume_bytes: spec.disk_limits.volume_bytes,
             },
         )
         .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?;

@@ -103,6 +103,9 @@ pub struct VolumeRetention {
     pub tenant: [u8; 32],
     pub volume_name: String,
     pub retained_until: Option<i64>,
+    /// The volume's size limit in bytes: what the retained volume takes from the provider's disk.
+    #[serde(default)]
+    pub volume_bytes: i64,
 }
 
 /// ADR-033 §3: which execution model owns a `WorkloadRecord`. Docker
@@ -660,6 +663,18 @@ impl LocalState {
             out.push((workload_id, serde_json::from_slice(&value)?));
         }
         Ok(out)
+    }
+
+    /// The bytes of disk the retained volumes hold: their size limits, summed for every entry that
+    /// has reached its retention deadline setting (retained, not pending).
+    pub fn retained_volume_bytes(&self) -> Result<i64, LocalStateError> {
+        let mut total: i64 = 0;
+        for (_, entry) in self.volume_retentions()? {
+            if entry.retained_until.is_some() {
+                total = total.saturating_add(entry.volume_bytes.max(0));
+            }
+        }
+        Ok(total)
     }
 
     /// Drops an entry once its volume is wiped, or once its placement failed before any volume

@@ -1204,6 +1204,7 @@ mod caller_tests {
                         tenant: tenant.account(),
                         volume_name: format!("v-{n}"),
                         retained_until: None,
+                        volume_bytes: 1 << 30,
                     },
                 )
                 .unwrap();

@@ -675,7 +675,11 @@ async fn handle_start(dev: bool) -> Result<()> {
                     Arc::clone(verifier),
                     identity_manager.clone(),
                     account,
-                    inventory_offer(&config, &inventory),
+                    inventory_offer(
+                        &config,
+                        &inventory,
+                        retained_storage_gb(&local_state).unwrap_or(0),
+                    ),
                 ),
                 Err(error) => warn!(
                     %error,
@@ -1248,7 +1252,11 @@ async fn handle_join(dev: bool) -> Result<()> {
             challenge_signature: signature,
             composite_signature,
             tls_channel_binding,
-            capabilities: Some(resource_capability(&config, &inventory)),
+            capabilities: Some(resource_capability(
+                &config,
+                &inventory,
+                retained_storage_gb(&LocalState::open(&config.executor.state_path)?)?,
+            )),
             tls_public_key: bootstrap
                 .as_ref()
                 .map(|keypair| keypair.public_key_raw.to_vec())
@@ -1490,7 +1498,11 @@ async fn handle_join(dev: bool) -> Result<()> {
     if !bond_verifier_unavailable {
         ensure_join_verifier(&config, &mut bond_verifier, &mut bond_verifier_unavailable).await;
         if let Some(verifier) = bond_verifier.as_ref() {
-            let desired = inventory_offer(&config, &inventory);
+            let desired = inventory_offer(
+                &config,
+                &inventory,
+                retained_storage_gb(&LocalState::open(&config.executor.state_path)?)?,
+            );
             // announce, then declare attributes, then a confirming read.
             for _ in 0..3 {
                 match agent_chain::offer::offer_once(
@@ -1551,11 +1563,12 @@ fn is_activation_bond_precondition(status: &tonic::Status) -> bool {
 fn inventory_offer(
     config: &AgentConfig,
     inventory: &agent_inventory::SystemResources,
+    retained_gb: i64,
 ) -> agent_chain::offer::DesiredOffer {
     agent_chain::offer::DesiredOffer::from_inventory(
         inventory.cpu_cores,
         inventory.total_memory_mb,
-        inventory.total_storage_gb,
+        (inventory.total_storage_gb - retained_gb).max(0),
         &config.agent.zone,
         inventory.virtualization_capable,
     )
@@ -1645,7 +1658,11 @@ async fn report_heartbeat_with_state(
             seconds: observed_at.as_secs().try_into()?,
             nanos: observed_at.subsec_nanos().try_into()?,
         }),
-        capabilities: Some(resource_capability(config, &inventory)),
+        capabilities: Some(resource_capability(
+            config,
+            &inventory,
+            retained_storage_gb(state)?,
+        )),
         workload_bandwidth: workload_bandwidth_usage(state).await,
         workload_status: workload_status_summary(state),
     };
@@ -1979,9 +1996,17 @@ fn map_workload_phase(
 /// reads; bandwidth is the operator-declared config value (see
 /// AgentSettings::bandwidth_ingress_mbps's doc comment for why bandwidth
 /// isn't auto-detected the same way).
+/// ADR-075 Amendment 1: the disk held by retained database volumes, in whole GB (rounded up).
+fn retained_storage_gb(state: &LocalState) -> Result<i64> {
+    const GIB: i64 = 1024 * 1024 * 1024;
+    let bytes = state.retained_volume_bytes()?;
+    Ok((bytes.saturating_add(GIB - 1)) / GIB)
+}
+
 fn resource_capability(
     config: &AgentConfig,
     inventory: &agent_inventory::SystemResources,
+    retained_gb: i64,
 ) -> sharedv1::ResourceCapability {
     let bandwidth =
         if config.agent.bandwidth_ingress_mbps > 0 || config.agent.bandwidth_egress_mbps > 0 {
@@ -1999,7 +2024,7 @@ fn resource_capability(
         ram_total_mb: inventory.total_memory_mb,
         ram_available_mb: inventory.available_memory_mb,
         storage_total_gb: inventory.total_storage_gb,
-        storage_available_gb: inventory.available_storage_gb,
+        storage_available_gb: (inventory.available_storage_gb - retained_gb).max(0),
         bandwidth,
         zone: config.agent.zone.clone(),
         // ADR-033 §7: sourced straight from the same fail-closed
