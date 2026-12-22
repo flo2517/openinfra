@@ -574,10 +574,15 @@ type listedObject struct {
 	StorageClass string
 }
 
+type commonPrefix struct {
+	Prefix string
+}
+
 type listResult struct {
 	XMLName               xml.Name `xml:"http://s3.amazonaws.com/doc/2006-03-01/ ListBucketResult"`
 	Name                  string
 	Prefix                string
+	Delimiter             string `xml:",omitempty"`
 	KeyCount              int
 	MaxKeys               int
 	EncodingType          string `xml:",omitempty"`
@@ -585,6 +590,7 @@ type listResult struct {
 	ContinuationToken     string         `xml:",omitempty"`
 	NextContinuationToken string         `xml:",omitempty"`
 	Contents              []listedObject `xml:",omitempty"`
+	CommonPrefixes        []commonPrefix `xml:",omitempty"`
 }
 
 const maxKeys = 1000
@@ -594,8 +600,8 @@ func (g *Gateway) list(w http.ResponseWriter, r *http.Request, bucket string, qu
 		switch name {
 		case "list-type", "prefix", "continuation-token", "max-keys", "encoding-type", "x-id":
 		case "delimiter":
-			if query.Get(name) != "" {
-				errNotImplemented("delimiter is not supported; list recursively").write(w, r)
+			if value := query.Get(name); value != "" && value != "/" {
+				errNotImplemented(`the only delimiter supported is "/"`).write(w, r)
 				return
 			}
 		case "fetch-owner":
@@ -611,6 +617,7 @@ func (g *Gateway) list(w http.ResponseWriter, r *http.Request, bucket string, qu
 	result := listResult{
 		Name: bucket, Prefix: query.Get("prefix"), MaxKeys: maxKeys,
 		EncodingType: query.Get("encoding-type"), ContinuationToken: query.Get("continuation-token"),
+		Delimiter: query.Get("delimiter"),
 	}
 	if result.EncodingType != "" && result.EncodingType != "url" {
 		errInvalidRequest("encoding-type must be url").write(w, r)
@@ -624,7 +631,8 @@ func (g *Gateway) list(w http.ResponseWriter, r *http.Request, bucket string, qu
 		}
 		result.MaxKeys = min(n, maxKeys)
 	}
-	// The token is the last key of the previous page.
+	// The token is the last entry of the previous page: a key, or a common
+	// prefix.
 	after, err := base64.RawURLEncoding.DecodeString(result.ContinuationToken)
 	if err != nil {
 		errInvalidRequest("unknown continuation token").write(w, r)
@@ -640,33 +648,78 @@ func (g *Gateway) list(w http.ResponseWriter, r *http.Request, bucket string, qu
 		g.fail(w, r, err)
 		return
 	}
-	// List returns names in byte order, which is S3's order.
-	objects = slices.DeleteFunc(objects, func(object tenantobjects.Object) bool {
-		return !strings.HasPrefix(object.Name, result.Prefix) || (len(after) > 0 && object.Name <= string(after))
-	})
-	if len(objects) > result.MaxKeys {
-		objects = objects[:result.MaxKeys]
-		if len(objects) > 0 {
-			result.IsTruncated = true
-			result.NextContinuationToken = base64.RawURLEncoding.EncodeToString([]byte(objects[len(objects)-1].Name))
-		}
-	}
 	written := func(value string) string {
 		if result.EncodingType == "url" {
 			return encode(value, true)
 		}
 		return value
 	}
-	for _, object := range objects {
+	page, prefixes, last := listPage(objects, result.Prefix, result.Delimiter, string(after), result.MaxKeys)
+	if last != "" {
+		result.IsTruncated = true
+		result.NextContinuationToken = base64.RawURLEncoding.EncodeToString([]byte(last))
+	}
+	for _, object := range page {
 		result.Contents = append(result.Contents, listedObject{
 			Key:          written(object.Name),
-			LastModified: object.Modified.UTC().Format("2006-01-02T15:04:05.000Z"),
+			LastModified: object.Modified.UTC().Format(listTime),
 			ETag:         etag(object),
 			Size:         object.Size,
 			StorageClass: "STANDARD",
 		})
 	}
-	result.Prefix = written(result.Prefix)
-	result.KeyCount = len(result.Contents)
+	for _, prefix := range prefixes {
+		result.CommonPrefixes = append(result.CommonPrefixes, commonPrefix{written(prefix)})
+	}
+	result.Prefix, result.Delimiter = written(result.Prefix), written(result.Delimiter)
+	result.KeyCount = len(result.Contents) + len(result.CommonPrefixes)
 	writeXML(w, http.StatusOK, result)
+}
+
+const listTime = "2006-01-02T15:04:05.000Z"
+
+// listPage returns at most limit entries that follow after, which is empty or
+// the last entry of the page before. objects are in byte order, S3's order.
+// With a delimiter, the keys that share the text up to its first occurrence
+// past prefix are one entry, their common prefix: it takes their place in the
+// order, counts as one and is never split between pages. last is the token of
+// the next page, empty if there is none.
+func listPage(objects []tenantobjects.Object, prefix, delimiter, after string, limit int) (
+	page []tenantobjects.Object, prefixes []string, last string) {
+	group := func(name string) string {
+		if delimiter == "" || !strings.HasPrefix(name, prefix) {
+			return ""
+		}
+		before, _, found := strings.Cut(name[len(prefix):], delimiter)
+		if !found {
+			return ""
+		}
+		return prefix + before + delimiter
+	}
+	// After a common prefix, every key under it has been listed.
+	listed := ""
+	if after != "" && group(after) == after {
+		listed = after
+	}
+	previous := ""
+	for _, object := range objects {
+		if !strings.HasPrefix(object.Name, prefix) || (after != "" && object.Name <= after) {
+			continue
+		}
+		common := group(object.Name)
+		if common != "" && common == listed {
+			continue
+		}
+		if len(page)+len(prefixes) == limit {
+			return page, prefixes, previous
+		}
+		if common != "" {
+			prefixes = append(prefixes, common)
+			listed, previous = common, common
+		} else {
+			page = append(page, object)
+			previous = object.Name
+		}
+	}
+	return page, prefixes, ""
 }

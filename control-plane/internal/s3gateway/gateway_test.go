@@ -6,7 +6,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -259,7 +261,7 @@ func TestWhatIsNotServedSaysSoAndChangesNothing(t *testing.T) {
 		{http.MethodPut, "/bucket", nil},
 		{http.MethodHead, "/bucket", nil},
 		{http.MethodGet, "/bucket", nil},
-		{http.MethodGet, "/bucket?list-type=2&delimiter=%2F", nil},
+		{http.MethodGet, "/bucket?list-type=2&delimiter=-", nil},
 		{http.MethodGet, "/bucket?uploads", nil},
 		{http.MethodGet, "/bucket/k?uploadId=00000000000000000000000000000000", nil},
 		{http.MethodGet, "/bucket/k?partNumber=1", nil},
@@ -399,4 +401,70 @@ func TestABodyThatDoesNotMatchNeverReachesTheIndex(t *testing.T) {
 	if _, err := os.Stat(index); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// page reads one answer to ListObjectsV2: its entries, keys and common
+// prefixes, and the token of the next page.
+func (f *fixture) page(query string) (keys, prefixes []string, token string) {
+	f.t.Helper()
+	w := f.do(http.MethodGet, "/bucket?list-type=2"+query, "")
+	f.expect(w, http.StatusOK, "ListBucketResult")
+	var result listResult
+	if err := xml.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		f.t.Fatal(err)
+	}
+	for _, object := range result.Contents {
+		keys = append(keys, object.Key)
+	}
+	for _, common := range result.CommonPrefixes {
+		prefixes = append(prefixes, common.Prefix)
+	}
+	if result.KeyCount != len(keys)+len(prefixes) || result.IsTruncated != (result.NextContinuationToken != "") {
+		f.t.Fatalf("%s", w.Body)
+	}
+	return keys, prefixes, result.NextContinuationToken
+}
+
+func TestListWithADelimiter(t *testing.T) {
+	f := newFixture(t)
+	names := []string{"a", "a-", "a/", "a/1", "a/2", "a/b/3", "a0", "b/1", "b/2", "b/3", "c", "d//e"}
+	for _, name := range names {
+		f.bucket.objects[name] = []byte("v")
+	}
+	for _, c := range []struct {
+		prefix         string
+		keys, prefixes []string
+	}{
+		{"", []string{"a", "a-", "a0", "c"}, []string{"a/", "b/", "d/"}},
+		{"a/", []string{"a/", "a/1", "a/2"}, []string{"a/b/"}},
+		{"a", []string{"a", "a-", "a0"}, []string{"a/"}},
+		{"d/", nil, []string{"d//"}},
+		{"nothing/", nil, nil},
+	} {
+		// Whatever the page size, every entry comes once, in order, and a
+		// common prefix is never repeated on a later page.
+		for limit := 1; limit <= len(names)+1; limit++ {
+			var keys, prefixes, entries []string
+			token := ""
+			for pages := 0; ; pages++ {
+				k, p, next := f.page(fmt.Sprintf("&delimiter=%%2F&prefix=%s&max-keys=%d&continuation-token=%s",
+					url.QueryEscape(c.prefix), limit, token))
+				if len(k)+len(p) > limit || (next != "" && len(k)+len(p) != limit) || pages > len(names) {
+					t.Fatalf("prefix %q limit %d: page %v %v, next %q", c.prefix, limit, k, p, next)
+				}
+				onPage := slices.Concat(k, p)
+				slices.Sort(onPage)
+				keys, prefixes, entries = append(keys, k...), append(prefixes, p...), append(entries, onPage...)
+				if token = next; token == "" {
+					break
+				}
+			}
+			if !slices.Equal(keys, c.keys) || !slices.Equal(prefixes, c.prefixes) || !slices.IsSorted(entries) {
+				t.Errorf("prefix %q limit %d: keys %q, prefixes %q", c.prefix, limit, keys, prefixes)
+			}
+		}
+	}
+	w := f.do(http.MethodGet, "/bucket?list-type=2&delimiter=%2F&prefix=a%2F&encoding-type=url", "")
+	f.expect(w, http.StatusOK, "<Delimiter>/</Delimiter>")
+	f.expect(w, http.StatusOK, "<CommonPrefixes><Prefix>a/b/</Prefix></CommonPrefixes>")
 }
