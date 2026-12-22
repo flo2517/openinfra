@@ -829,6 +829,10 @@ lapse, so there is no new call and no block hook.
 The deposit is lost only when the ruling goes against the caller, so it comes back when the dispute
 lapses.
 
+Two details, to be confirmed by the repository owner: a lost deposit is burned, and after a split
+ruling the caller gets it back only if the ruling gives them more than the signed measurements alone
+would.
+
 ### 3. An exhausted escrow
 
 The tenant is warned and the Provider Agent stops the container one hour later. The warning is the
