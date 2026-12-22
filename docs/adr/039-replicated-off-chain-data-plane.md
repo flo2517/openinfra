@@ -800,3 +800,31 @@ for `PROVIDER_ATTESTED` only. `WORKLOAD_LIFECYCLE` keeps its terminal-snapshot t
    makes a chain resumable, and pruning waits for EW1.
 7. **Agent emitter.** The Agent emits the snapshot on its own branch, through the same pending queue
    as other attestations, so a crash cannot lose it. That work follows this amendment.
+
+## Amendment 3 — the tenant's signatures are its finalized calls (Proposed, 2026-12-22)
+
+Status: Proposed. The coordinator decides technical ADR changes under the repository owner's delegation. Security reads this text before any code using it goes in a PR. This amendment answers the part of issue #339 that asks for tenant signatures on the event log. It does not change §1 to §6.
+
+Context. A tenant already signs what it asks for, on chain: `schedule_workload` commits to a workload spec, and `request_completion` asks for a stop. Both are extrinsics signed with the tenant's account key and finalized in blocks. The tenant signs nothing else on the event log, and no tenant key is registered there. Adding a second tenant signature would add a second writer and a key registry for information the chain already holds.
+
+Decision.
+
+1. **The tenant's signatures are its finalized calls.** The tenant's intent for a lease is the `schedule_workload` call that created it. Its stop request, if any, is the `request_completion` call for that lease. The event log holds no tenant entries and no tenant key. The provider's entries are checked against these calls.
+
+2. **Spec commitment.** A `PROVIDER_ATTESTED` entry for a lease carries `spec_commitment`, the 32-byte commitment the lease was scheduled with (the `spec_hash` argument of `schedule_workload`), in its payload. A lease has one commitment for its whole life: a change that alters the spec needs a new finalized `schedule_workload`, and so a new lease. A secret update does not change the commitment, and the amendment says so only once the lease pallet confirms that secrets are outside the commitment. K9 compares an entry with the commitment of the lease it anchors to, never with a later call. Until the Agent can read the commitment (the pull path verifies it; the push path does not yet carry it), the Agent does not attest, which keeps the entry honest.
+
+3. **Stop reason.** A `PROVIDER_ATTESTED` stop entry carries `stop_reason`: `TENANT_REQUESTED`, `PROVIDER_FAULT`, `ABANDONED` or `LEASE_ENDED`. K9 fails an entry that claims `TENANT_REQUESTED` without a finalized `request_completion` for its lease, signed by the lease's tenant. It does not fail a stop with another reason just because no tenant call exists: a crash, a provider fault, an abandoned lease or a lease end is legitimate without one, and K9 checks those reasons against the lease's state when that state is available.
+
+4. **Reading after the Control Plane is gone.** K9 reads finalized block bodies (the calls) and the lease records, from a node that keeps them. A node with the default pruning keeps finalized block bodies, but it keeps state only for the last 256 finalized blocks. A check that needs state older than that uses an archive node or a copy of the finalized calls and lease records written while the chain was live. Without either, K9 reports the entry as unchecked. It never reports it as passed.
+
+Consequences.
+
+- The tenant signs nothing new. Today's tenant workflow is unchanged.
+- K9 needs an archive or indexed node to verify old leases. That is an operational requirement, written here so it is not discovered later.
+- The provider's deploy payload changes once, to carry `spec_commitment` and, for stops, `stop_reason`. The change is made before the switch goes on in any environment.
+
+Tests required (when the code lands).
+
+- A provider entry whose `spec_commitment` differs from the lease's commitment fails K9.
+- A `TENANT_REQUESTED` stop without a finalized `request_completion` fails K9; a `PROVIDER_FAULT` stop without one passes.
+- A lease whose state is pruned and not archived is reported unchecked, not passed.
