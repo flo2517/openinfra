@@ -4,12 +4,17 @@
 # cargo artifact can make a node built from branch A carry branch B's
 # runtime; this catches that at image build time.
 #
-# Usage: check-runtime-version.sh <node-binary> <repo-root>
+# Usage: check-runtime-version.sh <node-binary>
+#
+# Reads the runtime source from the blockchain tree this script sits in
+# (../runtime/src/lib.rs). Works in the repo (blockchain/docker/) and inside
+# the image, where the build context is blockchain/ and is copied to /src, so
+# the script is /src/docker/ and the runtime is /src/runtime/.
 set -euo pipefail
 
-node_bin=${1:?usage: check-runtime-version.sh <node-binary> <repo-root>}
-repo_root=${2:?usage: check-runtime-version.sh <node-binary> <repo-root>}
-lib="$repo_root/blockchain/runtime/src/lib.rs"
+node_bin=${1:?usage: check-runtime-version.sh <node-binary>}
+blockchain_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+lib="$blockchain_root/runtime/src/lib.rs"
 
 source_spec=$(grep -oE '^[[:space:]]*spec_version: [0-9]+' "$lib" | grep -oE '[0-9]+$' | head -n 1)
 source_tx=$(grep -oE '^[[:space:]]*transaction_version: [0-9]+' "$lib" | grep -oE '[0-9]+$' | head -n 1)
