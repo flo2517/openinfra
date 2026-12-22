@@ -2571,47 +2571,47 @@ fn measured(ref_time: u64, proof_size: u64, reads: u64, writes: u64) -> Weight {
 pub struct EscrowWeightInfo;
 impl pallet_escrow::WeightInfo for EscrowWeightInfo {
     fn fund_escrow() -> Weight {
-        measured(58_670_000, 789, 13, 6)
+        measured(88_123_000, 4_274, 13, 6)
     }
 
     fn stream_settle() -> Weight {
-        measured(262_092_000, 9_367, 16, 8)
+        measured(255_274_000, 10_342, 22, 11)
     }
 
     fn complete_and_payout() -> Weight {
-        measured(193_859_000, 9_367, 16, 8)
+        measured(431_665_000, 13_263, 29, 19)
     }
 
     fn refund_escrow() -> Weight {
-        measured(43_000_000, 444, 9, 5)
+        measured(122_291_000, 4_670, 16, 8)
     }
 
     fn dispute_escrow() -> Weight {
-        measured(85_380_000, 693, 13, 8)
+        measured(206_533_000, 9_424, 17, 11)
     }
 
     fn resolve_dispute() -> Weight {
-        measured(90_670_000, 833, 13, 8)
+        measured(160_914_000, 9_424, 17, 11)
     }
 
     fn release_payout() -> Weight {
-        measured(98_000_000, 693, 13, 7)
+        measured(152_780_000, 9_358, 17, 11)
     }
 
     fn release_quarantined_escrow() -> Weight {
-        measured(40_770_000, 889, 8, 5)
+        measured(68_550_000, 4_354, 8, 5)
     }
 
     fn set_paused() -> Weight {
-        measured(8_364_000, 25, 4, 3)
+        measured(16_410_000, 3_555, 5, 4)
     }
 
     fn set_fee_basis_points() -> Weight {
-        measured(10_390_000, 31, 5, 3)
+        measured(15_001_000, 3_533, 5, 3)
     }
 
     fn set_treasury_account() -> Weight {
-        measured(12_020_000, 86, 5, 3)
+        measured(12_160_000, 3_551, 5, 3)
     }
 }
 
@@ -4425,7 +4425,7 @@ mod tests {
     }
 
     /// ADR-029 Amendment 1: the Provider Agent does not send `release_payout`
-    /// for less than 5 units, on the premise that the call costs no more.
+    /// for less than 8 units, on the premise that the call costs no more.
     #[test]
     fn release_payout_fee_stays_within_the_agents_minimum_amount() {
         use frame_support::dispatch::GetDispatchInfo;
@@ -4436,7 +4436,7 @@ mod tests {
             // Longer than the signed extrinsic, so the bound is conservative.
             let len = 200;
             let fee = pallet_transaction_payment::Pallet::<Runtime>::compute_fee(len, &info, 0);
-            assert!(fee <= 5, "release_payout costs {fee}");
+            assert!(fee <= 8, "release_payout costs {fee}");
         });
     }
 

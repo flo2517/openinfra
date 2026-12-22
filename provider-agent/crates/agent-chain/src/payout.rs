@@ -57,7 +57,7 @@ pub const DISPUTE_WINDOW_BLOCKS: u64 = DAY_BLOCKS / 48;
 /// The runtime's `EscrowDisputeLapse`: a dispute nobody rules on ends.
 pub const DISPUTE_LAPSE_BLOCKS: u64 = 7 * DAY_BLOCKS;
 /// Amounts below this would not cover the call's own fee.
-pub const MIN_RELEASE_AMOUNT: u64 = 5;
+pub const MIN_RELEASE_AMOUNT: u64 = 8;
 
 /// Builds the `release_payout(lease_id)` call bytes.
 pub fn release_payout_call(lease_id: u64) -> Vec<u8> {
