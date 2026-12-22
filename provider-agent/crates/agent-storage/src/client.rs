@@ -11,6 +11,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -23,6 +24,10 @@ use tonic::transport::{Channel, Endpoint, Uri};
 use crate::merkle::{self, Hash, LEAF_BYTES};
 use crate::storagev1::storage_node_service_client::StorageNodeServiceClient;
 use crate::storagev1::{put_blob_request, DeleteBlobRequest, PutBlobHeader, PutBlobRequest};
+
+/// The longest a single call to a node may take, from connect to answer (OW3). A call
+/// that runs past it is refused, and the caller retries with the same bytes.
+pub const STORE_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Nodes that must hold a blob for a put to succeed (ADR-068 §6: `w = 2` of `r = 3`).
 pub const WRITE_QUORUM: usize = 2;
@@ -117,11 +122,14 @@ async fn put_one(
     messages.extend(bytes.chunks(LEAF_BYTES).map(|leaf| PutBlobRequest {
         part: Some(put_blob_request::Part::Data(leaf.to_vec())),
     }));
-    client
-        .put_blob(tokio_stream::iter(messages))
-        .await
-        .map(|_| ())
-        .map_err(|status| status.message().to_string())
+    tokio::time::timeout(
+        STORE_CALL_TIMEOUT,
+        client.put_blob(tokio_stream::iter(messages)),
+    )
+    .await
+    .map_err(|_| "the node did not answer in time".to_string())?
+    .map(|_| ())
+    .map_err(|status| status.message().to_string())
 }
 
 async fn delete_one(
@@ -130,13 +138,16 @@ async fn delete_one(
     blob_id: Hash,
 ) -> Result<(), String> {
     let mut client = connect(target, identity).await.map_err(|e| e.to_string())?;
-    client
-        .delete_blob(DeleteBlobRequest {
+    tokio::time::timeout(
+        STORE_CALL_TIMEOUT,
+        client.delete_blob(DeleteBlobRequest {
             blob_id: blob_id.to_vec(),
-        })
-        .await
-        .map(|_| ())
-        .map_err(|status| status.message().to_string())
+        }),
+    )
+    .await
+    .map_err(|_| "the node did not answer in time".to_string())?
+    .map(|_| ())
+    .map_err(|status| status.message().to_string())
 }
 
 /// Accepts the node's certificate only over the pinned key.
@@ -249,8 +260,12 @@ async fn connect(
     identity: &ClientIdentity,
 ) -> Result<StorageNodeServiceClient<Channel>, Box<dyn std::error::Error + Send + Sync>> {
     let config = tls_client(target, identity)?;
-    let channel = Endpoint::from_shared(format!("http://{}", target.address))?
-        .connect_with_connector(Connector { config })
-        .await?;
+    let channel = tokio::time::timeout(
+        STORE_CALL_TIMEOUT,
+        Endpoint::from_shared(format!("http://{}", target.address))?
+            .connect_with_connector(Connector { config }),
+    )
+    .await
+    .map_err(|_| "the node did not answer in time")??;
     Ok(StorageNodeServiceClient::new(channel).max_decoding_message_size(4 * LEAF_BYTES))
 }

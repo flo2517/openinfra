@@ -651,6 +651,62 @@ mod tests {
         assert_no_silent_gap(&f, &store, &names, 5);
     }
 
+    /// A store that keeps the first put but answers it as lost, so the writer sees a refusal
+    /// for a write that in fact landed.
+    struct LostAnswerStore {
+        inner: MemoryStore,
+        lost_once: AtomicBool,
+    }
+
+    impl BatchStore for LostAnswerStore {
+        fn put(&self, name: &str, bytes: &[u8]) -> Result<(), ChainError> {
+            self.inner.put(name, bytes)?;
+            if self.lost_once.swap(false, Ordering::SeqCst) {
+                return Err(ChainError::Store("the answer was lost".into()));
+            }
+            Ok(())
+        }
+        fn get(&self, name: &str) -> Result<Option<Vec<u8>>, ChainError> {
+            self.inner.get(name)
+        }
+    }
+
+    #[test]
+    fn a_lost_answer_is_retried_with_the_same_bytes_and_leaves_one_object() {
+        let f = fixture();
+        let store = Arc::new(LostAnswerStore {
+            inner: MemoryStore::new(),
+            lost_once: AtomicBool::new(true),
+        });
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(2),
+        )
+        .unwrap();
+        running.sender.offer(record(0));
+        running.sender.offer(record(1));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (running.sender.health().frozen || store.inner.names().is_empty())
+            && Instant::now() < deadline
+        {
+            thread::sleep(FLUSH);
+        }
+        running.finish();
+
+        let names = store.inner.names();
+        assert_eq!(
+            names.len(),
+            1,
+            "the same name is written again, not a second object"
+        );
+        let written = opened(&f, &store.inner, &names[0]);
+        assert_eq!(written.records.len(), 2);
+        assert!(written.gaps.is_empty());
+    }
+
     #[test]
     fn the_retry_wait_doubles_from_the_flush_interval_and_stops_at_the_cap() {
         let flush = Duration::from_millis(100);
