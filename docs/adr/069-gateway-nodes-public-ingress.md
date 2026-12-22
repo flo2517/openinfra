@@ -100,3 +100,33 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 3. **Metadata**: accept that a gateway sees the SNI or route key, or require ECH (not yet standard for every client)?
 4. **Gate order**: *Settled by the coordinator, 2026-12-21:* ADR-065 is accepted, so G1 needs only this ADR accepted.
 5. **Public-facing rate limits**: values are product choices.
+
+## Amendment 1 (Proposed): proof of endpoint ownership at the address (GW1b)
+
+*Proposed 2026-12-22. Not accepted. Replaces an earlier draft that the security read found unsound.*
+
+**Problem.** A bonded gateway can register a public address as a replica endpoint. The gateway would then relay a caller's connection to a host the Agent does not run, from the gateway's own address. Section 4's claim that the gateway "cannot be used to reach a third party" needs proof that the endpoint belongs to the provider who owns the replica.
+
+**What it protects against.** A gateway or provider pointing public traffic at a third party's host, at a service that is not the tenant's workload, or at an old endpoint the provider no longer controls.
+
+**Mechanism.** The proof is made at the address itself, not in a registration record.
+
+1. Before a route is built, and again at each refresh, the gateway connects to the endpoint and sends a fresh challenge: 32 random bytes chosen by the gateway, the lease id, and the finalized block hash the gateway read the route at.
+2. The provider's Agent answers with a composite signature (ADR-050: Ed25519 and ML-DSA-65) over a domain-separated message that contains the challenge, the chain's genesis hash, the provider's account, the lease id, the exact endpoint string, and the block number the key was read at.
+3. The gateway verifies the answer against the provider key that is finalized at that block. Only then does it send traffic to the address.
+
+**Why each part is there.**
+- *Fresh challenge:* an old answer cannot be replayed to a new gateway or a new route.
+- *Genesis hash:* the same key on another chain cannot answer.
+- *Account and lease id:* a signed answer for one lease cannot be used for another lease or provider.
+- *Exact endpoint string:* a provider cannot sign for an address it does not serve, and the answer names the address actually connected to.
+- *Finalized key at the named block:* key rotation takes effect at a finalized block; an answer under a rotated-out key is refused.
+- *Refresh at each route rebuild:* a lost endpoint or a rotated key stops routing within the revocation bound (open question 2).
+
+**Not in this amendment.**
+- Whether the bond or slashing also applies to an endpoint that fails the proof (a security and money choice; open questions 1 and 3).
+- The revocation bound (open question 2).
+- Whether the gateway verifies the proof before or after the TLS handshake of the tenant's traffic. Both are possible; the choice changes what a gateway learns when it probes an address.
+
+**Gate.** Needed before any public listener, and before routes come from chain state for a caller other than tests (GW2 to GW4 and GW1b).
+
