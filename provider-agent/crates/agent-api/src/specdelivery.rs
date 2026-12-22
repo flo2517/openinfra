@@ -67,24 +67,33 @@ use crate::Executor;
 /// The database path's admission of a verified spec's database block (ADR-058 §1, ADR-079 §6).
 /// No Agent wires one by default: while none is set, a spec that carries field 19 is refused and
 /// nothing is created.
+/// The lease a database block is admitted under, taken from the verified lease (DP11): its id, its
+/// tenant (the account that signed the spec) and its end. The tenant's workload id is not part of
+/// it, so an admission can never be keyed by a name the tenant chose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedDatabaseLease {
+    pub lease_id: String,
+    pub tenant: TenantAccount,
+    pub lease_end_unix: i64,
+}
+
 #[async_trait]
 pub trait DatabaseAdmission: Send + Sync {
-    /// Admits (or refuses) the block for the verified tenant of the spec.
+    /// Admits (or refuses) the block for the verified lease.
     async fn admit(
         &self,
         block: &DatabaseBlock,
-        tenant: &TenantAccount,
-        workload_id: &str,
+        lease: &VerifiedDatabaseLease,
     ) -> Result<(), String>;
 }
 
 /// The decision for a spec's database block. `None` in the spec means nothing to decide. A block
-/// is refused when no admission is wired, and otherwise goes to the admission.
+/// is refused when no admission is wired, and otherwise goes to the admission with the verified
+/// lease.
 pub async fn decide_database_block(
     admission: Option<&dyn DatabaseAdmission>,
     block: Option<&DatabaseBlock>,
-    tenant: &TenantAccount,
-    workload_id: &str,
+    lease: &VerifiedDatabaseLease,
 ) -> Result<(), String> {
     match (admission, block) {
         (_, None) => Ok(()),
@@ -93,7 +102,7 @@ pub async fn decide_database_block(
              enabled on this Agent, so nothing was created"
                 .into(),
         ),
-        (Some(admission), Some(block)) => admission.admit(block, tenant, workload_id).await,
+        (Some(admission), Some(block)) => admission.admit(block, lease).await,
     }
 }
 
@@ -268,11 +277,15 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // -- ADR-058 (tenant side, amendment 3), after every lease check (DP6): a database
         // block is decided only for a spec that passed them, so nothing is created for a
         // refused spec.
+        let database_lease = VerifiedDatabaseLease {
+            lease_id: lease_id.to_string(),
+            tenant,
+            lease_end_unix: request.lease_end.as_ref().map(|t| t.seconds).unwrap_or(0),
+        };
         decide_database_block(
             self.database.as_deref(),
             request.database.as_ref(),
-            &tenant,
-            &request.workload_id,
+            &database_lease,
         )
         .await
         .map_err(|reason| format!("the spec's database block is refused: {reason}"))?;
@@ -847,13 +860,12 @@ mod database_admission_tests {
         async fn admit(
             &self,
             _block: &DatabaseBlock,
-            tenant: &TenantAccount,
-            workload_id: &str,
+            lease: &VerifiedDatabaseLease,
         ) -> Result<(), String> {
             self.seen
                 .lock()
                 .unwrap()
-                .push((workload_id.to_string(), tenant.account()));
+                .push((lease.lease_id.clone(), lease.tenant.account()));
             self.answer.clone()
         }
     }
@@ -862,13 +874,21 @@ mod database_admission_tests {
         TenantAccount::from_committed_lease([7u8; 32])
     }
 
+    fn lease(id: &str) -> VerifiedDatabaseLease {
+        VerifiedDatabaseLease {
+            lease_id: id.to_string(),
+            tenant: tenant(),
+            lease_end_unix: 1_900_000_000,
+        }
+    }
+
     #[tokio::test]
     async fn no_block_decides_nothing_and_no_admission_is_asked() {
         let rec = Recording {
             seen: Mutex::new(Vec::new()),
             answer: Ok(()),
         };
-        assert!(decide_database_block(Some(&rec), None, &tenant(), "w1")
+        assert!(decide_database_block(Some(&rec), None, &lease("11"))
             .await
             .is_ok());
         assert!(rec.seen.lock().unwrap().is_empty());
@@ -877,7 +897,7 @@ mod database_admission_tests {
     #[tokio::test]
     async fn a_block_is_refused_by_default_when_no_admission_is_wired() {
         let block = DatabaseBlock::default();
-        let refused = decide_database_block(None, Some(&block), &tenant(), "w1").await;
+        let refused = decide_database_block(None, Some(&block), &lease("11")).await;
         assert!(refused.unwrap_err().contains("not enabled on this Agent"));
     }
 
@@ -888,12 +908,12 @@ mod database_admission_tests {
             answer: Ok(()),
         };
         let block = DatabaseBlock::default();
-        decide_database_block(Some(&rec), Some(&block), &tenant(), "w1")
+        decide_database_block(Some(&rec), Some(&block), &lease("11"))
             .await
             .unwrap();
         assert_eq!(
             rec.seen.lock().unwrap().as_slice(),
-            &[("w1".to_string(), [7u8; 32])]
+            &[("11".to_string(), [7u8; 32])]
         );
     }
 
@@ -905,7 +925,7 @@ mod database_admission_tests {
         };
         let block = DatabaseBlock::default();
         assert_eq!(
-            decide_database_block(Some(&rec), Some(&block), &tenant(), "w1").await,
+            decide_database_block(Some(&rec), Some(&block), &lease("11")).await,
             Err("no network".to_string())
         );
     }
