@@ -882,12 +882,25 @@ mod tests {
             running.sender.offer(record(sequence));
             thread::sleep(Duration::from_millis(3));
         }
-        // Give the retry clock time to run after the last record.
-        thread::sleep(Duration::from_millis(200));
+        // Wait for the retry clock to clear the frozen batch, then send records that reach the
+        // writer. Records dropped while frozen are declared with the next accepted record.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while running.sender.health().frozen && Instant::now() < deadline {
+            thread::sleep(FLUSH);
+        }
+        assert!(
+            !running.sender.health().frozen,
+            "the frozen batch was retried"
+        );
+        for sequence in 40..46 {
+            running.sender.offer(record(sequence));
+            thread::sleep(Duration::from_millis(3));
+        }
+        thread::sleep(Duration::from_millis(100));
         running.finish();
 
         let names = store.inner.names();
-        assert_no_silent_gap(&f, &store.inner, &names, 39);
+        assert_no_silent_gap(&f, &store.inner, &names, 45);
     }
 
     #[test]
