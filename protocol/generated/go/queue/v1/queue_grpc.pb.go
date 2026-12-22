@@ -24,10 +24,12 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	QueueService_Append_FullMethodName      = "/openinfra.queue.v1.QueueService/Append"
-	QueueService_Receive_FullMethodName     = "/openinfra.queue.v1.QueueService/Receive"
-	QueueService_Ack_FullMethodName         = "/openinfra.queue.v1.QueueService/Ack"
-	QueueService_DeadLetters_FullMethodName = "/openinfra.queue.v1.QueueService/DeadLetters"
+	QueueService_Append_FullMethodName         = "/openinfra.queue.v1.QueueService/Append"
+	QueueService_Receive_FullMethodName        = "/openinfra.queue.v1.QueueService/Receive"
+	QueueService_Ack_FullMethodName            = "/openinfra.queue.v1.QueueService/Ack"
+	QueueService_DeadLetters_FullMethodName    = "/openinfra.queue.v1.QueueService/DeadLetters"
+	QueueService_DeadLetterRead_FullMethodName = "/openinfra.queue.v1.QueueService/DeadLetterRead"
+	QueueService_HeldEntry_FullMethodName      = "/openinfra.queue.v1.QueueService/HeldEntry"
 )
 
 // QueueServiceClient is the client API for QueueService service.
@@ -38,6 +40,10 @@ type QueueServiceClient interface {
 	Receive(ctx context.Context, in *ReceiveRequest, opts ...grpc.CallOption) (*ReceiveResponse, error)
 	Ack(ctx context.Context, in *AckRequest, opts ...grpc.CallOption) (*AckResponse, error)
 	DeadLetters(ctx context.Context, in *DeadLettersRequest, opts ...grpc.CallOption) (*DeadLettersResponse, error)
+	// ADR-060 Amendment 5: read-only, the caller's own dead-lettered entries with their bodies.
+	DeadLetterRead(ctx context.Context, in *DeadLetterReadRequest, opts ...grpc.CallOption) (*DeadLetterReadResponse, error)
+	// ADR-060 Amendment 4: read-only, signed by the producer, never the payload.
+	HeldEntry(ctx context.Context, in *HeldEntryRequest, opts ...grpc.CallOption) (*HeldEntryResponse, error)
 }
 
 type queueServiceClient struct {
@@ -88,6 +94,26 @@ func (c *queueServiceClient) DeadLetters(ctx context.Context, in *DeadLettersReq
 	return out, nil
 }
 
+func (c *queueServiceClient) DeadLetterRead(ctx context.Context, in *DeadLetterReadRequest, opts ...grpc.CallOption) (*DeadLetterReadResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeadLetterReadResponse)
+	err := c.cc.Invoke(ctx, QueueService_DeadLetterRead_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *queueServiceClient) HeldEntry(ctx context.Context, in *HeldEntryRequest, opts ...grpc.CallOption) (*HeldEntryResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(HeldEntryResponse)
+	err := c.cc.Invoke(ctx, QueueService_HeldEntry_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // QueueServiceServer is the server API for QueueService service.
 // All implementations must embed UnimplementedQueueServiceServer
 // for forward compatibility.
@@ -96,6 +122,10 @@ type QueueServiceServer interface {
 	Receive(context.Context, *ReceiveRequest) (*ReceiveResponse, error)
 	Ack(context.Context, *AckRequest) (*AckResponse, error)
 	DeadLetters(context.Context, *DeadLettersRequest) (*DeadLettersResponse, error)
+	// ADR-060 Amendment 5: read-only, the caller's own dead-lettered entries with their bodies.
+	DeadLetterRead(context.Context, *DeadLetterReadRequest) (*DeadLetterReadResponse, error)
+	// ADR-060 Amendment 4: read-only, signed by the producer, never the payload.
+	HeldEntry(context.Context, *HeldEntryRequest) (*HeldEntryResponse, error)
 	mustEmbedUnimplementedQueueServiceServer()
 }
 
@@ -117,6 +147,12 @@ func (UnimplementedQueueServiceServer) Ack(context.Context, *AckRequest) (*AckRe
 }
 func (UnimplementedQueueServiceServer) DeadLetters(context.Context, *DeadLettersRequest) (*DeadLettersResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeadLetters not implemented")
+}
+func (UnimplementedQueueServiceServer) DeadLetterRead(context.Context, *DeadLetterReadRequest) (*DeadLetterReadResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeadLetterRead not implemented")
+}
+func (UnimplementedQueueServiceServer) HeldEntry(context.Context, *HeldEntryRequest) (*HeldEntryResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method HeldEntry not implemented")
 }
 func (UnimplementedQueueServiceServer) mustEmbedUnimplementedQueueServiceServer() {}
 func (UnimplementedQueueServiceServer) testEmbeddedByValue()                      {}
@@ -211,6 +247,42 @@ func _QueueService_DeadLetters_Handler(srv interface{}, ctx context.Context, dec
 	return interceptor(ctx, in, info, handler)
 }
 
+func _QueueService_DeadLetterRead_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeadLetterReadRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(QueueServiceServer).DeadLetterRead(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: QueueService_DeadLetterRead_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(QueueServiceServer).DeadLetterRead(ctx, req.(*DeadLetterReadRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _QueueService_HeldEntry_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(HeldEntryRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(QueueServiceServer).HeldEntry(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: QueueService_HeldEntry_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(QueueServiceServer).HeldEntry(ctx, req.(*HeldEntryRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // QueueService_ServiceDesc is the grpc.ServiceDesc for QueueService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -233,6 +305,14 @@ var QueueService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeadLetters",
 			Handler:    _QueueService_DeadLetters_Handler,
+		},
+		{
+			MethodName: "DeadLetterRead",
+			Handler:    _QueueService_DeadLetterRead_Handler,
+		},
+		{
+			MethodName: "HeldEntry",
+			Handler:    _QueueService_HeldEntry_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
