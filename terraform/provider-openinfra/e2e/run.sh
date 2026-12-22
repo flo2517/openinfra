@@ -12,6 +12,8 @@
 # Optional:
 #   OPENINFRA_E2E_CHAIN          default http://127.0.0.1:9944/
 #   OPENINFRA_E2E_IMAGE          default the dev stack's test image
+#   OPENINFRA_E2E_ZONE           zone constraint; empty (default) sends none
+#   OPENINFRA_E2E_LEASE_FILE     if set, the lease id read from state is written here
 #
 # Run in a throwaway container with terraform installed. Nothing is installed
 # on the host.
@@ -47,6 +49,12 @@ RC
 export TF_CLI_CONFIG_FILE="$work/terraformrc"
 export TF_IN_AUTOMATION=1
 
+zone="${OPENINFRA_E2E_ZONE:-}"
+zone_line=""
+if [ -n "$zone" ]; then
+  zone_line="  zone             = \"$zone\""
+fi
+
 cat > "$work/main.tf" <<TF
 terraform {
   required_providers {
@@ -67,7 +75,7 @@ resource "openinfra_workload" "e2e" {
   ram_mb           = 128
   storage_gb       = 1
   duration_blocks  = 600
-  zone             = "dev"
+$zone_line
 }
 TF
 
@@ -90,5 +98,25 @@ if grep -q -F -f "$work/passphrase" "$state_file"; then
 fi
 echo "state check: passphrase not present in state"
 
+# Read back: the lease id must be in state, and a plan right after the apply
+# must show no change (exit 0; 2 means the plan wants a change).
+lease_id="$(terraform state show -no-color openinfra_workload.e2e | awk '$1 == "lease_id" { print $3 }')"
+if [[ ! "$lease_id" =~ ^[1-9][0-9]*$ ]]; then
+  echo "E2E FAIL: the state holds no lease id (got '$lease_id')" >&2
+  exit 1
+fi
+echo "read-back: lease $lease_id in state"
+if [ -n "${OPENINFRA_E2E_LEASE_FILE:-}" ]; then
+  printf '%s\n' "$lease_id" > "$OPENINFRA_E2E_LEASE_FILE"
+fi
+plan_code=0
+terraform plan -detailed-exitcode -input=false -no-color >"$work/plan.log" 2>&1 || plan_code=$?
+if [ "$plan_code" -ne 0 ]; then
+  cat "$work/plan.log" >&2
+  echo "E2E FAIL: a plan after the apply shows a change (exit $plan_code)" >&2
+  exit 1
+fi
+echo "plan after apply: no change"
+
 terraform destroy -auto-approve -input=false -no-color
-echo "E2E PASS: create, state check and destroy of openinfra_workload"
+echo "E2E PASS: create, read-back, no-change plan and destroy of openinfra_workload"

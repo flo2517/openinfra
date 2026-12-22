@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Suite 92: the Terraform apply path against a live stack (ADR-062 Stage E, #346).
+#
+# The openinfra_workload resource is applied with terraform/provider-openinfra/e2e/run.sh:
+# create, a read-back of the lease id, a plan that must show no change, then destroy.
+# terraform runs from the official hashicorp/terraform image, pinned by digest,
+# with host networking, so the provider reaches the chain on loopback.
+#
+# Placement: as in suite 70, the other dev provider Agents are stopped for the
+# run, so the suite's own pull-mode Agent is the only schedulable candidate. After the
+# run the lease's provider, read from the chain, must be that Agent. On failure the
+# placement decision and the Agent's last log lines are printed.
+#
+# Needs the Compose stack (`make dev-up`), the same as suites 60 and 70.
+set -euo pipefail
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+export E2E_REPO_ROOT="$repo_root"
+# shellcheck source=tests/e2e/lib/common.sh
+. "$repo_root/tests/e2e/lib/common.sh"
+
+require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy provider-agent
+ensure_shared_binaries
+
+chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
+# hashicorp/terraform:1.9.8, pinned by the digest of its manifest list.
+tf_image="hashicorp/terraform@sha256:18f9986038bbaf02cf49db9c09261c778161c51dcc7fb7e355ae8938459428cd"
+
+test_dir="$(mktemp -d)"
+register_cleanup "rm -rf \"$test_dir\""
+
+log "building tenantctl and mailbox"
+( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl && go build -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox )
+tenantctl="$E2E_BIN_DIR/tenantctl"
+
+# --- the candidate set: only this suite's Agent may take the lease -------------
+declare -a stopped_services=()
+for svc in provider-agent provider-agent-2 provider-agent-3; do
+  "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx "$svc" || continue
+  "${compose[@]}" stop "$svc" >/dev/null \
+    || fail "could not stop $svc -- the placement check needs it down"
+  svc_provider_id="$(psql_exec "SELECT provider_id FROM providers WHERE agent_endpoint='https://${svc}:50052' ORDER BY registered_at DESC LIMIT 1;" | tr -d '[:space:]' || true)"
+  if [[ "$svc_provider_id" =~ ^[0-9a-f]{64}$ ]]; then
+    wait_until 120 5 "provider $svc's heartbeat TTL expires" \
+      heartbeat_ttl_expired "$svc_provider_id" \
+      || fail "provider $svc's heartbeat never expired after stop"
+  fi
+  stopped_services+=("$svc")
+done
+if [[ ${#stopped_services[@]} -gt 0 ]]; then
+  register_cleanup "${compose[*]} start ${stopped_services[*]} >/dev/null 2>&1 || true"
+  log "stopped for this suite: ${stopped_services[*]} (cleanup restores them)"
+fi
+
+# --- the chain spec, the mailbox and the pull-mode Agent (as suite 70) ----------
+peer_id="$(blockchain_node_peer_id)" || fail "cannot discover blockchain-node's p2p peer id"
+chain_spec_path="$test_dir/chain-spec-dev.json"
+export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id" \
+  || fail "chain spec export for openinfra-dev failed"
+
+mailbox_port=28081
+mailbox_log="$test_dir/mailbox.log"
+( "$E2E_BIN_DIR/mailbox" --chain "$chain_rpc" --listen "127.0.0.1:${mailbox_port}" --max-leases 64 --sweep-secs 10 ) \
+  >"$mailbox_log" 2>&1 &
+mailbox_pid=$!
+register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
+mailbox_ready=0
+for _ in $(seq 1 15); do
+  if curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${mailbox_port}/envelopes/1" | grep -qE '404|400'; then
+    mailbox_ready=1
+    break
+  fi
+  sleep 1
+done
+[[ "$mailbox_ready" == "1" ]] || fail "the mailbox never answered (see $mailbox_log)"
+
+agent_dir="$(mktemp -d)"
+agent_port=50132
+provider_id="$(start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
+  || fail "pull agent failed to join/start (see $agent_dir/start.log)"
+register_cleanup "kill \"\$(cat '$agent_dir/agent.pid' 2>/dev/null)\" >/dev/null 2>&1 || true"
+log "pull agent joined as $provider_id (mailbox http://127.0.0.1:${mailbox_port}, port $agent_port)"
+
+wait_until 120 2 "the Agent's encryption key publication (start.log)" \
+  grep -qE "encryption key published on chain|already carries this Agent's encryption key" "$agent_dir/start.log" \
+  || fail "the Agent never published its encryption key (see $agent_dir/start.log)"
+
+# --- the tenant wallet and the Terraform run --------------------------------
+tenant_key="$test_dir/tenant.key"
+"$tenantctl" object key --key "$tenant_key" >/dev/null 2>&1 || fail "tenantctl object key could not make the tenant key"
+export OPENINFRA_KEYSTORE_PASSPHRASE="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+
+# terraform from the official image: a shim on PATH runs it with host networking,
+# as the invoking user, with the suite's folder mounted at the same path.
+mkdir -p "$test_dir/bin"
+cat > "$test_dir/bin/terraform" <<SHIM
+#!/usr/bin/env bash
+exec docker run --rm --network host --user "\$(id -u):\$(id -g)" \\
+  -e HOME="$test_dir" -e TF_IN_AUTOMATION=1 -e CHECKPOINT_DISABLE=1 \\
+  -e TF_CLI_CONFIG_FILE -e OPENINFRA_KEYSTORE_PASSPHRASE \\
+  -v "$test_dir:$test_dir" -w "\$PWD" "$tf_image" "\$@"
+SHIM
+chmod 0755 "$test_dir/bin/terraform"
+
+lease_file="$test_dir/lease.id"
+tf_status=0
+PATH="$test_dir/bin:$PATH" TMPDIR="$test_dir" \
+  OPENINFRA_E2E_WALLET="$tenant_key" \
+  OPENINFRA_E2E_MAILBOX="http://127.0.0.1:${mailbox_port}" \
+  OPENINFRA_E2E_CHAIN="$chain_rpc" \
+  OPENINFRA_E2E_ZONE="" \
+  OPENINFRA_E2E_LEASE_FILE="$lease_file" \
+  bash "$repo_root/terraform/provider-openinfra/e2e/run.sh" || tf_status=$?
+
+# --- placement: the chain's provider for the lease must be this Agent ----------
+if [[ ! -s "$lease_file" ]]; then
+  echo "--- the Agent's last log lines ---" >&2
+  tail -n 40 "$agent_dir/start.log" >&2 || true
+  fail "terraform did not record a lease (exit $tf_status); the run never got a placement"
+fi
+lease_id="$(tr -d '[:space:]' < "$lease_file")"
+status_out="$("$tenantctl" status --chain "$chain_rpc" --lease-id "$lease_id" 2>&1 || true)"
+placed_on="$(grep -oE 'provider: +[0-9a-f]+' <<<"$status_out" | grep -oE '[0-9a-f]+$' || true)"
+log "placement decision: lease $lease_id on provider ${placed_on:-unknown}, this suite's Agent is $provider_id"
+if [[ "$placed_on" != "$provider_id" ]]; then
+  echo "$status_out" >&2
+  echo "--- the Agent's last log lines ---" >&2
+  tail -n 40 "$agent_dir/start.log" >&2 || true
+  fail "lease $lease_id went to provider '${placed_on:-unknown}', not this suite's Agent $provider_id"
+fi
+
+[[ "$tf_status" -eq 0 ]] || fail "terraform run failed (exit $tf_status) after placement on this Agent"
+log "PASS: terraform apply, read-back, no-change plan and destroy on this suite's Agent"
