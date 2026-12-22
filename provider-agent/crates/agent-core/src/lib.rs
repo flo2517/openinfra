@@ -52,14 +52,12 @@ pub struct AgentConfig {
     pub secret_sync: SecretSyncSettings,
 }
 
-
 /// Settings for tenant-signed RPCs (ADR-067 §7's serving side).
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 pub struct TenantCallersSettings {
     #[serde(default)]
     pub enabled: bool,
 }
-
 
 /// ADR-051 §4: the pass that pulls signed SecretUpdates from the mailboxes and
 /// applies them to the running workloads' secret mounts.
@@ -801,7 +799,10 @@ mod secret_sync_settings_tests {
             enabled: true,
             interval_secs: 1,
         };
-        assert_eq!(fast.effective_interval_secs(), MIN_SECRET_SYNC_INTERVAL_SECS);
+        assert_eq!(
+            fast.effective_interval_secs(),
+            MIN_SECRET_SYNC_INTERVAL_SECS
+        );
     }
 
     #[test]

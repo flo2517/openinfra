@@ -2332,7 +2332,6 @@ fn spawn_secret_sync(
         }
     });
     Ok(())
-
 }
 
 #[tokio::main]
