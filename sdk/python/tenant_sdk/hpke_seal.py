@@ -75,9 +75,21 @@ def _public_key(public_key_bytes: bytes) -> hpke.MLKEM768X25519PublicKey:
         raise HpkeError(f"the public key is not valid: {err}") from err
 
 
+def _require_info(info: bytes) -> None:
+    # An envelope bound to nothing is refused: every caller composes a lease-specific info.
+    if not info:
+        raise HpkeError("the info must be non-empty: an envelope must be bound to something")
+
+
 def seal(public_key_bytes: bytes, info: bytes, plaintext: bytes) -> bytes:
     """An HPKE envelope of plaintext to the X-Wing public key, bound to info."""
-    return _SUITE.encrypt(plaintext, _public_key(public_key_bytes), info)
+    _require_info(info)
+    key = _public_key(public_key_bytes)
+    try:
+        return _SUITE.encrypt(plaintext, key, info)
+    except ValueError as err:
+        # cryptography refuses a low-order X25519 part at encryption time, not at parse time.
+        raise HpkeError(f"the public key cannot be used: {err}") from err
 
 
 def open_envelope(seed: bytes, info: bytes, envelope: bytes) -> bytes:
@@ -86,6 +98,7 @@ def open_envelope(seed: bytes, info: bytes, envelope: bytes) -> bytes:
     Raises HpkeError when the envelope is too short, was made for another key or info, or was
     altered: all of these fail the AEAD check, and the error does not say which.
     """
+    _require_info(info)
     if len(envelope) < ENCAPSULATION_SIZE + TAG_SIZE:
         raise HpkeError(f"the envelope is {len(envelope)} bytes, at least {ENCAPSULATION_SIZE + TAG_SIZE} expected")
     sk_pq, sk_x = _keys(seed)

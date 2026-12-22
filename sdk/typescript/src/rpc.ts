@@ -13,9 +13,9 @@ export class RpcError extends Error {
   }
 }
 
-/** The runtime version the tenant's encoders are built against (client.go). */
-export const SUPPORTED_SPEC_VERSION = 25;
-export const SUPPORTED_TRANSACTION_VERSION = 15;
+/** The runtime version the tenant's encoders are built against, generated from the
+ *  committed runtime metadata (sdk/metadata/runtime-version.json). */
+export { SPEC_VERSION as SUPPORTED_SPEC_VERSION, TRANSACTION_VERSION as SUPPORTED_TRANSACTION_VERSION } from "./generated/runtimeVersion.generated.js";
 
 export class RpcClient {
   private nextId = 1;

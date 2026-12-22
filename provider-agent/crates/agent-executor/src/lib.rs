@@ -2992,6 +2992,31 @@ mod tests {
         executor.deploy(gpu_request(1)).await.expect("after exit");
     }
 
+    /// A stop that errors (a daemon timeout surfaces the same way) must not
+    /// reach `Stopped`: that is what frees the GPU.
+    #[tokio::test]
+    async fn a_failed_stop_keeps_the_gpu_held() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = gpu_executor(engine.clone(), directory.path(), true, &["0"]);
+        let first = gpu_request(1);
+        executor.deploy(first.clone()).await.expect("first");
+
+        set(&engine.fail_stop, true);
+        assert!(executor.stop(&first.workload_id).await.is_err());
+        let record = executor.state.workload(&first.workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Stopping);
+        assert!(executor.deploy(gpu_request(1)).await.is_err());
+
+        // A restart finds the container still running.
+        executor.recover().await.expect("recover");
+        assert!(executor.deploy(gpu_request(1)).await.is_err());
+
+        set(&engine.fail_stop, false);
+        executor.stop(&first.workload_id).await.expect("stop");
+        executor.deploy(gpu_request(1)).await.expect("after stop");
+    }
+
     #[test]
     fn an_assigned_gpu_reaches_the_create_request() {
         let spec = ContainerSpec {
