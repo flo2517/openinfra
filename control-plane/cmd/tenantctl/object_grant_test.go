@@ -29,6 +29,7 @@ import (
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/pki"
 	"github.com/openinfra/network/internal/tenantsecrets"
 	"github.com/openinfra/network/pkg/tenantobjects"
 )
@@ -87,9 +88,10 @@ func startChainAndNode(t *testing.T, genesis [32]byte) (string, string, []byte) 
 		t.Fatal(err)
 	}
 	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: private}},
-		ClientAuth:   tls.RequireAnyClientCert,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: pki.CurvePreferences(),
+		Certificates:     []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: private}},
+		ClientAuth:       tls.RequireAnyClientCert,
 	})))
 	storagev1.RegisterStorageNodeServiceServer(server, uploadSink{})
 	go func() { _ = server.Serve(listener) }()
