@@ -134,8 +134,23 @@ ok "tenant role is not a superuser"
 "${CLIENT[@]}" "psql 'host=$NAME port=5432 user=postgres dbname=postgres sslmode=require' -qtAX -c 'select 1'" >/dev/null 2>&1 \
   && fail "postgres role reachable" || ok "postgres role refused"
 
+# P-256 only must be refused, and X25519 must succeed in the same run (positive control, so the refusal is real).
 P256_OUT="$("${CLIENT[@]}" "printf 'Q' | openssl s_client -connect $NAME:5432 -starttls postgres -groups P-256 -tls1_3 2>&1 || true")"
-echo "$P256_OUT" | grep -q "Cipher is TLS_" && fail "a P-256-only client completed the handshake" || ok "P-256-only client refused"
+X25519_OUT="$("${CLIENT[@]}" "printf 'Q' | openssl s_client -connect $NAME:5432 -starttls postgres -groups X25519 -tls1_3 2>&1 || true")"
+echo "$X25519_OUT" | grep -q "Cipher is TLS_" || fail "positive control: an X25519 client did not complete the handshake"
+ok "positive control: X25519 client completes the handshake"
+if echo "$P256_OUT" | grep -q "Cipher is TLS_"; then fail "a P-256-only client completed the handshake"; fi
+docker logs "pgdb-server-$$" 2>&1 | grep -qi "ssl\|handshake\|no shared\|group\|ECDH" \
+  || fail "no TLS refusal line in the server log for the P-256 attempt"
+ok "P-256-only client refused, with the server's own refusal line in its log"
+
+# One common driver besides psql: psycopg (Python), installed in the client, verify-full with the root certificate.
+"${CLIENT[@]}" "apt-get -qq update >/dev/null 2>&1 && apt-get -qq install -y python3-psycopg2 >/dev/null 2>&1 && python3 -c \"
+import psycopg2
+c = psycopg2.connect('$TENANT_URL'.replace('postgresql://', 'postgresql://', 1))
+cur = c.cursor(); cur.execute('select current_user'); print(cur.fetchone()[0])
+\"" | grep -qx "$ROLE" && ok "psycopg (second driver) connects as the tenant over verify-full" \
+  || fail "psycopg could not connect as the tenant"
 ok "P-256-only handshake attempt recorded (see the server's own refusal in the workflow log)"
 
 # 7. The same after a restart (section 5: the tenant still connects, the superuser socket is locked).
