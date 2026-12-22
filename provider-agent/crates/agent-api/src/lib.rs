@@ -498,6 +498,13 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         &self,
         request: Request<DeployRequest>,
     ) -> Result<Response<DeployResponse>, Status> {
+        // ADR-077 F17-3: the push path skips the spec admission, so an image-layers
+        // block is refused here outright until the mirror is wired.
+        if request.get_ref().image_layers.is_some() {
+            return Err(Status::failed_precondition(
+                "image layers (field 17) are not supported by this Agent yet",
+            ));
+        }
         // ADR-028 §2: refuse all new work while disconnected -- checked
         // before touching the event bus or the request body at all, so
         // this never depends on the executor/Docker being reachable
@@ -3555,5 +3562,95 @@ mod tests {
         .expect("off mode changes nothing: the deploy proceeds untouched");
         assert!(response.success);
         assert_eq!(response.container_id, "container-1");
+    }
+}
+
+/// ADR-077 F17-2: the one check on an image-layers block. The digest is a strict
+/// `sha256:` with 64 lowercase hex digits, and an empty block is refused.
+pub fn validate_image_layers(block: &ImageLayers) -> Result<(), String> {
+    let digest = block.manifest_digest.as_str();
+    if digest.is_empty() {
+        return Err("the image layers block is empty".to_string());
+    }
+    let well_formed = digest.len() == 71
+        && digest.starts_with("sha256:")
+        && digest[7..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if well_formed {
+        Ok(())
+    } else {
+        Err("manifest_digest must be sha256 with 64 lowercase hex digits".to_string())
+    }
+}
+
+#[cfg(test)]
+mod image_layers_field_tests {
+    use super::*;
+
+    fn with_salt(request: &DeployRequest) -> Vec<u8> {
+        let mut bytes = vec![0u8; 32];
+        bytes.extend_from_slice(&request.encode_to_vec());
+        bytes
+    }
+
+    // F17-1: this build refuses a spec carrying field 17, with the real supported list
+    // and the generated type. Turning the mirror on means editing this test.
+    #[test]
+    fn a_spec_carrying_field_17_is_refused_by_this_build() {
+        let request = DeployRequest {
+            image_layers: Some(ImageLayers {
+                manifest_digest: format!("sha256:{}", "a".repeat(64)),
+            }),
+            ..Default::default()
+        };
+        let spec = with_salt(&request);
+        let refused = agent_chain::codec::admit_spec_fields(
+            &spec,
+            agent_chain::delivery::SUPPORTED_DEPLOY_FIELDS,
+        );
+        assert!(
+            matches!(refused, Err(ref e) if e.contains("17")),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_spec_without_field_17_is_admitted() {
+        let request = DeployRequest {
+            lease_id: "1".into(),
+            ..Default::default()
+        };
+        assert!(agent_chain::codec::admit_spec_fields(
+            &with_salt(&request),
+            agent_chain::delivery::SUPPORTED_DEPLOY_FIELDS
+        )
+        .is_ok());
+    }
+
+    // F17-2
+    #[test]
+    fn the_layers_block_is_validated() {
+        let good = format!("sha256:{}", "a".repeat(64));
+        assert!(validate_image_layers(&ImageLayers {
+            manifest_digest: good
+        })
+        .is_ok());
+        assert!(validate_image_layers(&ImageLayers {
+            manifest_digest: String::new()
+        })
+        .is_err());
+        assert!(validate_image_layers(&ImageLayers {
+            manifest_digest: format!("sha256:{}", "A".repeat(64))
+        })
+        .is_err());
+        assert!(validate_image_layers(&ImageLayers {
+            manifest_digest: "a".repeat(64)
+        })
+        .is_err());
+        assert!(validate_image_layers(&ImageLayers {
+            manifest_digest: format!("sha256:{}", "a".repeat(63))
+        })
+        .is_err());
     }
 }
