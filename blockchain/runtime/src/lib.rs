@@ -2265,45 +2265,44 @@ impl pallet_network_validator::EscrowPayerInspector<interface::AccountId>
 pub struct NetworkValidatorWeightInfo;
 impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
     fn register_validator() -> Weight {
-        measured(77_380_000, 9_321, 9, 5)
+        measured(91_820_000, 9_321, 9, 5)
     }
 
+    // Walks the governance electorate (`may_leave`, ADR-049 Amendment 4).
     fn request_exit() -> Weight {
-        measured(48_090_000, 9_319, 6, 4)
+        measured(1_407_000_000, 24_237, 264, 6)
     }
 
     fn withdraw_unbonded() -> Weight {
-        measured(65_510_000, 9_429, 8, 6)
+        measured(70_100_000, 9_429, 8, 6)
     }
 
     fn suspend() -> Weight {
-        measured(43_120_000, 9_319, 6, 4)
+        measured(80_440_000, 9_319, 6, 4)
     }
 
     fn reinstate() -> Weight {
-        measured(48_010_000, 9_287, 6, 4)
+        measured(62_830_000, 9_287, 6, 4)
     }
 
     fn submit_evidence() -> Weight {
-        measured(78_350_000, 11_716, 9, 3)
+        measured(81_520_000, 11_716, 9, 3)
     }
 
     fn close_round() -> Weight {
         measured(446_100_000, 13_978, 72, 68)
     }
 
-    // Three dispute calls: proof size, reads and writes include `DisputesOf`;
-    // the ref times were measured before it.
     fn dispute_round() -> Weight {
-        measured(302_900_000, 18_842, 47, 39)
+        measured(316_700_000, 18_842, 47, 39)
     }
 
     fn resolve_dispute() -> Weight {
-        measured(1_263_000_000, 27_598, 109, 104)
+        measured(1_373_000_000, 27_598, 109, 104)
     }
 
     fn expire_dispute() -> Weight {
-        measured(283_900_000, 9_819, 44, 39)
+        measured(288_900_000, 9_819, 44, 39)
     }
 }
 
@@ -2434,77 +2433,58 @@ parameter_types! {
     pub const GovernanceMaxCallSize: u32 = 4_096;
 }
 
-/// `pallet-governance`'s weights: MEASURED (issue #333; the Benchmarks CI
-/// job on PR #393's head, `GovernanceBench` registered as
-/// `pallet_governance`, 256 bonded validators and a max-size stored call):
+/// `pallet-governance`'s weights: measured (`GovernanceBench`, 256 bonded
+/// validators, all admitted, and a max-size stored call), re-measured with
+/// the membership rules of ADR-049 Amendment 4.
 ///
-/// | extrinsic | time | reads | writes | proof size |
-/// |---|---|---|---|---|
-/// | `propose` | 35.6 us | 8 | 5 | 9 153 |
-/// | `vote` | 611.7 us | 177 | 3 | 35 098 |
-/// | `execute` | 610.3 us | 178 | 4 | 32 413 |
-/// | `expire` | 20.98 us | 6 | 4 | 4 414 |
-///
-/// `vote` and `execute` measure the tally at the exact two-thirds crossing
-/// (171 approvals of 256 -> 171 `is_active` reads). The vote list can hold
-/// up to `MaxNetworkValidators` (256) approvals (validators leaving the set
-/// shrinks the denominator), so both add the 85 extra reads of a full list
-/// -- 85 x (measured ~3.4 us and ~200 proof bytes per read) -- on top of the
-/// measured figures: the declared weight stays an upper bound. The
-/// dispatched call's own weight is added by `execute`'s `call_weight_bound`.
+/// `propose`, `vote` and `execute` also pay for the path the benchmark does not
+/// take: with fewer voters than the floor, `electorate_size` walks the member
+/// map and reads each member's validator record (`SUSPENDED_READS`,
+/// `SUSPENDED_PROOF`, derived). The dispatched call's own weight is added by
+/// `execute`'s `call_weight_bound`.
 pub struct GovernanceWeightInfo;
+impl GovernanceWeightInfo {
+    const SUSPENDED_READS: u64 = 256;
+    const SUSPENDED_PROOF: u64 = 30_000;
+}
 impl pallet_governance::WeightInfo for GovernanceWeightInfo {
     fn propose() -> Weight {
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        // Plus the electorate count (Amendment 4): the set and one
-        // admission read per validator. Derived, not measured.
-        Weight::from_parts(35_600_000, 9_153 + 25_600)
-            .saturating_add(db.reads(8 + 258))
-            .saturating_add(db.writes(5))
-            // Counting suspended members: the member map and one record each.
-            .saturating_add(Weight::from_parts(0, 30_000))
-            .saturating_add(db.reads(512))
+        measured(
+            1_112_000_000,
+            24_063 + Self::SUSPENDED_PROOF,
+            264 + Self::SUSPENDED_READS,
+            5,
+        )
     }
 
     fn vote() -> Weight {
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(611_700_000 + 289_000_000, 35_098 + 17_000)
-            .saturating_add(db.reads(177 + 85 + 2))
-            .saturating_add(db.writes(3))
-            // Counting suspended members: the member map and one record each.
-            .saturating_add(Weight::from_parts(0, 30_000))
-            .saturating_add(db.reads(512))
+        measured(
+            1_505_000_000,
+            36_852 + Self::SUSPENDED_PROOF,
+            263 + Self::SUSPENDED_READS,
+            3,
+        )
     }
 
     fn execute() -> Weight {
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(610_300_000 + 289_000_000, 32_413 + 17_000)
-            .saturating_add(db.reads(178 + 85 + 2))
-            .saturating_add(db.writes(4))
-            // Counting suspended members: the member map and one record each.
-            .saturating_add(Weight::from_parts(0, 30_000))
-            .saturating_add(db.reads(512))
+        measured(
+            1_436_000_000,
+            33_239 + Self::SUSPENDED_PROOF,
+            263 + Self::SUSPENDED_READS,
+            4,
+        )
     }
 
     fn expire() -> Weight {
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(20_980_000, 4_414)
-            .saturating_add(db.reads(6))
-            .saturating_add(db.writes(4))
+        measured(47_800_000, 4_508, 6, 4)
     }
 
     fn admit_validator() -> Weight {
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(35_600_000, 9_153)
-            .saturating_add(db.reads(4))
-            .saturating_add(db.writes(2))
+        measured(63_080_000, 2_023, 8, 4)
     }
 
     fn remove_member() -> Weight {
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(324_600_000, 34_753)
-            .saturating_add(db.reads(260))
-            .saturating_add(db.writes(2))
+        measured(1_078_000_000, 24_033, 264, 4)
     }
 }
 
