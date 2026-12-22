@@ -37,9 +37,9 @@ var (
 )
 
 // ReadServerName reads the first TLS record from conn before the deadline and
-// returns the host name it carries. It also returns the raw bytes it read, so the
-// caller can replay them to the backend. The name is validated, not normalised:
-// upper case and trailing dots are refused, so the exact match is unambiguous.
+// returns the host name it carries, in lower case. It also returns the raw bytes
+// it read, so the caller can replay them to the backend. A trailing dot or any
+// other byte that is not a plain name is refused.
 func ReadServerName(conn net.Conn, deadline time.Time) (string, []byte, error) {
 	if err := conn.SetReadDeadline(deadline); err != nil {
 		return "", nil, err
@@ -134,12 +134,27 @@ func serverNameList(data []byte) (string, error) {
 		if typ != nameTypeHostName {
 			continue
 		}
-		if !plainHostName(name) {
+		// DNS names are case-insensitive: ASCII upper case is lowered before the
+		// exact match. Anything else that is not a plain name is still refused.
+		lower := lowerASCII(name)
+		if !plainHostName(lower) {
 			return "", ErrHostNameRefused
 		}
-		return string(name), nil
+		return string(lower), nil
 	}
 	return "", ErrNoServerName
+}
+
+// lowerASCII returns b with ASCII upper case lowered. Other bytes are unchanged.
+func lowerASCII(b []byte) []byte {
+	out := make([]byte, len(b))
+	for i, ch := range b {
+		if ch >= 'A' && ch <= 'Z' {
+			ch += 'a' - 'A'
+		}
+		out[i] = ch
+	}
+	return out
 }
 
 // plainHostName accepts lowercase ASCII letters, digits, '-' and '.', with no

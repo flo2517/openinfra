@@ -101,15 +101,38 @@ func fixLengths(raw []byte) {
 	raw[8] = byte(hl)
 }
 
-func TestUpperCaseAndTrailingDotAreRefused(t *testing.T) {
-	for _, name := range []string{"A.example.test", "a.example.test."} {
-		raw := clientHello(t, "x.example.test")
-		raw = bytes.Replace(raw, []byte("x.example.test"), []byte(name), 1)
-		fixLengths(raw)
-		if _, _, err := readFrom(t, raw); err != ErrHostNameRefused && err != ErrHelloMalformed {
-			t.Fatalf("%q: err = %v; want refused", name, err)
-		}
+func TestUpperCaseIsLoweredAndATrailingDotIsRefused(t *testing.T) {
+	raw := clientHello(t, "x.example.test")
+	raw = bytes.Replace(raw, []byte("x.example.test"), []byte("A.Example.test"), 1)
+	fixLengths(raw)
+	name, _, err := readFrom(t, raw)
+	if err != nil || name != "a.example.test" {
+		t.Fatalf("name = %q, %v; want the lower-cased name", name, err)
 	}
+
+	raw = clientHello(t, "x.example.test")
+	raw = bytes.Replace(raw, []byte("x.example.test"), []byte("a.example.test."), 1)
+	fixLengths(raw)
+	if _, _, err := readFrom(t, raw); err != ErrHostNameRefused && err != ErrHelloMalformed {
+		t.Fatalf("a trailing dot: err = %v; want refused", err)
+	}
+}
+
+// A post-quantum client (Go's default hello carries an X25519MLKEM768 key share)
+// sends a larger ClientHello. It must still fit one record and parse.
+func TestAPostQuantumClientHelloFitsOneRecord(t *testing.T) {
+	raw := clientHello(t, "pq.example.test")
+	if len(raw) <= 1000 {
+		t.Fatalf("hello is %d bytes; expected a post-quantum key share", len(raw))
+	}
+	if n := int(binary.BigEndian.Uint16(raw[3:5])); n+5 != len(raw) || n > maxClientHelloRecord {
+		t.Fatalf("record length %d does not match %d bytes read, or exceeds the cap", n, len(raw))
+	}
+	name, _, err := readFrom(t, raw)
+	if err != nil || name != "pq.example.test" {
+		t.Fatalf("name = %q, %v; want pq.example.test", name, err)
+	}
+	t.Logf("post-quantum ClientHello: %d bytes in one record", len(raw))
 }
 
 func TestTheTableMatchesExactlyOnly(t *testing.T) {
