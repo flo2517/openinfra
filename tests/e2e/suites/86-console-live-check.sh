@@ -4,10 +4,9 @@
 # smoldot light client, over the dev node's WebSocket listener (port 30335, see
 # deployments/docker-compose.yml). This suite:
 #
-#   1. requires the stack, and the always-on provider-agent, to be up;
-#   2. waits for that Agent's on-chain resource offer (chainverify offer, the
-#      same read suite 70 uses). The offer account is the Agent's identity key,
-#      which is its provider_id in Postgres (ADR-044 section 1.2);
+#   1. starts a disposable verify-mode Agent (suite 60's helpers) and waits for
+#      its on-chain resource offer (chainverify offer). The Compose provider-agent
+#      runs chain_mode: off and never announces one;
 #   3. runs console/scripts/live-check.sh: a headless browser in the Playwright
 #      image pinned by digest, on the host network, reads at least one offer
 #      through the light client;
@@ -22,7 +21,7 @@ export E2E_REPO_ROOT="$repo_root"
 # shellcheck source=tests/e2e/lib/common.sh
 . "$repo_root/tests/e2e/lib/common.sh"
 
-require_stack_up postgres redis blockchain-node control-plane provider-agent
+require_stack_up postgres redis blockchain-node control-plane
 ensure_chainverify_tool
 
 chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
@@ -30,13 +29,28 @@ log_dir="${E2E_LOG_DIR:-$(mktemp -d)}"
 mkdir -p "$log_dir"
 log_file="$log_dir/86-console-live-check.log"
 
-# --- the always-on Agent's on-chain offer -----------------------------------
-provider_id="$(psql_exec "SELECT provider_id FROM providers WHERE agent_endpoint='https://provider-agent:50052' ORDER BY registered_at DESC LIMIT 1;" | tr -d '[:space:]' || true)"
-[[ "$provider_id" =~ ^[0-9a-f]{64}$ ]] || fail "no registered provider-agent in Postgres (provider_id='$provider_id'); the live check needs one announcing an offer"
-wait_until 180 5 "the provider-agent's on-chain resource offer (account $provider_id)" \
+# --- a disposable verify-mode Agent that announces an on-chain offer -------
+# The Compose provider-agent runs chain_mode: off, so it never announces an
+# offer (the first run of this suite failed on exactly that). Like suite 60's
+# verify Agent, this one joins through the Control Plane, runs on the host and
+# announces its own offer once Active (ADR-049 section 2). Its chain account is
+# its identity key (ADR-044 section 1.2), which is the offer account read below.
+test_dir="$(mktemp -d)"
+register_cleanup "rm -rf \"$test_dir\""
+peer_id="$(blockchain_node_peer_id)" || fail "cannot discover blockchain-node's p2p peer id"
+chain_spec_path="$test_dir/chain-spec-dev.json"
+export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id" \
+  || fail "chain spec export for openinfra-dev failed"
+agent_dir="$(mktemp -d)"
+agent_port=50186
+provider_id="$(start_chain_verify_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid")" \
+  || fail "the verify Agent failed to join/start"
+[[ "$provider_id" =~ ^[0-9a-f]{64}$ ]] || fail "the verify Agent's provider id is not 64-hex: '$provider_id'"
+log "verify Agent joined as $provider_id (chain_mode: verify, light_client, port $agent_port)"
+wait_until 180 5 "the verify Agent's on-chain resource offer (account $provider_id)" \
   "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$provider_id" \
-  || fail "the provider-agent's on-chain resource offer never landed within 180s (account $provider_id); the console has nothing to show"
-log "the provider-agent's on-chain offer is present"
+  || fail "the verify Agent's on-chain resource offer never landed within 180s (account $provider_id)"
+log "the verify Agent's on-chain offer is present"
 
 # --- the console live check ---------------------------------------------------
 set +e
