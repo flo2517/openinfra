@@ -38,6 +38,12 @@ jobs:
       NODE_FEATURES: "fast-governance"
     timeout-minutes: 240
     steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      # The suite list is checked against an allowlist before it reaches any
+      # shell command: the input is passed through the environment, never
+      # interpolated into the script text.
       - name: Check the node build argument against docker-compose.yml
         run: |
           set -euo pipefail
@@ -48,12 +54,6 @@ jobs:
           fi
           echo "node build argument matches docker-compose.yml: '$NODE_FEATURES'"
 
-      - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-
-      # The suite list is checked against an allowlist before it reaches any
-      # shell command: the input is passed through the environment, never
-      # interpolated into the script text.
       - name: Resolve the requested suites
         id: plan
         env:

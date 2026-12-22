@@ -419,3 +419,59 @@ func TestWithdrawalsRacingAdmissionsLeaveNothingBehind(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// SN6: a route's gateway must come from New, because New sets its limits.
+func TestARouteNeedsAGatewayFromNew(t *testing.T) {
+	l := startSNI(t, SNIConfig{})
+	if err := l.SetRoute("a.example.test", &Gateway{}); err != ErrGatewayNotBuilt {
+		t.Fatalf("err = %v; want ErrGatewayNotBuilt", err)
+	}
+}
+
+// After a stop, a second Serve returns an error instead of closing everything silently.
+func TestASecondServeAfterStopIsRefused(t *testing.T) {
+	l, err := NewSNIListener(SNIConfig{Enabled: true, ListenAddr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- l.Serve(ctx) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for l.Addr() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("listener did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("first Serve returned %v", err)
+	}
+	if err := l.Serve(context.Background()); err != ErrListenerStopped {
+		t.Fatalf("second Serve err = %v; want ErrListenerStopped", err)
+	}
+}
+
+// SN5: sixteen sources at their share hold at most 64 of the 128 hello slots, so a
+// seventeenth source still gets one.
+func TestSixteenSourcesCannotFillTheHelloSlots(t *testing.T) {
+	l, err := NewSNIListener(SNIConfig{Enabled: true, ListenAddr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 16; i++ {
+		src := net.IPv4(10, 0, 0, byte(i+1)).String()
+		for j := 0; j < l.cfg.MaxHellosPerSource; j++ {
+			if !l.admitHello(src) {
+				t.Fatalf("source %d refused at its own share", i)
+			}
+		}
+		if l.admitHello(src) {
+			t.Fatalf("source %d exceeded its share", i)
+		}
+	}
+	if !l.admitHello("10.0.0.99") {
+		t.Fatal("a seventeenth source was refused: sixteen sources filled every slot (SN5)")
+	}
+}
