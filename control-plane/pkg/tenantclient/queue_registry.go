@@ -43,7 +43,7 @@ func (c *Client) RegisterQueue(ctx context.Context, queueIDHash, commitment [32]
 	if err != nil {
 		return "", err
 	}
-	genesis, err := c.GenesisHash(ctx)
+	genesis, err := c.signingGenesis(ctx)
 	if err != nil {
 		return "", err
 	}
