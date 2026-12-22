@@ -221,12 +221,19 @@ impl StorageNodeService for Service {
                     .map_err(status);
                 let failed = message.is_err();
                 let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if left.is_zero()
-                    || sender.send_timeout(message, idle.min(left)).await.is_err()
-                    || failed
-                {
-                    return;
+                if !left.is_zero() && sender.send_timeout(message, idle.min(left)).await.is_ok() {
+                    if failed {
+                        return;
+                    }
+                    continue;
                 }
+                // Say why the stream stops short: the client can fetch the
+                // rest leaf by leaf.
+                if tokio::time::Instant::now() >= deadline {
+                    let status = Status::deadline_exceeded("the download took too long");
+                    let _ = sender.send_timeout(Err(status), idle).await;
+                }
+                return;
             }
         });
         Ok(Response::new(ReceiverStream::new(receiver)))
