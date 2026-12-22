@@ -7,7 +7,7 @@ use agent_api::proto::DatabaseBlock;
 use agent_core::epoch_fence::{EpochFence, Observation};
 use agent_core::local_state::Reservation;
 use agent_core::local_state::{
-    LocalState, VolumeMount, WorkloadPhase, WorkloadRecord, WorkloadRuntime,
+    LocalState, VolumeMount, VolumeRetention, WorkloadPhase, WorkloadRecord, WorkloadRuntime,
 };
 use agent_core::tenant::TenantAccount;
 use agent_executor::{ContainerEngine, DiskQuota, SecretStore, TenantNetworkPolicy};
@@ -102,6 +102,9 @@ pub fn spec_from_block(
     })
 }
 
+/// ADR-075 Amendment 1: how many retained volumes one tenant may keep on one provider.
+pub const MAX_RETAINED_VOLUMES_PER_TENANT: usize = 2;
+
 /// The key the database's volume, container and secret directory are named from.
 pub fn database_key(tenant: &TenantAccount, lease_id: &str) -> Uuid {
     use sha2::{Digest, Sha256};
@@ -155,6 +158,22 @@ pub async fn place(
     let placement = Placement::for_verified_tenant(path.policy, tenant)?;
     // DP8/DP9: the database takes its capacity slot and its lease end before anything is created.
     // A refused reservation creates nothing.
+    // ADR-075 Amendment 1: at most two retained volumes per tenant on this provider, so a tenant
+    // cannot get free storage by chaining short leases.
+    let retained = path
+        .state
+        .volume_retentions()
+        .map_err(|error| PgError::Refused(format!("the retained volumes are not read: {error}")))?
+        .iter()
+        .filter(|(_, entry)| entry.tenant == tenant.account() && entry.retained_until.is_some())
+        .count();
+    if retained >= MAX_RETAINED_VOLUMES_PER_TENANT {
+        return Err(PgError::Refused(
+            "this tenant already keeps the maximum of retained database volumes on this provider \
+             (ADR-075 Amendment 1)"
+                .into(),
+        ));
+    }
     let record = database_record(block, &spec, lease_id, lease_end, &tenant);
     match path
         .state
@@ -168,6 +187,18 @@ pub async fn place(
             ))
         }
     }
+    // The volume is named before anything is created, so a lease-end stop can find and keep it.
+    let key = record.workload_id.clone();
+    path.state
+        .begin_volume_retention(
+            &key,
+            &VolumeRetention {
+                tenant: tenant.account(),
+                volume_name: spec.volume_name.clone(),
+                retained_until: None,
+            },
+        )
+        .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?;
     let password = generated_password();
     match provision(engine, store, &spec, &password, &placement).await {
         Ok(instance) => {
@@ -180,7 +211,10 @@ pub async fn place(
             Ok(Some((instance, fence)))
         }
         Err(error) => {
-            // The record holds no slot after a failed create (Failed without a container).
+            // Nothing is kept for a failed create: its volume, if any, goes, and the record holds
+            // no slot (Failed without a container).
+            let _ = engine.remove_volume_securely(&spec.volume_name).await;
+            let _ = path.state.end_volume_retention(&key);
             let mut record = record;
             record.phase = WorkloadPhase::Failed;
             let _ = path.state.store_workload(&record);

@@ -1186,4 +1186,41 @@ mod caller_tests {
         assert_eq!(record.lease_end, Some(LEASE_END));
         assert!(record.container_id.is_some());
     }
+
+    #[tokio::test]
+    async fn a_tenant_with_two_retained_volumes_gets_no_third_and_nothing_is_created() {
+        use agent_core::local_state::VolumeRetention;
+        let engine = FakeEngine::default();
+        let st = store("caller-cap");
+        let (e, a) = (live_epoch(), policy_on());
+        let p = path(true, &e, &a);
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        for n in 0..2 {
+            let id = format!("retained-{n}");
+            p.state
+                .begin_volume_retention(
+                    &id,
+                    &VolumeRetention {
+                        tenant: tenant.account(),
+                        volume_name: format!("v-{n}"),
+                        retained_until: None,
+                    },
+                )
+                .unwrap();
+            p.state.retain_volume_until(&id, LEASE_END).unwrap();
+        }
+        let r = place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-3",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await;
+        assert!(r.is_err());
+        assert!(engine.calls.lock().unwrap().is_empty());
+    }
 }
