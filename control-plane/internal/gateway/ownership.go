@@ -1,0 +1,124 @@
+package gateway
+
+// Endpoint-ownership proof, ADR-069 Amendment 1 (GW1b). Local reference
+// implementation for the public listener slice. Nothing here opens a listener
+// or dials a route; the probe runs over a connection the caller provides.
+//
+// The gateway chooses the challenge: a fresh nonce, the lease, the provider's
+// account, the chain genesis, the finalized block (and so the key) it read, and
+// the exact address it is about to call. The responder (the Agent) signs the
+// canonical message with its composite key (ADR-050). The gateway verifies with
+// the key finalized at the block it chose, and only the connection that carried
+// the challenge may carry the answer.
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"time"
+
+	"github.com/openinfra/network/internal/compositesig"
+)
+
+// ProofContext is the composite-signature domain tag. A signature made for any
+// other purpose cannot verify here.
+const ProofContext = "openinfra/gateway-endpoint-proof/v1"
+
+// ErrProofRefused is returned when an answer does not prove the endpoint.
+var ErrProofRefused = errors.New("endpoint ownership proof refused")
+
+// Challenge is what the gateway sends and what the answer must commit to.
+type Challenge struct {
+	Nonce              [32]byte // fresh per probe, from crypto/rand
+	Genesis            [32]byte // the chain's genesis hash
+	Account            [32]byte // the provider's account
+	Lease              uint64
+	FinalizedBlock     uint64
+	FinalizedBlockHash [32]byte
+	Address            string // the exact host:port the gateway will call
+}
+
+// Message is the canonical byte string the Agent signs. Every field is fixed
+// width or length-prefixed, so two different challenges never share bytes.
+func (c Challenge) Message() []byte {
+	var b bytes.Buffer
+	b.Write(c.Nonce[:])
+	b.Write(c.Genesis[:])
+	b.Write(c.Account[:])
+	var u [8]byte
+	binary.BigEndian.PutUint64(u[:], c.Lease)
+	b.Write(u[:])
+	binary.BigEndian.PutUint64(u[:], c.FinalizedBlock)
+	b.Write(u[:])
+	b.Write(c.FinalizedBlockHash[:])
+	var l [2]byte
+	binary.BigEndian.PutUint16(l[:], uint16(len(c.Address)))
+	b.Write(l[:])
+	b.WriteString(c.Address)
+	return b.Bytes()
+}
+
+// NewChallenge returns a challenge with a fresh nonce.
+func NewChallenge(genesis, account [32]byte, lease uint64, block uint64, blockHash [32]byte, address string) (Challenge, error) {
+	var c Challenge
+	if _, err := rand.Read(c.Nonce[:]); err != nil {
+		return Challenge{}, fmt.Errorf("gateway: read nonce: %w", err)
+	}
+	c.Genesis, c.Account, c.Lease = genesis, account, lease
+	c.FinalizedBlock, c.FinalizedBlockHash, c.Address = block, blockHash, address
+	return c, nil
+}
+
+// Verify checks an answer against the key the gateway read at the challenge's
+// finalized block. The key must come from that block, never from the responder.
+func Verify(finalizedKey []byte, c Challenge, answer []byte) error {
+	if err := compositesig.Verify(finalizedKey, ProofContext, c.Message(), answer); err != nil {
+		return fmt.Errorf("%w: %v", ErrProofRefused, err)
+	}
+	return nil
+}
+
+// Answer is the responder's side: it signs a challenge only for its own
+// address and its own leases, so the Agent cannot be made to vouch for another
+// host or another lease.
+func Answer(key *compositesig.PrivateKey, ownAddress string, ownLeases map[uint64]bool, c Challenge) ([]byte, error) {
+	if c.Address != ownAddress {
+		return nil, fmt.Errorf("%w: challenge names %q, this Agent serves %q", ErrProofRefused, c.Address, ownAddress)
+	}
+	if !ownLeases[c.Lease] {
+		return nil, fmt.Errorf("%w: lease %d is not this Agent's", ErrProofRefused, c.Lease)
+	}
+	return key.Sign(ProofContext, c.Message())
+}
+
+// Probe sends the challenge over conn and reads the answer on the same
+// connection. Frames are a 2-byte big-endian length and the bytes. The read
+// and write are bounded by timeout; an answer is valid only here, so nothing
+// is cached.
+func Probe(ctx context.Context, conn net.Conn, finalizedKey []byte, c Challenge, timeout time.Duration) error {
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	msg := c.Message()
+	frame := make([]byte, 2, 2+len(msg))
+	binary.BigEndian.PutUint16(frame, uint16(len(msg)))
+	frame = append(frame, msg...)
+	if _, err := conn.Write(frame); err != nil {
+		return fmt.Errorf("gateway: send challenge: %w", err)
+	}
+	var l [2]byte
+	if _, err := io.ReadFull(conn, l[:]); err != nil {
+		return fmt.Errorf("%w: no answer: %v", ErrProofRefused, err)
+	}
+	answer := make([]byte, binary.BigEndian.Uint16(l[:]))
+	if _, err := io.ReadFull(conn, answer); err != nil {
+		return fmt.Errorf("%w: short answer: %v", ErrProofRefused, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return Verify(finalizedKey, c, answer)
+}
