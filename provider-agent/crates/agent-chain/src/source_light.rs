@@ -81,9 +81,9 @@ const SPENT_MESSAGE: &str =
 /// The embedded client and the handles that drive it, kept together so a
 /// rebuild replaces all of them at once.
 struct StartedClient {
-    client: Client<DefaultPlatform, ()>,
+    client: Client<Arc<DefaultPlatform>, ()>,
     chain_id: ChainId,
-    responses: JsonRpcResponses<DefaultPlatform>,
+    responses: JsonRpcResponses<Arc<DefaultPlatform>>,
 }
 
 /// Starts a fresh embedded smoldot client for the sanitized spec. Used once at
