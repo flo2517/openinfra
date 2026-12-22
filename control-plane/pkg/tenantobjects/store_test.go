@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -660,6 +661,74 @@ func TestParseNodeAddress(t *testing.T) {
 	for _, bad := range []string{"", "node:1", "abcd@node:1", account + "@node", account + "@:5", account + "@node:0", account + "@node:70000"} {
 		if _, err := ParseNodeAddress(bad); err == nil {
 			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+// failingSource gives all of data and then reports err, as a body that does
+// not match its digest does: only its end tells. With last, the error comes
+// with the final bytes instead of after them.
+type failingSource struct {
+	data []byte
+	err  error
+	last bool
+}
+
+func (s *failingSource) Read(p []byte) (int, error) {
+	if len(s.data) == 0 {
+		return 0, s.err
+	}
+	n := copy(p, s.data)
+	s.data = s.data[n:]
+	if s.last && len(s.data) == 0 {
+		return n, s.err
+	}
+	return n, nil
+}
+
+// A source that fails at its end leaves the index, the nodes and the directory
+// as they were: nothing is committed before the whole source has been read.
+func TestPutOfASourceThatFailsAtItsEndChangesNothing(t *testing.T) {
+	f := newFixture(t, 3)
+	ctx := context.Background()
+	if _, err := f.store.Put(ctx, "kept", bytes.NewReader([]byte("first")), f.addresses(), false); err != nil {
+		t.Fatal(err)
+	}
+	state := func() (index []byte, files []string, blobs int) {
+		index, err := os.ReadFile(filepath.Join(f.dir, "index.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, err := os.ReadDir(f.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			files = append(files, entry.Name())
+		}
+		for _, node := range f.nodes {
+			blobs += node.count()
+		}
+		return index, files, blobs
+	}
+	index, files, blobs := state()
+	broken := errors.New("the body does not match its digest")
+	// Sizes around a chunk, where the end of a chunk and of the source meet.
+	for _, size := range []int{0, 1, plainChunk - 1, plainChunk, plainChunk + 1, 2 * plainChunk} {
+		for _, last := range []bool{false, true} {
+			if last && size == 0 {
+				continue
+			}
+			for _, name := range []string{"kept", "new"} {
+				_, err := f.store.Put(ctx, name, &failingSource{pattern(size), broken, last}, f.addresses(), true)
+				if !errors.Is(err, broken) {
+					t.Fatalf("%d bytes, with the last %v: %v", size, last, err)
+				}
+				after, filesAfter, blobsAfter := state()
+				if !bytes.Equal(after, index) || !slices.Equal(filesAfter, files) || blobsAfter != blobs {
+					t.Fatalf("%d bytes, with the last %v: the put changed something: %v", size, last, filesAfter)
+				}
+			}
 		}
 	}
 }
