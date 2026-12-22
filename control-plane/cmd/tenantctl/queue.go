@@ -83,7 +83,7 @@ func queueHex32(name, s string) ([32]byte, error) {
 
 func runQueue(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: tenantctl queue create|setup|send|receive|ack|dead-letters|recover [flags]")
+		return errors.New("usage: tenantctl queue create|setup|consumer-key|genesis|version|send|receive|ack|dead-letters|recover [flags]")
 	}
 	switch args[0] {
 	case "receive":
@@ -100,6 +100,12 @@ func runQueue(args []string, out io.Writer) error {
 		return runQueueRecover(args[1:], out)
 	case "dead-letters":
 		return runQueueDeadLetters(args[1:], out)
+	case "consumer-key":
+		return runQueueConsumerKey(args[1:], out)
+	case "genesis":
+		return runQueueGenesis(args[1:], out)
+	case "version":
+		return runQueueVersion(args[1:], out)
 	}
 	return fmt.Errorf("unknown queue command %q", args[0])
 }
@@ -310,6 +316,9 @@ func callQueue(f *queueFlags, method string, msg proto.Message, resp proto.Messa
 		return err
 	}
 	path := queueFullMethodPrefix + method
+	if err := checkStoredGenesis(f.wallet, genesis); err != nil {
+		return err
+	}
 	headers, err := callerauth.SignedHeaders(key, genesis, provider, path, f.leaseID, f.ttl, time.Now(), callerauth.GRPCFrame(body))
 	if err != nil {
 		return err

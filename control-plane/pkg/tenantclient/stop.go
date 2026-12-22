@@ -40,7 +40,7 @@ func (c *Client) RequestCompletion(ctx context.Context, leaseID uint64, wait tim
 	if err != nil {
 		return err
 	}
-	genesis, err := c.GenesisHash(ctx)
+	genesis, err := c.signingGenesis(ctx)
 	if err != nil {
 		return err
 	}

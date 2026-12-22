@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -9,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"os"
+	"time"
 
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/queueregistry"
@@ -42,24 +45,65 @@ func loadWalletComposite(walletPath string) (*compositesig.PrivateKey, error) {
 // and a different policy under a version that is already written.
 func runQueueSetup(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("queue setup", flag.ContinueOnError)
+	genesisOpts := genesisFlags(fs)
 	walletPath := fs.String("wallet", "", "the owner's wallet (the policy's owner account)")
 	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex")
 	replicasPath := fs.String("replicas-file", "", "the replica set: one hex provider id per line")
 	policyPath := fs.String("policy-file", "", "the policy: key=value lines")
-	version := fs.Uint64("version", 0, "the chain's version of this queue's commitment, read from the registry (at least 1)")
+	version := fs.Uint64("version", 0, "the chain's version of this queue's commitment; when 0, read from the chain with --chain")
+	chainRPC := fs.String("chain", "", "the chain's JSON-RPC endpoint: the bundle's network is checked against it, and the version is read from it when --version is not given")
+	trustRPC := fs.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (prints a warning on every run)")
 	outPath := fs.String("out", "", "where to write the signed bundle for the node")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *walletPath == "" || *queueIDHex == "" || *replicasPath == "" || *policyPath == "" || *outPath == "" {
-		return errors.New("missing required flags: --wallet, --queue-id-hex, --replicas-file, --policy-file and --out")
+	if *walletPath == "" || *chainRPC == "" || *queueIDHex == "" || *replicasPath == "" || *policyPath == "" || *outPath == "" {
+		return errors.New("missing required flags: --wallet, --chain, --queue-id-hex, --replicas-file, --policy-file and --out")
 	}
-	if *version == 0 || *version > math.MaxUint32 {
-		return errors.New("--version must be the chain's version, from 1 to 4294967295")
+	if *version > math.MaxUint32 {
+		return errors.New("--version must be from 1 to 4294967295")
 	}
 	queueID, err := hex.DecodeString(*queueIDHex)
 	if err != nil || len(queueID) == 0 {
 		return errors.New("--queue-id-hex must be hex")
+	}
+	// The bundle is signed for a network, so the wallet is checked against the
+	// node and pinned the same way as every other signing command (EF4).
+	endpoints, err := tenantclient.ParseEndpoints(*chainRPC)
+	if err != nil {
+		return fmt.Errorf("--chain: %w", err)
+	}
+	if err := checkChainTrust(endpoints, *trustRPC, os.Stderr); err != nil {
+		return err
+	}
+	seed, err := loadWalletSeed(*walletPath)
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(seed)
+	client, err := tenantclient.NewFailoverClient(endpoints, seed, &http.Client{Timeout: 15 * time.Second})
+	if err != nil {
+		return err
+	}
+	owner := client.Account()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if _, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr); err != nil {
+		return err
+	}
+	if *version == 0 {
+		rec, err := chainQueueRecord(*chainRPC, *trustRPC, owner, queueID)
+		if err != nil {
+			return err
+		}
+		if rec.Retired {
+			return errors.New("the queue is retired on chain; it takes no new setup")
+		}
+		*version = uint64(rec.Version)
+		fmt.Fprintf(os.Stderr, "queue setup: using version %d read from the chain\n", rec.Version)
+	}
+	if *version == 0 {
+		return errors.New("the chain reports version 0 for this queue, which is not a registered version")
 	}
 	rawReplicas, err := os.ReadFile(*replicasPath)
 	if err != nil {
