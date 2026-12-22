@@ -134,3 +134,28 @@ func TestToForgetKeepsTheNewest(t *testing.T) {
 		t.Fatalf("keep more than held forgets nothing, got %+v", got)
 	}
 }
+
+// A wrapper that group or others can read or write is refused, so a key file
+// changed by another local user is not trusted.
+func TestLoadRefusesLooseKeyFilePermissions(t *testing.T) {
+	v, _ := newVault(t)
+	id, dek := [32]byte{7}, [32]byte{9}
+	if err := v.Save(id, dek); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []os.FileMode{0o644, 0o640, 0o620, 0o602} {
+		if err := os.Chmod(v.path(id), mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.Load(id); !errors.Is(err, ErrKeyPermissions) {
+			t.Fatalf("mode %o: Load = %v, want ErrKeyPermissions", mode, err)
+		}
+	}
+	if err := os.Chmod(v.path(id), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := v.Load(id)
+	if err != nil || got != dek {
+		t.Fatalf("mode 0600: Load = %v, %v; want the DEK back", got, err)
+	}
+}

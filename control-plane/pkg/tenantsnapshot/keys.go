@@ -17,6 +17,11 @@ import (
 // ciphertext may still sit at storage nodes; without the DEK it cannot be read.
 var ErrKeyErased = errors.New("tenantsnapshot: the snapshot key was erased")
 
+// ErrKeyPermissions is returned when a wrapper file is readable or writable by
+// group or others. The vault refuses it rather than trust a file another user
+// could have changed.
+var ErrKeyPermissions = errors.New("tenantsnapshot: the key file is readable or writable by others")
+
 // KeyVault keeps each snapshot's DEK wrapped under the tenant's root (ADR-051 §2
 // style, through tenantsecrets). The DEK is never stored in the clear. Deleting
 // the wrapper is the erasure (ADR-057 §4.2): the wrapper is the only stored copy.
@@ -56,6 +61,16 @@ func (v *KeyVault) Save(id [32]byte, dek [32]byte) error {
 
 // Load unwraps the DEK. It returns ErrKeyErased when the wrapper is gone.
 func (v *KeyVault) Load(id [32]byte) ([32]byte, error) {
+	st, err := os.Stat(v.path(id))
+	if errors.Is(err, fs.ErrNotExist) {
+		return [32]byte{}, ErrKeyErased
+	}
+	if err != nil {
+		return [32]byte{}, err
+	}
+	if st.Mode().Perm()&0o077 != 0 {
+		return [32]byte{}, ErrKeyPermissions
+	}
 	b, err := os.ReadFile(v.path(id))
 	if errors.Is(err, fs.ErrNotExist) {
 		return [32]byte{}, ErrKeyErased
@@ -71,7 +86,10 @@ func (v *KeyVault) Load(id [32]byte) ([32]byte, error) {
 }
 
 // Erase destroys the wrapper: the file is overwritten with random bytes, synced
-// and removed. Erasing an absent wrapper succeeds, so the call can be repeated.
+// and removed. This is best effort: on copy-on-write or journaling file systems
+// the old blocks may survive the overwrite, so erasure rests on the wrapper no
+// longer being openable by anything that holds the root, and on the backup
+// rules in ADR-057 §4.2. Erasing an absent wrapper succeeds, so the call can be repeated.
 func (v *KeyVault) Erase(id [32]byte) error {
 	p := v.path(id)
 	st, err := os.Stat(p)
