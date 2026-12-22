@@ -92,6 +92,15 @@ tenant_key="$test_dir/tenant.key"
 # A throwaway 32-byte seed, made as suite 95 makes its storage key; object key reads it.
 (umask 077 && head -c 32 /dev/urandom > "$tenant_key")
 "$tenantctl" object key --key "$tenant_key" >/dev/null || fail "tenantctl object key could not read the tenant key"
+# The tenant signs schedule_workload and pays its fee, so the account needs funds
+# (suite 70 does the same with fund-dev-providers.sh on the dev chain).
+tenant_account="$("$tenantctl" account --wallet "$tenant_key")" || fail "tenantctl account failed for the tenant wallet"
+[[ "$tenant_account" =~ ^[0-9a-f]{64}$ ]] || fail "tenantctl account did not print a 64-hex account: '$tenant_account'"
+tenant_fund_output="$(SUBSTRATE_RPC_URL="$chain_rpc" \
+  "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite92-tenant" 2>&1)" \
+  || fail "fund-dev-providers.sh failed for the tenant ($tenant_account): $tenant_fund_output"
+grep -q "funded" <<<"$tenant_fund_output" || fail "the funding script did not report funding: $tenant_fund_output"
+log "tenant funded ($tenant_account)"
 export OPENINFRA_KEYSTORE_PASSPHRASE="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 
 # terraform from the official image: a shim on PATH runs it with host networking,
