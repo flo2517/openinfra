@@ -275,12 +275,23 @@ mod live_tests {
             .len()
     }
 
+    fn now_unix() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
     fn one_function(memory_mb: u32) -> InvocationService {
         let docker = Docker::connect_with_local_defaults().unwrap();
         let target = DockerFunctionTarget::new(docker, IMAGE, memory_mb);
-        InvocationService::new(vec![
-            ReservedFunction::new(51, memory_mb, Arc::new(target)).unwrap()
-        ])
+        let svc =
+            InvocationService::new(vec![
+                ReservedFunction::new(51, memory_mb, Arc::new(target)).unwrap()
+            ]);
+        // A function refuses invocations until its lease is marked live.
+        assert!(svc.mark_live(51, now_unix()), "lease 51 is registered");
+        svc
     }
 
     #[tokio::test]
@@ -353,6 +364,7 @@ mod live_tests {
         let target = DockerFunctionTarget::new(docker.clone(), IMAGE, 128);
         let f = ReservedFunction::new(41, 128, Arc::new(target)).unwrap();
         let svc = InvocationService::new(vec![f]);
+        assert!(svc.mark_live(41, now_unix()), "lease 41 is registered");
 
         let out = svc
             .invoke(TENANT, 41, [1; 16], b"hello", 20_000)

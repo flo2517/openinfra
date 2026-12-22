@@ -95,6 +95,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "stop" {
 		return runStop(args[1:])
 	}
+	if len(args) > 0 && args[0] == "logs" {
+		return runLogs(args[1:])
+	}
 	if len(args) > 0 && args[0] == "keystore" {
 		return runKeystore(args[1:])
 	}

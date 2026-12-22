@@ -562,9 +562,17 @@ type DeployRequest struct {
 	// ADR-058 (tenant side, amendment 3), section 1: a managed PostgreSQL database. Until the
 	// Agent's database path is enabled, an Agent refuses a spec or a push-path request that sets
 	// this field.
-	Database      *DatabaseBlock `protobuf:"bytes,19,opt,name=database,proto3" json:"database,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Database *DatabaseBlock `protobuf:"bytes,19,opt,name=database,proto3" json:"database,omitempty"`
+	// Snapshots (ADR-057 Amendment 4, rule 5): the tenant's composite public key
+	// (Ed25519 + ML-DSA-65, ADR-050 §1). Optional: only a spec that wants
+	// snapshots carries it. At delivery the Agent checks the spec's hash against
+	// the on-chain commitment, the Ed25519 half against the finalized lease's
+	// consumer account, and the key's length and form; any mismatch refuses the
+	// spec. Field 20 is committed under spec v3 like fields 17-19. An Agent
+	// without the feature refuses the spec as an unknown field.
+	TenantPublicKey []byte `protobuf:"bytes,20,opt,name=tenant_public_key,json=tenantPublicKey,proto3" json:"tenant_public_key,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *DeployRequest) Reset() {
@@ -709,6 +717,13 @@ func (x *DeployRequest) GetDatabase() *DatabaseBlock {
 	return nil
 }
 
+func (x *DeployRequest) GetTenantPublicKey() []byte {
+	if x != nil {
+		return x.TenantPublicKey
+	}
+	return nil
+}
+
 // ADR-058 (tenant side, amendment 3), section 1: one single-member PostgreSQL database. Stage 1
 // accepts only engine "postgresql", version 18 and members 1.
 type DatabaseBlock struct {
@@ -725,7 +740,12 @@ type DatabaseBlock struct {
 	Username     string `protobuf:"bytes,9,opt,name=username,proto3" json:"username,omitempty"`
 	Database     string `protobuf:"bytes,10,opt,name=database,proto3" json:"database,omitempty"`
 	// The tenant's server public key, 32 bytes. Pinned by clients.
-	ServerKey     []byte `protobuf:"bytes,11,opt,name=server_key,json=serverKey,proto3" json:"server_key,omitempty"`
+	ServerKey []byte `protobuf:"bytes,11,opt,name=server_key,json=serverKey,proto3" json:"server_key,omitempty"`
+	// ADR-075 Amendment 1: the lease whose retained volume this database takes over. Empty
+	// means a fresh volume. A non-empty value is refused by the Agent until the reuse path is
+	// accepted. Today the refusal comes from the database gate (field 19 is refused by default and
+	// no admission is wired); the explicit refusal of this field is kept for when that gate lifts.
+	ReuseLeaseId  string `protobuf:"bytes,12,opt,name=reuse_lease_id,json=reuseLeaseId,proto3" json:"reuse_lease_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -835,6 +855,13 @@ func (x *DatabaseBlock) GetServerKey() []byte {
 		return x.ServerKey
 	}
 	return nil
+}
+
+func (x *DatabaseBlock) GetReuseLeaseId() string {
+	if x != nil {
+		return x.ReuseLeaseId
+	}
+	return ""
 }
 
 // The layers of one image, named by the digest of its manifest. The manifest
@@ -2419,7 +2446,7 @@ const file_openinfra_agent_v1_agent_proto_rawDesc = "" +
 	"\x06result\x18\x03 \x01(\fR\x06result\x12\x1f\n" +
 	"\vduration_ms\x18\x04 \x01(\rR\n" +
 	"durationMs\x12\x1c\n" +
-	"\tsignature\x18\x05 \x01(\fR\tsignature\"\xd3\x06\n" +
+	"\tsignature\x18\x05 \x01(\fR\tsignature\"\xff\x06\n" +
 	"\rDeployRequest\x12\x1f\n" +
 	"\vworkload_id\x18\x01 \x01(\tR\n" +
 	"workloadId\x12\x19\n" +
@@ -2438,7 +2465,8 @@ const file_openinfra_agent_v1_agent_proto_rawDesc = "" +
 	"\x0etsi_public_key\x18\x10 \x01(\fR\ftsiPublicKey\x12B\n" +
 	"\fimage_layers\x18\x11 \x01(\v2\x1f.openinfra.agent.v1.ImageLayersR\vimageLayers\x12<\n" +
 	"\bfunction\x18\x12 \x01(\v2 .openinfra.agent.v1.FunctionSpecR\bfunction\x12=\n" +
-	"\bdatabase\x18\x13 \x01(\v2!.openinfra.agent.v1.DatabaseBlockR\bdatabase\"\xcc\x02\n" +
+	"\bdatabase\x18\x13 \x01(\v2!.openinfra.agent.v1.DatabaseBlockR\bdatabase\x12*\n" +
+	"\x11tenant_public_key\x18\x14 \x01(\fR\x0ftenantPublicKey\"\xf2\x02\n" +
 	"\rDatabaseBlock\x12\x16\n" +
 	"\x06engine\x18\x01 \x01(\tR\x06engine\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\rR\aversion\x12\x14\n" +
@@ -2453,7 +2481,8 @@ const file_openinfra_agent_v1_agent_proto_rawDesc = "" +
 	"\bdatabase\x18\n" +
 	" \x01(\tR\bdatabase\x12\x1d\n" +
 	"\n" +
-	"server_key\x18\v \x01(\fR\tserverKey\"6\n" +
+	"server_key\x18\v \x01(\fR\tserverKey\x12$\n" +
+	"\x0ereuse_lease_id\x18\f \x01(\tR\freuseLeaseId\"6\n" +
 	"\vImageLayers\x12'\n" +
 	"\x0fmanifest_digest\x18\x01 \x01(\tR\x0emanifestDigest\"v\n" +
 	"\fFunctionSpec\x12!\n" +

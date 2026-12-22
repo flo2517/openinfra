@@ -286,7 +286,8 @@ impl PullWatcher {
 
     /// [`spawn_with_delivery`](Self::spawn_with_delivery) plus ADR-043 K5's
     /// terminal-lease sweep: every cycle, a deployed workload whose finalized
-    /// lease reads Completed, Expired or Disputed is stopped through `stop`.
+    /// lease reads Completed, Expired or Disputed, or is still Created at or
+    /// past its `end`, is stopped through `stop`.
     pub fn spawn_with_terminal_stop(
         verifier: Arc<dyn ChainVerifier>,
         account: [u8; 32],
@@ -335,10 +336,21 @@ impl PullWatcher {
                     continue;
                 }
             };
-            if !matches!(
-                lease.state,
-                LeaseState::Completed | LeaseState::Expired | LeaseState::Disputed
-            ) {
+            let ended = match lease.state {
+                LeaseState::Completed | LeaseState::Expired | LeaseState::Disputed => true,
+                LeaseState::Active => false,
+                // A lease that never started and whose term is over can no
+                // longer be activated. An abandoned lease is one: the runtime
+                // leaves it Created and moves `end` to the abandonment block.
+                LeaseState::Created => match self.verifier.finalized_head().await {
+                    Ok(head) => head.number >= u64::from(lease.end),
+                    Err(error) => {
+                        warn!(lease_id, %error, "pull watcher: finalized head read failed; terminal sweep retries next cycle");
+                        continue;
+                    }
+                },
+            };
+            if !ended {
                 continue;
             }
             match stop.stop_workload(&record.workload_id).await {
@@ -1004,6 +1016,8 @@ mod tests {
         local_state
             .reserve_workload(
                 &agent_core::local_state::WorkloadRecord {
+                    tenant: None,
+                    tenant_key: None,
                     gpu_devices: Vec::new(),
                     workload_id: workload_id.to_string(),
                     lease_id: lease_id.to_string(),
@@ -1244,18 +1258,24 @@ mod tests {
 
     #[tokio::test]
     async fn a_running_workload_whose_finalized_lease_ended_is_stopped_once() {
-        // ADR-043 K5: Completed and Expired stop the container; an Active
-        // lease keeps it running. A stopped record is never stopped again.
-        for (lease_id, state, expect_stop) in [
-            (7u64, LeaseState::Completed, true),
-            (8, LeaseState::Expired, true),
-            (9, LeaseState::Active, false),
+        // ADR-043 K5: Completed, Expired and a Created lease at or past its
+        // end (abandoned) stop the container; a lease still in its term keeps
+        // it running. A stopped record is never stopped again. The mock's
+        // finalized head is block 100.
+        for (lease_id, state, end, expect_stop) in [
+            (7u64, LeaseState::Completed, 5000, true),
+            (8, LeaseState::Expired, 5000, true),
+            (9, LeaseState::Active, 5000, false),
+            (6, LeaseState::Created, 100, true),
+            (5, LeaseState::Created, 101, false),
         ] {
             let fx = fixture(0x78);
             let workload_id = format!("00000000-0000-4000-8000-00000000000{lease_id}");
             fx.local_state
                 .reserve_workload(
                     &agent_core::local_state::WorkloadRecord {
+                        tenant: None,
+                        tenant_key: None,
                         workload_id: workload_id.clone(),
                         lease_id: lease_id.to_string(),
                         image: "busybox:1.36".to_string(),
@@ -1279,6 +1299,7 @@ mod tests {
                 lease_id,
                 &Lease {
                     state,
+                    end,
                     ..active_lease(fx.account)
                 },
             );

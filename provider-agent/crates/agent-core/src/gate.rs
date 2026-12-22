@@ -39,6 +39,10 @@ impl StartMounts<'_> {
 #[derive(Clone, Default)]
 pub struct Gate {
     held: Arc<Mutex<Held>>,
+    /// Held for the whole of a snapshot pass in this process, and by the recovery
+    /// that resumes an interrupted pass's containers. The two never run together, so
+    /// recovery cannot resume a pass's containers while the pass reads them (PZ9).
+    pass: Arc<Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -50,6 +54,16 @@ struct Held {
 impl Gate {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Takes the process-wide pass lock, or None when a pass or a recovery already
+    /// holds it. Held until the guard drops.
+    pub fn begin_pass(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.pass.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     /// Ok when the container is not held and none of its volumes is being read.

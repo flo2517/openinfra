@@ -82,19 +82,32 @@ go_status() {
     "$GO" run ./cmd/networkvalidator status 2>&1
 }
 
-# is_registered treats any failure to even run `status` (a transient RPC
-# hiccup, not just "not registered yet") as "not registered": the safe
-# direction to be wrong in is under-reporting registration and re-
-# attempting funding/registration (harmless -- a repeat transfer costs
-# the funder account a negligible amount of its 1,000,000-unit genesis
-# balance, and a repeat register_validator fails harmlessly as
-# AlreadyRegistered, see pallet-network-validator's register_validator),
-# never over-reporting it and silently skipping a validator that in fact
-# still needs bootstrapping.
+# is_registered reads the exit code of the built networkvalidator binary (see
+# build_networkvalidator), not the text it prints: 0 means this signer has a
+# validator record on the finalized chain, 3 means it does not (exitNotRegistered
+# in cmd/networkvalidator). Any other failure, including a transient RPC error,
+# counts as not registered. That is the safe direction to be wrong in: it
+# under-reports registration and re-attempts funding or registration, which is
+# harmless (a repeat transfer costs the funder a negligible amount, and a repeat
+# register_validator fails as AlreadyRegistered, see pallet-network-validator's
+# register_validator).
+
+build_networkvalidator() {
+  if [[ -n "${NETWORKVALIDATOR_BIN:-}" ]]; then
+    return 0
+  fi
+  local bin
+  bin=$(mktemp -d)/networkvalidator || return 1
+  "$GO" build -o "$bin" ./cmd/networkvalidator || return 1
+  NETWORKVALIDATOR_BIN=$bin
+}
+
 is_registered() {
-  local key_file=$1 output
-  output=$(go_status "$key_file") || return 1
-  ! grep -q "not registered" <<<"$output"
+  local key_file=$1 rc=0
+  build_networkvalidator || return 1
+  SUBSTRATE_RPC_URL="$SUBSTRATE_RPC_URL" VALIDATOR_SIGNER_KEY_FILE="$key_file" \
+    "$NETWORKVALIDATOR_BIN" status >/dev/null 2>&1 || rc=$?
+  [[ $rc -eq 0 ]]
 }
 
 bootstrap_one() {

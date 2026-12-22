@@ -585,3 +585,74 @@ func TestDualWriteAppendSequenceConflictSurfacesErrConflict(t *testing.T) {
 		t.Fatalf("event_log = %v, want exactly the racer's [RACING_WRITER @ sequence 1]", eventTypesOf(entries))
 	}
 }
+
+// TestDualWriteReconcileFromStoppingStopsWithASnapshot is issue #226's test:
+// the reconciler accepts STOPPING as a source for STOPPED (an Agent
+// confirming a stop that was already requested), and the matrix had only
+// exercised RUNNING and DEPLOYING sources. The applied transition appends
+// STOPPED and ADR-039 §8's terminal SNAPSHOT in one transaction, anchored and
+// chain-verified; a replay after the state moved appends nothing.
+func TestDualWriteReconcileFromStoppingStopsWithASnapshot(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	signer := newEventlogFakeSigner(t)
+	eventLogRepository := eventlog.NewPostgresRepository(pool)
+	repository := workloadapi.NewPostgresRepository(pool)
+	repository.SetEventLog(eventLogRepository, signer)
+
+	blockHash := [32]byte{4, 4, 4, 4}
+	workloadID, leaseID := seedAnchoredReconcilable(t, ctx, pool, "provider-a", "STOPPING")
+
+	applied, err := repository.ReconcileFromAgent(ctx, workloadID, "provider-a", []string{"STOPPING"}, "STOPPED", "", "")
+	if err != nil || !applied {
+		t.Fatalf("reconcile STOPPING->STOPPED = (%v, %v), want (true, nil)", applied, err)
+	}
+	if applied, err := repository.ReconcileFromAgent(ctx, workloadID, "provider-a", []string{"STOPPING"}, "STOPPED", "", ""); err != nil || applied {
+		t.Fatalf("replayed STOPPING->STOPPED = (%v, %v), want (false, nil)", applied, err)
+	}
+
+	entries := readEntries(t, ctx, eventLogRepository, workloadID)
+	requireEventTypes(t, eventTypesOf(entries), "STOPPED", "SNAPSHOT")
+	if err := eventlog.VerifyChain(entries); err != nil {
+		t.Fatalf("VerifyChain over the STOPPING->STOPPED transition: %v", err)
+	}
+	requireAnchored(t, entries, leaseID, blockHash)
+	var snapshot struct {
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal(entries[1].Payload, &snapshot); err != nil {
+		t.Fatalf("SNAPSHOT payload: %v", err)
+	}
+	if snapshot.State != "STOPPED" {
+		t.Fatalf("SNAPSHOT state = %q, want STOPPED", snapshot.State)
+	}
+}
+
+// TestDualWriteReconcileOfAPreLeaseWorkloadAnchorsNothing is issue #225's
+// test: a workload whose lease has no finalized block hash yet (ADR-039 §5's
+// pre-lease gap) reconciles to a RUNNING event with a nil chain anchor, and
+// the chain still verifies over that event.
+func TestDualWriteReconcileOfAPreLeaseWorkloadAnchorsNothing(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	signer := newEventlogFakeSigner(t)
+	eventLogRepository := eventlog.NewPostgresRepository(pool)
+	repository := workloadapi.NewPostgresRepository(pool)
+	repository.SetEventLog(eventLogRepository, signer)
+
+	// insertReconcilableWorkload leaves lease_block_hash NULL, unlike
+	// seedAnchoredReconcilable, so the reconciler has no anchor to read back.
+	workloadID := insertReconcilableWorkload(t, ctx, pool, "provider-a", "DEPLOYING")
+
+	applied, err := repository.ReconcileFromAgent(ctx, workloadID, "provider-a", []string{"DEPLOYING"}, "RUNNING", "container-new", "")
+	if err != nil || !applied {
+		t.Fatalf("reconcile DEPLOYING->RUNNING on a pre-lease workload = (%v, %v), want (true, nil)", applied, err)
+	}
+
+	entries := readEntries(t, ctx, eventLogRepository, workloadID)
+	requireEventTypes(t, eventTypesOf(entries), "RUNNING")
+	if entries[0].ChainAnchor != nil {
+		t.Fatalf("pre-lease RUNNING ChainAnchor = %+v, want nil (no finalized lease block yet)", entries[0].ChainAnchor)
+	}
+	if err := eventlog.VerifyChain(entries); err != nil {
+		t.Fatalf("VerifyChain over a pre-lease reconcile: %v", err)
+	}
+}

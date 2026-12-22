@@ -512,6 +512,13 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                 "image layers (field 17) are not supported by this Agent yet",
             ));
         }
+        // ADR-057 Amendment 4: a tenant key arrives only through a verified spec (field 20),
+        // so the push path refuses it, as it refuses field 19.
+        if !request.get_ref().tenant_public_key.is_empty() {
+            return Err(Status::failed_precondition(
+                "a tenant public key (field 20) is accepted only in a verified spec, not on the push path",
+            ));
+        }
         // ADR-058 (tenant side, amendment 3): the database block is refused on the push path too.
         if let Err(message) = secrets::refuse_database_block(request.get_ref().database.as_ref()) {
             return Err(Status::failed_precondition(message));
@@ -1707,6 +1714,30 @@ mod tests {
         assert!(!status.message().contains("CANARY-VALUE-123"));
     }
 
+    /// ADR-057 Amendment 4: a tenant key arrives only through a verified spec. A push
+    /// carrying field 20 is refused before it reaches the executor.
+    #[tokio::test]
+    async fn deploy_over_the_push_path_refuses_a_tenant_key_and_never_reaches_the_executor() {
+        let (identity, _dir) = test_identity();
+        let (server, _dir) = test_server(identity);
+        let status = server
+            .deploy(Request::new(DeployRequest {
+                workload_id: "22222222-2222-2222-2222-222222222222".to_string(),
+                lease_id: "1".to_string(),
+                image: "busybox:1.36".to_string(),
+                tenant_public_key: vec![7u8; 1984],
+                ..Default::default()
+            }))
+            .await
+            .expect_err("a push carrying a tenant key must be refused");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            status.message().contains("field 20"),
+            "{}",
+            status.message()
+        );
+    }
+
     #[tokio::test]
     async fn deploy_is_allowed_again_immediately_after_reconnecting() {
         let (identity, _dir) = test_identity();
@@ -2571,6 +2602,8 @@ mod tests {
 
     fn workload_record(workload_id: &str, lease_id: &str, phase: WorkloadPhase) -> WorkloadRecord {
         WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: lease_id.to_string(),

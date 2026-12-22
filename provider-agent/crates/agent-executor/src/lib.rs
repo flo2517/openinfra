@@ -1441,6 +1441,8 @@ pub struct DockerExecutor {
     /// Held in memory only: a restart re-baselines, which bills nothing for
     /// the gap (bounded loss, never billed upward).
     usage_meters: std::sync::Mutex<HashMap<String, usage_meter::UsageMeter>>,
+    /// #146: per-workload egress accumulators from the veth byte counter.
+    network_meters: std::sync::Mutex<HashMap<String, usage_meter::NetworkMeter>>,
 }
 
 type VolumeSet = Arc<std::sync::Mutex<HashSet<String>>>;
@@ -1503,6 +1505,7 @@ impl DockerExecutor {
             operation_lock: Mutex::new(()),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
+            network_meters: Default::default(),
         };
         executor.recover().await?;
         Ok(executor)
@@ -1524,6 +1527,7 @@ impl DockerExecutor {
             operation_lock: Mutex::new(()),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
+            network_meters: Default::default(),
         })
     }
 
@@ -1978,6 +1982,13 @@ impl DockerExecutor {
             .transpose()?;
         Ok((
             WorkloadRecord {
+                // ADR-057 Amendment 4: the verified key is stored with the record
+                // before the first start, never after it. The consumer account
+                // (`tenant`) is set by the tenant-aware deploy, which decides the
+                // network from it; it is not written here.
+                tenant: None,
+                tenant_key: (!request.tenant_public_key.is_empty())
+                    .then(|| request.tenant_public_key.clone()),
                 workload_id: request.workload_id.clone(),
                 lease_id: request.lease_id.clone(),
                 image: request.image.clone(),
@@ -2631,6 +2642,29 @@ impl Executor for DockerExecutor {
             }
             None => usage_meter::PeriodUsage::default(),
         };
+        // Egress comes from the workload's veth byte counter (the same host-side read the
+        // bandwidth limiter uses). A failed read bills nothing now, and the next sample's
+        // delta covers the gap, as CPU and RAM do.
+        let network_egress_mb = match record.container_id.as_deref() {
+            Some(container_id) => match self.engine.bandwidth(container_id).await {
+                Ok(bandwidth) => {
+                    let mut meters = self
+                        .network_meters
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let previous = meters.get(workload_id).copied();
+                    let (meter, mb) =
+                        usage_meter::observe_egress(previous, bandwidth.egress_bytes_total);
+                    meters.insert(workload_id.to_string(), meter);
+                    mb
+                }
+                Err(error) => {
+                    warn!(workload_id, error = %error, "egress sample failed; billing deferred to the next sample");
+                    0
+                }
+            },
+            None => 0,
+        };
         Ok(UsageSample {
             lease_id: record.lease_id,
             sequence: period.sequence,
@@ -2639,7 +2673,7 @@ impl Executor for DockerExecutor {
             cpu_core_seconds: usage.cpu_core_seconds,
             ram_mb_seconds: usage.ram_mb_seconds,
             storage_gb_seconds: 0,
-            network_egress_mb: 0,
+            network_egress_mb,
             network_ingress_mb: 0,
             gpu_seconds: 0,
         })
@@ -3650,6 +3684,39 @@ mod tests {
         );
     }
 
+    /// ADR-057 Amendment 4: the verified tenant key is stored when the record is created,
+    /// before the first start, and a restart reads the same key. The consumer account is not
+    /// written by the deploy itself.
+    #[tokio::test]
+    async fn the_verified_tenant_key_is_stored_at_creation_and_survives_a_restart() {
+        let directory = tempfile::tempdir().expect("directory");
+        let key = vec![0x42u8; 1984];
+        let mut req = request(Uuid::new_v4(), Uuid::new_v4());
+        req.tenant_public_key = key.clone();
+        let workload_id = req.workload_id.clone();
+        {
+            let engine = Arc::new(FakeEngine::default());
+            let executor = executor(engine.clone(), directory.path(), 2);
+            executor.deploy(req).await.expect("deploy");
+            let record = executor.state.workload(&workload_id).expect("record");
+            assert_eq!(record.tenant_key.as_deref(), Some(key.as_slice()));
+            assert!(
+                record.tenant.is_none(),
+                "the deploy does not set the consumer account"
+            );
+            let created = engine.created.lock().expect("created lock");
+            assert_eq!(created.len(), 1, "one start, with the key already stored");
+        }
+        // A restart: a fresh executor on the same state directory reads the same key.
+        let restarted = executor(Arc::new(FakeEngine::default()), directory.path(), 2);
+        let record = restarted
+            .state
+            .workload(&workload_id)
+            .expect("record after restart");
+        assert_eq!(record.tenant_key.as_deref(), Some(key.as_slice()));
+        assert!(record.tenant.is_none());
+    }
+
     fn gpu_executor(
         engine: Arc<FakeEngine>,
         path: &std::path::Path,
@@ -3982,6 +4049,8 @@ mod tests {
         let executor = executor(engine, directory.path(), 1);
         let workload_id = Uuid::new_v4().to_string();
         let candidate = agent_core::local_state::WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: workload_id.clone(),
             lease_id: Uuid::new_v4().to_string(),
@@ -6107,6 +6176,7 @@ mod routing_tests {
 
     fn container_request(workload_id: &str, runtime: i32) -> DeployRequest {
         DeployRequest {
+            tenant_public_key: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
             tsi_public_key: Vec::new(),
@@ -6136,6 +6206,7 @@ mod routing_tests {
 
     fn vm_request(workload_id: &str) -> DeployRequest {
         DeployRequest {
+            tenant_public_key: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
             tsi_public_key: Vec::new(),
@@ -6168,6 +6239,8 @@ mod routing_tests {
 
     fn record(workload_id: &str, runtime: WorkloadRuntime) -> WorkloadRecord {
         WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),

@@ -73,3 +73,37 @@ func TestSetEpochStillRefusesOverflow(t *testing.T) {
 		t.Fatal("overflowing charge returned no error")
 	}
 }
+
+// With the epoch set but the network switch off (the default), network egress and
+// ingress are priced at zero, while CPU is still charged in the same period.
+func TestNetworkIsNotChargedUntilItsOwnSwitchIsOn(t *testing.T) {
+	now := time.Unix(1_000, 0)
+	start := now.Add(time.Hour)
+	e, err := NewEpoch(start, now)
+	if err != nil {
+		t.Fatalf("NewEpoch: %v", err)
+	}
+	if e.NetworkCharges {
+		t.Fatal("the network switch must be off by default")
+	}
+	schedule := testSchedule(t)
+
+	off, err := ChargeForPeriod(e, start, schedule, 10, 0, 0, 500, 500)
+	if err != nil {
+		t.Fatalf("switch off: %v", err)
+	}
+	cpuOnly, _ := ComputeCharge(schedule, 10, 0, 0, 0, 0)
+	if off != cpuOnly {
+		t.Fatalf("switch off: charge %+v, want the CPU-only charge %+v", off, cpuOnly)
+	}
+
+	e.NetworkCharges = true
+	on, err := ChargeForPeriod(e, start, schedule, 10, 0, 0, 500, 500)
+	if err != nil {
+		t.Fatalf("switch on: %v", err)
+	}
+	withNetwork, _ := ComputeCharge(schedule, 10, 0, 0, 500, 500)
+	if on != withNetwork {
+		t.Fatalf("switch on: charge %+v, want %+v", on, withNetwork)
+	}
+}
