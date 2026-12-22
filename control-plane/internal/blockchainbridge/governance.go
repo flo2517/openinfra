@@ -793,7 +793,7 @@ func (v *verifier) submitUntil(ctx context.Context, label string, signer *Regist
 		} else if ok {
 			return nil
 		}
-		if err := signer.SubmitDirect(ctx, call); err != nil {
+		if err := signer.SubmitDirectPending(ctx, call); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 )
@@ -266,6 +267,26 @@ func (r *Registrar) SubmitSudo(ctx context.Context, call []byte) error {
 // to submit a directly-signed extrinsic this package has no named wrapper
 // for yet), factored out so it isn't duplicated per call.
 func (r *Registrar) SubmitDirect(ctx context.Context, call []byte) error {
+	return r.submitDirect(ctx, call, r.finalizedAccountNonce)
+}
+
+// SubmitDirectPending is SubmitDirect with the next nonce the pool will accept
+// (system_accountNextIndex), not the finalized one. A submission made while an
+// earlier one from the same account is still pending would otherwise reuse its
+// nonce and be refused as "Transaction is outdated". Each call reads the nonce
+// again, so a retry after a refusal signs with a fresh one; the caller bounds
+// the retries.
+func (r *Registrar) SubmitDirectPending(ctx context.Context, call []byte) error {
+	return r.submitDirect(ctx, call, r.pendingAccountNonce)
+}
+
+// pendingAccountNonce returns the account's next nonce counting transactions
+// still in the pool.
+func (r *Registrar) pendingAccountNonce(ctx context.Context) (uint64, error) {
+	return r.rpc.AccountNextIndex(ctx, "0x"+hex.EncodeToString(r.account[:]))
+}
+
+func (r *Registrar) submitDirect(ctx context.Context, call []byte, nonceFor func(context.Context) (uint64, error)) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -284,7 +305,7 @@ func (r *Registrar) SubmitDirect(ctx context.Context, call []byte) error {
 	if err != nil {
 		return err
 	}
-	nonce, err := r.finalizedAccountNonce(ctx)
+	nonce, err := nonceFor(ctx)
 	if err != nil {
 		return err
 	}
