@@ -46,6 +46,9 @@ pub struct LeaseFacts {
 pub enum Refusal {
     /// The record was delivered before the binding existed.
     NoBinding,
+    /// The record holds no tenant key: a push-path record, a record made before the
+    /// verified spec arrived, or an empty stored key. Such a record never takes orders.
+    NoTenantKey,
     /// The finalized lease is not live at the block the order is judged at.
     LeaseNotLive,
     /// The finalized lease is not assigned to this provider.
@@ -56,6 +59,12 @@ pub enum Refusal {
     Order(OrderError),
     /// A pass on this volume is running. Not queued: the tenant may send the order again.
     VolumeBusy,
+}
+
+/// The tenant key a record can bind orders to. A record without a key, or with an
+/// empty one, has no key to check an order against, so it gets no binding.
+pub fn binding_key(record_key: Option<&[u8]>) -> Option<Vec<u8>> {
+    record_key.filter(|k| !k.is_empty()).map(<[u8]>::to_vec)
 }
 
 /// Admits an order against the record's binding and the finalized lease facts. On
@@ -69,6 +78,9 @@ pub fn admit<'a>(
     now_block: u64,
 ) -> Result<&'a TenantBinding, Refusal> {
     let binding = binding.ok_or(Refusal::NoBinding)?;
+    if binding.tenant_key.is_empty() {
+        return Err(Refusal::NoTenantKey);
+    }
     if !lease.live {
         return Err(Refusal::LeaseNotLive);
     }
@@ -221,6 +233,35 @@ mod tests {
             admit(&o, None, &live(), &identity(), NOW).unwrap_err(),
             Refusal::NoBinding
         );
+    }
+
+    #[test]
+    fn a_binding_with_an_empty_key_refuses_every_order() {
+        let tenant = Tenant::new();
+        let mut b = binding(&tenant);
+        b.tenant_key.clear();
+        let o = tenant.sign(order(7));
+        assert_eq!(
+            admit(&o, Some(&b), &live(), &identity(), NOW).unwrap_err(),
+            Refusal::NoTenantKey
+        );
+    }
+
+    #[test]
+    fn a_record_without_a_stored_key_gets_no_binding_key() {
+        // Push-path, pre-spec and old records never store a key.
+        assert_eq!(binding_key(None), None);
+    }
+
+    #[test]
+    fn an_empty_stored_key_is_treated_as_no_key() {
+        assert_eq!(binding_key(Some(&[])), None);
+    }
+
+    #[test]
+    fn a_stored_key_becomes_the_binding_key_unchanged() {
+        let key = [7u8; 1984];
+        assert_eq!(binding_key(Some(&key)), Some(key.to_vec()));
     }
 
     #[test]
