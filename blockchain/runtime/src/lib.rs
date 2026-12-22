@@ -1853,45 +1853,13 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
     }
 }
 
-/// `pallet-lease`'s WeightInfo -- issue #253 item 2 (PR #272 review O-2):
-/// the (since removed, ADR-045 Amendment 2) `update_lease_state` carried the MEASURED terminal-path weight -- the
-/// Active -> Completed transition with a real scheduling record behind it,
-/// fired through the runtime's REAL `OnLeaseTerminal` bridge (the suite
-/// dispatches at T = Runtime, so no mock stands in for the hook): CI run
-/// 48224883320, median of samples (no components) -- ref_time 35_087_000
-/// ps, reads 8, writes 5, proof_size 618. One weight covers every
-/// transition of the extrinsic (FRAME charges one weight per call): the
-/// terminal arm is the heaviest (the hook fires), so the lighter arms
-/// (Created -> Active, Active -> Disputed) carry an upper bound -- the
-/// conservative direction. `create_lease` keeps its pre-existing `()` zero
-/// stub: ADR-038 §3 already names the sibling pallets' stubbed weights as
-/// a known pre-existing gap out of scope here, and #253's boundary for
-/// pallet-lease is `update_lease_state`'s weight only.
-///
-/// Issue #229 slice 2 (ADR-045 §4) raises the wired terminal-path write
-/// term 5 -> 6 (DERIVED -- the hook's new DeliveryLocators-removal
-/// effect, an unconditional kill: +1 write, +0 reads) for both
-/// `update_lease_state` and `request_completion`; the ref_time/proof
-/// constants stay the run's fit until the suite's next measurement (the
-/// lease benchmark now seeds a max-shape delivery) -- named in the PR.
-///
-/// Issue #230 (ADR-046 §3/§4) raises the wired terminal-path terms
-/// again -- reads 8 -> 17, writes 6 -> 12 (DERIVED) -- for the hook's
-/// FOURTH effect: `release_scheduling` (pallet-scheduling's deposit
-/// release + pending-slot removal). Worst case (a scheduled lease with
-/// its deposit held, counted from the implementation): the ScheduledLeases
-/// read + the ScheduledWorkloads consumer lookup (2R); the
-/// SchedulingDeposits read (1R); pallet-balances' MutateHold::release
-/// path -- can_deposit's Account read, decrease_balance_on_hold's Holds
-/// read + set_balance_on_hold's Account R+W + Holds R+W,
-/// increase_balance's Account R+W (5R + 3W); the Released event (~1W);
-/// the SchedulingDeposits removal (1W); the PendingLeases mutate_exists
-/// (1R + 1W). A record-less lease (the custodial path) pays only the
-/// ScheduledLeases read and returns -- the declared weight stays the
-/// upper bound, the repo's convention. RE-FIT from the first Benchmarks
-/// CI run including this change (named in the PR; the lease benchmark
-/// seeds a scheduled record with the flag on, so the measured terminal
-/// path carries the fourth effect).
+/// `pallet-lease`'s WeightInfo. `activate_lease`, `expire_lease` and
+/// `request_completion` are measured by the lease benchmark suite through the
+/// real `OnLeaseTerminal` bridge (steps 10, repeat 20), with a scheduled
+/// record behind the lease: the worst case. `dispute_lease` is derived, and
+/// `resolve_lease_dispute` runs the same terminal arm as
+/// `request_completion`. `create_lease` keeps its pre-existing zero stub
+/// (ADR-038 §3).
 pub struct LeaseWeightInfo;
 
 impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
@@ -1902,22 +1870,11 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
     }
 
     fn activate_lease() -> Weight {
-        // DERIVED (ADR-045 Amendment 2, issue #337): one Leases read and
-        // write plus the LeaseStateChanged event; no hook fires on
-        // Created -> Active. The terminal-path ref_time/proof anchor is
-        // an upper bound for it. Re-fit from the lease benchmark suite's
-        // first measurement (named in the PR).
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(35_087_000, 618)
-            .saturating_add(db.reads(1))
-            .saturating_add(db.writes(2))
+        measured(18_519_000, 3_689, 5, 3)
     }
 
     fn expire_lease() -> Weight {
-        // DERIVED: the same terminal arm as request_completion below
-        // (Active -> Expired runs the identical OnLeaseTerminal hook), so
-        // it carries the same terminal-path figures.
-        Self::request_completion()
+        measured(135_015_000, 4_485, 12, 9)
     }
 
     fn dispute_lease() -> Weight {
@@ -1937,31 +1894,9 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
     }
 
     fn request_completion() -> Weight {
-        // DERIVED (pre-#253 interim pattern, #250's shape), issue #229
-        // slice 1: ADR-045 §5's consumer-signed stop runs the SAME
-        // terminal arm as update_lease_state's Active -> Completed
-        // transition -- the identical #252 hook (scheduled_reservation
-        // read, Committed read+write, TerminalLeaseBlocks read+write,
-        // the DeliveryLocators removal, and since #230 the
-        // release_scheduling effect) plus the lease record's own
-        // read+write -- so the measured sibling's terminal-path figures
-        // (CI run 48224883320: ref_time 35_087_000 ps, reads 8, writes
-        // 5, proof_size 618) are the honest anchor until the suite's own
-        // measurement lands. Issue #229 slice 2 (ADR-045 §4) raised the
-        // anchor's write term 5 -> 6 for the hook's third effect; issue
-        // #230 (ADR-046 §3/§4) raises it again (reads 8 -> 17, writes
-        // 6 -> 12) for the hook's fourth effect -- matching
-        // update_lease_state's derived terms above (see the struct
-        // doc's derivation). The pallet-scheduling-benchmarks lease
-        // suite measures it directly (the Benchmarks CI job runs
-        // pallet_openinfra_lease with --extrinsic='*'); replace these
-        // with that run's numbers when it lands (named in the PR). The
-        // consumer check adds no storage read (the consumer rides in
-        // the same Leases record).
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(35_087_000, 618)
-            .saturating_add(db.reads(17))
-            .saturating_add(db.writes(12))
+        // Measured with the terminal hook. A Disputed lease takes the same
+        // arm.
+        measured(114_798_000, 4_485, 12, 9)
     }
 }
 
@@ -2571,47 +2506,47 @@ fn measured(ref_time: u64, proof_size: u64, reads: u64, writes: u64) -> Weight {
 pub struct EscrowWeightInfo;
 impl pallet_escrow::WeightInfo for EscrowWeightInfo {
     fn fund_escrow() -> Weight {
-        measured(88_123_000, 4_274, 13, 6)
+        measured(92_531_000, 4_274, 13, 6)
     }
 
     fn stream_settle() -> Weight {
-        measured(255_274_000, 10_342, 22, 11)
+        measured(279_273_000, 10_342, 22, 11)
     }
 
     fn complete_and_payout() -> Weight {
-        measured(431_665_000, 13_263, 29, 19)
+        measured(420_961_000, 13_263, 29, 19)
     }
 
     fn refund_escrow() -> Weight {
-        measured(122_291_000, 4_670, 16, 8)
+        measured(154_090_000, 4_670, 16, 8)
     }
 
     fn dispute_escrow() -> Weight {
-        measured(206_533_000, 9_424, 17, 11)
+        measured(239_519_000, 9_424, 17, 11)
     }
 
     fn resolve_dispute() -> Weight {
-        measured(160_914_000, 9_424, 17, 11)
+        measured(173_797_000, 9_424, 17, 11)
     }
 
     fn release_payout() -> Weight {
-        measured(152_780_000, 9_358, 17, 11)
+        measured(192_332_000, 9_358, 17, 11)
     }
 
     fn release_quarantined_escrow() -> Weight {
-        measured(68_550_000, 4_354, 8, 5)
+        measured(58_159_000, 4_354, 8, 5)
     }
 
     fn set_paused() -> Weight {
-        measured(16_410_000, 3_555, 5, 4)
+        measured(21_047_000, 3_555, 5, 4)
     }
 
     fn set_fee_basis_points() -> Weight {
-        measured(15_001_000, 3_533, 5, 3)
+        measured(14_013_000, 3_533, 5, 3)
     }
 
     fn set_treasury_account() -> Weight {
-        measured(12_160_000, 3_551, 5, 3)
+        measured(16_782_000, 3_551, 5, 3)
     }
 }
 
