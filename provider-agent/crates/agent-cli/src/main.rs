@@ -1,4 +1,5 @@
 mod authz;
+mod chain_allowlist;
 mod channel_binding;
 mod disk_waiver;
 #[allow(dead_code)] // wired by the deploy/stop emission change, see event_emit.rs
@@ -986,6 +987,21 @@ async fn handle_start(dev: bool) -> Result<()> {
     // (even in --dev, where it's never read) so report_heartbeat_with_state
     // has one signature regardless of mode.
     let validator_allowlist = ValidatorAllowlist::new();
+    // ADR-013 amendment §1: with a chain client the finalized validator set is
+    // the only authority; the Control Plane's push is ignored from here on.
+    if let Some(verifier) = chain_verifier.clone() {
+        validator_allowlist.enable_chain_authority();
+        let list_path = config.security.key_path.with_file_name("validator-set.txt");
+        let spec_file_sha256 = std::fs::read(&config.chain.chain_spec_path)
+            .ok()
+            .map(|bytes| <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(&bytes)));
+        chain_allowlist::spawn(
+            verifier,
+            validator_allowlist.clone(),
+            list_path,
+            spec_file_sha256,
+        );
+    }
     // ADR-028 §1/§2: one DisconnectState per process, shared between the
     // heartbeat loop below (the only writer: record_success/
     // record_failure) and AgentGrpcServer's deploy() handler (the reader
