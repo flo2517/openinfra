@@ -2,7 +2,10 @@ package providerkey
 
 import (
 	"bytes"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -94,20 +97,67 @@ func TestPinIsSetOnFirstUseAndRefusesAChange(t *testing.T) {
 	path := filepath.Join(dir, "provider.pin")
 	first := newKey(t).PublicKey()
 	second := newKey(t).PublicKey()
+	genesis := [32]byte{1}
+	provider := []byte{2, 2, 2}
 
-	if err := CheckPin(path, first, false); err != nil {
+	if err := CheckPin(path, genesis, provider, first, false); err != nil {
 		t.Fatalf("first use: %v", err)
 	}
-	if err := CheckPin(path, first, false); err != nil {
+	if err := CheckPin(path, genesis, provider, first, false); err != nil {
 		t.Fatalf("same key: %v", err)
 	}
-	if err := CheckPin(path, second, false); !errors.Is(err, ErrPinChanged) {
+	if err := CheckPin(path, genesis, provider, second, false); !errors.Is(err, ErrPinChanged) {
 		t.Fatalf("changed key err = %v, want ErrPinChanged", err)
 	}
-	if err := CheckPin(path, second, true); err != nil {
+	if err := CheckPin(path, genesis, provider, second, true); err != nil {
 		t.Fatalf("accepted change: %v", err)
 	}
-	if err := CheckPin(path, second, false); err != nil {
+	if err := CheckPin(path, genesis, provider, second, false); err != nil {
 		t.Fatalf("after accepting, the new key is pinned: %v", err)
+	}
+}
+
+// One file holds several providers and chains: another provider's first read never
+// looks like a change of this provider's key.
+func TestPinIsKeyedByGenesisAndProvider(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "provider.pin")
+	a := newKey(t).PublicKey()
+	b := newKey(t).PublicKey()
+	genesis := [32]byte{1}
+	if err := CheckPin(path, genesis, []byte{1}, a, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckPin(path, genesis, []byte{9}, b, false); err != nil {
+		t.Fatalf("another provider is pinned separately, not refused: %v", err)
+	}
+	if err := CheckPin(path, [32]byte{7}, []byte{1}, b, false); err != nil {
+		t.Fatalf("the same provider on another chain is pinned separately: %v", err)
+	}
+	if err := CheckPin(path, genesis, []byte{1}, a, false); err != nil {
+		t.Fatalf("the first provider's pin is still there: %v", err)
+	}
+}
+
+// The old single-key file does not say which provider it is for. It is migrated only
+// when its key is the verified one, and refused otherwise with a clear message.
+func TestOldSingleKeyPinIsMigratedOnlyForItsKey(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "provider.pin")
+	old := newKey(t).PublicKey()
+	blob, _ := json.Marshal(map[string]string{"composite_public_key_hex": hex.EncodeToString(old)})
+	if err := os.WriteFile(path, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	genesis := [32]byte{1}
+	other := newKey(t).PublicKey()
+	err := CheckPin(path, genesis, []byte{1}, other, false)
+	if !errors.Is(err, ErrOldPinFormat) {
+		t.Fatalf("a different key must be refused with the old-format message, got %v", err)
+	}
+	if err := CheckPin(path, genesis, []byte{1}, old, false); err != nil {
+		t.Fatalf("the verified key migrates: %v", err)
+	}
+	if err := CheckPin(path, genesis, []byte{1}, old, false); err != nil {
+		t.Fatalf("after migration the pin holds: %v", err)
 	}
 }

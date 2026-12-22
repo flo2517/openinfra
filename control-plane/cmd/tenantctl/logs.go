@@ -36,7 +36,7 @@ func runLogs(args []string) error {
 	leaseID := flags.Uint64("lease-id", 0, "the lease whose logs to read")
 	batchesDir := flags.String("batches", "", "directory of sealed batch files (*.sealed) from the sink")
 	statementPath := flags.String("statement", "", "the provider's key statement file")
-	pinPath := flags.String("pin", "", "the file that pins the provider's composite key on first use")
+	pinPath := flags.String("pin", "", "the file that pins each provider's composite key per chain, on first use")
 	keystorePath := flags.String("observation-keystore", "", "the tenant's observation keystore (tenantctl keystore observation)")
 	streamName := flags.String("stream", "stdout", "stdout or stderr")
 	acceptChangedKey := flags.Bool("accept-changed-key", false, "accept a provider key that differs from the pinned one (only after a rotation you expect)")
@@ -108,7 +108,7 @@ func runLogs(args []string) error {
 	if err != nil {
 		return fmt.Errorf("key statement: %w", err)
 	}
-	if err := providerkey.CheckPin(*pinPath, composite, *acceptChangedKey); err != nil {
+	if err := providerkey.CheckPin(*pinPath, genesis, chainKey[:], composite, *acceptChangedKey); err != nil {
 		return err
 	}
 
