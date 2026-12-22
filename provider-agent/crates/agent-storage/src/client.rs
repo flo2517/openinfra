@@ -3,9 +3,11 @@
 //! One blob goes to several nodes, each over TLS 1.3 with the tenant's storage client
 //! key. The node's own key is pinned: the caller gives the public key each node must
 //! present, as the chain provides in production. A put succeeds once `WRITE_QUORUM`
-//! nodes hold the blob; with fewer, the client deletes the copies it wrote, as far as
-//! it can, and reports the failure. Nothing here retries or repairs: repair is a
-//! separate operation, as in ADR-068 §6.
+//! nodes hold the blob; with fewer, the client reports the failure and leaves every copy
+//! in place. It never deletes after a failed put (SW1): an accepting node may already hold
+//! the blob from an earlier put. The copies that remain are orphans, which storage does not
+//! collect yet. Nothing here retries or repairs: repair is a separate operation, as in
+//! ADR-068 §6.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -100,8 +102,8 @@ pub async fn put_replicated_within(
 
     if accepted.len() < WRITE_QUORUM {
         // Never delete after a failed put (SW1): a node that accepted may hold the blob from
-        // an earlier put, and a delete would lose it. An orphan copy costs space; garbage
-        // collection removes it later.
+        // an earlier put, and a delete would lose it. The copies written here stay as
+        // orphans; storage has no collector for them yet.
         return Err(ClientError::TooFewAccepted {
             accepted: accepted.len(),
             total: targets.len(),
