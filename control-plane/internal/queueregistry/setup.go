@@ -26,7 +26,11 @@ type Bundle struct {
 	OwnerKey   []byte // the owner's composite public key; its Ed25519 part is the owner account
 	Policy     tenantclient.QueuePolicy
 	ReplicaSet [32]byte
-	Signature  []byte
+	// Replicas is the replica list the commitment was made from. It is not
+	// signed itself: Verify checks that it recomputes ReplicaSet, and the chain
+	// check covers the commitment. Recovery reads its replicas from here.
+	Replicas  [][32]byte
+	Signature []byte
 }
 
 // bundleCore is the signed preimage: u32le-prefixed queue id, u32le version,
@@ -74,6 +78,12 @@ func (b *Bundle) Verify() error {
 	if len(b.OwnerKey) < 32 || !bytes.Equal(b.OwnerKey[:32], b.Policy.Owner[:]) {
 		return errors.New("the bundle's signing key is not the policy's owner")
 	}
+	if len(b.Replicas) > 0 {
+		c, err := tenantclient.ReplicaSetCommitment(b.Replicas)
+		if err != nil || c != b.ReplicaSet {
+			return errors.New("the bundle's replica list does not match its replica set commitment")
+		}
+	}
 	core, err := bundleCore(b.QueueID, b.Version, b.Policy, b.ReplicaSet)
 	if err != nil {
 		return err
@@ -93,6 +103,7 @@ type bundleJSON struct {
 	Producers   []string `json:"producers"`
 	Consumers   []string `json:"consumers"`
 	ReplicaSet  string   `json:"replica_set_commitment"`
+	Replicas    []string `json:"replicas,omitempty"`
 	Signature   string   `json:"signature"`
 }
 
@@ -104,6 +115,9 @@ func MarshalBundle(b *Bundle) ([]byte, error) {
 		Replication: b.Policy.ReplicationFactor, Quorum: b.Policy.WriteQuorum,
 		Retention: b.Policy.RetentionDays, MaxReceives: b.Policy.MaxReceives,
 		ReplicaSet: hex.EncodeToString(b.ReplicaSet[:]), Signature: hex.EncodeToString(b.Signature),
+	}
+	for _, r := range b.Replicas {
+		j.Replicas = append(j.Replicas, hex.EncodeToString(r[:]))
 	}
 	for _, p := range b.Policy.Producers {
 		j.Producers = append(j.Producers, hex.EncodeToString(p))
@@ -138,6 +152,13 @@ func ParseBundle(raw []byte) (*Bundle, error) {
 	}
 	if err := decodeHex32Field(j.ReplicaSet, &b.ReplicaSet); err != nil {
 		return nil, fmt.Errorf("bundle: replica_set_commitment: %w", err)
+	}
+	for _, r := range j.Replicas {
+		var id [32]byte
+		if err := decodeHex32Field(r, &id); err != nil {
+			return nil, fmt.Errorf("bundle: replicas: %w", err)
+		}
+		b.Replicas = append(b.Replicas, id)
 	}
 	for _, p := range j.Producers {
 		k, err := hex.DecodeString(p)

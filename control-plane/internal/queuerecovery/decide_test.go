@@ -76,3 +76,25 @@ func TestUnansweredAfterTheDeadlineRefuses(t *testing.T) {
 		t.Fatalf("got %v: %s", d.Verdict, d.Detail)
 	}
 }
+
+// QR1: the decision refuses unless the answers are the M distinct replicas and
+// 1 <= W <= M. Each case below was a "sent" or a wrong verdict before the check.
+func TestDecideRefusesAnswersThatAreNotThePolicyReplicaSet(t *testing.T) {
+	pending := [32]byte{1}
+	held := func(name string) Answer { return Answer{Replica: name, Held: true, Digest: pending} }
+	cases := map[string]struct {
+		quorum, total int
+		answers       []Answer
+	}{
+		"quorum zero":                 {0, 2, []Answer{held("a"), held("b")}},
+		"quorum above the set":        {4, 3, []Answer{held("a"), held("b"), held("c")}},
+		"fewer answers than replicas": {2, 3, []Answer{held("a"), held("b")}},
+		"one replica named twice":     {2, 2, []Answer{held("a"), held("a")}},
+	}
+	for name, c := range cases {
+		d := Decide(pending, 500, c.quorum, c.total, c.answers)
+		if d.Verdict != Refuse {
+			t.Errorf("%s: verdict %v, want refuse (%s)", name, d.Verdict, d.Detail)
+		}
+	}
+}

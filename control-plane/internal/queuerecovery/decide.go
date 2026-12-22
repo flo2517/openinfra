@@ -61,6 +61,27 @@ type Decision struct {
 // quorum is the policy's write quorum W; total is the replica set size M.
 func Decide(pending [32]byte, deadline uint64, quorum, total int, answers []Answer) Decision {
 	d := Decision{Total: total}
+	// QR1: the answers must be exactly the M distinct replicas of the policy,
+	// and W must satisfy 1 <= W <= M. Anything else is refused, never sent.
+	if total < 1 || quorum < 1 || quorum > total {
+		d.Verdict = Refuse
+		d.Detail = fmt.Sprintf("write quorum %d must satisfy 1 <= W <= M with M = %d", quorum, total)
+		return d
+	}
+	if len(answers) != total {
+		d.Verdict = Refuse
+		d.Detail = fmt.Sprintf("%d answers for %d replicas; the answers must be the policy's replicas", len(answers), total)
+		return d
+	}
+	seen := map[string]bool{}
+	for _, a := range answers {
+		if seen[a.Replica] {
+			d.Verdict = Refuse
+			d.Detail = fmt.Sprintf("replica %s answered twice; each replica of the policy counts once", a.Replica)
+			return d
+		}
+		seen[a.Replica] = true
+	}
 	passed := true
 	for _, a := range answers {
 		switch {

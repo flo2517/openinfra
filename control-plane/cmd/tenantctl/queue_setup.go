@@ -108,6 +108,7 @@ func runQueueSetup(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	bundle.Replicas = ids // unsigned; Verify checks it against the signed commitment
 	blob, err := queueregistry.MarshalBundle(bundle)
 	if err != nil {
 		return err

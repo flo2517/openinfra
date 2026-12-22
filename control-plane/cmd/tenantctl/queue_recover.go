@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 
 	"github.com/openinfra/network/internal/queuequery"
 	"github.com/openinfra/network/internal/queuerecovery"
+	"github.com/openinfra/network/internal/queueregistry"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 )
 
@@ -56,6 +58,77 @@ func (r *replicaList) Set(v string) error {
 	return nil
 }
 
+// defaultRecoverTTL is the lifetime of each signed query. It must leave room
+// under the node's 300-second maximum for clock difference (QR-low): at 5
+// minutes one second of skew refused every query.
+const defaultRecoverTTL = 120 * time.Second
+
+// recoverPolicy is the replica set and write quorum the recovery uses. They
+// come from the owner's bundle, after the finalized chain has confirmed it
+// (QR1). No flag sets them.
+type recoverPolicy struct {
+	replicas [][32]byte
+	quorum   int
+}
+
+// recoverPolicyLoader reads the policy. Production checks the bundle against
+// the finalized chain; tests replace it.
+var recoverPolicyLoader = chainRecoverPolicy
+
+func chainRecoverPolicy(bundlePath, chainURL, pallet string, queueID []byte) (recoverPolicy, error) {
+	raw, err := os.ReadFile(bundlePath)
+	if err != nil {
+		return recoverPolicy{}, err
+	}
+	b, err := queueregistry.ParseBundle(raw)
+	if err != nil {
+		return recoverPolicy{}, err
+	}
+	if string(b.QueueID) != string(queueID) {
+		return recoverPolicy{}, errors.New("the bundle is for another queue")
+	}
+	reader := queueregistry.NewChainReader(queueregistry.NewHTTPRPC(chainURL), pallet)
+	if _, err := queueregistry.NewStore().Install(reader, b); err != nil {
+		return recoverPolicy{}, err
+	}
+	if len(b.Replicas) == 0 {
+		return recoverPolicy{}, errors.New("the bundle carries no replica list")
+	}
+	return recoverPolicy{replicas: b.Replicas, quorum: int(b.Policy.WriteQuorum)}, nil
+}
+
+// bindReplicas gives each replica of the policy its address from the flags.
+// The policy's list must have no duplicates, every policy replica needs exactly
+// one address, and no address may name a provider outside the policy.
+func bindReplicas(policy [][32]byte, flagged replicaList) ([]replicaRef, error) {
+	inPolicy := map[[32]byte]bool{}
+	for _, id := range policy {
+		if inPolicy[id] {
+			return nil, fmt.Errorf("the policy's replica list names %x twice", id[:4])
+		}
+		inPolicy[id] = true
+	}
+	addr := map[[32]byte]string{}
+	for _, r := range flagged {
+		if !inPolicy[r.provider] {
+			return nil, fmt.Errorf("--replica %s is not a replica of the policy", r.providerHex)
+		}
+		if _, dup := addr[r.provider]; dup {
+			return nil, fmt.Errorf("--replica %s is given twice", r.providerHex)
+		}
+		addr[r.provider] = r.addr
+	}
+	out := make([]replicaRef, 0, len(policy))
+	for _, id := range policy {
+		a, ok := addr[id]
+		if !ok {
+			return nil, fmt.Errorf("the policy replica %x has no --replica address", id[:4])
+		}
+		out = append(out, replicaRef{providerHex: hex.EncodeToString(id[:]), provider: id, addr: a})
+	}
+	return out, nil
+}
+
 // queryReplica asks one replica what it holds (ADR-060 Amendment 4).
 func queryReplica(addr string, q *queuev1.HeldEntryRequest) (*queuev1.HeldEntryResponse, error) {
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -83,18 +156,17 @@ func runQueueRecover(args []string, out io.Writer) error {
 	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex")
 	genesisHex := fs.String("genesis-hex", "", "chain genesis hash, 32 bytes hex")
 	leaseID := fs.Uint64("lease-id", 0, "the lease the producer's sends use on each replica")
-	writeQuorum := fs.Int("write-quorum", 0, "the policy's write quorum W")
-	ttl := fs.Duration("ttl", 5*time.Minute, "how long each signed request may live")
-	var replicas replicaList
-	fs.Var(&replicas, "replica", "a replica: provider-hex@host:port (repeat for each replica of the policy)")
+	bundlePath := fs.String("bundle", "", "the owner's setup bundle: its replica list and quorum are used")
+	chainURL := fs.String("chain-rpc", "", "the chain's JSON-RPC URL, to confirm the bundle at the finalized head")
+	pallet := fs.String("pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
+	ttl := fs.Duration("ttl", defaultRecoverTTL, "how long each signed request may live (at most 300 seconds)")
+	var addresses replicaList
+	fs.Var(&addresses, "replica", "the address of a replica of the policy: provider-hex@host:port (one per replica; no quorum or list here)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *walletPath == "" || *queueIDHex == "" || *genesisHex == "" || *leaseID == 0 || *writeQuorum < 1 || len(replicas) == 0 {
-		return errors.New("missing required flags: --wallet, --queue-id-hex, --genesis-hex, --lease-id, --write-quorum and at least one --replica")
-	}
-	if *writeQuorum > len(replicas) {
-		return errors.New("--write-quorum cannot exceed the number of --replica flags")
+	if *walletPath == "" || *queueIDHex == "" || *genesisHex == "" || *leaseID == 0 || *bundlePath == "" || *chainURL == "" {
+		return errors.New("missing required flags: --wallet, --queue-id-hex, --genesis-hex, --lease-id, --bundle and --chain-rpc")
 	}
 	queueID, err := hex.DecodeString(*queueIDHex)
 	if err != nil || len(queueID) == 0 {
@@ -104,6 +176,18 @@ func runQueueRecover(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	pol, err := recoverPolicyLoader(*bundlePath, *chainURL, *pallet, queueID)
+	if err != nil {
+		return fmt.Errorf("refusing: the replica set and quorum are not confirmed by the finalized chain: %w", err)
+	}
+	if pol.quorum < 1 || pol.quorum > len(pol.replicas) {
+		return fmt.Errorf("refusing: the policy's write quorum %d must satisfy 1 <= W <= %d", pol.quorum, len(pol.replicas))
+	}
+	replicas, err := bindReplicas(pol.replicas, addresses)
+	if err != nil {
+		return fmt.Errorf("refusing: %w", err)
+	}
+	quorum := pol.quorum
 	statePath := *walletPath + ".queue-" + hex.EncodeToString(queueID) + ".state"
 	release, err := acquireSendLock(statePath)
 	if err != nil {
@@ -180,7 +264,7 @@ func runQueueRecover(args []string, out io.Writer) error {
 			}
 			answers = append(answers, a)
 		}
-		d = queuerecovery.Decide(pendingDigest, pending.Deadline, *writeQuorum, len(replicas), answers)
+		d = queuerecovery.Decide(pendingDigest, pending.Deadline, quorum, len(replicas), answers)
 		switch d.Verdict {
 		case queuerecovery.Sent:
 			st.Sequence = st.Pending.Sequence
@@ -192,14 +276,10 @@ func runQueueRecover(args []string, out io.Writer) error {
 			fmt.Fprintf(out, "sent: sequence %d %s\n", st.Sequence, d.Detail)
 			return nil
 		case queuerecovery.Abandon:
-			seq := st.Pending.Sequence
-			st.Abandoned = append(st.Abandoned, *st.Pending)
-			st.Pending = nil
-			if err := saveProducerState(statePath, st); err != nil {
-				return err
-			}
-			fmt.Fprintf(out, "abandoned sequence %d; its bytes are kept in the state: %s\n", seq, d.Detail)
-			return nil
+			// QR2: abandon stays off until a consumer reads a write quorum and
+			// reconciles it (ADR-060 Amendment 4). One replica's silence does
+			// not prove that no node holds the entry, so nothing changes here.
+			return fmt.Errorf("sequence %d: abandon is switched off (ADR-060 Amendment 4): %s; the state is unchanged", st.Pending.Sequence, d.Detail)
 		case queuerecovery.Resend:
 			for _, name := range d.Nothing {
 				r := byName[name]

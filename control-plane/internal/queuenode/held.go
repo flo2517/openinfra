@@ -114,7 +114,9 @@ func (n *Node) doHeldEntry(msg []byte) (proto.Message, error) {
 	if !n.held.allow(now, producer) {
 		return nil, status.Error(codes.ResourceExhausted, "held-entry queries are rate-limited; retry later")
 	}
-	height, err := n.cfg.Registry.FinalizedHeight()
+	n.gate.Lock()
+	defer n.gate.Unlock()
+	height, err := n.finalHeight()
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, "the finalized height cannot be read; refusing")
 	}

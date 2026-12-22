@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
-	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -16,6 +15,7 @@ import (
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/queuenode"
 	"github.com/openinfra/network/internal/queuepayload"
+	"github.com/openinfra/network/internal/queuequery"
 	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/internal/queuestore"
 	"github.com/openinfra/network/pkg/tenantclient"
@@ -156,20 +156,39 @@ func pendingAt(t *testing.T, state string, wallet string, queueID []byte, transp
 	_, _, _ = sendEntry(context.Background(), state, ck, queueID, nil, 500, seal, transport)
 }
 
-// recoverArgs is the recover command line for the fixture's replicas.
-func (f *recoverFixture) recoverArgs(w int) []string {
+// recoverArgs is the recover command line: the flags name only addresses, and
+// the replica list and quorum come from the policy loader.
+func (f *recoverFixture) recoverArgs(addrs []replicaTest) []string {
 	args := []string{"--wallet", f.wallet, "--queue-id-hex", hex.EncodeToString(f.queueID),
-		"--genesis-hex", hex.EncodeToString(f.genesis[:]), "--lease-id", "7", "--write-quorum", fmt.Sprint(w)}
-	for _, r := range f.reps {
+		"--genesis-hex", hex.EncodeToString(f.genesis[:]), "--lease-id", "7",
+		"--bundle", "unused.json", "--chain-rpc", "http://127.0.0.1:1"}
+	for _, r := range addrs {
 		args = append(args, "--replica", r.providerHex+"@"+r.addr)
 	}
 	return args
 }
 
-func (f *recoverFixture) recover(w int) (string, error) {
+// policyOf is the policy the fixture's bundle would confirm: the three replicas and quorum w.
+func (f *recoverFixture) policyOf(w int) recoverPolicy {
+	ids := make([][32]byte, 0, len(f.reps))
+	for _, r := range f.reps {
+		ids = append(ids, r.provider)
+	}
+	return recoverPolicy{replicas: ids, quorum: w}
+}
+
+// runWith runs the recover command with the given policy and addresses.
+func (f *recoverFixture) runWith(pol recoverPolicy, addrs []replicaTest) (string, error) {
+	prev := recoverPolicyLoader
+	recoverPolicyLoader = func(string, string, string, []byte) (recoverPolicy, error) { return pol, nil }
+	defer func() { recoverPolicyLoader = prev }()
 	var out strings.Builder
-	err := runQueueRecover(f.recoverArgs(w), &out)
+	err := runQueueRecover(f.recoverArgs(addrs), &out)
 	return out.String(), err
+}
+
+func (f *recoverFixture) recover(w int) (string, error) {
+	return f.runWith(f.policyOf(w), f.reps)
 }
 
 func (f *recoverFixture) pendingState(t *testing.T) producerState {
@@ -228,18 +247,69 @@ func TestRecoverRefusesUnderQuorumAfterTheDeadline(t *testing.T) {
 }
 
 // Nothing holds the entry and every replica is past the deadline: abandon, keeping the bytes.
-func TestRecoverAbandonsWhenNoReplicaCanAccept(t *testing.T) {
+// neverSent is a transport that no replica accepts: the entry stays pending.
+var neverSent = func(context.Context, *queuev1.AppendRequest) (string, error) { return "", errors.New("never sent") }
+
+// QR2: when no replica accepts and the deadline has passed everywhere, the
+// command refuses to abandon. It changes nothing: the entry stays pending.
+func TestRecoverRefusesToAbandon(t *testing.T) {
 	f := newRecoverFixture(t)
 	none := func(context.Context, *queuev1.AppendRequest) (string, error) { return "", errors.New("never sent") }
 	pendingAt(t, f.statePth, f.wallet, f.queueID, none, "order #1")
 	f.setHeight(600)
 	out, err := f.recover(2)
-	if err != nil || !strings.Contains(out, "abandoned sequence 1") {
-		t.Fatalf("abandon: %v\n%s", err, out)
+	if err == nil || !strings.Contains(err.Error(), "abandon is switched off") {
+		t.Fatalf("want an abandon refusal, got %v\n%s", err, out)
 	}
 	st := f.pendingState(t)
-	if st.Pending != nil || len(st.Abandoned) != 1 || st.Sequence != 0 || st.Abandoned[0].Request == "" {
-		t.Fatalf("state after abandon = %+v", st)
+	if st.Pending == nil || len(st.Abandoned) != 0 || st.Sequence != 0 {
+		t.Fatalf("state after the refusal = %+v", st)
+	}
+}
+
+// QR1: the replica list and quorum come from the policy. A flag list that is
+// short, repeats a replica or names a stranger is refused before any query.
+func TestRecoverTakesTheReplicaListFromThePolicyOnly(t *testing.T) {
+	f := newRecoverFixture(t)
+	pendingAt(t, f.statePth, f.wallet, f.queueID, neverSent, "order #1")
+	cases := map[string][]replicaTest{
+		"two of three addresses":  f.reps[:2],
+		"one replica named twice": {f.reps[0], f.reps[0], f.reps[1]},
+		"a stranger named": {f.reps[0], f.reps[1], {addr: f.reps[2].addr, providerHex: strings.Repeat("ee", 32),
+			provider: [32]byte{0xee}}},
+	}
+	for name, addrs := range cases {
+		out, err := f.runWith(f.policyOf(2), addrs)
+		if err == nil || !strings.Contains(err.Error(), "refusing") {
+			t.Errorf("%s: want a refusal, got %v\n%s", name, err, out)
+		}
+	}
+	if f.pendingState(t).Pending == nil {
+		t.Fatal("a refused command must leave the entry pending")
+	}
+}
+
+// QR1: the policy has to be confirmed by the finalized chain. Without it, nothing runs.
+func TestRecoverRefusesWithoutAConfirmedBundle(t *testing.T) {
+	f := newRecoverFixture(t)
+	pendingAt(t, f.statePth, f.wallet, f.queueID, neverSent, "order #1")
+	var out strings.Builder
+	args := []string{"--wallet", f.wallet, "--queue-id-hex", hex.EncodeToString(f.queueID),
+		"--genesis-hex", hex.EncodeToString(f.genesis[:]), "--lease-id", "7",
+		"--bundle", filepath.Join(t.TempDir(), "missing.json"), "--chain-rpc", "http://127.0.0.1:1"}
+	if err := runQueueRecover(args, &out); err == nil || !strings.Contains(err.Error(), "not confirmed") {
+		t.Fatalf("want a refusal without a confirmed bundle, got %v", err)
+	}
+	if f.pendingState(t).Pending == nil {
+		t.Fatal("a refused command must leave the entry pending")
+	}
+}
+
+// QR-low: the default lifetime leaves room under the node's 300-second maximum
+// for clock difference.
+func TestDefaultRecoverTTLLeavesClockSkew(t *testing.T) {
+	if defaultRecoverTTL > (queuequery.MaxLifetimeSeconds-60)*time.Second {
+		t.Fatalf("default ttl %v leaves under a minute of clock skew margin", defaultRecoverTTL)
 	}
 }
 

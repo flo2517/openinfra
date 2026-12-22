@@ -30,6 +30,7 @@ import (
 	"github.com/openinfra/network/internal/queueregistry"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -157,6 +158,11 @@ type Node struct {
 	listener net.Listener
 	server   *grpc.Server
 	held     queryLimiter
+	// gate serializes the Append deadline check with its write, and the
+	// held-entry query's height read with its lookup (QR3), so a query never
+	// sees a height newer than the entries it looks at.
+	gate  sync.Mutex
+	floor *heightFloor
 }
 
 var (
@@ -224,7 +230,11 @@ func New(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("queuenode: replay cache: %w", err)
 	}
-	return &Node{cfg: cfg, replay: rc}, nil
+	floor, err := openHeightFloor(cfg.ReplayDir)
+	if err != nil {
+		return nil, fmt.Errorf("queuenode: height floor: %w", err)
+	}
+	return &Node{cfg: cfg, replay: rc, floor: floor}, nil
 }
 
 // Start binds the loopback listener and serves in the background.
@@ -425,19 +435,21 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	// E2: a missing or short component fails here.
+	if err := compositesig.Verify(b.CompositePublicKey, appendContext, core, b.ProducerSignature); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+	n.gate.Lock()
+	defer n.gate.Unlock()
 	// ADR-060 Amendment 4: an entry whose deadline is at or below the finalized
 	// height is refused. No node can accept it after that, which is what makes
-	// an abandon of a pending entry final. The height must be readable.
-	height, err := n.cfg.Registry.FinalizedHeight()
+	// an abandon of a pending entry final. The height is the floor (QR3).
+	height, err := n.finalHeight()
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, "the finalized height cannot be read; refusing")
 	}
 	if e.Deadline <= height {
 		return nil, status.Error(codes.FailedPrecondition, "the entry's deadline has passed")
-	}
-	// E2: a missing or short component fails here.
-	if err := compositesig.Verify(b.CompositePublicKey, appendContext, core, b.ProducerSignature); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
 	}
 	if err := n.cfg.Store.Append(e, b.ProducerSignature, b.Ciphertext); err != nil {
 		switch {
@@ -452,6 +464,16 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 		}
 	}
 	return &queuev1.AppendResponse{Result: "stored"}, nil
+}
+
+// finalHeight reads the chain's finalized height and raises the floor to it.
+// The caller holds n.gate.
+func (n *Node) finalHeight() (uint64, error) {
+	h, err := n.cfg.Registry.FinalizedHeight()
+	if err != nil {
+		return 0, err
+	}
+	return n.floor.observe(h)
 }
 
 func entryOf(b *queuev1.AppendRequest) (queueentry.Entry, error) {
