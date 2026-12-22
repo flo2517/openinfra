@@ -2797,9 +2797,11 @@ fn spawn_secret_sync(
         let mut ticker = tokio::time::interval(interval);
         loop {
             ticker.tick().await;
-            let configured_genesis = match verifier.genesis_hash() {
-                Some(genesis) => genesis,
-                None => {
+            // signing_genesis_hash, not genesis_hash: the light source answers None from
+            // genesis_hash (it binds the genesis after sync), so the pass never ran there.
+            let configured_genesis = match verifier.signing_genesis_hash().await {
+                Ok(genesis) => genesis,
+                Err(_) => {
                     warn!("secret-sync: the chain reports no genesis: pass skipped");
                     continue;
                 }
