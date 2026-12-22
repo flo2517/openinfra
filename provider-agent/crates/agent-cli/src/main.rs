@@ -992,7 +992,15 @@ async fn handle_start(dev: bool) -> Result<()> {
     if let Some(verifier) = chain_verifier.clone() {
         validator_allowlist.enable_chain_authority();
         let list_path = config.security.key_path.with_file_name("validator-set.txt");
-        chain_allowlist::spawn(verifier, validator_allowlist.clone(), list_path);
+        let spec_file_sha256 = std::fs::read(&config.chain.chain_spec_path)
+            .ok()
+            .map(|bytes| <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(&bytes)));
+        chain_allowlist::spawn(
+            verifier,
+            validator_allowlist.clone(),
+            list_path,
+            spec_file_sha256,
+        );
     }
     // ADR-028 §1/§2: one DisconnectState per process, shared between the
     // heartbeat loop below (the only writer: record_success/

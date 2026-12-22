@@ -16,8 +16,9 @@ use crate::mtls::ValidatorAllowlist;
 /// How often the finalized active set is read again.
 const CHAIN_ALLOWLIST_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Reads the persisted list. The first line is `genesis <hex>`: a list whose
-/// genesis is not this chain's is refused, so a copy from another chain is
+/// Reads the persisted list. The first line is `binding <hex>`, the chain
+/// genesis (or the SHA-256 of the chain spec when the genesis is not known):
+/// a list with another binding is refused, so a copy from another chain is
 /// never loaded. Then one 64-character hex key per line. `Ok(None)` when there
 /// is no file; a wrong genesis, a bad line or an unreadable file is an error.
 pub fn load_persisted(
@@ -32,11 +33,14 @@ pub fn load_persisted(
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     let header = lines
         .next()
-        .and_then(|line| line.strip_prefix("genesis "))
+        .and_then(|line| line.strip_prefix("binding "))
         .and_then(decode_hex_key)
-        .ok_or_else(|| format!("{}: no genesis header", path.display()))?;
+        .ok_or_else(|| format!("{}: no binding header", path.display()))?;
     if header != chain_genesis {
-        return Err(format!("{}: written for another chain", path.display()));
+        return Err(format!(
+            "{}: written for another chain or chain spec",
+            path.display()
+        ));
     }
     let mut keys = Vec::new();
     for line in lines {
@@ -49,9 +53,9 @@ pub fn load_persisted(
 }
 
 /// Writes the list atomically (a temporary file, then a rename), with the
-/// chain genesis as its first line.
+/// binding as its first line.
 pub fn persist(path: &Path, chain_genesis: [u8; 32], keys: &[[u8; 32]]) -> std::io::Result<()> {
-    let mut text = format!("genesis {}\n", encode_hex_key(&chain_genesis));
+    let mut text = format!("binding {}\n", encode_hex_key(&chain_genesis));
     for key in keys {
         text.push_str(&encode_hex_key(key));
         text.push('\n');
@@ -61,29 +65,39 @@ pub fn persist(path: &Path, chain_genesis: [u8; 32], keys: &[[u8; 32]]) -> std::
     std::fs::rename(&tmp, path)
 }
 
-/// Loads the persisted list into the allowlist, then reads the finalized set
-/// every `CHAIN_ALLOWLIST_INTERVAL`, persisting each good read. A failed read
-/// keeps the last list in force and is logged.
-pub fn spawn(verifier: Arc<dyn ChainVerifier>, allowlist: ValidatorAllowlist, path: PathBuf) {
-    let genesis = match verifier.genesis_hash() {
-        Some(genesis) => genesis,
-        None => {
-            warn!("validator allowlist: the chain source has no genesis; the on-disk copy is not used");
-            [0u8; 32]
-        }
-    };
-    match load_persisted(&path, genesis) {
-        Ok(Some(keys)) => {
-            info!(
-                count = keys.len(),
-                "validator allowlist: loaded the last finalized list from disk"
-            );
-            allowlist.set_from_chain(keys);
-        }
-        Ok(None) => {}
-        Err(err) => {
-            warn!(error = %err, "validator allowlist: the on-disk copy is unusable; it is ignored")
-        }
+/// The binding the on-disk copy is tied to: the chain genesis once the source
+/// knows it, otherwise the SHA-256 of the chain-spec file. `None` when neither
+/// is available: the copy is then neither loaded nor written.
+pub fn binding_for(
+    verifier: &dyn ChainVerifier,
+    spec_file_sha256: Option<[u8; 32]>,
+) -> Option<[u8; 32]> {
+    verifier.genesis_hash().or(spec_file_sha256)
+}
+
+/// Loads the persisted list into the allowlist (when it has a binding), then
+/// reads the finalized set every `CHAIN_ALLOWLIST_INTERVAL`, persisting each
+/// good read under the binding known at that moment. A failed read keeps the
+/// last list in force and is logged.
+pub fn spawn(
+    verifier: Arc<dyn ChainVerifier>,
+    allowlist: ValidatorAllowlist,
+    path: PathBuf,
+    spec_file_sha256: Option<[u8; 32]>,
+) {
+    match binding_for(verifier.as_ref(), spec_file_sha256) {
+        None => info!(
+            "validator allowlist: the chain's genesis is not known and no chain spec file binds it; \
+             the on-disk copy is neither loaded nor saved"
+        ),
+        Some(binding) => match load_persisted(&path, binding) {
+            Ok(Some(keys)) => {
+                info!(count = keys.len(), "validator allowlist: loaded the last finalized list from disk");
+                allowlist.set_from_chain(keys);
+            }
+            Ok(None) => {}
+            Err(err) => warn!(error = %err, "validator allowlist: the on-disk copy is unusable; starting empty, refilled from the chain"),
+        },
     }
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(CHAIN_ALLOWLIST_INTERVAL);
@@ -91,8 +105,10 @@ pub fn spawn(verifier: Arc<dyn ChainVerifier>, allowlist: ValidatorAllowlist, pa
             ticker.tick().await;
             match verifier.read_active_validator_set().await {
                 Ok(keys) => {
-                    if let Err(err) = persist(&path, genesis, &keys) {
-                        warn!(error = %err, "validator allowlist: could not persist the finalized list");
+                    if let Some(binding) = binding_for(verifier.as_ref(), spec_file_sha256) {
+                        if let Err(err) = persist(&path, binding, &keys) {
+                            warn!(error = %err, "validator allowlist: could not persist the finalized list");
+                        }
                     }
                     allowlist.set_from_chain(keys);
                 }
@@ -158,6 +174,13 @@ mod tests {
         )
         .unwrap();
         assert!(load_persisted(&path, [0x77u8; 32]).is_err());
+    }
+
+    #[test]
+    fn a_list_bound_to_a_chain_spec_is_refused_for_the_genesis() {
+        let path = temp_path("spec-binding");
+        persist(&path, [0x09u8; 32], &[[0x0au8; 32]]).unwrap();
+        assert!(load_persisted(&path, [0x0bu8; 32]).is_err());
     }
 
     #[test]
