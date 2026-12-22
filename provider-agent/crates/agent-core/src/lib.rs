@@ -7,6 +7,7 @@ pub mod epoch_fence;
 pub mod errors;
 pub mod eventlog;
 pub mod float;
+pub mod gate;
 pub mod identity;
 pub mod local_state;
 pub mod observation;

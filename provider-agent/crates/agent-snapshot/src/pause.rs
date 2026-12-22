@@ -18,7 +18,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// The pause ceiling when the Agent sets none (Amendment 6). The tenant sees it
@@ -80,6 +80,12 @@ pub enum PauseError {
     Flush(io::Error),
     #[error("pause record: {0}")]
     Record(#[from] io::Error),
+}
+
+impl From<agent_core::gate::GateRefused> for PauseError {
+    fn from(e: agent_core::gate::GateRefused) -> Self {
+        PauseError::StartRefused(e.0)
+    }
 }
 
 /// The error a runtime returns for a container that no longer exists. A record that
@@ -174,79 +180,7 @@ pub fn recover(rt: &dyn Runtime, record: &PauseRecord) -> Result<(), PauseError>
     release(rt, record, &ids)
 }
 
-/// What the passes hold: the containers they paused and the volumes they read. The
-/// Agent's start path must ask the gate before starting or resuming a container. A
-/// start is refused when the container is held, or when one of its mounts overlaps
-/// a volume being read, so a new container on that volume waits as well.
-#[derive(Clone, Default)]
-pub struct Gate {
-    held: Arc<Mutex<Held>>,
-}
-
-#[derive(Default)]
-struct Held {
-    containers: BTreeSet<String>,
-    volumes: Vec<PathBuf>,
-}
-
-impl Gate {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Ok when the container is not held and none of its mounts overlaps a volume
-    /// being read.
-    pub fn check_start(&self, container: &str, mounts: &[&Path]) -> Result<(), PauseError> {
-        let held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        let blocked = held.containers.contains(container)
-            || mounts
-                .iter()
-                .any(|m| held.volumes.iter().any(|v| overlaps(v, m)));
-        if blocked {
-            return Err(PauseError::StartRefused(container.to_owned()));
-        }
-        Ok(())
-    }
-
-    fn hold(&self, ids: &[String], volume: &Path) {
-        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        held.containers.extend(ids.iter().cloned());
-        held.volumes.push(volume.to_path_buf());
-    }
-
-    fn release_all(&self, ids: &[String], volume: &Path) {
-        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        for id in ids {
-            held.containers.remove(id);
-        }
-        if let Some(pos) = held.volumes.iter().position(|v| v == volume) {
-            held.volumes.remove(pos);
-        }
-    }
-}
-
-/// The volumes a container being started mounts. The caller must say which it is:
-/// `NoVolumes` is a claim that the container mounts none, so an empty list is never
-/// passed by accident.
-#[derive(Clone, Copy)]
-pub enum StartMounts<'a> {
-    Volumes(&'a [&'a Path]),
-    NoVolumes,
-}
-
-impl StartMounts<'_> {
-    pub fn paths(&self) -> &[&Path] {
-        match self {
-            StartMounts::Volumes(v) => v,
-            StartMounts::NoVolumes => &[],
-        }
-    }
-}
-
-/// True when one path is the other or lies beneath it.
-fn overlaps(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
-}
+pub use agent_core::gate::{Gate, StartMounts};
 
 /// Runs one read of a volume in use under a pause. The workload is resumed before
 /// this returns, on every path: when the read finishes, on error, and when the
