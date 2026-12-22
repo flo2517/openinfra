@@ -31,7 +31,7 @@ def _serve(answers):
             if method == "chain_getBlockHash":
                 reply = answers.get("genesis", "0x" + GENESIS.hex())
             elif method == "state_getRuntimeVersion":
-                reply = {"specVersion": answers.get("spec", 25), "transactionVersion": answers.get("tx", 15)}
+                reply = {"specVersion": answers.get("spec", 26), "transactionVersion": answers.get("tx", 16)}
             elif method == "system_accountNextIndex":
                 reply = 5
             elif method == "chain_getFinalizedHead":
@@ -70,7 +70,7 @@ def test_the_submitted_extrinsic_is_the_signed_call_and_its_signature_verifies()
         server.shutdown()
     assert result == "0x" + "ee" * 32
     assert len(submitted) == 1
-    version = RuntimeVersion(25, 15)
+    version = RuntimeVersion(26, 16)
     anchor = EraAnchor(number=42, hash=HEAD)
     account = public_key_from_seed(SEED)
     payload = signing_payload(CALL, 5, version, GENESIS, anchor)
