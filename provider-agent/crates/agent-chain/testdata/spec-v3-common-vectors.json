@@ -1,0 +1,105 @@
+{
+  "version": "spec-v3-common",
+  "rule": "v3 domain when any must-understand field (17,18,19) is present; hash over the exact spec bytes",
+  "cases": [
+    {
+      "name": "no block: unchanged v2",
+      "must_understand_fields": [],
+      "domain": "v2",
+      "spec_hex": "0a0461707031",
+      "hash": "335235e0da45e853908cbe9ad11b444a9904570c1e4dd4c9ebd92902d70f6350"
+    },
+    {
+      "name": "layers field 17 only",
+      "must_understand_fields": [
+        17
+      ],
+      "domain": "v3",
+      "spec_hex": "0a04617070318a014c",
+      "hash": "db47989fe45163a5fcc28636fb5deaae091439c309ac61979072e12efe445cbb"
+    },
+    {
+      "name": "function field 18 only",
+      "must_understand_fields": [
+        18
+      ],
+      "domain": "v3",
+      "spec_hex": "0a0461707031920146",
+      "hash": "fdd527161631a42753a319202fa84b41e7fb0d0fdf8437a5873adabdca8f2379"
+    },
+    {
+      "name": "database field 19 only",
+      "must_understand_fields": [
+        19
+      ],
+      "domain": "v3",
+      "spec_hex": "0a04617070319a0144",
+      "hash": "4ad234f0a9635a539d388b858da162a2cddf24afa354aa9f679f13d73f1e006d"
+    },
+    {
+      "name": "layers 17 and database 19",
+      "must_understand_fields": [
+        17,
+        19
+      ],
+      "domain": "v3",
+      "spec_hex": "0a04617070318a014c9a0144",
+      "hash": "07359968fda037a8d61484f3185cd200747e9d0242015a9ac275c7b172308c27"
+    }
+  ],
+  "unknown_field_cases": [
+    {
+      "name": "unknown field 20 refused under v3",
+      "proto_hex": "08059a010144a00101",
+      "known_fields": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "expect": "refuse",
+      "refused_field": 20
+    },
+    {
+      "name": "known fields only accepted",
+      "proto_hex": "08059a010144",
+      "known_fields": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "expect": "accept"
+    }
+  ]
+}
