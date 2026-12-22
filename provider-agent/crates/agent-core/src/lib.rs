@@ -1,5 +1,6 @@
 pub mod alarm;
 pub mod callerauth;
+pub mod challenge_gate;
 pub mod composite;
 pub mod disconnect;
 pub mod endpoint_pool;
