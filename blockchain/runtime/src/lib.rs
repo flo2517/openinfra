@@ -444,7 +444,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // emergency set only (§7) and secp256k1 signatures are refused (§4).
     // ADR-045 Amendment 7: bumped 31 -> 32, transaction_version 20 -> 21.
     // pallet-scheduling gains cancel_unstarted_lease; no migration.
-    spec_version: 32,
+    // ADR-049 Amendment 6 (issue #341): 32 -> 33, transaction_version
+    // 21 -> 22. New pallet-keys (index 27), the CheckRetiredKey extension
+    // (no bytes on the wire) and register_provider refusing another
+    // account's key. No storage migration.
+    spec_version: 33,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -606,7 +610,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // vocabulary the bridge does not speak. No EXISTING call is
     // re-encoded. The agent-chain build constants are synced to 20/12 in
     // this same PR.
-    transaction_version: 21,
+    transaction_version: 22,
     system_version: 1,
 };
 
