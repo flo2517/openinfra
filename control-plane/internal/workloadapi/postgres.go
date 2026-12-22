@@ -659,14 +659,16 @@ func (r *PostgresRepository) ReconcileFromAgent(ctx context.Context, workloadID,
 		return false, err
 	}
 	// Event payloads follow the Mark* convention for the same target state:
-	// RUNNING carries the container id (MarkRunning), STOPPED nothing
+	// RUNNING carries the container id the row holds after the update
+	// (MarkRunning's convention; #224: the stored row, not the received id,
+	// since an empty received id keeps the stored one), STOPPED nothing
 	// (MarkStopped), FAILED the error code (MarkFailed's code half -- the
 	// row's error_code, i.e. state rather than the last_error diagnostic,
 	// mirroring workloadSnapshot's "mirrors state, not diagnostics" rule).
 	var payload []byte
 	switch toState {
 	case "RUNNING":
-		payload = []byte(containerID)
+		payload = []byte(stored.ContainerID)
 	case "FAILED":
 		payload = []byte(errorCode)
 	}
