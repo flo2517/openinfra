@@ -37,7 +37,7 @@ function serve(answers: Answers): Promise<{ server: Server; url: string; submitt
       switch (body.method) {
         case "chain_getBlockHash": reply = answers.genesis ?? "0x" + GENESIS; break;
         case "state_getRuntimeVersion":
-          reply = { specVersion: answers.specVersion ?? 25, transactionVersion: answers.transactionVersion ?? 15 };
+          reply = { specVersion: answers.specVersion ?? 26, transactionVersion: answers.transactionVersion ?? 16 };
           break;
         case "system_accountNextIndex": reply = 5; break;
         case "chain_getFinalizedHead": reply = "0x" + HEAD; break;
@@ -74,7 +74,7 @@ test("the submitted extrinsic is the signed call, and its signature verifies", a
     const hash = await submitCall(new RpcClient(url), SEED, CALL, EXPECTED);
     assert.equal(hash, "0x" + "ee".repeat(32));
     assert.equal(submitted.length, 1);
-    const version = { specVersion: 25, transactionVersion: 15 };
+    const version = { specVersion: 26, transactionVersion: 16 };
     const payload = signingPayload(CALL, 5n, version, fromHex(GENESIS), ANCHOR);
     const expected = buildSignedExtrinsic(publicKeyFromSeed(SEED), CALL, 5n, signMessage(SEED, payload), ANCHOR);
     assert.equal(submitted[0], "0x" + toHex(expected));
@@ -103,7 +103,7 @@ test("a chain on another genesis is refused before anything is signed or submitt
 });
 
 test("a runtime other than the pinned pair is refused before anything is submitted", async () => {
-  const { server, url, submitted } = await serve({ specVersion: 26 });
+  const { server, url, submitted } = await serve({ specVersion: 27 });
   try {
     await assert.rejects(() => submitCall(new RpcClient(url), SEED, CALL, EXPECTED), /refusing to sign/);
     assert.equal(submitted.length, 0);
