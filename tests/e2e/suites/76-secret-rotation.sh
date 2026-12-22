@@ -142,6 +142,12 @@ fi
 row1_lease="$(sed -n 's/^lease: *//p' "$row1_out" | head -1)"
 row1_provider="$(sed -n 's/^provider: *//p' "$row1_out" | head -1)"
 [[ "$row1_lease" =~ ^[0-9]+$ ]] || fail "row 1: tenantctl did not report a lease id (see $row1_out)"
+# The lease must name THIS pull Agent. The chain account is the Agent's
+# `agent-cli account` (the raw Ed25519 public key), not its join id (a hash of
+# that key), so the comparison is against the chain account the fixture derived.
+if [[ "$row1_provider" != "$agent_chain_account" ]]; then
+  fail "row 1: the lease landed on provider $row1_provider, not on this suite's pull Agent (chain account $agent_chain_account, zone $zone_70) -- the zone did not steer the chain's choice"
+fi
 
 wait_until 180 3 "the Agent to deploy the workload with its secret (start.log)" \
   grep -q "pull-path deploy succeeded from a verified tenant-signed spec" "$agent_dir/start.log" \
