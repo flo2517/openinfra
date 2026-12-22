@@ -168,3 +168,21 @@ func TestVerifyProviderRefusesNonDevChainWithNoOverride(t *testing.T) {
 		t.Fatalf("verify-provider must have no non-dev override, got %v", err)
 	}
 }
+
+func TestSetEscrowPauseSignsFromAnUnfinalizedBlockOnlyWhenAsked(t *testing.T) {
+	for _, pause := range []string{"--pause", "--resume"} {
+		parsed, err := parseSetEscrowPause([]string{pause})
+		if err != nil || parsed.finalityStalled || parsed.pause != (pause == "--pause") {
+			t.Fatalf("%s: %+v, %v", pause, parsed, err)
+		}
+	}
+	parsed, err := parseSetEscrowPause([]string{"--pause", "--finality-stalled"})
+	if err != nil || !parsed.finalityStalled || !parsed.pause {
+		t.Fatalf("flagged pause: %+v, %v", parsed, err)
+	}
+	for _, args := range [][]string{nil, {"--finality-stalled"}, {"--pause", "--resume"}, {"--pause", "--force"}, {"--resume", "--finality-stalled"}} {
+		if _, err := parseSetEscrowPause(args); err == nil {
+			t.Fatalf("%v: want an error", args)
+		}
+	}
+}
