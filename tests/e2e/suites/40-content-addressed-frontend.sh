@@ -199,10 +199,19 @@ if [[ "$after_status" == "200" ]]; then
 elif [[ "$after_status" != "404" ]]; then
   fail ".well-known after the takedown = HTTP $after_status, want 404 (nothing left) or another release"
 fi
-revoked_origin_status="$(curl -s -o /dev/null -w '%{http_code}' \
-  -H 'Origin: https://e2e-40-allowed.example.org' "http://${control_plane_http}/api/v1/me")"
-[[ "$revoked_origin_status" == "403" ]] || fail "after the takedown the revoked release's origin = HTTP $revoked_origin_status, want 403 (no longer trusted)"
-log "takedown: the revoked release is no longer served, and its login origin is no longer trusted"
+# The dashboard caches the trusted origins for originAllowlistTTL (10 s,
+# control-plane/internal/dashboard/cors.go), so the cutoff takes effect within
+# that window, not in the same instant as the revoke. Poll for at most 30 s.
+revoked_origin_status=""
+revoke_deadline=$(( $(date +%s) + 30 ))
+while (( $(date +%s) < revoke_deadline )); do
+  revoked_origin_status="$(curl -s -o /dev/null -w '%{http_code}' \
+    -H 'Origin: https://e2e-40-allowed.example.org' "http://${control_plane_http}/api/v1/me")"
+  [[ "$revoked_origin_status" == "403" ]] && break
+  sleep 2
+done
+[[ "$revoked_origin_status" == "403" ]] || fail "after the takedown the revoked release's origin = HTTP $revoked_origin_status after 30 s, want 403 (no longer trusted)"
+log "takedown: the revoked release is no longer served, and its login origin stopped being trusted within the 10 s cache window"
 
 # --- 6) §11(c): the first gateway stops; the second still serves the content --
 register_cleanup "compose_fe_restore_ipfs"
