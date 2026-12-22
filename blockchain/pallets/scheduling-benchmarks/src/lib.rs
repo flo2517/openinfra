@@ -64,6 +64,7 @@ pub const MAX_CANDIDATES: u32 = 1024;
 pub trait Config:
     pallet_escrow::Config
     + pallet_governance::Config
+    + pallet_network_validator::Config
     + pallet_openinfra_lease::Config
     + pallet_provider_registry::Config
     + pallet_reputation::Config
@@ -288,3 +289,4 @@ pub fn setup_candidates<T: Config>(n: u32) {
 
 pub mod benchmarks;
 pub mod escrow;
+pub mod ratings;

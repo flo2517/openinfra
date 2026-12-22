@@ -2256,6 +2256,53 @@ impl pallet_network_validator::EscrowPayerInspector<interface::AccountId>
     }
 }
 
+/// Measured (`RatingsBench`): the largest active set and the most submissions
+/// or counted validators.
+pub struct NetworkValidatorWeightInfo;
+impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
+    fn register_validator() -> Weight {
+        measured(77_380_000, 9_321, 9, 5)
+    }
+
+    fn request_exit() -> Weight {
+        measured(48_090_000, 9_319, 6, 4)
+    }
+
+    fn withdraw_unbonded() -> Weight {
+        measured(65_510_000, 9_429, 8, 6)
+    }
+
+    fn suspend() -> Weight {
+        measured(43_120_000, 9_319, 6, 4)
+    }
+
+    fn reinstate() -> Weight {
+        measured(48_010_000, 9_287, 6, 4)
+    }
+
+    fn submit_evidence() -> Weight {
+        measured(78_350_000, 11_716, 9, 3)
+    }
+
+    fn close_round() -> Weight {
+        measured(446_100_000, 13_978, 72, 68)
+    }
+
+    // Three dispute calls: proof size, reads and writes include `DisputesOf`;
+    // the ref times were measured before it.
+    fn dispute_round() -> Weight {
+        measured(302_900_000, 18_842, 47, 39)
+    }
+
+    fn resolve_dispute() -> Weight {
+        measured(1_263_000_000, 27_598, 109, 104)
+    }
+
+    fn expire_dispute() -> Weight {
+        measured(283_900_000, 9_819, 44, 39)
+    }
+}
+
 impl pallet_network_validator::Config for Runtime {
     type Currency = Balances;
     type ReputationUpdater = ScoringReputationUpdater;
@@ -2289,7 +2336,7 @@ impl pallet_network_validator::Config for Runtime {
     type DisputeBond = ValidatorDisputeBond;
     type MaxOpenDisputesPerAccount = ValidatorMaxOpenDisputes;
     type DisputeResolutionPeriod = ValidatorDisputeResolutionPeriod;
-    type WeightInfo = ();
+    type WeightInfo = NetworkValidatorWeightInfo;
 }
 
 /// Bridges `pallet-network-validator`'s bonded set into
@@ -2791,6 +2838,7 @@ mod benches {
         // ADR-049 stage A (issue #333): pallet-governance's four extrinsics.
         [pallet_governance, GovernanceBench::<Runtime>]
         [pallet_escrow, EscrowBench::<Runtime>]
+        [pallet_network_validator, RatingsBench::<Runtime>]
     );
 }
 
@@ -2883,6 +2931,7 @@ impl_runtime_apis! {
             use frame_benchmarking::BenchmarkList;
             use pallet_scheduling_benchmarks::{
                 escrow::EscrowBench,
+                ratings::RatingsBench,
                 GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
             };
 
@@ -2902,6 +2951,7 @@ impl_runtime_apis! {
             use frame_benchmarking::BenchmarkBatch;
             use pallet_scheduling_benchmarks::{
                 escrow::EscrowBench,
+                ratings::RatingsBench,
                 GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
             };
             use sp_storage::TrackedStorageKey;
@@ -4333,6 +4383,7 @@ mod tests {
             signature: [0; 64],
         };
 
+        let dimension = pallet_network_validator::ScoreDimension::Compute;
         let calls: Vec<RuntimeCall> = vec![
             pallet_escrow::Call::release_payout { lease_id: 1 }.into(),
             pallet_escrow::Call::fund_escrow {
@@ -4367,13 +4418,43 @@ mod tests {
             .into(),
             pallet_escrow::Call::release_quarantined_escrow { lease_id: 1 }.into(),
             pallet_escrow::Call::set_paused { paused: true }.into(),
+            pallet_network_validator::Call::register_validator { stake: u64::MAX }.into(),
+            pallet_network_validator::Call::request_exit {}.into(),
+            pallet_network_validator::Call::withdraw_unbonded {}.into(),
+            pallet_network_validator::Call::submit_evidence {
+                provider: who.clone(),
+                round: 1,
+                dimension,
+                score_bps: 10_000,
+                sample_count: u32::MAX,
+                payload_hash: hash,
+            }
+            .into(),
+            pallet_network_validator::Call::close_round {
+                provider: who.clone(),
+                round: 1,
+                dimension,
+            }
+            .into(),
+            pallet_network_validator::Call::dispute_round {
+                provider: who.clone(),
+                round: 1,
+                dimension,
+            }
+            .into(),
+            pallet_network_validator::Call::expire_dispute {
+                provider: who.clone(),
+                round: 1,
+                dimension,
+            }
+            .into(),
         ];
         for call in &calls {
             assert!(weight(call).all_lte(max), "{call:?}: {:?}", weight(call));
         }
 
         // Calls governance runs carry its own weight on top.
-        let rulings: [RuntimeCall; 3] = [
+        let rulings: [RuntimeCall; 6] = [
             pallet_escrow::Call::resolve_dispute {
                 lease_id: 1,
                 outcome: pallet_escrow::DisputeOutcome::PayProvider(u64::MAX),
@@ -4382,6 +4463,21 @@ mod tests {
             pallet_escrow::Call::set_fee_basis_points { new_bps: 500 }.into(),
             pallet_escrow::Call::set_treasury_account {
                 new_account: who.clone(),
+            }
+            .into(),
+            pallet_network_validator::Call::suspend {
+                validator: who.clone(),
+            }
+            .into(),
+            pallet_network_validator::Call::reinstate {
+                validator: who.clone(),
+            }
+            .into(),
+            pallet_network_validator::Call::resolve_dispute {
+                provider: who,
+                round: 1,
+                dimension,
+                uphold: true,
             }
             .into(),
         ];
