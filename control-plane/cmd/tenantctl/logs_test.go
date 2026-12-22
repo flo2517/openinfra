@@ -237,3 +237,53 @@ func TestOversizeSealedFileIsRefusedBeforeRead(t *testing.T) {
 		t.Fatal("an oversize file must be refused")
 	}
 }
+
+// The reader's file path on the Agent's own output: readSealedBatches takes the .sealed
+// files the fetch leaves, and the report shows the gap the Agent declared.
+func TestReaderOverTheAgentWrittenFiles(t *testing.T) {
+	const dir = "../../pkg/tenantobjects/testdata/agent-written"
+	raw, err := os.ReadFile(filepath.Join(dir, "keys.json"))
+	if err != nil {
+		t.Fatalf("read keys: %v", err)
+	}
+	var k struct {
+		GenesisHex         string `json:"genesis_hex"`
+		RecipientSeedHex   string `json:"recipient_seed_hex"`
+		SignerPublicKeyHex string `json:"signer_public_key_hex"`
+		LeaseID            uint64 `json:"lease_id"`
+	}
+	if err := json.Unmarshal(raw, &k); err != nil {
+		t.Fatalf("parse keys: %v", err)
+	}
+	seed, _ := hex.DecodeString(k.RecipientSeedHex)
+	sk, err := hybridkem.NewPrivateKey(seed)
+	if err != nil {
+		t.Fatalf("recipient key: %v", err)
+	}
+	var genesis [32]byte
+	gb, _ := hex.DecodeString(k.GenesisHex)
+	copy(genesis[:], gb)
+	signer, _ := hex.DecodeString(k.SignerPublicKeyHex)
+
+	batches, err := readSealedBatches(dir, k.LeaseID, observationbatch.StreamStdout)
+	if err != nil {
+		t.Fatalf("read the Agent's files: %v", err)
+	}
+	if len(batches) != 3 {
+		t.Fatalf("read %d batches, want 3", len(batches))
+	}
+	var out, report bytes.Buffer
+	found, err := reportVerifiedLogs(&out, &report, sk, genesis, signer, batches, time.Now(), false)
+	if err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	if len(found.Gaps) != 1 {
+		t.Fatalf("gaps = %+v", found.Gaps)
+	}
+	if !strings.Contains(report.String(), "declared gap: sequences 1 through 1 were not recorded (1 records, 6 bytes dropped)") {
+		t.Fatalf("the Agent's gap is not in the report:\n%s", report.String())
+	}
+	if !strings.Contains(report.String(), "verified from sequence 0 through 5") {
+		t.Fatalf("coverage:\n%s", report.String())
+	}
+}
