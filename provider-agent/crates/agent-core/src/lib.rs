@@ -538,6 +538,11 @@ pub struct ExecutorSettings {
     /// Control Plane endpoint is a loopback or private address.
     #[serde(default)]
     pub allow_unenforced_disk_quota_dev: bool,
+    /// ADR-079: gives the workloads of one verified tenant a network of
+    /// their own, on which they reach each other. Off by default: every
+    /// workload is then isolated from every other.
+    #[serde(default)]
+    pub tenant_networks: bool,
     /// ADR-033 §6/§7: the VM-workload ceiling, independent of
     /// `max_workloads` -- VMs carry meaningfully heavier per-instance
     /// overhead (a full guest kernel and its own memory footprint before
@@ -671,6 +676,7 @@ impl Default for ExecutorSettings {
             max_container_disk_mb: default_max_disk_mb(),
             max_volume_disk_mb: default_max_disk_mb(),
             allow_unenforced_disk_quota_dev: false,
+            tenant_networks: false,
             // ADR-033 §7: VM support is off by default, full stop --
             // even on hardware that would otherwise pass the KVM probe.
             max_vm_workloads: 0,

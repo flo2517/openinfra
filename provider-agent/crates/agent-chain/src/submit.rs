@@ -1123,6 +1123,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            tenant: None,
         }
     }
 

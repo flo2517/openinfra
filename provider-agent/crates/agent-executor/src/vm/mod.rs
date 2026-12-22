@@ -270,6 +270,7 @@ impl VmExecutor {
             // precedent immediately above.
             security_group_rules: None,
             security_groups_applied: false,
+            tenant: None,
         })
     }
 

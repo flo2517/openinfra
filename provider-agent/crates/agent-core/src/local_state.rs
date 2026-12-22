@@ -162,6 +162,11 @@ pub struct SecurityGroupRule {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkloadRecord {
     pub workload_id: String,
+    /// The verified tenant whose network the workload's container is on
+    /// (ADR-079). `None`: the shared network, where it reaches no other
+    /// workload.
+    #[serde(default)]
+    pub tenant: Option<[u8; 32]>,
     pub lease_id: String,
     pub image: String,
     pub spec_hash: [u8; 32],
@@ -1038,6 +1043,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            tenant: None,
         };
         {
             let state = LocalState::open(directory.path()).expect("open state");
@@ -1083,6 +1089,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            tenant: None,
         };
         state
             .reserve_workload(&record("w1", "42"), 8)
@@ -1126,6 +1133,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            tenant: None,
         };
         let first = record("w1", WorkloadPhase::Provisioning);
         state.reserve_workload(&first, 1).expect("reserve");
@@ -1182,6 +1190,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            tenant: None,
         };
         let vm_record = |id: &str| WorkloadRecord {
             gpu_devices: Vec::new(),
@@ -1199,6 +1208,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            tenant: None,
         };
 
         // A container workload at max_active=1 fills the Container

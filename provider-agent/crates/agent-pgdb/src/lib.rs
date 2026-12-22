@@ -110,6 +110,9 @@ pub fn container_spec(spec: &PgSpec, secrets_dir: std::path::PathBuf) -> Contain
         spec.workload_id.to_string(),
     );
     ContainerSpec {
+        // The shared network, on which it reaches no workload. `provision` refuses before
+        // this is used; its wiring sets the tenant network here.
+        network: None,
         name: format!("openinfra-pg-{}", spec.workload_id),
         image: spec.image.clone(),
         labels,
