@@ -111,6 +111,12 @@ version, any overrun, and trailing bytes, and bounds the envelope and signature 
 
 ## Limits written down
 
+- The provider seals and numbers the records itself. The chain proves that the store and the reader did
+  not change a batch after it was sealed. It does not prove that the provider recorded everything.
+- Until the reader remembers the last verified sequence and link per lease and stream, a later read cannot
+  tell that a stream was shortened or sealed again.
+- The key statement has no date or counter. An old statement stays valid while the Ed25519 key on chain is
+  the same. This is harmless unless both halves of the composite key are lost together.
 - Memory is metered as the working set (usage minus reclaimable file cache), a billing rule to confirm
   by Florian. When Docker reports no cache breakdown, the sample records no RAM and logs a warning. No
   Prometheus counter is raised for it yet.
