@@ -257,7 +257,9 @@ func TestWhatIsNotServedSaysSoAndChangesNothing(t *testing.T) {
 		method, target string
 		headers        []string
 	}{
-		{http.MethodGet, "/", nil},
+		{http.MethodPut, "/", nil},
+		{http.MethodGet, "/?acl", nil},
+		{http.MethodGet, "/", []string{"Range", "bytes=0-0"}},
 		{http.MethodPut, "/bucket", nil},
 		{http.MethodHead, "/bucket", nil},
 		{http.MethodGet, "/bucket", nil},
@@ -467,4 +469,28 @@ func TestListWithADelimiter(t *testing.T) {
 	w := f.do(http.MethodGet, "/bucket?list-type=2&delimiter=%2F&prefix=a%2F&encoding-type=url", "")
 	f.expect(w, http.StatusOK, "<Delimiter>/</Delimiter>")
 	f.expect(w, http.StatusOK, "<CommonPrefixes><Prefix>a/b/</Prefix></CommonPrefixes>")
+}
+
+func TestListBuckets(t *testing.T) {
+	f := newFixture(t)
+	f.expect(f.do(http.MethodGet, "/", ""), http.StatusOK, "ListAllMyBucketsResult")
+	for _, name := range []string{"zeta.json", "alpha.json", "alpha.json.lock", "Not.json", "notes.txt", "a..b.json"} {
+		if err := os.WriteFile(filepath.Join(f.directory, name), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(f.directory, "folder.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.create("/beta/k") // an unfinished upload makes no bucket
+	w := f.do(http.MethodGet, "/?x-id=ListBuckets", "")
+	var result struct {
+		Names []string `xml:"Buckets>Bucket>Name"`
+	}
+	if err := xml.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(result.Names, []string{"alpha", "zeta"}) {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
 }

@@ -133,6 +133,10 @@ s3_status() {
 cmp "$work/big" "$work/s3.out" || fail "S3 get came back different"
 [[ "$(s3_status "$s3/e2e-bucket?list-type=2&prefix=dir%2F")" == 200 ]] || fail "S3 list"
 grep -q '<Key>dir/big</Key>' "$work/s3.out" || fail "S3 list does not name the object"
+[[ "$(s3_status "$s3/e2e-bucket?list-type=2&delimiter=%2F")" == 200 ]] || fail "S3 list with a delimiter"
+grep -q '<Prefix>dir/</Prefix></CommonPrefixes>' "$work/s3.out" || fail "S3 list does not name the common prefix"
+[[ "$(s3_status "$s3/")" == 200 ]] || fail "S3 list buckets"
+grep -q '<Name>e2e-bucket</Name>' "$work/s3.out" || fail "S3 does not list the bucket"
 [[ "$(s3_status -X DELETE "$s3/e2e-bucket/dir/big")" == 204 ]] || fail "S3 delete"
 [[ "$(s3_status "$s3/e2e-bucket/dir/big")" == 404 ]] || fail "S3 get after delete"
 

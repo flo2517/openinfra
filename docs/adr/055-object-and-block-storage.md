@@ -522,8 +522,8 @@ Status: Accepted 2026-12-21. Decided by the coordinator under Florian's delegati
 covered by this delegation.
 
 **Context.** At their default settings AWS clients switch to multipart upload and to ranged downloads above
-8 MiB, and the AWS CLI 2 sends a chunked body with a trailing checksum even for a few bytes. §5 answered
-`501` to all three. A store that fails with the default settings of every AWS client is not usable.
+8 MiB, the AWS CLI 2 sends a chunked body with a trailing checksum even for a few bytes, and `aws s3 ls`
+lists buckets, then one level of keys. §5 answered `501` to all of these. A store that fails with the default settings of every AWS client is not usable.
 
 This amends §5 and settles open questions 10 and 11, for the gateway of
 [ADR-068](068-storage-nodes-and-encrypted-objects.md) §8. Nodes, the object format, the index and the
@@ -533,6 +533,9 @@ manifest do not change.
 
 1. **Operations added:** `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`,
    `AbortMultipartUpload`. `ListParts`, `ListMultipartUploads` and `UploadPartCopy` still answer `501`.
+   `ListObjectsV2` also takes the delimiter `/` and answers `CommonPrefixes`, paged together with the keys,
+   so that `aws s3 ls s3://bucket/` works; any other delimiter answers `501`. `ListBuckets` names the buckets
+   something was put in, so that a bare `aws s3 ls` works.
 2. **Parts stay on the tenant's machine until completion, encrypted.** Each is sealed in the format of
    ADR-068 §4 under its own random key, wrapped to the tenant's secrets root, in a `0700` directory beside
    the bucket indexes (files `0600`). An unfinished upload survives a restart of the gateway, and no node

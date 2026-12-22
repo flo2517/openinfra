@@ -201,11 +201,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bucket, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
-	if !bucketName.MatchString(bucket) || strings.Contains(bucket, "..") {
-		if bucket == "" {
-			errNotImplemented("listing buckets is not supported").write(w, r)
-			return
-		}
+	if r.URL.Path == "/" {
+		g.listBuckets(w, r, payload)
+		return
+	}
+	if !validBucket(bucket) {
 		(&apiError{http.StatusBadRequest, "InvalidBucketName", "the bucket name is not valid"}).write(w, r)
 		return
 	}
@@ -256,6 +256,7 @@ type operation int
 const (
 	opUnknown operation = iota
 	opList
+	opListBuckets
 	opPut
 	opGet
 	opHead
@@ -572,6 +573,57 @@ type listedObject struct {
 	ETag         string
 	Size         uint64
 	StorageClass string
+}
+
+func validBucket(name string) bool {
+	return bucketName.MatchString(name) && !strings.Contains(name, "..")
+}
+
+type listedBucket struct {
+	Name         string
+	CreationDate string
+}
+
+// listBuckets names the buckets that have an index: those something was put
+// in. Its date is that of the index file's last change.
+func (g *Gateway) listBuckets(w http.ResponseWriter, r *http.Request, payload string) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		errInvalidRequest("malformed query string").write(w, r)
+		return
+	}
+	query.Del("x-id")
+	if r.Method != http.MethodGet || len(query) > 0 {
+		errNotImplemented("this operation is not supported").write(w, r)
+		return
+	}
+	if unsupported := unsupportedHeader(r.Header, opListBuckets, payload); unsupported != "" {
+		errNotImplemented("the header "+unsupported+" is not supported").write(w, r)
+		return
+	}
+	// In name order, which is S3's order.
+	entries, err := os.ReadDir(g.config.Directory)
+	if err != nil {
+		g.fail(w, r, err)
+		return
+	}
+	var buckets []listedBucket
+	for _, entry := range entries {
+		name, ok := strings.CutSuffix(entry.Name(), ".json")
+		if !ok || !entry.Type().IsRegular() || !validBucket(name) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			g.fail(w, r, err)
+			return
+		}
+		buckets = append(buckets, listedBucket{name, info.ModTime().UTC().Format(listTime)})
+	}
+	writeXML(w, http.StatusOK, struct {
+		XMLName xml.Name       `xml:"http://s3.amazonaws.com/doc/2006-03-01/ ListAllMyBucketsResult"`
+		Buckets []listedBucket `xml:"Buckets>Bucket"`
+	}{Buckets: buckets})
 }
 
 type commonPrefix struct {

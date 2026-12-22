@@ -33,13 +33,14 @@ None: boto3 and the AWS CLI (1 and 2) work at their defaults, with multipart upl
 | `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, `AbortMultipartUpload` | The parts make one object of at most 256 MiB. See [Unfinished uploads](#unfinished-uploads). |
 | `GetObject` | Whole object, or one byte range; `If-Match`. What is asked is downloaded and verified before the first byte is answered. |
 | `HeadObject`, `DeleteObject` | Yes. Deleting an absent key succeeds. |
-| `ListObjectsV2` | `prefix`, `max-keys` (at most 1000), `continuation-token`, `encoding-type=url`. **No `delimiter`**, so `aws s3 ls` needs `--recursive`. |
+| `ListObjectsV2` | `prefix`, `delimiter=/` (common prefixes), `max-keys` (at most 1000), `continuation-token`, `encoding-type=url`. Any other delimiter answers `501`. |
+| `ListBuckets` | The buckets something was put in. A bucket's date is that of the last change of its index. |
 
 Every other operation answers `501 NotImplemented`, including:
 
 - `CopyObject`, `UploadPartCopy`, `DeleteObjects`;
 - `ListParts`, `ListMultipartUploads`;
-- bucket operations: create, delete, head, list;
+- bucket operations: create, delete, head;
 - `ListObjects` (version 1);
 - several ranges in one request, and conditional requests other than `If-Match` on `GetObject`;
 - versioning, ACLs, policies, tagging, object lock, lifecycle, CORS, website hosting;
