@@ -520,7 +520,7 @@ mod tests {
 #[cfg(test)]
 mod adapter_tests {
     use super::*;
-    use agent_core::callerauth::LeaseView;
+    use agent_core::callerauth::{LeaseView, LeaseViewState};
 
     const PROVIDER: [u8; 32] = [2; 32];
     const OTHER: [u8; 32] = [9; 32];
@@ -528,11 +528,12 @@ mod adapter_tests {
     const UUID: &str = "6f1d2c3a-0000-4000-8000-000000000001";
 
     fn view(provider: [u8; 32], active: bool) -> LeaseView {
-        LeaseView {
-            provider,
-            consumer: CONSUMER,
-            active,
-        }
+        let state = if active {
+            LeaseViewState::Active
+        } else {
+            LeaseViewState::Ended
+        };
+        LeaseView::new(provider, CONSUMER, state)
     }
 
     #[test]
