@@ -3122,6 +3122,12 @@ mod tests {
     async fn deploy_materializes_secrets_mounts_them_and_stop_erases_them() {
         let directory = tempfile::tempdir().expect("directory");
         let secrets_root = tempfile::tempdir().expect("secrets root");
+        // A secrets base must be owner-only: the store refuses one other accounts can enter.
+        std::fs::set_permissions(
+            secrets_root.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("owner-only secrets root");
         let engine = Arc::new(FakeEngine::default());
         let mut executor = executor(engine.clone(), directory.path(), 2);
         executor.secret_store = SecretStore::allowing_disk(secrets_root.path());
@@ -5191,6 +5197,8 @@ mod routing_tests {
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
             tsi_public_key: Vec::new(),
+            image_layers: None,
+            database: None,
             image: "busybox:1.36".to_string(),
             limits: Some(agent_api::proto::ResourceLimits {
                 gpu_count: 0,
@@ -5217,6 +5225,8 @@ mod routing_tests {
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
             tsi_public_key: Vec::new(),
+            image_layers: None,
+            database: None,
             image: String::new(),
             limits: Some(agent_api::proto::ResourceLimits {
                 gpu_count: 0,

@@ -102,6 +102,16 @@ storage:
 - Blobs are files under `<path>/blobs/<tenant key>/<blob id>`. Removing a tenant from the list stops serving their blobs but does not delete them: delete the tenant's directory to reclaim the space.
 - To turn it off, set `enabled: false` and restart.
 
+## Secrets directory (ADR-051 §5)
+
+The Agent writes tenant secrets under `OPENINFRA_AGENT_SECRETS_DIR` (default `/run/openinfra/secrets`).
+The directory must be memory-backed, and it must be owner-only: the Agent refuses a base that group or
+others can access. If you mount a tmpfs there by hand, give it the owner-only mode:
+
+    tmpfs /run/openinfra/secrets tmpfs size=16m,mode=0700 0 0
+
+An existing base with a wider mode is refused with the same message; fix it with `chmod 700 <base>`.
+
 ## GPU passthrough (ADR-054)
 
 Off by default. To let workloads use GPUs, the host needs the NVIDIA driver, the NVIDIA Container Toolkit registered with Docker, and `nvidia-smi` visible to the Agent process. Then set in `config.yaml`:

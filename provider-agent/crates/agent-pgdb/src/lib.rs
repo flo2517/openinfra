@@ -129,17 +129,79 @@ pub fn container_spec(spec: &PgSpec, secrets_dir: std::path::PathBuf) -> Contain
     }
 }
 
-/// Provision: validate, store the password as a secret, ensure the volume, create
-/// the container. The container is not started here.
+/// The disk quota a database runs under (ADR-079 §4 and §5). There is no value that means
+/// "no quota": a database cannot be placed without one of these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiskQuota {
+    /// The container layer and the volume are size-limited, and the probe confirmed it.
+    Enforced,
+    /// The development waiver of ADR-079 §5 is in effect on this Agent. Outside development
+    /// (`development: false`) it is refused.
+    Waived { development: bool },
+}
+
+/// Where a database runs: its disk quota and the tenant's own network (ADR-079 §6). Both are
+/// required; the library never falls back to the shared network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    pub quota: DiskQuota,
+    /// The tenant network name from `ensure_tenant_network`. `None` is refused.
+    pub tenant_network: Option<String>,
+}
+
+/// Refuses a placement that would run a database without a quota outside development, or
+/// without the tenant's own network. Nothing is written or created on refusal.
+pub fn check_placement(placement: &Placement) -> Result<(), PgError> {
+    match &placement.quota {
+        DiskQuota::Enforced => {}
+        DiskQuota::Waived { development: true } => {}
+        DiskQuota::Waived { development: false } => {
+            return Err(PgError::Refused(
+                "a database needs an enforced disk quota outside development (ADR-079 §5)".into(),
+            ))
+        }
+    }
+    if placement.tenant_network.as_deref().unwrap_or("").is_empty() {
+        return Err(PgError::Refused(
+            "a database needs its tenant's own network (ADR-079 §6); the shared network is refused"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Provision: validate, check the placement, store the password as a secret, ensure the volume,
+/// create the container. The container is not started here.
+///
+/// The tenant network is not yet attached to the container: that needs the `network` field of
+/// `ContainerSpec` from ADR-079 patch 0005, which is not on main. Until it is, a valid placement
+/// is refused with `NotImplemented`, so no database can be created on the shared network.
 pub async fn provision(
     engine: &dyn ContainerEngine,
     store: &SecretStore,
     spec: &PgSpec,
     password: &str,
+    placement: &Placement,
 ) -> Result<PgInstance, PgError> {
     validate_image(&spec.image)?;
     validate_ident("username", &spec.username)?;
     validate_ident("database", &spec.database)?;
+    check_placement(placement)?;
+    // Nothing is written or created until the network can be attached (see above).
+    let _ = (engine, store, password);
+    Err(PgError::NotImplemented(
+        "the tenant network attachment waits for ADR-079 patch 0005 (ContainerSpec::network)",
+    ))
+}
+
+/// The container step of `provision`. Not called until the tenant network can be attached.
+#[allow(dead_code)]
+async fn create_database(
+    engine: &dyn ContainerEngine,
+    store: &SecretStore,
+    spec: &PgSpec,
+    password: &str,
+) -> Result<PgInstance, PgError> {
     if password.is_empty() {
         return Err(PgError::Refused("an empty password is refused".into()));
     }

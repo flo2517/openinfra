@@ -12,7 +12,7 @@ use std::path::Path;
 use bollard::container::{ListContainersOptions, StartContainerOptions};
 use bollard::Docker;
 
-use crate::pause::{Gate, Mount, Runtime};
+use crate::pause::{Gate, Mount, Runtime, StartMounts, CONTAINER_GONE};
 
 /// The label the executor puts on every container it runs.
 pub const MANAGED_LABEL: &str = "openinfra.managed";
@@ -44,11 +44,12 @@ impl DockerRuntime {
         self.tokio.block_on(self.docker.ping()).is_ok()
     }
 
-    /// Starts a container for the Agent's own start path. A container held by a
-    /// snapshot pass is refused until the pass ends.
-    pub fn start(&self, container: &str) -> Result<(), String> {
+    /// Starts a container for the Agent's own start path. The caller passes the
+    /// container's mounts. A container held by a snapshot pass, or one that mounts a
+    /// volume a pass is reading, is refused until the pass ends.
+    pub fn start(&self, container: &str, mounts: StartMounts) -> Result<(), String> {
         self.gate
-            .check_start(container)
+            .check_start(container, mounts.paths())
             .map_err(|e| e.to_string())?;
         self.tokio
             .block_on(
@@ -61,7 +62,18 @@ impl DockerRuntime {
     fn inspect(&self, id: &str) -> Result<bollard::models::ContainerInspectResponse, String> {
         self.tokio
             .block_on(self.docker.inspect_container(id, None))
-            .map_err(|e| e.to_string())
+            .map_err(gone_or)
+    }
+}
+
+/// The runtime's text for an error, with a container the daemon no longer has
+/// reported as `CONTAINER_GONE`, so a release can count it as done.
+fn gone_or(e: bollard::errors::Error) -> String {
+    match e {
+        bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        } => CONTAINER_GONE.to_owned(),
+        other => other.to_string(),
     }
 }
 
@@ -119,13 +131,13 @@ impl Runtime for DockerRuntime {
     fn pause(&self, container: &str) -> Result<(), String> {
         self.tokio
             .block_on(self.docker.pause_container(container))
-            .map_err(|e| e.to_string())
+            .map_err(gone_or)
     }
 
     fn unpause(&self, container: &str) -> Result<(), String> {
         self.tokio
             .block_on(self.docker.unpause_container(container))
-            .map_err(|e| e.to_string())
+            .map_err(gone_or)
     }
 }
 
@@ -193,7 +205,8 @@ mod tests {
                 config,
             ))
             .expect("create the test container");
-        rt.start(&created.id).expect("start the test container");
+        rt.start(&created.id, StartMounts::NoVolumes)
+            .expect("start the test container");
 
         let record_dir = std::env::temp_dir().join(format!("pause-docker-rec-{nanos}"));
         std::fs::create_dir_all(&record_dir).unwrap();
@@ -208,7 +221,7 @@ mod tests {
             crate::pause::DEFAULT_PAUSE_CEILING,
             || {
                 let paused = rt.is_paused(&created.id)?;
-                let refused = gate.check_start(&created.id).is_err();
+                let refused = gate.check_start(&created.id, &[]).is_err();
                 Ok::<_, String>((paused, refused))
             },
         )

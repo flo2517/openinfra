@@ -1,6 +1,6 @@
 // OpenInfra tenant SDK for TypeScript (ADR-062 Stage D). It mirrors the Go
 // tenant client's encoders and signing, and is checked against the same
-// vectors (sdk/vectors/tenant-vectors.json). It has no runtime dependencies.
+// vectors (sdk/vectors/tenant-vectors.json). Its only runtime dependency, @noble/post-quantum, is used by the experimental HPKE entry point alone.
 
 export { compact } from "./scale.js";
 export { toHex, fromHex } from "./bytes.js";

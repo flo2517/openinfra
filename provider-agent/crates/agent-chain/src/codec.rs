@@ -489,6 +489,10 @@ pub const SPEC_HASH_DOMAIN_V2: &[u8] = b"openinfra-spec-v2\0";
 /// the spec, rather than running it without the block.
 pub const SPEC_HASH_DOMAIN_V3: &[u8] = b"openinfra-spec-v3\0";
 
+/// The salt prefix of the pinned spec serialization (`salt(32) ‖ proto`). Shared by the
+/// commitment, the admission and the decode: one length, fixed in the public functions.
+pub const SPEC_SALT_BYTES: usize = 32;
+
 /// `pallet_timestamp`'s runtime pallet name in storage keys (the chain's own
 /// clock -- the pull path's lease_end wall-clock anchor, delivery.rs).
 pub const TIMESTAMP_PALLET_NAME: &str = "Timestamp";
@@ -609,6 +613,8 @@ pub fn decode_timestamp_now(bytes: &[u8]) -> Result<u64, CodecError> {
 /// recomputes it over the opened envelope's plaintext and compares with the
 /// finalized lease's `resource_hash` -- a mismatch is a named refusal
 /// (delivery.rs), never a deploy.
+/// v2 formula only, kept for the v2 vectors. It is NOT the pinned commitment: use
+/// [`spec_commitment`], which chooses the domain from the spec's own fields.
 pub fn spec_hash_v2(spec_bytes: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -623,10 +629,20 @@ pub const MUST_UNDERSTAND_FIELDS: &[u32] = &[17, 18, 19];
 
 /// The commitment of a spec (ADR-045 Amendment 6). The domain is chosen from the spec's own
 /// top-level fields: v3 when any must-understand field is present, v2 otherwise. Only the
-/// chosen domain is computed; a caller never picks one. `payload_offset` is where the proto
-/// starts (the salt prefix for the pinned form, 0 for a bare proto). Bytes that do not scan
-/// are an error, never a v2 hash.
-pub fn spec_commitment(spec_bytes: &[u8], payload_offset: usize) -> Result<[u8; 32], String> {
+/// chosen domain is computed; a caller never picks one. The pinned spec is `salt ‖ proto`;
+/// the scan starts after the fixed `SPEC_SALT_BYTES`, so no caller can move it. Bytes that
+/// do not scan are an error, never a v2 hash.
+pub fn spec_commitment(spec_bytes: &[u8]) -> Result<[u8; 32], String> {
+    commitment_at(spec_bytes, SPEC_SALT_BYTES)
+}
+
+/// The commitment of a bare proto payload (no salt), for tests of the scan itself.
+#[cfg(test)]
+pub fn bare_payload_commitment(payload: &[u8]) -> Result<[u8; 32], String> {
+    commitment_at(payload, 0)
+}
+
+fn commitment_at(spec_bytes: &[u8], payload_offset: usize) -> Result<[u8; 32], String> {
     use sha2::{Digest, Sha256};
     let payload = spec_bytes
         .get(payload_offset..)
@@ -719,11 +735,11 @@ pub fn top_level_fields(proto: &[u8]) -> Result<Vec<u32>, String> {
 /// The Agent's field admission for a spec whose commitment verified (ADR-045 Amendment 6).
 /// A v2 spec is admitted as before, unknown fields included. A v3 spec is admitted only when
 /// every must-understand field and every other top-level field is one this build supports.
-pub fn admit_spec_fields(
-    spec_bytes: &[u8],
-    payload_offset: usize,
-    supported: &[u32],
-) -> Result<(), String> {
+pub fn admit_spec_fields(spec_bytes: &[u8], supported: &[u32]) -> Result<(), String> {
+    admit_at(spec_bytes, SPEC_SALT_BYTES, supported)
+}
+
+fn admit_at(spec_bytes: &[u8], payload_offset: usize, supported: &[u32]) -> Result<(), String> {
     let payload = spec_bytes
         .get(payload_offset..)
         .ok_or("the spec is shorter than its salt prefix")?;
@@ -757,22 +773,24 @@ mod spec_commitment_tests {
             .iter()
             .map(|v| v.as_u64().unwrap() as u32)
             .collect();
-        let offset = doc["payload_offset"].as_u64().unwrap() as usize;
+        assert_eq!(
+            doc["salt_bytes"].as_u64().unwrap() as usize,
+            SPEC_SALT_BYTES
+        );
         for case in doc["cases"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
             let spec = hex::decode(case["spec_hex"].as_str().unwrap()).unwrap();
             match case["domain"].as_str() {
                 Some(_) => {
-                    let got =
-                        spec_commitment(&spec, offset).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    let got = spec_commitment(&spec).unwrap_or_else(|e| panic!("{name}: {e}"));
                     assert_eq!(hex::encode(got), case["hash"].as_str().unwrap(), "{name}");
                 }
                 None => assert!(
-                    spec_commitment(&spec, offset).is_err(),
+                    spec_commitment(&spec).is_err(),
                     "{name}: a malformed spec has no commitment"
                 ),
             }
-            let admitted = admit_spec_fields(&spec, offset, &supported);
+            let admitted = admit_spec_fields(&spec, &supported);
             match case["admit"].as_str().unwrap() {
                 "accept" => assert_eq!(admitted, Ok(()), "{name}"),
                 _ => {
@@ -788,20 +806,35 @@ mod spec_commitment_tests {
     #[test]
     fn a_v2_spec_keeps_its_commitment_and_a_v3_spec_never_gets_the_v2_one() {
         let plain = [0x0a, 0x01, b'x'];
-        assert_eq!(spec_commitment(&plain, 0).unwrap(), spec_hash_v2(&plain));
+        assert_eq!(
+            bare_payload_commitment(&plain).unwrap(),
+            spec_hash_v2(&plain)
+        );
         let layered = [0x0a, 0x01, b'x', 0x8a, 0x01, 0x00];
         assert_ne!(
-            spec_commitment(&layered, 0).unwrap(),
+            bare_payload_commitment(&layered).unwrap(),
             spec_hash_v2(&layered)
         );
     }
 
     #[test]
     fn the_salt_prefix_is_skipped_for_the_scan_and_kept_in_the_hash() {
-        let mut salted = vec![0xa5u8; 32];
+        let mut salted = vec![0xa5u8; SPEC_SALT_BYTES];
         salted.extend_from_slice(&[0x0a, 0x01, b'x']);
-        assert_eq!(spec_commitment(&salted, 32).unwrap(), spec_hash_v2(&salted));
-        assert!(spec_commitment(&salted[..10], 32).is_err());
+        assert_eq!(spec_commitment(&salted).unwrap(), spec_hash_v2(&salted));
+        assert!(spec_commitment(&salted[..10]).is_err());
+    }
+
+    /// A salt whose first bytes read as a length-delimited field covering the rest of the
+    /// spec must not hide a must-understand field behind it: the scan starts after the salt.
+    #[test]
+    fn a_salt_that_looks_like_a_length_prefix_cannot_hide_a_must_understand_field() {
+        let mut spec = vec![0x7a, 0x28];
+        spec.resize(SPEC_SALT_BYTES, 0xa5);
+        spec.extend_from_slice(&[0x0a, 0x04, b'p', b'p', b'p', b'1']);
+        spec.extend_from_slice(&[0x9a, 0x01, 0x03, b'a', b'b', b'c']);
+        assert!(spec_commitment(&spec).unwrap() != spec_hash_v2(&spec));
+        assert!(admit_spec_fields(&spec, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]).is_err());
     }
 }
 

@@ -53,7 +53,7 @@ import (
 const MaxGPUsPerWorkload = 16
 
 // SaltLen is ADR-045 §2's salt size (32 bytes).
-const SaltLen = 32
+const SaltLen = specdomain.SaltBytes
 
 // SpecInputs is the workload the tenant wants run: the spec's deploy-relevant
 // fields (the chain-sourced lease_id/lease_end are NOT inputs -- the Agent
@@ -198,5 +198,5 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 // This is the value schedule_workload's workload_id_hash carries and the
 // lease's resource_hash becomes.
 func SpecHash(specBytes []byte) ([32]byte, error) {
-	return specdomain.Commitment(specBytes, SaltLen)
+	return specdomain.Commitment(specBytes)
 }

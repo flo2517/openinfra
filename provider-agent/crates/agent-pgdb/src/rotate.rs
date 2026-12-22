@@ -57,17 +57,96 @@ pub struct RotationPaths {
     pub state_file: PathBuf,
 }
 
-fn read_step(path: &Path) -> Result<Step, PgError> {
+/// The recorded state: the step, and a commitment to the password it belongs to. The commitment
+/// is a SHA-256 over a domain label, a random per-rotation salt and the password. The salt is
+/// drawn when a rotation starts and kept with the commitment, so equal passwords give unrelated
+/// records and a guess cannot be checked without the salt and one hash per guess.
+fn commitment(salt: &[u8; 16], password: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"pgdb-rotation-v2\0");
+    h.update(salt);
+    h.update(password.as_bytes());
+    h.finalize().into()
+}
+
+fn fresh_salt() -> [u8; 16] {
+    let mut salt = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut salt);
+    salt
+}
+
+fn unhex16(text: &str) -> Option<[u8; 16]> {
+    if text.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn hex16(bytes: &[u8; 16]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Overwrites a file with zeros before it is removed, so the record does not outlive the rotation
+/// in the clear on the disk.
+fn wipe_and_remove(path: &Path) {
+    use std::io::Write;
+    if let Ok(meta) = std::fs::metadata(path) {
+        if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path) {
+            let zeros = vec![0u8; meta.len() as usize];
+            let _ = file.write_all(&zeros).and_then(|_| file.sync_all());
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+fn hex32(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `Some((step, salt, commitment))` for a recorded state, `None` when there is none or it predates
+/// the salt (then the rotation restarts from its first step).
+fn read_state(path: &Path) -> Result<Option<(Step, [u8; 16], String)>, PgError> {
     match std::fs::read_to_string(path) {
-        Ok(s) => Step::parse(&s).ok_or_else(|| PgError::Refused("corrupt rotation state".into())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Step::Start),
+        Ok(text) => {
+            let mut parts = text.split_whitespace();
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(step), Some(salt), Some(commit)) => {
+                    let step = Step::parse(step)
+                        .ok_or_else(|| PgError::Refused("corrupt rotation state".into()))?;
+                    let salt = unhex16(salt)
+                        .ok_or_else(|| PgError::Refused("corrupt rotation state".into()))?;
+                    Ok(Some((step, salt, commit.to_string())))
+                }
+                _ => Ok(None),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(PgError::Refused(format!("rotation state unreadable: {e}"))),
     }
 }
 
-fn write_step(path: &Path, step: Step) -> Result<(), PgError> {
+fn write_state(path: &Path, step: Step, salt: &[u8; 16], commit: &str) -> Result<(), PgError> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, step.as_str()).map_err(|e| PgError::Refused(e.to_string()))?;
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| PgError::Refused(e.to_string()))?;
+    file.write_all(format!("{} {} {commit}\n", step.as_str(), hex16(salt)).as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|e| PgError::Refused(e.to_string()))?;
+    drop(file);
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| PgError::Refused(e.to_string()))?;
     std::fs::rename(&tmp, path).map_err(|e| PgError::Refused(e.to_string()))
 }
 
@@ -153,26 +232,41 @@ pub async fn rotate(
     user: &str,
     new_password: &str,
 ) -> Result<(), PgError> {
+    crate::validate_ident("username", user)?;
     if new_password.is_empty() {
         return Err(PgError::Refused("an empty password is refused".into()));
     }
-    let mut step = read_step(&paths.state_file)?;
+    // The state sits beside the password file, on the same store, never somewhere else.
+    if paths.state_file.parent() != paths.password_file.parent() {
+        return Err(PgError::Refused(
+            "the rotation state must sit beside the password file".into(),
+        ));
+    }
+    // A recorded step that belongs to another password is not resumed: the rotation restarts
+    // from its first step with a new salt, so the file and the role are set to the same password.
+    let (mut step, salt) = match read_state(&paths.state_file)? {
+        Some((recorded, salt, recorded_commit))
+            if hex32(&commitment(&salt, new_password)) == recorded_commit =>
+        {
+            (recorded, salt)
+        }
+        _ => (Step::Start, fresh_salt()),
+    };
+    let commit = hex32(&commitment(&salt, new_password));
     if step == Step::Start {
         write_password_atomic(&paths.password_file, new_password)?;
-        write_step(&paths.state_file, Step::SecretWritten)?;
+        write_state(&paths.state_file, Step::SecretWritten, &salt, &commit)?;
         step = Step::SecretWritten;
     }
     if step == Step::SecretWritten {
-        let mut salt = [0u8; 16];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut salt);
-        let verifier = scram_verifier(new_password, &salt, SCRAM_ITERATIONS)?;
+        let verifier = scram_verifier(new_password, &fresh_salt(), SCRAM_ITERATIONS)?;
         admin.alter_password(user, &verifier).await?;
-        write_step(&paths.state_file, Step::RoleChanged)?;
+        write_state(&paths.state_file, Step::RoleChanged, &salt, &commit)?;
         step = Step::RoleChanged;
     }
     if step == Step::RoleChanged {
         admin.end_sessions(user).await?;
     }
-    let _ = std::fs::remove_file(&paths.state_file);
+    wipe_and_remove(&paths.state_file);
     Ok(())
 }

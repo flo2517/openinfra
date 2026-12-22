@@ -118,12 +118,89 @@ fn spec_carries_the_password_path_and_never_the_password() {
     assert_eq!(cs.pids_limit, 256);
 }
 
+fn good_placement() -> Placement {
+    Placement {
+        quota: DiskQuota::Enforced,
+        tenant_network: Some("openinfra-tenant-1".to_string()),
+    }
+}
+
+fn instance_for(s: &PgSpec) -> PgInstance {
+    PgInstance {
+        container_id: "c-1".into(),
+        workload_id: s.workload_id,
+    }
+}
+
 #[tokio::test]
-async fn provision_stores_the_password_as_a_file_and_creates_once() {
+async fn provision_is_refused_until_the_tenant_network_can_be_attached() {
+    // A valid placement still stops here: nothing reaches the engine, nothing is stored.
     let engine = FakeEngine::default();
     let st = store("prov");
     let s = spec();
-    let inst = provision(&engine, &st, &s, "pw-secret-value")
+    assert!(matches!(
+        provision(&engine, &st, &s, "pw-secret-value", &good_placement()).await,
+        Err(PgError::NotImplemented(_))
+    ));
+    assert!(engine.calls.lock().unwrap().is_empty());
+    assert!(!st.dir_for(&s.workload_id.to_string()).exists());
+}
+
+#[test]
+fn a_database_without_an_enforced_quota_outside_development_is_refused() {
+    let outside = Placement {
+        quota: DiskQuota::Waived { development: false },
+        tenant_network: Some("openinfra-tenant-1".into()),
+    };
+    assert!(matches!(
+        check_placement(&outside),
+        Err(PgError::Refused(_))
+    ));
+    let dev = Placement {
+        quota: DiskQuota::Waived { development: true },
+        tenant_network: Some("openinfra-tenant-1".into()),
+    };
+    assert!(check_placement(&dev).is_ok());
+    assert!(check_placement(&good_placement()).is_ok());
+}
+
+#[test]
+fn a_database_without_its_tenant_network_is_refused() {
+    let none = Placement {
+        quota: DiskQuota::Enforced,
+        tenant_network: None,
+    };
+    assert!(matches!(check_placement(&none), Err(PgError::Refused(_))));
+    let empty = Placement {
+        quota: DiskQuota::Enforced,
+        tenant_network: Some(String::new()),
+    };
+    assert!(matches!(check_placement(&empty), Err(PgError::Refused(_))));
+}
+
+#[tokio::test]
+async fn a_refused_placement_writes_no_secret_and_reaches_no_engine() {
+    let engine = FakeEngine::default();
+    let st = store("refused-placement");
+    let s = spec();
+    let waived = Placement {
+        quota: DiskQuota::Waived { development: false },
+        tenant_network: Some("openinfra-tenant-1".into()),
+    };
+    assert!(matches!(
+        provision(&engine, &st, &s, "pw-secret-value", &waived).await,
+        Err(PgError::Refused(_))
+    ));
+    assert!(engine.calls.lock().unwrap().is_empty());
+    assert!(!st.dir_for(&s.workload_id.to_string()).exists());
+}
+
+#[tokio::test]
+async fn the_container_step_stores_the_password_as_a_file_and_creates_once() {
+    let engine = FakeEngine::default();
+    let st = store("prov");
+    let s = spec();
+    let inst = create_database(&engine, &st, &s, "pw-secret-value")
         .await
         .unwrap();
     assert_eq!(inst.container_id, "c-1");
@@ -140,7 +217,7 @@ async fn a_tag_image_never_reaches_the_engine() {
     let mut s = spec();
     s.image = "postgres:16".into();
     assert!(matches!(
-        provision(&engine, &store("tag"), &s, "pw").await,
+        provision(&engine, &store("tag"), &s, "pw", &good_placement()).await,
         Err(PgError::Refused(_))
     ));
     assert!(engine.calls.lock().unwrap().is_empty());
@@ -149,9 +226,9 @@ async fn a_tag_image_never_reaches_the_engine() {
 #[tokio::test]
 async fn start_is_refused_when_the_fence_forbids_writes() {
     let engine = FakeEngine::default();
-    let st = store("fence");
+    let _st = store("fence");
     let s = spec();
-    let inst = provision(&engine, &st, &s, "pw").await.unwrap();
+    let inst = instance_for(&s);
     // No verified epoch at all: the start must not reach the engine.
     let empty = EpochFence::new("agent-a".to_string(), 10_000);
     assert!(matches!(
@@ -166,7 +243,7 @@ async fn start_proceeds_for_the_named_writer_and_stop_cleans_up() {
     let engine = FakeEngine::default();
     let st = store("ok");
     let s = spec();
-    let inst = provision(&engine, &st, &s, "pw").await.unwrap();
+    let inst = create_database(&engine, &st, &s, "pw").await.unwrap();
     start(&engine, &fence_writer(2), &inst, 1).await.unwrap();
     stop(&engine, &st, &inst).await.unwrap();
     let calls = engine.calls.lock().unwrap().clone();
@@ -254,10 +331,8 @@ mod rotation {
         assert!(rotate(&admin, &p, "tenant", "new-pw").await.is_err());
         // The secret is written and the step is recorded; the role is not changed yet.
         assert_eq!(std::fs::read_to_string(&p.password_file).unwrap(), "new-pw");
-        assert_eq!(
-            std::fs::read_to_string(&p.state_file).unwrap(),
-            "secret-written"
-        );
+        let state = std::fs::read_to_string(&p.state_file).unwrap();
+        assert!(state.starts_with("secret-written "), "{state}");
         // Resume: the secret step is not repeated, the role change and session end run.
         rotate(&admin, &p, "tenant", "new-pw").await.unwrap();
         assert_eq!(
@@ -307,7 +382,9 @@ mod hardening {
             fail_volume: true,
             ..Default::default()
         };
-        assert!(provision(&engine, &s, &spec, "pw-123-abc").await.is_err());
+        assert!(create_database(&engine, &s, &spec, "pw-123-abc")
+            .await
+            .is_err());
         assert!(
             !s.dir_for(&spec.workload_id.to_string()).exists(),
             "a failed provision must leave no secret on disk"
@@ -382,5 +459,206 @@ mod hardening {
         assert!(sent[0].starts_with("SCRAM-SHA-256$4096:"));
         assert!(!sent[0].contains("pw-XYZ-123"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+mod rotation_recovery {
+    use super::*;
+    use crate::rotate::{rotate, RoleAdmin, RotationPaths};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Fails the first `alter_failures` ALTERs and the first `end_failures` session endings.
+    #[derive(Default)]
+    struct Flaky {
+        alter_failures: AtomicUsize,
+        end_failures: AtomicUsize,
+        alters: AtomicUsize,
+        verifiers: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl RoleAdmin for Flaky {
+        async fn alter_password(&self, _user: &str, verifier: &str) -> Result<(), PgError> {
+            self.alters.fetch_add(1, Ordering::SeqCst);
+            self.verifiers.lock().unwrap().push(verifier.to_string());
+            if self.alter_failures.load(Ordering::SeqCst) > 0 {
+                self.alter_failures.fetch_sub(1, Ordering::SeqCst);
+                return Err(PgError::Refused("alter refused".into()));
+            }
+            Ok(())
+        }
+        async fn end_sessions(&self, _user: &str) -> Result<(), PgError> {
+            if self.end_failures.load(Ordering::SeqCst) > 0 {
+                self.end_failures.fetch_sub(1, Ordering::SeqCst);
+                return Err(PgError::Refused("sessions refused".into()));
+            }
+            Ok(())
+        }
+    }
+
+    fn paths() -> (RotationPaths, std::path::PathBuf) {
+        let dir =
+            std::path::PathBuf::from("/dev/shm").join(format!("pgrot-rec-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (
+            RotationPaths {
+                password_file: dir.join("pw"),
+                state_file: dir.join("state"),
+            },
+            dir,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_failed_last_step_does_not_let_a_new_password_return_ok_unchanged() {
+        // Probe A: the sessions step fails with password A. A later rotation to B must set both sides to B.
+        let (paths, dir) = paths();
+        let admin = Flaky::default();
+        admin.end_failures.store(1, Ordering::SeqCst);
+        assert!(rotate(&admin, &paths, "tenant", "pw-AAA-111")
+            .await
+            .is_err());
+        rotate(&admin, &paths, "tenant", "pw-BBB-222")
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&paths.password_file).unwrap(),
+            "pw-BBB-222"
+        );
+        assert_eq!(
+            admin.alters.load(Ordering::SeqCst),
+            2,
+            "B must reach the role"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_retry_with_another_password_after_a_failed_alter_sets_both_sides_to_it() {
+        // Probe B: the ALTER fails with A; the retry with B must leave the file and the role on B.
+        let (paths, dir) = paths();
+        let admin = Flaky::default();
+        admin.alter_failures.store(1, Ordering::SeqCst);
+        assert!(rotate(&admin, &paths, "tenant", "pw-AAA-111")
+            .await
+            .is_err());
+        rotate(&admin, &paths, "tenant", "pw-BBB-222")
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&paths.password_file).unwrap(),
+            "pw-BBB-222"
+        );
+        let last = admin.verifiers.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            last,
+            crate::rotate::scram_verifier("pw-BBB-222", &salt_of(&last), 4096).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_same_password_resumes_without_repeating_the_alter() {
+        let (paths, dir) = paths();
+        let admin = Flaky::default();
+        admin.end_failures.store(1, Ordering::SeqCst);
+        assert!(rotate(&admin, &paths, "tenant", "pw-AAA-111")
+            .await
+            .is_err());
+        rotate(&admin, &paths, "tenant", "pw-AAA-111")
+            .await
+            .unwrap();
+        assert_eq!(admin.alters.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_user_name_that_is_not_a_plain_identifier_is_refused_before_any_step() {
+        let (paths, dir) = paths();
+        let admin = Flaky::default();
+        assert!(rotate(&admin, &paths, "bad user; drop", "pw-AAA-111")
+            .await
+            .is_err());
+        assert_eq!(admin.alters.load(Ordering::SeqCst), 0);
+        assert!(!paths.password_file.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn salt_of(verifier: &str) -> Vec<u8> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let salt_b64 = verifier
+            .split('$')
+            .nth(1)
+            .unwrap()
+            .split(':')
+            .nth(1)
+            .unwrap();
+        STANDARD.decode(salt_b64).unwrap()
+    }
+}
+
+mod rotation_salt {
+    use super::*;
+    use crate::rotate::{rotate, RoleAdmin, RotationPaths};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Ends every rotation's sessions with an error, so each state record stays on disk.
+    struct AlwaysFailEnd(AtomicBool);
+
+    #[async_trait]
+    impl RoleAdmin for AlwaysFailEnd {
+        async fn alter_password(&self, _user: &str, _verifier: &str) -> Result<(), PgError> {
+            Ok(())
+        }
+        async fn end_sessions(&self, _user: &str) -> Result<(), PgError> {
+            self.0.store(true, Ordering::SeqCst);
+            Err(PgError::Refused("sessions refused".into()))
+        }
+    }
+
+    fn dir_paths() -> (RotationPaths, std::path::PathBuf) {
+        let dir =
+            std::path::PathBuf::from("/dev/shm").join(format!("pgrot-salt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (
+            RotationPaths {
+                password_file: dir.join("pw"),
+                state_file: dir.join("state"),
+            },
+            dir,
+        )
+    }
+
+    #[tokio::test]
+    async fn equal_passwords_leave_unrelated_records_and_the_record_is_wiped() {
+        let (paths, dir) = dir_paths();
+        let admin = AlwaysFailEnd(AtomicBool::new(false));
+        assert!(rotate(&admin, &paths, "tenant", "pw-SAME-111")
+            .await
+            .is_err());
+        let first = std::fs::read_to_string(&paths.state_file).unwrap();
+        std::fs::remove_file(&paths.state_file).unwrap();
+        assert!(rotate(&admin, &paths, "tenant", "pw-SAME-111")
+            .await
+            .is_err());
+        let second = std::fs::read_to_string(&paths.state_file).unwrap();
+        assert_ne!(first, second, "a new rotation draws a new salt");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_state_file_outside_the_password_directory_is_refused() {
+        let (mut paths, dir) = dir_paths();
+        let other =
+            std::path::PathBuf::from("/dev/shm").join(format!("pgrot-other-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&other).unwrap();
+        paths.state_file = other.join("state");
+        let admin = AlwaysFailEnd(AtomicBool::new(false));
+        assert!(rotate(&admin, &paths, "tenant", "pw-AAA-111")
+            .await
+            .is_err());
+        assert!(!paths.state_file.exists());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(other);
     }
 }
