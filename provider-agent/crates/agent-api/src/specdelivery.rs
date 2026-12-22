@@ -405,6 +405,20 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             }
         }
 
+        // -- ADR-057 Amendment 4, rule 5: the tenant's composite key (field 20),
+        // when the spec carries one, is checked against the finalized lease's
+        // consumer before the deploy. The spec's commitment already binds the
+        // key's bytes. An account whose key is not Ed25519 (sr25519, multisig)
+        // cannot match and is refused with that reason.
+        let tenant_key = if request.tenant_public_key.is_empty() {
+            None
+        } else {
+            Some(verify_tenant_key(
+                &request.tenant_public_key,
+                &lease.consumer,
+            )?)
+        };
+
         // -- Deploy through the SAME executor the push path uses (its own
         // validations -- limits required, lease_end required, capacity --
         // run unchanged), then queue the confirmation exactly as the push
@@ -422,6 +436,31 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             %container_id,
             "pull-path deploy succeeded from a verified tenant-signed spec (ADR-045 §3/§4)"
         );
+        // -- Bind the record: the verified key and the consumer account the
+        // delivery was checked against (ADR-057 Amendment 4, rule 5). If this
+        // write fails the record has no key, so snapshot orders for it are
+        // refused: the failure is logged, never a snapshot taken unbound.
+        if let Some(key) = tenant_key {
+            let bound = self
+                .local_state
+                .workload(&request.workload_id)
+                .map_err(|error| error.to_string())
+                .and_then(|mut record| {
+                    record.tenant = Some(lease.consumer);
+                    record.tenant_key = Some(key);
+                    self.local_state
+                        .store_workload(&record)
+                        .map_err(|error| error.to_string())
+                });
+            if let Err(error) = bound {
+                tracing::warn!(
+                    lease_id,
+                    workload_id = %request.workload_id,
+                    %error,
+                    "the tenant key could not be stored in the record: snapshot orders for this workload will be refused"
+                );
+            }
+        }
         if let Some(submitter) = self.confirmations.as_ref() {
             let queued = submitter.enqueue(lease_id);
             info!(
@@ -431,6 +470,30 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         }
         Ok(())
     }
+}
+
+/// ADR-057 Amendment 4, rule 5: the spec's tenant key must be the composite
+/// Ed25519 + ML-DSA-65 key (Composite65), and its Ed25519 half (the first 32
+/// bytes) must equal the lease's consumer account. Returns the key bytes to
+/// store in the record.
+pub fn verify_tenant_key(key: &[u8], consumer: &[u8; 32]) -> Result<Vec<u8>, String> {
+    let set = agent_core::composite::ParamSet::of_public_key(key).map_err(|_| {
+        format!(
+            "tenant_public_key is {} bytes, not a composite public key",
+            key.len()
+        )
+    })?;
+    if set != agent_core::composite::ParamSet::Composite65 {
+        return Err("tenant_public_key is not the Ed25519 + ML-DSA-65 composite key".into());
+    }
+    if key[..32] != consumer[..] {
+        return Err(
+            "the tenant key's Ed25519 half is not the lease consumer account: snapshots need an \
+             Ed25519 tenant account (sr25519 or multisig tenants cannot use them yet)"
+                .into(),
+        );
+    }
+    Ok(key.to_vec())
 }
 
 /// Check 3's on-chain bound for the pull path: the spec's limits against the
@@ -1205,5 +1268,33 @@ mod tests {
         // head >= end (a term that ran): "now", never a past time.
         let ts = estimates_lease_end(1_000_000, 300, 200);
         assert_eq!(ts.seconds, 1_000_000 / 1000);
+    }
+}
+
+#[cfg(test)]
+mod tenant_key_tests {
+    use super::verify_tenant_key;
+    use agent_core::composite::{CompositeKeyPair, ParamSet};
+
+    #[test]
+    fn a_composite_key_whose_ed25519_half_is_the_consumer_is_accepted() {
+        let pair = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let key = pair.public_key();
+        let consumer: [u8; 32] = key[..32].try_into().unwrap();
+        assert_eq!(verify_tenant_key(&key, &consumer).unwrap(), key);
+    }
+
+    #[test]
+    fn a_key_for_another_account_is_refused() {
+        let pair = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let other = [9u8; 32];
+        let err = verify_tenant_key(&pair.public_key(), &other).unwrap_err();
+        assert!(err.contains("not the lease consumer account"), "{err}");
+    }
+
+    #[test]
+    fn a_key_of_the_wrong_length_is_refused() {
+        let err = verify_tenant_key(&[1u8; 40], &[0u8; 32]).unwrap_err();
+        assert!(err.contains("not a composite public key"), "{err}");
     }
 }
