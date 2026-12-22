@@ -175,7 +175,7 @@ Fields, in this order, fixed width or length-prefixed:
 4. the workload port, u16 big endian (it must equal the published port of (c), see §3);
 5. the chain's genesis hash, 32 bytes;
 6. the tenant's account, 32 bytes: the Ed25519 half of the composite key;
-7. the allowed gateway accounts: a count (u16) then each 32-byte account, sorted, unique, at most 64. A gateway is sent only its own declaration; it never sees the other gateways (GR4 note in §5);
+7. the gateway account: one 32-byte account, the one gateway this declaration names (GR6b). The tenant signs one declaration per gateway, so a gateway never sees the other gateways of the tenant (§5);
 8. the revision, u64 big endian, strictly increasing per lease;
 9. the expiry, a finalized block number, u64 big endian, at most one day of blocks ahead (28800 blocks at 3 s). The tenant's tool renews the declaration automatically before it ends (§6).
 
@@ -189,11 +189,11 @@ Checks, in order:
 2. The route suffix equals the BLAKE2b-256 derivation of §2, field 2.
 3. The composite signature verifies over the declaration bytes.
 4. The lease is `Active` at the finalized block read.
-5. The gateway's own account is in the allowed list.
-6. Revision: higher than the last recorded for the lease. A gateway records every authentic declaration it accepts for a lease at checks 1 to 3, listed or not (GR6). A declaration that does not list this gateway closes the route it had open, and is recorded so an older one cannot reopen it.
+5. The declaration names this gateway's own account (field 7). A declaration for another gateway is not this gateway's, and it is not recorded here.
+6. Revision: higher than the last recorded for the pair (lease, this gateway), or equal with the same digest (a restart replays the current declaration, GR6c). The revision counter is kept per lease and per gateway (GR6b), so one gateway's stream cannot block or close another's. A gateway records every authentic declaration that names it at checks 1 to 3, before the lease and expiry checks (GR6). A newer declaration that has expired closes the route it had open, and is recorded so an older one cannot reopen it.
 7. The expiry is later than the finalized block and no more than one day ahead.
 
-A failed check opens no route. A route ends at the declaration's expiry, when the lease leaves `Active`, or when a newer recorded revision does not list the gateway.
+A failed check opens no route. A route ends at the declaration's expiry, or when the lease leaves `Active`.
 
 **Refresh timing (GR3).** A gateway probes all the leases of a group together, under one budget of 4 s. The route deadline is the ttl of 16 s for a 10 s refresh. The 6 s between them must hold a slow probe, so two slow replicas cannot drop healthy leases. A lease that misses its probe loses its route at its deadline and not earlier.
 
@@ -203,7 +203,7 @@ A failed check opens no route. A route ends at the declaration's expiry, when th
 
 ### 4. The limit of the first link
 
-**GR2: the provider's proof.** The registry holds one 32-byte key per provider. The proof of Amendment 1 is composite (Ed25519 and ML-DSA-65), but the ML-DSA half of a provider's key is not on chain, so no finalized state can anchor it. Until it is, a gateway checks the Ed25519 half against the registry, and the ML-DSA half is not checked against any chain record. The answer stays bound to the address, the lease, the genesis, the account and the port, so the Ed25519 half alone cannot make a proof for another place. Where the ML-DSA key comes from is a decision for the provider-key work (ADR-050 stage 2 onward). Until then, the text of Amendment 1 must not say the composite key comes from the registry.
+**GR2: the provider's proof.** The registry holds one 32-byte key per provider. The proof of Amendment 1 is composite (Ed25519 and ML-DSA-65), but the ML-DSA half of a provider's key is not on chain, so no finalized state can anchor it. Until it is, a gateway checks the Ed25519 half against the registry, and the ML-DSA half is not checked against any chain record. Three conditions make that acceptable for now: (i) no text in this ADR or elsewhere says the link is post-quantum protected; (ii) the reader compares the first 32 bytes of the Agent's composite key with the registry key; (iii) the full composite signature is still verified. The cheap anchor (not built) is the Agent's on-chain host and port record for a lease: it can carry the fingerprint (BLAKE2b-256) of the Agent's composite key at no extra write, and the gateway then compares the composite key against that fingerprint. The answer stays bound to the address, the lease, the genesis, the account and the port, so the Ed25519 half alone cannot make a proof for another place. Where the ML-DSA key comes from is a decision for the provider-key work (ADR-050 stage 2 onward). Until then, the text of Amendment 1 must not say the composite key comes from the registry.
 
 **The same for tenants.** The consumer's account is its Ed25519 key. Its ML-DSA half is bound only through the route suffix (§5).
 
@@ -222,7 +222,8 @@ Revisions are per lease, not per key. Whoever holds only the Ed25519 half can th
 
 ### 6. Replay, recording and expiry (GR6)
 
-- **Recording.** A gateway records the revision of every authentic declaration it accepts for a lease at checks 1 to 3, whether it lists the gateway or not. This closes the withdrawal case, where a newer revision removes the gateway and an older one is still replayed to it.
+- **Recording.** A gateway records the revision and the digest of every authentic declaration that names it, for each (lease, gateway) pair, before the lease and expiry checks. Withdrawal is a newer revision with an expiry that has passed. An older declaration then cannot reopen the route. The record holds the digest, so a restart accepts the current declaration again (GR6c), and an equal revision with another digest is refused.
+- **Store (GR6d, GR6).** The record is an append-only log, compacted now and then, not rewritten on each accept. A second process cannot open it: the file is locked for the life of the gateway. Each (lease, gateway) pair may write at most once in a fixed interval (10 s, local policy), so a tenant cannot make the gateway fsync per request. A lease's entries are dropped when the lease ends (Forget). The store holds about 21 bytes per lease and gateway, so its size is not the limit.
 - **Expiry.** At most one day ahead of the finalized block (§2 field 9). A gateway that lost its disk has no record, so an old declaration can replay to it until its expiry. One day bounds that window. The tenant's tool renews the declaration automatically before it ends, so a healthy route does not lapse.
 - **Anchoring (option, not chosen).** Anchor the current revision on chain as a 32-byte commitment in the tenant's own record. A gateway would then accept only the revision the chain holds, which closes replay entirely. The cost is one small write per revision, which is a fee on the tenant and a finalized read for each gateway per refresh. A 32-byte commitment reveals nothing about the route.
 - **Storage.** The store keeps one entry per lease and drops it when the lease ends. It is written before a route opens, and the directory is synced after each rename.

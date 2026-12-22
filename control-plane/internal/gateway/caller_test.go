@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/openinfra/network/internal/compositesig"
 )
@@ -19,8 +20,10 @@ func (f *fakeLeases) LeaseFacts(context.Context, uint64) (LeaseFacts, bool, erro
 	return f.facts, f.found, f.err
 }
 
+var callerGateway = [32]byte{9}
+
 // callerFixture: a tenant key whose account is the lease's consumer, a declaration
-// listing gateway [9] at revision 1, and a store in a temp directory.
+// for callerGateway at revision 3, and a store in a temp directory.
 func callerFixture(t *testing.T, facts LeaseFacts) (*IngressCaller, *fakeLeases, IngressDeclaration, *RevisionStore, *compositesig.PrivateKey) {
 	t.Helper()
 	key := ingressKey(t)
@@ -34,15 +37,15 @@ func callerFixture(t *testing.T, facts LeaseFacts) (*IngressCaller, *fakeLeases,
 	if facts.Published == "" {
 		facts.Published = "127.0.0.1:443"
 	}
-	if !facts.Active && facts == (LeaseFacts{}) {
-		facts.Active = true
-	}
 	reader := &fakeLeases{facts: facts, found: true}
-	store, err := OpenRevisionStore(filepath.Join(t.TempDir(), "rev.json"))
+	clk := &storeClock{t: time.Unix(1, 0)}
+	store, err := OpenRevisionStore(filepath.Join(t.TempDir(), "rev.log"), clk.now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := NewIngressCaller([32]byte{9}, reader, store)
+	t.Cleanup(func() { store.Close() })
+	store.minInterval = 0
+	c, err := NewIngressCaller(callerGateway, reader, store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,15 +56,14 @@ func activeFacts() LeaseFacts {
 	return LeaseFacts{Active: true, Published: "127.0.0.1:443"}
 }
 
-func TestAnAuthenticListedDeclarationOpensTheRoute(t *testing.T) {
-	f := activeFacts()
-	c, _, d, store, _ := callerFixture(t, f)
+func TestAnAuthenticDeclarationOpensTheRoute(t *testing.T) {
+	c, _, d, store, _ := callerFixture(t, activeFacts())
 	dec, err := c.Decide(context.Background(), d, 100)
 	if err != nil || !dec.Open || dec.Endpoint != "127.0.0.1:443" {
 		t.Fatalf("decision = %+v, %v; want open at the published endpoint", dec, err)
 	}
-	if last, ok := store.Last(7); !ok || last != 3 {
-		t.Fatal("the revision was not recorded")
+	if last, ok := store.Last(7, callerGateway); !ok || last != 3 {
+		t.Fatal("the revision was not recorded for this pair")
 	}
 }
 
@@ -71,48 +73,62 @@ func TestAKeyThatIsNotTheConsumerChangesNothing(t *testing.T) {
 	if _, err := c.Decide(context.Background(), d, 100); !errors.Is(err, ErrIngressRefused) {
 		t.Fatalf("want refusal, got %v", err)
 	}
-	if _, ok := store.Last(7); ok {
+	if _, ok := store.Last(7, callerGateway); ok {
 		t.Fatal("a declaration not bound to the consumer was recorded")
 	}
 }
 
-// A declaration with a bad signature is refused and not recorded.
+// A forged declaration is refused and recorded nowhere.
 func TestAForgedDeclarationChangesNothing(t *testing.T) {
 	c, _, d, store, _ := callerFixture(t, activeFacts())
 	d.Signature[0] ^= 1
 	if _, err := c.Decide(context.Background(), d, 100); err == nil {
 		t.Fatal("a forged declaration was accepted")
 	}
-	if _, ok := store.Last(7); ok {
+	if _, ok := store.Last(7, callerGateway); ok {
 		t.Fatal("a forged declaration was recorded")
 	}
 }
 
-// GR6: a newer revision that does not list this gateway is recorded, and the
-// route closes. The older declaration can no longer reopen it.
-func TestAnUnlistedNewerRevisionClosesAndIsRecorded(t *testing.T) {
-	f := activeFacts()
-	c, _, d, store, key := callerFixture(t, f)
+// A declaration for another gateway is not ours and is not recorded here.
+func TestADeclarationForAnotherGatewayIsNotRecordedHere(t *testing.T) {
+	key := ingressKey(t)
+	other := ingressDraft()
+	other.Gateway = [32]byte{7}
+	d, _ := Sign(key, other)
+	c, _, _, store, _ := callerFixture(t, activeFacts())
+	if _, err := c.Decide(context.Background(), d, 100); !errors.Is(err, ErrIngressRefused) {
+		t.Fatalf("a declaration for another gateway was accepted: %v", err)
+	}
+	if _, ok := store.Last(7, callerGateway); ok {
+		t.Fatal("a declaration for another gateway was recorded here")
+	}
+}
+
+// Withdrawal: a newer revision for this gateway whose expiry has passed closes the
+// route, and is recorded so the older declaration cannot reopen it (GR6).
+func TestANewerWithdrawalClosesAndIsRecorded(t *testing.T) {
+	c, _, d, store, key := callerFixture(t, activeFacts())
 	ctx := context.Background()
 	if dec, _ := c.Decide(ctx, d, 100); !dec.Open {
-		t.Fatal("setup: first declaration should open")
+		t.Fatal("setup: the first declaration should open")
 	}
-	newer := ingressDraft()
-	newer.Gateways = [][32]byte{{5}}
-	newer.Revision = 4
-	signed, err := Sign(key, newer)
+	withdrawn := ingressDraft()
+	withdrawn.Revision = 4
+	withdrawn.Expiry = 50
+	signed, err := Sign(key, withdrawn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	dec, err := c.Decide(ctx, signed, 100)
 	if err != nil || dec.Open {
-		t.Fatalf("an unlisted newer revision did not close the route: %+v, %v", dec, err)
+		t.Fatalf("a withdrawal did not close the route: %+v, %v", dec, err)
 	}
-	if last, _ := store.Last(7); last != 4 {
-		t.Fatalf("the newer revision was not recorded: %d", last)
+	if last, _ := store.Last(7, callerGateway); last != 4 {
+		t.Fatalf("the withdrawal was not recorded: %d", last)
 	}
 	if dec, err := c.Decide(ctx, d, 100); err == nil || dec.Open {
-		t.Fatal("an older declaration reopened the route")
+		t.Fatal("the older declaration reopened the route")
 	}
 }
 
@@ -144,12 +160,11 @@ func TestAnExpiredDeclarationClosesTheRoute(t *testing.T) {
 	}
 }
 
-// Expiry is at most one day ahead (GR6, one day, renewed by the tenant's tool).
+// Expiry is at most one day ahead; the tenant's tool renews it.
 func TestAnExpiryFurtherThanOneDayIsRefused(t *testing.T) {
-	key := ingressKey(t)
 	draft := ingressDraft()
 	draft.Expiry = 100 + MaxIngressExpiryBlocks + 1
-	d, _ := Sign(key, draft)
+	d, _ := Sign(ingressKey(t), draft)
 	c, _, _, _, _ := callerFixture(t, activeFacts())
 	if _, err := c.Decide(context.Background(), d, 100); !errors.Is(err, ErrIngressRefused) {
 		t.Fatalf("an expiry beyond one day was accepted: %v", err)
@@ -158,8 +173,7 @@ func TestAnExpiryFurtherThanOneDayIsRefused(t *testing.T) {
 
 // GR1: a declared port that is not the published port is refused.
 func TestAPortThatIsNotThePublishedOneIsRefused(t *testing.T) {
-	f := LeaseFacts{Active: true, Published: "127.0.0.1:8443"}
-	c, _, d, _, _ := callerFixture(t, f)
+	c, _, d, _, _ := callerFixture(t, LeaseFacts{Active: true, Published: "127.0.0.1:8443"})
 	if _, err := c.Decide(context.Background(), d, 100); !errors.Is(err, ErrIngressRefused) {
 		t.Fatalf("a port other than the published one was accepted: %v", err)
 	}
@@ -171,7 +185,7 @@ func TestAChainReadFailureOpensNothing(t *testing.T) {
 	if _, err := c.Decide(context.Background(), d, 100); !errors.Is(err, ErrIngressDecision) {
 		t.Fatalf("want ErrIngressDecision, got %v", err)
 	}
-	if _, ok := store.Last(7); ok {
+	if _, ok := store.Last(7, callerGateway); ok {
 		t.Fatal("a declaration was recorded without a finalized read")
 	}
 }

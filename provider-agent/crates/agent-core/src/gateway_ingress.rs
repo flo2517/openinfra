@@ -9,7 +9,6 @@ pub const INGRESS_CONTEXT: &str = "openinfra/gateway-ingress/v1";
 
 const SUFFIX_LEN: usize = 16;
 const MAX_LABEL: usize = 63;
-const MAX_GATEWAYS: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IngressError {
@@ -28,7 +27,8 @@ pub struct IngressDeclaration {
     pub port: u16,
     pub genesis: [u8; 32],
     pub account: [u8; 32],
-    pub gateways: Vec<[u8; 32]>,
+    /// The one gateway this declaration names (GR6b).
+    pub gateway: [u8; 32],
     pub revision: u64,
     pub expiry: u64,
     pub composite_key: Vec<u8>,
@@ -77,12 +77,6 @@ impl IngressDeclaration {
             return Err(IngressError::Refused("label"));
         }
         let label = self.label.as_bytes();
-        if self.gateways.is_empty() || self.gateways.len() > MAX_GATEWAYS {
-            return Err(IngressError::Refused("gateway count"));
-        }
-        if self.gateways.windows(2).any(|w| w[0] >= w[1]) {
-            return Err(IngressError::Refused("gateways not sorted and unique"));
-        }
         let mut b = Vec::new();
         b.push(label.len() as u8);
         b.extend_from_slice(label);
@@ -91,10 +85,7 @@ impl IngressDeclaration {
         b.extend_from_slice(&self.port.to_be_bytes());
         b.extend_from_slice(&self.genesis);
         b.extend_from_slice(&self.account);
-        b.extend_from_slice(&(self.gateways.len() as u16).to_be_bytes());
-        for g in &self.gateways {
-            b.extend_from_slice(g);
-        }
+        b.extend_from_slice(&self.gateway);
         b.extend_from_slice(&self.revision.to_be_bytes());
         b.extend_from_slice(&self.expiry.to_be_bytes());
         Ok(b)
@@ -133,7 +124,7 @@ mod tests {
         port: u16,
         genesis: String,
         account: String,
-        gateways: Vec<String>,
+        gateway: String,
         revision: u64,
         expiry: u64,
         message: String,
@@ -162,7 +153,7 @@ mod tests {
             port: v.port,
             genesis: arr32(&v.genesis),
             account: arr32(&v.account),
-            gateways: v.gateways.iter().map(|g| arr32(g)).collect(),
+            gateway: arr32(&v.gateway),
             revision: v.revision,
             expiry: v.expiry,
             composite_key: unhex(&v.composite_key),
@@ -222,10 +213,11 @@ mod tests {
         assert!(matches!(d.verify(), Err(IngressError::Refused(_))));
     }
 
+    /// GR6b: a declaration names one gateway; changing it changes the signed bytes.
     #[test]
-    fn an_unsorted_gateway_list_is_refused() {
+    fn another_gateway_is_refused() {
         let (_, mut d) = from_vector();
-        d.gateways = vec![[9u8; 32], [5u8; 32]];
-        assert!(matches!(d.message(), Err(IngressError::Refused(_))));
+        d.gateway[0] ^= 1;
+        assert!(d.verify().is_err());
     }
 }

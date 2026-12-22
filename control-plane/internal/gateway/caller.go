@@ -9,11 +9,6 @@ import (
 	"strconv"
 )
 
-// MaxIngressExpiryBlocks bounds how far ahead a declaration may expire: one day
-// of 3 s blocks (ADR-069 Amendment 2 §2, field 9). A gateway that lost its disk
-// has no revision record, so this bounds the replay window it cannot close.
-const MaxIngressExpiryBlocks = 28800
-
 // LeaseFacts is what the chain says about one lease at a finalized block.
 type LeaseFacts struct {
 	Active    bool
@@ -56,9 +51,14 @@ func NewIngressCaller(gateway [32]byte, reader LeaseReader, store *RevisionStore
 	return &IngressCaller{gateway: gateway, reader: reader, store: store}, nil
 }
 
-// Decide runs the checks of ADR-069 Amendment 2 §3 in the order the amendment
+// Decide runs the checks of ADR-069 Amendment 2 §3, in the order the amendment
 // gives. Nothing is recorded before the key is bound to the lease and the
 // signature verifies, so a forged or unbound declaration changes no state.
+//
+// A declaration names one gateway (GR6b). A newer revision for this gateway whose
+// expiry has passed withdraws the route; a newer revision is recorded for the pair
+// (lease, gateway) before the lease and expiry checks, so an older one cannot
+// reopen the route.
 func (c *IngressCaller) Decide(ctx context.Context, d IngressDeclaration, head uint64) (Decision, error) {
 	closed := func(reason string) (Decision, error) { return Decision{Reason: reason}, nil }
 
@@ -78,22 +78,28 @@ func (c *IngressCaller) Decide(ctx context.Context, d IngressDeclaration, head u
 	if err := VerifyDeclaration(d); err != nil {
 		return Decision{Reason: "declaration does not verify"}, err
 	}
-	// 6 (recorded now, GR6). An older or equal revision is refused, and the
-	// route is left as it is: an older declaration cannot change a route.
-	if err := c.store.Accept(d.Lease, d.Revision); err != nil {
+	// The declaration names one gateway. One for another gateway is not ours.
+	if d.Gateway != c.gateway {
+		return Decision{Reason: "the declaration names another gateway"}, ErrIngressRefused
+	}
+	// 6 (GR6). Recorded for the pair before the remaining checks.
+	digest, err := d.Digest()
+	if err != nil {
+		return Decision{Reason: "declaration does not encode"}, err
+	}
+	if err := c.store.Accept(d.Lease, c.gateway, d.Revision, digest); err != nil {
+		if errors.Is(err, ErrStoreBusy) {
+			return Decision{Reason: "revision store is busy; route unchanged"}, ErrIngressDecision
+		}
 		return Decision{Reason: "revision is not newer than the last recorded"}, err
 	}
 	// 4. The lease is Active at the finalized block.
 	if !facts.Active {
 		return closed("lease is not Active")
 	}
-	// 5. This gateway is listed. A newer revision that does not list it closes the route.
-	if !d.Listed(c.gateway) {
-		return closed("this gateway is not listed in the newest revision")
-	}
-	// 7. Expiry: in the future, and at most one day ahead.
+	// 7. Expiry: a passed expiry withdraws the route; at most one day ahead.
 	if d.Expiry <= head {
-		return closed("declaration has expired")
+		return closed("declaration has expired or was withdrawn")
 	}
 	if d.Expiry-head > MaxIngressExpiryBlocks {
 		return Decision{Reason: "expiry is further ahead than one day"}, ErrIngressRefused
