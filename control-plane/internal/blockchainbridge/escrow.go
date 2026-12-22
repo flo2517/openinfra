@@ -566,14 +566,15 @@ const settlementColumns = `settlement_id, lease_id, sequence, evidence_id, kind,
 // claimQueued atomically claims up to limit queued rows
 // (FOR UPDATE SKIP LOCKED -- two Control Plane instances can never claim
 // the same row), marking them submitting and bumping attempts. Rows
-// claimed at least once respect a backoff floor on updated_at (attempts=0
-// rows are always immediately claimable).
+// claimed at least once respect a backoff floor on updated_at, plus up to
+// half the backoff of random jitter so retries from several rows do not all
+// come due in the same poll (attempts=0 rows are always immediately claimable).
 func (s *settlementStore) claimQueued(ctx context.Context, limit int, backoff time.Duration) ([]claimedSettlement, error) {
 	rows, err := s.pool.Query(ctx, `
 		WITH candidate AS (
 			SELECT settlement_id FROM escrow_settlements
 			WHERE status = $1
-			  AND (attempts = 0 OR updated_at <= now() - $2::interval)
+			  AND (attempts = 0 OR updated_at <= now() - $2::bigint * interval '1 microsecond' - random() * $5::bigint * interval '1 microsecond')
 			ORDER BY created_at
 			FOR UPDATE SKIP LOCKED
 			LIMIT $3
@@ -585,7 +586,7 @@ func (s *settlementStore) claimQueued(ctx context.Context, limit int, backoff ti
 		RETURNING es.settlement_id, es.lease_id, es.sequence, es.evidence_id, es.kind, es.period_start,
 		          es.period_end, es.charge_total, es.onchain_start, es.onchain_end, es.status, es.tx_hash,
 		          es.block_number, es.block_hash, es.attempts, es.last_error, es.created_at, es.updated_at`,
-		settlementStatusQueued, backoff.String(), limit, settlementStatusSubmitting)
+		settlementStatusQueued, backoff.Microseconds(), limit, settlementStatusSubmitting, (backoff / 2).Microseconds())
 	if err != nil {
 		return nil, err
 	}
@@ -1073,6 +1074,15 @@ func (r *SettlementRelay) processSettlementRow(ctx context.Context, claimed clai
 	if err != nil {
 		return r.requeueRow(ctx, settlement, "head read before submission failed: "+err.Error())
 	}
+	// The nonce is read from finalized state, which stays stale until this
+	// submission is finalized. Holding the Registrar's nonce mutex from the
+	// read through finality keeps any other submission (another relay batch
+	// or a Registrar call) from reusing the nonce. Released when this row ends.
+	if err := r.registrar.lock(ctx); err != nil {
+		return r.requeueRow(ctx, settlement, "nonce mutex not acquired: "+err.Error())
+	}
+	defer r.registrar.mu.Unlock()
+
 	txHash, err := r.submitSettlementCall(ctx, call)
 	if err != nil {
 		// Pool/RPC rejections are transient-or-bounded: back to queued
@@ -1220,15 +1230,12 @@ func encodeSettlementCall(kind string, leaseID uint64, summary OnchainMeteringSu
 	}
 }
 
-// submitSettlementCall performs the version guard, genesis read, nonce
-// read, and signed submission as one serialized unit (submitMu): the
-// nonce must be read immediately before signing or two concurrent
-// submissions collide. The version guard is the registrar's established
-// fail-closed discipline (issue #123's failure mode).
+// submitSettlementCall performs the version guard, genesis read, nonce read,
+// and signed submission. The caller must hold the Registrar's nonce mutex (see
+// processSettlementRow), so no other submission can read the same nonce. The
+// version guard is the registrar's established fail-closed discipline (issue
+// #123's failure mode).
 func (r *SettlementRelay) submitSettlementCall(ctx context.Context, call []byte) ([32]byte, error) {
-	r.submitMu.Lock()
-	defer r.submitMu.Unlock()
-
 	version, err := r.registrar.rpc.RuntimeVersion(ctx)
 	if err != nil {
 		return [32]byte{}, err

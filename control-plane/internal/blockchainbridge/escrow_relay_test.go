@@ -1440,3 +1440,48 @@ func TestRelayReorgBetweenFinalityReadsRequeuesNotConfirms(t *testing.T) {
 		t.Fatalf("winning escrow = %+v, want lastSequence=1 applies=1 (exactly once)", winning)
 	}
 }
+
+// A settlement row must not reach the chain while another caller holds the
+// Registrar's nonce mutex: the nonce is read from finalized state, so an
+// interleaved submission would reuse it.
+func TestRelaySubmitsOnlyWhileHoldingTheRegistrarNonceMutex(t *testing.T) {
+	rf := newRelayFixture(t, testRelayConfig())
+	settlementID := rf.seedSettlement(1, settlementKindStream)
+	rf.chain.seedEscrow("A", 42, 0, escrowStateFunded)
+
+	if err := rf.relay.registrar.lock(rf.ctx); err != nil {
+		t.Fatalf("take the nonce mutex: %v", err)
+	}
+	wait := rf.runBatchAsync()
+	if rf.waitUntilBool(func() bool { return rf.chain.pendingCount() > 0 }, 500*time.Millisecond) {
+		rf.relay.registrar.mu.Unlock()
+		wait()
+		t.Fatal("a settlement went out while another caller held the Registrar's nonce mutex")
+	}
+	rf.relay.registrar.mu.Unlock()
+	rf.waitUntil(func() bool { return rf.chain.pendingCount() > 0 }, "the relay to submit once the mutex is free")
+	rf.chain.seal()
+	rf.chain.finalize(rf.chain.tipNumber())
+	wait()
+
+	if status, _, _ := rf.settlementStatus(settlementID); status != settlementStatusFinalized {
+		t.Fatalf("status = %s, want finalized once the mutex was released", status)
+	}
+}
+
+// The row releases the nonce mutex when it ends, so Registrar calls proceed.
+func TestRelayReleasesTheNonceMutexWhenTheRowEnds(t *testing.T) {
+	rf := newRelayFixture(t, testRelayConfig())
+	rf.seedSettlement(1, settlementKindStream)
+	rf.chain.seedEscrow("A", 42, 0, escrowStateFunded)
+
+	wait := rf.runBatchAsync()
+	wait()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := rf.relay.registrar.lock(ctx); err != nil {
+		t.Fatalf("the nonce mutex stayed held after the row ended: %v", err)
+	}
+	rf.relay.registrar.mu.Unlock()
+}
