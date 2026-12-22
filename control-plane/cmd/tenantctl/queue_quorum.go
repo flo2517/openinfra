@@ -88,43 +88,19 @@ func receiveFrom(f queueFlags, req *queuev1.ReceiveRequest) func(replicaRef) (*q
 	}
 }
 
-// ackFrom is the call that acknowledges one sequence on one replica. When the
-// ack is refused, the replica may hold the entry without a lease (it missed the
-// read). It then takes the lease by receiving its next message, which must be
-// this sequence AND carry the entry hash the consumer delivered (QA3), and the
-// ack is sent again. Any other answer is an error. The refusal is not matched
-// by its text: any failed ack takes this path, and the hash decides.
+// ackFrom returns the ack sender for one replica. Every ack carries the entry
+// hash the consumer delivered, and the node checks it against the stored entry
+// (QA3b), so no receive is needed to take a lease. A refusal is the replica's
+// answer: the next run retries it, and nothing is recorded for it.
 func ackFrom(f queueFlags, queueBytes []byte, producer [32]byte) func(replicaRef, uint64, [32]byte, bool) error {
 	return func(r replicaRef, seq uint64, want [32]byte, dead bool) error {
 		fr := f
 		fr.agent = r.addr
 		fr.providerHex = r.providerHex
-		ack := &queuev1.AckRequest{QueueId: queueBytes, ProducerKey: producer[:], Sequence: seq}
-		if dead {
-			ack.DeadLetter = true
-			ack.EntryHash = want[:]
-		}
-		var ackResp queuev1.AckResponse
-		err := callQueue(&fr, "Ack", ack, &ackResp)
-		if err == nil {
-			return nil
-		}
-		recv := &queuev1.ReceiveRequest{QueueId: queueBytes, ProducerKey: producer[:], VisibilityBlocks: 10, MaxReceives: 3}
-		var got queuev1.ReceiveResponse
-		if rerr := callQueue(&fr, "Receive", recv, &got); rerr != nil {
-			return err
-		}
-		if got.Sequence != seq {
-			return fmt.Errorf("replica %s: its next message is %d, not %d; it cannot take the lease yet", r.providerHex, got.Sequence, seq)
-		}
-		eh, herr := receivedEntryHash(&got, queueBytes, producer)
-		if herr != nil {
-			return herr
-		}
-		if eh != want {
-			return fmt.Errorf("replica %s holds a different entry at sequence %d than the one delivered; not acknowledged", r.providerHex, seq)
-		}
-		return callQueue(&fr, "Ack", ack, &ackResp)
+		req := &queuev1.AckRequest{QueueId: queueBytes, ProducerKey: producer[:], Sequence: seq,
+			EntryHash: want[:], DeadLetter: dead}
+		var resp queuev1.AckResponse
+		return callQueue(&fr, "Ack", req, &resp)
 	}
 }
 

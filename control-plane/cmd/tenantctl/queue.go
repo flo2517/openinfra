@@ -259,7 +259,12 @@ func runQueueAck(args []string, out io.Writer) error {
 	if rec.Delivered == nil || rec.Delivered.Sequence != *sequence {
 		return fmt.Errorf("sequence %d was not opened by this consumer; open it with --consumer-private-file and --producer-pub-file first", *sequence)
 	}
-	req := &queuev1.AckRequest{QueueId: queueBytes, ProducerKey: producer[:], Sequence: *sequence}
+	// QA3b: the ack carries the hash the consumer delivered; the node checks it.
+	eh, err := hex.DecodeString(rec.Delivered.EntryHash)
+	if err != nil || len(eh) != 32 {
+		return errors.New("the consumer record has no entry hash for the opened sequence; refusing")
+	}
+	req := &queuev1.AckRequest{QueueId: queueBytes, ProducerKey: producer[:], Sequence: *sequence, EntryHash: eh}
 	var resp queuev1.AckResponse
 	if err := callQueue(&f, "Ack", req, &resp); err != nil {
 		return err

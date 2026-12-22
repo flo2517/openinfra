@@ -643,7 +643,15 @@ func (n *Node) doAck(msg []byte, caller callerauth.Request) (proto.Message, erro
 		}
 		return &queuev1.AckResponse{Result: "dead-lettered"}, nil
 	}
-	if err := n.cfg.Store.Ack(b.QueueId, pk, caller.Account, b.Sequence); err != nil {
+	// QA3b: every ack carries the entry hash, which the node checks against the
+	// stored entry. A client that sends none is an older one and is refused
+	// clearly, so it cannot be mistaken for a lost acknowledgement.
+	if len(b.EntryHash) != 32 {
+		return nil, status.Error(codes.InvalidArgument, "this ack needs a 32-byte entry_hash; an older client that sends none is refused, so upgrade tenantctl")
+	}
+	var eh [32]byte
+	copy(eh[:], b.EntryHash)
+	if err := n.cfg.Store.AckVerified(b.QueueId, pk, caller.Account, b.Sequence, eh); err != nil {
 		return nil, status.Error(codes.NotFound, err.Error())
 	}
 	return &queuev1.AckResponse{Result: "acked"}, nil
