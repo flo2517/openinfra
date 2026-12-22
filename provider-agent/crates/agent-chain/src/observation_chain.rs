@@ -450,6 +450,9 @@ impl<S: BatchStore> BatchWriter<S> {
         if !self.enabled {
             return Err(ChainError::Disabled);
         }
+        // A pending batch from an earlier failed put is finished with its own bytes
+        // before anything new is sealed. Sealing over it would seal a range again.
+        self.recover()?;
         if header.lease_id != self.state.lease_id || header.stream != self.state.stream {
             return Err(ChainError::Mismatch(
                 "header is for another lease or stream",
@@ -479,6 +482,16 @@ impl<S: BatchStore> BatchWriter<S> {
             last_sequence: header.last_sequence,
             link: self.state.last_link,
         })
+    }
+
+    /// Finishes the pending batch, if one is on disk, with its own bytes. Returns whether
+    /// there was one. Nothing new is sealed here.
+    pub fn finish_pending(&mut self) -> Result<bool, ChainError> {
+        if !self.pending_path().exists() {
+            return Ok(false);
+        }
+        self.recover()?;
+        Ok(true)
     }
 
     /// The last recorded sequence and link, if any batch has been recorded.
@@ -646,6 +659,38 @@ mod tests {
         .unwrap();
         let recovered = stored(&restarted.store, &object_name(LEASE, Stream::Stdout, 0));
         assert_eq!(opened.previous_digest, batch_link(&recovered));
+    }
+
+    #[test]
+    fn a_new_write_finishes_the_pending_batch_and_never_seals_its_range_again() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let store = MemoryStore::new();
+        store.fail_next_put();
+        let mut writer = open_writer(&f, store, true).unwrap();
+        assert!(writer.write(header(0, 0), &[record(0)], &[]).is_err());
+        let pending_before = fs::read(f.dir.path().join(PENDING_FILE)).unwrap();
+
+        // A different batch for the same range must not replace the pending bytes.
+        let retry = writer.write(header(0, 0), &[record(9)], &[]);
+        assert!(
+            matches!(retry, Err(ChainError::Gap { .. })),
+            "the range was already attempted, so it is not sealed again"
+        );
+        assert!(!f.dir.path().join(PENDING_FILE).exists());
+        assert_eq!(writer.recorded().map(|(seq, _)| seq), Some(0));
+        assert_eq!(
+            writer.store.names(),
+            vec![object_name(LEASE, Stream::Stdout, 0)]
+        );
+        assert_eq!(
+            encode_sealed(&stored(
+                &writer.store,
+                &object_name(LEASE, Stream::Stdout, 0)
+            )),
+            pending_before,
+            "the stored bytes are the pending batch's own bytes"
+        );
     }
 
     #[test]
