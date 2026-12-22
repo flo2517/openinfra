@@ -31,7 +31,7 @@ func pendingNonceRPC(t *testing.T, pool []uint64) (*RPCClient, *[]string) {
 		var result any
 		switch req.Method {
 		case "system_accountNextIndex":
-			if len(req.Params) != 1 || req.Params[0] != "0x"+accountHexForTest() {
+			if len(req.Params) != 1 || req.Params[0] != SS58Account(testPendingAccount()) {
 				t.Errorf("system_accountNextIndex params = %v", req.Params)
 			}
 			i := next
@@ -60,17 +60,30 @@ func pendingNonceRPC(t *testing.T, pool []uint64) (*RPCClient, *[]string) {
 	return rpc, &calls
 }
 
-func accountHexForTest() string {
-	return "0101010101010101010101010101010101010101010101010101010101010101"
-}
-
-func testRegistrarForNonces(t *testing.T, rpc *RPCClient) *Registrar {
-	t.Helper()
+func testPendingAccount() [32]byte {
 	var account [32]byte
 	for i := range account {
 		account[i] = 1
 	}
-	return &Registrar{rpc: rpc, account: account}
+	return account
+}
+
+func testRegistrarForNonces(t *testing.T, rpc *RPCClient) *Registrar {
+	t.Helper()
+	return &Registrar{rpc: rpc, account: testPendingAccount()}
+}
+
+func TestSS58AccountMatchesTheKnownAliceAddress(t *testing.T) {
+	// Alice's well-known dev account, prefix 42.
+	alice, err := decodeHex("0xd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var key [32]byte
+	copy(key[:], alice)
+	if got := SS58Account(key); got != "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" {
+		t.Fatalf("SS58Account(alice) = %s", got)
+	}
 }
 
 func TestPendingNonceCountsTheTransactionPool(t *testing.T) {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 )
@@ -283,7 +282,7 @@ func (r *Registrar) SubmitDirectPending(ctx context.Context, call []byte) error 
 // pendingAccountNonce returns the account's next nonce counting transactions
 // still in the pool.
 func (r *Registrar) pendingAccountNonce(ctx context.Context) (uint64, error) {
-	return r.rpc.AccountNextIndex(ctx, "0x"+hex.EncodeToString(r.account[:]))
+	return r.rpc.AccountNextIndex(ctx, SS58Account(r.account))
 }
 
 func (r *Registrar) submitDirect(ctx context.Context, call []byte, nonceFor func(context.Context) (uint64, error)) error {
