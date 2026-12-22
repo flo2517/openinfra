@@ -56,15 +56,34 @@ pub enum PublishAction {
 }
 
 /// The tick's decision. `signed_at` is the record held (None before the first
-/// signing); `last_sent` is when the held bytes were last PUT.
-pub fn next_action(signed_at: Option<u64>, last_sent: Option<u64>, now: u64) -> PublishAction {
+/// signing); `last_sent` is when the held bytes were last PUT; `pin_changed`
+/// is true when the Agent's TLS key is no longer the one the held record pins.
+/// A key change re-signs at once: a single pin cannot cover the old key and
+/// the new one, so the record must change the moment the key does.
+pub fn next_action(
+    signed_at: Option<u64>,
+    last_sent: Option<u64>,
+    now: u64,
+    pin_changed: bool,
+) -> PublishAction {
     match signed_at {
         None => PublishAction::Sign,
+        Some(_) if pin_changed => PublishAction::Sign,
         Some(signed) if refresh_due(signed, now) => PublishAction::Sign,
         Some(_) => match last_sent {
             Some(sent) if now.saturating_sub(sent) < RESEND_INTERVAL_SECS => PublishAction::Wait,
             _ => PublishAction::Resend,
         },
+    }
+}
+
+/// The signed_at for a new record. It strictly increases over the last one
+/// this Agent signed, including after a restart or a clock that moved back, so
+/// the mailbox's newer-signed_at rule always accepts it.
+pub fn next_signed_at(now: u64, last_signed: Option<u64>) -> u64 {
+    match last_signed {
+        Some(last) => now.max(last.saturating_add(1)),
+        None => now,
     }
 }
 
@@ -240,27 +259,52 @@ mod tests {
     #[test]
     fn the_agent_signs_first_then_resends_on_the_interval_then_resigns_when_low() {
         let signed = 1_000_000;
-        assert_eq!(next_action(None, None, signed), PublishAction::Sign);
+        assert_eq!(next_action(None, None, signed, false), PublishAction::Sign);
         assert_eq!(
-            next_action(Some(signed), None, signed),
+            next_action(Some(signed), None, signed, false),
             PublishAction::Resend
         );
         assert_eq!(
-            next_action(Some(signed), Some(signed), signed + 10),
+            next_action(Some(signed), Some(signed), signed + 10, false),
             PublishAction::Wait
         );
         assert_eq!(
-            next_action(Some(signed), Some(signed), signed + RESEND_INTERVAL_SECS),
+            next_action(
+                Some(signed),
+                Some(signed),
+                signed + RESEND_INTERVAL_SECS,
+                false
+            ),
             PublishAction::Resend
         );
         assert_eq!(
             next_action(
                 Some(signed),
                 Some(signed + 1),
-                signed + MAX_LIFETIME_SECS - MAX_LIFETIME_SECS / 3
+                signed + MAX_LIFETIME_SECS - MAX_LIFETIME_SECS / 3,
+                false
             ),
             PublishAction::Sign
         );
+    }
+
+    #[test]
+    fn a_tls_key_change_resigns_at_once() {
+        let signed = 1_000_000;
+        assert_eq!(
+            next_action(Some(signed), Some(signed), signed + 10, true),
+            PublishAction::Sign
+        );
+    }
+
+    #[test]
+    fn signed_at_strictly_increases_across_clock_steps_and_restarts() {
+        assert_eq!(next_signed_at(500, None), 500);
+        assert_eq!(next_signed_at(600, Some(500)), 600);
+        // The clock moved back: the new record is still newer than the last.
+        assert_eq!(next_signed_at(400, Some(500)), 501);
+        // Two signings in the same second are still strictly ordered.
+        assert_eq!(next_signed_at(600, Some(600)), 601);
     }
 
     #[test]
