@@ -32,6 +32,10 @@ pub struct Mount {
     /// False when the container is not run by this Agent. Such a writer cannot be
     /// paused or accounted for, so the pass is refused.
     pub agent_owned: bool,
+    /// The workload the container runs (the executor's `openinfra.workload_id`
+    /// label). A writer of another workload, or with none, is refused: the pass
+    /// reads only the one tenant's volume.
+    pub workload_id: Option<String>,
 }
 
 /// The container operations a pause needs. Errors are messages, not typed, so the
@@ -66,6 +70,8 @@ impl Flush for SyncFs {
 pub enum PauseError {
     #[error("a container that is not run by this Agent mounts the volume; the pass is refused")]
     OtherWriter,
+    #[error("container {0} mounts the volume for another workload, or for none; the pass is refused and pauses nothing")]
+    OtherWorkload(String),
     #[error("the read needed longer than the {0:?} pause ceiling, so the pass failed and publishes nothing; this volume needs a longer ceiling than the Agent allows")]
     CeilingExceeded(Duration),
     #[error("container {0} is paused for a snapshot pass, or mounts a volume that one reads, and cannot be started or resumed until the pass ends")]
@@ -94,6 +100,8 @@ impl From<agent_core::gate::GateRefused> for PauseError {
 pub struct VolumeRef<'a> {
     pub name: &'a str,
     pub path: &'a Path,
+    /// The workload the volume belongs to. Every writer must run it.
+    pub workload_id: &'a str,
 }
 
 /// The error a runtime returns for a container that no longer exists. A record that
@@ -234,7 +242,7 @@ pub fn read_in_one_moment<T, E: Display>(
     ceiling: Duration,
     read: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, PauseError> {
-    let (volume_name, volume) = (volume.name, volume.path);
+    let (volume_name, workload_id, volume) = (volume.name, volume.workload_id, volume.path);
     // A record left by a crash must be recovered first, even when its containers
     // are already paused: otherwise the pass would run with the record still there.
     if record.exists() {
@@ -243,6 +251,13 @@ pub fn read_in_one_moment<T, E: Display>(
     let mounts = rt.mounts(volume).map_err(PauseError::Runtime)?;
     if mounts.iter().any(|m| !m.agent_owned) {
         return Err(PauseError::OtherWriter);
+    }
+    // The tenant match: every writer must be the volume's own workload.
+    if let Some(m) = mounts
+        .iter()
+        .find(|m| m.workload_id.as_deref() != Some(workload_id))
+    {
+        return Err(PauseError::OtherWorkload(m.container.clone()));
     }
     let mut unique = BTreeSet::new();
     for m in &mounts {
@@ -407,6 +422,7 @@ mod tests {
                     .map(|id| Mount {
                         container: id.to_string(),
                         agent_owned: true,
+                        workload_id: Some("w1".into()),
                     })
                     .collect(),
                 state: Mutex::new(state),
@@ -511,6 +527,7 @@ mod tests {
             VolumeRef {
                 name: "vol",
                 path: &volume,
+                workload_id: "w1",
             },
             Duration::from_secs(5),
             || Ok::<_, String>(rt_for_read.paused_now().len()),
@@ -545,6 +562,7 @@ mod tests {
             VolumeRef {
                 name: "vol",
                 path: &volume,
+                workload_id: "w1",
             },
             Duration::from_secs(5),
             || Err::<(), _>("disk gone"),
@@ -573,6 +591,7 @@ mod tests {
             VolumeRef {
                 name: "vol",
                 path: &volume,
+                workload_id: "w1",
             },
             Duration::from_millis(50),
             || {
@@ -598,6 +617,7 @@ mod tests {
         Arc::get_mut(&mut rt).unwrap().mounts.push(Mount {
             container: "other".into(),
             agent_owned: false,
+            workload_id: None,
         });
         let flush = FlushSeen {
             rt: rt.clone(),
@@ -611,6 +631,7 @@ mod tests {
             VolumeRef {
                 name: "vol",
                 path: &volume,
+                workload_id: "w1",
             },
             Duration::from_secs(5),
             || Ok::<_, String>(()),
@@ -639,6 +660,7 @@ mod tests {
             VolumeRef {
                 name: "vol",
                 path: &volume,
+                workload_id: "w1",
             },
             Duration::from_secs(5),
             || Ok::<_, String>(()),
@@ -670,6 +692,7 @@ mod tests {
             VolumeRef {
                 name: "vol",
                 path: &volume,
+                workload_id: "w1",
             },
             Duration::from_secs(5),
             || Ok::<_, String>(()),
@@ -722,6 +745,7 @@ mod tests {
             VolumeRef {
                 name: "vol",
                 path: &volume,
+                workload_id: "w1",
             },
             Duration::from_secs(5),
             || Ok::<_, String>(()),
@@ -741,6 +765,7 @@ mod tests {
             VolumeRef {
                 name: "vol",
                 path: &volume,
+                workload_id: "w1",
             },
             Duration::from_secs(5),
             || Ok::<_, String>(9),
@@ -767,6 +792,7 @@ mod tests {
             VolumeRef {
                 name: "vol",
                 path: &volume,
+                workload_id: "w1",
             },
             Duration::from_secs(5),
             || Ok::<_, String>(7),
@@ -795,6 +821,7 @@ mod tests {
             VolumeRef {
                 name: "vol",
                 path: &volume,
+                workload_id: "w1",
             },
             Duration::from_secs(5),
             || Ok::<_, String>(gate_in_read.check_start("db", &[]).is_err()),
@@ -825,6 +852,7 @@ mod tests {
             VolumeRef {
                 name: "vol",
                 path: &volume,
+                workload_id: "w1",
             },
             Duration::from_secs(5),
             || Ok::<_, String>(rt_for_read.paused_now()),
@@ -871,6 +899,7 @@ mod tests {
             VolumeRef {
                 name: "vol",
                 path: &volume,
+                workload_id: "w1",
             },
             Duration::from_secs(5),
             || Ok::<_, String>(()),
@@ -893,6 +922,7 @@ mod tests {
             mounts: vec![Mount {
                 container: "db".into(),
                 agent_owned: true,
+                workload_id: Some("w1".into()),
             }],
             state: Mutex::new(BTreeMap::from([("db".to_string(), false)])),
             pause_delay: Duration::from_millis(400),
@@ -911,6 +941,7 @@ mod tests {
             VolumeRef {
                 name: "vol",
                 path: &volume,
+                workload_id: "w1",
             },
             Duration::from_millis(100),
             || {
@@ -942,6 +973,7 @@ mod tests {
                 .map(|n| Mount {
                     container: n.to_string(),
                     agent_owned: true,
+                    workload_id: Some("w1".into()),
                 })
                 .collect(),
             state: Mutex::new(names.iter().map(|n| (n.to_string(), false)).collect()),
@@ -961,6 +993,7 @@ mod tests {
             VolumeRef {
                 name: "vol",
                 path: &volume,
+                workload_id: "w1",
             },
             Duration::from_millis(300),
             || Ok::<_, String>(()),
@@ -1006,6 +1039,7 @@ mod tests {
             VolumeRef {
                 name: "vol",
                 path: &volume,
+                workload_id: "w1",
             },
             Duration::from_secs(5),
             || {
@@ -1067,5 +1101,93 @@ mod tests {
         let rt = Fake::with(&[], &[]);
         assert!(recover_at_start(rt.as_ref(), &record));
         assert!(!record.exists());
+    }
+
+    fn fake_with_writers(writers: &[(&str, Option<&str>)]) -> Arc<Fake> {
+        Arc::new(Fake {
+            mounts: writers
+                .iter()
+                .map(|(c, w)| Mount {
+                    container: c.to_string(),
+                    agent_owned: true,
+                    workload_id: w.map(str::to_string),
+                })
+                .collect(),
+            state: Mutex::new(
+                writers
+                    .iter()
+                    .map(|(c, _)| (c.to_string(), false))
+                    .collect(),
+            ),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn pz4_another_workloads_writer_refuses_the_pass_and_pauses_nothing() {
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let rt = fake_with_writers(&[("db", Some("w1")), ("app", Some("w2"))]);
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        let err = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
+            Duration::from_secs(5),
+            || Ok::<_, String>(()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PauseError::OtherWorkload(ref c) if c == "app"),
+            "got {err:?}"
+        );
+        assert!(
+            rt.paused_now().is_empty(),
+            "a refused pass paused a container"
+        );
+        assert!(!record.exists());
+        assert!(
+            gate.check_start("db", &["vol"]).is_ok(),
+            "a refused pass held the volume"
+        );
+    }
+
+    #[test]
+    fn pz4_a_writer_with_no_workload_label_is_refused() {
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let rt = fake_with_writers(&[("db", Some("w1")), ("unlabelled", None)]);
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        let err = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
+            Duration::from_secs(5),
+            || Ok::<_, String>(()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PauseError::OtherWorkload(ref c) if c == "unlabelled"),
+            "got {err:?}"
+        );
+        assert!(rt.paused_now().is_empty());
     }
 }

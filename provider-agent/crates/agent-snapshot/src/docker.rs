@@ -16,6 +16,8 @@ use crate::pause::{Gate, Mount, Runtime, StartMounts, CONTAINER_GONE};
 
 /// The label the executor puts on every container it runs.
 pub const MANAGED_LABEL: &str = "openinfra.managed";
+/// The label the executor puts on a workload's container: whose it is.
+pub const WORKLOAD_LABEL: &str = "openinfra.workload_id";
 
 pub struct DockerRuntime {
     docker: Docker,
@@ -189,9 +191,11 @@ impl Runtime for DockerRuntime {
             let labels: HashMap<String, String> =
                 info.config.and_then(|c| c.labels).unwrap_or_default();
             let agent_owned = labels.get(MANAGED_LABEL).map(String::as_str) == Some("true");
+            let workload_id = labels.get(WORKLOAD_LABEL).cloned();
             out.push(Mount {
                 container: id,
                 agent_owned,
+                workload_id,
             });
         }
         Ok(out)
@@ -296,10 +300,10 @@ mod tests {
         let config = bollard::container::Config {
             image: Some(image),
             cmd: Some(vec!["sleep".to_string(), "600".to_string()]),
-            labels: Some(HashMap::from([(
-                MANAGED_LABEL.to_string(),
-                "true".to_string(),
-            )])),
+            labels: Some(HashMap::from([
+                (MANAGED_LABEL.to_string(), "true".to_string()),
+                (WORKLOAD_LABEL.to_string(), "w1".to_string()),
+            ])),
             host_config: Some(bollard::models::HostConfig {
                 binds: Some(vec![format!("{host}:/data")]),
                 ..Default::default()
@@ -331,6 +335,7 @@ mod tests {
             VolumeRef {
                 name: "vol",
                 path: &volume,
+                workload_id: "w1",
             },
             crate::pause::DEFAULT_PAUSE_CEILING,
             || {
@@ -367,10 +372,10 @@ mod tests {
         let config = bollard::container::Config {
             image: Some(image.to_string()),
             cmd: Some(vec!["sleep".to_string(), "600".to_string()]),
-            labels: Some(HashMap::from([(
-                MANAGED_LABEL.to_string(),
-                "true".to_string(),
-            )])),
+            labels: Some(HashMap::from([
+                (MANAGED_LABEL.to_string(), "true".to_string()),
+                (WORKLOAD_LABEL.to_string(), "w1".to_string()),
+            ])),
             host_config: Some(bollard::models::HostConfig {
                 binds: Some(vec![format!("{host}:/data")]),
                 ..Default::default()
@@ -439,6 +444,7 @@ mod tests {
             VolumeRef {
                 name: "vol",
                 path: &dir,
+                workload_id: "w1",
             },
             crate::pause::DEFAULT_PAUSE_CEILING,
             || Ok::<_, String>(7),
@@ -492,5 +498,56 @@ mod tests {
                 ..Default::default()
             }),
         ));
+    }
+
+    #[test]
+    fn docker_mounts_report_the_workload_label_of_each_writer() {
+        let Some((rt, image)) = daemon_and_image() else {
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pause-label-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = dir.to_string_lossy().to_string();
+        let config = bollard::container::Config {
+            image: Some(image),
+            cmd: Some(vec!["sleep".to_string(), "600".to_string()]),
+            labels: Some(HashMap::from([
+                (MANAGED_LABEL.to_string(), "true".to_string()),
+                (WORKLOAD_LABEL.to_string(), "w9".to_string()),
+            ])),
+            host_config: Some(bollard::models::HostConfig {
+                binds: Some(vec![format!("{host}:/data")]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let name = format!("oi-label-{nanos}");
+        let created = rt
+            .tokio
+            .block_on(rt.docker.create_container(
+                Some(bollard::container::CreateContainerOptions {
+                    name: name.clone(),
+                    platform: None,
+                }),
+                config,
+            ))
+            .expect("create the test container");
+        rt.start(&created.id, StartMounts::NoVolumes)
+            .expect("start the test container");
+        let found = rt.mounts(&dir).expect("list the writers");
+        let _ = rt.tokio.block_on(rt.docker.remove_container(
+            &created.id,
+            Some(bollard::container::RemoveContainerOptions {
+                force: true,
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(found.len(), 1, "the volume's one writer was not listed");
+        assert_eq!(found[0].workload_id.as_deref(), Some("w9"));
+        assert!(found[0].agent_owned);
     }
 }
