@@ -535,7 +535,8 @@ The Agent reads no other gateway state and writes nothing to the chain. If the r
 **What the rule does not prove.** Two configured peers do not prove two honest ones. Finality proofs protect against forged state. The census only makes keeping an Agent on stale state more expensive.
 
 **Limits.**
-- The pin fixes the bytes of the spec file, not the chain's history. A pinned spec with an old starting point does not stop a branch signed by a former authority set. The staleness bound is the only guard against that case.
+- The pin fixes the bytes of the spec file, not the chain's history. A pinned spec with an old starting point does not stop a branch signed by a former authority set. Whoever holds those keys can keep finalizing fresh blocks, and nothing in the Agent stops that today. The protection is a recent starting point in the spec, with a new pinned hash.
+- The staleness bound covers a finalized head that stops. It does not cover a head that is slowed down: a head that still moves, for example one block per limit, counts as healthy while each new block arrives inside the limit.
 - The census counts the boot peers listed in the spec, not the peers the Agent is really connected to. A spec can list two peers that never answer, and the rule counts both.
 
 **Rollout.**
