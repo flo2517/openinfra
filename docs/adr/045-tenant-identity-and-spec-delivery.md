@@ -707,3 +707,35 @@ Decision.
 
 Consequence. An Agent that predates this amendment cannot verify any spec with fields 17, 18 or 19.
 That is the intended refusal. Such a spec is never run without its block.
+
+## Amendment 8 — the push path carries no v2 envelope (Accepted by the coordinator, under Florian's delegation for technical choices, 2026-12-22)
+
+### The gap
+
+Test 6 of "Tests required" assumed a Control Plane relaying a v2 envelope on the push path, and that a
+tampered relayed envelope is refused. The code has no such shape. The push `DeployRequest` carries the
+spec in clear (`protocol/proto/openinfra/agent/v1/agent.proto`): the sealed envelope exists only in the
+mailbox, and only the pull path opens it.
+
+### The rule
+
+- The v3.0 delivery of a tenant-signed v2 spec is the sealed envelope over pull (ADR-044). It is the only
+  path that keeps the spec from the Control Plane.
+- The push path does not accept v2 envelopes, and no v3.0 deliverable depends on it.
+- On the push path the Control Plane sees the spec in clear. Push therefore is not a v3.0 confidentiality
+  path. It stays only as the transitional path for v1 workloads, and it is removed once pull is the default
+  everywhere (ADR-044 Amendment 2 rollout).
+
+### What this buys, and what it does not
+
+- Test 6 is superseded, not dropped. Its security property (a relay cannot read the spec, and a tampered
+  envelope is refused) is tested on the path that carries it: a wrong key cannot open the envelope
+  (`TestWrongKeyFails`), tampering is refused (`TestTamperedEnvelope`), and the Agent refuses an envelope
+  bound to another lease or chain (`an_envelope_for_another_lease_or_chain_is_refused_not_deployed`).
+- Push-path confidentiality is not improved by this amendment. Until push is removed, a v1 spec on push
+  is visible to the Control Plane, as it is today.
+
+### Effect on the rest of this ADR
+
+- Test 6 reads: "superseded by Amendment 5; the pull-path tests above cover the property".
+- Rollback (ADR-012 §7) is unchanged: the push path keeps its v1 behaviour until it is removed.
