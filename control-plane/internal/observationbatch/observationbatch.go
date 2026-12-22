@@ -180,6 +180,18 @@ func decode(plaintext []byte) (Opened, error) {
 	if err := proto.Unmarshal(plaintext, &msg); err != nil {
 		return Opened{}, fmt.Errorf("%w: not a valid ObservationBatch: %v", ErrMalformed, err)
 	}
+	// A field this reader does not know, or a known field with the wrong wire type,
+	// is kept as unknown bytes. The sender is held to the contract: a change is a new version.
+	unknown := len(msg.ProtoReflect().GetUnknown()) > 0
+	for _, r := range msg.GetRecords() {
+		unknown = unknown || len(r.ProtoReflect().GetUnknown()) > 0
+	}
+	for _, g := range msg.GetGaps() {
+		unknown = unknown || len(g.ProtoReflect().GetUnknown()) > 0
+	}
+	if unknown {
+		return Opened{}, fmt.Errorf("%w: batch has unknown or wrongly typed fields", ErrMalformed)
+	}
 	if msg.GetVersion() != ProtoVersion {
 		return Opened{}, fmt.Errorf("%w: unsupported batch version %d", ErrMalformed, msg.GetVersion())
 	}

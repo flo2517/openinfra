@@ -258,6 +258,22 @@ func TestDecodeRefusesGarbage(t *testing.T) {
 	}
 }
 
+// An unknown field (99, varint 1) is refused, not skipped.
+func TestDecodeRefusesAnUnknownField(t *testing.T) {
+	b := append(buildPlaintext(t, ProtoVersion, observationv1.Stream_STREAM_STDOUT, observationv1.Stream_STREAM_STDOUT), 0x98, 0x06, 0x01)
+	if _, err := decode(b); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("err = %v, want ErrMalformed", err)
+	}
+}
+
+// Records (field 6) as a varint is a known field with the wrong wire type, and is refused.
+func TestDecodeRefusesAKnownFieldWithTheWrongWireType(t *testing.T) {
+	b := append(buildPlaintext(t, ProtoVersion, observationv1.Stream_STREAM_STDOUT, observationv1.Stream_STREAM_STDOUT), 0x30, 0x01)
+	if _, err := decode(b); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("err = %v, want ErrMalformed", err)
+	}
+}
+
 // A trailing zero byte is an invalid protobuf tag and is refused.
 func TestDecodeRefusesTrailingZeroByte(t *testing.T) {
 	b := append(buildPlaintext(t, ProtoVersion, observationv1.Stream_STREAM_STDOUT, observationv1.Stream_STREAM_STDOUT), 0)

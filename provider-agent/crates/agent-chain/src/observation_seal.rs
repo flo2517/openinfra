@@ -361,6 +361,13 @@ fn decode(bytes: &[u8]) -> Result<DecodedBatch, SealError> {
     }
     let message = proto::ObservationBatch::decode(bytes)
         .map_err(|_| SealError::Malformed("not a valid ObservationBatch"))?;
+    // Decoding drops unknown fields, so bytes that do not re-encode to themselves
+    // carry something this reader does not understand. A change is a new version.
+    if message.encode_to_vec() != bytes {
+        return Err(SealError::Malformed(
+            "batch has unknown or non-canonical fields",
+        ));
+    }
     if message.version != PROTO_VERSION {
         return Err(SealError::Malformed("unsupported batch version"));
     }
@@ -644,6 +651,30 @@ mod tests {
     #[test]
     fn garbage_plaintext_is_malformed_not_a_panic() {
         assert!(matches!(decode(&[0xff; 9]), Err(SealError::Malformed(_))));
+    }
+
+    #[test]
+    fn an_unknown_field_is_refused() {
+        // Field 99, varint 1: tag 0x98 0x06, value 0x01.
+        let mut bytes = message_with(
+            PROTO_VERSION,
+            proto::Stream::Stdout as i32,
+            proto::Stream::Stdout as i32,
+        );
+        bytes.extend_from_slice(&[0x98, 0x06, 0x01]);
+        assert!(matches!(decode(&bytes), Err(SealError::Malformed(_))));
+    }
+
+    #[test]
+    fn a_known_field_with_the_wrong_wire_type_is_refused() {
+        // Field 6 (records) as a varint: tag 0x30, value 0x01.
+        let mut bytes = message_with(
+            PROTO_VERSION,
+            proto::Stream::Stdout as i32,
+            proto::Stream::Stdout as i32,
+        );
+        bytes.extend_from_slice(&[0x30, 0x01]);
+        assert!(matches!(decode(&bytes), Err(SealError::Malformed(_))));
     }
 
     #[test]
