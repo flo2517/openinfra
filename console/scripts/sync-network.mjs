@@ -12,12 +12,16 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const BEGIN = '<!-- sync-network:begin -->';
 const END = '<!-- sync-network:end -->';
 
-// Origins must be exact wss:// host:port values, no wildcards and no paths.
+// Origins must be exact host:port values, no wildcards and no paths.
+// wss:// is the production form. A plain ws:// origin is allowed only on loopback,
+// for the dev stack's live check (the dev node listens on ws at 127.0.0.1).
 export function validateOrigins(origins) {
   if (!Array.isArray(origins)) throw new Error('bootnodes.json must be an array of origins');
   for (const origin of origins) {
-    if (typeof origin !== 'string' || !/^wss:\/\/[a-z0-9.-]+(:\d{1,5})?$/i.test(origin)) {
-      throw new Error(`bad bootnode origin: ${JSON.stringify(origin)} (expected wss://host[:port], no wildcard, no path)`);
+    const production = typeof origin === 'string' && /^wss:\/\/[a-z0-9.-]+(:\d{1,5})?$/i.test(origin);
+    const loopback = typeof origin === 'string' && /^ws:\/\/(127\.0\.0\.1|localhost)(:\d{1,5})?$/.test(origin);
+    if (!production && !loopback) {
+      throw new Error(`bad bootnode origin: ${JSON.stringify(origin)} (expected wss://host[:port], or ws:// on loopback only; no wildcard, no path)`);
     }
   }
   return origins;

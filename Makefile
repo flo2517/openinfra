@@ -165,7 +165,17 @@ dev-up:
 	# registration comes first (ADR-049 stage D, issue #337): the Control Plane
 	# no longer registers a provider on its behalf, so `agent-cli register`
 	# submits the Agent's own register_provider before the bond (bond_stake
-	# requires Providers[self]). The bond
+	# requires Providers[self]). ADR-049 Amendment 3 (issue #337): the Control
+	# Plane verifies and activates NOTHING (EnsureActive is read-only, it signs
+	# no Sudo call), so after the bond `controlplane-admin verify-provider` plays
+	# the three dev validators (deployments/local/validators/, all three
+	# registered Active by bootstrap-network-validators.sh even though one
+	# daemon runs): propose set_status(Verified), vote to two thirds, wait out
+	# the node image's `fast-governance` timelock on the finalized head,
+	# execute, and read the status back from finalized storage. Then the
+	# Agent's OWN `activate` one-shot (same container, same operator_node
+	# source -- the compose Agent has no chain source to self-activate with)
+	# makes the provider Active; the Control Plane only observes it. The bond
 	# rides the mortal submitter (#298) under the runtime's CheckMortalEra and
 	# pays its ADR-046 fee from the funded float. Idempotent: a re-run finds
 	# AlreadyBonded and places nothing. The Control Plane's Reconciler (#303)
@@ -188,7 +198,8 @@ dev-up:
 		"$${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}" \
 		>"$$bond_work/config.yaml"; \
 	agent_image=$$(docker inspect --format '{{.Image}}' "$$(docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) ps -q provider-agent)"); \
-	for step in register bond; do \
+	run_agent_step() { \
+		step="$$1"; \
 		echo "dev-up: placing the compose Provider Agent's own $$step (one-shot container of the Agent's own image: agent-cli $$step, the Agent's identity, operator_node on the host loopback)..."; \
 		step_output=$$(docker run --rm --network host --user "$$(id -u):$$(id -g)" \
 			-v "$$bond_work:/work" \
@@ -205,7 +216,28 @@ dev-up:
 			echo "dev-up: rerun \`make dev-up\` once the cause is addressed; no need to \`make dev-clean\` first." >&2; \
 			exit 1; \
 		fi; \
-	done; \
+	}; \
+	run_agent_step register; \
+	run_agent_step bond; \
+	agent_account=$$(docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) exec -T provider-agent /usr/local/bin/openinfra-agent account 2>/dev/null | tr -d '[:space:]'); \
+	if [ -z "$$agent_account" ]; then \
+		echo "dev-up: could not read the compose Provider Agent's chain account ('agent-cli account', run inside its container)." >&2; \
+		exit 1; \
+	fi; \
+	echo "dev-up: verifying the compose Provider Agent's provider through a validator governance proposal (ADR-049 Amendment 3, idempotent)..."; \
+	( cd control-plane && \
+		SUBSTRATE_RPC_URL="$${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}" \
+		$(GO) run ./cmd/controlplane-admin verify-provider "$$agent_account" \
+			--validator-key "$(CURDIR)/deployments/local/validators/validator-key.pem" \
+			--validator-key "$(CURDIR)/deployments/local/validators/validator-2-key.pem" \
+			--validator-key "$(CURDIR)/deployments/local/validators/validator-3-key.pem" \
+	) || { \
+		echo "dev-up: the core stack is up and healthy -- this failure is only in the governance verification of the compose Provider Agent (ADR-049 Amendment 3)." >&2; \
+		echo "dev-up: it needs >= 3 Active dev validators (bootstrap-network-validators.sh) and a node image built with the fast-governance feature (blockchain-node's NODE_FEATURES build arg)." >&2; \
+		echo "dev-up: rerun \`make dev-up\` once the cause is addressed; no need to \`make dev-clean\` first." >&2; \
+		exit 1; \
+	}; \
+	run_agent_step activate; \
 	container_id=$$(docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) ps -q provider-agent); \
 	health=$$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$$container_id" 2>/dev/null || true); \
 	if [ "$$health" != "healthy" ]; then \

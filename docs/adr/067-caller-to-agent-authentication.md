@@ -85,6 +85,71 @@ Added during review of the implementation (PR #466). It strengthens §1.2 and §
 
 Status: Accepted by the repository owner, 2026-12-21, via the project's decision card.
 
+## Amendment 2: the tenant listener (Accepted, 2026-12-22)
+
+Status: Accepted by the repository owner, 2026-12-22, via the project's decision card (answer: yes to
+the tenant port). The listener stays off by default, and the repository owner's own machine and
+router stay closed. The code is ready and off by default; the security review of the
+caller-authentication pass covered it.
+
+**Context.** §1 requires the caller to pin the Agent's key, and it needs the Agent to present a
+certificate carrying that key. The Agent's Portal listener requires a client certificate on every
+connection (`mtls.rs`), so a tenant with no Portal certificate is refused at the TLS layer before the
+request gate runs. A tenant needs an endpoint of its own.
+
+**Decision.** The Agent serves a second listener, the tenant listener:
+1. **Off by default.** The operator sets `tenant_listener.enabled` and an address. Without both, no port opens.
+2. **Certificate.** Self-signed, built from the provider Ed25519 key (the key registered on chain).
+   It is valid for a bounded time (`certificate_days`, at most 365) and is rebuilt when the Agent starts.
+3. **TLS 1.3 only, no client certificate, no plaintext mode.** The Portal listener keeps its
+   mandatory client certificate, unchanged.
+4. **Only tenant RPCs are mounted.** The listener serves `TENANT_RPCS` and no other service, so a
+   Portal or validator method does not exist on this port. Every call still passes the ADR-067
+   request gate (§2), and the gate's refusals stay generic.
+5. **Limits, because anyone can reach the port:**
+   - handshakes in progress are capped (`max_handshakes`, default 32); a handshake that does not
+     finish within `handshake_timeout_secs` (default 10) is dropped;
+   - the request body is capped (`max_request_bytes`, default 1 MiB);
+   - each source (IPv6 /64, or IPv4) may send `requests_per_minute` requests (default 120), with a
+     bounded table;
+   - connections are capped in total (`max_connections`, default 256) and per source
+     (`max_connections_per_source`, default 8); a connection over either cap is dropped before TLS;
+   - a connection with no traffic for `idle_timeout_secs` (default 60) is closed.
+
+**Consequences.** The tenant listener is the first Agent port open to unauthenticated peers. Its
+security review belongs with the caller-authentication pass. Storage (ADR-068) and the Portal
+listener are unchanged.
+
+**Rules for the tenant listener.**
+- R1. The gate reads no more than 1 MiB of a body. It checks the source's lockout and the caller headers before any read.
+- R2. Pre-authentication body reads are capped in number (32 at once) and each connection holds at most 16 HTTP/2 streams, with a 30 s request limit.
+- R3. The rate budget is applied before the gate, so unsigned requests spend it.
+- R4. A failure table that is full refuses sources it does not hold, until a window expires.
+- R5. Each caller header is sent once; the lease and expiry are digits only.
+- R6. A function runs the lease the signature names. A body naming another lease is refused.
+- R7. Handshakes in progress are capped, each handshake has a timeout, and connections are capped in total and per source, with an idle timeout.
+- R8. TLS 1.3 only, because the provider key also signs handshakes. The certificate is rebuilt before it expires; a restart is the only rebuild in this build, and the certificate is valid for at most 365 days.
+
+- R9. The failure table's limits. A source that passed a full check within the last 4 hours is known:
+  it keeps its own failure record, and no shared prefix record applies to it. Unknown sources hold only
+  part of the pre-authentication read slots, so known sources keep a free slot. Under a flood from many
+  prefixes the global budget of failed checks is spent each second, and then a tenant's first request
+  from an address it has not used before is refused until the budget has room. Known sources keep
+  reading while the budget is spent.
+
+Open for review: the bound on unknown sources (R4) and the handshake pool (R7).
+
+Residual limits, recorded for the owner's decision on the port (not fixed by this amendment):
+
+- L1. The layer order (G5) must be settled before the listener can be enabled.
+- L2. The handshake pool is global. A few sources that open connections and stay silent can keep it full,
+  and new tenants are then dropped. The caps protect the Agent; they do not guarantee the port's availability.
+- L3. The provider's chain key is also the TLS key, so it signs handshake data that peers influence. TLS 1.3
+  only is a hard rule of this amendment. The key is held as PEM text and is not wiped.
+- L4. R8 states a certificate of at most 365 days. The review found the build issues a 30-day certificate
+  at start. The two must agree before the listener is enabled, and an Agent that outlives its certificate
+  must rebuild it.
+
 ## Tests required
 
 These run without the Control Plane process, so they prove the independence claim.

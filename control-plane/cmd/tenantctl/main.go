@@ -18,7 +18,7 @@
 //
 //	tenantctl submit --wallet tenant.key --chain http://127.0.0.1:9944 \
 //	    --mailboxes http://127.0.0.1:8081[,http://backup.example:8081] \
-//	    --image docker.io/library/busybox:1.36 \
+//	    --image docker.io/library/busybox@sha256:<64 hex> \
 //	    --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
 //	    --duration-blocks 5000 [--profile 1] [--zone eu] [--workload-id ID] \
 //	    [--salt-hex HEX] [--wait-secs 120]
@@ -51,6 +51,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -61,6 +62,10 @@ import (
 	"github.com/openinfra/network/internal/walletlogin"
 	"github.com/openinfra/network/pkg/tenantclient"
 )
+
+// pinnedImage matches an OCI reference pinned by a lowercase sha256 digest
+// (ADR-052 §1; the same shape as internal/workloadapi's digestImage).
+var pinnedImage = regexp.MustCompile(`^[a-z0-9]+([._-]+[a-z0-9]+)*(:[0-9]+)?(/[a-z0-9]+([._-]+[a-z0-9]+)*)*(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?@sha256:[a-f0-9]{64}$`) // IP1: the image name is validated strictly.
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -82,6 +87,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "object" {
 		return runObject(args[1:], os.Stdout, os.Stderr)
 	}
+	if len(args) > 0 && args[0] == "s3" {
+		return runS3(args[1:], os.Stdout, os.Stderr)
+	}
 	if len(args) > 0 && args[0] == "put-envelope" {
 		return runPutEnvelope(args[1:])
 	}
@@ -91,11 +99,23 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "stop" {
 		return runStop(args[1:])
 	}
+	if len(args) > 0 && args[0] == "logs" {
+		return runLogs(args[1:])
+	}
 	if len(args) > 0 && args[0] == "keystore" {
 		return runKeystore(args[1:])
 	}
 	if len(args) > 0 && args[0] == "queue" {
 		return runQueue(args[1:], os.Stdout)
+	}
+	if len(args) > 0 && args[0] == "snapshot" {
+		return runSnapshot(args[1:], os.Stdout, os.Stderr)
+	}
+	if len(args) > 0 && args[0] == "escrow" {
+		return runEscrow(args[1:], os.Stdin, os.Stdout, os.Stderr)
+	}
+	if len(args) > 0 && args[0] == "functions" {
+		return runFunctions(args[1:], os.Stdout)
 	}
 	if len(args) == 0 || args[0] != "submit" {
 		fmt.Fprintln(os.Stderr, `usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]`)
@@ -106,18 +126,21 @@ func run(args []string) error {
 		fmt.Fprintln(os.Stderr, "   or: tenantctl stop --wallet <seed-file> --chain <json-rpc> --lease-id <n>   (the tenant's own signed request_completion, ADR-045 §5 / K5)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl keystore new --out <file> | tenantctl keystore migrate --wallet <seed-file>   (encrypted wallet keystore, ADR-062 §3.2)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl secrets init|phrase|recover --root <seed-file>   (the tenant secrets root of ADR-051: create it, show its recovery phrase, or rebuild it from the phrase)")
-		fmt.Fprintln(os.Stderr, "   or: tenantctl object key|put|get|ls|rm|audit|repair   (encrypted objects on providers' storage nodes, ADR-068)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl object key|put|get|ls|rm|audit|repair|prune|seal   (encrypted objects on providers' storage nodes, ADR-068)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl s3 credentials|serve   (S3 gateway on this machine over the same objects, loopback only, ADR-068 §8)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl snapshot keygen|create|verify|restore|run|prune   (tenant snapshots and backups, ADR-057)")
 		if len(args) > 0 {
-			return fmt.Errorf("unknown subcommand %q (only `submit`, `account`, `login-sign`, `put-envelope`, `status`, `stop`, `keystore`, `secrets` and `object` exist)", args[0])
+			return fmt.Errorf("unknown subcommand %q (only `submit`, `account`, `login-sign`, `put-envelope`, `status`, `stop`, `keystore`, `secrets`, `object`, `queue` and `snapshot` exist)", args[0])
 		}
 		return errors.New("a subcommand is required (`submit`, `account`, `login-sign`, `put-envelope`, `keystore` or `secrets`)")
 	}
 
 	flags := flag.NewFlagSet("tenantctl submit", flag.ExitOnError)
+	genesisOpts := genesisFlags(flags)
 	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file (the wallet that signs the request and becomes the lease's consumer)")
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint; a comma-separated list is tried in order with bounded failover (ADR-064 §4)")
 	mailboxesRaw := flags.String("mailboxes", "", "comma-separated mailbox locators (at most two, ADR-045 §4): the delivery argument AND the PUT targets")
-	image := flags.String("image", "", "the workload image (OCI reference)")
+	image := flags.String("image", "", "the workload image, pinned as name@sha256:<digest> (a tag is refused)")
 	workloadID := flags.String("workload-id", "", "the workload id (a UUID -- the contract internal/workloadapi enforces and the Agent's deploy gate checks; default: a random uuid)")
 	cpuMillicores := flags.Uint("cpu-millicores", 0, "the declared CPU requirement in millicores (bounds the Agent's enforcement -- check 3)")
 	ramMB := flags.Uint64("ram-mb", 0, "the declared RAM requirement in MB")
@@ -134,6 +157,9 @@ func run(args []string) error {
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers (ADR-062 §4 Stage A; prints a warning on every run)")
 	noDeliver := flags.Bool("no-deliver", false, "schedule + wait + seal, but skip the mailbox PUTs (test/tooling mode: the envelope is printed; result.Locators stays empty)")
 	tsiSeedPath := flags.String("tsi-seed", "", "the tenant's 64-byte composite TSI seed file (ADR-050 §1); its public key is sealed into the spec so the Agent can verify SecretUpdates for this workload")
+	functionImage := flags.String("function-image", "", "a serverless function (ADR-061 Stage 1): the image as name@sha256:<64 hex>; replaces --image")
+	functionMemoryMB := flags.Uint("function-memory-mb", 0, "the function's memory, 1..=512 MiB (ADR-061 Q3)")
+	functionMaxDurationMs := flags.Uint64("function-max-duration-ms", 0, "the function's max duration in ms (0 = the Agent's default, at most 300000)")
 	var secretFlags repeatedFlag
 	flags.Var(&secretFlags, "secret", "a deploy-time secret NAME=FILE (repeatable, ADR-051): the file's bytes are written to the workload's read-only secret mount; at most 16, 64 KiB each, and the sealed spec must fit one 256 KiB envelope")
 	flags.Usage = func() {
@@ -155,7 +181,33 @@ func run(args []string) error {
 	if *mailboxesRaw == "" {
 		missing = append(missing, "--mailboxes")
 	}
-	if *image == "" {
+	var function *tenantclient.FunctionInputs
+	if *functionImage != "" || *functionMemoryMB != 0 || *functionMaxDurationMs != 0 {
+		// A function spec: its image is the digest-pinned function image, and --image is not used.
+		if *image != "" {
+			return fmt.Errorf("a function takes --function-image, not --image")
+		}
+		if *functionImage == "" {
+			missing = append(missing, "--function-image")
+		}
+		if *functionMemoryMB == 0 {
+			missing = append(missing, "--function-memory-mb")
+		}
+		if *functionMemoryMB > tenantclient.MaxFunctionMemoryMB {
+			return fmt.Errorf("--function-memory-mb must be 1..=%d", tenantclient.MaxFunctionMemoryMB)
+		}
+		function = &tenantclient.FunctionInputs{
+			ImageDigest:   *functionImage,
+			MemoryMB:      uint32(*functionMemoryMB),
+			MaxDurationMs: *functionMaxDurationMs,
+		}
+		// Refused here, before the wallet is read and anything is dialled.
+		if len(missing) == 0 {
+			if err := tenantclient.ValidateFunction(*function); err != nil {
+				return fmt.Errorf("--function-*: %w", err)
+			}
+		}
+	} else if *image == "" {
 		missing = append(missing, "--image")
 	}
 	if *cpuMillicores == 0 {
@@ -189,6 +241,13 @@ func run(args []string) error {
 		if err := tenantclient.ValidateWorkloadID(*workloadID); err != nil {
 			return err
 		}
+	}
+
+	// ADR-052 Stage 0: the Agent refuses a tag-only image, because a tag can
+	// move after the spec is signed. Refuse it here too, before the wallet is
+	// read, with the same shape internal/workloadapi enforces (digestImage).
+	if !pinnedImage.MatchString(*image) {
+		return errors.New("--image must be pinned as name@sha256:<64 lowercase hex>, not a tag (resolve it with: docker inspect --format '{{index .RepoDigests 0}}' <ref>)")
 	}
 
 	seed, err := loadWalletSeed(*walletPath)
@@ -260,12 +319,12 @@ func run(args []string) error {
 	// The salt is derived from the tenant key, the chain's genesis and the
 	// workload id (ADR-045 Amendment 4), so a retry needs only the seed and the
 	// id. --salt-hex is an explicit override for a salt the tenant keeps.
+	genesis, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr)
+	if err != nil {
+		return err
+	}
 	salt := explicitSalt
 	if salt == nil {
-		genesis, err := client.GenesisHash(ctx)
-		if err != nil {
-			return fmt.Errorf("read the chain genesis for the salt: %w", err)
-		}
 		salt, err = tenantclient.DeriveSpecSalt(seed, genesis, workload)
 		if err != nil {
 			return err
@@ -279,6 +338,7 @@ func run(args []string) error {
 		Spec: tenantclient.SpecInputs{
 			WorkloadID:   workload,
 			Image:        *image,
+			Function:     function,
 			CPUCores:     float32(*cpuMillicores) / 1000.0,
 			MemoryMB:     int64(*ramMB),
 			EgressMbps:   int32(*egressMbps),
@@ -348,6 +408,12 @@ func run(args []string) error {
 // join flow to fund at, and the Control Plane never funds it (rule 5; the
 // owner's 2026-12-09 B2 decision, option 1).
 func runAccount(args []string) error {
+	if len(args) > 0 && args[0] == "public-key" {
+		return runAccountPublicKey(args[1:], os.Stdout)
+	}
+	if len(args) > 0 && args[0] == "balance" {
+		return runAccountBalance(args[1:], os.Stdout)
+	}
 	flags := flag.NewFlagSet("tenantctl account", flag.ExitOnError)
 	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file")
 	flags.Usage = func() {
@@ -432,6 +498,7 @@ func runLoginSign(args []string, out io.Writer) error {
 // Prints the mailbox's HTTP status ("HTTP <code>"); exits 0 only on a 2xx.
 func runPutEnvelope(args []string) error {
 	flags := flag.NewFlagSet("tenantctl put-envelope", flag.ExitOnError)
+	genesisOpts := genesisFlags(flags)
 	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file (the lease's consumer -- the signer)")
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint, or a comma-separated list tried in order (the signature binds its genesis)")
 	mailboxURL := flags.String("mailbox", "", "the mailbox locator to PUT to (the base URL; the path is the mailbox's fixed surface)")
@@ -491,9 +558,9 @@ func runPutEnvelope(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	genesis, err := client.GenesisHash(ctx)
+	genesis, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr)
 	if err != nil {
-		return fmt.Errorf("read the chain's genesis (the signature binds it): %w", err)
+		return err
 	}
 	signature := client.SignEnvelope(genesis, *leaseID, envelope)
 	statusCode, err := tenantclient.PutEnvelope(ctx, client.HTTPClient(), *mailboxURL, *leaseID, envelope, signature)

@@ -510,8 +510,9 @@ chain) is aligned in the same change.
 ### Effect on the push (Control Plane dispatched) path
 
 In today's flow the Control Plane makes the lease `Active` *before* it dispatches the deploy.
-With provider activation the order becomes: lease created, deploy dispatched, the Agent confirms
-its own deployment, the Agent submits `activate_lease`, and the Control Plane (a Portal) waits for
+With provider activation the order becomes: lease created, deploy dispatched, the Agent deploys,
+submits `activate_lease`, then confirms its own deployment (only a started lease can be
+confirmed), and the Control Plane (a Portal) waits for
 `Active` in finalized state before reporting the workload `RUNNING`. That is the "real status only
 after the Agent confirms" rule the Control Plane already follows, with the Agent's signature as the
 evidence instead of the bridge's sudo call. Every Agent mode that can submit transactions (the
@@ -671,17 +672,38 @@ v2 commitment such an Agent would verify the spec and run it as an ordinary work
 
 Decision.
 
-1. A spec that carries any must-understand field (17, 18 or 19) is committed with
-   `sha256("openinfra-spec-v3\0" || spec_bytes)`. spec_bytes keep the form of §2 (salt || proto3
-   DeployRequest). Specs without those fields keep the v2 commitment, so no existing hash changes.
+1. The domain comes from the spec's own top-level fields. A spec that carries any must-understand
+   field (17, 18 or 19) is committed with `sha256("openinfra-spec-v3\0" || spec_bytes)`; every other
+   spec with `sha256("openinfra-spec-v2\0" || spec_bytes)`. spec_bytes keep the form of §2 (salt ||
+   proto3 DeployRequest). The salt is a fixed 32 bytes: the scan and the decode start after exactly
+   that prefix, and no caller passes a length. Specs without those fields keep the v2 commitment, so
+   no existing hash changes. Only the chosen domain is computed. A caller never picks one, and no fallback to the other
+   domain exists.
 2. The list of present fields is covered by spec_bytes, so no separate list hash is needed.
-3. A v3-aware Agent refuses the whole spec when a present must-understand field is not supported by
-   its build. It also refuses any top-level field number it does not know under v3, read from the raw
-   wire bytes, because generated types drop unknown fields silently. Malformed bytes are refused, never
-   skipped.
-4. Shared vectors: `provider-agent/crates/agent-chain/testdata/spec-v3-common-vectors.json` and
-   `spec-hash-v2-v3.json`. Rust (agent-chain) and Go (control-plane/internal/specdomain) must both pass.
-5. A v2 spec (no must-understand field) must verify exactly as before. A test asserts it.
+3. A v3-aware Agent admits a spec only when every top-level field it carries is one its build supports:
+   a must-understand field first, then any other top-level field number, unknown or not. Under v2, unknown
+   top-level fields are accepted as before. The scan reads the raw wire bytes, because generated types
+   drop unknown fields silently. Malformed bytes are refused, never skipped and never committed under v2.
+4. Limits. The scan reads top-level fields only: fields nested inside a block are not checked by this
+   rule, and each block's own decoder is responsible for them. This build supports no must-understand
+   block yet, so every v3 spec is refused, and a v2 spec is unaffected.
+4a. Group-typed fields (proto wire types 3 and 4) are malformed in both domains. A v2 spec that carries
+   one, which an earlier build accepted on the Go side, is now refused on both sides. Both sides refuse
+   the same bytes.
+5. Shared vectors: `provider-agent/crates/agent-chain/testdata/spec-commitment-vectors.json`. Rust
+   (agent-chain `codec.rs`) and Go (`control-plane/internal/specdomain`) each run every case through
+   their one commitment function and one admission function. The cases are well-formed for fields 17,
+   18, 19 and 20, and include the refusals and the malformed cases. Every case carries the 32-byte salt.
+   The set also covers a salt whose first bytes read as a length prefix over the rest of the spec (the
+   scan must still see a must-understand field after the salt), a group-typed field, and a spec shorter
+   than the salt.
+6. A v2 spec (no must-understand field) verifies exactly as before. A test asserts it on both sides.
+7. Public helpers. `spec_hash_v2` (Rust) and `CanonicalSpecHashV2` (Go) compute the v2 formula only. They
+   are kept for the v2 vectors and are not the commitment: the commitment is `spec_commitment` (Rust)
+   and `specdomain.Commitment` (Go), which choose the domain.
+8. A lease whose v3 spec an Agent refuses is not confirmed by that Agent, so nothing runs on it there.
+   The refusal is recorded and the delivery loop tries the other candidates. Ending the lease stays
+   with the tenant's stop request or with expiry, as already defined in this ADR.
 
 Consequence. An Agent that predates this amendment cannot verify any spec with fields 17, 18 or 19.
 That is the intended refusal. Such a spec is never run without its block.

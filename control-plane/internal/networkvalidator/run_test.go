@@ -84,7 +84,14 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 	defer f.mu.Unlock()
 	switch method {
 	case "state_getRuntimeVersion":
-		// specVersion 25, transactionVersion 15, not 24/14: issue #337 (ADR-049
+		// specVersion 27, transactionVersion 16, not 26/16: issue #337 (ADR-049
+		// Amendment 3: provider verification by governance, StatusOrigin
+		// deleted -- a runtime/storage-semantics change, no call encoding change).
+		// Before that, specVersion 26, transactionVersion 16, not 25/15: issue #337 (ADR-045
+		// Amendment 2: pallet-lease's root-gated update_lease_state is retired, call_index
+		// 1 never reused, and the signed activate_lease/expire_lease/dispute_lease/
+		// resolve_lease_dispute join -- a call-space change).
+		// Before that, specVersion 25, transactionVersion 15, not 24/14: issue #337 (ADR-049
 		// §2 slice 2: provider-registry loses `register_provider_for`).
 		// Before that, specVersion 24, transactionVersion 14, not 23/13: issue #337 (ADR-049
 		// §2 slice 1: resource-market loses its three root-gated `_for` calls).
@@ -171,7 +178,7 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		// #231 slice 2 (ADR-047 §3), and the 18/10 sync for #231 slice 3
 		// (ADR-047 §4 -- settle_provider_reward), and the 20/12 sync for #333
 		// (ADR-049 stage A -- the inert pallet-governance).
-		return map[string]any{"specVersion": 25, "transactionVersion": 15}, nil
+		return map[string]any{"specVersion": 27, "transactionVersion": 16}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":
@@ -204,6 +211,9 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		}
 	case "state_getKeysPaged":
 		return f.providerKeys, nil
+	case "system_accountNextIndex":
+		// The daemon signs with the pool's next nonce; this fake's stays 0.
+		return 0, nil
 	case "author_submitExtrinsic":
 		var args []string
 		_ = json.Unmarshal(params, &args)

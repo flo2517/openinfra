@@ -236,6 +236,14 @@ Before finality the client reports `PENDING_FINALITY`, never `COMPLETE`.
 - **Deletion is key destruction.** The tenant destroys the DEK's TSR wrapper (ADR-051 §5). The ciphertext
   remains at storage nodes, and this residual is documented to the tenant before first use (ADR-055 §5.5).
 - The on-chain commitment cannot be deleted (ADR-012 §3). It holds no tenant data, so this is compliant.
+- **Erasure is best effort at the file level.** Overwriting a wrapper file does not guarantee that the old
+  bytes are gone on copy-on-write or journaling file systems. What holds is that the wrapper can no longer
+  be opened by anyone who holds the root, and that the tenant's client refuses a wrapper with loose permissions
+  (group or other read or write). It is not a guarantee against forensic recovery from the disk.
+- **Backups of the vault directory are part of the erasure.** A backup or copy of the vault holds the same
+  wrappers, so destroying the live wrapper does not destroy a copy. Erasure reports list vault backups as not
+  confirmed (`NotConfirmed`), and the tenant must destroy them by hand. Operators are told not to back up the
+  vault directory without the same key-destruction rule applied to the copy.
 
 #### 4.3 The commitment (on chain, gated)
 
@@ -281,8 +289,9 @@ The restored volume is a new volume on B. It is not added to `cinder_volumes` in
 
 ### 6. Consistency
 
-- **Default: `CRASH_CONSISTENT`.** The archive is taken from the running volume. The manifest records that, and
-  the tenant client shows it.
+- **Default: `CRASH_CONSISTENT`.** The archive is one moment: for a volume in use, every container that mounts it
+  is paused, the file system is flushed, the volume is read, and the containers resume (Amendment 6). The manifest
+  records that, and the tenant client shows it. This sentence replaces the earlier wording, which did not give one moment.
 - **`QUIESCED`** pauses the container for the archive pass. It is optional and is a separate rollout step
   (§9 stage 3). The Docker pause path must not weaken the container baseline (`cap_drop: ALL`,
   `no-new-privileges`, AGENTS.md).
@@ -700,3 +709,73 @@ The order carries `dek_wrapper`, the snapshot DEK sealed to the provider (ADR-04
 **Limits.** (a) A copy of the whole state directory taken before a sequence was recorded still carries its ledger and marker, and the Agent cannot see it. (b) Deleting the marker and the ledger together looks like a first start, and the Agent cannot tell it from one. In both cases only the order's expiry bounds a replay, to at most 12 hours after the Agent first sees the order. The guard needs a finalized height from its caller and refuses to open without one. The ledger is local to the Agent's state directory and is not replicated.
 
 **Not decided here.** The value of the expiry cap and of the block time (design choices for the owner's review; the block time is taken from the runtime's slot duration), and how the Agent learns the finalized block height it compares with. Wiring rules, not yet written: one ledger writer per state directory (file lock), one pass at a time per lease, and a minimum interval between accepted orders, because each accepted order costs a full pass.
+
+Tenant key at delivery (field 20, rule 5): the Agent checks the Ed25519 half of the tenant's composite key against the lease consumer, and stores the key with the workload record. The ML-DSA-65 half is vouched for only by the spec commitment that the tenant's account put on chain. Nothing proves that the tenant holds the ML-DSA key; a wrong ML-DSA half only stops the tenant from ordering its own snapshots.
+
+## Amendment 5 (Accepted 2026-12-21, decided by the coordinator under Florian's delegation): scheduled backups and retention (v1)
+
+Status: **Accepted 2026-12-21, decided by the coordinator under Florian's delegation** (accepted with two changes, below). Scope: the tenant's client only, as the coordinator set for v1.
+
+## Decision
+
+1. **The tenant's client runs the schedule.** There is no daemon in our code and no Portal scheduler. Open question 8 (pre-signed orders for a Portal) stays open.
+2. **One backup per run.** `tenantctl snapshot run --volume <dir> --archiver <bridge> --keep-last N` creates one snapshot of the volume, verifies it, and then prunes. The cadence belongs to the operating system: a systemd timer or a cron line runs the command. The docs show both.
+3. **Pruning rules.**
+   - Only snapshots that verify count toward N.
+   - Pruning never leaves fewer than N verified snapshots. If fewer than N verify, nothing is pruned.
+   - **An unverified snapshot is never destroyed automatically.** A failure may be temporary (storage nodes down), and destroying its key would lose a good backup. `run` and `prune` leave it and report it. Destroying it needs `--destroy-unverified <ID>`, which names the ID.
+   - Pruning never runs if the new backup failed to create or to verify.
+   - Pruning destroys keys (ADR-057 §4.2), which cannot be undone. `snapshot prune` is a dry run by default and needs `--yes` to destroy. `snapshot run` prunes only when `--keep-last` is given explicitly; that flag is the tenant's consent for that run.
+4. **One run at a time.** A lock file in the vault directory, held with flock. A second run fails at once. The kernel releases an flock when its holder dies, so a crash or power cut does not block later runs (a test runs a real process that dies holding the lock).
+5. **Crash safety.** The catalog (the list of this tenant's snapshots with their public anchors) is written after each step: after the verified backup is added, and after each prune. A crash between the backup and the prune leaves the new snapshot in the catalog and prunes nothing; the next run prunes normally.
+6. **Catalog.** `catalog.json` in the vault directory holds, per snapshot, its ID and anchor (identifiers and public values only, no keys). It is written atomically (temp file, sync, rename).
+
+## Not decided here
+
+- Cadence and retention per tenant beyond `--keep-last` (for example, daily, weekly, monthly tiers).
+- Portal-driven schedules and pre-signed orders (open question 8).
+- Billing of storage held by snapshots (ADR-078 metering).
+- Cross-provider restore (ADR-057 Amendment 3 defers it to its own ADR).
+
+## Consequences
+
+- A volume backed up on a timer keeps its last N verified snapshots. A lost tenant machine keeps nothing: the catalog and the vault are the tenant's to back up, and the vault rule of §4.2 applies to any copy.
+- Erasure still means destroying the wrapper: prune uses the same erase as `snapshot forget`.
+
+
+## Amendment 6 (Accepted 2026-12-21, decided by the coordinator under Florian's delegation): what CRASH_CONSISTENT means for a volume in use
+
+Status: **Proposed**. Corrects §6 (Consistency) and Amendment 4's CRASH rule. The default is kept; its meaning is made exact.
+
+## Why
+
+§6 names the default `CRASH_CONSISTENT` and says "the archive is taken from the running volume". Reading the files one after another while the workload writes does not give a state a power cut could leave: the files come from different moments, so a database's log and data may not match, and its recovery can fail without a message. The name promised a single moment that the reading did not provide. This amendment makes CRASH_CONSISTENT mean exactly that, and it costs a short pause.
+
+## The rule
+
+1. **CRASH_CONSISTENT means one moment.** For a volume mounted by a running container, the Agent pauses every container that mounts it, flushes the file system, reads the volume, and resumes. Pausing and flushing happen while every writer is stopped, so the archive is what a power cut at that moment would leave.
+2. **The pause has a ceiling, set by the Agent.** The order format has no pause field, so the tenant cannot set the length. The Agent's own ceiling applies to every pass. When the read has not finished at the ceiling, the Agent resumes the containers, fails the pass, and publishes no manifest. There is never a silent partial backup.
+3. **The workload always resumes.** On error, on timeout, and after an Agent restart during a pause. The Agent keeps a durable record of the containers it paused, written before each pause and removed after each resume. At restart it resumes what the record names and is still paused. It never resumes a container that it did not pause.
+4. **Another writer means refusal.** If any container that mounts the volume is not run by the Agent, the pass is refused before anything is paused. A pause the Agent cannot account for is not allowed.
+5. **A volume mounted by nothing needs no pause.** The flush and the read still run, so the archive is still one moment.
+6. **QUIESCED stays refused** until copy-on-write storage exists (§9 stage 3). A tenant that asks for QUIESCED gets a refusal, never a CRASH_CONSISTENT pass in its place.
+
+## What the tenant sees
+
+The manifest records the mode used. A CRASH_CONSISTENT snapshot means the one-moment rule above, and the client shows the pause ceiling in force when it was taken.
+
+## Not decided here
+
+- A tenant-set pause limit. It would need a new order field, which changes signed bytes. Not proposed until the coordinator decides.
+- Application-consistent snapshots (flush hooks inside a workload). Out of scope, as §6 already says.
+- Copy-on-write storage, which would let the pause last an instant instead of the read.
+
+## Consequences
+
+- A snapshot of a busy volume pauses its workload for at least the read time, bounded by the ceiling. Operators set the ceiling; the default must be stated before the feature is turned on.
+- Until the Agent's pause path is wired in, the flag `OPENINFRA_AGENT_SNAPSHOTS_ENABLED` must stay off, since a CRASH pass without a pause does not meet this rule.
+
+**Accepted 2026-12-21, decided by the coordinator under Florian's delegation**, with two additions:
+
+1. No container that mounts the volume may be started or resumed by the Agent while the read runs. A container paused before the pass counts as stopped: it is not recorded, not paused, and not resumed.
+2. The default ceiling is 60 seconds, visible to the tenant before signing. A volume that needs longer fails with a clear message saying so. No tenant-set limit and no new order field in v1.

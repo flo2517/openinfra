@@ -187,9 +187,15 @@ chain_spec_path="$test_dir/chain-spec-dev.json"
 export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id" \
   || fail "chain spec export for openinfra-dev failed"
 
+# With on-chain scheduling (a run that includes suite 60 or 70 turns it on) the
+# chain picks the provider and its candidate set has no liveness, so Agents left
+# by earlier suites stay candidates. A zone unique to this run leaves this Agent
+# as the only one (see suite 60's note on placement zones).
+zone_75="e2e-75-$(date +%s)-$RANDOM"
+
 agent_dir="$(mktemp -d)"
 agent_port=50130
-provider_id="$(start_chain_verify_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid")" \
+provider_id="$(E2E_AGENT_ZONE="$zone_75" start_chain_verify_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid")" \
   || fail "verify-mode agent failed to join/start"
 
 # Probe: a push naming a lease that never existed is refused lease_absent once
@@ -227,16 +233,34 @@ docker pull -q "$deploy_image" >/dev/null
 deploy_image_ref="$(docker inspect --format='{{index .RepoDigests 0}}' "$deploy_image")"
 
 cd "$repo_root"
-submit_output="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" submit "$deploy_image_ref" 0.1 64 0 3600)"
+submit_output="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" submit "$deploy_image_ref" 0.1 64 0 3600 --zone "$zone_75")"
 workload_id="$(sed -n 's/^workload_id: //p' <<<"$submit_output")"
 [[ "$workload_id" =~ ^[0-9a-f-]{36}$ ]] || fail "submit did not return a workload_id"
 register_cleanup "psql_exec \"DELETE FROM workloads WHERE workload_id='$workload_id';\" >/dev/null 2>&1 || true"
 
-wait_until 180 2 "the verify-mode agent deploys the workload" \
-  grep -q "deploy confirmation enqueued" "$agent_dir/start.log" \
-  || { cat "$agent_dir/start.log" >&2 || true; fail "the agent never deployed the workload"; }
+# Placement evidence on failure (no secrets): where the Control Plane put the
+# workload, and the last lines of both Agents. One failed run is enough to
+# tell a placement miss (lease on another provider) from an Agent refusal.
+placement_dump() {
+  echo "placement: workloads row for $workload_id:" >&2
+  psql_exec "SELECT state, COALESCE(provider_id,'-'), COALESCE(lease_id::text,'-') FROM workloads WHERE workload_id='$workload_id';" >&2 || true
+  echo "placement: providers known to the Control Plane (endpoint, most recent first):" >&2
+  psql_exec "SELECT agent_endpoint, provider_id FROM providers ORDER BY registered_at DESC LIMIT 8;" >&2 || true
+  echo "verify-mode Agent (last 15 lines of $agent_dir/start.log):" >&2
+  tail -15 "$agent_dir/start.log" >&2 || true
+  echo "compose provider-agent (last 15 lines):" >&2
+  "${compose[@]}" logs --tail 15 provider-agent >&2 2>/dev/null || true
+}
+if ! wait_until 180 2 "the verify-mode agent deploys the workload" \
+  grep -q "deploy confirmation enqueued" "$agent_dir/start.log"; then
+  placement_dump
+  fail "the agent never deployed the workload (the lease is most likely placed on another provider; see the placement dump above)"
+fi
 wait_until 60 2 "workload $workload_id is RUNNING" workload_state_is "$workload_id" RUNNING \
   || fail "workload $workload_id is not RUNNING (state: $(workload_state "$workload_id"))"
+placed_on="$(psql_exec "SELECT provider_id FROM workloads WHERE workload_id='$workload_id';" | tr -d '[:space:]')"
+[[ "$placed_on" == "$provider_id" ]] \
+  || { placement_dump; fail "the workload was placed on $placed_on, not on this suite's verify agent $provider_id (zone $zone_75)"; }
 
 lease_id="$(psql_exec "SELECT lease_id FROM workloads WHERE workload_id='$workload_id';" | tr -d '[:space:]')"
 [[ "$lease_id" =~ ^[0-9]+$ ]] || fail "the workload has no on-chain lease_id (lease_id='$lease_id')"
@@ -248,7 +272,11 @@ deployments_before="$(grep -c "deploy confirmation enqueued" "$agent_dir/start.l
 # The Agent must refuse it and start nothing. The forged push is sent straight
 # to the Agent, the way a hostile relay would deliver it.
 set +e
-byzantine_output="$(forge_deploy_push "$agent_port" "$workload_id" "$lease_id" "registry.k8s.io/pause:3.8" 2>&1)"
+# Pinned by digest so the refusal comes from the resource-hash check this test
+# targets, not from the Agent's tag check (ADR-052 Stage 0).
+docker pull -q registry.k8s.io/pause:3.8 >/dev/null
+byzantine_image_ref="$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.8)"
+byzantine_output="$(forge_deploy_push "$agent_port" "$workload_id" "$lease_id" "$byzantine_image_ref" 2>&1)"
 byzantine_rc=$?
 set -e
 [[ "$byzantine_rc" != "2" ]] || fail "the forged push could not be delivered (transport): $byzantine_output"

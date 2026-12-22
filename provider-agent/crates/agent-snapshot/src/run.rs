@@ -6,7 +6,11 @@
 //! Not wired to anything yet: the DEK is an input, and unwrapping the order's
 //! DEK wrapper (ADR-045 §3) is the caller's job, still to be written.
 
+use std::convert::Infallible;
 use std::path::Path;
+use std::time::Duration;
+
+use crate::pause::{read_in_one_moment, Flush, Gate, PauseError, PauseRecord, Runtime, VolumeRef};
 
 use thiserror::Error;
 
@@ -24,6 +28,8 @@ pub const ENABLED_ENV: &str = "OPENINFRA_AGENT_SNAPSHOTS_ENABLED";
 pub enum SnapshotError {
     #[error("snapshots are disabled on this Agent")]
     Disabled,
+    #[error("pause: {0}")]
+    Pause(#[from] PauseError),
     #[error("order refused: {0}")]
     Order(#[from] OrderError),
     #[error("archive refused: {0}")]
@@ -87,6 +93,23 @@ pub fn fresh_pass_salt() -> [u8; 32] {
 /// that gets `Err` must discard every chunk it received for this snapshot ID and
 /// must not publish a manifest. The `Summary` is the only proof that the pass
 /// finished.
+/// What a pass needs to read a volume in one moment (ADR-057 Amendment 6).
+pub struct PauseSetup<'a> {
+    pub runtime: &'a dyn Runtime,
+    pub flush: &'a dyn Flush,
+    pub gate: &'a Gate,
+    pub record: &'a PauseRecord,
+    /// The Docker volume name the workload mounts: the gate compares names.
+    pub volume_name: &'a str,
+    /// The workload the volume belongs to: every writer must run it.
+    pub workload_id: &'a str,
+    pub ceiling: Duration,
+}
+
+/// Runs one CRASH_CONSISTENT pass. The volume is read under a pause: every
+/// container that mounts it is paused, the volume is flushed, read, and the
+/// containers resume (see `pause`). A caller that gets `Err` discards every chunk
+/// it received for this snapshot ID and publishes no manifest.
 pub fn run_snapshot(
     enabled: bool,
     order: &SnapshotOrder,
@@ -94,8 +117,9 @@ pub fn run_snapshot(
     ledger: &mut dyn ReplayLedger,
     volume_root: &Path,
     sink: &mut dyn ChunkSink,
+    pause: &PauseSetup<'_>,
 ) -> Result<Summary, SnapshotError> {
-    run_snapshot_with_salt(
+    run_inner(
         enabled,
         order,
         inputs,
@@ -103,12 +127,35 @@ pub fn run_snapshot(
         ledger,
         volume_root,
         sink,
+        Some(pause),
     )
 }
 
-/// The pass with a fixed salt. Crate-private: for the vector tests only, so no
-/// production caller can choose the salt (security review A2).
-pub(crate) fn run_snapshot_with_salt(
+/// The pass with no pause. Tests only: it exercises the order, the replay rule and
+/// the sealing, not the pause. Production always goes through `run_snapshot`.
+#[cfg(test)]
+pub(crate) fn run_snapshot_unpaused(
+    enabled: bool,
+    order: &SnapshotOrder,
+    inputs: &PassInputs<'_>,
+    ledger: &mut dyn ReplayLedger,
+    volume_root: &Path,
+    sink: &mut dyn ChunkSink,
+) -> Result<Summary, SnapshotError> {
+    run_inner(
+        enabled,
+        order,
+        inputs,
+        fresh_pass_salt(),
+        ledger,
+        volume_root,
+        sink,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_inner(
     enabled: bool,
     order: &SnapshotOrder,
     inputs: &PassInputs<'_>,
@@ -116,6 +163,7 @@ pub(crate) fn run_snapshot_with_salt(
     ledger: &mut dyn ReplayLedger,
     volume_root: &Path,
     sink: &mut dyn ChunkSink,
+    pause: Option<&PauseSetup<'_>>,
 ) -> Result<Summary, SnapshotError> {
     if !enabled {
         return Err(SnapshotError::Disabled);
@@ -131,7 +179,22 @@ pub(crate) fn run_snapshot_with_salt(
     ledger.record(order.lease_id, order.sequence)?;
 
     let mut dek = dek;
-    let result = seal_pass(&dek, order, pass_salt, volume_root, sink);
+    let result = match pause {
+        None => seal_pass(&dek, order, pass_salt, volume_root, sink),
+        Some(p) => read_in_one_moment(
+            p.runtime,
+            p.flush,
+            p.gate,
+            p.record,
+            VolumeRef {
+                name: p.volume_name,
+                path: volume_root,
+                workload_id: p.workload_id,
+            },
+            p.ceiling,
+            || Ok::<_, Infallible>(seal_pass(&dek, order, pass_salt, volume_root, sink)),
+        )?,
+    };
     dek.zeroize();
     result
 }
@@ -249,7 +312,7 @@ mod tests {
         };
         let mut sink = Collected::default();
         let mut ledger = MemoryLedger::default();
-        let err = run_snapshot(
+        let err = run_snapshot_unpaused(
             false,
             &order,
             &inputs,
@@ -275,7 +338,7 @@ mod tests {
             expected: expected(&alice_pub, 7, 10),
         };
         let mut ledger = MemoryLedger::default();
-        let err = run_snapshot(
+        let err = run_snapshot_unpaused(
             true,
             &order,
             &inputs,
@@ -302,7 +365,7 @@ mod tests {
             provider: &ppriv,
             expected: expected(&pub_key, 8, 10),
         };
-        let err = run_snapshot(
+        let err = run_snapshot_unpaused(
             true,
             &order,
             &inputs,
@@ -322,7 +385,7 @@ mod tests {
             provider: &ppriv,
             expected: exp,
         };
-        let err = run_snapshot(
+        let err = run_snapshot_unpaused(
             true,
             &order,
             &inputs,
@@ -349,7 +412,7 @@ mod tests {
             expected: expected(&pub_key, 7, 10),
         };
         let mut ledger = MemoryLedger::default();
-        let err = run_snapshot(
+        let err = run_snapshot_unpaused(
             true,
             &order,
             &inputs,
@@ -376,7 +439,7 @@ mod tests {
             expected: expected(&pub_key, 7, 1001),
         };
         let mut ledger = MemoryLedger::default();
-        let err = run_snapshot(
+        let err = run_snapshot_unpaused(
             true,
             &order,
             &inputs,
@@ -403,7 +466,7 @@ mod tests {
         let mut ledger = MemoryLedger::default();
         let root = volume();
         let first = order_for(&key, &ppub, 7, [6; 32], 5);
-        run_snapshot(
+        run_snapshot_unpaused(
             true,
             &first,
             &inputs,
@@ -413,7 +476,7 @@ mod tests {
         )
         .expect("first pass");
         assert_eq!(ledger.last_sequence(7), Some(5));
-        let again = run_snapshot(
+        let again = run_snapshot_unpaused(
             true,
             &first,
             &inputs,
@@ -444,7 +507,7 @@ mod tests {
             provider: &ppriv,
             expected: expected(&pub_key, 8, 10),
         };
-        run_snapshot(
+        run_snapshot_unpaused(
             true,
             &other,
             &inputs_other,
@@ -458,7 +521,7 @@ mod tests {
             provider: &ppriv,
             expected: expected(&pub_key, 7, 10),
         };
-        run_snapshot(
+        run_snapshot_unpaused(
             true,
             &mine,
             &inputs,
@@ -482,7 +545,7 @@ mod tests {
             expected: expected(&pub_key, 7, 10),
         };
         let mut ledger = MemoryLedger::default();
-        let err = run_snapshot(
+        let err = run_snapshot_unpaused(
             true,
             &order,
             &inputs,
@@ -508,13 +571,110 @@ mod tests {
         let root = volume();
         let order = order_for(&key, &ppub, 7, [9; 32], 1);
         let mut sink = Collected::default();
-        let summary =
-            run_snapshot(true, &order, &inputs, &mut ledger, &root, &mut sink).expect("pass");
+        let summary = run_snapshot_unpaused(true, &order, &inputs, &mut ledger, &root, &mut sink)
+            .expect("pass");
         let stream = archive::archive_directory(&root).expect("archive");
         assert_eq!(summary.stream_len, stream.len() as u64);
         assert_eq!(summary.content_root, hash::content_root(&stream));
         assert!(!sink.chunks.is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// One Agent-owned container that mounts the volume; it records whether it is
+    /// paused, so a test can see what the sealing ran under.
+    #[derive(Default)]
+    struct OneContainer {
+        paused: std::sync::atomic::AtomicBool,
+    }
+
+    impl Runtime for OneContainer {
+        fn mounts(&self, _: &Path) -> Result<Vec<crate::pause::Mount>, String> {
+            Ok(vec![crate::pause::Mount {
+                container: "workload".into(),
+                agent_owned: true,
+                workload_id: Some("w1".into()),
+            }])
+        }
+        fn agent_owned(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn is_paused(&self, _: &str) -> Result<bool, String> {
+            Ok(self.paused.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        fn pause(&self, _: &str) -> Result<(), String> {
+            self.paused.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn unpause(&self, _: &str) -> Result<(), String> {
+            self.paused
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Collects chunks and counts those produced while the container was running.
+    struct ChunksWhilePaused<'a> {
+        rt: &'a OneContainer,
+        inner: Collected,
+        while_running: usize,
+    }
+
+    impl ChunkSink for ChunksWhilePaused<'_> {
+        fn chunk(&mut self, info: ChunkInfo, ciphertext: &[u8]) -> Result<(), ArchiveError> {
+            if !self.rt.paused.load(std::sync::atomic::Ordering::SeqCst) {
+                self.while_running += 1;
+            }
+            self.inner.chunk(info, ciphertext)
+        }
+    }
+
+    #[test]
+    fn the_production_pass_seals_only_while_the_workload_is_paused() {
+        let key = tenant();
+        let (ppub, ppriv) = provider();
+        let pub_key = key.public_key();
+        let inputs = PassInputs {
+            provider: &ppriv,
+            expected: expected(&pub_key, 7, 10),
+        };
+        let mut ledger = MemoryLedger::default();
+        let root = volume();
+        let order = order_for(&key, &ppub, 7, [11; 32], 1);
+        let rt = OneContainer::default();
+        let gate = Gate::new();
+        let record_dir = std::env::temp_dir().join(format!("snap-record-{}", std::process::id()));
+        std::fs::create_dir_all(&record_dir).unwrap();
+        let record = PauseRecord::new(record_dir.join("pause-record"));
+        let setup = PauseSetup {
+            runtime: &rt,
+            flush: &crate::pause::SyncFs,
+            gate: &gate,
+            record: &record,
+            volume_name: "vol",
+            workload_id: "w1",
+            ceiling: crate::pause::DEFAULT_PAUSE_CEILING,
+        };
+        let mut sink = ChunksWhilePaused {
+            rt: &rt,
+            inner: Collected::default(),
+            while_running: 0,
+        };
+        let summary = run_snapshot(true, &order, &inputs, &mut ledger, &root, &mut sink, &setup)
+            .expect("pass");
+        let stream = archive::archive_directory(&root).expect("archive");
+        assert_eq!(summary.content_root, hash::content_root(&stream));
+        assert!(!sink.inner.chunks.is_empty());
+        assert_eq!(
+            sink.while_running, 0,
+            "a chunk was sealed while the workload was running"
+        );
+        assert!(
+            !rt.paused.load(std::sync::atomic::Ordering::SeqCst),
+            "the workload is running again after the pass"
+        );
+        assert!(!record.exists());
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(record_dir);
     }
 
     #[test]
@@ -530,7 +690,7 @@ mod tests {
             expected: expected(&pub_key, 7, 10),
         };
         let mut ledger = MemoryLedger::default();
-        let err = run_snapshot(
+        let err = run_snapshot_unpaused(
             true,
             &order,
             &inputs,
@@ -557,7 +717,7 @@ mod tests {
             provider: &ppriv,
             expected: expected(&pub_key, 7, 10),
         };
-        run_snapshot(
+        run_snapshot_unpaused(
             true,
             &order_for(&key, &ppub, 7, [11; 32], 5),
             &inputs,
@@ -567,7 +727,7 @@ mod tests {
         )
         .expect("first");
         let older = order_for(&key, &ppub, 7, [12; 32], 3);
-        let err = run_snapshot(
+        let err = run_snapshot_unpaused(
             true,
             &older,
             &inputs,
@@ -598,7 +758,7 @@ mod tests {
             expected: expected(&pub_key, 7, 10),
         };
         let mut ledger = MemoryLedger::default();
-        let err = run_snapshot(
+        let err = run_snapshot_unpaused(
             true,
             &order,
             &inputs,
@@ -624,7 +784,7 @@ mod tests {
             provider: &ppriv,
             expected: expected(&pub_key, 7, 10),
         };
-        let err = run_snapshot(
+        let err = run_snapshot_unpaused(
             true,
             &order,
             &inputs,

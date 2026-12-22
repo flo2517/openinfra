@@ -8,17 +8,27 @@ import { createPublicKey, verify as cryptoVerify } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { fromHex, toHex } from "../src/bytes.js";
-import { SPEC_VERSION, TRANSACTION_VERSION } from "../src/generated/runtimeVersion.generated.js";
 import { blake2b256 } from "../src/blake2b.js";
 import { buildSignedExtrinsic, signingPayload } from "../src/extrinsic.js";
 import { publicKeyFromSeed, signMessage } from "../src/envelope.js";
+import { SPEC_VERSION, TRANSACTION_VERSION } from "../src/generated/runtimeVersion.generated.js";
 import { RpcClient } from "../src/rpc.js";
 import { submitCall } from "../src/submit.js";
+import { ss58Decode } from "../src/ss58.js";
 
 const GENESIS = "ab".repeat(32);
 const HEAD = "cd".repeat(32);
 const SEED = fromHex("40".repeat(32));
 const CALL = fromHex("0c020700000000000000"); // request_completion(7)
+
+/** Accepts only the signer's account in SS58 form, as a node does. */
+function acceptsAccount(address: unknown): boolean {
+  try {
+    return toHex(ss58Decode(address as string)) === toHex(publicKeyFromSeed(SEED));
+  } catch {
+    return false;
+  }
+}
 
 interface Answers {
   specVersion?: number;
@@ -40,7 +50,14 @@ function serve(answers: Answers): Promise<{ server: Server; url: string; submitt
         case "state_getRuntimeVersion":
           reply = { specVersion: answers.specVersion ?? SPEC_VERSION, transactionVersion: answers.transactionVersion ?? TRANSACTION_VERSION };
           break;
-        case "system_accountNextIndex": reply = 5; break;
+        case "system_accountNextIndex":
+          if (!acceptsAccount(body.params[0])) {
+            res.setHeader("content-type", "application/json");
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32602, message: "Base 58 requirement is violated" } }));
+            return;
+          }
+          reply = 5;
+          break;
         case "chain_getFinalizedHead": reply = "0x" + HEAD; break;
         case "chain_getHeader": reply = { number: "0x2a" }; break;
         case "author_submitExtrinsic":
