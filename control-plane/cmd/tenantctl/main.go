@@ -357,6 +357,9 @@ func run(args []string) error {
 // join flow to fund at, and the Control Plane never funds it (rule 5; the
 // owner's 2026-12-09 B2 decision, option 1).
 func runAccount(args []string) error {
+	if len(args) > 0 && args[0] == "public-key" {
+		return runAccountPublicKey(args[1:], os.Stdout)
+	}
 	flags := flag.NewFlagSet("tenantctl account", flag.ExitOnError)
 	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file")
 	flags.Usage = func() {
