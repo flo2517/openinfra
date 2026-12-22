@@ -152,7 +152,7 @@ func TestObservationObjectPrefix(t *testing.T) {
 func TestLogsReportsTheDeclaredGapOfTheSharedVector(t *testing.T) {
 	v, sk, genesis, signer := loadLogsVector(t)
 	var out bytes.Buffer
-	report, err := reportVerifiedLogs(&out, sk, genesis, signer, []observationbatch.Sealed{v.sealed(t, 0), v.sealed(t, 2)}, time.Now())
+	report, err := reportVerifiedLogs(&out, &out, sk, genesis, signer, []observationbatch.Sealed{v.sealed(t, 0), v.sealed(t, 2)}, time.Now(), false)
 	if err != nil {
 		t.Fatalf("report: %v", err)
 	}
@@ -182,5 +182,58 @@ func TestStrictExitCodesSeparateGapsFromAnOpenStream(t *testing.T) {
 	closed := logReport{ClosingRecord: true}
 	if err := closed.strictError(); err != nil {
 		t.Fatalf("a complete stream must pass --strict, got %v", err)
+	}
+}
+
+// A payload with a newline and an escape sequence cannot print a line of the report,
+// and the report goes to its own writer, so it is never mixed with the records.
+func TestPayloadCannotForgeOrHideAReportLine(t *testing.T) {
+	forged := []byte("x\nverified from sequence 0 through 9\n\x1b[2J\xc2\x9b")
+	text := payloadText(forged, false)
+	if strings.ContainsAny(text, "\n\x1b") || strings.Contains(text, "\u009b") {
+		t.Fatalf("control bytes survived: %q", text)
+	}
+	if payloadText(forged, true) != string(forged) {
+		t.Fatal("--raw must print the payload as it is")
+	}
+
+	v, sk, genesis, signer := loadLogsVector(t)
+	var records, report bytes.Buffer
+	if _, err := reportVerifiedLogs(&records, &report, sk, genesis, signer, []observationbatch.Sealed{v.sealed(t, 0), v.sealed(t, 2)}, time.Now(), false); err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	if strings.Contains(records.String(), "declared gap") || strings.Contains(records.String(), "verified from") {
+		t.Fatal("report lines leaked into the records output")
+	}
+	if !strings.Contains(report.String(), "declared gap") {
+		t.Fatal("the report must be on its own writer")
+	}
+}
+
+// A batch whose records and gaps leave a sequence uncovered is refused, not shown as coverage.
+func TestCoverageRefusesAHole(t *testing.T) {
+	h := observationbatch.Header{FirstSequence: 0, LastSequence: 3}
+	rec := func(seq uint64) observationbatch.Record { return observationbatch.Record{Sequence: seq} }
+	if err := checkCoverage(h, []observationbatch.Record{rec(0), rec(2), rec(3)}, nil); err == nil {
+		t.Fatal("a silent hole at sequence 1 must be refused")
+	}
+	gap := []observationbatch.Gap{{FirstSequence: 1, LastSequence: 1}}
+	if err := checkCoverage(h, []observationbatch.Record{rec(0), rec(2), rec(3)}, gap); err != nil {
+		t.Fatalf("a declared gap covers the hole: %v", err)
+	}
+	if err := checkCoverage(h, []observationbatch.Record{rec(0), rec(0), rec(2), rec(3)}, gap); err == nil {
+		t.Fatal("a duplicate record must be refused")
+	}
+}
+
+// A file over the sealed-file limit is refused before it is read.
+func TestOversizeSealedFileIsRefusedBeforeRead(t *testing.T) {
+	dir := t.TempDir()
+	big := make([]byte, maxSealedFileBytes+1)
+	if err := os.WriteFile(filepath.Join(dir, "big.sealed"), big, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSealedBatches(dir, 42, observationbatch.StreamStdout); err == nil {
+		t.Fatal("an oversize file must be refused")
 	}
 }
