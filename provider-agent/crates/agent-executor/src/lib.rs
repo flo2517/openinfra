@@ -87,6 +87,37 @@ fn gpu_visibility_env(device_ids: &[String]) -> String {
     format!("NVIDIA_VISIBLE_DEVICES={value}")
 }
 
+/// ADR-079 §4: what one workload may put on the provider's disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskQuota {
+    /// The container's writable layer.
+    pub container_bytes: i64,
+    /// Each volume created for it.
+    pub volume_bytes: i64,
+}
+
+/// The most `VOLUME` directories an image may declare: each gets its own
+/// quota, so their number bounds what one workload can write.
+const MAX_IMAGE_VOLUMES: usize = 4;
+
+/// What a workload container sees but cannot write. Docker's own list, which
+/// setting one replaces, plus the three files it mounts from its data
+/// directory: they are outside the container's and the volumes' limits.
+const READONLY_PATHS: [&str; 8] = [
+    "/proc/bus",
+    "/proc/fs",
+    "/proc/irq",
+    "/proc/sys",
+    "/proc/sysrq-trigger",
+    "/etc/hosts",
+    "/etc/hostname",
+    "/etc/resolv.conf",
+];
+
+/// Container logs on the provider's disk: size of one file, and how many.
+const LOG_MAX_SIZE: &str = "10m";
+const LOG_MAX_FILES: &str = "3";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerSpec {
     pub name: String,
@@ -107,6 +138,9 @@ pub struct ContainerSpec {
     /// each entry's `volume_name` identifies (ADR-034 §6: "never a
     /// wildcard/glob path").
     pub volume_mounts: Vec<VolumeMount>,
+    /// ADR-079 §4: `None` only under the development waiver, on a host that
+    /// cannot enforce one.
+    pub disk_quota: Option<DiskQuota>,
     /// ADR-035 §1/§3: this workload's Neutron security-group rule set, if
     /// it is bound to a Neutron port at all -- mirrors
     /// `WorkloadRecord::security_group_rules`'s own presence-is-the-signal
@@ -162,6 +196,11 @@ pub trait ContainerEngine: Send + Sync {
     async fn stop(&self, container_id: &str) -> Result<(), ExecutorError>;
     async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError>;
     async fn remove(&self, container_id: &str) -> Result<(), ExecutorError>;
+    /// Untags one image reference (ADR-077 J3). Never forced: Docker refuses while a
+    /// container still uses the image, and that refusal is kept as an error.
+    async fn remove_image_reference(&self, reference: &str) -> Result<(), ExecutorError>;
+    /// Every image reference Docker holds on this host.
+    async fn image_references(&self) -> Result<Vec<String>, ExecutorError>;
     /// ADR-025 §2: this workload's cumulative bandwidth counters, read
     /// from the host side of its veth pair. See `bandwidth::read_bandwidth`
     /// for the exact mechanism.
@@ -210,6 +249,11 @@ pub trait ContainerEngine: Send + Sync {
     async fn verify_isolation(&self) -> Result<(), ExecutorError> {
         Ok(())
     }
+    /// ADR-079 §4: succeeds only if a size limit on this host really stops
+    /// writes, both in a container and in a volume.
+    async fn verify_disk_quota(&self) -> Result<(), ExecutorError> {
+        Ok(())
+    }
     /// ADR-034 §1/§2: creates the named Docker volume if it does not
     /// already exist ("nothing is created on any provider host until
     /// the volume is first attached" -- this is that creation point),
@@ -220,7 +264,11 @@ pub trait ContainerEngine: Send + Sync {
     /// needs) is not forced to implement volume support it never
     /// exercises; `BollardEngine` overrides this with the real
     /// implementation.
-    async fn ensure_volume(&self, _name: &str) -> Result<(), ExecutorError> {
+    async fn ensure_volume(
+        &self,
+        _name: &str,
+        _size_bytes: Option<i64>,
+    ) -> Result<(), ExecutorError> {
         Err(ExecutorError::Engine(
             "this engine does not support Cinder volumes".to_string(),
         ))
@@ -325,6 +373,69 @@ fn volume_mount_path(requested: &str) -> Result<String, ExecutorError> {
 /// (e.g. `str::parse::<u8>` alone would silently accept a leading `+`,
 /// which this deliberately does not by checking every byte is an ASCII
 /// digit first).
+/// IP1: the longest wait for an image inspect.
+const IMAGE_INSPECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// ADR-052 §1: a container image is valid only as `name@sha256:<64 lowercase
+/// hex>`. Returns the name and the digest, or `None` for a tag-only,
+/// digest-less, or malformed reference.
+fn pinned_image_parts(image: &str) -> Option<(&str, &str)> {
+    let (name, digest) = image.rsplit_once("@sha256:")?;
+    let well_formed = digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    (well_formed && valid_image_name(name)).then_some((name, digest))
+}
+
+/// IP1: the image name is validated strictly before it reaches the engine.
+fn valid_image_name(name: &str) -> bool {
+    fn component(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        let alnum = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+        !bytes.is_empty()
+            && bytes.first().is_some_and(|byte| alnum(*byte))
+            && bytes.last().is_some_and(|byte| alnum(*byte))
+            && bytes
+                .iter()
+                .all(|byte| alnum(*byte) || matches!(byte, b'.' | b'_' | b'-'))
+    }
+    // The tag is the part after the last colon, when that colon comes after the last slash.
+    let (path, tag) = match name.rfind(':') {
+        Some(index) if !name[index..].contains('/') => (&name[..index], Some(&name[index + 1..])),
+        _ => (name, None),
+    };
+    if let Some(tag) = tag {
+        let bytes = tag.as_bytes();
+        let first_ok = bytes
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+        if !first_ok
+            || bytes.len() > 128
+            || !bytes
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return false;
+        }
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    segments.iter().enumerate().all(|(index, segment)| {
+        if index == 0 {
+            match segment.split_once(':') {
+                Some((host, port)) => {
+                    !port.is_empty()
+                        && port.bytes().all(|byte| byte.is_ascii_digit())
+                        && component(host)
+                }
+                None => component(segment),
+            }
+        } else {
+            component(segment)
+        }
+    })
+}
+
 fn is_valid_cidr(value: &str) -> bool {
     let Some((address, prefix_len)) = value.split_once('/') else {
         return false;
@@ -532,6 +643,67 @@ impl BollardEngine {
             })?
     }
 
+    /// ADR-052 Stage 0: ensures the local Docker store holds `image` under
+    /// exactly its pinned digest. Pulls by `name@sha256:<digest>` when the
+    /// digest is absent, then requires the local image's `RepoDigests` to
+    /// contain that digest. A local image that matches by name but not by
+    /// digest is refused, never used.
+    async fn ensure_pinned_image_present(&self, image: &str) -> Result<(), ExecutorError> {
+        let (_, digest) = pinned_image_parts(image).ok_or_else(|| {
+            ExecutorError::InvalidRequest(
+                "image must be pinned as name@sha256:<64 lowercase hex>".to_string(),
+            )
+        })?;
+        // IP1: the inspect calls are bounded.
+        let first = tokio::time::timeout(IMAGE_INSPECT_TIMEOUT, self.docker.inspect_image(image))
+            .await
+            .map_err(|_| ExecutorError::Engine("image inspect timed out".to_string()))?;
+        match first {
+            Ok(_) => {}
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => self.pull_image(image).await?,
+            Err(error) => return Err(ExecutorError::Engine(error.to_string())),
+        }
+        let local = tokio::time::timeout(IMAGE_INSPECT_TIMEOUT, self.docker.inspect_image(image))
+            .await
+            .map_err(|_| ExecutorError::Engine("image inspect timed out".to_string()))?
+            .map_err(|error| ExecutorError::Engine(error.to_string()))?;
+        let expected = format!("@sha256:{digest}");
+        let matches = local
+            .repo_digests
+            .unwrap_or_default()
+            .iter()
+            .any(|repo_digest| repo_digest.ends_with(&expected));
+        if matches {
+            Ok(())
+        } else {
+            Err(ExecutorError::Engine(format!(
+                "local image for {image} does not carry the pinned digest; refusing to create"
+            )))
+        }
+    }
+
+    /// The `VOLUME` directories `image` declares. The caller has ensured the
+    /// pinned image is present (ADR-052 Stage 0).
+    async fn image_volumes(&self, image: &str) -> Result<Vec<String>, ExecutorError> {
+        let inspect = tokio::time::timeout(IMAGE_INSPECT_TIMEOUT, self.docker.inspect_image(image))
+            .await
+            .map_err(|_| ExecutorError::Engine("image inspect timed out".to_string()))?
+            .map_err(|error| ExecutorError::Engine(error.to_string()))?;
+        let volumes: Vec<String> = inspect
+            .config
+            .and_then(|config| config.volumes)
+            .map(|volumes| volumes.into_keys().collect())
+            .unwrap_or_default();
+        if volumes.len() > MAX_IMAGE_VOLUMES {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "the image declares more than {MAX_IMAGE_VOLUMES} volumes"
+            )));
+        }
+        Ok(volumes)
+    }
+
     /// Resolves `container_id`'s host-visible PID via Docker inspect --
     /// the same lookup `bandwidth()` needs (for `read_bandwidth`) and
     /// `rate_limit()` needs (for `RateLimiter::apply`), factored out so
@@ -668,9 +840,13 @@ pub(crate) fn check_env(env: &[String]) -> Result<(), ExecutorError> {
 }
 
 impl BollardEngine {
-    /// Runs [`isolation::probe_script`] in a throwaway container on the
-    /// workload network. Returns its exit code.
-    async fn run_probe(&self) -> Result<i64, ExecutorError> {
+    /// Runs a shell script in a throwaway, capability-less container of the
+    /// probe image. Returns its exit code.
+    async fn run_probe(
+        &self,
+        script: String,
+        host_config: HostConfig,
+    ) -> Result<i64, ExecutorError> {
         let engine_error = |error: bollard::errors::Error| ExecutorError::Engine(error.to_string());
         let options = CreateContainerOptions {
             name: format!("openinfra-probe-{}", uuid::Uuid::new_v4()),
@@ -678,24 +854,16 @@ impl BollardEngine {
         };
         let config = Config {
             image: Some(self.probe_image.clone()),
-            cmd: Some(vec![
-                "sh".to_string(),
-                "-c".to_string(),
-                isolation::probe_script(),
-            ]),
+            cmd: Some(vec!["sh".to_string(), "-c".to_string(), script]),
             labels: Some(HashMap::from([(
                 "openinfra.probe".to_string(),
-                "isolation".to_string(),
+                "true".to_string(),
             )])),
             host_config: Some(HostConfig {
-                memory: Some(32 * MIB),
-                memory_swap: Some(32 * MIB),
                 pids_limit: Some(32),
-                readonly_rootfs: Some(true),
                 security_opt: Some(vec!["no-new-privileges:true".to_string()]),
                 cap_drop: Some(vec!["ALL".to_string()]),
-                network_mode: Some(WORKLOAD_NETWORK_NAME.to_string()),
-                ..Default::default()
+                ..host_config
             }),
             ..Default::default()
         };
@@ -729,32 +897,73 @@ impl BollardEngine {
                 }
                 Some(Err(error)) => Err(engine_error(error)),
                 None => Err(ExecutorError::Engine(
-                    "the isolation probe reported no exit status".to_string(),
+                    "a probe reported no exit status".to_string(),
                 )),
             }
         };
         let outcome = tokio::time::timeout(Duration::from_secs(30), exit)
             .await
-            .unwrap_or_else(|_| {
-                Err(ExecutorError::Engine(
-                    "the isolation probe did not finish".to_string(),
-                ))
-            });
+            .unwrap_or_else(|_| Err(ExecutorError::Engine("a probe did not finish".to_string())));
         if let Err(error) = self
             .docker
             .remove_container(
                 &id,
                 Some(RemoveContainerOptions {
                     force: true,
+                    v: true,
                     ..Default::default()
                 }),
             )
             .await
         {
-            warn!(container_id = %id, %error, "failed to remove the isolation probe");
+            warn!(container_id = %id, %error, "failed to remove a probe container");
         }
         outcome
     }
+}
+
+/// An anonymous volume of at most `size_bytes` at `target`, removed with its
+/// container.
+fn quota_volume(target: &str, size_bytes: i64) -> bollard::models::Mount {
+    bollard::models::Mount {
+        target: Some(target.to_string()),
+        typ: Some(bollard::models::MountTypeEnum::VOLUME),
+        volume_options: Some(bollard::models::MountVolumeOptions {
+            driver_config: Some(bollard::models::MountVolumeOptionsDriverConfig {
+                name: Some("local".to_string()),
+                options: Some(HashMap::from([(
+                    "size".to_string(),
+                    size_bytes.to_string(),
+                )])),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// What the operator reads when the probe fails: what was found, and the one
+/// supported setup.
+fn disk_quota_refusal(driver: &str, detail: &str) -> String {
+    format!(
+        "this host does not enforce disk quotas ({detail}; Docker storage driver: {driver}). \
+         Docker needs the overlay2 storage driver with its data directory on XFS mounted with \
+         pquota. The containerd image store, the default of new Docker Engine 29 installs, does \
+         not enforce them. See \"Disk quota\" in deployments/provider-agent.md"
+    )
+}
+
+/// The limit the disk probe sets on itself, and then writes past.
+const DISK_PROBE_LIMIT_BYTES: i64 = 16 * MIB;
+
+/// Exit 0 means both the container layer and the volume at `/v` took 1 MiB
+/// and refused 32. Docker accepts a size on some setups that ignore it, so
+/// only the refused write counts.
+fn disk_probe_script() -> String {
+    "for f in /probe /v/probe; do \
+     dd if=/dev/zero of=$f bs=1M count=1 2>/dev/null || exit 3; \
+     if dd if=/dev/zero of=$f bs=1M count=32 2>/dev/null; then exit 1; fi; done"
+        .to_string()
 }
 
 /// The create request for one workload container.
@@ -783,6 +992,13 @@ fn container_config(spec: &ContainerSpec, mut host_config: HostConfig) -> Config
 #[async_trait]
 impl ContainerEngine for BollardEngine {
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
+        // ADR-052 Stage 0 (issue #345): the image must be present locally
+        // under the pinned digest before the container is created. This
+        // replaces the former unpinned pull-on-404 retry (#154): a 404 on
+        // create no longer triggers a pull by whatever reference the spec
+        // names. Pulls now happen only here, by `name@sha256:<digest>`,
+        // and Docker verifies layer content against that digest on pull.
+        self.ensure_pinned_image_present(&spec.image).await?;
         // Issue #174: must exist before create_container below references
         // it by name via HostConfig.network_mode -- Docker rejects
         // creation against an unknown network name outright, so this is
@@ -801,7 +1017,11 @@ impl ContainerEngine for BollardEngine {
         // here is a cheap no-op, not wasted work, when `deploy` already
         // ran it.
         for mount in &spec.volume_mounts {
-            self.ensure_volume(&mount.volume_name).await?;
+            self.ensure_volume(
+                &mount.volume_name,
+                spec.disk_quota.map(|quota| quota.volume_bytes),
+            )
+            .await?;
         }
         let mut mounts: Vec<bollard::models::Mount> = spec
             .volume_mounts
@@ -827,13 +1047,39 @@ impl ContainerEngine for BollardEngine {
                 ..Default::default()
             });
         }
+        // ADR-079 §4: a directory the image declares as a volume would
+        // otherwise get an anonymous one with no limit.
+        if let Some(quota) = spec.disk_quota {
+            for path in self.image_volumes(&spec.image).await? {
+                let covered = mounts.iter().any(|mount| {
+                    mount
+                        .target
+                        .as_deref()
+                        .is_some_and(|target| Path::new(target) == Path::new(&path))
+                });
+                if !covered {
+                    mounts.push(quota_volume(&path, quota.volume_bytes));
+                }
+            }
+        }
         let host_config = HostConfig {
+            log_config: Some(bollard::models::HostConfigLogConfig {
+                typ: Some("json-file".to_string()),
+                config: Some(HashMap::from([
+                    ("max-size".to_string(), LOG_MAX_SIZE.to_string()),
+                    ("max-file".to_string(), LOG_MAX_FILES.to_string()),
+                ])),
+            }),
+            storage_opt: spec.disk_quota.map(|quota| {
+                HashMap::from([("size".to_string(), quota.container_bytes.to_string())])
+            }),
             memory: Some(spec.memory_bytes),
             memory_swap: Some(spec.memory_bytes),
             nano_cpus: Some(spec.nano_cpus),
             pids_limit: Some(spec.pids_limit),
             security_opt: Some(vec!["no-new-privileges:true".to_string()]),
             cap_drop: Some(vec!["ALL".to_string()]),
+            readonly_paths: Some(READONLY_PATHS.map(String::from).to_vec()),
             init: Some(true),
             // Issue #174: replaces implicit membership in Docker's
             // default bridge (zero inter-container isolation) with the
@@ -858,43 +1104,54 @@ impl ContainerEngine for BollardEngine {
             name: spec.name.clone(),
             platform: None,
         };
-        match self
-            .docker
-            .create_container(Some(options.clone()), config.clone())
+        self.docker
+            .create_container(Some(options), config)
             .await
-        {
-            Ok(response) => Ok(response.id),
-            // Issue #154: confirmed live -- a workload with a valid, correctly
-            // pinned image reference stuck retrying forever because the
-            // Agent never pulls an image it doesn't already have cached.
-            // `status_code == 404` (not a message-substring match) is
-            // bollard's own structured signal for exactly this case
-            // (bollard::errors::Error::DockerResponseServerError). Pull once,
-            // bounded, then retry create() exactly once -- a second 404
-            // after a successful pull, or a pull failure/timeout, is
-            // surfaced as-is and not retried again here: distinguishing
-            // "wasn't cached yet" (this fixes it) from "genuinely doesn't
-            // exist" or "registry unreachable" (must still fail loudly, not
-            // loop). The orchestrator's own bounded-retry budget (#138) is
-            // the outer safety net for a reference that's really bad, not
-            // this.
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404, ..
-            }) => {
-                self.pull_image(&spec.image).await?;
-                self.docker
-                    .create_container(Some(options), config)
-                    .await
-                    .map(|response| response.id)
-                    .map_err(|error| ExecutorError::Engine(error.to_string()))
-            }
-            Err(error) => Err(ExecutorError::Engine(error.to_string())),
-        }
+            .map(|response| response.id)
+            .map_err(|error| ExecutorError::Engine(error.to_string()))
+    }
+
+    async fn verify_disk_quota(&self) -> Result<(), ExecutorError> {
+        let refused = |driver: String, detail: String| {
+            ExecutorError::Engine(disk_quota_refusal(&driver, &detail))
+        };
+        let host_config = HostConfig {
+            memory: Some(128 * MIB),
+            memory_swap: Some(128 * MIB),
+            network_mode: Some("none".to_string()),
+            storage_opt: Some(HashMap::from([(
+                "size".to_string(),
+                DISK_PROBE_LIMIT_BYTES.to_string(),
+            )])),
+            mounts: Some(vec![quota_volume("/v", DISK_PROBE_LIMIT_BYTES)]),
+            ..Default::default()
+        };
+        let detail = match self.run_probe(disk_probe_script(), host_config).await {
+            Ok(0) => return Ok(()),
+            Ok(code) => format!("probe exit {code}"),
+            Err(error) => error.to_string(),
+        };
+        // Only to tell the operator what to change: the probe already decided.
+        let driver = self.docker.info().await.ok().and_then(|info| info.driver);
+        Err(refused(
+            driver.unwrap_or_else(|| "unknown".to_string()),
+            detail,
+        ))
     }
 
     async fn verify_isolation(&self) -> Result<(), ExecutorError> {
         Self::ensure_workload_network(&self.docker).await?;
-        match self.run_probe().await? {
+        let host_config = HostConfig {
+            memory: Some(32 * MIB),
+            memory_swap: Some(32 * MIB),
+            readonly_rootfs: Some(true),
+            network_mode: Some(WORKLOAD_NETWORK_NAME.to_string()),
+            ..Default::default()
+        };
+        match self
+            .run_probe(isolation::probe_script(), host_config)
+            .await?
+        {
             0 => Ok(()),
             code => Err(ExecutorError::Engine(format!(
                 "network isolation is not in place on the Docker host (probe exit {code}): \
@@ -924,6 +1181,31 @@ impl ContainerEngine for BollardEngine {
             .map_err(container_error)
     }
 
+    async fn remove_image_reference(&self, reference: &str) -> Result<(), ExecutorError> {
+        match self.docker.remove_image(reference, None, None).await {
+            Ok(_) => Ok(()),
+            // Already gone: the removal is done.
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(()),
+            Err(error) => Err(container_error(error)),
+        }
+    }
+
+    async fn image_references(&self) -> Result<Vec<String>, ExecutorError> {
+        let images = self
+            .docker
+            .list_images::<String>(None)
+            .await
+            .map_err(container_error)?;
+        // Images pulled by digest (the mirror's references) appear under RepoDigests,
+        // not RepoTags, so both lists are read (IW1).
+        Ok(images
+            .into_iter()
+            .flat_map(|image| image.repo_tags.into_iter().chain(image.repo_digests))
+            .collect())
+    }
+
     async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError> {
         let response = self
             .docker
@@ -946,6 +1228,8 @@ impl ContainerEngine for BollardEngine {
                 container_id,
                 Some(RemoveContainerOptions {
                     force: true,
+                    // Its anonymous volumes go with it; named ones stay.
+                    v: true,
                     ..Default::default()
                 }),
             )
@@ -1028,7 +1312,15 @@ impl ContainerEngine for BollardEngine {
             .apply(Path::new("/"), pid, rules)
     }
 
-    async fn ensure_volume(&self, name: &str) -> Result<(), ExecutorError> {
+    async fn ensure_volume(
+        &self,
+        name: &str,
+        size_bytes: Option<i64>,
+    ) -> Result<(), ExecutorError> {
+        // An existing volume keeps the size it was created with.
+        if self.volume_exists(name).await? {
+            return Ok(());
+        }
         // bollard::volume::create_volume is itself idempotent by name --
         // a `docker volume create` against an existing name simply
         // returns that volume's existing details rather than erroring --
@@ -1040,8 +1332,10 @@ impl ContainerEngine for BollardEngine {
             .create_volume(bollard::volume::CreateVolumeOptions {
                 name: name.to_string(),
                 driver: "local".to_string(),
+                driver_opts: size_bytes
+                    .map(|size| HashMap::from([("size".to_string(), size.to_string())]))
+                    .unwrap_or_default(),
                 labels,
-                ..Default::default()
             })
             .await
             .map(|_| ())
@@ -1236,8 +1530,26 @@ pub enum ExecutorError {
     VmDisabled,
 }
 
+/// The file, in the blob folder, that remembers the mirror address of the last start.
+const MIRROR_ADDRESS_FILE: &str = ".mirror-address";
+
+/// The layer records the loopback mirror serves from, and the mirror's address.
+/// Set only when the owner turned the mirror on (ADR-077).
+#[derive(Clone)]
+pub struct ImageLayerRecords {
+    pub records: Arc<std::sync::RwLock<agent_core::lease_layers::LeaseLayers>>,
+    pub mirror: String,
+    /// The folder the layer fetch writes blobs into, one file per digest.
+    pub blob_dir: std::path::PathBuf,
+    /// ID2: the disk limit for stored layers, from the switch (`OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES`).
+    pub disk_limit_bytes: u64,
+}
+
 pub struct DockerExecutor {
     engine: Arc<dyn ContainerEngine>,
+    /// ADR-077: `None` unless the mirror is on. Then lease end removes this
+    /// lease's references, and start-up removes stale ones.
+    image_layers: Option<ImageLayerRecords>,
     state: Arc<LocalState>,
     settings: ExecutorSettings,
     /// ADR-051: where this executor materializes a workload's secrets.
@@ -1313,6 +1625,7 @@ impl DockerExecutor {
             secret_store: SecretStore::new(settings.secrets_dir.clone()),
             settings,
             gpu_devices: Vec::new(),
+            image_layers: None,
             operation_lock: Mutex::new(()),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
@@ -1335,11 +1648,211 @@ impl DockerExecutor {
             secret_store: SecretStore::new(settings.secrets_dir.clone()),
             settings,
             gpu_devices: Vec::new(),
+            image_layers: None,
             operation_lock: Mutex::new(()),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
             network_meters: Default::default(),
         })
+    }
+
+    /// Stop with the operation lock already held. `stop` adds the ADR-077 lease-end hook.
+    async fn stop_locked(&self, workload_id: &str) -> Result<()> {
+        // ADR-028 §4: Stop is idempotent for a workload_id already
+        // Stopped/Failed, and for one this Agent has never heard of --
+        // stopping something that is already stopped, or that isn't (or
+        // is no longer) known here, is not a failure condition. This is
+        // what makes a Stop redelivered after a reconnect a safe no-op
+        // rather than a surfaced error.
+        let mut record = match self.state.workload(workload_id) {
+            Ok(record) => record,
+            Err(LocalStateError::WorkloadNotFound(_)) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if record.runtime != WorkloadRuntime::Container {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "workload {workload_id} is not a container workload"
+            ))
+            .into());
+        }
+        if record.phase == WorkloadPhase::Stopped {
+            return Ok(());
+        }
+        let Some(container_id) = record.container_id.clone() else {
+            // Nothing was created (the deploy failed or never finished):
+            // there is only the record to close.
+            self.erase_secrets(workload_id);
+            record.phase = WorkloadPhase::Stopped;
+            self.state.store_workload(&record)?;
+            return Ok(());
+        };
+        // A failed workload stays failed, but what it left behind goes.
+        if record.phase == WorkloadPhase::Failed {
+            self.discard_container(&mut record).await;
+            self.state.store_workload(&record)?;
+            return Ok(());
+        }
+        record.phase = WorkloadPhase::Stopping;
+        self.state.store_workload(&record)?;
+        // Issue #17: a stopped container is also removed, or it stays on the
+        // host forever. A container that no longer exists is already both.
+        match self.stop_and_remove(&container_id).await {
+            Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+        // ADR-051 §5: the secrets are erased once the container that mounted
+        // them is gone (idempotent: a workload without secrets has no
+        // directory).
+        self.erase_secrets(workload_id);
+        record.phase = WorkloadPhase::Stopped;
+        self.state.store_workload(&record)?;
+        info!(%workload_id, %container_id, "Docker confirmed workload stopped");
+        Ok(())
+    }
+
+    /// Turns on the layer records (ADR-077). Without this call nothing is removed.
+    pub fn with_image_layers(mut self, layers: ImageLayerRecords) -> Self {
+        self.image_layers = Some(layers);
+        self
+    }
+
+    /// Lease end for one workload (J3, IW1, IW4). The serving record is dropped at once,
+    /// so the listener refuses the lease. Its references stay pending until Docker
+    /// confirms each removal, and every pending reference is retried here. Blobs no live
+    /// lease covers are deleted. A failure is logged and never blocks the stop.
+    async fn release_image_layers(&self, workload_id: &str) {
+        if self.image_layers.is_none() {
+            return;
+        }
+        let record = match self.state.workload(workload_id) {
+            Ok(record) => record,
+            Err(error) => {
+                warn!(%workload_id, %error, "image layers: no record to end the lease from");
+                return;
+            }
+        };
+        let Ok(lease) = record.lease_id.parse::<u64>() else {
+            return;
+        };
+        self.release_lease_layers(lease).await;
+    }
+
+    /// Ends a lease's image layers by its on-chain number: its references go pending, its
+    /// blobs are deleted unless another live lease needs them (FI3). Used by the stop path
+    /// for workloads and by the function sweep at the end of a function's lease.
+    pub async fn release_lease_layers(&self, lease: u64) {
+        let Some(layers) = &self.image_layers else {
+            return;
+        };
+        let ended = match layers.records.write() {
+            Ok(mut guard) => guard.end_lease_number(lease, &layers.mirror),
+            Err(_) => {
+                warn!(
+                    lease,
+                    "image layers: records poisoned, references kept for restart"
+                );
+                return;
+            }
+        };
+        self.retry_image_removals().await;
+        self.delete_unused_blobs(&ended.blobs);
+    }
+
+    /// Asks Docker again for every reference still pending. A reference leaves the list
+    /// only when Docker confirms the removal. Returns how many were confirmed.
+    async fn retry_image_removals(&self) -> usize {
+        let Some(layers) = &self.image_layers else {
+            return 0;
+        };
+        let pending = match layers.records.read() {
+            Ok(guard) => guard.pending_removals(),
+            Err(_) => return 0,
+        };
+        let mut confirmed = 0;
+        for reference in pending {
+            match self.engine.remove_image_reference(&reference).await {
+                Ok(()) => {
+                    if let Ok(mut guard) = layers.records.write() {
+                        guard.finish_removal(&reference);
+                    }
+                    confirmed += 1;
+                }
+                Err(error) => {
+                    warn!(%reference, %error, "image layers: reference kept, retried later")
+                }
+            }
+        }
+        confirmed
+    }
+
+    /// Deletes the Agent's own copies of blobs that no live lease covers (IW4).
+    fn delete_unused_blobs(&self, candidates: &[agent_core::lease_layers::Digest]) {
+        let Some(layers) = &self.image_layers else {
+            return;
+        };
+        // IW7: the in-use set is read and the files deleted under one write lock, so a fetch
+        // that registers in between cannot lose its file.
+        let Ok(guard) = layers.records.write() else {
+            return;
+        };
+        let in_use = guard.digests_in_use();
+        agent_core::layer_fetch::remove_unused_blobs(&layers.blob_dir, candidates, &in_use);
+    }
+
+    /// Start-up (J5, IW1, IW4). Removes every reference under the mirror's address,
+    /// because the records that named them died with the last process, and deletes every
+    /// blob file in the blob folder. Unreadable workload records mean nothing is removed.
+    /// A reference Docker refuses (in use) stays, since Docker refuses those.
+    pub async fn reconcile_image_layers(&self) -> Result<usize, ExecutorError> {
+        let Some(layers) = &self.image_layers else {
+            return Ok(0);
+        };
+        if let Err(error) = self.state.workloads() {
+            warn!(%error, "image layers: workload records unreadable, removing nothing");
+            return Ok(0);
+        }
+        let references = self.engine.image_references().await?;
+        let mut stale = match layers.records.read() {
+            Ok(guard) => guard.references_to_remove(&layers.mirror, &references),
+            Err(_) => return Ok(0),
+        };
+        // The address the mirror used at the last start is remembered in the blob folder.
+        // If it changed, the references under the old address are this Agent's too (IW low).
+        let address_file = layers.blob_dir.join(MIRROR_ADDRESS_FILE);
+        if let Ok(previous) = std::fs::read_to_string(&address_file) {
+            let previous = previous.trim();
+            // IW8: the remembered address is a removal prefix only if it is a loopback address.
+            let loopback = previous
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|address| address.ip().is_loopback());
+            if !previous.is_empty() && previous != layers.mirror && loopback {
+                if let Ok(guard) = layers.records.read() {
+                    stale.extend(guard.references_to_remove(previous, &references));
+                }
+            }
+        }
+        let mut removed = 0;
+        for reference in stale {
+            match self.engine.remove_image_reference(&reference).await {
+                Ok(()) => removed += 1,
+                Err(error) => {
+                    warn!(%reference, %error, "image layers: stale reference not removed")
+                }
+            }
+        }
+        removed += self.retry_image_removals().await;
+        let _ = std::fs::write(&address_file, &layers.mirror);
+        let stored: Vec<agent_core::lease_layers::Digest> = std::fs::read_dir(&layers.blob_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                agent_core::lease_layers::Digest::parse(&format!("sha256:{name}")).ok()
+            })
+            .collect();
+        self.delete_unused_blobs(&stored);
+        Ok(removed)
     }
 
     /// Makes the enumerated GPUs assignable. Ignored unless
@@ -1416,6 +1929,33 @@ impl DockerExecutor {
         self.engine.remove(container_id).await
     }
 
+    /// Removes a failed workload's container and anonymous volumes. The
+    /// record forgets the container only once it is gone, so a later call
+    /// retries, and a redeploy creates a new one.
+    async fn discard_container(&self, record: &mut WorkloadRecord) {
+        let Some(container_id) = record.container_id.clone() else {
+            return;
+        };
+        match self.engine.remove(&container_id).await {
+            Ok(()) | Err(ExecutorError::NotFound(_)) => record.container_id = None,
+            Err(error) => {
+                warn!(%container_id, %error, "failed to remove a failed workload's container");
+            }
+        }
+    }
+
+    fn disk_quota(&self) -> Result<DiskQuota, ExecutorError> {
+        let bytes = |mb: i64| {
+            mb.checked_mul(MIB).ok_or_else(|| {
+                ExecutorError::InvalidRequest("disk limit overflows bytes".to_string())
+            })
+        };
+        Ok(DiskQuota {
+            container_bytes: bytes(self.settings.max_container_disk_mb)?,
+            volume_bytes: bytes(self.settings.max_volume_disk_mb)?,
+        })
+    }
+
     fn refuse_volumes_being_deleted(&self, mounts: &[VolumeMount]) -> Result<(), ExecutorError> {
         let deleting = lock_volume_set(&self.deleting_volumes);
         if mounts
@@ -1436,6 +1976,8 @@ impl DockerExecutor {
             || settings.max_memory_mb <= 0
             || settings.pids_limit <= 0
             || settings.max_egress_mbps <= 0
+            || settings.max_container_disk_mb <= 0
+            || settings.max_volume_disk_mb <= 0
         {
             return Err(ExecutorError::InvalidRequest(
                 "executor policy values must be positive and finite".to_string(),
@@ -1631,6 +2173,13 @@ impl DockerExecutor {
                     .to_string(),
             ));
         }
+        // ADR-052 §1 / Stage 0: tag-only references are refused on the Agent
+        // path, because a tag can move after the spec is signed.
+        if pinned_image_parts(&request.image).is_none() {
+            return Err(ExecutorError::InvalidRequest(
+                "image must be pinned as name@sha256:<64 lowercase hex>, not a tag".to_string(),
+            ));
+        }
         let limits = request.limits.as_ref().ok_or_else(|| {
             ExecutorError::InvalidRequest("resource limits are required".to_string())
         })?;
@@ -1801,6 +2350,7 @@ impl DockerExecutor {
                 gpu_device_ids: Vec::new(),
                 env: Vec::new(),
                 cmd: Vec::new(),
+                disk_quota: None,
             },
         ))
     }
@@ -1939,8 +2489,11 @@ impl DockerExecutor {
             .unwrap_or(0);
         let mut stopped = Vec::new();
         for record in self.state.workloads()? {
+            // A failed workload is only revisited while its container is
+            // still there to remove (ADR-079 §4).
             if record.runtime != WorkloadRuntime::Container
-                || matches!(record.phase, WorkloadPhase::Stopped | WorkloadPhase::Failed)
+                || record.phase == WorkloadPhase::Stopped
+                || (record.phase == WorkloadPhase::Failed && record.container_id.is_none())
             {
                 continue;
             }
@@ -2136,8 +2689,25 @@ impl Executor for DockerExecutor {
                 // established for the workload network, just enforced
                 // one layer up here so every `ContainerEngine`
                 // implementation gets it for free.
+                // ADR-079 §4/§5.
+                match self.engine.verify_disk_quota().await {
+                    Ok(()) => spec.disk_quota = Some(self.disk_quota()?),
+                    Err(error) if self.settings.allow_unenforced_disk_quota_dev => {
+                        warn!(%error, "DEVELOPMENT WAIVER: running without a disk quota");
+                    }
+                    Err(error) => {
+                        record.phase = WorkloadPhase::Failed;
+                        self.state.store_workload(&record)?;
+                        return Err(error.into());
+                    }
+                }
+                let volume_bytes = spec.disk_quota.map(|quota| quota.volume_bytes);
                 for mount in &spec.volume_mounts {
-                    if let Err(error) = self.engine.ensure_volume(&mount.volume_name).await {
+                    if let Err(error) = self
+                        .engine
+                        .ensure_volume(&mount.volume_name, volume_bytes)
+                        .await
+                    {
                         record.phase = WorkloadPhase::Failed;
                         self.state.store_workload(&record)?;
                         return Err(error.into());
@@ -2204,6 +2774,7 @@ impl Executor for DockerExecutor {
             agent_core::gate::StartMounts::Volumes(&volume_names)
         };
         if let Err(error) = self.engine.start(&container_id, mounts).await {
+            self.discard_container(&mut record).await;
             record.phase = WorkloadPhase::Failed;
             self.state.store_workload(&record)?;
             self.erase_secrets(&record.workload_id);
@@ -2211,6 +2782,7 @@ impl Executor for DockerExecutor {
         }
         let observation = self.engine.inspect(&container_id).await?;
         if !observation.running {
+            self.discard_container(&mut record).await;
             record.phase = WorkloadPhase::Failed;
             self.state.store_workload(&record)?;
             self.erase_secrets(&record.workload_id);
@@ -2234,6 +2806,7 @@ impl Executor for DockerExecutor {
             .apply_security_groups_or_fail(&mut record, &container_id)
             .await
         {
+            self.discard_container(&mut record).await;
             record.phase = WorkloadPhase::Failed;
             self.state.store_workload(&record)?;
             self.erase_secrets(&record.workload_id);
@@ -2247,53 +2820,10 @@ impl Executor for DockerExecutor {
 
     async fn stop(&self, workload_id: &str) -> Result<()> {
         let _guard = self.operation_lock.lock().await;
-        // ADR-028 §4: Stop is idempotent for a workload_id already
-        // Stopped/Failed, and for one this Agent has never heard of --
-        // stopping something that is already stopped, or that isn't (or
-        // is no longer) known here, is not a failure condition. This is
-        // what makes a Stop redelivered after a reconnect a safe no-op
-        // rather than a surfaced error.
-        let mut record = match self.state.workload(workload_id) {
-            Ok(record) => record,
-            Err(LocalStateError::WorkloadNotFound(_)) => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        if record.runtime != WorkloadRuntime::Container {
-            return Err(ExecutorError::InvalidRequest(format!(
-                "workload {workload_id} is not a container workload"
-            ))
-            .into());
-        }
-        if record.phase == WorkloadPhase::Stopped {
-            return Ok(());
-        }
-        let Some(container_id) = record.container_id.clone() else {
-            // Nothing was created (the deploy failed or never finished):
-            // there is only the record to close.
-            self.erase_secrets(workload_id);
-            record.phase = WorkloadPhase::Stopped;
-            self.state.store_workload(&record)?;
-            return Ok(());
-        };
-        if record.phase == WorkloadPhase::Failed {
-            return Ok(());
-        }
-        record.phase = WorkloadPhase::Stopping;
-        self.state.store_workload(&record)?;
-        // Issue #17: a stopped container is also removed, or it stays on the
-        // host forever. A container that no longer exists is already both.
-        match self.stop_and_remove(&container_id).await {
-            Ok(()) | Err(ExecutorError::NotFound(_)) => {}
-            Err(error) => return Err(error.into()),
-        }
-        // ADR-051 §5: the secrets are erased once the container that mounted
-        // them is gone (idempotent: a workload without secrets has no
-        // directory).
-        self.erase_secrets(workload_id);
-        record.phase = WorkloadPhase::Stopped;
-        self.state.store_workload(&record)?;
-        info!(%workload_id, %container_id, "Docker confirmed workload stopped");
-        Ok(())
+        let result = self.stop_locked(workload_id).await;
+        // ADR-077: stop is the lease end, from the Stop RPC and from lease expiry alike.
+        self.release_image_layers(workload_id).await;
+        result
     }
 
     async fn get_status(&self, workload_id: &str) -> Result<WorkloadStatus> {
@@ -2599,6 +3129,10 @@ mod tests {
 
     #[derive(Default)]
     struct FakeEngine {
+        // ADR-077: image references Docker holds, removed ones, and removals it refuses.
+        image_refs: StdMutex<Vec<String>>,
+        removed_images: StdMutex<Vec<String>>,
+        refused_image_removals: StdMutex<Vec<String>>,
         created: StdMutex<Vec<ContainerSpec>>,
         started: StdMutex<Vec<String>>,
         stopped: StdMutex<Vec<String>>,
@@ -2637,6 +3171,12 @@ mod tests {
         fail_stop: std::sync::atomic::AtomicBool,
         // Set to make verify_isolation() fail: a host without the policy.
         fail_isolation: std::sync::atomic::AtomicBool,
+        // Set to make verify_disk_quota() fail: a host that enforces none.
+        fail_disk_quota: std::sync::atomic::AtomicBool,
+        // The size every ensure_volume() call asked for.
+        volume_sizes: StdMutex<Vec<Option<i64>>>,
+        // Set to make start() fail.
+        fail_start: std::sync::atomic::AtomicBool,
     }
 
     fn set(flag: &std::sync::atomic::AtomicBool, value: bool) {
@@ -2649,6 +3189,27 @@ mod tests {
 
     #[async_trait]
     impl ContainerEngine for FakeEngine {
+        async fn remove_image_reference(&self, reference: &str) -> Result<(), ExecutorError> {
+            if self
+                .refused_image_removals
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r == reference)
+            {
+                return Err(ExecutorError::Engine("image is in use".to_string()));
+            }
+            self.removed_images
+                .lock()
+                .unwrap()
+                .push(reference.to_string());
+            Ok(())
+        }
+
+        async fn image_references(&self) -> Result<Vec<String>, ExecutorError> {
+            Ok(self.image_refs.lock().unwrap().clone())
+        }
+
         async fn verify_isolation(&self) -> Result<(), ExecutorError> {
             if is_set(&self.fail_isolation) {
                 return Err(ExecutorError::Engine("not isolated".to_string()));
@@ -2683,6 +3244,9 @@ mod tests {
             container_id: &str,
             _mounts: agent_core::gate::StartMounts<'_>,
         ) -> Result<(), ExecutorError> {
+            if is_set(&self.fail_start) {
+                return Err(ExecutorError::Engine("start failed".to_string()));
+            }
             self.started
                 .lock()
                 .expect("started lock")
@@ -2795,7 +3359,22 @@ mod tests {
             Ok(())
         }
 
-        async fn ensure_volume(&self, name: &str) -> Result<(), ExecutorError> {
+        async fn verify_disk_quota(&self) -> Result<(), ExecutorError> {
+            if is_set(&self.fail_disk_quota) {
+                return Err(ExecutorError::Engine("no disk quota".to_string()));
+            }
+            Ok(())
+        }
+
+        async fn ensure_volume(
+            &self,
+            name: &str,
+            size_bytes: Option<i64>,
+        ) -> Result<(), ExecutorError> {
+            self.volume_sizes
+                .lock()
+                .expect("volume sizes")
+                .push(size_bytes);
             if is_set(&self.fail_ensure_volume) {
                 return Err(ExecutorError::Engine("volume create failed".to_string()));
             }
@@ -2835,7 +3414,9 @@ mod tests {
         DeployRequest {
             workload_id: workload_id.to_string(),
             lease_id: lease_id.to_string(),
-            image: "busybox:1.36".to_string(),
+            image:
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                    .to_string(),
             limits: Some(ResourceLimits {
                 gpu_count: 0,
                 cpu_cores: 1.5,
@@ -2983,6 +3564,110 @@ mod tests {
         assert_eq!(
             phase(&executor, &request.workload_id),
             WorkloadPhase::Running
+        );
+    }
+
+    /// ADR-079 §4: no enforced disk quota, no workload.
+    #[tokio::test]
+    async fn a_host_without_a_disk_quota_refuses_the_deploy() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = volume_request("/data");
+        set(&engine.fail_disk_quota, true);
+        assert!(executor.deploy(request.clone()).await.is_err());
+        assert!(engine.created.lock().expect("created").is_empty());
+        assert!(engine.volume_sizes.lock().expect("sizes").is_empty());
+        assert_eq!(
+            phase(&executor, &request.workload_id),
+            WorkloadPhase::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn every_workload_and_volume_gets_the_configured_limit() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        executor
+            .deploy(volume_request("/data"))
+            .await
+            .expect("deploy");
+        let quota = engine.created.lock().expect("created")[0]
+            .disk_quota
+            .expect("quota");
+        assert_eq!(quota.container_bytes, 10 * 1024 * MIB);
+        assert!(engine
+            .volume_sizes
+            .lock()
+            .expect("sizes")
+            .iter()
+            .all(|size| *size == Some(quota.volume_bytes)));
+    }
+
+    #[tokio::test]
+    async fn the_development_waiver_runs_without_a_quota_and_only_when_needed() {
+        for enforced in [false, true] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let mut executor = executor(engine.clone(), directory.path(), 1);
+            executor.settings.allow_unenforced_disk_quota_dev = true;
+            set(&engine.fail_disk_quota, !enforced);
+            executor
+                .deploy(request(Uuid::new_v4(), Uuid::new_v4()))
+                .await
+                .expect("deploy");
+            let created = engine.created.lock().expect("created");
+            assert_eq!(created[0].disk_quota.is_some(), enforced);
+        }
+    }
+
+    /// ADR-079 §4: a failed workload leaves no container behind, and can be
+    /// deployed again.
+    #[tokio::test]
+    async fn a_container_that_fails_to_start_is_removed() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        set(&engine.fail_start, true);
+        assert!(executor.deploy(request.clone()).await.is_err());
+        assert_eq!(engine.removed.lock().expect("removed").len(), 1);
+        assert_eq!(
+            phase(&executor, &request.workload_id),
+            WorkloadPhase::Failed
+        );
+
+        set(&engine.fail_start, false);
+        executor.deploy(request.clone()).await.expect("retry");
+        assert_eq!(
+            phase(&executor, &request.workload_id),
+            WorkloadPhase::Running
+        );
+    }
+
+    /// ADR-079 §4: a container that exited on its own goes with its lease.
+    #[tokio::test]
+    async fn an_expired_failed_workload_loses_its_container() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        executor.deploy(request.clone()).await.expect("deploy");
+        let mut record = executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        record.phase = WorkloadPhase::Failed;
+        executor.state.store_workload(&record).expect("store");
+
+        let later = UNIX_EPOCH + Duration::from_secs(4_200_000_000);
+        executor.enforce_lease_expiry(later).await.expect("expiry");
+
+        assert_eq!(engine.removed.lock().expect("removed").len(), 1);
+        assert_eq!(
+            phase(&executor, &request.workload_id),
+            WorkloadPhase::Failed
         );
     }
 
@@ -3461,6 +4146,7 @@ mod tests {
             gpu_device_ids: vec!["1".to_string()],
             env: Vec::new(),
             cmd: Vec::new(),
+            disk_quota: None,
         };
         let config = container_config(&spec, HostConfig::default());
         assert_eq!(
@@ -3599,7 +4285,9 @@ mod tests {
         let first = request(Uuid::new_v4(), Uuid::new_v4());
         executor.deploy(first.clone()).await.expect("first");
         let mut conflict = first;
-        conflict.image = "alpine:3.22".to_string();
+        conflict.image =
+            "alpine@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                .to_string();
         assert!(executor.deploy(conflict).await.is_err());
         assert!(executor
             .deploy(request(Uuid::new_v4(), Uuid::new_v4()))
@@ -4975,6 +5663,7 @@ mod tests {
             max_cpu_cores: 1.0,
             max_memory_mb: 128,
             pids_limit: 32,
+            allow_unenforced_disk_quota_dev: true,
             ..Default::default()
         };
         let executor = DockerExecutor::connect(
@@ -5058,7 +5747,7 @@ mod tests {
     /// that case), while this test sets an explicit `Cmd` on both probe
     /// containers via raw bollard (see `probe_reachability` below) and
     /// instead needs BusyBox's `nc` applet specifically (e.g.
-    /// `busybox:1.36`, the same image `request()`'s tests default to).
+    /// `busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111`, the same image `request()`'s tests default to).
     /// One shared var could not satisfy both requirements at once.
     ///
     /// The two probe containers are created directly via bollard (not
@@ -5278,6 +5967,7 @@ mod tests {
             max_cpu_cores: 1.0,
             max_memory_mb: 128,
             pids_limit: 32,
+            allow_unenforced_disk_quota_dev: true,
             ..Default::default()
         };
         let executor = DockerExecutor::connect(
@@ -5322,7 +6012,12 @@ mod tests {
         let suffix = Uuid::new_v4();
         let veth_probe_name = format!("openinfra-test-veth-probe-{suffix}");
         let veth_probe_config = Config {
-            image: Some("busybox:1.36".to_string()),
+            // A real pinned digest (Docker Hub busybox:1.36): Stage 0 refuses tags, and the
+            // placeholder digest does not exist, so the probe could never start.
+            image: Some(
+                "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+                    .to_string(),
+            ),
             cmd: Some(vec!["sleep".to_string(), "30".to_string()]),
             host_config: Some(HostConfig {
                 security_opt: Some(vec!["no-new-privileges:true".to_string()]),
@@ -5425,6 +6120,160 @@ mod tests {
         collected
     }
 
+    /// ADR-079 §4: the disk probe agrees with the host. Opt-in: needs a real
+    /// Docker daemon, the probe image variable below, and
+    /// `OPENINFRA_TEST_DISK_QUOTA` set to `enforced` or `unenforced`.
+    #[tokio::test]
+    async fn docker_integration_the_disk_probe_matches_the_host() {
+        let (Ok(image), Ok(expected)) = (
+            std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE"),
+            std::env::var("OPENINFRA_TEST_DISK_QUOTA"),
+        ) else {
+            return;
+        };
+        let engine = BollardEngine::connect()
+            .expect("connect Docker")
+            .with_probe_image(image);
+        let outcome = engine.verify_disk_quota().await;
+        println!("disk probe: {outcome:?}");
+        assert_eq!(outcome.is_ok(), expected == "enforced");
+    }
+
+    /// ADR-079 §4, on a host that enforces quotas: a deployed workload is
+    /// stopped at its limit in its own filesystem, in a tenant volume and in
+    /// the volume its image declares, and leaves no anonymous volume behind.
+    /// Opt-in: `OPENINFRA_TEST_QUOTA_IMAGE` names, by digest, an image with `sh`
+    /// and `dd`, a command that keeps running and `VOLUME /cache`. Needs the
+    /// network policy loaded and the probe image variable below.
+    #[tokio::test]
+    async fn docker_integration_a_deployed_workload_cannot_write_past_its_quota() {
+        let (Ok(image), Ok(probe_image)) = (
+            std::env::var("OPENINFRA_TEST_QUOTA_IMAGE"),
+            std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE"),
+        ) else {
+            return;
+        };
+        let directory = tempfile::tempdir().expect("directory");
+        let settings = ExecutorSettings {
+            max_workloads: 1,
+            max_cpu_cores: 1.0,
+            max_memory_mb: 256,
+            max_container_disk_mb: 16,
+            max_volume_disk_mb: 16,
+            isolation_probe_image: probe_image,
+            ..Default::default()
+        };
+        let executor = DockerExecutor::connect(
+            Arc::new(LocalState::open(directory.path()).expect("state")),
+            settings,
+        )
+        .await
+        .expect("connect Docker");
+        let docker = Docker::connect_with_local_defaults().expect("Docker client");
+        let volumes = || async {
+            docker
+                .list_volumes::<String>(None)
+                .await
+                .expect("list volumes")
+                .volumes
+                .unwrap_or_default()
+                .len()
+        };
+        let before = volumes().await;
+
+        let mut request = volume_request("/data");
+        request.image = image;
+        request.limits = Some(ResourceLimits {
+            cpu_cores: 0.5,
+            memory_mb: 192,
+            egress_mbps: 0,
+            gpu_count: 0,
+        });
+        let container_id = executor.deploy(request.clone()).await.expect("deploy");
+
+        for directory in ["", "/data", "/cache"] {
+            for (megabytes, fits) in [(1, true), (64, false)] {
+                let exec = docker
+                    .create_exec(
+                        &container_id,
+                        bollard::exec::CreateExecOptions {
+                            cmd: Some(vec![
+                                "sh".to_string(),
+                                "-c".to_string(),
+                                format!(
+                                    "dd if=/dev/zero of={directory}/blob bs=1M count={megabytes}"
+                                ),
+                            ]),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("create exec");
+                docker.start_exec(&exec.id, None).await.expect("start exec");
+                let code = loop {
+                    let state = docker.inspect_exec(&exec.id).await.expect("inspect exec");
+                    if state.running != Some(true) {
+                        if let Some(code) = state.exit_code {
+                            break code;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                };
+                assert_eq!(code == 0, fits, "{megabytes} MiB in {directory}/");
+            }
+        }
+        // Docker mounts these three from its own data directory, where neither
+        // limit applies, so the workload must not write them at all.
+        for file in ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"] {
+            let exec = docker
+                .create_exec(
+                    &container_id,
+                    bollard::exec::CreateExecOptions {
+                        cmd: Some(vec![
+                            "sh".to_string(),
+                            "-c".to_string(),
+                            format!("echo x >> {file}"),
+                        ]),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("create exec");
+            docker.start_exec(&exec.id, None).await.expect("start exec");
+            let code = loop {
+                let state = docker.inspect_exec(&exec.id).await.expect("inspect exec");
+                if state.running != Some(true) {
+                    if let Some(code) = state.exit_code {
+                        break code;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            };
+            assert_ne!(code, 0, "{file} is writable");
+        }
+
+        let inspected = docker
+            .inspect_container(&container_id, None)
+            .await
+            .expect("inspect container");
+        let log = inspected
+            .host_config
+            .and_then(|host| host.log_config)
+            .and_then(|log| log.config)
+            .expect("log options");
+        assert_eq!(log.get("max-size").map(String::as_str), Some(LOG_MAX_SIZE));
+
+        Executor::stop(&executor, &request.workload_id)
+            .await
+            .expect("stop");
+        // Only the tenant's named volume is left; remove it.
+        assert_eq!(volumes().await, before + 1);
+        Executor::delete_volume(&executor, &request.volumes[0].volume_id)
+            .await
+            .expect("delete volume");
+        assert_eq!(volumes().await, before);
+    }
+
     /// ADR-079: the probe passes only on a host that has the policy loaded.
     /// Opt-in: needs a real Docker daemon on this host, root and `nft`, and
     /// `OPENINFRA_TEST_ISOLATION_PROBE_IMAGE` naming an image with `sh`,
@@ -5493,6 +6342,7 @@ mod tests {
             secrets_dir: None,
             env: Vec::new(),
             cmd: Vec::new(),
+            disk_quota: None,
         };
         let container_id = engine
             .create(&spec)
@@ -5502,6 +6352,244 @@ mod tests {
             .remove_container(&container_id, None)
             .await
             .expect("clean up the container this test created");
+    }
+    /// ADR-077 J3 / J5: lease end and start-up remove only this Agent's mirror
+    /// references, never by image id, never forced.
+    mod image_layer_references {
+        use super::*;
+        use agent_core::lease_layers::{
+            canonical_manifest, reference_for, Digest, LeaseKey, LeaseLayers,
+        };
+        use agent_core::TenantAccount;
+        use std::sync::RwLock;
+
+        const MIRROR: &str = "127.0.0.1:5055";
+        const FOREIGN: &str =
+            "docker.io/library/busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+        // Accepts one manifest for one lease and returns the reference Docker would hold.
+        fn tenant(byte: u8) -> TenantAccount {
+            TenantAccount::from_committed_lease([byte; 32])
+        }
+        fn accept(
+            layers: &mut LeaseLayers,
+            tenant: TenantAccount,
+            lease: u64,
+            seed: u8,
+        ) -> (String, Digest) {
+            let config_bytes = vec![seed];
+            let layer_bytes = vec![seed.wrapping_add(100)];
+            let config = Digest::of(&config_bytes);
+            let layer = Digest::of(&layer_bytes);
+            let bytes = canonical_manifest(
+                "application/vnd.docker.distribution.manifest.v2+json",
+                ("application/vnd.docker.container.image.v1+json", 1, &config),
+                &[(
+                    "application/vnd.docker.image.rootfs.diff.tar.gzip",
+                    1,
+                    &layer,
+                )],
+            );
+            let manifest = Digest::of(&bytes);
+            let key = LeaseKey { tenant, lease };
+            let name = layers.open_lease(key);
+            layers.record_opened(key, &config).unwrap();
+            layers.record_opened(key, &layer).unwrap();
+            layers.record_opened(key, &manifest).unwrap();
+            layers.accept_manifest(key, &manifest, &bytes).unwrap();
+            (reference_for(MIRROR, &name, &manifest), manifest)
+        }
+
+        fn executor_with(
+            engine: Arc<FakeEngine>,
+            path: &std::path::Path,
+            layers: Arc<RwLock<LeaseLayers>>,
+        ) -> DockerExecutor {
+            let blob_dir = path.join("blobs");
+            std::fs::create_dir_all(&blob_dir).expect("blob dir");
+            executor(engine, path, 4).with_image_layers(ImageLayerRecords {
+                records: layers,
+                mirror: MIRROR.to_string(),
+                blob_dir,
+                disk_limit_bytes: u64::MAX,
+            })
+        }
+
+        fn request_on_lease(lease: &str) -> DeployRequest {
+            let mut req = request(Uuid::new_v4(), Uuid::new_v4());
+            req.lease_id = lease.to_string();
+            // RD5: with layers on, the entrance requires a pinned image.
+            req.image = format!("registry.example/app@sha256:{}", "e".repeat(64));
+            req
+        }
+
+        #[tokio::test]
+        async fn lease_end_removes_its_own_reference_and_no_other() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let mut layers = LeaseLayers::new();
+            // Two leases pull the same image: the same digest under two lease names.
+            let (ref_a, _) = accept(&mut layers, tenant(1), 42, 7);
+            let (ref_b, _) = accept(&mut layers, tenant(2), 43, 7);
+            assert_ne!(ref_a, ref_b);
+            let layers = Arc::new(RwLock::new(layers));
+            let executor = executor_with(engine.clone(), directory.path(), layers.clone());
+            let req = request_on_lease("42");
+            let workload_id = req.workload_id.clone();
+            executor.deploy(req).await.expect("deploy");
+
+            executor.stop(&workload_id).await.expect("stop");
+
+            assert_eq!(*engine.removed_images.lock().unwrap(), vec![ref_a]);
+            assert!(layers
+                .read()
+                .unwrap()
+                .references_to_remove(MIRROR, std::slice::from_ref(&ref_b))
+                .is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_refused_removal_does_not_block_the_end_of_the_lease() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let mut layers = LeaseLayers::new();
+            let (ref_a, _) = accept(&mut layers, tenant(1), 42, 7);
+            engine.refused_image_removals.lock().unwrap().push(ref_a);
+            let executor = executor_with(
+                engine.clone(),
+                directory.path(),
+                Arc::new(RwLock::new(layers)),
+            );
+            let req = request_on_lease("42");
+            let workload_id = req.workload_id.clone();
+            executor.deploy(req).await.expect("deploy");
+
+            executor
+                .stop(&workload_id)
+                .await
+                .expect("stop still succeeds");
+
+            assert!(engine.removed_images.lock().unwrap().is_empty());
+            // IW1: the reference is still pending, not forgotten.
+            let layers = executor.image_layers.as_ref().unwrap().records.clone();
+            assert_eq!(layers.read().unwrap().pending_removals().len(), 1);
+            // Docker accepts the removal on the next try, and the list empties.
+            engine.refused_image_removals.lock().unwrap().clear();
+            assert_eq!(executor.retry_image_removals().await, 1);
+            assert!(layers.read().unwrap().pending_removals().is_empty());
+        }
+
+        #[tokio::test]
+        async fn start_up_removes_stale_mirror_references_and_keeps_foreign_images() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let stale = format!("{MIRROR}/{}@sha256:{}", "a".repeat(32), "2".repeat(64));
+            engine.image_refs.lock().unwrap().extend([
+                stale.clone(),
+                FOREIGN.to_string(),
+                "busybox:1.36".to_string(),
+            ]);
+            let executor = executor_with(
+                engine.clone(),
+                directory.path(),
+                Arc::new(RwLock::new(LeaseLayers::new())),
+            );
+
+            let removed = executor.reconcile_image_layers().await.expect("reconcile");
+
+            assert_eq!(removed, 1);
+            assert_eq!(*engine.removed_images.lock().unwrap(), vec![stale]);
+        }
+
+        #[tokio::test]
+        async fn start_up_cleans_the_references_of_a_previous_mirror_address() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let old = format!(
+                "127.0.0.1:5056/{}@sha256:{}",
+                "d".repeat(32),
+                "5".repeat(64)
+            );
+            engine
+                .image_refs
+                .lock()
+                .unwrap()
+                .extend([old.clone(), FOREIGN.to_string()]);
+            let blob_dir = directory.path().join("blobs");
+            std::fs::create_dir_all(&blob_dir).unwrap();
+            std::fs::write(blob_dir.join(MIRROR_ADDRESS_FILE), "127.0.0.1:5056").unwrap();
+            let executor = executor_with(
+                engine.clone(),
+                directory.path(),
+                Arc::new(RwLock::new(LeaseLayers::new())),
+            );
+
+            let removed = executor.reconcile_image_layers().await.expect("reconcile");
+
+            assert_eq!(removed, 1);
+            assert_eq!(*engine.removed_images.lock().unwrap(), vec![old]);
+            assert_eq!(
+                std::fs::read_to_string(blob_dir.join(MIRROR_ADDRESS_FILE)).unwrap(),
+                MIRROR
+            );
+        }
+
+        #[tokio::test]
+        async fn start_up_ignores_a_remembered_address_that_is_not_loopback() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            // A damaged file names another registry: its references must not be removed.
+            let foreign = format!("10.0.0.9:5000/{}@sha256:{}", "e".repeat(32), "6".repeat(64));
+            engine.image_refs.lock().unwrap().push(foreign.clone());
+            let blob_dir = directory.path().join("blobs");
+            std::fs::create_dir_all(&blob_dir).unwrap();
+            std::fs::write(blob_dir.join(MIRROR_ADDRESS_FILE), "10.0.0.9:5000").unwrap();
+            let executor = executor_with(
+                engine.clone(),
+                directory.path(),
+                Arc::new(RwLock::new(LeaseLayers::new())),
+            );
+
+            assert_eq!(
+                executor.reconcile_image_layers().await.expect("reconcile"),
+                0
+            );
+            assert!(engine.removed_images.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn start_up_leaves_an_in_use_reference_in_place() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let stale = format!("{MIRROR}/{}@sha256:{}", "b".repeat(32), "3".repeat(64));
+            engine.image_refs.lock().unwrap().push(stale.clone());
+            engine.refused_image_removals.lock().unwrap().push(stale);
+            let executor = executor_with(
+                engine.clone(),
+                directory.path(),
+                Arc::new(RwLock::new(LeaseLayers::new())),
+            );
+
+            assert_eq!(
+                executor.reconcile_image_layers().await.expect("reconcile"),
+                0
+            );
+        }
+
+        #[tokio::test]
+        async fn without_the_mirror_nothing_is_removed() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let stale = format!("{MIRROR}/{}@sha256:{}", "c".repeat(32), "4".repeat(64));
+            engine.image_refs.lock().unwrap().push(stale);
+            let executor = executor(engine.clone(), directory.path(), 4);
+
+            assert_eq!(
+                executor.reconcile_image_layers().await.expect("reconcile"),
+                0
+            );
+            assert!(engine.removed_images.lock().unwrap().is_empty());
+        }
     }
 }
 
@@ -5525,12 +6613,50 @@ mod container_config_tests {
             secrets_dir: None,
             env: Vec::new(),
             cmd: Vec::new(),
+            disk_quota: None,
         };
         let config = container_config(&spec, HostConfig::default());
         assert_eq!(
             config.env,
             Some(vec!["NVIDIA_VISIBLE_DEVICES=void".to_string()])
         );
+    }
+
+    /// ADR-079: a GPU, an environment or a command adds to the request and
+    /// leaves the network, the disk limits and the read-only files as built.
+    #[test]
+    fn a_gpu_environment_and_command_leave_the_host_restrictions_alone() {
+        let spec = ContainerSpec {
+            gpu_device_ids: vec!["0".to_string()],
+            name: "w".to_string(),
+            image: "image@sha256:0".to_string(),
+            labels: HashMap::new(),
+            memory_bytes: 1,
+            nano_cpus: 1,
+            pids_limit: 1,
+            egress_mbps: 0,
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            secrets_dir: None,
+            env: vec!["A=1".to_string()],
+            cmd: vec!["run".to_string()],
+            disk_quota: None,
+        };
+        let built = HostConfig {
+            network_mode: Some(WORKLOAD_NETWORK_NAME.to_string()),
+            storage_opt: Some(HashMap::from([("size".to_string(), "1".to_string())])),
+            mounts: Some(vec![quota_volume("/v", 1)]),
+            readonly_paths: Some(vec!["/etc/hosts".to_string()]),
+            cap_drop: Some(vec!["ALL".to_string()]),
+            security_opt: Some(vec!["no-new-privileges:true".to_string()]),
+            ..Default::default()
+        };
+        let mut sent = container_config(&spec, built.clone())
+            .host_config
+            .expect("host config");
+        assert!(sent.device_requests.is_some());
+        sent.device_requests = None;
+        assert_eq!(sent, built);
     }
 }
 
@@ -5614,7 +6740,9 @@ mod routing_tests {
             image_layers: None,
             database: None,
             function: None,
-            image: "busybox:1.36".to_string(),
+            image:
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                    .to_string(),
             limits: Some(agent_api::proto::ResourceLimits {
                 gpu_count: 0,
                 cpu_cores: 1.0,
@@ -5632,6 +6760,7 @@ mod routing_tests {
             workload_definition: Vec::new(),
             scheduling_block_hash: Vec::new(),
             secrets: Vec::new(),
+            image_signatures: Vec::new(),
         }
     }
 
@@ -5665,6 +6794,7 @@ mod routing_tests {
             workload_definition: Vec::new(),
             scheduling_block_hash: Vec::new(),
             secrets: Vec::new(),
+            image_signatures: Vec::new(),
         }
     }
 
@@ -5856,6 +6986,145 @@ mod env_guard_tests {
         assert!(check_env(&["A-B=1".to_string()]).is_err());
         assert!(check_env(&["A=1".to_string(), "B=2".to_string()]).is_ok());
         assert!(check_env(&[]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod image_pinning_tests {
+    use super::pinned_image_parts;
+
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn accepts_name_pinned_by_lowercase_sha256_digest() {
+        let image = format!("registry.example/library/busybox@sha256:{DIGEST}");
+        assert_eq!(
+            pinned_image_parts(&image),
+            Some(("registry.example/library/busybox", DIGEST))
+        );
+    }
+
+    #[test]
+    fn accepts_tag_plus_digest_form() {
+        let image = format!("busybox:1.36@sha256:{DIGEST}");
+        assert_eq!(pinned_image_parts(&image), Some(("busybox:1.36", DIGEST)));
+    }
+
+    #[test]
+    fn refuses_tag_only_references() {
+        assert_eq!(pinned_image_parts("busybox:1.36"), None);
+        assert_eq!(pinned_image_parts("busybox"), None);
+    }
+
+    #[test]
+    fn refuses_short_uppercase_or_empty_digests() {
+        assert_eq!(
+            pinned_image_parts(&format!("busybox@sha256:{}", "a".repeat(63))),
+            None
+        );
+        assert_eq!(
+            pinned_image_parts(&format!("busybox@sha256:{}", "A".repeat(64))),
+            None
+        );
+        assert_eq!(
+            pinned_image_parts(&format!("busybox@sha256:{}", "g".repeat(64))),
+            None
+        );
+        assert_eq!(pinned_image_parts(&format!("@sha256:{DIGEST}")), None);
+    }
+
+    // IP1: names outside the strict shape are refused.
+    #[test]
+    fn refuses_names_outside_the_strict_shape() {
+        for name in [
+            "a/../../containers/json?all=1&z=",
+            "a/../../volumes/some-volume#",
+            "a/../../events?z=",
+            "a//b",
+            "a%2fb",
+            "a b",
+            "-a",
+            "a:",
+            "a:99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+        ] {
+            assert_eq!(
+                pinned_image_parts(&format!("{name}@sha256:{DIGEST}")),
+                None,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_names_with_a_port_and_a_tag() {
+        for name in [
+            "busybox",
+            "localhost:5000/busybox",
+            "registry.example:443/team/app:1.2.3",
+            "ghcr.io/shopify/toxiproxy:2.9.0",
+        ] {
+            assert!(
+                pinned_image_parts(&format!("{name}@sha256:{DIGEST}")).is_some(),
+                "{name}"
+            );
+        }
+    }
+
+    // IP1: every digest-pinned reference in the E2E suites and compose files is still accepted.
+    #[test]
+    fn every_pinned_reference_in_the_e2e_and_compose_files_is_accepted() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        if !path.ends_with("target") && !path.ends_with(".git") {
+                            collect(&path, out);
+                        }
+                    } else {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+        let mut files = Vec::new();
+        collect(&root.join("tests/e2e"), &mut files);
+        collect(&root.join("deployments"), &mut files);
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    files.push(path);
+                }
+            }
+        }
+        let mut checked = 0;
+        for path in files.iter().filter(|p| p.is_file()) {
+            let Ok(text) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            for (index, _) in text.match_indices("@sha256:") {
+                let head = &text[..index];
+                let start = head
+                    .rfind(|c: char| !(c.is_ascii_alphanumeric() || "._/:-".contains(c)))
+                    .map_or(0, |at| at + 1);
+                let name = &head[start..];
+                let digest = &text[index + "@sha256:".len()..];
+                let digest = digest.get(..64).unwrap_or("");
+                if digest.len() != 64 || name.is_empty() {
+                    continue;
+                }
+                assert!(
+                    pinned_image_parts(&format!("{name}@sha256:{digest}")).is_some(),
+                    "{} refused in {}",
+                    name,
+                    path.display()
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 7, "found only {checked} pinned references");
     }
 }
 

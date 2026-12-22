@@ -45,6 +45,8 @@ pub struct PgSpec {
     pub memory_bytes: i64,
     pub nano_cpus: i64,
     pub pids_limit: i64,
+    /// ADR-079: sizes of the container layer and of each volume. Required.
+    pub disk_limits: agent_executor::DiskQuota,
     pub username: String,
     pub database: String,
 }
@@ -129,6 +131,7 @@ pub fn container_spec(spec: &PgSpec, secrets_dir: std::path::PathBuf) -> Contain
             format!("POSTGRES_DB={}", spec.database),
         ],
         cmd: Vec::new(),
+        disk_quota: Some(spec.disk_limits),
     }
 }
 
@@ -208,8 +211,12 @@ async fn create_database(
     if password.is_empty() {
         return Err(PgError::Refused("an empty password is refused".into()));
     }
+    if spec.disk_limits.container_bytes <= 0 || spec.disk_limits.volume_bytes <= 0 {
+        return Err(PgError::Refused("disk limits must be positive".into()));
+    }
     // ADR-079: the same checks as a workload deploy, before anything is written.
     engine.verify_isolation().await?;
+    engine.verify_disk_quota().await?;
     let secrets_dir = store
         .materialize(
             &spec.workload_id.to_string(),
@@ -220,7 +227,9 @@ async fn create_database(
         )
         .map_err(PgError::Engine)?;
     let outcome: Result<String, PgError> = async {
-        engine.ensure_volume(&spec.volume_name).await?;
+        engine
+            .ensure_volume(&spec.volume_name, Some(spec.disk_limits.volume_bytes))
+            .await?;
         Ok(engine.create(&container_spec(spec, secrets_dir)).await?)
     }
     .await;

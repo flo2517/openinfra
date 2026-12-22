@@ -20,6 +20,8 @@ pub enum IdentityError {
     InvalidKey,
     #[error("Key not found")]
     KeyNotFound,
+    #[error("{0}")]
+    ExposedKeyFile(String),
     #[error("Signature failed")]
     SigningFailure,
     #[error("Verification failed")]

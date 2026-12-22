@@ -38,7 +38,7 @@ var (
 	// COMPLETED, FAILED) do not count, so finishing, stopping or failing
 	// one frees a slot.
 	ErrQuotaExceeded = errors.New("workload quota exceeded")
-	digestImage      = regexp.MustCompile(`^[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$`)
+	digestImage      = regexp.MustCompile(`^[a-z0-9]+([._-]+[a-z0-9]+)*(:[0-9]+)?(/[a-z0-9]+([._-]+[a-z0-9]+)*)*(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?@sha256:[a-f0-9]{64}$`) // IP1: the image name is validated strictly.
 	// ADR-033 §4: exactly 64 lowercase hex characters, matching
 	// agent-executor's own `image::validate_sha256_hex` shape on the
 	// Agent side of this same digest.

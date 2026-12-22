@@ -174,6 +174,12 @@ log "runtime version gate passed (spec=$chain_spec_version tx=$chain_tx_version 
 # --workload-id at submit time instead of failing at the Agent's deploy
 # gate -- pkg/tenantclient is another flow's territory.)
 row1_workload="$(uuidgen)"
+# ADR-052 Stage 0: the Agent refuses tag-only images, so both images are
+# passed by the digest Docker resolved for them, not by tag.
+docker pull -q docker.io/library/busybox:1.36 >/dev/null
+busybox_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/busybox:1.36)"
+docker pull -q docker.io/library/alpine:3.20 >/dev/null
+alpine_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/alpine:3.20)"
 
 # On a row 1 deploy failure, keep what decides it: the container's inspect
 # state (status, exit code, error, OOM flag), its last log lines, and the
@@ -201,7 +207,8 @@ row1_deploy_diagnostics() {
 # and exits at once. The Agent's executor then finds the container not
 # running after start and fails with "did not reach the required state"
 # (agent-executor, deploy path). pause sits idle, as the other suites use it.
-row1_image="registry.k8s.io/pause:3.9"
+docker pull -q registry.k8s.io/pause:3.9 >/dev/null
+row1_image="$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)"
 tenant_out="$test_dir/tenant-row1.out"
 set +e
 "$E2E_BIN_DIR/tenantctl" submit \
@@ -338,7 +345,7 @@ set +e
   --wallet "$tenant_seed" \
   --chain "$chain_rpc" \
   --mailboxes "http://127.0.0.1:${mailbox_port}" \
-  --image "docker.io/library/busybox:1.36" \
+  --image "$busybox_ref" \
   --workload-id "$row2_workload" \
   --zone "$zone_70" \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
@@ -364,7 +371,7 @@ mismatch_salt="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   --provider "$row1_provider" \
   --lease-id "$row2_lease" \
   --workload-id "$row2_mismatch_workload" \
-  --image "docker.io/library/alpine:3.20" \
+  --image "$alpine_ref" \
   --salt-hex "$mismatch_salt" \
   --out "$mismatch_envelope" >/dev/null \
   || fail "row 2: specseal failed to seal the mismatched spec"
@@ -414,7 +421,7 @@ set +e
   --wallet "$tenant_seed" \
   --chain "$chain_rpc" \
   --mailboxes "$dead_mailbox" \
-  --image "docker.io/library/busybox:1.36" \
+  --image "$busybox_ref" \
   --workload-id "$row3_workload" \
   --zone "$zone_70" \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \

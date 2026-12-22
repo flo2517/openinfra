@@ -95,36 +95,84 @@ impl ValidatorAllowlist {
     }
 }
 
+/// How long the pinned keys are honoured without being read again: six reload
+/// intervals. A reload that hangs or stops must not keep its last answer in
+/// force, so the set expires on its own.
+const PORTAL_KEYS_STALE_AFTER: Duration = Duration::from_secs(30);
+
 /// The pinned Portal keys of a running Agent. The configuration is re-read
 /// while it runs (`authz::spawn_reload`), and each read replaces the set as a
-/// whole, so removing a key takes effect without a restart.
+/// whole, so removing a key takes effect without a restart. A set that stops
+/// being re-read expires.
 #[derive(Clone, Debug, Default)]
 pub struct LivePortalKeys {
-    keys: Arc<RwLock<PortalKeys>>,
+    pinned: Arc<RwLock<PinnedPortals>>,
+}
+
+#[derive(Debug)]
+struct PinnedPortals {
+    keys: PortalKeys,
+    read_at: Instant,
+}
+
+impl Default for PinnedPortals {
+    fn default() -> Self {
+        Self {
+            keys: PortalKeys::default(),
+            read_at: Instant::now(),
+        }
+    }
+}
+
+/// What one re-read changed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PortalKeyChange {
+    pub added: Vec<[u8; 32]>,
+    pub removed: Vec<[u8; 32]>,
 }
 
 impl LivePortalKeys {
-    /// Replaces the set and reports whether it changed.
-    pub fn replace(&self, keys: PortalKeys) -> bool {
+    /// Records a fresh read of the configuration.
+    pub fn replace(&self, keys: PortalKeys) -> PortalKeyChange {
         let mut guard = self
-            .keys
+            .pinned
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = *guard != keys;
-        *guard = keys;
-        changed
+        let change = PortalKeyChange {
+            added: keys.not_in(&guard.keys).copied().collect(),
+            removed: guard.keys.not_in(&keys).copied().collect(),
+        };
+        *guard = PinnedPortals {
+            keys,
+            read_at: Instant::now(),
+        };
+        change
     }
 
     pub fn contains(&self, key: &[u8; 32]) -> bool {
-        self.read().contains(key)
+        self.contains_at(key, Instant::now())
     }
 
     pub fn len(&self) -> usize {
-        self.read().len()
+        self.read().keys.len()
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, PortalKeys> {
-        self.keys
+    /// True once a set that names keys is too old to be honoured. An empty
+    /// set, such as the tenant listener's, has nothing to expire.
+    pub fn is_stale(&self) -> bool {
+        let pinned = self.read();
+        !pinned.keys.is_empty()
+            && Instant::now().saturating_duration_since(pinned.read_at) >= PORTAL_KEYS_STALE_AFTER
+    }
+
+    fn contains_at(&self, key: &[u8; 32], now: Instant) -> bool {
+        let pinned = self.read();
+        now.saturating_duration_since(pinned.read_at) < PORTAL_KEYS_STALE_AFTER
+            && pinned.keys.contains(key)
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, PinnedPortals> {
+        self.pinned
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -132,9 +180,9 @@ impl LivePortalKeys {
 
 impl From<PortalKeys> for LivePortalKeys {
     fn from(keys: PortalKeys) -> Self {
-        Self {
-            keys: Arc::new(RwLock::new(keys)),
-        }
+        let live = Self::default();
+        live.replace(keys);
+        live
     }
 }
 
@@ -188,6 +236,9 @@ impl ClientCertVerifier for PinnedClientCertVerifier {
             Some(key) if self.portals.contains(&key) || self.validators.contains(&key) => {
                 Ok(ClientCertVerified::assertion())
             }
+            _ if self.portals.is_stale() => Err(rustls::Error::General(
+                "the Portal keys have not been re-read recently, so none is honoured".into(),
+            )),
             _ => Err(rustls::Error::General(
                 "client key is neither a pinned Portal key nor an active Network Validator key"
                     .into(),
@@ -195,13 +246,15 @@ impl ClientCertVerifier for PinnedClientCertVerifier {
         }
     }
 
+    /// TLS 1.2 is never negotiated (the provider offers TLS 1.3 suites only),
+    /// and this verifier does not offer a second way to check a signature.
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+        Err(rustls::Error::General("TLS 1.2 is not supported".into()))
     }
 
     fn verify_tls13_signature(
@@ -800,6 +853,29 @@ mod tests {
         // The next heartbeat brings it back.
         allowlist.set([key]);
         assert!(allowlist.contains(&key));
+    }
+
+    #[test]
+    fn portal_keys_that_stop_being_read_expire() {
+        let key = [3; 32];
+        let before = Instant::now();
+        let portals = LivePortalKeys::from(PortalKeys::from_iter([key]));
+        let after = Instant::now();
+        assert!(!portals.is_stale());
+        assert!(portals.contains_at(&key, before + PORTAL_KEYS_STALE_AFTER / 2));
+        assert!(!portals.contains_at(&key, after + PORTAL_KEYS_STALE_AFTER));
+    }
+
+    #[test]
+    fn a_read_reports_the_keys_it_added_and_removed() {
+        let portals = LivePortalKeys::from(PortalKeys::from_iter([[1; 32], [2; 32]]));
+        let change = portals.replace(PortalKeys::from_iter([[2; 32], [3; 32]]));
+        assert_eq!(change.added, vec![[3; 32]]);
+        assert_eq!(change.removed, vec![[1; 32]]);
+        assert_eq!(
+            portals.replace(PortalKeys::from_iter([[2; 32], [3; 32]])),
+            PortalKeyChange::default()
+        );
     }
 
     #[tokio::test]

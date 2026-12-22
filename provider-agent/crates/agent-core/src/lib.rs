@@ -1,3 +1,11 @@
+pub mod function_tie;
+pub mod image_layers_switch;
+pub mod layer_fetch;
+pub mod lease_layers;
+pub mod lease_mirror;
+pub mod oci_mirror;
+pub mod tenant;
+pub use tenant::TenantAccount;
 pub mod alarm;
 pub mod callerauth;
 pub mod challenge_gate;
@@ -12,8 +20,10 @@ pub mod float;
 pub mod gate;
 pub mod gateway_ingress;
 pub mod identity;
+pub mod image_signature;
 pub mod invocation;
 pub mod invocation_service;
+pub mod keyfile;
 pub mod local_state;
 pub mod observation;
 pub mod portal_keys;
@@ -21,14 +31,13 @@ pub mod queue_entry;
 pub mod secret_pull;
 pub mod secret_rotation;
 pub mod secret_update;
-pub mod tenant;
 pub mod tenant_metrics;
+pub mod trusted_file;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub use portal_keys::{PortalKeyError, PortalKeys};
-pub use tenant::TenantAccount;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AgentConfig {
@@ -748,9 +757,21 @@ pub struct ExecutorSettings {
     pub secrets_dir: PathBuf,
     /// ADR-079: the image (pinned by digest) the Agent runs to check that
     /// the host enforces the workload network policy. It needs `sh`, `ip`,
-    /// `awk` and busybox `nc` with `-v`.
+    /// `awk`, `dd` and busybox `nc` with `-v`.
     #[serde(default = "default_isolation_probe_image")]
     pub isolation_probe_image: String,
+    /// ADR-079 §4: the most a workload container may write to its own
+    /// filesystem, MB.
+    #[serde(default = "default_max_disk_mb")]
+    pub max_container_disk_mb: i64,
+    /// ADR-079 §4: the size of each volume the Agent creates, MB.
+    #[serde(default = "default_max_disk_mb")]
+    pub max_volume_disk_mb: i64,
+    /// ADR-079 §5: **development only.** Runs workloads on a host that
+    /// cannot enforce a disk quota. `agent-cli` clears it unless every
+    /// Control Plane endpoint is a loopback or private address.
+    #[serde(default)]
+    pub allow_unenforced_disk_quota_dev: bool,
     /// ADR-033 §6/§7: the VM-workload ceiling, independent of
     /// `max_workloads` -- VMs carry meaningfully heavier per-instance
     /// overhead (a full guest kernel and its own memory footprint before
@@ -849,6 +870,10 @@ fn default_setpriv_binary() -> PathBuf {
     PathBuf::from("setpriv")
 }
 
+fn default_max_disk_mb() -> i64 {
+    10 * 1024
+}
+
 /// busybox 1.37.0 (musl), the multi-platform index digest.
 pub fn default_isolation_probe_image() -> String {
     "busybox@sha256:5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092".to_string()
@@ -877,6 +902,9 @@ impl Default for ExecutorSettings {
             max_egress_mbps: 10_000,
             secrets_dir: default_secrets_dir(),
             isolation_probe_image: default_isolation_probe_image(),
+            max_container_disk_mb: default_max_disk_mb(),
+            max_volume_disk_mb: default_max_disk_mb(),
+            allow_unenforced_disk_quota_dev: false,
             // ADR-033 §7: VM support is off by default, full stop --
             // even on hardware that would otherwise pass the KVM probe.
             max_vm_workloads: 0,

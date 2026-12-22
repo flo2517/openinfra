@@ -937,7 +937,7 @@ mod tests {
         let seed = [seed_byte; 32];
         let dir = tempfile::tempdir().expect("tempdir");
         let key_path = dir.path().join("identity.key");
-        std::fs::write(&key_path, seed).expect("write seed key");
+        agent_core::keyfile::write_private_key(&key_path, &seed).expect("write seed key");
         let identity = Ed25519IdentityManager::new(key_path).expect("identity from seed");
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
         let account = signing_key.verifying_key().to_bytes();
@@ -1021,7 +1021,7 @@ mod tests {
                     gpu_devices: Vec::new(),
                     workload_id: workload_id.to_string(),
                     lease_id: lease_id.to_string(),
-                    image: "busybox:1.36".to_string(),
+                    image: "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
                     spec_hash: [0x42; 32],
                     container_id: Some(format!("container-{workload_id}")),
                     vm_handle: None,

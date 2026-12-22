@@ -2,6 +2,8 @@
 
 The local Compose stack runs the Provider Agent as a near-unprivileged service: `cap_drop: ALL` plus one capability added back, `CAP_NET_ADMIN` (see "Host network privilege" below). `make dev-up` creates development-only certificates, then Compose builds the digest-pinned image. On its first start the entrypoint creates a mode `0600` Ed25519 seed and `config.yaml` under `deployments/local/agent/`, joins the Control Plane over mTLS, and starts signed heartbeats. The directory persists the identity, assigned provider ID, heartbeat sequence, and exact workload-to-container mappings across restarts.
 
+**Key file permissions.** The Agent creates `identity.key`, `identity.key.mldsa` and `encryption.key` with mode `0600`, and refuses to load any of them if the group or others have any access to it. The error names the file and the command that fixes it (`chmod 600 <file>`). This matters when you copy or restore a key: a plain copy, a Kubernetes secret mount at its default mode, or a Windows drive mounted in WSL without metadata shows a wider mode.
+
 The Agent listens on `127.0.0.1:50052` at the host boundary and advertises `https://provider-agent:50052` inside the Compose network. It starts only after the Control Plane and Docker proxy are healthy. Its healthcheck verifies persistent initialization and the local gRPC listener; application RPCs remain protected by mandatory mTLS.
 
 ## Which Portals the Agent obeys
@@ -11,6 +13,9 @@ The Agent takes commands only from the Portal keys its operator configured, and 
 - Ask each Portal operator for the Portal key: `controlplane-admin portal-key` on the Portal host (it reads `AGENT_CLIENT_TLS_CERT_FILE`; the Control Plane also logs the key at start). With only the certificate file, `openssl x509 -in client.crt -noout -pubkey | openssl pkey -pubin -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n'` gives the same value.
 - List it in `config.yaml` under `control_plane.portal_keys`, or put one key per line in a file named by `control_plane.portal_keys_file` or `OPENINFRA_AGENT_PORTAL_KEYS_FILE`.
 - To rotate, add the new key beside the old one, switch the Portal's certificate, then remove the old key. The running Agent re-reads its keys every 5 seconds; to revoke a key, remove it. An unreadable or malformed source pins no key until it is fixed. If the key file is bind-mounted alone into a container, edit it in place: replacing it leaves the container on the old file.
+- `config.yaml` and the key file must belong to the Agent's user or root, and group and others must not be able to write them (`chmod go-w`). Otherwise the Agent refuses to start, or drops its keys while running. Files on a Windows drive mounted in WSL (`/mnt/c`) are writable by everyone by default, so keep them on the Linux file system. An existing `config.yaml` written under a umask such as `002` needs that `chmod go-w` once when upgrading.
+- While the key file is being written in place, a read can catch it half-written; the Agent may then refuse Portals until the next read, a few seconds later. The Control Plane retries a refused deployment.
+- To stop trusting a Portal altogether, remove its key **and** its address from `control_plane.endpoints`: the Portal the Agent heartbeats to supplies the validator list.
 - Every listed Portal has the same rights over the node, including stopping workloads and deleting volumes that another Portal placed.
 
 **Upgrading an existing Agent:** add the key before restarting on the new version. Without one, an Agent in `chain_mode: off` or `verify` refuses to start, and one in `pull` mode refuses every Portal command. `AGENT_TLS_CLIENT_CA_FILE` is no longer read. The local Compose stack needs nothing: `make dev-up` writes `deployments/local/certs/portal-public.hex` and the Agents read it.
@@ -33,6 +38,42 @@ refuses to deploy until the policy is loaded on the Docker host.
 
 The Agent probes with a small pinned busybox image (`executor.isolation_probe_image`), pulled on
 first use. A host without registry access needs it loaded beforehand.
+
+## Disk quota
+
+Every workload gets a size limit on its filesystem and on each of its volumes
+(`executor.max_container_disk_mb` and `executor.max_volume_disk_mb`, 10 GiB each), and its logs are
+capped. The Agent checks that the limit really stops writes and refuses to deploy otherwise
+([ADR-079](../docs/adr/079-workload-isolation.md)). `openinfra-agent doctor` prints
+`Disk quota: OK`.
+
+Docker enforces both limits with the `overlay2` driver on XFS mounted with `pquota`. New Docker
+Engine 29 installs use the containerd image store instead (`docker info` shows the storage driver
+`overlayfs`), which accepts the size option and ignores it, on XFS too: switch to `overlay2` as
+below. Images and containers kept by the containerd store are not visible after the switch.
+
+To set that up with Docker Engine on Linux, WSL included (not Docker Desktop). Images, containers
+and volumes already in `/var/lib/docker` are hidden by the new mount: move or back up what you need
+first.
+
+```bash
+sudo apt-get install -y xfsprogs
+sudo systemctl stop docker
+sudo truncate -s 100G /var/lib/docker-xfs.img
+sudo mkfs.xfs /var/lib/docker-xfs.img
+sudo mount -o loop,pquota /var/lib/docker-xfs.img /var/lib/docker
+echo '/var/lib/docker-xfs.img /var/lib/docker xfs loop,pquota 0 0' | sudo tee -a /etc/fstab
+# /etc/docker/daemon.json:
+#   { "storage-driver": "overlay2", "features": { "containerd-snapshotter": false } }
+sudo systemctl start docker
+```
+
+**Development:** the Compose stack and the E2E suites set
+`executor.allow_unenforced_disk_quota_dev`, which lets an ext4 host run workloads. The Agent ignores
+it unless every Control Plane endpoint is local.
+
+In a workload, `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` are read-only: Docker keeps them
+outside the quota. An image that rewrites them at start fails.
 
 ## Docker boundary
 

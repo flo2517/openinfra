@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"github.com/openinfra/network/internal/compositesig"
-	"log/slog"
 	"math/bits"
 	"os"
 	"sync"
@@ -475,10 +474,8 @@ const (
 	// stage C): pallet-provider-registry gains the provider's self-service
 	// `activate` (call_index 7, a NEW call encoding, so transaction_version
 	// moves), set_status splits its origin per edge, and every edge into
-	// Active is bond-gated (#192). EnsureActive's sudo-wrapped steps still
-	// work during the rollback release (root satisfies every edge); the
-	// Verified -> Active step moves to the Agent's own `activate` before root
-	// is dropped.
+	// Active is bond-gated (#192). (Superseded by spec 27: EnsureActive no
+	// longer submits anything.)
 	// spec_version 22 -> 23 (issue #336, ADR-049 stage D part 1): the sudo
 	// key can no longer set_code / authorize_upgrade / set_key (refused by
 	// the runtime's SudoCall guard); every other sudo-wrapped call, and the
@@ -498,7 +495,14 @@ const (
 	// WaitLeaseActive waits for the provider's own activation, and
 	// EnsureLeaseCompleted signs request_completion as the (custodial)
 	// consumer.
-	supportedSpecVersion        = 26
+	// spec_version 26 -> 27, transaction_version stays 16 (issue #337, ADR-049
+	// Amendment 3): pallet-provider-registry gains Config::VerificationOrigin
+	// (governance-or-root) for Registered -> Verified, StatusOrigin is deleted,
+	// and set_status(Verified -> Active) is refused for every origin (the
+	// provider's own activate() is the only way to Active). No call is added,
+	// removed or re-encoded, so transaction_version is unchanged. The Control
+	// Plane's EnsureActive is READ-ONLY from here on: it signs no Sudo::sudo.
+	supportedSpecVersion        = 27
 	supportedTransactionVersion = 16
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
@@ -598,6 +602,15 @@ var ErrActivationSelfService = errors.New("provider activation requires the prov
 // Control Plane attests it Verified. Callers surface this as a waiting state.
 var ErrRegistrationSelfService = errors.New("provider registration requires the provider's own register_provider")
 
+// ErrVerificationGoverned reports that the provider is Registered and waits for
+// the validators to verify it. ADR-049 Amendment 3 (issue #337): Registered ->
+// Verified is a governance act -- set_status(provider, Verified) executed by an
+// approved proposal, proposed by an active validator, voted by two thirds of the
+// active validator set and executed after the timelock. The Control Plane signs
+// no Sudo call and cannot verify a provider; callers surface this as a waiting
+// state, not a failure of the chain.
+var ErrVerificationGoverned = errors.New("provider verification requires a validator governance proposal")
+
 // ErrLeaseTerminalState reports that a lease being waited on reached a
 // state it can never leave towards Active (Completed, Expired or Disputed):
 // waiting longer is pointless, so WaitLeaseActive fails at once with this
@@ -611,25 +624,9 @@ type Registrar struct {
 	account      [ed25519.PublicKeySize]byte
 	pollInterval time.Duration
 	mu           sync.Mutex
-	// activateOnBehalf is the ROLLBACK convenience for ADR-049 §8's transition
-	// release (issue #401's follow-up): when true, EnsureActive also submits the
-	// sudo-wrapped set_status(Active) for a Verified, bonded provider whose
-	// Agent has no chain source to call activate() itself (the default dev
-	// stack's chain_mode: off Agent). It is OFF unless the operator sets it; the
-	// runtime still honours it only while StatusOrigin keeps its root arm, so
-	// dropping that arm (issue #337) makes the fallback fail closed.
-	activateOnBehalf bool
 	// composite is the optional ADR-050 composite identity used only for
 	// event-log signing (eventsigning.go); extrinsics stay Ed25519.
 	composite *compositesig.PrivateKey
-}
-
-// SetActivateOnBehalf turns the transitional Control Plane activation
-// fallback on or off (see Registrar.activateOnBehalf). Default: off.
-func (r *Registrar) SetActivateOnBehalf(enabled bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.activateOnBehalf = enabled
 }
 
 // lock acquires r.mu, giving up with ctx.Err() if ctx is done first.
@@ -1002,17 +999,24 @@ func NewRegistrarFromPKCS8File(rpc *RPCClient, path string) (*Registrar, error) 
 	return registrar, nil
 }
 
-// EnsureActive serializes nonce use for the bridge account and returns only
-// after the provider's Active state is visible at a finalized block.
+// EnsureActive is READ-ONLY (ADR-049 Amendment 3, issue #337): it signs and
+// submits nothing -- no Sudo::sudo, no nonce, no extrinsic of any kind. It
+// reads the provider's finalized state and reports where the provider stands in
+// its own lifecycle:
 //
-// The Verified -> Active step is ADR-036 §1's bond-gated edge: when the
-// provider's finalized bond is absent or below minProviderStake, this
-// submits only the prerequisite steps (registration and/or verification, so
-// the provider exists on-chain for the self-service bond_stake that follows)
-// and returns ErrActivationBondRequired instead of submitting a set_status
-// (Active) extrinsic the runtime can only reject -- waiting for that
-// rejection to surface through finality is what used to pin the registrar
-// mutex (and every later join attempt) indefinitely.
+//   - Active: returns the finalized head the state was read at (no extrinsic
+//     hash: the Control Plane submitted nothing).
+//   - no registration: ErrRegistrationSelfService (the provider's own
+//     register_provider).
+//   - Registered: ErrVerificationGoverned (the validators verify the provider
+//     through a governance proposal; the Control Plane cannot).
+//   - Verified, unbonded: ErrActivationBondRequired.
+//   - Verified, bonded: ErrActivationSelfService (the provider's own activate).
+//   - any other status: an unsupported-status error (Suspended/Removed are
+//     adjudicated states the bridge never reinstates).
+//
+// The runtime-version gate is kept: it is a read, and a bridge that does not
+// speak the chain's storage layout must not interpret its provider records.
 func (r *Registrar) EnsureActive(ctx context.Context, provider [ed25519.PublicKeySize]byte) ([]byte, []byte, uint64, error) {
 	if err := r.lock(ctx); err != nil {
 		return nil, nil, 0, err
@@ -1026,14 +1030,6 @@ func (r *Registrar) EnsureActive(ctx context.Context, provider [ed25519.PublicKe
 	if version.SpecVersion != supportedSpecVersion || version.TransactionVersion != supportedTransactionVersion {
 		return nil, nil, 0, fmt.Errorf("unsupported runtime version spec=%d transaction=%d", version.SpecVersion, version.TransactionVersion)
 	}
-	genesisHex, err := r.rpc.BlockHash(ctx, 0)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	genesis, err := fixedHash(genesisHex)
-	if err != nil {
-		return nil, nil, 0, fmt.Errorf("decode genesis hash: %w", err)
-	}
 
 	status, found, headHash, headNumber, err := r.finalizedProvider(ctx, provider)
 	if err != nil {
@@ -1043,73 +1039,30 @@ func (r *Registrar) EnsureActive(ctx context.Context, provider [ed25519.PublicKe
 		return nil, headHash, headNumber, nil
 	}
 	if !found {
-		// Nothing to attest yet: the Control Plane never registers a provider
-		// on its behalf (ADR-049 stage D, issue #337). The Agent submits its
-		// own register_provider; a later attempt then finds the registration
-		// at a finalized head and attests it.
 		return nil, nil, 0, fmt.Errorf("%w: provider %s has no finalized registration",
 			ErrRegistrationSelfService, hex.EncodeToString(provider[:]))
 	}
-	steps := make([][]byte, 0, 2)
-	if status == statusRegistered {
-		steps = append(steps, statusCall(provider, statusVerified))
-		status = statusVerified
-	}
-	if status != statusVerified {
+	switch status {
+	case statusRegistered:
+		return nil, nil, 0, fmt.Errorf("%w: provider %s is Registered; the validators must verify it (a governance proposal set_status(Verified), e.g. `controlplane-admin verify-provider` on a dev chain)",
+			ErrVerificationGoverned, hex.EncodeToString(provider[:]))
+	case statusVerified:
+	default:
 		// Suspended / Removed are adjudicated states: the bridge neither
 		// reinstates nor re-registers.
 		return nil, nil, 0, fmt.Errorf("provider has unsupported on-chain status %d", status)
 	}
 
-	// ADR-049 stage C (issue #401): the Verified -> Active edge is the
-	// PROVIDER's own `activate()` (signed by the Agent's key, bond-gated by the
-	// runtime). The Control Plane no longer submits it -- it cannot make a
-	// provider Active on its own -- so the only steps it ever submits are the
-	// transitional registration and verification, and it then reports what the
-	// provider itself still has to do.
 	bondStake, bondFound, err := r.finalizedProviderBond(ctx, provider)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	bonded := bondFound && bondStake >= minProviderStake
-	activateNow := bonded && r.activateOnBehalf
-	if activateNow {
-		// Transitional fallback: the Agent cannot self-activate, so the bridge
-		// submits the root-gated edge as before (and says so).
-		steps = append(steps, statusCall(provider, statusActive))
+	if bondFound && bondStake >= minProviderStake {
+		return nil, nil, 0, fmt.Errorf("%w: provider %s is Verified and bonded; its own key must call activate (ADR-049 stage C, issue #401)",
+			ErrActivationSelfService, hex.EncodeToString(provider[:]))
 	}
-	var lastExtrinsicHash []byte
-	if len(steps) > 0 {
-		nonce, err := r.finalizedAccountNonce(ctx)
-		if err != nil {
-			return nil, nil, 0, err
-		}
-		for _, inner := range steps {
-			hash, err := r.submitSigned(ctx, append([]byte{sudoPalletIndex, sudoCallIndex}, inner...), nonce, version, genesis)
-			if err != nil {
-				return nil, nil, 0, err
-			}
-			lastExtrinsicHash = append(lastExtrinsicHash[:0], hash[:]...)
-			nonce++
-		}
-	}
-	if activateNow {
-		slog.Warn("ADR-049 rollback fallback: the Control Plane submitted set_status(Active) because CONTROL_PLANE_ACTIVATE_ON_BEHALF is on; the provider's own activate() is the intended path",
-			"provider", hex.EncodeToString(provider[:]))
-		if err := r.waitForFinalizedStatus(ctx, provider, statusActive); err != nil {
-			return nil, nil, 0, err
-		}
-		_, _, headHash, headNumber, err = r.finalizedProvider(ctx, provider)
-		return lastExtrinsicHash, headHash, headNumber, err
-	}
-	// Prerequisite steps, if any, were submitted above and are kept: the
-	// provider must exist on-chain before its own bond_stake and activate().
-	if !bonded {
-		return nil, nil, 0, fmt.Errorf("%w: provider %s has bonded stake %d (bond record present: %t), need at least %d -- the provider must bond with its own key (bond_stake, ADR-036 §1 self-service), then activate with its own key",
-			ErrActivationBondRequired, hex.EncodeToString(provider[:]), bondStake, bondFound, minProviderStake)
-	}
-	return nil, nil, 0, fmt.Errorf("%w: provider %s is bonded and (being) Verified; its own key must call activate (ADR-049 stage C, issue #401)",
-		ErrActivationSelfService, hex.EncodeToString(provider[:]))
+	return nil, nil, 0, fmt.Errorf("%w: provider %s has bonded stake %d (bond record present: %t), need at least %d -- the provider must bond with its own key (bond_stake, ADR-036 §1 self-service), then activate with its own key",
+		ErrActivationBondRequired, hex.EncodeToString(provider[:]), bondStake, bondFound, minProviderStake)
 }
 
 func (r *Registrar) finalizedAccountNonce(ctx context.Context) (uint64, error) {
@@ -1278,25 +1231,6 @@ func leaseStorageKey(leaseID uint64) string {
 	key = append(key, digest.Sum(nil)...)
 	key = append(key, encoded...)
 	return "0x" + hex.EncodeToString(key)
-}
-
-func (r *Registrar) waitForFinalizedStatus(ctx context.Context, provider [32]byte, expected byte) error {
-	ticker := time.NewTicker(r.pollInterval)
-	defer ticker.Stop()
-	for {
-		status, found, _, _, err := r.finalizedProvider(ctx, provider)
-		if err != nil {
-			return err
-		}
-		if found && status == expected {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
 }
 
 func (r *Registrar) finalizedProvider(ctx context.Context, provider [32]byte) (byte, bool, []byte, uint64, error) {

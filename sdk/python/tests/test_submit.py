@@ -9,6 +9,7 @@ import pytest
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from tenant_sdk.runtime_version import SPEC_VERSION, TRANSACTION_VERSION
 from tenant_sdk.envelope import public_key_from_seed
 from tenant_sdk.extrinsic import EraAnchor, RuntimeVersion, blake2b256, build_signed_extrinsic, sign_payload, signing_payload
 from tenant_sdk.rpc import JsonRpc
@@ -135,7 +136,6 @@ def test_any_other_submission_error_is_raised():
 def test_the_generated_version_constants_equal_the_committed_json():
     import pathlib
 
-    from tenant_sdk.runtime_version import SPEC_VERSION, TRANSACTION_VERSION
 
     committed = json.loads((pathlib.Path(__file__).resolve().parents[3] / "sdk" / "metadata" / "runtime-version.json").read_text())
     assert SPEC_VERSION == committed["spec_version"]
