@@ -14,6 +14,9 @@ func TestSnapshotCommandsRefuseBadInvocations(t *testing.T) {
 		{"verify", "--anchor", "x"},
 		{"restore", "--dst", "x"},
 		{"keygen"},
+		{"run", "--volume", "v"},
+		{"prune"},
+		{"prune", "--keep-last", "0", "--key", "k", "--root", "r", "--vault", "v", "--chain", "c", "--index", "i", "--nodes", "n"},
 	}
 	for _, args := range cases {
 		var out, errOut bytes.Buffer
