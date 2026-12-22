@@ -33,11 +33,35 @@ An S3 client can use the same storage through a gateway on your machine: see [S3
 - **Back up the index.** It holds the only copy of each object's wrapped key: without it the objects are lost, even with the secrets root.
 - Nodes see ciphertext, its padded size, your storage public key and your address.
 - `audit` asks each holder for one random part of the object. It catches a lost copy, but a partly damaged one only by chance. `repair` reads every copy in full, and replaces those that are missing or wrong.
-- The index is authenticated with a key derived from the secrets root: each entry, and the whole file with the nodes it names, the blobs `prune` would delete and the file's name. An index that was edited, renamed or made without the root is refused by every command that takes `--root`, and every command that writes it does. **An older copy of the same index is still accepted**: nothing outside the file says which is the latest. An index written before this needs `tenantctl object seal --index index.json --root root.seed` once: it lists everything the index names and asks before authenticating it.
+- The index is authenticated with a key derived from the secrets root: each entry, and the whole file with the nodes it names, the blobs `prune` would delete and the file's name. An index that was edited, renamed or made without the root is refused by every command that takes `--root`, and every command that writes it does. `ls` and `audit` also run without it, and then say `not verified`. **An older copy of the same index is still accepted**: nothing outside the file says which is the latest. An index written before this needs `tenantctl object seal --index index.json --root root.seed` once: it lists everything the index names and asks before authenticating it.
 - `rm` removes the object's key from the index, then asks the holders to delete. **An older copy of the index, such as your backup, still holds the key**: with it, a copy a node kept can still be read. To be sure nothing can be, make a new backup and destroy the old ones.
 - A holder that did not confirm a deletion, or an upload that was interrupted, is remembered in the index. `prune` asks again, so that the bytes stop counting against your quota.
 - A `get` that is killed outright leaves a partial plaintext file `.download-*` beside `--out`.
 - The S3 gateway writes what it is about to send to a private temporary directory beside the bucket indexes and deletes it after the answer. Deleted is not overwritten: the plaintext may stay on the disk until the space is reused, so keep that disk encrypted.
+
+## Let one reader read some objects (read grant)
+
+Another key can read named objects, read only, until a date ([ADR-068 Amendment 1](../docs/adr/068-storage-nodes-and-encrypted-objects.md)): for example the Agent that runs one of your private images. Once per storage key:
+
+```bash
+tenantctl object grant-key --key storage.key   # creates storage.key.mldsa and prints the grant key id
+```
+
+Ask each node operator to list that id as your `grant_key_id` ([node setup](provider-agent.md#storage-node-adr-068)). Then, for each lease:
+
+```bash
+tenantctl object grant $base --root root.seed \
+  --lease <lease id> --account <account of the lease> \
+  --name <object> --name <object> --out read.grant
+```
+
+- The lease is read from `--chain`: it names the reader, which is the Agent of its provider (the registered key; `--reader` makes the command check it), and it must still be running.
+- `--account` is the account that holds the lease, and the command refuses a lease of any other: your wallet's (`tenantctl account`) for a lease you signed. A workload submitted through the Control Plane is held by its custodial account, so for it the check cannot tell one tenant's lease from another's: check the lease number. The command prints the provider and the consumer of the lease.
+- The grant expires after `--ttl`, at the end of the lease at the latest and 30 days at most. Without `--ttl` it lasts the shorter of 24 h and what is left of the lease. Only the holder of the reader's key can use it, and never to write or delete.
+- **A grant cannot be withdrawn**, and what a reader has downloaded stays with them. A node also checks the lease at each read: once the lease is over, it serves nothing more, whatever `--ttl` said. A node serves at most four times the bytes named, counted again after a restart, until the grant expires or its operator removes your `grant_key_id`.
+- The file does not contain the data keys: without them the reader gets ciphertext. Passing them sealed to the reader is the work of the client that deploys the workload, not of this command.
+- Keep `storage.key.mldsa` with `storage.key`. It is not encrypted, even when the key is a password-protected keystore. It signs nothing without the storage key. If you lose it, run `grant-key` again and give operators the new id.
+- The genesis hash in the grant is read from `--chain`; `--genesis` makes the command refuse any other.
 
 ## Upgrading
 

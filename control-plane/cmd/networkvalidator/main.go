@@ -34,10 +34,31 @@ import (
 	"github.com/openinfra/network/internal/networkvalidator"
 )
 
+// exitNotRegistered is what `status` exits with when the signer has no
+// validator record on the finalized chain. Scripts (deployments/scripts/
+// bootstrap-network-validators.sh) read this code instead of matching text.
+const exitNotRegistered = 3
+
+// errNotRegistered is returned by printStatus after it prints the message.
+var errNotRegistered = errors.New("not registered")
+
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	err := run(os.Args[1:])
+	if err != nil && !errors.Is(err, errNotRegistered) {
 		fmt.Fprintln(os.Stderr, "networkvalidator:", err)
-		os.Exit(1)
+	}
+	os.Exit(exitCode(err))
+}
+
+// exitCode maps run's result to the process exit status.
+func exitCode(err error) int {
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, errNotRegistered):
+		return exitNotRegistered
+	default:
+		return 1
 	}
 }
 
@@ -161,7 +182,7 @@ func printStatus(ctx context.Context, chain *blockchainbridge.RPCClient, registr
 	}
 	if !found {
 		fmt.Println("not registered -- run `register <stake>`")
-		return nil
+		return errNotRegistered
 	}
 	fmt.Printf("status: %s\n", record.Status)
 	fmt.Printf("stake: %d\n", record.Stake)

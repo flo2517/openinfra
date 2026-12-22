@@ -241,6 +241,11 @@ message DatabaseBlock {
   string database = 10;
   // The tenant's server public key, 32 bytes. Pinned by clients.
   bytes server_key = 11;
+  // ADR-075 Amendment 1: the lease whose retained volume this database takes over. Empty
+  // means a fresh volume. A non-empty value is refused by the Agent until the reuse path is
+  // accepted. Today the refusal comes from the database gate (field 19 is refused by default and
+  // no admission is wired); the explicit refusal of this field is kept for when that gate lifts.
+  string reuse_lease_id = 12;
 }
 
 // The layers of one image, named by the digest of its manifest. The manifest

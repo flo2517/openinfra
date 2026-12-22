@@ -71,6 +71,10 @@ impl Flush for SyncFs {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PauseError {
+    #[error("a snapshot pass or a recovery is already running in this Agent; this pass is refused and pauses nothing")]
+    PassRunning,
+    #[error("the pass lost its pauses before its end ({0}); it publishes nothing")]
+    PausesLost(String),
     #[error("a container that is not run by this Agent mounts the volume; the pass is refused")]
     OtherWriter,
     #[error("container {0} mounts the volume for another workload, or for none; the pass is refused and pauses nothing")]
@@ -255,6 +259,9 @@ pub fn read_in_one_moment<T, E: Display>(
     read: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, PauseError> {
     let (volume_name, workload_id, volume) = (volume.name, volume.workload_id, volume.path);
+    // PZ9: the whole pass holds the process-wide lock, so the recovery timer cannot
+    // resume its containers while it reads them.
+    let _pass = gate.begin_pass().ok_or(PauseError::PassRunning)?;
     // A record left by a crash must be recovered first, even when its containers
     // are already paused: otherwise the pass would run with the record still there.
     if record.exists() {
@@ -325,17 +332,45 @@ pub fn read_in_one_moment<T, E: Display>(
         body
     });
 
+    // PZ9: a pass whose pauses were lifted under it (the record gone, or a container
+    // it paused no longer paused) publishes nothing: its copy is not one moment.
+    // Only a pass whose read completed is checked: a failed pass already reports its
+    // own error.
+    let lost = if expired.load(Ordering::SeqCst) || !matches!(outcome, Ok(Ok(_))) {
+        None
+    } else {
+        pauses_lost(rt, record, &ids).err()
+    };
     let resumed = guard.resume();
     gate.release_all(&ids, volume_name);
     if expired.load(Ordering::SeqCst) {
         return Err(PauseError::CeilingExceeded(ceiling));
     }
     resumed?;
+    if let Some(reason) = lost {
+        return Err(PauseError::PausesLost(reason));
+    }
     match outcome {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => Err(PauseError::Read(e.to_string())),
         Err(e) => Err(e),
     }
+}
+
+/// Ok while the pass's record is on disk and every container it paused is still
+/// paused. Checked at the end of the pass, before anything is resumed.
+fn pauses_lost(rt: &dyn Runtime, record: &PauseRecord, ids: &[String]) -> Result<(), String> {
+    if !record.exists() {
+        return Err("the pause record is gone".into());
+    }
+    for id in ids {
+        match rt.is_paused(id) {
+            Ok(true) => {}
+            Ok(false) => return Err(format!("container {id} is no longer paused")),
+            Err(error) => return Err(format!("container {id} could not be checked: {error}")),
+        }
+    }
+    Ok(())
 }
 
 /// Pauses the containers, flushes, and reads. The read never starts once the ceiling
@@ -527,6 +562,81 @@ mod tests {
         let volume = root.join("volume");
         fs::create_dir(&volume).unwrap();
         (Scratch(root), record, volume)
+    }
+
+    #[test]
+    fn pz9_a_pass_whose_containers_are_resumed_under_it_publishes_nothing() {
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let rt = Fake::with(&["db", "app"], &[]);
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        // The read stands in for a database being written to while the pass reads: a
+        // recovery resumes its containers mid-read, and the read carries on.
+        let rt_for_read = rt.clone();
+        let result = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
+            Duration::from_secs(5),
+            || {
+                for paused in rt_for_read.state.lock().unwrap().values_mut() {
+                    *paused = false;
+                }
+                Ok::<_, String>(())
+            },
+        );
+        match result {
+            Err(PauseError::PausesLost(reason)) => {
+                assert!(reason.contains("no longer paused"), "{reason}")
+            }
+            other => panic!("expected the pass to fail with PausesLost, got {other:?}"),
+        }
+        assert!(
+            !record.exists(),
+            "the record is cleared at the final release"
+        );
+        assert!(rt.paused_now().is_empty(), "nothing is left paused");
+    }
+
+    #[test]
+    fn pz9_a_pass_is_refused_while_another_pass_or_a_recovery_runs() {
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let rt = Fake::with(&["db"], &[]);
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        let _running = gate.begin_pass().expect("the first holder takes the lock");
+        let err = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
+            Duration::from_secs(5),
+            || Ok::<_, String>(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PauseError::PassRunning), "{err:?}");
+        assert!(
+            rt.paused_now().is_empty(),
+            "the refused pass paused nothing"
+        );
+        assert!(!record.exists(), "the refused pass wrote no record");
     }
 
     #[test]
