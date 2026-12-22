@@ -9,7 +9,10 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use std::sync::{Arc, RwLock};
+
 use agent_core::invocation_service::InvocationTarget;
+use agent_core::lease_layers::{Digest, LeaseKey, LeaseLayers};
 use bollard::container::{
     Config, CreateContainerOptions, LogOutput, LogsOptions, RemoveContainerOptions,
 };
@@ -36,7 +39,20 @@ pub struct DockerFunctionTarget {
     docker: Docker,
     image: String,
     memory_bytes: i64,
+    tie: Option<FunctionTie>,
 }
+
+/// The image-to-tenant tie (ADR-077 I2): the lease whose own fetched copy must hold the
+/// function's image. Another tenant's copy, or a copy Docker already holds, never counts.
+#[derive(Clone)]
+pub struct FunctionTie {
+    pub layers: Arc<RwLock<LeaseLayers>>,
+    pub key: LeaseKey,
+}
+
+/// The refusal when no grant serves the image. It names the rule and nothing about other tenants.
+pub const TIE_REFUSED: &str =
+    "the function image is not held for this lease (ADR-077): refused until the tenant's image is fetched for it";
 
 impl DockerFunctionTarget {
     /// `image` must be a digest-pinned reference in production (ADR-066 §3).
@@ -45,6 +61,36 @@ impl DockerFunctionTarget {
             docker,
             image: image.into(),
             memory_bytes: i64::from(memory_mb) * 1024 * 1024,
+            tie: None,
+        }
+    }
+
+    /// Binds the function to its lease's tenant copy (ADR-077 I2). Without a tie every call is refused.
+    pub fn with_tie(mut self, tie: FunctionTie) -> Self {
+        self.tie = Some(tie);
+        self
+    }
+
+    /// Refuses unless this lease's own fetched copy holds the function's digest. Runs before any
+    /// container is created, so a refused call starts nothing.
+    pub fn check_tie(&self) -> Result<(), String> {
+        let Some(tie) = &self.tie else {
+            return Err(TIE_REFUSED.to_string());
+        };
+        let digest = self
+            .image
+            .rsplit_once('@')
+            .and_then(|(_, digest)| Digest::parse(digest).ok())
+            .ok_or_else(|| TIE_REFUSED.to_string())?;
+        let serves = tie
+            .layers
+            .read()
+            .map(|layers| layers.serves_manifest(tie.key, &digest))
+            .unwrap_or(false);
+        if serves {
+            Ok(())
+        } else {
+            Err(TIE_REFUSED.to_string())
         }
     }
 
@@ -122,6 +168,7 @@ fn hex(bytes: &[u8]) -> String {
 #[async_trait::async_trait]
 impl InvocationTarget for DockerFunctionTarget {
     async fn run(&self, lease_id: u64, body: &[u8]) -> Result<Vec<u8>, String> {
+        self.check_tie()?;
         if body.len() > MAX_INPUT_BYTES {
             return Err("input is larger than the function accepts".to_string());
         }
@@ -212,14 +259,22 @@ fn rand_suffix() -> [u8; 8] {
 pub struct DockerFunctionRegistry {
     docker: Docker,
     service: std::sync::Arc<agent_core::invocation_service::InvocationService>,
+    /// The lease layer records (ADR-077). `None` while the image layers mirror is off:
+    /// then no function can be tied, and every call is refused.
+    layers: Option<Arc<RwLock<LeaseLayers>>>,
 }
 
 impl DockerFunctionRegistry {
     pub fn new(
         docker: Docker,
         service: std::sync::Arc<agent_core::invocation_service::InvocationService>,
+        layers: Option<Arc<RwLock<LeaseLayers>>>,
     ) -> Self {
-        Self { docker, service }
+        Self {
+            docker,
+            service,
+            layers,
+        }
     }
 }
 
@@ -230,11 +285,21 @@ impl agent_core::invocation_service::FunctionRegistry for DockerFunctionRegistry
         declaration: &agent_core::invocation_service::FunctionDeclaration,
         lease_end_unix: u64,
     ) -> Result<(), String> {
-        let target = DockerFunctionTarget::new(
+        let mut target = DockerFunctionTarget::new(
             self.docker.clone(),
             declaration.image_digest.clone(),
             declaration.memory_mb,
         );
+        // ADR-077 I2: the tie is this lease's own key, from the finalized lease's tenant.
+        if let (Some(layers), Some(tenant)) = (&self.layers, declaration.tenant) {
+            target = target.with_tie(FunctionTie {
+                layers: layers.clone(),
+                key: LeaseKey {
+                    tenant,
+                    lease: lease_id,
+                },
+            });
+        }
         let function = agent_core::invocation_service::ReservedFunction::new(
             lease_id,
             declaration.memory_mb,

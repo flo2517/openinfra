@@ -168,6 +168,10 @@ impl SpecDeliveryHandler {
             image_digest: block.image_digest.clone(),
             memory_mb: block.memory_mb,
             max_duration_ms: block.max_duration_ms,
+            // ADR-077 I2: the tenant is the finalized lease's consumer, never the spec's word.
+            tenant: Some(agent_core::TenantAccount::from_committed_lease(
+                lease.consumer,
+            )),
         };
         agent_core::invocation_service::validate_declaration(&declaration)
             .map_err(|reason| format!("the function block is refused: {reason}"))?;
