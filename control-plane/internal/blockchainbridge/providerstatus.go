@@ -1,8 +1,14 @@
 package blockchainbridge
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
 )
 
 // ProviderRegistry::ProviderStatus, in the pallet's variant order.
@@ -35,34 +41,148 @@ func decodeProviderRecord(account [32]byte, value []byte) (uint8, error) {
 	return value[64], nil
 }
 
-// FinalizedProviderStatuses returns the finalized status of every registered
-// provider, keyed by account. It reads one finalized head for the whole set.
-// A provider whose record fails the identity check fails the whole read: a
-// partial map would let an invalid entry pass as absent.
-func (c *RPCClient) FinalizedProviderStatuses(ctx context.Context) (map[[32]byte]uint8, error) {
+// providerListBatch is how many Providers records one JSON-RPC batch reads.
+const providerListBatch = 64
+
+// providerListTimeout bounds one whole list read (KS6).
+const providerListTimeout = 30 * time.Second
+
+// liveProvidersFromValues keeps the Verified and Active providers among
+// accounts. values[i] is the finalized Providers value for accounts[i], nil
+// when there is none. A record that fails the identity check (KS3) is skipped
+// and counted, not returned as an error: one bad record must not stop the
+// read (KS5).
+func liveProvidersFromValues(accounts [][32]byte, values [][]byte) (map[[32]byte]uint8, int) {
+	live := map[[32]byte]uint8{}
+	skipped := 0
+	for i, account := range accounts {
+		if values[i] == nil {
+			continue
+		}
+		status, err := decodeProviderRecord(account, values[i])
+		if err != nil {
+			skipped++
+			continue
+		}
+		if status == ProviderStatusVerified || status == ProviderStatusActive {
+			live[account] = status
+		}
+	}
+	return live, skipped
+}
+
+// FinalizedLiveProviders returns the Verified and Active providers at the
+// finalized head, keyed by account, and how many records it skipped. A key
+// that does not decode is skipped inside FinalizedProviderAccounts (#718). It reads
+// the Providers values in JSON-RPC batches of providerListBatch, so one read
+// costs a few round trips, not one per registered provider (KS6). The whole
+// read is bounded by providerListTimeout.
+func (c *RPCClient) FinalizedLiveProviders(ctx context.Context) (map[[32]byte]uint8, int, error) {
+	ctx, cancel := context.WithTimeout(ctx, providerListTimeout)
+	defer cancel()
 	accounts, err := c.FinalizedProviderAccounts(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	head, err := c.FinalizedHead(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	statuses := make(map[[32]byte]uint8, len(accounts))
-	for _, account := range accounts {
-		value, found, err := c.Storage(ctx, providerStorageKey(account), head)
-		if err != nil {
-			return nil, err
+	live := map[[32]byte]uint8{}
+	skipped := 0
+	for start := 0; start < len(accounts); start += providerListBatch {
+		end := start + providerListBatch
+		if end > len(accounts) {
+			end = len(accounts)
 		}
-		if !found {
-			// Listed by the key scan but gone at this head: not registered.
+		chunk := accounts[start:end]
+		keys := make([]string, len(chunk))
+		for i, account := range chunk {
+			keys[i] = providerStorageKey(account)
+		}
+		values, err := c.batchStorage(ctx, keys, head)
+		if err != nil {
+			return nil, 0, err
+		}
+		batchLive, batchSkipped := liveProvidersFromValues(chunk, values)
+		for account, status := range batchLive {
+			live[account] = status
+		}
+		skipped += batchSkipped
+	}
+	return live, skipped, nil
+}
+
+// batchStorage reads keys at blockHash in one JSON-RPC batch of state_getStorage
+// calls. Each result is nil when the key has no value. Only the method already
+// used by Storage is sent.
+func (c *RPCClient) batchStorage(ctx context.Context, keys []string, blockHash string) ([][]byte, error) {
+	type request struct {
+		JSONRPC string `json:"jsonrpc"`
+		ID      uint64 `json:"id"`
+		Method  string `json:"method"`
+		Params  []any  `json:"params"`
+	}
+	base := c.nextID.Add(uint64(len(keys))) - uint64(len(keys))
+	batch := make([]request, len(keys))
+	for i, key := range keys {
+		batch[i] = request{JSONRPC: "2.0", ID: base + uint64(i) + 1, Method: "state_getStorage", Params: []any{key, blockHash}}
+	}
+	payload, err := json.Marshal(batch)
+	if err != nil {
+		return nil, fmt.Errorf("encode Substrate RPC batch: %w", err)
+	}
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("create Substrate RPC batch request: %w", err)
+	}
+	httpRequest.Header.Set("Content-Type", "application/json")
+	response, err := c.http.Do(httpRequest)
+	if err != nil {
+		return nil, fmt.Errorf("call Substrate RPC batch: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxRPCResponseBytes))
+		return nil, fmt.Errorf("call Substrate RPC batch: unexpected HTTP status %s", response.Status)
+	}
+	var envelopes []struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      uint64          `json:"id"`
+		Result  json.RawMessage `json:"result"`
+		Error   *RPCError       `json:"error"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, maxRPCResponseBytes+1)).Decode(&envelopes); err != nil {
+		return nil, fmt.Errorf("decode Substrate RPC batch response: %w", err)
+	}
+	if len(envelopes) != len(keys) {
+		return nil, errors.New("Substrate RPC batch response has the wrong number of entries")
+	}
+	byID := make(map[uint64]int, len(keys))
+	for i := range batch {
+		byID[batch[i].ID] = i
+	}
+	values := make([][]byte, len(keys))
+	for _, envelope := range envelopes {
+		index, ok := byID[envelope.ID]
+		if !ok || envelope.JSONRPC != "2.0" {
+			return nil, errors.New("invalid Substrate RPC batch response envelope")
+		}
+		if envelope.Error != nil {
+			return nil, envelope.Error
+		}
+		var value *string
+		if err := json.Unmarshal(envelope.Result, &value); err != nil {
+			return nil, fmt.Errorf("decode Substrate storage batch result: %w", err)
+		}
+		if value == nil {
 			continue
 		}
-		status, err := decodeProviderRecord(account, value)
+		decoded, err := decodeHex(*value)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("decode Substrate storage value: %w", err)
 		}
-		statuses[account] = status
+		values[index] = decoded
 	}
-	return statuses, nil
+	return values, nil
 }
