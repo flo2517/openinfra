@@ -17,7 +17,7 @@ type Prober struct {
 	mu            sync.Mutex
 	now           func() time.Time
 	allowLoopback bool
-	own           map[string]bool
+	own           OwnSet
 	state         map[string]*backoff
 	lastOK        map[string]time.Time // last successful probe, kept across back-off
 	timeout       time.Duration
@@ -70,7 +70,7 @@ const defaultProbeTimeout = 5 * time.Second
 
 // NewProber returns a prober. The clock and the own-address set are injected so
 // tests need no network.
-func NewProber(now func() time.Time, allowLoopback bool, own map[string]bool) *Prober {
+func NewProber(now func() time.Time, allowLoopback bool, own OwnSet) *Prober {
 	return &Prober{now: now, allowLoopback: allowLoopback, own: own,
 		state: make(map[string]*backoff), lastOK: make(map[string]time.Time), timeout: defaultProbeTimeout,
 		hosts: make(map[string]*backoff), accountFails: make(map[[32]byte]*failBudget)}
@@ -184,7 +184,7 @@ func (p *Prober) recordHostFailure(host string, now time.Time) {
 }
 
 func (p *Prober) probeOnce(ctx context.Context, endpoint string, key []byte, c Challenge) error {
-	dialer := net.Dialer{Timeout: p.timeout, Control: dialControl(p.allowLoopback)}
+	dialer := net.Dialer{Timeout: p.timeout, Control: dialControl(p.allowLoopback, p.own)}
 	conn, err := dialer.DialContext(ctx, "tcp", endpoint)
 	if err != nil {
 		return fmt.Errorf("gateway: probe dial: %w", err)

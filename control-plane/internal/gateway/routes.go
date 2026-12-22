@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"sort"
 	"sync"
 	"time"
@@ -107,7 +108,7 @@ func (b *RouteBuilder) Refresh(ctx context.Context) error {
 	// the group still routes, so one bad provider cannot take a tenant's site down.
 	candidates := make([]uint64, 0, len(view.Targets))
 	eps := make(map[uint64]string, len(view.Targets))
-	own, err := ownAddresses()
+	own, err := buildOwn(b.gw.cfg, net.InterfaceAddrs)
 	if err != nil {
 		return err
 	}

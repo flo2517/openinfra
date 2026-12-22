@@ -44,7 +44,8 @@ func builderFor(t *testing.T, src RouteSource, pr EndpointProber) (*Gateway, *Ro
 	testClock.t = time.Unix(1_000_000, 0)
 	g, err := New(Config{
 		ListenAddr: "127.0.0.1:0", Group: []uint64{99}, Endpoints: map[uint64]string{99: "127.0.0.1:1"},
-		AllowLoopbackEndpoints: true, Quorum: 1, Now: testClock.Now, AllowedObservers: []string{SelfObserver},
+		AllowLoopbackEndpoints: true,
+		NoOwnAddresses:         true, Quorum: 1, Now: testClock.Now, AllowedObservers: []string{SelfObserver},
 	})
 	if err != nil {
 		t.Fatal(err)

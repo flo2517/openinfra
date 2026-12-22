@@ -12,7 +12,7 @@ import (
 func TestRecentlyHealthyReplicaIsRetriedFastThenBacksOff(t *testing.T) {
 	cur := time.Unix(2_000_000, 0)
 	now := func() time.Time { return cur }
-	p := NewProber(now, true, nil)
+	p := NewProber(now, true, OwnSet{})
 	const ep = "127.0.0.1:1" // nothing listens: every probe fails
 	t0 := cur
 	p.lastOK[ep] = t0.Add(-time.Minute) // answered a minute ago
@@ -45,7 +45,7 @@ func TestRecentlyHealthyReplicaIsRetriedFastThenBacksOff(t *testing.T) {
 // A replica that never answered keeps today's back-off from its first failure.
 func TestNeverHealthyReplicaKeepsTheGrowingBackoff(t *testing.T) {
 	cur := time.Unix(2_000_000, 0)
-	p := NewProber(func() time.Time { return cur }, true, nil)
+	p := NewProber(func() time.Time { return cur }, true, OwnSet{})
 	const ep = "127.0.0.1:1"
 	_ = p.Probe(context.Background(), ep, []byte("k"), Challenge{Address: ep})
 	if gap := p.state[ep].next.Sub(cur); gap != time.Second {

@@ -32,7 +32,7 @@ func failingChallenge(endpoint string, account byte) Challenge {
 // that failed.
 func TestAFailingHostBacksOffOnEveryPort(t *testing.T) {
 	cur := time.Unix(1000, 0)
-	p := NewProber(func() time.Time { return cur }, true, map[string]bool{"10.9.9.9": true})
+	p := NewProber(func() time.Time { return cur }, true, ownOf("10.9.9.9"))
 	ep := closedEndpoint(t)
 	other := closedEndpoint(t) // same host, another port
 	if other == ep {
@@ -51,7 +51,7 @@ func TestAFailingHostBacksOffOnEveryPort(t *testing.T) {
 // and the next window are unaffected.
 func TestAProviderAccountHasAFailedProbeBudget(t *testing.T) {
 	cur := time.Unix(1000, 0)
-	p := NewProber(func() time.Time { return cur }, true, map[string]bool{"10.9.9.9": true})
+	p := NewProber(func() time.Time { return cur }, true, ownOf("10.9.9.9"))
 	ctx := context.Background()
 	key := make([]byte, 32)
 	for i := 0; i < ProviderFailureBudget; i++ {

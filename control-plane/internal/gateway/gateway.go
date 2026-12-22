@@ -53,6 +53,14 @@ type Config struct {
 	// AllowLoopbackEndpoints is the named development switch that lets an
 	// endpoint be a loopback address. Tests use it; nothing else should.
 	AllowLoopbackEndpoints bool
+	// OwnAddresses lists the gateway's other addresses that no endpoint may be,
+	// besides the interface addresses found automatically: single addresses and
+	// ranges, IPv4 or IPv6, for example a public address behind NAT (GE5).
+	OwnAddresses []string
+	// NoOwnAddresses says explicitly that the gateway has no other address to
+	// list. It must be set when OwnAddresses is empty, so forgetting the list is
+	// an error at start-up, not a silent empty set. Both set is an error too.
+	NoOwnAddresses bool
 	// AllowedObservers names the observers whose health reports are accepted
 	// (GW4). Empty means none: the route stays unroutable until a set is given.
 	AllowedObservers []string
@@ -152,7 +160,7 @@ func New(cfg Config) (*Gateway, error) {
 	if len(cfg.Group) == 0 {
 		return nil, errors.New("a route needs at least one replica")
 	}
-	own, err := ownAddresses()
+	own, err := buildOwn(cfg, net.InterfaceAddrs)
 	if err != nil {
 		return nil, err
 	}
@@ -200,7 +208,7 @@ func (g *Gateway) Record(obs replicaroute.Observation) bool {
 // leaves the previous routes in place and returns the error, so a bad view
 // cannot widen the routes.
 func (g *Gateway) SetRoutes(group []uint64, endpoints map[uint64]string) error {
-	own, err := ownAddresses()
+	own, err := buildOwn(g.cfg, net.InterfaceAddrs)
 	if err != nil {
 		return err
 	}
@@ -403,7 +411,12 @@ func (g *Gateway) handle(client net.Conn) {
 		log.Printf("gateway: connection closed, no routable replica: %v", err)
 		return
 	}
-	dialer := net.Dialer{Timeout: g.cfg.DialTimeout, Control: dialControl(g.cfg.AllowLoopbackEndpoints)}
+	own, err := buildOwn(g.cfg, net.InterfaceAddrs)
+	if err != nil {
+		log.Printf("gateway: connection refused, own addresses unknown: %v", err)
+		return
+	}
+	dialer := net.Dialer{Timeout: g.cfg.DialTimeout, Control: dialControl(g.cfg.AllowLoopbackEndpoints, own)}
 	backend, err := dialer.Dial("tcp", target)
 	if err != nil {
 		log.Printf("gateway: dial replica endpoint failed: %v", err)

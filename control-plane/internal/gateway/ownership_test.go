@@ -199,7 +199,7 @@ func TestProberRefusesAChallengeForAnotherEndpointWithoutDialing(t *testing.T) {
 			c.Close()
 		}
 	}()
-	p := NewProber(time.Now, true, map[string]bool{})
+	p := NewProber(time.Now, true, OwnSet{})
 	c := testChallenge(t, "127.0.0.1:1", 9)
 	err = p.Probe(context.Background(), ln.Addr().String(), testKey(t).PublicKey(), c)
 	if !errors.Is(err, ErrProofRefused) {
@@ -378,7 +378,7 @@ func challengeFromVector(t *testing.T, v proofVector) Challenge {
 }
 
 func TestProberRefusesABadPolicyTargetWithoutDialing(t *testing.T) {
-	p := NewProber(time.Now, false, map[string]bool{})
+	p := NewProber(time.Now, false, OwnSet{})
 	err := p.Probe(context.Background(), "169.254.169.254:80", nil, Challenge{Address: "169.254.169.254:80"})
 	if !errors.Is(err, ErrEndpointRefused) {
 		t.Fatalf("a metadata address must be refused before any dial, got %v", err)
@@ -402,7 +402,7 @@ func TestProberBacksOffAfterAFailure(t *testing.T) {
 			c.Close() // no answer: every probe fails
 		}
 	}()
-	p := NewProber(now, true, map[string]bool{})
+	p := NewProber(now, true, OwnSet{})
 	ep := silent.Addr().String()
 	c := testChallenge(t, ep, 9)
 	k := testKey(t)
@@ -437,17 +437,17 @@ func TestChallengeLimiterBoundsOneSource(t *testing.T) {
 
 func TestGlobalUnicastOnlyForIPv6(t *testing.T) {
 	for _, ep := range []string{"[fc00::1]:443", "[fe80::1]:443", "[ff02::1]:443", "[::1]:443", "[3fff::1]:443"} {
-		if err := validateEndpoint(ep, false, map[string]bool{}); !errors.Is(err, ErrEndpointRefused) {
+		if err := validateEndpoint(ep, false, OwnSet{}); !errors.Is(err, ErrEndpointRefused) {
 			t.Errorf("%s must be refused, got %v", ep, err)
 		}
 	}
-	if err := validateEndpoint("[2606:4700:4700::1111]:443", false, map[string]bool{}); err != nil {
+	if err := validateEndpoint("[2606:4700:4700::1111]:443", false, OwnSet{}); err != nil {
 		t.Fatalf("a global unicast IPv6 literal must be accepted: %v", err)
 	}
 }
 
 func TestWideIPv6PrefixCapCountsAcrossSixtyFourBitSubnets(t *testing.T) {
-	g, err := New(Config{ListenAddr: "127.0.0.1:0", Group: []uint64{1},
+	g, err := New(Config{NoOwnAddresses: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
 		Endpoints: map[uint64]string{1: "127.0.0.1:9"}, AllowLoopbackEndpoints: true,
 		Quorum: 1, Now: time.Now, MaxConnsPerWidePrefix: 2, MaxConnsPerSource: 100,
 		MaxNewPerSecond: 100, MaxNewPerSecondPerSource: 100})
