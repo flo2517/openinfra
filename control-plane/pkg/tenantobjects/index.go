@@ -1,12 +1,18 @@
 package tenantobjects
 
 import (
+	"bytes"
+	"crypto/hmac"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+
+	"github.com/openinfra/network/internal/tenantsecrets"
 )
 
 // The index is the tenant's only record of its objects (ADR-068 §5).
@@ -20,11 +26,78 @@ type entry struct {
 	Size uint64 `json:"size"`
 	// Holders are the nodes that confirmed the blob, as <account>@<host:port>.
 	Holders []string `json:"holders"`
+	// Modified is when the object was put, in Unix seconds; 0 if unknown.
+	Modified int64 `json:"modified,omitempty"`
+	// Tag authenticates the entry under the secrets root; see entryMessage.
+	Tag []byte `json:"tag,omitempty"`
 }
+
+// entryMessage is what an entry's tag covers: everything that says what the
+// object is, under the name it has. Holders are left out: they only say where
+// to ask, and whatever a node answers is checked against the blob id. A missing
+// or removed entry is not detected; that needs a sequence over the whole index.
+func entryMessage(name string, e entry) []byte {
+	message := []byte("openinfra-object-index-entry-v1\x00")
+	for _, field := range [][]byte{[]byte(name), e.ObjectID, e.BlobID, e.WrappedKey} {
+		message = binary.BigEndian.AppendUint32(message, uint32(len(field))) //nolint:gosec // bounded by the index file
+		message = append(message, field...)
+	}
+	message = binary.BigEndian.AppendUint64(message, e.Size)
+	return binary.BigEndian.AppendUint64(message, uint64(e.Modified)) //nolint:gosec // a bit pattern, not a value
+}
+
+func tagEntry(root *tenantsecrets.Root, name string, e *entry) error {
+	tag, err := root.ObjectIndexTag(entryMessage(name, *e))
+	if err != nil {
+		return err
+	}
+	e.Tag = tag
+	return nil
+}
+
+// checkEntry verifies an entry's tag when the root is at hand.
+func checkEntry(root *tenantsecrets.Root, name string, e entry) error {
+	if root == nil {
+		return nil
+	}
+	if len(e.Tag) == 0 {
+		return fmt.Errorf("%w: %q has no tag; if an earlier version wrote this index, run `tenantctl object seal` once", ErrIndexEntry, name)
+	}
+	want, err := root.ObjectIndexTag(entryMessage(name, e))
+	if err != nil {
+		return err
+	}
+	if !hmac.Equal(e.Tag, want) {
+		return fmt.Errorf("%w: %q was changed or written under another secrets root", ErrIndexEntry, name)
+	}
+	return nil
+}
+
+// ErrIndexEntry refuses an index entry the secrets root did not write.
+var ErrIndexEntry = errors.New("tenantobjects: the index entry is not authentic")
 
 type index struct {
 	Version int              `json:"version"`
 	Objects map[string]entry `json:"objects"`
+	// Leftovers are blobs some node may hold that no object names: what an
+	// interrupted put or an unconfirmed deletion leaves. Without them the
+	// tenant could not name those blobs again, and they would count against its
+	// quota for good.
+	Leftovers []leftover `json:"leftovers,omitempty"`
+}
+
+type leftover struct {
+	BlobID []byte   `json:"blob_id"`
+	Nodes  []string `json:"nodes"`
+}
+
+// setLeftover records that nodes may still hold blob; with no node, it forgets
+// the blob.
+func (i *index) setLeftover(blob []byte, nodes []string) {
+	i.Leftovers = slices.DeleteFunc(i.Leftovers, func(l leftover) bool { return bytes.Equal(l.BlobID, blob) })
+	if len(nodes) > 0 {
+		i.Leftovers = append(i.Leftovers, leftover{BlobID: slices.Clone(blob), Nodes: slices.Clone(nodes)})
+	}
 }
 
 // ErrLocked means another process holds the index, or one died holding it.
@@ -93,8 +166,24 @@ func (i index) save(path string) error {
 	if err == nil {
 		err = os.Rename(temporary.Name(), path)
 	}
+	if err == nil {
+		err = syncDirectory(filepath.Dir(path))
+	}
 	if err != nil {
 		return fmt.Errorf("tenantobjects: write the index: %w", err)
 	}
 	return nil
+}
+
+// syncDirectory makes a rename in directory survive a crash.
+func syncDirectory(directory string) error {
+	handle, err := os.Open(directory)
+	if err != nil {
+		return err
+	}
+	err = handle.Sync()
+	if closeErr := handle.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }

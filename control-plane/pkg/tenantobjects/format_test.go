@@ -189,3 +189,27 @@ func TestSharedMerkleVectors(t *testing.T) {
 		}
 	}
 }
+
+type cutShort struct{ left int }
+
+func (c *cutShort) Read(p []byte) (int, error) {
+	if c.left == 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	n := min(len(p), c.left)
+	c.left -= n
+	return n, nil
+}
+
+func TestASourceCutShortIsNotAShorterObject(t *testing.T) {
+	key, err := tenantsecrets.NewDEK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []int{0, 10, plainChunk, plainChunk + 10} {
+		_, _, err := sealObject(io.Discard, &cutShort{left: size}, key, [tenantsecrets.ObjectIDSize]byte{})
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("%d bytes then cut: %v", size, err)
+		}
+	}
+}
