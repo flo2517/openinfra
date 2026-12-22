@@ -4221,6 +4221,82 @@ mod tests {
         check_new_container(None, Writes::Unlimited, &[]).expect_err("no host settings");
     }
 
+    /// Against a real daemon: `docker rm` without `-v`, behind the Agent's
+    /// back, leaves the quota volumes and the tenant network.
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon and OPENINFRA_TEST_QUOTA_IMAGE"]
+    async fn docker_integration_a_container_removed_behind_the_agents_back_leaves_nothing() {
+        let (Ok(image), Ok(probe_image)) = (
+            std::env::var("OPENINFRA_TEST_QUOTA_IMAGE"),
+            std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE"),
+        ) else {
+            return;
+        };
+        let directory = tempfile::tempdir().expect("directory");
+        let settings = ExecutorSettings {
+            max_workloads: 1,
+            max_cpu_cores: 1.0,
+            max_memory_mb: 256,
+            max_container_disk_mb: 16,
+            max_volume_disk_mb: 16,
+            isolation_probe_image: probe_image,
+            tenant_networks: true,
+            tenant_network_denied_accounts: Some(Vec::new()),
+            ..Default::default()
+        };
+        let executor = DockerExecutor::connect(open_local_state(directory.path()), settings)
+            .await
+            .expect("connect Docker");
+        let docker = Docker::connect_with_local_defaults().expect("Docker client");
+        let volumes = || async {
+            docker
+                .list_volumes::<String>(None)
+                .await
+                .expect("list volumes")
+                .volumes
+                .unwrap_or_default()
+                .len()
+        };
+        let networks = || async {
+            docker
+                .list_networks::<String>(None)
+                .await
+                .expect("list networks")
+                .len()
+        };
+        let (volumes_before, networks_before) = (volumes().await, networks().await);
+
+        let mut request = new_request();
+        request.image = image;
+        request.limits = Some(ResourceLimits {
+            cpu_cores: 0.25,
+            memory_mb: 64,
+            egress_mbps: 0,
+            gpu_count: 0,
+        });
+        let container_id = executor
+            .deploy_for_tenant(request.clone(), tenant(0xc3))
+            .await
+            .expect("deploy");
+        assert!(volumes().await > volumes_before, "the image's volume");
+        docker
+            .remove_container(
+                &container_id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("remove behind the Agent's back");
+        assert!(volumes().await > volumes_before, "Docker keeps the volume");
+
+        executor.recover().await.expect("recover");
+        assert_eq!(networks().await, networks_before, "the tenant network");
+        executor.stop(&request.workload_id).await.expect("stop");
+        assert_eq!(volumes().await, volumes_before, "the leftover volume");
+    }
+
     /// Against a real daemon: the quota test image declares a volume.
     #[tokio::test]
     #[ignore = "needs a Docker daemon and OPENINFRA_TEST_QUOTA_IMAGE"]
