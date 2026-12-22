@@ -22,9 +22,12 @@
 #           a separate change).
 #       K5  stop by the tenant with the Control Plane down: suite 70's row 1
 #           step after K4 (tenantctl stop, then the Agent removes the container).
-#       K6  challenges, proofs, reputation, rewards: no suite drives the
-#           validator challenge path (see issue #361) end to end.
-#       K7  escrow settlement to the provider: no suite asserts settlement.
+#       K6  challenges, proofs, reputation, rewards: the reward step is suite 91
+#           (its hook); the validator round is suite 94, but the endpoint lookup
+#           needs the Control Plane dashboard, so the round cannot reach a provider
+#           with the CP stopped (not proven here).
+#       K7  escrow settlement to the provider: suite 91 (its hook), from the Agent's
+#           signed usage summary with no Control Plane.
 #       K8  private networking between workloads of one lease: expected
 #           "non disponible" for step 1 (ADR-043 §6): the P2P mesh (#53) is a
 #           Stage 2 deliverable, not yet built.
@@ -72,7 +75,7 @@ for r in "${rows[@]}"; do
   row_status[$r]="non disponible"
   row_note[$r]="pas encore couvert par une suite E2E (voir l'en-tête de cette suite)"
 done
-row_note[K6]="pas de suite qui conduit le chemin de challenge des validateurs (#361) de bout en bout"
+row_note[K6]="non prouvé : suite 91 prouve la récompense (points de récompense, settle_provider_reward) ; la ronde de validateurs (suite 94) ne tourne pas encore avec le Control Plane arrêté, car le daemon résout l'endpoint de l'Agent via le dashboard du Control Plane (ADR-013 slice 2)"
 row_note[K7]="pas de suite qui vérifie le règlement de l'escrow"
 row_note[K8]="attendu à l'étape 1 : le mesh P2P (#53) est une livraison de l'étape 2 (ADR-043 §6)"
 row_note[K9]="pas de suite qui reconstruit l'état depuis la chaîne et le journal signé"
