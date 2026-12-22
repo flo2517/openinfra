@@ -2289,6 +2289,24 @@ fn spawn_secret_sync(
             )
             .await;
             for (lease, pass) in results {
+                if let agent_chain::secret_round::LeasePass::Skipped(
+                    agent_chain::secret_round::RoundError::LeaseEnded { .. },
+                ) = &pass
+                {
+                    // SU6: an ended lease keeps no binding or version entries. A failed
+                    // removal is retried on the next pass, which finds the lease ended again.
+                    let removed = local_state
+                        .remove_rotation_binding(&lease.to_string())
+                        .is_ok()
+                        && versions.remove_lease(lease).is_ok();
+                    if !removed {
+                        warn!(
+                            "secret-sync: an ended lease's entries could not be removed; retrying"
+                        );
+                    }
+                    next_attempt.remove(&lease);
+                    continue;
+                }
                 let failed = agent_chain::secret_round::pass_failed(&pass);
                 if failed {
                     let count = failures.record_failure(lease);

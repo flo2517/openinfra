@@ -211,6 +211,17 @@ impl SledVersions {
     }
 }
 
+impl SledVersions {
+    /// Drop every version entry of a lease once the lease has ended (SU6).
+    pub fn remove_lease(&self, lease_id: u64) -> Result<(), Failed> {
+        for entry in self.tree.scan_prefix(lease_id.to_le_bytes()) {
+            let (key, _) = entry.map_err(|_| Failed)?;
+            self.tree.remove(key).map_err(|_| Failed)?;
+        }
+        Ok(())
+    }
+}
+
 impl VersionStore for SledVersions {
     fn last_applied(&self, lease_id: u64, secret_id: &[u8; 32]) -> Result<u64, Failed> {
         match self
@@ -740,6 +751,19 @@ mod tests {
             fs::read(root.join("7").join("db-password")).unwrap(),
             b"kept"
         );
+    }
+
+    #[test]
+    fn a_removed_lease_leaves_no_version_entries_and_others_stay() {
+        // SU6: an ended lease's version records go; another lease's records stay.
+        let dir = tempfile::tempdir().unwrap();
+        let versions = SledVersions::open(&dir.path().join("v")).unwrap();
+        let secret = [5u8; 32];
+        versions.persist(7, &secret, 4).unwrap();
+        versions.persist(8, &secret, 6).unwrap();
+        versions.remove_lease(7).unwrap();
+        assert_eq!(versions.last_applied(7, &secret).unwrap(), 0);
+        assert_eq!(versions.last_applied(8, &secret).unwrap(), 6);
     }
 
     #[test]
