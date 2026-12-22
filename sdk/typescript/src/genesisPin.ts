@@ -11,7 +11,8 @@
 //   - accept: true re-pins the wallet to the genesis the node reports, on purpose.
 // Mirrors control-plane/cmd/tenantctl (genesis_pin.go) and sdk/python/tenant_sdk/genesis_pin.py.
 
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import { toHex } from "./bytes.js";
 import { genesisHash } from "./chain.js";
 import type { RpcClient } from "./rpc.js";
@@ -67,8 +68,27 @@ export function writePin(walletPath: string, genesis: Uint8Array): void {
     throw new GenesisPinError("a genesis pin is 32 bytes");
   }
   const path = pinPath(walletPath);
-  writeFileSync(path, `${toHex(genesis)}\n`, { mode: 0o600 });
-  chmodSync(path, 0o600);
+  // Atomic: a temporary file in the same folder, mode 0600, synced, then renamed.
+  const tmp = `${path}.tmp-${randomBytes(6).toString("hex")}`;
+  const fd = openSync(tmp, "wx", 0o600);
+  try {
+    writeSync(fd, `${toHex(genesis)}\n`);
+    fsyncSync(fd);
+    closeSync(fd);
+    renameSync(tmp, path);
+  } catch (err) {
+    try {
+      closeSync(fd);
+    } catch {
+      // already closed
+    }
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // nothing to remove
+    }
+    throw err;
+  }
 }
 
 function explicitGenesis(explicit: string | undefined, env: Record<string, string | undefined>): Uint8Array | undefined {
