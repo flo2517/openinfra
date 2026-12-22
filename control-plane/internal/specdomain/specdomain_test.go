@@ -4,63 +4,89 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
+
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
-// The vectors are shared with the Rust Agent (agent-chain testdata).
-func TestSharedSpecHashVectorsMatchTheRustSide(t *testing.T) {
-	raw, err := os.ReadFile("../../../provider-agent/crates/agent-chain/testdata/spec-hash-v2-v3.json")
+// The shared vectors, read by Rust (agent-chain codec.rs) and Go alike.
+type vectorCase struct {
+	Name            string  `json:"name"`
+	SpecHex         string  `json:"spec_hex"`
+	Domain          *string `json:"domain"`
+	Hash            string  `json:"hash"`
+	Admit           string  `json:"admit"`
+	RefusalContains *string `json:"refusal_contains"`
+}
+
+type vectorFile struct {
+	PayloadOffset   int                `json:"payload_offset"`
+	SupportedFields []protowire.Number `json:"supported_fields"`
+	Cases           []vectorCase       `json:"cases"`
+}
+
+func loadVectors(t *testing.T) vectorFile {
+	t.Helper()
+	raw, err := os.ReadFile("../../../provider-agent/crates/agent-chain/testdata/spec-commitment-vectors.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var doc struct {
-		Cases []struct {
-			Name        string `json:"name"`
-			SpecHex     string `json:"spec_hex"`
-			HasDatabase bool   `json:"has_database"`
-			Hash        string `json:"hash"`
-		} `json:"cases"`
-	}
+	var doc vectorFile
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatal(err)
 	}
+	return doc
+}
+
+func TestSharedVectorsPassThroughTheOneCommitmentAndAdmission(t *testing.T) {
+	doc := loadVectors(t)
 	for _, c := range doc.Cases {
 		spec, err := hex.DecodeString(c.SpecHex)
 		if err != nil {
 			t.Fatal(err)
 		}
-		fields := []uint32{}
-		if c.HasDatabase {
-			fields = []uint32{19}
+		got, err := Commitment(spec, doc.PayloadOffset)
+		if c.Domain == nil {
+			if err == nil {
+				t.Fatalf("%s: a malformed spec has no commitment", c.Name)
+			}
+			if c.RefusalContains != nil && !strings.Contains(err.Error(), *c.RefusalContains) {
+				t.Fatalf("%s: %v", c.Name, err)
+			}
+		} else {
+			if err != nil {
+				t.Fatalf("%s: %v", c.Name, err)
+			}
+			if hex.EncodeToString(got[:]) != c.Hash {
+				t.Fatalf("%s: got %x want %s", c.Name, got, c.Hash)
+			}
 		}
-		got := SpecHash(spec, fields)
-		if hex.EncodeToString(got[:]) != c.Hash {
-			t.Fatalf("%s: got %x want %s", c.Name, got, c.Hash)
+		admitErr := Admit(spec, doc.PayloadOffset, doc.SupportedFields)
+		if c.Admit == "accept" {
+			if admitErr != nil {
+				t.Fatalf("%s: %v", c.Name, admitErr)
+			}
+		} else {
+			if admitErr == nil {
+				t.Fatalf("%s: a refused spec was admitted", c.Name)
+			}
+			if c.RefusalContains != nil && !strings.Contains(admitErr.Error(), *c.RefusalContains) {
+				t.Fatalf("%s: %v", c.Name, admitErr)
+			}
 		}
 	}
 }
 
-// v2 specs (no must-understand field) keep the v2 commitment exactly as before.
-func TestSpecWithoutMustUnderstandFieldsStaysV2(t *testing.T) {
-	spec := []byte("plain-spec")
-	if NeedsV3([]uint32{1, 2, 16}) {
-		t.Fatal("fields 1, 2, 16 must not force v3")
+func TestAV3SpecNeverGetsTheV2Commitment(t *testing.T) {
+	layered := []byte{0x0a, 0x01, 'x', 0x8a, 0x01, 0x00}
+	v3, err := Commitment(layered, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
-	v2 := SpecHash(spec, []uint32{1, 2, 16})
-	if v2 != SpecHash(spec, nil) {
-		t.Fatal("empty and non-must-understand field lists must give the same v2 hash")
-	}
-}
-
-func TestEachMustUnderstandFieldSwitchesToV3(t *testing.T) {
-	spec := []byte("spec")
-	v2 := SpecHash(spec, nil)
-	for _, f := range MustUnderstandFields {
-		if !NeedsV3([]uint32{f}) {
-			t.Fatalf("field %d must need v3", f)
-		}
-		if SpecHash(spec, []uint32{f}) == v2 {
-			t.Fatalf("field %d must commit under v3, not v2", f)
-		}
+	plain := []byte{0x0a, 0x01, 'x'}
+	v2, _ := Commitment(plain, 0)
+	if v3 == v2 {
+		t.Fatal("the domains must differ for the same bytes")
 	}
 }
