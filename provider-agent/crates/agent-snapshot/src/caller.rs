@@ -222,6 +222,63 @@ pub fn serve<T, E>(
     pass(binding).map_err(ServeError::Pass)
 }
 
+/// Domain prefix of the order's volume id: sha256 of this prefix and the Cinder volume
+/// UUID text. The tenant's client must compute the same value.
+pub const VOLUME_ID_PREFIX: &[u8] = b"openinfra-volume-id-v1\0";
+
+/// The order's volume id for a Cinder volume UUID (see [`VOLUME_ID_PREFIX`]).
+pub fn volume_id_of(volume_uuid: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(VOLUME_ID_PREFIX);
+    h.update(volume_uuid.as_bytes());
+    h.finalize().into()
+}
+
+/// The lease facts the caller needs, from the finalized lease read. A lease that is
+/// absent or not active is not live; a lease of another provider is not assigned here.
+pub fn facts_from_view(
+    view: Option<&agent_core::callerauth::LeaseView>,
+    provider_id: [u8; 32],
+) -> LeaseFacts {
+    match view {
+        None => LeaseFacts {
+            consumer: [0; 32],
+            live: false,
+            assigned_here: false,
+        },
+        Some(v) => LeaseFacts {
+            consumer: v.consumer,
+            live: v.active,
+            assigned_here: v.provider == provider_id,
+        },
+    }
+}
+
+/// The binding of one workload, from its record. `None` (every order refused) when the
+/// record has no consumer account, no usable tenant key, no single volume, or a lease id
+/// that is not a number.
+pub fn binding_from_record(
+    lease_id: &str,
+    workload_id: &str,
+    tenant: Option<[u8; 32]>,
+    record_key: Option<&[u8]>,
+    volume_uuid: Option<&str>,
+) -> Option<TenantBinding> {
+    let lease_id: u64 = lease_id.parse().ok()?;
+    let consumer = tenant?;
+    let tenant_key = binding_key(record_key)?;
+    let uuid = volume_uuid?;
+    Some(TenantBinding {
+        lease_id,
+        volume_id: volume_id_of(uuid),
+        volume_name: format!("openinfra-volume-{uuid}"),
+        workload_id: workload_id.to_string(),
+        tenant_key,
+        consumer,
+    })
+}
+
 /// One pass at a time per volume. A second order for a busy volume is refused.
 #[derive(Default)]
 pub struct VolumeLocks {
@@ -457,6 +514,89 @@ mod tests {
         );
         drop(first);
         assert!(locks.try_take("pg-data").is_ok(), "the volume stayed busy");
+    }
+}
+
+#[cfg(test)]
+mod adapter_tests {
+    use super::*;
+    use agent_core::callerauth::LeaseView;
+
+    const PROVIDER: [u8; 32] = [2; 32];
+    const OTHER: [u8; 32] = [9; 32];
+    const CONSUMER: [u8; 32] = [3; 32];
+    const UUID: &str = "6f1d2c3a-0000-4000-8000-000000000001";
+
+    fn view(provider: [u8; 32], active: bool) -> LeaseView {
+        LeaseView {
+            provider,
+            consumer: CONSUMER,
+            active,
+        }
+    }
+
+    #[test]
+    fn an_active_lease_of_this_provider_is_live_and_assigned() {
+        let f = facts_from_view(Some(&view(PROVIDER, true)), PROVIDER);
+        assert_eq!(
+            (f.consumer, f.live, f.assigned_here),
+            (CONSUMER, true, true)
+        );
+    }
+
+    #[test]
+    fn an_inactive_lease_is_not_live() {
+        let f = facts_from_view(Some(&view(PROVIDER, false)), PROVIDER);
+        assert!(!f.live);
+    }
+
+    #[test]
+    fn a_lease_of_another_provider_is_not_assigned_here() {
+        let f = facts_from_view(Some(&view(OTHER, true)), PROVIDER);
+        assert!(!f.assigned_here);
+    }
+
+    #[test]
+    fn a_missing_lease_is_neither_live_nor_assigned() {
+        let f = facts_from_view(None, PROVIDER);
+        assert!(!f.live && !f.assigned_here);
+    }
+
+    #[test]
+    fn a_full_record_gives_a_binding_with_the_volume_name_and_id() {
+        let key = vec![7u8; 1984];
+        let b = binding_from_record("7", "w1", Some(CONSUMER), Some(&key), Some(UUID)).unwrap();
+        assert_eq!(b.lease_id, 7);
+        assert_eq!(b.volume_name, format!("openinfra-volume-{UUID}"));
+        assert_eq!(b.volume_id, volume_id_of(UUID));
+        assert_eq!(b.tenant_key, key);
+    }
+
+    #[test]
+    fn a_record_without_a_tenant_key_gets_no_binding() {
+        assert!(binding_from_record("7", "w1", Some(CONSUMER), None, Some(UUID)).is_none());
+    }
+
+    #[test]
+    fn a_record_with_an_empty_tenant_key_gets_no_binding() {
+        assert!(binding_from_record("7", "w1", Some(CONSUMER), Some(&[]), Some(UUID)).is_none());
+    }
+
+    #[test]
+    fn a_record_without_a_consumer_account_gets_no_binding() {
+        assert!(binding_from_record("7", "w1", None, Some(&[1]), Some(UUID)).is_none());
+    }
+
+    #[test]
+    fn a_record_without_a_single_volume_gets_no_binding() {
+        assert!(binding_from_record("7", "w1", Some(CONSUMER), Some(&[1]), None).is_none());
+    }
+
+    #[test]
+    fn a_lease_id_that_is_not_a_number_gets_no_binding() {
+        assert!(
+            binding_from_record("seven", "w1", Some(CONSUMER), Some(&[1]), Some(UUID)).is_none()
+        );
     }
 }
 
