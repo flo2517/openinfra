@@ -57,8 +57,13 @@ require_stack_up postgres redis blockchain-node control-plane docker-socket-prox
 report_dir="${E2E_REPORT_DIR:-$repo_root/tests/e2e/reports}"
 mkdir -p "$report_dir"
 report_file="$report_dir/kill-control-plane-$E2E_RUN_ID.md"
-sub_log_dir="$(mktemp -d)"
-register_cleanup "rm -rf '$sub_log_dir'"
+# Logs live in E2E_LOG_DIR and are never deleted: they are the only record of
+# a failure, so nothing in this suite's cleanup removes them.
+log_dir="${E2E_LOG_DIR:-${TMPDIR:-/tmp}/openinfra-e2e-logs/$E2E_RUN_ID}"
+mkdir -p "$log_dir"
+export E2E_LOG_DIR="$log_dir"
+sub_log_dir="$log_dir/suite-90-files"
+mkdir -p "$sub_log_dir"
 
 rows=(K1 K2 K3 K4 K5 K6 K7 K8 K9)
 declare -A row_status=()
@@ -180,16 +185,27 @@ fi
 # Suite 91 runs suite 70 with a hook (issue #338, ADR-047 slice 5): suite 70
 # is still the evidence for K2-K4, and the hook drives K6 and K7 while the
 # lease and Agent are alive. Suite 91 reports its own rows through a result file.
-sub_log="$sub_log_dir/suite-91.log"
-k67_results="$sub_log_dir/k6-k7.env"
+sub_log="$log_dir/suite-91.log"
+k67_results="$log_dir/k6-k7.env"
+: >"$k67_results"
 log "running suite 91 (suite 70 for K2-K4, the K6/K7 hook) with the Control Plane stopped in its body; log: $sub_log"
-if E2E_KILL_RESULT_FILE="$k67_results" bash "$repo_root/tests/e2e/suites/91-kill-k6-k7.sh" >"$sub_log" 2>&1; then
+set +e
+E2E_KILL_RESULT_FILE="$k67_results" bash "$repo_root/tests/e2e/suites/91-kill-k6-k7.sh" >"$sub_log" 2>&1
+sub91_rc=$?
+set -e
+if [[ $sub91_rc -eq 0 ]]; then
   sub91_status="pass"
 else
   sub91_status="fail"
+  echo "[suite 90] FAIL: sub-suite 91 (K6/K7, which runs suite 70) exited $sub91_rc" >&2
+  echo "----- last 100 lines of suite 91 ($sub_log) -----" >&2
+  tail -n 100 "$sub_log" >&2 || true
+  echo "----- end of suite 91 output; full log: $sub_log -----" >&2
 fi
-k67_fact() { sed -n "s/^$1=//p" "$k67_results" 2>/dev/null | tail -1; }
-sub70_status="$(k67_fact SUITE70_STATUS)"
+# Tolerant reads: a missing or short result file must never abort this suite
+# with set -e (that is how an earlier run exited 2 with no message).
+k67_fact() { [[ -f "$k67_results" ]] || return 0; sed -n "s/^$1=//p" "$k67_results" 2>/dev/null | tail -1 || true; }
+sub70_status="$(k67_fact SUITE70_STATUS || true)"
 [[ -n "$sub70_status" ]] || sub70_status="fail"
 row_status[K6]="$(k67_fact K6_STATUS)"; row_note[K6]="$(k67_fact K6_NOTE)"
 row_status[K7]="$(k67_fact K7_STATUS)"; row_note[K7]="$(k67_fact K7_NOTE)"

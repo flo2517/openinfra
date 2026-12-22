@@ -22,11 +22,21 @@ export E2E_REPO_ROOT="$repo_root"
 # shellcheck source=tests/e2e/lib/common.sh
 . "$repo_root/tests/e2e/lib/common.sh"
 
-result_file="${E2E_KILL_RESULT_FILE:-$(mktemp)}"
-register_cleanup "rm -f '$result_file'"
+# A result file the caller names (suite 90) belongs to the caller: it must
+# survive this suite's exit, so the caller can read it. Only a file this suite
+# made itself is removed by its cleanup.
+if [[ -n "${E2E_KILL_RESULT_FILE:-}" ]]; then
+  result_file="$E2E_KILL_RESULT_FILE"
+else
+  result_file="$(mktemp)"
+  register_cleanup "rm -f '$result_file'"
+fi
 : >"$result_file"
-sub70_log="$(mktemp)"
-register_cleanup "rm -f '$sub70_log'"
+
+# Suite 70's full output goes to E2E_LOG_DIR and is never deleted.
+log_dir="${E2E_LOG_DIR:-${TMPDIR:-/tmp}/openinfra-e2e-logs/$E2E_RUN_ID}"
+mkdir -p "$log_dir"
+sub70_log="$log_dir/suite-70.log"
 
 log "running suite 70 with the K6/K7 hook; log: $sub70_log"
 set +e
@@ -37,8 +47,13 @@ sub70_rc=$?
 set -e
 if [[ $sub70_rc -eq 0 ]]; then sub70_status="pass"; else sub70_status="fail"; fi
 echo "SUITE70_STATUS=$sub70_status" >>"$result_file"
+if [[ "$sub70_status" == "fail" ]]; then
+  echo "----- suite 70 FAILED (exit $sub70_rc); last 100 lines of $sub70_log -----" >&2
+  tail -n 100 "$sub70_log" >&2 || true
+  echo "----- end of suite 70 output -----" >&2
+fi
 
-fact() { sed -n "s/^$1=//p" "$result_file" | tail -1; }
+fact() { sed -n "s/^$1=//p" "$result_file" 2>/dev/null | tail -1 || true; }
 k6_status="$(fact K6_STATUS)"; k6_note="$(fact K6_NOTE)"
 k7_status="$(fact K7_STATUS)"; k7_note="$(fact K7_NOTE)"
 [[ -n "$k6_status" ]] || { k6_status="non disponible"; k6_note="le hook n'a pas tourné : suite 70 a échoué avant ; journal : $sub70_log"; }

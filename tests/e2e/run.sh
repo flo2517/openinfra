@@ -70,7 +70,14 @@ if grep -q '^ensure_shared_binaries$' "${suite_paths[@]}" 2>/dev/null; then
   ensure_shared_binaries
 fi
 
-echo "== E2E run $E2E_RUN_ID: ${#suite_paths[@]} suite(s), ${suite_timeout}s each =="
+# Every suite's full output is kept in E2E_LOG_DIR (default: under the temp
+# directory, one folder per run) and is never deleted, so a failure can be read
+# after the run. The live output is still shown on the terminal via tee.
+E2E_LOG_DIR="${E2E_LOG_DIR:-${TMPDIR:-/tmp}/openinfra-e2e-logs/$E2E_RUN_ID}"
+mkdir -p "$E2E_LOG_DIR"
+export E2E_LOG_DIR
+
+echo "== E2E run $E2E_RUN_ID: ${#suite_paths[@]} suite(s), ${suite_timeout}s each; logs in $E2E_LOG_DIR =="
 
 overall_start=$(date +%s)
 for path in "${suite_paths[@]}"; do
@@ -78,7 +85,9 @@ for path in "${suite_paths[@]}"; do
   echo
   echo "===== running suite: $name (timeout ${suite_timeout}s) ====="
   start=$(date +%s)
-  if timeout "${suite_timeout}s" bash "$path"; then
+  suite_log="$E2E_LOG_DIR/suite-$name.log"
+  # pipefail (set above) makes this pipeline report the suite's own status.
+  if timeout "${suite_timeout}s" bash "$path" 2>&1 | tee "$suite_log"; then
     elapsed=$(( $(date +%s) - start ))
     echo "===== suite $name PASSED (${elapsed}s) ====="
   else
@@ -89,6 +98,9 @@ for path in "${suite_paths[@]}"; do
     else
       echo "===== suite $name FAILED after ${elapsed}s (exit $status) =====" >&2
     fi
+    echo "----- last 100 lines of suite $name ($suite_log) -----" >&2
+    tail -n 100 "$suite_log" >&2 || true
+    echo "----- end of suite $name; full log: $suite_log -----" >&2
     exit "$status"
   fi
 done
