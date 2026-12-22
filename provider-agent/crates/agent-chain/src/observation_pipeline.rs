@@ -9,10 +9,13 @@
 //! it declares that range as a [`GapRecord`] inside the next batch, with the dropped
 //! record and byte counts.
 //!
-//! If a batch cannot be written after [`MAX_WRITE_ATTEMPTS`] tries, its range becomes
-//! one declared loss, and the worker stops taking new work for it until it is written.
+//! A batch whose write was refused is frozen. Its bytes stay in the writer's pending file
+//! and are retried as they are, on the flush interval. A refused range is never sealed
+//! again and never declared lost: records that arrive meanwhile are counted as dropped and
+//! declared in a later range, once the frozen batch is through. While the store is gone,
+//! the stream stops sealing and retries; it resumes with the same bytes when the store returns.
 //!
-//! Shutdown never waits on a store beyond those bounded attempts. A batch that was
+//! Shutdown never waits on a store beyond one attempt. A batch that was
 //! attempted stays in the writer's pending file, which the next start puts. Records
 //! still queued at shutdown are sealed only if the store accepts them. Whatever is not
 //! sealed is covered by the observation marker: the next start declares every sequence
@@ -30,7 +33,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use agent_core::observation::{GapRecord, Record, Stream};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::observation_chain::{write_atomic, BatchStore, BatchWriter, ChainError};
 use crate::observation_seal::BatchHeader;
@@ -41,9 +44,6 @@ pub const STATEMENT_OBJECT: &str = "provider-key/statement-v1.bin";
 
 /// The marker file, kept beside the stream's chain state.
 pub const MARKER_FILE: &str = "observation-marker.json";
-
-/// Tries per batch before its range is declared lost.
-pub const MAX_WRITE_ATTEMPTS: u32 = 3;
 
 /// Tries per statement publish.
 pub const STATEMENT_ATTEMPTS: u32 = 5;
@@ -163,8 +163,9 @@ struct Pending {
     last: u64,
     records: Vec<Record>,
     gaps: Vec<GapRecord>,
-    /// True once the range has been converted into a declared loss.
-    lost: bool,
+    /// True once a write of this batch was attempted. Its bytes are then fixed: they are
+    /// retried as they are, and records arriving meanwhile are counted as dropped.
+    frozen: bool,
 }
 
 impl Pending {
@@ -218,25 +219,17 @@ impl Worker {
             if self.stop.load(Ordering::SeqCst) {
                 stopping = true;
             }
-            // A declared loss still unwritten holds the worker, so the next batch cannot
-            // overlap it. Producers keep dropping and counting meanwhile.
-            while pending.lost && !stopping {
-                self.flush(&mut writer, &mut pending);
-                if pending.lost {
-                    thread::sleep(self.config.flush_interval);
-                    stopping = self.stop.load(Ordering::SeqCst);
-                }
-            }
-            if pending.lost {
-                // The store refused the declared loss. Stop now; its pending file is kept.
-                break;
-            }
             if stopping {
                 match rx.try_recv() {
                     Ok(record) => self.accept(&mut writer, &mut pending, &mut expected, record),
                     Err(_) => break,
                 }
                 continue;
+            }
+            // A frozen batch is retried on its own clock (OW7), not only when the queue goes
+            // quiet: a busy stream would otherwise never retry. The wait is gated inside flush.
+            if pending.frozen {
+                self.flush(&mut writer, &mut pending);
             }
             match rx.recv_timeout(self.config.flush_interval) {
                 Ok(record) => self.accept(&mut writer, &mut pending, &mut expected, record),
@@ -272,6 +265,15 @@ impl Worker {
             // Already covered by a recorded batch, or a repeat: nothing new.
             return;
         }
+        if pending.frozen {
+            // The attempted batch's bytes are fixed. This record is counted as dropped; the
+            // hole it leaves is declared in a later range, once the pending batch is through.
+            self.drops.records.fetch_add(1, Ordering::Relaxed);
+            self.drops
+                .bytes
+                .fetch_add(record.payload.len() as u64, Ordering::Relaxed);
+            return;
+        }
         if record.sequence > *expected {
             // The hole is exactly the records the queue dropped for this stream.
             let dropped_records = record.sequence - *expected;
@@ -300,55 +302,45 @@ impl Worker {
         }
     }
 
-    /// Writes the pending batch, with bounded attempts. A batch the store refuses is
-    /// kept in its pending file; after [`MAX_WRITE_ATTEMPTS`] its range becomes a declared
-    /// loss, and the loss is written in its place.
+    /// Writes the pending batch. A batch whose write is attempted and refused is frozen:
+    /// its bytes stay in the writer's pending file, and the next flush finishes exactly
+    /// those bytes. A refused range is never sealed again, and never declared lost.
+    /// The retry runs on the flush interval, so it never blocks the workload.
     fn flush<S: BatchStore>(&self, writer: &mut BatchWriter<S>, pending: &mut Pending) {
         let Some(first) = pending.first else { return };
+        if pending.frozen {
+            match writer.finish_pending() {
+                Ok(true) => {
+                    info!(
+                        first,
+                        last = pending.last,
+                        "attempted observation batch written with its own bytes"
+                    );
+                    *pending = Pending::default();
+                }
+                Ok(false) => {
+                    // Nothing reached disk, so nothing was attempted: it can be sealed.
+                    pending.frozen = false;
+                }
+                Err(error) => {
+                    warn!(%error, first, "attempted observation batch still refused; retrying its own bytes");
+                }
+            }
+            return;
+        }
         let header = BatchHeader {
             lease_id: self.lease_id,
             stream: self.stream,
             first_sequence: first,
             last_sequence: pending.last,
         };
-        for attempt in 1..=MAX_WRITE_ATTEMPTS {
-            match writer.write(header, &pending.records, &pending.gaps) {
-                Ok(_) => {
-                    *pending = Pending::default();
-                    return;
-                }
-                Err(error) => {
-                    warn!(%error, attempt, "observation batch write failed");
-                    if attempt < MAX_WRITE_ATTEMPTS {
-                        thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
-                    }
-                }
+        match writer.write(header, &pending.records, &pending.gaps) {
+            Ok(_) => *pending = Pending::default(),
+            Err(error) => {
+                warn!(%error, first, last = pending.last, "observation batch write refused; frozen until it is written");
+                pending.frozen = true;
             }
         }
-        if pending.lost {
-            // Already a declared loss and still unwritten: the next flush tries it again.
-            return;
-        }
-        let count = pending.last - first + 1;
-        let bytes: u64 = pending
-            .records
-            .iter()
-            .map(|record| record.payload.len() as u64)
-            .sum();
-        warn!(
-            first,
-            last = pending.last,
-            "observation range declared lost"
-        );
-        pending.records.clear();
-        pending.gaps = vec![GapRecord {
-            stream: self.stream,
-            first_sequence: first,
-            last_sequence: pending.last,
-            dropped_records: count,
-            dropped_bytes: bytes,
-        }];
-        pending.lost = true;
     }
 }
 
@@ -562,11 +554,13 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_the_store_refuses_is_declared_lost_and_the_chain_does_not_fork() {
+    fn a_busy_stream_retries_its_frozen_batch_on_its_own_clock() {
+        // OW7: records 3 ms apart never leave the queue quiet. The lost answer must still be
+        // retried, the stream must recover, and every sequence must be a record or a gap.
         let f = fixture();
-        let store = Arc::new(FlakyStore {
+        let store = Arc::new(LostAnswerStore {
             inner: MemoryStore::new(),
-            failures: AtomicU32::new(MAX_WRITE_ATTEMPTS),
+            lost_once: AtomicBool::new(true),
         });
         let running = spawn(
             writer(&f, Arc::clone(&store)),
@@ -575,25 +569,78 @@ mod tests {
             Stream::Stdout,
             config(2),
         );
-        for sequence in [0, 1, 2] {
+        for sequence in 0..40 {
             running.sender.offer(record(sequence));
+            thread::sleep(Duration::from_millis(3));
         }
-        // Wait until the lost range is written, so the test does not race the shutdown.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while store.inner.names().len() < 2 && Instant::now() < deadline {
-            thread::sleep(FLUSH);
-        }
+        // Give the retry clock time to run after the last record.
+        thread::sleep(Duration::from_millis(200));
         running.finish();
 
         let names = store.inner.names();
-        assert_eq!(names.len(), 2, "the lost range, then the record after it");
-        let lost = opened(&f, &store.inner, &names[0]);
-        assert!(lost.records.is_empty());
-        assert_eq!(lost.gaps.len(), 1);
-        assert_eq!(lost.gaps[0].first_sequence, 0);
-        assert_eq!(lost.gaps[0].last_sequence, 1);
-        assert_eq!(lost.gaps[0].dropped_records, 2);
-        assert_no_silent_gap(&f, &store.inner, &names, 2);
+        assert_no_silent_gap(&f, &store.inner, &names, 39);
+    }
+
+    /// A store that keeps the first put but answers it as lost, so the writer sees a refusal
+    /// for a write that in fact landed.
+    struct LostAnswerStore {
+        inner: MemoryStore,
+        lost_once: AtomicBool,
+    }
+
+    impl BatchStore for LostAnswerStore {
+        fn put(&self, name: &str, bytes: &[u8]) -> Result<(), ChainError> {
+            self.inner.put(name, bytes)?;
+            if self.lost_once.swap(false, Ordering::SeqCst) {
+                return Err(ChainError::Store("the answer was lost".into()));
+            }
+            Ok(())
+        }
+        fn get(&self, name: &str) -> Result<Option<Vec<u8>>, ChainError> {
+            self.inner.get(name)
+        }
+    }
+
+    #[test]
+    fn a_refused_batch_is_retried_with_its_own_bytes_and_never_declared_lost() {
+        // Changed rule (ADR-053 OW1): a range that was attempted is never sealed again and
+        // never declared lost. Its own bytes are retried until the store takes them.
+        let f = fixture();
+        let store = Arc::new(FlakyStore {
+            inner: MemoryStore::new(),
+            // The first attempt and the retries refuse; the store takes the bytes after that.
+            failures: AtomicU32::new(5),
+        });
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(2),
+        );
+        for sequence in [0, 1] {
+            running.sender.offer(record(sequence));
+        }
+        // The batch 0..=1 is attempted and refused; wait until the store has taken it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store.inner.names().is_empty() && Instant::now() < deadline {
+            thread::sleep(FLUSH);
+        }
+        let names = store.inner.names();
+        assert_eq!(
+            names.len(),
+            1,
+            "the attempted batch, with no gap in its place"
+        );
+        let written = opened(&f, &store.inner, &names[0]);
+        assert_eq!(
+            written.records.len(),
+            2,
+            "its own records, not a declared loss"
+        );
+        assert!(written.gaps.is_empty());
+        running.finish();
+        assert_no_silent_gap(&f, &store.inner, &names, 1);
     }
 
     #[test]
