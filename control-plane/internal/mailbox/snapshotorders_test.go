@@ -35,7 +35,7 @@ func getSnapshotOrderReq(h http.Handler, leaseID, sequence uint64) *httptest.Res
 }
 
 func TestSnapshotOrderAcceptedAndServed(t *testing.T) {
-	server, validator, _, _ := testServer(t)
+	server, validator, _, _ := snapshotServer(t)
 	validator.withLease(7, LeaseStateActive, false)
 	body := validEnvelope()
 	h := server.Handler()
@@ -52,7 +52,7 @@ func TestSnapshotOrderAcceptedAndServed(t *testing.T) {
 }
 
 func TestSnapshotOrderIdenticalResendSucceedsDifferentBytesConflict(t *testing.T) {
-	server, validator, _, _ := testServer(t)
+	server, validator, _, _ := snapshotServer(t)
 	validator.withLease(7, LeaseStateActive, false)
 	h := server.Handler()
 	body := validEnvelope()
@@ -70,7 +70,7 @@ func TestSnapshotOrderIdenticalResendSucceedsDifferentBytesConflict(t *testing.T
 }
 
 func TestSnapshotOrderRefusalsBeforeStorage(t *testing.T) {
-	server, validator, _, _ := testServer(t)
+	server, validator, _, _ := snapshotServer(t)
 	validator.withLease(7, LeaseStateActive, false)
 	validator.withLease(8, LeaseStateCompleted, false)
 	h := server.Handler()
@@ -101,7 +101,7 @@ func TestSnapshotOrderRefusalsBeforeStorage(t *testing.T) {
 }
 
 func TestSnapshotOrderMalformedRequestsRefused(t *testing.T) {
-	server, validator, _, _ := testServer(t)
+	server, validator, _, _ := snapshotServer(t)
 	validator.withLease(7, LeaseStateActive, false)
 	h := server.Handler()
 	body := validEnvelope()
@@ -128,7 +128,7 @@ func TestSnapshotOrderMalformedRequestsRefused(t *testing.T) {
 }
 
 func TestSnapshotOrderPerLeaseCountAndByteCaps(t *testing.T) {
-	server, validator, _, _ := testServer(t)
+	server, validator, _, _ := snapshotServer(t)
 	validator.withLease(7, LeaseStateActive, false)
 	h := server.Handler()
 	for seq := uint64(1); seq <= MaxSnapshotOrdersPerLease; seq++ {
@@ -146,7 +146,7 @@ func TestSnapshotOrderPerLeaseCountAndByteCaps(t *testing.T) {
 }
 
 func TestSnapshotOrdersDroppedWhenLeaseEnds(t *testing.T) {
-	server, validator, _, _ := testServer(t)
+	server, validator, _, _ := snapshotServer(t)
 	validator.withLease(7, LeaseStateActive, false)
 	h := server.Handler()
 	body := validEnvelope()
@@ -161,7 +161,7 @@ func TestSnapshotOrdersDroppedWhenLeaseEnds(t *testing.T) {
 }
 
 func TestSnapshotOrderChainUnavailableRefuses(t *testing.T) {
-	server, validator, _, _ := testServer(t)
+	server, validator, _, _ := snapshotServer(t)
 	validator.withLease(7, LeaseStateActive, false)
 	validator.failReads = true
 	body := validEnvelope()
@@ -172,7 +172,7 @@ func TestSnapshotOrderChainUnavailableRefuses(t *testing.T) {
 }
 
 func TestSnapshotOrderDroppedOnceNoLongerLive(t *testing.T) {
-	server, validator, _, _ := testServer(t)
+	server, validator, _, _ := snapshotServer(t)
 	validator.withLease(7, LeaseStateActive, false)
 	validator.setHead(100)
 	h := server.Handler()
@@ -193,7 +193,7 @@ func TestSnapshotOrderDroppedOnceNoLongerLive(t *testing.T) {
 }
 
 func TestSnapshotOrderCapCountsOnlyWhatIsStillHeld(t *testing.T) {
-	server, validator, _, _ := testServer(t)
+	server, validator, _, _ := snapshotServer(t)
 	validator.withLease(7, LeaseStateActive, false)
 	validator.setHead(100)
 	h := server.Handler()
@@ -217,7 +217,7 @@ func TestSnapshotOrderCapCountsOnlyWhatIsStillHeld(t *testing.T) {
 }
 
 func TestSnapshotOrderLowestHeldIsServed(t *testing.T) {
-	server, validator, _, _ := testServer(t)
+	server, validator, _, _ := snapshotServer(t)
 	validator.withLease(7, LeaseStateActive, false)
 	validator.setHead(100)
 	h := server.Handler()
@@ -248,7 +248,7 @@ func getLowestReq(h http.Handler, leaseID uint64) *httptest.ResponseRecorder {
 }
 
 func TestSnapshotOrderSequenceNeverReusedAfterItsEntryIsDropped(t *testing.T) {
-	server, validator, _, _ := testServer(t)
+	server, validator, _, _ := snapshotServer(t)
 	validator.withLease(7, LeaseStateActive, false)
 	validator.setHead(100)
 	h := server.Handler()
@@ -273,5 +273,46 @@ func TestSnapshotOrderSequenceNeverReusedAfterItsEntryIsDropped(t *testing.T) {
 	// Sequence 0 is never an order.
 	if rec := putSnapshotOrderReq(h, 7, 0, fresh, consumerOrderSig(7, 0, fresh)); rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("sequence 0 = %d, want 422", rec.Code)
+	}
+}
+
+// snapshotServer is testServer with the snapshot order route switched on.
+func snapshotServer(t *testing.T) (*Server, *fakeValidator, *Store, *recordingLogger) {
+	t.Helper()
+	server, validator, store, log := testServer(t)
+	server.EnableSnapshotOrders(DefaultMaxSnapshotLeases)
+	return server, validator, store, log
+}
+
+func TestSnapshotOrderRouteOffAnswers404AndStoresNothing(t *testing.T) {
+	server, validator, _, _ := testServer(t)
+	validator.withLease(7, LeaseStateActive, false)
+	h := server.Handler()
+	body := validEnvelope()
+	if rec := putSnapshotOrderReq(h, 7, 1, body, consumerOrderSig(7, 1, body)); rec.Code != http.StatusNotFound {
+		t.Fatalf("PUT with the route off = %d, want 404", rec.Code)
+	}
+	if rec := getSnapshotOrderReq(h, 7, 1); rec.Code != http.StatusNotFound {
+		t.Fatalf("GET with the route off = %d, want 404", rec.Code)
+	}
+	if rec := getLowestReq(h, 7); rec.Code != http.StatusNotFound {
+		t.Fatalf("lowest with the route off = %d, want 404", rec.Code)
+	}
+	if server.orders != nil {
+		t.Fatal("a snapshot order store exists with the route off")
+	}
+	server.SweepOnce(t.Context()) // must not touch the absent store
+}
+
+func TestSnapshotOrderRouteOnAcceptsAndStores(t *testing.T) {
+	server, validator, _, _ := snapshotServer(t)
+	validator.withLease(7, LeaseStateActive, false)
+	h := server.Handler()
+	body := validEnvelope()
+	if rec := putSnapshotOrderReq(h, 7, 1, body, consumerOrderSig(7, 1, body)); rec.Code != http.StatusOK {
+		t.Fatalf("PUT with the route on = %d, want 200", rec.Code)
+	}
+	if _, ok := server.orders.Get(7, 1); !ok {
+		t.Fatal("order not stored with the route on")
 	}
 }

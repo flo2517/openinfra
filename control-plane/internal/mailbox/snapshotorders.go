@@ -403,10 +403,20 @@ func (s *Server) getSnapshotOrder(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(envelope)
 }
 
+// EnableSnapshotOrders turns the snapshot order route on, with a store that
+// holds orders for at most maxLeases leases. Off by default: until it is
+// enabled the path answers 404 and nothing is stored.
+func (s *Server) EnableSnapshotOrders(maxLeases int) {
+	s.orders = NewSnapshotOrderStore(maxLeases)
+}
+
 // sweepSnapshotOrders drops expired entries at the finalized head, and the
 // orders of every lease that is no longer Active (ended, or gone). A chain
-// read failure keeps them until the next sweep.
+// read failure keeps them until the next sweep. Does nothing while the route is off.
 func (s *Server) sweepSnapshotOrders(ctx context.Context) int {
+	if s.orders == nil {
+		return 0
+	}
 	before := len(s.orders.LeaseIDs())
 	if head, err := s.validator.FinalizedBlock(ctx); err == nil {
 		s.orders.PruneAll(head)

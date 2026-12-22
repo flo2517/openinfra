@@ -402,8 +402,10 @@ type Logger interface {
 
 // Server is the mailbox's HTTP surface: the two ADR-045 §4 operations.
 type Server struct {
-	store     *Store
-	secrets   *SecretUpdateStore
+	store   *Store
+	secrets *SecretUpdateStore
+	// orders is nil unless EnableSnapshotOrders was called: with the route off the
+	// snapshot order mailbox holds nothing and answers 404 like any unknown path.
 	orders    *SnapshotOrderStore
 	validator ChainValidator
 	log       Logger
@@ -414,7 +416,6 @@ func NewServer(store *Store, validator ChainValidator, log Logger) *Server {
 	return &Server{
 		store:     store,
 		secrets:   NewSecretUpdateStore(),
-		orders:    NewSnapshotOrderStore(DefaultMaxSnapshotLeases),
 		validator: validator,
 		log:       log,
 	}
@@ -436,7 +437,9 @@ func (s *Server) Handler() http.Handler {
 			writeError(w, http.StatusMethodNotAllowed, "mailbox supports GET and PUT on secret updates only")
 		}
 	})
-	mux.HandleFunc(snapshotOrdersPathBase, s.snapshotOrdersHandler)
+	if s.orders != nil {
+		mux.HandleFunc(snapshotOrdersPathBase, s.snapshotOrdersHandler)
+	}
 	mux.HandleFunc("/envelopes/", func(w http.ResponseWriter, r *http.Request) {
 		leaseID, err := leaseIDFromPath(r.URL.Path)
 		if err != nil {
