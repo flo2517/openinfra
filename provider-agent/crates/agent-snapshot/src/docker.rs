@@ -156,18 +156,10 @@ mod tests {
             eprintln!("skipped: the Docker daemon does not answer");
             return;
         }
-        // The round trip needs a container to pause; without an image we skip.
-        let images = rt
-            .tokio
-            .block_on(rt.docker.list_images::<String>(None))
-            .unwrap_or_default();
-        let image = images
-            .iter()
-            .flat_map(|i| i.repo_tags.iter())
-            .find(|t| t.starts_with("busybox") || t.starts_with("alpine"))
-            .cloned();
-        let Some(image) = image else {
-            eprintln!("skipped: no busybox or alpine image on this machine");
+        // The image is named by the environment, pinned by digest, and must already
+        // be on the machine: `docker pull <image>` first. Without it the test skips.
+        let Ok(image) = std::env::var("OPENINFRA_PAUSE_TEST_IMAGE") else {
+            eprintln!("skipped: set OPENINFRA_PAUSE_TEST_IMAGE to a pulled busybox image, pinned by digest");
             return;
         };
         let nanos = std::time::SystemTime::now()

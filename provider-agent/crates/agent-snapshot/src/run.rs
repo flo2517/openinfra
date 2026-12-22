@@ -572,6 +572,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// One Agent-owned container that mounts the volume; it records whether it is
+    /// paused, so a test can see what the sealing ran under.
+    #[derive(Default)]
+    struct OneContainer {
+        paused: std::sync::atomic::AtomicBool,
+    }
+
+    impl Runtime for OneContainer {
+        fn mounts(&self, _: &Path) -> Result<Vec<crate::pause::Mount>, String> {
+            Ok(vec![crate::pause::Mount {
+                container: "workload".into(),
+                agent_owned: true,
+            }])
+        }
+        fn is_paused(&self, _: &str) -> Result<bool, String> {
+            Ok(self.paused.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        fn pause(&self, _: &str) -> Result<(), String> {
+            self.paused.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn unpause(&self, _: &str) -> Result<(), String> {
+            self.paused
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Collects chunks and counts those produced while the container was running.
+    struct ChunksWhilePaused<'a> {
+        rt: &'a OneContainer,
+        inner: Collected,
+        while_running: usize,
+    }
+
+    impl ChunkSink for ChunksWhilePaused<'_> {
+        fn chunk(&mut self, info: ChunkInfo, ciphertext: &[u8]) -> Result<(), ArchiveError> {
+            if !self.rt.paused.load(std::sync::atomic::Ordering::SeqCst) {
+                self.while_running += 1;
+            }
+            self.inner.chunk(info, ciphertext)
+        }
+    }
+
+    #[test]
+    fn the_production_pass_seals_only_while_the_workload_is_paused() {
+        let key = tenant();
+        let (ppub, ppriv) = provider();
+        let pub_key = key.public_key();
+        let inputs = PassInputs {
+            provider: &ppriv,
+            expected: expected(&pub_key, 7, 10),
+        };
+        let mut ledger = MemoryLedger::default();
+        let root = volume();
+        let order = order_for(&key, &ppub, 7, [11; 32], 1);
+        let rt = OneContainer::default();
+        let gate = Gate::new();
+        let record_dir = std::env::temp_dir().join(format!("snap-record-{}", std::process::id()));
+        std::fs::create_dir_all(&record_dir).unwrap();
+        let record = PauseRecord::new(record_dir.join("pause-record"));
+        let setup = PauseSetup {
+            runtime: &rt,
+            flush: &crate::pause::SyncFs,
+            gate: &gate,
+            record: &record,
+            ceiling: crate::pause::DEFAULT_PAUSE_CEILING,
+        };
+        let mut sink = ChunksWhilePaused {
+            rt: &rt,
+            inner: Collected::default(),
+            while_running: 0,
+        };
+        let summary = run_snapshot(true, &order, &inputs, &mut ledger, &root, &mut sink, &setup)
+            .expect("pass");
+        let stream = archive::archive_directory(&root).expect("archive");
+        assert_eq!(summary.content_root, hash::content_root(&stream));
+        assert!(!sink.inner.chunks.is_empty());
+        assert_eq!(
+            sink.while_running, 0,
+            "a chunk was sealed while the workload was running"
+        );
+        assert!(
+            !rt.paused.load(std::sync::atomic::Ordering::SeqCst),
+            "the workload is running again after the pass"
+        );
+        assert!(!record.exists());
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(record_dir);
+    }
+
     #[test]
     fn refuses_an_expiry_too_far_ahead() {
         let key = tenant();
