@@ -232,9 +232,24 @@ workload_id="$(sed -n 's/^workload_id: //p' <<<"$submit_output")"
 [[ "$workload_id" =~ ^[0-9a-f-]{36}$ ]] || fail "submit did not return a workload_id"
 register_cleanup "psql_exec \"DELETE FROM workloads WHERE workload_id='$workload_id';\" >/dev/null 2>&1 || true"
 
-wait_until 180 2 "the verify-mode agent deploys the workload" \
-  grep -q "deploy confirmation enqueued" "$agent_dir/start.log" \
-  || { cat "$agent_dir/start.log" >&2 || true; fail "the agent never deployed the workload"; }
+# Placement evidence on failure (no secrets): where the Control Plane put the
+# workload, and the last lines of both Agents. One failed run is enough to
+# tell a placement miss (lease on another provider) from an Agent refusal.
+placement_dump() {
+  echo "placement: workloads row for $workload_id:" >&2
+  psql_exec "SELECT state, COALESCE(provider_id,'-'), COALESCE(lease_id::text,'-') FROM workloads WHERE workload_id='$workload_id';" >&2 || true
+  echo "placement: providers known to the Control Plane (endpoint, most recent first):" >&2
+  psql_exec "SELECT agent_endpoint, provider_id FROM providers ORDER BY registered_at DESC LIMIT 8;" >&2 || true
+  echo "verify-mode Agent (last 15 lines of $agent_dir/start.log):" >&2
+  tail -15 "$agent_dir/start.log" >&2 || true
+  echo "compose provider-agent (last 15 lines):" >&2
+  "${compose[@]}" logs --tail 15 provider-agent >&2 2>/dev/null || true
+}
+if ! wait_until 180 2 "the verify-mode agent deploys the workload" \
+  grep -q "deploy confirmation enqueued" "$agent_dir/start.log"; then
+  placement_dump
+  fail "the agent never deployed the workload (the lease is most likely placed on another provider; see the placement dump above)"
+fi
 wait_until 60 2 "workload $workload_id is RUNNING" workload_state_is "$workload_id" RUNNING \
   || fail "workload $workload_id is not RUNNING (state: $(workload_state "$workload_id"))"
 

@@ -7,12 +7,12 @@
 //! added later is Portal-only until it is listed here.
 
 use crate::mtls::{extract_ed25519_raw_public_key, LivePortalKeys, ValidatorAllowlist};
-use agent_core::callerauth::VerifiedTenant;
 use agent_core::callerauth::TENANT_MAX_BODY_BYTES;
 use agent_core::callerauth::{
     authorize_tenant, source_key, validate_rpc_policy, Authorizer, CallerAuthError, CallerRequest,
     CallerVerifier, FailureLimiter, FinalizedLeases, PolicyError, SourceKey, NONCE_LEN,
 };
+use agent_core::invocation_service::VerifiedTenant;
 use agent_core::{AgentConfig, ChainMode, PortalKeys};
 use anyhow::{Context as _, Result};
 use http_body::{Body, Frame};
@@ -343,7 +343,7 @@ impl TenantGate {
 /// authenticates tenant callers only; Control Plane authentication is
 /// unchanged. Its handler reads the verified account from the request
 /// extensions, never from the body (C7).
-pub const TENANT_RPCS: &[&str] = &[];
+pub const TENANT_RPCS: &[&str] = &["/openinfra.functions.v1.FunctionService/Invoke"];
 
 /// Builds the tenant gate from the chain (ADR-067). The genesis hash and the
 /// finalized lease reads come from the same chain source as the rest of the
@@ -901,6 +901,44 @@ mod tests {
                 assert_ne!(code, Code::Unimplemented, "{rpc} was reached");
             }
         }
+    }
+
+    /// The tenant port's gate holds its own, empty Portal key set (ADR-067 Amendment 2):
+    /// a Portal key pinned on the Portal port is refused there, for every RPC.
+    #[tokio::test]
+    async fn a_portal_key_is_refused_on_the_tenant_port() {
+        let portal = client("portal", None);
+        let agent = start_agent(LivePortalKeys::default(), ValidatorAllowlist::new()).await;
+        let channel = channel(&agent, Some(&portal));
+        for rpc in all_rpcs() {
+            let code = call(&channel, &rpc).await;
+            assert_ne!(
+                code,
+                Code::Unimplemented,
+                "{rpc} was reached by a Portal key"
+            );
+        }
+    }
+
+    /// The function RPC is the only one the tenant gate lists (ADR-067 Amendment 2).
+    #[test]
+    fn the_tenant_gate_lists_only_the_function_invoke() {
+        assert_eq!(
+            TENANT_RPCS,
+            &["/openinfra.functions.v1.FunctionService/Invoke"]
+        );
+    }
+
+    /// The gate inserts the type the function handler reads: the callerauth type,
+    /// re-exported by invocation_service. A different type would fail to compile here.
+    #[test]
+    fn the_verified_tenant_is_the_type_the_handler_reads() {
+        fn same(
+            verified: agent_core::callerauth::VerifiedTenant,
+        ) -> agent_core::invocation_service::VerifiedTenant {
+            verified
+        }
+        let _ = same;
     }
 
     #[tokio::test]

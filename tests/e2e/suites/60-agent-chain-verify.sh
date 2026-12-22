@@ -98,6 +98,19 @@ ensure_chainverify_tool
 test_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$test_dir\""
 
+# --- precondition: the running Control Plane schedules on chain -------------
+# Row 4's confirmation (confirm_deployed_by_provider) fails UnknownLease for a
+# lease with no ScheduledLeases record, and only the on-chain scheduling path
+# writes one. A stack started without the orchestrator flag would otherwise
+# run for minutes and end in "the restarted Agent never confirmed the lease".
+# Read the flag from the container the stack is actually running.
+cp_container="$("${compose[@]}" ps -q control-plane 2>/dev/null | head -n1)"
+[[ -n "$cp_container" ]] || fail "the control-plane container is not running (make dev-up first)"
+cp_onchain_flag="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cp_container" \
+  | sed -n 's/^OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED=//p' | tr -d '[:space:]')"
+[[ "$cp_onchain_flag" == "true" ]] \
+  || fail "this suite needs the Control Plane to schedule on chain, but OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED='${cp_onchain_flag:-unset}' in the running container. Restart the stack with: OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED=true make dev-up (the off-chain create_lease path leaves no ScheduledLeases record, so row 4's confirmation cannot land)"
+
 # --- fixture: a deterministic candidate set (see the header note) -----------
 # Every always-on Compose provider is stopped for the suite's duration; the
 # ones actually running are remembered and restored by cleanup.

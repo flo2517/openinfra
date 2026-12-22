@@ -18,7 +18,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// The pause ceiling when the Agent sets none (Amendment 6). The tenant sees it
@@ -32,6 +32,10 @@ pub struct Mount {
     /// False when the container is not run by this Agent. Such a writer cannot be
     /// paused or accounted for, so the pass is refused.
     pub agent_owned: bool,
+    /// The workload the container runs (the executor's `openinfra.workload_id`
+    /// label). A writer of another workload, or with none, is refused: the pass
+    /// reads only the one tenant's volume.
+    pub workload_id: Option<String>,
 }
 
 /// The container operations a pause needs. Errors are messages, not typed, so the
@@ -39,6 +43,9 @@ pub struct Mount {
 pub trait Runtime: Send + Sync {
     fn mounts(&self, volume: &Path) -> Result<Vec<Mount>, String>;
     fn is_paused(&self, container: &str) -> Result<bool, String>;
+    /// Whether the container is one this Agent runs (its managed label). Recovery
+    /// resumes only those: a record that names another container is never acted on.
+    fn agent_owned(&self, container: &str) -> Result<bool, String>;
     fn pause(&self, container: &str) -> Result<(), String>;
     fn unpause(&self, container: &str) -> Result<(), String>;
 }
@@ -66,6 +73,8 @@ impl Flush for SyncFs {
 pub enum PauseError {
     #[error("a container that is not run by this Agent mounts the volume; the pass is refused")]
     OtherWriter,
+    #[error("container {0} mounts the volume for another workload, or for none; the pass is refused and pauses nothing")]
+    OtherWorkload(String),
     #[error("the read needed longer than the {0:?} pause ceiling, so the pass failed and publishes nothing; this volume needs a longer ceiling than the Agent allows")]
     CeilingExceeded(Duration),
     #[error("container {0} is paused for a snapshot pass, or mounts a volume that one reads, and cannot be started or resumed until the pass ends")]
@@ -80,6 +89,22 @@ pub enum PauseError {
     Flush(io::Error),
     #[error("pause record: {0}")]
     Record(#[from] io::Error),
+}
+
+impl From<agent_core::gate::GateRefused> for PauseError {
+    fn from(e: agent_core::gate::GateRefused) -> Self {
+        PauseError::StartRefused(e.0)
+    }
+}
+
+/// A volume a pass reads: its Docker name (what the gate compares) and the path
+/// that holds its data (what the runtime and the read use).
+#[derive(Clone, Copy)]
+pub struct VolumeRef<'a> {
+    pub name: &'a str,
+    pub path: &'a Path,
+    /// The workload the volume belongs to. Every writer must run it.
+    pub workload_id: &'a str,
 }
 
 /// The error a runtime returns for a container that no longer exists. A record that
@@ -146,13 +171,27 @@ fn sync_parent(path: &Path) -> io::Result<()> {
 /// Resumes the named containers that are paused. A container that is not paused is
 /// left alone. The record is cleared only when every one has resumed; otherwise it
 /// stays, and the next recovery tries again.
-fn release(rt: &dyn Runtime, record: &PauseRecord, ids: &[String]) -> Result<(), PauseError> {
+fn release(
+    rt: &dyn Runtime,
+    record: &PauseRecord,
+    ids: &[String],
+    clear: bool,
+) -> Result<(), PauseError> {
     let mut failed = Vec::new();
     for id in ids {
         match rt.is_paused(id) {
             Ok(false) => {}
-            Ok(true) => match rt.unpause(id) {
-                Ok(()) => {}
+            Ok(true) => match rt.agent_owned(id) {
+                // Not ours: a record naming it is wrong, and it is never resumed.
+                Ok(false) => tracing::error!(
+                    container = %id,
+                    "a snapshot pause record names a container this Agent does not run; not resumed"
+                ),
+                Ok(true) => match rt.unpause(id) {
+                    Ok(()) => {}
+                    Err(e) if e == CONTAINER_GONE => {}
+                    Err(e) => failed.push(format!("{id}: {e}")),
+                },
                 Err(e) if e == CONTAINER_GONE => {}
                 Err(e) => failed.push(format!("{id}: {e}")),
             },
@@ -163,7 +202,11 @@ fn release(rt: &dyn Runtime, record: &PauseRecord, ids: &[String]) -> Result<(),
     if !failed.is_empty() {
         return Err(PauseError::Runtime(failed.join("; ")));
     }
-    record.clear()?;
+    // Only the pass's final release clears the record. A watchdog release leaves it
+    // in place, so every container a pass pauses is named until the pass ends.
+    if clear {
+        record.clear()?;
+    }
     Ok(())
 }
 
@@ -171,81 +214,31 @@ fn release(rt: &dyn Runtime, record: &PauseRecord, ids: &[String]) -> Result<(),
 /// record is cleared.
 pub fn recover(rt: &dyn Runtime, record: &PauseRecord) -> Result<(), PauseError> {
     let ids = record.read()?;
-    release(rt, record, &ids)
+    release(rt, record, &ids, true)
 }
 
-/// What the passes hold: the containers they paused and the volumes they read. The
-/// Agent's start path must ask the gate before starting or resuming a container. A
-/// start is refused when the container is held, or when one of its mounts overlaps
-/// a volume being read, so a new container on that volume waits as well.
-#[derive(Clone, Default)]
-pub struct Gate {
-    held: Arc<Mutex<Held>>,
-}
+pub use agent_core::gate::{Gate, StartMounts};
 
-#[derive(Default)]
-struct Held {
-    containers: BTreeSet<String>,
-    volumes: Vec<PathBuf>,
-}
-
-impl Gate {
-    pub fn new() -> Self {
-        Self::default()
+/// Recovers a record a crash left, at Agent start. Never raises: a failure is logged
+/// and reported as `false`, so the Agent still starts, and the next start tries
+/// again. A missing record is nothing to recover.
+pub fn recover_at_start(rt: &dyn Runtime, record: &PauseRecord) -> bool {
+    if !record.exists() {
+        return true;
     }
-
-    /// Ok when the container is not held and none of its mounts overlaps a volume
-    /// being read.
-    pub fn check_start(&self, container: &str, mounts: &[&Path]) -> Result<(), PauseError> {
-        let held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        let blocked = held.containers.contains(container)
-            || mounts
-                .iter()
-                .any(|m| held.volumes.iter().any(|v| overlaps(v, m)));
-        if blocked {
-            return Err(PauseError::StartRefused(container.to_owned()));
+    match recover(rt, record) {
+        Ok(()) => {
+            tracing::info!("a snapshot pause record left by a crash was recovered");
+            true
         }
-        Ok(())
-    }
-
-    fn hold(&self, ids: &[String], volume: &Path) {
-        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        held.containers.extend(ids.iter().cloned());
-        held.volumes.push(volume.to_path_buf());
-    }
-
-    fn release_all(&self, ids: &[String], volume: &Path) {
-        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        for id in ids {
-            held.containers.remove(id);
-        }
-        if let Some(pos) = held.volumes.iter().position(|v| v == volume) {
-            held.volumes.remove(pos);
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "a snapshot pause record could not be recovered; the Agent starts anyway and the next start tries again"
+            );
+            false
         }
     }
-}
-
-/// The volumes a container being started mounts. The caller must say which it is:
-/// `NoVolumes` is a claim that the container mounts none, so an empty list is never
-/// passed by accident.
-#[derive(Clone, Copy)]
-pub enum StartMounts<'a> {
-    Volumes(&'a [&'a Path]),
-    NoVolumes,
-}
-
-impl StartMounts<'_> {
-    pub fn paths(&self) -> &[&Path] {
-        match self {
-            StartMounts::Volumes(v) => v,
-            StartMounts::NoVolumes => &[],
-        }
-    }
-}
-
-/// True when one path is the other or lies beneath it.
-fn overlaps(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
 }
 
 /// Runs one read of a volume in use under a pause. The workload is resumed before
@@ -257,10 +250,11 @@ pub fn read_in_one_moment<T, E: Display>(
     flush: &dyn Flush,
     gate: &Gate,
     record: &PauseRecord,
-    volume: &Path,
+    volume: VolumeRef<'_>,
     ceiling: Duration,
     read: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, PauseError> {
+    let (volume_name, workload_id, volume) = (volume.name, volume.workload_id, volume.path);
     // A record left by a crash must be recovered first, even when its containers
     // are already paused: otherwise the pass would run with the record still there.
     if record.exists() {
@@ -269,6 +263,13 @@ pub fn read_in_one_moment<T, E: Display>(
     let mounts = rt.mounts(volume).map_err(PauseError::Runtime)?;
     if mounts.iter().any(|m| !m.agent_owned) {
         return Err(PauseError::OtherWriter);
+    }
+    // The tenant match: every writer must be the volume's own workload.
+    if let Some(m) = mounts
+        .iter()
+        .find(|m| m.workload_id.as_deref() != Some(workload_id))
+    {
+        return Err(PauseError::OtherWorkload(m.container.clone()));
     }
     let mut unique = BTreeSet::new();
     for m in &mounts {
@@ -295,7 +296,7 @@ pub fn read_in_one_moment<T, E: Display>(
         }
         Err(e) => return Err(e.into()),
     }
-    gate.hold(&ids, volume);
+    gate.hold(&ids, volume_name);
     let guard = ResumeOnDrop {
         rt,
         record,
@@ -307,12 +308,16 @@ pub fn read_in_one_moment<T, E: Display>(
         let (cancel, cancelled) = mpsc::channel::<()>();
         let expired_ref = &expired;
         let guard_ref = &guard;
+        let ids_ref = &ids;
         // The clock starts before the first pause, so a pause call that hangs is
         // bounded too. A cancel or the end of the pass disconnects the channel.
         s.spawn(move || {
             if let Err(RecvTimeoutError::Timeout) = cancelled.recv_timeout(ceiling) {
                 expired_ref.store(true, Ordering::SeqCst);
-                let _ = guard_ref.resume();
+                let _ = guard_ref.unpause_only();
+                // The pass has failed and publishes nothing, so the volume and its
+                // containers are released now, even if the read is still running.
+                gate.release_all(ids_ref, volume_name);
             }
         });
         let body = pause_then_read(rt, flush, volume, &ids, &expired, read);
@@ -321,7 +326,7 @@ pub fn read_in_one_moment<T, E: Display>(
     });
 
     let resumed = guard.resume();
-    gate.release_all(&ids, volume);
+    gate.release_all(&ids, volume_name);
     if expired.load(Ordering::SeqCst) {
         return Err(PauseError::CeilingExceeded(ceiling));
     }
@@ -344,6 +349,14 @@ fn pause_then_read<T, E: Display>(
     read: impl FnOnce() -> Result<T, E>,
 ) -> Result<Result<T, E>, PauseError> {
     for id in ids {
+        // No container is paused once the ceiling has passed: the watchdog has
+        // already resumed the ones paused so far, and the final release resumes
+        // the rest.
+        if expired.load(Ordering::SeqCst) {
+            return Err(PauseError::Runtime(
+                "the ceiling passed before every container was paused".into(),
+            ));
+        }
         rt.pause(id)
             .map_err(|e| PauseError::Runtime(format!("pause {id}: {e}")))?;
     }
@@ -371,12 +384,22 @@ struct ResumeOnDrop<'a> {
 }
 
 impl ResumeOnDrop<'_> {
+    /// The pass's final release: resumes its containers and clears the record.
     fn resume(&self) -> Result<(), PauseError> {
+        self.release(true)
+    }
+
+    /// The watchdog's release: resumes the containers and keeps the record.
+    fn unpause_only(&self) -> Result<(), PauseError> {
+        self.release(false)
+    }
+
+    fn release(&self, clear: bool) -> Result<(), PauseError> {
         // A process-wide lock would serialise releases; the record and runtime
         // calls are already idempotent, so one thread's release is enough.
         static RELEASE: Mutex<()> = Mutex::new(());
         let _g = RELEASE.lock().unwrap_or_else(|p| p.into_inner());
-        release(self.rt, self.record, &self.ids)
+        release(self.rt, self.record, &self.ids, clear)
     }
 }
 
@@ -400,6 +423,8 @@ mod tests {
         fail_pause: Option<String>,
         fail_unpause: Mutex<BTreeSet<String>>,
         pause_delay: Duration,
+        pause_calls: Mutex<Vec<String>>,
+        not_owned: Mutex<BTreeSet<String>>,
     }
 
     impl Fake {
@@ -414,6 +439,7 @@ mod tests {
                     .map(|id| Mount {
                         container: id.to_string(),
                         agent_owned: true,
+                        workload_id: Some("w1".into()),
                     })
                     .collect(),
                 state: Mutex::new(state),
@@ -435,6 +461,9 @@ mod tests {
         fn mounts(&self, _: &Path) -> Result<Vec<Mount>, String> {
             Ok(self.mounts.clone())
         }
+        fn agent_owned(&self, c: &str) -> Result<bool, String> {
+            Ok(!self.not_owned.lock().unwrap().contains(c))
+        }
         fn is_paused(&self, c: &str) -> Result<bool, String> {
             self.state
                 .lock()
@@ -447,6 +476,7 @@ mod tests {
             if self.fail_pause.as_deref() == Some(c) {
                 return Err("pause refused".into());
             }
+            self.pause_calls.lock().unwrap().push(c.to_string());
             std::thread::sleep(self.pause_delay);
             self.state.lock().unwrap().insert(c.to_string(), true);
             Ok(())
@@ -514,7 +544,11 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(rt_for_read.paused_now().len()),
         )
@@ -545,7 +579,11 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
             Duration::from_secs(5),
             || Err::<(), _>("disk gone"),
         )
@@ -570,7 +608,11 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
             Duration::from_millis(50),
             || {
                 std::thread::sleep(Duration::from_millis(400));
@@ -595,6 +637,7 @@ mod tests {
         Arc::get_mut(&mut rt).unwrap().mounts.push(Mount {
             container: "other".into(),
             agent_owned: false,
+            workload_id: None,
         });
         let flush = FlushSeen {
             rt: rt.clone(),
@@ -605,7 +648,11 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(()),
         )
@@ -630,7 +677,11 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(()),
         )
@@ -658,7 +709,11 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(()),
         );
@@ -707,7 +762,11 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(()),
         )
@@ -723,7 +782,11 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(9),
         )
@@ -746,7 +809,11 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(7),
         )
@@ -771,7 +838,11 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(gate_in_read.check_start("db", &[]).is_err()),
         )
@@ -798,7 +869,11 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(rt_for_read.paused_now()),
         )
@@ -841,7 +916,11 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(()),
         )
@@ -863,6 +942,7 @@ mod tests {
             mounts: vec![Mount {
                 container: "db".into(),
                 agent_owned: true,
+                workload_id: Some("w1".into()),
             }],
             state: Mutex::new(BTreeMap::from([("db".to_string(), false)])),
             pause_delay: Duration::from_millis(400),
@@ -878,7 +958,11 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
             Duration::from_millis(100),
             || {
                 read_ran.store(true, Ordering::SeqCst);
@@ -893,6 +977,53 @@ mod tests {
         assert!(
             !read_ran.load(Ordering::SeqCst),
             "the read ran past the ceiling"
+        );
+        assert!(rt.paused_now().is_empty(), "the workload stayed paused");
+        assert!(!record.exists());
+    }
+
+    #[test]
+    fn pz2_no_container_is_paused_after_the_ceiling_has_passed() {
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let names = ["a", "b", "c"];
+        let rt = Arc::new(Fake {
+            mounts: names
+                .iter()
+                .map(|n| Mount {
+                    container: n.to_string(),
+                    agent_owned: true,
+                    workload_id: Some("w1".into()),
+                })
+                .collect(),
+            state: Mutex::new(names.iter().map(|n| (n.to_string(), false)).collect()),
+            // Each pause call outlasts the ceiling, so the ceiling passes during "a".
+            pause_delay: Duration::from_millis(600),
+            ..Default::default()
+        });
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        let err = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
+            Duration::from_millis(300),
+            || Ok::<_, String>(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PauseError::CeilingExceeded(_)), "got {err:?}");
+        assert_eq!(
+            *rt.pause_calls.lock().unwrap(),
+            vec!["a".to_string()],
+            "a pause call started after the ceiling had passed"
         );
         assert!(rt.paused_now().is_empty(), "the workload stayed paused");
         assert!(!record.exists());
@@ -920,22 +1051,21 @@ mod tests {
             all_paused: AtomicBool::new(false),
         };
         let gate_in_read = gate.clone();
-        let volume_in_read = volume.clone();
         let (refused_on_volume, allowed_elsewhere) = read_in_one_moment(
             rt.as_ref(),
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
             Duration::from_secs(5),
             || {
                 Ok::<_, String>((
-                    gate_in_read
-                        .check_start("new", &[volume_in_read.as_path()])
-                        .is_err(),
-                    gate_in_read
-                        .check_start("other", &[Path::new("/elsewhere")])
-                        .is_ok(),
+                    gate_in_read.check_start("new", &["vol"]).is_err(),
+                    gate_in_read.check_start("other", &["elsewhere"]).is_ok(),
                 ))
             },
         )
@@ -945,6 +1075,193 @@ mod tests {
             "a new container on the held volume was allowed"
         );
         assert!(allowed_elsewhere, "a container on another path was refused");
-        assert!(gate.check_start("new", &[volume.as_path()]).is_ok());
+        assert!(gate.check_start("new", &["vol"]).is_ok());
+    }
+
+    #[test]
+    fn a_failed_recovery_at_start_is_reported_and_the_record_is_kept_for_the_next_start() {
+        let (_d, record, _volume) = setup();
+        let rt = Fake::with(&["db"], &["db"]);
+        rt.fail_unpause.lock().unwrap().insert("db".into());
+        record.write(&["db".into()]).unwrap();
+        assert!(
+            !recover_at_start(rt.as_ref(), &record),
+            "a failure must be reported"
+        );
+        assert!(record.exists(), "the record was dropped on a failed resume");
+        // The next start, with the runtime answering, finishes the job.
+        rt.fail_unpause.lock().unwrap().clear();
+        assert!(recover_at_start(rt.as_ref(), &record));
+        assert!(!record.exists());
+        assert!(rt.paused_now().is_empty());
+    }
+
+    #[test]
+    fn a_held_volume_starts_again_as_soon_as_recovery_has_run() {
+        let (_d, record, _volume) = setup();
+        // The Agent died mid-pass: "db" is paused and its record is on disk.
+        let rt = Fake::with(&["db"], &["db"]);
+        record.write(&["db".into()]).unwrap();
+        // The restarted process has an empty gate, so nothing is refused before
+        // recovery either; after recovery the start path is open for the container.
+        let gate = Gate::new();
+        assert!(gate.check_start("db", &["vol"]).is_ok());
+        assert!(recover_at_start(rt.as_ref(), &record));
+        assert!(gate.check_start("db", &["vol"]).is_ok());
+        assert!(
+            rt.paused_now().is_empty(),
+            "the container stayed paused after recovery"
+        );
+    }
+
+    #[test]
+    fn a_vanished_container_does_not_block_the_start() {
+        let (_d, record, _volume) = setup();
+        record.write(&["gone".into()]).unwrap();
+        let rt = Fake::with(&[], &[]);
+        assert!(recover_at_start(rt.as_ref(), &record));
+        assert!(!record.exists());
+    }
+
+    fn fake_with_writers(writers: &[(&str, Option<&str>)]) -> Arc<Fake> {
+        Arc::new(Fake {
+            mounts: writers
+                .iter()
+                .map(|(c, w)| Mount {
+                    container: c.to_string(),
+                    agent_owned: true,
+                    workload_id: w.map(str::to_string),
+                })
+                .collect(),
+            state: Mutex::new(
+                writers
+                    .iter()
+                    .map(|(c, _)| (c.to_string(), false))
+                    .collect(),
+            ),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn pz4_another_workloads_writer_refuses_the_pass_and_pauses_nothing() {
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let rt = fake_with_writers(&[("db", Some("w1")), ("app", Some("w2"))]);
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        let err = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
+            Duration::from_secs(5),
+            || Ok::<_, String>(()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PauseError::OtherWorkload(ref c) if c == "app"),
+            "got {err:?}"
+        );
+        assert!(
+            rt.paused_now().is_empty(),
+            "a refused pass paused a container"
+        );
+        assert!(!record.exists());
+        assert!(
+            gate.check_start("db", &["vol"]).is_ok(),
+            "a refused pass held the volume"
+        );
+    }
+
+    #[test]
+    fn pz4_a_writer_with_no_workload_label_is_refused() {
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let rt = fake_with_writers(&[("db", Some("w1")), ("unlabelled", None)]);
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        let err = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
+            Duration::from_secs(5),
+            || Ok::<_, String>(()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PauseError::OtherWorkload(ref c) if c == "unlabelled"),
+            "got {err:?}"
+        );
+        assert!(rt.paused_now().is_empty());
+    }
+
+    #[test]
+    fn recovery_never_resumes_a_container_the_agent_does_not_run() {
+        let (_d, record, _volume) = setup();
+        let rt = Fake::with(&["foreign"], &["foreign"]);
+        rt.not_owned.lock().unwrap().insert("foreign".into());
+        record.write(&["foreign".into()]).unwrap();
+        assert!(recover_at_start(rt.as_ref(), &record));
+        assert!(
+            rt.unpause_calls.lock().unwrap().is_empty(),
+            "a foreign container was resumed"
+        );
+        assert!(!record.exists(), "a wrong record stayed for ever");
+    }
+
+    #[test]
+    fn pz6_the_volume_is_released_at_the_ceiling_even_while_the_read_runs() {
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let rt = Fake::with(&["db"], &[]);
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        let gate_in_read = gate.clone();
+        let released_while_reading = AtomicBool::new(false);
+        let err = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
+            Duration::from_millis(100),
+            || {
+                // The read outlives the ceiling; the watchdog has already failed the pass.
+                std::thread::sleep(Duration::from_millis(400));
+                released_while_reading.store(
+                    gate_in_read.check_start("new", &["vol"]).is_ok(),
+                    Ordering::SeqCst,
+                );
+                Ok::<_, String>(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, PauseError::CeilingExceeded(_)), "got {err:?}");
+        assert!(
+            released_while_reading.load(Ordering::SeqCst),
+            "a stuck read held the volume after the ceiling"
+        );
     }
 }

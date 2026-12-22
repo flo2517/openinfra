@@ -214,9 +214,14 @@ message DeployRequest {
   // that does not support it refuses the spec. Present, not yet supported by the
   // Agent, until the mirror is wired.
   ImageLayers image_layers = 17;
-  // ADR-058 (tenant side, amendment 3), section 1: a managed PostgreSQL database. Field 18 is
-  // reserved for the function block, which lands separately. Until the Agent's database path is
-  // enabled, an Agent refuses a spec or a push-path request that sets this field.
+  // ADR-045 Amendment 5 / ADR-061 Stage 1: present only for a serverless
+  // function. An Agent that does not know this field ignores it (proto3), so it
+  // would run the spec as an ordinary workload; the Agent that knows it refuses
+  // a function spec on the workload path and admits it only to the function table.
+  FunctionSpec function = 18;
+  // ADR-058 (tenant side, amendment 3), section 1: a managed PostgreSQL database. Until the
+  // Agent's database path is enabled, an Agent refuses a spec or a push-path request that sets
+  // this field.
   DatabaseBlock database = 19;
 }
 
@@ -242,6 +247,16 @@ message DatabaseBlock {
 // names the config and layers, and each is a tenant object named by its digest.
 message ImageLayers {
   string manifest_digest = 1;
+}
+
+// ADR-045 Amendment 5: the function block of a sealed spec.
+message FunctionSpec {
+  // The image as name@sha256:<64 lowercase hex>. A tag is refused (ADR-061 §3).
+  string image_digest = 1;
+  // 1..=512 MiB (ADR-061 Q3).
+  uint32 memory_mb = 2;
+  // 0 means the Agent's default; a value above the Agent's cap is refused.
+  uint64 max_duration_ms = 3;
 }
 
 // ADR-051 §3: one named secret value. `name` becomes a file name in the

@@ -8,6 +8,7 @@ agent-core = { path = "../agent-core" }
 agent-api = { path = "../agent-api" }
 agent-chain = { path = "../agent-chain" }
 agent-executor = { path = "../agent-executor" }
+agent-snapshot = { path = "../agent-snapshot" }
 agent-inventory = { path = "../agent-inventory" }
 agent-storage = { path = "../agent-storage" }
 clap = { version = "4.0", features = ["derive"] }

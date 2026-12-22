@@ -101,11 +101,11 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 4. **Gate order**: *Settled by the coordinator, 2026-12-21:* ADR-065 is accepted, so G1 needs only this ADR accepted.
 5. **Public-facing rate limits**: values are product choices.
 
-## Amendment 1 (Proposed): proof of endpoint ownership at the address (GW1b)
+## Amendment 1 (Accepted): proof of endpoint ownership at the address (GW1b)
 
 *Accepted 2026-12-22, decided by the coordinator under Florian's delegation of technical acceptances (his answer "Oui" of 2026-12-21, 22:14 UTC). It is a technical choice that only tightens the design. It replaces an earlier draft that the security read found unsound.*
 
-**Problem.** A bonded gateway can register a public address as a replica endpoint. The gateway would then relay a caller's connection to a host the Agent does not run, from the gateway's own address. Section 4's claim that the gateway "cannot be used to reach a third party" needs proof that the endpoint belongs to the provider who owns the replica.
+**Problem.** A replica's endpoint is whatever address is registered for it. Nothing in the registry proves that the address is the Agent's, so the gateway would relay a caller's connection to a host the Agent does not run, from the gateway's own address. Section 4's claim that the gateway "cannot be used to reach a third party" needs proof that the endpoint belongs to the provider who owns the replica.
 
 **What it protects against.** A gateway or provider pointing public traffic at a third party's host, at a service that is not the tenant's workload, or at an old endpoint the provider no longer controls.
 

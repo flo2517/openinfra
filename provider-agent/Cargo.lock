@@ -46,6 +46,7 @@ dependencies = [
  "protoc-bin-vendored",
  "rand 0.8.7",
  "rcgen",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
@@ -95,6 +96,7 @@ dependencies = [
  "agent-core",
  "agent-executor",
  "agent-inventory",
+ "agent-snapshot",
  "agent-storage",
  "agent-tls",
  "anyhow",
@@ -228,6 +230,7 @@ version = "0.1.0"
 dependencies = [
  "agent-chain",
  "agent-core",
+ "agent-executor",
  "bollard",
  "chacha20poly1305 0.10.1",
  "hkdf 0.12.4",
@@ -236,6 +239,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 1.0.69",
  "tokio",
+ "tracing",
  "zeroize",
 ]
 
