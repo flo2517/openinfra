@@ -101,6 +101,8 @@ func (r *WorkloadResource) Create(ctx context.Context, req resource.CreateReques
 	if notice != "" {
 		resp.Diagnostics.AddWarning("openinfra_workload genesis", notice)
 	}
+	// Submit signs for the same genesis: the client refuses any other one (tenantclient pin).
+	client.PinGenesis(genesis)
 	salt, err := currentSalt.Salt(seed, genesis, workloadID)
 	if err != nil {
 		resp.Diagnostics.AddError("openinfra_workload salt", err.Error())

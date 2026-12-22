@@ -228,16 +228,16 @@ func TestEnvironmentNamesTheGenesisToo(t *testing.T) {
 
 func TestCheckStoredGenesisRefusesAGenesisThatDiffersFromThePin(t *testing.T) {
 	wallet := pinTestWallet(t)
-	if err := checkStoredGenesis(wallet, genesisB); err != nil {
+	if err := checkStoredGenesis(wallet, genesisB, false); err != nil {
 		t.Fatalf("a wallet with no pin has nothing to check: %v", err)
 	}
 	if err := writeGenesisPin(wallet, genesisA); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkStoredGenesis(wallet, genesisA); err != nil {
+	if err := checkStoredGenesis(wallet, genesisA, false); err != nil {
 		t.Fatalf("the pinned genesis must pass: %v", err)
 	}
-	if err := checkStoredGenesis(wallet, genesisB); err == nil {
+	if err := checkStoredGenesis(wallet, genesisB, false); err == nil {
 		t.Fatal("another genesis must be refused against the pin")
 	}
 }
@@ -415,15 +415,22 @@ func loadWalletSeed(p string) ([]byte, error) { return tenantwallet.LoadSeed(p, 
 // different one is refused afterwards.
 func TestCheckStoredGenesisPinsTheFirstUse(t *testing.T) {
 	wallet := pinTestWallet(t)
-	if err := checkStoredGenesis(wallet, genesisA); err != nil {
+	if err := checkStoredGenesis(wallet, genesisA, false); err != nil {
 		t.Fatal(err)
 	}
 	stored, err := readGenesisPin(wallet)
 	if err != nil || stored == nil || *stored != genesisA {
 		t.Fatalf("the first use must pin the wallet, got %v %v", stored, err)
 	}
-	if err := checkStoredGenesis(wallet, genesisB); err == nil {
-		t.Fatal("a later use with another genesis must be refused")
+	err = checkStoredGenesis(wallet, genesisB, false)
+	if err == nil || !strings.Contains(err.Error(), "--accept-genesis") {
+		t.Fatalf("a later use with another genesis must be refused and say how to accept it, got %v", err)
+	}
+	if err := checkStoredGenesis(wallet, genesisB, true); err != nil {
+		t.Fatalf("--accept-genesis must re-pin, got %v", err)
+	}
+	if stored, _ := readGenesisPin(wallet); stored == nil || *stored != genesisB {
+		t.Fatal("the re-pin must hold the accepted genesis")
 	}
 }
 
