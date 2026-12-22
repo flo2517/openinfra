@@ -36,7 +36,14 @@ register_cleanup "rm -rf \"$work_dir\""
 # on the mechanism): a fixed two-file tree this suite fully controls.
 release_tree="$work_dir/release"
 mkdir -p "$release_tree"
-printf '<html>e2e-40 release</html>' >"$release_tree/index.html"
+# The page carries its own CSP (ADR-037 §5: a <meta> tag, since a gateway
+# cannot set headers). §11(e) checks it in a real browser below.
+cat >"$release_tree/index.html" <<'HTML'
+<!doctype html>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; connect-src 'self'">
+<html>e2e-40 release</html>
+HTML
+expected_index="$(cat "$release_tree/index.html")"
 printf '{"api_origin":"","allowed_login_origins":["https://e2e-40-allowed.example.org"]}' >"$release_tree/config.json"
 
 # ipfs add needs the tree *inside* the ipfs container -- docker cp it in,
@@ -55,8 +62,39 @@ log "pinned release tree as $cid"
 # node, not asserted.
 gateway_port="${IPFS_GATEWAY_PORT:-8081}"
 served="$(curl -fsS "http://127.0.0.1:${gateway_port}/ipfs/${cid}/index.html")"
-[[ "$served" == "<html>e2e-40 release</html>" ]] || fail "kubo gateway did not serve the pinned tree's exact bytes"
+[[ "$served" == "$expected_index" ]] || fail "kubo gateway did not serve the pinned tree's exact bytes"
 log "self-hosted gateway served the pinned CID's exact bytes"
+
+# --- 1b) §11(c): a second, independent gateway serves the same CID -----------
+# A second kubo node (started here, not in Compose) pins the same tree. Content
+# addressing makes the CID identical, so the same bytes must come back from it.
+node_b="e2e-40-ipfs-b-$run_id"
+gateway_b_port="${IPFS_GATEWAY_PORT_B:-8082}"
+register_cleanup "docker rm -f '$node_b' >/dev/null 2>&1 || true"
+docker run -d --name "$node_b" -p "127.0.0.1:${gateway_b_port}:8080" \
+  ipfs/kubo:v0.35.0@sha256:6b59935acc23eed3181a0d4684e51e0d59597f028d593cdfe1cd1ed694d53fa6 >/dev/null \
+  || fail "could not start the second kubo node"
+ready=0
+for _ in $(seq 1 40); do
+  if docker exec "$node_b" ipfs id >/dev/null 2>&1; then ready=1; break; fi
+  sleep 3
+done
+(( ready == 1 )) || fail "the second kubo node never became ready"
+docker cp "$release_tree" "$node_b:$container_tree" || fail "could not copy the tree into the second node"
+cid_b="$(docker exec "$node_b" ipfs add -Q -r --cid-version=1 --raw-leaves "$container_tree" | tr -d '\r')"
+[[ "$cid_b" == "$cid" ]] || fail "the second node computed CID $cid_b for the same tree, want $cid"
+served_b="$(curl -fsS "http://127.0.0.1:${gateway_b_port}/ipfs/${cid}/index.html")"
+[[ "$served_b" == "$expected_index" ]] || fail "the second gateway did not serve the same bytes for $cid"
+log "second gateway serves the same CID and bytes ($cid)"
+
+# --- 1c) §11(e): a real browser on the release page enforces its CSP -------
+csp_dir="$repo_root/tests/e2e/lib/csp-check"
+csp_image="${OPENINFRA_PLAYWRIGHT_IMAGE:-mcr.microsoft.com/playwright:v1.63.0-jammy@sha256:167d0506cfbe3c294fb214b2d11737326eeee028aa611fa1ba538e5057675847}"
+docker run --rm --network host --ipc=host --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v "$csp_dir:/pkg:ro" "$csp_image" \
+  sh -c 'cp -r /pkg /tmp/check && cd /tmp/check && npm install --ignore-scripts --no-audit --no-fund playwright-core@1.63.0 >/tmp/npm.log 2>&1 || { cat /tmp/npm.log; exit 3; }; exec node check.mjs "$1"' _ \
+  "http://127.0.0.1:${gateway_port}/ipfs/${cid}/index.html" \
+  || fail "the browser CSP check failed (ADR-037 §11(e))"
 
 # --- 2) build, sign, and publish a real manifest for that CID -----------
 key_path="$work_dir/release-key"
@@ -92,6 +130,10 @@ log "published release $release_id"
 
 compose_fe() {
   docker compose --env-file "$repo_root/.env" -f "$repo_root/deployments/docker-compose.yml" "$@"
+}
+# Restore the Compose gateway at cleanup, whatever happened before.
+compose_fe_restore_ipfs() {
+  docker compose --env-file "$repo_root/.env" -f "$repo_root/deployments/docker-compose.yml" start ipfs >/dev/null 2>&1 || true
 }
 # Recreate only the Control Plane with the given FRONTEND_RELEASE_PUBLIC_KEY
 # (empty = no trust root). Compose takes the shell's value over .env.
@@ -153,9 +195,18 @@ revoked_origin_status="$(curl -s -o /dev/null -w '%{http_code}' \
 [[ "$revoked_origin_status" == "403" ]] || fail "after the takedown the revoked release's origin = HTTP $revoked_origin_status, want 403 (no longer trusted)"
 log "takedown: the revoked release is no longer served, and its login origin is no longer trusted"
 
+# --- 6) §11(c): the first gateway stops; the second still serves the content --
+register_cleanup "compose_fe_restore_ipfs"
+compose_fe stop ipfs >/dev/null || fail "could not stop the first (Compose) gateway"
+if curl -fsS -m 5 "http://127.0.0.1:${gateway_port}/ipfs/${cid}/index.html" >/dev/null 2>&1; then
+  fail "the first gateway still answered after it was stopped"
+fi
+served_after_stop="$(curl -fsS -m 10 "http://127.0.0.1:${gateway_b_port}/ipfs/${cid}/index.html")" \
+  || fail "the second gateway did not serve $cid after the first stopped"
+[[ "$served_after_stop" == "$expected_index" ]] || fail "the second gateway's bytes changed after the first stopped"
+log "with the first gateway stopped, the second still serves $cid byte for byte"
+
 # --- not covered here, stated rather than skipped ---------------------------
-# Two gateways: the Compose stack runs one kubo node. A second gateway needs a
-# second IPFS service peered with the first, which this suite does not add.
-# Offline cache and stale-cache behaviour (ADR-037 §10, §11(e)) run in a real
-# browser's Service Worker; this shell harness cannot exercise them.
-log "ADR-037 §11(a)/(b)/(d) and the takedown passed against the real stack; §11(c) two gateways and §11(e) browser behaviour are not run by this suite"
+# Offline cache and stale-cache behaviour (ADR-037 §10) need a Service Worker in
+# a real browser session across a network loss; this suite does not drive that.
+log "ADR-037 §11(a)/(b)/(c)/(d)/(e) and the takedown passed against the real stack; offline cache (§10) is not covered by this suite"
