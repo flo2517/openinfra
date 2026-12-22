@@ -19,7 +19,7 @@ use tokio::time::{Instant, Sleep};
 
 /// Live connections of all readers, of one key, from one source (an IPv4
 /// address or an IPv6 /64) and from one network (an IPv4 address or an IPv6
-/// /48, which one site holds whole).
+/// /48, often one site's, though a host may put several customers in one).
 pub const MAX_READER_CONNECTIONS: usize = 16;
 pub const MAX_CONNECTIONS_PER_READER: usize = 2;
 pub const MAX_READER_CONNECTIONS_PER_SOURCE: usize = 4;
