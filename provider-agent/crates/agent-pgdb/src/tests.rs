@@ -517,3 +517,69 @@ mod rotation_recovery {
         STANDARD.decode(salt_b64).unwrap()
     }
 }
+
+mod rotation_salt {
+    use super::*;
+    use crate::rotate::{rotate, RoleAdmin, RotationPaths};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Ends every rotation's sessions with an error, so each state record stays on disk.
+    struct AlwaysFailEnd(AtomicBool);
+
+    #[async_trait]
+    impl RoleAdmin for AlwaysFailEnd {
+        async fn alter_password(&self, _user: &str, _verifier: &str) -> Result<(), PgError> {
+            Ok(())
+        }
+        async fn end_sessions(&self, _user: &str) -> Result<(), PgError> {
+            self.0.store(true, Ordering::SeqCst);
+            Err(PgError::Refused("sessions refused".into()))
+        }
+    }
+
+    fn dir_paths() -> (RotationPaths, std::path::PathBuf) {
+        let dir =
+            std::path::PathBuf::from("/dev/shm").join(format!("pgrot-salt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (
+            RotationPaths {
+                password_file: dir.join("pw"),
+                state_file: dir.join("state"),
+            },
+            dir,
+        )
+    }
+
+    #[tokio::test]
+    async fn equal_passwords_leave_unrelated_records_and_the_record_is_wiped() {
+        let (paths, dir) = dir_paths();
+        let admin = AlwaysFailEnd(AtomicBool::new(false));
+        assert!(rotate(&admin, &paths, "tenant", "pw-SAME-111")
+            .await
+            .is_err());
+        let first = std::fs::read_to_string(&paths.state_file).unwrap();
+        std::fs::remove_file(&paths.state_file).unwrap();
+        assert!(rotate(&admin, &paths, "tenant", "pw-SAME-111")
+            .await
+            .is_err());
+        let second = std::fs::read_to_string(&paths.state_file).unwrap();
+        assert_ne!(first, second, "a new rotation draws a new salt");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_state_file_outside_the_password_directory_is_refused() {
+        let (mut paths, dir) = dir_paths();
+        let other =
+            std::path::PathBuf::from("/dev/shm").join(format!("pgrot-other-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&other).unwrap();
+        paths.state_file = other.join("state");
+        let admin = AlwaysFailEnd(AtomicBool::new(false));
+        assert!(rotate(&admin, &paths, "tenant", "pw-AAA-111")
+            .await
+            .is_err());
+        assert!(!paths.state_file.exists());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(other);
+    }
+}
