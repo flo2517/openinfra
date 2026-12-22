@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -100,9 +101,12 @@ func (p *Prober) Probe(ctx context.Context, endpoint string, key []byte, c Chall
 	if err := validateEndpoint(endpoint, p.allowLoopback, p.own); err != nil {
 		return err
 	}
-	host, _, _ := net.SplitHostPort(endpoint)
+	// GE4b: state is keyed by the parsed address, so every spelling of one
+	// address shares one back-off and one connection budget.
+	k := endpointKey(endpoint)
+	host := hostKey(endpoint)
 	p.mu.Lock()
-	b := p.state[endpoint]
+	b := p.state[k]
 	if b != nil && p.now().Before(b.next) {
 		p.mu.Unlock()
 		return fmt.Errorf("%w until %v", ErrBackingOff, b.next)
@@ -114,8 +118,10 @@ func (p *Prober) Probe(ctx context.Context, endpoint string, key []byte, c Chall
 		p.mu.Unlock()
 		return fmt.Errorf("%w: host %s until %v", ErrBackingOff, host, hb.next)
 	}
+	// GE4c: an exhausted budget stops new and failing endpoints only. A healthy
+	// endpoint of the same account keeps being probed.
 	if fb := p.accountFails[c.Account]; fb != nil && p.now().Sub(fb.windowStart) < ProviderFailureWindow &&
-		fb.failures >= ProviderFailureBudget {
+		fb.failures >= ProviderFailureBudget && !p.recentlyHealthy(endpoint, p.now()) {
 		p.mu.Unlock()
 		return ErrProbeBudget
 	}
@@ -127,9 +133,9 @@ func (p *Prober) Probe(ctx context.Context, endpoint string, key []byte, c Chall
 	defer p.mu.Unlock()
 	now := p.now()
 	if err == nil {
-		delete(p.state, endpoint)
+		delete(p.state, k)
 		delete(p.hosts, host)
-		p.lastOK[endpoint] = now
+		p.lastOK[k] = now
 		return nil
 	}
 	if !p.recentlyHealthy(endpoint, now) {
@@ -147,13 +153,13 @@ func (p *Prober) Probe(ctx context.Context, endpoint string, key []byte, c Chall
 	}
 	if b == nil {
 		b = &backoff{}
-		p.state[endpoint] = b
+		p.state[k] = b
 	}
 	if b.failures == 0 {
 		b.failingSince = now
 	}
 	b.failures++
-	last, healthy := p.lastOK[endpoint]
+	last, healthy := p.lastOK[k]
 	inWindow := now.Sub(b.failingSince) < FastRetryWindow
 	if healthy && now.Sub(last) <= RecentlyHealthy && inWindow {
 		j := (rand.Float64()*2 - 1) * float64(fastRetryJitter)
@@ -168,7 +174,7 @@ func (p *Prober) Probe(ctx context.Context, endpoint string, key []byte, c Chall
 // recentlyHealthy reports whether the endpoint answered within RecentlyHealthy.
 // Callers hold p.mu.
 func (p *Prober) recentlyHealthy(endpoint string, now time.Time) bool {
-	last, ok := p.lastOK[endpoint]
+	last, ok := p.lastOK[endpointKey(endpoint)]
 	return ok && now.Sub(last) <= RecentlyHealthy
 }
 
@@ -197,7 +203,7 @@ func (p *Prober) probeOnce(ctx context.Context, endpoint string, key []byte, c C
 func (p *Prober) Failures(endpoint string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if b := p.state[endpoint]; b != nil {
+	if b := p.state[endpointKey(endpoint)]; b != nil {
 		return b.failures
 	}
 	return 0
@@ -253,4 +259,24 @@ func (l *ChallengeLimiter) Allow(source string) bool {
 	}
 	l.totalCount++
 	return true
+}
+
+// endpointKey is the canonical spelling of a literal host:port: the parsed
+// address, unmapped, with its port. Every spelling of one address has one key
+// (GE4b). A string that does not parse keys as itself and is refused earlier.
+func endpointKey(endpoint string) string {
+	ap, err := netip.ParseAddrPort(endpoint)
+	if err != nil {
+		return endpoint
+	}
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String()
+}
+
+// hostKey is the canonical address of an endpoint, without its port.
+func hostKey(endpoint string) string {
+	ap, err := netip.ParseAddrPort(endpoint)
+	if err != nil {
+		return endpoint
+	}
+	return ap.Addr().Unmap().String()
 }
