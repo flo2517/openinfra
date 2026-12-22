@@ -27,10 +27,16 @@ import (
 // record refills a restarted mailbox. Records expire one day after signed_at;
 // expired records are removed before the store reports itself full (KS1).
 //
-// The key must be a provider the chain has Verified or Active (KS2). Its
-// finalized status is read through a cache: 60 s for a provider found, 10 s
-// for a key not registered, so an invented key costs a registry read at most
-// every 10 s. Each source address may send 30 PUTs per minute.
+// Admission reads no chain per request (KS4). A provider list (every registered
+// provider and its finalized status) is read by RunProviderRefresh once per
+// ProviderListInterval. A PUT is admitted only if its key is Verified or Active
+// in the list. If the list cannot be read, the last one is kept for at most
+// maxProviderListAge; after that every PUT is refused until a read succeeds.
+// A provider that joins waits at most one interval, which the Agent's
+// 300 s resend covers. Until the first successful read the store refuses all.
+//
+// Each source may send 30 PUTs per minute; IPv6 sources are counted per /64.
+// A PUT now costs a signature check and a map lookup, not a registry read.
 //
 // The store is in memory. Agents re-send every 300 s, which bounds how long an
 // empty store can accept an old, still valid record from anyone.
@@ -38,14 +44,16 @@ import (
 // Refusals: 400 malformed path or key mismatch, 403 the record does not verify
 // or its key is not a Verified or Active provider, 404 no record, 409 stale,
 // 413 over the size bound, 422 refused by the format rules, 429 too many PUTs
-// from one source, 503 the registry cannot be read, 507 the store is full.
+// from one source, 503 the provider list cannot be trusted, 507 the store is full.
 
 const (
 	endpointRecordsPathBase = "/endpoint-records/"
 	// MaxEndpointRecords bounds the store: one record per provider key.
 	MaxEndpointRecords = 4096
-	providerFoundTTL   = 60 * time.Second
-	providerMissingTTL = 10 * time.Second
+	// ProviderListInterval is how often the provider list is re-read.
+	ProviderListInterval = 60 * time.Second
+	// maxProviderListAge is how long a kept list still admits records.
+	maxProviderListAge = 5 * time.Minute
 	// maxPutsPerSourcePerMinute is the per-source PUT budget.
 	maxPutsPerSourcePerMinute = 30
 	// maxTrackedSources bounds the rate-limit table.
@@ -57,7 +65,7 @@ var (
 	ErrTooManyRecords  = errors.New("mailbox: the endpoint record store is full")
 	ErrProviderUnknown = errors.New("mailbox: the record's key is not a registered provider")
 	ErrProviderNotLive = errors.New("mailbox: the record's key is not a Verified or Active provider")
-	ErrRegistryDown    = errors.New("mailbox: the provider registry cannot be read")
+	ErrRegistryDown    = errors.New("mailbox: the provider list cannot be trusted at the moment")
 	ErrRecordTooLarge  = errors.New("mailbox: the endpoint record is larger than the bound")
 	ErrKeyMismatch     = errors.New("mailbox: the record's key does not match the path")
 	ErrTooManyPuts     = errors.New("mailbox: too many endpoint record PUTs from this source")
@@ -69,81 +77,84 @@ const (
 	ProviderStatusActive   uint8 = 2
 )
 
-// ProviderLookup returns the finalized ProviderStatus of key. found is false
-// for an unregistered key. A read failure is an error, never a "no".
-type ProviderLookup func(key [32]byte) (status uint8, found bool, err error)
-
-type statusEntry struct {
-	status uint8
-	found  bool
-	at     time.Time
-}
+// ProviderSource reads every registered provider and its finalized status,
+// keyed by account. It is called from RunProviderRefresh, never per request.
+type ProviderSource func() (map[[32]byte]uint8, error)
 
 // EndpointRecordStore keeps the newest verified record per provider key.
 type EndpointRecordStore struct {
 	mu           sync.Mutex
 	chainGenesis [32]byte
-	lookup       ProviderLookup
 	now          func() uint64
 	clock        func() time.Time
 	records      map[[32]byte][]byte
 	signedAt     map[[32]byte]uint64
-	statuses     map[[32]byte]statusEntry
+	providers    map[[32]byte]uint8
+	providersAt  time.Time
 	puts         map[string][]time.Time
 }
 
-// NewEndpointRecordStore returns an empty store for one chain. lookup is
-// required: with no lookup the store refuses every record (fail closed).
-func NewEndpointRecordStore(chainGenesis [32]byte, lookup ProviderLookup) *EndpointRecordStore {
+// NewEndpointRecordStore returns an empty store for one chain. It refuses
+// every record until RefreshProviders has read the provider list once.
+func NewEndpointRecordStore(chainGenesis [32]byte) *EndpointRecordStore {
 	return &EndpointRecordStore{
 		chainGenesis: chainGenesis,
-		lookup:       lookup,
 		now:          func() uint64 { return uint64(time.Now().Unix()) },
 		clock:        time.Now,
 		records:      map[[32]byte][]byte{},
 		signedAt:     map[[32]byte]uint64{},
-		statuses:     map[[32]byte]statusEntry{},
+		providers:    map[[32]byte]uint8{},
 		puts:         map[string][]time.Time{},
 	}
 }
 
-// providerLive reports whether key is a Verified or Active provider, through
-// the status cache. It must be called without s.mu held.
-func (s *EndpointRecordStore) providerLive(key [32]byte) (bool, error) {
-	if s.lookup == nil {
-		return false, ErrRegistryDown
+// RefreshProviders reads the provider list through src and, on success,
+// replaces the list. On failure the last list is kept; its age decides whether
+// it still admits records.
+func (s *EndpointRecordStore) RefreshProviders(src ProviderSource) error {
+	if src == nil {
+		return ErrRegistryDown
 	}
-	now := s.clock()
-	s.mu.Lock()
-	entry, cached := s.statuses[key]
-	s.mu.Unlock()
-	if cached {
-		ttl := providerMissingTTL
-		if entry.found {
-			ttl = providerFoundTTL
-		}
-		if now.Sub(entry.at) < ttl {
-			return entry.found && liveStatus(entry.status), entryErr(entry.found)
-		}
-	}
-	status, found, err := s.lookup(key)
+	providers, err := src()
 	if err != nil {
-		return false, ErrRegistryDown
+		return err
 	}
 	s.mu.Lock()
-	s.statuses[key] = statusEntry{status: status, found: found, at: now}
-	s.mu.Unlock()
-	return found && liveStatus(status), entryErr(found)
+	defer s.mu.Unlock()
+	s.providers = providers
+	s.providersAt = s.clock()
+	return nil
 }
 
-func liveStatus(status uint8) bool {
-	return status == ProviderStatusVerified || status == ProviderStatusActive
+// RunProviderRefresh reads the list at once and then every ProviderListInterval
+// until stop is closed. A failed read keeps the last list (see RefreshProviders).
+func (s *EndpointRecordStore) RunProviderRefresh(stop <-chan struct{}, src ProviderSource) {
+	_ = s.RefreshProviders(src)
+	ticker := time.NewTicker(ProviderListInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			_ = s.RefreshProviders(src)
+		}
+	}
 }
 
-// entryErr maps a status lookup to the error a refused PUT reports.
-func entryErr(found bool) error {
+// providerLive checks key against the held list. It reads no chain.
+func (s *EndpointRecordStore) providerLive(key [32]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.providersAt.IsZero() || s.clock().Sub(s.providersAt) > maxProviderListAge {
+		return ErrRegistryDown
+	}
+	status, found := s.providers[key]
 	if !found {
 		return ErrProviderUnknown
+	}
+	if status != ProviderStatusVerified && status != ProviderStatusActive {
+		return ErrProviderNotLive
 	}
 	return nil
 }
@@ -163,20 +174,8 @@ func (s *EndpointRecordStore) Put(wire []byte, want *[32]byte) ([32]byte, error)
 	if want != nil && *want != rec.ProviderPublicKey {
 		return zero, ErrKeyMismatch
 	}
-	live, err := s.providerLive(rec.ProviderPublicKey)
-	if err != nil {
+	if err := s.providerLive(rec.ProviderPublicKey); err != nil {
 		return zero, err
-	}
-	if !live {
-		// An unregistered key reports ErrProviderUnknown; a registered one
-		// that is not Verified or Active reports ErrProviderNotLive.
-		s.mu.Lock()
-		entry := s.statuses[rec.ProviderPublicKey]
-		s.mu.Unlock()
-		if entry.found {
-			return zero, ErrProviderNotLive
-		}
-		return zero, ErrProviderUnknown
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -249,16 +248,24 @@ func (s *EndpointRecordStore) allowPut(source string) bool {
 }
 
 // EnableEndpointRecords turns the endpoint-record route on. Off by default.
-func (s *Server) EnableEndpointRecords(chainGenesis [32]byte, lookup ProviderLookup) {
-	s.endpoints = NewEndpointRecordStore(chainGenesis, lookup)
+// The caller also runs RunProviderRefresh on the returned store.
+func (s *Server) EnableEndpointRecords(chainGenesis [32]byte) *EndpointRecordStore {
+	s.endpoints = NewEndpointRecordStore(chainGenesis)
+	return s.endpoints
 }
 
+// sourceOf names the budget bucket for a request: the IPv4 address, or the
+// IPv6 /64 that contains it.
 func sourceOf(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
 	}
-	return host
+	ip := net.ParseIP(host)
+	if ip == nil || ip.To4() != nil {
+		return host
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String()
 }
 
 func (s *Server) endpointRecordsHandler(w http.ResponseWriter, r *http.Request) {
