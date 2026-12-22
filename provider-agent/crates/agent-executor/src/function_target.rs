@@ -342,10 +342,10 @@ mod live_tests {
     struct Fixture(std::path::PathBuf);
 
     impl LayerSource for Fixture {
-        fn open(&self, digest: &str) -> std::io::Result<Option<Box<dyn Read>>> {
+        fn open(&self, digest: &str) -> std::io::Result<Option<Box<dyn Read + Send>>> {
             let path = self.0.join("blobs").join(digest.replace(':', "_"));
             match std::fs::File::open(path) {
-                Ok(file) => Ok(Some(Box::new(file))),
+                Ok(file) => Ok(Some(Box::new(file) as Box<dyn Read + Send>)),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(error),
             }
@@ -373,10 +373,11 @@ mod live_tests {
         fetch_lease_image(
             lease_key(lease),
             DIGEST,
-            &[&source as &dyn LayerSource],
+            &[Arc::new(source) as agent_core::layer_fetch::SourceRef],
             work.path(),
             ImageLimits::default(),
             &layers,
+            true,
         )
         .expect("the fixture image fetches and is accepted for this lease");
         (layers, work)

@@ -614,7 +614,6 @@ async fn handle_start(dev: bool) -> Result<()> {
         .join("image-layers");
     let pull_mode = matches!(config.chain.chain_mode, agent_core::ChainMode::Pull);
     let image_layers = start_image_layers_mirror(image_layers_dir, pull_mode).await?;
-    let image_layers = start_image_layers_mirror(image_layers_dir, pull_mode).await?;
     // ADR-077 I2: the records a function's tie is checked against. None while the mirror is off.
     let tie_layers = image_layers
         .as_ref()
