@@ -1,3 +1,4 @@
+pub mod function_fetch;
 pub mod function_tie;
 pub mod image_layers_switch;
 pub mod layer_fetch;
