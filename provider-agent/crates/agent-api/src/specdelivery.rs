@@ -56,12 +56,46 @@ use agent_chain::delivery::{VerifiedSpec, VerifiedSpecHandler};
 use agent_chain::submit::ConfirmationSubmitter;
 use agent_chain::verifier::ChainVerifier;
 use agent_core::local_state::LocalState;
+use agent_core::tenant::TenantAccount;
 use async_trait::async_trait;
 use prost::Message as _;
 use tracing::info;
 
-use crate::proto::{DeployRequest, ResourceLimits};
+use crate::proto::{DatabaseBlock, DeployRequest, ResourceLimits};
 use crate::Executor;
+
+/// The database path's admission of a verified spec's database block (ADR-058 §1, ADR-079 §6).
+/// No Agent wires one by default: while none is set, a spec that carries field 19 is refused and
+/// nothing is created.
+#[async_trait]
+pub trait DatabaseAdmission: Send + Sync {
+    /// Admits (or refuses) the block for the verified tenant of the spec.
+    async fn admit(
+        &self,
+        block: &DatabaseBlock,
+        tenant: &TenantAccount,
+        workload_id: &str,
+    ) -> Result<(), String>;
+}
+
+/// The decision for a spec's database block. `None` in the spec means nothing to decide. A block
+/// is refused when no admission is wired, and otherwise goes to the admission.
+pub async fn decide_database_block(
+    admission: Option<&dyn DatabaseAdmission>,
+    block: Option<&DatabaseBlock>,
+    tenant: &TenantAccount,
+    workload_id: &str,
+) -> Result<(), String> {
+    match (admission, block) {
+        (_, None) => Ok(()),
+        (None, Some(_)) => Err(
+            "this spec carries a managed database block (ADR-058): the database path is not \
+             enabled on this Agent, so nothing was created"
+                .into(),
+        ),
+        (Some(admission), Some(block)) => admission.admit(block, tenant, workload_id).await,
+    }
+}
 
 /// The block-time mirror for the lease_end estimate (module doc): the
 /// runtime's Aura slot duration in milliseconds (MinimumPeriodTimesTwo =
@@ -89,6 +123,7 @@ pub struct SpecDeliveryHandler {
     confirmations: Option<Arc<ConfirmationSubmitter>>,
     verifier: Arc<dyn ChainVerifier>,
     local_state: Arc<LocalState>,
+    database: Option<Arc<dyn DatabaseAdmission>>,
 }
 
 impl SpecDeliveryHandler {
@@ -103,7 +138,14 @@ impl SpecDeliveryHandler {
             confirmations,
             verifier,
             local_state,
+            database: None,
         }
+    }
+
+    /// Wires the database path. Without this call, field 19 is refused (the default).
+    pub fn with_database_admission(mut self, admission: Arc<dyn DatabaseAdmission>) -> Self {
+        self.database = Some(admission);
+        self
     }
 }
 
@@ -150,8 +192,14 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         }
 
         // -- ADR-058 (tenant side, amendment 3): the database block is refused by default.
-        crate::secrets::refuse_database_block(request.database.as_ref())
-            .map_err(|reason| format!("the spec's database block is refused: {reason}"))?;
+        decide_database_block(
+            self.database.as_deref(),
+            request.database.as_ref(),
+            &tenant,
+            &request.workload_id,
+        )
+        .await
+        .map_err(|reason| format!("the spec's database block is refused: {reason}"))?;
 
         // -- ADR-051 §4: persist the lease's rotation binding (the TSI public
         // key the sealed spec commits, and the secret names) before the deploy,
@@ -727,5 +775,84 @@ mod tests {
         // head >= end (a term that ran): "now", never a past time.
         let ts = estimates_lease_end(1_000_000, 300, 200);
         assert_eq!(ts.seconds, 1_000_000 / 1000);
+    }
+}
+
+#[cfg(test)]
+mod database_admission_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct Recording {
+        seen: Mutex<Vec<(String, [u8; 32])>>,
+        answer: Result<(), String>,
+    }
+
+    #[async_trait]
+    impl DatabaseAdmission for Recording {
+        async fn admit(
+            &self,
+            _block: &DatabaseBlock,
+            tenant: &TenantAccount,
+            workload_id: &str,
+        ) -> Result<(), String> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((workload_id.to_string(), tenant.account()));
+            self.answer.clone()
+        }
+    }
+
+    fn tenant() -> TenantAccount {
+        TenantAccount::from_committed_lease([7u8; 32])
+    }
+
+    #[tokio::test]
+    async fn no_block_decides_nothing_and_no_admission_is_asked() {
+        let rec = Recording {
+            seen: Mutex::new(Vec::new()),
+            answer: Ok(()),
+        };
+        assert!(decide_database_block(Some(&rec), None, &tenant(), "w1")
+            .await
+            .is_ok());
+        assert!(rec.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_block_is_refused_by_default_when_no_admission_is_wired() {
+        let block = DatabaseBlock::default();
+        let refused = decide_database_block(None, Some(&block), &tenant(), "w1").await;
+        assert!(refused.unwrap_err().contains("not enabled on this Agent"));
+    }
+
+    #[tokio::test]
+    async fn a_wired_admission_gets_the_block_with_the_verified_tenant() {
+        let rec = Recording {
+            seen: Mutex::new(Vec::new()),
+            answer: Ok(()),
+        };
+        let block = DatabaseBlock::default();
+        decide_database_block(Some(&rec), Some(&block), &tenant(), "w1")
+            .await
+            .unwrap();
+        assert_eq!(
+            rec.seen.lock().unwrap().as_slice(),
+            &[("w1".to_string(), [7u8; 32])]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_from_the_admission_is_returned_unchanged() {
+        let rec = Recording {
+            seen: Mutex::new(Vec::new()),
+            answer: Err("no network".into()),
+        };
+        let block = DatabaseBlock::default();
+        assert_eq!(
+            decide_database_block(Some(&rec), Some(&block), &tenant(), "w1").await,
+            Err("no network".to_string())
+        );
     }
 }
