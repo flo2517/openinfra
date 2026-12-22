@@ -261,7 +261,7 @@ New exposure a queue creates, beyond ADR-012 §2:
 | Replay of a producer append or consumer request | Duplicate or stale effect | Per-producer monotonic sequence; `(subject, nonce, deadline)` on consumer requests (ADR-012 §4) |
 | Duplicate delivery after redelivery or partition | Double processing | At-least-once is documented; consumers are idempotent on `message_id` |
 | Message reordering across replicas | Wrong processing order | FIFO only per message group; hash-chain per producer; no wall-clock ordering |
-| Poison message retried forever | Consumer capacity exhausted | `max_receives` and dead-letter queue (§7) |
+| Poison message retried forever | Consumer blocked | Amendment 5: the consumer's record counts handovers and dead-letters at `max_receives`; the node checks the entry hash and refuses a dead-letter after an ack |
 | Consumer acknowledges without processing | Message lost to the application | Acknowledgement is the consumer's own signed claim; the tenant owns the failure of its own consumer |
 | Push relay forges or reads a message | Subscriber misled or exposed | Relay holds no keys; subscriber verifies signature and hash; relay may only withhold |
 | SSRF through an HTTP subscription | Relay reaches internal services or cloud metadata | `https` only; private, loopback, link-local and metadata ranges refused; re-validated per connection |
@@ -413,3 +413,173 @@ Options, with the recommendation first:
    as opaque bytes, so the original producer signature is not re-made. Needs the queue registry gate first.
 3. **Drop dead-lettering; leave a skipped message in the store with no marker.** Simplest, but loses the signed record of
    the move, and a consumer cannot tell a skipped message from one that was never delivered.
+
+## Amendment 2 (Proposed, 2026-12-21): where the queue service runs and who verifies
+
+Proposed for the owner's decision. It changes no accepted rule. It refines §3 and §8 for the tenant path, which the
+ADR-067 gate now covers. Refs #351.
+
+**Problem.** §8 makes a queue node a separate process with no Control Plane credential. §3 has the node refuse
+unsigned requests itself. The gate (ADR-067, `TENANT_RPCS` in PLUG_IN.md) is in the Agent, and PLUG_IN forbids a
+second verifier. Nothing says which one is authoritative for a queue request.
+
+**Decision (recommended).**
+
+1. **The Agent is the only tenant-facing listener.** It serves `/openinfra.queue.v1.QueueService/{Append,Receive,Ack,DeadLetters}`
+   on its own port, as the storage node does (ADR-068 §2, `agent-storage`). The gate runs first: it refuses an
+   unauthenticated request, rate-limits it (C6), and checks the caller against the lease on finalized chain state.
+2. **The queue node re-verifies every request.** The Agent forwards the original signed request (headers and gRPC
+   frame) to the queue node over loopback, authenticated by the Agent's identity. The node runs the same checks
+   again, so §3 holds: an unsigned or stale request is refused by the node. Gate and node both verify, and the gate
+   is an early refusal, not the only check.
+3. **Append verifies the composite producer signature.** A tenant's long-lived key is composite (§3). The entry's
+   `producer_key` stays 32 bytes: it is the short id, `blake2b-256(public key)` (ADR-050 §1). The Append body carries
+   the full composite public key, which the node checks against the short id, then verifies the signature over the
+   canonical entry bytes with the context `openinfra-queue-entry-v1` (`control-plane/internal/compositesig`).
+4. **The node has no Control Plane credential.** It reads finalized chain state with its own RPC configuration, as
+   a bounded locator (§5). It needs the chain genesis hash and the provider account to rebuild the signed digest.
+
+**Trade-off.** A forged request must pass both the gate and the node. A compromised Agent can still forward requests
+it has accepted, but it cannot make the node accept a request that the node itself cannot verify, and the node
+holds only ciphertext (§10).
+
+**Options.**
+
+1. **Recommended: gate then node, both verify (above).** One signature scheme per request, with the node as the
+   authority for the queue.
+2. **Node only, no gate.** The Agent forwards unchecked. Simpler, but the rate limit (C6) and the chain lease check
+   then run only in the node, which duplicates the gate's work.
+3. **Gate only, node trusts the Agent.** Rejected: it drops §3's requirement that the node refuse unsigned requests.
+
+**Tests required before any endpoint is exposed.**
+
+- E1: an Agent-forwarded request with a forged Ed25519 signature is refused by the node.
+- E2: an Append whose composite producer signature is missing a component is refused by the node (ADR-060 T5).
+- E3: an Append whose full public key does not hash to `producer_key` is refused.
+- E4: a Receive from a caller who is not the lease consumer is refused by the node, even when the gate passed.
+- E5: a request signed for one method cannot be replayed as another (C7).
+- E6: the node refuses to start with its loopback listener disabled by configuration (default off).
+
+## Known gaps (recorded 2026-12-21)
+
+- **Power-loss durability is untested.** The store's fsync-before-ack is tested only against a SIGKILL of a process
+  (ADR-071 S1). A power loss or kernel crash needs a VM with a device-mapper fault target (dm-flakey) or a crash
+  harness. Neither ran in the build environment, so no test claims power-loss safety.
+- **Separate dead-letter queue** waits for the queue registry gate (ADR-073). Until it is accepted, dead letters are
+  the per-consumer marker of amendment 1.
+- **Endpoint** placement is decided in Amendment 2 (the Agent gate, then the loopback queue node). Nothing is exposed
+  to tenants until #476 conditions C5 to C7 are wired in the Agent. No Control Plane queue handler exists.
+- **Replication** of the Q1 store across real nodes is wired (ADR-070 quorum over StoreNode) but off by default, and
+  no endpoint carries it yet.
+
+## Amendment 3: sealing, payload_hash, and what a consumer needs to open (Accepted 2026-12-21, decided by the coordinator under Florian's delegation)
+
+**What exists.** `tenantctl queue send` seals the plaintext itself (`internal/queuepayload`): X-Wing HPKE to the consumer's hybrid key, with its own context labels.
+
+- `payload_hash = sha256("openinfra-queue-payload-v1\0" || salt || plaintext)`, with a fresh 32-byte salt per message.
+- The salt travels inside the sealed body, never in the entry. A plain hash of a low-entropy message could be guessed by anyone who sees the entry, so the salt is what stops that.
+- The HPKE info is `"openinfra-queue-seal-v1\0" || u32le(len(queue_id)) || queue_id || message_id`, where `message_id` is the ADR-060 §Entry id, which depends on `payload_hash`.
+
+**The gap this amendment closes.** The consumer could not open a body. The HPKE info needs `message_id`, which needs `payload_hash`, and the signature check needs the rest of the signed core. `ReceiveResponse` carried only `sequence`, `ciphertext` and `signature`.
+
+**Accepted.** `ReceiveResponse` gains these fields. They are additive: old readers ignore them, and the signed entry is unchanged.
+
+| Field | Type | Why the consumer needs it |
+|---|---|---|
+| `payload_hash = 4` | bytes, 32 | HPKE info and the salted commitment |
+| `prev_entry_hash = 5` | bytes, 32 | rebuilds the signed core |
+| `group = 6` | bytes | rebuilds the signed core |
+| `ciphertext_hash = 7` | bytes, 32 | rebuilds the signed core, and checks the body |
+| `deadline = 8` | uint64 | rebuilds the signed core |
+
+**Consumer checks, in order.** The node is trusted for none of these, but this amendment does not make the consumer stateful. The consumer pins the producer's composite public key. It then: (1) checks that the pinned key's short id is the producer it asked for; (2) checks that the body hashes to `ciphertext_hash`; (3) rebuilds the entry core from the requested queue and producer and the returned fields, and verifies the producer's composite signature with the pinned key; (4) opens the body and checks the salted `payload_hash`. Only then does it print the plaintext (base64, so binary payloads print distinctly). It never acknowledges on an error. `tenantctl queue receive` implements this with `--consumer-private-file` and `--producer-pub-file`, and the tests alter each field as a lying node would.
+
+**What a lying node can still do (remains after this amendment).** The consumer keeps no record between receives, so a node can replay an old, validly signed entry of the same queue and producer, reorder entries, or withhold them. Signatures and hashes don't prevent that. A per-queue record of the last accepted sequence and entry hash is the next step. On `claude/queue-create` the consumer keeps that record (`queue_consumer.go`): an opened entry must continue the last acknowledged one, so replay, a skipped sequence and a fork are refused, and ack needs an opened sequence. The record is local to the consumer; it detects these cases and does not prevent them. Nothing in this amendment can be proven against a lying node: the consumer and the producer can only check what the node returns, never that the node stored, kept or delivered a given entry. A node that holds a fork at a sequence can be detected by a producer's resend, not prevented. The sender's recovery from a lost reply (a pending entry that is kept, never dropped, and probed before any new entry is signed) is in the recovery PR; in this PR a stuck pending entry stays stuck, and `--abandon-pending` is removed. The entry's `deadline` is signed but not checked or shown to the consumer yet. The signed core binds the queue id only, so queue ids must be unique across the chain until the registry (ADR-073, policy amendment) binds the owner.
+
+**Not decided here.** Where a consumer publishes its hybrid public key, and where a producer's key is published for pinning. Until the registry (ADR-073) exists, both are files.
+
+## Amendment 4: held-entry query and recovery of a pending send (Proposed, 2026-12-21)
+
+Status: **Proposed**. Nothing merges on it, and no code for it is written yet, until the coordinator accepts it and the security review has read it. The security review of 5a1259a found four gaps (QR1 to QR4 below) and a low item. QR1 to QR3 are built on the branch that carries this text; QR4 is text only; abandon stays off until the consumer read in "Consumer quorum read" is built and reviewed.
+
+**Problem.** A producer's send can end with a lost reply, so the entry may or may not be on the node. The sender keeps the entry pending. Today a pending entry can be resent but never dropped, so a stuck entry stays stuck. The node's gate (expiry, lease, signature) runs before its duplicate check, so a refusal does not show whether the node holds the entry. A refusal therefore cannot prove absence, and no error code can be used to abandon an entry.
+
+**Query.** A new read-only RPC, `HeldEntry`, answers what the node holds at one sequence of one producer's chain:
+
+- Request fields: `queue_id`, `producer_key` (short id), `sequence`, the node's `genesis` and `provider` (bound to the node), `valid_until` (at most 300 seconds ahead), and the producer's composite signature over all of them under the context `openinfra-queue-query-v1`.
+- The node checks the signature against the producer key the request names, checks the binding to its genesis and provider, and checks `valid_until` against its own clock. It does not check the queue lease or the entry's expiry. Both are needed so that the query works after the entry has expired.
+- Answer: either `nothing` at that sequence, or `held` with the stored entry's digest (the entry hash of ADR-060 Amendment 3, the core hash). It never returns the payload, the ciphertext, or the signature.
+- Only the producer's key can ask, so no one else can probe a queue. The node rate-limits queries per producer key and per source, like its other calls.
+
+**Recovery, on the client.** For a pending entry at sequence S, the client asks every replica in the policy's replica set (ADR-073 Amendment 1, the replica list the owner set up):
+
+1. If any replica holds S with the same digest as the pending entry, the entry was sent. The client clears the pending state and moves on.
+2. If a replica holds S with a different digest, the client stops and reports a fork. It does not sign anything new at S.
+3. If every replica answers `nothing`, and the pending entry's signed `deadline` is at or below the finalized height that each replica reports in its answer, the entry can no longer be accepted by any node. **Abandon is switched off** (QR2): the client does not drop S, in code or in this text, and reports that the entry stays pending. An abandon is allowed only after the consumer quorum read below is built, because one replica that kept the entry and answers `nothing` would otherwise let a consumer accept the abandoned message as genuine.
+4. If any replica does not answer, the client keeps refusing and names the replica that did not answer.
+
+**Under quorum.** The entry may be held by some replicas and not others, below the write quorum W. The client then branches on the deadline, read from the finalized height each replica reports:
+
+- **Deadline not passed.** The client resends the same signed entry bytes to each replica that answered `nothing`. The bytes, the digest and the message id are the same, so a replica that already holds the entry answers `already_stored`, and the send is idempotent. Once W replicas hold the digest, the entry is durably sent and the client clears the pending state. Until then the client keeps the entry pending and reports the count, as "held by N of M".
+- **Deadline passed.** The entry is on fewer than W replicas and no node can accept it any more. The client does not abandon it and does not report it as durably sent. It reports "held by N of M" and refuses.
+
+**Why there is no copy route past the deadline.** A replica that holds the entry could copy it to the others. The copy would need a proof that it was stored before the deadline. The only proof available is one replica's signed statement of the height at which it stored the entry, and a single lying replica can make that statement. Other replicas would then accept an entry past its deadline on one node's word. So this amendment does not allow a copy past the deadline. The cost is that an entry held by fewer than W replicas after its deadline stays under quorum, and its durability is the operator's problem until a separate design exists.
+
+**Way out for a stuck producer.** The owner publishes a new policy version with a fresh producer key, through the setup bundle (ADR-073 Amendment 1) and an on-chain commitment update. The new key starts a new chain at sequence 1, with the zero predecessor hash, so the stuck chain never blocks the queue. The old chain stays readable up to its last entry held by a quorum of replicas, and a consumer reads it up to that point. The old producer key is not listed in the new policy, so the node refuses its appends after the admission renews. Nothing is copied and no deadline is extended.
+
+**What a consumer does with an under-quorum entry.** An entry held by fewer than W replicas may appear at some replicas and not others. The consumer treats it as not delivered: it does not open it, does not acknowledge it, and does not advance its record past the last entry that a quorum holds. A consumer that opened it before learning it was under quorum has already recorded a delivery; it must not ack that sequence, and it reports the sequence so the owner can see it. Receiving from one replica is not enough to call an entry delivered.
+
+**Replica list and quorum (QR1).** The client takes the replica list and the write quorum W from the owner's setup bundle, after the finalized chain has confirmed the bundle's commitment (ADR-073 Amendment 1). The bundle carries the list itself; `Verify` checks that the list recomputes the signed replica-set commitment. No flag sets the list or W. The `--replica` flags supply only addresses, one per policy replica. The client refuses a list with a duplicate, a policy replica without an address, an address for a provider outside the policy, or a W outside 1 to M. The decision requires exactly M distinct answers and 1 <= W <= M, and refuses otherwise, so one replica named twice can never count as a quorum.
+
+**Finalized height and the lock (QR3).** A node keeps the highest finalized height it has seen in a file under its replay directory, written before the value is used, and reloads it on start. A lower chain read, from a lagging or lying replica, does not lower it. The Append deadline gate and the held-entry answer both use this floor. A malformed floor file stops the node. The Append check, its write, and the held-entry query's height read with its lookup each run under one node lock, so a query never reads a height newer than the entries it looks at.
+
+**Consumer quorum read (next slice, required before any abandon).** A consumer that receives or acks an entry first reads the same digest from W replicas. Until W replicas agree, the consumer treats the entry as under quorum and does not open or ack it (see "What a consumer does with an under-quorum entry"). Only after this read exists can the producer's abandon of step 3 be allowed. Until then the consumer reads one node, as it does today, and abandon stays off.
+
+**Caller limits and the route through an Agent (QR4).** The held-entry query is not reachable through any Agent yet, and no code routes it there. When it is routed, the forwarder applies the pre-authentication bounds first: a maximum request size, and a rate limit per source address, applied before any signature check. The route needs no queue lease at the forwarder. The node's per-producer and per-node limits sit after the signature check, so they do not bound unauthenticated callers, and they are not the source limit this text relies on. This route is not reachable until the forwarder bounds are built and the security review has read them.
+
+**Producer rule that follows.** The client should refuse to send an entry whose deadline is closer than the time it needs to reach quorum. This is not built yet, and the margin rule is open. The margin will be set by the client's configured retry window, and it will be stated in the client's error text. This keeps the under-quorum case from happening in the normal path.
+
+**Query lifetime (low).** The client's default lifetime for each signed query is 120 seconds, not the node's 300-second maximum, so that clock difference of a few seconds cannot refuse every query.
+
+**Node rule this needs.** A node refuses `Append` for an entry whose `deadline` is at or below its own finalized height. The rule is new, and it is what makes step 3 safe: after the deadline, no node can accept the entry, so "nothing" at every replica is final for that entry. The rule reads the height through the floor of QR3. Step 3 stays off until the consumer quorum read is built too.
+
+**What this does not prove.** Nothing can be proven against a lying node. A node that holds an entry and answers `nothing`, or answers a fork, is not detected by this query alone. The client can only refuse when replicas disagree, when a replica is silent, or when a deadline has not yet passed. Quorum across the replica set is the only protection against one node lying, and the policy's write quorum is what it relies on.
+
+**Limits.** The query is rate-bounded, it returns a digest and not the entry, and its signature covers the node, queue, producer, sequence and validity. These limits are what the security review must read before the PR.
+
+**Built on `claude/queue-create` (not merged; the RPC waits for the security read).** The security findings are in the "Replica list and quorum", "Finalized height and the lock", and "Caller limits" paragraphs above. Tests: one per finding, each failing without its fix (decision refusals, `TestRecoverTakesTheReplicaListFromThePolicyOnly`, `TestRecoverRefusesToAbandon`, `TestFinalizedHeightNeverGoesDown`, `TestHeightFloorSurvivesARestart`, `TestDefaultRecoverTTLLeavesClockSkew`). QR4 has no code and no test, because it is text only. `HeldEntry` in `protocol/proto/openinfra/queue/v1/queue.proto`; the node handler, the per-producer and per-node rate bounds and the binding checks in `internal/queuenode/held.go`; the shared query preimage in `internal/queuequery`; the decision in `internal/queuerecovery`; the client `tenantctl queue recover` in `cmd/tenantctl/queue_recover.go`, tested against three loopback nodes for each outcome. The node rule that refuses Append past the deadline is in `internal/queuenode/node.go`.
+
+## Amendment 5: consumer quorum read (Accepted 2026-12-22, decided by the coordinator under Florian's delegation)
+
+Status: **Proposed**. Built on `claude/queue-create` after the text is in, in its own commit, so Amendment 4's head stays as it is.
+
+**Rule.** A consumer reads the next message from the policy's replicas: M replicas, write quorum W, both taken from the owner's setup bundle as Amendment 4 takes them. It reads each answer as a (sequence, entry hash) pair, and the expected sequence is its last acknowledged sequence plus one.
+
+- **Deliver.** At least W replicas agree on the expected sequence and the same entry hash. The consumer opens the entry from one agreeing replica, checks its signature and its chain, and records the delivery. A replica that disagrees cannot change the result.
+- **Not delivered, not lost.** Fewer than W replicas agree. The consumer records nothing and acks nothing, reports "held by N of M; not delivered", and exits non-zero. The entry stays on the replicas, and a later read may deliver it.
+- **Fork.** Two different hashes each reach W at the expected sequence. The consumer refuses and changes nothing.
+- **Order.** A quorum on a sequence other than the expected one is refused, as a replay or a skip. The consumer never moves past an unacknowledged entry.
+- **Slow or silent replicas** count as no answer for that read. One replica that answers a different hash cannot deliver anything on its own, and the report names it.
+
+**Ack.** `queue ack --bundle` sends the ack to every replica and counts a write quorum (see "Acknowledgement across replicas"). The plain single-node ack refuses once a consumer has read the queue through its policy, and names `--bundle`. Every ack carries the entry hash the consumer delivered, and the node checks it against the stored entry at that sequence (QA3b). No receive is made in the ack path and no lease is needed: a matching hash is the proof. A request with no hash comes from an older client and is refused with a message that says so. A refused replica is retried on the next run, and nothing is recorded for it.
+
+**What this does not prove.** W agreeing replicas are the protection. A read that finds fewer than W does not prove that the message does not exist. A lying majority can still deliver a false entry, as Amendment 3 already states.
+
+**Acknowledgement across replicas (Proposed, 2026-12-22).**
+
+- **Send.** After it opens and records a delivery, the consumer sends the acknowledgement of that sequence to every replica of the policy, each with its own signed request. A replica accepts the ack only when the request verifies under the consumer's key and the entry hash matches the entry the replica stores at that sequence.
+- **Done at a quorum.** The sequence counts as acknowledged once W replicas have accepted it. The consumer then advances its record. The record is the reference: a replica's state does not move it.
+- **Late replicas.** A replica that did not confirm is written into the consumer record as owed. The next run of the consumer retries each owed ack before it reads anything new. A late replica that comes back still holding the entry does not deliver it again: it returns it only to a consumer whose lease on it is not acked, and the consumer's record already says that sequence is acknowledged. Delivery stays at least once, and the record is the place where it is decided.
+- **Space.** A replica frees the storage of a segment only when retention has passed and every entry in it is acked by every consumer on the policy's list, on a signed ack that it verified. A replica with no consumer list frees nothing. Retention alone no longer frees unacked data.
+
+**What the owner sees when an entry stays below quorum.** The consumer reports "held by N of M at sequence S; not delivered", names the replicas that disagree, and exits non-zero. Nothing after S on that producer's chain is delivered, because the consumer never moves past an unacknowledged entry. Other producer chains of the same queue are not affected. The blocked chain stays blocked and visible: the owner sees the sequence and the count in the consumer's report, and does not see it cleared by time.
+
+**Exits.** Two, and no others. (1) Before the deadline, the producer resends the same signed bytes, through `queue recover` (Amendment 4): once W replicas hold them, the sequence is sent and the chain moves. (2) After the deadline, the owner publishes a new policy version with a fresh producer key (Amendment 4, "Way out for a stuck producer"). The new key starts a new chain, which the consumer reads with its own record. The old chain stays blocked at S: the protocol has no skip, since a skip would be a gap the consumer cannot tell from a withheld entry. Retiring the old chain is a decision for the owner and is not built here.
+
+**Dead-lettering in a policy queue.** A read takes no lease and counts no receive (zero visibility is a peek). The consumer's own record counts the handovers of its opened entry: the first handover sets the count to 1, and each later handover of the same unacknowledged entry adds 1. The count is saved before the entry is printed, so a crash between the count and the print still counts. A read never acknowledges an opened entry. After a crash, the next run hands the same entry over again from the record, once a replica returns that entry hash. At the policy's `max_receives` (default 5 when the policy leaves it at zero), the next run dead-letters the entry instead of handing it over: the consumer sends a dead-letter ack bound to the entry hash, and the record moves past the sequence once a write quorum accepted it. The entry is never presented as processed. The node checks the stored entry hash, refuses a forged hash, and refuses a dead-letter for a sequence this consumer already acknowledged; a repeated dead-letter is idempotent. No lease is needed (QA3b), so a replica that answered only the peek read can still take the dead-letter. A dead-lettered entry stays in the store until retention ends. Ordinary reads never return it. `DeadLetterRead` returns the caller's own dead letters with their bodies, read-only, under the same checks as `DeadLetters` (the caller is the policy's consumer and holds the lease). It pages: a page holds about 2 MiB of bodies and always at least one entry, and `more` with `next_after` says where to continue, so a page stays under the 4 MiB gRPC limit. `tenantctl queue dead-letters` reads every page with the consumer's keys, and it refuses an empty page that says more follow, and a cursor that does not advance, so a faulty node cannot make it loop. The space rule counts a dead-letter like an ack. A late replica is not dead-lettered by its misses.
+
+**A consumer that never acks.** Retention alone no longer frees unacked data, and a queue is capped (`MaxQueueBytes`). One consumer on the policy's list that never acks therefore holds the space of every entry it has not acked, and the producers on that queue are refused (`ResourceExhausted`) once the cap is reached. This is intended: the owner sees the refusal, and it ends when that consumer acks or the policy changes.
+
+**Acks without a read.** An ack or a dead-letter with the right entry hash needs no message lease. It only marks the consumer's own share of that entry as done. A segment is freed only once every consumer on the policy's list has acked or dead-lettered every entry in it (see "Space" above), so one consumer's early ack cannot free an entry for the others.
+
+**Limits, stated.** An ack or a dead-letter needs no lease, only the entry hash. The hash is the only proof that the caller means this entry, so an ack from a consumer that never read the entry is accepted if it has the hash; it frees only that consumer's own space, and it harms no other consumer. The dead-letter ack has no separate signature: it is authenticated like every ack, by the consumer's caller credentials at the Agent route. The node cannot count deliveries, so a consumer that dead-letters before `max_receives` is not detected; only its own record enforces the limit, and it harms only itself, since its own messages are skipped while every other consumer still receives them. **Not built yet.** Owner access to dead letters: `DeadLetterRead` serves the consumer only, and the owner has no read path to another consumer's dead letters; owner read is a follow-up that needs its own design for how the owner authenticates to the node. The lease check in the handler for `DeadLetterRead` (and for `DeadLetters` and `Ack`) repeats the gate's check, so it is defence in depth: a test cannot reach it through the wire. There is no queue status command. The sweep runs on a timer in the node (`--sweep-every`, one minute by default) and frees nothing without a consumer list; a running node is not yet tested on a real chain.

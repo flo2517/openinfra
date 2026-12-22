@@ -143,7 +143,7 @@ independent Network Validators and no Control Plane or Portal process running an
 | K5 | Running and stop | Running workloads keep running; the tenant can stop one |
 | K6 | Availability and rewards | Challenges are issued, proofs submitted, reputation updated and rewards accrued |
 | K7 | Settlement | Escrow settles to the provider |
-| K8 | Private networking | Two workloads of the same lease reach each other |
+| K8 | Private networking | Two workloads of one tenant network reach each other ([ADR-065](065-p2p-wireguard-mesh.md) §1; this row first read "of the same lease", which a one-workload lease cannot satisfy) |
 | K9 | Observation | Any party can reconstruct the current state of every workload it is entitled to see |
 
 Each stage's exit criteria (§6) name which rows must pass. A partial result is reported row by row,

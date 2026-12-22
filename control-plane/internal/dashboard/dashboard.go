@@ -44,6 +44,11 @@ type Server struct {
 	wallet  *walletlogin.Service
 	users   userauth.Repository
 	limiter RateLimiter
+	// userLimiter is the per-user request budget applied to every
+	// authenticated tenant and operator route (see requireRole). It is keyed
+	// by user ID, so it shares one budget with the gRPC interceptor and the
+	// OpenStack surface. Set by WithUserLimiter; nil disables it.
+	userLimiter RateLimiter
 	// workloads is the exact *workloadapi.Service instance
 	// cmd/controlplane/main.go also wires into the gRPC
 	// ControlPlaneService server -- submitMyWorkload (tenantviews.go)
@@ -248,6 +253,15 @@ func boundedQueryInt(query url.Values, key string, fallback, min, max int) int {
 
 func New(pool *pgxpool.Pool, redisClient redis.UniversalClient, chain *blockchainbridge.RPCClient, wallet *walletlogin.Service, users userauth.Repository, limiter RateLimiter, workloads *workloadapi.Service) *Server {
 	return &Server{pool: pool, redis: redisClient, chain: chain, wallet: wallet, users: users, limiter: limiter, workloads: workloads, now: time.Now}
+}
+
+// WithUserLimiter installs the per-user request budget checked on every
+// authenticated tenant and operator route. It is a separate method rather
+// than a constructor argument because the auth limiter passed to New is
+// keyed by client IP, a different policy from this one.
+func (s *Server) WithUserLimiter(limiter RateLimiter) *Server {
+	s.userLimiter = limiter
+	return s
 }
 
 // WithFrontendReleases wires ADR-037's frontendrelease.Repository into an

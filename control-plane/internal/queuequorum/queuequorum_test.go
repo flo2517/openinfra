@@ -105,7 +105,7 @@ func build(t *testing.T, n int) []Record {
 		if err != nil {
 			t.Fatal(err)
 		}
-		out = append(out, Record{Entry: e, Ciphertext: ct})
+		out = append(out, Record{Entry: e, Signature: []byte{'s', byte(i)}, Ciphertext: ct})
 		prev = h
 	}
 	return out
@@ -140,7 +140,7 @@ func TestAppendReachesQuorumWithTwoKilled(t *testing.T) { // R3 / ADR-070 §4
 	reps[0].(*fakeNode).setDown(true)
 	reps[1].(*fakeNode).setDown(true)
 	for _, r := range recs {
-		res, err := p.Append(context.Background(), r.Entry, r.Ciphertext)
+		res, err := p.Append(context.Background(), r.Entry, nil, r.Ciphertext)
 		if err != nil {
 			t.Fatalf("seq %d: want quorum with 2 of 5 down: %v", r.Entry.Sequence, err)
 		}
@@ -162,7 +162,7 @@ func TestBelowQuorumIsDegradedNeverSuccess(t *testing.T) { // R4 / T2
 	for _, r := range reps[:3] {
 		r.(*fakeNode).setDown(true)
 	}
-	_, err := p.Append(context.Background(), recs[0].Entry, recs[0].Ciphertext)
+	_, err := p.Append(context.Background(), recs[0].Entry, nil, recs[0].Ciphertext)
 	if !errors.Is(err, ErrDegradedQuorum) {
 		t.Fatalf("want degraded-quorum, got %v", err)
 	}
@@ -172,12 +172,12 @@ func TestForkIsRefusedByReplicas(t *testing.T) { // R1
 	reps := fiveNodes()
 	p := producer(t, reps, 3)
 	recs := build(t, 1)
-	if _, err := p.Append(context.Background(), recs[0].Entry, recs[0].Ciphertext); err != nil {
+	if _, err := p.Append(context.Background(), recs[0].Entry, nil, recs[0].Ciphertext); err != nil {
 		t.Fatal(err)
 	}
 	fork := recs[0]
 	fork.Entry.PayloadHash[0] ^= 0xff
-	res, err := p.Append(context.Background(), fork.Entry, fork.Ciphertext)
+	res, err := p.Append(context.Background(), fork.Entry, nil, fork.Ciphertext)
 	if !errors.Is(err, ErrDegradedQuorum) {
 		t.Fatalf("a fork must not reach quorum, got %v", err)
 	}
@@ -194,7 +194,7 @@ func TestCiphertextMismatchSendsNothing(t *testing.T) {
 	reps := fiveNodes()
 	p := producer(t, reps, 3)
 	recs := build(t, 1)
-	_, err := p.Append(context.Background(), recs[0].Entry, []byte("not the committed bytes"))
+	_, err := p.Append(context.Background(), recs[0].Entry, nil, []byte("not the committed bytes"))
 	if err == nil {
 		t.Fatal("a ciphertext that does not match ciphertext_hash must be refused")
 	}
@@ -216,14 +216,14 @@ func TestDegradedRetryWithIdenticalBytesCompletesQuorum(t *testing.T) {
 	for _, r := range reps[2:] {
 		r.(*fakeNode).setDown(true)
 	}
-	res, err := p.Append(context.Background(), recs[0].Entry, recs[0].Ciphertext)
+	res, err := p.Append(context.Background(), recs[0].Entry, recs[0].Signature, recs[0].Ciphertext)
 	if !errors.Is(err, ErrDegradedQuorum) || len(res.Acked) != 2 {
 		t.Fatalf("first attempt: want degraded with 2 acks, got %v acks %v", err, res.Acked)
 	}
 	for _, r := range reps[2:] {
 		r.(*fakeNode).setDown(false)
 	}
-	res, err = p.Append(context.Background(), recs[0].Entry, recs[0].Ciphertext)
+	res, err = p.Append(context.Background(), recs[0].Entry, recs[0].Signature, recs[0].Ciphertext)
 	if err != nil {
 		t.Fatalf("identical retry should complete the quorum: %v", err)
 	}
@@ -237,7 +237,7 @@ func TestIdenticalRetryCountsAsAck(t *testing.T) {
 	p := producer(t, reps, 3)
 	recs := build(t, 1)
 	for i := 0; i < 2; i++ {
-		res, err := p.Append(context.Background(), recs[0].Entry, recs[0].Ciphertext)
+		res, err := p.Append(context.Background(), recs[0].Entry, nil, recs[0].Ciphertext)
 		if err != nil || len(res.Acked) != 5 {
 			t.Fatalf("attempt %d: want 5 acks, got %v err %v", i, res.Acked, err)
 		}
@@ -251,7 +251,7 @@ func TestRepairCopiesMissingTail(t *testing.T) { // R2
 	// Node e misses the last two entries.
 	reps[4].(*fakeNode).setDown(true)
 	for _, r := range recs {
-		if _, err := p.Append(context.Background(), r.Entry, r.Ciphertext); err != nil {
+		if _, err := p.Append(context.Background(), r.Entry, nil, r.Ciphertext); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -278,7 +278,7 @@ func TestRepairRefusesBrokenRun(t *testing.T) {
 	p := producer(t, reps, 3)
 	recs := build(t, 2)
 	for _, r := range recs {
-		if _, err := p.Append(context.Background(), r.Entry, r.Ciphertext); err != nil {
+		if _, err := p.Append(context.Background(), r.Entry, nil, r.Ciphertext); err != nil {
 			t.Fatal(err)
 		}
 	}

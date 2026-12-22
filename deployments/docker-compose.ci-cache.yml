@@ -36,11 +36,6 @@ services:
       cache_from:
         - type=local,src=${BUILDX_CACHE_DIR}/control-plane
 
-  workload-network-policy:
-    build:
-      cache_from:
-        - type=local,src=${BUILDX_CACHE_DIR}/provider-agent
-
   provider-agent:
     build:
       cache_from:

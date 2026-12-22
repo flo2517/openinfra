@@ -152,3 +152,49 @@ func TestSubmitProviderSignedRefusesAnotherProvidersWorkload(t *testing.T) {
 		t.Fatalf("event_log_rejections rows = %d, want 1", n)
 	}
 }
+
+// attestedEntry signs a PROVIDER_ATTESTED entry about workloadID, whose
+// subject_id names providerID as the chain owner.
+func attestedEntry(t *testing.T, signer testSigner, subjectID string, anchor *eventlog.ChainAnchor) eventlog.Entry {
+	t.Helper()
+	return eventlog.Sign(signer, eventlog.SubjectProviderAttested, []byte(subjectID), 1, eventlog.ZeroHash, "RUNNING", []byte(`{"state":"RUNNING"}`), anchor)
+}
+
+// TestSubmitProviderSignedStoresAProviderAttestedEntry checks ADR-039 Amendment 1's
+// per-provider subject: the owning provider appends to its own chain.
+func TestSubmitProviderSignedStoresAProviderAttestedEntry(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	workloadID := seedProviderWorkload(t, ctx, pool, "provider-a", signer)
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+
+	entry := attestedEntry(t, signer, "provider-a:"+workloadID, &eventlog.ChainAnchor{LeaseID: 7})
+	if err := repository.SubmitProviderSigned(ctx, "provider-a", entry, signer.PublicKey()); err != nil {
+		t.Fatalf("SubmitProviderSigned() = %v, want nil", err)
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log WHERE subject_type = 'PROVIDER_ATTESTED'`); n != 1 {
+		t.Fatalf("PROVIDER_ATTESTED rows = %d, want 1", n)
+	}
+}
+
+// TestSubmitProviderSignedRefusesAnotherProvidersAttestationChain checks that
+// a provider cannot write into a chain another provider owns, even for a
+// workload it does hold.
+func TestSubmitProviderSignedRefusesAnotherProvidersAttestationChain(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	workloadID := seedProviderWorkload(t, ctx, pool, "provider-a", signer)
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+
+	entry := attestedEntry(t, signer, "provider-b:"+workloadID, &eventlog.ChainAnchor{LeaseID: 7})
+	err := repository.SubmitProviderSigned(ctx, "provider-a", entry, signer.PublicKey())
+	var rejected *eventlog.ErrRejected
+	if !errors.As(err, &rejected) || !errors.Is(rejected.Reason, eventlog.ErrNotSubjectOwner) {
+		t.Fatalf("SubmitProviderSigned() = %v, want ErrRejected(ErrNotSubjectOwner)", err)
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log`); n != 0 {
+		t.Fatalf("event_log rows = %d after a refused attestation, want 0", n)
+	}
+}

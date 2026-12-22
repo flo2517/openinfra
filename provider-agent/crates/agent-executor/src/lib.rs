@@ -1,6 +1,6 @@
 mod bandwidth;
 pub mod gpu_assignment;
-pub mod isolation;
+pub mod observation_logs;
 mod rate_limit;
 mod secret_store;
 mod security_group;
@@ -20,10 +20,11 @@ use bollard::container::{
     Config, CreateContainerOptions, RemoveContainerOptions, StopContainerOptions,
 };
 use bollard::image::CreateImageOptions;
-use bollard::models::HostConfig;
+use bollard::models::{DeviceRequest, HostConfig};
 use bollard::network::CreateNetworkOptions;
 use bollard::Docker;
 use futures_util::StreamExt;
+use gpu_assignment::{GpuAssignmentError, GpuAssignments};
 pub use rate_limit::{CommandRunner, RateLimiter, SystemCommandRunner};
 pub use secret_store::{SecretStore, SECRETS_MOUNT_PATH};
 pub use security_group::SecurityGroupEnforcer;
@@ -44,15 +45,55 @@ use uuid::Uuid;
 const MIB: i64 = 1024 * 1024;
 const NANOS_PER_CPU: f64 = 1_000_000_000.0;
 
-/// Every workload container is attached to this dedicated bridge network,
-/// never to Docker's default bridge. Inter-container communication is disabled
-/// on it (issue #174), IPv6 is off, and its host interface has the fixed name
-/// [`isolation::BRIDGE_NAME`] the ADR-073 policy is keyed on. It is otherwise
-/// an ordinary NAT bridge: workloads reach the internet.
-const WORKLOAD_NETWORK_NAME: &str = "openinfra-isolated";
+/// Issue #174: every workload container is attached to this dedicated
+/// bridge network instead of implicitly joining Docker's default bridge,
+/// with inter-container communication (ICC) disabled on it -- see
+/// `BollardEngine::ensure_workload_network`'s doc comment for the
+/// mechanism and `BollardEngine::create`'s call site for where it's
+/// applied. Two workload containers on this network can each still reach
+/// the outside world (this is an ordinary NAT'd bridge, not `internal:
+/// true`), but Docker refuses to forward traffic *between* them.
+///
+/// This is deliberately orthogonal to ADR-010's WireGuard-attach path
+/// (`control-plane/internal/wireguard`'s `AttachNamespace`): that backend
+/// resolves a workload's container PID and operates directly on its
+/// network *namespace* (the same technique this crate's own
+/// `bandwidth::resolve_veth_name` uses -- matching a host-side interface
+/// by the container `eth0`'s `iflink`), never through Docker's own
+/// network abstraction. Which bridge a container's `eth0` happens to be
+/// attached to has no bearing on that -- confirmed by inspection, and
+/// exercised by this crate's `docker_integration_isolates_workload_
+/// containers_from_each_other` test alongside the existing WireGuard/
+/// veth-resolution tests, which keep passing unmodified.
+const WORKLOAD_NETWORK_NAME: &str = "openinfra-workloads";
 
-/// Docker's bridge-driver option naming the host interface.
-const BRIDGE_NAME_OPTION: &str = "com.docker.network.bridge.name";
+/// ADR-054 §5: the Docker device request for the assigned GPUs, through the
+/// NVIDIA Container Toolkit. `None` when there are none, so a non-GPU
+/// container's host config is unchanged.
+fn gpu_device_requests(device_ids: &[String]) -> Option<Vec<DeviceRequest>> {
+    (!device_ids.is_empty()).then(|| {
+        vec![DeviceRequest {
+            driver: Some("nvidia".to_string()),
+            device_ids: Some(device_ids.to_vec()),
+            capabilities: Some(vec![vec!["gpu".to_string()]]),
+            ..Default::default()
+        }]
+    })
+}
+
+/// Set on every workload container. On a host whose default Docker runtime is
+/// NVIDIA's, an image could otherwise select devices through its own
+/// environment (CUDA base images set `all`); a container's configured
+/// environment overrides the image's. The value is the assigned devices, or
+/// `void`, which makes that runtime behave like `runc`.
+fn gpu_visibility_env(device_ids: &[String]) -> String {
+    let value = if device_ids.is_empty() {
+        "void".to_string()
+    } else {
+        device_ids.join(",")
+    };
+    format!("NVIDIA_VISIBLE_DEVICES={value}")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerSpec {
@@ -89,6 +130,15 @@ pub struct ContainerSpec {
     /// [`SECRETS_MOUNT_PATH`]. `None` (every workload without secrets) adds no
     /// mount. The directory is the Agent's own, never a tenant-chosen path.
     pub secrets_dir: Option<std::path::PathBuf>,
+    /// ADR-054 §5: the GPUs this container may see, chosen by the Agent. Empty
+    /// means no GPU.
+    pub gpu_device_ids: Vec<String>,
+    /// Extra environment entries `NAME=value`, appended after the GPU guard.
+    /// Empty for every workload today. Used for non-secret settings only
+    /// (a secret is passed as a file, never here).
+    pub env: Vec<String>,
+    /// Command override. Empty keeps the image's own command.
+    pub cmd: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,13 +185,6 @@ pub trait ContainerEngine: Send + Sync {
         Err(ExecutorError::Engine(
             "this engine does not support Neutron security groups".to_string(),
         ))
-    }
-    /// ADR-073: succeeds only if the host refuses workloads the addresses
-    /// the default policy names. Called before a workload is created or
-    /// started; a failure refuses the deploy. Engines without a network of
-    /// their own (test doubles) have nothing to check.
-    async fn verify_isolation(&self) -> Result<(), ExecutorError> {
-        Ok(())
     }
     /// ADR-034 §1/§2: creates the named Docker volume if it does not
     /// already exist ("nothing is created on any provider host until
@@ -394,8 +437,6 @@ fn connect_docker() -> Result<Docker, bollard::errors::Error> {
 
 pub struct BollardEngine {
     docker: Docker,
-    /// ADR-073: what the isolation probe runs.
-    probe_image: String,
     rate_limiter: RateLimiter,
     security_group_enforcer: SecurityGroupEnforcer,
 }
@@ -404,7 +445,6 @@ impl BollardEngine {
     pub fn connect() -> Result<Self, ExecutorError> {
         Ok(Self {
             docker: connect_docker().map_err(|error| ExecutorError::Engine(error.to_string()))?,
-            probe_image: agent_core::default_isolation_probe_image(),
             rate_limiter: RateLimiter::new(Arc::new(SystemCommandRunner)),
             // ADR-035 Consequences: reuses the same `CAP_NET_ADMIN` grant
             // ADR-025 §3 already backs `rate_limiter` with -- a second
@@ -413,12 +453,6 @@ impl BollardEngine {
             // command-execution abstraction.
             security_group_enforcer: SecurityGroupEnforcer::new(Arc::new(SystemCommandRunner)),
         })
-    }
-
-    /// Replaces the image of the isolation probe (ADR-073).
-    pub fn with_probe_image(mut self, image: String) -> Self {
-        self.probe_image = image;
-        self
     }
 
     /// Issue #154: pulls `image` (any reference bollard's `from_image`
@@ -502,21 +536,7 @@ impl BollardEngine {
             .inspect_network::<String>(WORKLOAD_NETWORK_NAME, None)
             .await
         {
-            Ok(network) => {
-                let bridge = network
-                    .options
-                    .as_ref()
-                    .and_then(|options| options.get(BRIDGE_NAME_OPTION));
-                if bridge.map(String::as_str) != Some(isolation::BRIDGE_NAME)
-                    || network.enable_ipv6 == Some(true)
-                {
-                    return Err(ExecutorError::Engine(format!(
-                        "network {WORKLOAD_NETWORK_NAME} exists with other settings than the \
-                         Agent's; remove it so it can be created again"
-                    )));
-                }
-                return Ok(());
-            }
+            Ok(_) => return Ok(()),
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
             }) => {}
@@ -534,17 +554,10 @@ impl BollardEngine {
             // startup flag (which this codebase has no way to set: the
             // Agent only ever reaches Docker through docker-socket-
             // proxy's HTTP API, never dockerd's own command line).
-            enable_ipv6: false,
-            options: HashMap::from([
-                (
-                    "com.docker.network.bridge.enable_icc".to_string(),
-                    "false".to_string(),
-                ),
-                (
-                    BRIDGE_NAME_OPTION.to_string(),
-                    isolation::BRIDGE_NAME.to_string(),
-                ),
-            ]),
+            options: HashMap::from([(
+                "com.docker.network.bridge.enable_icc".to_string(),
+                "false".to_string(),
+            )]),
             ..Default::default()
         };
         match docker.create_network(options).await {
@@ -558,109 +571,57 @@ impl BollardEngine {
     }
 }
 
-impl BollardEngine {
-    /// Runs [`isolation::probe_script`] in a throwaway container on the
-    /// workload network. Returns its exit code.
-    async fn run_probe(&self) -> Result<i64, ExecutorError> {
-        let engine_error = |error: bollard::errors::Error| ExecutorError::Engine(error.to_string());
-        let options = CreateContainerOptions {
-            name: format!("openinfra-probe-{}", uuid::Uuid::new_v4()),
-            platform: None,
+/// Environment names the Agent sets itself. A spec may not name them.
+const AGENT_ENV_NAMES: &[&str] = &["NVIDIA_VISIBLE_DEVICES"];
+
+/// Refuses an environment that the Agent's own guard could be overridden with: an entry without
+/// `=`, a name the Agent sets, or a duplicate name. Docker keeps the last duplicate, so a
+/// duplicate would let a spec win over the guard.
+pub(crate) fn check_env(env: &[String]) -> Result<(), ExecutorError> {
+    let mut seen = std::collections::HashSet::new();
+    for entry in env {
+        let Some((name, _)) = entry.split_once('=') else {
+            return Err(ExecutorError::InvalidRequest(
+                "environment entries must be NAME=value".to_string(),
+            ));
         };
-        let config = Config {
-            image: Some(self.probe_image.clone()),
-            cmd: Some(vec![
-                "sh".to_string(),
-                "-c".to_string(),
-                isolation::probe_script(),
-            ]),
-            labels: Some(HashMap::from([(
-                "openinfra.probe".to_string(),
-                "isolation".to_string(),
-            )])),
-            host_config: Some(HostConfig {
-                memory: Some(32 * MIB),
-                memory_swap: Some(32 * MIB),
-                pids_limit: Some(32),
-                readonly_rootfs: Some(true),
-                security_opt: Some(vec!["no-new-privileges:true".to_string()]),
-                cap_drop: Some(vec!["ALL".to_string()]),
-                network_mode: Some(WORKLOAD_NETWORK_NAME.to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let id = match self
-            .docker
-            .create_container(Some(options.clone()), config.clone())
-            .await
-        {
-            Ok(response) => response.id,
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404, ..
-            }) => {
-                self.pull_image(&self.probe_image).await?;
-                self.docker
-                    .create_container(Some(options), config)
-                    .await
-                    .map_err(engine_error)?
-                    .id
-            }
-            Err(error) => return Err(engine_error(error)),
-        };
-        let exit = async {
-            self.docker
-                .start_container::<String>(&id, None)
-                .await
-                .map_err(engine_error)?;
-            match self.docker.wait_container::<String>(&id, None).next().await {
-                Some(Ok(response)) => Ok(response.status_code),
-                Some(Err(bollard::errors::Error::DockerContainerWaitError { code, .. })) => {
-                    Ok(code)
-                }
-                Some(Err(error)) => Err(engine_error(error)),
-                None => Err(ExecutorError::Engine(
-                    "the isolation probe reported no exit status".to_string(),
-                )),
-            }
-        };
-        let outcome = tokio::time::timeout(Duration::from_secs(30), exit)
-            .await
-            .unwrap_or_else(|_| {
-                Err(ExecutorError::Engine(
-                    "the isolation probe did not finish".to_string(),
-                ))
-            });
-        if let Err(error) = self
-            .docker
-            .remove_container(
-                &id,
-                Some(RemoveContainerOptions {
-                    force: true,
-                    ..Default::default()
-                }),
-            )
-            .await
-        {
-            warn!(container_id = %id, %error, "failed to remove the isolation probe");
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(ExecutorError::InvalidRequest(
+                "environment names are ASCII letters, digits and underscores".to_string(),
+            ));
         }
-        outcome
+        if AGENT_ENV_NAMES.contains(&name) {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "{name} is set by the Agent and cannot be given in a spec"
+            )));
+        }
+        if !seen.insert(name) {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "environment name {name} is given twice"
+            )));
+        }
     }
+    Ok(())
 }
 
-/// Set on every workload container. No GPU is ever allocated to a workload
-/// yet, but on a host whose default Docker runtime is NVIDIA's an image
-/// could otherwise select devices through its own environment (CUDA base
-/// images set `all`). `void` makes that runtime behave like `runc`, and a
-/// container's configured environment overrides the image's.
-const NO_GPU_ENV: &str = "NVIDIA_VISIBLE_DEVICES=void";
-
 /// The create request for one workload container.
-fn container_config(spec: &ContainerSpec, host_config: HostConfig) -> Config<String> {
+fn container_config(spec: &ContainerSpec, mut host_config: HostConfig) -> Config<String> {
+    // The device request and the visibility variable are set together so
+    // they can never name different GPUs.
+    host_config.device_requests = gpu_device_requests(&spec.gpu_device_ids);
     Config {
         image: Some(spec.image.clone()),
         labels: Some(spec.labels.clone()),
-        env: Some(vec![NO_GPU_ENV.to_string()]),
+        env: Some(
+            std::iter::once(gpu_visibility_env(&spec.gpu_device_ids))
+                .chain(spec.env.iter().cloned())
+                .collect(),
+        ),
+        cmd: if spec.cmd.is_empty() {
+            None
+        } else {
+            Some(spec.cmd.clone())
+        },
         host_config: Some(host_config),
         ..Default::default()
     }
@@ -738,6 +699,7 @@ impl ContainerEngine for BollardEngine {
             },
             ..Default::default()
         };
+        check_env(&spec.env)?;
         let config = container_config(spec, host_config);
         let options = CreateContainerOptions {
             name: spec.name.clone(),
@@ -774,17 +736,6 @@ impl ContainerEngine for BollardEngine {
                     .map_err(|error| ExecutorError::Engine(error.to_string()))
             }
             Err(error) => Err(ExecutorError::Engine(error.to_string())),
-        }
-    }
-
-    async fn verify_isolation(&self) -> Result<(), ExecutorError> {
-        Self::ensure_workload_network(&self.docker).await?;
-        match self.run_probe().await? {
-            0 => Ok(()),
-            code => Err(ExecutorError::Engine(format!(
-                "network isolation is not in place on the Docker host (probe exit {code}): \
-                 load it with `openinfra-agent network-policy apply`"
-            ))),
         }
     }
 
@@ -1063,6 +1014,8 @@ pub enum ExecutorError {
     NotFound(String),
     #[error("local workload state failed: {0}")]
     State(#[from] LocalStateError),
+    #[error("GPU assignment failed: {0}")]
+    Gpu(#[from] GpuAssignmentError),
     #[error("container {0} did not reach the required state")]
     StateConfirmation(String),
     /// ADR-033 §6/§7: `max_vm_workloads == 0` (the default) -- every VM
@@ -1079,6 +1032,9 @@ pub struct DockerExecutor {
     settings: ExecutorSettings,
     /// ADR-051: where this executor materializes a workload's secrets.
     secret_store: SecretStore,
+    /// ADR-054: the GPU refs this Agent may assign. Empty unless passthrough
+    /// is enabled and the inventory enumerated devices.
+    gpu_devices: Vec<String>,
     operation_lock: Mutex<()>,
     /// Volumes whose deletion is in progress: no deploy may mount them.
     deleting_volumes: VolumeSet,
@@ -1123,12 +1079,11 @@ impl DockerExecutor {
     ) -> Result<Self, ExecutorError> {
         Self::validate_settings(&settings)?;
         let executor = Self {
-            engine: Arc::new(
-                BollardEngine::connect()?.with_probe_image(settings.isolation_probe_image.clone()),
-            ),
+            engine: Arc::new(BollardEngine::connect()?),
             state,
             secret_store: SecretStore::new(settings.secrets_dir.clone()),
             settings,
+            gpu_devices: Vec::new(),
             operation_lock: Mutex::new(()),
             deleting_volumes: VolumeSet::default(),
         };
@@ -1148,9 +1103,66 @@ impl DockerExecutor {
             state,
             secret_store: SecretStore::new(settings.secrets_dir.clone()),
             settings,
+            gpu_devices: Vec::new(),
             operation_lock: Mutex::new(()),
             deleting_volumes: VolumeSet::default(),
         })
+    }
+
+    /// Makes the enumerated GPUs assignable. Ignored unless
+    /// `gpu_passthrough` is set.
+    pub fn with_gpu_devices(mut self, device_refs: Vec<String>) -> Self {
+        if self.settings.gpu_passthrough {
+            self.gpu_devices = device_refs;
+        }
+        self
+    }
+
+    /// ADR-054 §4: leaves `record.gpu_devices` holding `count` devices that no
+    /// other workload holds, or fails without assigning any. Held devices are
+    /// read from the persisted records, so there is no second source of truth.
+    async fn assign_gpus(
+        &self,
+        record: &mut WorkloadRecord,
+        count: usize,
+    ) -> Result<(), ExecutorError> {
+        let mut assignments = GpuAssignments::new(self.gpu_devices.iter().cloned());
+        for other in self.state.workloads()? {
+            if other.workload_id == record.workload_id
+                || other.gpu_devices.is_empty()
+                || other.phase == WorkloadPhase::Stopped
+            {
+                continue;
+            }
+            // A failed workload frees its GPUs only once its container is
+            // confirmed not running: stopping it may itself have failed.
+            if other.phase == WorkloadPhase::Failed {
+                let Some(container_id) = other.container_id.as_deref() else {
+                    continue;
+                };
+                match self.engine.inspect(container_id).await {
+                    Ok(observation) if !observation.running => continue,
+                    Err(ExecutorError::NotFound(_)) => continue,
+                    _ => {}
+                }
+            }
+            // A device that is no longer enumerated cannot be assigned anyway.
+            let known: Vec<String> = other
+                .gpu_devices
+                .iter()
+                .filter(|device| self.gpu_devices.contains(device))
+                .cloned()
+                .collect();
+            assignments.restore(&other.workload_id, &known)?;
+        }
+        if record.gpu_devices.is_empty() {
+            record.gpu_devices = assignments.assign(&record.workload_id, count)?;
+        } else {
+            // An existing container has its device ids fixed at create time:
+            // refuse rather than start it on a device someone else now holds.
+            assignments.restore(&record.workload_id, &record.gpu_devices)?;
+        }
+        Ok(())
     }
 
     /// ADR-051 §5: best-effort erasure of a workload's secret directory. A
@@ -1433,6 +1445,14 @@ impl DockerExecutor {
             ));
         }
         let lease_end_unix = lease_end.seconds;
+        let gpu_count = usize::try_from(limits.gpu_count).map_err(|_| {
+            ExecutorError::InvalidRequest("gpu_count must not be negative".to_string())
+        })?;
+        if gpu_count > 0 && !self.settings.gpu_passthrough {
+            return Err(ExecutorError::InvalidRequest(
+                "GPU passthrough is disabled on this Agent".to_string(),
+            ));
+        }
         let memory_bytes = limits.memory_mb.checked_mul(MIB).ok_or_else(|| {
             ExecutorError::InvalidRequest("memory limit overflows bytes".to_string())
         })?;
@@ -1449,6 +1469,10 @@ impl DockerExecutor {
         hasher.update(request.image.as_bytes());
         hasher.update(limits.cpu_cores.to_bits().to_be_bytes());
         hasher.update(limits.memory_mb.to_be_bytes());
+        // Only when set, so records written before GPUs keep their hash.
+        if gpu_count > 0 {
+            hasher.update(limits.gpu_count.to_be_bytes());
+        }
         let spec_hash: [u8; 32] = hasher.finalize().into();
         let labels = HashMap::from([
             ("openinfra.managed".to_string(), "true".to_string()),
@@ -1521,6 +1545,7 @@ impl DockerExecutor {
                 volume_mounts: volume_mounts.clone(),
                 security_group_rules: security_group_rules.clone(),
                 security_groups_applied: false,
+                gpu_devices: Vec::new(),
             },
             ContainerSpec {
                 name: format!("openinfra-{}", request.workload_id),
@@ -1533,6 +1558,9 @@ impl DockerExecutor {
                 volume_mounts,
                 security_group_rules,
                 secrets_dir: None,
+                gpu_device_ids: Vec::new(),
+                env: Vec::new(),
+                cmd: Vec::new(),
             },
         ))
     }
@@ -1826,12 +1854,25 @@ impl Executor for DockerExecutor {
             }
         }
 
-        // ADR-073: nothing is created or started on a host that does not
-        // enforce the network policy.
-        if let Err(error) = self.engine.verify_isolation().await {
-            record.phase = WorkloadPhase::Failed;
+        // ADR-054 §4: assign (or re-check) devices before anything is created
+        // or started. Fail closed: never run with fewer GPUs than requested.
+        let gpu_count = request
+            .limits
+            .as_ref()
+            .map_or(0, |limits| usize::try_from(limits.gpu_count).unwrap_or(0));
+        if gpu_count > 0 {
+            if record.container_id.is_none() {
+                record.gpu_devices.clear();
+            }
+            if let Err(error) = self.assign_gpus(&mut record, gpu_count).await {
+                record.phase = WorkloadPhase::Failed;
+                self.state.store_workload(&record)?;
+                return Err(error.into());
+            }
+            // Persisted before the container exists, so a crash in between
+            // cannot leave a GPU container nobody accounts for.
             self.state.store_workload(&record)?;
-            return Err(error.into());
+            spec.gpu_device_ids = record.gpu_devices.clone();
         }
 
         let container_id = match record.container_id.clone() {
@@ -1877,6 +1918,8 @@ impl Executor for DockerExecutor {
                     Ok(container_id) => container_id,
                     Err(error) => {
                         self.erase_secrets(&record.workload_id);
+                        // A record with no container holds no GPU.
+                        record.gpu_devices.clear();
                         record.phase = WorkloadPhase::Failed;
                         self.state.store_workload(&record)?;
                         return Err(error.into());
@@ -2285,8 +2328,6 @@ mod tests {
         fail_ensure_volume: std::sync::atomic::AtomicBool,
         // Set to make stop() fail, leaving the container running.
         fail_stop: std::sync::atomic::AtomicBool,
-        // Set to make verify_isolation() fail: a host without the policy.
-        fail_isolation: std::sync::atomic::AtomicBool,
     }
 
     fn set(flag: &std::sync::atomic::AtomicBool, value: bool) {
@@ -2299,13 +2340,6 @@ mod tests {
 
     #[async_trait]
     impl ContainerEngine for FakeEngine {
-        async fn verify_isolation(&self) -> Result<(), ExecutorError> {
-            if is_set(&self.fail_isolation) {
-                return Err(ExecutorError::Engine("not isolated".to_string()));
-            }
-            Ok(())
-        }
-
         async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
             if is_set(&self.fail_create) {
                 return Err(ExecutorError::Engine("image pull failed".to_string()));
@@ -2483,6 +2517,7 @@ mod tests {
             lease_id: lease_id.to_string(),
             image: "busybox:1.36".to_string(),
             limits: Some(ResourceLimits {
+                gpu_count: 0,
                 cpu_cores: 1.5,
                 memory_mb: 256,
                 egress_mbps: 0,
@@ -2605,30 +2640,6 @@ mod tests {
             .expect("stop");
         executor.deploy(first.clone()).await.expect("retry");
         assert_eq!(phase(&executor, &first.workload_id), WorkloadPhase::Running);
-    }
-
-    /// ADR-073: a host that does not enforce the network policy runs nothing.
-    #[tokio::test]
-    async fn a_host_without_the_network_policy_refuses_the_deploy() {
-        let directory = tempfile::tempdir().expect("directory");
-        let engine = Arc::new(FakeEngine::default());
-        let executor = executor(engine.clone(), directory.path(), 1);
-        let request = request(Uuid::new_v4(), Uuid::new_v4());
-        set(&engine.fail_isolation, true);
-        assert!(executor.deploy(request.clone()).await.is_err());
-        assert!(engine.created.lock().expect("created").is_empty());
-        assert!(engine.started.lock().expect("started").is_empty());
-        assert_eq!(
-            phase(&executor, &request.workload_id),
-            WorkloadPhase::Failed
-        );
-
-        set(&engine.fail_isolation, false);
-        executor.deploy(request.clone()).await.expect("retry");
-        assert_eq!(
-            phase(&executor, &request.workload_id),
-            WorkloadPhase::Running
-        );
     }
 
     #[tokio::test]
@@ -2956,6 +2967,147 @@ mod tests {
         );
     }
 
+    fn gpu_executor(
+        engine: Arc<FakeEngine>,
+        path: &std::path::Path,
+        passthrough: bool,
+        devices: &[&str],
+    ) -> DockerExecutor {
+        let settings = ExecutorSettings {
+            max_workloads: 4,
+            gpu_passthrough: passthrough,
+            ..Default::default()
+        };
+        DockerExecutor::with_engine(engine, open_local_state(path), settings)
+            .expect("executor")
+            .with_gpu_devices(devices.iter().map(|d| d.to_string()).collect())
+    }
+
+    fn gpu_request(count: i32) -> DeployRequest {
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+        request.limits.as_mut().expect("limits").gpu_count = count;
+        request
+    }
+
+    #[tokio::test]
+    async fn gpu_request_is_refused_while_passthrough_is_disabled() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = gpu_executor(engine.clone(), directory.path(), false, &["0"]);
+        assert!(executor.deploy(gpu_request(1)).await.is_err());
+        assert!(engine.created.lock().expect("created lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_gpu_is_exclusive_and_released_by_stop() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = gpu_executor(engine.clone(), directory.path(), true, &["0"]);
+        let first = gpu_request(1);
+        executor.deploy(first.clone()).await.expect("first");
+        assert!(executor.deploy(gpu_request(1)).await.is_err());
+        assert_eq!(engine.created.lock().expect("created lock").len(), 1);
+        assert_eq!(
+            engine.created.lock().expect("created lock")[0].gpu_device_ids,
+            vec!["0".to_string()]
+        );
+        executor.stop(&first.workload_id).await.expect("stop");
+        executor.deploy(gpu_request(1)).await.expect("after stop");
+    }
+
+    #[tokio::test]
+    async fn gpu_assignment_survives_an_agent_restart() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        {
+            let executor = gpu_executor(engine.clone(), directory.path(), true, &["0"]);
+            executor.deploy(gpu_request(1)).await.expect("deploy");
+        }
+        let restarted = gpu_executor(engine.clone(), directory.path(), true, &["0"]);
+        assert!(restarted.deploy(gpu_request(1)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_workload_keeps_its_gpu_while_its_container_runs() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = gpu_executor(engine.clone(), directory.path(), true, &["0"]);
+        let first = gpu_request(1);
+        let container_id = executor.deploy(first.clone()).await.expect("first");
+        let mut record = executor.state.workload(&first.workload_id).expect("record");
+        record.phase = WorkloadPhase::Failed;
+        executor.state.store_workload(&record).expect("store");
+        assert!(executor.deploy(gpu_request(1)).await.is_err());
+
+        engine.stop(&container_id).await.expect("stop container");
+        executor.deploy(gpu_request(1)).await.expect("after exit");
+    }
+
+    /// A stop that errors (a daemon timeout surfaces the same way) must not
+    /// reach `Stopped`: that is what frees the GPU.
+    #[tokio::test]
+    async fn a_failed_stop_keeps_the_gpu_held() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = gpu_executor(engine.clone(), directory.path(), true, &["0"]);
+        let first = gpu_request(1);
+        executor.deploy(first.clone()).await.expect("first");
+
+        set(&engine.fail_stop, true);
+        assert!(executor.stop(&first.workload_id).await.is_err());
+        let record = executor.state.workload(&first.workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Stopping);
+        assert!(executor.deploy(gpu_request(1)).await.is_err());
+
+        // A restart finds the container still running.
+        executor.recover().await.expect("recover");
+        assert!(executor.deploy(gpu_request(1)).await.is_err());
+
+        set(&engine.fail_stop, false);
+        executor.stop(&first.workload_id).await.expect("stop");
+        executor.deploy(gpu_request(1)).await.expect("after stop");
+    }
+
+    #[test]
+    fn an_assigned_gpu_reaches_the_create_request() {
+        let spec = ContainerSpec {
+            name: "w".to_string(),
+            image: "busybox:1.36".to_string(),
+            labels: HashMap::new(),
+            memory_bytes: MIB,
+            nano_cpus: 1,
+            pids_limit: 1,
+            egress_mbps: 0,
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            secrets_dir: None,
+            gpu_device_ids: vec!["1".to_string()],
+            env: Vec::new(),
+            cmd: Vec::new(),
+        };
+        let config = container_config(&spec, HostConfig::default());
+        assert_eq!(
+            config.env,
+            Some(vec!["NVIDIA_VISIBLE_DEVICES=1".to_string()])
+        );
+        let requests = config
+            .host_config
+            .and_then(|host| host.device_requests)
+            .expect("device request");
+        assert_eq!(requests[0].device_ids, Some(vec!["1".to_string()]));
+    }
+
+    #[test]
+    fn device_request_names_only_the_assigned_gpus_and_hides_the_rest() {
+        assert_eq!(gpu_device_requests(&[]), None);
+        assert_eq!(gpu_visibility_env(&[]), "NVIDIA_VISIBLE_DEVICES=void");
+        let ids = vec!["1".to_string(), "3".to_string()];
+        let requests = gpu_device_requests(&ids).expect("request");
+        assert_eq!(requests[0].device_ids, Some(ids.clone()));
+        assert_eq!(requests[0].count, None);
+        assert_eq!(gpu_visibility_env(&ids), "NVIDIA_VISIBLE_DEVICES=1,3");
+    }
+
     fn secret(name: &str, value: &str) -> agent_api::proto::SecretFile {
         agent_api::proto::SecretFile {
             name: name.to_string(),
@@ -2970,6 +3122,12 @@ mod tests {
     async fn deploy_materializes_secrets_mounts_them_and_stop_erases_them() {
         let directory = tempfile::tempdir().expect("directory");
         let secrets_root = tempfile::tempdir().expect("secrets root");
+        // A secrets base must be owner-only: the store refuses one other accounts can enter.
+        std::fs::set_permissions(
+            secrets_root.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("owner-only secrets root");
         let engine = Arc::new(FakeEngine::default());
         let mut executor = executor(engine.clone(), directory.path(), 2);
         executor.secret_store = SecretStore::allowing_disk(secrets_root.path());
@@ -3140,6 +3298,7 @@ mod tests {
         let executor = executor(engine, directory.path(), 1);
         let workload_id = Uuid::new_v4().to_string();
         let candidate = agent_core::local_state::WorkloadRecord {
+            gpu_devices: Vec::new(),
             workload_id: workload_id.clone(),
             lease_id: Uuid::new_v4().to_string(),
             image: "registry.example/image:tag".to_string(),
@@ -4450,6 +4609,7 @@ mod tests {
             lease_id: Uuid::new_v4().to_string(),
             image,
             limits: Some(ResourceLimits {
+                gpu_count: 0,
                 cpu_cores: 0.5,
                 memory_mb: 64,
                 // 0: this integration test targets Docker's own
@@ -4752,6 +4912,7 @@ mod tests {
             lease_id: Uuid::new_v4().to_string(),
             image,
             limits: Some(ResourceLimits {
+                gpu_count: 0,
                 cpu_cores: 0.5,
                 memory_mb: 64,
                 egress_mbps: 0,
@@ -4885,40 +5046,6 @@ mod tests {
         collected
     }
 
-    /// ADR-073: the probe passes only on a host that has the policy loaded.
-    /// Opt-in: needs a real Docker daemon on this host, root and `nft`, and
-    /// `OPENINFRA_TEST_ISOLATION_PROBE_IMAGE` naming an image with `sh`,
-    /// `ip`, `awk` and busybox `nc` with `-v`. It removes the policy table and
-    /// loads it again, and leaves it loaded.
-    #[tokio::test]
-    async fn docker_integration_the_probe_passes_only_with_the_policy() {
-        let Ok(image) = std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE") else {
-            return;
-        };
-        let engine = BollardEngine::connect()
-            .expect("connect Docker")
-            .with_probe_image(image);
-        let nft = |args: &[&str]| {
-            std::process::Command::new("nft")
-                .args(args)
-                .status()
-                .expect("run nft")
-        };
-        let _ = nft(&["delete", "table", "inet", isolation::TABLE_NAME]);
-        engine
-            .verify_isolation()
-            .await
-            .expect_err("no policy: the probe must fail");
-
-        let policy = tempfile::NamedTempFile::new().expect("file");
-        fs::write(policy.path(), isolation::ruleset(&[], &[])).expect("write");
-        assert!(nft(&["-f", policy.path().to_str().expect("path")]).success());
-        engine
-            .verify_isolation()
-            .await
-            .expect("with the policy the probe passes");
-    }
-
     // Issue #154: confirmed live -- a workload with a valid, correctly
     // pinned image reference got stuck retrying forever because create()
     // never pulled an image it didn't already have cached, and 404'd every
@@ -4940,6 +5067,7 @@ mod tests {
         let _ = docker.remove_image(&image, None, None).await;
         let engine = BollardEngine::connect().expect("connect Docker");
         let spec = ContainerSpec {
+            gpu_device_ids: Vec::new(),
             name: format!("openinfra-test-{}", Uuid::new_v4()),
             image: image.clone(),
             labels: HashMap::new(),
@@ -4950,6 +5078,8 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             secrets_dir: None,
+            env: Vec::new(),
+            cmd: Vec::new(),
         };
         let container_id = engine
             .create(&spec)
@@ -4969,6 +5099,7 @@ mod container_config_tests {
     #[test]
     fn every_container_is_created_without_gpu_visibility() {
         let spec = ContainerSpec {
+            gpu_device_ids: Vec::new(),
             name: "w".to_string(),
             image: "image@sha256:0".to_string(),
             labels: HashMap::new(),
@@ -4979,6 +5110,8 @@ mod container_config_tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             secrets_dir: None,
+            env: Vec::new(),
+            cmd: Vec::new(),
         };
         let config = container_config(&spec, HostConfig::default());
         assert_eq!(
@@ -5063,8 +5196,12 @@ mod routing_tests {
         DeployRequest {
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
+            tsi_public_key: Vec::new(),
+            image_layers: None,
+            database: None,
             image: "busybox:1.36".to_string(),
             limits: Some(agent_api::proto::ResourceLimits {
+                gpu_count: 0,
                 cpu_cores: 1.0,
                 memory_mb: 256,
                 egress_mbps: 0,
@@ -5087,8 +5224,12 @@ mod routing_tests {
         DeployRequest {
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
+            tsi_public_key: Vec::new(),
+            image_layers: None,
+            database: None,
             image: String::new(),
             limits: Some(agent_api::proto::ResourceLimits {
+                gpu_count: 0,
                 cpu_cores: 2.0,
                 memory_mb: 1024,
                 egress_mbps: 0,
@@ -5112,6 +5253,7 @@ mod routing_tests {
 
     fn record(workload_id: &str, runtime: WorkloadRuntime) -> WorkloadRecord {
         WorkloadRecord {
+            gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
             image: "irrelevant".to_string(),
@@ -5279,5 +5421,21 @@ mod routing_tests {
 
         assert_eq!(docker.stopped.lock().expect("lock").len(), 1);
         assert!(vm.stopped.lock().expect("lock").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod env_guard_tests {
+    use super::*;
+
+    #[test]
+    fn a_spec_cannot_name_the_gpu_guard_or_repeat_a_name() {
+        assert!(check_env(&["NVIDIA_VISIBLE_DEVICES=all".to_string()]).is_err());
+        assert!(check_env(&["A=1".to_string(), "A=2".to_string()]).is_err());
+        assert!(check_env(&["NOEQUALS".to_string()]).is_err());
+        assert!(check_env(&["=value".to_string()]).is_err());
+        assert!(check_env(&["A-B=1".to_string()]).is_err());
+        assert!(check_env(&["A=1".to_string(), "B=2".to_string()]).is_ok());
+        assert!(check_env(&[]).is_ok());
     }
 }

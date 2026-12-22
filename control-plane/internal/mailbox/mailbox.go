@@ -382,13 +382,14 @@ type Logger interface {
 // Server is the mailbox's HTTP surface: the two ADR-045 §4 operations.
 type Server struct {
 	store     *Store
+	secrets   *SecretUpdateStore
 	validator ChainValidator
 	log       Logger
 }
 
 // NewServer builds the mailbox server.
 func NewServer(store *Store, validator ChainValidator, log Logger) *Server {
-	return &Server{store: store, validator: validator, log: log}
+	return &Server{store: store, secrets: NewSecretUpdateStore(), validator: validator, log: log}
 }
 
 // Handler returns the HTTP handler: PUT/GET /envelopes/{lease_id}. Any
@@ -396,6 +397,17 @@ func NewServer(store *Store, validator ChainValidator, log Logger) *Server {
 // operations).
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc(secretUpdatesPathBase, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPut:
+			s.putSecretUpdate(w, r)
+		case http.MethodGet:
+			s.getSecretUpdate(w, r)
+		default:
+			w.Header().Set("Allow", "GET, PUT")
+			writeError(w, http.StatusMethodNotAllowed, "mailbox supports GET and PUT on secret updates only")
+		}
+	})
 	mux.HandleFunc("/envelopes/", func(w http.ResponseWriter, r *http.Request) {
 		leaseID, err := leaseIDFromPath(r.URL.Path)
 		if err != nil {

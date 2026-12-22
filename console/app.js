@@ -1,0 +1,100 @@
+// Stage C0 page (ADR-063 §4-§5): read-only finalized-head status and the provider
+// catalogue, both from the in-browser light client. Renders with textContent only
+// (ADR-063 §7). Signs nothing.
+import { describeStatus, parseFinalizedHeader } from './src/chain-status.js';
+import { connectChain } from './src/light-client.js';
+import { listProviders } from './src/catalogue.js';
+import { RESOURCE_MARKET_BOUNDS } from './src/bounds.js';
+import { NETWORK_CONFIGURED } from './src/network-config.js';
+
+const statusElement = document.getElementById('status');
+const bodyElement = document.getElementById('catalogue-body');
+const catalogueStatus = document.getElementById('catalogue-status');
+const CATALOGUE_REFRESH_MS = 60_000;
+
+function renderStatus(status) {
+  statusElement.textContent = status.text;
+  statusElement.dataset.state = status.state;
+}
+
+function renderCatalogue(result) {
+  bodyElement.replaceChildren();
+  for (const entry of result.providers) {
+    const row = document.createElement('tr');
+    const cells = [
+      entry.accountId,
+      String(entry.offer.cpu),
+      entry.offer.ram.toString(),
+      entry.offer.storage.toString(),
+      entry.available ? `${entry.available.cpu} CPU / ${entry.available.ram} RAM / ${entry.available.storage} stockage` : 'incohérent',
+      new TextDecoder().decode(entry.offer.zone) || '(non déclaré)',
+    ];
+    for (const value of cells) {
+      const cell = document.createElement('td');
+      cell.textContent = value;
+      row.append(cell);
+    }
+    bodyElement.append(row);
+  }
+  catalogueStatus.textContent = result.providers.length === 0
+    ? 'Aucune offre finalisée trouvée.'
+    : `${result.providers.length} offre(s), lues depuis le client léger.` + (result.truncated ? ' Liste tronquée : limite de pages atteinte.' : '');
+}
+
+async function main() {
+  if (!NETWORK_CONFIGURED) {
+    document.getElementById('network-notice').hidden = false;
+    renderStatus({ state: 'error', text: 'Aucun réseau configuré : la console ne se connecte à rien.' });
+    catalogueStatus.textContent = 'Catalogue indisponible sans réseau configuré.';
+    return;
+  }
+  let chainSpec;
+  try {
+    const response = await fetch('./chain-spec.json', { cache: 'no-store' });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    chainSpec = await response.text();
+  } catch (error) {
+    renderStatus({ state: 'error', text: 'Spécification de chaîne introuvable (' + error.message + '). La console ne peut pas lire le réseau.' });
+    return;
+  }
+
+  let last = null;
+  const tick = () => renderStatus(describeStatus(last, Date.now()));
+  let refreshTimer = null;
+
+  const connection = connectChain({
+    chainSpec,
+    onError: (message) => renderStatus({ state: 'error', text: 'Erreur du client léger : ' + message }),
+    onNotification: (message) => {
+      if (message.method !== 'chain_finalizedHead') return;
+      const head = parseFinalizedHeader(message.params && message.params.result);
+      if (!head) return;
+      last = { number: head.number, seenAtMs: Date.now() };
+      tick();
+    },
+  });
+
+  const refreshCatalogue = async () => {
+    try {
+      const result = await listProviders((method, params) => connection.request(method, params), RESOURCE_MARKET_BOUNDS);
+      renderCatalogue(result);
+    } catch (error) {
+      catalogueStatus.textContent = 'Lecture du catalogue impossible : ' + error.message;
+    }
+  };
+
+  connection
+    .request('chain_subscribeFinalizedHeads', [])
+    .then(() => refreshCatalogue())
+    .catch((error) => renderStatus({ state: 'error', text: 'Abonnement aux têtes refusé : ' + error.message }));
+
+  refreshTimer = setInterval(refreshCatalogue, CATALOGUE_REFRESH_MS);
+  tick();
+  setInterval(tick, 5_000);
+  window.addEventListener('pagehide', () => {
+    clearInterval(refreshTimer);
+    connection.stop();
+  });
+}
+
+main();

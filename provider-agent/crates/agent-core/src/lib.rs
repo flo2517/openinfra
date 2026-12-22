@@ -1,18 +1,24 @@
+pub mod alarm;
 pub mod callerauth;
 pub mod composite;
 pub mod disconnect;
 pub mod endpoint_pool;
+pub mod epoch_fence;
 pub mod errors;
 pub mod eventlog;
 pub mod float;
 pub mod identity;
 pub mod local_state;
 pub mod observation;
+pub mod portal_keys;
 pub mod queue_entry;
 pub mod secret_update;
+pub mod tenant_metrics;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+pub use portal_keys::{PortalKeyError, PortalKeys};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AgentConfig {
@@ -127,9 +133,22 @@ pub struct ControlPlaneSettings {
     /// sequence with bounded failover (see `endpoint_pool`).
     #[serde(default)]
     pub endpoints: Vec<String>,
+    /// ADR-027 Amendment 1: the Ed25519 public keys (64 hex characters) of the
+    /// Portals this Agent takes commands from. Several keys cover several
+    /// Portals (ADR-064) and key rotation.
+    #[serde(default)]
+    pub portal_keys: Vec<String>,
+    /// An optional file with one more such key per line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portal_keys_file: Option<PathBuf>,
 }
 
 impl ControlPlaneSettings {
+    /// The pinned Portal keys from `portal_keys` and `portal_keys_file`.
+    pub fn load_portal_keys(&self) -> Result<PortalKeys, PortalKeyError> {
+        PortalKeys::load(&self.portal_keys, self.portal_keys_file.as_deref())
+    }
+
     /// The ordered endpoint list the Agent tries. `endpoints` wins when set;
     /// otherwise the list is the one-item `endpoint`.
     pub fn endpoint_list(&self) -> Vec<String> {
@@ -445,11 +464,6 @@ pub struct ExecutorSettings {
     /// Agent running in a container needs the same host path mounted into it.
     #[serde(default = "default_secrets_dir")]
     pub secrets_dir: PathBuf,
-    /// ADR-073: the image (pinned by digest) the Agent runs to check that
-    /// the host enforces the workload network policy. It needs `sh`, `ip`,
-    /// `awk` and busybox `nc` with `-v`.
-    #[serde(default = "default_isolation_probe_image")]
-    pub isolation_probe_image: String,
     /// ADR-033 §6/§7: the VM-workload ceiling, independent of
     /// `max_workloads` -- VMs carry meaningfully heavier per-instance
     /// overhead (a full guest kernel and its own memory footprint before
@@ -463,6 +477,10 @@ pub struct ExecutorSettings {
     /// ignored (see `VmExecutor::deploy`).
     #[serde(default)]
     pub max_vm_workloads: usize,
+    /// ADR-054 §5: whether this Agent may hand GPUs to containers. Off unless
+    /// an operator turns it on; while off, a request for a GPU is refused.
+    #[serde(default)]
+    pub gpu_passthrough: bool,
     /// Policy ceiling on a VM workload's declared vcpu count, the same
     /// defense-in-depth role `max_cpu_cores` plays for Docker workloads.
     #[serde(default = "default_max_vm_vcpus")]
@@ -544,11 +562,6 @@ fn default_setpriv_binary() -> PathBuf {
     PathBuf::from("setpriv")
 }
 
-/// busybox 1.37.0 (musl), the multi-platform index digest.
-pub fn default_isolation_probe_image() -> String {
-    "busybox@sha256:5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092".to_string()
-}
-
 fn default_secrets_dir() -> PathBuf {
     PathBuf::from("/run/openinfra/secrets")
 }
@@ -571,10 +584,10 @@ impl Default for ExecutorSettings {
             pids_limit: 128,
             max_egress_mbps: 10_000,
             secrets_dir: default_secrets_dir(),
-            isolation_probe_image: default_isolation_probe_image(),
             // ADR-033 §7: VM support is off by default, full stop --
             // even on hardware that would otherwise pass the KVM probe.
             max_vm_workloads: 0,
+            gpu_passthrough: false,
             max_vm_vcpus: default_max_vm_vcpus(),
             max_vm_memory_mb: default_max_vm_memory_mb(),
             vm_image_cache_dir: default_vm_image_cache_dir(),
@@ -610,6 +623,8 @@ impl Default for AgentConfig {
             control_plane: ControlPlaneSettings {
                 endpoint: "https://127.0.0.1:50051".to_string(),
                 endpoints: Vec::new(),
+                portal_keys: Vec::new(),
+                portal_keys_file: None,
             },
             executor: ExecutorSettings::default(),
             chain: ChainSettings::default(),
@@ -630,6 +645,8 @@ mod control_plane_settings_tests {
         ControlPlaneSettings {
             endpoint: endpoint.to_string(),
             endpoints: endpoints.iter().map(|e| e.to_string()).collect(),
+            portal_keys: Vec::new(),
+            portal_keys_file: None,
         }
     }
 

@@ -74,10 +74,10 @@ type Header struct {
 	ExtrinsicsRoot string `json:"extrinsicsRoot"`
 }
 
-// Block is the subset of chain_getBlock's result the issue #51 relay
-// needs: the header (for the block number) and the encoded extrinsics
-// (scanned for a submitted extrinsic's hash). Justifications and the
-// rest of the block payload are deliberately not decoded.
+// Block is the subset of chain_getBlock's result this package needs: the
+// header (for the block number) and the encoded extrinsics (scanned for a
+// submitted extrinsic's hash). Justifications and the rest of the block
+// payload are deliberately not decoded.
 type Block struct {
 	Header     Header   `json:"header"`
 	Extrinsics []string `json:"extrinsics"`
@@ -175,11 +175,18 @@ func (c *RPCClient) HeaderAt(ctx context.Context, hash string) (Header, error) {
 // submitted extrinsics (comparing blake2_256 of each encoded extrinsic
 // against the hash author_submitExtrinsic returned).
 func (c *RPCClient) Block(ctx context.Context, hash string) (Block, error) {
-	var block Block
-	if err := c.call(ctx, "chain_getBlock", []any{hash}, &block); err != nil {
+	// A node answers with a signed block: the block is nested under "block",
+	// next to its justifications.
+	var signed struct {
+		Block *Block `json:"block"`
+	}
+	if err := c.call(ctx, "chain_getBlock", []any{hash}, &signed); err != nil {
 		return Block{}, err
 	}
-	return block, nil
+	if signed.Block == nil {
+		return Block{}, fmt.Errorf("chain_getBlock %s: the answer holds no block", hash)
+	}
+	return *signed.Block, nil
 }
 
 // BlockHashAt returns the canonical (best-chain) hash at a height, or

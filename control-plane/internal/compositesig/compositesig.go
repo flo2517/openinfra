@@ -179,6 +179,19 @@ func (k *PrivateKey) ParamSet() ParamSet { return k.ps }
 // Seed returns a copy of the 64-byte seed. Treat it as secret.
 func (k *PrivateKey) Seed() []byte { return append([]byte(nil), k.seed[:]...) }
 
+// Wipe zeroes the seed and the Ed25519 key held by k. The ML-DSA key comes
+// from a library that exposes no way to clear it, so it is only released. k
+// cannot sign after Wipe: use it only to take its public key, then call Wipe.
+func (k *PrivateKey) Wipe() {
+	for i := range k.seed {
+		k.seed[i] = 0
+	}
+	for i := range k.ed {
+		k.ed[i] = 0
+	}
+	k.ml = nil
+}
+
 // PublicKey returns the composite public key, ed25519_pk || mldsa_pk.
 func (k *PrivateKey) PublicKey() []byte {
 	pub := make([]byte, 0, k.ps.PublicKeySize())
