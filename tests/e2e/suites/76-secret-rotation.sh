@@ -115,12 +115,14 @@ restart_agent() {
 }
 
 host_file_for() { echo "$secrets_dir/$1/db"; }
-container_db() { docker exec "openinfra-$1" cat /run/openinfra/secrets/db 2>/dev/null || true; }
+# docker cp reads the file through the container's own mount, so the workload
+# image needs no shell or cat (pause has neither, and it stays up).
+container_db() { docker cp "openinfra-$1:/run/openinfra/secrets/db" - 2>/dev/null | tar -xO 2>/dev/null || true; }
 
 # --- row 1: setting OFF: submit with a secret, deploy, then no sync requests ---
 # registry.k8s.io/pause, not busybox: the workload carries no command, so busybox's
-# default `sh` reads EOF and exits at once, and the container is then not running for
-# the docker exec that reads the secret. pause stays up, as suite 70's row 1 does.
+# default `sh` reads EOF and exits at once, and the container is then not running.
+# pause stays up, as suite 70's row 1 does.
 row1_workload="$(uuidgen)"
 row1_out="$test_dir/row1.out"
 set +e
