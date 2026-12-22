@@ -78,7 +78,7 @@ agent_port=50132
 # A per-run zone: the Agent declares it, and the workload asks for it, so the
 # chain can only place the lease on this Agent (stopped Agents stay on chain).
 zone_92="e2e-92-$(date +%s)-$RANDOM"
-provider_id="$(E2E_AGENT_ZONE="$zone_92" start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
+provider_id="$(E2E_AGENT_ZONE="$zone_92" start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}" | tail -n 1)" \
   || fail "pull agent failed to join/start (see $agent_dir/start.log)"
 register_cleanup "kill \"\$(cat '$agent_dir/agent.pid' 2>/dev/null)\" >/dev/null 2>&1 || true"
 log "pull agent joined as $provider_id in zone $zone_92 (mailbox http://127.0.0.1:${mailbox_port}, port $agent_port)"
@@ -89,7 +89,9 @@ wait_until 120 2 "the Agent's encryption key publication (start.log)" \
 
 # --- the tenant wallet and the Terraform run --------------------------------
 tenant_key="$test_dir/tenant.key"
-"$tenantctl" object key --key "$tenant_key" >/dev/null 2>&1 || fail "tenantctl object key could not make the tenant key"
+# A throwaway 32-byte seed, made as suite 95 makes its storage key; object key reads it.
+(umask 077 && head -c 32 /dev/urandom > "$tenant_key")
+"$tenantctl" object key --key "$tenant_key" >/dev/null || fail "tenantctl object key could not read the tenant key"
 export OPENINFRA_KEYSTORE_PASSPHRASE="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 
 # terraform from the official image: a shim on PATH runs it with host networking,
