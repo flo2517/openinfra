@@ -83,20 +83,28 @@ def _is_lease_id(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 1 << 64
 
 
-def sealing_key_for_lease(rpc: RpcCall, lease_id: int) -> tuple[bytes, bytes]:
-    """(provider, public key) for a lease, both read at the finalized head.
+def sealing_key_for_lease(
+    rpc: RpcCall, lease_id: int, spec_hash: bytes, consumer_public: bytes
+) -> tuple[bytes, bytes]:
+    """(provider, public key) for a lease this consumer committed to, all read at the finalized head.
 
-    The provider is the one the lease names in finalized chain state, never a caller's choice: a spec sealed
-    to a provider the lease does not name would go to the wrong machine. A lease that does not exist, or a
-    provider with no published key (not eligible for v2), is refused loudly, as tenantclient does.
+    Refused unless the lease's consumer is the caller's account and its resource hash is the committed spec hash,
+    as Go's flow checks before it seals. The provider is the one the lease names, never a caller's choice. A
+    provider with no published key (not eligible for v2) is refused loudly.
     """
     if not _is_lease_id(lease_id):
         raise DeliveryError("the lease id must be an integer in u64 (a bool is not one)")
+    if len(spec_hash) != 32 or len(consumer_public) != 32:
+        raise DeliveryError("the spec hash and the consumer account are 32 bytes")
     head = rpc("chain_getFinalizedHead", [])
     raw = rpc("state_getStorage", ["0x" + lease_storage_key(lease_id).hex(), head])
     if raw is None:
         raise DeliveryError(f"lease {lease_id} does not exist at the finalized head")
     lease = decode_lease(bytes.fromhex(raw[2:]))
+    if lease.consumer != consumer_public:
+        raise DeliveryError(f"lease {lease_id} names another consumer; refusing to seal")
+    if lease.resource_hash != spec_hash:
+        raise DeliveryError(f"lease {lease_id} carries another spec hash; refusing to seal")
     key_raw = rpc("state_getStorage", ["0x" + encryption_keys_storage_key(lease.provider).hex(), head])
     if key_raw is None:
         raise DeliveryError(f"provider {lease.provider.hex()} (lease {lease_id}) has no published encryption key")
@@ -170,5 +178,5 @@ def sealing_target(
 ) -> tuple[int, bytes, bytes]:
     """(lease id, provider, provider key) for a spec this consumer submitted, all from finalized state."""
     lease_id = wait_for_scheduled_workload(rpc, spec_hash, consumer_public, timeout, poll, sleep, clock)
-    provider, key = sealing_key_for_lease(rpc, lease_id)
+    provider, key = sealing_key_for_lease(rpc, lease_id, spec_hash, consumer_public)
     return lease_id, provider, key

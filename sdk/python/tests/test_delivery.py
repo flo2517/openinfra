@@ -127,20 +127,25 @@ def test_the_schedule_call_is_the_one_the_schedule_encoder_makes(monkeypatch):
     assert seen["seed"] == b"\x05" * 32 and seen["genesis"] == b"\x06" * 32
 
 
+
 from tenant_sdk.delivery import sealing_key_for_lease  # noqa: E402
 from tenant_sdk.storage import lease_storage_key  # noqa: E402
 
+D1_CONSUMER = bytes([0x41]) * 32
+D1_SPEC = bytes([0x42]) * 32
 
-def _lease_value(provider: bytes) -> bytes:
-    # decode_lease layout: provider 0..32, resource hash 64..96,
-    # start u32 at 96, end u32 at 100, state byte at 104. Zero-filled except the provider.
+
+def _lease_record(provider: bytes, consumer: bytes = D1_CONSUMER, resource: bytes = D1_SPEC) -> bytes:
+    # decode_lease layout: provider 0..32, consumer 32..64, resource hash 64..96, start, end, state.
     value = bytearray(105)
     value[0:32] = provider
+    value[32:64] = consumer
+    value[64:96] = resource
     return bytes(value)
 
 
 def _chain(leases: dict, keys: dict, head: str = "0x" + "aa" * 32):
-    """A fake RPC over a finalized head: lease records and EncryptionKeys by key bytes."""
+    """A fake RPC over one finalized head: lease records and EncryptionKeys by key."""
     seen = []
 
     def rpc(method, params):
@@ -169,24 +174,37 @@ def test_the_sealing_key_is_the_one_of_the_provider_the_lease_names():
     other = b"\x32" * 32
     key_named = bytes([1]) * 1216
     key_other = bytes([2]) * 1216
-    rpc = _chain({9: _lease_value(named)}, {named: key_named, other: key_other})
-    provider, key = sealing_key_for_lease(rpc, 9)
-    assert provider == named and key == key_named
+    rpc = _chain({9: _lease_record(named)}, {named: key_named, other: key_other})
+    assert sealing_key_for_lease(rpc, 9, D1_SPEC, D1_CONSUMER) == (named, key_named)
+
+
+def test_a_lease_with_someone_elses_spec_hash_is_refused():
+    provider = b"\x33" * 32
+    rpc = _chain({9: _lease_record(provider, resource=b"\x99" * 32)}, {provider: bytes(1216)})
+    with pytest.raises(DeliveryError, match="another spec hash"):
+        sealing_key_for_lease(rpc, 9, D1_SPEC, D1_CONSUMER)
+
+
+def test_a_lease_with_another_consumer_is_refused():
+    provider = b"\x34" * 32
+    rpc = _chain({9: _lease_record(provider, consumer=b"\x98" * 32)}, {provider: bytes(1216)})
+    with pytest.raises(DeliveryError, match="another consumer"):
+        sealing_key_for_lease(rpc, 9, D1_SPEC, D1_CONSUMER)
 
 
 def test_a_lease_that_does_not_exist_is_refused():
     with pytest.raises(DeliveryError):
-        sealing_key_for_lease(_chain({}, {}), 9)
+        sealing_key_for_lease(_chain({}, {}), 9, D1_SPEC, D1_CONSUMER)
 
 
 def test_a_provider_without_a_key_is_refused_loudly():
     with pytest.raises(DeliveryError):
-        sealing_key_for_lease(_chain({9: _lease_value(b"\x33" * 32)}, {}), 9)
+        sealing_key_for_lease(_chain({9: _lease_record(b"\x35" * 32)}, {}), 9, D1_SPEC, D1_CONSUMER)
 
 
 @pytest.mark.parametrize("lease_id", [True, False, -1, 1 << 64])
 def test_a_bool_or_out_of_range_lease_id_is_refused(lease_id):
     with pytest.raises(DeliveryError):
-        sealing_key_for_lease(_chain({}, {}), lease_id)
+        sealing_key_for_lease(_chain({}, {}), lease_id, D1_SPEC, D1_CONSUMER)
     with pytest.raises(DeliveryError):
         put_envelope("http://127.0.0.1:1", lease_id, b"x", b"y")

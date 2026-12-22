@@ -67,8 +67,11 @@ def _scheduled(lease_id: int, consumer: bytes) -> str:
 
 
 def _lease_record(provider: bytes) -> bytes:
+    # The lease names this consumer and this spec hash, so the sealing checks pass for the honest path.
     value = bytearray(105)
     value[0:32] = provider
+    value[32:64] = CONSUMER
+    value[64:96] = SPEC
     return bytes(value)
 
 
