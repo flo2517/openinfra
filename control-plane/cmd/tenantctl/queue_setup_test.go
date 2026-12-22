@@ -38,8 +38,8 @@ func setupInputs(t *testing.T, ownerHex string, maxReceives string) (wallet, rep
 	return wallet, replicas, policy
 }
 
-func setupArgs(wallet, replicas, policy, out, version string) []string {
-	return []string{"--wallet", wallet, "--queue-id-hex", hex.EncodeToString([]byte("orders")),
+func setupArgs(t *testing.T, wallet, replicas, policy, out, version string) []string {
+	return []string{"--wallet", wallet, "--chain", fakeChain(t, [32]byte{1}), "--queue-id-hex", hex.EncodeToString([]byte("orders")),
 		"--replicas-file", replicas, "--policy-file", policy, "--version", version, "--out", out}
 }
 
@@ -47,7 +47,7 @@ func TestSetupWritesAVerifiedBundleAndIsIdempotent(t *testing.T) {
 	wallet, replicas, policy := setupInputs(t, "", "3")
 	out := filepath.Join(t.TempDir(), "orders.bundle.json")
 	var w bytes.Buffer
-	if err := runQueueSetup(setupArgs(wallet, replicas, policy, out, "1"), &w); err != nil {
+	if err := runQueueSetup(setupArgs(t, wallet, replicas, policy, out, "1"), &w); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(out)
@@ -63,7 +63,7 @@ func TestSetupWritesAVerifiedBundleAndIsIdempotent(t *testing.T) {
 	}
 	// Same policy, same version: nothing is rewritten.
 	var again bytes.Buffer
-	if err := runQueueSetup(setupArgs(wallet, replicas, policy, out, "1"), &again); err != nil {
+	if err := runQueueSetup(setupArgs(t, wallet, replicas, policy, out, "1"), &again); err != nil {
 		t.Fatalf("the same setup again must succeed: %v", err)
 	}
 	if !strings.Contains(again.String(), "already set") {
@@ -78,15 +78,15 @@ func TestSetupWritesAVerifiedBundleAndIsIdempotent(t *testing.T) {
 func TestSetupRefusesOlderAndDifferentPolicies(t *testing.T) {
 	wallet, replicas, policy := setupInputs(t, "", "3")
 	out := filepath.Join(t.TempDir(), "orders.bundle.json")
-	if err := runQueueSetup(setupArgs(wallet, replicas, policy, out, "2"), &bytes.Buffer{}); err != nil {
+	if err := runQueueSetup(setupArgs(t, wallet, replicas, policy, out, "2"), &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := runQueueSetup(setupArgs(wallet, replicas, policy, out, "1"), &bytes.Buffer{}); err == nil ||
+	if err := runQueueSetup(setupArgs(t, wallet, replicas, policy, out, "1"), &bytes.Buffer{}); err == nil ||
 		!strings.Contains(err.Error(), "refusing the older policy") {
 		t.Fatalf("an older version must be refused, got %v", err)
 	}
 	_, _, changed := setupInputs(t, hexOwner(t, wallet), "4")
-	if err := runQueueSetup([]string{"--wallet", wallet, "--queue-id-hex", hex.EncodeToString([]byte("orders")),
+	if err := runQueueSetup([]string{"--wallet", wallet, "--chain", fakeChain(t, [32]byte{1}), "--queue-id-hex", hex.EncodeToString([]byte("orders")),
 		"--replicas-file", replicas, "--policy-file", changed, "--version", "2", "--out", out}, &bytes.Buffer{}); err == nil ||
 		!strings.Contains(err.Error(), "different policy") {
 		t.Fatalf("a different policy under the same version must be refused, got %v", err)
@@ -107,7 +107,7 @@ func TestSetupRefusesAWalletThatIsNotTheOwner(t *testing.T) {
 	stranger := strings.Repeat("07", 32)
 	wallet, replicas, policy := setupInputs(t, stranger, "3")
 	out := filepath.Join(t.TempDir(), "orders.bundle.json")
-	if err := runQueueSetup(setupArgs(wallet, replicas, policy, out, "1"), &bytes.Buffer{}); err == nil {
+	if err := runQueueSetup(setupArgs(t, wallet, replicas, policy, out, "1"), &bytes.Buffer{}); err == nil {
 		t.Fatal("a wallet that is not the policy's owner must not write a bundle")
 	}
 	if _, err := os.Stat(out); err == nil {

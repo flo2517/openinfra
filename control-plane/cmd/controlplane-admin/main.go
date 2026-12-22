@@ -54,6 +54,8 @@
 //     read-back value from finalized storage, never an assumed success.
 //     make dev-up wires `--enable` in after the dev funding step,
 //     idempotently.
+//   - portal-key (ADR-027 Amendment 1): prints the public key an Agent
+//     operator pins to accept this Portal. Read-only, needs no credential.
 //
 // Each subcommand only connects to the credential store it actually
 // needs -- user/API-key/role commands never touch the chain,
@@ -65,6 +67,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -73,6 +76,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/eventlog"
+	"github.com/openinfra/network/internal/pki"
 	"github.com/openinfra/network/internal/portalindex"
 	"github.com/openinfra/network/internal/projects"
 	"github.com/openinfra/network/internal/providerjoin"
@@ -108,9 +112,35 @@ func run(args []string) error {
 		return runSetOnChainScheduling(ctx, args)
 	case "export-workload-log":
 		return runExportWorkloadLog(ctx, args)
+	case "portal-key":
+		return runPortalKey(args, os.Stdout)
 	default:
 		return usageError()
 	}
+}
+
+// runPortalKey prints the public key Agents pin to take commands from this
+// Portal (ADR-027 Amendment 1). It reads only the Agent client certificate,
+// named by the argument or by AGENT_CLIENT_TLS_CERT_FILE: no database, chain
+// or private key.
+func runPortalKey(args []string, out io.Writer) error {
+	path := os.Getenv("AGENT_CLIENT_TLS_CERT_FILE")
+	if len(args) == 2 {
+		path = args[1]
+	}
+	if len(args) > 2 || path == "" {
+		return errors.New("usage: controlplane-admin portal-key [agent-client-certificate.pem] (default: AGENT_CLIENT_TLS_CERT_FILE)")
+	}
+	certificate, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read Agent client certificate: %w", err)
+	}
+	key, err := pki.PortalKey(certificate)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, key)
+	return err
 }
 
 // runExportWorkloadLog writes one workload's WORKLOAD_LIFECYCLE history to a
@@ -615,5 +645,5 @@ func parseUpholdOrReject(value string) (bool, error) {
 }
 
 func usageError() error {
-	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> | fund-account <account-hex> <amount> | set-on-chain-scheduling --enable|--disable [--i-know-this-is-not-dev]>")
+	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> | fund-account <account-hex> <amount> | set-on-chain-scheduling --enable|--disable [--i-know-this-is-not-dev] | portal-key [agent-client-certificate.pem]>")
 }

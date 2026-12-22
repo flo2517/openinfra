@@ -48,7 +48,7 @@ jobs:
           REQUESTED: ${{ inputs.suites }}
         run: |
           set -euo pipefail
-          allowed="60 70 75 80 90 95 97"
+          allowed="60 70 75 80 90 95 97 98"
           names=()
           for token in $REQUESTED; do
             case " $allowed " in
@@ -152,7 +152,10 @@ jobs:
           # shellcheck disable=SC2086 -- the names were validated above; word splitting is intended
           for name in $NAMES; do
             echo "::group::suite $name"
-            E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
+            # E2E_FUNCTIONS is read by suite 98 only (its gate), as on main: set only when that suite runs.
+            fn=0
+            case " $name " in *" 98-"*) fn=1 ;; esac
+            E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
               tests/e2e/run.sh "$name"
             rc=$?
             echo "::endgroup::"

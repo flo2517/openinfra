@@ -52,7 +52,7 @@ The index is the `#[runtime::pallet_index]` in `construct_runtime`. It is part o
 | 0–5 | `System`, `Timestamp`, `Sudo`, `Balances`, `Aura`, `Grandpa` | FRAME system pallets | |
 | 10 | `pallet-provider-registry` | Provider identity, lifecycle and stake bonding ([ADR-036](docs/adr/036-provider-slashing-economics.md)) | `register_provider`, `set_status`, `bond_stake`, `request_unbond`, `withdraw_unbonded` |
 | 11 | `pallet-resource-market` | Provider offers, zone/VM attributes and the committed-capacity ledger ([ADR-038 §4](docs/adr/038-on-chain-workload-orchestration.md)) | `announce_offer`, `remove_offer`, `declare_offer_attributes` |
-| 12 | `pallet-openinfra-lease` | Lease records and their state machine (`Created → Active → Completed / Expired / Disputed`); terminal transitions release capacity | `create_lease`, `update_lease_state` |
+| 12 | `pallet-openinfra-lease` | Lease records and their state machine (`Created → Active → Completed / Expired / Disputed`); terminal transitions release capacity | `create_lease`, `activate_lease` (provider), `request_completion` (consumer), `expire_lease` (anyone after the deadline), `dispute_lease` (consumer), `resolve_lease_dispute` (governance) |
 | 13 | `pallet-reputation` | Per-provider reputation vectors and scores | `submit_score`, `update_vector`, `record_availability` |
 | 14 | `pallet-openinfra-rewards` | Reward Points accounting | `claim_reward`, `settle_provider_reward` (ADR-047 §4; the root-gated `calculate_reward` was removed in ADR-047 §7 step 4) |
 | 15 | `pallet-availability` | Heartbeats and availability proofs ([ADR-047 §3](docs/adr/047-validator-driven-challenges-and-derived-rewards.md): root-issued challenges removed — validator rounds are the challenge mechanism) | `submit_heartbeat`, `submit_proof` |
@@ -62,7 +62,7 @@ The index is the `#[runtime::pallet_index]` in `construct_runtime`. It is part o
 | 19 | `pallet-scheduling` | The on-chain scheduling decision and deploy confirmation ([ADR-038](docs/adr/038-on-chain-workload-orchestration.md)) | `schedule_workload`, `confirm_deployed_by_provider`, `abandon_unstarted_lease`, `set_on_chain_scheduling` |
 | 21 | `pallet-governance` | Validator-quorum governance, two thirds of the active validator set plus a timelock ([ADR-049](docs/adr/049-decentralized-identity-governance-validators.md) stage A: **inert**, no runtime origin accepts it yet) | `propose`, `vote`, `execute`, `expire` |
 
-`pallet-scheduling-benchmarks` is a separate crate holding the benchmark suites for `pallet-scheduling`, `update_lease_state` and `pallet-governance`. It is separate because the pallets it seeds would otherwise create a dependency cycle.
+`pallet-scheduling-benchmarks` is a separate crate holding the benchmark suites for `pallet-scheduling`, `pallet-lease` and `pallet-governance`. It is separate because the pallets it seeds would otherwise create a dependency cycle.
 
 **On-chain scheduling is off by default.** `OnChainSchedulingEnabled` is a root-only switch. While it is off, the Control Plane schedules off chain and creates leases with `create_lease`. Turning it on makes `schedule_workload` the authoritative path, with capacity reserved in `pallet-resource-market` and released by the lease terminal hook.
 
@@ -163,7 +163,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these jobs:
 
 ## Security model
 
-- **Transport.** mTLS everywhere between the Control Plane and Agents. Internal certificates are Ed25519 only (RSA is allowed only for browser-facing HTTPS), and only X25519 or hybrid X25519MLKEM768 key exchange. NIST curves are refused in Go, in rustls and on the node's p2p transport ([ADR-048](docs/adr/048-no-nist-p256.md)).
+- **Transport.** mTLS everywhere between the Control Plane and Agents. Internal certificates are Ed25519 only (RSA is allowed only for browser-facing HTTPS), and only X25519 or hybrid X25519MLKEM768 key exchange. NIST curves are refused in Go, in rustls and on the node's p2p transport ([ADR-048](docs/adr/048-no-nist-p256.md)). An Agent takes commands only from the Portal keys its operator configured ([ADR-027 Amendment 1](docs/adr/027-mtls-pki-enrollment-rotation-revocation.md)).
 - **Post-quantum migration.** Long-lived identities are moving to composite Ed25519 + ML-DSA signatures, and stored encryption to hybrid X25519 + ML-KEM ([ADR-050](docs/adr/050-post-quantum-hybrid-signatures.md)).
 - **Workloads.** Every container gets CPU, memory and PID quotas, `cap_drop: ALL` and `no-new-privileges`. The Agent reaches Docker only through `docker-socket-proxy`.
 - **`CAP_NET_ADMIN`.** The Agent holds this one capability, to enforce each workload's egress reservation with `tc` ([ADR-025 §3](docs/adr/025-bandwidth-usage-reporting-and-rate-limit-enforcement.md)).

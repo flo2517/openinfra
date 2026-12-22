@@ -35,14 +35,15 @@ import (
 const queueFullMethodPrefix = "/openinfra.queue.v1.QueueService/"
 
 type queueFlags struct {
-	wallet      string
-	agent       string
-	genesisHex  string
-	providerHex string
-	leaseID     uint64
-	queueID     string
-	producerHex string
-	ttl         time.Duration
+	wallet        string
+	agent         string
+	genesisHex    string
+	providerHex   string
+	leaseID       uint64
+	queueID       string
+	producerHex   string
+	ttl           time.Duration
+	acceptGenesis bool
 }
 
 func registerQueueFlags(fs *flag.FlagSet, f *queueFlags) {
@@ -54,6 +55,7 @@ func registerQueueFlags(fs *flag.FlagSet, f *queueFlags) {
 	fs.StringVar(&f.queueID, "queue-id", "", "queue name (required)")
 	fs.StringVar(&f.producerHex, "producer-hex", "", "producer short id, 32 bytes hex (required)")
 	fs.DurationVar(&f.ttl, "ttl", 5*time.Minute, "how long the signed request stays valid")
+	fs.BoolVar(&f.acceptGenesis, "accept-genesis", false, "re-pin this wallet to --genesis-hex (only when you mean to use that network)")
 }
 
 func (f *queueFlags) check() error {
@@ -83,7 +85,7 @@ func queueHex32(name, s string) ([32]byte, error) {
 
 func runQueue(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: tenantctl queue create|setup|send|receive|ack|dead-letters|recover [flags]")
+		return errors.New("usage: tenantctl queue create|setup|consumer-key|genesis|version|send|receive|ack|dead-letters|recover [flags]")
 	}
 	switch args[0] {
 	case "receive":
@@ -100,6 +102,12 @@ func runQueue(args []string, out io.Writer) error {
 		return runQueueRecover(args[1:], out)
 	case "dead-letters":
 		return runQueueDeadLetters(args[1:], out)
+	case "consumer-key":
+		return runQueueConsumerKey(args[1:], out)
+	case "genesis":
+		return runQueueGenesis(args[1:], out)
+	case "version":
+		return runQueueVersion(args[1:], out)
 	}
 	return fmt.Errorf("unknown queue command %q", args[0])
 }
@@ -310,6 +318,9 @@ func callQueue(f *queueFlags, method string, msg proto.Message, resp proto.Messa
 		return err
 	}
 	path := queueFullMethodPrefix + method
+	if err := checkStoredGenesis(f.wallet, genesis, f.acceptGenesis); err != nil {
+		return err
+	}
 	headers, err := callerauth.SignedHeaders(key, genesis, provider, path, f.leaseID, f.ttl, time.Now(), callerauth.GRPCFrame(body))
 	if err != nil {
 		return err

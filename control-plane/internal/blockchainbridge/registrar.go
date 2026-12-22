@@ -210,7 +210,7 @@ const (
 	// in pallet-scheduling's TerminalLeaseBlocks map. #255's working
 	// rule bumps spec_version whenever calls or storage change; here it
 	// is STORAGE BEHAVIOUR that changes -- no call is added or re-encoded
-	// (update_lease_state keeps its exact SCALE shape, pallet-lease's
+	// (update_lease_state -- retired in spec 26 -- kept its exact SCALE shape, pallet-lease's
 	// transition table is untouched), so transaction_version stays 4.
 	// This is the flag-on prerequisite for ADR-038 §8's
 	// OnChainSchedulingEnabled (with issue #253's measured weights still
@@ -488,8 +488,18 @@ const (
 	// remove_offer_for and declare_offer_attributes_for (call_index 2, 3, 5)
 	// with AnnounceOrigin: the Agent publishes its own offer, so the bridge no
 	// longer has these calls to encode.
-	supportedSpecVersion        = 25
-	supportedTransactionVersion = 15
+	// spec_version 25 -> 26, transaction_version 15 -> 16 (issue #337, ADR-045
+	// Amendment 2): pallet-lease loses the root-gated update_lease_state
+	// (call_index 1, retired and never reused) and Config::LeaseOrigin, and
+	// gains the signed activate_lease (3, the lease's provider),
+	// expire_lease (4, anyone), dispute_lease (5, the consumer) and
+	// resolve_lease_dispute (6, governance). The Control Plane no longer
+	// signs Sudo for a lease: EnsureLeaseCreated submits create_lease,
+	// WaitLeaseActive waits for the provider's own activation, and
+	// EnsureLeaseCompleted signs request_completion as the (custodial)
+	// consumer.
+	supportedSpecVersion        = 26
+	supportedTransactionVersion = 16
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0
@@ -497,13 +507,18 @@ const (
 	setStatusCallIndex          = 1
 	leasePalletIndex            = 12
 	createLeaseCallIndex        = 0
-	updateLeaseStateCallIndex   = 1
-	leaseStateCreated           = 0
-	leaseStateActive            = 1
-	leaseStateCompleted         = 2
-	statusRegistered            = 0
-	statusVerified              = 1
-	statusActive                = 2
+	// requestCompletionCallIndex is pallet-lease's consumer-signed
+	// request_completion (Active -> Completed). call_index 1 is the retired
+	// update_lease_state and is never reused (ADR-045 Amendment 2).
+	requestCompletionCallIndex = 2
+	leaseStateCreated          = 0
+	leaseStateActive           = 1
+	leaseStateCompleted        = 2
+	leaseStateExpired          = 3
+	leaseStateDisputed         = 4
+	statusRegistered           = 0
+	statusVerified             = 1
+	statusActive               = 2
 
 	// minProviderStake mirrors the runtime's pallet-provider-registry
 	// MinStake (= MinProviderStake, blockchain/runtime/src/lib.rs).
@@ -582,6 +597,13 @@ var ErrActivationSelfService = errors.New("provider activation requires the prov
 // register_provider (call_index 0, signed by the Agent's key) before the
 // Control Plane attests it Verified. Callers surface this as a waiting state.
 var ErrRegistrationSelfService = errors.New("provider registration requires the provider's own register_provider")
+
+// ErrLeaseTerminalState reports that a lease being waited on reached a
+// state it can never leave towards Active (Completed, Expired or Disputed):
+// waiting longer is pointless, so WaitLeaseActive fails at once with this
+// distinct error instead of running its deadline out. Callers match it with
+// errors.Is; the wrapped message names the lease and the state.
+var ErrLeaseTerminalState = errors.New("lease reached a terminal or disputed state")
 
 type Registrar struct {
 	rpc          *RPCClient
@@ -692,10 +714,12 @@ func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64) (F
 	if err != nil {
 		return FinalizedLease{}, err
 	}
-	inner := []byte{leasePalletIndex, updateLeaseStateCallIndex}
-	inner = binary.LittleEndian.AppendUint64(inner, leaseID)
-	inner = append(inner, leaseStateCompleted)
-	if _, err := r.submitSigned(ctx, append([]byte{sudoPalletIndex, sudoCallIndex}, inner...), nonce, version, genesis); err != nil {
+	// ADR-045 Amendment 2: the bridge account IS the consumer of a custodial
+	// lease, so it completes the lease with the consumer-signed
+	// request_completion -- no Sudo wrapper on the lease path.
+	call := []byte{leasePalletIndex, requestCompletionCallIndex}
+	call = binary.LittleEndian.AppendUint64(call, leaseID)
+	if _, err := r.submitSigned(ctx, call, nonce, version, genesis); err != nil {
 		return FinalizedLease{}, err
 	}
 
@@ -733,8 +757,16 @@ func sameLeaseIdentity(actual, expected FinalizedLease) bool {
 		actual.End == expected.End
 }
 
-// EnsureLeaseActive returns only after the exact lease is Active in finalized storage.
-func (r *Registrar) EnsureLeaseActive(ctx context.Context, leaseID uint64, provider, resourceHash [32]byte, duration uint32) (FinalizedLease, error) {
+// EnsureLeaseCreated returns only after the exact lease exists in finalized
+// storage, Created or already Active. It is idempotent: an existing lease
+// that validates against the request is returned as found; otherwise the
+// bridge account (the lease's consumer) submits create_lease, signed and not
+// Sudo-wrapped, and the call waits for the lease to be finalized.
+//
+// ADR-045 Amendment 2: the Control Plane never moves a lease to Active -- the
+// lease's provider does, with its own activate_lease once its container
+// runs. WaitLeaseActive observes that.
+func (r *Registrar) EnsureLeaseCreated(ctx context.Context, leaseID uint64, provider, resourceHash [32]byte, duration uint32) (FinalizedLease, error) {
 	if duration == 0 || duration > 1_000_000 {
 		return FinalizedLease{}, errors.New("lease duration must be between 1 and 1000000 blocks")
 	}
@@ -765,32 +797,21 @@ func (r *Registrar) EnsureLeaseActive(ctx context.Context, leaseID uint64, provi
 		if err := r.validateLease(lease, provider, resourceHash, duration); err != nil {
 			return FinalizedLease{}, err
 		}
-		if lease.State == leaseStateActive {
+		if lease.State == leaseStateCreated || lease.State == leaseStateActive {
 			return lease, nil
 		}
-		if lease.State != leaseStateCreated {
-			return FinalizedLease{}, fmt.Errorf("lease %d has unsupported state %d", leaseID, lease.State)
-		}
+		return FinalizedLease{}, fmt.Errorf("%w: lease %d is in state %d", ErrLeaseTerminalState, leaseID, lease.State)
 	}
 	nonce, err := r.finalizedAccountNonce(ctx)
 	if err != nil {
 		return FinalizedLease{}, err
 	}
-	if !found {
-		call := []byte{leasePalletIndex, createLeaseCallIndex}
-		call = binary.LittleEndian.AppendUint64(call, leaseID)
-		call = append(call, provider[:]...)
-		call = append(call, resourceHash[:]...)
-		call = binary.LittleEndian.AppendUint32(call, duration)
-		if _, err := r.submitSigned(ctx, call, nonce, version, genesis); err != nil {
-			return FinalizedLease{}, err
-		}
-		nonce++
-	}
-	inner := []byte{leasePalletIndex, updateLeaseStateCallIndex}
-	inner = binary.LittleEndian.AppendUint64(inner, leaseID)
-	inner = append(inner, leaseStateActive)
-	if _, err := r.submitSigned(ctx, append([]byte{sudoPalletIndex, sudoCallIndex}, inner...), nonce, version, genesis); err != nil {
+	call := []byte{leasePalletIndex, createLeaseCallIndex}
+	call = binary.LittleEndian.AppendUint64(call, leaseID)
+	call = append(call, provider[:]...)
+	call = append(call, resourceHash[:]...)
+	call = binary.LittleEndian.AppendUint32(call, duration)
+	if _, err := r.submitSigned(ctx, call, nonce, version, genesis); err != nil {
 		return FinalizedLease{}, err
 	}
 	for {
@@ -802,13 +823,54 @@ func (r *Registrar) EnsureLeaseActive(ctx context.Context, leaseID uint64, provi
 			if err := r.validateLease(lease, provider, resourceHash, duration); err != nil {
 				return FinalizedLease{}, err
 			}
-			if lease.State == leaseStateActive {
+			if lease.State == leaseStateCreated || lease.State == leaseStateActive {
 				return lease, nil
 			}
+			return FinalizedLease{}, fmt.Errorf("%w: lease %d is in state %d", ErrLeaseTerminalState, leaseID, lease.State)
 		}
 		select {
 		case <-ctx.Done():
 			return FinalizedLease{}, ctx.Err()
+		case <-time.After(r.pollInterval):
+		}
+	}
+}
+
+// WaitLeaseActive polls finalized storage until the exact lease is Active and
+// returns it (with the finalized block at which Active was observed). It
+// submits nothing and holds no nonce: the transition is the provider's own
+// activate_lease (ADR-045 Amendment 2), this only watches for it, bounded by
+// ctx. A Completed, Expired or Disputed lease can never become Active, so it
+// fails immediately with ErrLeaseTerminalState; running out ctx returns an
+// error wrapping ctx.Err(). A lease that does not exist yet (or was released
+// by abandon_unstarted_lease) is polled like a Created one until ctx ends.
+func (r *Registrar) WaitLeaseActive(ctx context.Context, leaseID uint64, provider, resourceHash [32]byte, duration uint32) (FinalizedLease, error) {
+	if duration == 0 || duration > 1_000_000 {
+		return FinalizedLease{}, errors.New("lease duration must be between 1 and 1000000 blocks")
+	}
+	for {
+		lease, found, err := r.finalizedLease(ctx, leaseID)
+		if err != nil {
+			if ctx.Err() != nil {
+				return FinalizedLease{}, fmt.Errorf("lease %d not Active in finalized state: %w", leaseID, ctx.Err())
+			}
+			return FinalizedLease{}, err
+		}
+		if found {
+			if err := r.validateLease(lease, provider, resourceHash, duration); err != nil {
+				return FinalizedLease{}, err
+			}
+			switch lease.State {
+			case leaseStateActive:
+				return lease, nil
+			case leaseStateCreated:
+			default:
+				return FinalizedLease{}, fmt.Errorf("%w: lease %d is in state %d", ErrLeaseTerminalState, leaseID, lease.State)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return FinalizedLease{}, fmt.Errorf("lease %d not Active in finalized state: %w", leaseID, ctx.Err())
 		case <-time.After(r.pollInterval):
 		}
 	}

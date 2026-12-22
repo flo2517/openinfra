@@ -1,6 +1,6 @@
 //! frame_benchmarking suite for `pallet-scheduling` (issue #253,
 //! ADR-038 §3's "weights are benchmarked, not stubbed" hard requirement)
-//! plus `pallet-lease::update_lease_state`'s terminal path (PR #272's
+//! plus `pallet-lease`'s terminal path (`expire_lease`) (PR #272's
 //! review O-2).
 //!
 //! # Why this is a separate crate, not a `benchmarks.rs` inside

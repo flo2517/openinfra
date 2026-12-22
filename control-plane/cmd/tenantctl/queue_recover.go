@@ -157,6 +157,7 @@ func runQueueRecover(args []string, out io.Writer) error {
 	walletPath := fs.String("wallet", "", "the producer's wallet")
 	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex")
 	genesisHex := fs.String("genesis-hex", "", "chain genesis hash, 32 bytes hex")
+	acceptGenesis := fs.Bool("accept-genesis", false, "re-pin this wallet to --genesis-hex (only when you mean to use that network)")
 	leaseID := fs.Uint64("lease-id", 0, "the lease the producer's sends use on each replica")
 	bundlePath := fs.String("bundle", "", "the owner's setup bundle: its replica list and quorum are used")
 	chainURL := fs.String("chain-rpc", "", "the chain's JSON-RPC URL, to confirm the bundle at the finalized head")
@@ -176,6 +177,9 @@ func runQueueRecover(args []string, out io.Writer) error {
 	}
 	genesis, err := queueHex32("--genesis-hex", *genesisHex)
 	if err != nil {
+		return err
+	}
+	if err := checkStoredGenesis(*walletPath, genesis, *acceptGenesis); err != nil {
 		return err
 	}
 	pol, err := recoverPolicyLoader(*bundlePath, *chainURL, *pallet, queueID)
@@ -285,7 +289,7 @@ func runQueueRecover(args []string, out io.Writer) error {
 		case queuerecovery.Resend:
 			for _, name := range d.Nothing {
 				r := byName[name]
-				f := &queueFlags{wallet: *walletPath, agent: r.addr, genesisHex: *genesisHex, providerHex: r.providerHex,
+				f := &queueFlags{wallet: *walletPath, agent: r.addr, genesisHex: *genesisHex, acceptGenesis: *acceptGenesis, providerHex: r.providerHex,
 					leaseID: *leaseID, queueID: *queueIDHex, producerHex: hex.EncodeToString(producer[:]), ttl: *ttl}
 				var resp queuev1.AppendResponse
 				if err := callQueue(f, "Append", &pending, &resp); err != nil {
