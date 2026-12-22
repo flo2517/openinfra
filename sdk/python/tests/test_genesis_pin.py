@@ -107,3 +107,13 @@ def test_the_guard_flags_a_signer_without_a_genesis():
     sample = "def ship(rpc, seed, call):\n    return submit_call(rpc, seed, call, None)\n"
     assert _signers_without_a_genesis(sample) == ["ship"]
     assert _signers_without_a_genesis("def ok(rpc, seed, call, expected_genesis):\n    return submit_call(rpc, seed, call, expected_genesis)\n") == []
+
+
+def test_write_pin_is_atomic_and_private(tmp_path):
+    wallet = tmp_path / "tenant.key"
+    write_pin(wallet, bytes([0xAA]) * 32)
+    write_pin(wallet, bytes([0xBB]) * 32)
+    leftovers = [p.name for p in tmp_path.iterdir() if ".tmp-" in p.name]
+    assert leftovers == []
+    assert stat.S_IMODE(os.stat(pin_path(wallet)).st_mode) == 0o600
+    assert read_pin(wallet) == bytes([0xBB]) * 32

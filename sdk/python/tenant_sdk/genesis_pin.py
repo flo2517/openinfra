@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Callable, Mapping, Optional
 
@@ -58,11 +59,25 @@ def read_pin(wallet_path: str | os.PathLike) -> Optional[bytes]:
 
 
 def write_pin(wallet_path: str | os.PathLike, genesis: bytes) -> None:
+    """Store the pin atomically: a temporary file in the wallet's folder, mode 0600,
+    synced, then renamed over the pin. A crash leaves the old pin or the new one."""
     if len(genesis) != 32:
         raise GenesisPinError("a genesis pin is 32 bytes")
-    fd = os.open(pin_path(wallet_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as handle:
-        handle.write(genesis.hex() + "\n")
+    path = pin_path(wallet_path)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=os.path.basename(path) + ".tmp-")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            handle.write(genesis.hex() + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def _explicit(explicit: Optional[str], environ: Mapping[str, str]) -> Optional[bytes]:

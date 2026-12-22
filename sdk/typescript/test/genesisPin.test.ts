@@ -127,3 +127,13 @@ test("the guard flags a signer that takes no genesis", () => {
     "export function ok(rpc, seed, call, expectedGenesis) { return submitCall(rpc, seed, call, {}); }\n";
   assert.deepEqual(signersWithoutAGenesis("sample.ts", sample), ["sample.ts:ship"]);
 });
+
+test("writePin is atomic and private: no temporary file is left behind", () => {
+  const path = wallet();
+  writePin(path, GENESIS_A);
+  writePin(path, GENESIS_B);
+  const leftovers = readdirSync(dirname(path)).filter((name) => name.includes(".tmp-"));
+  assert.deepEqual(leftovers, []);
+  assert.equal(statSync(pinPath(path)).mode & 0o777, 0o600);
+  assert.equal(toHex(readPin(path)!), toHex(GENESIS_B));
+});
