@@ -127,6 +127,16 @@ func (n *Node) admit(queueID []byte) (*queueregistry.Admitted, error) {
 	return a, nil
 }
 
+// admitError maps an admission failure to its status. A chain that cannot be
+// read is an outage: the sender may retry, so it is Unavailable. Any other
+// admission failure is a refusal: PermissionDenied.
+func admitError(err error) error {
+	if errors.Is(err, queueregistry.ErrChainUnreadable) {
+		return status.Error(codes.Unavailable, err.Error())
+	}
+	return status.Error(codes.PermissionDenied, err.Error())
+}
+
 // admitProducer is the Append check: the entry's producer must be listed.
 func (n *Node) admitProducer(queueID, compositePub []byte) error {
 	a, err := n.admit(queueID)
@@ -423,7 +433,7 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if err := n.admitProducer(b.QueueId, b.CompositePublicKey); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
+		return nil, admitError(err)
 	}
 	e, err := entryOf(&b)
 	if err != nil {
@@ -512,7 +522,7 @@ func (n *Node) doReceive(msg []byte, caller callerauth.Request) (proto.Message, 
 		return nil, status.Error(codes.PermissionDenied, err.Error())
 	}
 	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
+		return nil, admitError(err)
 	}
 	var pk [32]byte
 	copy(pk[:], b.ProducerKey)
@@ -550,13 +560,13 @@ func (n *Node) doDeadLetterRead(msg []byte, caller callerauth.Request) (proto.Me
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
+		return nil, admitError(err)
 	}
 	if err := n.leaseConsumer(caller); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
 	}
 	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
+		return nil, admitError(err)
 	}
 	var pk [32]byte
 	copy(pk[:], b.ProducerKey)
@@ -596,13 +606,13 @@ func (n *Node) doAck(msg []byte, caller callerauth.Request) (proto.Message, erro
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
+		return nil, admitError(err)
 	}
 	if err := n.leaseConsumer(caller); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
 	}
 	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
+		return nil, admitError(err)
 	}
 	var pk [32]byte
 	copy(pk[:], b.ProducerKey)
@@ -629,13 +639,13 @@ func (n *Node) doDeadLetters(msg []byte, caller callerauth.Request) (proto.Messa
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
+		return nil, admitError(err)
 	}
 	if err := n.leaseConsumer(caller); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
 	}
 	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
+		return nil, admitError(err)
 	}
 	var pk [32]byte
 	copy(pk[:], b.ProducerKey)

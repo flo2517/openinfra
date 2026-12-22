@@ -52,7 +52,7 @@ func TestQ1UnreadableChainRefused(t *testing.T) {
 	f.start(t)
 	req, _ := f.appendReq(t, 1, [32]byte{}, []byte("ct"))
 	err := f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, f.caller, 7)
-	wantCode(t, err, codes.PermissionDenied, "append with an unreadable chain")
+	wantCode(t, err, codes.Unavailable, "append with an unreadable chain")
 }
 
 // Q1: an admission older than the allowed delay refuses until re-admitted.
@@ -98,5 +98,5 @@ func TestAppendWithUnreadableHeightRefused(t *testing.T) {
 	f.start(t)
 	req, _ := f.appendReq(t, 1, [32]byte{}, []byte("ct"))
 	err := f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, f.caller, 7)
-	wantCode(t, err, codes.PermissionDenied, "append with an unreadable height")
+	wantCode(t, err, codes.Unavailable, "append with an unreadable height")
 }
