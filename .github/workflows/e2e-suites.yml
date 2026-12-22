@@ -109,7 +109,8 @@ jobs:
         run: |
           set -o pipefail
           # shellcheck disable=SC2086 -- the names were validated above; word splitting is intended
-          E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" tests/e2e/run.sh $NAMES
+          E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
+            tests/e2e/run.sh $NAMES
 
       - name: Collect the logs and reports (no secrets, no config)
         if: always()
@@ -117,17 +118,23 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/e2e-artifact"
           mkdir -p "$out"
-          if [[ -d "$RUNNER_TEMP/e2e-reports" ]]; then
-            find "$RUNNER_TEMP/e2e-reports" -maxdepth 1 -type f \( -name '*.md' -o -name '*.log' \) \
-              ! -iname '*key*' ! -iname '*token*' ! -iname '*secret*' ! -iname '*config*' ! -iname '*.env*' ! -iname '*.pem' \
-              -exec cp {} "$out/" \;
+          # The repository is public, so the artifact is too: only these
+          # extensions are copied, never config.yaml, .env, keys or wallets.
+          for dir in "$RUNNER_TEMP/e2e-reports" "$RUNNER_TEMP/e2e-logs"; do
+            [[ -d "$dir" ]] || continue
+            find "$dir" -type f \( -name '*.log' -o -name '*.md' -o -name '*.err' -o -name '*.out' -o -name '*.json' \) \
+              ! -iname '*key*' ! -iname '*token*' ! -iname '*secret*' ! -iname '*config*' ! -iname '*.env*' ! -iname '*wallet*' \
+              -exec cp --parents {} "$out/" \;
+          done
+          # Refuse to upload anything else, or anything credential-like.
+          if find "$out" -type f ! \( -name '*.log' -o -name '*.md' -o -name '*.err' -o -name '*.out' -o -name '*.json' \) | grep -q .; then
+            echo "e2e-suites: a file outside the allowed extensions reached the artifact folder" >&2; exit 1
           fi
-          # Refuse to upload anything that looks like a credential.
-          if find "$out" -type f \( -iname '*key*' -o -iname '*.pem' -o -iname '*.env*' -o -iname '*config*' -o -iname '*token*' \) | grep -q .; then
-            echo "e2e-suites: refusing to upload a credential-like file" >&2; exit 1
+          if find "$out" -type f \( -iname '*key*' -o -iname '*token*' -o -iname '*secret*' -o -iname '*config*' -o -iname '*.env*' -o -iname '*wallet*' \) | grep -q .; then
+            echo "e2e-suites: a credential-like file reached the artifact folder" >&2; exit 1
           fi
           docker compose --env-file .env -f deployments/docker-compose.yml logs --no-color --tail=500 > "$out/compose-tail.log" 2>&1 || true
-          ls -la "$out"
+          find "$out" -type f | sort
 
       - name: Upload the logs
         if: always()
