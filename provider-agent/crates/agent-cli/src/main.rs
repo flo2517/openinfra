@@ -2427,6 +2427,9 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     if let Some(value) = parse_env("OPENINFRA_AGENT_ALLOW_UNENFORCED_DISK_QUOTA_DEV")? {
         config.executor.allow_unenforced_disk_quota_dev = value;
     }
+    if let Some(value) = parse_env("OPENINFRA_AGENT_TENANT_NETWORKS")? {
+        config.executor.tenant_networks = value;
+    }
     // ADR-051 §3/§5: where workload secrets are materialized (must be tmpfs).
     if let Some(value) = parse_env::<std::path::PathBuf>("OPENINFRA_AGENT_SECRETS_DIR")? {
         config.executor.secrets_dir = value;
