@@ -16,10 +16,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/envelopesig"
+	"github.com/openinfra/network/internal/tenantsecrets"
+	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
+	"golang.org/x/crypto/blake2b"
 )
 
 type compactVector struct {
@@ -57,11 +61,64 @@ type envelopeVector struct {
 	Signature string `json:"signature"`
 }
 
+type specSaltVector struct {
+	Seed       string `json:"seed"`
+	Genesis    string `json:"genesis"`
+	WorkloadID string `json:"workload_id"`
+	Salt       string `json:"salt"`
+}
+
+type blake2bVector struct {
+	Input  string `json:"input"`
+	Digest string `json:"digest"`
+}
+
+// extrinsicVector pins the signing payload, the signature and the signed
+// extrinsic that tenantclient builds (the mortal era, ADR-046 §1).
+type extrinsicVector struct {
+	Name         string `json:"name"`
+	Seed         string `json:"seed"`
+	Account      string `json:"account"`
+	Genesis      string `json:"genesis"`
+	Call         string `json:"call"`
+	Nonce        uint64 `json:"nonce"`
+	SpecVersion  uint32 `json:"spec_version"`
+	TxVersion    uint32 `json:"transaction_version"`
+	AnchorNumber uint64 `json:"anchor_number"`
+	AnchorHash   string `json:"anchor_hash"`
+	SigningInput string `json:"signing_payload"`
+	Signature    string `json:"signature"`
+	Extrinsic    string `json:"extrinsic"`
+}
+
+type specSecretVector struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// specPayloadVector pins BuildSpecBytes's payload (the proto3 DeployRequest
+// after the 32-byte salt), byte for byte, for the TypeScript and Python encoders.
+type specPayloadVector struct {
+	Name       string             `json:"name"`
+	WorkloadID string             `json:"workload_id"`
+	Image      string             `json:"image"`
+	CPUCores   float32            `json:"cpu_cores"`
+	MemoryMB   int64              `json:"memory_mb"`
+	EgressMbps int32              `json:"egress_mbps"`
+	Runtime    int32              `json:"runtime"`
+	Secrets    []specSecretVector `json:"secrets"`
+	Payload    string             `json:"payload"`
+}
+
 type sdkVectors struct {
+	Blake2b256        []blake2bVector           `json:"blake2b_256"`
+	Extrinsic         []extrinsicVector         `json:"extrinsic"`
+	SpecPayload       []specPayloadVector       `json:"spec_payload"`
 	Compact           []compactVector           `json:"compact"`
 	RequestCompletion []requestCompletionVector `json:"request_completion"`
 	ScheduleWorkload  []scheduleVector          `json:"schedule_workload"`
 	Envelope          []envelopeVector          `json:"envelope"`
+	SpecSalt          []specSaltVector          `json:"spec_salt"`
 }
 
 func sdkVectorsPath(t *testing.T) string {
@@ -146,7 +203,132 @@ func buildSDKVectors(t *testing.T) sdkVectors {
 		Digest:    hex.EncodeToString(digest[:]),
 		Signature: hex.EncodeToString(wire),
 	}}
+
+	// Block boundaries (BLAKE2b's block is 128 bytes; the last block is
+	// compressed with the final flag, so 127/128/129 and 256/257 differ in
+	// which block carries it), plus multi-block inputs. Byte patterns are
+	// i%251 so the vectors are reproducible from a one-line script.
+	blake2bInputs := [][]byte{[]byte(""), []byte("abc"), []byte(strings.Repeat("a", 300))}
+	for _, n := range []int{127, 128, 129, 256, 257, 1000} {
+		input := make([]byte, n)
+		for i := range input {
+			input[i] = byte(i % 251)
+		}
+		blake2bInputs = append(blake2bInputs, input)
+	}
+	for _, input := range blake2bInputs {
+		digest := blake2b.Sum256(input)
+		out.Blake2b256 = append(out.Blake2b256, blake2bVector{Input: hex.EncodeToString(input), Digest: hex.EncodeToString(digest[:])})
+	}
+
+	extrinsicSeed := make([]byte, ed25519.SeedSize)
+	for i := range extrinsicSeed {
+		extrinsicSeed[i] = byte(0x40 + i)
+	}
+	extrinsicKey := ed25519.NewKeyFromSeed(extrinsicSeed)
+	var account [32]byte
+	copy(account[:], extrinsicKey.Public().(ed25519.PublicKey))
+	var extGenesis [32]byte
+	for i := range extGenesis {
+		extGenesis[i] = 0xAB
+	}
+	extCases := []struct {
+		name       string
+		call       []byte
+		nonce      uint64
+		version    blockchainbridge.RuntimeVersion
+		anchorNum  uint64
+		anchorHash byte
+	}{
+		{"request-completion-short", EncodeRequestCompletionCall(7), 3,
+			blockchainbridge.RuntimeVersion{SpecVersion: 1, TransactionVersion: 1}, 1000, 0x22},
+		{"schedule-workload-hashed", mustScheduleCall(t, schedules[0]), 5,
+			blockchainbridge.RuntimeVersion{SpecVersion: 2, TransactionVersion: 4}, 1 << 20, 0x33},
+	}
+	for _, c := range extCases {
+		var anchorHash [32]byte
+		for i := range anchorHash {
+			anchorHash[i] = c.anchorHash
+		}
+		anchor := blockchainbridge.EraAnchor{Number: c.anchorNum, Hash: anchorHash}
+		signingInput := (&Client{}).SigningPayload(c.call, c.nonce, c.version, extGenesis, anchor)
+		signature := ed25519.Sign(extrinsicKey, signingInput)
+		extrinsic := BuildSignedExtrinsic(account, c.call, c.nonce, signature, anchor)
+		out.Extrinsic = append(out.Extrinsic, extrinsicVector{
+			Name:         c.name,
+			Seed:         hex.EncodeToString(extrinsicSeed),
+			Account:      hex.EncodeToString(account[:]),
+			Genesis:      hex.EncodeToString(extGenesis[:]),
+			Call:         hex.EncodeToString(c.call),
+			Nonce:        c.nonce,
+			SpecVersion:  c.version.SpecVersion,
+			TxVersion:    c.version.TransactionVersion,
+			AnchorNumber: c.anchorNum,
+			AnchorHash:   hex.EncodeToString(anchorHash[:]),
+			SigningInput: hex.EncodeToString(signingInput),
+			Signature:    hex.EncodeToString(signature),
+			Extrinsic:    hex.EncodeToString(extrinsic),
+		})
+	}
+
+	for _, id := range []string{"11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"} {
+		salt, err := DeriveSpecSalt(seed, genesis, id)
+		if err != nil {
+			t.Fatalf("spec salt %s: %v", id, err)
+		}
+		out.SpecSalt = append(out.SpecSalt, specSaltVector{
+			Seed:       hex.EncodeToString(seed),
+			Genesis:    hex.EncodeToString(genesis[:]),
+			WorkloadID: id,
+			Salt:       hex.EncodeToString(salt),
+		})
+	}
+
+	longImage := "registry.example/" + strings.Repeat("a", 200) + ":1.0"
+	payloadCases := []specPayloadVector{
+		{Name: "defaults-only", WorkloadID: "11111111-1111-4111-8111-111111111111",
+			Image: "docker.io/library/nginx:1.27"},
+		{Name: "fractional-cpu-and-secrets", WorkloadID: "22222222-2222-4222-8222-222222222222",
+			Image: "docker.io/library/nginx:1.27", CPUCores: 1.5, MemoryMB: 2048, EgressMbps: 100,
+			Runtime: int32(agentv1.Runtime_RUNTIME_CONTAINER),
+			Secrets: []specSecretVector{{Name: "api-token", Value: "s3cr3t"}, {Name: "db.pass", Value: "hunter2"}}},
+		{Name: "long-image-big-memory", WorkloadID: "33333333-3333-4333-8333-333333333333",
+			Image: longImage, CPUCores: 0.25, MemoryMB: 1 << 40, Runtime: int32(agentv1.Runtime_RUNTIME_CONTAINER)},
+	}
+	for i := range payloadCases {
+		c := &payloadCases[i]
+		secrets := make([]tenantsecrets.Secret, 0, len(c.Secrets))
+		for _, sec := range c.Secrets {
+			secrets = append(secrets, tenantsecrets.Secret{Name: sec.Name, Value: []byte(sec.Value)})
+		}
+		spec, err := BuildSpecBytes(SpecInputs{
+			WorkloadID: c.WorkloadID, Image: c.Image, CPUCores: c.CPUCores, MemoryMB: c.MemoryMB,
+			EgressMbps: c.EgressMbps, Runtime: agentv1.Runtime(c.Runtime), Secrets: secrets,
+		}, make([]byte, SaltLen))
+		if err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		c.Payload = hex.EncodeToString(spec[SaltLen:])
+	}
+	out.SpecPayload = payloadCases
 	return out
+}
+
+// mustScheduleCall encodes one schedule vector's call.
+func mustScheduleCall(t *testing.T, s scheduleVector) []byte {
+	t.Helper()
+	raw, _ := hex.DecodeString(s.SpecHash)
+	var hash [32]byte
+	copy(hash[:], raw)
+	call, err := EncodeScheduleWorkloadCall(ScheduleParams{
+		SpecHash: hash, Profile: s.Profile, CPUMillicores: s.CPUMillicores, RAMMB: s.RAMMB,
+		StorageGB: s.StorageGB, Zone: s.Zone, MinReputationBps: s.MinReputationBps,
+		RequiresVM: s.RequiresVM, DurationBlocks: s.DurationBlocks, DeliveryLocators: s.Locators,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return call
 }
 
 func TestSDKVectors(t *testing.T) {

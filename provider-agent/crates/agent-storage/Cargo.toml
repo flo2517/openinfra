@@ -4,10 +4,13 @@ version = "0.1.0"
 edition = "2021"
 
 # ADR-068: the storage node of a Provider Agent. It holds tenants' ciphertext
-# blobs on local disk and serves them over mutually authenticated TLS. It reads
-# no chain, keeps no database and never sees a plaintext or a key of an object.
+# blobs on local disk and serves them over mutually authenticated TLS. It keeps
+# no database, never sees a plaintext or a key of an object, and reads the chain
+# only for a read grant's lease, through the source the Agent gives it.
 
 [dependencies]
+# The node presents the Agent's identity key, and signs with it in place.
+agent-core = { path = "../agent-core" }
 agent-tls = { path = "../agent-tls" }
 anyhow = "1.0"
 thiserror = "1.0"
@@ -24,14 +27,14 @@ sha2 = "0.10"
 hex = "0.4"
 
 [dev-dependencies]
-# Test-only: the client side of the TLS connection, and the identity whose key
-# the node presents in production.
-agent-core = { path = "../agent-core" }
+# Test-only: the client side of the TLS connection.
 hyper-util = { version = "0.1", features = ["tokio"] }
 rustls-pemfile = "2"
 tower-service = "0.3"
 tempfile = "3"
 serde_json = "1.0"
+# For the clock of the reader places' tests.
+tokio = { version = "1.0", features = ["test-util"] }
 
 [build-dependencies]
 tonic-build = "0.12"

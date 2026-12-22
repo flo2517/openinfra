@@ -1,0 +1,689 @@
+//! The Agent's observation pipeline (ADR-053 Amendment 4, issue #343): a bounded queue
+//! between the workload's log and metric capture and the durable batch writer.
+//!
+//! Producers never wait. [`PipelineSender::offer`] is a non-blocking send: when the
+//! queue is full, the record is counted as dropped and the call returns at once.
+//!
+//! The worker owns the [`BatchWriter`]. Each stream's sequence numbers are contiguous
+//! from the producer. When the worker sees a jump, the missing range was dropped, and
+//! it declares that range as a [`GapRecord`] inside the next batch, with the dropped
+//! record and byte counts.
+//!
+//! If a batch cannot be written after [`MAX_WRITE_ATTEMPTS`] tries, its range becomes
+//! one declared loss, and the worker stops taking new work for it until it is written.
+//!
+//! Shutdown never waits on a store beyond those bounded attempts. A batch that was
+//! attempted stays in the writer's pending file, which the next start puts. Records
+//! still queued at shutdown are sealed only if the store accepts them. Whatever is not
+//! sealed is covered by the observation marker: the next start declares every sequence
+//! up to the last one offered and not yet recorded, as one gap, so the tail is never
+//! silent. The marker keeps the bytes count at zero for that tail, since they are unknown.
+//!
+//! Off by default: see `ObservationSettings::enabled` in `agent-core`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use agent_core::observation::{GapRecord, Record, Stream};
+use tracing::warn;
+
+use crate::observation_chain::{write_atomic, BatchStore, BatchWriter, ChainError};
+use crate::observation_seal::BatchHeader;
+
+/// The object a provider's key statement is published under, in the store's root.
+/// The Go reader fetches this name, so it is fixed here.
+pub const STATEMENT_OBJECT: &str = "provider-key/statement-v1.bin";
+
+/// The marker file, kept beside the stream's chain state.
+pub const MARKER_FILE: &str = "observation-marker.json";
+
+/// Tries per batch before its range is declared lost.
+pub const MAX_WRITE_ATTEMPTS: u32 = 3;
+
+/// Tries per statement publish.
+pub const STATEMENT_ATTEMPTS: u32 = 5;
+
+/// Dropped records and bytes not yet declared in a batch, shared with the producers.
+#[derive(Debug, Default)]
+struct Drops {
+    records: AtomicU64,
+    bytes: AtomicU64,
+}
+
+/// The result of [`PipelineSender::offer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    Queued,
+    Dropped,
+}
+
+/// The producer side of one stream's pipeline. Cheap to clone.
+#[derive(Clone)]
+pub struct PipelineSender {
+    tx: SyncSender<Record>,
+    drops: Arc<Drops>,
+    /// One more than the last sequence offered, so 0 means none yet.
+    offered: Arc<AtomicU64>,
+}
+
+impl PipelineSender {
+    /// Queues a record without waiting. A full or closed queue drops and counts it.
+    /// The sequence counts as offered either way, so a shutdown marker covers it.
+    pub fn offer(&self, record: Record) -> Offer {
+        self.offered
+            .fetch_max(record.sequence.saturating_add(1), Ordering::SeqCst);
+        match self.tx.try_send(record) {
+            Ok(()) => Offer::Queued,
+            Err(TrySendError::Full(record)) | Err(TrySendError::Disconnected(record)) => {
+                self.drops.records.fetch_add(1, Ordering::Relaxed);
+                self.drops
+                    .bytes
+                    .fetch_add(record.payload.len() as u64, Ordering::Relaxed);
+                Offer::Dropped
+            }
+        }
+    }
+
+    /// Records dropped and not yet declared in a batch: (records, bytes).
+    pub fn undeclared_drops(&self) -> (u64, u64) {
+        (
+            self.drops.records.load(Ordering::Relaxed),
+            self.drops.bytes.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// How the worker batches records.
+#[derive(Debug, Clone, Copy)]
+pub struct PipelineConfig {
+    pub queue_capacity: usize,
+    pub batch_records: usize,
+    pub flush_interval: Duration,
+}
+
+/// A running pipeline: its producer handle and the worker that owns the writer.
+pub struct Running<S: BatchStore> {
+    pub sender: PipelineSender,
+    stop: Arc<AtomicBool>,
+    handle: JoinHandle<BatchWriter<S>>,
+}
+
+impl<S: BatchStore> Running<S> {
+    /// Stops the pipeline: queued records are written while the store accepts them,
+    /// then the worker writes the marker and returns the writer. It never waits on a
+    /// store beyond the bounded attempts, so a dead store cannot hang shutdown.
+    pub fn finish(self) -> BatchWriter<S> {
+        self.stop.store(true, Ordering::SeqCst);
+        drop(self.sender);
+        self.handle.join().expect("observation worker panicked")
+    }
+}
+
+/// Starts one stream's pipeline: the bounded queue and its worker thread.
+pub fn spawn<S>(
+    writer: BatchWriter<S>,
+    marker: PathBuf,
+    lease_id: u64,
+    stream: Stream,
+    config: PipelineConfig,
+) -> Running<S>
+where
+    S: BatchStore + Send + 'static,
+{
+    let (tx, rx) = mpsc::sync_channel(config.queue_capacity.max(1));
+    let drops = Arc::new(Drops::default());
+    let offered = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker = Worker {
+        drops: Arc::clone(&drops),
+        offered: Arc::clone(&offered),
+        stop: Arc::clone(&stop),
+        marker,
+        lease_id,
+        stream,
+        config,
+    };
+    let handle = thread::spawn(move || worker.run(writer, rx));
+    Running {
+        sender: PipelineSender { tx, drops, offered },
+        stop,
+        handle,
+    }
+}
+
+/// The batch being filled, not yet written.
+#[derive(Default)]
+struct Pending {
+    first: Option<u64>,
+    last: u64,
+    records: Vec<Record>,
+    gaps: Vec<GapRecord>,
+    /// True once the range has been converted into a declared loss.
+    lost: bool,
+}
+
+impl Pending {
+    fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+}
+
+struct Worker {
+    drops: Arc<Drops>,
+    offered: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    marker: PathBuf,
+    lease_id: u64,
+    stream: Stream,
+    config: PipelineConfig,
+}
+
+impl Worker {
+    fn run<S: BatchStore>(
+        &self,
+        mut writer: BatchWriter<S>,
+        rx: Receiver<Record>,
+    ) -> BatchWriter<S> {
+        // The next sequence the chain expects: after the last recorded batch, or 0.
+        let mut expected = writer.recorded().map_or(0, |(last, _)| last + 1);
+        let previous = read_marker(&self.marker);
+        if let Err(error) = write_marker(&self.marker, "open", previous) {
+            warn!(%error, "observation marker not written");
+        }
+        let mut pending = Pending::default();
+        if let Some(last) = previous {
+            if last >= expected {
+                // The last run offered up to `last`, and none of it is recorded. Whatever was
+                // still queued at its shutdown was lost with the queue: declare it now.
+                pending.first = Some(expected);
+                pending.last = last;
+                pending.gaps.push(GapRecord {
+                    stream: self.stream,
+                    first_sequence: expected,
+                    last_sequence: last,
+                    dropped_records: last - expected + 1,
+                    dropped_bytes: 0,
+                });
+                expected = last + 1;
+            }
+        }
+
+        let mut stopping = false;
+        loop {
+            if self.stop.load(Ordering::SeqCst) {
+                stopping = true;
+            }
+            // A declared loss still unwritten holds the worker, so the next batch cannot
+            // overlap it. Producers keep dropping and counting meanwhile.
+            while pending.lost && !stopping {
+                self.flush(&mut writer, &mut pending);
+                if pending.lost {
+                    thread::sleep(self.config.flush_interval);
+                    stopping = self.stop.load(Ordering::SeqCst);
+                }
+            }
+            if pending.lost {
+                // The store refused the declared loss. Stop now; its pending file is kept.
+                break;
+            }
+            if stopping {
+                match rx.try_recv() {
+                    Ok(record) => self.accept(&mut writer, &mut pending, &mut expected, record),
+                    Err(_) => break,
+                }
+                continue;
+            }
+            match rx.recv_timeout(self.config.flush_interval) {
+                Ok(record) => self.accept(&mut writer, &mut pending, &mut expected, record),
+                Err(RecvTimeoutError::Timeout) => self.flush(&mut writer, &mut pending),
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        if !pending.is_empty() {
+            self.flush(&mut writer, &mut pending);
+        }
+        if !pending.is_empty() {
+            warn!(first = ?pending.first, "observation batch not written at shutdown; its pending file keeps it");
+        }
+        let offered = match self.offered.load(Ordering::SeqCst) {
+            0 => None,
+            next => Some(next - 1),
+        };
+        if let Err(error) = write_marker(&self.marker, "closed", offered.max(previous)) {
+            warn!(%error, "observation marker not written at shutdown");
+        }
+        writer
+    }
+
+    fn accept<S: BatchStore>(
+        &self,
+        writer: &mut BatchWriter<S>,
+        pending: &mut Pending,
+        expected: &mut u64,
+        record: Record,
+    ) {
+        if record.sequence < *expected {
+            // Already covered by a recorded batch, or a repeat: nothing new.
+            return;
+        }
+        if record.sequence > *expected {
+            // The hole is exactly the records the queue dropped for this stream.
+            let dropped_records = record.sequence - *expected;
+            let dropped_bytes = self.drops.bytes.swap(0, Ordering::Relaxed);
+            let _ = self
+                .drops
+                .records
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    Some(n.saturating_sub(dropped_records))
+                });
+            pending.first.get_or_insert(*expected);
+            pending.gaps.push(GapRecord {
+                stream: self.stream,
+                first_sequence: *expected,
+                last_sequence: record.sequence - 1,
+                dropped_records,
+                dropped_bytes,
+            });
+        }
+        pending.first.get_or_insert(record.sequence);
+        pending.last = record.sequence;
+        *expected = record.sequence + 1;
+        pending.records.push(record);
+        if pending.records.len() >= self.config.batch_records {
+            self.flush(writer, pending);
+        }
+    }
+
+    /// Writes the pending batch, with bounded attempts. A batch the store refuses is
+    /// kept in its pending file; after [`MAX_WRITE_ATTEMPTS`] its range becomes a declared
+    /// loss, and the loss is written in its place.
+    fn flush<S: BatchStore>(&self, writer: &mut BatchWriter<S>, pending: &mut Pending) {
+        let Some(first) = pending.first else { return };
+        let header = BatchHeader {
+            lease_id: self.lease_id,
+            stream: self.stream,
+            first_sequence: first,
+            last_sequence: pending.last,
+        };
+        for attempt in 1..=MAX_WRITE_ATTEMPTS {
+            match writer.write(header, &pending.records, &pending.gaps) {
+                Ok(_) => {
+                    *pending = Pending::default();
+                    return;
+                }
+                Err(error) => {
+                    warn!(%error, attempt, "observation batch write failed");
+                    if attempt < MAX_WRITE_ATTEMPTS {
+                        thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
+                    }
+                }
+            }
+        }
+        if pending.lost {
+            // Already a declared loss and still unwritten: the next flush tries it again.
+            return;
+        }
+        let count = pending.last - first + 1;
+        let bytes: u64 = pending
+            .records
+            .iter()
+            .map(|record| record.payload.len() as u64)
+            .sum();
+        warn!(
+            first,
+            last = pending.last,
+            "observation range declared lost"
+        );
+        pending.records.clear();
+        pending.gaps = vec![GapRecord {
+            stream: self.stream,
+            first_sequence: first,
+            last_sequence: pending.last,
+            dropped_records: count,
+            dropped_bytes: bytes,
+        }];
+        pending.lost = true;
+    }
+}
+
+/// The last sequence the previous run offered, if its marker says so.
+fn read_marker(path: &Path) -> Option<u64> {
+    let bytes = fs::read(path).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    value.get("last_offered")?.as_u64()
+}
+
+fn write_marker(path: &Path, state: &str, last: Option<u64>) -> Result<(), ChainError> {
+    let value = serde_json::json!({ "state": state, "last_offered": last });
+    write_atomic(path, value.to_string().as_bytes())
+}
+
+/// Publishes the provider's key statement under [`STATEMENT_OBJECT`], with bounded
+/// retries. Identical bytes are idempotent, so publishing again at each start is safe.
+/// A different statement already in the store is a conflict and is not retried.
+pub fn publish_statement<S: BatchStore>(store: &S, statement: &[u8]) -> Result<(), ChainError> {
+    let mut last = None;
+    for attempt in 1..=STATEMENT_ATTEMPTS {
+        match store.put(STATEMENT_OBJECT, statement) {
+            Ok(()) => return Ok(()),
+            Err(error @ ChainError::Conflict(_)) => return Err(error),
+            Err(error) => {
+                warn!(%error, attempt, "provider key statement publish failed");
+                last = Some(error);
+                if attempt < STATEMENT_ATTEMPTS {
+                    thread::sleep(Duration::from_millis(100 * u64::from(attempt)));
+                }
+            }
+        }
+    }
+    Err(last.expect("at least one attempt"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hybridkem::{generate_keypair, PrivateKey, PublicKey};
+    use crate::observation_chain::{create_stream, decode_sealed, MemoryStore};
+    use crate::observation_seal::{batch_link, open_batch, OpenedBatch};
+    use agent_core::composite::{CompositeKeyPair, ParamSet};
+    use std::sync::atomic::AtomicU32;
+    use std::time::Instant;
+
+    const GENESIS: [u8; 32] = [0x33; 32];
+    const LEASE: u64 = 42;
+    const FLUSH: Duration = Duration::from_millis(10);
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        recipient: PublicKey,
+        secret: PrivateKey,
+        signer: CompositeKeyPair,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        create_stream(dir.path(), LEASE, Stream::Stdout).unwrap();
+        let (recipient, secret) = generate_keypair().unwrap();
+        let signer = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        Fixture {
+            dir,
+            recipient,
+            secret,
+            signer,
+        }
+    }
+
+    fn marker(f: &Fixture) -> PathBuf {
+        f.dir.path().join(MARKER_FILE)
+    }
+
+    fn config(batch_records: usize) -> PipelineConfig {
+        PipelineConfig {
+            queue_capacity: 64,
+            batch_records,
+            flush_interval: FLUSH,
+        }
+    }
+
+    fn record(sequence: u64) -> Record {
+        Record {
+            stream: Stream::Stdout,
+            sequence,
+            received_at_ms: 1_000 + sequence,
+            payload: format!("line {sequence}").into_bytes(),
+        }
+    }
+
+    fn writer<S: BatchStore>(f: &Fixture, store: S) -> BatchWriter<S> {
+        let signer = CompositeKeyPair::from_seed(ParamSet::Composite65, &f.signer.seed()).unwrap();
+        BatchWriter::open(
+            store,
+            f.dir.path().to_path_buf(),
+            true,
+            f.recipient.clone(),
+            GENESIS,
+            signer,
+        )
+        .unwrap()
+    }
+
+    /// A store whose next `failures` puts fail, to model a store that is down.
+    struct FlakyStore {
+        inner: MemoryStore,
+        failures: AtomicU32,
+    }
+
+    impl BatchStore for FlakyStore {
+        fn put(&self, name: &str, bytes: &[u8]) -> Result<(), ChainError> {
+            if self
+                .failures
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(ChainError::Store("store is down".into()));
+            }
+            self.inner.put(name, bytes)
+        }
+        fn get(&self, name: &str) -> Result<Option<Vec<u8>>, ChainError> {
+            self.inner.get(name)
+        }
+    }
+
+    fn opened(f: &Fixture, store: &impl BatchStore, name: &str) -> OpenedBatch {
+        let sealed = decode_sealed(&store.get(name).unwrap().unwrap()).unwrap();
+        open_batch(&f.secret, &GENESIS, &f.signer.public_key(), &sealed).unwrap()
+    }
+
+    /// Every sequence from 0 to `upto` is either a record or inside a declared gap,
+    /// exactly once, and each batch links to the one before it.
+    fn assert_no_silent_gap(f: &Fixture, store: &impl BatchStore, names: &[String], upto: u64) {
+        let mut seen = vec![0u32; (upto + 1) as usize];
+        let mut previous: Option<[u8; 32]> = None;
+        for name in names {
+            let sealed = decode_sealed(&store.get(name).unwrap().unwrap()).unwrap();
+            let batch = open_batch(&f.secret, &GENESIS, &f.signer.public_key(), &sealed).unwrap();
+            if let Some(link) = previous {
+                assert_eq!(batch.previous_digest, link, "the chain forks at {name}");
+            }
+            previous = Some(batch_link(&sealed));
+            for r in &batch.records {
+                seen[r.sequence as usize] += 1;
+            }
+            for g in &batch.gaps {
+                for s in g.first_sequence..=g.last_sequence {
+                    seen[s as usize] += 1;
+                }
+            }
+        }
+        assert!(
+            seen.iter().all(|&n| n == 1),
+            "a sequence is silent or declared twice: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_full_queue_drops_the_record_at_once_and_counts_it() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let sender = PipelineSender {
+            tx,
+            drops: Arc::new(Drops::default()),
+            offered: Arc::new(AtomicU64::new(0)),
+        };
+        assert_eq!(sender.offer(record(0)), Offer::Queued);
+        assert_eq!(sender.offer(record(1)), Offer::Dropped);
+        assert_eq!(sender.offer(record(2)), Offer::Dropped);
+        assert_eq!(sender.undeclared_drops(), (2, 2 * "line 1".len() as u64));
+    }
+
+    #[test]
+    fn a_jump_in_sequence_is_declared_as_a_gap_in_the_next_batch() {
+        let f = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(2),
+        );
+        // Records 3 and 4 were dropped by the queue: the producer counted them.
+        running.sender.drops.records.fetch_add(2, Ordering::Relaxed);
+        running.sender.drops.bytes.fetch_add(7, Ordering::Relaxed);
+        for sequence in [0, 1, 2, 5] {
+            assert_eq!(running.sender.offer(record(sequence)), Offer::Queued);
+        }
+        let writer = running.finish();
+        assert_eq!(writer.recorded().map(|(last, _)| last), Some(5));
+
+        let names = store.names();
+        assert_eq!(names.len(), 2);
+        let second = opened(&f, &store, &names[1]);
+        assert_eq!(second.header.first_sequence, 2);
+        assert_eq!(
+            second
+                .records
+                .iter()
+                .map(|r| r.sequence)
+                .collect::<Vec<_>>(),
+            vec![2, 5]
+        );
+        assert_eq!(second.gaps.len(), 1);
+        assert_eq!(second.gaps[0].first_sequence, 3);
+        assert_eq!(second.gaps[0].last_sequence, 4);
+        assert_eq!(second.gaps[0].dropped_records, 2);
+        assert_eq!(second.gaps[0].dropped_bytes, 7);
+        assert_no_silent_gap(&f, &store, &names, 5);
+    }
+
+    #[test]
+    fn a_batch_the_store_refuses_is_declared_lost_and_the_chain_does_not_fork() {
+        let f = fixture();
+        let store = Arc::new(FlakyStore {
+            inner: MemoryStore::new(),
+            failures: AtomicU32::new(MAX_WRITE_ATTEMPTS),
+        });
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(2),
+        );
+        for sequence in [0, 1, 2] {
+            running.sender.offer(record(sequence));
+        }
+        // Wait until the lost range is written, so the test does not race the shutdown.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store.inner.names().len() < 2 && Instant::now() < deadline {
+            thread::sleep(FLUSH);
+        }
+        running.finish();
+
+        let names = store.inner.names();
+        assert_eq!(names.len(), 2, "the lost range, then the record after it");
+        let lost = opened(&f, &store.inner, &names[0]);
+        assert!(lost.records.is_empty());
+        assert_eq!(lost.gaps.len(), 1);
+        assert_eq!(lost.gaps[0].first_sequence, 0);
+        assert_eq!(lost.gaps[0].last_sequence, 1);
+        assert_eq!(lost.gaps[0].dropped_records, 2);
+        assert_no_silent_gap(&f, &store.inner, &names, 2);
+    }
+
+    #[test]
+    fn a_restart_resumes_the_chain_after_the_recorded_batch() {
+        let f = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(8),
+        );
+        for sequence in [0, 1] {
+            running.sender.offer(record(sequence));
+        }
+        running.finish();
+
+        // The Agent restarts: a new writer reads the durable state and continues.
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(8),
+        );
+        for sequence in [0, 1, 2] {
+            // 0 and 1 are repeats of the recorded batch and are skipped.
+            running.sender.offer(record(sequence));
+        }
+        running.finish();
+
+        let names = store.names();
+        assert_eq!(names.len(), 2);
+        let second = opened(&f, &store, &names[1]);
+        assert_eq!(second.header.first_sequence, 2);
+        assert_no_silent_gap(&f, &store, &names, 2);
+    }
+
+    #[test]
+    fn a_dead_store_does_not_hang_shutdown_and_the_restart_declares_the_unsealed_tail() {
+        let f = fixture();
+        let store = Arc::new(FlakyStore {
+            inner: MemoryStore::new(),
+            failures: AtomicU32::new(u32::MAX),
+        });
+        let started = Instant::now();
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(2),
+        );
+        for sequence in 0..=4 {
+            running.sender.offer(record(sequence));
+        }
+        running.finish();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "shutdown waited on a dead store"
+        );
+        assert!(store.inner.names().is_empty(), "a dead store took a batch");
+
+        // The store comes back. The restart puts the pending batch, then declares the
+        // sequences that were offered but never sealed, then carries on.
+        store.failures.store(0, Ordering::SeqCst);
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(2),
+        );
+        running.sender.offer(record(5));
+        running.finish();
+
+        let names = store.inner.names();
+        assert_no_silent_gap(&f, &store.inner, &names, 5);
+    }
+
+    #[test]
+    fn a_statement_is_published_and_a_different_one_is_a_conflict() {
+        let store = MemoryStore::new();
+        publish_statement(&store, b"statement").unwrap();
+        publish_statement(&store, b"statement").unwrap();
+        assert!(matches!(
+            publish_statement(&store, b"another"),
+            Err(ChainError::Conflict(_))
+        ));
+        assert_eq!(store.get(STATEMENT_OBJECT).unwrap().unwrap(), b"statement");
+    }
+}

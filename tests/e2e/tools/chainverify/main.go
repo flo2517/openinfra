@@ -12,11 +12,10 @@
 //	               lease it just activated on chain. The Agent's answer is
 //	               the check 0-4 verdict: a named FAILED_PRECONDITION
 //	               refusal (lease_absent / lease_provider_mismatch / ...) or
-//	               a deploy. The Agent's mTLS server accepts a client
-//	               certificate chaining to the dev CA exactly like the
-//	               Control Plane's (ADR-027's CA path in agent-cli's
-//	               mtls.rs), so the dev client identity is the right
-//	               credential here.
+//	               a deploy. The Agent only takes commands from a pinned
+//	               Portal key (ADR-027 Amendment 1), and the dev stack pins
+//	               the dev client identity's, so it is the right credential
+//	               here.
 //
 //	confirmation   Read pallet_scheduling::DeployConfirmations[lease_id] at
 //	               the chain's finalized head over JSON-RPC and print the

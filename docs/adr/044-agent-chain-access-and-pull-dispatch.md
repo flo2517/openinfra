@@ -480,3 +480,36 @@ Read for this document: `docs/adr/043-control-plane-optional-end-state.md` (full
 `protocol/proto/openinfra/agent/v1/agent.proto:82-97`, and `blockchain/pallets/scheduling/src/lib.rs`
 on branch `feat/onchain-scheduling-slice-1b-pallet-scheduling` (`:95-106,326-333,385-434,438-470,
 526-699`). That branch is not merged; line numbers refer to its head at the time of writing.
+
+## Amendment 3 — read the epoch record for replicated volumes and databases (Accepted, 2026-12-21)
+
+Status: **Accepted** by the repository owner, 2026-12-21, via the project's decision card (recommended option). Refs #350, ADR-058 §10, ADR-076.
+
+**Why.** A member of a replicated volume or managed-database group must verify, against finalized state,
+which epoch is current before it accepts a write (ADR-058 §5.3, ADR-076 §4). That is one storage read the
+Agent does not do today, so §2's list must grow. AGENTS.md requires an accepted ADR for any other chain read.
+
+**Change to §2 (reads).** Add one row:
+
+| Storage | Used for |
+|---|---|
+| `pallet-epoch::Epochs[resource_id]` (name settled by ADR-076) | the current finalized epoch and its writer account, for replicated volumes and database groups the Agent is a member of |
+
+**Scope limits.**
+- Finalized state only, never best-block, as in §2.
+- Read only for resources whose group definition names this Agent's account. No other epoch is read.
+- No new write. Epoch records are written only by the tenant's signed key (ADR-076 §2); the Agent never writes one.
+- Same finality rule as §1: a member that cannot verify finality refuses writes and reports degraded.
+
+**Tests required before code.** A read for a resource the Agent is not a member of returns nothing and
+writes nothing. A read below finality is refused. The Agent refuses writes when the read fails (fail closed).
+
+## Amendment 4 — read-only access to the gateway registry (Accepted, 2026-12-22)
+
+Decided by the coordinator under Florian's delegation of technical acceptances (technical scope only; money, security posture and the project goal stay with Florian).
+
+The Agent may read, from finalized state only, one entry of `pallet-gateway::Gateways[account]`: the gateway's transport key and its bond. It uses the read for one purpose: to check the signature on a challenge that a gateway sends (ADR-069 Amendment 1, GP3b). A challenge is answered only when the entry exists and its bond is held at that finalized block. The entry must not exist (removed, deregistered) or hold a zero bond (not bonded), and in either case the challenge is refused.
+
+The pallet has no suspended or unbonding state. A gateway is either registered with its bond held, or it is not in the map. If a status field is added to the pallet later, this amendment must be revised before the Agent reads it.
+
+The Agent reads no other gateway state and writes nothing to the chain. If the registry cannot be read or does not decode, the Agent refuses every challenge. It keeps no cache of entries and does not fall back to an unsigned answer.

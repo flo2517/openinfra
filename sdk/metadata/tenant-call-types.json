@@ -1,0 +1,32 @@
+{
+  "metadata_version": 14,
+  "calls": [
+    {"pallet": "Scheduling", "pallet_index": 19, "name": "schedule_workload", "index": 0, "args": [{"name": "workload_id_hash", "type": 1}, {"name": "profile", "type": 2}, {"name": "requirements", "type": 134}, {"name": "constraints", "type": 135}, {"name": "duration", "type": 4}, {"name": "spec_version", "type": 2}, {"name": "delivery", "type": 63}]},
+    {"pallet": "Scheduling", "pallet_index": 19, "name": "abandon_unstarted_lease", "index": 1, "args": [{"name": "lease_id", "type": 6}]},
+    {"pallet": "Scheduling", "pallet_index": 19, "name": "confirm_deployed", "index": 2, "args": [{"name": "lease_id", "type": 6}]},
+    {"pallet": "Scheduling", "pallet_index": 19, "name": "set_on_chain_scheduling", "index": 3, "args": [{"name": "enabled", "type": 9}]},
+    {"pallet": "Scheduling", "pallet_index": 19, "name": "confirm_deployed_by_provider", "index": 4, "args": [{"name": "lease_id", "type": 6}]},
+    {"pallet": "Lease", "pallet_index": 12, "name": "create_lease", "index": 0, "args": [{"name": "lease_id", "type": 6}, {"name": "provider", "type": 0}, {"name": "resource_hash", "type": 1}, {"name": "duration", "type": 4}]},
+    {"pallet": "Lease", "pallet_index": 12, "name": "activate_lease", "index": 3, "args": [{"name": "lease_id", "type": 6}]},
+    {"pallet": "Lease", "pallet_index": 12, "name": "expire_lease", "index": 4, "args": [{"name": "lease_id", "type": 6}]},
+    {"pallet": "Lease", "pallet_index": 12, "name": "dispute_lease", "index": 5, "args": [{"name": "lease_id", "type": 6}, {"name": "reason_hash", "type": 1}]},
+    {"pallet": "Lease", "pallet_index": 12, "name": "resolve_lease_dispute", "index": 6, "args": [{"name": "lease_id", "type": 6}]},
+    {"pallet": "Lease", "pallet_index": 12, "name": "request_completion", "index": 2, "args": [{"name": "lease_id", "type": 6}]}
+  ],
+  "types": {
+    "0": {"kind": "composite", "path": "sp_core::crypto::AccountId32", "fields": [{"name": "", "type": 1}]},
+    "1": {"kind": "array", "len": 32, "of": 2},
+    "2": {"kind": "primitive", "name": "u8"},
+    "4": {"kind": "primitive", "name": "u32"},
+    "6": {"kind": "primitive", "name": "u64"},
+    "9": {"kind": "primitive", "name": "bool"},
+    "14": {"kind": "sequence", "of": 2},
+    "55": {"kind": "primitive", "name": "u16"},
+    "63": {"kind": "composite", "path": "bounded_collections::bounded_vec::BoundedVec", "fields": [{"name": "", "type": 65}]},
+    "64": {"kind": "array", "len": 128, "of": 2},
+    "65": {"kind": "sequence", "of": 64},
+    "121": {"kind": "composite", "path": "bounded_collections::bounded_vec::BoundedVec", "fields": [{"name": "", "type": 14}]},
+    "134": {"kind": "composite", "path": "pallet_scheduling::pallet::BoundedRequirements", "fields": [{"name": "cpu_millicores", "type": 4}, {"name": "ram_mb", "type": 6}, {"name": "storage_gb", "type": 6}]},
+    "135": {"kind": "composite", "path": "pallet_scheduling::pallet::BoundedConstraints", "fields": [{"name": "required_zone", "type": 121}, {"name": "min_reputation_bps", "type": 55}, {"name": "requires_vm", "type": 9}]}
+  }
+}

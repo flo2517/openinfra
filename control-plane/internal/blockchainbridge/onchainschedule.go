@@ -28,9 +28,10 @@ package blockchainbridge
 //     decision). The cost of that honesty is one wasted fee per failed
 //     attempt, paid by the bridge account.
 //   - It does not touch the lease's state. schedule_workload leaves the lease
-//     Created; the existing LEASE_PENDING step (EnsureLeaseActive) activates
-//     it, exactly as for an off-chain-scheduled lease -- that sudo-signed
-//     transition is #337's to remove, not this slice's.
+//     Created; the existing LEASE_PENDING step (EnsureLeaseCreated) finds it
+//     already there, and the lease becomes Active only when its provider
+//     signs activate_lease (ADR-045 Amendment 2) -- the Control Plane waits
+//     for that (WaitLeaseActive), exactly as for an off-chain-scheduled lease.
 
 import (
 	"context"
@@ -54,7 +55,7 @@ const (
 	// independent encoder.
 	SpecVersionTenantV2 = 2
 
-	// maxScheduleDurationBlocks mirrors EnsureLeaseActive's bound: the lease
+	// maxScheduleDurationBlocks mirrors EnsureLeaseCreated's bound: the lease
 	// the chain creates lives as long as the caller asks, and a zero or
 	// absurd term is caller error before anything is signed.
 	maxScheduleDurationBlocks = 1_000_000

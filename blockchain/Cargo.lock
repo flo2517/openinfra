@@ -19006,6 +19006,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tenant-codegen"
+version = "0.1.0"
+dependencies = [
+ "frame-metadata",
+ "parity-scale-codec",
+ "scale-info",
+]
+
+[[package]]
 name = "termcolor"
 version = "1.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -52,7 +52,7 @@ func TestLeaseSurvivesRestartAndAckIsFinal(t *testing.T) { // S7
 	if _, err := s.Receive(queueID, producer(), consumer, 100, 5); err != nil { // seq 1 leased to 110
 		t.Fatal(err)
 	}
-	if err := s.Ack(queueID, producer(), consumer, 1); err != nil {
+	if err := ackAt(t, s, queueID, producer(), consumer, 1); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
@@ -140,7 +140,7 @@ func TestDeadLetterAfterMaxReceives(t *testing.T) { // ADR-060 Q4 / T9
 	if _, err := s.Get(queueID, producer(), 1); err != nil {
 		t.Fatalf("a dead-lettered record must stay in the store: %v", err)
 	}
-	if err := s.Ack(queueID, producer(), consumer, 1); err == nil {
+	if err := ackAt(t, s, queueID, producer(), consumer, 1); err == nil {
 		t.Fatal("ack of a dead letter must be refused")
 	}
 	s.Close()
@@ -166,7 +166,7 @@ func TestAckedMessageNotRedeliveredInSameSession(t *testing.T) {
 	if _, err := s.Receive(queueID, producer(), consumer, 1, 5); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Ack(queueID, producer(), consumer, 1); err != nil {
+	if err := ackAt(t, s, queueID, producer(), consumer, 1); err != nil {
 		t.Fatal(err)
 	}
 	block = 100 // the old lease has long expired

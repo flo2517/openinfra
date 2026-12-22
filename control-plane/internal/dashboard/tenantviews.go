@@ -317,14 +317,15 @@ const maxWorkloadSubmitBodyBytes = 4096
 // submitWorkloadRequestBody is POST /api/v1/my/workloads' request body:
 // the same five values `workloadctl submit` takes positionally on the
 // command line (cmd/workloadctl/main.go's usage string), as JSON instead.
-// There is deliberately no profile field yet -- see submitMyWorkload's
-// doc comment on the placeholder it uses instead.
+// Profile is optional: an empty value selects workloadapi.DefaultProfile
+// (COMPUTE_INTENSIVE), the value this form always sent before it was selectable.
 type submitWorkloadRequestBody struct {
 	Image           string  `json:"image"`
 	CPUCores        float32 `json:"cpu_cores"`
 	RAMMB           int64   `json:"ram_mb"`
 	StorageGB       int64   `json:"storage_gb"`
 	DurationSeconds int32   `json:"duration_seconds"`
+	Profile         string  `json:"profile"`
 }
 
 // submitMyWorkload is ADR-016 §2's tenant-tier submit action, the mirror
@@ -372,17 +373,18 @@ func (s *Server) submitMyWorkload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	profile, err := workloadapi.ParseProfile(body.Profile)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid profile"})
+		return
+	}
+
 	request := &controlplanev1.SubmitWorkloadRequest{
 		RequestId: uuid.NewString(),
 		Image:     body.Image,
 		Definition: &sharedv1.WorkloadDefinition{
 			WorkloadId: uuid.NewString(),
-			// COMPUTE_INTENSIVE: the same arbitrary-but-valid placeholder
-			// cmd/workloadctl/main.go's submit already uses -- this form
-			// doesn't ask the tenant to choose a profile yet, and
-			// WORKLOAD_PROFILE_UNSPECIFIED is rejected by
-			// validateSubmission.
-			Profile: sharedv1.WorkloadProfile_WORKLOAD_PROFILE_COMPUTE_INTENSIVE,
+			Profile:    profile,
 			Requirements: &sharedv1.ResourceRequirements{
 				Cpu:       body.CPUCores,
 				RamMb:     body.RAMMB,

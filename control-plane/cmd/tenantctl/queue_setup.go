@@ -1,0 +1,175 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/queueregistry"
+	"github.com/openinfra/network/pkg/tenantclient"
+	"github.com/openinfra/network/pkg/tenantwallet"
+)
+
+// loadWalletComposite returns the wallet's composite signing key: the same
+// identity that `queue send` uses. Its account is the Ed25519 part.
+func loadWalletComposite(walletPath string) (*compositesig.PrivateKey, error) {
+	var passphrase tenantwallet.PassphraseFunc = memoPassphrase(promptPassphrase)
+	edSeed, err := tenantwallet.LoadSeed(walletPath, passphrase, os.Stderr)
+	if err != nil {
+		return nil, err
+	}
+	defer tenantwallet.Zero(edSeed)
+	mlSeed, err := loadOrCreateMLDSASeed(walletPath, passphrase)
+	if err != nil {
+		return nil, err
+	}
+	defer tenantwallet.Zero(mlSeed)
+	full := append(append([]byte(nil), edSeed...), mlSeed...)
+	defer tenantwallet.Zero(full)
+	return compositesig.NewPrivateKey(compositesig.Composite65, full)
+}
+
+// runQueueSetup signs the owner's setup bundle that the node installs (ADR-073
+// policy amendment). It is idempotent: the same policy at the same version
+// leaves the file as it is. It refuses an older version than the file holds,
+// and a different policy under a version that is already written.
+func runQueueSetup(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("queue setup", flag.ContinueOnError)
+	genesisOpts := genesisFlags(fs)
+	walletPath := fs.String("wallet", "", "the owner's wallet (the policy's owner account)")
+	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex")
+	replicasPath := fs.String("replicas-file", "", "the replica set: one hex provider id per line")
+	policyPath := fs.String("policy-file", "", "the policy: key=value lines")
+	version := fs.Uint64("version", 0, "the chain's version of this queue's commitment; when 0, read from the chain with --chain")
+	chainRPC := fs.String("chain", "", "the chain's JSON-RPC endpoint: the bundle's network is checked against it, and the version is read from it when --version is not given")
+	trustRPC := fs.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (prints a warning on every run)")
+	outPath := fs.String("out", "", "where to write the signed bundle for the node")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *walletPath == "" || *chainRPC == "" || *queueIDHex == "" || *replicasPath == "" || *policyPath == "" || *outPath == "" {
+		return errors.New("missing required flags: --wallet, --chain, --queue-id-hex, --replicas-file, --policy-file and --out")
+	}
+	if *version > math.MaxUint32 {
+		return errors.New("--version must be from 1 to 4294967295")
+	}
+	queueID, err := hex.DecodeString(*queueIDHex)
+	if err != nil || len(queueID) == 0 {
+		return errors.New("--queue-id-hex must be hex")
+	}
+	// The bundle is signed for a network, so the wallet is checked against the
+	// node and pinned the same way as every other signing command (EF4).
+	endpoints, err := tenantclient.ParseEndpoints(*chainRPC)
+	if err != nil {
+		return fmt.Errorf("--chain: %w", err)
+	}
+	if err := checkChainTrust(endpoints, *trustRPC, os.Stderr); err != nil {
+		return err
+	}
+	seed, err := loadWalletSeed(*walletPath)
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(seed)
+	client, err := tenantclient.NewFailoverClient(endpoints, seed, &http.Client{Timeout: 15 * time.Second})
+	if err != nil {
+		return err
+	}
+	owner := client.Account()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if _, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr); err != nil {
+		return err
+	}
+	if *version == 0 {
+		rec, err := chainQueueRecord(*chainRPC, *trustRPC, owner, queueID)
+		if err != nil {
+			return err
+		}
+		if rec.Retired {
+			return errors.New("the queue is retired on chain; it takes no new setup")
+		}
+		*version = uint64(rec.Version)
+		fmt.Fprintf(os.Stderr, "queue setup: using version %d read from the chain\n", rec.Version)
+	}
+	if *version == 0 {
+		return errors.New("the chain reports version 0 for this queue, which is not a registered version")
+	}
+	rawReplicas, err := os.ReadFile(*replicasPath)
+	if err != nil {
+		return fmt.Errorf("read --replicas-file: %w", err)
+	}
+	ids, err := tenantclient.ParseReplicaList(string(rawReplicas))
+	if err != nil {
+		return fmt.Errorf("--replicas-file: %w", err)
+	}
+	replicaSet, err := tenantclient.ReplicaSetCommitment(ids)
+	if err != nil {
+		return err
+	}
+	rawPolicy, err := os.ReadFile(*policyPath)
+	if err != nil {
+		return fmt.Errorf("read --policy-file: %w", err)
+	}
+	policy, err := tenantclient.ParsePolicyList(string(rawPolicy))
+	if err != nil {
+		return fmt.Errorf("--policy-file: %w", err)
+	}
+	ck, err := loadWalletComposite(*walletPath)
+	if err != nil {
+		return err
+	}
+	v := uint32(*version)
+	if raw, err := os.ReadFile(*outPath); err == nil {
+		prev, err := queueregistry.ParseBundle(raw)
+		if err != nil {
+			return fmt.Errorf("--out holds a bundle that does not parse: %w", err)
+		}
+		if err := prev.Verify(); err != nil {
+			return fmt.Errorf("--out holds a bundle that does not verify: %w", err)
+		}
+		switch {
+		case prev.Version > v:
+			return fmt.Errorf("--out holds version %d, newer than %d; refusing the older policy", prev.Version, v)
+		case prev.Version == v && sameBundleContent(prev, queueID, policy, replicaSet):
+			fmt.Fprintf(out, "already set: queue %s version %d is in %s\n", *queueIDHex, v, *outPath)
+			return nil
+		case prev.Version == v:
+			return fmt.Errorf("--out already holds version %d with a different policy; a change needs a new version", v)
+		}
+	}
+	bundle, err := queueregistry.NewBundle(ck, queueID, v, policy, replicaSet)
+	if err != nil {
+		return err
+	}
+	bundle.Replicas = ids // unsigned; Verify checks it against the signed commitment
+	blob, err := queueregistry.MarshalBundle(bundle)
+	if err != nil {
+		return err
+	}
+	if err := writeStateAtomic(*outPath, blob); err != nil {
+		return fmt.Errorf("write --out: %w", err)
+	}
+	return json.NewEncoder(out).Encode(map[string]any{"queue_id": *queueIDHex, "version": v, "file": *outPath})
+}
+
+// sameBundleContent compares what the owner decided, not the signature, which
+// differs between signings.
+func sameBundleContent(prev *queueregistry.Bundle, queueID []byte, policy tenantclient.QueuePolicy, replicaSet [32]byte) bool {
+	if !bytes.Equal(prev.QueueID, queueID) || prev.ReplicaSet != replicaSet {
+		return false
+	}
+	a, errA := tenantclient.CanonicalPolicy(prev.Policy)
+	b, errB := tenantclient.CanonicalPolicy(policy)
+	return errA == nil && errB == nil && bytes.Equal(a, b)
+}

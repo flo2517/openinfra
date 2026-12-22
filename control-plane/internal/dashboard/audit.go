@@ -21,6 +21,7 @@ const (
 
 	auditTargetWorkload = "workload"
 	auditTargetUser     = "user"
+	auditTargetAPIKey   = "api_key"
 
 	auditOutcomeSuccess = "success"
 	auditOutcomeDenied  = "denied"
