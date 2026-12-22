@@ -24,13 +24,14 @@
 use agent_core::PortalKeys;
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::crypto::WebPkiSupportedAlgorithms;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, SubjectPublicKeyInfoDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme};
 use std::collections::HashSet;
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::server::TlsStream;
 use tokio_stream::wrappers::ReceiverStream;
@@ -38,16 +39,28 @@ use tracing::warn;
 
 const ALPN_H2: &[u8] = b"h2";
 
+/// How long a pushed validator set is honoured without a newer one: forty
+/// heartbeats. Long enough to ride out a Portal restart, short enough that an
+/// Agent cut off from its Portals stops honouring an old set.
+const VALIDATOR_ALLOWLIST_TTL: Duration = Duration::from_secs(600);
+
 /// The most recently `ReportHeartbeat`-pushed set of active Network
 /// Validators' raw 32-byte Ed25519 public keys. `set` fully replaces the
 /// previous contents rather than merging into it: a validator that drops
 /// out of the active set on one heartbeat is no longer trusted by the very
-/// next mTLS handshake evaluated after that heartbeat lands, matching
-/// ADR-013's "refreshed every heartbeat" contract and the "expired
-/// allowlist entry rejected" test both ADR-011 and ADR-013 call for.
+/// next check after that heartbeat lands, matching ADR-013's "refreshed every
+/// heartbeat" contract. A set that stops being refreshed expires after
+/// `VALIDATOR_ALLOWLIST_TTL`.
 #[derive(Clone, Debug, Default)]
 pub struct ValidatorAllowlist {
-    keys: Arc<RwLock<HashSet<[u8; 32]>>>,
+    pushed: Arc<RwLock<PushedValidators>>,
+}
+
+#[derive(Debug, Default)]
+struct PushedValidators {
+    keys: HashSet<[u8; 32]>,
+    /// `None` until the first heartbeat answers.
+    at: Option<Instant>,
 }
 
 impl ValidatorAllowlist {
@@ -57,37 +70,91 @@ impl ValidatorAllowlist {
 
     pub fn set(&self, keys: impl IntoIterator<Item = [u8; 32]>) {
         let mut guard = self
-            .keys
+            .pushed
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = keys.into_iter().collect();
+        *guard = PushedValidators {
+            keys: keys.into_iter().collect(),
+            at: Some(Instant::now()),
+        };
     }
 
     pub fn contains(&self, key: &[u8; 32]) -> bool {
+        self.contains_at(key, Instant::now())
+    }
+
+    fn contains_at(&self, key: &[u8; 32], now: Instant) -> bool {
         let guard = self
-            .keys
+            .pushed
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.contains(key)
+        guard
+            .at
+            .is_some_and(|at| now.saturating_duration_since(at) < VALIDATOR_ALLOWLIST_TTL)
+            && guard.keys.contains(key)
+    }
+}
+
+/// The pinned Portal keys of a running Agent. The configuration is re-read
+/// while it runs (`authz::spawn_reload`), and each read replaces the set as a
+/// whole, so removing a key takes effect without a restart.
+#[derive(Clone, Debug, Default)]
+pub struct LivePortalKeys {
+    keys: Arc<RwLock<PortalKeys>>,
+}
+
+impl LivePortalKeys {
+    /// Replaces the set and reports whether it changed.
+    pub fn replace(&self, keys: PortalKeys) -> bool {
+        let mut guard = self
+            .keys
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = *guard != keys;
+        *guard = keys;
+        changed
+    }
+
+    pub fn contains(&self, key: &[u8; 32]) -> bool {
+        self.read().contains(key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.read().len()
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, PortalKeys> {
+        self.keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl From<PortalKeys> for LivePortalKeys {
+    fn from(keys: PortalKeys) -> Self {
+        Self {
+            keys: Arc::new(RwLock::new(keys)),
+        }
     }
 }
 
 /// Accepts a client certificate whose Ed25519 key is a pinned Portal key or an
 /// allowlisted Network Validator key, and nothing else.
 ///
-/// `verify_tls13_signature` checks that the peer holds the private key of the
-/// certificate it presented, which is what makes matching the public key alone
-/// sufficient.
+/// `verify_tls13_signature` checks the handshake signature against the same
+/// extracted key, which is what makes matching the public key alone
+/// sufficient: one parse of the certificate decides both who the caller is and
+/// which key it must prove.
 #[derive(Debug)]
 struct PinnedClientCertVerifier {
-    portals: PortalKeys,
+    portals: LivePortalKeys,
     validators: ValidatorAllowlist,
     /// ADR-048 §2: the ED25519-only verification set of the shared provider.
     algorithms: WebPkiSupportedAlgorithms,
 }
 
 impl PinnedClientCertVerifier {
-    fn new(portals: PortalKeys, validators: ValidatorAllowlist) -> Self {
+    fn new(portals: LivePortalKeys, validators: ValidatorAllowlist) -> Self {
         Self {
             portals,
             validators,
@@ -143,7 +210,20 @@ impl ClientCertVerifier for PinnedClientCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+        if dss.scheme != SignatureScheme::ED25519 {
+            return Err(rustls::Error::General(
+                "client handshake signature is not Ed25519".into(),
+            ));
+        }
+        let key = extract_ed25519_raw_public_key(cert.as_ref()).ok_or_else(|| {
+            rustls::Error::General("client certificate has no Ed25519 key".into())
+        })?;
+        rustls::crypto::verify_tls13_signature_with_raw_key(
+            message,
+            &ed25519_spki(&key),
+            dss,
+            &self.algorithms,
+        )
     }
 
     // ADR-048 §2 (issue #242): ED25519 only. rustls offers the peer only the
@@ -151,6 +231,15 @@ impl ClientCertVerifier for PinnedClientCertVerifier {
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         vec![SignatureScheme::ED25519]
     }
+}
+
+/// The SubjectPublicKeyInfo of a raw Ed25519 key (RFC 8410): a fixed header
+/// followed by the 32 key bytes.
+fn ed25519_spki(key: &[u8; 32]) -> SubjectPublicKeyInfoDer<'static> {
+    const HEADER: [u8; 12] = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    SubjectPublicKeyInfoDer::from([HEADER.as_slice(), key.as_slice()].concat())
 }
 
 /// Parses `der` as an X.509 certificate and returns its raw 32-byte
@@ -204,7 +293,7 @@ pub(crate) fn load_root_store(pem: &[u8]) -> anyhow::Result<RootCertStore> {
 pub fn build_server_config(
     certificate_pem: &[u8],
     private_key_pem: &[u8],
-    portals: PortalKeys,
+    portals: LivePortalKeys,
     validators: ValidatorAllowlist,
 ) -> anyhow::Result<rustls::ServerConfig> {
     let cert_chain = load_cert_chain(certificate_pem)?;
@@ -279,7 +368,7 @@ pub async fn serve_incoming(
     addr: SocketAddr,
     certificate_pem: &[u8],
     private_key_pem: &[u8],
-    portals: PortalKeys,
+    portals: LivePortalKeys,
     validators: ValidatorAllowlist,
 ) -> anyhow::Result<ReceiverStream<Result<TlsStream<TcpStream>, std::io::Error>>> {
     let config = build_server_config(certificate_pem, private_key_pem, portals, validators)?;
@@ -383,13 +472,13 @@ mod tests {
     fn ca_issued_certificate_is_accepted_only_when_its_key_is_pinned() {
         let fixture = build_fixture();
         let unpinned = PinnedClientCertVerifier::new(
-            PortalKeys::from_iter([fixture.self_signed_raw_key]),
+            PortalKeys::from_iter([fixture.self_signed_raw_key]).into(),
             ValidatorAllowlist::new(),
         );
         assert!(verify(&unpinned, &fixture.ca_issued_client_der).is_err());
 
         let pinned = PinnedClientCertVerifier::new(
-            PortalKeys::from_iter([fixture.ca_issued_client_raw_key]),
+            PortalKeys::from_iter([fixture.ca_issued_client_raw_key]).into(),
             ValidatorAllowlist::new(),
         );
         assert!(verify(&pinned, &fixture.ca_issued_client_der).is_ok());
@@ -399,7 +488,7 @@ mod tests {
     fn empty_configuration_accepts_no_certificate() {
         let fixture = build_fixture();
         let verifier =
-            PinnedClientCertVerifier::new(PortalKeys::default(), ValidatorAllowlist::new());
+            PinnedClientCertVerifier::new(LivePortalKeys::default(), ValidatorAllowlist::new());
         assert!(verify(&verifier, &fixture.ca_issued_client_der).is_err());
         assert!(verify(&verifier, &fixture.self_signed_der).is_err());
     }
@@ -409,7 +498,7 @@ mod tests {
         let fixture = build_fixture();
         let allowlist = ValidatorAllowlist::new();
         allowlist.set([fixture.self_signed_raw_key]);
-        let verifier = PinnedClientCertVerifier::new(PortalKeys::default(), allowlist);
+        let verifier = PinnedClientCertVerifier::new(LivePortalKeys::default(), allowlist);
         let result = verify(&verifier, &fixture.self_signed_der);
         assert!(
             result.is_ok(),
@@ -422,7 +511,7 @@ mod tests {
         let fixture = build_fixture();
         let allowlist = ValidatorAllowlist::new();
         allowlist.set([fixture.self_signed_raw_key]);
-        let verifier = PinnedClientCertVerifier::new(PortalKeys::default(), allowlist.clone());
+        let verifier = PinnedClientCertVerifier::new(LivePortalKeys::default(), allowlist.clone());
         let end_entity = CertificateDer::from(fixture.self_signed_der.clone());
 
         // First handshake: this validator is active, so it's accepted.
@@ -448,7 +537,7 @@ mod tests {
         let config = build_server_config(
             &fixture.server_cert_pem,
             &fixture.server_key_pem,
-            PortalKeys::default(),
+            LivePortalKeys::default(),
             ValidatorAllowlist::new(),
         );
         assert!(config.is_ok(), "server config build failed: {config:?}");
@@ -498,7 +587,7 @@ mod tests {
     fn supported_verify_schemes_are_ed25519_only() {
         install_default_crypto_provider();
         let verifier =
-            PinnedClientCertVerifier::new(PortalKeys::default(), ValidatorAllowlist::new());
+            PinnedClientCertVerifier::new(LivePortalKeys::default(), ValidatorAllowlist::new());
         assert_eq!(
             verifier.supported_verify_schemes(),
             vec![SignatureScheme::ED25519]
@@ -522,7 +611,7 @@ mod tests {
         let server_config = build_server_config(
             &fixture.server_cert_pem,
             &fixture.server_key_pem,
-            PortalKeys::from_iter([fixture.ca_issued_client_raw_key]),
+            PortalKeys::from_iter([fixture.ca_issued_client_raw_key]).into(),
             ValidatorAllowlist::new(),
         )
         .unwrap();
@@ -694,5 +783,80 @@ mod tests {
         let mut buffer = [0u8; 4];
         control_server_stream.read_exact(&mut buffer).await.unwrap();
         assert_eq!(&buffer, b"ping");
+    }
+
+    /// A certificate is public: presenting a pinned one without holding its
+    /// private key must fail the handshake.
+    #[test]
+    fn validator_set_expires_when_it_stops_being_refreshed() {
+        let allowlist = ValidatorAllowlist::new();
+        let key = [7; 32];
+        assert!(!allowlist.contains(&key));
+        let before = Instant::now();
+        allowlist.set([key]);
+        let after = Instant::now();
+        assert!(allowlist.contains_at(&key, before + VALIDATOR_ALLOWLIST_TTL / 2));
+        assert!(!allowlist.contains_at(&key, after + VALIDATOR_ALLOWLIST_TTL));
+        // The next heartbeat brings it back.
+        allowlist.set([key]);
+        assert!(allowlist.contains(&key));
+    }
+
+    #[tokio::test]
+    async fn pinned_certificate_without_its_private_key_is_refused() {
+        use rustls::client::ResolvesClientCert;
+        use rustls::sign::CertifiedKey;
+
+        #[derive(Debug)]
+        struct Fixed(Arc<CertifiedKey>);
+        impl ResolvesClientCert for Fixed {
+            fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+                Some(Arc::clone(&self.0))
+            }
+            fn has_certs(&self) -> bool {
+                true
+            }
+        }
+
+        let fixture = build_fixture();
+        let server_config = build_server_config(
+            &fixture.server_cert_pem,
+            &fixture.server_key_pem,
+            PortalKeys::from_iter([fixture.ca_issued_client_raw_key]).into(),
+            ValidatorAllowlist::new(),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            acceptor.accept(stream).await.map(|_| ())
+        });
+
+        let mut roots = RootCertStore::empty();
+        for cert in load_cert_chain(&fixture.server_cert_pem).unwrap() {
+            roots.add(cert).unwrap();
+        }
+        let other_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+        let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(
+            &load_private_key(other_key.serialize_pem().as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let impostor = CertifiedKey::new(
+            vec![CertificateDer::from(fixture.ca_issued_client_der)],
+            signer,
+        );
+        let client_config = tokio_rustls::rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_cert_resolver(Arc::new(Fixed(Arc::new(impostor))));
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        // TLS 1.3: the client finishes first, so the refusal shows server-side.
+        let _client = connector
+            .connect("agent.local".try_into().unwrap(), tcp)
+            .await;
+        let refused = accept_task.await.unwrap().unwrap_err();
+        assert!(refused.to_string().contains("BadSignature"), "{refused}");
     }
 }

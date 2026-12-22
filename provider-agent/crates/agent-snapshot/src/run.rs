@@ -10,7 +10,7 @@ use std::convert::Infallible;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::pause::{read_in_one_moment, Flush, Gate, PauseError, PauseRecord, Runtime};
+use crate::pause::{read_in_one_moment, Flush, Gate, PauseError, PauseRecord, Runtime, VolumeRef};
 
 use thiserror::Error;
 
@@ -99,6 +99,10 @@ pub struct PauseSetup<'a> {
     pub flush: &'a dyn Flush,
     pub gate: &'a Gate,
     pub record: &'a PauseRecord,
+    /// The Docker volume name the workload mounts: the gate compares names.
+    pub volume_name: &'a str,
+    /// The workload the volume belongs to: every writer must run it.
+    pub workload_id: &'a str,
     pub ceiling: Duration,
 }
 
@@ -182,7 +186,11 @@ fn run_inner(
             p.flush,
             p.gate,
             p.record,
-            volume_root,
+            VolumeRef {
+                name: p.volume_name,
+                path: volume_root,
+                workload_id: p.workload_id,
+            },
             p.ceiling,
             || Ok::<_, Infallible>(seal_pass(&dek, order, pass_salt, volume_root, sink)),
         )?,
@@ -584,7 +592,11 @@ mod tests {
             Ok(vec![crate::pause::Mount {
                 container: "workload".into(),
                 agent_owned: true,
+                workload_id: Some("w1".into()),
             }])
+        }
+        fn agent_owned(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
         }
         fn is_paused(&self, _: &str) -> Result<bool, String> {
             Ok(self.paused.load(std::sync::atomic::Ordering::SeqCst))
@@ -638,6 +650,8 @@ mod tests {
             flush: &crate::pause::SyncFs,
             gate: &gate,
             record: &record,
+            volume_name: "vol",
+            workload_id: "w1",
             ceiling: crate::pause::DEFAULT_PAUSE_CEILING,
         };
         let mut sink = ChunksWhilePaused {

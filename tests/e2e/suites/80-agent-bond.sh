@@ -202,3 +202,4 @@ bond_submissions="$(grep -c "bond_stake submitted" "$join_log" || true)"
 log "Row 2c passed: exactly one bond_stake submission (test 1's E2E counterpart)"
 
 log "Suite 80 passed: ADR-044 Amendment 1's end-to-end promise holds"
+# proof run B: comment-only change (cache key must not change)

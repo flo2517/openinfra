@@ -171,7 +171,7 @@ pub fn desired(view: &View<'_>, book: &RecordBook) -> Desired {
                     public_key: key.clone(),
                     slot: member.slot,
                     endpoint: record.endpoint,
-                    preshared_key: Some(record.preshared_key.clone()),
+                    preshared_key: record.preshared_key.clone(),
                 });
                 PeerState::Configured
             }
@@ -253,7 +253,7 @@ mod tests {
         };
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].slot, 1);
-        assert_eq!(peers[0].preshared_key, Some(Key([5; 32])));
+        assert_eq!(peers[0].preshared_key, Key([5; 32]));
         assert_eq!(states, vec![(OTHER, PeerState::Configured)]);
     }
 

@@ -54,6 +54,9 @@ pub struct PgSpec {
 pub struct PgInstance {
     pub container_id: String,
     pub workload_id: Uuid,
+    /// The data volume the container mounts. The start passes it through the
+    /// snapshot gate, so a pass that reads the database's data holds its start.
+    pub volume_name: String,
 }
 
 /// Checks the image is pinned by digest.
@@ -205,6 +208,8 @@ async fn create_database(
     if password.is_empty() {
         return Err(PgError::Refused("an empty password is refused".into()));
     }
+    // ADR-079: the same checks as a workload deploy, before anything is written.
+    engine.verify_isolation().await?;
     let secrets_dir = store
         .materialize(
             &spec.workload_id.to_string(),
@@ -223,6 +228,7 @@ async fn create_database(
         Ok(container_id) => Ok(PgInstance {
             container_id,
             workload_id: spec.workload_id,
+            volume_name: spec.volume_name.clone(),
         }),
         Err(error) => {
             // A failed provision leaves no secret on disk: the container never existed.
@@ -240,7 +246,13 @@ pub async fn start(
     now_ms: u64,
 ) -> Result<(), PgError> {
     fence.check_write(now_ms).map_err(PgError::Fenced)?;
-    engine.start(&instance.container_id).await?;
+    engine.verify_isolation().await?;
+    engine
+        .start(
+            &instance.container_id,
+            agent_core::gate::StartMounts::Volumes(&[instance.volume_name.as_str()]),
+        )
+        .await?;
     Ok(())
 }
 

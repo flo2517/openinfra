@@ -1388,6 +1388,7 @@ mod tests {
             tsi_public_key: Vec::new(),
             image_layers: None,
             database: None,
+            function: None,
             image: String::new(),
             limits: Some(agent_api::proto::ResourceLimits {
                 gpu_count: 0,
