@@ -46,7 +46,9 @@ func runQueueSetup(args []string, out io.Writer) error {
 	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex")
 	replicasPath := fs.String("replicas-file", "", "the replica set: one hex provider id per line")
 	policyPath := fs.String("policy-file", "", "the policy: key=value lines")
-	version := fs.Uint64("version", 0, "the chain's version of this queue's commitment, read from the registry (at least 1)")
+	version := fs.Uint64("version", 0, "the chain's version of this queue's commitment; when 0, read from the chain with --chain")
+	chainRPC := fs.String("chain", "", "the chain's JSON-RPC endpoint, used to read the version when --version is not given")
+	trustRPC := fs.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (prints a warning on every run)")
 	outPath := fs.String("out", "", "where to write the signed bundle for the node")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -54,12 +56,38 @@ func runQueueSetup(args []string, out io.Writer) error {
 	if *walletPath == "" || *queueIDHex == "" || *replicasPath == "" || *policyPath == "" || *outPath == "" {
 		return errors.New("missing required flags: --wallet, --queue-id-hex, --replicas-file, --policy-file and --out")
 	}
-	if *version == 0 || *version > math.MaxUint32 {
-		return errors.New("--version must be the chain's version, from 1 to 4294967295")
+	if *version > math.MaxUint32 {
+		return errors.New("--version must be from 1 to 4294967295")
 	}
 	queueID, err := hex.DecodeString(*queueIDHex)
 	if err != nil || len(queueID) == 0 {
 		return errors.New("--queue-id-hex must be hex")
+	}
+	if *version == 0 {
+		if *chainRPC == "" {
+			return errors.New("pass --version, or --chain so the version can be read from the chain")
+		}
+		seed, err := loadWalletSeed(*walletPath)
+		if err != nil {
+			return err
+		}
+		owner, err := tenantclient.AccountFromSeed(seed)
+		zeroBytes(seed)
+		if err != nil {
+			return err
+		}
+		rec, err := chainQueueRecord(*chainRPC, *trustRPC, owner, queueID)
+		if err != nil {
+			return err
+		}
+		if rec.Retired {
+			return errors.New("the queue is retired on chain; it takes no new setup")
+		}
+		*version = uint64(rec.Version)
+		fmt.Fprintf(os.Stderr, "queue setup: using version %d read from the chain\n", rec.Version)
+	}
+	if *version == 0 {
+		return errors.New("the chain reports version 0 for this queue, which is not a registered version")
 	}
 	rawReplicas, err := os.ReadFile(*replicasPath)
 	if err != nil {
