@@ -561,7 +561,7 @@ Status: **Proposed**. Built on `claude/queue-create` after the text is in, in it
 - **Order.** A quorum on a sequence other than the expected one is refused, as a replay or a skip. The consumer never moves past an unacknowledged entry.
 - **Slow or silent replicas** count as no answer for that read. One replica that answers a different hash cannot deliver anything on its own, and the report names it.
 
-**Ack.** Acknowledging is still a single-node call in this slice. The ack quorum is a later slice. Until it exists, an ack reaches only the replica the consumer names, and the text says so.
+**Ack.** `queue ack --bundle` sends the ack to every replica and counts a write quorum (see "Acknowledgement across replicas"). The plain single-node ack refuses once a consumer has read the queue through its policy, and names `--bundle`. The lease is taken at the ack, by a receive that must match the sequence and the delivered entry hash.
 
 **What this does not prove.** W agreeing replicas are the protection. A read that finds fewer than W does not prove that the message does not exist. A lying majority can still deliver a false entry, as Amendment 3 already states.
 
@@ -576,4 +576,8 @@ Status: **Proposed**. Built on `claude/queue-create` after the text is in, in it
 
 **Exits.** Two, and no others. (1) Before the deadline, the producer resends the same signed bytes, through `queue recover` (Amendment 4): once W replicas hold them, the sequence is sent and the chain moves. (2) After the deadline, the owner publishes a new policy version with a fresh producer key (Amendment 4, "Way out for a stuck producer"). The new key starts a new chain, which the consumer reads with its own record. The old chain stays blocked at S: the protocol has no skip, since a skip would be a gap the consumer cannot tell from a withheld entry. Retiring the old chain is a decision for the owner and is not built here.
 
-**Not built yet.** The owner-facing report is the consumer's own output; there is no queue status command. Sweep is not scheduled at runtime, so the space rule is tested but not yet exercised by a running node.
+**Dead-lettering in a policy queue.** A read takes no lease and counts no receive (zero visibility is a peek). Only the receives taken at the ack count toward the receive limit, so a read that delivers without reaching the record cannot dead-letter an entry, and a late replica is not dead-lettered by its misses.
+
+**A consumer that never acks.** Retention alone no longer frees unacked data, and a queue is capped (`MaxQueueBytes`). One consumer on the policy's list that never acks therefore holds the space of every entry it has not acked, and the producers on that queue are refused (`ResourceExhausted`) once the cap is reached. This is intended: the owner sees the refusal, and it ends when that consumer acks or the policy changes.
+
+**Not built yet.** The owner-facing report is the consumer's own output; there is no queue status command. The sweep runs on a timer in the node (`--sweep-every`, one minute by default) and frees nothing without a consumer list; a running node is not yet tested on a real chain.
