@@ -40,6 +40,7 @@ pub mod bond;
 pub mod callerauth_leases;
 pub mod codec;
 pub mod delivery;
+pub mod eclipse;
 pub mod encryption;
 pub mod gateway_registry;
 pub mod hybridkem;
@@ -333,6 +334,22 @@ async fn build_source_verifier(
 ) -> Result<Arc<dyn ChainVerifier>, ChainError> {
     match settings.source {
         agent_core::ChainSource::LightClient => {
+            // ADR-044 Amendment 5: the pin is checked against the file's exact
+            // bytes before the spec is trusted; a mismatch refuses the source.
+            let spec_bytes = std::fs::read(&settings.chain_spec_path).map_err(|error| {
+                ChainError::ChainSpec(format!("read chain spec for the pin check: {error}"))
+            })?;
+            let digest = eclipse::spec_sha256_hex(&spec_bytes);
+            let pinned = match settings.chain_spec_sha256.as_deref() {
+                Some(pin) if !eclipse::pin_matches(&digest, pin) => {
+                    return Err(ChainError::ChainSpec(format!(
+                        "chain spec sha256 {digest} does not match the pinned chain_spec_sha256 \
+                         (ADR-044 Amendment 5): refusing to start the light-client source"
+                    )));
+                }
+                Some(_) => true,
+                None => false,
+            };
             let spec = ChainSpecDocument::load(&settings.chain_spec_path)?;
             tracing::info!(
                 chain = %spec.name,
@@ -340,6 +357,29 @@ async fn build_source_verifier(
                 boot_nodes = spec.original_boot_nodes().len(),
                 "loaded chain spec for the light-client source"
             );
+            let compliant_boot_nodes: Vec<String> = spec
+                .original_boot_nodes()
+                .iter()
+                .filter(|node| multiaddr_is_adr048_compliant(node))
+                .cloned()
+                .collect();
+            let guard = eclipse::EclipseGuard {
+                boot_peers: eclipse::distinct_boot_peers(&compliant_boot_nodes),
+                minimum: settings.min_boot_peers,
+                pinned,
+                refuse: settings.eclipse_enforcement == agent_core::EclipseEnforcement::Refuse,
+            };
+            if guard.below_minimum() {
+                tracing::warn!(
+                    boot_peers = guard.boot_peers,
+                    minimum = guard.minimum,
+                    pinned = guard.pinned,
+                    enforcement = ?settings.eclipse_enforcement,
+                    "ECLIPSE_RISK: the light client is below the eclipse rule (ADR-044 Amendment 5): \
+                     fewer distinct boot peers than min_boot_peers, or no chain_spec_sha256 pin. \
+                     Under enforcement=warn new work is still taken; under refuse it is refused"
+                );
+            }
             // R2 (PR #273 review): the gate values come from the
             // CONFIGURED settings -- never from the DEFAULT_*
             // constants. The bare `connect()` convenience that
@@ -358,7 +398,8 @@ async fn build_source_verifier(
                     max_finality_stale,
                 )
                 .await
-                .map_err(|error| ChainError::Source(format!("light client: {error}")))?,
+                .map_err(|error| ChainError::Source(format!("light client: {error}")))?
+                .with_eclipse_guard(guard),
             ))
         }
         agent_core::ChainSource::OperatorNode => Ok(Arc::new(

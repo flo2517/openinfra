@@ -863,6 +863,24 @@ mod spec_commitment_tests {
         );
     }
 
+    /// IS1: field 13 (image signatures) is in the accepted list, so a signed spec that also
+    /// carries field 18 or 20 is admitted. Without 13 in the list it was refused as unknown.
+    #[test]
+    fn a_signed_spec_carrying_field_18_or_20_is_admitted() {
+        let mut spec = vec![0xa5u8; SPEC_SALT_BYTES];
+        spec.extend_from_slice(&[0x6a, 0x03, 0x0a, 0x01, b'x']); // field 13
+        spec.extend_from_slice(&[0x92, 0x01, 0x01, b'y']); // field 18
+        spec.extend_from_slice(&[0xa2, 0x01, 0x01, b'z']); // field 20
+        assert_eq!(
+            admit_spec_fields(&spec, crate::delivery::SUPPORTED_DEPLOY_FIELDS),
+            Ok(()),
+            "this build supports field 13 alongside 18 and 20"
+        );
+        let without_13 = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 18, 20];
+        let refused = admit_spec_fields(&spec, &without_13).expect_err("13 unsupported");
+        assert!(refused.contains("13"), "{refused}");
+    }
+
     /// A salt whose first bytes read as a length-delimited field covering the rest of the
     /// spec must not hide a must-understand field behind it: the scan starts after the salt.
     #[test]

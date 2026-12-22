@@ -7,6 +7,7 @@ pub mod observation_logs;
 mod rate_limit;
 pub mod secret_store;
 mod security_group;
+mod tenant_network;
 pub mod usage_meter;
 pub mod vm;
 
@@ -16,7 +17,7 @@ use agent_core::local_state::{
     LocalState, LocalStateError, Reservation, SecurityGroupDirection, SecurityGroupProtocol,
     SecurityGroupRule, VolumeMount, WorkloadPhase, WorkloadRecord, WorkloadRuntime,
 };
-use agent_core::ExecutorSettings;
+use agent_core::{ExecutorSettings, TenantAccount};
 use anyhow::Result;
 use async_trait::async_trait;
 pub use bandwidth::WorkloadBandwidth;
@@ -25,7 +26,7 @@ use bollard::container::{
 };
 use bollard::image::CreateImageOptions;
 use bollard::models::{DeviceRequest, HostConfig};
-use bollard::network::CreateNetworkOptions;
+use bollard::network::{CreateNetworkOptions, ListNetworksOptions};
 use bollard::Docker;
 use futures_util::StreamExt;
 use gpu_assignment::{GpuAssignmentError, GpuAssignments};
@@ -41,6 +42,8 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tenant_network::name_of as tenant_network_name;
+pub use tenant_network::{TenantNetwork, TenantNetworkGrant, TenantNetworkPolicy};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
@@ -56,6 +59,12 @@ const NANOS_PER_CPU: f64 = 1_000_000_000.0;
 /// an ordinary NAT bridge: workloads reach the internet.
 const WORKLOAD_NETWORK_NAME: &str = "openinfra-isolated";
 
+/// Its value is the tenant's account, in hex.
+const TENANT_LABEL: &str = "openinfra.tenant";
+/// On a workload's containers and on the volumes made to limit their disk.
+const WORKLOAD_ID_LABEL: &str = "openinfra.workload_id";
+/// Docker's bridge-driver option for traffic between a bridge's containers.
+const ICC_OPTION: &str = "com.docker.network.bridge.enable_icc";
 /// Docker's bridge-driver option naming the host interface.
 const BRIDGE_NAME_OPTION: &str = "com.docker.network.bridge.name";
 
@@ -120,6 +129,9 @@ const LOG_MAX_FILES: &str = "3";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerSpec {
+    /// The network the container joins. `None`: the shared one, on which it
+    /// reaches no other workload.
+    pub network: Option<TenantNetwork>,
     pub name: String,
     pub image: String,
     pub labels: HashMap<String, String>,
@@ -201,6 +213,11 @@ pub trait ContainerEngine: Send + Sync {
     async fn remove_image_reference(&self, reference: &str) -> Result<(), ExecutorError>;
     /// Every image reference Docker holds on this host.
     async fn image_references(&self) -> Result<Vec<String>, ExecutorError>;
+    /// Removes the quota volumes a workload's containers left behind: a
+    /// container removed by someone else does not take them with it.
+    async fn remove_workload_volumes(&self, _workload_id: &str) -> Result<(), ExecutorError> {
+        Ok(())
+    }
     /// ADR-025 §2: this workload's cumulative bandwidth counters, read
     /// from the host side of its veth pair. See `bandwidth::read_bandwidth`
     /// for the exact mechanism.
@@ -248,6 +265,26 @@ pub trait ContainerEngine: Send + Sync {
     /// their own (test doubles) have nothing to check.
     async fn verify_isolation(&self) -> Result<(), ExecutorError> {
         Ok(())
+    }
+    /// The network shared by `tenant`'s workloads and nobody else's, created
+    /// if it does not exist, and checked like [`Self::verify_isolation`].
+    /// Takes a grant, so no caller reaches a tenant network without
+    /// [`TenantNetworkPolicy::grant`].
+    async fn ensure_tenant_network(
+        &self,
+        _grant: &TenantNetworkGrant,
+    ) -> Result<TenantNetwork, ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine has no per-tenant networks".to_string(),
+        ))
+    }
+    /// Removes `tenant`'s network. Absent already is success.
+    async fn remove_tenant_network(&self, _tenant: TenantAccount) -> Result<(), ExecutorError> {
+        Ok(())
+    }
+    /// The tenants that have a network on this host.
+    async fn tenant_networks(&self) -> Result<Vec<TenantAccount>, ExecutorError> {
+        Ok(Vec::new())
     }
     /// ADR-079 §4: succeeds only if a size limit on this host really stops
     /// writes, both in a container and in a volume.
@@ -602,6 +639,49 @@ impl BollardEngine {
         })
     }
 
+    /// The same checks over a client the caller already holds: the function
+    /// path creates and starts its containers through it (ADR-079).
+    pub(crate) fn over(docker: Docker) -> Self {
+        Self {
+            gate: agent_core::gate::Gate::new(),
+            docker,
+            probe_image: agent_core::default_isolation_probe_image(),
+            rate_limiter: RateLimiter::new(Arc::new(SystemCommandRunner)),
+            security_group_enforcer: SecurityGroupEnforcer::new(Arc::new(SystemCommandRunner)),
+        }
+    }
+
+    /// The one call that creates a container, whoever asks (ADR-079). The
+    /// outer error is a refusal; the inner result is Docker's answer, so a
+    /// caller can still tell an image that is absent.
+    pub(crate) async fn create_checked(
+        &self,
+        options: CreateContainerOptions<String>,
+        config: Config<String>,
+        writes: Writes,
+    ) -> Result<Result<String, bollard::errors::Error>, ExecutorError> {
+        let mut image_volumes = Vec::new();
+        if writes == Writes::Nothing {
+            let image = config.image.as_deref().unwrap_or_default();
+            match self.docker.inspect_image(image).await {
+                Ok(inspect) => {
+                    image_volumes = inspect
+                        .config
+                        .and_then(|config| config.volumes)
+                        .map(|volumes| volumes.into_keys().collect())
+                        .unwrap_or_default();
+                }
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+        check_new_container(config.host_config.as_ref(), writes, &image_volumes)?;
+        Ok(self
+            .docker
+            .create_container(Some(options), config)
+            .await
+            .map(|response| response.id))
+    }
+
     /// Replaces the image of the isolation probe (ADR-079).
     pub fn with_probe_image(mut self, image: String) -> Self {
         self.probe_image = image;
@@ -751,19 +831,7 @@ impl BollardEngine {
             .await
         {
             Ok(network) => {
-                let bridge = network
-                    .options
-                    .as_ref()
-                    .and_then(|options| options.get(BRIDGE_NAME_OPTION));
-                if bridge.map(String::as_str) != Some(isolation::BRIDGE_NAME)
-                    || network.enable_ipv6 == Some(true)
-                {
-                    return Err(ExecutorError::Engine(format!(
-                        "network {WORKLOAD_NETWORK_NAME} exists with other settings than the \
-                         Agent's; remove it so it can be created again"
-                    )));
-                }
-                return Ok(());
+                return check_workload_network(&network);
             }
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
@@ -784,10 +852,7 @@ impl BollardEngine {
             // proxy's HTTP API, never dockerd's own command line).
             enable_ipv6: false,
             options: HashMap::from([
-                (
-                    "com.docker.network.bridge.enable_icc".to_string(),
-                    "false".to_string(),
-                ),
+                (ICC_OPTION.to_string(), "false".to_string()),
                 (
                     BRIDGE_NAME_OPTION.to_string(),
                     isolation::BRIDGE_NAME.to_string(),
@@ -840,6 +905,101 @@ pub(crate) fn check_env(env: &[String]) -> Result<(), ExecutorError> {
 }
 
 impl BollardEngine {
+    async fn probe_network(&self, network: &str) -> Result<(), ExecutorError> {
+        let host_config = HostConfig {
+            memory: Some(32 * MIB),
+            memory_swap: Some(32 * MIB),
+            readonly_rootfs: Some(true),
+            network_mode: Some(network.to_string()),
+            ..Default::default()
+        };
+        match self
+            .run_probe(isolation::probe_script(), host_config)
+            .await?
+        {
+            0 => Ok(()),
+            code => Err(ExecutorError::Engine(format!(
+                "network isolation is not in place on the Docker host (probe exit {code}): \
+                 load it with `openinfra-agent network-policy apply`"
+            ))),
+        }
+    }
+
+    /// Probes the network a container is on. A container on any network but
+    /// the Agent's own, or none at all, is refused.
+    async fn verify_network_of(&self, container_id: &str) -> Result<(), ExecutorError> {
+        let network = self
+            .docker
+            .inspect_container(container_id, None)
+            .await
+            .map_err(container_error)?
+            .host_config
+            .and_then(|host| host.network_mode)
+            .unwrap_or_default();
+        let tenant = match start_network(&network) {
+            StartNetwork::Shared => return self.verify_isolation().await,
+            StartNetwork::Isolated => return Ok(()),
+            StartNetwork::Tenant(tenant) => tenant,
+            StartNetwork::Uncovered => {
+                return Err(ExecutorError::Engine(format!(
+                    "container {container_id} is on network {network:?}, which the workload \
+                     network policy does not cover: it is not started"
+                )))
+            }
+        };
+        let found = self
+            .docker
+            .inspect_network::<String>(&network, None)
+            .await
+            .map_err(|error| ExecutorError::Engine(error.to_string()))?;
+        check_tenant_network(&found, tenant)?;
+        self.probe_network(&network).await
+    }
+
+    async fn list_tenant_networks(&self) -> Result<Vec<bollard::models::Network>, ExecutorError> {
+        let options = ListNetworksOptions {
+            filters: HashMap::from([("label".to_string(), vec![TENANT_LABEL.to_string()])]),
+        };
+        self.docker
+            .list_networks(Some(options))
+            .await
+            .map_err(|error| ExecutorError::Engine(error.to_string()))
+    }
+
+    async fn create_tenant_network(&self, tenant: TenantAccount) -> Result<(), ExecutorError> {
+        let used = self
+            .list_tenant_networks()
+            .await?
+            .into_iter()
+            .filter_map(|network| network.options?.remove(BRIDGE_NAME_OPTION))
+            .collect();
+        let bridge = free_tenant_bridge(&used).ok_or_else(|| {
+            ExecutorError::Engine(format!(
+                "this host already gives {} tenants a network of their own",
+                isolation::TENANT_BRIDGES
+            ))
+        })?;
+        let options = CreateNetworkOptions {
+            name: tenant_network_name(tenant),
+            check_duplicate: true,
+            driver: "bridge".to_string(),
+            enable_ipv6: false,
+            options: HashMap::from([(BRIDGE_NAME_OPTION.to_string(), bridge)]),
+            labels: HashMap::from([(TENANT_LABEL.to_string(), hex::encode(tenant.account()))]),
+            ..Default::default()
+        };
+        self.docker
+            .create_network(options)
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                ExecutorError::Engine(format!(
+                    "cannot create the tenant's network (Docker's default-address-pools may \
+                     be used up): {error}"
+                ))
+            })
+    }
+
     /// Runs a shell script in a throwaway, capability-less container of the
     /// probe image. Returns its exit code.
     async fn run_probe(
@@ -868,20 +1028,17 @@ impl BollardEngine {
             ..Default::default()
         };
         let id = match self
-            .docker
-            .create_container(Some(options.clone()), config.clone())
-            .await
+            .create_checked(options.clone(), config.clone(), Writes::Unlimited)
+            .await?
         {
-            Ok(response) => response.id,
+            Ok(id) => id,
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
             }) => {
                 self.pull_image(&self.probe_image).await?;
-                self.docker
-                    .create_container(Some(options), config)
-                    .await
+                self.create_checked(options, config, Writes::Unlimited)
+                    .await?
                     .map_err(engine_error)?
-                    .id
             }
             Err(error) => return Err(engine_error(error)),
         };
@@ -922,9 +1079,140 @@ impl BollardEngine {
     }
 }
 
+/// Refuses a network that has the shared network's name but lets workloads
+/// reach each other, has IPv6, or is on a bridge the policy is not keyed on.
+fn check_workload_network(network: &bollard::models::Network) -> Result<(), ExecutorError> {
+    let option = |name: &str| {
+        network
+            .options
+            .as_ref()
+            .and_then(|options| options.get(name))
+            .map(String::as_str)
+    };
+    if option(BRIDGE_NAME_OPTION) != Some(isolation::BRIDGE_NAME)
+        || option(ICC_OPTION) != Some("false")
+        || network.enable_ipv6 == Some(true)
+    {
+        return Err(ExecutorError::Engine(format!(
+            "network {WORKLOAD_NETWORK_NAME} exists with other settings than the Agent's; \
+             remove it so it can be created again"
+        )));
+    }
+    Ok(())
+}
+
+fn tenant_of(labels: &HashMap<String, String>) -> Option<TenantAccount> {
+    let mut account = [0; 32];
+    hex::decode_to_slice(labels.get(TENANT_LABEL)?, &mut account).ok()?;
+    Some(TenantAccount::from_committed_lease(account))
+}
+
+/// What a container's network asks of a start.
+#[derive(Debug, PartialEq, Eq)]
+enum StartNetwork {
+    /// The shared workload network: probe it.
+    Shared,
+    /// A tenant's network: check and probe that one.
+    Tenant(TenantAccount),
+    /// No network at all.
+    Isolated,
+    /// The policy does not cover it: nothing starts there.
+    Uncovered,
+}
+
+fn start_network(network_mode: &str) -> StartNetwork {
+    match network_mode {
+        WORKLOAD_NETWORK_NAME => StartNetwork::Shared,
+        "none" => StartNetwork::Isolated,
+        name => {
+            tenant_network::account_of(name).map_or(StartNetwork::Uncovered, StartNetwork::Tenant)
+        }
+    }
+}
+
+/// What a new container may write to the host's disk (ADR-079 §4). Every
+/// caller of `create_checked` names one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Writes {
+    /// Nothing: a read-only root, and an image that declares no volume.
+    Nothing,
+    /// Up to the size limits `ContainerEngine::create` sets.
+    Limited,
+    /// No limit: the development waiver, and the Agent's own probes.
+    Unlimited,
+}
+
+/// The rules every new container meets, whoever creates it.
+fn check_new_container(
+    host: Option<&HostConfig>,
+    writes: Writes,
+    image_volumes: &[String],
+) -> Result<(), ExecutorError> {
+    let refused = |why: &str| {
+        Err(ExecutorError::InvalidRequest(format!(
+            "the container is not created: {why}"
+        )))
+    };
+    let Some(host) = host else {
+        return refused("it has no host settings");
+    };
+    let network = host.network_mode.as_deref().unwrap_or_default();
+    if start_network(network) == StartNetwork::Uncovered {
+        return refused("its network is not covered by the workload network policy");
+    }
+    let limited = host
+        .storage_opt
+        .as_ref()
+        .is_some_and(|options| options.contains_key("size"));
+    match writes {
+        Writes::Nothing if host.readonly_rootfs != Some(true) => {
+            refused("its root file system is not read-only")
+        }
+        Writes::Nothing if !image_volumes.is_empty() => refused("its image declares a volume"),
+        Writes::Limited if !limited => refused("its file system has no size limit"),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses a network that carries a tenant's name without being the one the
+/// Agent would have created for them.
+fn check_tenant_network(
+    network: &bollard::models::Network,
+    tenant: TenantAccount,
+) -> Result<(), ExecutorError> {
+    let bridge = network
+        .options
+        .as_ref()
+        .and_then(|options| options.get(BRIDGE_NAME_OPTION));
+    let ours = network.labels.as_ref().and_then(tenant_of) == Some(tenant)
+        && network.enable_ipv6 != Some(true)
+        && bridge.is_some_and(|bridge| {
+            (0..isolation::TENANT_BRIDGES).any(|slot| isolation::tenant_bridge(slot) == *bridge)
+        });
+    if !ours {
+        return Err(ExecutorError::Engine(format!(
+            "network {} exists with other settings than the Agent's; remove it so it can be \
+             created again",
+            tenant_network_name(tenant)
+        )));
+    }
+    Ok(())
+}
+
+/// The first tenant bridge no network uses.
+fn free_tenant_bridge(used: &HashSet<String>) -> Option<String> {
+    (0..isolation::TENANT_BRIDGES)
+        .map(isolation::tenant_bridge)
+        .find(|bridge| !used.contains(bridge))
+}
+
 /// An anonymous volume of at most `size_bytes` at `target`, removed with its
 /// container.
-fn quota_volume(target: &str, size_bytes: i64) -> bollard::models::Mount {
+fn quota_volume(
+    target: &str,
+    size_bytes: i64,
+    workload_id: Option<&String>,
+) -> bollard::models::Mount {
     bollard::models::Mount {
         target: Some(target.to_string()),
         typ: Some(bollard::models::MountTypeEnum::VOLUME),
@@ -936,6 +1224,8 @@ fn quota_volume(target: &str, size_bytes: i64) -> bollard::models::Mount {
                     size_bytes.to_string(),
                 )])),
             }),
+            labels: workload_id
+                .map(|id| HashMap::from([(WORKLOAD_ID_LABEL.to_string(), id.clone())])),
             ..Default::default()
         }),
         ..Default::default()
@@ -1005,7 +1295,9 @@ impl ContainerEngine for BollardEngine {
         // the one place that has to run before every genuinely new
         // container (not the Reservation::Existing / idempotent-retry
         // paths in DockerExecutor::deploy, which never reach here).
-        Self::ensure_workload_network(&self.docker).await?;
+        if spec.network.is_none() {
+            Self::ensure_workload_network(&self.docker).await?;
+        }
         // ADR-034 §1/§2: `DockerExecutor::deploy` (the engine-agnostic
         // orchestration layer, so this works for any `ContainerEngine`
         // impl, not just this one) already calls `ensure_volume` for
@@ -1058,7 +1350,11 @@ impl ContainerEngine for BollardEngine {
                         .is_some_and(|target| Path::new(target) == Path::new(&path))
                 });
                 if !covered {
-                    mounts.push(quota_volume(&path, quota.volume_bytes));
+                    mounts.push(quota_volume(
+                        &path,
+                        quota.volume_bytes,
+                        spec.labels.get(WORKLOAD_ID_LABEL),
+                    ));
                 }
             }
         }
@@ -1085,7 +1381,10 @@ impl ContainerEngine for BollardEngine {
             // default bridge (zero inter-container isolation) with the
             // dedicated, ICC-disabled network -- see
             // WORKLOAD_NETWORK_NAME's doc comment.
-            network_mode: Some(WORKLOAD_NETWORK_NAME.to_string()),
+            network_mode: Some(spec.network.as_ref().map_or_else(
+                || WORKLOAD_NETWORK_NAME.to_string(),
+                |network| network.name().to_string(),
+            )),
             // ADR-034 §6: only ever the specific named Docker volume
             // each ContainerSpec.volume_mounts entry authorized, at the
             // exact path requested -- never a host-path bind mount,
@@ -1104,10 +1403,14 @@ impl ContainerEngine for BollardEngine {
             name: spec.name.clone(),
             platform: None,
         };
-        self.docker
-            .create_container(Some(options), config)
-            .await
-            .map(|response| response.id)
+        // No quota here means the development waiver: DockerExecutor decides it.
+        let writes = if spec.disk_quota.is_some() {
+            Writes::Limited
+        } else {
+            Writes::Unlimited
+        };
+        self.create_checked(options, config, writes)
+            .await?
             .map_err(|error| ExecutorError::Engine(error.to_string()))
     }
 
@@ -1123,7 +1426,7 @@ impl ContainerEngine for BollardEngine {
                 "size".to_string(),
                 DISK_PROBE_LIMIT_BYTES.to_string(),
             )])),
-            mounts: Some(vec![quota_volume("/v", DISK_PROBE_LIMIT_BYTES)]),
+            mounts: Some(vec![quota_volume("/v", DISK_PROBE_LIMIT_BYTES, None)]),
             ..Default::default()
         };
         let detail = match self.run_probe(disk_probe_script(), host_config).await {
@@ -1141,23 +1444,53 @@ impl ContainerEngine for BollardEngine {
 
     async fn verify_isolation(&self) -> Result<(), ExecutorError> {
         Self::ensure_workload_network(&self.docker).await?;
-        let host_config = HostConfig {
-            memory: Some(32 * MIB),
-            memory_swap: Some(32 * MIB),
-            readonly_rootfs: Some(true),
-            network_mode: Some(WORKLOAD_NETWORK_NAME.to_string()),
-            ..Default::default()
-        };
-        match self
-            .run_probe(isolation::probe_script(), host_config)
-            .await?
-        {
-            0 => Ok(()),
-            code => Err(ExecutorError::Engine(format!(
-                "network isolation is not in place on the Docker host (probe exit {code}): \
-                 load it with `openinfra-agent network-policy apply`"
-            ))),
+        self.probe_network(WORKLOAD_NETWORK_NAME).await
+    }
+
+    async fn ensure_tenant_network(
+        &self,
+        grant: &TenantNetworkGrant,
+    ) -> Result<TenantNetwork, ExecutorError> {
+        let tenant = grant.tenant();
+        let network = grant.network();
+        let name = network.name().to_string();
+        match self.docker.inspect_network::<String>(&name, None).await {
+            Ok(network) => check_tenant_network(&network, tenant)?,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => self.create_tenant_network(tenant).await?,
+            Err(error) => return Err(ExecutorError::Engine(error.to_string())),
         }
+        // Probed on this network itself: a policy loaded before it covered
+        // this bridge does not pass.
+        if let Err(error) = self.probe_network(&name).await {
+            // Docker refuses this while a workload is still on it.
+            if let Err(cleanup) = self.remove_tenant_network(tenant).await {
+                warn!(network = %name, error = %cleanup, "a tenant network stays");
+            }
+            return Err(error);
+        }
+        Ok(network)
+    }
+
+    async fn remove_tenant_network(&self, tenant: TenantAccount) -> Result<(), ExecutorError> {
+        let name = tenant_network_name(tenant);
+        match self.docker.remove_network(&name).await {
+            Ok(())
+            | Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(()),
+            Err(error) => Err(ExecutorError::Engine(error.to_string())),
+        }
+    }
+
+    async fn tenant_networks(&self) -> Result<Vec<TenantAccount>, ExecutorError> {
+        Ok(self
+            .list_tenant_networks()
+            .await?
+            .iter()
+            .filter_map(|network| tenant_of(network.labels.as_ref()?))
+            .collect())
     }
 
     async fn start(
@@ -1168,6 +1501,9 @@ impl ContainerEngine for BollardEngine {
         self.gate
             .check_start(container_id, mounts.names())
             .map_err(|e| ExecutorError::Engine(e.to_string()))?;
+        // ADR-079: whoever asks, a container starts only on a network the
+        // policy covers at that moment.
+        self.verify_network_of(container_id).await?;
         self.docker
             .start_container::<String>(container_id, None)
             .await
@@ -1235,6 +1571,26 @@ impl ContainerEngine for BollardEngine {
             )
             .await
             .map_err(container_error)
+    }
+
+    async fn remove_workload_volumes(&self, workload_id: &str) -> Result<(), ExecutorError> {
+        let filters = HashMap::from([(
+            "label".to_string(),
+            vec![format!("{WORKLOAD_ID_LABEL}={workload_id}")],
+        )]);
+        let volumes = self
+            .docker
+            .list_volumes(Some(bollard::volume::ListVolumesOptions { filters }))
+            .await
+            .map_err(container_error)?;
+        for volume in volumes.volumes.unwrap_or_default() {
+            // Never forced: Docker keeps a volume a container still uses.
+            self.docker
+                .remove_volume(&volume.name, None)
+                .await
+                .map_err(container_error)?;
+        }
+        Ok(())
     }
 
     async fn bandwidth(&self, container_id: &str) -> Result<WorkloadBandwidth, ExecutorError> {
@@ -1566,6 +1922,7 @@ pub struct DockerExecutor {
     usage_meters: std::sync::Mutex<HashMap<String, usage_meter::UsageMeter>>,
     /// #146: per-workload egress accumulators from the veth byte counter.
     network_meters: std::sync::Mutex<HashMap<String, usage_meter::NetworkMeter>>,
+    tenant_policy: TenantNetworkPolicy,
 }
 
 type VolumeSet = Arc<std::sync::Mutex<HashSet<String>>>;
@@ -1622,6 +1979,7 @@ impl DockerExecutor {
                     .with_probe_image(settings.isolation_probe_image.clone()),
             ),
             state,
+            tenant_policy: TenantNetworkPolicy::from_settings(&settings)?,
             secret_store: SecretStore::new(settings.secrets_dir.clone()),
             settings,
             gpu_devices: Vec::new(),
@@ -1645,6 +2003,7 @@ impl DockerExecutor {
         Ok(Self {
             engine,
             state,
+            tenant_policy: TenantNetworkPolicy::from_settings(&settings)?,
             secret_store: SecretStore::new(settings.secrets_dir.clone()),
             settings,
             gpu_devices: Vec::new(),
@@ -1704,6 +2063,7 @@ impl DockerExecutor {
         // them is gone (idempotent: a workload without secrets has no
         // directory).
         self.erase_secrets(workload_id);
+        self.drop_workload_volumes(workload_id).await;
         record.phase = WorkloadPhase::Stopped;
         self.state.store_workload(&record)?;
         info!(%workload_id, %container_id, "Docker confirmed workload stopped");
@@ -1937,10 +2297,19 @@ impl DockerExecutor {
             return;
         };
         match self.engine.remove(&container_id).await {
-            Ok(()) | Err(ExecutorError::NotFound(_)) => record.container_id = None,
+            Ok(()) | Err(ExecutorError::NotFound(_)) => {
+                record.container_id = None;
+                self.drop_workload_volumes(&record.workload_id).await;
+            }
             Err(error) => {
                 warn!(%container_id, %error, "failed to remove a failed workload's container");
             }
+        }
+    }
+
+    async fn drop_workload_volumes(&self, workload_id: &str) {
+        if let Err(error) = self.engine.remove_workload_volumes(workload_id).await {
+            warn!(%workload_id, %error, "failed to remove a workload's leftover volumes");
         }
     }
 
@@ -2258,10 +2627,7 @@ impl DockerExecutor {
         let spec_hash: [u8; 32] = hasher.finalize().into();
         let labels = HashMap::from([
             ("openinfra.managed".to_string(), "true".to_string()),
-            (
-                "openinfra.workload_id".to_string(),
-                request.workload_id.clone(),
-            ),
+            (WORKLOAD_ID_LABEL.to_string(), request.workload_id.clone()),
             ("openinfra.lease_id".to_string(), request.lease_id.clone()),
             ("openinfra.spec_hash".to_string(), hex::encode(spec_hash)),
         ]);
@@ -2318,6 +2684,7 @@ impl DockerExecutor {
                 // (`tenant`) is set by the tenant-aware deploy, which decides the
                 // network from it; it is not written here.
                 tenant: None,
+                tenant_network: false,
                 volume_uuid: (request.volumes.len() == 1)
                     .then(|| request.volumes[0].volume_id.clone()),
                 tenant_key: (!request.tenant_public_key.is_empty())
@@ -2353,6 +2720,7 @@ impl DockerExecutor {
                 env: Vec::new(),
                 cmd: Vec::new(),
                 disk_quota: None,
+                network: None,
             },
         ))
     }
@@ -2374,6 +2742,17 @@ impl DockerExecutor {
             match self.engine.inspect(container_id).await {
                 Ok(observation) => {
                     if observation.running {
+                        // ADR-079 §6: a change of the setting or of the excluded
+                        // accounts does not move a running container.
+                        let recorded =
+                            tenant_on_its_network(&record).map(TenantAccount::from_committed_lease);
+                        if recorded.is_some() && self.tenant_policy.grant(recorded).is_none() {
+                            warn!(
+                                workload_id = %record.workload_id,
+                                "still running on a tenant network its account no longer gets: \
+                                 stop it to take it off"
+                            );
+                        }
                         // ADR-025 §3: an Agent restart between the
                         // container being confirmed running and
                         // rate_limit() completing -- or a tc qdisc lost
@@ -2447,6 +2826,10 @@ impl DockerExecutor {
                 }
             }
             self.state.store_workload(&record)?;
+        }
+        // Networks whose last workload went while the Agent was not looking.
+        for tenant in self.engine.tenant_networks().await? {
+            self.release_tenant_network(tenant.account()).await;
         }
         Ok(())
     }
@@ -2590,16 +2973,45 @@ pub async fn collect_workload_bandwidth(
     readings
 }
 
-#[async_trait]
-impl Executor for DockerExecutor {
-    async fn deploy(&self, request: DeployRequest) -> Result<String> {
-        let _guard = self.operation_lock.lock().await;
-        let (candidate, mut spec) = self.deployment(&request)?;
+/// The account whose own network the workload's container is on, if any.
+fn tenant_on_its_network(record: &WorkloadRecord) -> Option<[u8; 32]> {
+    record.tenant.filter(|_| record.tenant_network)
+}
+
+impl DockerExecutor {
+    async fn deploy_locked(
+        &self,
+        request: DeployRequest,
+        tenant: Option<TenantAccount>,
+    ) -> Result<String> {
+        let (mut candidate, mut spec) = self.deployment(&request)?;
+        candidate.tenant = tenant.map(|tenant| tenant.account());
+        candidate.tenant_network = self.tenant_policy.grant(tenant).is_some();
         self.refuse_volumes_being_deleted(&candidate.volume_mounts)?;
         let reservation = self
             .state
             .reserve_workload(&candidate, self.settings.max_workloads)?;
         let mut record = self.state.workload(&candidate.workload_id)?;
+        // One workload is one tenant's: its network is never another's.
+        if record
+            .tenant
+            .zip(candidate.tenant)
+            .is_some_and(|(recorded, asking)| recorded != asking)
+        {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "workload {} belongs to another tenant",
+                record.workload_id
+            ))
+            .into());
+        }
+        // A record from before the account was kept takes it now. A container
+        // that exists stays on the network it was created on.
+        if record.tenant.is_none() {
+            record.tenant = candidate.tenant;
+            if record.container_id.is_none() {
+                record.tenant_network = candidate.tenant_network;
+            }
+        }
         if reservation == Reservation::Existing
             && record.phase == WorkloadPhase::Stopped
             && record.container_id.is_none()
@@ -2650,11 +3062,32 @@ impl Executor for DockerExecutor {
         }
 
         // ADR-079: nothing is created or started on a host that does not
-        // enforce the network policy.
-        if let Err(error) = self.engine.verify_isolation().await {
-            record.phase = WorkloadPhase::Failed;
-            self.state.store_workload(&record)?;
-            return Err(error.into());
+        // enforce the network policy. The record, not this call, says which
+        // network the workload is on.
+        let recorded = tenant_on_its_network(&record).map(TenantAccount::from_committed_lease);
+        let grant = self.tenant_policy.grant(recorded);
+        // The record predates a change of the setting or of the excluded
+        // accounts. Without a container yet, the shared network is stricter; an
+        // existing one is on the tenant's network and is not started there.
+        if recorded.is_some() && grant.is_none() && record.container_id.is_none() {
+            record.tenant_network = false;
+        }
+        let isolation = match grant {
+            Some(grant) => self.engine.ensure_tenant_network(&grant).await.map(Some),
+            None if record.tenant_network => Err(ExecutorError::InvalidRequest(format!(
+                "workload {} is on a network its account no longer gets: stop it and deploy \
+                 it again",
+                record.workload_id
+            ))),
+            None => self.engine.verify_isolation().await.map(|()| None),
+        };
+        match isolation {
+            Ok(network) => spec.network = network,
+            Err(error) => {
+                record.phase = WorkloadPhase::Failed;
+                self.state.store_workload(&record)?;
+                return Err(error.into());
+            }
         }
 
         // ADR-054 §4: assign (or re-check) devices before anything is created
@@ -2820,9 +3253,83 @@ impl Executor for DockerExecutor {
         Ok(container_id)
     }
 
+    /// Removes a tenant's network once none of their workloads has a
+    /// container left. A record whose container is gone, lost or removed by
+    /// someone else, keeps nothing. Best effort: `recover()` retries what is
+    /// missed.
+    async fn release_tenant_network(&self, account: [u8; 32]) {
+        let records = match self.state.workloads() {
+            Ok(records) => records,
+            Err(error) => {
+                warn!(%error, "cannot tell whether a tenant network is still in use");
+                return;
+            }
+        };
+        for record in records {
+            if tenant_on_its_network(&record) != Some(account)
+                || record.phase == WorkloadPhase::Stopped
+            {
+                continue;
+            }
+            let Some(container_id) = record.container_id else {
+                continue;
+            };
+            // Only Docker saying there is no such container counts as gone.
+            if !matches!(
+                self.engine.inspect(&container_id).await,
+                Err(ExecutorError::NotFound(_))
+            ) {
+                return;
+            }
+        }
+        let tenant = TenantAccount::from_committed_lease(account);
+        if let Err(error) = self.engine.remove_tenant_network(tenant).await {
+            warn!(%error, "failed to remove a tenant network");
+        }
+    }
+
+    async fn deploy_and_tidy(
+        &self,
+        request: DeployRequest,
+        tenant: Option<TenantAccount>,
+    ) -> Result<String> {
+        let _guard = self.operation_lock.lock().await;
+        let workload_id = request.workload_id.clone();
+        let result = self.deploy_locked(request, tenant).await;
+        // A deploy that failed may have left a network nothing is on.
+        if result.is_err() {
+            if let Some(account) = self.tenant_of_workload(&workload_id) {
+                self.release_tenant_network(account).await;
+            }
+        }
+        result
+    }
+
+    fn tenant_of_workload(&self, workload_id: &str) -> Option<[u8; 32]> {
+        tenant_on_its_network(&self.state.workload(workload_id).ok()?)
+    }
+}
+
+#[async_trait]
+impl Executor for DockerExecutor {
+    async fn deploy(&self, request: DeployRequest) -> Result<String> {
+        self.deploy_and_tidy(request, None).await
+    }
+
+    async fn deploy_for_tenant(
+        &self,
+        request: DeployRequest,
+        tenant: TenantAccount,
+    ) -> Result<String> {
+        self.deploy_and_tidy(request, Some(tenant)).await
+    }
+
     async fn stop(&self, workload_id: &str) -> Result<()> {
         let _guard = self.operation_lock.lock().await;
         let result = self.stop_locked(workload_id).await;
+        if let Some(account) = self.tenant_of_workload(workload_id) {
+            self.release_tenant_network(account).await;
+        }
         // ADR-077: stop is the lease end, from the Stop RPC and from lease expiry alike.
         self.release_image_layers(workload_id).await;
         result
@@ -3088,6 +3595,14 @@ impl Executor for RoutingExecutor {
         }
     }
 
+    async fn deploy_for_tenant(&self, req: DeployRequest, tenant: TenantAccount) -> Result<String> {
+        // A VM has no tenant network: it is deployed like any other.
+        match agent_api::proto::Runtime::try_from(req.runtime) {
+            Ok(agent_api::proto::Runtime::Vm) => self.deploy(req).await,
+            _ => self.docker.deploy_for_tenant(req, tenant).await,
+        }
+    }
+
     async fn stop(&self, workload_id: &str) -> Result<()> {
         let runtime = self.runtime_of(workload_id);
         self.executor_for(runtime)?.stop(workload_id).await
@@ -3136,9 +3651,16 @@ mod tests {
         removed_images: StdMutex<Vec<String>>,
         refused_image_removals: StdMutex<Vec<String>>,
         created: StdMutex<Vec<ContainerSpec>>,
+        // The tenants that have a network on this fake host.
+        networks: StdMutex<std::collections::HashSet<TenantAccount>>,
+        // Set to make ensure_tenant_network() fail: no policy, or no
+        // address pool left.
+        fail_tenant_network: std::sync::atomic::AtomicBool,
         started: StdMutex<Vec<String>>,
         stopped: StdMutex<Vec<String>>,
         removed: StdMutex<Vec<String>>,
+        dropped_volumes: StdMutex<Vec<String>>,
+        fail_inspect: std::sync::atomic::AtomicBool,
         observations: StdMutex<HashMap<String, ContainerObservation>>,
         // ADR-025 §2: per-container_id canned bandwidth outcome -- `Ok`
         // for a configured reading, `Err` (or simply absent) to exercise
@@ -3219,6 +3741,35 @@ mod tests {
             Ok(())
         }
 
+        async fn ensure_tenant_network(
+            &self,
+            grant: &TenantNetworkGrant,
+        ) -> Result<TenantNetwork, ExecutorError> {
+            if is_set(&self.fail_tenant_network) {
+                return Err(ExecutorError::Engine("no network".to_string()));
+            }
+            self.networks
+                .lock()
+                .expect("networks lock")
+                .insert(grant.tenant());
+            Ok(grant.network())
+        }
+
+        async fn remove_tenant_network(&self, tenant: TenantAccount) -> Result<(), ExecutorError> {
+            self.networks.lock().expect("networks lock").remove(&tenant);
+            Ok(())
+        }
+
+        async fn tenant_networks(&self) -> Result<Vec<TenantAccount>, ExecutorError> {
+            Ok(self
+                .networks
+                .lock()
+                .expect("networks lock")
+                .iter()
+                .copied()
+                .collect())
+        }
+
         async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
             if is_set(&self.fail_create) {
                 return Err(ExecutorError::Engine("image pull failed".to_string()));
@@ -3290,12 +3841,15 @@ mod tests {
         }
 
         async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError> {
+            if is_set(&self.fail_inspect) {
+                return Err(ExecutorError::Engine("daemon unavailable".to_string()));
+            }
             self.observations
                 .lock()
                 .expect("observations lock")
                 .get(container_id)
                 .cloned()
-                .ok_or_else(|| ExecutorError::Engine("container not found".to_string()))
+                .ok_or_else(|| ExecutorError::NotFound(container_id.to_string()))
         }
 
         async fn remove(&self, container_id: &str) -> Result<(), ExecutorError> {
@@ -3303,6 +3857,14 @@ mod tests {
                 .lock()
                 .expect("removed lock")
                 .push(container_id.to_string());
+            Ok(())
+        }
+
+        async fn remove_workload_volumes(&self, workload_id: &str) -> Result<(), ExecutorError> {
+            self.dropped_volumes
+                .lock()
+                .expect("dropped volumes lock")
+                .push(workload_id.to_string());
             Ok(())
         }
 
@@ -3504,6 +4066,644 @@ mod tests {
             ..Default::default()
         };
         DockerExecutor::with_engine(engine, open_local_state(path), settings).expect("executor")
+    }
+
+    fn tenant(byte: u8) -> TenantAccount {
+        TenantAccount::from_committed_lease([byte; 32])
+    }
+
+    fn tenant_executor(engine: Arc<FakeEngine>, path: &std::path::Path) -> DockerExecutor {
+        let settings = ExecutorSettings {
+            tenant_networks: true,
+            tenant_network_denied_accounts: Some(Vec::new()),
+            ..Default::default()
+        };
+        DockerExecutor::with_engine(engine, open_local_state(path), settings).expect("executor")
+    }
+
+    fn networks_of(engine: &FakeEngine) -> Vec<Option<String>> {
+        let created = engine.created.lock().expect("created lock");
+        created
+            .iter()
+            .map(|spec| {
+                spec.network
+                    .as_ref()
+                    .map(|network| network.name().to_string())
+            })
+            .collect()
+    }
+
+    fn has_network(engine: &FakeEngine, tenant: TenantAccount) -> bool {
+        engine
+            .networks
+            .lock()
+            .expect("networks lock")
+            .contains(&tenant)
+    }
+
+    fn new_request() -> DeployRequest {
+        request(Uuid::new_v4(), Uuid::new_v4())
+    }
+
+    #[tokio::test]
+    async fn a_tenants_workloads_share_a_network_nobody_else_is_on() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        for who in [1, 1, 2] {
+            executor
+                .deploy_for_tenant(new_request(), tenant(who))
+                .await
+                .expect("deploy");
+        }
+        executor.deploy(new_request()).await.expect("deploy");
+
+        let networks = networks_of(&engine);
+        assert_eq!(networks[0], Some(tenant_network_name(tenant(1))));
+        assert_eq!(networks[0], networks[1]);
+        assert_eq!(networks[2], Some(tenant_network_name(tenant(2))));
+        assert_eq!(networks[3], None, "no verified tenant: the shared network");
+    }
+
+    /// Containers are created, started and attached by the engine alone: a path
+    /// of its own would skip the policy probe, the disk quota and the tenant
+    /// grant. A new call here needs the same checks, then this count.
+    #[test]
+    fn only_the_engine_creates_and_starts_containers() {
+        // Bare names, so a call written as a path is seen too.
+        const CALLS: [&str; 4] = [
+            "create_container",
+            "start_container",
+            "restart_container",
+            "connect_network",
+        ];
+        fn walk(directory: &Path, files: &mut Vec<std::path::PathBuf>) {
+            for entry in fs::read_dir(directory).expect("read sources") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    walk(&path, files);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        /// The lines outside top-level test modules. A module ends at the first
+        /// closing brace in the first column, so a doubt leaves lines in.
+        fn without_test_modules(text: &str) -> Vec<&str> {
+            let mut kept = Vec::new();
+            let mut lines = text.lines().peekable();
+            while let Some(line) = lines.next() {
+                let module = lines
+                    .peek()
+                    .is_some_and(|next| next.starts_with("mod ") && next.ends_with('{'));
+                if line == "#[cfg(test)]" && module {
+                    lines.by_ref().find(|inner| *inner == "}");
+                } else {
+                    kept.push(line);
+                }
+            }
+            kept
+        }
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates");
+        let mut files = Vec::new();
+        for entry in fs::read_dir(crates).expect("read crates") {
+            let sources = entry.expect("entry").path().join("src");
+            if sources.is_dir() {
+                walk(&sources, &mut files);
+            }
+        }
+        let mut found = Vec::new();
+        for file in files {
+            if file.file_name().is_some_and(|name| name == "tests.rs") {
+                continue;
+            }
+            let text = fs::read_to_string(&file).expect("read");
+            let production = without_test_modules(&text);
+            for call in CALLS {
+                let count = production
+                    .iter()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                    .map(|line| line.matches(call).count())
+                    .sum::<usize>();
+                if count > 0 {
+                    let file = file.strip_prefix(crates).expect("inside");
+                    found.push((file.display().to_string(), call, count));
+                }
+            }
+        }
+        found.sort();
+        let engine = "agent-executor/src/lib.rs".to_string();
+        assert_eq!(
+            found,
+            vec![
+                // `create_checked`, which every path goes through.
+                (engine.clone(), "create_container", 1),
+                // The probe, and `start`.
+                (engine, "start_container", 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_container_needs_a_covered_network_and_a_bounded_disk() {
+        let host = |network: &str| HostConfig {
+            network_mode: Some(network.to_string()),
+            ..Default::default()
+        };
+        let volume = ["/data".to_string()];
+        let read_only = HostConfig {
+            readonly_rootfs: Some(true),
+            ..host("none")
+        };
+        check_new_container(Some(&read_only), Writes::Nothing, &[]).expect("a function");
+        check_new_container(Some(&read_only), Writes::Nothing, &volume)
+            .expect_err("an image volume has no limit");
+        check_new_container(Some(&host("none")), Writes::Nothing, &[])
+            .expect_err("a writable root");
+
+        let shared = host(WORKLOAD_NETWORK_NAME);
+        check_new_container(Some(&shared), Writes::Limited, &[]).expect_err("no size limit");
+        let sized = HostConfig {
+            storage_opt: Some(HashMap::from([("size".to_string(), "1".to_string())])),
+            ..shared.clone()
+        };
+        check_new_container(Some(&sized), Writes::Limited, &volume).expect("a workload");
+
+        for network in ["", "bridge", "host"] {
+            check_new_container(Some(&host(network)), Writes::Unlimited, &[])
+                .expect_err("a network the policy does not cover");
+        }
+        check_new_container(None, Writes::Unlimited, &[]).expect_err("no host settings");
+    }
+
+    /// Against a real daemon: `docker rm` without `-v`, behind the Agent's
+    /// back, leaves the quota volumes and the tenant network.
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon and OPENINFRA_TEST_QUOTA_IMAGE"]
+    async fn docker_integration_a_container_removed_behind_the_agents_back_leaves_nothing() {
+        let (Ok(image), Ok(probe_image)) = (
+            std::env::var("OPENINFRA_TEST_QUOTA_IMAGE"),
+            std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE"),
+        ) else {
+            return;
+        };
+        let directory = tempfile::tempdir().expect("directory");
+        let settings = ExecutorSettings {
+            max_workloads: 1,
+            max_cpu_cores: 1.0,
+            max_memory_mb: 256,
+            max_container_disk_mb: 16,
+            max_volume_disk_mb: 16,
+            isolation_probe_image: probe_image,
+            tenant_networks: true,
+            tenant_network_denied_accounts: Some(Vec::new()),
+            ..Default::default()
+        };
+        let executor = DockerExecutor::connect(open_local_state(directory.path()), settings)
+            .await
+            .expect("connect Docker");
+        let docker = Docker::connect_with_local_defaults().expect("Docker client");
+        let volumes = || async {
+            docker
+                .list_volumes::<String>(None)
+                .await
+                .expect("list volumes")
+                .volumes
+                .unwrap_or_default()
+                .len()
+        };
+        let networks = || async {
+            docker
+                .list_networks::<String>(None)
+                .await
+                .expect("list networks")
+                .len()
+        };
+        let (volumes_before, networks_before) = (volumes().await, networks().await);
+
+        let mut request = new_request();
+        request.image = image;
+        request.limits = Some(ResourceLimits {
+            cpu_cores: 0.25,
+            memory_mb: 64,
+            egress_mbps: 0,
+            gpu_count: 0,
+        });
+        let container_id = executor
+            .deploy_for_tenant(request.clone(), tenant(0xc3))
+            .await
+            .expect("deploy");
+        assert!(volumes().await > volumes_before, "the image's volume");
+        docker
+            .remove_container(
+                &container_id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("remove behind the Agent's back");
+        assert!(volumes().await > volumes_before, "Docker keeps the volume");
+
+        executor.recover().await.expect("recover");
+        assert_eq!(networks().await, networks_before, "the tenant network");
+        executor.stop(&request.workload_id).await.expect("stop");
+        assert_eq!(volumes().await, volumes_before, "the leftover volume");
+    }
+
+    /// Against a real daemon: the quota test image declares a volume.
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon and OPENINFRA_TEST_QUOTA_IMAGE"]
+    async fn docker_integration_a_function_image_with_a_volume_is_not_run() {
+        use agent_core::invocation_service::InvocationTarget;
+        let image = std::env::var("OPENINFRA_TEST_QUOTA_IMAGE").expect("an image with a volume");
+        let docker = function_target::connect().expect("docker");
+        let target = function_target::DockerFunctionTarget::new(docker, image, 64);
+        let error = target.run(7, b"").await.expect_err("refused");
+        assert!(error.contains("declares a volume"), "{error}");
+    }
+
+    #[test]
+    fn a_start_probes_the_network_the_container_is_on() {
+        assert_eq!(start_network(WORKLOAD_NETWORK_NAME), StartNetwork::Shared);
+        assert_eq!(
+            start_network(&tenant_network_name(tenant(7))),
+            StartNetwork::Tenant(tenant(7))
+        );
+        assert_eq!(start_network("none"), StartNetwork::Isolated);
+        for other in [
+            "",
+            "bridge",
+            "host",
+            "openinfra-workloads",
+            "openinfra-tenant-1",
+        ] {
+            assert_eq!(start_network(other), StartNetwork::Uncovered, "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recorded_tenant_network_is_asked_for_again() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let request = new_request();
+        let waiting = new_request();
+
+        // One container exists and has since stopped running; one deploy
+        // failed before its container.
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let id = executor
+            .deploy_for_tenant(request.clone(), tenant(1))
+            .await
+            .expect("deploy");
+        engine
+            .observations
+            .lock()
+            .expect("observations lock")
+            .get_mut(&id)
+            .expect("observed")
+            .running = false;
+        set(&engine.fail_create, true);
+        executor
+            .deploy_for_tenant(waiting.clone(), tenant(1))
+            .await
+            .expect_err("create fails");
+        set(&engine.fail_create, false);
+        drop(executor);
+
+        // The operator then excludes the account.
+        let executor = denying_executor(engine.clone(), directory.path(), hex::encode([1; 32]))
+            .expect("executor");
+        let error = executor
+            .deploy_for_tenant(request, tenant(1))
+            .await
+            .expect_err("its container is on the tenant's network")
+            .to_string();
+        assert!(error.contains("no longer gets"), "{error}");
+        executor
+            .deploy_for_tenant(waiting, tenant(1))
+            .await
+            .expect("no container yet");
+        assert_eq!(networks_of(&engine).last(), Some(&None));
+    }
+
+    #[tokio::test]
+    async fn the_lease_account_is_recorded_without_a_tenant_network() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 2);
+        let request = new_request();
+        executor
+            .deploy_for_tenant(request.clone(), tenant(1))
+            .await
+            .expect("deploy");
+        let record = executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        assert_eq!(record.tenant, Some(tenant(1).account()));
+        assert!(!record.tenant_network);
+        assert_eq!(networks_of(&engine), [None]);
+    }
+
+    #[tokio::test]
+    async fn tenant_networks_are_off_by_default() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 2);
+        executor
+            .deploy_for_tenant(new_request(), tenant(1))
+            .await
+            .expect("deploy");
+        assert_eq!(networks_of(&engine), vec![None]);
+        assert!(!has_network(&engine, tenant(1)));
+    }
+
+    fn denying_executor(
+        engine: Arc<FakeEngine>,
+        path: &std::path::Path,
+        account: String,
+    ) -> Result<DockerExecutor, ExecutorError> {
+        let settings = ExecutorSettings {
+            tenant_networks: true,
+            tenant_network_denied_accounts: Some(vec![account]),
+            ..Default::default()
+        };
+        DockerExecutor::with_engine(engine, open_local_state(path), settings)
+    }
+
+    #[tokio::test]
+    async fn a_denied_accounts_workloads_stay_isolated() {
+        for account in [hex::encode([1; 32]), format!("0x{}", hex::encode([1; 32]))] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let executor =
+                denying_executor(engine.clone(), directory.path(), account).expect("executor");
+            for who in [1, 1, 2] {
+                executor
+                    .deploy_for_tenant(new_request(), tenant(who))
+                    .await
+                    .expect("deploy");
+            }
+            assert_eq!(
+                networks_of(&engine),
+                vec![None, None, Some(tenant_network_name(tenant(2)))]
+            );
+            assert!(!has_network(&engine, tenant(1)));
+        }
+    }
+
+    fn settings_with(
+        tenant_networks: bool,
+        denied: Option<Vec<String>>,
+    ) -> Result<(), ExecutorError> {
+        let directory = tempfile::tempdir().expect("directory");
+        let settings = ExecutorSettings {
+            tenant_networks,
+            tenant_network_denied_accounts: denied,
+            ..Default::default()
+        };
+        DockerExecutor::with_engine(
+            Arc::new(FakeEngine::default()),
+            open_local_state(directory.path()),
+            settings,
+        )
+        .map(|_| ())
+    }
+
+    #[test]
+    fn tenant_networks_without_the_denied_list_stop_the_agent() {
+        let error = settings_with(true, None).expect_err("no list").to_string();
+        for named in [
+            "tenant_network_denied_accounts",
+            "OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS",
+            "Control Plane's account",
+        ] {
+            assert!(error.contains(named), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_explicitly_empty_denied_list_is_accepted() {
+        settings_with(true, Some(Vec::new())).expect("empty list");
+    }
+
+    #[test]
+    fn the_denied_list_is_not_needed_without_tenant_networks() {
+        settings_with(false, None).expect("off");
+    }
+
+    #[test]
+    fn a_mistyped_denied_account_stops_the_agent() {
+        for bad in ["", "0x12", "5GrwvaEF", &"g".repeat(64)] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            assert!(
+                denying_executor(engine, directory.path(), bad.to_string()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_workload_never_changes_tenant() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let request = new_request();
+        executor
+            .deploy_for_tenant(request.clone(), tenant(1))
+            .await
+            .expect("deploy");
+        executor
+            .deploy_for_tenant(request, tenant(2))
+            .await
+            .expect_err("another tenant");
+        assert!(has_network(&engine, tenant(1)));
+        assert!(!has_network(&engine, tenant(2)));
+    }
+
+    #[test]
+    fn a_shared_network_that_lets_workloads_talk_is_refused() {
+        let good = || bollard::models::Network {
+            options: Some(HashMap::from([
+                (
+                    BRIDGE_NAME_OPTION.to_string(),
+                    isolation::BRIDGE_NAME.to_string(),
+                ),
+                (ICC_OPTION.to_string(), "false".to_string()),
+            ])),
+            ..Default::default()
+        };
+        assert!(check_workload_network(&good()).is_ok());
+        for value in [Some("true"), None] {
+            let mut network = good();
+            let options = network.options.as_mut().expect("options");
+            match value {
+                Some(value) => options.insert(ICC_OPTION.to_string(), value.to_string()),
+                None => options.remove(ICC_OPTION),
+            };
+            assert!(check_workload_network(&network).is_err(), "{value:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tenants_network_goes_with_their_last_workload() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let (first, second, other) = (new_request(), new_request(), new_request());
+        for (request, who) in [(&first, 1), (&second, 1), (&other, 2)] {
+            executor
+                .deploy_for_tenant(request.clone(), tenant(who))
+                .await
+                .expect("deploy");
+        }
+
+        executor.stop(&first.workload_id).await.expect("stop");
+        assert!(has_network(&engine, tenant(1)));
+        executor.stop(&second.workload_id).await.expect("stop");
+        assert!(!has_network(&engine, tenant(1)));
+        assert!(has_network(&engine, tenant(2)));
+    }
+
+    #[tokio::test]
+    async fn a_failed_deploy_leaves_no_empty_tenant_network() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        set(&engine.fail_create, true);
+        executor
+            .deploy_for_tenant(new_request(), tenant(1))
+            .await
+            .expect_err("create fails");
+        assert!(!has_network(&engine, tenant(1)));
+    }
+
+    #[tokio::test]
+    async fn a_tenant_without_a_network_is_refused_not_silently_isolated() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        set(&engine.fail_tenant_network, true);
+        executor
+            .deploy_for_tenant(new_request(), tenant(1))
+            .await
+            .expect_err("no network");
+        assert!(networks_of(&engine).is_empty(), "nothing was created");
+    }
+
+    #[tokio::test]
+    async fn a_lost_workload_frees_its_tenant_network_and_its_volumes_at_stop() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let request = new_request();
+        let workload_id = request.workload_id.clone();
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let id = executor
+            .deploy_for_tenant(request, tenant(1))
+            .await
+            .expect("deploy");
+
+        // Docker does not answer: the workload is Lost, and keeps its network.
+        set(&engine.fail_inspect, true);
+        executor.recover().await.expect("recover");
+        assert!(has_network(&engine, tenant(1)));
+        set(&engine.fail_inspect, false);
+
+        // Someone removes the container behind the Agent's back.
+        engine
+            .observations
+            .lock()
+            .expect("observations lock")
+            .remove(&id);
+        executor.recover().await.expect("recover");
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Lost);
+        assert!(!has_network(&engine, tenant(1)));
+
+        executor.stop(&workload_id).await.expect("stop");
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Stopped);
+        assert_eq!(
+            engine.dropped_volumes.lock().expect("lock").as_slice(),
+            [workload_id]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restarted_agent_keeps_used_networks_and_drops_the_others() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let request = new_request();
+        {
+            let executor = tenant_executor(engine.clone(), directory.path());
+            executor
+                .deploy_for_tenant(request.clone(), tenant(1))
+                .await
+                .expect("deploy");
+        }
+        // A network left by a crash between a container's removal and its own.
+        engine
+            .networks
+            .lock()
+            .expect("networks lock")
+            .insert(tenant(2));
+
+        let restarted = tenant_executor(engine.clone(), directory.path());
+        restarted.recover().await.expect("recover");
+
+        assert!(has_network(&engine, tenant(1)));
+        assert!(!has_network(&engine, tenant(2)));
+        restarted.stop(&request.workload_id).await.expect("stop");
+        assert!(!has_network(&engine, tenant(1)));
+    }
+
+    #[test]
+    fn tenant_bridges_are_bounded_and_reused() {
+        let mut used = HashSet::new();
+        for _ in 0..isolation::TENANT_BRIDGES {
+            let bridge = free_tenant_bridge(&used).expect("a free bridge");
+            assert!(bridge.len() <= 15 && bridge != isolation::BRIDGE_NAME);
+            assert!(used.insert(bridge));
+        }
+        assert_eq!(free_tenant_bridge(&used), None);
+        used.remove("oinfra3");
+        assert_eq!(free_tenant_bridge(&used).as_deref(), Some("oinfra3"));
+    }
+
+    #[test]
+    fn a_network_that_only_has_a_tenants_name_is_refused() {
+        let good = || bollard::models::Network {
+            labels: Some(HashMap::from([(
+                TENANT_LABEL.to_string(),
+                hex::encode([1; 32]),
+            )])),
+            options: Some(HashMap::from([(
+                BRIDGE_NAME_OPTION.to_string(),
+                "oinfra2".to_string(),
+            )])),
+            ..Default::default()
+        };
+        assert!(check_tenant_network(&good(), tenant(1)).is_ok());
+        assert!(check_tenant_network(&good(), tenant(2)).is_err());
+        for bridge in [isolation::BRIDGE_NAME, "docker0"] {
+            let mut network = good();
+            network.options = Some(HashMap::from([(
+                BRIDGE_NAME_OPTION.to_string(),
+                bridge.to_string(),
+            )]));
+            assert!(
+                check_tenant_network(&network, tenant(1)).is_err(),
+                "{bridge}"
+            );
+        }
+        let mut ipv6 = good();
+        ipv6.enable_ipv6 = Some(true);
+        assert!(check_tenant_network(&ipv6, tenant(1)).is_err());
     }
 
     fn volume_request(mount_path: &str) -> DeployRequest {
@@ -4182,6 +5382,7 @@ mod tests {
             env: Vec::new(),
             cmd: Vec::new(),
             disk_quota: None,
+            network: None,
         };
         let config = container_config(&spec, HostConfig::default());
         assert_eq!(
@@ -4399,6 +5600,7 @@ mod tests {
         let workload_id = Uuid::new_v4().to_string();
         let candidate = agent_core::local_state::WorkloadRecord {
             tenant: None,
+            tenant_network: false,
             volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
@@ -6315,6 +7517,174 @@ mod tests {
     /// `OPENINFRA_TEST_ISOLATION_PROBE_IMAGE` naming an image with `sh`,
     /// `ip`, `awk` and busybox `nc` with `-v`. It removes the policy table and
     /// loads it again, and leaves it loaded.
+    async fn exec_succeeds(docker: &Docker, container_id: &str, script: &str) -> bool {
+        let exec = docker
+            .create_exec(
+                container_id,
+                bollard::exec::CreateExecOptions {
+                    cmd: Some(vec!["sh", "-c", script]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create exec");
+        docker.start_exec(&exec.id, None).await.expect("start exec");
+        loop {
+            let state = docker.inspect_exec(&exec.id).await.expect("inspect exec");
+            if state.running != Some(true) {
+                if let Some(code) = state.exit_code {
+                    return code == 0;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// The container's address on its only network, which must have no IPv6.
+    async fn only_address(docker: &Docker, container_id: &str) -> String {
+        let container = docker
+            .inspect_container(container_id, None)
+            .await
+            .expect("inspect");
+        let networks = container
+            .network_settings
+            .and_then(|settings| settings.networks)
+            .expect("networks");
+        assert_eq!(networks.len(), 1, "one network");
+        let endpoint = networks.into_values().next().expect("endpoint");
+        assert!(endpoint.global_ipv6_address.unwrap_or_default().is_empty());
+        assert!(
+            exec_succeeds(
+                docker,
+                container_id,
+                "[ -z \"$(ip -6 addr show dev eth0)\" ]"
+            )
+            .await,
+            "no IPv6 address, link-local included"
+        );
+        endpoint.ip_address.expect("address")
+    }
+
+    /// Opt-in: `OPENINFRA_TEST_SERVER_IMAGE` names, by digest, a busybox image
+    /// whose command serves HTTP on port 8080. Needs the network policy loaded
+    /// and the probe image variable below. Two tenants with two workloads
+    /// each, and one workload with no verified tenant.
+    #[tokio::test]
+    async fn docker_integration_only_a_tenants_own_workloads_reach_each_other() {
+        let (Ok(image), Ok(probe_image)) = (
+            std::env::var("OPENINFRA_TEST_SERVER_IMAGE"),
+            std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE"),
+        ) else {
+            return;
+        };
+        let directory = tempfile::tempdir().expect("directory");
+        let settings = ExecutorSettings {
+            max_workloads: 8,
+            max_cpu_cores: 1.0,
+            max_memory_mb: 256,
+            isolation_probe_image: probe_image,
+            allow_unenforced_disk_quota_dev: true,
+            tenant_networks: true,
+            tenant_network_denied_accounts: Some(Vec::new()),
+            ..Default::default()
+        };
+        let connect = |settings: ExecutorSettings| async {
+            DockerExecutor::connect(open_local_state(directory.path()), settings)
+                .await
+                .expect("connect Docker")
+        };
+        let executor = connect(settings.clone()).await;
+        let docker = Docker::connect_with_local_defaults().expect("Docker client");
+        let server_request = || {
+            let mut request = new_request();
+            request.image = image.clone();
+            request.limits = Some(ResourceLimits {
+                cpu_cores: 0.25,
+                memory_mb: 64,
+                egress_mbps: 0,
+                gpu_count: 0,
+            });
+            request
+        };
+        let (a, b) = (tenant(0xa1), tenant(0xb2));
+        let owners = [Some(a), Some(a), Some(b), Some(b), None];
+        let mut workloads = Vec::new();
+        for owner in owners {
+            let request = server_request();
+            let id = match owner {
+                Some(tenant) => executor.deploy_for_tenant(request.clone(), tenant).await,
+                None => executor.deploy(request.clone()).await,
+            }
+            .expect("deploy");
+            workloads.push((owner, request, id));
+        }
+
+        let check = || async {
+            for (from, (owner, _, id)) in workloads.iter().enumerate() {
+                for (to, (other, request, other_id)) in workloads.iter().enumerate() {
+                    if from == to {
+                        continue;
+                    }
+                    let together = owner.is_some() && owner == other;
+                    let address = only_address(&docker, other_id).await;
+                    let by_address = format!("nc -w 3 {address} 8080 </dev/null");
+                    assert_eq!(
+                        exec_succeeds(&docker, id, &by_address).await,
+                        together,
+                        "workload {from} to workload {to} by address"
+                    );
+                    let by_name =
+                        format!("nc -w 3 openinfra-{} 8080 </dev/null", request.workload_id);
+                    assert_eq!(
+                        exec_succeeds(&docker, id, &by_name).await,
+                        together,
+                        "workload {from} to workload {to} by name"
+                    );
+                }
+            }
+        };
+        check().await;
+
+        // A second tenant using the first one's workload name is refused, and
+        // nothing of the first one's changes.
+        let mut collision = server_request();
+        collision.workload_id = workloads[0].1.workload_id.clone();
+        executor
+            .deploy_for_tenant(collision, b)
+            .await
+            .expect_err("a workload id is one lease's");
+        check().await;
+
+        // An Agent restart changes nothing.
+        drop(executor);
+        let executor = connect(settings).await;
+        check().await;
+
+        let exists = |tenant: TenantAccount| {
+            let docker = docker.clone();
+            async move {
+                docker
+                    .inspect_network::<String>(&tenant_network_name(tenant), None)
+                    .await
+                    .is_ok()
+            }
+        };
+        for (index, a_left, b_left) in [
+            (0, true, true),
+            (1, false, true),
+            (4, false, true),
+            (2, false, true),
+            (3, false, false),
+        ] {
+            executor
+                .stop(&workloads[index].1.workload_id)
+                .await
+                .expect("stop");
+            assert_eq!(exists(a).await, a_left, "after stopping {index}");
+            assert_eq!(exists(b).await, b_left, "after stopping {index}");
+        }
+    }
+
     #[tokio::test]
     async fn docker_integration_the_probe_passes_only_with_the_policy() {
         let Ok(image) = std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE") else {
@@ -6342,6 +7712,82 @@ mod tests {
             .verify_isolation()
             .await
             .expect("with the policy the probe passes");
+
+        // The engine's own start asks again, on the network the container is on.
+        let policy_of = TenantNetworkPolicy::from_settings(&ExecutorSettings {
+            tenant_networks: true,
+            tenant_network_denied_accounts: Some(Vec::new()),
+            ..Default::default()
+        })
+        .expect("policy");
+        let grant = policy_of.grant(Some(tenant(0xc3))).expect("grant");
+        let own = engine
+            .ensure_tenant_network(&grant)
+            .await
+            .expect("tenant network");
+        let docker = Docker::connect_with_local_defaults().expect("Docker client");
+        let mut containers = Vec::new();
+        for network in [None, Some(own)] {
+            let spec = ContainerSpec {
+                network,
+                gpu_device_ids: Vec::new(),
+                name: format!("openinfra-start-{}", Uuid::new_v4()),
+                image: engine.probe_image.clone(),
+                labels: HashMap::new(),
+                memory_bytes: 64 * MIB,
+                nano_cpus: 250_000_000,
+                pids_limit: 32,
+                egress_mbps: 0,
+                volume_mounts: Vec::new(),
+                security_group_rules: None,
+                secrets_dir: None,
+                env: Vec::new(),
+                cmd: Vec::new(),
+                disk_quota: None,
+            };
+            containers.push(engine.create(&spec).await.expect("create"));
+        }
+        let elsewhere = docker
+            .create_container::<String, String>(
+                None,
+                Config {
+                    image: Some(engine.probe_image.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create on the default bridge")
+            .id;
+        let error = engine
+            .start(&elsewhere, agent_core::gate::StartMounts::NoVolumes)
+            .await
+            .expect_err("a network the policy does not cover")
+            .to_string();
+        assert!(error.contains("does not cover"), "{error}");
+
+        assert!(nft(&["delete", "table", "inet", isolation::TABLE_NAME]).success());
+        for id in &containers {
+            engine
+                .start(id, agent_core::gate::StartMounts::NoVolumes)
+                .await
+                .expect_err("no policy: nothing starts");
+        }
+        assert!(nft(&["-f", policy.path().to_str().expect("path")]).success());
+        for id in &containers {
+            engine
+                .start(id, agent_core::gate::StartMounts::NoVolumes)
+                .await
+                .expect("with the policy");
+        }
+
+        containers.push(elsewhere);
+        for id in &containers {
+            engine.remove(id).await.expect("remove");
+        }
+        engine
+            .remove_tenant_network(grant.tenant())
+            .await
+            .expect("remove the tenant network");
     }
 
     // Issue #154: confirmed live -- a workload with a valid, correctly
@@ -6366,6 +7812,7 @@ mod tests {
         let engine = BollardEngine::connect().expect("connect Docker");
         let spec = ContainerSpec {
             gpu_device_ids: Vec::new(),
+            network: None,
             name: format!("openinfra-test-{}", Uuid::new_v4()),
             image: image.clone(),
             labels: HashMap::new(),
@@ -6637,6 +8084,7 @@ mod container_config_tests {
     fn every_container_is_created_without_gpu_visibility() {
         let spec = ContainerSpec {
             gpu_device_ids: Vec::new(),
+            network: None,
             name: "w".to_string(),
             image: "image@sha256:0".to_string(),
             labels: HashMap::new(),
@@ -6663,6 +8111,7 @@ mod container_config_tests {
     #[test]
     fn a_gpu_environment_and_command_leave_the_host_restrictions_alone() {
         let spec = ContainerSpec {
+            network: None,
             gpu_device_ids: vec!["0".to_string()],
             name: "w".to_string(),
             image: "image@sha256:0".to_string(),
@@ -6681,7 +8130,7 @@ mod container_config_tests {
         let built = HostConfig {
             network_mode: Some(WORKLOAD_NETWORK_NAME.to_string()),
             storage_opt: Some(HashMap::from([("size".to_string(), "1".to_string())])),
-            mounts: Some(vec![quota_volume("/v", 1)]),
+            mounts: Some(vec![quota_volume("/v", 1, None)]),
             readonly_paths: Some(vec!["/etc/hosts".to_string()]),
             cap_drop: Some(vec!["ALL".to_string()]),
             security_opt: Some(vec!["no-new-privileges:true".to_string()]),
@@ -6837,6 +8286,7 @@ mod routing_tests {
     fn record(workload_id: &str, runtime: WorkloadRuntime) -> WorkloadRecord {
         WorkloadRecord {
             tenant: None,
+            tenant_network: false,
             volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
