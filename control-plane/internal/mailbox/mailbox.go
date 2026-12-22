@@ -383,13 +383,20 @@ type Logger interface {
 type Server struct {
 	store     *Store
 	secrets   *SecretUpdateStore
+	orders    *SnapshotOrderStore
 	validator ChainValidator
 	log       Logger
 }
 
 // NewServer builds the mailbox server.
 func NewServer(store *Store, validator ChainValidator, log Logger) *Server {
-	return &Server{store: store, secrets: NewSecretUpdateStore(), validator: validator, log: log}
+	return &Server{
+		store:     store,
+		secrets:   NewSecretUpdateStore(),
+		orders:    NewSnapshotOrderStore(DefaultMaxSnapshotLeases),
+		validator: validator,
+		log:       log,
+	}
 }
 
 // Handler returns the HTTP handler: PUT/GET /envelopes/{lease_id}. Any
@@ -408,6 +415,7 @@ func (s *Server) Handler() http.Handler {
 			writeError(w, http.StatusMethodNotAllowed, "mailbox supports GET and PUT on secret updates only")
 		}
 	})
+	mux.HandleFunc(snapshotOrdersPathBase, s.snapshotOrdersHandler)
 	mux.HandleFunc("/envelopes/", func(w http.ResponseWriter, r *http.Request) {
 		leaseID, err := leaseIDFromPath(r.URL.Path)
 		if err != nil {
@@ -616,7 +624,7 @@ func (s *Server) deleteIfDone(ctx context.Context, leaseID uint64) (bool, error)
 // failures are logged and skipped (the next sweep retries). Returns the
 // number deleted.
 func (s *Server) SweepOnce(ctx context.Context) int {
-	deleted := 0
+	deleted := s.sweepSnapshotOrders(ctx)
 	for _, leaseID := range s.store.LeaseIDs() {
 		didDelete, err := s.deleteIfDone(ctx, leaseID)
 		if err != nil {
