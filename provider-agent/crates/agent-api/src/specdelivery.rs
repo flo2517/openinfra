@@ -209,26 +209,38 @@ impl SpecDeliveryHandler {
         // Admission: the caps count what is stored now, excluding this lease, so the
         // share of a lease that ended is free again once its record is removed.
         let _admission = self.function_gate.lock().await;
-        if let Some(caps) = self.delivered_caps {
-            let held = self
-                .local_state
-                .functions()
-                .map_err(|error| format!("local state read failed: {error}"))?;
-            let others: Vec<_> = held.iter().filter(|r| r.lease_id != lease_id).collect();
-            if others.len() as u64 + 1 > u64::from(caps.max_count) {
-                return Err(format!(
-                    "delivered functions are at their cap of {} on this Agent: lease {lease_id} refused",
-                    caps.max_count
-                ));
-            }
-            let total: u64 = others.iter().map(|r| u64::from(r.memory_mb)).sum::<u64>()
-                + u64::from(block.memory_mb);
-            if total > caps.max_memory_mb {
-                return Err(format!(
-                    "delivered functions would total {total} MB on this Agent, over its cap of {} MB: lease {lease_id} refused",
-                    caps.max_memory_mb
-                ));
-            }
+        // FC1: without both caps a delivered function is refused, whatever else the
+        // config holds. A missing cap is no limit, so there is no admission without them.
+        let Some(caps) = self.delivered_caps else {
+            return Err(format!(
+                "delivered functions need both functions.max_delivered and \
+                 functions.max_delivered_memory_mb above zero: lease {lease_id} refused"
+            ));
+        };
+        let held = self
+            .local_state
+            .functions()
+            .map_err(|error| format!("local state read failed: {error}"))?;
+        let others: Vec<_> = held.iter().filter(|r| r.lease_id != lease_id).collect();
+        if others.len() as u64 + 1 > u64::from(caps.max_count) {
+            return Err(format!(
+                "delivered functions are at their cap of {} on this Agent: lease {lease_id} refused",
+                caps.max_count
+            ));
+        }
+        // FC2: a function may run up to PER_FUNCTION_CONCURRENCY invocations at once, each
+        // with its own memory, so the cap counts that many slots per function.
+        let slots = agent_core::invocation::PER_FUNCTION_CONCURRENCY as u64;
+        let total: u64 = others
+            .iter()
+            .map(|r| u64::from(r.memory_mb) * slots)
+            .sum::<u64>()
+            + u64::from(block.memory_mb) * slots;
+        if total > caps.max_memory_mb {
+            return Err(format!(
+                "delivered functions would total {total} MB on this Agent, over its cap of {} MB: lease {lease_id} refused",
+                caps.max_memory_mb
+            ));
         }
         let end = estimates_lease_end(chain_now_ms, head_number, lease.end);
         let end_unix = u64::try_from(end.seconds).unwrap_or(0);
@@ -794,12 +806,17 @@ mod tests {
         });
         let registry = Arc::new(RecordingRegistry::default());
         let (handler, _dir) = handler(Arc::clone(&executor), 0);
-        let handler = handler.with_functions(Arc::clone(&registry) as Arc<_>);
+        let handler = handler
+            .with_functions(Arc::clone(&registry) as Arc<_>)
+            .with_delivered_caps(DeliveredCaps {
+                max_count: 4,
+                max_memory_mb: 4096,
+            });
 
         handler
             .on_verified_spec(verified(function_spec(&pinned('a'), 256, 0)))
             .await
-            .expect("a valid function spec registers");
+            .expect("a valid function spec registers under both caps");
 
         assert!(
             executor.deploys.lock().unwrap().is_empty(),
@@ -861,23 +878,42 @@ mod tests {
             .with_functions(Arc::clone(&registry) as Arc<_>)
             .with_delivered_caps(DeliveredCaps {
                 max_count: 10,
-                max_memory_mb: 300,
+                max_memory_mb: 1200,
             });
+        // Each function counts 4 slots (PER_FUNCTION_CONCURRENCY): 256 MB is 1024 MB.
         handler
             .on_verified_spec(verified_on(1, function_spec(&pinned('a'), 256, 0)))
             .await
-            .expect("256 MB fits 300 MB");
+            .expect("256 MB x 4 slots fits 1200 MB");
         let err = handler
             .on_verified_spec(verified_on(2, function_spec(&pinned('b'), 128, 0)))
             .await
-            .expect_err("256 + 128 is over 300 MB");
-        assert!(err.contains("over its cap of 300"), "{err}");
+            .expect_err("1024 + 512 is over 1200 MB");
+        assert!(err.contains("over its cap of 1200"), "{err}");
         let alone = handler
             .on_verified_spec(verified_on(3, function_spec(&pinned('c'), 400, 0)))
             .await
             .expect_err("one function over the total cap is refused by itself");
-        assert!(alone.contains("over its cap of 300"), "{alone}");
+        assert!(alone.contains("over its cap of 1200"), "{alone}");
         assert_eq!(registry.registered.lock().unwrap().len(), 1);
+    }
+
+    /// FC1: a delivered function is refused when either cap is unset, even with no other
+    /// function and a reserved function configured elsewhere.
+    #[tokio::test]
+    async fn a_delivered_function_is_refused_without_both_caps() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = Arc::new(RecordingRegistry::default());
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler = handler.with_functions(Arc::clone(&registry) as Arc<_>);
+        let err = handler
+            .on_verified_spec(verified_on(1, function_spec(&pinned('a'), 128, 0)))
+            .await
+            .expect_err("no caps: refused");
+        assert!(err.contains("need both"), "{err}");
+        assert!(registry.registered.lock().unwrap().is_empty());
     }
 
     /// A lease that ends frees its share: the sweep removes its stored record, and the

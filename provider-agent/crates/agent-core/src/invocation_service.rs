@@ -38,9 +38,6 @@ pub struct ReservedFunction {
     lease_end_unix: Option<u64>,
     /// Unix second of the last finalized read that showed the lease live (0 = never).
     live_at: AtomicU64,
-    /// Calls that reached this function since it was registered in this process. The
-    /// first call is logged as a cold start, the later ones as warm.
-    invocations: AtomicU64,
 }
 
 /// How long a function may run on its last finalized read of its lease before
@@ -70,7 +67,6 @@ impl ReservedFunction {
             max_duration_ms: MAX_DURATION_MS,
             lease_end_unix: None,
             live_at: AtomicU64::new(0),
-            invocations: AtomicU64::new(0),
         })
     }
 
@@ -168,12 +164,6 @@ impl InvocationService {
             return Err(InvokeError::LeaseNotLive);
         }
         let _permit = self.concurrency.admit(lease_id, tenant)?;
-        // The cold and warm signal: the first call since the function was registered
-        // in this process is a cold start; later calls are warm. Logged, so an
-        // operator and the E2E suite can see it in the Agent's log.
-        let prior = function.invocations.fetch_add(1, Ordering::SeqCst);
-        let start = if prior == 0 { "cold" } else { "warm" };
-        tracing::info!(lease_id, start, "function invocation");
         let limit = Duration::from_millis(
             effective_timeout_ms(requested_timeout_ms).min(function.max_duration_ms),
         );
@@ -294,19 +284,6 @@ mod tests {
     }
 
     const TENANT: [u8; 32] = [9; 32];
-
-    #[tokio::test]
-    async fn the_first_call_is_a_cold_start_and_later_calls_are_warm() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let f = ReservedFunction::new(9, 256, Arc::new(Echo(calls.clone()))).unwrap();
-        let svc = InvocationService::new(vec![f]);
-        svc.mark_live(9, test_now());
-        svc.invoke(TENANT, 9, [1; 16], b"a", 1_000).await.unwrap();
-        svc.invoke(TENANT, 9, [2; 16], b"b", 1_000).await.unwrap();
-        let counted = svc.functions.read().unwrap().get(&9).unwrap().invocations.load(Ordering::SeqCst);
-        assert_eq!(counted, 2, "both calls reached the function and were counted");
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
 
     #[tokio::test]
     async fn a_reserved_function_runs_once_and_a_repeated_nonce_is_refused_before_running() {
