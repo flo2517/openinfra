@@ -18,8 +18,12 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// The pause ceiling when the Agent sets none (Amendment 6). The tenant sees it
+/// before signing an order. A volume whose read needs longer fails with it named.
+pub const DEFAULT_PAUSE_CEILING: Duration = Duration::from_secs(60);
 
 /// One container that mounts the volume.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,8 +66,10 @@ impl Flush for SyncFs {
 pub enum PauseError {
     #[error("a container that is not run by this Agent mounts the volume; the pass is refused")]
     OtherWriter,
-    #[error("the pause ceiling passed before the read finished; the pass is failed and publishes nothing")]
-    CeilingExceeded,
+    #[error("the read needed longer than the {0:?} pause ceiling, so the pass failed and publishes nothing; this volume needs a longer ceiling than the Agent allows")]
+    CeilingExceeded(Duration),
+    #[error("container {0} is paused for a snapshot pass and cannot be started or resumed until it ends")]
+    StartRefused(String),
     #[error("runtime: {0}")]
     Runtime(String),
     #[error("read: {0}")]
@@ -160,6 +166,41 @@ pub fn recover(rt: &dyn Runtime, record: &PauseRecord) -> Result<(), PauseError>
     release(rt, record, &ids)
 }
 
+/// The containers a pass is holding. The Agent's start path must ask the gate
+/// before starting or resuming a container: a start of a held container is refused
+/// until the pass ends.
+#[derive(Clone, Default)]
+pub struct Gate {
+    held: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl Gate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ok when the container is not held by a pass.
+    pub fn check_start(&self, container: &str) -> Result<(), PauseError> {
+        let held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        if held.contains(container) {
+            return Err(PauseError::StartRefused(container.to_owned()));
+        }
+        Ok(())
+    }
+
+    fn hold(&self, ids: &[String]) {
+        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        held.extend(ids.iter().cloned());
+    }
+
+    fn release_all(&self, ids: &[String]) {
+        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        for id in ids {
+            held.remove(id);
+        }
+    }
+}
+
 /// Runs one read of a volume in use under a pause. The workload is resumed before
 /// this returns, on every path: when the read finishes, on error, and when the
 /// ceiling passes (the watchdog resumes it while the read is still running, and the
@@ -167,6 +208,7 @@ pub fn recover(rt: &dyn Runtime, record: &PauseRecord) -> Result<(), PauseError>
 pub fn read_in_one_moment<T, E: Display>(
     rt: &dyn Runtime,
     flush: &dyn Flush,
+    gate: &Gate,
     record: &PauseRecord,
     volume: &Path,
     ceiling: Duration,
@@ -176,12 +218,18 @@ pub fn read_in_one_moment<T, E: Display>(
     if mounts.iter().any(|m| !m.agent_owned) {
         return Err(PauseError::OtherWriter);
     }
-    let ids: Vec<String> = mounts
-        .iter()
-        .map(|m| m.container.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let mut unique = BTreeSet::new();
+    for m in &mounts {
+        unique.insert(m.container.clone());
+    }
+    // A container paused before the pass counts as stopped: the pass does not
+    // record it, does not pause it, and does not resume it.
+    let mut ids = Vec::new();
+    for id in unique {
+        if !rt.is_paused(&id).map_err(PauseError::Runtime)? {
+            ids.push(id);
+        }
+    }
 
     if ids.is_empty() {
         flush.flush(volume).map_err(PauseError::Flush)?;
@@ -189,14 +237,20 @@ pub fn read_in_one_moment<T, E: Display>(
     }
 
     record.write(&ids)?;
+    gate.hold(&ids);
     let guard = ResumeOnDrop {
         rt,
         record,
         ids: ids.clone(),
     };
-    for id in &ids {
+    let paused: Result<(), PauseError> = ids.iter().try_for_each(|id| {
         rt.pause(id)
-            .map_err(|e| PauseError::Runtime(format!("pause {id}: {e}")))?;
+            .map_err(|e| PauseError::Runtime(format!("pause {id}: {e}")))
+    });
+    if let Err(e) = paused {
+        let _ = guard.resume();
+        gate.release_all(&ids);
+        return Err(e);
     }
 
     let expired = AtomicBool::new(false);
@@ -211,8 +265,7 @@ pub fn read_in_one_moment<T, E: Display>(
                 let _ = guard_ref.resume();
             }
         });
-        let flushed = flush.flush(volume);
-        let read_result = match flushed {
+        let read_result = match flush.flush(volume) {
             Ok(()) => Ok(read()),
             Err(e) => Err(PauseError::Flush(e)),
         };
@@ -221,8 +274,9 @@ pub fn read_in_one_moment<T, E: Display>(
     });
 
     let resumed = guard.resume();
+    gate.release_all(&ids);
     if expired.load(Ordering::SeqCst) {
-        return Err(PauseError::CeilingExceeded);
+        return Err(PauseError::CeilingExceeded(ceiling));
     }
     resumed?;
     match outcome {
@@ -371,6 +425,7 @@ mod tests {
     #[test]
     fn pauses_flushes_reads_and_resumes_in_one_moment() {
         let (_d, record, volume) = setup();
+        let gate = Gate::new();
         let rt = Fake::with(&["db", "app"], &[]);
         let flush = FlushSeen {
             rt: rt.clone(),
@@ -380,6 +435,7 @@ mod tests {
         let out = read_in_one_moment(
             rt.as_ref(),
             &flush,
+            &gate,
             &record,
             &volume,
             Duration::from_secs(5),
@@ -401,6 +457,7 @@ mod tests {
     #[test]
     fn a_read_error_still_resumes_the_workload() {
         let (_d, record, volume) = setup();
+        let gate = Gate::new();
         let rt = Fake::with(&["db"], &[]);
         let flush = FlushSeen {
             rt: rt.clone(),
@@ -409,6 +466,7 @@ mod tests {
         let err = read_in_one_moment(
             rt.as_ref(),
             &flush,
+            &gate,
             &record,
             &volume,
             Duration::from_secs(5),
@@ -423,6 +481,7 @@ mod tests {
     #[test]
     fn the_ceiling_resumes_the_workload_while_the_read_runs_and_fails_the_pass() {
         let (_d, record, volume) = setup();
+        let gate = Gate::new();
         let rt = Fake::with(&["db"], &[]);
         let flush = FlushSeen {
             rt: rt.clone(),
@@ -432,6 +491,7 @@ mod tests {
         let err = read_in_one_moment(
             rt.as_ref(),
             &flush,
+            &gate,
             &record,
             &volume,
             Duration::from_millis(50),
@@ -442,7 +502,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(matches!(err, PauseError::CeilingExceeded), "got {err:?}");
+        assert!(matches!(err, PauseError::CeilingExceeded(_)), "got {err:?}");
         assert!(
             rt.paused_now().is_empty(),
             "the workload is running after the ceiling"
@@ -453,6 +513,7 @@ mod tests {
     #[test]
     fn a_volume_with_a_writer_the_agent_does_not_run_is_refused_before_any_pause() {
         let (_d, record, volume) = setup();
+        let gate = Gate::new();
         let mut rt = Fake::with(&["db"], &[]);
         Arc::get_mut(&mut rt).unwrap().mounts.push(Mount {
             container: "other".into(),
@@ -465,6 +526,7 @@ mod tests {
         let err = read_in_one_moment(
             rt.as_ref(),
             &flush,
+            &gate,
             &record,
             &volume,
             Duration::from_secs(5),
@@ -479,6 +541,7 @@ mod tests {
     #[test]
     fn a_pause_that_fails_part_way_resumes_what_was_paused() {
         let (_d, record, volume) = setup();
+        let gate = Gate::new();
         let mut rt = Fake::with(&["a", "b"], &[]);
         Arc::get_mut(&mut rt).unwrap().fail_pause = Some("b".into());
         let flush = FlushSeen {
@@ -488,6 +551,7 @@ mod tests {
         let err = read_in_one_moment(
             rt.as_ref(),
             &flush,
+            &gate,
             &record,
             &volume,
             Duration::from_secs(5),
@@ -505,6 +569,7 @@ mod tests {
     #[test]
     fn an_unpause_that_fails_keeps_the_record_so_a_restart_retries() {
         let (_d, record, volume) = setup();
+        let gate = Gate::new();
         let rt = Fake::with(&["db"], &[]);
         rt.fail_unpause.lock().unwrap().insert("db".into());
         let flush = FlushSeen {
@@ -514,6 +579,7 @@ mod tests {
         let err = read_in_one_moment(
             rt.as_ref(),
             &flush,
+            &gate,
             &record,
             &volume,
             Duration::from_secs(5),
@@ -551,6 +617,7 @@ mod tests {
     #[test]
     fn a_volume_mounted_by_nothing_is_flushed_and_read_without_a_record() {
         let (_d, record, volume) = setup();
+        let gate = Gate::new();
         let rt = Fake::with(&[], &[]);
         let flush = FlushSeen {
             rt: rt.clone(),
@@ -559,6 +626,7 @@ mod tests {
         let out = read_in_one_moment(
             rt.as_ref(),
             &flush,
+            &gate,
             &record,
             &volume,
             Duration::from_secs(5),
@@ -568,6 +636,70 @@ mod tests {
         assert_eq!(out, 7);
         assert!(!record.exists());
         assert!(rt.unpause_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_start_during_the_pass_is_refused_until_the_pass_ends() {
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let rt = Fake::with(&["db"], &[]);
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        let gate_in_read = gate.clone();
+        let during = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            &volume,
+            Duration::from_secs(5),
+            || Ok::<_, String>(gate_in_read.check_start("db").is_err()),
+        )
+        .unwrap();
+        assert!(during, "a start of a held container was allowed mid-pass");
+        assert!(
+            gate.check_start("db").is_ok(),
+            "the hold ends with the pass"
+        );
+    }
+
+    #[test]
+    fn a_container_paused_before_the_pass_stays_paused_and_is_not_recorded() {
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let rt = Fake::with(&["db", "app"], &["db"]);
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        let rt_for_read = rt.clone();
+        read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            &volume,
+            Duration::from_secs(5),
+            || Ok::<_, String>(rt_for_read.paused_now()),
+        )
+        .unwrap();
+        assert_eq!(
+            rt.paused_now(),
+            vec!["db".to_string()],
+            "the container paused before the pass is still paused"
+        );
+        assert!(
+            !rt.unpause_calls.lock().unwrap().iter().any(|c| c == "db"),
+            "the pass never resumed the container it did not pause"
+        );
+        assert!(!record.exists());
+    }
+
+    #[test]
+    fn the_default_ceiling_is_sixty_seconds() {
+        assert_eq!(DEFAULT_PAUSE_CEILING, Duration::from_secs(60));
     }
 
     #[test]
