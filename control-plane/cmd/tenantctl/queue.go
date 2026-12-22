@@ -249,6 +249,11 @@ func runQueueAck(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// A queue this consumer has read through its policy is acked at a quorum
+	// only: the single-node ack would acknowledge at one replica (Amendment 5).
+	if rec.Quorum {
+		return errors.New("this queue is read through its policy: acknowledge with --bundle, which counts a write quorum")
+	}
 	if rec.Delivered == nil || rec.Delivered.Sequence != *sequence {
 		return fmt.Errorf("sequence %d was not opened by this consumer; open it with --consumer-private-file and --producer-pub-file first", *sequence)
 	}

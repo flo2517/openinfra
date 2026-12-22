@@ -157,3 +157,28 @@ func quorumPolicyOf(w *quorumWorld) recoverPolicy {
 	}
 	return recoverPolicy{replicas: ids, quorum: 2}
 }
+
+// Amendment 5: once a queue has been read through its policy, the plain
+// single-node ack refuses, so the weaker path is not used by mistake.
+func TestPlainAckRefusesAfterAQuorumRecord(t *testing.T) {
+	p := quorumProducer(t)
+	a := newAckWorld(t, p, 3, 3)
+	a.rec.Quorum = true
+	if err := saveConsumerRecord(a.recPath, a.rec); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--wallet", a.w.flags.wallet, "--agent", a.w.replicas[0].addr,
+		"--genesis-hex", a.w.flags.genesisHex, "--provider-hex", a.w.replicas[0].providerHex,
+		"--lease-id", "7", "--queue-id-hex", hex.EncodeToString([]byte("orders")),
+		"--producer-hex", hex.EncodeToString(producerShortIDBytes(p)), "--sequence", "1"}
+	var out bytes.Buffer
+	err := runQueueAck(args, &out)
+	if err == nil || !strings.Contains(err.Error(), "--bundle") {
+		t.Fatalf("the plain ack must refuse a quorum queue, got %v", err)
+	}
+}
+
+func producerShortIDBytes(p *compositesig.PrivateKey) []byte {
+	id := p.ShortID()
+	return id[:]
+}

@@ -107,6 +107,7 @@ func ackFrom(f queueFlags, queueBytes []byte, producer [32]byte) func(replicaRef
 // past it. Every change is saved before the function returns.
 func finishAck(recPath string, rec *consumerRecord, replicas []replicaRef, quorum int, timeout time.Duration,
 	ack func(replicaRef, uint64) error) error {
+	rec.Quorum = true
 	byName := map[string]replicaRef{}
 	for _, r := range replicas {
 		byName[r.providerHex] = r

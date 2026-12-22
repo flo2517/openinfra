@@ -28,6 +28,9 @@ type consumerRecord struct {
 	// Owed lists replicas that have not yet accepted an ack this consumer
 	// reached a quorum on. The next run retries them before it reads (Amendment 5).
 	Owed []owedAck `json:"owed,omitempty"`
+	// Quorum is set once this consumer has read or acked this queue through
+	// its policy. From then on the single-node ack refuses (Amendment 5).
+	Quorum bool `json:"quorum,omitempty"`
 }
 
 // owedAck is one replica that owes the ack of a sequence the consumer has acknowledged at a quorum.
