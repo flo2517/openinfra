@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/pkg/tenantclient"
 )
 
@@ -40,5 +41,7 @@ func runAccountPublicKey(args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "account: %s\n", hex.EncodeToString(account[:]))
 	fmt.Fprintf(out, "composite_public_key: %s\n", hex.EncodeToString(ck.PublicKey()))
+	producerID := compositesig.ShortID(ck.PublicKey())
+	fmt.Fprintf(out, "producer_id: %s\n", hex.EncodeToString(producerID[:]))
 	return nil
 }

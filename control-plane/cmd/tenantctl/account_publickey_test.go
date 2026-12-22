@@ -23,8 +23,8 @@ func TestAccountPublicKeyPrintsPublicValuesOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("want 2 lines, got %q", out.String())
+	if len(lines) != 3 {
+		t.Fatalf("want 3 lines, got %q", out.String())
 	}
 	if !strings.HasPrefix(lines[0], "account: ") || len(strings.TrimPrefix(lines[0], "account: ")) != 64 {
 		t.Fatalf("bad account line %q", lines[0])
@@ -32,6 +32,9 @@ func TestAccountPublicKeyPrintsPublicValuesOnly(t *testing.T) {
 	pub := strings.TrimPrefix(lines[1], "composite_public_key: ")
 	if raw, err := hex.DecodeString(pub); err != nil || len(raw) != 1984 {
 		t.Fatalf("composite public key: want 1984 bytes of hex, got %d (%v)", len(raw), err)
+	}
+	if !strings.HasPrefix(lines[2], "producer_id: ") || len(strings.TrimPrefix(lines[2], "producer_id: ")) != 64 {
+		t.Fatalf("bad producer_id line %q", lines[2])
 	}
 	if strings.Contains(out.String(), hex.EncodeToString(seed)) {
 		t.Fatal("the output contains the seed")
