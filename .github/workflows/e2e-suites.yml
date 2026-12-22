@@ -31,11 +31,23 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       # Build argument of the node image (blockchain/Dockerfile). It is part of
-      # the node cache key so two builds with different features never share
-      # a node cache. Empty on main, where the Dockerfile takes no feature flag.
-      NODE_FEATURES: ""
+      # the node cache key, and it must equal the value deployments/docker-compose.yml
+      # passes to blockchain-node (the stack builds with fast-governance). A
+      # different value compiles a different cargo line, so the cache never hits.
+      # The "Check the node build argument" step below fails when they differ.
+      NODE_FEATURES: "fast-governance"
     timeout-minutes: 240
     steps:
+      - name: Check the node build argument against docker-compose.yml
+        run: |
+          set -euo pipefail
+          compose_value="$(grep -E '^[[:space:]]+NODE_FEATURES:' deployments/docker-compose.yml | head -1 | sed -E 's/.*NODE_FEATURES:[[:space:]]*//; s/[[:space:]]+$//')"
+          if [[ "$compose_value" != "$NODE_FEATURES" ]]; then
+            echo "NODE_FEATURES is '$NODE_FEATURES' in this workflow but '$compose_value' in deployments/docker-compose.yml" >&2
+            exit 1
+          fi
+          echo "node build argument matches docker-compose.yml: '$NODE_FEATURES'"
+
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
