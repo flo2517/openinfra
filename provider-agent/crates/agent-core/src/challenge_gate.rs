@@ -29,9 +29,13 @@ use crate::endpoint_proof::Challenge;
 /// ownership-proof context, so one signature cannot be used as the other.
 pub const CHALLENGE_AUTH_DOMAIN: &[u8] = b"openinfra/gateway-challenge-auth/v1\0";
 
-/// Looks up a registered gateway's transport key by its account, from finalized state.
-pub trait GatewayRegistry {
-    fn transport_key(&self, gateway_account: &[u8; 32]) -> Option<[u8; 32]>;
+/// A gateway's registry entry as read at a finalized block (ADR-044 Amendment 4).
+/// The pallet keeps a record only while a gateway is registered and holds its
+/// bond, so a record with a zero bond is treated as not bonded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatewayEntry {
+    pub transport_key: [u8; 32],
+    pub bond: u64,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -59,18 +63,16 @@ pub fn auth_message(
 }
 
 /// Admits signed challenges, each registered gateway within its own budget.
-pub struct ChallengeGate<R: GatewayRegistry> {
-    registry: R,
+pub struct ChallengeGate {
     per_gateway: u32,
     window: Duration,
     budgets: HashMap<[u8; 32], (Instant, u32)>,
     seen_nonces: HashMap<[u8; 32], Instant>,
 }
 
-impl<R: GatewayRegistry> ChallengeGate<R> {
-    pub fn new(registry: R, per_gateway: u32, window: Duration) -> Self {
+impl ChallengeGate {
+    pub fn new(per_gateway: u32, window: Duration) -> Self {
         Self {
-            registry,
             per_gateway,
             window,
             budgets: HashMap::new(),
@@ -79,9 +81,14 @@ impl<R: GatewayRegistry> ChallengeGate<R> {
     }
 
     /// Admits a challenge from `gateway_account`, authenticated by `signature`.
+    /// `entry` is the registry entry read at finalized state, or `None` when the
+    /// read found nothing or failed. Either way the challenge is refused: a
+    /// gateway that left the registry, or a registry that cannot be read, gets
+    /// no answer.
     /// A refused challenge is not answered and spends no budget of anyone else.
     pub fn admit(
         &mut self,
+        entry: Option<GatewayEntry>,
         gateway_account: &[u8; 32],
         challenge: &Challenge,
         signature: &[u8; 64],
@@ -94,11 +101,12 @@ impl<R: GatewayRegistry> ChallengeGate<R> {
         self.seen_nonces
             .retain(|_, t| now.duration_since(*t) < self.window);
 
-        let transport_key = self
-            .registry
-            .transport_key(gateway_account)
-            .ok_or(GateError::Unregistered)?;
-        let vk = VerifyingKey::from_bytes(&transport_key).map_err(|_| GateError::BadSignature)?;
+        let entry = match entry {
+            Some(e) if e.bond > 0 => e,
+            _ => return Err(GateError::Unregistered),
+        };
+        let vk =
+            VerifyingKey::from_bytes(&entry.transport_key).map_err(|_| GateError::BadSignature)?;
         let msg = auth_message(gateway_account, challenge).map_err(|_| GateError::BadSignature)?;
         vk.verify(&msg, &Signature::from_bytes(signature))
             .map_err(|_| GateError::BadSignature)?;
@@ -125,11 +133,11 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
-    struct Reg(HashMap<[u8; 32], [u8; 32]>);
-    impl GatewayRegistry for Reg {
-        fn transport_key(&self, a: &[u8; 32]) -> Option<[u8; 32]> {
-            self.0.get(a).copied()
-        }
+    fn entry(gw: &([u8; 32], SigningKey)) -> Option<GatewayEntry> {
+        Some(GatewayEntry {
+            transport_key: gw.1.verifying_key().to_bytes(),
+            bond: 100,
+        })
     }
 
     fn challenge(nonce: u8) -> Challenge {
@@ -153,31 +161,27 @@ mod tests {
         sk.sign(&auth_message(account, c).unwrap()).to_bytes()
     }
 
-    fn gate(gateways: &[([u8; 32], SigningKey)], per_gateway: u32) -> ChallengeGate<Reg> {
-        let map = gateways
-            .iter()
-            .map(|(a, sk)| (*a, sk.verifying_key().to_bytes()))
-            .collect();
-        ChallengeGate::new(Reg(map), per_gateway, Duration::from_secs(60))
+    fn gate(per_gateway: u32) -> ChallengeGate {
+        ChallengeGate::new(per_gateway, Duration::from_secs(60))
     }
 
     #[test]
     fn a_registered_gateway_is_admitted() {
         let gw = gateway(5);
-        let mut g = gate(std::slice::from_ref(&gw), 10);
+        let mut g = gate(10);
         let c = challenge(1);
         let sig = sign(&gw.1, &gw.0, &c);
-        assert_eq!(g.admit(&gw.0, &c, &sig, Instant::now()), Ok(()));
+        assert_eq!(g.admit(entry(&gw), &gw.0, &c, &sig, Instant::now()), Ok(()));
     }
 
     #[test]
     fn an_unregistered_account_is_refused() {
         let gw = gateway(5);
-        let mut g = gate(&[], 10);
+        let mut g = gate(10);
         let c = challenge(1);
         let sig = sign(&gw.1, &gw.0, &c);
         assert_eq!(
-            g.admit(&gw.0, &c, &sig, Instant::now()),
+            g.admit(None, &gw.0, &c, &sig, Instant::now()),
             Err(GateError::Unregistered)
         );
     }
@@ -186,11 +190,11 @@ mod tests {
     fn a_signature_by_another_key_is_refused() {
         let gw = gateway(5);
         let other = gateway(6);
-        let mut g = gate(std::slice::from_ref(&gw), 10);
+        let mut g = gate(10);
         let c = challenge(1);
         let sig = sign(&other.1, &gw.0, &c);
         assert_eq!(
-            g.admit(&gw.0, &c, &sig, Instant::now()),
+            g.admit(entry(&gw), &gw.0, &c, &sig, Instant::now()),
             Err(GateError::BadSignature)
         );
     }
@@ -198,12 +202,12 @@ mod tests {
     #[test]
     fn a_signature_does_not_transfer_to_another_challenge() {
         let gw = gateway(5);
-        let mut g = gate(std::slice::from_ref(&gw), 10);
+        let mut g = gate(10);
         let c = challenge(1);
         let sig = sign(&gw.1, &gw.0, &c);
         let other = challenge(2);
         assert_eq!(
-            g.admit(&gw.0, &other, &sig, Instant::now()),
+            g.admit(entry(&gw), &gw.0, &other, &sig, Instant::now()),
             Err(GateError::BadSignature)
         );
     }
@@ -211,44 +215,59 @@ mod tests {
     #[test]
     fn a_replayed_nonce_is_refused_within_the_window() {
         let gw = gateway(5);
-        let mut g = gate(std::slice::from_ref(&gw), 10);
+        let mut g = gate(10);
         let c = challenge(1);
         let sig = sign(&gw.1, &gw.0, &c);
         let t0 = Instant::now();
-        assert_eq!(g.admit(&gw.0, &c, &sig, t0), Ok(()));
-        assert_eq!(g.admit(&gw.0, &c, &sig, t0), Err(GateError::Replay));
+        assert_eq!(g.admit(entry(&gw), &gw.0, &c, &sig, t0), Ok(()));
+        assert_eq!(
+            g.admit(entry(&gw), &gw.0, &c, &sig, t0),
+            Err(GateError::Replay)
+        );
     }
 
     #[test]
     fn a_gateway_exhausts_only_its_own_budget() {
         let a = gateway(5);
         let b = gateway(6);
-        let mut g = gate(&[a.clone(), b.clone()], 2);
+        let mut g = gate(2);
         let t0 = Instant::now();
         for n in 1..=2u8 {
             let c = challenge(n);
-            assert_eq!(g.admit(&a.0, &c, &sign(&a.1, &a.0, &c), t0), Ok(()));
+            assert_eq!(
+                g.admit(entry(&a), &a.0, &c, &sign(&a.1, &a.0, &c), t0),
+                Ok(())
+            );
         }
         let c3 = challenge(3);
         assert_eq!(
-            g.admit(&a.0, &c3, &sign(&a.1, &a.0, &c3), t0),
+            g.admit(entry(&a), &a.0, &c3, &sign(&a.1, &a.0, &c3), t0),
             Err(GateError::OverBudget)
         );
         // The other registered gateway is not affected.
         let cb = challenge(4);
-        assert_eq!(g.admit(&b.0, &cb, &sign(&b.1, &b.0, &cb), t0), Ok(()));
+        assert_eq!(
+            g.admit(entry(&b), &b.0, &cb, &sign(&b.1, &b.0, &cb), t0),
+            Ok(())
+        );
     }
 
     #[test]
     fn the_budget_renews_after_the_window() {
         let a = gateway(5);
-        let mut g = gate(std::slice::from_ref(&a), 1);
+        let mut g = gate(1);
         let t0 = Instant::now();
         let c1 = challenge(1);
-        assert_eq!(g.admit(&a.0, &c1, &sign(&a.1, &a.0, &c1), t0), Ok(()));
+        assert_eq!(
+            g.admit(entry(&a), &a.0, &c1, &sign(&a.1, &a.0, &c1), t0),
+            Ok(())
+        );
         let c2 = challenge(2);
         let later = t0 + Duration::from_secs(61);
-        assert_eq!(g.admit(&a.0, &c2, &sign(&a.1, &a.0, &c2), later), Ok(()));
+        assert_eq!(
+            g.admit(entry(&a), &a.0, &c2, &sign(&a.1, &a.0, &c2), later),
+            Ok(())
+        );
     }
 
     fn hex32(s: &str) -> [u8; 32] {
@@ -315,5 +334,37 @@ mod tests {
         let account = hex32(&s("account"));
         let sig = sk.sign(&auth_message(&account, &c).unwrap());
         assert_eq!(sig.to_bytes().to_vec(), hexvec(&s("signature")));
+    }
+
+    #[test]
+    fn a_gateway_that_left_the_registry_is_refused() {
+        let gw = gateway(5);
+        let mut g = gate(10);
+        let t0 = Instant::now();
+        let c = challenge(1);
+        assert_eq!(
+            g.admit(entry(&gw), &gw.0, &c, &sign(&gw.1, &gw.0, &c), t0),
+            Ok(())
+        );
+        let c2 = challenge(2);
+        assert_eq!(
+            g.admit(None, &gw.0, &c2, &sign(&gw.1, &gw.0, &c2), t0),
+            Err(GateError::Unregistered)
+        );
+    }
+
+    #[test]
+    fn an_unbonded_record_is_refused() {
+        let gw = gateway(5);
+        let mut g = gate(10);
+        let c = challenge(1);
+        let unbonded = Some(GatewayEntry {
+            transport_key: gw.1.verifying_key().to_bytes(),
+            bond: 0,
+        });
+        assert_eq!(
+            g.admit(unbonded, &gw.0, &c, &sign(&gw.1, &gw.0, &c), Instant::now()),
+            Err(GateError::Unregistered)
+        );
     }
 }
