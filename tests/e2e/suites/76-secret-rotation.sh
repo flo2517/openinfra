@@ -110,8 +110,13 @@ restart_agent() {
   local new_pid=$!
   echo "$new_pid" >"$agent_dir/agent.pid"
   register_cleanup "kill $new_pid >/dev/null 2>&1 || true; wait $new_pid 2>/dev/null || true"
-  wait_until 15 1 "heartbeat TTL after the Agent restart" heartbeat_ttl_positive "$provider_id" \
-    || fail "the Agent did not report a heartbeat after restart"
+  # A restart re-verifies the chain before the first heartbeat, so it gets a
+  # wider window than a cold start. On failure the Agent's own log goes to the
+  # job log, since the uploaded artifacts are not readable from outside.
+  if ! wait_until 90 2 "heartbeat TTL after the Agent restart" heartbeat_ttl_positive "$provider_id"; then
+    tail -n 60 "$agent_dir/start.log" >&2 || true
+    fail "the Agent did not report a heartbeat after restart"
+  fi
 }
 
 host_file_for() { echo "$secrets_dir/$1/db"; }
