@@ -62,6 +62,10 @@ from its own data directory (`/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf`),
 applies, are read-only in the container. Failed containers and their
 anonymous volumes are removed.
 
+A function container (ADR-061) has a read-only root, and a function image that declares a volume is
+refused. Every container, a probe included, is created through one check in the Agent: a network the
+policy covers, and either a read-only root or a size limit (the development waiver aside).
+
 Docker accepts a size option on setups that do not enforce it, so the Agent checks by writing past a
 limit in a probe container and refuses deploys if the write succeeds.
 

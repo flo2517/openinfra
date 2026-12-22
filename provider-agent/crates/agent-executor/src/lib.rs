@@ -632,6 +632,49 @@ impl BollardEngine {
         })
     }
 
+    /// The same checks over a client the caller already holds: the function
+    /// path creates and starts its containers through it (ADR-079).
+    pub(crate) fn over(docker: Docker) -> Self {
+        Self {
+            gate: agent_core::gate::Gate::new(),
+            docker,
+            probe_image: agent_core::default_isolation_probe_image(),
+            rate_limiter: RateLimiter::new(Arc::new(SystemCommandRunner)),
+            security_group_enforcer: SecurityGroupEnforcer::new(Arc::new(SystemCommandRunner)),
+        }
+    }
+
+    /// The one call that creates a container, whoever asks (ADR-079). The
+    /// outer error is a refusal; the inner result is Docker's answer, so a
+    /// caller can still tell an image that is absent.
+    pub(crate) async fn create_checked(
+        &self,
+        options: CreateContainerOptions<String>,
+        config: Config<String>,
+        writes: Writes,
+    ) -> Result<Result<String, bollard::errors::Error>, ExecutorError> {
+        let mut image_volumes = Vec::new();
+        if writes == Writes::Nothing {
+            let image = config.image.as_deref().unwrap_or_default();
+            match self.docker.inspect_image(image).await {
+                Ok(inspect) => {
+                    image_volumes = inspect
+                        .config
+                        .and_then(|config| config.volumes)
+                        .map(|volumes| volumes.into_keys().collect())
+                        .unwrap_or_default();
+                }
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+        check_new_container(config.host_config.as_ref(), writes, &image_volumes)?;
+        Ok(self
+            .docker
+            .create_container(Some(options), config)
+            .await
+            .map(|response| response.id))
+    }
+
     /// Replaces the image of the isolation probe (ADR-079).
     pub fn with_probe_image(mut self, image: String) -> Self {
         self.probe_image = image;
@@ -978,20 +1021,17 @@ impl BollardEngine {
             ..Default::default()
         };
         let id = match self
-            .docker
-            .create_container(Some(options.clone()), config.clone())
-            .await
+            .create_checked(options.clone(), config.clone(), Writes::Unlimited)
+            .await?
         {
-            Ok(response) => response.id,
+            Ok(id) => id,
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
             }) => {
                 self.pull_image(&self.probe_image).await?;
-                self.docker
-                    .create_container(Some(options), config)
-                    .await
+                self.create_checked(options, config, Writes::Unlimited)
+                    .await?
                     .map_err(engine_error)?
-                    .id
             }
             Err(error) => return Err(engine_error(error)),
         };
@@ -1080,6 +1120,50 @@ fn start_network(network_mode: &str) -> StartNetwork {
         name => {
             tenant_network::account_of(name).map_or(StartNetwork::Uncovered, StartNetwork::Tenant)
         }
+    }
+}
+
+/// What a new container may write to the host's disk (ADR-079 §4). Every
+/// caller of `create_checked` names one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Writes {
+    /// Nothing: a read-only root, and an image that declares no volume.
+    Nothing,
+    /// Up to the size limits `ContainerEngine::create` sets.
+    Limited,
+    /// No limit: the development waiver, and the Agent's own probes.
+    Unlimited,
+}
+
+/// The rules every new container meets, whoever creates it.
+fn check_new_container(
+    host: Option<&HostConfig>,
+    writes: Writes,
+    image_volumes: &[String],
+) -> Result<(), ExecutorError> {
+    let refused = |why: &str| {
+        Err(ExecutorError::InvalidRequest(format!(
+            "the container is not created: {why}"
+        )))
+    };
+    let Some(host) = host else {
+        return refused("it has no host settings");
+    };
+    let network = host.network_mode.as_deref().unwrap_or_default();
+    if start_network(network) == StartNetwork::Uncovered {
+        return refused("its network is not covered by the workload network policy");
+    }
+    let limited = host
+        .storage_opt
+        .as_ref()
+        .is_some_and(|options| options.contains_key("size"));
+    match writes {
+        Writes::Nothing if host.readonly_rootfs != Some(true) => {
+            refused("its root file system is not read-only")
+        }
+        Writes::Nothing if !image_volumes.is_empty() => refused("its image declares a volume"),
+        Writes::Limited if !limited => refused("its file system has no size limit"),
+        _ => Ok(()),
     }
 }
 
@@ -1302,10 +1386,14 @@ impl ContainerEngine for BollardEngine {
             name: spec.name.clone(),
             platform: None,
         };
-        self.docker
-            .create_container(Some(options), config)
-            .await
-            .map(|response| response.id)
+        // No quota here means the development waiver: DockerExecutor decides it.
+        let writes = if spec.disk_quota.is_some() {
+            Writes::Limited
+        } else {
+            Writes::Unlimited
+        };
+        self.create_checked(options, config, writes)
+            .await?
             .map_err(|error| ExecutorError::Engine(error.to_string()))
     }
 
@@ -4026,12 +4114,56 @@ mod tests {
         assert_eq!(
             found,
             vec![
-                // The probe (and its retry after a pull), and `create`.
-                (engine.clone(), "create_container", 4),
+                // `create_checked`, which every path goes through.
+                (engine.clone(), "create_container", 1),
                 // The probe, and `start`.
                 (engine, "start_container", 2),
             ]
         );
+    }
+
+    #[test]
+    fn a_new_container_needs_a_covered_network_and_a_bounded_disk() {
+        let host = |network: &str| HostConfig {
+            network_mode: Some(network.to_string()),
+            ..Default::default()
+        };
+        let volume = ["/data".to_string()];
+        let read_only = HostConfig {
+            readonly_rootfs: Some(true),
+            ..host("none")
+        };
+        check_new_container(Some(&read_only), Writes::Nothing, &[]).expect("a function");
+        check_new_container(Some(&read_only), Writes::Nothing, &volume)
+            .expect_err("an image volume has no limit");
+        check_new_container(Some(&host("none")), Writes::Nothing, &[])
+            .expect_err("a writable root");
+
+        let shared = host(WORKLOAD_NETWORK_NAME);
+        check_new_container(Some(&shared), Writes::Limited, &[]).expect_err("no size limit");
+        let sized = HostConfig {
+            storage_opt: Some(HashMap::from([("size".to_string(), "1".to_string())])),
+            ..shared.clone()
+        };
+        check_new_container(Some(&sized), Writes::Limited, &volume).expect("a workload");
+
+        for network in ["", "bridge", "host"] {
+            check_new_container(Some(&host(network)), Writes::Unlimited, &[])
+                .expect_err("a network the policy does not cover");
+        }
+        check_new_container(None, Writes::Unlimited, &[]).expect_err("no host settings");
+    }
+
+    /// Against a real daemon: the quota test image declares a volume.
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon and OPENINFRA_TEST_QUOTA_IMAGE"]
+    async fn docker_integration_a_function_image_with_a_volume_is_not_run() {
+        use agent_core::invocation_service::InvocationTarget;
+        let image = std::env::var("OPENINFRA_TEST_QUOTA_IMAGE").expect("an image with a volume");
+        let docker = function_target::connect().expect("docker");
+        let target = function_target::DockerFunctionTarget::new(docker, image, 64);
+        let error = target.run(7, b"").await.expect_err("refused");
+        assert!(error.contains("declares a volume"), "{error}");
     }
 
     #[test]
