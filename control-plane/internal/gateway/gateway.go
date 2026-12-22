@@ -31,6 +31,10 @@ var ErrDisabled = errors.New("gateway is disabled (ADR-069 slice 1 is off by def
 // ErrUnknownGroup is returned when no replica group is recorded for a commitment.
 var ErrUnknownGroup = errors.New("no replica group is recorded for this commitment")
 
+// minIdleTimeout is the smallest idle timeout accepted. Below it the watcher's
+// tick (IdleTimeout / 4) is too fine to be meaningful.
+const minIdleTimeout = 10 * time.Millisecond
+
 // ErrNotLoopback is returned when the listen address is not a loopback address.
 var ErrNotLoopback = errors.New("gateway slice 1 listens on loopback only")
 
@@ -81,6 +85,11 @@ func New(cfg Config) (*Gateway, error) {
 	}
 	if cfg.IdleTimeout == 0 {
 		cfg.IdleTimeout = time.Minute
+	}
+	// A negative or tiny idle timeout would make the watcher's ticker
+	// (IdleTimeout / 4) panic or spin, so refuse it rather than adjust it.
+	if cfg.IdleTimeout < minIdleTimeout {
+		return nil, fmt.Errorf("idle timeout %v is below the minimum %v", cfg.IdleTimeout, minIdleTimeout)
 	}
 	if cfg.MaxConns == 0 {
 		cfg.MaxConns = 256

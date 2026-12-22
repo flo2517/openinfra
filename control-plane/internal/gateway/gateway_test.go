@@ -360,3 +360,18 @@ func TestOneWayUploadIsNotCutByTheIdleTimeout(t *testing.T) {
 		t.Fatal("backend never finished receiving")
 	}
 }
+
+func TestRefusesAnIdleTimeoutThatWouldBreakTheWatcher(t *testing.T) {
+	base := Config{
+		Enabled: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
+		Endpoints: map[uint64]string{1: "127.0.0.1:9"},
+		Quorum:    1, Now: time.Now,
+	}
+	for _, d := range []time.Duration{-time.Second, -1, 1, 4, time.Millisecond} {
+		cfg := base
+		cfg.IdleTimeout = d
+		if _, err := New(cfg); err == nil {
+			t.Fatalf("idle timeout %v must be refused", d)
+		}
+	}
+}
