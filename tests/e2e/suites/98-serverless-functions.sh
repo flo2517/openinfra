@@ -31,10 +31,9 @@
 # The last line is the digest-pinned reference to pass as E2E_FUNCTION_IMAGE.
 #
 # Status: the five steps are written but have NOT been run. The sandbox cannot run the
-# real chain (the node build needs more disk and time than it has), so this is code
-# checked by bash -n only. Step 3 (cold versus warm start) is not asserted: the Agent
-# exposes no cold or warm signal, so the suite only checks that two calls return the
-# same output. Adding such a signal is a separate change.
+# real chain or Docker, so this is code checked by bash -n only. Step 3 and step 4 read
+# the Agent's own log: each call logs "function invocation" with start=cold for the
+# first call since the function was registered in that process, and start=warm after.
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
@@ -51,10 +50,11 @@ require_stack_up postgres control-plane blockchain-node docker-socket-proxy
 # The function image: built here from tests/e2e/fn-image, pushed to a throwaway
 # registry on this runner's loopback, and referenced by digest. An operator can
 # still pass E2E_FUNCTION_IMAGE to use an image built elsewhere.
+# Both base images are pinned by digest from the public mirror the repo uses.
 if [[ -z "${E2E_FUNCTION_IMAGE:-}" ]]; then
   fn_registry="oi-fn-registry-$$"
   register_cleanup "docker rm -f $fn_registry >/dev/null 2>&1 || true"
-  docker run -d --rm --name "$fn_registry" -p 127.0.0.1:5000:5000 registry:2 >/dev/null \
+  docker run -d --rm --name "$fn_registry" -p 127.0.0.1:5000:5000 public.ecr.aws/docker/library/registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373 >/dev/null \
     || fail "98-serverless-functions: could not start the throwaway registry"
   wait_until 30 1 "the throwaway registry" bash -c "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5000/v2/ | grep -q 200" \
     || fail "98-serverless-functions: the throwaway registry never answered"
@@ -70,6 +70,8 @@ if [[ -z "${E2E_FUNCTION_IMAGE:-}" ]]; then
 fi
 ensure_shared_binaries
 
+# The Agent logs each invocation at INFO (the cold and warm signal steps 3 and 4 read).
+export RUST_LOG="${RUST_LOG:-info}"
 chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
 tenant_port="${E2E_TENANT_LISTENER_PORT:-9444}"
 agent_port="${E2E_FUNCTIONS_AGENT_PORT:-9443}"
@@ -168,12 +170,19 @@ if invoke_as "$other_seed" "$lease" hi >/dev/null 2>&1; then
 fi
 log "step 2 ok: the second tenant's call on lease $lease was refused"
 
-# --- step 3: repeated calls return the same output (cold/warm not asserted) ---
+# count_starts <kind>: how many "function invocation" lines the Agent logged with that start.
+count_starts() { grep -cE "function invocation.*start=\"?$1\"?" "$agent_dir/start.log" 2>/dev/null || true; }
+
+# --- step 3: the first call was a cold start and repeated calls are warm ------
+[[ "$(count_starts cold)" -ge 1 ]] || fail "step 3: the Agent never logged a cold start (see $agent_dir/start.log)"
+warm_before="$(count_starts warm)"
 first="$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)"
 second="$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)"
 [[ "$first" == "ok:6869" && "$second" == "ok:6869" ]] \
   || fail "step 3: repeated calls did not both return ok:6869 (got '$first' then '$second')"
-log "step 3 ok: two calls returned ok:6869 (cold versus warm start is not observable and not asserted)"
+[[ "$(count_starts warm)" -eq $((warm_before + 2)) ]] \
+  || fail "step 3: the two repeated calls were not logged as warm starts (see $agent_dir/start.log)"
+log "step 3 ok: a cold start was logged, and the two repeated calls were logged as warm starts"
 
 # --- step 4: SIGKILL the Agent, restart it, and the owner's next call succeeds -
 agent_pid="$(cat "$agent_pid_file")"
@@ -188,9 +197,12 @@ echo "$restarted_pid" >"$agent_pid_file"
 register_cleanup "kill $restarted_pid >/dev/null 2>&1 || true; wait $restarted_pid 2>/dev/null || true"
 wait_until 15 1 "the restarted Agent's heartbeat" heartbeat_ttl_positive "$provider_id" \
   || fail "step 4: the restarted Agent never reported a heartbeat (see $agent_dir/start.log)"
+cold_before_restart_check="$(count_starts cold)"
 wait_until 120 3 "step 4: the owner's call after restart" owner_call_ok \
   || fail "step 4: the owner's call after restart never returned ok:6869 (see $agent_dir/start.log)"
-log "step 4 ok: after SIGKILL and restart the owner's call returned ok:6869"
+[[ "$(count_starts cold)" -gt "$cold_before_restart_check" ]] \
+  || fail "step 4: the first call after the restart was not logged as a cold start"
+log "step 4 ok: after SIGKILL and restart the owner's call returned ok:6869, logged as a cold start"
 
 # --- step 5: stop the lease; the function is no longer served -----------------
 "$E2E_BIN_DIR/tenantctl" stop --wallet "$owner_seed" --chain "$chain_rpc" --lease-id "$lease" \
