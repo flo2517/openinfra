@@ -230,6 +230,7 @@ fn stream_byte(stream: Stream) -> u8 {
     match stream {
         Stream::Stdout => 0,
         Stream::Stderr => 1,
+        Stream::Metrics => 2,
     }
 }
 
@@ -237,6 +238,7 @@ fn stream_from_byte(byte: u8) -> Result<Stream, SealError> {
     match byte {
         0 => Ok(Stream::Stdout),
         1 => Ok(Stream::Stderr),
+        2 => Ok(Stream::Metrics),
         _ => Err(SealError::Malformed("unknown stream byte")),
     }
 }
@@ -576,5 +578,52 @@ mod tests {
         let mut plaintext = encode(&header(42), &[record(0, b"hello")], &[]).unwrap();
         plaintext.push(0);
         assert!(matches!(decode(&plaintext), Err(SealError::Malformed(_))));
+    }
+
+    #[test]
+    fn metrics_batch_from_the_pipeline_seals_and_opens_on_the_metrics_stream() {
+        use agent_core::alarm::{AlarmEvaluator, AlarmRule, Operator};
+        use agent_core::observation::{BufferLimits, LeaseBuffer};
+        use agent_core::tenant_metrics::{MetricPipeline, MetricRecord};
+
+        let buffer = LeaseBuffer::new(
+            "42",
+            BufferLimits {
+                max_bytes: 4_096,
+                max_age_ms: 600_000,
+            },
+        )
+        .unwrap();
+        let alarms = AlarmEvaluator::new(vec![AlarmRule {
+            name: "cpu-high".into(),
+            metric: "cpu_millicores".into(),
+            operator: Operator::GreaterThan,
+            threshold: 800,
+            window_samples: 2,
+        }])
+        .unwrap();
+        let mut pipeline = MetricPipeline::new(buffer, alarms);
+        pipeline.record_sample("cpu_millicores", 900, 1).unwrap();
+        pipeline.record_sample("cpu_millicores", 950, 2).unwrap();
+        let records = pipeline.take_records();
+        assert_eq!(records.len(), 3, "two samples and one firing transition");
+
+        let (pk, sk, signer) = keys();
+        let header = BatchHeader {
+            lease_id: 42,
+            stream: Stream::Metrics,
+            first_sequence: 0,
+            last_sequence: 2,
+        };
+        let sealed = seal_batch(&pk, &GENESIS, &signer, header, &records, &[]).unwrap();
+        let opened = open_batch(&sk, &GENESIS, &signer.public_key(), &sealed).unwrap();
+
+        assert_eq!(opened.header.stream, Stream::Metrics);
+        let decoded: Vec<MetricRecord> = opened
+            .records
+            .iter()
+            .map(|r| MetricRecord::decode(&r.payload).unwrap())
+            .collect();
+        assert!(matches!(decoded[2], MetricRecord::Alarm(_)));
     }
 }
