@@ -2,27 +2,31 @@
 
 ## Status
 
-Proposed (2026-12-22). Local draft, not published. Settles gate G7 of ADR-055 for objects. **The owner
-decides: this is about money.** Refs #58.
+Accepted in its principle by the repository owner (2026-12-22): **the tenant pays in advance, and a
+provider is paid for a day only if it proves it still has the data**. The other terms below (price unit,
+reserved space, ending early, deposits) are Proposed and can change before the code.
+
+Settles gate G7 of ADR-055 for objects. Depends on ADR-080, which supplies the proof. **Nothing is charged
+before ADR-080 works.** Refs #58.
 
 ## In plain words
 
-Today storing files costs nothing and nobody promises to keep them. The question is how a tenant pays the
-machines that hold their files.
+A tenant who wants files kept pays for the whole period at the start. The money is held by the network, not
+given to the provider. Each day, a provider whose machine passed the automatic checks earns that day's
+share. A day without proof is not paid: that money goes back to the tenant.
 
-Example used below: **10 GB kept 30 days, in 3 copies on 3 different machines.** The price is an
-illustration (each provider would set their own): **1 token per GB per day for one copy**.
+Example: **10 GB kept 30 days, in 3 copies on 3 different machines**, at an illustrative price of **1 token
+per GB per day for one copy** (each provider agrees its own price).
 
-| Option | The tenant pays | If a machine loses the files on day 10 | Risk |
-|---|---|---|---|
-| **A. Paid in advance, released day by day** (recommended) | 900 tokens up front, 300 reserved for each machine; a machine earns 10 a day | It is not paid for the days it failed; that money goes back to the tenant, who moves the copy | The money is locked for the period |
-| B. A balance that drains | Whatever they top up; 30 a day leaves the balance | Same, the failed days are not taken | If the balance runs out and nobody notices, the files are deleted |
-| C. Free while the network is a test | 0 | Nothing to refund | Machines have no reason to keep files; nothing is promised |
+| | Tokens |
+|---|---|
+| Held at the start | 900 (300 for each machine) |
+| A healthy machine earns | 10 a day, 300 in all |
+| A machine that loses the files | nothing from the day it fails a check; the rest goes back |
 
-**Recommendation: A**, and nothing is charged until the automatic checks of ADR-080 exist, because
-without them nobody can tell whether a machine still has the files.
-
-Tokens on a test network are worth nothing. A public token needs a legal review first (ADR-059).
+The checks are samples. They catch a machine that lost everything, not always one that lost a small part
+(ADR-080). Tokens on a test network are worth nothing, and a public token needs a legal review first
+(ADR-059).
 
 ## Context
 
@@ -32,30 +36,42 @@ agreed at funding time. Storage is not a lease, so it needs its own record.
 
 Tenant logs (ADR-053) will use the same space on the same nodes, so they are priced the same way.
 
-## Common rules (A and B)
+## Decision
+
+### 1. A prepaid deal per node
+
+1. The tenant opens a deal with a node: space, price, number of days. The money is held.
+2. The node accepts.
+3. The node claims the elapsed, proven days when it wants (weekly is enough).
+4. Days that are not proven return to the tenant, at claim or at the end.
+
+### 2. What is paid
+
+A day is a chain day (ADR-080 §4). A day of a deal is **paid** when, for that node:
+
+- at least one challenge window round of the day is recorded as passed, and
+- no round of the day is recorded as failed,
+
+once the dispute period of the day's rounds is over. Otherwise it returns to the tenant. No proof, no pay:
+this includes a day on which no window fell (about 1 day in 4000) and a day on which too few validators
+answered. The node bears that risk.
+
+### 3. Terms (Proposed)
 
 - **What is billed is reserved space**, not bytes used: "20 GB on this node". Constant small writes, such as
   logs, then need no metering and leave nothing to argue about. A write limit given to an Agent counts
   inside this space.
 - **The price is agreed in the deal** between the tenant and the node, both signing, as a whole number of
   tokens per GB per day. No price list on chain.
-- **A day is not paid** if a `Storage` round of that day closed under the breach threshold with at least 4
-  validator submissions and was not overturned. Anyone can point the chain at that round after its dispute
-  window; the chain reads one record.
-- Only what a node has committed is challenged (ADR-080). Space holding objects in the old form is paid
-  for but not checked until they are migrated.
+- The tenant may end a deal early and gets the unused days back, less one day.
 - Protocol fee 0 %. Downloads are not billed in this version.
-- The burned penalty on the node's bond (ADR-080 §6) is separate and does not go to the tenant.
+- The record holds the usual refundable deposit (ADR-046 §3).
+- Whether a failed challenge also costs part of the node's bond is **open** (ADR-080 §6). It would be burned,
+  not given to the tenant.
 
-## Option A: prepaid deal, released by day
+### 4. Worked example
 
-1. The tenant opens a deal with each node: space, price, number of days. The money is held.
-2. The node accepts.
-3. The node claims the elapsed, unfailed days when it wants (weekly is enough).
-4. Failed days return to the tenant at claim or at the end. The tenant may end early and gets the unused
-   days back, less one day.
-
-Worked example, 10 GB, 3 copies, 30 days, price 1:
+10 GB, 3 copies, 30 days, price 1:
 
 | Step | Tokens |
 |---|---|
@@ -65,48 +81,33 @@ Worked example, 10 GB, 3 copies, 30 days, price 1:
 | Transaction fees | a few tokens per call: one deal per node, one claim a week |
 
 If node 2 loses the files on day 10 and the tenant moves the copy on day 11: node 2 earns 90 (days 1 to
-9), 210 return to the tenant, a new node is paid 200 for days 11 to 30. The tenant spends 890 in total and
-has only two good copies until the move. Node 2 also loses 150 of its bond.
+9), 210 return to the tenant, and a new node is paid 200 for days 11 to 30. The tenant spends 890 in all and
+has only two good copies until the move.
 
-Logs on top, 1 GB reserved in 3 copies for 30 days: 90 more, 990 in total.
-
-## Option B: running balance
-
-The tenant keeps a balance. Each node's 10 tokens a day are computed from it when the node claims. No end
-date. When the balance is empty the deal stops after a 7 day grace period, then the node may delete.
-
-Same example: 900 tokens cover exactly 30 days. With 600 deposited, the balance is empty after day 20 and
-the files may be deleted after day 27.
-
-Fewer transactions and no renewal, but a node is only sure of what is in the balance, and a forgotten
-top-up destroys data.
-
-## Option C: no payment on the test network
-
-Nodes keep serving the tenants their operators list, as today. Cost of the example: 0. Nothing new to
-build. Providers gain only reputation, and no retention can be promised. This is where we are.
-
-## Why A
-
-The tenant knows the total in advance, the node knows it will be paid if it does its job, and no data is
-deleted because of an empty balance. It follows the escrow model the project already has.
+Logs on top, 1 GB reserved in 3 copies for 30 days: 90 more, 990 in all.
 
 ## Consequences
 
-- Runtime change in `pallet-storage`: deals, claims, failed days. It queues behind the current runtime
-  work, after ADR-080.
+- Runtime change in `pallet-storage`: deals, claims, proven days. It waits its turn behind the runtime work
+  already queued, after ADR-080.
 - The client gains commands to open, extend and end a deal.
 - Retention is promised only for a paid deal under challenge, and only as far as ADR-080 proves it.
+- The proof is per node: it samples every tenant of the node, but a small loss can be paid for (ADR-080).
+- Only what a node has committed is challenged. Space holding objects in the old form (one ciphertext for
+  three holders) is paid for but not checked until they are migrated.
 - A mistake in the price cannot be changed during a deal.
 
 ## Tests required
 
 - held, claimed, refunded and deposit amounts add up to the funding, for every path;
-- a failed day is paid to nobody but the tenant; a disputed round that is overturned is paid;
-- a claim cannot take a future day or the same day twice;
+- a day with no passing round, or with a failed one, is paid to nobody but the tenant;
+- an upheld dispute turns a failed day back into a proven one;
+- a claim cannot take a future day, a day still open to dispute, or the same day twice;
 - ending early returns the unused days less one.
 
-## Open for the owner
+## Alternatives rejected
 
-1. A, B or C?
-2. If A: is one day's notice right when the tenant ends early?
+- **A balance that drains.** A node is only sure of what is in the balance, and a forgotten top-up destroys
+  data.
+- **No payment.** A node has no reason to keep files and nothing can be promised. It is the state until this
+  is built.
