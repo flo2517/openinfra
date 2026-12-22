@@ -5,6 +5,11 @@ name: Node image cache (main)
 # Branches only restore this cache, so a branch whose blockchain/ matches main
 # reuses the node build, and the repository keeps one copy of it, not one per
 # branch (the cache limit is 10 GB).
+#
+# Every 30 minutes it also runs on a schedule. A restore counts as a use, so
+# the entry stays recent and LRU eviction (the 10 GB limit) is less likely to
+# remove it. If the entry for main is missing, the run rebuilds and saves it.
+# Each scheduled run prints the repository's caches (key, size, last use).
 
 on:
   push:
@@ -13,9 +18,12 @@ on:
       - blockchain/**
       - .github/workflows/node-image-cache.yml
   workflow_dispatch:
+  schedule:
+    - cron: '*/30 * * * *'
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: node-image-cache
@@ -51,6 +59,22 @@ jobs:
         env:
           NODE_KEY: buildx-node-v1-${{ hashFiles('blockchain/**') }}-${{ env.NODE_FEATURES }}
         run: echo "node=$NODE_KEY" >> "$GITHUB_OUTPUT"
+
+      - name: List the repository's caches (scheduled runs)
+        if: github.event_name != 'push'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_KEY: ${{ steps.key.outputs.node }}
+        run: |
+          set -uo pipefail
+          gh cache list --limit 100 --json key,sizeInBytes,lastAccessedAt \
+            --jq '.[] | "\(.sizeInBytes) \(.lastAccessedAt) \(.key)"' \
+            | sort -rn | head -50
+          echo "node entry for this blockchain/ tree: $NODE_KEY"
+          gh cache list --limit 100 --key "$NODE_KEY" --json key,sizeInBytes,lastAccessedAt || true
+          total=$(gh cache list --limit 100 --json sizeInBytes --jq '[.[].sizeInBytes] | add // 0' || echo 0)
+          echo "repository cache total (first 100 entries): $total bytes"
 
       - name: Look for the cache already saved for this blockchain/
         id: restore
