@@ -118,6 +118,9 @@ host_file_for() { echo "$secrets_dir/$1/db"; }
 container_db() { docker exec "openinfra-$1" cat /run/openinfra/secrets/db 2>/dev/null || true; }
 
 # --- row 1: setting OFF: submit with a secret, deploy, then no sync requests ---
+# registry.k8s.io/pause, not busybox: the workload carries no command, so busybox's
+# default `sh` reads EOF and exits at once, and the container is then not running for
+# the docker exec that reads the secret. pause stays up, as suite 70's row 1 does.
 row1_workload="$(uuidgen)"
 row1_out="$test_dir/row1.out"
 set +e
@@ -125,7 +128,7 @@ set +e
   --wallet "$tenant_seed" \
   --chain "$chain_rpc" \
   --mailboxes "http://127.0.0.1:${mailbox_port}" \
-  --image "docker.io/library/busybox:1.36" \
+  --image "registry.k8s.io/pause:3.9" \
   --workload-id "$row1_workload" \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
   --duration-blocks 20000 \
