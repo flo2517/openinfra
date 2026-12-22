@@ -105,10 +105,8 @@ const (
 // runtime renumbers and this pair does not follow).
 // 19/11 after ADR-047 slice 6/6 removed calculate_reward and RewardOrigin:
 // a call removal moves transaction_version, so this pair moves with it.
-const (
-	SupportedSpecVersion        = 25
-	SupportedTransactionVersion = 15
-)
+// SupportedSpecVersion and SupportedTransactionVersion are generated into
+// runtime_version_generated.go (make sdk-sync), from the runtime metadata.
 
 // Errors, all named refusals.
 var (

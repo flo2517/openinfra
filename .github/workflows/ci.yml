@@ -715,6 +715,7 @@ jobs:
             echo "Refresh it from the repository root:"
             echo "  cd blockchain && OPENINFRA_METADATA_OUT=\"\$PWD/../${COMMITTED}\" cargo test -p openinfra-runtime dump_runtime_metadata"
             echo "Or copy the runtime-metadata artifact from this run over ${COMMITTED}."
+            echo "Then run make sdk-sync from the repository root, which regenerates the version and manifests."
             exit 1
           fi
           # The call manifest is generated from the same metadata (ADR-062 §5).
@@ -726,6 +727,7 @@ jobs:
             echo "Refresh both files from the repository root:"
             echo "  cd blockchain && OPENINFRA_METADATA_OUT=\"\$PWD/../${COMMITTED}\" cargo test -p openinfra-runtime dump_runtime_metadata"
             echo "  cargo run -q -p tenant-codegen -- ../${COMMITTED} > ../${MANIFEST}"
+            echo "Or run make sdk-sync from the repository root, which regenerates every copy."
             exit 1
           fi
           # The type graph of the calls is generated the same way, and the TypeScript
@@ -736,6 +738,7 @@ jobs:
             echo "::error::${TYPES} differs from the type graph generated from this runtime (ADR-062 §5)."
             echo "Refresh it from the repository root:"
             echo "  cd blockchain && cargo run -q -p tenant-codegen -- --types ../${COMMITTED} > ../${TYPES}"
+            echo "Or run make sdk-sync from the repository root, which regenerates every copy."
             exit 1
           fi
           # The runtime's declared spec and transaction versions are read from the same
@@ -746,6 +749,7 @@ jobs:
             echo "::error::${VERSION} differs from the runtime version read from this runtime's metadata."
             echo "Refresh it from the repository root:"
             echo "  cd blockchain && cargo run -q -p tenant-codegen -- --version ../${COMMITTED} > ../${VERSION}"
+            echo "Or run make sdk-sync from the repository root, which regenerates every copy."
             exit 1
           fi
           echo "Runtime metadata, call manifest, type graph and runtime version match."
@@ -1020,7 +1024,7 @@ jobs:
         working-directory: sdk/typescript
         run: |
           node tools/generate-calls.mjs
-          git diff --exit-code -- src/generated
+          git diff --exit-code -- src/generated || { echo "::error::src/generated differs from the generator output. Run make sdk-sync from the repository root and commit the result."; exit 1; }
       - name: Build and test the TypeScript SDK against the Go vectors
         working-directory: sdk/typescript
         run: npm test

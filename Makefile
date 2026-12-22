@@ -8,10 +8,10 @@ GOFMT ?= $(shell command -v gofmt 2>/dev/null || echo /usr/local/go/bin/gofmt)
 BUF_VERSION ?= v1.72.0
 PROTO_TOOL_BIN := $(CURDIR)/protocol/.tools/bin
 
-.PHONY: help fmt lint test test-agent test-control-plane test-blockchain proto proto-tools dev-up dev-down dev-clean e2e e2e-happy-path e2e-multi-provider e2e-chaos e2e-migrations
+.PHONY: help fmt lint test test-agent test-control-plane test-blockchain proto proto-tools sdk-sync sdk-dump dev-up dev-down dev-clean e2e e2e-happy-path e2e-multi-provider e2e-chaos e2e-migrations
 
 help:
-	@echo "fmt lint test test-agent test-control-plane test-blockchain proto dev-up dev-down dev-clean e2e e2e-happy-path e2e-multi-provider e2e-chaos e2e-migrations"
+	@echo "fmt lint test test-agent test-control-plane test-blockchain proto sdk-sync sdk-dump dev-up dev-down dev-clean e2e e2e-happy-path e2e-multi-provider e2e-chaos e2e-migrations"
 
 fmt:
 	cd provider-agent && cargo fmt --all -- --check
@@ -275,3 +275,12 @@ e2e-chaos:
 
 e2e-migrations:
 	tests/e2e/run.sh 30-migrations-rollback
+
+# SDK sync (ADR-062 §5): sdk-sync regenerates every copy of the runtime version and the call
+# manifests from sdk/metadata/runtime-metadata.hex. sdk-dump refreshes that dump from the runtime
+# build first, so run it only after a runtime change.
+sdk-sync:
+	sdk/tools/sync-runtime.sh
+
+sdk-dump:
+	cd blockchain && OPENINFRA_METADATA_OUT="$(CURDIR)/sdk/metadata/runtime-metadata.hex" cargo test -p openinfra-runtime dump_runtime_metadata
