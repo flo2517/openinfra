@@ -374,7 +374,6 @@ func runQueueDeadLetters(args []string, out io.Writer) error {
 // consumer's dead letters and prints each sequence once, opened.
 func readDeadLetters(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]byte,
 	sk *hybridkem.PrivateKey, pinned []byte, replicas []replicaRef) error {
-	req := &queuev1.DeadLetterReadRequest{QueueId: queueBytes, ProducerKey: producer[:]}
 	type target struct {
 		flags queueFlags
 	}
@@ -390,22 +389,33 @@ func readDeadLetters(out io.Writer, f *queueFlags, queueBytes []byte, producer [
 	}
 	seen := map[uint64]bool{}
 	for _, t := range targets {
-		var resp queuev1.DeadLetterReadResponse
-		if err := callQueue(&t.flags, "DeadLetterRead", req, &resp); err != nil {
-			return fmt.Errorf("dead letters from %s: %w", t.flags.agent, err)
-		}
-		for _, e := range resp.Entries {
-			if seen[e.Sequence] {
-				continue
+		var after uint64
+		for {
+			req := &queuev1.DeadLetterReadRequest{QueueId: queueBytes, ProducerKey: producer[:], AfterSequence: after}
+			var resp queuev1.DeadLetterReadResponse
+			if err := callQueue(&t.flags, "DeadLetterRead", req, &resp); err != nil {
+				return fmt.Errorf("dead letters from %s: %w", t.flags.agent, err)
 			}
-			plaintext, err := openReceived(e, queueBytes, producer, pinned, sk)
-			if err != nil {
-				return fmt.Errorf("dead letter %d does not open: %w", e.Sequence, err)
+			for _, e := range resp.Entries {
+				if seen[e.Sequence] {
+					continue
+				}
+				plaintext, err := openReceived(e, queueBytes, producer, pinned, sk)
+				if err != nil {
+					return fmt.Errorf("dead letter %d does not open: %w", e.Sequence, err)
+				}
+				seen[e.Sequence] = true
+				if err := writeOpened(out, e.Sequence, plaintext); err != nil {
+					return err
+				}
 			}
-			seen[e.Sequence] = true
-			if err := writeOpened(out, e.Sequence, plaintext); err != nil {
-				return err
+			if !resp.More {
+				break
 			}
+			if resp.NextAfter <= after {
+				return fmt.Errorf("dead letters from %s: the page did not advance", t.flags.agent)
+			}
+			after = resp.NextAfter
 		}
 	}
 	return nil

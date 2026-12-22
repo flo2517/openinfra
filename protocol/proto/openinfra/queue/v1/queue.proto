@@ -86,12 +86,18 @@ message DeadLettersResponse {
 message DeadLetterReadRequest {
   bytes queue_id = 1;
   bytes producer_key = 2;
+  // Return only dead letters after this sequence. Zero starts from the first.
+  uint64 after_sequence = 3;
 }
 
 // The caller's dead-lettered entries, in sequence order, with their bodies as
 // stored. The consumer opens them with its own keys; nothing is processed.
+// A page holds at most about 2 MiB of bodies, so it fits the gRPC message
+// limit. When more is set, ask again with after_sequence = next_after.
 message DeadLetterReadResponse {
   repeated ReceiveResponse entries = 1;
+  bool more = 2;
+  uint64 next_after = 3;
 }
 
 // HeldEntryRequest asks one node what it holds at one sequence of one
