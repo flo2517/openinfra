@@ -778,6 +778,11 @@ pub struct ExecutorSettings {
     /// workload is then isolated from every other.
     #[serde(default)]
     pub tenant_networks: bool,
+    /// ADR-079: accounts (32-byte hex) whose workloads never get a tenant
+    /// network, typically those that submit for several people. Must be
+    /// present, even empty, when `tenant_networks` is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_network_denied_accounts: Option<Vec<String>>,
     /// ADR-033 §6/§7: the VM-workload ceiling, independent of
     /// `max_workloads` -- VMs carry meaningfully heavier per-instance
     /// overhead (a full guest kernel and its own memory footprint before
@@ -912,6 +917,7 @@ impl Default for ExecutorSettings {
             max_volume_disk_mb: default_max_disk_mb(),
             allow_unenforced_disk_quota_dev: false,
             tenant_networks: false,
+            tenant_network_denied_accounts: None,
             // ADR-033 §7: VM support is off by default, full stop --
             // even on hardware that would otherwise pass the KVM probe.
             max_vm_workloads: 0,
