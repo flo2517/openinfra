@@ -202,6 +202,9 @@ pub struct DataDirFacts<'a> {
     pub recorded_lease: Option<&'a str>,
     /// The lease of the spec being started.
     pub spec_lease: &'a str,
+    /// The lease the Agent wrote into the completion marker, written only after init has fully succeeded
+    /// (DP16 revision 4, section 5). `None` means the first start never completed.
+    pub completion_marker: Option<&'a str>,
 }
 
 /// Decides the start mode from the data directory (section 6). A directory from another major version,
@@ -224,11 +227,43 @@ pub fn start_mode(facts: &DataDirFacts) -> Result<StartMode, PgError> {
             ))
         }
     }
+    // A directory whose first start never completed (the version file comes early in init) is not served.
+    match facts.completion_marker {
+        Some(lease) if lease == facts.spec_lease => {}
+        Some(_) => {
+            return Err(PgError::Refused(
+                "the completion marker names another lease; the data directory is not started"
+                    .into(),
+            ))
+        }
+        None => return Err(PgError::Refused(
+            "the first start never completed (no completion marker); the database is not served"
+                .into(),
+        )),
+    }
     match facts.recorded_lease {
         Some(lease) if lease == facts.spec_lease => Ok(StartMode::Restart),
         _ => Err(PgError::Refused(
             "the data directory is recorded for another lease; it is not started".into(),
         )),
+    }
+}
+
+/// What the Agent does with a data directory whose first start never completed (section 5 of revision 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptedAction {
+    /// The tenant never had the port: the directory may be wiped and the first start run again.
+    WipeAndRestart,
+    /// The tenant may have reached the port: keep the data and refuse to serve it.
+    KeepAndRefuse,
+}
+
+/// Wiping an interrupted first start is allowed only when the tenant never had the port (section 5).
+pub fn interrupted_action(port_opened_to_tenant: bool) -> InterruptedAction {
+    if port_opened_to_tenant {
+        InterruptedAction::KeepAndRefuse
+    } else {
+        InterruptedAction::WipeAndRestart
     }
 }
 
@@ -855,6 +890,7 @@ mod restart_tests {
             pg_version: version,
             recorded_lease: recorded,
             spec_lease: spec,
+            completion_marker: Some(spec),
         }
     }
 
@@ -887,5 +923,38 @@ mod restart_tests {
     fn a_directory_recorded_for_another_lease_is_refused() {
         assert!(start_mode(&facts(true, Some("18"), Some("lease-2"), "lease-1")).is_err());
         assert!(start_mode(&facts(true, Some("18"), None, "lease-1")).is_err());
+    }
+
+    fn unmarked<'a>(
+        version: Option<&'a str>,
+        recorded: Option<&'a str>,
+        spec: &'a str,
+    ) -> DataDirFacts<'a> {
+        DataDirFacts {
+            present: true,
+            pg_version: version,
+            recorded_lease: recorded,
+            spec_lease: spec,
+            completion_marker: None,
+        }
+    }
+
+    #[test]
+    fn an_interrupted_first_start_is_never_served() {
+        // The version file is written early, so the directory looks like major 18 with no marker.
+        assert!(start_mode(&unmarked(Some("18"), Some("lease-1"), "lease-1")).is_err());
+    }
+
+    #[test]
+    fn a_marker_for_another_lease_is_refused() {
+        let mut f = unmarked(Some("18"), Some("lease-1"), "lease-1");
+        f.completion_marker = Some("lease-2");
+        assert!(start_mode(&f).is_err());
+    }
+
+    #[test]
+    fn an_interrupted_start_is_wiped_only_if_the_tenant_never_had_the_port() {
+        assert_eq!(interrupted_action(false), InterruptedAction::WipeAndRestart);
+        assert_eq!(interrupted_action(true), InterruptedAction::KeepAndRefuse);
     }
 }
