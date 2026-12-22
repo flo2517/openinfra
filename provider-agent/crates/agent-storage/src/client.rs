@@ -23,7 +23,7 @@ use tonic::transport::{Channel, Endpoint, Uri};
 
 use crate::merkle::{self, Hash, LEAF_BYTES};
 use crate::storagev1::storage_node_service_client::StorageNodeServiceClient;
-use crate::storagev1::{put_blob_request, DeleteBlobRequest, PutBlobHeader, PutBlobRequest};
+use crate::storagev1::{put_blob_request, PutBlobHeader, PutBlobRequest};
 
 /// The longest a single call to a node may take, from connect to answer (OW3). A call
 /// that runs past it is refused, and the caller retries with the same bytes.
@@ -99,10 +99,9 @@ pub async fn put_replicated_within(
     }
 
     if accepted.len() < WRITE_QUORUM {
-        // Remove the copies that were written, as far as the nodes allow.
-        for target in targets.iter().filter(|t| accepted.contains(&t.address)) {
-            let _ = delete_one(target, identity, blob_id, call_timeout).await;
-        }
+        // Never delete after a failed put (SW1): a node that accepted may hold the blob from
+        // an earlier put, and a delete would lose it. An orphan copy costs space; garbage
+        // collection removes it later.
         return Err(ClientError::TooFewAccepted {
             accepted: accepted.len(),
             total: targets.len(),
@@ -140,27 +139,6 @@ async fn put_one(
         .map_err(|_| "the node did not answer in time".to_string())?
         .map(|_| ())
         .map_err(|status| status.message().to_string())
-}
-
-async fn delete_one(
-    target: &NodeTarget,
-    identity: &ClientIdentity,
-    blob_id: Hash,
-    call_timeout: Duration,
-) -> Result<(), String> {
-    let mut client = connect(target, identity, call_timeout)
-        .await
-        .map_err(|e| e.to_string())?;
-    tokio::time::timeout(
-        call_timeout,
-        client.delete_blob(DeleteBlobRequest {
-            blob_id: blob_id.to_vec(),
-        }),
-    )
-    .await
-    .map_err(|_| "the node did not answer in time".to_string())?
-    .map(|_| ())
-    .map_err(|status| status.message().to_string())
 }
 
 /// Accepts the node's certificate only over the pinned key.

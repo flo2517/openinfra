@@ -1020,7 +1020,7 @@ async fn a_put_is_accepted_when_two_of_three_nodes_hold_it_and_refused_below_tha
         .unwrap();
     assert_eq!(get(&mut client, id).await.unwrap().1, bytes);
 
-    // With one acceptor out of three, the put fails and the copy it wrote is removed.
+    // With one acceptor out of three, the put fails. The copy the node already held stays.
     let error = put_replicated(
         &[target(&holds_a), target(&refuses), target(&refuses)],
         &who,
@@ -1080,4 +1080,58 @@ async fn a_node_that_accepts_and_never_answers_is_refused_within_the_timeout() {
         }
     ));
     silent.abort();
+}
+
+#[tokio::test]
+async fn a_failed_put_never_removes_a_copy_already_stored() {
+    use agent_storage::client::{
+        put_replicated, ClientError, ClientIdentity as Identity, NodeTarget,
+    };
+
+    let tenant = Tenant::new();
+    let stranger = Tenant::new();
+    let node_a = node(&[&tenant], 4, Timeouts::default()).await;
+    let node_b = node(&[&tenant], 4, Timeouts::default()).await;
+    let refuses = node(&[&stranger], 4, Timeouts::default()).await;
+    let (certificate, key) = identity(&tenant.key);
+    let who = Identity { certificate, key };
+    let target = |n: &Node| NodeTarget {
+        address: n.address.clone(),
+        public_key: n.public_key,
+    };
+    let (bytes, id, _) = blob(LEAF_BYTES + 9, 6);
+
+    // Stored on A and B.
+    put_replicated(
+        &[target(&node_a), target(&node_b), target(&refuses)],
+        &who,
+        &bytes,
+    )
+    .await
+    .unwrap();
+    // A retry that reaches only A fails, and must not remove A's copy.
+    assert!(matches!(
+        put_replicated(
+            &[target(&node_a), target(&refuses), target(&refuses)],
+            &who,
+            &bytes
+        )
+        .await,
+        Err(ClientError::TooFewAccepted { accepted: 1, .. })
+    ));
+    // A retry that reaches only B fails, and must not remove B's copy.
+    assert!(matches!(
+        put_replicated(
+            &[target(&refuses), target(&node_b), target(&refuses)],
+            &who,
+            &bytes
+        )
+        .await,
+        Err(ClientError::TooFewAccepted { accepted: 1, .. })
+    ));
+
+    let mut on_a = connect(&node_a, Some(identity(&tenant.key))).await.unwrap();
+    assert_eq!(get(&mut on_a, id).await.unwrap().1, bytes);
+    let mut on_b = connect(&node_b, Some(identity(&tenant.key))).await.unwrap();
+    assert_eq!(get(&mut on_b, id).await.unwrap().1, bytes);
 }
