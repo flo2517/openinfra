@@ -323,7 +323,34 @@ log "tenant funded ($tenant_account) via fund-dev-providers.sh"
 # --workload-id at submit time instead of failing at the Agent's deploy
 # gate -- internal/tenantclient is another flow's territory.)
 row1_workload="$(uuidgen)"
-row1_image="docker.io/library/busybox:1.36"
+
+# On a row 1 deploy failure, keep what decides it: the container's inspect
+# state (status, exit code, error, OOM flag), its last log lines, and the
+# Agent's start.log. Written under the suite's log folder (E2E_LOG_DIR, which
+# the nightly run uploads through the filtered copy) so they survive cleanup.
+row1_deploy_diagnostics() {
+  local workload="$1" diag_dir="${E2E_LOG_DIR:-$test_dir}"
+  mkdir -p "$diag_dir" 2>/dev/null || return 0
+  {
+    echo "# row 1 container inspect (workload $workload)"
+    docker ps -a --filter "name=openinfra-${workload}" --format '{{.ID}} {{.Image}} {{.Status}}' || true
+    local id
+    for id in $(docker ps -a --filter "name=openinfra-${workload}" --format '{{.ID}}' || true); do
+      docker inspect --format 'status={{.State.Status}} running={{.State.Running}} exit_code={{.State.ExitCode}} oom_killed={{.State.OOMKilled}} error={{.State.Error}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}' "$id" 2>&1 || true
+      echo "# last container log lines ($id)"
+      docker logs --tail 50 "$id" 2>&1 || true
+    done
+  } >"$diag_dir/row1-container-inspect.log" 2>&1
+  cp -f "$agent_dir/start.log" "$diag_dir/row1-agent-start.log" 2>/dev/null || true
+  log "row 1 diagnostics written: $diag_dir/row1-container-inspect.log and row1-agent-start.log"
+  cat "$diag_dir/row1-container-inspect.log" >&2 || true
+}
+# registry.k8s.io/pause, not busybox: the workload carries no command (the
+# tenant submit has no command flag), so busybox's default `sh` reads EOF
+# and exits at once. The Agent's executor then finds the container not
+# running after start and fails with "did not reach the required state"
+# (agent-executor, deploy path). pause sits idle, as the other suites use it.
+row1_image="registry.k8s.io/pause:3.9"
 tenant_out="$test_dir/tenant-row1.out"
 set +e
 "$E2E_BIN_DIR/tenantctl" submit \
@@ -379,6 +406,7 @@ wait_until 180 3 "the Agent to deploy the delivered spec (start.log)" \
     # scroll out of a plain tail -- surface it explicitly before the dump.
     grep -E "delivery refused|deploy hook refused|executor refused|SPEC HASH MISMATCH|failed to open" "$agent_dir/start.log" | head -5 >&2 || true
     tail -50 "$agent_dir/start.log" >&2
+    row1_deploy_diagnostics "$row1_workload"
     fail "row 1: the Agent never deployed the delivered spec (see $agent_dir/start.log)"
   }
 log "row 1: the Agent deployed the verified spec (pull-path deploy succeeded)"
