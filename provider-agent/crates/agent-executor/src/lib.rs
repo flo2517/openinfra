@@ -1760,6 +1760,8 @@ impl DockerExecutor {
             .transpose()?;
         Ok((
             WorkloadRecord {
+                tenant: None,
+                tenant_key: None,
                 workload_id: request.workload_id.clone(),
                 lease_id: request.lease_id.clone(),
                 image: request.image.clone(),
@@ -3608,6 +3610,8 @@ mod tests {
         let executor = executor(engine, directory.path(), 1);
         let workload_id = Uuid::new_v4().to_string();
         let candidate = agent_core::local_state::WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: workload_id.clone(),
             lease_id: Uuid::new_v4().to_string(),
@@ -5599,6 +5603,8 @@ mod routing_tests {
 
     fn record(workload_id: &str, runtime: WorkloadRuntime) -> WorkloadRecord {
         WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),

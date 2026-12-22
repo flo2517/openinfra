@@ -246,6 +246,8 @@ impl VmExecutor {
         hasher.update(request.memory_mb.to_be_bytes());
         let spec_hash: [u8; 32] = hasher.finalize().into();
         Ok(WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: request.workload_id.clone(),
             lease_id: request.lease_id.clone(),
