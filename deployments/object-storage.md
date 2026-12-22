@@ -38,3 +38,13 @@ An S3 client can use the same storage through a gateway on your machine: see [S3
 - A holder that did not confirm a deletion, or an upload that was interrupted, is remembered in the index. `prune` asks again, so that the bytes stop counting against your quota.
 - A `get` that is killed outright leaves a partial plaintext file `.download-*` beside `--out`.
 - The S3 gateway writes what it is about to send to a private temporary directory beside the bucket indexes and deletes it after the answer. Deleted is not overwritten: the plaintext may stay on the disk until the space is reused, so keep that disk encrypted.
+
+## Upgrading
+
+The object index is now authenticated as a whole, not only entry by entry. For an index made by an earlier `tenantctl`:
+
+1. **`object rm`, `object prune` and `object repair` now need `--root root.seed`**, because they write the index. Scripts that call them must add it.
+2. Run `tenantctl object seal --index index.json --root root.seed` once on each index, the S3 gateway's `<buckets>/<bucket>.json` included. It lists what the index names and asks before authenticating it. Until then every command that takes `--root`, and the gateway, refuses the index.
+3. Keep an index under its file name: the tag covers it. To restore a backup, put it back under that name.
+4. An older `tenantctl` that writes the index drops the tag, and step 2 is needed again.
+

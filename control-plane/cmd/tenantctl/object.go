@@ -100,9 +100,17 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
 	for _, name := range required {
-		if flags.Lookup(name).Value.String() == "" {
-			return fmt.Errorf("missing required flag: --%s", name)
+		if flags.Lookup(name).Value.String() != "" {
+			continue
 		}
+		// These three did without the root before the whole index was
+		// authenticated.
+		if name == "root" && (command == "rm" || command == "prune" || command == "repair") {
+			return fmt.Errorf("missing required flag: --root: `object %s` writes the index, which is authenticated "+
+				"with your secrets root (the file `tenantctl secrets init` made; see \"Upgrading\" in "+
+				"deployments/object-storage.md)", command)
+		}
+		return fmt.Errorf("missing required flag: --%s", name)
 	}
 
 	var key ed25519.PrivateKey

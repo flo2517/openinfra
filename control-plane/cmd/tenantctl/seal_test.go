@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"strings"
 	"testing"
 
@@ -24,6 +25,24 @@ func TestSealIsConfirmedOnlyByYes(t *testing.T) {
 			if !strings.Contains(out.String(), shown) {
 				t.Errorf("%q is not shown: %s", shown, out.String())
 			}
+		}
+	}
+}
+
+// Commands that did without --root before say why they ask for it now.
+func TestTheNewRootRequirementSaysWhy(t *testing.T) {
+	for _, command := range []string{"rm", "prune", "repair"} {
+		args := []string{command, "--index", "i", "--key", "k", "--chain", "c"}
+		if command != "prune" {
+			args = append(args, "--name", "n")
+		}
+		if command == "repair" {
+			args = append(args, "--nodes", "x")
+		}
+		err := runObject(args, io.Discard, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "--root: `object "+command+"` writes the index") ||
+			!strings.Contains(err.Error(), "Upgrading") {
+			t.Errorf("%s: %v", command, err)
 		}
 	}
 }
