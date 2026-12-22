@@ -39,6 +39,12 @@ pub const CHALLENGE_AUTH_DOMAIN: &[u8] = b"openinfra/gateway-challenge-auth/v1\0
 /// this long, so a replay after it is always refused as stale.
 pub const DEFAULT_MAX_AGE_BLOCKS: u64 = 100;
 
+/// How far ahead of this Agent's own head a challenge's finalized block may be
+/// (GP3d). Honest nodes differ by a block or two, and the Agent's own lag margin
+/// (ADR-044 `MaxFinalityLag`, default 20 blocks) is the largest lag it accepts,
+/// so a gateway may be as far ahead as that margin.
+pub const DEFAULT_FUTURE_SKEW_BLOCKS: u64 = 20;
+
 /// A gateway's registry entry as read at a finalized block (ADR-044 Amendment 4).
 /// The pallet keeps a record only while a gateway is registered and holds its
 /// bond, so a record with a zero bond is treated as not bonded.
@@ -93,6 +99,7 @@ pub struct ChallengeGate {
     per_gateway: u32,
     total: u32,
     max_age_blocks: u64,
+    future_skew_blocks: u64,
     window: Duration,
     budgets: HashMap<[u8; 32], (Instant, u32)>,
     total_start: Option<Instant>,
@@ -114,12 +121,19 @@ impl ChallengeGate {
             per_gateway,
             total,
             max_age_blocks,
+            future_skew_blocks: DEFAULT_FUTURE_SKEW_BLOCKS,
             window,
             budgets: HashMap::new(),
             total_start: None,
             total_count: 0,
             seen_nonces: HashMap::new(),
         }
+    }
+
+    /// Sets how far ahead of the Agent's head a challenge's block may be (GP3d).
+    pub fn with_future_skew(mut self, blocks: u64) -> Self {
+        self.future_skew_blocks = blocks;
+        self
     }
 
     /// Admits a challenge from `gateway_account`, signed by `signature`.
@@ -148,7 +162,7 @@ impl ChallengeGate {
 
         // Step 2: freshness. A challenge from the future or too old is refused,
         // and nonces older than the window can no longer matter, so they go.
-        if challenge.finalized_block > head {
+        if challenge.finalized_block > head.saturating_add(self.future_skew_blocks) {
             return Err(GateError::Stale);
         }
         if head.saturating_sub(challenge.finalized_block) > self.max_age_blocks {
@@ -542,6 +556,29 @@ mod tests {
         );
     }
 
+    /// GP3d: a gateway a few blocks ahead is accepted, up to the skew allowance.
+    #[test]
+    fn a_gateway_a_few_blocks_ahead_is_accepted_within_the_skew() {
+        let gw = gateway(5);
+        let mut g = gate(10);
+        let t0 = Instant::now();
+        let ahead = Challenge {
+            finalized_block: 10 + DEFAULT_FUTURE_SKEW_BLOCKS,
+            ..challenge(8)
+        };
+        let sig = sign(&gw.1, &gw.0, &ahead);
+        assert_eq!(g.admit(entry(&gw), &gw.0, &ahead, &sig, 10, t0), Ok(()));
+        let beyond = Challenge {
+            finalized_block: 10 + DEFAULT_FUTURE_SKEW_BLOCKS + 1,
+            ..challenge(9)
+        };
+        let sig2 = sign(&gw.1, &gw.0, &beyond);
+        assert_eq!(
+            g.admit(entry(&gw), &gw.0, &beyond, &sig2, 10, t0),
+            Err(GateError::Stale)
+        );
+    }
+
     #[test]
     fn a_stale_or_future_challenge_is_refused() {
         let gw = gateway(5);
@@ -560,8 +597,13 @@ mod tests {
             ),
             Err(GateError::Stale)
         );
+        let far_future = Challenge {
+            finalized_block: 10 + DEFAULT_FUTURE_SKEW_BLOCKS + 5,
+            ..challenge(10)
+        };
+        let sig_f = sign(&gw.1, &gw.0, &far_future);
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &c, &sig, 9, t0),
+            g.admit(entry(&gw), &gw.0, &far_future, &sig_f, 10, t0),
             Err(GateError::Stale)
         );
     }
