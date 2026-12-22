@@ -113,6 +113,7 @@ jobs:
             tests/e2e/run.sh $NAMES
 
       - name: Collect the logs and reports (no secrets, no config)
+        id: collect
         if: always()
         run: |
           set -euo pipefail
@@ -140,8 +141,10 @@ jobs:
           bash tests/e2e/tools/scan_artifact.sh "$out"
           find "$out" -type f | sort
 
+      # always() keeps the upload after a failed suite, but only a folder the scan
+      # passed is published.
       - name: Upload the logs
-        if: always()
+        if: always() && steps.collect.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: e2e-suites-${{ github.run_id }}

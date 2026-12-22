@@ -59,13 +59,25 @@ jobs:
           E2E_REPORT_DIR="$RUNNER_TEMP/kill-cp-reports" tests/e2e/run.sh 90-kill-control-plane
 
       - name: Copy the report into the workspace
+        id: collect
         if: always()
         run: |
+          set -euo pipefail
           mkdir -p tests/e2e/reports
-          cp "$RUNNER_TEMP"/kill-cp-reports/*.md tests/e2e/reports/ 2>/dev/null || true
+          # The repository is public, so the artifact is too: only these
+          # extensions are copied, then the contents are scanned for credential
+          # material before anything is uploaded.
+          if [[ -d "$RUNNER_TEMP/kill-cp-reports" ]]; then
+            find "$RUNNER_TEMP/kill-cp-reports" -type f \( -name '*.md' -o -name '*.log' -o -name '*.err' -o -name '*.out' -o -name '*.json' \) \
+              ! -iname '*key*' ! -iname '*token*' ! -iname '*secret*' ! -iname '*config*' ! -iname '*.env*' ! -iname '*wallet*' \
+              -exec cp {} tests/e2e/reports/ \;
+          fi
+          bash tests/e2e/tools/scan_artifact.sh tests/e2e/reports
 
+      # always() keeps the upload after a failed suite, but only a folder the scan
+      # passed is published.
       - name: Upload the K1-K9 report
-        if: always()
+        if: always() && steps.collect.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: kill-control-plane-report-${{ github.run_id }}
