@@ -49,9 +49,20 @@ provider_id="$(start_chain_verify_agent "$agent_dir" "$agent_port" "$chain_spec_
   || fail "the verify Agent failed to join/start"
 [[ "$provider_id" =~ ^[0-9a-f]{64}$ ]] || fail "the verify Agent's provider id is not 64-hex: '$provider_id'"
 log "verify Agent joined as $provider_id (chain_mode: verify, light_client, port $agent_port)"
-wait_until 180 5 "the verify Agent's on-chain resource offer (account $provider_id)" \
-  "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$provider_id" \
-  || fail "the verify Agent's on-chain resource offer never landed within 180s (account $provider_id)"
+offer_log="${E2E_LOG_DIR:-$(mktemp -d)}/86-agent-offer.log"
+mkdir -p "$(dirname "$offer_log")"
+if ! wait_until 180 5 "the verify Agent's on-chain resource offer (account $provider_id)" \
+  "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$provider_id"; then
+  # The Agent's work dir is removed at cleanup, so keep its start log's offer and
+  # chain lines for the report (the Agent's log carries no key material).
+  {
+    echo "--- verify Agent start.log: offer, chain, error and status lines (last 200) ---"
+    grep -iE 'offer|announce|chain|error|warn|active|bond' "$agent_dir/start.log" 2>/dev/null | tail -n 200 || true
+    echo "--- chainverify offer output ---"
+    "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$provider_id" 2>&1 || true
+  } > "$offer_log"
+  fail "the verify Agent's on-chain resource offer never landed within 180s (account $provider_id); its log lines are in $offer_log"
+fi
 log "the verify Agent's on-chain offer is present"
 
 # --- the console live check ---------------------------------------------------
