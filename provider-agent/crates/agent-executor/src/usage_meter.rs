@@ -16,7 +16,9 @@
 //! failed sample is not lost: its usage is inside the next successful sample's
 //! delta, so it is billed then.
 
-use crate::container_stats::{cpu_time_delta, memory_byte_ms, CounterDelta, CpuReading};
+use crate::container_stats::{
+    counter_delta, cpu_time_delta, memory_byte_ms, CounterDelta, CpuReading,
+};
 
 /// ADR-078 unit for CPU: nanoseconds per core-second.
 pub const NANOS_PER_CORE_SECOND: u128 = 1_000_000_000;
@@ -28,6 +30,56 @@ pub const BYTE_MS_PER_MB_SECOND: u128 = 1024 * 1024 * 1000;
 pub struct PeriodUsage {
     pub cpu_core_seconds: u64,
     pub ram_mb_seconds: u64,
+}
+
+/// MB for network egress is 1024*1024 bytes, the same MB as RAM.
+pub const BYTES_PER_MB: u128 = 1024 * 1024;
+
+/// Running state for one workload's egress, from the veth's cumulative byte counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkMeter {
+    /// The last cumulative egress reading, to difference against the next one.
+    last_egress_total: u64,
+    egress_bytes_total: u128,
+    mb_billed: u128,
+}
+
+/// Records one egress sample and returns the whole MB this interval adds. The first
+/// sample sets the baseline. A counter that went backwards means the container restarted
+/// between samples: that interval bills 0 and the new reading becomes the baseline.
+pub fn observe_egress(previous: Option<NetworkMeter>, egress_total: u64) -> (NetworkMeter, u64) {
+    let Some(prev) = previous else {
+        return (
+            NetworkMeter {
+                last_egress_total: egress_total,
+                egress_bytes_total: 0,
+                mb_billed: 0,
+            },
+            0,
+        );
+    };
+    match counter_delta(prev.last_egress_total, egress_total) {
+        CounterDelta::Advanced(bytes) => {
+            let egress_bytes_total = prev.egress_bytes_total + u128::from(bytes);
+            let mb_floor = egress_bytes_total / BYTES_PER_MB;
+            let mb = interval_units("egress", mb_floor, prev.mb_billed);
+            (
+                NetworkMeter {
+                    last_egress_total: egress_total,
+                    egress_bytes_total,
+                    mb_billed: mb_floor,
+                },
+                mb,
+            )
+        }
+        CounterDelta::Reset => (
+            NetworkMeter {
+                last_egress_total: egress_total,
+                ..prev
+            },
+            0,
+        ),
+    }
 }
 
 /// Running state for one workload, carried from one sample to the next.
@@ -188,6 +240,33 @@ mod tests {
         // The sample at t=10 never happened; t=20 carries the full 3 core-seconds.
         let (_, usage) = observe(Some(m1), 20, 3 * SECOND_NS, Some(0));
         assert_eq!(usage.cpu_core_seconds, 3);
+    }
+
+    #[test]
+    fn egress_bills_whole_mb_and_carries_the_remainder() {
+        let (m0, first) = observe_egress(None, 10 * BYTES_PER_MB as u64);
+        assert_eq!(first, 0);
+        // Half a MB, then half a MB more: the first interval bills nothing, the second bills 1.
+        let half = BYTES_PER_MB as u64 / 2;
+        let (m1, a) = observe_egress(Some(m0), 10 * BYTES_PER_MB as u64 + half);
+        assert_eq!(a, 0);
+        let (_, b) = observe_egress(Some(m1), 10 * BYTES_PER_MB as u64 + 2 * half);
+        assert_eq!(b, 1);
+    }
+
+    #[test]
+    fn a_counter_that_restarts_from_zero_bills_nothing_for_that_interval() {
+        let mb = BYTES_PER_MB as u64;
+        let (m0, _) = observe_egress(None, 10 * mb);
+        let (m1, three) = observe_egress(Some(m0), 13 * mb);
+        assert_eq!(three, 3);
+        // The container restarted: its counter is back near zero. Nothing is billed for
+        // that interval, and the new reading becomes the baseline.
+        let (m2, restart) = observe_egress(Some(m1), mb);
+        assert_eq!(restart, 0);
+        // The next interval after the restart bills only what it actually moved.
+        let (_, after) = observe_egress(Some(m2), 3 * mb);
+        assert_eq!(after, 2);
     }
 
     #[test]
