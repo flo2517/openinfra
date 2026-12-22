@@ -95,7 +95,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_core::local_state::LocalState;
+use agent_core::local_state::{LocalState, WorkloadPhase};
+use async_trait::async_trait;
 use tracing::{info, warn};
 
 use crate::abandon::AbandonSubmitter;
@@ -225,6 +226,15 @@ enum LocalRecordState {
     ReadFailed,
 }
 
+/// Stops one deployed workload's container once its finalized lease has
+/// ended (ADR-043 K5: a tenant's signed stop reaches the Agent with no Control
+/// Plane running). agent-cli supplies the production implementation, the same
+/// executor stop the gRPC Stop uses.
+#[async_trait]
+pub trait TerminalStop: Send + Sync {
+    async fn stop_workload(&self, workload_id: &str) -> Result<(), String>;
+}
+
 /// The pull watcher (ADR-044 §4). Constructed by agent-cli in
 /// `chain_mode = pull` from the same configured [`ChainVerifier`] the verify
 /// path uses, the Agent's 32-byte chain account, its durable
@@ -243,6 +253,8 @@ pub struct PullWatcher {
     local_state: Arc<LocalState>,
     abandon: Arc<AbandonSubmitter>,
     delivery: Option<Arc<SpecDelivery>>,
+    /// ADR-043 K5: the terminal-lease sweep's stop (None = no sweep).
+    stop: Option<Arc<dyn TerminalStop>>,
     state: Mutex<WatcherState>,
 }
 
@@ -269,15 +281,90 @@ impl PullWatcher {
         abandon: Arc<AbandonSubmitter>,
         delivery: Option<Arc<SpecDelivery>>,
     ) -> tokio::task::JoinHandle<()> {
+        Self::spawn_with_terminal_stop(verifier, account, local_state, abandon, delivery, None)
+    }
+
+    /// [`spawn_with_delivery`](Self::spawn_with_delivery) plus ADR-043 K5's
+    /// terminal-lease sweep: every cycle, a deployed workload whose finalized
+    /// lease reads Completed, Expired or Disputed is stopped through `stop`.
+    pub fn spawn_with_terminal_stop(
+        verifier: Arc<dyn ChainVerifier>,
+        account: [u8; 32],
+        local_state: Arc<LocalState>,
+        abandon: Arc<AbandonSubmitter>,
+        delivery: Option<Arc<SpecDelivery>>,
+        stop: Option<Arc<dyn TerminalStop>>,
+    ) -> tokio::task::JoinHandle<()> {
         let watcher = Self {
             verifier,
             account,
             local_state,
             abandon,
             delivery,
+            stop,
             state: Mutex::new(WatcherState::default()),
         };
         tokio::spawn(async move { watcher.run().await })
+    }
+
+    /// ADR-043 K5: stops every workload this Agent runs (phase Running) whose
+    /// finalized lease has ended, and marks its record Stopped. Per-workload
+    /// failures are logged and retried on the next cycle, never silent.
+    /// Returns how many containers were stopped this pass.
+    async fn stop_finished_leases(&self) -> Result<usize, String> {
+        let Some(stop) = self.stop.as_ref() else {
+            return Ok(0);
+        };
+        let records = self
+            .local_state
+            .workloads()
+            .map_err(|error| error.to_string())?;
+        let mut stopped = 0;
+        for record in records {
+            if record.phase != WorkloadPhase::Running {
+                continue;
+            }
+            let Ok(lease_id) = record.lease_id.parse::<u64>() else {
+                continue;
+            };
+            let lease = match self.verifier.read_lease(lease_id).await {
+                Ok(Some(lease)) => lease,
+                Ok(None) => continue,
+                Err(error) => {
+                    warn!(lease_id, %error, "pull watcher: lease read failed; terminal sweep retries next cycle");
+                    continue;
+                }
+            };
+            if !matches!(
+                lease.state,
+                LeaseState::Completed | LeaseState::Expired | LeaseState::Disputed
+            ) {
+                continue;
+            }
+            match stop.stop_workload(&record.workload_id).await {
+                Ok(()) => {
+                    let mut stopped_record = record.clone();
+                    stopped_record.phase = WorkloadPhase::Stopped;
+                    self.local_state
+                        .store_workload(&stopped_record)
+                        .map_err(|error| error.to_string())?;
+                    stopped += 1;
+                    info!(
+                        lease_id,
+                        workload_id = %record.workload_id,
+                        state = ?lease.state,
+                        "pull watcher: lease ended on chain; container stopped (ADR-043 K5)"
+                    );
+                }
+                Err(error) => warn!(
+                    lease_id,
+                    workload_id = %record.workload_id,
+                    %error,
+                    "pull watcher: lease ended on chain but the stop failed; retrying next cycle"
+                ),
+            }
+        }
+        Ok(stopped)
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, WatcherState> {
@@ -317,6 +404,9 @@ impl PullWatcher {
                         "pull watcher: scan cycle failed; retrying on the next finalized head"
                     );
                 }
+            }
+            if let Err(error) = self.stop_finished_leases().await {
+                warn!(%error, "pull watcher: terminal-lease sweep failed; retrying next cycle");
             }
         }
     }
@@ -874,6 +964,7 @@ mod tests {
             local_state: Arc::clone(&local_state),
             abandon: Arc::clone(&abandon),
             delivery: None,
+            stop: None,
             state: Mutex::new(WatcherState::default()),
         };
         Fixture {
@@ -1136,6 +1227,88 @@ mod tests {
             total as u32, ABANDON_ENQUEUE_LIMIT,
             "the watcher stops re-enqueueing at the bound"
         );
+    }
+
+    #[derive(Default)]
+    struct RecordingStop {
+        stopped: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl TerminalStop for RecordingStop {
+        async fn stop_workload(&self, workload_id: &str) -> Result<(), String> {
+            self.stopped.lock().unwrap().push(workload_id.to_string());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_running_workload_whose_finalized_lease_ended_is_stopped_once() {
+        // ADR-043 K5: Completed and Expired stop the container; an Active
+        // lease keeps it running. A stopped record is never stopped again.
+        for (lease_id, state, expect_stop) in [
+            (7u64, LeaseState::Completed, true),
+            (8, LeaseState::Expired, true),
+            (9, LeaseState::Active, false),
+        ] {
+            let fx = fixture(0x78);
+            let workload_id = format!("00000000-0000-4000-8000-00000000000{lease_id}");
+            fx.local_state
+                .reserve_workload(
+                    &agent_core::local_state::WorkloadRecord {
+                        workload_id: workload_id.clone(),
+                        lease_id: lease_id.to_string(),
+                        image: "busybox:1.36".to_string(),
+                        spec_hash: [0x42; 32],
+                        container_id: Some(format!("container-{workload_id}")),
+                        vm_handle: None,
+                        runtime: agent_core::local_state::WorkloadRuntime::Container,
+                        phase: WorkloadPhase::Running,
+                        egress_mbps: 0,
+                        rate_limited: false,
+                        lease_end: Some(17_000_003_600),
+                        volume_mounts: Vec::new(),
+                        security_group_rules: None,
+                        security_groups_applied: false,
+                        gpu_devices: Vec::new(),
+                    },
+                    8,
+                )
+                .expect("reserve workload");
+            fx.chain.with_lease(
+                lease_id,
+                &Lease {
+                    state,
+                    ..active_lease(fx.account)
+                },
+            );
+            let stop = Arc::new(RecordingStop::default());
+            let watcher = PullWatcher {
+                verifier: Arc::clone(&fx.chain) as Arc<dyn ChainVerifier>,
+                account: fx.account,
+                local_state: Arc::clone(&fx.local_state),
+                abandon: Arc::clone(&fx.abandon),
+                delivery: None,
+                stop: Some(Arc::clone(&stop) as Arc<dyn TerminalStop>),
+                state: Mutex::new(WatcherState::default()),
+            };
+
+            let first = watcher.stop_finished_leases().await.expect("sweep");
+            let second = watcher.stop_finished_leases().await.expect("sweep again");
+            let stopped = stop.stopped.lock().unwrap().clone();
+            if expect_stop {
+                assert_eq!(first, 1, "{state:?} lease: one container stopped");
+                assert_eq!(stopped, vec![workload_id.clone()]);
+                assert_eq!(
+                    fx.local_state.workload(&workload_id).expect("record").phase,
+                    WorkloadPhase::Stopped
+                );
+                assert_eq!(second, 0, "a stopped record is not stopped again");
+            } else {
+                assert_eq!(first, 0, "{state:?} lease keeps its container");
+                assert!(stopped.is_empty());
+            }
+        }
     }
 
     #[tokio::test]
@@ -1497,6 +1670,7 @@ mod tests {
             local_state: Arc::clone(&local_state),
             abandon: Arc::clone(&abandon),
             delivery: Some(delivery),
+            stop: None,
             state: Mutex::new(WatcherState::default()),
         };
         (
