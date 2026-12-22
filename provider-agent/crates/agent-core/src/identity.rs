@@ -436,10 +436,7 @@ mod tests {
 
         let next = identity.next_key_or_generate().unwrap().public_key();
         // A second call reuses the key on disk rather than making another.
-        assert_eq!(
-            identity.next_key_or_generate().unwrap().public_key(),
-            next
-        );
+        assert_eq!(identity.next_key_or_generate().unwrap().public_key(), next);
         let rotated = identity.adopt_next_key().unwrap();
         assert_eq!(rotated.get_public_key().await.unwrap(), hex::encode(next));
         assert_eq!(rotated.acts_for().await.unwrap(), Some(first));

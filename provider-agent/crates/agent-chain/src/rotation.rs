@@ -5,6 +5,14 @@
 //! the present key signs for it through `act_as`, which
 //! [`crate::submit::sign_and_submit`] adds by itself.
 
+use agent_core::errors::IdentityError;
+use agent_core::identity::{Ed25519IdentityManager, IdentityManager};
+
+use crate::bond::providers_storage_key;
+use crate::codec::map_storage_key;
+use crate::submit::{sign_and_submit, SubmitTiming};
+use crate::verifier::{ChainError, ChainVerifier};
+
 /// `pallet-keys`' index in the runtime's `construct_runtime!`.
 const KEYS_PALLET: u8 = 27;
 const ACT_AS: u8 = 0;
@@ -12,6 +20,122 @@ const ROTATE: u8 = 1;
 /// The `KeySignature::Ed25519` variant.
 const ED25519: u8 = 0;
 const DOMAIN: &[u8; 25] = b"openinfra/key-rotation/v1";
+
+/// How many blocks a signed rotation stays valid for, under the runtime's
+/// bound of one hour.
+const DEADLINE_BLOCKS: u64 = 200;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RotationError {
+    #[error(transparent)]
+    Chain(#[from] ChainError),
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
+    #[error("this provider is not registered on chain: there is nothing to rotate the key of")]
+    NotRegistered,
+    #[error(
+        "the chain's present key for this provider is not this Agent's key, so this Agent \
+         cannot rotate it"
+    )]
+    NotPresentKey,
+    #[error(
+        "the rotation was submitted but is not finalized yet: run rotate-key again, and keep \
+         the key files as they are"
+    )]
+    NotFinalized,
+}
+
+/// Moves the provider to a new key: writes it to disk, submits the rotation
+/// signed by both keys and returns once the finalized chain shows it. The
+/// caller then makes it the identity key
+/// ([`Ed25519IdentityManager::adopt_next_key`]). A run that was interrupted
+/// is finished by the next one.
+pub async fn rotate_once(
+    verifier: &dyn ChainVerifier,
+    identity: &Ed25519IdentityManager,
+    timing: &SubmitTiming,
+) -> Result<(), RotationError> {
+    verifier.readiness().await?;
+    let account = identity.account().await?;
+    let mut own = [0; 32];
+    hex::decode_to_slice(identity.get_public_key().await?, &mut own)
+        .map_err(|_| IdentityError::InvalidKey)?;
+    let present = present_key(verifier, &account).await?;
+    if let Some(next) = identity.next_key()? {
+        if present == next.public_key() {
+            return Ok(());
+        }
+    }
+    if present != own {
+        return Err(RotationError::NotPresentKey);
+    }
+    if verifier
+        .read_storage_finalized(&providers_storage_key(&account))
+        .await?
+        .is_none()
+    {
+        return Err(RotationError::NotRegistered);
+    }
+
+    let next = identity.next_key_or_generate()?;
+    let new_key = next.public_key();
+    let rotations = match verifier
+        .read_storage_finalized(&map_storage_key("Keys", "Rotations", &account))
+        .await?
+    {
+        None => 0,
+        Some(bytes) => u32::from_le_bytes(
+            bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| ChainError::Source("Keys.Rotations is not a u32".to_owned()))?,
+        ),
+    };
+    let head = verifier.finalized_head().await?;
+    let deadline = u32::try_from(head.number + DEADLINE_BLOCKS)
+        .map_err(|_| ChainError::Source("the block number is not a u32".to_owned()))?;
+    let message = rotation_message(
+        &verifier.signing_genesis_hash().await?,
+        &account,
+        &present,
+        &new_key,
+        rotations,
+        deadline,
+    );
+    let call = rotate_call(&new_key, deadline, &next.sign(&message));
+    sign_and_submit(verifier, identity, &account, &call).await?;
+
+    let until = tokio::time::Instant::now() + timing.finality_wait;
+    loop {
+        match present_key(verifier, &account).await {
+            Ok(key) if key == new_key => return Ok(()),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "reading the present key; still waiting"),
+        }
+        if tokio::time::Instant::now() >= until {
+            return Err(RotationError::NotFinalized);
+        }
+        tokio::time::sleep(timing.poll_interval).await;
+    }
+}
+
+/// The key that acts for `account` at the finalized head: its own until it has
+/// rotated.
+async fn present_key(
+    verifier: &dyn ChainVerifier,
+    account: &[u8; 32],
+) -> Result<[u8; 32], ChainError> {
+    match verifier
+        .read_storage_finalized(&map_storage_key("Keys", "CurrentKey", account))
+        .await?
+    {
+        None => Ok(*account),
+        Some(bytes) => bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| ChainError::Source("Keys.CurrentKey is not an account".to_owned())),
+    }
+}
 
 /// `Keys::act_as(identity, call)`: `call` dispatched as `identity`.
 pub fn act_as_call(identity: &[u8; 32], call: &[u8]) -> Vec<u8> {
@@ -50,4 +174,73 @@ pub fn rotate_call(new_key: &[u8; 32], deadline: u32, signature: &[u8; 64]) -> V
     call.push(ED25519);
     call.extend_from_slice(signature);
     call
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TestChain;
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    use std::time::Duration;
+
+    fn timing() -> SubmitTiming {
+        SubmitTiming {
+            finality_wait: Duration::from_millis(20),
+            poll_interval: Duration::from_millis(5),
+            ..SubmitTiming::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rotation_is_signed_by_the_new_key_and_an_interrupted_one_is_finished() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let identity = Ed25519IdentityManager::generate(directory.path().join("identity.key"))
+            .expect("generate");
+        let account = identity.account().await.expect("account");
+        let chain = TestChain::new();
+
+        assert!(matches!(
+            rotate_once(&chain, &identity, &timing()).await,
+            Err(RotationError::NotRegistered)
+        ));
+        assert!(identity.next_key().expect("next").is_none());
+
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(providers_storage_key(&account), vec![0]);
+        assert!(matches!(
+            rotate_once(&chain, &identity, &timing()).await,
+            Err(RotationError::NotFinalized)
+        ));
+        let new_key = identity
+            .next_key()
+            .expect("next")
+            .expect("kept")
+            .public_key();
+        let extrinsic = chain.submitted_extrinsics().pop().expect("submitted");
+        // rotate(new_key, head + 200, Ed25519 signature) is the extrinsic's tail.
+        let call = &extrinsic[extrinsic.len() - 103..];
+        assert_eq!(&call[..2], &[27, 1]);
+        assert_eq!(&call[2..34], &new_key);
+        assert_eq!(&call[34..38], &300u32.to_le_bytes());
+        assert_eq!(call[38], 0);
+        let message = rotation_message(&[0xaa; 32], &account, &account, &new_key, 0, 300);
+        let signature = Signature::from_slice(&call[39..]).expect("signature");
+        VerifyingKey::from_bytes(&new_key)
+            .expect("new key")
+            .verify(&message, &signature)
+            .expect("the new key signed the message");
+
+        // The chain took it after all: the next run submits nothing more.
+        chain.storage.lock().unwrap().insert(
+            map_storage_key("Keys", "CurrentKey", &account),
+            new_key.to_vec(),
+        );
+        rotate_once(&chain, &identity, &timing())
+            .await
+            .expect("finished");
+        assert_eq!(chain.submission_count(), 1);
+    }
 }
