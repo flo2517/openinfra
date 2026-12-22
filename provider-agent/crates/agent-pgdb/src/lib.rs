@@ -26,6 +26,72 @@ pub const PASSWORD_SECRET_NAME: &str = "postgres_password";
 /// Where PostgreSQL keeps its data inside the container.
 pub const DATA_DIR: &str = "/var/lib/postgresql/data";
 
+/// The Agent's own access file, in the secret mount (DP16 revision 3): applied at every start with
+/// `-c hba_file=`, so the entrypoint's appended line is in a file nobody reads.
+pub const HBA_FILE_NAME: &str = "pg_hba.conf";
+/// The tenant's server certificate and key, from the tenant's sealed secrets (DP16 revision 3).
+pub const SERVER_CERT_NAME: &str = "server.crt";
+pub const SERVER_KEY_NAME: &str = "server.key";
+
+/// The access file (DP16 revision 3): the superuser is local only; the tenant's role reaches its own
+/// database over TLS with SCRAM and nothing else; every other connection is rejected.
+pub fn hba_conf(database: &str, role: &str) -> Result<String, PgError> {
+    let identifier = |name: &str| {
+        !name.is_empty()
+            && name.len() <= 63
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if !identifier(database) || !identifier(role) {
+        return Err(PgError::Refused(
+            "the database and role names must be plain identifiers".into(),
+        ));
+    }
+    Ok(format!(
+        "# Written by the Agent (DP16 revision 3). Applied with -c hba_file=.\n\
+         local all postgres peer\n\
+         hostssl {database} {role} 0.0.0.0/0 scram-sha-256\n\
+         hostssl {database} {role} ::/0 scram-sha-256\n\
+         host all all all reject\n\
+         local all all reject\n"
+    ))
+}
+
+/// The server's arguments (DP16 revision 3). The entrypoint passes them to its temporary init server
+/// too, so the file and TLS apply in the init phase as well.
+pub fn server_command() -> Vec<String> {
+    let dir = SECRETS_MOUNT_PATH;
+    vec![
+        "postgres".to_string(),
+        "-c".to_string(),
+        format!("hba_file={dir}/{HBA_FILE_NAME}"),
+        "-c".to_string(),
+        "ssl=on".to_string(),
+        "-c".to_string(),
+        format!("ssl_cert_file={dir}/{SERVER_CERT_NAME}"),
+        "-c".to_string(),
+        format!("ssl_key_file={dir}/{SERVER_KEY_NAME}"),
+    ]
+}
+
+/// The files the database needs in its secret mount before it may start (DP16 revision 3). A missing
+/// file refuses the start; the database is not started without its access file and TLS material.
+pub fn check_start_files(secrets_dir: &std::path::Path) -> Result<(), PgError> {
+    for name in [
+        PASSWORD_SECRET_NAME,
+        HBA_FILE_NAME,
+        SERVER_CERT_NAME,
+        SERVER_KEY_NAME,
+    ] {
+        if !secrets_dir.join(name).is_file() {
+            return Err(PgError::Refused(format!(
+                "the database does not start: {name} is missing from its secret mount"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Error)]
 pub enum PgError {
     /// The same spec for the same lease was already placed (DP14): nothing new is created.
@@ -148,7 +214,7 @@ pub fn container_spec(
             format!("POSTGRES_USER={}", spec.username),
             format!("POSTGRES_DB={}", spec.database),
         ],
-        cmd: Vec::new(),
+        cmd: server_command(),
         disk_quota: Some(spec.disk_limits),
     }
 }
@@ -298,3 +364,57 @@ pub mod rotate;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+
+    #[test]
+    fn the_access_file_lets_only_the_tenant_role_in_over_tls() {
+        let conf = hba_conf("tenantdb", "tenant_app").expect("hba");
+        assert!(conf.contains("local all postgres peer"));
+        assert!(conf.contains("hostssl tenantdb tenant_app 0.0.0.0/0 scram-sha-256"));
+        assert!(!conf
+            .lines()
+            .any(|l| l.starts_with("host ") && !l.ends_with("reject")));
+        assert!(conf
+            .trim_end()
+            .ends_with("host all all all reject\nlocal all all reject"));
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_plain_identifier_is_refused() {
+        assert!(hba_conf("db;drop", "role").is_err());
+        assert!(hba_conf("db", "postgres x").is_err());
+        assert!(hba_conf("", "role").is_err());
+        assert!(hba_conf("1db", "role").is_err());
+    }
+
+    #[test]
+    fn the_server_is_started_with_the_access_file_and_tls_from_the_mount() {
+        let cmd = server_command();
+        assert_eq!(cmd[0], "postgres");
+        assert!(cmd
+            .iter()
+            .any(|a| a == &format!("hba_file={SECRETS_MOUNT_PATH}/pg_hba.conf")));
+        assert!(cmd.iter().any(|a| a == "ssl=on"));
+    }
+
+    #[test]
+    fn a_missing_file_refuses_the_start() {
+        let dir = std::env::temp_dir().join(format!("pgdb-start-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        assert!(check_start_files(&dir).is_err());
+        for name in [
+            PASSWORD_SECRET_NAME,
+            HBA_FILE_NAME,
+            SERVER_CERT_NAME,
+            SERVER_KEY_NAME,
+        ] {
+            std::fs::write(dir.join(name), b"x").expect("write");
+        }
+        assert!(check_start_files(&dir).is_ok());
+        std::fs::remove_file(dir.join(SERVER_KEY_NAME)).expect("remove");
+        assert!(check_start_files(&dir).is_err());
+    }
+}
