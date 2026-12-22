@@ -131,6 +131,7 @@ until "$tenantctl" status --chain "$chain_rpc" --lease-id "\$lease" 2>&1 | grep 
   if (( SECONDS >= deadline )); then
     echo "lease \$lease did not become Active within 240 s" >&2
     "$tenantctl" status --chain "$chain_rpc" --lease-id "\$lease" >&2 2>&1 || true
+    grep -E "ERROR|WARN|deploy|container|executor|spec" "$agent_dir/start.log" | grep -v "GPU discovery\|bandwidth usage\|scan cycle" | tail -n 80 >&2 || true
     exit 1
   fi
   sleep 5
@@ -140,7 +141,7 @@ deadline=\$((SECONDS + 240))
 until grep -q "deploy confirmation landed on chain" "$agent_dir/start.log"; do
   if (( SECONDS >= deadline )); then
     echo "the Agent never confirmed the deployment (container not running) within 240 s" >&2
-    tail -n 60 "$agent_dir/start.log" >&2 || true
+    grep -E "ERROR|WARN|deploy|container|executor|spec" "$agent_dir/start.log" | grep -v "GPU discovery\|bandwidth usage\|scan cycle" | tail -n 80 >&2 || true
     exit 1
   fi
   sleep 5
