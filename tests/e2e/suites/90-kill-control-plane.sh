@@ -132,8 +132,12 @@ k9_observe_without_cp() {
   # and take the CP's signer key from its startup log: the trust anchor.
   log_file="$sub_log_dir/k9-workload-log.json"
   view_file="$sub_log_dir/k9-view.json"
-  "$E2E_BIN_DIR/controlplane-admin" export-workload-log "$workload_id" "$log_file" >/dev/null \
-    || { k9_note="controlplane-admin export-workload-log failed"; return 1; }
+  # Keep the command's own error: the report must say why the export failed,
+  # not just that it did. The full stderr stays in the suite's log directory.
+  if ! "$E2E_BIN_DIR/controlplane-admin" export-workload-log "$workload_id" "$log_file" >/dev/null 2>"$sub_log_dir/k9-export.err"; then
+    k9_note="controlplane-admin export-workload-log failed for $workload_id: $(tail -n 1 "$sub_log_dir/k9-export.err" 2>/dev/null) (full stderr: $sub_log_dir/k9-export.err)"
+    return 1
+  fi
   trust_key="$("${compose[@]}" logs --no-color control-plane 2>/dev/null \
     | grep -oE 'ed25519_public_key=[0-9a-f]{64}' | tail -1 | cut -d= -f2)"
   [[ "$trust_key" =~ ^[0-9a-f]{64}$ ]] || { k9_note="the Control Plane did not log its event-signer key at startup"; return 1; }
@@ -213,11 +217,17 @@ row_status[K7]="$(k67_fact "$k67_results" K7_STATUS)"; row_note[K7]="$(k67_fact 
 # A missing or incomplete result from suite 91 is a failure of K6 and K7, never a
 # success and never silently "non disponible": suite 90 then exits non-zero.
 if ! k67_complete "$k67_results"; then
-  echo "[suite 90] FAIL: the result file of suite 91 is missing or incomplete: $k67_results" >&2
+  if [[ -f "$k67_results" ]]; then reason="le fichier existe mais il est incomplet"; else reason="le fichier n'existe pas"; fi
+  if [[ "$sub70_status" == "fail" || -z "$(k67_fact "$k67_results" SUITE70_STATUS)" ]]; then
+    cause="probablement une conséquence de l'échec de la suite 70 (K2 à K4), qui arrête la suite 91 avant d'écrire son fichier"
+  else
+    cause="la suite 91 a tourné (statut $sub91_status, code $sub91_rc) sans écrire de résultat complet"
+  fi
+  echo "[suite 90] FAIL: résultat de la suite 91 absent ou incomplet : $reason ($k67_results) ; $cause" >&2
   for r in K6 K7; do
     if [[ -z "${row_status[$r]}" ]]; then
       row_status[$r]="fail"
-      row_note[$r]="résultat de la suite 91 absent ou incomplet ($k67_results) ; journal : $sub_log"
+      row_note[$r]="résultat de la suite 91 absent ou incomplet ($reason) ; $cause ; journal : $sub_log"
     fi
   done
 fi
