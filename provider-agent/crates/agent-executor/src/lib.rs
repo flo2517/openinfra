@@ -95,6 +95,13 @@ fn gpu_visibility_env(device_ids: &[String]) -> String {
     format!("NVIDIA_VISIBLE_DEVICES={value}")
 }
 
+fn now_unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// ADR-079 §4: what one workload may put on the provider's disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskQuota {
@@ -2364,6 +2371,42 @@ impl DockerExecutor {
         Ok(())
     }
 
+    /// ADR-075 Amendment 1: wipes the volumes of databases whose retention deadline has passed.
+    /// A volume that cannot be removed keeps its entry, and the next pass retries it. Returns the
+    /// workload ids wiped this pass.
+    pub async fn wipe_retained_volumes(&self, now: SystemTime) -> Result<Vec<String>> {
+        let _guard = self.operation_lock.lock().await;
+        let now_unix = now
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0);
+        let mut wiped = Vec::new();
+        for (workload_id, entry) in self.state.volume_retentions()? {
+            let Some(until) = entry.retained_until else {
+                continue;
+            };
+            if now_unix < until {
+                continue;
+            }
+            match self.engine.remove_volume_securely(&entry.volume_name).await {
+                Ok(()) => {}
+                Err(error) => {
+                    warn!(%workload_id, %error, "could not wipe a retained database volume; will retry");
+                    continue;
+                }
+            }
+            self.state.end_volume_retention(&workload_id)?;
+            if let Ok(mut record) = self.state.workload(&workload_id) {
+                if record.phase == WorkloadPhase::Retained {
+                    record.phase = WorkloadPhase::Stopped;
+                    self.state.store_workload(&record)?;
+                }
+            }
+            wiped.push(workload_id);
+        }
+        Ok(wiped)
+    }
+
     /// ADR-028 §3: local, deterministic lease-expiry enforcement, bounded
     /// strictly by each workload's own `lease_end` -- not by any separate,
     /// arbitrary "how long can the Agent stay disconnected" timeout (the
@@ -2408,6 +2451,7 @@ impl DockerExecutor {
             // still there to remove (ADR-079 §4).
             if record.runtime != WorkloadRuntime::Container
                 || record.phase == WorkloadPhase::Stopped
+                || record.phase == WorkloadPhase::Retained
                 || (record.phase == WorkloadPhase::Failed && record.container_id.is_none())
             {
                 continue;
@@ -2834,7 +2878,7 @@ impl DockerExecutor {
             ))
             .into());
         }
-        if record.phase == WorkloadPhase::Stopped {
+        if record.phase == WorkloadPhase::Stopped || record.phase == WorkloadPhase::Retained {
             return Ok(());
         }
         let Some(container_id) = record.container_id.clone() else {
@@ -2863,7 +2907,20 @@ impl DockerExecutor {
         // them is gone (idempotent: a workload without secrets has no
         // directory).
         self.erase_secrets(workload_id);
-        record.phase = WorkloadPhase::Stopped;
+        // ADR-075 Amendment 1: a database keeps its volume for the retention period. The
+        // deadline is recorded first, so a crash after this point still leaves the record to
+        // be finished on the next pass.
+        let until = now_unix_seconds()
+            .saturating_add(agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
+        if self
+            .state
+            .retain_volume_until(workload_id, until)?
+            .is_some()
+        {
+            record.phase = WorkloadPhase::Retained;
+        } else {
+            record.phase = WorkloadPhase::Stopped;
+        }
         self.state.store_workload(&record)?;
         info!(%workload_id, %container_id, "Docker confirmed workload stopped");
         Ok(())
@@ -6187,6 +6244,144 @@ mod tests {
             .workload(&workload_id.to_string())
             .expect("record");
         assert_eq!(record.phase, WorkloadPhase::Stopped);
+    }
+
+    /// ADR-075 Amendment 1: a database's lease end keeps its volume until the retention ends, and
+    /// the stop and the wipe both survive a restart.
+    #[tokio::test]
+    async fn a_database_keeps_its_volume_for_the_retention_and_survives_a_restart() {
+        use agent_core::local_state::{VolumeRetention, DATABASE_VOLUME_RETENTION_SECS};
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let workload_id = Uuid::new_v4().to_string();
+        let lease_end = {
+            let executor = executor(engine.clone(), directory.path(), 2);
+            let request = request(workload_id.parse().expect("uuid"), Uuid::new_v4());
+            executor.deploy(request).await.expect("deploy");
+            executor
+                .state
+                .begin_volume_retention(
+                    &workload_id,
+                    &VolumeRetention {
+                        tenant: [7u8; 32],
+                        volume_name: "openinfra-pgdata-test".into(),
+                        retained_until: None,
+                    },
+                )
+                .expect("pending retention");
+            executor
+                .state
+                .workload(&workload_id)
+                .expect("record")
+                .lease_end
+                .expect("lease_end")
+        };
+
+        // The lease ends: the container stops, the record is retained, the volume is kept.
+        {
+            let restarted = executor(engine.clone(), directory.path(), 2);
+            restarted.recover().await.expect("recover");
+            let after = std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs((lease_end + 3_600).max(0) as u64);
+            let stopped = restarted
+                .enforce_lease_expiry(after)
+                .await
+                .expect("enforce_lease_expiry");
+            assert_eq!(stopped, vec![workload_id.clone()]);
+            let record = restarted.state.workload(&workload_id).expect("record");
+            assert_eq!(record.phase, WorkloadPhase::Retained);
+            assert!(
+                record.phase.consumes_capacity(),
+                "a retained volume holds its slot"
+            );
+            assert!(engine.removed_volumes.lock().expect("removed").is_empty());
+        }
+
+        // Before the deadline nothing is wiped; the record survives a restart.
+        let deadline = {
+            let restarted = executor(engine.clone(), directory.path(), 2);
+            let entry = restarted
+                .state
+                .volume_retentions()
+                .expect("entries")
+                .into_iter()
+                .find(|(id, _)| id == &workload_id)
+                .expect("entry survives the restart")
+                .1;
+            let until = entry.retained_until.expect("deadline set at the stop");
+            assert_eq!(
+                until - now_unix_seconds(),
+                DATABASE_VOLUME_RETENTION_SECS,
+                "the deadline is seven days after the stop"
+            );
+            let early =
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs((until - 1).max(0) as u64);
+            let wiped = restarted.wipe_retained_volumes(early).await.expect("wipe");
+            assert!(wiped.is_empty());
+            assert!(engine.removed_volumes.lock().expect("removed").is_empty());
+            until
+        };
+
+        // At the deadline the volume is wiped, the entry goes, and the slot is freed.
+        let restarted = executor(engine.clone(), directory.path(), 2);
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(deadline.max(0) as u64);
+        let wiped = restarted.wipe_retained_volumes(at).await.expect("wipe");
+        assert_eq!(wiped, vec![workload_id.clone()]);
+        assert_eq!(
+            engine.removed_volumes.lock().expect("removed").as_slice(),
+            &["openinfra-pgdata-test".to_string()]
+        );
+        assert!(restarted
+            .state
+            .volume_retentions()
+            .expect("entries")
+            .is_empty());
+        assert_eq!(
+            restarted
+                .state
+                .workload(&workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Stopped
+        );
+    }
+
+    /// The wipe is kept on disk: a volume the engine refuses to remove keeps its entry, and the
+    /// next pass tries again.
+    #[test]
+    fn retained_volume_entries_are_persisted_as_begun_then_deadlined() {
+        use agent_core::local_state::VolumeRetention;
+        let directory = tempfile::tempdir().expect("directory");
+        let state = agent_core::local_state::LocalState::open(directory.path()).expect("state");
+        state
+            .begin_volume_retention(
+                "w",
+                &VolumeRetention {
+                    tenant: [1u8; 32],
+                    volume_name: "v".into(),
+                    retained_until: None,
+                },
+            )
+            .expect("begin");
+        assert_eq!(
+            state
+                .retain_volume_until("w", 500)
+                .expect("set")
+                .expect("entry")
+                .retained_until,
+            Some(500)
+        );
+        // A deadline already set stays.
+        assert_eq!(
+            state
+                .retain_volume_until("w", 900)
+                .expect("again")
+                .expect("entry")
+                .retained_until,
+            Some(500)
+        );
+        state.end_volume_retention("w").expect("end");
+        assert!(state.volume_retentions().expect("entries").is_empty());
     }
 
     #[tokio::test]

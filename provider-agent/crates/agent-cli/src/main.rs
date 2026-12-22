@@ -848,6 +848,22 @@ async fn handle_start(dev: bool) -> Result<()> {
                     error!(%error, "lease-expiry enforcement pass failed");
                 }
             }
+            // ADR-075 Amendment 1: wipes database volumes whose retention has ended.
+            match lease_expiry_executor
+                .wipe_retained_volumes(std::time::SystemTime::now())
+                .await
+            {
+                Ok(wiped) if !wiped.is_empty() => {
+                    info!(
+                        ?wiped,
+                        "wiped retained database volumes past their retention"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    error!(%error, "retained-volume wipe pass failed");
+                }
+            }
             tokio::time::sleep(Duration::from_secs(15)).await;
         }
     });
@@ -1952,6 +1968,8 @@ fn map_workload_phase(
         WorkloadPhase::Stopped => Wire::Stopped,
         WorkloadPhase::Failed => Wire::Failed,
         WorkloadPhase::Lost => Wire::Lost,
+        // ADR-075 Amendment 1: a retained database's container is gone, so the wire says Stopped.
+        WorkloadPhase::Retained => Wire::Stopped,
     }
 }
 
