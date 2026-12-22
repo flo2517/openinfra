@@ -26,9 +26,10 @@ def test_lease_id_must_fit_in_64_bits():
         lease_storage_key(-1)
 
 
-def _value(provider: bytes, resource: bytes, start: int, end: int, state: int) -> bytes:
+def _value(provider: bytes, resource: bytes, start: int, end: int, state: int, consumer: bytes = b"\x03" * 32) -> bytes:
     body = bytearray(105)
     body[0:32] = provider
+    body[32:64] = consumer
     body[64:96] = resource
     body[96:100] = start.to_bytes(4, "little")
     body[100:104] = end.to_bytes(4, "little")
@@ -38,7 +39,8 @@ def _value(provider: bytes, resource: bytes, start: int, end: int, state: int) -
 
 def test_decode_reads_the_fixed_layout():
     lease = decode_lease(_value(b"\x01" * 32, b"\x02" * 32, 10, 99, 1))
-    assert lease == Lease(b"\x01" * 32, b"\x02" * 32, 10, 99, 1)
+    assert lease == Lease(b"\x01" * 32, b"\x02" * 32, 10, 99, 1, consumer=b"\x03" * 32)
+    assert lease.consumer == b"\x03" * 32
     assert lease.state_name == "Active"
 
 
