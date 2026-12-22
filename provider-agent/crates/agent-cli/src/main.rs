@@ -439,6 +439,28 @@ async fn record_bond_marker_best_effort(
     }
 }
 
+/// ADR-077: starts the loopback OCI mirror when `OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR`
+/// is true. The bind must be loopback (default 127.0.0.1:5055). Until the layer fetch
+/// fills a store (piece 4), the mirror serves no blobs.
+async fn start_image_layers_mirror() -> Result<Option<tokio::task::JoinHandle<()>>> {
+    let enabled = parse_env::<bool>("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR")?.unwrap_or(false);
+    let bind = env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:5055".to_string());
+    let listener = agent_core::lease_mirror::listener_config(enabled, &bind)
+        .map_err(|error| anyhow::anyhow!("image layers mirror: {error:?}"))?;
+    if !listener.enabled {
+        return Ok(None);
+    }
+    let leases = Arc::new(std::sync::RwLock::new(agent_core::lease_layers::LeaseLayers::new()));
+    let blobs: Arc<dyn agent_core::lease_mirror::BlobStore> =
+        Arc::new(agent_core::lease_mirror::NoBlobs);
+    let (address, task) = agent_core::lease_mirror::serve(leases, blobs, listener)
+        .await
+        .map_err(|error| anyhow::anyhow!("image layers mirror: {error:?}"))?;
+    info!("image layers mirror listening on {address} (loopback only)");
+    Ok(Some(task))
+}
+
 async fn handle_start(dev: bool) -> Result<()> {
     let config = load_config()?;
     // FI1: read before config is moved below.
@@ -469,6 +491,8 @@ async fn handle_start(dev: bool) -> Result<()> {
     // disconnect gate is dropped in `pull` mode inside agent-api (ADR-044
     // §5 amending ADR-028 §2: the chain is the anchor for new work).
     let chain_verifier = agent_chain::build_verifier(&config.chain).await?;
+    // ADR-077: the loopback OCI mirror starts only when the owner turns it on.
+    let _image_layers_mirror = start_image_layers_mirror().await?;
     let identity_manager = Arc::new(Ed25519IdentityManager::new(
         config.security.key_path.clone(),
     )?);
