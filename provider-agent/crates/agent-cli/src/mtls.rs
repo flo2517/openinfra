@@ -113,11 +113,30 @@ impl ValidatorAllowlist {
         guard.chain_authoritative = true;
     }
 
+    /// Whether a chain read would change the set (the file is written only then).
+    pub(crate) fn chain_keys_differ(&self, keys: &[[u8; 32]]) -> bool {
+        let guard = self
+            .pushed
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fresh: HashSet<[u8; 32]> = keys.iter().copied().collect();
+        guard.keys != fresh
+    }
+
+    /// How many keys the set holds (for the chain loop's empty-read guard).
+    pub fn admitted_count(&self) -> usize {
+        self.pushed
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys
+            .len()
+    }
+
     pub fn contains(&self, key: &[u8; 32]) -> bool {
         self.contains_at(key, Instant::now())
     }
 
-    fn contains_at(&self, key: &[u8; 32], now: Instant) -> bool {
+    pub(crate) fn contains_at(&self, key: &[u8; 32], now: Instant) -> bool {
         let guard = self
             .pushed
             .read()

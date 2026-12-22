@@ -2,33 +2,39 @@
 //! amendment §1). With a chain client, the active validator set on chain is
 //! the only authority; the Control Plane's heartbeat push is ignored. The last
 //! finalized list is kept on disk (EP3), so a restart without chain access
-//! still has it, and a missing or unreadable copy is logged, never fatal.
+//! still has it. A missing, corrupt, or foreign copy is logged, never fatal.
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_chain::ChainVerifier;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::mtls::ValidatorAllowlist;
 
 /// How often the finalized active set is read again.
 const CHAIN_ALLOWLIST_INTERVAL: Duration = Duration::from_secs(30);
 
+/// The largest copy read back: 256 validators of 65 bytes, with room.
+const MAX_LIST_FILE_BYTES: u64 = 64 * 1024;
+
 /// Reads the persisted list. The first line is `binding <hex>`, the chain
 /// genesis (or the SHA-256 of the chain spec when the genesis is not known):
-/// a list with another binding is refused, so a copy from another chain is
-/// never loaded. Then one 64-character hex key per line. `Ok(None)` when there
-/// is no file; a wrong genesis, a bad line or an unreadable file is an error.
-pub fn load_persisted(
-    path: &Path,
-    chain_genesis: [u8; 32],
-) -> Result<Option<Vec<[u8; 32]>>, String> {
-    let text = match std::fs::read_to_string(path) {
+/// a list with another binding is refused. Then one 64-character hex key per
+/// line. `Ok(None)` when there is no file. The file must be a trusted one
+/// (agent-core's trusted-file rule); anything else is an error.
+pub fn load_persisted(path: &Path, binding: [u8; 32]) -> Result<Option<Vec<[u8; 32]>>, String> {
+    let text = match agent_core::trusted_file::read_trusted(path, MAX_LIST_FILE_BYTES) {
         Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("read {}: {err}", path.display())),
+        Err(agent_core::trusted_file::TrustedFileError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(None)
+        }
+        Err(err) => return Err(err.to_string()),
     };
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     let header = lines
@@ -36,7 +42,7 @@ pub fn load_persisted(
         .and_then(|line| line.strip_prefix("binding "))
         .and_then(decode_hex_key)
         .ok_or_else(|| format!("{}: no binding header", path.display()))?;
-    if header != chain_genesis {
+    if header != binding {
         return Err(format!(
             "{}: written for another chain or chain spec",
             path.display()
@@ -52,16 +58,25 @@ pub fn load_persisted(
     Ok(Some(keys))
 }
 
-/// Writes the list atomically (a temporary file, then a rename), with the
-/// binding as its first line.
-pub fn persist(path: &Path, chain_genesis: [u8; 32], keys: &[[u8; 32]]) -> std::io::Result<()> {
-    let mut text = format!("binding {}\n", encode_hex_key(&chain_genesis));
+/// Writes the list atomically: a 0600 temporary file, synced, then renamed.
+pub fn persist(path: &Path, binding: [u8; 32], keys: &[[u8; 32]]) -> std::io::Result<()> {
+    let mut text = format!("binding {}\n", encode_hex_key(&binding));
     for key in keys {
         text.push_str(&encode_hex_key(key));
         text.push('\n');
     }
     let tmp: PathBuf = path.with_extension("tmp");
-    std::fs::write(&tmp, text)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
     std::fs::rename(&tmp, path)
 }
 
@@ -75,10 +90,12 @@ pub fn binding_for(
     verifier.genesis_hash().or(spec_file_sha256)
 }
 
-/// Loads the persisted list into the allowlist (when it has a binding), then
-/// reads the finalized set every `CHAIN_ALLOWLIST_INTERVAL`, persisting each
-/// good read under the binding known at that moment. A failed read keeps the
-/// last list in force and is logged.
+/// Loads the persisted list (when it has a binding), then reads the finalized
+/// set every `CHAIN_ALLOWLIST_INTERVAL`. The guards on each read (KV2, KV4):
+/// a read whose head is older than the last one is ignored; an empty read
+/// never replaces a non-empty list (a renamed pallet after an upgrade reads
+/// as empty), and the last list stays in force and is logged as an error.
+/// The file is written only when the set changes (KV3), off the async runtime.
 pub fn spawn(
     verifier: Arc<dyn ChainVerifier>,
     allowlist: ValidatorAllowlist,
@@ -99,25 +116,67 @@ pub fn spawn(
             Err(err) => warn!(error = %err, "validator allowlist: the on-disk copy is unusable; starting empty, refilled from the chain"),
         },
     }
+    let state = Arc::new(Mutex::new(ReadState::default()));
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(CHAIN_ALLOWLIST_INTERVAL);
         loop {
             ticker.tick().await;
-            match verifier.read_active_validator_set().await {
-                Ok(keys) => {
-                    if let Some(binding) = binding_for(verifier.as_ref(), spec_file_sha256) {
-                        if let Err(err) = persist(&path, binding, &keys) {
-                            warn!(error = %err, "validator allowlist: could not persist the finalized list");
-                        }
-                    }
-                    allowlist.set_from_chain(keys);
-                }
+            let head = match verifier.finalized_head().await {
+                Ok(head) => head,
                 Err(err) => {
-                    warn!(error = %err, "validator allowlist: the finalized validator set could not be read; keeping the last list")
+                    warn!(error = %err, "validator allowlist: the finalized head could not be read; keeping the last list");
+                    continue;
+                }
+            };
+            if state
+                .lock()
+                .map(|st| head.number < st.last_head)
+                .unwrap_or(false)
+            {
+                warn!(
+                    head = head.number,
+                    "validator allowlist: an older finalized head was read; ignoring that read"
+                );
+                continue;
+            }
+            let keys = match verifier.read_active_validator_set().await {
+                Ok(keys) => keys,
+                Err(err) => {
+                    warn!(error = %err, "validator allowlist: the finalized validator set could not be read; keeping the last list");
+                    continue;
+                }
+            };
+            if keys.is_empty() && allowlist.admitted_count() > 0 {
+                error!("validator allowlist: the finalized validator set reads as empty; keeping the last non-empty list (check the pallet name after an upgrade)");
+                continue;
+            }
+            if let Ok(mut st) = state.lock() {
+                st.last_head = head.number;
+            }
+            let changed = allowlist.chain_keys_differ(&keys);
+            allowlist.set_from_chain(keys.clone());
+            if !changed {
+                continue;
+            }
+            if let Some(binding) = binding_for(verifier.as_ref(), spec_file_sha256) {
+                let (path, keys) = (path.clone(), keys);
+                let result =
+                    tokio::task::spawn_blocking(move || persist(&path, binding, &keys)).await;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        warn!(error = %err, "validator allowlist: could not persist the finalized list")
+                    }
+                    Err(err) => warn!(error = %err, "validator allowlist: the persist task failed"),
                 }
             }
         }
     });
+}
+
+#[derive(Default)]
+struct ReadState {
+    last_head: u64,
 }
 
 fn encode_hex_key(key: &[u8; 32]) -> String {
@@ -161,13 +220,23 @@ mod tests {
         assert_eq!(load_persisted(&path, [0x77u8; 32]).unwrap(), None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_written_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("mode");
+        persist(&path, [0x77u8; 32], &[[0x12u8; 32]]).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
     #[test]
     fn a_corrupt_line_is_an_error_never_a_partial_list() {
         let path = temp_path("corrupt");
         std::fs::write(
             &path,
             format!(
-                "genesis {}\n{}\nnot-a-key\n",
+                "binding {}\n{}\nnot-a-key\n",
                 encode_hex_key(&[0x77u8; 32]),
                 encode_hex_key(&[0x22u8; 32])
             ),
@@ -194,8 +263,10 @@ mod tests {
     fn a_chain_list_is_admitted_after_the_push_ttl() {
         let allowlist = ValidatorAllowlist::new();
         allowlist.enable_chain_authority();
+        let now = std::time::Instant::now();
         allowlist.set_from_chain([[0x33u8; 32]]);
-        assert!(allowlist.contains(&[0x33u8; 32]));
+        let much_later = now + Duration::from_secs(3600);
+        assert!(allowlist.contains_at(&[0x33u8; 32], much_later));
     }
 
     #[test]
