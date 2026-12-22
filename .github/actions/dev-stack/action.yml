@@ -1,0 +1,58 @@
+name: Bring up the dev stack
+description: >-
+  Prepares .env for the runner's UID/GID, starts a BuildKit builder with a
+  local cache exporter and runs `make dev-up` with the CI cache override.
+  Shared by the nightly kill-Control-Plane run and the manual E2E suites run
+  (issue #338, and the E2E workflow). The caller restores and saves the cache
+  itself, and runs the Go setup before this action.
+inputs:
+  buildx-cache-dir:
+    description: Host directory for the BuildKit local cache (must be restored before this action)
+    required: true
+  onchain-scheduling:
+    description: Value for OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED in .env (true or false)
+    required: false
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: Prepare environment file
+      shell: bash
+      env:
+        ONCHAIN: ${{ inputs.onchain-scheduling }}
+      run: |
+        set -euo pipefail
+        case "$ONCHAIN" in true|false) ;; *) echo "dev-stack: onchain-scheduling must be true or false" >&2; exit 1 ;; esac
+        local_uid="$(id -u)"
+        local_gid="$(id -g)"
+        echo "LOCAL_UID=$local_uid" >> "$GITHUB_ENV"
+        echo "LOCAL_GID=$local_gid" >> "$GITHUB_ENV"
+        # Match the runner UID/GID so services can read 0600 bridge keys.
+        sed \
+          -e "s/^LOCAL_UID=.*/LOCAL_UID=$local_uid/" \
+          -e "s/^LOCAL_GID=.*/LOCAL_GID=$local_gid/" \
+          -e "s/^OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED=.*/OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED=$ONCHAIN/" \
+          .env.example > .env
+
+    # Image builds compile the Substrate node, the Control Plane and the Agent
+    # from source. A docker-container builder is needed to export a BuildKit
+    # local cache; the runner's default driver cannot. Built-in buildx only.
+    - name: Set up a BuildKit builder with a local cache exporter
+      shell: bash
+      run: |
+        set -euo pipefail
+        docker buildx create --name ci --driver docker-container --use
+        docker buildx inspect --bootstrap
+
+    - name: Bring up the dev stack
+      shell: bash
+      env:
+        BUILDX_CACHE_DIR: ${{ inputs.buildx-cache-dir }}
+        # Compose 5 builds through bake by default, and bake refuses the local
+        # cache directory without an fs entitlement (run 50854086793). Classic
+        # `docker buildx build` takes the same cache flags without it.
+        COMPOSE_BAKE: "false"
+      run: |
+        set -euo pipefail
+        mkdir -p "$BUILDX_CACHE_DIR"
+        make dev-up COMPOSE_EXTRA="-f deployments/docker-compose.ci-cache.yml"
