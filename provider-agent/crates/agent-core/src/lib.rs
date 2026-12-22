@@ -12,6 +12,7 @@ pub mod float;
 pub mod gate;
 pub mod gateway_ingress;
 pub mod identity;
+pub mod image_signature;
 pub mod invocation;
 pub mod invocation_service;
 pub mod local_state;

@@ -27,7 +27,7 @@ func submitArgs(workloadID string) []string {
 		"--wallet", "/nonexistent/tenant-seed",
 		"--chain", "http://127.0.0.1:1",
 		"--mailboxes", "http://127.0.0.1:1",
-		"--image", "docker.io/library/busybox:1.36",
+		"--image", "docker.io/library/busybox@sha256:" + strings.Repeat("1", 64),
 		"--cpu-millicores", "500",
 		"--ram-mb", "128",
 		"--storage-gb", "1",
@@ -208,5 +208,18 @@ func TestRunSnapshotIsDispatchedAndUnknownSnapshotCommandsAreRefused(t *testing.
 	}
 	if err := run([]string{"snapshot", "keygen"}); err == nil || strings.Contains(err.Error(), "unknown subcommand") {
 		t.Fatalf("snapshot keygen was not reached: %v", err)
+	}
+}
+
+func TestRunRefusesATagImage(t *testing.T) {
+	args := submitArgs("67e55044-10b1-426f-9247-bb680e5fe0c8")
+	for i, arg := range args {
+		if arg == "--image" {
+			args[i+1] = "docker.io/library/busybox:1.36"
+		}
+	}
+	err := run(args)
+	if err == nil || !strings.Contains(err.Error(), "pinned as name@sha256") {
+		t.Fatalf("a tag-only --image must be refused before the wallet read, got: %v", err)
 	}
 }
