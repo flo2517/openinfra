@@ -19,15 +19,16 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	ControlPlaneService_BeginJoin_FullMethodName           = "/openinfra.controlplane.v1.ControlPlaneService/BeginJoin"
-	ControlPlaneService_CompleteJoin_FullMethodName        = "/openinfra.controlplane.v1.ControlPlaneService/CompleteJoin"
-	ControlPlaneService_ReportHeartbeat_FullMethodName     = "/openinfra.controlplane.v1.ControlPlaneService/ReportHeartbeat"
-	ControlPlaneService_RenewCertificate_FullMethodName    = "/openinfra.controlplane.v1.ControlPlaneService/RenewCertificate"
-	ControlPlaneService_SubmitWorkload_FullMethodName      = "/openinfra.controlplane.v1.ControlPlaneService/SubmitWorkload"
-	ControlPlaneService_GetWorkload_FullMethodName         = "/openinfra.controlplane.v1.ControlPlaneService/GetWorkload"
-	ControlPlaneService_StopWorkload_FullMethodName        = "/openinfra.controlplane.v1.ControlPlaneService/StopWorkload"
-	ControlPlaneService_SubscribeEvents_FullMethodName     = "/openinfra.controlplane.v1.ControlPlaneService/SubscribeEvents"
-	ControlPlaneService_SubmitProviderEvent_FullMethodName = "/openinfra.controlplane.v1.ControlPlaneService/SubmitProviderEvent"
+	ControlPlaneService_BeginJoin_FullMethodName              = "/openinfra.controlplane.v1.ControlPlaneService/BeginJoin"
+	ControlPlaneService_CompleteJoin_FullMethodName           = "/openinfra.controlplane.v1.ControlPlaneService/CompleteJoin"
+	ControlPlaneService_ReportHeartbeat_FullMethodName        = "/openinfra.controlplane.v1.ControlPlaneService/ReportHeartbeat"
+	ControlPlaneService_RenewCertificate_FullMethodName       = "/openinfra.controlplane.v1.ControlPlaneService/RenewCertificate"
+	ControlPlaneService_SubmitWorkload_FullMethodName         = "/openinfra.controlplane.v1.ControlPlaneService/SubmitWorkload"
+	ControlPlaneService_GetWorkload_FullMethodName            = "/openinfra.controlplane.v1.ControlPlaneService/GetWorkload"
+	ControlPlaneService_StopWorkload_FullMethodName           = "/openinfra.controlplane.v1.ControlPlaneService/StopWorkload"
+	ControlPlaneService_SubscribeEvents_FullMethodName        = "/openinfra.controlplane.v1.ControlPlaneService/SubscribeEvents"
+	ControlPlaneService_SubmitProviderEvent_FullMethodName    = "/openinfra.controlplane.v1.ControlPlaneService/SubmitProviderEvent"
+	ControlPlaneService_GetProviderSubjectHead_FullMethodName = "/openinfra.controlplane.v1.ControlPlaneService/GetProviderSubjectHead"
 )
 
 // ControlPlaneServiceClient is the client API for ControlPlaneService service.
@@ -84,6 +85,14 @@ type ControlPlaneServiceClient interface {
 	// entry itself. A rejected entry is quarantined and returned as
 	// FAILED_PRECONDITION, not silently dropped (ADR-039 §6).
 	SubmitProviderEvent(ctx context.Context, in *SubmitProviderEventRequest, opts ...grpc.CallOption) (*SubmitProviderEventResponse, error)
+	// GetProviderSubjectHead (ADR-039 Amendment 1, issue #339) is read-only. A
+	// provider, authenticated by its own certificate, gets the stored head of
+	// one of its own PROVIDER_ATTESTED subjects: the latest entry the Control
+	// Plane holds, as the full signed envelope. It never returns another
+	// provider's subject, and it never returns anything the Control Plane
+	// signed. The Agent uses it before its first signature after a start, to
+	// see whether its own local head is behind.
+	GetProviderSubjectHead(ctx context.Context, in *GetProviderSubjectHeadRequest, opts ...grpc.CallOption) (*GetProviderSubjectHeadResponse, error)
 }
 
 type controlPlaneServiceClient struct {
@@ -193,6 +202,16 @@ func (c *controlPlaneServiceClient) SubmitProviderEvent(ctx context.Context, in 
 	return out, nil
 }
 
+func (c *controlPlaneServiceClient) GetProviderSubjectHead(ctx context.Context, in *GetProviderSubjectHeadRequest, opts ...grpc.CallOption) (*GetProviderSubjectHeadResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetProviderSubjectHeadResponse)
+	err := c.cc.Invoke(ctx, ControlPlaneService_GetProviderSubjectHead_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ControlPlaneServiceServer is the server API for ControlPlaneService service.
 // All implementations must embed UnimplementedControlPlaneServiceServer
 // for forward compatibility.
@@ -247,6 +266,14 @@ type ControlPlaneServiceServer interface {
 	// entry itself. A rejected entry is quarantined and returned as
 	// FAILED_PRECONDITION, not silently dropped (ADR-039 §6).
 	SubmitProviderEvent(context.Context, *SubmitProviderEventRequest) (*SubmitProviderEventResponse, error)
+	// GetProviderSubjectHead (ADR-039 Amendment 1, issue #339) is read-only. A
+	// provider, authenticated by its own certificate, gets the stored head of
+	// one of its own PROVIDER_ATTESTED subjects: the latest entry the Control
+	// Plane holds, as the full signed envelope. It never returns another
+	// provider's subject, and it never returns anything the Control Plane
+	// signed. The Agent uses it before its first signature after a start, to
+	// see whether its own local head is behind.
+	GetProviderSubjectHead(context.Context, *GetProviderSubjectHeadRequest) (*GetProviderSubjectHeadResponse, error)
 	mustEmbedUnimplementedControlPlaneServiceServer()
 }
 
@@ -283,6 +310,9 @@ func (UnimplementedControlPlaneServiceServer) SubscribeEvents(*SubscribeEventsRe
 }
 func (UnimplementedControlPlaneServiceServer) SubmitProviderEvent(context.Context, *SubmitProviderEventRequest) (*SubmitProviderEventResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SubmitProviderEvent not implemented")
+}
+func (UnimplementedControlPlaneServiceServer) GetProviderSubjectHead(context.Context, *GetProviderSubjectHeadRequest) (*GetProviderSubjectHeadResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetProviderSubjectHead not implemented")
 }
 func (UnimplementedControlPlaneServiceServer) mustEmbedUnimplementedControlPlaneServiceServer() {}
 func (UnimplementedControlPlaneServiceServer) testEmbeddedByValue()                             {}
@@ -460,6 +490,24 @@ func _ControlPlaneService_SubmitProviderEvent_Handler(srv interface{}, ctx conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ControlPlaneService_GetProviderSubjectHead_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetProviderSubjectHeadRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).GetProviderSubjectHead(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_GetProviderSubjectHead_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).GetProviderSubjectHead(ctx, req.(*GetProviderSubjectHeadRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ControlPlaneService_ServiceDesc is the grpc.ServiceDesc for ControlPlaneService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -498,6 +546,10 @@ var ControlPlaneService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SubmitProviderEvent",
 			Handler:    _ControlPlaneService_SubmitProviderEvent_Handler,
+		},
+		{
+			MethodName: "GetProviderSubjectHead",
+			Handler:    _ControlPlaneService_GetProviderSubjectHead_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{
