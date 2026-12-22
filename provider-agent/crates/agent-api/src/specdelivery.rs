@@ -80,6 +80,14 @@ pub const BLOCK_TIME_MILLIS: u64 = 3_000;
 /// hook strips it and decodes the payload.
 pub const SPEC_SALT_LEN: usize = agent_chain::codec::SPEC_SALT_BYTES;
 
+/// Wall-clock unix seconds (0 if the clock is before the epoch).
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// The pull path's deploy hook. Constructed once per process (agent-cli,
 /// pull mode) from the executor, the confirmation queue, the chain verifier
 /// and the local state; handed to agent-chain's delivery component as the
@@ -89,9 +97,39 @@ pub struct SpecDeliveryHandler {
     confirmations: Option<Arc<ConfirmationSubmitter>>,
     verifier: Arc<dyn ChainVerifier>,
     local_state: Arc<LocalState>,
+    functions: Option<Arc<dyn agent_core::invocation_service::FunctionRegistry>>,
+    /// Caps on delivered functions, when set (required when there is no static lease).
+    delivered_caps: Option<DeliveredCaps>,
+    /// Serializes the admission of function deliveries, so two deliveries cannot both
+    /// pass the cap check before either is stored.
+    function_gate: tokio::sync::Mutex<()>,
+}
+
+/// The caps on delivered functions (ADR-061 Stage 1, config `functions`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeliveredCaps {
+    pub max_count: u32,
+    pub max_memory_mb: u64,
 }
 
 impl SpecDeliveryHandler {
+    /// Turns on the caps on delivered functions. A delivery past either cap is
+    /// refused before it is stored or registered.
+    pub fn with_delivered_caps(mut self, caps: DeliveredCaps) -> Self {
+        self.delivered_caps = Some(caps);
+        self
+    }
+
+    /// Turns on function specs (ADR-045 Amendment 5). Without it a spec with a
+    /// function block is refused, never run as a workload.
+    pub fn with_functions(
+        mut self,
+        registry: Arc<dyn agent_core::invocation_service::FunctionRegistry>,
+    ) -> Self {
+        self.functions = Some(registry);
+        self
+    }
+
     pub fn new(
         executor: Arc<dyn Executor>,
         confirmations: Option<Arc<ConfirmationSubmitter>>,
@@ -103,7 +141,137 @@ impl SpecDeliveryHandler {
             confirmations,
             verifier,
             local_state,
+            functions: None,
+            delivered_caps: None,
+            function_gate: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// A verified function spec: validated, checked against the lease and its
+    /// commitment, then registered -- never deployed as a workload.
+    async fn register_function(
+        &self,
+        lease_id: u64,
+        block: &crate::proto::FunctionSpec,
+        lease: &agent_chain::codec::Lease,
+        scheduled: &agent_chain::codec::SchedulingRecord,
+        chain_now_ms: u64,
+        head_number: u64,
+    ) -> Result<(), String> {
+        let Some(registry) = self.functions.as_ref() else {
+            return Err(format!(
+                "lease {lease_id} carries a function spec, but this Agent has no functions \
+                 enabled: refusing it (never run as a workload)"
+            ));
+        };
+        let declaration = agent_core::invocation_service::FunctionDeclaration {
+            image_digest: block.image_digest.clone(),
+            memory_mb: block.memory_mb,
+            max_duration_ms: block.max_duration_ms,
+        };
+        agent_core::invocation_service::validate_declaration(&declaration)
+            .map_err(|reason| format!("the function block is refused: {reason}"))?;
+        // FC2: a function may run PER_FUNCTION_CONCURRENCY invocations at once, each with the
+        // function's memory, so the lease must cover all of them.
+        let slots = agent_core::invocation::PER_FUNCTION_CONCURRENCY as u64;
+        if u64::from(block.memory_mb) * slots > scheduled.ram {
+            return Err(format!(
+                "function memory {} MB x {slots} slots exceeds the on-chain commitment of {} MB for lease {lease_id}",
+                block.memory_mb, scheduled.ram
+            ));
+        }
+        let records = self
+            .local_state
+            .workloads_for_lease(&lease_id.to_string())
+            .map_err(|error| format!("local state read failed: {error}"))?;
+        if !records.is_empty() {
+            return Err(format!(
+                "lease {lease_id} already has a workload on this Agent: a function cannot share it"
+            ));
+        }
+        // Check 4 for functions, as for workloads: a lease the chain already confirmed
+        // must still have its stored function here, or the Agent has lost state (or a
+        // foreign confirmation) and refuses rather than registering again.
+        let confirmation = self
+            .verifier
+            .read_confirmation(lease_id)
+            .await
+            .map_err(|error| format!("chain read failed: {error}"))?;
+        let stored = self
+            .local_state
+            .functions()
+            .map_err(|error| format!("local state read failed: {error}"))?
+            .iter()
+            .any(|record| record.lease_id == lease_id);
+        if confirmation != 0 && !stored {
+            return Err(format!(
+                "lease {lease_id} is confirmed on chain but no stored function for it is visible \
+                 (lost state or a foreign confirmation): refusing to register it again"
+            ));
+        }
+        // Admission: the caps count what is stored now, excluding this lease, so the
+        // share of a lease that ended is free again once its record is removed.
+        let _admission = self.function_gate.lock().await;
+        // FC1: without both caps a delivered function is refused, whatever else the
+        // config holds. A missing cap is no limit, so there is no admission without them.
+        let Some(caps) = self.delivered_caps else {
+            return Err(format!(
+                "delivered functions need both functions.max_delivered and \
+                 functions.max_delivered_memory_mb above zero: lease {lease_id} refused"
+            ));
+        };
+        let held = self
+            .local_state
+            .functions()
+            .map_err(|error| format!("local state read failed: {error}"))?;
+        let others: Vec<_> = held.iter().filter(|r| r.lease_id != lease_id).collect();
+        if others.len() as u64 + 1 > u64::from(caps.max_count) {
+            return Err(format!(
+                "delivered functions are at their cap of {} on this Agent: lease {lease_id} refused",
+                caps.max_count
+            ));
+        }
+        // FC2: a function may run up to PER_FUNCTION_CONCURRENCY invocations at once, each
+        // with its own memory, so the cap counts that many slots per function.
+        let slots = agent_core::invocation::PER_FUNCTION_CONCURRENCY as u64;
+        let total: u64 = others
+            .iter()
+            .map(|r| u64::from(r.memory_mb) * slots)
+            .sum::<u64>()
+            + u64::from(block.memory_mb) * slots;
+        if total > caps.max_memory_mb {
+            return Err(format!(
+                "delivered functions would total {total} MB on this Agent, over its cap of {} MB: lease {lease_id} refused",
+                caps.max_memory_mb
+            ));
+        }
+        let end = estimates_lease_end(chain_now_ms, head_number, lease.end);
+        let end_unix = u64::try_from(end.seconds).unwrap_or(0);
+        // Durable before registered: a restart re-registers from the store, because
+        // the pull watcher does not re-deliver a confirmed lease with no workload record.
+        self.local_state
+            .store_function(&agent_core::local_state::StoredFunction {
+                lease_id,
+                image_digest: block.image_digest.clone(),
+                memory_mb: block.memory_mb,
+                max_duration_ms: declaration.max_duration_ms,
+                lease_end_unix: end_unix,
+            })
+            .map_err(|error| format!("function store write failed: {error}"))?;
+        registry.register(lease_id, &declaration, end_unix)?;
+        // The chain read above showed the lease live, so calls may run now.
+        registry.mark_live(lease_id, now_unix());
+        // The same confirmation the workload path queues after its deploy: the chain
+        // learns the function is live, single-flight through the submitter.
+        if let Some(submitter) = self.confirmations.as_ref() {
+            submitter.enqueue(lease_id);
+        }
+        info!(
+            lease_id,
+            memory_mb = block.memory_mb,
+            "function registered from a verified spec (ADR-045 Amendment 5); not deployed as a workload"
+        );
+        Ok(())
     }
 }
 
@@ -137,6 +305,21 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                  serialization is not this Agent's pinned form)"
             )
         })?;
+
+        // -- ADR-045 Amendment 5: a spec with a function block is a function, never
+        // a workload. Returning here keeps it off the deploy path below.
+        if let Some(block) = request.function.as_ref() {
+            return self
+                .register_function(
+                    lease_id,
+                    block,
+                    &lease,
+                    &scheduled,
+                    chain_now_ms,
+                    head_number,
+                )
+                .await;
+        }
 
         // -- ADR-051 §3: the sealed spec's secret section is checked against
         // the accepted limits here, before any chain read; the executor then
@@ -303,6 +486,45 @@ mod tests {
     use crate::proto::SecretFile;
     use agent_chain::codec::{Lease, LeaseState, SchedulingRecord};
 
+    /// The shared vector the tenant builder (Go) produced for a function spec decodes
+    /// here with its function block: the Rust decoder and the Go encoder agree on
+    /// field 18, and the commitment is the one the chain will hold.
+    #[test]
+    fn a_tenant_built_function_spec_decodes_with_its_block() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../agent-chain/testdata/spec-commitment-vectors.json"
+        ))
+        .unwrap();
+        let case = doc["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| {
+                c["name"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("v3: the tenant builder"))
+            })
+            .expect("the builder's function vector");
+        let spec = hex::decode(case["spec_hex"].as_str().unwrap()).unwrap();
+        let request = DeployRequest::decode(&spec[SPEC_SALT_LEN..]).expect("the payload decodes");
+        let block = request.function.expect("the function block (field 18)");
+        assert_eq!(
+            block.image_digest,
+            "registry.example/fn:1@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(block.memory_mb, 128);
+        assert_eq!(block.max_duration_ms, 5000);
+        assert_eq!(request.workload_id, "67e55044-10b1-426f-9247-bb680e5fe0c8");
+        assert!(
+            request.image.is_empty(),
+            "a function carries no workload image"
+        );
+        assert_eq!(
+            hex::encode(agent_chain::codec::spec_commitment(&spec).unwrap()),
+            case["hash"].as_str().unwrap()
+        );
+    }
+
     /// A recording executor double: captures every DeployRequest, returns a
     /// fixed container id. The REAL executor's validations are the push
     /// path's own (tested there); this double isolates THIS hook's logic.
@@ -435,8 +657,12 @@ mod tests {
     }
 
     fn verified(spec: Vec<u8>) -> VerifiedSpec {
+        verified_on(4294967303, spec)
+    }
+
+    fn verified_on(lease_id: u64, spec: Vec<u8>) -> VerifiedSpec {
         VerifiedSpec {
-            lease_id: 4294967303,
+            lease_id,
             spec_bytes: spec,
             lease: Lease {
                 provider: [0x11; 32],
@@ -450,7 +676,8 @@ mod tests {
                 workload_id_hash: [0x44; 32],
                 provider: [0x11; 32],
                 cpu: 2000,
-                ram: 512,
+                // FC2: a function's four slots must fit this commitment (4 x 256 MB = 1024 MB).
+                ram: 4096,
                 storage: 10,
                 scheduled_at: 90,
             },
@@ -540,6 +767,299 @@ mod tests {
         );
     }
 
+    /// Records what the function branch registers.
+    #[derive(Default)]
+    struct RecordingRegistry {
+        registered: std::sync::Mutex<
+            Vec<(
+                u64,
+                agent_core::invocation_service::FunctionDeclaration,
+                u64,
+            )>,
+        >,
+    }
+
+    impl agent_core::invocation_service::FunctionRegistry for RecordingRegistry {
+        fn register(
+            &self,
+            lease_id: u64,
+            declaration: &agent_core::invocation_service::FunctionDeclaration,
+            lease_end_unix: u64,
+        ) -> Result<(), String> {
+            self.registered
+                .lock()
+                .unwrap()
+                .push((lease_id, declaration.clone(), lease_end_unix));
+            Ok(())
+        }
+
+        fn mark_live(&self, _lease_id: u64, _now_unix: u64) {}
+    }
+
+    fn function_spec(digest: &str, memory_mb: u32, max_duration_ms: u64) -> Vec<u8> {
+        let request = DeployRequest {
+            workload_id: "fn-1".to_string(),
+            function: Some(crate::proto::FunctionSpec {
+                image_digest: digest.to_string(),
+                memory_mb,
+                max_duration_ms,
+            }),
+            ..Default::default()
+        };
+        let mut out = vec![0xa5u8; SPEC_SALT_LEN];
+        out.extend_from_slice(&request.encode_to_vec());
+        out
+    }
+
+    fn pinned(digest_hex: char) -> String {
+        format!(
+            "registry.example/fn@sha256:{}",
+            digest_hex.to_string().repeat(64)
+        )
+    }
+
+    #[tokio::test]
+    async fn a_function_spec_registers_and_is_never_deployed_as_a_workload() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = Arc::new(RecordingRegistry::default());
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler = handler
+            .with_functions(Arc::clone(&registry) as Arc<_>)
+            .with_delivered_caps(DeliveredCaps {
+                max_count: 4,
+                max_memory_mb: 4096,
+            });
+
+        handler
+            .on_verified_spec(verified(function_spec(&pinned('a'), 256, 0)))
+            .await
+            .expect("a valid function spec registers under both caps");
+
+        assert!(
+            executor.deploys.lock().unwrap().is_empty(),
+            "no workload deploy"
+        );
+        let registered = registry.registered.lock().unwrap();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0].0, 4294967303);
+        assert_eq!(registered[0].1.memory_mb, 256);
+        assert_eq!(registered[0].1.max_duration_ms, 0);
+        // lease_end = chain_now + (5000 - 100) × 3000 ms, in whole seconds.
+        assert_eq!(
+            registered[0].2,
+            1_700_000_000 + 4900 * BLOCK_TIME_MILLIS / 1000
+        );
+    }
+
+    /// The delivered-function cap by count: a delivery past it is refused before it
+    /// is stored or registered.
+    #[tokio::test]
+    async fn delivered_functions_are_capped_by_count() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = Arc::new(RecordingRegistry::default());
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler = handler
+            .with_functions(Arc::clone(&registry) as Arc<_>)
+            .with_delivered_caps(DeliveredCaps {
+                max_count: 1,
+                max_memory_mb: 4096,
+            });
+        handler
+            .on_verified_spec(verified_on(1, function_spec(&pinned('a'), 128, 0)))
+            .await
+            .expect("the first function fits the cap");
+        let err = handler
+            .on_verified_spec(verified_on(2, function_spec(&pinned('b'), 128, 0)))
+            .await
+            .expect_err("the second is over the count cap");
+        assert!(err.contains("cap of 1"), "{err}");
+        assert_eq!(
+            registry.registered.lock().unwrap().len(),
+            1,
+            "nothing is registered past the cap"
+        );
+    }
+
+    /// The delivered-function cap by total memory: a function that would take the
+    /// total over the cap, or that is over it alone, is refused.
+    #[tokio::test]
+    async fn delivered_functions_are_capped_by_total_memory() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = Arc::new(RecordingRegistry::default());
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler = handler
+            .with_functions(Arc::clone(&registry) as Arc<_>)
+            .with_delivered_caps(DeliveredCaps {
+                max_count: 10,
+                max_memory_mb: 1200,
+            });
+        // Each function counts 4 slots (PER_FUNCTION_CONCURRENCY): 256 MB is 1024 MB.
+        handler
+            .on_verified_spec(verified_on(1, function_spec(&pinned('a'), 256, 0)))
+            .await
+            .expect("256 MB x 4 slots fits 1200 MB");
+        let err = handler
+            .on_verified_spec(verified_on(2, function_spec(&pinned('b'), 128, 0)))
+            .await
+            .expect_err("1024 + 512 is over 1200 MB");
+        assert!(err.contains("over its cap of 1200"), "{err}");
+        let alone = handler
+            .on_verified_spec(verified_on(3, function_spec(&pinned('c'), 400, 0)))
+            .await
+            .expect_err("one function over the total cap is refused by itself");
+        assert!(alone.contains("over its cap of 1200"), "{alone}");
+        assert_eq!(registry.registered.lock().unwrap().len(), 1);
+    }
+
+    /// FC2, the lease half: a function's four slots must fit the memory the lease committed.
+    /// 256 MB x 4 = 1024 MB is over a 512 MB commitment, so it is refused.
+    #[tokio::test]
+    async fn a_function_needs_all_its_slots_committed_on_chain() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = Arc::new(RecordingRegistry::default());
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler = handler
+            .with_functions(Arc::clone(&registry) as Arc<_>)
+            .with_delivered_caps(DeliveredCaps {
+                max_count: 4,
+                max_memory_mb: 4096,
+            });
+        let mut short = verified_on(1, function_spec(&pinned('a'), 256, 0));
+        short.scheduled.ram = 512;
+        let err = handler
+            .on_verified_spec(short)
+            .await
+            .expect_err("256 MB x 4 slots is over a 512 MB commitment");
+        assert!(err.contains("x 4 slots"), "{err}");
+        assert!(registry.registered.lock().unwrap().is_empty());
+    }
+
+    /// FC1: a delivered function is refused when either cap is unset, even with no other
+    /// function and a reserved function configured elsewhere.
+    #[tokio::test]
+    async fn a_delivered_function_is_refused_without_both_caps() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = Arc::new(RecordingRegistry::default());
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler = handler.with_functions(Arc::clone(&registry) as Arc<_>);
+        let err = handler
+            .on_verified_spec(verified_on(1, function_spec(&pinned('a'), 128, 0)))
+            .await
+            .expect_err("no caps: refused");
+        assert!(err.contains("need both"), "{err}");
+        assert!(registry.registered.lock().unwrap().is_empty());
+    }
+
+    /// A lease that ends frees its share: the sweep removes its stored record, and the
+    /// next delivery then fits the cap.
+    #[tokio::test]
+    async fn the_share_of_an_ended_lease_is_free_again() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = Arc::new(RecordingRegistry::default());
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler = handler
+            .with_functions(Arc::clone(&registry) as Arc<_>)
+            .with_delivered_caps(DeliveredCaps {
+                max_count: 1,
+                max_memory_mb: 4096,
+            });
+        handler
+            .on_verified_spec(verified_on(1, function_spec(&pinned('a'), 128, 0)))
+            .await
+            .expect("the first fits");
+        assert!(handler
+            .on_verified_spec(verified_on(2, function_spec(&pinned('b'), 128, 0)))
+            .await
+            .is_err());
+        handler
+            .local_state
+            .remove_function(1)
+            .expect("the sweep removes the ended lease's record");
+        handler
+            .on_verified_spec(verified_on(2, function_spec(&pinned('b'), 128, 0)))
+            .await
+            .expect("the freed share admits the next function");
+    }
+
+    #[tokio::test]
+    async fn a_function_confirmed_on_chain_without_its_stored_record_is_refused() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = Arc::new(RecordingRegistry::default());
+        // Confirmation 7: the chain says this lease was already confirmed.
+        let (handler, _dir) = handler(Arc::clone(&executor), 7);
+        let handler = handler.with_functions(Arc::clone(&registry) as Arc<_>);
+        let err = handler
+            .on_verified_spec(verified(function_spec(&pinned('f'), 256, 0)))
+            .await
+            .expect_err("a confirmed lease with no stored function is refused");
+        assert!(err.contains("no stored function"), "{err}");
+        assert!(registry.registered.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_or_unsupported_function_block_is_refused_and_nothing_registers() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = Arc::new(RecordingRegistry::default());
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let with = handler.with_functions(Arc::clone(&registry) as Arc<_>);
+
+        // A tag is not an image pin (ADR-061 §3).
+        assert!(with
+            .on_verified_spec(verified(function_spec(
+                "registry.example/fn:latest",
+                256,
+                0
+            )))
+            .await
+            .is_err());
+        // Memory above the on-chain commitment (512 MB in the fixture).
+        assert!(with
+            .on_verified_spec(verified(function_spec(&pinned('b'), 1024, 0)))
+            .await
+            .is_err());
+        // Memory above the Agent's own cap.
+        assert!(with
+            .on_verified_spec(verified(function_spec(&pinned('c'), 513, 0)))
+            .await
+            .is_err());
+        // A duration above the 300 s cap.
+        assert!(with
+            .on_verified_spec(verified(function_spec(&pinned('d'), 256, 300_001)))
+            .await
+            .is_err());
+
+        assert!(registry.registered.lock().unwrap().is_empty());
+        assert!(executor.deploys.lock().unwrap().is_empty());
+
+        // Without functions enabled the block is refused, never run as a workload.
+        let (plain, _dir2) = handler_plain(Arc::clone(&executor));
+        assert!(plain
+            .on_verified_spec(verified(function_spec(&pinned('e'), 256, 0)))
+            .await
+            .is_err());
+        assert!(executor.deploys.lock().unwrap().is_empty());
+    }
+
+    fn handler_plain(executor: Arc<RecordingExecutor>) -> (SpecDeliveryHandler, tempfile::TempDir) {
+        handler(executor, 0)
+    }
+
     #[tokio::test]
     async fn a_spec_with_secrets_reaches_the_executor_and_a_bad_set_does_not() {
         let executor = Arc::new(RecordingExecutor {
@@ -593,6 +1113,13 @@ mod tests {
         });
         let (handler, _dir) = handler(Arc::clone(&executor), 0);
         let handler: &dyn VerifiedSpecHandler = &handler;
+        // This test is about workload limits against a 512 MB commitment, not the function
+        // slots: the shared helper commits 4096 MB for functions, so set 512 here.
+        let verified = |spec: Vec<u8>| {
+            let mut v = verified(spec);
+            v.scheduled.ram = 512;
+            v
+        };
 
         // 3 cores = 3000 millicores > the committed 2000.
         let error = handler
