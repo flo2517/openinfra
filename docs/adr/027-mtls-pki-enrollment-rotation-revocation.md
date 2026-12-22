@@ -358,10 +358,16 @@ each with its own CA. So the Agent names its Portals by key.
    | Anything else | nothing; the handshake is refused |
 
    A new RPC is Portal-only until it is added to the validator row. The validator allowlist is
-   read on each request, not only at the handshake.
+   read on each request, not only at the handshake. Every pinned Portal has the same rights over
+   the whole node: it can stop any workload and delete any volume, whichever Portal placed it.
+   The validator list arrives with the heartbeat answer and expires 10 minutes after the last one,
+   so an Agent cut off from all its Portals stops answering validators after that. Validators
+   already find Agents through a Portal (ADR-013 §2), so this adds no Portal dependency of its own.
 3. **Several keys may be pinned at once** (at most 32). This covers several Portals and rotation:
-   add the new key to the Agents, switch the Portal's certificate, then remove the old key. Removing
-   a key takes effect at the next Agent start.
+   add the new key to the Agents, switch the Portal's certificate, then remove the old key. The
+   running Agent re-reads `config.yaml` and the key file every 5 seconds, so both steps apply
+   without a restart, including to connections already open. If a source cannot be read or parsed,
+   no key is pinned until it can. A key has no expiry of its own: removing it is how it is revoked.
 4. **No key means no Portal.** An Agent in `chain_mode: off` or `verify` with no key refuses to
    start. An Agent in `pull` mode, which takes its work from the chain (ADR-044), starts and refuses
    every Portal RPC.

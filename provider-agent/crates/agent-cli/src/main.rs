@@ -450,11 +450,11 @@ async fn handle_start(dev: bool) -> Result<()> {
     // ADR-027 Amendment 1: who may command this Agent is resolved before
     // anything starts, so a missing or malformed key is a start-up refusal.
     // The --dev listener is loopback plaintext and identifies no caller.
-    let portals = if dev {
+    let portals = mtls::LivePortalKeys::from(if dev {
         agent_core::PortalKeys::default()
     } else {
         authz::startup_portal_keys(&config)?
-    };
+    });
     // Issue #228 Phase A (ADR-044 §8, design §7.2/§7.3): build the chain
     // verifier from config at startup. `chain_mode = off` (the default)
     // builds nothing and changes nothing -- today's behaviour exactly
@@ -978,6 +978,10 @@ async fn handle_start(dev: bool) -> Result<()> {
             validator_allowlist.clone(),
         )
         .await?;
+        // A removed or added key applies without a restart.
+        authz::spawn_reload(portals.clone(), || {
+            Ok(load_config()?.control_plane.load_portal_keys()?)
+        });
         info!(%addr, portal_keys = portals.len(), "gRPC server listening with mandatory mTLS (pinned Portal keys and active Network Validator keys)");
         // One gate around the whole router: every registered service sits behind
         // it, and a method reaches a handler only if a policy table lists it.
