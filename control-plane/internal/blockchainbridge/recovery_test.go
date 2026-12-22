@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -31,7 +32,13 @@ type stalledNode struct {
 	// on it, and includes the call again one block later.
 	replaceOnce bool
 	replaced    uint64
+	// values answers state_getStorage for one key at one block: two forks
+	// hold different values under the same key.
+	values map[storedAt]string
+	keys   []string // state_getKeysPaged
 }
+
+type storedAt struct{ key, block string }
 
 func (n *stalledNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	raw, _ := io.ReadAll(r.Body)
@@ -96,8 +103,15 @@ func (n *stalledNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "system_accountNextIndex":
 		n.pendingNonces++
 		answer["result"] = 3
+	case "state_getKeysPaged":
+		answer["result"] = n.keys
 	case "state_getStorage":
+		key, _ := request.Params[0].(string)
+		block, _ := request.Params[1].(string)
+		value, held := n.values[storedAt{key, block}]
 		switch {
+		case held:
+			answer["result"] = value
 		case request.Params[0] == escrowPausedStorageKey() && n.paused:
 			answer["result"] = "0x01"
 		default:
@@ -221,5 +235,110 @@ func TestThePauseIsNotLiftedWhileFinalityIsStalled(t *testing.T) {
 	}
 	if len(node.extrinsics) != 0 {
 		t.Fatal("a call was submitted")
+	}
+}
+
+func TestAProposalMatchesOnlyItsOwnCode(t *testing.T) {
+	code := []byte{0, 'a', 's', 'm', 1}
+	proposal := GovernanceProposal{Call: encodeAuthorizeUpgradeCall(UpgradeCodeHash(code))}
+	if !ProposesUpgrade(proposal, code) {
+		t.Fatal("the proposed code does not match")
+	}
+	if ProposesUpgrade(proposal, []byte{0, 'a', 's', 'm', 2}) {
+		t.Fatal("another code matches")
+	}
+}
+
+func TestOnlyABlockAnswerMayExceedTheResponseBound(t *testing.T) {
+	large := strings.Repeat("0", maxRPCResponseBytes+1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct{ ID uint64 }
+		_ = json.NewDecoder(r.Body).Decode(&request)
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": map[string]any{
+			"block": map[string]any{"header": map[string]any{"number": "0x1"}, "extrinsics": []string{large}},
+		}})
+	}))
+	t.Cleanup(server.Close)
+	rpc, err := NewRPCClient(server.URL, &http.Client{})
+	if err != nil {
+		t.Fatalf("configure RPC: %v", err)
+	}
+	if _, err := rpc.Block(context.Background(), "0x00"); err != nil {
+		t.Fatalf("a block that carries a runtime upgrade: %v", err)
+	}
+	if _, err := rpc.RuntimeVersion(context.Background()); err == nil {
+		t.Fatal("another answer past the bound was accepted")
+	}
+}
+
+// proposalRecord is Governance.Proposals[id] for a proposal still being voted
+// on that authorizes code.
+func proposalRecord(code []byte) string {
+	call := encodeAuthorizeUpgradeCall(UpgradeCodeHash(code))
+	record := append(make([]byte, 32), compactUint(uint64(len(call)))...)
+	record = append(record, call...)
+	record = append(record, make([]byte, 32+4)...) // call hash, created at
+	record = append(record, 0, 0)                  // voting, no votes
+	return "0x" + hex.EncodeToString(record)
+}
+
+// A proposal number names one proposal per fork. The vote is signed from a
+// block below the best one, so what that block holds is what counts.
+func TestAProposalIsReadAtTheBlockTheCallIsSignedFrom(t *testing.T) {
+	code, other := []byte{0, 'a', 's', 'm', 1}, []byte{0, 'a', 's', 'm', 2}
+	key := governanceProposalStorageKey(3)
+	const best, anchor = 200, 200 - recoveryAnchorDepth
+
+	for name, atAnchor := range map[string]string{"another proposal": proposalRecord(other), "no proposal": ""} {
+		node := &stalledNode{finalized: 10, best: best, values: map[storedAt]string{
+			{key, blockHashHex(best)}: proposalRecord(code),
+		}}
+		want := ErrProposalNotHeld
+		if atAnchor != "" {
+			node.values[storedAt{key, blockHashHex(anchor)}], want = atAnchor, ErrOtherProposal
+		}
+		registrar := stalledRegistrar(t, node)
+		if _, _, err := registrar.VoteProposal(context.Background(), 3, true, code, true); !errors.Is(err, want) {
+			t.Errorf("approval with %s at the anchor: %v", name, err)
+		}
+		if _, err := registrar.ExecuteUpgradeProposal(context.Background(), 3, code, true); !errors.Is(err, want) {
+			t.Errorf("execution with %s at the anchor: %v", name, err)
+		}
+		if atAnchor == "" {
+			if _, _, err := registrar.VoteProposal(context.Background(), 3, false, nil, true); !errors.Is(err, want) {
+				t.Errorf("rejection with %s at the anchor: %v", name, err)
+			}
+		}
+		if len(node.extrinsics) != 0 {
+			t.Errorf("with %s at the anchor, %d calls were signed and sent", name, len(node.extrinsics))
+		}
+	}
+}
+
+func TestAnExecutionThatAuthorizesOtherCodeIsAnError(t *testing.T) {
+	code := []byte{0, 'a', 's', 'm', 1}
+	const best, anchor, included = 200, 200 - recoveryAnchorDepth, 201
+	authorized := UpgradeCodeHash([]byte{0, 'a', 's', 'm', 2})
+	node := &stalledNode{finalized: 10, best: best, values: map[storedAt]string{
+		{governanceProposalStorageKey(3), blockHashHex(anchor)}: proposalRecord(code),
+		{authorizedUpgradeKey(), blockHashHex(included)}:        "0x" + hex.EncodeToString(append(authorized[:], 1)),
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, err := stalledRegistrar(t, node).ExecuteUpgradeProposal(ctx, 3, code, true)
+	if err == nil || !strings.Contains(err.Error(), "not this file's") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestASecondProposalOfTheSameCodeIsRefused(t *testing.T) {
+	code := []byte{0, 'a', 's', 'm', 1}
+	key := governanceProposalStorageKey(3)
+	node := &stalledNode{finalized: 10, best: 200, keys: []string{key}, values: map[storedAt]string{
+		{key, blockHashHex(200)}: proposalRecord(code),
+	}}
+	_, _, err := stalledRegistrar(t, node).ProposeUpgrade(context.Background(), UpgradeCodeHash(code), true, false)
+	if !errors.Is(err, ErrAlreadyProposed) || len(node.extrinsics) != 0 {
+		t.Fatalf("got %v with %d calls sent", err, len(node.extrinsics))
 	}
 }
