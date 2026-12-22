@@ -845,3 +845,195 @@ mod backup_job_tests {
         assert!(engine.calls.lock().unwrap().is_empty());
     }
 }
+
+#[cfg(test)]
+mod caller_tests {
+    use super::*;
+    use crate::caller::{gate, place, spec_from_block, DatabasePath, EpochReader};
+    use agent_api::proto::DatabaseBlock;
+
+    struct Epoch(Result<Observation<String>, ()>);
+    impl EpochReader for Epoch {
+        fn finalized(&self) -> Result<Observation<String>, PgError> {
+            self.0
+                .clone()
+                .map_err(|_| PgError::Refused("no finalized epoch".into()))
+        }
+    }
+
+    fn policy_on() -> agent_executor::TenantNetworkPolicy {
+        agent_executor::policy_for_tests(&agent_core::ExecutorSettings {
+            tenant_networks: true,
+            tenant_network_denied_accounts: Some(Vec::new()),
+            ..Default::default()
+        })
+        .expect("policy")
+    }
+
+    fn block() -> DatabaseBlock {
+        DatabaseBlock {
+            engine: "postgresql".into(),
+            version: 18,
+            image: DIGEST.into(),
+            members: 1,
+            storage_bytes: 1 << 30,
+            memory_bytes: 512 << 20,
+            nano_cpus: 1_000_000_000,
+            pids_limit: 256,
+            username: "tenant".into(),
+            database: "app".into(),
+            server_key: vec![9u8; 32],
+        }
+    }
+
+    fn live_epoch() -> Epoch {
+        Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }))
+    }
+
+    fn path<'a>(
+        enabled: bool,
+        epochs: &'a Epoch,
+        policy: &'a agent_executor::TenantNetworkPolicy,
+    ) -> DatabasePath<'a> {
+        DatabasePath {
+            enabled,
+            container_bytes: 1 << 30,
+            max_staleness_ms: 10_000,
+            epochs,
+            policy,
+        }
+    }
+
+    #[test]
+    fn a_block_is_refused_while_the_flag_is_off() {
+        let (e, a) = (live_epoch(), policy_on());
+        let b = block();
+        assert!(matches!(
+            gate(&path(false, &e, &a), Some(&b)),
+            Err(PgError::Refused(_))
+        ));
+        assert!(!gate(&path(false, &e, &a), None).unwrap());
+        assert!(gate(&path(true, &e, &a), Some(&b)).unwrap());
+    }
+
+    #[tokio::test]
+    async fn with_the_flag_off_nothing_is_created() {
+        let engine = FakeEngine::default();
+        let st = store("caller-off");
+        let (e, a) = (live_epoch(), policy_on());
+        let r = place(
+            &engine,
+            &st,
+            &path(false, &e, &a),
+            Some(&block()),
+            Uuid::new_v4(),
+            TenantAccount::from_committed_lease([7u8; 32]),
+            1,
+        )
+        .await;
+        assert!(matches!(r, Err(PgError::Refused(_))));
+        assert!(engine.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_spec_without_a_database_places_nothing() {
+        let engine = FakeEngine::default();
+        let st = store("caller-none");
+        let (e, a) = (live_epoch(), policy_on());
+        let r = place(
+            &engine,
+            &st,
+            &path(true, &e, &a),
+            None,
+            Uuid::new_v4(),
+            TenantAccount::from_committed_lease([7u8; 32]),
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(r.is_none());
+        assert!(engine.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn with_the_flag_on_the_block_places_on_the_tenant_network() {
+        let engine = FakeEngine::default();
+        let st = store("caller-on");
+        let (e, a) = (live_epoch(), policy_on());
+        let (_inst, fence) = place(
+            &engine,
+            &st,
+            &path(true, &e, &a),
+            Some(&block()),
+            Uuid::new_v4(),
+            TenantAccount::from_committed_lease([7u8; 32]),
+            1,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(fence.check_write(2).is_ok());
+        let created = engine.created.lock().unwrap();
+        assert_eq!(
+            created[0].network.as_ref().map(|n| n.name().to_string()),
+            Some(granted_network().name().to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_epoch_creates_nothing() {
+        let engine = FakeEngine::default();
+        let st = store("caller-epoch");
+        let (e, a) = (Epoch(Err(())), policy_on());
+        assert!(place(
+            &engine,
+            &st,
+            &path(true, &e, &a),
+            Some(&block()),
+            Uuid::new_v4(),
+            TenantAccount::from_committed_lease([7u8; 32]),
+            1,
+        )
+        .await
+        .is_err());
+        assert!(engine.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_block_must_be_stage_one() {
+        let w = Uuid::new_v4();
+        assert!(spec_from_block(&block(), w, 1 << 30).is_ok());
+        for bad in [
+            DatabaseBlock {
+                version: 16,
+                ..block()
+            },
+            DatabaseBlock {
+                members: 2,
+                ..block()
+            },
+            DatabaseBlock {
+                engine: "mysql".into(),
+                ..block()
+            },
+            DatabaseBlock {
+                image: "postgres:18".into(),
+                ..block()
+            },
+            DatabaseBlock {
+                server_key: vec![1u8; 31],
+                ..block()
+            },
+            DatabaseBlock {
+                storage_bytes: 0,
+                ..block()
+            },
+        ] {
+            assert!(spec_from_block(&bad, w, 1 << 30).is_err());
+        }
+    }
+}
