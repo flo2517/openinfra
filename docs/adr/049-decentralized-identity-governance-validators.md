@@ -10,7 +10,9 @@ added, the ADR-048 key-algorithm line added to §4, and the branch rebased on `m
 Accepted via PR #219.
 
 **Amendment 4 (Accepted, 2026-12-21).** The owner chose that a validator votes only after the sitting
-validators have admitted it, on proposals created from then on. See Amendment 4 below.
+validators have admitted it, on proposals created from then on. See Amendment 4 below. On 2026-12-22
+the owner accepted its rule for suspended members, and the answer to lost keys: six members with
+backed-up keys now, offline recovery keys before real money (Amendment 5, design still proposed).
 
 The owner settled every open question in the same comment, recorded verbatim:
 
@@ -1062,9 +1064,9 @@ admitting a replacement; once three are active the suspended one no longer count
 removed. Proposals made before the replacement was admitted then fall below the floor and have to be
 made again. With two of three suspended, governance halts.
 
-This rule was added while implementing the amendment, for the owner to confirm with its review. It
-changes how §1's floor counts: two active validators and one suspended one are enough, where §1
-required three active.
+The owner accepted this rule on 2026-12-22. It changes how §1's floor counts: two active validators
+and one suspended one are enough, where §1 required three active. The known limit: with two of three
+suspended, everything governance does stops.
 
 Elsewhere in this ADR, "two thirds of `ActiveValidatorSet`" now reads as two thirds of the
 proposal's electorate. Committee work (challenges, evidence, rounds) is unchanged and needs no
@@ -1089,12 +1091,63 @@ admission.
   is stopped. A suspended validator can submit no evidence, close and dispute no round, and neither
   propose nor vote.
 - Lost keys and operators who stop voting are not suspensions. If more than a third of the
-  electorate cannot vote, governance cannot recover by itself; that recovery is not decided here.
+  electorate cannot vote, governance cannot recover by itself (Amendment 5).
 
 ### Consequences
 
 - The sitting members decide who joins them. On a chain without a sudo key, a halted governance
-  cannot reinstate anyone. Keeping more than three members is therefore an operating rule.
+  cannot reinstate anyone. The operating rule (owner, 2026-12-22) is at least six members, each
+  with a backed-up copy of its key. Genesis and the chain specification still enforce three.
 - With exactly three active admitted validators, none of them can exit before a fourth is admitted.
 - A suspension is itself a proposal, so stopping a validator takes the vote and the timelock.
 - Admission does not change who may hold one of the `MaxValidators` seats.
+
+## Amendment 5: offline recovery keys (principle accepted, design proposed)
+
+The owner accepted the principle on 2026-12-22: before the chain carries real value, a set of offline
+recovery keys can admit new members, and do nothing else, after a public delay of 7 days. The design
+below is **proposed**. Nothing is implemented.
+
+### Problem
+
+Amendment 4 leaves one dead end. When more than a third of the electorate cannot vote, no proposal
+can pass, so no proposal can admit a replacement, and without a sudo key there is no other way in.
+
+### Proposed design
+
+- **Keys.** Genesis names the recovery public keys and a threshold, proposed as 3 of 5. They are held
+  offline, by different people, and are not validator keys. They hold no funds and pass no other
+  origin check. A running chain receives them through a governance upgrade, so it needs a working
+  governance at that moment.
+- **Request.** `propose_recovery(validators, signatures)` can be submitted by any account, which pays
+  the fee. It needs at least the threshold of distinct recovery signatures over a domain tag, the
+  genesis hash, a recovery nonce and the sorted list of validators, so a request is signed offline and
+  cannot be replayed on this chain or another.
+- **Delay.** One request can be pending. It is announced in an event and waits `7 * DAYS`.
+- **Effect.** After the delay, anyone may call `execute_recovery()` within an execution window. It
+  admits the listed accounts that are then active validators, exactly as `admit_validator` does, up
+  to `MaxVotes`. It can do nothing else: no removal, no suspension, no change of thresholds, no other
+  call.
+
+Recovered members vote only on proposals created afterwards. If `L` of `N` admitted members cannot
+vote, the request must list at least `3L - N` new ones (three for two lost out of three, three for
+three lost out of six). Governance can then suspend and remove the members who are gone.
+
+A replacement registers and bonds like any validator, which needs no governance vote. It does need a
+free seat among the `MaxValidators`.
+
+### Still to decide
+
+The accepted principle does not cover these. Each has a recommendation.
+
+1. **Cancelling a pending request.** Recommended: an ordinary proposal can cancel it. A governance
+   that still works can then refuse a request it did not ask for, for instance after recovery keys
+   are stolen. A halted governance cannot vote, so it cannot block the case recovery exists for.
+   Without this, whoever holds the threshold of recovery keys can add members after 7 days.
+2. **Replacing the recovery keys.** Recommended: an ordinary proposal can replace the whole set.
+3. **The threshold.** Recommended: 3 of 5, which tolerates two lost recovery keys.
+
+### Condition
+
+This must be implemented and rehearsed on a test network before the chain carries real value. It is
+not needed for a test network, which can be restarted from genesis.
