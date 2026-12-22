@@ -11,7 +11,8 @@ use agent_api::proto::SecretFile;
 use agent_core::epoch_fence::{EpochFence, Refusal};
 use agent_core::local_state::VolumeMount;
 use agent_executor::{
-    ContainerEngine, ContainerSpec, ExecutorError, SecretStore, TenantNetwork, SECRETS_MOUNT_PATH,
+    ContainerEngine, ContainerSpec, ExecutorError, SecretStore, TenantNetwork, TenantNetworkGrant,
+    SECRETS_MOUNT_PATH,
 };
 use std::collections::HashMap;
 use thiserror::Error;
@@ -102,7 +103,11 @@ pub fn generate_password() -> String {
 }
 
 /// Builds the container spec. The password is never in `env`; only its file path is.
-pub fn container_spec(spec: &PgSpec, secrets_dir: std::path::PathBuf) -> ContainerSpec {
+pub fn container_spec(
+    spec: &PgSpec,
+    secrets_dir: std::path::PathBuf,
+    network: &TenantNetwork,
+) -> ContainerSpec {
     let mut labels = HashMap::new();
     labels.insert("openinfra.kind".to_string(), "managed-postgres".to_string());
     labels.insert(
@@ -110,9 +115,8 @@ pub fn container_spec(spec: &PgSpec, secrets_dir: std::path::PathBuf) -> Contain
         spec.workload_id.to_string(),
     );
     ContainerSpec {
-        // The shared network, on which it reaches no workload. `provision` refuses before
-        // this is used; its wiring sets the tenant network here.
-        network: None,
+        // The tenant's own network, from `ContainerEngine::ensure_tenant_network` (ADR-079 §6).
+        network: Some(network.clone()),
         name: format!("openinfra-pg-{}", spec.workload_id),
         image: spec.image.clone(),
         labels,
@@ -138,53 +142,17 @@ pub fn container_spec(spec: &PgSpec, secrets_dir: std::path::PathBuf) -> Contain
     }
 }
 
-/// The disk quota a database runs under (ADR-079 §4 and §5). There is no value that means
-/// "no quota": a database cannot be placed without one of these.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DiskQuota {
-    /// The container layer and the volume are size-limited, and the probe confirmed it.
-    Enforced,
-    /// The development waiver of ADR-079 §5 is in effect on this Agent. Outside development
-    /// (`development: false`) it is refused.
-    Waived { development: bool },
-}
-
-/// Where a database runs: its disk quota and the tenant's own network (ADR-079 §6). Both are
-/// required; the library never falls back to the shared network.
+/// Where a database runs (ADR-079 §6): the grant for its tenant. A grant exists only when the
+/// executor allows the tenant's own network (`TenantNetworkPolicy::grant`), so a placement cannot
+/// name the shared network or an account the Agent refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
-    pub quota: DiskQuota,
-    /// The tenant's network: `TenantNetworkPolicy::grant`, then `ensure_tenant_network`.
-    /// `None` is refused.
-    pub tenant_network: Option<TenantNetwork>,
-}
-
-/// Refuses a placement that would run a database without a quota outside development, or
-/// without the tenant's own network. Nothing is written or created on refusal.
-pub fn check_placement(placement: &Placement) -> Result<(), PgError> {
-    match &placement.quota {
-        DiskQuota::Enforced => {}
-        DiskQuota::Waived { development: true } => {}
-        DiskQuota::Waived { development: false } => {
-            return Err(PgError::Refused(
-                "a database needs an enforced disk quota outside development (ADR-079 §5)".into(),
-            ))
-        }
-    }
-    if placement.tenant_network.is_none() {
-        return Err(PgError::Refused(
-            "a database needs its tenant's own network (ADR-079 §6); the shared network is refused"
-                .into(),
-        ));
-    }
-    Ok(())
+    pub grant: TenantNetworkGrant,
 }
 
 /// Provision: validate, check the placement, store the password as a secret, ensure the volume,
-/// create the container. The container is not started here.
-///
-/// The tenant network is not yet attached to the container. Until it is, a valid placement is
-/// refused with `NotImplemented`, so no database can be created on the shared network.
+/// attach the tenant's network and create the container. The container is not started here.
+/// Nothing is written or created on refusal.
 pub async fn provision(
     engine: &dyn ContainerEngine,
     store: &SecretStore,
@@ -195,21 +163,16 @@ pub async fn provision(
     validate_image(&spec.image)?;
     validate_ident("username", &spec.username)?;
     validate_ident("database", &spec.database)?;
-    check_placement(placement)?;
-    // Nothing is written or created until the network can be attached (see above).
-    let _ = (engine, store, password);
-    Err(PgError::NotImplemented(
-        "the tenant network attachment waits for ADR-079 patch 0005 (ContainerSpec::network)",
-    ))
+    create_database(engine, store, spec, password, placement).await
 }
 
-/// The container step of `provision`. Not called until the tenant network can be attached.
-#[allow(dead_code)]
+/// The container step of `provision`.
 async fn create_database(
     engine: &dyn ContainerEngine,
     store: &SecretStore,
     spec: &PgSpec,
     password: &str,
+    placement: &Placement,
 ) -> Result<PgInstance, PgError> {
     if password.is_empty() {
         return Err(PgError::Refused("an empty password is refused".into()));
@@ -220,6 +183,7 @@ async fn create_database(
     // ADR-079: the same checks as a workload deploy, before anything is written.
     engine.verify_isolation().await?;
     engine.verify_disk_quota().await?;
+    let network = engine.ensure_tenant_network(&placement.grant).await?;
     let secrets_dir = store
         .materialize(
             &spec.workload_id.to_string(),
@@ -233,7 +197,9 @@ async fn create_database(
         engine
             .ensure_volume(&spec.volume_name, Some(spec.disk_limits.volume_bytes))
             .await?;
-        Ok(engine.create(&container_spec(spec, secrets_dir)).await?)
+        Ok(engine
+            .create(&container_spec(spec, secrets_dir, &network))
+            .await?)
     }
     .await;
     match outcome {
@@ -290,6 +256,7 @@ pub async fn backup(_instance: &PgInstance) -> Result<(), PgError> {
     ))
 }
 
+pub mod backup;
 pub mod rotate;
 
 #[cfg(test)]

@@ -1,7 +1,9 @@
 use super::*;
 use agent_core::epoch_fence::Observation;
 use agent_core::{ExecutorSettings, TenantAccount};
-use agent_executor::{ContainerObservation, TenantNetwork, TenantNetworkPolicy, WorkloadBandwidth};
+use agent_executor::{
+    ContainerObservation, TenantNetwork, TenantNetworkGrant, TenantNetworkPolicy, WorkloadBandwidth,
+};
 use async_trait::async_trait;
 use std::sync::Mutex;
 
@@ -64,6 +66,16 @@ impl ContainerEngine for FakeEngine {
             return Err(ExecutorError::Engine("no disk quota".into()));
         }
         Ok(())
+    }
+    async fn ensure_tenant_network(
+        &self,
+        grant: &TenantNetworkGrant,
+    ) -> Result<TenantNetwork, ExecutorError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push("ensure_tenant_network".into());
+        Ok(grant.network())
     }
     async fn ensure_volume(
         &self,
@@ -134,7 +146,7 @@ fn identifiers_are_plain_sql_names() {
 #[test]
 fn spec_carries_the_password_path_and_never_the_password() {
     let s = spec();
-    let cs = container_spec(&s, "/tmp/x".into());
+    let cs = container_spec(&s, "/tmp/x".into(), &granted_network());
     let joined = cs.env.join("\n");
     assert!(joined.contains("POSTGRES_PASSWORD_FILE=/run/openinfra/secrets/postgres_password"));
     assert!(!joined.contains("hunter2"));
@@ -147,26 +159,6 @@ fn spec_carries_the_password_path_and_never_the_password() {
     assert_eq!(cs.pids_limit, 256);
 }
 
-fn tenant_network() -> TenantNetwork {
-    let settings = ExecutorSettings {
-        tenant_networks: true,
-        tenant_network_denied_accounts: Some(Vec::new()),
-        ..Default::default()
-    };
-    TenantNetworkPolicy::from_settings(&settings)
-        .unwrap()
-        .grant(Some(TenantAccount::from_committed_lease([1; 32])))
-        .unwrap()
-        .network()
-}
-
-fn good_placement() -> Placement {
-    Placement {
-        quota: DiskQuota::Enforced,
-        tenant_network: Some(tenant_network()),
-    }
-}
-
 fn instance_for(s: &PgSpec) -> PgInstance {
     PgInstance {
         container_id: "c-1".into(),
@@ -175,62 +167,50 @@ fn instance_for(s: &PgSpec) -> PgInstance {
     }
 }
 
+fn grant_for(tenant: TenantAccount, networks_on: bool) -> Option<TenantNetworkGrant> {
+    TenantNetworkPolicy::from_settings(&ExecutorSettings {
+        tenant_networks: networks_on,
+        tenant_network_denied_accounts: Some(Vec::new()),
+        ..Default::default()
+    })
+    .expect("policy")
+    .grant(Some(tenant))
+}
+
+fn good_placement() -> Placement {
+    Placement {
+        grant: grant_for(TenantAccount::from_committed_lease([7u8; 32]), true).expect("grant"),
+    }
+}
+
+fn granted_network() -> TenantNetwork {
+    good_placement().grant.network()
+}
+
 #[tokio::test]
-async fn provision_is_refused_until_the_tenant_network_can_be_attached() {
-    // A valid placement still stops here: nothing reaches the engine, nothing is stored.
+async fn provision_attaches_the_granted_network_and_creates_once() {
     let engine = FakeEngine::default();
     let st = store("prov");
     let s = spec();
-    assert!(matches!(
-        provision(&engine, &st, &s, "pw-secret-value", &good_placement()).await,
-        Err(PgError::NotImplemented(_))
-    ));
-    assert!(engine.calls.lock().unwrap().is_empty());
-    assert!(!st.dir_for(&s.workload_id.to_string()).exists());
+    let inst = provision(&engine, &st, &s, "pw-secret-value", &good_placement())
+        .await
+        .unwrap();
+    assert_eq!(inst.container_id, "c-1");
+    let created = engine.created.lock().unwrap();
+    assert_eq!(
+        created[0].network.as_ref().map(|n| n.name().to_string()),
+        Some(granted_network().name().to_string())
+    );
+    assert_eq!(created[0].disk_quota, Some(s.disk_limits));
 }
 
 #[test]
-fn a_database_without_an_enforced_quota_outside_development_is_refused() {
-    let outside = Placement {
-        quota: DiskQuota::Waived { development: false },
-        tenant_network: Some(tenant_network()),
-    };
-    assert!(matches!(
-        check_placement(&outside),
-        Err(PgError::Refused(_))
-    ));
-    let dev = Placement {
-        quota: DiskQuota::Waived { development: true },
-        tenant_network: Some(tenant_network()),
-    };
-    assert!(check_placement(&dev).is_ok());
-    assert!(check_placement(&good_placement()).is_ok());
-}
-
-#[test]
-fn a_database_without_its_tenant_network_is_refused() {
-    let none = Placement {
-        quota: DiskQuota::Enforced,
-        tenant_network: None,
-    };
-    assert!(matches!(check_placement(&none), Err(PgError::Refused(_))));
-}
-
-#[tokio::test]
-async fn a_refused_placement_writes_no_secret_and_reaches_no_engine() {
-    let engine = FakeEngine::default();
-    let st = store("refused-placement");
-    let s = spec();
-    let waived = Placement {
-        quota: DiskQuota::Waived { development: false },
-        tenant_network: Some(tenant_network()),
-    };
-    assert!(matches!(
-        provision(&engine, &st, &s, "pw-secret-value", &waived).await,
-        Err(PgError::Refused(_))
-    ));
-    assert!(engine.calls.lock().unwrap().is_empty());
-    assert!(!st.dir_for(&s.workload_id.to_string()).exists());
+fn the_executor_refuses_a_grant_when_tenant_networks_are_off() {
+    // No grant, so no placement can be built and nothing reaches the engine. The database is
+    // never placed on the shared network instead (ADR-079 §6).
+    let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+    assert!(grant_for(tenant, false).is_none());
+    assert!(grant_for(tenant, true).is_some());
 }
 
 #[tokio::test]
@@ -238,7 +218,7 @@ async fn the_container_step_stores_the_password_as_a_file_and_creates_once() {
     let engine = FakeEngine::default();
     let st = store("prov");
     let s = spec();
-    let inst = create_database(&engine, &st, &s, "pw-secret-value")
+    let inst = create_database(&engine, &st, &s, "pw-secret-value", &good_placement())
         .await
         .unwrap();
     assert_eq!(inst.container_id, "c-1");
@@ -264,7 +244,9 @@ async fn a_host_without_the_policy_or_the_quota_creates_nothing() {
         };
         let st = store("refused");
         let s = spec();
-        assert!(create_database(&engine, &st, &s, "pw").await.is_err());
+        assert!(create_database(&engine, &st, &s, "pw", &good_placement())
+            .await
+            .is_err());
         assert!(engine.calls.lock().unwrap().is_empty());
         assert!(engine.volume_sizes.lock().unwrap().is_empty());
         assert!(!st.dir_for(&s.workload_id.to_string()).exists());
@@ -303,11 +285,16 @@ async fn start_proceeds_for_the_named_writer_and_stop_cleans_up() {
     let engine = FakeEngine::default();
     let st = store("ok");
     let s = spec();
-    let inst = create_database(&engine, &st, &s, "pw").await.unwrap();
+    let inst = create_database(&engine, &st, &s, "pw", &good_placement())
+        .await
+        .unwrap();
     start(&engine, &fence_writer(2), &inst, 1).await.unwrap();
     stop(&engine, &st, &inst).await.unwrap();
     let calls = engine.calls.lock().unwrap().clone();
-    assert_eq!(calls, vec!["create", "start", "stop", "remove"]);
+    assert_eq!(
+        calls,
+        vec!["ensure_tenant_network", "create", "start", "stop", "remove"]
+    );
     let dir = engine.created.lock().unwrap()[0]
         .secrets_dir
         .clone()
@@ -443,9 +430,11 @@ mod hardening {
             fail_volume: true,
             ..Default::default()
         };
-        assert!(create_database(&engine, &s, &spec, "pw-123-abc")
-            .await
-            .is_err());
+        assert!(
+            create_database(&engine, &s, &spec, "pw-123-abc", &good_placement())
+                .await
+                .is_err()
+        );
         assert!(
             !s.dir_for(&spec.workload_id.to_string()).exists(),
             "a failed provision must leave no secret on disk"
@@ -722,4 +711,51 @@ mod rotation_salt {
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(other);
     }
+}
+
+/// The real path against a local Docker daemon: create on the tenant network, check the network
+/// with the Docker CLI, then remove. Ignored by default. It needs a Docker host with overlay2 on
+/// XFS mounted with pquota (the disk limits are enforced there, and refused elsewhere), the
+/// workload network policy loaded, and the image named by `OPENINFRA_PGDB_TEST_IMAGE`. Run with
+/// `cargo test --workspace -- --ignored real_path`.
+#[tokio::test]
+#[ignore]
+async fn real_path_create_attach_remove() {
+    use agent_executor::BollardEngine;
+    let image = std::env::var("OPENINFRA_PGDB_TEST_IMAGE").expect("set the test image");
+    let engine = BollardEngine::connect()
+        .unwrap()
+        .with_probe_image(image.clone());
+    let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+    let mut s = spec();
+    s.image = image;
+    let placement = Placement {
+        grant: grant_for(tenant, true).expect("grant"),
+    };
+    let inst = provision(&engine, &store("real"), &s, "pw-real-path", &placement)
+        .await
+        .unwrap();
+    let out = std::process::Command::new("docker")
+        .args([
+            "inspect",
+            "--format",
+            "{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}",
+            &inst.container_id,
+        ])
+        .output()
+        .unwrap();
+    let nets = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        nets.contains("openinfra-tenant"),
+        "container is not on a tenant network: {nets}"
+    );
+    engine.remove(&inst.container_id).await.unwrap();
+    let gone = std::process::Command::new("docker")
+        .args(["inspect", &inst.container_id])
+        .output()
+        .unwrap();
+    assert!(
+        !gone.status.success(),
+        "container still present after removal"
+    );
 }
