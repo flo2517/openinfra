@@ -22,6 +22,7 @@ export E2E_REPO_ROOT="$repo_root"
 . "$repo_root/tests/e2e/lib/common.sh"
 
 require_stack_up postgres redis blockchain-node control-plane
+ensure_shared_binaries
 ensure_chainverify_tool
 
 chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
