@@ -1,0 +1,221 @@
+//! The Agent's side of the endpoint record (ADR-013 amendment §2): it signs its
+//! own record and PUTs it to each configured mailbox, over the same plain-HTTP
+//! style the secret pull uses, dialing an address that was checked once.
+//!
+//! Off unless mailbox targets are configured. Republished at start, on any
+//! change of its endpoint or bandwidth, and whenever less than a third of the
+//! record's lifetime remains.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+use ed25519_dalek::SigningKey;
+
+use crate::endpoint_record::{EndpointRecord, MAX_LIFETIME_SECS, MAX_RECORD_BYTES};
+
+/// One mailbox to publish to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishTarget {
+    pub addr: SocketAddr,
+    /// The `Host` header and any path prefix, as the configured URL had them.
+    pub host: String,
+    pub path_prefix: String,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum PublishError {
+    #[error("the record is {0} bytes; the bound is {MAX_RECORD_BYTES}")]
+    TooLarge(usize),
+    #[error("could not reach the mailbox")]
+    Unreachable,
+    #[error("the mailbox answered {0}, not 204")]
+    Refused(u16),
+    #[error("the mailbox's reply was not HTTP")]
+    BadReply,
+}
+
+/// Republish once less than a third of the lifetime remains.
+pub fn refresh_due(signed_at: u64, now: u64) -> bool {
+    now.saturating_sub(signed_at) >= MAX_LIFETIME_SECS - MAX_LIFETIME_SECS / 3
+}
+
+/// Builds and signs the record for this Agent. `key` is the provider's
+/// identity key; its public half is the record's provider key.
+pub fn sign_record(
+    key: &SigningKey,
+    chain_genesis: [u8; 32],
+    signed_at: u64,
+    endpoint: &str,
+    ingress_kbps: u64,
+    egress_kbps: u64,
+    key_pin: [u8; 32],
+) -> Result<(Vec<u8>, [u8; 32]), PublishError> {
+    let record = EndpointRecord {
+        chain_genesis,
+        provider_public_key: key.verifying_key().to_bytes(),
+        signed_at,
+        endpoint: endpoint.to_string(),
+        ingress_kbps,
+        egress_kbps,
+        key_pin,
+    };
+    let wire = record.sign(key).map_err(|_| PublishError::BadReply)?;
+    Ok((wire, record.provider_public_key))
+}
+
+/// PUTs the wire record to `/endpoint-records/{key_hex}` on the target. The
+/// reply must be 204. The connection and both directions are bounded by
+/// `timeout`.
+pub fn publish(
+    target: &PublishTarget,
+    provider_key: &[u8; 32],
+    wire: &[u8],
+    timeout: Duration,
+) -> Result<(), PublishError> {
+    if wire.len() > MAX_RECORD_BYTES {
+        return Err(PublishError::TooLarge(wire.len()));
+    }
+    let hex: String = provider_key.iter().map(|b| format!("{b:02x}")).collect();
+    let path = format!(
+        "{}/endpoint-records/{hex}",
+        target.path_prefix.trim_end_matches('/')
+    );
+    let head = format!(
+        "PUT {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        target.host,
+        wire.len()
+    );
+    let mut stream =
+        TcpStream::connect_timeout(&target.addr, timeout).map_err(|_| PublishError::Unreachable)?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|_| PublishError::Unreachable)?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|_| PublishError::Unreachable)?;
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|_| PublishError::Unreachable)?;
+    stream
+        .write_all(wire)
+        .map_err(|_| PublishError::Unreachable)?;
+    let mut reply = Vec::new();
+    stream
+        .take(16 * 1024)
+        .read_to_end(&mut reply)
+        .map_err(|_| PublishError::Unreachable)?;
+    let status_line = reply
+        .split(|b| *b == b'\n')
+        .next()
+        .ok_or(PublishError::BadReply)?;
+    let text = std::str::from_utf8(status_line).map_err(|_| PublishError::BadReply)?;
+    let code: u16 = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or(PublishError::BadReply)?;
+    if code == 204 {
+        Ok(())
+    } else {
+        Err(PublishError::Refused(code))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn fake_mailbox(answer: &'static str) -> (PublishTarget, std::thread::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                seen.extend_from_slice(&buf[..n]);
+                if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&seen[..at]).to_string();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if seen.len() >= at + 4 + length {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            stream.write_all(answer.as_bytes()).unwrap();
+            seen
+        });
+        (
+            PublishTarget {
+                addr,
+                host: "mailbox.test".to_string(),
+                path_prefix: String::new(),
+            },
+            handle,
+        )
+    }
+
+    fn key() -> SigningKey {
+        SigningKey::from_bytes(&[9u8; 32])
+    }
+
+    #[test]
+    fn publish_puts_the_record_under_the_providers_key() {
+        let (target, server) = fake_mailbox("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+        let (wire, provider) =
+            sign_record(&key(), [0x47; 32], 1_000, "a.example:7443", 1, 1, [0; 32]).unwrap();
+        publish(&target, &provider, &wire, Duration::from_secs(5)).unwrap();
+        let seen = server.join().unwrap();
+        let text = String::from_utf8_lossy(&seen);
+        let hex: String = provider.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(text.starts_with(&format!("PUT /endpoint-records/{hex} HTTP/1.1")));
+        assert!(seen.ends_with(&wire));
+    }
+
+    #[test]
+    fn a_reply_other_than_204_is_a_refusal() {
+        let (target, server) = fake_mailbox("HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n");
+        let (wire, provider) =
+            sign_record(&key(), [0x47; 32], 1_000, "a.example:7443", 1, 1, [0; 32]).unwrap();
+        assert_eq!(
+            publish(&target, &provider, &wire, Duration::from_secs(5)),
+            Err(PublishError::Refused(409))
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn an_unreachable_mailbox_is_reported() {
+        let target = PublishTarget {
+            addr: "127.0.0.1:1".parse().unwrap(),
+            host: "x".into(),
+            path_prefix: String::new(),
+        };
+        let (wire, provider) =
+            sign_record(&key(), [0x47; 32], 1_000, "a.example:7443", 1, 1, [0; 32]).unwrap();
+        assert_eq!(
+            publish(&target, &provider, &wire, Duration::from_millis(300)),
+            Err(PublishError::Unreachable)
+        );
+    }
+
+    #[test]
+    fn a_record_is_refreshed_before_a_third_of_its_life_remains() {
+        let signed = 1_000_000;
+        assert!(!refresh_due(signed, signed + MAX_LIFETIME_SECS / 2));
+        assert!(refresh_due(
+            signed,
+            signed + MAX_LIFETIME_SECS - MAX_LIFETIME_SECS / 3
+        ));
+    }
+}
