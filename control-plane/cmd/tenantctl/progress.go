@@ -119,7 +119,11 @@ func linkOf(spans []linkSpan, sequence uint64) ([32]byte, bool) {
 
 // progressAlerts compares this read with the furthest point the reader verified before.
 // Each alert is a way the stream now differs from what the tenant has already seen.
-func progressAlerts(prev *verifiedPoint, r logReport) []string {
+//
+// With acceptLaterStart, a stream whose start moved forward is accepted: retention removes
+// old batches by design. A remembered point that retention removed entirely is then
+// accepted too. A shorter stream or a re-sealed point still alerts.
+func progressAlerts(prev *verifiedPoint, r logReport, acceptLaterStart bool) []string {
 	if prev == nil {
 		return nil
 	}
@@ -131,15 +135,18 @@ func progressAlerts(prev *verifiedPoint, r logReport) []string {
 		alerts = append(alerts, fmt.Sprintf("the stream is shorter: it was verified through sequence %d before, and ends at %d now", prev.LastSequence, r.Last))
 	} else {
 		link, ok := linkOf(r.Spans, prev.LastSequence)
+		retained := acceptLaterStart && r.From > prev.LastSequence
 		switch {
+		case !ok && retained:
+			// Retention removed everything up to the remembered point, by design.
 		case !ok:
 			alerts = append(alerts, fmt.Sprintf("the remembered sequence %d is not in any verified batch", prev.LastSequence))
 		case hex.EncodeToString(link[:]) != prev.LastLinkHex:
 			alerts = append(alerts, fmt.Sprintf("the stream was sealed differently at sequence %d: its batch link is not the one verified before", prev.LastSequence))
 		}
 	}
-	if r.From > prev.FirstSequence {
-		alerts = append(alerts, fmt.Sprintf("the stream now starts at sequence %d, later than the %d it was verified from before", r.From, prev.FirstSequence))
+	if r.From > prev.FirstSequence && !acceptLaterStart {
+		alerts = append(alerts, fmt.Sprintf("the stream now starts at sequence %d, later than the %d it was verified from before (pass --accept-later-start if retention removed the old batches)", r.From, prev.FirstSequence))
 	}
 	return alerts
 }
@@ -147,13 +154,13 @@ func progressAlerts(prev *verifiedPoint, r logReport) []string {
 // applyProgress checks a read against the progress file and advances it when the read
 // agrees. Any alert is printed on stderr, returns exit code 5, and leaves the progress
 // file unchanged, so the alert repeats until the tenant decides what to do.
-func applyProgress(path string, genesis [32]byte, lease uint64, stream string, r logReport, stderr io.Writer) error {
+func applyProgress(path string, genesis [32]byte, lease uint64, stream string, r logReport, acceptLaterStart bool, stderr io.Writer) error {
 	file, err := readProgress(path)
 	if err != nil {
 		return err
 	}
 	genesisHex := hex.EncodeToString(genesis[:])
-	alerts := progressAlerts(findPoint(file, genesisHex, lease, stream), r)
+	alerts := progressAlerts(findPoint(file, genesisHex, lease, stream), r, acceptLaterStart)
 	if len(alerts) > 0 {
 		for _, a := range alerts {
 			fmt.Fprintf(stderr, "ALERT: %s\n", a)
