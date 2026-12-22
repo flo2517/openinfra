@@ -76,6 +76,12 @@ pub fn spec_from_block(
         return Err(PgError::Refused("Stage 1 accepts one member only".into()));
     }
     validate_image(&block.image)?;
+    if !block.reuse_lease_id.is_empty() {
+        // ADR-075 Amendment 1: taking over a retained volume is not accepted by this Agent yet.
+        return Err(PgError::Refused(
+            "reusing a retained database volume is not accepted by this Agent yet".into(),
+        ));
+    }
     if block.server_key.len() != 32 {
         return Err(PgError::Refused("the server key is 32 bytes".into()));
     }

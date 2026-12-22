@@ -884,6 +884,7 @@ mod caller_tests {
             username: "tenant".into(),
             database: "app".into(),
             server_key: vec![9u8; 32],
+            reuse_lease_id: String::new(),
         }
     }
 
@@ -1265,5 +1266,15 @@ mod caller_tests {
             .state
             .workload(&database_key(&tenant, "lease-2").to_string())
             .is_err());
+    }
+
+    #[test]
+    fn a_reuse_request_is_refused_until_the_reuse_path_is_accepted() {
+        let reuse = DatabaseBlock {
+            reuse_lease_id: "lease-0".into(),
+            ..block()
+        };
+        assert!(spec_from_block(&reuse, Uuid::new_v4(), 1 << 30).is_err());
+        assert!(spec_from_block(&block(), Uuid::new_v4(), 1 << 30).is_ok());
     }
 }
