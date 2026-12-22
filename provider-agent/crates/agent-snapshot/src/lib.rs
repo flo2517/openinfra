@@ -13,6 +13,7 @@
 pub mod archive;
 pub mod caller;
 pub mod docker;
+pub mod envelope;
 pub mod hash;
 pub mod ledger;
 pub mod order;
