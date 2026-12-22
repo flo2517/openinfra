@@ -31,28 +31,28 @@ function concatAll(parts: Uint8Array[]): Uint8Array {
   return concat(...parts);
 }
 
-export interface Args133 {
+export interface Args134 {
   cpuMillicores: number;
   ramMb: bigint;
   storageGb: bigint;
 }
 
-export function encodeArgs133(value: Args133): Uint8Array {
+export function encodeArgs134(value: Args134): Uint8Array {
   return concatAll([leBytes(value.cpuMillicores, 4, "value.cpuMillicores"), leBytes(value.ramMb, 8, "value.ramMb"), leBytes(value.storageGb, 8, "value.storageGb")]);
 }
 
-export interface Args134 {
+export interface Args135 {
   requiredZone: Uint8Array;
   minReputationBps: number;
   requiresVm: boolean;
 }
 
-export function encodeArgs134(value: Args134): Uint8Array {
+export function encodeArgs135(value: Args135): Uint8Array {
   return concatAll([concatAll([compact(BigInt(value.requiredZone.length)), value.requiredZone]), leBytes(value.minReputationBps, 2, "value.minReputationBps"), Uint8Array.of(value.requiresVm ? 1 : 0)]);
 }
 
 /** Scheduling::schedule_workload: pallet 19, call 0. */
-export function encodeSchedulingScheduleWorkloadCall(args: { workloadIdHash: Uint8Array; profile: number; requirements: Args133; constraints: Args134; duration: number; specVersion: number; delivery: Uint8Array[] }): Uint8Array {
+export function encodeSchedulingScheduleWorkloadCall(args: { workloadIdHash: Uint8Array; profile: number; requirements: Args134; constraints: Args135; duration: number; specVersion: number; delivery: Uint8Array[] }): Uint8Array {
   return concatAll([
     Uint8Array.of(19, 0),
     fixedBytes(args.workloadIdHash, 32),
