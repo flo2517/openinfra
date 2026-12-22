@@ -713,7 +713,7 @@ start_chain_verify_agent() {
 # operator-configured mailbox). Echoes the provider_id on success, non-zero
 # on failure.
 start_chain_mode_agent() {
-  local work_dir="$1" listen_port="$2" chain_spec_path="$3" pid_file="$4" mode="$5" mailboxes_url="${6:-}"
+  local work_dir="$1" listen_port="$2" chain_spec_path="$3" pid_file="$4" mode="$5" mailboxes_url="${6:-}" extra_section="${7:-}"
   [[ "$mode" == "verify" || "$mode" == "pull" ]] || {
     log "start_chain_mode_agent: unknown chain mode '$mode' (verify|pull)"
     return 1
@@ -770,6 +770,11 @@ start_chain_mode_agent() {
       grep -q "^  mailboxes: \[${mailboxes_url}\]$" config.yaml || { echo "config.yaml: mailboxes was not set to ${mailboxes_url}" >&2; exit 1; }
     fi
   )
+
+  # Optional extra top-level config (suite 98's functions block); empty by default.
+  if [[ -n "$extra_section" ]]; then
+    cat "$extra_section" >>"$work_dir/config.yaml"
+  fi
 
   # ADR-046 §2 operational float, BEFORE the join (owner decision
   # 2026-12-09, B2 option 1 -- ADR-044 Amendment 1 rule 5: "No Control

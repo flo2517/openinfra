@@ -30,10 +30,11 @@
 #   docker stop e2e-fn-registry
 # The last line is the digest-pinned reference to pass as E2E_FUNCTION_IMAGE.
 #
-# Status: the gate runs, and the suite starts a real Agent with functions on and the
-# tenant listener on loopback (write_functions_section + start_provider_agent's extra
-# section). The five steps are not implemented, so the suite fails loudly after the
-# Agent starts rather than passing. Nothing here has run against a live stack yet.
+# Status: the five steps are written but have NOT been run. The sandbox cannot run the
+# real chain (the node build needs more disk and time than it has), so this is code
+# checked by bash -n only. Step 3 (cold versus warm start) is not asserted: the Agent
+# exposes no cold or warm signal, so the suite only checks that two calls return the
+# same output. Adding such a signal is a separate change.
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
@@ -43,24 +44,140 @@ if [[ "${E2E_FUNCTIONS:-0}" != "1" ]]; then
   exit 0
 fi
 
-# The gate runs before common.sh is sourced: that file needs the stack's .env, and a
-# skipped suite must not need one.
 # shellcheck source=tests/e2e/lib/common.sh
 . "$repo_root/tests/e2e/lib/common.sh"
 
 require_stack_up postgres control-plane blockchain-node docker-socket-proxy
-
 : "${E2E_FUNCTION_IMAGE:?E2E_FUNCTION_IMAGE must be the digest-pinned function image (see the header)}"
-tenant_listener="127.0.0.1:${E2E_TENANT_LISTENER_PORT:-9444}"
-log "functions suite: image $E2E_FUNCTION_IMAGE, tenant listener on loopback at $tenant_listener"
+ensure_shared_binaries
 
-# The Agent with functions on and the tenant listener on loopback (the fixture in
-# lib/common.sh). Only this suite passes the extra section.
-work_dir="$(mktemp -d)"
-register_cleanup "rm -rf \"$work_dir\""
-section="$(mktemp)"
-register_cleanup "rm -f \"$section\""
-write_functions_section "$section" "${E2E_TENANT_LISTENER_PORT:-9444}"
-start_provider_agent "$work_dir" "${E2E_FUNCTIONS_AGENT_PORT:-9443}" "" "$section"
+chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
+tenant_port="${E2E_TENANT_LISTENER_PORT:-9444}"
+agent_port="${E2E_FUNCTIONS_AGENT_PORT:-9443}"
+mailbox_port=28098
+test_dir="$(mktemp -d)"
+register_cleanup "rm -rf \"$test_dir\""
+log "functions suite: image $E2E_FUNCTION_IMAGE, tenant listener on loopback 127.0.0.1:$tenant_port"
 
-fail "98-serverless-functions: the Agent starts with functions on, but the five steps are not implemented yet (see the Status block in this file's header)."
+# --- tools (built like suite 70's delivery tools) -----------------------------
+if [[ -z "${E2E_BIN_DIR:-}" ]]; then
+  E2E_BIN_DIR="$(mktemp -d)"
+  export E2E_BIN_DIR
+  register_cleanup "rm -rf \"$E2E_BIN_DIR\""
+fi
+if [[ ! -x "$E2E_BIN_DIR/mailbox" || ! -x "$E2E_BIN_DIR/tenantctl" ]]; then
+  ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox )
+  ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl )
+fi
+
+# --- chain spec, mailbox, and the pull-mode Agent with functions on ----------
+peer_id="$(blockchain_node_peer_id)" || fail "cannot discover blockchain-node's p2p peer id"
+chain_spec_path="$test_dir/chain-spec-dev.json"
+export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id" \
+  || fail "chain spec export for openinfra-dev failed"
+
+( "$E2E_BIN_DIR/mailbox" --chain "$chain_rpc" --listen "127.0.0.1:${mailbox_port}" --max-leases 64 --sweep-secs 10 ) \
+  >"$test_dir/mailbox.log" 2>&1 &
+mailbox_pid=$!
+register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
+wait_until 15 1 "the mailbox" bash -c "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${mailbox_port}/envelopes/1 | grep -qE '404|400'" \
+  || fail "the mailbox never answered (see $test_dir/mailbox.log)"
+
+section="$test_dir/functions-section.yaml"
+write_functions_section "$section" "$tenant_port"
+agent_dir="$test_dir/agent"
+agent_pid_file="$test_dir/agent.pid"
+provider_id="$(start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_pid_file" "pull" "http://127.0.0.1:${mailbox_port}" "$section")" \
+  || fail "the functions Agent did not join and report a heartbeat"
+[[ "$provider_id" =~ ^[0-9a-f]{64}$ ]] || fail "the Agent reported no provider id"
+log "functions Agent joined as $provider_id (pull mode, tenant listener 127.0.0.1:$tenant_port)"
+
+# --- tenants: two fresh wallets, both funded (as suite 70 does) ---------------
+owner_seed="$test_dir/owner.key"; head -c 32 /dev/urandom >"$owner_seed"; chmod 600 "$owner_seed"
+other_seed="$test_dir/other.key"; head -c 32 /dev/urandom >"$other_seed"; chmod 600 "$other_seed"
+fund_tenant() {
+  local seed="$1" label="$2" account out
+  account="$("$E2E_BIN_DIR/tenantctl" account --wallet "$seed")" || fail "tenantctl account failed ($label)"
+  [[ "$account" =~ ^[0-9a-f]{64}$ ]] || fail "$label: no 64-hex account"
+  out="$(SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$account:$label" 2>&1)" \
+    || fail "fund-dev-providers.sh failed for $label: $out"
+  grep -q "funded" <<<"$out" || fail "the funding script did not report funding for $label"
+}
+fund_tenant "$owner_seed" "suite98-owner"
+fund_tenant "$other_seed" "suite98-other"
+
+genesis_hex="$(curl -s -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[0]}' "$chain_rpc" \
+  | sed -n 's/.*"result":"0x\([0-9a-f]\{64\}\)".*/\1/p')"
+[[ "$genesis_hex" =~ ^[0-9a-f]{64}$ ]] || fail "could not read the chain's genesis hash"
+
+# invoke_as <wallet> <lease> <input>: a call through the tenant listener. Prints the
+# output on success; returns non-zero when the Agent refuses the call.
+invoke_as() {
+  "$E2E_BIN_DIR/tenantctl" functions invoke \
+    --wallet "$1" --agent "127.0.0.1:${tenant_port}" --agent-key-hex "$provider_id" \
+    --genesis-hex "$genesis_hex" --provider-hex "$provider_id" \
+    --lease-id "$2" --input "$3" 2>"$test_dir/invoke.err"
+}
+# The owner's call on a function whose input "hi" is hex 6869: the image echoes "ok:6869".
+owner_call_ok() { [[ "$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)" == "ok:6869" ]]; }
+owner_call_refused() { ! invoke_as "$owner_seed" "$lease" hi >/dev/null 2>&1; }
+
+# --- step 1: the owner deploys one function under its own lease and calls it --
+submit_out="$test_dir/submit.out"
+set +e
+"$E2E_BIN_DIR/tenantctl" submit \
+  --wallet "$owner_seed" --chain "$chain_rpc" \
+  --mailboxes "http://127.0.0.1:${mailbox_port}" \
+  --function-image "$E2E_FUNCTION_IMAGE" --function-memory-mb 128 --function-max-duration-ms 5000 \
+  --workload-id "$(uuidgen)" \
+  --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --duration-blocks 20000 \
+  --wait-secs 120 >"$submit_out" 2>&1
+submit_rc=$?
+set -e
+[[ "$submit_rc" == "0" ]] || { cat "$submit_out"; fail "step 1: tenantctl submit failed (rc=$submit_rc)"; }
+lease="$(sed -n 's/^lease: *//p' "$submit_out" | tr -d '[:space:]')"
+[[ "$lease" =~ ^[0-9]+$ ]] || fail "step 1: tenantctl did not report a lease id (see $submit_out)"
+grep -q '^delivered:' "$submit_out" || fail "step 1: the spec envelope was not delivered (see $submit_out)"
+wait_until 180 3 "step 1: the owner's call returns ok:6869" owner_call_ok \
+  || fail "step 1: the owner's call never returned ok:6869 (last error: $(cat "$test_dir/invoke.err" 2>/dev/null))"
+log "step 1 ok: lease $lease, owner call returned ok:6869"
+
+# --- step 2: a second tenant calling the same function and lease is refused --
+if invoke_as "$other_seed" "$lease" hi >/dev/null 2>&1; then
+  fail "step 2: a second tenant's call on lease $lease was served"
+fi
+log "step 2 ok: the second tenant's call on lease $lease was refused"
+
+# --- step 3: repeated calls return the same output (cold/warm not asserted) ---
+first="$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)"
+second="$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)"
+[[ "$first" == "ok:6869" && "$second" == "ok:6869" ]] \
+  || fail "step 3: repeated calls did not both return ok:6869 (got '$first' then '$second')"
+log "step 3 ok: two calls returned ok:6869 (cold versus warm start is not observable and not asserted)"
+
+# --- step 4: SIGKILL the Agent, restart it, and the owner's next call succeeds -
+agent_pid="$(cat "$agent_pid_file")"
+kill -9 "$agent_pid" 2>/dev/null || true
+wait "$agent_pid" 2>/dev/null || true
+( cd "$agent_dir" || exit 1
+  eval "$(agent_server_tls_env)"
+  exec "$E2E_BIN_DIR/agent-cli" start >>"$agent_dir/start.log" 2>&1
+) &
+restarted_pid=$!
+echo "$restarted_pid" >"$agent_pid_file"
+register_cleanup "kill $restarted_pid >/dev/null 2>&1 || true; wait $restarted_pid 2>/dev/null || true"
+wait_until 15 1 "the restarted Agent's heartbeat" heartbeat_ttl_positive "$provider_id" \
+  || fail "step 4: the restarted Agent never reported a heartbeat (see $agent_dir/start.log)"
+wait_until 120 3 "step 4: the owner's call after restart" owner_call_ok \
+  || fail "step 4: the owner's call after restart never returned ok:6869 (see $agent_dir/start.log)"
+log "step 4 ok: after SIGKILL and restart the owner's call returned ok:6869"
+
+# --- step 5: stop the lease; the function is no longer served -----------------
+"$E2E_BIN_DIR/tenantctl" stop --wallet "$owner_seed" --chain "$chain_rpc" --lease-id "$lease" \
+  || fail "step 5: tenantctl stop failed for lease $lease"
+wait_until 180 5 "step 5: the stopped lease's call is refused" owner_call_refused \
+  || fail "step 5: the owner's call on stopped lease $lease was still served"
+log "step 5 ok: after stop, the owner's call on lease $lease is refused"
+
+log "98-serverless-functions: all five steps passed"
