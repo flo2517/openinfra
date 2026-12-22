@@ -150,7 +150,7 @@ GP3e (replay across a head that reads lower, and across a restart): the Agent ke
 
 **Decided 2026-12-22 by the owner (open question 1, bond).** The gateway bond starts at 100, in the same unit as the validator dispute bond. Governance can change it. Reasoning: a gateway can disrupt traffic but holds no data, so it is priced below a provider's stake of 1,000. The amount is the owner's decision.
 
-## Amendment 2: what the gateway reads, and the tenant's ingress declaration (Proposed, 2026-12-22)
+## Amendment 2: what the gateway reads, and the tenant's ingress declaration (Accepted 2026-12-22 by Florian, GR7 Option A)
 
 Refs #54. Proposed. Security reads this text together with the code before the coordinator decides.
 
@@ -243,5 +243,5 @@ A gateway learns: the label and suffix (the public name), the port, the lease, t
 - **Option A: the tenant's own domain (#55).** The name sits in a domain the tenant controls, so the gateway cannot obtain the certificate without the tenant's cooperation. This needs decentralized DNS and does not exist yet.
 - **Option B: the client checks the tenant's key.** The workload proves its TLS key with the tenant's composite key, and the client checks that the key hashes to the name's suffix. This works for SDK and CLI clients. A browser cannot do it, so browser traffic keeps the gap.
 
-Option B is the path proposed for SDK and CLI clients. Browsers stay on the honest-gateway guarantee until Option A exists. This is a decision for Florian, because it is the trade-off he agreed to: the gateway sees the name but not the content.
+**Decided 2026-12-22 by Florian: Option A, as the coordinator recommended.** Sensitive sites use a name in the tenant's own domain. Names the platform provides are kept for trials, and every place that lets a user pick a provided name (the tenant tool and the docs) shows a clear warning that a dishonest gateway can read the content of such a site. Option B stays as an extra check for the platform's own SDK and CLI clients, where it is cheap; it is not a substitute for Option A, and browsers keep the honest-gateway guarantee until Option A exists. The tool and docs changes are not in this PR: they follow once the declaration and the routes are on main.
 
