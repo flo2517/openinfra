@@ -1266,6 +1266,7 @@ mod tests {
                         phase: WorkloadPhase::Running,
                         egress_mbps: 0,
                         rate_limited: false,
+                        gpu_devices: Vec::new(),
                         lease_end: Some(17_000_003_600),
                         volume_mounts: Vec::new(),
                         security_group_rules: None,
