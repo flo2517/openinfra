@@ -236,6 +236,14 @@ Before finality the client reports `PENDING_FINALITY`, never `COMPLETE`.
 - **Deletion is key destruction.** The tenant destroys the DEK's TSR wrapper (ADR-051 §5). The ciphertext
   remains at storage nodes, and this residual is documented to the tenant before first use (ADR-055 §5.5).
 - The on-chain commitment cannot be deleted (ADR-012 §3). It holds no tenant data, so this is compliant.
+- **Erasure is best effort at the file level.** Overwriting a wrapper file does not guarantee that the old
+  bytes are gone on copy-on-write or journaling file systems. What holds is that the wrapper can no longer
+  be opened by anyone who holds the root, and that the tenant's client refuses a wrapper with loose permissions
+  (group or other read or write). It is not a guarantee against forensic recovery from the disk.
+- **Backups of the vault directory are part of the erasure.** A backup or copy of the vault holds the same
+  wrappers, so destroying the live wrapper does not destroy a copy. Erasure reports list vault backups as not
+  confirmed (`NotConfirmed`), and the tenant must destroy them by hand. Operators are told not to back up the
+  vault directory without the same key-destruction rule applied to the copy.
 
 #### 4.3 The commitment (on chain, gated)
 
