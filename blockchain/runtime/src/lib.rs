@@ -1082,6 +1082,8 @@ impl pallet_grandpa::Config for Runtime {
 /// - `System::set_code` / `set_code_without_checks`: the direct, unhashed
 ///   upgrade the sudo key used to have.
 /// - `Sudo::set_key`: rotating the sudo key itself.
+/// - raw storage writes, which reach the same things.
+/// - every `Balances` call.
 fn is_governance_only_call(call: &RuntimeCall) -> bool {
     matches!(
         call,
@@ -1095,11 +1097,9 @@ fn is_governance_only_call(call: &RuntimeCall) -> bool {
                 | frame_system::Call::kill_storage { .. }
                 | frame_system::Call::kill_prefix { .. }
         ) | RuntimeCall::Sudo(pallet_sudo::Call::set_key { .. })
-            // Changing the supply is not part of ADR-049 §7's emergency set.
-            | RuntimeCall::Balances(
-                pallet_balances::Call::force_set_balance { .. }
-                    | pallet_balances::Call::force_adjust_total_issuance { .. }
-            )
+            // Moving or changing funds is not part of ADR-049 §7's emergency
+            // set. The whole pallet, so that a new call is refused by default.
+            | RuntimeCall::Balances(_)
     )
 }
 
@@ -7008,19 +7008,76 @@ mod tests {
                     prefix: b":".to_vec(),
                     subkeys: 1,
                 }),
-                RuntimeCall::Balances(pallet_balances::Call::force_set_balance {
-                    who: new_sudo_key.clone().into(),
-                    new_free: 1_000_000,
-                }),
-                RuntimeCall::Balances(pallet_balances::Call::force_adjust_total_issuance {
-                    direction: pallet_balances::AdjustmentDirection::Increase,
-                    delta: 1,
-                }),
             ] {
                 assert_eq!(
                     sudo_result(call),
                     Err(frame_system::Error::<Runtime>::CallFiltered.into())
                 );
+            }
+            // No balances call at all. The list is checked against the
+            // pallet's own, so a call added by an upgrade has to be listed.
+            {
+                use polkadot_sdk::frame_support::traits::{GetCallMetadata, GetCallName};
+                let who: interface::AccountId = provider.clone();
+                let dest = || polkadot_sdk::sp_runtime::MultiAddress::Id(new_sudo_key.clone());
+                let source = || polkadot_sdk::sp_runtime::MultiAddress::Id(who.clone());
+                let calls: Vec<pallet_balances::Call<Runtime>> = vec![
+                    pallet_balances::Call::transfer_allow_death {
+                        dest: dest(),
+                        value: 1,
+                    },
+                    pallet_balances::Call::force_transfer {
+                        source: source(),
+                        dest: dest(),
+                        value: 1,
+                    },
+                    pallet_balances::Call::transfer_keep_alive {
+                        dest: dest(),
+                        value: 1,
+                    },
+                    pallet_balances::Call::transfer_all {
+                        dest: dest(),
+                        keep_alive: true,
+                    },
+                    pallet_balances::Call::force_unreserve {
+                        who: source(),
+                        amount: 1,
+                    },
+                    pallet_balances::Call::upgrade_accounts {
+                        who: vec![who.clone()],
+                    },
+                    pallet_balances::Call::force_set_balance {
+                        who: dest(),
+                        new_free: 1_000_000,
+                    },
+                    pallet_balances::Call::force_adjust_total_issuance {
+                        direction: pallet_balances::AdjustmentDirection::Increase,
+                        delta: 1,
+                    },
+                    pallet_balances::Call::burn {
+                        value: 1,
+                        keep_alive: true,
+                    },
+                ];
+                let mut listed: Vec<&str> = calls
+                    .iter()
+                    .map(|call| RuntimeCall::Balances(call.clone()).get_call_metadata())
+                    .map(|metadata| metadata.function_name)
+                    .collect();
+                let mut all = pallet_balances::Call::<Runtime>::get_call_names().to_vec();
+                listed.sort_unstable();
+                all.sort_unstable();
+                assert_eq!(listed, all, "every balances call is listed");
+                for call in calls {
+                    let name = RuntimeCall::Balances(call.clone())
+                        .get_call_metadata()
+                        .function_name;
+                    assert_eq!(
+                        sudo_result(RuntimeCall::Balances(call)),
+                        Err(frame_system::Error::<Runtime>::CallFiltered.into()),
+                        "{name}"
+                    );
+                }
             }
             assert_eq!(pallet_sudo::Key::<Runtime>::get(), Some(sudo_key.clone()));
             assert!(System::authorized_upgrade().is_none());
