@@ -8,10 +8,20 @@ RUN rustup target add wasm32v1-none && rustup component add rust-src
 
 WORKDIR /src
 COPY . .
+# The target dir is a cache mount shared by every build of this image. Cargo
+# decides freshness by comparing file mtimes, and a source file whose mtime
+# predates an artifact built from another checkout looks already compiled:
+# the image then ships that other build's runtime (seen as spec 25 built from
+# a 26 source). Touching the workspace sources to "now" before cargo runs
+# forces the workspace crates to rebuild; registry dependencies are unaffected.
+# The check after the build fails the image if the node still reports a
+# runtime version other than the source's.
 RUN --mount=type=cache,id=openinfra-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=openinfra-blockchain-target,target=/src/target \
-    cargo build --locked --release -p openinfra-node \
-    && cp /src/target/release/openinfra-node /tmp/openinfra-node
+    find /src -path /src/target -prune -o -type f -exec touch {} + \
+    && cargo build --locked --release -p openinfra-node \
+    && cp /src/target/release/openinfra-node /tmp/openinfra-node \
+    && bash /src/blockchain/docker/check-runtime-version.sh /tmp/openinfra-node /src
 
 FROM debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241
 
