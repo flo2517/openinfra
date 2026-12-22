@@ -390,6 +390,8 @@ forward, not from `sequence = 1` — bounding catch-up cost regardless of how lo
 has grown, the same "log compaction" idea event-sourced systems generally use, scoped per-subject to
 match this design's existing per-subject verification boundary (§2).
 
+> **Deferral: `SnapshotInterval` (issue #213; Accepted 2026-12-22, decided by the coordinator under Florian's delegation).** The periodic trigger above is not implemented. Terminal `SNAPSHOT`s are the only trigger today, and that bounds `WORKLOAD_LIFECYCLE`: each workload is a short run of events that ends in a terminal snapshot. It does not hold for `PROVIDER_ATTESTED` (Amendment 1). That class has one chain per provider with no natural end, so it is the case that needs the interval. Until the interval lands with that class, its chains get no snapshot and are never pruned: they stay complete, but unbounded. The interval trigger (a tunable, a per-subject counter and tests) is built with that class, not before.
+
 **Pruning**: raw events for a subject may be pruned once superseded by a verified snapshot and past
 a `RetentionWindow` (a governed, operator-set constant, not fixed here) — but **never** for a subject
 whose terminal snapshot has not yet been independently verified by at least one witness beyond the

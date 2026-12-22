@@ -15,12 +15,12 @@
 // verification failure so this is scriptable (e.g. by a CI job or a
 // monitoring cron), not merely a demo.
 //
+// chain_anchor verification (ADR-039 §5) runs against finalized chain state
+// through EVENTWITNESS_CHAIN_RPC_URL, using the same adapter the Control Plane
+// uses. Anchors that cannot be checked are reported as not verified.
+//
 // Deliberately out of scope for this first version, named honestly rather
-// than silently assumed: chain_anchor verification against real finalized
-// chain state (internal/eventlog.VerifyChainAnchors exists and is tested,
-// but no production ChainAnchorChecker implementation is wired in yet --
-// it needs a Substrate RPC adapter over blockchainbridge's client; tracked
-// as follow-up work, and this binary does not attempt it), persisting its
+// than silently assumed: persisting its
 // own append-only replica to disk (ADR-039 §9's "keeps its own
 // append-only copy" -- this version verifies and reports, it does not yet
 // durably store what it verified), calling RecordWitnessAck back to the
@@ -38,7 +38,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -151,6 +153,16 @@ func run() error {
 			return fmt.Errorf("REJECTED at sequence %d: %w", entries[len(entries)-1].Sequence, err)
 		}
 		fmt.Printf("eventwitness: verified %d events for %s/%s -- hash chain and every signature check out\n", len(entries), subjectType, subjectID)
+	}
+	// ADR-039 §5: each chain_anchor must be confirmed by real finalized chain
+	// state. Without an endpoint, or if the chain cannot be reached, the anchors
+	// are reported as NOT verified. They are never reported as a match.
+	checker, err := anchorChecker(entries, os.Getenv(chainRPCEnv))
+	if err != nil {
+		return err
+	}
+	if err := verifyChainAnchors(entries, checker); err != nil {
+		return err
 	}
 	fmt.Printf("eventwitness: head event_id=%x sequence=%d\n", entries[len(entries)-1].EventID, entries[len(entries)-1].Sequence)
 	reportCompositeCoverage(entries, checked)
@@ -269,4 +281,46 @@ func connect(ctx context.Context) (controlplanev1.ControlPlaneServiceClient, fun
 		return nil, nil, fmt.Errorf("connect Control Plane: %w", err)
 	}
 	return controlplanev1.NewControlPlaneServiceClient(connection), connection.Close, nil
+}
+
+// chainRPCEnv names the Substrate RPC endpoint the witness checks anchors against.
+const chainRPCEnv = "EVENTWITNESS_CHAIN_RPC_URL"
+
+// anchorChecker builds the production chain-anchor checker when an entry
+// carries an anchor. With no anchors it returns nil: a pre-lease history
+// has nothing to check. With anchors and no endpoint it fails, so the witness
+// cannot report a match it never checked.
+func anchorChecker(entries []eventlog.Entry, endpoint string) (eventlog.ChainAnchorChecker, error) {
+	anchored := false
+	for _, entry := range entries {
+		if entry.ChainAnchor != nil {
+			anchored = true
+			break
+		}
+	}
+	if !anchored {
+		return nil, nil
+	}
+	if endpoint == "" {
+		return nil, fmt.Errorf("chain anchors NOT VERIFIED: %s is not set, so no finalized chain state can confirm them", chainRPCEnv)
+	}
+	client, err := blockchainbridge.NewRPCClient(endpoint, &http.Client{Timeout: 10 * time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("chain anchors NOT VERIFIED: %w", err)
+	}
+	return blockchainbridge.NewChainAnchorVerifier(client), nil
+}
+
+// verifyChainAnchors confronts every chain_anchor with the checker. A nil
+// checker means there were no anchors to check. Any error, including an
+// unreachable chain, is returned as NOT verified.
+func verifyChainAnchors(entries []eventlog.Entry, checker eventlog.ChainAnchorChecker) error {
+	if checker == nil {
+		return nil
+	}
+	if err := eventlog.VerifyChainAnchors(entries, checker); err != nil {
+		return fmt.Errorf("REJECTED: chain anchors NOT VERIFIED against finalized chain state: %w", err)
+	}
+	fmt.Println("eventwitness: chain anchors verified against finalized chain state")
+	return nil
 }
