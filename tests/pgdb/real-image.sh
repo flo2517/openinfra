@@ -57,10 +57,12 @@ TENANT_PASSWORD="$(openssl rand -hex 24)"
 docker network create --internal "$NET" >/dev/null
 docker run -d --rm --name "pgdb-verifier-$$" --network "$NET" -e POSTGRES_PASSWORD="$SUPER_PASSWORD" \
   -e POSTGRES_USER="$SUPER" -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 "$IMAGE" >/dev/null
-for _ in $(seq 1 60); do
-  docker exec "pgdb-verifier-$$" pg_isready -q -U "$SUPER" && break
+# Wait for the real server, not the temporary init server (pg_isready can answer during init and restart).
+for _ in $(seq 1 120); do
+  docker exec "pgdb-verifier-$$" psql -qtAX -U "$SUPER" -d postgres -c 'select 1' >/dev/null 2>&1 && break
   sleep 1
 done
+sleep 3
 VERIFIER="$(docker exec "pgdb-verifier-$$" sh -c "psql -qtAX -U $SUPER -d postgres -c \"CREATE ROLE tmp_verifier LOGIN PASSWORD '$TENANT_PASSWORD'\" >/dev/null && psql -qtAX -U $SUPER -d postgres -c \"SELECT rolpassword FROM pg_authid WHERE rolname='tmp_verifier'\" && psql -qtAX -U $SUPER -d postgres -c 'DROP ROLE tmp_verifier' >/dev/null")"
 docker rm -f "pgdb-verifier-$$" >/dev/null
 case "$VERIFIER" in SCRAM-SHA-256\$*) ;; *) fail "could not make a SCRAM verifier" ;; esac
@@ -91,7 +93,7 @@ docker run -d --name "pgdb-server-$$" --network "$NET" --network-alias "$NAME" \
     -c ssl_groups=X25519 -c ssl_min_protocol_version=TLSv1.3 -c log_min_error_statement=panic >/dev/null
 
 for _ in $(seq 1 120); do
-  docker exec "pgdb-server-$$" pg_isready -q -h 127.0.0.1 -U "$SUPER" 2>/dev/null && break
+  docker exec "pgdb-server-$$" psql -qtAX -h 127.0.0.1 -U "$SUPER" -d postgres -c 'select 1' >/dev/null 2>&1 && break
   sleep 1
 done
 sleep 3
