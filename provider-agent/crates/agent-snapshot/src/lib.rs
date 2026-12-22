@@ -13,9 +13,11 @@
 pub mod archive;
 pub mod caller;
 pub mod docker;
+pub mod envelope;
 pub mod hash;
 pub mod ledger;
 pub mod order;
+pub mod order_mailbox;
 pub mod pause;
 pub mod run;
 pub mod seal;

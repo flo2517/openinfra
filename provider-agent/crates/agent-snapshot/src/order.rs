@@ -50,6 +50,8 @@ pub fn dek_wrap_info(
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum OrderError {
+    #[error("order bytes are malformed")]
+    Malformed,
     #[error("order is not signed by the lease's tenant key")]
     WrongTenant,
     #[error("order names another chain, provider, lease or volume")]
@@ -84,6 +86,82 @@ pub struct SnapshotOrder {
     pub dek_wrapper: Vec<u8>,
     pub tenant_public_key: Vec<u8>,
     pub signature: Vec<u8>,
+}
+
+/// Caps on the order's variable fields. A longer field is refused, not truncated.
+pub const MAX_DEK_WRAPPER: usize = 4096;
+pub const MAX_TENANT_KEY: usize = 2048;
+pub const MAX_SIGNATURE: usize = 4096;
+
+/// The order's wire layout (the bytes the mailbox envelope seals): fixed fields in
+/// order, then each variable field as a u32 little-endian length and its bytes.
+/// Decoding refuses a short input, a field over its cap, and trailing bytes.
+pub fn encode(order: &SnapshotOrder) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&order.chain_genesis);
+    out.extend_from_slice(&order.provider_id);
+    out.extend_from_slice(&order.lease_id.to_le_bytes());
+    out.extend_from_slice(&order.volume_id);
+    out.extend_from_slice(&order.snapshot_id);
+    out.extend_from_slice(&order.sequence.to_le_bytes());
+    out.push(order.consistency);
+    out.extend_from_slice(&order.expires_at_block.to_le_bytes());
+    for field in [
+        &order.dek_wrapper,
+        &order.tenant_public_key,
+        &order.signature,
+    ] {
+        out.extend_from_slice(&(field.len() as u32).to_le_bytes());
+        out.extend_from_slice(field);
+    }
+    out
+}
+
+/// Parses the wire layout of [`encode`]. Any violation is a decode error.
+pub fn decode(bytes: &[u8]) -> Result<SnapshotOrder, OrderError> {
+    let mut at = 0usize;
+    let take = |n: usize, at: &mut usize| -> Result<&[u8], OrderError> {
+        let end = at.checked_add(n).ok_or(OrderError::Malformed)?;
+        let slice = bytes.get(*at..end).ok_or(OrderError::Malformed)?;
+        *at = end;
+        Ok(slice)
+    };
+    let arr32 = |b: &[u8]| -> [u8; 32] { b.try_into().expect("32 bytes") };
+    let u64_of = |b: &[u8]| -> u64 { u64::from_le_bytes(b.try_into().expect("8 bytes")) };
+    let chain_genesis = arr32(take(32, &mut at)?);
+    let provider_id = arr32(take(32, &mut at)?);
+    let lease_id = u64_of(take(8, &mut at)?);
+    let volume_id = arr32(take(32, &mut at)?);
+    let snapshot_id = arr32(take(32, &mut at)?);
+    let sequence = u64_of(take(8, &mut at)?);
+    let consistency = take(1, &mut at)?[0];
+    let expires_at_block = u64_of(take(8, &mut at)?);
+    let mut var = |cap: usize| -> Result<Vec<u8>, OrderError> {
+        let len = u32::from_le_bytes(take(4, &mut at)?.try_into().expect("4 bytes")) as usize;
+        if len > cap {
+            return Err(OrderError::Malformed);
+        }
+        Ok(take(len, &mut at)?.to_vec())
+    };
+    let dek_wrapper = var(MAX_DEK_WRAPPER)?;
+    let tenant_public_key = var(MAX_TENANT_KEY)?;
+    let signature = var(MAX_SIGNATURE)?;
+    if at != bytes.len() {
+        return Err(OrderError::Malformed);
+    }
+    Ok(SnapshotOrder {
+        chain_genesis,
+        provider_id,
+        lease_id,
+        volume_id,
+        snapshot_id,
+        sequence,
+        consistency,
+        expires_at_block,
+        dek_wrapper,
+        tenant_public_key,
+        signature,
+    })
 }
 
 impl SnapshotOrder {
@@ -153,6 +231,19 @@ pub fn verify_order(order: &SnapshotOrder, exp: &Expected<'_>) -> Result<(), Ord
     .map_err(|_| OrderError::BadSignature)
 }
 
+/// Whether the order is validly signed by `tenant_key` under ORDER_CONTEXT. Used by the reader
+/// alone: an expired order is "dead" (SO3) only when its signature verifies.
+pub fn signature_is_valid(order: &SnapshotOrder, tenant_key: &[u8]) -> bool {
+    order.tenant_public_key == tenant_key
+        && composite::verify(
+            tenant_key,
+            ORDER_CONTEXT,
+            &order.signed_message(),
+            &order.signature,
+        )
+        .is_ok()
+}
+
 /// Refuses a sequence that is not above the last one used for this lease. The
 /// sequence is strictly increasing per lease, whatever the snapshot ID.
 pub fn check_replay(ledger: &dyn ReplayLedger, order: &SnapshotOrder) -> Result<(), OrderError> {
@@ -162,5 +253,56 @@ pub fn check_replay(ledger: &dyn ReplayLedger, order: &SnapshotOrder) -> Result<
             last,
         }),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    fn sample() -> SnapshotOrder {
+        SnapshotOrder {
+            chain_genesis: [1; 32],
+            provider_id: [2; 32],
+            lease_id: 7,
+            volume_id: [4; 32],
+            snapshot_id: [9; 32],
+            sequence: 3,
+            consistency: CONSISTENCY_CRASH,
+            expires_at_block: 1_010,
+            dek_wrapper: vec![5; 16],
+            tenant_public_key: vec![6; 1984],
+            signature: vec![7; 100],
+        }
+    }
+
+    #[test]
+    fn an_order_round_trips_through_its_wire_layout() {
+        let o = sample();
+        assert_eq!(decode(&encode(&o)).unwrap(), o);
+    }
+
+    #[test]
+    fn trailing_bytes_are_refused() {
+        let mut bytes = encode(&sample());
+        bytes.push(0);
+        assert_eq!(decode(&bytes), Err(OrderError::Malformed));
+    }
+
+    #[test]
+    fn a_truncated_order_is_refused() {
+        let bytes = encode(&sample());
+        assert_eq!(
+            decode(&bytes[..bytes.len() - 1]),
+            Err(OrderError::Malformed)
+        );
+        assert_eq!(decode(&[]), Err(OrderError::Malformed));
+    }
+
+    #[test]
+    fn a_field_over_its_cap_is_refused() {
+        let mut o = sample();
+        o.dek_wrapper = vec![0; MAX_DEK_WRAPPER + 1];
+        assert_eq!(decode(&encode(&o)), Err(OrderError::Malformed));
     }
 }

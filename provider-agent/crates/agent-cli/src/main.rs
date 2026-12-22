@@ -499,6 +499,76 @@ async fn record_bond_marker_best_effort(
         ),
     }
 }
+/// ADR-077 start-up switch. LS1: a source directory does not make start-up believe a layer
+/// source is wired. With the switch on, the directory is checked so a bad path is named, and the
+/// switch is told no source is configured, so the start is refused. The download that uses the
+/// directory is a later change.
+fn image_layers_switch_for_start(
+    enabled: bool,
+    pull_mode: bool,
+    bind: &str,
+    source_dir: Option<&str>,
+    disk_limit_bytes: Option<u64>,
+) -> Result<Option<agent_core::image_layers_switch::ImageLayersSettings>, String> {
+    if enabled {
+        if let Some(dir) = source_dir {
+            agent_core::layer_dir_source::DirLayerSource::new(PathBuf::from(dir))
+                .map_err(|error| format!("image layers source: {error}"))?;
+        }
+    }
+    agent_core::image_layers_switch::check_switch(agent_core::image_layers_switch::SwitchInputs {
+        enabled,
+        pull_mode,
+        bind,
+        source_configured: false,
+        disk_limit_bytes,
+    })
+}
+
+#[cfg(test)]
+mod image_layers_start_tests {
+    use super::*;
+
+    #[test]
+    fn a_source_directory_with_the_switch_on_still_refuses_to_start() {
+        let dir = tempfile::tempdir().expect("dir");
+        let source = dir.path().to_str().expect("utf8");
+        let refused = image_layers_switch_for_start(
+            true,
+            true,
+            "127.0.0.1:5055",
+            Some(source),
+            Some(1 << 30),
+        )
+        .expect_err("LS1: no source is wired, so the start is refused");
+        assert!(refused.contains("source"), "{refused}");
+    }
+
+    #[test]
+    fn a_missing_source_directory_is_named_when_the_switch_is_on() {
+        let refused = image_layers_switch_for_start(
+            true,
+            true,
+            "127.0.0.1:5055",
+            Some("/nonexistent/openinfra-layers"),
+            Some(1 << 30),
+        )
+        .expect_err("refused");
+        assert!(refused.contains("image layers source"), "{refused}");
+    }
+
+    #[test]
+    fn with_the_switch_off_nothing_is_read_or_refused() {
+        let ok = image_layers_switch_for_start(
+            false,
+            true,
+            "127.0.0.1:5055",
+            Some("/nonexistent"),
+            None,
+        );
+        assert!(matches!(ok, Ok(None)));
+    }
+}
 
 /// ADR-077: starts the loopback OCI mirror when `OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR`
 /// is true. The bind must be loopback (default 127.0.0.1:5055). Until the layer fetch
@@ -518,14 +588,14 @@ async fn start_image_layers_mirror(
     let disk_limit_bytes = parse_env::<u64>("OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES")?;
     // ADR-077 switch: every requirement is checked before anything starts. No layer source
     // exists yet, so an on switch refuses to start here.
-    let settings = agent_core::image_layers_switch::check_switch(
-        agent_core::image_layers_switch::SwitchInputs {
-            enabled,
-            pull_mode,
-            bind: &bind,
-            source_configured: false,
-            disk_limit_bytes,
-        },
+    let settings = image_layers_switch_for_start(
+        enabled,
+        pull_mode,
+        &bind,
+        env::var(agent_core::layer_dir_source::SOURCE_DIR_ENV)
+            .ok()
+            .as_deref(),
+        disk_limit_bytes,
     )
     .map_err(|reason| anyhow::anyhow!("image layers: {reason}"))?;
     let Some(settings) = settings else {

@@ -30,6 +30,11 @@ const NetworkValidatorTargetCommitteeSize uint32 = 5
 // with two assigned validators never having submitted.
 const NetworkValidatorMinQuorum uint32 = 3
 
+// NetworkValidatorCloseWindowRounds mirrors the pallet's
+// ROUND_CLOSE_WINDOW_ROUNDS: close_round is refused more than this many
+// rounds after the round it closes. Hand-synced like the constants above.
+const NetworkValidatorCloseWindowRounds uint64 = 3
+
 // Committee replicates pallet-network-validator::Pallet::committee's
 // selection bit-for-bit (blockchain/pallets/network-validator/src/lib.rs,
 // ADR-047 §2). It is a pure function of public inputs -- assignment is

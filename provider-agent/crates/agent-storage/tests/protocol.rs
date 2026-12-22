@@ -984,3 +984,154 @@ async fn a_node_with_no_grant_key_lets_no_unlisted_key_connect() {
         assert_ne!(status.code(), Code::PermissionDenied);
     }
 }
+
+#[tokio::test]
+async fn a_put_is_accepted_when_two_of_three_nodes_hold_it_and_refused_below_that() {
+    use agent_storage::client::{
+        put_replicated, ClientError, ClientIdentity as Identity, NodeTarget,
+    };
+
+    let tenant = Tenant::new();
+    let stranger = Tenant::new();
+    let holds_a = node(&[&tenant], 4, Timeouts::default()).await;
+    let holds_b = node(&[&tenant], 4, Timeouts::default()).await;
+    // This node lists only another tenant, so it refuses ours.
+    let refuses = node(&[&stranger], 4, Timeouts::default()).await;
+    let (certificate, key) = identity(&tenant.key);
+    let who = Identity { certificate, key };
+    let target = |n: &Node| NodeTarget {
+        address: n.address.clone(),
+        public_key: n.public_key,
+    };
+    let (bytes, id, _) = blob(2 * LEAF_BYTES + 5, 3);
+
+    let report = put_replicated(
+        &[target(&holds_a), target(&holds_b), target(&refuses)],
+        &who,
+        &bytes,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.blob_id, id);
+    assert_eq!(report.accepted.len(), 2);
+    assert_eq!(report.refused.len(), 1);
+    let mut client = connect(&holds_a, Some(identity(&tenant.key)))
+        .await
+        .unwrap();
+    assert_eq!(get(&mut client, id).await.unwrap().1, bytes);
+
+    // With one acceptor out of three, the put fails. The copy the node already held stays.
+    let error = put_replicated(
+        &[target(&holds_a), target(&refuses), target(&refuses)],
+        &who,
+        &bytes,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        ClientError::TooFewAccepted {
+            accepted: 1,
+            total: 3,
+            required: 2
+        }
+    ));
+}
+
+#[tokio::test]
+async fn a_node_that_accepts_and_never_answers_is_refused_within_the_timeout() {
+    use agent_storage::client::{
+        put_replicated_within, ClientError, ClientIdentity as Identity, NodeTarget,
+    };
+
+    // A listener that takes every connection and says nothing on it.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+
+    let tenant = Tenant::new();
+    let (certificate, key) = identity(&tenant.key);
+    let who = Identity { certificate, key };
+    let target = NodeTarget {
+        address,
+        public_key: [7; 32],
+    };
+    let (bytes, _, _) = blob(LEAF_BYTES + 1, 5);
+
+    let started = std::time::Instant::now();
+    let error = put_replicated_within(&[target], &who, &bytes, Duration::from_millis(300))
+        .await
+        .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the call ends at its timeout, not when the node would answer"
+    );
+    assert!(matches!(
+        error,
+        ClientError::TooFewAccepted {
+            accepted: 0,
+            total: 1,
+            required: 2
+        }
+    ));
+    silent.abort();
+}
+
+#[tokio::test]
+async fn a_failed_put_never_removes_a_copy_already_stored() {
+    use agent_storage::client::{
+        put_replicated, ClientError, ClientIdentity as Identity, NodeTarget,
+    };
+
+    let tenant = Tenant::new();
+    let stranger = Tenant::new();
+    let node_a = node(&[&tenant], 4, Timeouts::default()).await;
+    let node_b = node(&[&tenant], 4, Timeouts::default()).await;
+    let refuses = node(&[&stranger], 4, Timeouts::default()).await;
+    let (certificate, key) = identity(&tenant.key);
+    let who = Identity { certificate, key };
+    let target = |n: &Node| NodeTarget {
+        address: n.address.clone(),
+        public_key: n.public_key,
+    };
+    let (bytes, id, _) = blob(LEAF_BYTES + 9, 6);
+
+    // Stored on A and B.
+    put_replicated(
+        &[target(&node_a), target(&node_b), target(&refuses)],
+        &who,
+        &bytes,
+    )
+    .await
+    .unwrap();
+    // A retry that reaches only A fails, and must not remove A's copy.
+    assert!(matches!(
+        put_replicated(
+            &[target(&node_a), target(&refuses), target(&refuses)],
+            &who,
+            &bytes
+        )
+        .await,
+        Err(ClientError::TooFewAccepted { accepted: 1, .. })
+    ));
+    // A retry that reaches only B fails, and must not remove B's copy.
+    assert!(matches!(
+        put_replicated(
+            &[target(&refuses), target(&node_b), target(&refuses)],
+            &who,
+            &bytes
+        )
+        .await,
+        Err(ClientError::TooFewAccepted { accepted: 1, .. })
+    ));
+
+    let mut on_a = connect(&node_a, Some(identity(&tenant.key))).await.unwrap();
+    assert_eq!(get(&mut on_a, id).await.unwrap().1, bytes);
+    let mut on_b = connect(&node_b, Some(identity(&tenant.key))).await.unwrap();
+    assert_eq!(get(&mut on_b, id).await.unwrap().1, bytes);
+}

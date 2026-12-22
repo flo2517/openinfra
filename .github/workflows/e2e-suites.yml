@@ -113,6 +113,37 @@ jobs:
           df -h / | tail -n 1
           docker system df || true
 
+      - name: Build the E2E Go tools before the stack
+        # A tool build that fails here shows in seconds, not after the 45-60 minute
+        # stack build. Module downloads are retried; the go error is printed in full.
+        run: |
+          for tool in tests/e2e/tools/chainverify; do
+            ok=0
+            for attempt in 1 2 3; do
+              if (cd "$tool" && go mod download); then ok=1; break; fi
+              echo "go mod download failed for $tool (attempt $attempt of 3)"
+              sleep $((attempt * 10))
+            done
+            if [ "$ok" != 1 ]; then
+              echo "::error::go mod download failed for $tool after 3 attempts"
+              go env GOPROXY GOFLAGS GOTOOLCHAIN || true
+              df -h /tmp | tail -n 1
+              exit 1
+            fi
+            # The same build as ensure_chainverify_tool (-buildvcs=false: no VCS stamp, so a
+            # checkout's git ownership or state cannot fail the build), into a real directory.
+            bin_dir="$(mktemp -d)"
+            if ! (cd "$tool" && go build -buildvcs=false -o "$bin_dir/chainverify" .); then
+              echo "::error::go build failed for $tool (exit $?)"
+              id -u
+              ls -ld "$bin_dir" "$tool" || true
+              go env GOFLAGS GOTOOLCHAIN GOPROXY GOCACHE || true
+              df -h /tmp / | tail -n 2
+              exit 1
+            fi
+            echo "built $tool into $bin_dir"
+          done
+
       - name: Bring up the dev stack
         uses: ./.github/actions/dev-stack
         with:
@@ -155,9 +186,9 @@ jobs:
             # E2E_FUNCTIONS is read by suite 98 only (its gate), as on main: set only when that suite runs.
             fn=0
             case " $name " in *" 98-"*) fn=1 ;; esac
+            rc=0
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
-              tests/e2e/run.sh "$name"
-            rc=$?
+              tests/e2e/run.sh "$name" || rc=$?
             echo "::endgroup::"
             if [[ $rc -eq 0 ]]; then
               summary+="$name: PASS"$'\n'

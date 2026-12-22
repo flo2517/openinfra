@@ -182,6 +182,12 @@ pub struct WorkloadRecord {
     /// delivered earlier: the snapshot order caller refuses its orders.
     #[serde(default)]
     pub tenant_key: Option<Vec<u8>>,
+    /// The Cinder volume UUID the record mounts, set when the workload has exactly one
+    /// volume attachment (ADR-057 Amendment 4, the order's volume). `None` for a record
+    /// with no volume or several, and for a record written before this field: the
+    /// snapshot order caller refuses every order for such a record.
+    #[serde(default)]
+    pub volume_uuid: Option<String>,
     pub lease_id: String,
     pub image: String,
     pub spec_hash: [u8; 32],
@@ -1235,6 +1241,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let record = WorkloadRecord {
             tenant: None,
+            volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: "workload-1".to_string(),
@@ -1282,6 +1289,7 @@ mod tests {
         let state = LocalState::open(directory.path()).expect("open state");
         let record = |workload_id: &str, lease_id: &str| WorkloadRecord {
             tenant: None,
+            volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),
@@ -1327,6 +1335,7 @@ mod tests {
         let state = LocalState::open(directory.path()).expect("open state");
         let record = |id: &str, phase: WorkloadPhase| WorkloadRecord {
             tenant: None,
+            volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: id.to_string(),
@@ -1385,6 +1394,7 @@ mod tests {
         let state = LocalState::open(directory.path()).expect("open state");
         let container_record = |id: &str| WorkloadRecord {
             tenant: None,
+            volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: id.to_string(),
@@ -1404,6 +1414,7 @@ mod tests {
         };
         let vm_record = |id: &str| WorkloadRecord {
             tenant: None,
+            volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: id.to_string(),

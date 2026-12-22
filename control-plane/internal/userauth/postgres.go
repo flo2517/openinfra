@@ -78,8 +78,8 @@ func (r *PostgresRepository) AuthenticateScoped(ctx context.Context, hash [32]by
 		  AND api_keys.revoked_at IS NULL
 		  AND (api_keys.expires_at IS NULL OR api_keys.expires_at > now())
 		  AND users.user_id = api_keys.user_id
-		RETURNING users.user_id, users.display_name, users.created_at, users.role, api_keys.project_id
-	`, hash[:]).Scan(&user.UserID, &user.DisplayName, &user.CreatedAt, &user.Role, &projectID)
+		RETURNING users.user_id, users.display_name, users.created_at, users.role, api_keys.project_id, api_keys.subject_scope
+	`, hash[:]).Scan(&user.UserID, &user.DisplayName, &user.CreatedAt, &user.Role, &projectID, &user.SubjectScope)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return User{}, nil, ErrInvalidKey
 	}
@@ -87,6 +87,45 @@ func (r *PostgresRepository) AuthenticateScoped(ctx context.Context, hash [32]by
 		return User{}, nil, err
 	}
 	return user, projectID, nil
+}
+
+// SetAPIKeyScope replaces an active key's subject scope. Setting the wildcard
+// is an explicit operator act; nothing here grants it by default.
+func (r *PostgresRepository) SetAPIKeyScope(ctx context.Context, keyID string, scope []string) error {
+	if scope == nil {
+		scope = []string{}
+	}
+	command, err := r.pool.Exec(ctx, `UPDATE api_keys SET subject_scope = $2 WHERE key_id = $1 AND revoked_at IS NULL`, keyID, scope)
+	if err != nil {
+		return err
+	}
+	if command.RowsAffected() == 0 {
+		return errors.New("no active API key has that id")
+	}
+	return nil
+}
+
+// ListWildcardAPIKeys returns the active keys whose scope still includes the
+// wildcard, so an operator can narrow them.
+func (r *PostgresRepository) ListWildcardAPIKeys(ctx context.Context) ([]WildcardAPIKey, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT key_id::text, user_id::text, subject_scope
+		FROM api_keys
+		WHERE revoked_at IS NULL AND $1 = ANY(subject_scope)
+		ORDER BY created_at`, WildcardScope)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []WildcardAPIKey
+	for rows.Next() {
+		var key WildcardAPIKey
+		if err := rows.Scan(&key.KeyID, &key.UserID, &key.SubjectScope); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
 }
 
 func (r *PostgresRepository) RevokeAPIKey(ctx context.Context, keyID string) error {
