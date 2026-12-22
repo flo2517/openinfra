@@ -63,7 +63,10 @@ type LoopConfig struct {
 
 	RoundLength         RoundLength
 	TargetCommitteeSize uint32
-	PollInterval        time.Duration
+	// MinQuorum is the number of submissions close_round needs; a round with
+	// fewer is not called.
+	MinQuorum    uint32
+	PollInterval time.Duration
 
 	CloseAttemptDelay     time.Duration
 	MaxCloseAttempts      int
@@ -75,6 +78,9 @@ type LoopConfig struct {
 func (cfg *LoopConfig) applyDefaults() {
 	if cfg.TargetCommitteeSize == 0 {
 		cfg.TargetCommitteeSize = blockchainbridge.NetworkValidatorTargetCommitteeSize
+	}
+	if cfg.MinQuorum == 0 {
+		cfg.MinQuorum = blockchainbridge.NetworkValidatorMinQuorum
 	}
 	if cfg.PollInterval == 0 {
 		cfg.PollInterval = DefaultPollInterval
@@ -301,7 +307,7 @@ func attemptPendingCloses(ctx context.Context, cfg LoopConfig, self [32]byte, pe
 			logger.Warn("networkvalidator: could not read the round's evidence, will retry next tick", "error", err)
 			continue
 		}
-		if uint32(len(submissions)) < blockchainbridge.NetworkValidatorMinQuorum {
+		if uint32(len(submissions)) < cfg.MinQuorum {
 			// submit_evidence still admits this round during the one
 			// after it; past that, quorum cannot be reached.
 			if currentRound-key.round > 1 {
