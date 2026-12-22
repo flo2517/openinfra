@@ -14,5 +14,6 @@ pub mod archive;
 pub mod hash;
 pub mod ledger;
 pub mod order;
+pub mod pause;
 pub mod run;
 pub mod seal;
