@@ -727,7 +727,9 @@ type DatabaseBlock struct {
 	// The tenant's server public key, 32 bytes. Pinned by clients.
 	ServerKey []byte `protobuf:"bytes,11,opt,name=server_key,json=serverKey,proto3" json:"server_key,omitempty"`
 	// ADR-075 Amendment 1: the lease whose retained volume this database takes over. Empty
-	// means a fresh volume. The Agent refuses a non-empty value until the reuse path is accepted.
+	// means a fresh volume. A non-empty value is refused by the Agent until the reuse path is
+	// accepted. Today the refusal comes from the database gate (field 19 is refused by default and
+	// no admission is wired); the explicit refusal of this field is kept for when that gate lifts.
 	ReuseLeaseId  string `protobuf:"bytes,12,opt,name=reuse_lease_id,json=reuseLeaseId,proto3" json:"reuse_lease_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
