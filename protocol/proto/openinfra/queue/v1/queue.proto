@@ -13,6 +13,8 @@ service QueueService {
   rpc Receive(ReceiveRequest) returns (ReceiveResponse);
   rpc Ack(AckRequest) returns (AckResponse);
   rpc DeadLetters(DeadLettersRequest) returns (DeadLettersResponse);
+  // ADR-060 Amendment 5: read-only, the caller's own dead-lettered entries with their bodies.
+  rpc DeadLetterRead(DeadLetterReadRequest) returns (DeadLetterReadResponse);
   // ADR-060 Amendment 4: read-only, signed by the producer, never the payload.
   rpc HeldEntry(HeldEntryRequest) returns (HeldEntryResponse);
 }
@@ -79,6 +81,17 @@ message DeadLettersRequest {
 
 message DeadLettersResponse {
   repeated uint64 sequences = 1;
+}
+
+message DeadLetterReadRequest {
+  bytes queue_id = 1;
+  bytes producer_key = 2;
+}
+
+// The caller's dead-lettered entries, in sequence order, with their bodies as
+// stored. The consumer opens them with its own keys; nothing is processed.
+message DeadLetterReadResponse {
+  repeated ReceiveResponse entries = 1;
 }
 
 // HeldEntryRequest asks one node what it holds at one sequence of one

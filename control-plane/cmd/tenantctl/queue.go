@@ -83,7 +83,7 @@ func queueHex32(name, s string) ([32]byte, error) {
 
 func runQueue(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: tenantctl queue create|setup|send|receive|ack [flags]")
+		return errors.New("usage: tenantctl queue create|setup|send|receive|ack|dead-letters|recover [flags]")
 	}
 	switch args[0] {
 	case "receive":
@@ -98,6 +98,8 @@ func runQueue(args []string, out io.Writer) error {
 		return runQueueSetup(args[1:], out)
 	case "recover":
 		return runQueueRecover(args[1:], out)
+	case "dead-letters":
+		return runQueueDeadLetters(args[1:], out)
 	}
 	return fmt.Errorf("unknown queue command %q", args[0])
 }
@@ -320,4 +322,91 @@ func callQueue(f *queueFlags, method string, msg proto.Message, resp proto.Messa
 	ctx, cancel := context.WithTimeout(metadata.NewOutgoingContext(context.Background(), md), 30*time.Second)
 	defer cancel()
 	return conn.Invoke(ctx, path, msg, resp)
+}
+
+// runQueueDeadLetters lists and opens this consumer's dead-lettered entries
+// (ADR-060 Amendment 5). It is read-only: nothing is acknowledged or recorded.
+// With --replica it asks each replica and prints each sequence once.
+func runQueueDeadLetters(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("queue dead-letters", flag.ContinueOnError)
+	var f queueFlags
+	registerQueueFlags(fs, &f)
+	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex (use this for queues made by `queue create` and `queue send`)")
+	consumerPrivate := fs.String("consumer-private-file", "", "the consumer's hybrid private key (hex, mode 600): opens the bodies")
+	producerPub := fs.String("producer-pub-file", "", "the producer's composite public key, pinned by the consumer (hex)")
+	src := quorumSource{timeout: defaultReplicaTimeout}
+	fs.DurationVar(&src.timeout, "replica-timeout", defaultReplicaTimeout, "how long to wait for each replica")
+	fs.Var(&src.addresses, "replica", "a replica of the policy: provider-hex@host:port (one per replica; without it, --agent is asked)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	queueBytes := []byte(f.queueID)
+	if *queueIDHex != "" {
+		b, err := hex.DecodeString(*queueIDHex)
+		if err != nil || len(b) == 0 {
+			return errors.New("--queue-id-hex must be hex")
+		}
+		queueBytes = b
+		f.queueID = *queueIDHex
+	}
+	if err := f.check(); err != nil {
+		return err
+	}
+	if *consumerPrivate == "" || *producerPub == "" {
+		return errors.New("reading dead letters opens them: pass --consumer-private-file and --producer-pub-file")
+	}
+	producer, err := hexBytes32(f.producerHex, "--producer-hex")
+	if err != nil {
+		return err
+	}
+	sk, err := readConsumerPrivateKey(*consumerPrivate)
+	if err != nil {
+		return err
+	}
+	pinned, err := readPinnedProducerKey(*producerPub)
+	if err != nil {
+		return err
+	}
+	return readDeadLetters(out, &f, queueBytes, [32]byte(producer), sk, pinned, src.addresses)
+}
+
+// readDeadLetters asks each replica (or, with none, the agent in f) for the
+// consumer's dead letters and prints each sequence once, opened.
+func readDeadLetters(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]byte,
+	sk *hybridkem.PrivateKey, pinned []byte, replicas []replicaRef) error {
+	req := &queuev1.DeadLetterReadRequest{QueueId: queueBytes, ProducerKey: producer[:]}
+	type target struct {
+		flags queueFlags
+	}
+	var targets []target
+	if len(replicas) == 0 {
+		targets = append(targets, target{*f})
+	}
+	for _, r := range replicas {
+		fr := *f
+		fr.agent = r.addr
+		fr.providerHex = r.providerHex
+		targets = append(targets, target{fr})
+	}
+	seen := map[uint64]bool{}
+	for _, t := range targets {
+		var resp queuev1.DeadLetterReadResponse
+		if err := callQueue(&t.flags, "DeadLetterRead", req, &resp); err != nil {
+			return fmt.Errorf("dead letters from %s: %w", t.flags.agent, err)
+		}
+		for _, e := range resp.Entries {
+			if seen[e.Sequence] {
+				continue
+			}
+			plaintext, err := openReceived(e, queueBytes, producer, pinned, sk)
+			if err != nil {
+				return fmt.Errorf("dead letter %d does not open: %w", e.Sequence, err)
+			}
+			seen[e.Sequence] = true
+			if err := writeOpened(out, e.Sequence, plaintext); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

@@ -50,14 +50,15 @@ import (
 // The RPC paths. The caller signs the path (ADR-067), so each route accepts
 // exactly the one path it serves.
 const (
-	ServiceName      = "openinfra.queue.v1.QueueService"
-	PathAppend       = "/" + ServiceName + "/Append"
-	PathReceive      = "/" + ServiceName + "/Receive"
-	PathAck          = "/" + ServiceName + "/Ack"
-	PathDeadLetters  = "/" + ServiceName + "/DeadLetters"
-	appendContext    = "openinfra-queue-entry-v1"
-	maxMessageBytes  = 1 << 20
-	frameHeaderBytes = 5
+	ServiceName        = "openinfra.queue.v1.QueueService"
+	PathAppend         = "/" + ServiceName + "/Append"
+	PathReceive        = "/" + ServiceName + "/Receive"
+	PathAck            = "/" + ServiceName + "/Ack"
+	PathDeadLetters    = "/" + ServiceName + "/DeadLetters"
+	PathDeadLetterRead = "/" + ServiceName + "/DeadLetterRead"
+	appendContext      = "openinfra-queue-entry-v1"
+	maxMessageBytes    = 1 << 20
+	frameHeaderBytes   = 5
 )
 
 // Caller metadata headers, as the Agent gate forwards them (see authz.rs).
@@ -281,6 +282,7 @@ func (n *Node) serviceDesc() *grpc.ServiceDesc {
 			{MethodName: "Receive", Handler: n.unary(PathReceive, n.doReceive)},
 			{MethodName: "Ack", Handler: n.unary(PathAck, n.doAck)},
 			{MethodName: "DeadLetters", Handler: n.unary(PathDeadLetters, n.doDeadLetters)},
+			{MethodName: "DeadLetterRead", Handler: n.unary(PathDeadLetterRead, n.doDeadLetterRead)},
 			{MethodName: "HeldEntry", Handler: n.heldEntryHandler()},
 		},
 	}
@@ -537,6 +539,45 @@ func (n *Node) doReceive(msg []byte, caller callerauth.Request) (proto.Message, 
 		CiphertextHash: st.Entry.CiphertextHash[:],
 		Deadline:       st.Entry.Deadline,
 	}, nil
+}
+
+// doDeadLetterRead returns the caller's own dead-lettered entries with their
+// bodies. It is read-only and uses the same checks as DeadLetters: the caller
+// must be the consumer on the policy and the consumer of the lease.
+func (n *Node) doDeadLetterRead(msg []byte, caller callerauth.Request) (proto.Message, error) {
+	var b queuev1.DeadLetterReadRequest
+	if err := proto.Unmarshal(msg, &b); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+	if err := n.leaseConsumer(caller); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+	var pk [32]byte
+	copy(pk[:], b.ProducerKey)
+	out := &queuev1.DeadLetterReadResponse{}
+	for _, seq := range n.cfg.Store.DeadLetters(b.QueueId, pk, caller.Account) {
+		st, err := n.cfg.Store.Get(b.QueueId, pk, seq)
+		if err != nil {
+			return nil, status.Error(codes.NotFound, err.Error())
+		}
+		out.Entries = append(out.Entries, &queuev1.ReceiveResponse{
+			Sequence:       st.Entry.Sequence,
+			Ciphertext:     st.Ciphertext,
+			Signature:      st.Signature,
+			PayloadHash:    st.Entry.PayloadHash[:],
+			PrevEntryHash:  st.Entry.PrevEntryHash[:],
+			Group:          st.Entry.Group,
+			CiphertextHash: st.Entry.CiphertextHash[:],
+			Deadline:       st.Entry.Deadline,
+		})
+	}
+	return out, nil
 }
 
 // leaseConsumer enforces E4: the caller must be the lease's consumer on

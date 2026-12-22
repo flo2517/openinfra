@@ -202,3 +202,28 @@ func TestReadNeverAcksAnOpenedEntry(t *testing.T) {
 type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("print failed") }
+
+// The owner's consumer reads its dead letters back, opened with its own keys,
+// after the entry was dead-lettered. The read changes nothing.
+func TestDeadLettersReadBackOpened(t *testing.T) {
+	f := newDeadLetterFixture(t, 3)
+	for i := 0; i < 2; i++ {
+		if err := f.handle(&bytes.Buffer{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.handle(&bytes.Buffer{}); err != nil { // third call dead-letters
+		t.Fatal(err)
+	}
+	producer := f.p.ShortID()
+	var out bytes.Buffer
+	if err := readDeadLetters(&out, &f.w.flags, []byte("orders"), producer, f.sk, f.pinned, f.src.addresses); err != nil {
+		t.Fatalf("read dead letters: %v", err)
+	}
+	if !strings.Contains(out.String(), printedOrder1) || !strings.Contains(out.String(), `"sequence":1`) {
+		t.Fatalf("the dead letter must read back opened, got %q", out.String())
+	}
+	if saved := f.reload(t); saved.AckedSequence != 1 || len(saved.Dead) != 1 {
+		t.Fatalf("reading dead letters must change nothing, record = %+v", saved)
+	}
+}
