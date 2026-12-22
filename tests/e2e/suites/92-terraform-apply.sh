@@ -120,6 +120,34 @@ SHIM
 chmod 0755 "$test_dir/bin/terraform"
 
 lease_file="$test_dir/lease.id"
+# Between apply and destroy, wait for what a user would see: the lease Active on the
+# finalized chain, and the Agent's deploy confirmation (its container is running).
+before_destroy="$test_dir/before-destroy.sh"
+cat > "$before_destroy" <<HOOK
+#!/usr/bin/env bash
+lease="\$1"
+deadline=\$((SECONDS + 240))
+until "$tenantctl" status --chain "$chain_rpc" --lease-id "\$lease" 2>&1 | grep -q '^state: *Active'; do
+  if (( SECONDS >= deadline )); then
+    echo "lease \$lease did not become Active within 240 s" >&2
+    "$tenantctl" status --chain "$chain_rpc" --lease-id "\$lease" >&2 2>&1 || true
+    exit 1
+  fi
+  sleep 5
+done
+echo "[92-terraform-apply] lease \$lease is Active on the finalized chain"
+deadline=\$((SECONDS + 240))
+until grep -q "deploy confirmation landed on chain" "$agent_dir/start.log"; do
+  if (( SECONDS >= deadline )); then
+    echo "the Agent never confirmed the deployment (container not running) within 240 s" >&2
+    tail -n 60 "$agent_dir/start.log" >&2 || true
+    exit 1
+  fi
+  sleep 5
+done
+echo "[92-terraform-apply] the Agent confirmed the deployment: container running"
+HOOK
+chmod 0755 "$before_destroy"
 tf_status=0
 PATH="$test_dir/bin:$PATH" TMPDIR="$test_dir" \
   OPENINFRA_E2E_WALLET="$tenant_key" \
@@ -127,6 +155,7 @@ PATH="$test_dir/bin:$PATH" TMPDIR="$test_dir" \
   OPENINFRA_E2E_CHAIN="$chain_rpc" \
   OPENINFRA_E2E_ZONE="$zone_92" \
   OPENINFRA_E2E_LEASE_FILE="$lease_file" \
+  OPENINFRA_E2E_BEFORE_DESTROY="$before_destroy" \
   bash "$repo_root/terraform/provider-openinfra/e2e/run.sh" || tf_status=$?
 
 # --- placement: the chain's provider for the lease must be this Agent ----------

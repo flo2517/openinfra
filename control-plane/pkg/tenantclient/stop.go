@@ -26,24 +26,50 @@ const (
 	DeploymentTimeoutBlocks = 4096
 )
 
-// checkStoppable refuses a stop the chain would refuse anyway. request_completion
-// accepts only an Active lease; a Created lease was never activated by its Agent, and
-// the only end for it is the permissionless abandon, which waits out the deployment
-// timeout. Failing here says so at once, instead of a wait that times out.
-func checkStoppable(leaseID uint64, state byte) error {
-	if state != LeaseStateCreated {
-		return nil
-	}
-	return fmt.Errorf("lease %d is still Created: its Agent never activated it, and the tenant cannot stop it (request_completion needs an Active lease). It can only be abandoned after the deployment timeout of %d blocks since it was scheduled (about %.1f hours at 3-second blocks). Keep the resource in state and destroy again then",
-		leaseID, DeploymentTimeoutBlocks, float64(DeploymentTimeoutBlocks)*3/3600)
-}
-
 // EncodeRequestCompletionCall encodes request_completion(lease_id):
 // pallet index, call index, then the lease id as a little-endian u64.
 func EncodeRequestCompletionCall(leaseID uint64) []byte {
 	call := make([]byte, 0, 2+8)
 	call = append(call, LeasePalletIndex, RequestCompletionCallIndex)
 	return binary.LittleEndian.AppendUint64(call, leaseID)
+}
+
+// notStartedWait bounds how long a stop waits for a Created lease to become Active: its
+// Agent may be a few seconds from starting it (image pull, restart) before any stop is refused.
+const (
+	notStartedWait = 60 * time.Second
+	notStartedPoll = 2 * time.Second
+)
+
+// waitWhileNotStarted polls the finalized lease while it reads Created, for at most
+// notStartedWait. It returns the last state it saw.
+func (c *Client) waitWhileNotStarted(ctx context.Context, leaseID uint64) (byte, error) {
+	deadline := time.Now().Add(notStartedWait)
+	for {
+		lease, found, err := c.Lease(ctx, leaseID)
+		if err != nil {
+			return 0, err
+		}
+		if !found || lease.State != LeaseStateCreated || time.Now().After(deadline) {
+			if !found {
+				return 0, nil
+			}
+			return lease.State, nil
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(notStartedPoll):
+		}
+	}
+}
+
+// notStartedError says why a stop was refused: the lease is not started yet, the chain
+// accepts a stop only on an Active lease, and only the permissionless abandon ends a
+// lease that never started, after the deployment timeout since it was scheduled.
+func notStartedError(leaseID uint64) error {
+	return fmt.Errorf("lease %d has not started yet (still Created after %s): the tenant cannot stop it until it is Active (request_completion needs an Active lease). A lease that never starts can only be abandoned after the deployment timeout of %d blocks since it was scheduled (about %.1f hours at 3-second blocks). Keep the resource in state and destroy again then",
+		leaseID, notStartedWait, DeploymentTimeoutBlocks, float64(DeploymentTimeoutBlocks)*3/3600)
 }
 
 // RequestCompletion signs and submits the tenant's stop for leaseID, then
@@ -54,14 +80,12 @@ func (c *Client) RequestCompletion(ctx context.Context, leaseID uint64, wait tim
 	if err := c.EnsureVersion(ctx); err != nil {
 		return err
 	}
-	lease, found, err := c.Lease(ctx, leaseID)
+	state, err := c.waitWhileNotStarted(ctx, leaseID)
 	if err != nil {
 		return err
 	}
-	if found {
-		if err := checkStoppable(leaseID, lease.State); err != nil {
-			return err
-		}
+	if state == LeaseStateCreated {
+		return notStartedError(leaseID)
 	}
 	version, err := c.RuntimeVersion(ctx)
 	if err != nil {

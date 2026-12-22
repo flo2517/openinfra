@@ -14,6 +14,7 @@
 #   OPENINFRA_E2E_IMAGE          default the dev stack's test image
 #   OPENINFRA_E2E_ZONE           zone constraint; empty (default) sends none
 #   OPENINFRA_E2E_LEASE_FILE     if set, the lease id read from state is written here
+#   OPENINFRA_E2E_BEFORE_DESTROY if set, a script run with the lease id before destroy
 #
 # Run in a throwaway container with terraform installed. Nothing is installed
 # on the host.
@@ -119,5 +120,10 @@ if [ "$plan_code" -ne 0 ]; then
 fi
 echo "plan after apply: no change"
 
+# Optional hook between apply and destroy: a script given the lease id. The suite uses it
+# to wait until the lease is Active and the container is running, as a user would see it.
+if [ -n "${OPENINFRA_E2E_BEFORE_DESTROY:-}" ]; then
+  "$OPENINFRA_E2E_BEFORE_DESTROY" "$lease_id" || { echo "E2E FAIL: the wait before destroy failed for lease $lease_id" >&2; exit 1; }
+fi
 terraform destroy -auto-approve -input=false -no-color
 echo "E2E PASS: create, read-back, no-change plan and destroy of openinfra_workload"
