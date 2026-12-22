@@ -412,6 +412,22 @@ pub mod pallet {
             T::OnLeaseTerminal::release_scheduling(lease_id);
         }
 
+        /// The provider's closing statement was accepted by the escrow
+        /// (ADR-029 Amendment 2): an `Active` lease moves to `Completed`
+        /// through the same transition and terminal effects as every other.
+        /// Does nothing for a lease in any other state, and never fails, so it
+        /// cannot block the closing. Not a call: only the escrow reaches it.
+        pub fn complete_on_closing(lease_id: LeaseId) {
+            // The one refusal of the check is "not Active": nothing to do then.
+            let _ = Self::transition(lease_id, |lease| {
+                ensure!(
+                    lease.state == LeaseState::Active,
+                    Error::<T>::InvalidStateTransition
+                );
+                Ok(LeaseState::Completed)
+            });
+        }
+
         /// Ends the term of a lease that never started, so that
         /// `activate_lease` refuses it (`LeaseEnded`). Called when its
         /// scheduling record is abandoned (ADR-045 Amendment 2: after that
@@ -473,7 +489,9 @@ pub mod pallet {
         }
 
         /// ADR-045 Amendment 2: anyone records that an `Active` lease's term
-        /// is over (`Active -> Expired`). Permissionless because it decides
+        /// is over (`Active -> Expired`), and since ADR-045 Amendment 8 a
+        /// `Disputed` one too (`Disputed -> Expired`), so a hold flag that
+        /// nobody adjudicates does not keep the provider's capacity for ever. Permissionless because it decides
         /// nothing: the deadline is fixed at creation and the pallet refuses
         /// the move before `end`. It stays a signed call, so the caller pays
         /// the fee and there is no unsigned surface.
@@ -483,7 +501,7 @@ pub mod pallet {
             let _ = ensure_signed(origin)?;
             Self::transition(lease_id, |lease| {
                 ensure!(
-                    lease.state == LeaseState::Active,
+                    matches!(lease.state, LeaseState::Active | LeaseState::Disputed),
                     Error::<T>::InvalidStateTransition
                 );
                 ensure!(
@@ -522,7 +540,7 @@ pub mod pallet {
             Ok(())
         }
 
-        /// ADR-045 Amendment 2: the only exit from `Disputed`
+        /// ADR-045 Amendment 2: before its end, the only exit from `Disputed`
         /// (`Disputed -> Completed`) is an adjudication, so it goes to
         /// governance (ADR-049 §2), never to a party that is in the dispute.
         #[pallet::call_index(6)]

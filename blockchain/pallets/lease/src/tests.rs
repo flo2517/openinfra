@@ -438,6 +438,61 @@ fn only_the_consumer_disputes_an_active_lease_and_the_reason_hash_is_emitted() {
     });
 }
 
+/// A dispute flag nobody adjudicates ends with the lease's term.
+#[test]
+fn anyone_expires_a_disputed_lease_once_its_end_is_reached() {
+    reset_hooks();
+    new_test_ext().execute_with(|| {
+        create();
+        seed_reservation();
+        assert_ok!(set_state(7, LeaseState::Active));
+        assert_ok!(set_state(7, LeaseState::Disputed));
+        System::set_block_number(29);
+        assert_noop!(
+            Lease::expire_lease(RuntimeOrigin::signed(50), 7),
+            Error::<Test>::LeaseNotYetExpired
+        );
+        System::set_block_number(30);
+        assert_ok!(Lease::expire_lease(RuntimeOrigin::signed(50), 7));
+        assert_eq!(Lease::leases(7).unwrap().state, LeaseState::Expired);
+        HOOK_STATE.with(|s| assert_eq!(s.borrow().releases, 1));
+    });
+}
+
+/// The escrow's closing completes an Active lease once, and leaves every
+/// other state as it is.
+#[test]
+fn a_closing_completes_only_an_active_lease() {
+    reset_hooks();
+    new_test_ext().execute_with(|| {
+        // No lease: nothing happens.
+        Lease::complete_on_closing(7);
+        create();
+        seed_reservation();
+        Lease::complete_on_closing(7);
+        assert_eq!(Lease::leases(7).unwrap().state, LeaseState::Created);
+        assert_ok!(set_state(7, LeaseState::Active));
+        assert_ok!(set_state(7, LeaseState::Disputed));
+        Lease::complete_on_closing(7);
+        assert_eq!(Lease::leases(7).unwrap().state, LeaseState::Disputed);
+        HOOK_STATE.with(|s| assert_eq!(s.borrow().releases, 0));
+    });
+    reset_hooks();
+    new_test_ext().execute_with(|| {
+        create();
+        seed_reservation();
+        assert_ok!(set_state(7, LeaseState::Active));
+        Lease::complete_on_closing(7);
+        assert_eq!(Lease::leases(7).unwrap().state, LeaseState::Completed);
+        Lease::complete_on_closing(7);
+        HOOK_STATE.with(|s| {
+            let st = s.borrow();
+            assert_eq!(st.releases, 1);
+            assert_eq!(st.terminal_records, 1);
+        });
+    });
+}
+
 #[test]
 fn only_the_dispute_resolution_origin_leaves_disputed() {
     reset_hooks();
@@ -605,9 +660,9 @@ fn non_terminal_transitions_do_not_fire_the_hook() {
 }
 
 /// Completed/Expired reached from a state the table does not allow
-/// (Created, or Disputed -> Expired) is rejected by the UNCHANGED
-/// transition table and fires nothing -- the hook is an effect of a
-/// validated transition, never a path of its own.
+/// (Created, or Disputed -> Expired before the lease's end) is rejected and
+/// fires nothing -- the hook is an effect of a validated transition, never a
+/// path of its own.
 #[test]
 fn transitions_into_terminal_states_from_other_states_are_rejected_without_firing() {
     reset_hooks();
@@ -623,13 +678,12 @@ fn transitions_into_terminal_states_from_other_states_are_rejected_without_firin
             set_state(7, LeaseState::Expired),
             Error::<Test>::InvalidStateTransition
         );
-        // Disputed's only exit is Completed: Disputed -> Expired is not
-        // in the table either.
+        // Before its end, Disputed's only exit is Completed.
         assert_ok!(set_state(7, LeaseState::Active));
         assert_ok!(set_state(7, LeaseState::Disputed));
         assert_noop!(
             set_state(7, LeaseState::Expired),
-            Error::<Test>::InvalidStateTransition
+            Error::<Test>::LeaseNotYetExpired
         );
         HOOK_STATE.with(|s| {
             let st = s.borrow();
