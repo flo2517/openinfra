@@ -1301,6 +1301,8 @@ mod transport_tests {
         addr
     }
 
+    // Test helper: the error is the gRPC Status the gate returns, unboxed on purpose.
+    #[allow(clippy::result_large_err)]
     async fn call(
         addr: SocketAddr,
         account: [u8; 32],
@@ -1331,6 +1333,8 @@ mod transport_tests {
     }
 
     /// A tenant call whose body never ends: headers are sent, the body is not.
+    // Test helper: the error is the gRPC Status the gate returns, unboxed on purpose.
+    #[allow(clippy::result_large_err)]
     async fn stalled_call(
         channel: tonic::transport::Channel,
         nonce: [u8; 16],
@@ -1357,6 +1361,8 @@ mod transport_tests {
         .map(|_| ())
     }
 
+    // Test helper: the error is the gRPC Status the gate returns, unboxed on purpose.
+    #[allow(clippy::result_large_err)]
     async fn call_on(
         channel: tonic::transport::Channel,
         account: [u8; 32],
