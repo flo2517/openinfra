@@ -409,14 +409,31 @@ func readDeadLetters(out io.Writer, f *queueFlags, queueBytes []byte, producer [
 					return err
 				}
 			}
-			if !resp.More {
+			next, done, err := nextDeadLetterPage(after, &resp)
+			if err != nil {
+				return fmt.Errorf("dead letters from %s: %w", t.flags.agent, err)
+			}
+			if done {
 				break
 			}
-			if resp.NextAfter <= after {
-				return fmt.Errorf("dead letters from %s: the page did not advance", t.flags.agent)
-			}
-			after = resp.NextAfter
+			after = next
 		}
 	}
 	return nil
+}
+
+// nextDeadLetterPage decides whether to ask for another page. It refuses a
+// page that says more follow but has no entries, and a page whose cursor does
+// not move past the one asked for, so a faulty node cannot make the read loop.
+func nextDeadLetterPage(after uint64, resp *queuev1.DeadLetterReadResponse) (next uint64, done bool, err error) {
+	if !resp.More {
+		return 0, true, nil
+	}
+	if len(resp.Entries) == 0 {
+		return 0, false, errors.New("a page is empty but says more follow; refusing")
+	}
+	if resp.NextAfter <= after {
+		return 0, false, errors.New("the page did not advance")
+	}
+	return resp.NextAfter, false, nil
 }
