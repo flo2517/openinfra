@@ -1410,7 +1410,6 @@ mod tests {
             workload_definition: Vec::new(),
             scheduling_block_hash: Vec::new(),
             secrets: Vec::new(),
-            function: None,
         }
     }
 
