@@ -35,7 +35,9 @@ openssl req -new -key server.key -subj "/CN=$NAME" -out server.csr
 printf "subjectAltName=DNS:%s\n" "$NAME" > san.ext
 openssl x509 -req -in server.csr -CA root.pem -CAkey root.key -CAcreateserial \
   -days 7 -extfile san.ext -out server.crt
-chmod 0400 server.key
+# PostgreSQL refuses a key not owned by its own user (uid 999 on the image) or root, and wants 0600 (section 3, DL).
+sudo chown 999:999 server.key
+chmod 0600 server.key
 openssl x509 -in server.crt -noout -text | grep -q "ED25519\|Ed25519" || fail "the server certificate is not Ed25519"
 ok "Ed25519 root and server certificate generated"
 
