@@ -1,0 +1,18 @@
+{
+  "description": "ADR-057 Amendment 4 order volume id: sha256(prefix || volume UUID text). The Rust and Go implementations must both reproduce these values.",
+  "prefix_hex": "6f70656e696e6672612d766f6c756d652d69642d763100",
+  "cases": [
+    {
+      "volume_uuid": "6f1d2c3a-0000-4000-8000-000000000001",
+      "volume_id_hex": "5b88c477a7dcf4e2dfa6399bc1aba693937b72a578b1d38c315b95af24c6841c"
+    },
+    {
+      "volume_uuid": "00000000-0000-0000-0000-000000000000",
+      "volume_id_hex": "89889a47a3c164005c05e4f97d19f094adbb687e9f4fd9da6e4b44438426b3c5"
+    },
+    {
+      "volume_uuid": "d9b2d63d-a233-4123-847a-6e9fe8b64b4e",
+      "volume_id_hex": "737e6b7f4269802f89054ddefeb61200c28ade5582d73e14b0a6e6be82fc4807"
+    }
+  ]
+}

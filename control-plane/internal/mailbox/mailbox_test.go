@@ -104,6 +104,23 @@ type fakeValidator struct {
 	failReads  bool
 	stateReads int
 	genesis    [32]byte
+	head       uint64
+}
+
+// FinalizedBlock returns the scripted finalized head (the test moves it with setHead).
+func (v *fakeValidator) FinalizedBlock(context.Context) (uint64, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.failReads {
+		return 0, ErrChainUnavailable
+	}
+	return v.head, nil
+}
+
+func (v *fakeValidator) setHead(h uint64) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.head = h
 }
 
 func newFakeValidator() *fakeValidator {

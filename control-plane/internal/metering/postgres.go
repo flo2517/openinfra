@@ -177,10 +177,9 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 	// acceptance. UNIQUE (lease_id, sequence) + ON CONFLICT DO NOTHING
 	// makes a retried/duplicated acceptance a structural no-op for the
 	// outbox (the chain's own sequence dedupe is the second, independent
-	// layer). kind is 'stream' for every slice-1 enqueue: deciding which
-	// evidence is a lease's LAST period (kind='terminal') needs the
-	// workload lifecycle state, which is the STOPPING flow's job (slice
-	// 2), not this acceptance path's.
+	// layer). kind is 'terminal' when the lease's workload is STOPPING in
+	// this same transaction (issue #237: evidence accepted while the
+	// workload stops is its last period), otherwise 'stream'.
 	//
 	// The lease_id > 0 guard exists because metering_evidence admits
 	// lease_id >= 0 (a workload not yet leased can in principle carry
@@ -196,7 +195,10 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 			INSERT INTO escrow_settlements (
 				settlement_id, lease_id, sequence, evidence_id, kind,
 				period_start, period_end, charge_total
-			) VALUES ($1,$2,$3,$4,'stream',$5,$6,$7)
+			) VALUES ($1,$2,$3,$4,
+				CASE WHEN EXISTS (SELECT 1 FROM workloads WHERE lease_id = $2 AND state = 'STOPPING')
+				     THEN 'terminal' ELSE 'stream' END,
+				$5,$6,$7)
 			ON CONFLICT (lease_id, sequence) DO NOTHING`,
 			uuid.NewString(), request.LeaseID, int64(request.Sequence), evidenceID,
 			request.PeriodStart, request.PeriodEnd, int64(request.Charge.TotalAmount),
