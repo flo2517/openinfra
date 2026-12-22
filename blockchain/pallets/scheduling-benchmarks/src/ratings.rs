@@ -265,8 +265,13 @@ mod suite {
     fn suspend() {
         let (_, member) = last_member::<T>();
 
+        let origin = <T as crate::Config>::governance_origin();
+
         #[extrinsic_call]
-        _(RawOrigin::Root, member.clone());
+        _(
+            origin as <T as frame_system::Config>::RuntimeOrigin,
+            member.clone(),
+        );
 
         assert!(!pallet_network_validator::ActiveValidatorSet::<T>::get().contains(&member));
     }
@@ -279,8 +284,13 @@ mod suite {
             set.pop();
         });
 
+        let origin = <T as crate::Config>::governance_origin();
+
         #[extrinsic_call]
-        _(RawOrigin::Root, member.clone());
+        _(
+            origin as <T as frame_system::Config>::RuntimeOrigin,
+            member.clone(),
+        );
 
         assert!(pallet_network_validator::ActiveValidatorSet::<T>::get().contains(&member));
     }
@@ -397,8 +407,16 @@ mod suite {
         closed_round::<T>(&provider, &set, RoundStatus::Disputed, 1);
         dispute::<T>(&provider);
 
+        let origin = <T as crate::Config>::governance_origin();
+
         #[extrinsic_call]
-        _(RawOrigin::Root, provider.clone(), ROUND, DIMENSION, true);
+        _(
+            origin as <T as frame_system::Config>::RuntimeOrigin,
+            provider.clone(),
+            ROUND,
+            DIMENSION,
+            true,
+        );
 
         assert!(!pallet_network_validator::OpenDisputes::<T>::contains_key(
             &provider,

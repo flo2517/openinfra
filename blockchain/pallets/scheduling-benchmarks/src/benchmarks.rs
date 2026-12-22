@@ -162,15 +162,20 @@ mod scheduling {
     }
 
     /// The trusted-relayer confirmation writer: a real scheduled and
-    /// activated lease (OQ6's gate passes), then the measured root-gated
-    /// confirmation.
+    /// activated lease (OQ6's gate passes), then the measured
+    /// governance-gated confirmation.
     #[benchmark]
     fn confirm_deployed() {
         setup_candidates::<T>(1);
         let lease_id = scheduled_lease::<T>(workload_id_hash(3));
 
+        let origin = <T as crate::Config>::governance_origin();
+
         #[extrinsic_call]
-        _(RawOrigin::Root, lease_id);
+        _(
+            origin as <T as frame_system::Config>::RuntimeOrigin,
+            lease_id,
+        );
 
         // The marker records THIS dispatch's block (the benchmark does not
         // advance blocks inside a dispatch).
@@ -207,8 +212,10 @@ mod scheduling {
     fn set_on_chain_scheduling() {
         pallet_scheduling::OnChainSchedulingEnabled::<T>::put(false);
 
+        let origin = <T as crate::Config>::governance_origin();
+
         #[extrinsic_call]
-        _(RawOrigin::Root, true);
+        _(origin as <T as frame_system::Config>::RuntimeOrigin, true);
 
         assert!(
             pallet_scheduling::OnChainSchedulingEnabled::<T>::get(),

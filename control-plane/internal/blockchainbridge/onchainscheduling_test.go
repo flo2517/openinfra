@@ -363,18 +363,15 @@ func recordSchedulingType(r *metadataReader) ([]schedulingTestVariant, error) {
 // --- the indices pinned against the runtime source (drift tests) ------------
 
 // TestSetOnChainSchedulingIndicesMatchTheRuntimeSource is the
-// specversion_drift_test.go idiom applied to the flip's three load-bearing
-// facts, read from the files that define them (line scans, not a Rust
-// parser -- they detect drift, nothing more):
+// specversion_drift_test.go idiom applied to the flip's load-bearing facts,
+// read from the files that define them (line scans, not a Rust parser --
+// they detect drift, nothing more):
 //
 //   - pallet-scheduling declares set_on_chain_scheduling with an explicit
 //     #[pallet::call_index(3)] and an `enabled: bool` argument;
 //   - the runtime pins Scheduling at pallet_index(19) and wires
-//     SchedulingModeOrigin to frame_system::EnsureRoot (the sudo-wrap
-//     requirement);
-//   - the dev chain's sudo key comes from OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE
-//     (chain_spec.rs), and the Compose stack mounts the BRIDGE's public
-//     half there -- sudo key = bridge key on the dev stack.
+//     SchedulingModeOrigin to governance, which is why this tool proposes,
+//     votes and executes instead of wrapping the call in sudo.
 func TestSetOnChainSchedulingIndicesMatchTheRuntimeSource(t *testing.T) {
 	repoRoot := filepath.Join("..", "..", "..")
 
@@ -444,36 +441,8 @@ func TestSetOnChainSchedulingIndicesMatchTheRuntimeSource(t *testing.T) {
 	if !foundPalletIndex {
 		t.Error("Scheduling has no explicit #[runtime::pallet_index(...)] within 8 lines above it -- the index is no longer pinned by the runtime source")
 	}
-	// ADR-049 stage B (issue #334): the origin is governance OR root for
-	// the one-release rollback window, so the sudo wrap (RawOrigin::Root)
-	// still satisfies it. Once the EnsureRoot arm is removed (the
-	// release after), this tool must become a governance proposal --
-	// this guard then fails on purpose.
-	runtimeSrc := string(runtimeLib)
-	rootStillAccepted := strings.Contains(runtimeSrc, "type SchedulingModeOrigin = frame_system::EnsureRoot<Self::AccountId>;") ||
-		(strings.Contains(runtimeSrc, "type SchedulingModeOrigin = GovernanceOrRoot;") &&
-			strings.Contains(runtimeSrc, "pub type GovernanceOrRoot = frame_support::traits::EitherOfDiverse<\n    frame_system::EnsureRoot<interface::AccountId>,"))
-	if !rootStillAccepted {
-		t.Error("SchedulingModeOrigin no longer accepts frame_system::EnsureRoot -- the sudo wrap (pallet-sudo dispatching with RawOrigin::Root) is no longer the right mechanism; re-verify before trusting this tool")
-	}
-
-	chainSpec, err := os.ReadFile(filepath.Join(repoRoot, "blockchain", "node", "src", "chain_spec.rs"))
-	if err != nil {
-		t.Fatalf("read chain_spec source: %v", err)
-	}
-	if !strings.Contains(string(chainSpec), "OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE") {
-		t.Error("chain_spec.rs no longer reads the dev sudo key from OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE -- the sudo=bridge-key fact this tool relies on changed; re-verify")
-	}
-	if !strings.Contains(string(chainSpec), `"sudo": { "key": sudo_account`) {
-		t.Error(`chain_spec.rs no longer assigns the sudo key from the same account it endows -- the sudo=bridge-key fact changed; re-verify`)
-	}
-
-	compose, err := os.ReadFile(filepath.Join(repoRoot, "deployments", "docker-compose.yml"))
-	if err != nil {
-		t.Fatalf("read docker-compose.yml: %v", err)
-	}
-	if !strings.Contains(string(compose), "OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE: /run/openinfra-chain/bridge-public.hex") {
-		t.Error("docker-compose.yml no longer mounts the bridge's public half as the chain's sudo key -- the sudo=bridge-key fact changed; re-verify")
+	if !strings.Contains(string(runtimeLib), "type SchedulingModeOrigin = pallet_governance::EnsureGovernance;") {
+		t.Error("SchedulingModeOrigin is no longer governance alone -- a governance proposal may not be the right mechanism; re-verify before trusting this tool")
 	}
 }
 

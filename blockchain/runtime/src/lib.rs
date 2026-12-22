@@ -422,7 +422,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // were added, so the transaction encoding changes.
     // Issue #337 (ADR-049 Amendment 3): bumped 26 -> 27. pallet-provider-registry
     // loses `Config::StatusOrigin`: `Registered -> Verified` moves to
-    // `VerificationOrigin` (governance or root, rollback release) and
+    // `VerificationOrigin` (governance or root until 31) and
     // `set_status(Verified -> Active)` is refused for every origin (the
     // provider's own `activate()` is the only way). No call is added,
     // removed or re-encoded, so transaction_version stays 16. Also adds the
@@ -439,7 +439,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // fund_escrow takes usage limits, MeteringSummary gains final_statement
     // and release_payout is added.
     // spec_version 30 -> 31, transaction_version 19 -> 20: ADR-049 Amendment 4
-    // (new calls Governance::admit_validator and remove_member).
+    // (new calls Governance::admit_validator and remove_member). Same step:
+    // the migrated gates lose Root (ADR-049 §8), the sudo key dispatches the
+    // emergency set only (§7) and secp256k1 signatures are refused (§4).
     spec_version: 31,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
@@ -757,18 +759,6 @@ type TxExtension = (
     // from tip AND fee (ADR-032 §2's resubmission behaviour preserved).
     pallet_transaction_payment::ChargeTransactionPayment<Runtime>,
 );
-
-/// ADR-049 §8 stage B (issue #334): the origin the five migrated adjudication
-/// gates accept -- the validator-quorum governance origin (two thirds + the
-/// `ExecutionDelay` timelock, `pallet-governance`) OR `Root`. `Root` stays
-/// for ONE release as the rollback path (ADR-049 §8: "the sudo key is not
-/// deleted at any stage"), after which the `EnsureRoot` arm is removed and
-/// only governance remains. `PauseOrigin` is deliberately NOT migrated: it is
-/// the bounded emergency circuit breaker (ADR-049 §2/§7).
-pub type GovernanceOrRoot = frame_support::traits::EitherOfDiverse<
-    frame_system::EnsureRoot<interface::AccountId>,
-    pallet_governance::EnsureGovernance,
->;
 
 #[frame_construct_runtime]
 mod runtime {
@@ -1423,15 +1413,14 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
 
 impl pallet_provider_registry::Config for Runtime {
     // ADR-049 Amendment 3 (issue #337): Registered -> Verified is a
-    // governance act (two thirds of the active validators + the timelock);
-    // root stays for one release as the rollback arm (ADR-049 §8).
+    // governance act (two thirds of the active validators + the timelock).
     // `StatusOrigin` is gone, and with it the Control Plane's root arm on
     // Verified -> Active: the provider activates itself through `activate`
     // and `set_status` refuses that edge for every origin.
-    type VerificationOrigin = GovernanceOrRoot;
+    type VerificationOrigin = pallet_governance::EnsureGovernance;
     // ADR-049 stage C: Active -> Suspended, Suspended -> Active, -> Removed
     // go to governance (root stays one release, the rollback arm).
-    type AdjudicationOrigin = GovernanceOrRoot;
+    type AdjudicationOrigin = pallet_governance::EnsureGovernance;
     // ADR-038 §3: status changes that can toggle Active notify the
     // scheduling mirror (the pallet answers its own seam's notifications).
     type SchedulableMirror = Scheduling;
@@ -1909,8 +1898,8 @@ impl pallet_scheduling::Config for Runtime {
     // this origin: the same root trust class pallet-lease's former root origin
     // already carries for lease transitions. schedule_workload itself is
     // permissionless inside the pallet.
-    // ADR-049 stage B (issue #334): governance OR root (rollback release).
-    type SchedulingModeOrigin = GovernanceOrRoot;
+    // ADR-049 §8: governance alone.
+    type SchedulingModeOrigin = pallet_governance::EnsureGovernance;
     type MaxSchedulableProviders = MaxSchedulableProviders;
     type MaxZoneLen = MaxZoneLen;
     type DeploymentTimeout = DeploymentTimeout;
@@ -1980,9 +1969,8 @@ impl pallet_openinfra_lease::Config for Runtime {
     // signature of the party each transition concerns (provider activates,
     // consumer stops or disputes, anyone expires after the deadline); only
     // the exit from `Disputed` is an adjudication, and it uses the same
-    // governance origin as escrow's `DisputeOrigin` (root arm kept for the
-    // one-release rollback window, ADR-049 §8).
-    type DisputeResolutionOrigin = GovernanceOrRoot;
+    // governance origin as escrow's `DisputeOrigin` (ADR-049 §8).
+    type DisputeResolutionOrigin = pallet_governance::EnsureGovernance;
     type ProviderLookup = ActiveProviderLookup;
     // ADR-038 §4's terminal-transition hook (issue #252): release the
     // lease's committed capacity + record its terminal block on every
@@ -2291,9 +2279,9 @@ impl pallet_network_validator::Config for Runtime {
     // Suspend/reinstate is root-gated for the MVP; a validator
     // committee/governance origin is ADR-011 §5 follow-up work, not decided
     // by this pallet yet.
-    // ADR-049 stage B (issue #334): governance OR root (rollback release);
+    // ADR-049 §8: governance alone;
     // gates suspend, reinstate AND resolve_dispute.
-    type SuspensionOrigin = GovernanceOrRoot;
+    type SuspensionOrigin = pallet_governance::EnsureGovernance;
     // Reserve-contamination fix: register_validator must not bond stake for
     // an account with funds locked in an open escrow as payer.
     type EscrowInspector = EscrowPayerInspectorBridge;
@@ -2472,7 +2460,6 @@ impl pallet_governance::Config for Runtime {
     // ADR-049 §7 (issue #336, stage D): the named calls governance runs as Root.
     type RootCalls = GovernanceRootCalls;
     type Validators = GovernanceValidatorSetBridge;
-    // Governance alone: not `GovernanceOrRoot`.
     type AdmissionOrigin = pallet_governance::EnsureGovernance;
     type VotingPeriod = GovernanceVotingPeriod;
     type ExecutionDelay = GovernanceExecutionDelay;
@@ -2655,17 +2642,15 @@ impl pallet_escrow::Config for Runtime {
     // type is needed here.
     type ProviderBondInspector = ProviderRegistry;
     // Sec4.5/Sec9: the sole remaining sudo-key surface in this pallet.
-    // ADR-049 stage B (issue #334): governance OR root (rollback release).
+    // ADR-049 §8: governance alone.
     // Closes ADR-047 Amendment 1's named residual: a disputed lease's
     // reward no longer hangs on one root key's adjudication.
-    type DisputeOrigin = GovernanceOrRoot;
+    type DisputeOrigin = pallet_governance::EnsureGovernance;
     // Sec10: emergency circuit breaker.
     type PauseOrigin = frame_system::EnsureRoot<Self::AccountId>;
     // ADR-030 Sec3: governs set_fee_basis_points/set_treasury_account,
-    // the same EnsureRoot surface as DisputeOrigin/PauseOrigin above.
-    // ADR-049 stage B (issue #334): governance OR root (rollback release);
-    // the timelock is governance's ExecutionDelay.
-    type FeeGovernanceOrigin = GovernanceOrRoot;
+    // ADR-049 §8: governance alone; the timelock is its ExecutionDelay.
+    type FeeGovernanceOrigin = pallet_governance::EnsureGovernance;
     type RefundWindow = EscrowRefundWindow;
     type DisputeWindow = EscrowDisputeWindow;
     type MaxMeteringPeriodSeconds = EscrowMaxMeteringPeriod;
@@ -2767,8 +2752,8 @@ impl pallet_provider_slashing::Config for Runtime {
     // Bounded window resolution origin (ADR-036 §6): EnsureRoot for the
     // MVP, the same reused-origin choice every dispute/suspension path in
     // this runtime already makes.
-    // ADR-049 stage B (issue #334): governance OR root (rollback release).
-    type SlashAppealOrigin = GovernanceOrRoot;
+    // ADR-049 §8: governance alone.
+    type SlashAppealOrigin = pallet_governance::EnsureGovernance;
     type AvailabilityBreachThresholdBps = AvailabilityBreachThresholdBps;
     type SlashConfidenceThresholdBps = SlashConfidenceThresholdBps;
     type BreachRounds = ProviderBreachRounds;
@@ -3282,7 +3267,7 @@ mod tests {
     /// Drives a lease to `to` through the SIGNED calls of ADR-045
     /// Amendment 2, each from the account the ADR names (the provider
     /// activates, the consumer stops or disputes, anyone expires,
-    /// governance resolves -- here as the root arm of `GovernanceOrRoot`).
+    /// governance resolves).
     /// The pre-amendment tests moved every lease with one root call; this
     /// keeps their intent while every move goes through its real
     /// authorization.
@@ -3307,7 +3292,7 @@ mod tests {
                 [0xD1; 32],
             ),
             (LeaseState::Disputed, LeaseState::Completed) => {
-                Lease::<Runtime>::resolve_lease_dispute(RuntimeOrigin::root(), lease_id)
+                Lease::<Runtime>::resolve_lease_dispute(governance_origin(), lease_id)
             }
             (_, LeaseState::Completed) => Lease::<Runtime>::request_completion(
                 RuntimeOrigin::signed(lease.consumer),
@@ -3359,7 +3344,7 @@ mod tests {
                 1_000
             ));
             assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
@@ -3380,7 +3365,7 @@ mod tests {
             // ADR-038 §8's rollback flag, flipped by the governed origin.
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     true
                 )
             );
@@ -3608,7 +3593,7 @@ mod tests {
                 )
             );
             assert_ok!(pallet_scheduling::Pallet::<Runtime>::confirm_deployed(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 lease_id
             ));
             assert_eq!(
@@ -3674,7 +3659,7 @@ mod tests {
             );
             assert_noop!(
                 pallet_scheduling::Pallet::<Runtime>::confirm_deployed(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     lease_id2
                 ),
                 pallet_scheduling::Error::<Runtime>::LeaseTerminalOrExpired
@@ -3731,7 +3716,7 @@ mod tests {
                 1_000
             ));
             assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
@@ -3747,7 +3732,7 @@ mod tests {
             ));
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     true
                 )
             );
@@ -3972,7 +3957,7 @@ mod tests {
                 1_000
             ));
             assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
@@ -3989,12 +3974,12 @@ mod tests {
             // ADR-030: the fee split fails closed without a treasury --
             // configure it the way governance would.
             assert_ok!(pallet_escrow::Pallet::<Runtime>::set_treasury_account(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 treasury.clone()
             ));
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     true
                 )
             );
@@ -4778,7 +4763,7 @@ mod tests {
                 1_000
             ));
             assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
@@ -4794,7 +4779,7 @@ mod tests {
             ));
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     true
                 )
             );
@@ -5009,7 +4994,7 @@ mod tests {
             // commits nothing: no locator, no record, no reservation.
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     true
                 )
             );
@@ -5054,7 +5039,7 @@ mod tests {
                 1_000
             ));
             assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
@@ -5234,7 +5219,7 @@ mod tests {
             1_000
         ));
         assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-            RuntimeOrigin::root(),
+            governance_origin(),
             provider.clone(),
             pallet_provider_registry::ProviderStatus::Verified
         ));
@@ -5331,7 +5316,7 @@ mod tests {
             let provider = setup_provider(true);
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     true
                 )
             );
@@ -5440,7 +5425,7 @@ mod tests {
             let provider = setup_provider(false);
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     true
                 )
             );
@@ -5563,7 +5548,7 @@ mod tests {
             let provider = setup_provider(false);
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     true
                 )
             );
@@ -6786,7 +6771,7 @@ mod tests {
                 1_000
             ));
             assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
@@ -6799,7 +6784,7 @@ mod tests {
                 BoundedVec::try_from(vec![1_u8]).unwrap()
             ));
             assert_ok!(pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 true
             ));
 
@@ -6989,7 +6974,7 @@ mod tests {
                 1_000
             ));
             assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
@@ -7005,7 +6990,7 @@ mod tests {
             ));
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     true
                 )
             );
@@ -7256,12 +7241,12 @@ mod tests {
         validators
     }
 
-    /// Stage B, per origin: each of the five migrated gates accepts the
-    /// governance origin and (rollback release) root, and refuses a plain
-    /// signed account -- while `PauseOrigin` stays root-only: governance does
-    /// NOT satisfy the emergency circuit breaker.
+    /// ADR-049 test 3, per origin: every migrated gate accepts the governance
+    /// origin and refuses Root (what the sudo key dispatches with) and a plain
+    /// signed account. `PauseOrigin` is the reverse: it is the emergency set
+    /// (ADR-049 §7), Root only.
     #[test]
-    fn stage_b_origins_accept_governance_and_root_and_refuse_signed() {
+    fn migrated_gates_accept_governance_and_refuse_root_and_signed() {
         use frame_support::traits::EnsureOrigin;
 
         fn check<O: EnsureOrigin<RuntimeOrigin>>(name: &str) {
@@ -7270,8 +7255,8 @@ mod tests {
                 "{name}: governance must satisfy it"
             );
             assert!(
-                O::try_origin(RuntimeOrigin::root()).is_ok(),
-                "{name}: root stays for the rollback release"
+                O::try_origin(RuntimeOrigin::root()).is_err(),
+                "{name}: Root must be refused"
             );
             assert!(
                 O::try_origin(RuntimeOrigin::signed(interface::AccountId::from([1u8; 32])))
@@ -7279,6 +7264,15 @@ mod tests {
                 "{name}: a signed account must be refused"
             );
         }
+        check::<<Runtime as pallet_provider_registry::Config>::VerificationOrigin>(
+            "VerificationOrigin",
+        );
+        check::<<Runtime as pallet_provider_registry::Config>::AdjudicationOrigin>(
+            "AdjudicationOrigin",
+        );
+        check::<<Runtime as pallet_openinfra_lease::Config>::DisputeResolutionOrigin>(
+            "DisputeResolutionOrigin",
+        );
         check::<<Runtime as pallet_network_validator::Config>::SuspensionOrigin>(
             "SuspensionOrigin",
         );
@@ -7430,9 +7424,9 @@ mod tests {
                 RuntimeOrigin::signed(provider.clone()),
                 [3u8; 32]
             ));
-            // Registered -> Verified: root is the rollback arm of VerificationOrigin.
+            // Registered -> Verified is a governance act.
             assert_ok!(ProviderRegistry::set_status(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));

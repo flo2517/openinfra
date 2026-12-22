@@ -1158,3 +1158,20 @@ not needed for a test network, which can be restarted from genesis.
 `Escrow::set_paused`. Amendment 2 item 1 refused a named list and let every other call through; this is
 an allow-list, so a call added to any pallet is refused until it is classified as an emergency action
 here. `Sudo::remove_key` stays a direct call. `Grandpa::note_stalled` is not in the set.
+
+## Implementation note: the Root arm is removed (§8)
+
+The eight migrated gates (`VerificationOrigin`, `AdjudicationOrigin`, `SchedulingModeOrigin`,
+`DisputeResolutionOrigin`, `SuspensionOrigin`, `DisputeOrigin`, `FeeGovernanceOrigin`,
+`SlashAppealOrigin`) accept the governance origin alone. A lost quorum is no longer repaired by the
+sudo key: Amendments 4 and 5 are the answer to it. `PauseOrigin` stays Root.
+
+## Implementation note: a stopped finality is not repaired by `Root`
+
+`Grandpa::note_stalled` only records a request that `pallet-session` acts on at its next session. This
+runtime has no session pallet, so the call changes nothing and belongs on neither list. Block
+production does not slow down when finality stops, so governance keeps working on unfinalized blocks:
+bring the missing authorities back, or, if they are gone, have governance authorise a runtime upgrade
+whose migration forces a new authority set (`Grandpa::schedule_change` with a forced change). Tools
+that wait for finalized state cannot drive that proposal; it has to be submitted and followed on the
+best chain. No such migration is written or tested.
