@@ -118,7 +118,8 @@ use crate::verifier::{ChainError, ChainVerifier};
 /// The DeployRequest fields this build supports. Field 17 is not one of them until
 /// the mirror is wired: a spec carrying it is refused (ADR-077, F17-1). Field 18 is the
 /// function block (ADR-045 Amendment 5): it is admitted only to the function table.
-pub const SUPPORTED_DEPLOY_FIELDS: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 18, 20];
+pub const SUPPORTED_DEPLOY_FIELDS: &[u32] =
+    &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 18, 20];
 
 /// The ADR-045 §4 size bound on an envelope (256 KiB): a larger answer is
 /// refused, never buffered (the mailbox enforces the same bound on Put;

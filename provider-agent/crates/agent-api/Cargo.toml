@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 tonic = { version = "0.12", features = ["tls"] }
+serde_json = "1.0"
 prost = "0.13"
 prost-types = "0.13"
 tokio = { version = "1.0", features = ["full"] }
@@ -32,6 +33,7 @@ hex = "0.4"
 x509-parser = "0.16"
 
 [dev-dependencies]
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 tempfile = "3"
 serde_json = "1.0"
 # Builds a real self-signed Ed25519 certificate to exercise the
