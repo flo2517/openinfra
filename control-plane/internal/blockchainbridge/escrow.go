@@ -101,6 +101,9 @@ const (
 	// contiguous. A wrong slot could at worst cause rejections -- which is
 	// why the honest, drift-guarded value is used anyway.
 	auraSlotSeconds int64 = 3
+	// BlockSeconds is the same figure for the tenant tooling, which turns the
+	// blocks left of a lease into time (ADR-068 Amendment 1).
+	BlockSeconds = auraSlotSeconds
 
 	// escrowMaxMeteringPeriodBlocks is the bridge's OWN pre-submission
 	// sanity bound on the CONVERTED period span (blocks) recorded in

@@ -1,5 +1,6 @@
 pub mod alarm;
 pub mod callerauth;
+pub mod challenge_gate;
 pub mod composite;
 pub mod disconnect;
 pub mod endpoint_pool;
@@ -8,7 +9,10 @@ pub mod epoch_fence;
 pub mod errors;
 pub mod eventlog;
 pub mod float;
+pub mod gate;
 pub mod identity;
+pub mod invocation;
+pub mod invocation_service;
 pub mod local_state;
 pub mod observation;
 pub mod portal_keys;
@@ -46,17 +50,18 @@ pub struct AgentConfig {
     /// is refused like any unlisted RPC. Enabling it needs a chain source.
     #[serde(default)]
     pub tenant_callers: TenantCallersSettings,
+    /// ADR-061 Stage 1: reserved-lease functions. Off by default; it needs
+    /// `tenant_callers` on, since invocations arrive through the tenant gate.
+    #[serde(default)]
+    pub functions: FunctionsSettings,
+    /// ADR-067 §1 amendment: the tenant listener. Off by default; the operator
+    /// must turn it on and give it an address.
+    #[serde(default)]
+    pub tenant_listener: TenantListenerSettings,
     /// ADR-051 §4 live rotation: the secret-sync pass. Off by default, so a config
     /// written before this field existed changes nothing.
     #[serde(default)]
     pub secret_sync: SecretSyncSettings,
-}
-
-/// Settings for tenant-signed RPCs (ADR-067 §7's serving side).
-#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
-pub struct TenantCallersSettings {
-    #[serde(default)]
-    pub enabled: bool,
 }
 
 /// ADR-051 §4: the pass that pulls signed SecretUpdates from the mailboxes and
@@ -123,6 +128,11 @@ pub struct StorageTenant {
     pub public_key: String,
     /// Bytes this tenant may hold.
     pub quota_bytes: u64,
+    /// Hex BLAKE2b-256 of the tenant's composite public key, as `tenantctl
+    /// object grant-key` prints it. Without it, no read grant of this tenant is
+    /// accepted (ADR-068 Amendment 1).
+    #[serde(default)]
+    pub grant_key_id: Option<String>,
 }
 
 impl Default for StorageSettings {
@@ -136,6 +146,217 @@ impl Default for StorageSettings {
             tenants: Vec::new(),
         }
     }
+}
+
+/// The tenant listener (ADR-067 Amendment 2). It is the only Agent port open
+/// to unauthenticated peers, so every limit here is a defence.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct TenantListenerSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Required when enabled, e.g. "0.0.0.0:9444".
+    #[serde(default)]
+    pub address: String,
+    /// Handshakes in progress at once.
+    #[serde(default = "default_max_handshakes")]
+    pub max_handshakes: usize,
+    /// Seconds a client has to finish its handshake.
+    #[serde(default = "default_handshake_timeout_secs")]
+    pub handshake_timeout_secs: u64,
+    /// Largest request body accepted, in bytes.
+    #[serde(default = "default_max_request_bytes")]
+    pub max_request_bytes: usize,
+    /// Requests per minute from one source (IPv6 /64 or IPv4 address).
+    #[serde(default = "default_requests_per_minute")]
+    pub requests_per_minute: u32,
+    /// Days the self-signed certificate stays valid.
+    #[serde(default = "default_certificate_days")]
+    pub certificate_days: u32,
+    /// Established connections at once, from all sources.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    /// Established connections at once from one source (IPv6 /64 or IPv4).
+    #[serde(default = "default_max_connections_per_source")]
+    pub max_connections_per_source: usize,
+    /// Seconds without traffic before a connection is closed.
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+}
+
+fn default_max_connections() -> usize {
+    256
+}
+fn default_max_connections_per_source() -> usize {
+    8
+}
+fn default_idle_timeout_secs() -> u64 {
+    60
+}
+
+fn default_max_handshakes() -> usize {
+    32
+}
+fn default_handshake_timeout_secs() -> u64 {
+    10
+}
+fn default_max_request_bytes() -> usize {
+    1024 * 1024
+}
+fn default_requests_per_minute() -> u32 {
+    120
+}
+fn default_certificate_days() -> u32 {
+    30
+}
+
+impl Default for TenantListenerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            address: String::new(),
+            max_handshakes: default_max_handshakes(),
+            handshake_timeout_secs: default_handshake_timeout_secs(),
+            max_request_bytes: default_max_request_bytes(),
+            requests_per_minute: default_requests_per_minute(),
+            certificate_days: default_certificate_days(),
+            max_connections: default_max_connections(),
+            max_connections_per_source: default_max_connections_per_source(),
+            idle_timeout_secs: default_idle_timeout_secs(),
+        }
+    }
+}
+
+/// Checks the tenant listener settings. Off is always valid.
+pub fn validate_tenant_listener(s: &TenantListenerSettings) -> Result<(), String> {
+    if !s.enabled {
+        return Ok(());
+    }
+    if s.address.trim().is_empty() {
+        return Err("tenant_listener.enabled needs an address".into());
+    }
+    if s.max_connections == 0 || s.max_connections_per_source == 0 || s.idle_timeout_secs == 0 {
+        return Err("tenant_listener connection limits must be above zero".into());
+    }
+    if s.max_connections_per_source > s.max_connections {
+        return Err(
+            "tenant_listener: max_connections_per_source cannot exceed max_connections".into(),
+        );
+    }
+    if s.max_request_bytes > callerauth::TENANT_MAX_BODY_BYTES {
+        return Err("tenant_listener.max_request_bytes exceeds the gate's body bound".into());
+    }
+    if s.max_handshakes == 0 || s.handshake_timeout_secs == 0 || s.max_request_bytes == 0 {
+        return Err("tenant_listener limits must be above zero".into());
+    }
+    if s.requests_per_minute == 0 || s.certificate_days == 0 || s.certificate_days > 365 {
+        return Err(
+            "tenant_listener: requests_per_minute must be above zero and certificate_days 1..=365"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Settings for reserved-lease functions (ADR-061 Stage 1). Off by default.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct FunctionsSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub reserved: Vec<ReservedFunctionSettings>,
+    /// Delivered functions this Agent holds at once. Required above zero when there
+    /// is no static lease; a delivery past it is refused before it starts.
+    #[serde(default)]
+    pub max_delivered: u32,
+    /// Total memory of delivered functions held at once, in MiB. Required above zero
+    /// when there is no static lease.
+    #[serde(default)]
+    pub max_delivered_memory_mb: u64,
+}
+
+/// One function this Agent runs under a reserved lease.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct ReservedFunctionSettings {
+    pub lease_id: u64,
+    /// Must be digest-pinned (`name@sha256:...`), ADR-066 §3.
+    pub image: String,
+    pub memory_mb: u32,
+}
+
+/// FI1: functions are not served on the tenant listener until the image of each
+/// function is tied to its tenant (ADR-077: the lease's image comes from the tenant's own
+/// sealed copy). Until that is wired, the Agent refuses to start with both on, so the
+/// tenant path cannot serve an image nobody bound to a tenant. Remove this block when the
+/// tie lands; the connection point is the lease key that takes its tenant from
+/// TenantAccount (ADR-077 listener series, piece 1).
+pub fn validate_functions_on_listener(
+    settings: &FunctionsSettings,
+    tenant_listener_enabled: bool,
+) -> Result<(), String> {
+    if settings.enabled && tenant_listener_enabled {
+        return Err(
+            "functions on the tenant listener are blocked until each function image is tied to \
+             its tenant (FI1, ADR-077): turn off functions.enabled or tenant_listener.enabled"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Checks the function table before anything starts. Returns the first problem.
+pub fn validate_functions(settings: &FunctionsSettings) -> Result<(), String> {
+    if !settings.enabled {
+        return Ok(());
+    }
+    // FC1: a single cap is a start error. Both or neither: with neither, a reserved
+    // function may still run, and delivered functions are refused.
+    if (settings.max_delivered == 0) != (settings.max_delivered_memory_mb == 0) {
+        return Err(
+            "functions.max_delivered and functions.max_delivered_memory_mb must both be above \
+             zero, or both zero: one cap alone leaves delivered functions partly uncapped"
+                .into(),
+        );
+    }
+    if settings.reserved.is_empty()
+        && (settings.max_delivered == 0 || settings.max_delivered_memory_mb == 0)
+    {
+        // Delivered functions are capped (N-caps): with no static lease, the caps are
+        // the only bound on what the chain may start here, so an uncapped config
+        // does not start.
+        return Err(
+            "functions.enabled with no reserved function needs max_delivered and \
+             max_delivered_memory_mb above zero: delivered functions are capped, and the \
+             Agent does not start without the caps"
+                .into(),
+        );
+    }
+    let mut seen = std::collections::HashSet::new();
+    for f in &settings.reserved {
+        if !seen.insert(f.lease_id) {
+            return Err(format!("lease {} is listed twice", f.lease_id));
+        }
+        if !f.image.contains("@sha256:") {
+            return Err(format!(
+                "lease {}: the image must be digest-pinned",
+                f.lease_id
+            ));
+        }
+        if f.memory_mb == 0 || f.memory_mb > invocation::MAX_MEMORY_MB {
+            return Err(format!(
+                "lease {}: memory must be 1..={} MB",
+                f.lease_id,
+                invocation::MAX_MEMORY_MB
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Settings for tenant-signed RPCs (ADR-067 §7's serving side).
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct TenantCallersSettings {
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -697,6 +918,8 @@ impl Default for AgentConfig {
             chain: ChainSettings::default(),
             storage: StorageSettings::default(),
             tenant_callers: TenantCallersSettings::default(),
+            functions: FunctionsSettings::default(),
+            tenant_listener: TenantListenerSettings::default(),
             secret_sync: SecretSyncSettings::default(),
         }
     }
@@ -704,6 +927,33 @@ impl Default for AgentConfig {
 
 fn default_listen_address() -> String {
     "127.0.0.1:50052".to_string()
+}
+
+#[cfg(test)]
+mod function_listener_tests {
+    use super::*;
+
+    fn on(max_delivered: u32, max_mb: u64) -> FunctionsSettings {
+        FunctionsSettings {
+            enabled: true,
+            reserved: vec![],
+            max_delivered,
+            max_delivered_memory_mb: max_mb,
+        }
+    }
+
+    #[test]
+    fn functions_are_refused_on_the_tenant_listener_until_the_image_is_tied() {
+        assert!(validate_functions_on_listener(&on(4, 512), true).is_err());
+        assert!(validate_functions_on_listener(&on(4, 512), false).is_ok());
+    }
+
+    #[test]
+    fn a_single_delivery_cap_is_a_start_error() {
+        assert!(validate_functions(&on(4, 0)).is_err());
+        assert!(validate_functions(&on(0, 512)).is_err());
+        assert!(validate_functions(&on(4, 512)).is_ok());
+    }
 }
 
 #[cfg(test)]
@@ -783,6 +1033,107 @@ mod control_plane_settings_tests {
             serde_yaml::from_str("endpoints:\n  - https://cp-a:50051\n  - https://cp-b:50051\n")
                 .expect("parse");
         assert_eq!(s.endpoint_list().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod functions_settings_tests {
+    use super::*;
+
+    fn one(image: &str, memory_mb: u32) -> FunctionsSettings {
+        FunctionsSettings {
+            enabled: true,
+            reserved: vec![ReservedFunctionSettings {
+                lease_id: 1,
+                image: image.to_string(),
+                memory_mb,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn off_is_always_valid() {
+        assert_eq!(validate_functions(&FunctionsSettings::default()), Ok(()));
+    }
+
+    #[test]
+    fn a_digest_pinned_image_within_the_cap_is_valid() {
+        let ok = one("registry.example/fn@sha256:abc", 512);
+        assert_eq!(validate_functions(&ok), Ok(()));
+    }
+
+    #[test]
+    fn a_tag_only_image_is_refused() {
+        assert!(validate_functions(&one("registry.example/fn:latest", 128)).is_err());
+    }
+
+    #[test]
+    fn memory_over_the_cap_is_refused() {
+        assert!(validate_functions(&one("x@sha256:abc", invocation::MAX_MEMORY_MB + 1)).is_err());
+    }
+
+    #[test]
+    fn enabled_with_no_function_is_refused() {
+        let empty = FunctionsSettings {
+            enabled: true,
+            reserved: vec![],
+            ..Default::default()
+        };
+        assert!(validate_functions(&empty).is_err());
+    }
+}
+
+#[cfg(test)]
+mod function_config_tests {
+    use super::*;
+
+    fn pinned() -> String {
+        format!("registry.example/fn@sha256:{}", "a".repeat(64))
+    }
+
+    /// Delivered functions need caps: with no static lease and no cap the Agent does
+    /// not start. A static lease keeps working without caps.
+    #[test]
+    fn an_uncapped_delivery_only_config_does_not_start() {
+        let uncapped = FunctionsSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        let err = validate_functions(&uncapped).expect_err("no caps, no static lease");
+        assert!(err.contains("max_delivered"), "{err}");
+
+        let half = FunctionsSettings {
+            enabled: true,
+            max_delivered: 2,
+            ..Default::default()
+        };
+        assert!(
+            validate_functions(&half).is_err(),
+            "a count alone is not enough"
+        );
+
+        let capped = FunctionsSettings {
+            enabled: true,
+            max_delivered: 2,
+            max_delivered_memory_mb: 1024,
+            ..Default::default()
+        };
+        assert!(validate_functions(&capped).is_ok());
+
+        let static_lease = FunctionsSettings {
+            enabled: true,
+            reserved: vec![ReservedFunctionSettings {
+                lease_id: 7,
+                image: pinned(),
+                memory_mb: 128,
+            }],
+            ..Default::default()
+        };
+        assert!(
+            validate_functions(&static_lease).is_ok(),
+            "static leases keep working"
+        );
     }
 }
 

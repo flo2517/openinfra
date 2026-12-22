@@ -5,6 +5,7 @@ mod mtls;
 mod network_policy;
 mod pki;
 mod storage;
+mod tenant_listener;
 
 use agent_api::{
     openinfra::{controlplane::v1 as controlplanev1, shared::v1 as sharedv1},
@@ -440,6 +441,8 @@ async fn record_bond_marker_best_effort(
 
 async fn handle_start(dev: bool) -> Result<()> {
     let config = load_config()?;
+    // FI1: read before config is moved below.
+    let tenant_listener_on = config.tenant_listener.enabled;
     // ADR-044 Amendment 1 rule 2 / required test 4: the configured bond
     // amount is resolved (and a below-MinProviderStake amount REFUSED)
     // before anything else starts -- in every chain mode, `off` included:
@@ -740,13 +743,53 @@ async fn handle_start(dev: bool) -> Result<()> {
     tokio::spawn(async move {
         run_renewal_loop(renewal_config, dev, renewal_state, renewal_identity).await;
     });
+    // A pause record a crash left is recovered before any container starts. It runs
+    // on a blocking thread, because the Docker runtime makes its own tokio runtime. A
+    // failure is logged inside, and the Agent starts anyway.
+    let pause_gate = agent_core::gate::Gate::new();
+    {
+        let state_path = config.executor.state_path.clone();
+        let gate = pause_gate.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            agent_snapshot::docker::recover_pauses_at_start(&state_path, gate)
+        })
+        .await
+        {
+            tracing::error!(error = %error, "the snapshot pause recovery task failed; the Agent starts anyway");
+        }
+    }
+    // A pause record a crash left is also recovered on a timer, so a container held
+    // by a record cannot stay paused for long. Each run is a no-op with no record.
+    {
+        let state_path = config.executor.state_path.clone();
+        let gate = pause_gate.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                let path = state_path.clone();
+                let gate = gate.clone();
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    agent_snapshot::docker::recover_pauses_at_start(&path, gate)
+                })
+                .await
+                {
+                    tracing::error!(error = %error, "the snapshot pause recovery timer task failed");
+                }
+            }
+        });
+    }
     let docker_executor = Arc::new(
-        DockerExecutor::connect(Arc::clone(&local_state), config.executor.clone())
-            .await?
-            .with_gpu_devices(enumerated_gpu_refs(
-                &config.executor,
-                &agent_inventory::NvidiaSmiProbe,
-            )),
+        DockerExecutor::connect_with_gate(
+            Arc::clone(&local_state),
+            config.executor.clone(),
+            pause_gate.clone(),
+        )
+        .await?
+        .with_gpu_devices(enumerated_gpu_refs(
+            &config.executor,
+            &agent_inventory::NvidiaSmiProbe,
+        )),
     );
     // ADR-028 §3: reuses the same 15s cadence as the heartbeat loop above
     // (no new timer). Runs unconditionally, connected or not -- see
@@ -805,6 +848,10 @@ async fn handle_start(dev: bool) -> Result<()> {
     } else {
         None
     };
+    // ADR-061 Stage 1: one invocation service per process, empty unless functions are enabled.
+    let function_service = Arc::new(agent_core::invocation_service::InvocationService::new(
+        Vec::new(),
+    ));
     let executor: Arc<dyn Executor> = Arc::new(agent_executor::RoutingExecutor::new(
         docker_executor,
         vm_executor.map(|vm| vm as Arc<dyn Executor>),
@@ -848,12 +895,38 @@ async fn handle_start(dev: bool) -> Result<()> {
                 .map(|(private, _)| private.clone());
             let delivery = match encryption_keypair {
                 Some((private, _public)) => {
-                    let handler = Arc::new(agent_api::specdelivery::SpecDeliveryHandler::new(
+                    // ADR-061 Stage 1 / ADR-045 Amendment 5: one invocation service for the whole
+                    // process. A verified function spec registers into it; the tenant listener serves it.
+                    let mut handler = agent_api::specdelivery::SpecDeliveryHandler::new(
                         Arc::clone(&executor),
                         confirmation_submitter.clone(),
                         Arc::clone(verifier),
                         Arc::clone(&local_state),
-                    ));
+                    );
+                    if config.functions.enabled {
+                        let docker = agent_executor::function_target::connect().map_err(|e| {
+                            anyhow::anyhow!("connect to Docker for the functions: {e}")
+                        })?;
+                        // FC1: the registry goes to the handler only with both caps; with
+                        // either missing, no delivered function is registered.
+                        if config.functions.max_delivered > 0
+                            && config.functions.max_delivered_memory_mb > 0
+                        {
+                            handler = handler.with_functions(Arc::new(
+                                agent_executor::function_target::DockerFunctionRegistry::new(
+                                    docker,
+                                    Arc::clone(&function_service),
+                                ),
+                            ));
+                            handler = handler.with_delivered_caps(
+                                agent_api::specdelivery::DeliveredCaps {
+                                    max_count: config.functions.max_delivered,
+                                    max_memory_mb: config.functions.max_delivered_memory_mb,
+                                },
+                            );
+                        }
+                    }
+                    let handler = Arc::new(handler);
                     Some(Arc::new(
                         agent_chain::delivery::SpecDelivery::with_options(
                             Arc::clone(verifier),
@@ -895,25 +968,6 @@ async fn handle_start(dev: bool) -> Result<()> {
             }
             // ADR-043 K5: the terminal-lease sweep stops containers through the
             // same executor the gRPC Stop uses.
-            // ADR-051 §4: the secret-sync pass, off by default. It shares the
-            // delivery component (on-chain locators) and the Agent's X-Wing key.
-            if config.secret_sync.enabled {
-                match (delivery.clone(), sync_key.clone()) {
-                    (Some(sync_delivery), Some(key)) => {
-                        spawn_secret_sync(
-                            Arc::clone(verifier),
-                            sync_delivery,
-                            key,
-                            Arc::clone(&local_state),
-                            &config,
-                        )?;
-                    }
-                    _ => warn!(
-                        "secret_sync.enabled is set, but this Agent has no encryption key or \
-                         delivery component: the secret-sync pass is not running"
-                    ),
-                }
-            }
             agent_chain::pull::PullWatcher::spawn_with_terminal_stop(
                 Arc::clone(verifier),
                 account,
@@ -962,10 +1016,15 @@ async fn handle_start(dev: bool) -> Result<()> {
     // ADR-068: the storage node, on its own port with its own TLS policy,
     // in dev mode too. A node that cannot start stops the Agent's start.
     if config.storage.enabled {
-        storage::start(&config, &identity_manager).await?;
+        storage::start(&config, &identity_manager, chain_verifier.clone()).await?;
     }
 
     let addr: SocketAddr = config.agent.listen_address.parse()?;
+    let functions_settings = config.functions.clone();
+    let tenant_listener_settings = config.tenant_listener.clone();
+    let tenant_seed = identity_manager.ed25519_seed();
+    // The function sweep reads finalized lease state through the same verifier.
+    let function_sweep_chain = chain_verifier.clone();
     let server = AgentGrpcServer {
         config,
         event_bus,
@@ -1026,17 +1085,146 @@ async fn handle_start(dev: bool) -> Result<()> {
         info!(%addr, portal_keys = portals.len(), "gRPC server listening with mandatory mTLS (pinned Portal keys and active Network Validator keys)");
         // One gate around the whole router: every registered service sits behind
         // it, and a method reaches a handler only if a policy table lists it.
-        // ADR-067: one caller gate around the whole router. Tenant RPCs are
-        // listed in TENANT_RPCS; with tenant_callers off, none is listed.
+        // ADR-061 Stage 1: reserved-lease functions. Off by default. They are
+        // served only here, behind the tenant gate, never on the plaintext listener.
+        // ADR-061 Stage 1 and ADR-067 Amendment 2: reserved-lease functions are
+        // served only on the tenant listener, which is off by default. The
+        // Portal listener keeps its own surface and mounts no function RPC.
+        let invocation_core = if functions_settings.enabled {
+            agent_core::validate_functions(&functions_settings).map_err(anyhow::Error::msg)?;
+            agent_core::validate_functions_on_listener(&functions_settings, tenant_listener_on)
+                .map_err(anyhow::Error::msg)?;
+            if tenant_gate.is_none() {
+                anyhow::bail!(
+                    "functions.enabled needs tenant_callers.enabled: invocations arrive through the tenant gate"
+                );
+            }
+            let docker = agent_executor::function_target::connect()
+                .map_err(|e| anyhow::anyhow!("connect to Docker for the functions: {e}"))?;
+            let mut reserved = Vec::new();
+            for f in &functions_settings.reserved {
+                let target = agent_executor::function_target::DockerFunctionTarget::new(
+                    docker.clone(),
+                    f.image.clone(),
+                    f.memory_mb,
+                );
+                reserved.push(
+                    agent_core::invocation_service::ReservedFunction::new(
+                        f.lease_id,
+                        f.memory_mb,
+                        Arc::new(target),
+                    )
+                    .map_err(anyhow::Error::msg)?,
+                );
+            }
+            for function in reserved {
+                function_service.register(function);
+            }
+            // ADR-045 Amendment 5 / ADR-061: a function is removed when its lease
+            // ends. The cadence matches the lease-expiry sweep (15 s).
+            // Restart recovery: re-register every stored function. A lease that ended
+            // while the Agent was down is removed by the first expiry pass below.
+            {
+                use agent_core::invocation_service::FunctionRegistry as _;
+                let registry = agent_executor::function_target::DockerFunctionRegistry::new(
+                    docker.clone(),
+                    Arc::clone(&function_service),
+                );
+                for stored in local_state.functions()? {
+                    let declaration = agent_core::invocation_service::FunctionDeclaration {
+                        image_digest: stored.image_digest.clone(),
+                        memory_mb: stored.memory_mb,
+                        max_duration_ms: stored.max_duration_ms,
+                    };
+                    registry
+                        .register(stored.lease_id, &declaration, stored.lease_end_unix)
+                        .map_err(anyhow::Error::msg)?;
+                }
+            }
+            let expiry = Arc::clone(&function_service);
+            let expiry_state = Arc::clone(&local_state);
+            let sweep_chain = function_sweep_chain.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    let now = agent_api::specdelivery::now_unix();
+                    // Finalized lease state first: a lease that ended for any reason is removed
+                    // at once, and a live one marks its function live. Without a verifier (push
+                    // mode) nothing marks a function live, so its calls are refused.
+                    let swept = match sweep_chain.as_ref() {
+                        Some(chain) => agent_api::functionsweep::sweep_once(
+                            &expiry,
+                            &expiry_state,
+                            chain.as_ref(),
+                            now,
+                        )
+                        .await
+                        .map_err(anyhow::Error::msg),
+                        None => Ok(Default::default()),
+                    };
+                    match swept {
+                        Ok(report) if !report.removed.is_empty() => {
+                            info!(?report.removed, "function leases ended on chain: functions removed");
+                        }
+                        Ok(_) => {}
+                        Err(error) => error!(%error, "function lease sweep failed"),
+                    }
+                    // The lease end the spec carried is a backstop for a lease the chain can no
+                    // longer be read for.
+                    for lease_id in expiry.expire(now) {
+                        if let Err(error) = expiry_state.remove_function(lease_id) {
+                            error!(lease_id, %error, "removing an ended function from the store failed");
+                        }
+                        info!(lease_id, "function removed at its lease end");
+                    }
+                }
+            });
+            info!("reserved-lease functions are enabled (ADR-061 Stage 1)");
+            Some(Arc::clone(&function_service))
+        } else {
+            None
+        };
+        let tenant_gate = tenant_gate.map(Arc::new);
         let mut layer = authz::GateLayer::new(portals, validator_allowlist);
-        if let Some(gate) = tenant_gate {
-            layer = layer.with_shared_tenant_gate(Arc::new(gate));
+        if let Some(gate) = &tenant_gate {
+            layer = layer.with_shared_tenant_gate(gate.clone());
         }
-        tonic::transport::Server::builder()
+        let router = tonic::transport::Server::builder()
             .layer(layer)
-            .add_service(service)
-            .serve_with_incoming(incoming)
-            .await?;
+            .add_service(service);
+        if tenant_listener_settings.enabled {
+            agent_core::validate_tenant_listener(&tenant_listener_settings)
+                .map_err(anyhow::Error::msg)?;
+            let (Some(core), Some(gate)) = (invocation_core, tenant_gate) else {
+                anyhow::bail!(
+                    "tenant_listener.enabled needs functions.enabled and tenant_callers.enabled"
+                );
+            };
+            let (certificate, key) = tenant_listener::tenant_certificate(
+                &tenant_seed,
+                std::time::SystemTime::now(),
+                tenant_listener_settings.certificate_days,
+            )?;
+            // The tenant port has its own, empty Portal key set: a Portal key is never
+            // accepted on it, and it is never the shared set the reload updates.
+            let tenant_layer = authz::GateLayer::new(
+                mtls::LivePortalKeys::default(),
+                mtls::ValidatorAllowlist::default(),
+            )
+            .with_shared_tenant_gate(gate);
+            let settings = tenant_listener_settings.clone();
+            let functions = agent_api::functions::FunctionGrpc::new(core);
+            info!(address = %settings.address, "tenant listener enabled (ADR-067 Amendment 2)");
+            tokio::spawn(async move {
+                if let Err(error) =
+                    tenant_listener::serve(&settings, &certificate, &key, tenant_layer, functions)
+                        .await
+                {
+                    tracing::error!(?error, "tenant listener stopped");
+                }
+            });
+        }
+        router.serve_with_incoming(incoming).await?;
     }
     Ok(())
 }
@@ -2241,6 +2429,22 @@ impl agent_chain::pull::TerminalStop for ExecutorTerminalStop {
 /// ADR-051 §4: start the secret-sync pass. Runs one lease at a time on the
 /// configured interval, with per-lease backoff after a failure. The task ends
 /// with the Agent process, like the other pull-mode loops.
+/// Set once the sync pass has started in this process.
+static SECRET_SYNC_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// True for the first caller in this process only.
+fn claim_secret_sync_start() -> bool {
+    SECRET_SYNC_STARTED
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_ok()
+}
+
 fn spawn_secret_sync(
     verifier: Arc<dyn agent_chain::verifier::ChainVerifier>,
     delivery: Arc<agent_chain::delivery::SpecDelivery>,
@@ -2248,6 +2452,11 @@ fn spawn_secret_sync(
     local_state: Arc<agent_core::local_state::LocalState>,
     config: &agent_core::AgentConfig,
 ) -> Result<()> {
+    // The version store is opened once per process: a second start would open the
+    // same sled database again, which fails and stops the Agent at startup.
+    if !claim_secret_sync_start() {
+        anyhow::bail!("secret-sync: the pass was already started in this process");
+    }
     use agent_chain::secret_round::{
         backoff_ms, mailbox_sources, sync_pass, LeaseFailures, LeaseSources, SyncPolicy,
     };
@@ -3151,5 +3360,17 @@ mod tests {
             !is_activation_bond_precondition(&internal),
             "code must match too"
         );
+    }
+}
+
+#[cfg(test)]
+mod secret_sync_start_tests {
+    use super::claim_secret_sync_start;
+
+    #[test]
+    fn the_sync_pass_starts_at_most_once_per_process() {
+        // Only this test claims the start, so the first claim succeeds and the second is refused.
+        assert!(claim_secret_sync_start());
+        assert!(!claim_secret_sync_start());
     }
 }

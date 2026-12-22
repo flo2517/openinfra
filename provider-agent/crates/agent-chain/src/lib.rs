@@ -41,6 +41,7 @@ pub mod callerauth_leases;
 pub mod codec;
 pub mod delivery;
 pub mod encryption;
+pub mod gateway_registry;
 pub mod hybridkem;
 pub mod observation_seal;
 pub mod offer;

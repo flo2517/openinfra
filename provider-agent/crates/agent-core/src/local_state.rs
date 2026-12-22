@@ -34,6 +34,7 @@ const BOND_SATISFIED_KEY_PREFIX: &[u8] = b"bond_satisfied_observed/genesis/";
 const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const METERING_TREE: &str = "metering-cursors-v1";
+const FUNCTION_TREE: &str = "functions-v1";
 /// ADR-051 §4: per-lease rotation binding (TSI public key and secret names),
 /// written at deploy so a restarted Agent can still verify SecretUpdates.
 const ROTATION_TREE: &str = "secret-rotation-bindings-v1";
@@ -337,6 +338,7 @@ pub struct LocalState {
     database: sled::Db,
     workloads: sled::Tree,
     metering: sled::Tree,
+    functions: sled::Tree,
     rotations: sled::Tree,
     workload_lock: Mutex<()>,
 }
@@ -346,11 +348,13 @@ impl LocalState {
         let database = sled::open(path)?;
         let workloads = database.open_tree(WORKLOAD_TREE)?;
         let metering = database.open_tree(METERING_TREE)?;
+        let functions = database.open_tree(FUNCTION_TREE)?;
         let rotations = database.open_tree(ROTATION_TREE)?;
         Ok(Self {
             database,
             workloads,
             metering,
+            functions,
             rotations,
             workload_lock: Mutex::new(()),
         })
@@ -771,6 +775,42 @@ fn bond_satisfied_key(genesis_hash: &[u8; 32]) -> Vec<u8> {
     key.extend_from_slice(BOND_SATISFIED_KEY_PREFIX);
     key.extend_from_slice(genesis_hash);
     key
+}
+
+/// A function a verified spec registered (ADR-045 Amendment 5). Stored so a
+/// restarted Agent re-registers it: the pull watcher does not re-deliver a
+/// confirmed lease with no workload record.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StoredFunction {
+    pub lease_id: u64,
+    pub image_digest: String,
+    pub memory_mb: u32,
+    pub max_duration_ms: u64,
+    pub lease_end_unix: u64,
+}
+
+impl LocalState {
+    pub fn store_function(&self, record: &StoredFunction) -> Result<(), LocalStateError> {
+        self.functions
+            .insert(record.lease_id.to_be_bytes(), serde_json::to_vec(record)?)?;
+        self.functions.flush()?;
+        Ok(())
+    }
+
+    pub fn remove_function(&self, lease_id: u64) -> Result<(), LocalStateError> {
+        self.functions.remove(lease_id.to_be_bytes())?;
+        self.functions.flush()?;
+        Ok(())
+    }
+
+    pub fn functions(&self) -> Result<Vec<StoredFunction>, LocalStateError> {
+        let mut out = Vec::new();
+        for entry in self.functions.iter() {
+            let (_, value) = entry?;
+            out.push(serde_json::from_slice(&value)?);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -1309,6 +1349,30 @@ mod tests {
             .next_metering_period("workload-a", 1_700_000_100, 3600)
             .expect("workload-a second period");
         assert_eq!(a2.sequence, 2);
+    }
+
+    #[test]
+    fn stored_functions_survive_a_reopen_and_removal_is_durable() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state");
+        let record = StoredFunction {
+            lease_id: 9,
+            image_digest: format!("x@sha256:{}", "a".repeat(64)),
+            memory_mb: 128,
+            max_duration_ms: 5_000,
+            lease_end_unix: 1_700_000_000,
+        };
+        {
+            let state = LocalState::open(&path).expect("open");
+            state.store_function(&record).expect("store");
+        }
+        {
+            let state = LocalState::open(&path).expect("reopen");
+            assert_eq!(state.functions().expect("read"), vec![record.clone()]);
+            state.remove_function(9).expect("remove");
+        }
+        let state = LocalState::open(&path).expect("reopen again");
+        assert!(state.functions().expect("read").is_empty());
     }
 }
 

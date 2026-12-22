@@ -118,7 +118,9 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 **Who chooses what.**
 - The block, and so the key, is chosen by the gateway at a finalized block it reads. A block named by the responder is never used.
 - The Agent signs only its own configured address and its own leases. The gateway compares the signed address with the address it actually called, and refuses on any difference.
-- The challenge comes from a registered gateway, or is rate-limited per source, so that an arbitrary party cannot make an Agent sign.
+- Who may challenge (GP3b): an Agent answers only a challenge signed by a registered gateway. The signing key is the gateway's transport key, read from its registry entry at finalized state, and the signature covers a domain tag, the gateway's account and the whole challenge. A challenge is also refused when its nonce was seen in the window (replay). Each registered gateway has its own budget per window, so one gateway cannot use up another's. Unsigned challenges are refused and share no budget, so an arbitrary party cannot make an Agent sign and cannot take replicas out of routing by using up a shared cap.
+
+GP3c (added with #629): the Agent first checks that a challenge targets it (genesis, account, address and lease), before anything is charged. A challenge for another Agent, replayed here, costs nothing. The Agent then refuses a challenge whose finalized block is more than 20 blocks ahead of its own head (GP3d: the Agent's own lag margin, MaxFinalityLag) or more than 100 blocks old (proposed), and keeps each nonce for as long as its challenge can still be fresh. The total cap counts only challenges already admitted, so a refused challenge spends no shared budget. The per-source limit of Amendment 1 (GP3) still applies to the Agent's answers to anyone else's probe, and the total cap stays as a second bound.
 - The probe follows the GW1 address policy (literal, public, not the gateway's own address) and backs off after a failure, so a failing endpoint cannot be used to hammer a host.
 - An answer is valid only on the connection that carried its challenge. There is no cache of answers.
 
