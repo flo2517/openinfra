@@ -26,7 +26,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -47,6 +47,51 @@ pub const MARKER_FILE: &str = "observation-marker.json";
 
 /// Tries per statement publish.
 pub const STATEMENT_ATTEMPTS: u32 = 5;
+
+/// The largest record the pipeline accepts (OW4). A larger record is dropped and counted,
+/// and its sequence is declared lost in a later range like any other drop.
+pub const MAX_RECORD_BYTES: usize = 64 * 1024;
+
+/// Pipelines one Agent process may run at once (OW4).
+pub const MAX_PIPELINES: usize = 64;
+
+static RUNNING_PIPELINES: AtomicUsize = AtomicUsize::new(0);
+
+/// Refusals from [`spawn`].
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum PipelineError {
+    #[error("{MAX_PIPELINES} observation pipelines are already running")]
+    TooMany,
+}
+
+/// One running pipeline's place in the process-wide count. Released when its worker ends.
+struct Slot;
+
+impl Slot {
+    fn take() -> Option<Slot> {
+        let mut current = RUNNING_PIPELINES.load(Ordering::SeqCst);
+        loop {
+            if current >= MAX_PIPELINES {
+                return None;
+            }
+            match RUNNING_PIPELINES.compare_exchange(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(Slot),
+                Err(seen) => current = seen,
+            }
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        RUNNING_PIPELINES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Dropped records and bytes not yet declared in a batch, shared with the producers.
 #[derive(Debug, Default)]
@@ -77,6 +122,13 @@ impl PipelineSender {
     pub fn offer(&self, record: Record) -> Offer {
         self.offered
             .fetch_max(record.sequence.saturating_add(1), Ordering::SeqCst);
+        if record.payload.len() > MAX_RECORD_BYTES {
+            self.drops.records.fetch_add(1, Ordering::Relaxed);
+            self.drops
+                .bytes
+                .fetch_add(record.payload.len() as u64, Ordering::Relaxed);
+            return Offer::Dropped;
+        }
         match self.tx.try_send(record) {
             Ok(()) => Offer::Queued,
             Err(TrySendError::Full(record)) | Err(TrySendError::Disconnected(record)) => {
@@ -124,17 +176,19 @@ impl<S: BatchStore> Running<S> {
     }
 }
 
-/// Starts one stream's pipeline: the bounded queue and its worker thread.
+/// Starts one stream's pipeline: the bounded queue and its worker thread. Refused when
+/// [`MAX_PIPELINES`] are already running.
 pub fn spawn<S>(
     writer: BatchWriter<S>,
     marker: PathBuf,
     lease_id: u64,
     stream: Stream,
     config: PipelineConfig,
-) -> Running<S>
+) -> Result<Running<S>, PipelineError>
 where
     S: BatchStore + Send + 'static,
 {
+    let slot = Slot::take().ok_or(PipelineError::TooMany)?;
     let (tx, rx) = mpsc::sync_channel(config.queue_capacity.max(1));
     let drops = Arc::new(Drops::default());
     let offered = Arc::new(AtomicU64::new(0));
@@ -148,12 +202,15 @@ where
         stream,
         config,
     };
-    let handle = thread::spawn(move || worker.run(writer, rx));
-    Running {
+    let handle = thread::spawn(move || {
+        let _slot = slot;
+        worker.run(writer, rx)
+    });
+    Ok(Running {
         sender: PipelineSender { tx, drops, offered },
         stop,
         handle,
-    }
+    })
 }
 
 /// The batch being filled, not yet written.
@@ -518,7 +575,8 @@ mod tests {
             LEASE,
             Stream::Stdout,
             config(2),
-        );
+        )
+        .unwrap();
         // Records 3 and 4 were dropped by the queue: the producer counted them.
         running.sender.drops.records.fetch_add(2, Ordering::Relaxed);
         running.sender.drops.bytes.fetch_add(7, Ordering::Relaxed);
@@ -549,6 +607,27 @@ mod tests {
     }
 
     #[test]
+    fn a_record_over_the_size_cap_is_dropped_and_counted_not_queued() {
+        let f = fixture();
+        let running = spawn(
+            writer(&f, MemoryStore::new()),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(2),
+        )
+        .unwrap();
+        let mut big = record(0);
+        big.payload = vec![0; MAX_RECORD_BYTES + 1];
+        assert_eq!(running.sender.offer(big), Offer::Dropped);
+        assert_eq!(
+            running.sender.undeclared_drops(),
+            (1, (MAX_RECORD_BYTES + 1) as u64)
+        );
+        running.finish();
+    }
+
+    #[test]
     fn a_refused_batch_is_retried_with_its_own_bytes_and_never_declared_lost() {
         // Changed rule (ADR-053 OW1): a range that was attempted is never sealed again and
         // never declared lost. Its own bytes are retried until the store takes them.
@@ -564,7 +643,8 @@ mod tests {
             LEASE,
             Stream::Stdout,
             config(2),
-        );
+        )
+        .unwrap();
         for sequence in [0, 1] {
             running.sender.offer(record(sequence));
         }
@@ -600,7 +680,8 @@ mod tests {
             LEASE,
             Stream::Stdout,
             config(8),
-        );
+        )
+        .unwrap();
         for sequence in [0, 1] {
             running.sender.offer(record(sequence));
         }
@@ -613,7 +694,8 @@ mod tests {
             LEASE,
             Stream::Stdout,
             config(8),
-        );
+        )
+        .unwrap();
         for sequence in [0, 1, 2] {
             // 0 and 1 are repeats of the recorded batch and are skipped.
             running.sender.offer(record(sequence));
@@ -641,7 +723,8 @@ mod tests {
             LEASE,
             Stream::Stdout,
             config(2),
-        );
+        )
+        .unwrap();
         for sequence in 0..=4 {
             running.sender.offer(record(sequence));
         }
@@ -661,7 +744,8 @@ mod tests {
             LEASE,
             Stream::Stdout,
             config(2),
-        );
+        )
+        .unwrap();
         running.sender.offer(record(5));
         running.finish();
 
