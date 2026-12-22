@@ -149,13 +149,17 @@ if ! docker logs "pgdb-server-$$" 2>&1 | grep -qi "could not accept SSL\|SSL err
 fi
 ok "P-256-only client refused, with the server's own refusal line in its log"
 
-# One common driver besides psql: psycopg (Python), installed in the client, verify-full with the root certificate.
-"${CLIENT[@]}" "apt-get -qq update >/dev/null 2>&1 && apt-get -qq install -y python3-psycopg2 >/dev/null 2>&1 && python3 -c \"
+# One common driver besides psql: psycopg2 (Python), installed in the client, verify-full with the root certificate.
+PY_OUT="$("${CLIENT[@]}" "apt-get -qq update >/tmp/apt.log 2>&1 && apt-get -qq install -y python3-psycopg2 >>/tmp/apt.log 2>&1 && python3 -c \"
 import psycopg2
-c = psycopg2.connect('$TENANT_URL'.replace('postgresql://', 'postgresql://', 1))
+c = psycopg2.connect('$TENANT_URL')
 cur = c.cursor(); cur.execute('select current_user'); print(cur.fetchone()[0])
-\"" | grep -qx "$ROLE" && ok "psycopg (second driver) connects as the tenant over verify-full" \
-  || fail "psycopg could not connect as the tenant"
+\"" 2>&1 || true)"
+if ! echo "$PY_OUT" | grep -qx "$ROLE"; then
+  echo "$PY_OUT" | tail -20 >&2
+  fail "psycopg could not connect as the tenant"
+fi
+ok "psycopg (second driver) connects as the tenant over verify-full"
 ok "P-256-only handshake attempt recorded (see the server's own refusal in the workflow log)"
 
 # 7. The same after a restart (section 5: the tenant still connects, the superuser socket is locked).
