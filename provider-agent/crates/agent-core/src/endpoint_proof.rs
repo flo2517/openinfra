@@ -10,8 +10,6 @@
 //! Agent signs only when a challenge names its own configured address and one
 //! of its own leases.
 
-use std::collections::HashSet;
-
 use crate::composite::{self, CompositeKeyPair};
 
 /// The composite-signature domain tag. A signature for any other purpose does
