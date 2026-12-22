@@ -148,6 +148,10 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 .map_err(|reason| format!("the spec's secrets are refused: {reason}"))?;
         }
 
+        // -- ADR-058 (tenant side, amendment 3): the database block is refused by default.
+        crate::secrets::refuse_database_block(request.database.as_ref())
+            .map_err(|reason| format!("the spec's database block is refused: {reason}"))?;
+
         // -- The chain fills the lease-sourced fields (module doc): the
         // spec body's own lease_id/lease_end are overwritten, never trusted.
         if request.workload_id.is_empty() {

@@ -505,6 +505,10 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                 "image layers (field 17) are not supported by this Agent yet",
             ));
         }
+        // ADR-058 (tenant side, amendment 3): the database block is refused on the push path too.
+        if let Err(message) = secrets::refuse_database_block(request.get_ref().database.as_ref()) {
+            return Err(Status::failed_precondition(message));
+        }
         // ADR-028 §2: refuse all new work while disconnected -- checked
         // before touching the event bus or the request body at all, so
         // this never depends on the executor/Docker being reachable
