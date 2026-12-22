@@ -304,6 +304,8 @@ external auditor can do from 'trust the dashboard' to 'independently re-run the 
 check against this exact block'") — this ADR generalizes that one field to every lifecycle event
 once a lease exists, rather than inventing a parallel mechanism.
 
+**Witness reporting (issue #645).** An offline witness reports one of three results: verified (every anchor is confirmed against finalized chain state); not verified (an anchor is refused or cannot be checked, or an entry that must carry one has none: any `PROVIDER_ATTESTED` entry, or a workload event from `LEASE_PENDING` onward); or `no chain anchor: not confirmed by the chain` (the history carries no anchor at all, which is valid only for a pre-lease history, and is said in words rather than passing silently).
+
 **Honestly, what cannot be anchored: the `REQUESTED`/pre-lease events.** A workload's very first
 event (`sequence=1`, before `AssignLease` has produced a real `lease_id`) has no on-chain fact to
 reference yet — there is nothing to check it against. This is not solved by this ADR, and is named
