@@ -1175,3 +1175,17 @@ bring the missing authorities back, or, if they are gone, have governance author
 whose migration forces a new authority set (`Grandpa::schedule_change` with a forced change). Tools
 that wait for finalized state cannot drive that proposal; it has to be submitted and followed on the
 best chain. No such migration is written or tested.
+
+## Implementation note: the pause is also a governance act
+
+A chain with no sudo key (the public testnet spec) would otherwise have no way to pause. Governance
+runs `Escrow::set_paused` as `Root`, for the pause and for the lift, with the usual vote and timelock:
+slow, but possible, and it can lift a pause left by a lost key. Lifting a pause restarts every escrow
+deadline, so whoever holds the sudo key can keep payments, refunds and disputes waiting by toggling it,
+until governance replaces the key. Guard that key accordingly.
+
+The members admitted by the upgrade are the validators active at that block. One suspended at that
+block is not a member after it is reinstated, and has to be admitted.
+
+`controlplane-admin` decides that a chain is a development chain from the name the node reports, which
+a node can choose. It is a development tool: never give it the keys of real validators.

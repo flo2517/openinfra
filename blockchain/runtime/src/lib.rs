@@ -1098,8 +1098,10 @@ fn is_emergency_call(call: &RuntimeCall) -> bool {
 }
 
 /// The calls an executed governance proposal dispatches with `Root`
-/// (`pallet_governance::Config::RootCalls`): the runtime upgrade and the sudo
-/// key rotation, which need `Root` and are small enough to be proposed. `set_code`
+/// (`pallet_governance::Config::RootCalls`): the runtime upgrade, the sudo key
+/// rotation and the escrow circuit breaker (so that a chain without a sudo key
+/// can still pause and lift it), which need `Root` and are small enough to be
+/// proposed. `set_code`
 /// itself is NOT listed -- a runtime blob exceeds `MaxCallSize`; the hash
 /// authorisation is the path.
 pub struct GovernanceRootCalls;
@@ -1111,6 +1113,7 @@ impl frame_support::traits::Contains<RuntimeCall> for GovernanceRootCalls {
                 frame_system::Call::authorize_upgrade { .. }
                     | frame_system::Call::authorize_upgrade_without_checks { .. }
             ) | RuntimeCall::Sudo(pallet_sudo::Call::set_key { .. })
+                | RuntimeCall::Escrow(pallet_escrow::Call::set_paused { .. })
         )
     }
 }
@@ -7714,13 +7717,14 @@ mod tests {
             let rotate = RuntimeCall::Sudo(pallet_sudo::Call::set_key {
                 new: new_sudo_key.clone().into(),
             });
-            for call in [authorize, rotate] {
+            let pause = RuntimeCall::Escrow(pallet_escrow::Call::set_paused { paused: true });
+            for call in [authorize, rotate, pause] {
                 assert_ok!(Governance::propose(
                     RuntimeOrigin::signed(validators[0].clone()),
                     alloc::boxed::Box::new(call),
                 ));
             }
-            for id in [0u32, 1] {
+            for id in [0u32, 1, 2] {
                 assert_ok!(Governance::vote(
                     RuntimeOrigin::signed(validators[0].clone()),
                     id,
@@ -7741,6 +7745,9 @@ mod tests {
             System::set_block_number(1 + GovernanceExecutionDelay::get());
             assert_ok!(Governance::execute(executor.clone(), 0, Weight::MAX));
             assert_ok!(Governance::execute(executor.clone(), 1, Weight::MAX));
+            assert!(!pallet_escrow::EscrowPaused::<Runtime>::get());
+            assert_ok!(Governance::execute(executor.clone(), 2, Weight::MAX));
+            assert!(pallet_escrow::EscrowPaused::<Runtime>::get());
             let root_runs = System::events()
                 .into_iter()
                 .filter(|record| {
@@ -7754,7 +7761,7 @@ mod tests {
                     )
                 })
                 .count();
-            assert_eq!(root_runs, 2, "both ran as Root and succeeded");
+            assert_eq!(root_runs, 3, "all ran as Root and succeeded");
 
             // The sudo key rotated; the old one is no longer sudo.
             assert_eq!(
