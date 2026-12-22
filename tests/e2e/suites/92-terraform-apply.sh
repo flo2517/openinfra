@@ -138,6 +138,8 @@ log "placement decision: lease $lease_id on provider ${placed_on:-unknown}, this
 if [[ "$placed_on" != "$provider_id" ]]; then
   echo "$status_out" >&2
   echo "placement diagnostics: zone $zone_92, Agent zone line: $(grep -E '^  zone:' "$agent_dir/config.yaml" 2>/dev/null || echo '<none>')" >&2
+  echo "placement diagnostics: the workload asked for zone '$zone_92'; the chain's own offer for this Agent is in its start.log (DeclareAttributes lines below)" >&2
+  grep -E "DeclareAttributes|declare_attributes|zone" "$agent_dir/start.log" 2>/dev/null | tail -n 8 >&2 || true
   echo "--- the Agent's last log lines ---" >&2
   tail -n 40 "$agent_dir/start.log" >&2 || true
   fail "lease $lease_id went to provider '${placed_on:-unknown}', not this suite's Agent $provider_id"

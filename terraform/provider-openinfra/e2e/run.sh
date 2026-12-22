@@ -52,7 +52,7 @@ export TF_IN_AUTOMATION=1
 zone="${OPENINFRA_E2E_ZONE:-}"
 zone_line=""
 if [ -n "$zone" ]; then
-  zone_line="  zone             = \"$zone\""
+  zone_line="  zone             = \"$zone\""  echo "terraform e2e: required zone $zone (sent in the workload's zone field)" >&2
 fi
 
 cat > "$work/main.tf" <<TF
