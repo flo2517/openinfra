@@ -149,11 +149,12 @@ if ! docker logs "pgdb-server-$$" 2>&1 | grep -qi "could not accept SSL\|SSL err
 fi
 ok "P-256-only client refused, with the server's own refusal line in its log"
 
-# One common driver besides psql: psycopg2 (Python), installed in the client, verify-full with the root certificate.
-PY_OUT="$("${CLIENT[@]}" "{ apt-get -qq update >/tmp/apt.log 2>&1 && apt-get -qq install -y python3-psycopg2 >>/tmp/apt.log 2>&1; } || { tail -20 /tmp/apt.log; exit 1; }; python3 -c \"
-import psycopg2
-c = psycopg2.connect('$TENANT_URL')
-cur = c.cursor(); cur.execute('select current_user'); print(cur.fetchone()[0])
+# One common driver besides psql: psycopg 3 (Python), in its own client container on the same network,
+# verify-full with the root certificate. The Python image is pinned by tag here; the check is a second driver, not the image.
+PY_OUT="$(docker run --rm --network "$NET" -v "$WORK/root.pem:/root.pem:ro" -e "PGPASSWORD=$TENANT_PASSWORD" python:3.12-slim sh -c "pip install -q 'psycopg[binary]' >/tmp/pip.log 2>&1 || { tail -20 /tmp/pip.log; exit 1; }; python -c \"
+import psycopg
+with psycopg.connect('$TENANT_URL') as c:
+    print(c.execute('select current_user').fetchone()[0])
 \"" 2>&1 || true)"
 if ! echo "$PY_OUT" | grep -qx "$ROLE"; then
   echo "$PY_OUT" | tail -20 >&2
