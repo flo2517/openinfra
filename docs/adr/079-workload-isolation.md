@@ -103,7 +103,8 @@ of pulled images.
   encrypted traffic leaves from the host, so this policy does not apply to it.
 - After a firewall flush, running workloads are unfiltered until the next reload.
 - **Scope:** container workloads. The VM backend stays disabled by default and gets the same policy
-  on its tap interfaces before that changes. Rootless Docker is not tried.
+  on its tap interfaces before that changes: until then the Agent does not start with it enabled
+  outside a local development deployment. Rootless Docker is not tried.
 
 ## Alternatives
 

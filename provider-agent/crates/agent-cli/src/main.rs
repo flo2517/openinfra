@@ -460,6 +460,12 @@ async fn record_bond_marker_best_effort(
 
 async fn handle_start(dev: bool) -> Result<()> {
     let config = load_config()?;
+    // ADR-079: refused before anything starts.
+    disk_waiver::check_vm_backend(
+        config.executor.vm_enabled,
+        &config.control_plane.endpoint_list(),
+    )
+    .await?;
     // ADR-044 Amendment 1 rule 2 / required test 4: the configured bond
     // amount is resolved (and a below-MinProviderStake amount REFUSED)
     // before anything else starts -- in every chain mode, `off` included:
