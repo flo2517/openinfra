@@ -49,7 +49,7 @@ func grantFile(t *testing.T, path string) (*storagev1.ReadGrant, *storagev1.Read
 }
 
 // TestE2ECreateLease makes, with the development bridge key E2E_BRIDGE_KEY, an
-// Active lease E2E_LEASE of one hour for the provider account E2E_PROVIDER.
+// lease E2E_LEASE of one hour for the provider account E2E_PROVIDER.
 func TestE2ECreateLease(t *testing.T) {
 	rpc, err := blockchainbridge.NewRPCClient(env(t, "E2E_CHAIN"), &http.Client{Timeout: 15 * time.Second})
 	if err != nil {
@@ -69,7 +69,7 @@ func TestE2ECreateLease(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	if _, err := registrar.EnsureLeaseActive(ctx, lease, [32]byte(account), [32]byte{1}, 1200); err != nil {
+	if _, err := registrar.EnsureLeaseCreated(ctx, lease, [32]byte(account), [32]byte{1}, 1200); err != nil {
 		t.Fatal(err)
 	}
 }
