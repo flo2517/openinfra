@@ -7,7 +7,7 @@ A workload can be reached from the internet through a gateway (ADR-069). Its pub
 **Your own domain (recommended for anything sensitive).** The name sits in a domain you control. It protects your traffic from a dishonest gateway only when a CAA record limits certificate issuance for the name to your own ACME account and to DNS validation. A dishonest gateway does not need to control the zone: the name points to its address, so it receives the authority's HTTP or TLS validation itself. Without the record it can get a certificate, so your own domain alone does not protect you. Setup steps:
 
 1. Create an ACME account with your certificate authority, and note its account URI.
-2. Point the name at your own host with address records (A and AAAA). Do not make it a CNAME to a name the gateway's operator controls, because the authority follows the alias and checks the target's CAA record, not yours.
+2. Point the name at the gateway's addresses with A and AAAA records, not with a CNAME to a name its operator controls. A gateway change then means updating those records. If a CNAME target carries its own CAA record, that record replaces yours, and the operator of the target can add one at any time.
 3. Publish, at the zone apex, your account URI and DNS validation only (RFC 8657), with your own URI in place of the example one:
 
 ```
@@ -17,7 +17,7 @@ example.com.  IN CAA 0 issuewild ";"
 
 4. Check with `dig +short CAA example.com`, and confirm that your certificate authority enforces the RFC 8657 parameters before you rely on it.
 
-*Not yet checked:* the CNAME rule (RFC 8659, section 3) and the parameter names are written from memory of the standards; they must be confirmed against RFC 8659 and the authority's CAA page before this page is relied on. Links to be added.
+References: RFC 8657 (`accounturi`, `validationmethods`), RFC 8659 (CAA, including the CNAME rule in section 3), and https://letsencrypt.org/docs/caa/.
 
 This needs no decentralized DNS, but it needs a zone you control. See ADR-069 GR7b.
 

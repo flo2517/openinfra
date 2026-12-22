@@ -248,7 +248,7 @@ A gateway learns: the label and suffix (the public name), the port, the lease, t
 **What Option A protects, and the exact step (GR7b).** A dishonest gateway does not need to control the zone. The name points to the gateway's address, so the gateway receives the certificate authority's HTTP or TLS validation itself, and can end TLS with a certificate it obtains. Your own domain therefore does not close the gap by itself: a CAA record must stop issuance to anyone but the tenant. The record must limit issuance to the tenant's own ACME account (`accounturi`) and to DNS validation (`validationmethods=dns-01`), which the gateway cannot answer for a name it does not control. Both parameters are defined by RFC 8657. The steps:
 
 1. Create an ACME account with your certificate authority, and note its account URI.
-2. Point the name at your own host with address records (A and AAAA). Do not make it a CNAME to a name the gateway's operator controls: the authority follows the alias and checks the CAA record of the target, not yours. A CNAME is allowed only to a target in a zone you control, or in a zone the operator does not run.
+2. Point the name at the gateway's addresses with A and AAAA records, not with a CNAME to a name its operator controls. A gateway change then means updating those records. A CNAME is not used here: if its target carries its own CAA record, that record replaces yours, and the operator of the target can add one at any time.
 3. Publish these records at the zone apex, with your own account URI in place of the example one:
 
 ```
@@ -260,5 +260,5 @@ example.com.  IN CAA 0 issuewild ";"
 
 Without the record, Option A is not in force, and the sensitive site keeps the honest-gateway guarantee only.
 
-*Status of this text:* written without access to RFC 8659 (section 3, the CNAME rule) or to the certificate authority's CAA page. The sandbox could not reach either. The CNAME rule, the parameter names and the example must be checked against both sources before this text is relied on. Links to be added: RFC 8659 and the authority's CAA page.
+References: RFC 8657 (`accounturi`, `validationmethods`), RFC 8659 (CAA, including the CNAME rule in section 3), and https://letsencrypt.org/docs/caa/.
 
