@@ -3,7 +3,7 @@
 // metadata and source) must list the same spec_version; a test enforces that.
 // The page shows no amount, count or lease field unless the chain's spec_version
 // is in this list, and says so instead.
-export const VERIFIED_SPEC_VERSIONS = Object.freeze([26]);
+export const VERIFIED_SPEC_VERSIONS = Object.freeze([27]);
 
 // checkRuntime reads the chain's spec_version and reports whether it is verified.
 export async function checkRuntime(rpc) {
