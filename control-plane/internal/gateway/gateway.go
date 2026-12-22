@@ -160,7 +160,7 @@ func New(cfg Config) (*Gateway, error) {
 	if len(cfg.Group) == 0 {
 		return nil, errors.New("a route needs at least one replica")
 	}
-	own, err := buildOwn(cfg, net.InterfaceAddrs)
+	own, err := buildOwn(cfg, readInterfaces)
 	if err != nil {
 		return nil, err
 	}
@@ -208,7 +208,7 @@ func (g *Gateway) Record(obs replicaroute.Observation) bool {
 // leaves the previous routes in place and returns the error, so a bad view
 // cannot widen the routes.
 func (g *Gateway) SetRoutes(group []uint64, endpoints map[uint64]string) error {
-	own, err := buildOwn(g.cfg, net.InterfaceAddrs)
+	own, err := buildOwn(g.cfg, readInterfaces)
 	if err != nil {
 		return err
 	}
@@ -411,7 +411,7 @@ func (g *Gateway) handle(client net.Conn) {
 		log.Printf("gateway: connection closed, no routable replica: %v", err)
 		return
 	}
-	own, err := buildOwn(g.cfg, net.InterfaceAddrs)
+	own, err := buildOwn(g.cfg, readInterfaces)
 	if err != nil {
 		log.Printf("gateway: connection refused, own addresses unknown: %v", err)
 		return

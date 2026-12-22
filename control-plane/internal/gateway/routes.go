@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
 	"sort"
 	"sync"
 	"time"
@@ -108,8 +107,11 @@ func (b *RouteBuilder) Refresh(ctx context.Context) error {
 	// the group still routes, so one bad provider cannot take a tenant's site down.
 	candidates := make([]uint64, 0, len(view.Targets))
 	eps := make(map[uint64]string, len(view.Targets))
-	own, err := buildOwn(b.gw.cfg, net.InterfaceAddrs)
+	own, err := buildOwn(b.gw.cfg, readInterfaces)
 	if err != nil {
+		// Fail closed: without the own-address set no route is proven, so the
+		// group's routes end now, as with any other refusal of the view.
+		b.clear()
 		return err
 	}
 	for lease, t := range view.Targets {

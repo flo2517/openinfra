@@ -160,6 +160,12 @@ func ParseOwnList(entries []string) ([]netip.Prefix, error) {
 	return out, nil
 }
 
+// interfaceAddrs reads the host's interface addresses. A variable, so a test can
+// make the read fail and check that routes then end (GE5).
+var interfaceAddrs = net.InterfaceAddrs
+
+func readInterfaces() ([]net.Addr, error) { return interfaceAddrs() }
+
 // ownFromInterfaces returns the exact address of each non-loopback interface
 // address. The address is kept as a single host, never as its network.
 func ownFromInterfaces(addrs []net.Addr) ([]netip.Prefix, error) {
