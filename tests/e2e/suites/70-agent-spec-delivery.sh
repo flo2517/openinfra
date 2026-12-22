@@ -201,8 +201,20 @@ row1_provider="$(sed -n 's/^provider: *//p' "$tenant_out" | head -1)"
 # never delivered here (the watcher only handles leases naming its own account),
 # so fail at once with the two accounts instead of waiting for a deploy that
 # cannot happen.
-[[ "$row1_provider" == "$provider_id" ]] \
-  || fail "row 1: the lease landed on provider $row1_provider, not on this suite's pull Agent $provider_id (zone $zone_70) -- the zone did not steer the chain's choice (see the tenantctl output in $tenant_out)"
+# provider_id above is the Control Plane's join id, sha256 of the Agent's public
+# key (providerjoin/service.go). The lease's provider is the chain account, which
+# is the raw public key itself (agent-cli account). Compare like with like.
+pull_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account 2>/dev/null | tr -d '[:space:]')"
+[[ "$pull_account" =~ ^[0-9a-f]{64}$ ]] || fail "row 1: agent-cli account did not print a 64-hex chain account in $agent_dir"
+if [[ "$row1_provider" != "$pull_account" ]]; then
+  log "row 1 diagnostics: submitted zone=$zone_70"
+  log "row 1 diagnostics: pull Agent join id=$provider_id, chain account=$pull_account, lease provider=$row1_provider"
+  log "row 1 diagnostics: Agent zone line: $(grep -E '^  zone:' "$agent_dir/config.yaml" 2>/dev/null || echo '<none>')"
+  log "row 1 diagnostics: Agent offer lines: $(grep -iE 'offer|zone' "$agent_dir/start.log" 2>/dev/null | tail -n 5 | tr '\n' ' ' || true)"
+  log "row 1 diagnostics: chainverify offer for the lease provider: $("$E2E_BIN_DIR/chainverify" offer --account "$row1_provider" --rpc "$chain_rpc" 2>&1 | tr '\n' ' ' || true)"
+  log "row 1 diagnostics: chainverify offer for the pull Agent: $("$E2E_BIN_DIR/chainverify" offer --account "$pull_account" --rpc "$chain_rpc" 2>&1 | tr '\n' ' ' || true)"
+  fail "row 1: the lease landed on provider $row1_provider, not on this suite's pull Agent (chain account $pull_account, zone $zone_70) -- the zone did not steer the chain's choice (see the tenantctl output in $tenant_out and the diagnostics above)"
+fi
 grep -q "delivery:.*HTTP 200" "$tenant_out" || fail "row 1: the envelope was not delivered (HTTP 200 expected; see $tenant_out)"
 log "row 1: tenant submitted + delivered (lease $row1_lease, provider $row1_provider) with NO Control Plane running"
 
