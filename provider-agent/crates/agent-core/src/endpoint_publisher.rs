@@ -40,6 +40,34 @@ pub fn refresh_due(signed_at: u64, now: u64) -> bool {
     now.saturating_sub(signed_at) >= MAX_LIFETIME_SECS - MAX_LIFETIME_SECS / 3
 }
 
+/// How often the current record is sent again while it is still valid: a
+/// mailbox that lost its memory is refilled within this interval.
+pub const RESEND_INTERVAL_SECS: u64 = 300;
+
+/// What the Agent does on a tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishAction {
+    /// Sign a new record (none yet, or the lifetime runs low), then publish it.
+    Sign,
+    /// Send the same signed bytes again to every mailbox.
+    Resend,
+    /// Nothing is due.
+    Wait,
+}
+
+/// The tick's decision. `signed_at` is the record held (None before the first
+/// signing); `last_sent` is when the held bytes were last PUT.
+pub fn next_action(signed_at: Option<u64>, last_sent: Option<u64>, now: u64) -> PublishAction {
+    match signed_at {
+        None => PublishAction::Sign,
+        Some(signed) if refresh_due(signed, now) => PublishAction::Sign,
+        Some(_) => match last_sent {
+            Some(sent) if now.saturating_sub(sent) < RESEND_INTERVAL_SECS => PublishAction::Wait,
+            _ => PublishAction::Resend,
+        },
+    }
+}
+
 /// Builds and signs the record for this Agent. `key` is the provider's
 /// identity key; its public half is the record's provider key.
 pub fn sign_record(
@@ -206,6 +234,32 @@ mod tests {
         assert_eq!(
             publish(&target, &provider, &wire, Duration::from_millis(300)),
             Err(PublishError::Unreachable)
+        );
+    }
+
+    #[test]
+    fn the_agent_signs_first_then_resends_on_the_interval_then_resigns_when_low() {
+        let signed = 1_000_000;
+        assert_eq!(next_action(None, None, signed), PublishAction::Sign);
+        assert_eq!(
+            next_action(Some(signed), None, signed),
+            PublishAction::Resend
+        );
+        assert_eq!(
+            next_action(Some(signed), Some(signed), signed + 10),
+            PublishAction::Wait
+        );
+        assert_eq!(
+            next_action(Some(signed), Some(signed), signed + RESEND_INTERVAL_SECS),
+            PublishAction::Resend
+        );
+        assert_eq!(
+            next_action(
+                Some(signed),
+                Some(signed + 1),
+                signed + MAX_LIFETIME_SECS - MAX_LIFETIME_SECS / 3
+            ),
+            PublishAction::Sign
         );
     }
 
