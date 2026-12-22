@@ -15,12 +15,14 @@ pub mod queue_entry;
 pub mod secret_pull;
 pub mod secret_rotation;
 pub mod secret_update;
+pub mod tenant;
 pub mod tenant_metrics;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub use portal_keys::{PortalKeyError, PortalKeys};
+pub use tenant::TenantAccount;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AgentConfig {
