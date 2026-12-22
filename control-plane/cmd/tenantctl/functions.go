@@ -44,6 +44,7 @@ func runFunctions(args []string, out io.Writer) error {
 	input := flags.String("input", "", "the function's input (required)")
 	timeoutMS := flags.Uint64("timeout-ms", 30_000, "requested time limit in ms; the Agent clamps it")
 	ttl := flags.Duration("ttl", 5*time.Minute, "how long the signed request stays valid")
+	acceptGenesis := flags.Bool("accept-genesis", false, "re-pin the wallet to --genesis-hex on purpose")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -53,7 +54,7 @@ func runFunctions(args []string, out io.Writer) error {
 	if _, _, err := net.SplitHostPort(*agent); err != nil {
 		return fmt.Errorf("--agent: %w", err)
 	}
-	pinKey, err := hex32("--agent-key-hex", *agentKeyHex)
+	pinKey, err := hexField32("--agent-key-hex", *agentKeyHex)
 	if err != nil {
 		return err
 	}
@@ -61,15 +62,19 @@ func runFunctions(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	genesis, err := hex32("--genesis-hex", *genesisHex)
+	genesis, err := hexField32("--genesis-hex", *genesisHex)
 	if err != nil {
 		return err
 	}
-	provider, err := hex32("--provider-hex", *providerHex)
+	provider, err := hexField32("--provider-hex", *providerHex)
 	if err != nil {
 		return err
 	}
 
+	// The wallet signs for this genesis only: a pin that differs is refused (genesis pin rule).
+	if err := checkStoredGenesis(*wallet, genesis, *acceptGenesis); err != nil {
+		return err
+	}
 	seed, err := loadWalletSeed(*wallet)
 	if err != nil {
 		return fmt.Errorf("wallet: %w", err)
@@ -111,7 +116,7 @@ func runFunctions(args []string, out io.Writer) error {
 	return err
 }
 
-func hex32(name, s string) ([32]byte, error) {
+func hexField32(name, s string) ([32]byte, error) {
 	var out [32]byte
 	b, err := hex.DecodeString(s)
 	if err != nil || len(b) != 32 {
