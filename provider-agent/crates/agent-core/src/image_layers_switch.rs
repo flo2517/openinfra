@@ -11,9 +11,9 @@ pub struct SwitchInputs<'a> {
     pub enabled: bool,
     pub pull_mode: bool,
     pub bind: &'a str,
-    /// True only once a layer source is configured. Nothing sets it until the tenant
-    /// storage read grant is accepted (ADR-068 amendment), so the switch cannot be on in
-    /// production yet.
+    /// True only once a layer source is configured: the source directory key
+    /// (`OPENINFRA_AGENT_IMAGE_LAYERS_SOURCE_DIR`), checked to be a real directory at start-up.
+    /// Decentralized storage, read with the tenant's grant, is the real source and is not wired yet.
     pub source_configured: bool,
     pub disk_limit_bytes: Option<u64>,
 }

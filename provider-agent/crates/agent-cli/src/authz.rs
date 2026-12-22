@@ -1569,7 +1569,7 @@ mod tenant_tests {
 #[cfg(test)]
 mod transport_tests {
     use super::*;
-    use agent_core::callerauth::{digest, CallerAuthConfig, LeaseView};
+    use agent_core::callerauth::{digest, CallerAuthConfig, LeaseView, LeaseViewState};
     use ed25519_dalek::{Signer, SigningKey};
     use std::net::SocketAddr;
     use tonic::codec::ProstCodec;
@@ -1655,11 +1655,11 @@ mod transport_tests {
                 0,
             ),
             FailureLimiter::new(100, 60, 64),
-            Arc::new(OneLease(LeaseView {
-                provider: AGENT,
+            Arc::new(OneLease(LeaseView::new(
+                AGENT,
                 consumer,
-                active: true,
-            })),
+                LeaseViewState::Active,
+            ))),
             GENESIS,
             &[PATH],
         )

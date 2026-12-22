@@ -101,12 +101,35 @@ pub fn digest(
     h.finalize().into()
 }
 
-/// The finalized state the verifier needs for one lease.
+/// The lifecycle state of a finalized lease, as the Agent reads it. `Ended` covers every
+/// state after Active (completed, expired, disputed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseViewState {
+    Created,
+    Active,
+    Ended,
+}
+
+/// The finalized state the verifier needs for one lease. `active` is derived from `state`
+/// (true only for Active), so caller authorization answers exactly as it did before `state`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaseView {
     pub provider: [u8; 32],
     pub consumer: [u8; 32],
+    pub state: LeaseViewState,
     pub active: bool,
+}
+
+impl LeaseView {
+    /// Builds the view from its state, deriving `active` from it.
+    pub fn new(provider: [u8; 32], consumer: [u8; 32], state: LeaseViewState) -> Self {
+        Self {
+            provider,
+            consumer,
+            state,
+            active: state == LeaseViewState::Active,
+        }
+    }
 }
 
 /// Read access to finalized lease state. The Agent's implementation is the
@@ -831,11 +854,15 @@ mod tests {
         let mut m = HashMap::new();
         m.insert(
             7,
-            LeaseView {
+            LeaseView::new(
                 provider,
                 consumer,
-                active,
-            },
+                if active {
+                    LeaseViewState::Active
+                } else {
+                    LeaseViewState::Ended
+                },
+            ),
         );
         Table(m)
     }
@@ -1240,11 +1267,7 @@ mod tests {
         let mut m = HashMap::new();
         m.insert(
             8,
-            LeaseView {
-                provider: AGENT,
-                consumer: other_account,
-                active: true,
-            },
+            LeaseView::new(AGENT, other_account, LeaseViewState::Active),
         );
         assert_eq!(check(&v, &other, b"b", &genesis(), 800, &Table(m)), Ok(()));
     }

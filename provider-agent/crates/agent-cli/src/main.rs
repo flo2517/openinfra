@@ -516,12 +516,23 @@ async fn start_image_layers_mirror(
     let disk_limit_bytes = parse_env::<u64>("OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES")?;
     // ADR-077 switch: every requirement is checked before anything starts. No layer source
     // exists yet, so an on switch refuses to start here.
+    // The first layer source is a directory of blobs (ADR-077). Unset, the switch refuses to
+    // start, as before. Set, the directory must exist and be a real directory, or start-up stops.
+    let source_dir = env::var(agent_core::layer_dir_source::SOURCE_DIR_ENV).ok();
+    let source_configured = match source_dir {
+        Some(dir) => {
+            agent_core::layer_dir_source::DirLayerSource::new(PathBuf::from(dir))
+                .map_err(|error| anyhow::anyhow!("image layers source: {error}"))?;
+            true
+        }
+        None => false,
+    };
     let settings = agent_core::image_layers_switch::check_switch(
         agent_core::image_layers_switch::SwitchInputs {
             enabled,
             pull_mode,
             bind: &bind,
-            source_configured: false,
+            source_configured,
             disk_limit_bytes,
         },
     )
