@@ -740,13 +740,32 @@ async fn handle_start(dev: bool) -> Result<()> {
     tokio::spawn(async move {
         run_renewal_loop(renewal_config, dev, renewal_state, renewal_identity).await;
     });
+    // A pause record a crash left is recovered before any container starts. It runs
+    // on a blocking thread, because the Docker runtime makes its own tokio runtime. A
+    // failure is logged inside, and the Agent starts anyway.
+    let pause_gate = agent_core::gate::Gate::new();
+    {
+        let state_path = config.executor.state_path.clone();
+        let gate = pause_gate.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            agent_snapshot::docker::recover_pauses_at_start(&state_path, gate)
+        })
+        .await
+        {
+            tracing::error!(error = %error, "the snapshot pause recovery task failed; the Agent starts anyway");
+        }
+    }
     let docker_executor = Arc::new(
-        DockerExecutor::connect(Arc::clone(&local_state), config.executor.clone())
-            .await?
-            .with_gpu_devices(enumerated_gpu_refs(
-                &config.executor,
-                &agent_inventory::NvidiaSmiProbe,
-            )),
+        DockerExecutor::connect_with_gate(
+            Arc::clone(&local_state),
+            config.executor.clone(),
+            pause_gate.clone(),
+        )
+        .await?
+        .with_gpu_devices(enumerated_gpu_refs(
+            &config.executor,
+            &agent_inventory::NvidiaSmiProbe,
+        )),
     );
     // ADR-028 §3: reuses the same 15s cadence as the heartbeat loop above
     // (no new timer). Runs unconditionally, connected or not -- see

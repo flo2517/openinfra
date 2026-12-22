@@ -95,6 +95,7 @@ dependencies = [
  "agent-core",
  "agent-executor",
  "agent-inventory",
+ "agent-snapshot",
  "agent-storage",
  "agent-tls",
  "anyhow",
@@ -234,6 +235,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 1.0.69",
  "tokio",
+ "tracing",
  "zeroize",
 ]
 

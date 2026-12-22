@@ -7,7 +7,7 @@
 //! refuse (see `pause::read_in_one_moment`).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use bollard::container::{ListContainersOptions, StartContainerOptions};
 use bollard::Docker;
@@ -37,6 +37,30 @@ impl DockerRuntime {
             tokio,
             gate,
         })
+    }
+
+    /// Resolves a named volume to the mountpoint its data sits at. A pass calls this
+    /// once, just before it reads, and the caller takes the result as the volume's
+    /// path. A volume that does not exist, or that fails the checks, is refused.
+    pub fn resolve_volume(&self, name: &str) -> Result<PathBuf, String> {
+        let volume = self
+            .tokio
+            .block_on(self.docker.inspect_volume(name))
+            .map_err(|e| format!("volume {name}: {e}"))?;
+        let mountpoint = check_local_volume(
+            &volume.driver,
+            Path::new(&volume.mountpoint),
+            Path::new(DOCKER_VOLUME_ROOT),
+        )
+        .map_err(|e| format!("volume {name}: {e}"))?;
+        // A symlink inside the directory must not lead the read elsewhere.
+        let real = std::fs::canonicalize(&mountpoint).map_err(|e| format!("volume {name}: {e}"))?;
+        if !real.starts_with(DOCKER_VOLUME_ROOT) {
+            return Err(format!(
+                "volume {name}: its data resolves outside {DOCKER_VOLUME_ROOT}"
+            ));
+        }
+        Ok(real)
     }
 
     /// Whether the Docker daemon answers. Tests use it to skip without Docker.
@@ -75,6 +99,56 @@ fn gone_or(e: bollard::errors::Error) -> String {
         } => CONTAINER_GONE.to_owned(),
         other => other.to_string(),
     }
+}
+
+/// Where the pause record sits beside the Agent's state. It is named after the state
+/// file, so a record from one Agent is never read by another.
+pub fn pause_record_path(state_path: &Path) -> PathBuf {
+    let mut name = state_path.as_os_str().to_owned();
+    name.push("-pause-record");
+    PathBuf::from(name)
+}
+
+/// Recovers a pause record a crash left, before the Agent starts any container. It
+/// connects to Docker only when a record exists. Never raises (see `recover_at_start`).
+pub fn recover_pauses_at_start(state_path: &Path, gate: Gate) -> bool {
+    let record = crate::pause::PauseRecord::new(pause_record_path(state_path));
+    if !record.exists() {
+        return true;
+    }
+    match DockerRuntime::connect(gate) {
+        Ok(rt) => crate::pause::recover_at_start(&rt, &record),
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "a snapshot pause record exists but Docker could not be reached; the Agent starts anyway"
+            );
+            false
+        }
+    }
+}
+
+/// Docker's local volume directory. A named volume a pass reads must keep its data
+/// under it.
+pub const DOCKER_VOLUME_ROOT: &str = "/var/lib/docker/volumes";
+
+/// The checks a named volume must pass before a pass reads it: a local driver, and a
+/// mountpoint strictly under `root`, with no `..` in it. Returns the mountpoint. The
+/// canonical path is checked again at resolve time, which needs the file system.
+pub fn check_local_volume(driver: &str, mountpoint: &Path, root: &Path) -> Result<PathBuf, String> {
+    if driver != "local" {
+        return Err(format!("driver {driver:?} is not local"));
+    }
+    if mountpoint
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!("mountpoint {mountpoint:?} has a .. component"));
+    }
+    if mountpoint == root || !mountpoint.starts_with(root) {
+        return Err(format!("mountpoint {mountpoint:?} is outside {root:?}"));
+    }
+    Ok(mountpoint.to_path_buf())
 }
 
 /// True when one path is the other or contains it: a container that mounts a
@@ -145,6 +219,42 @@ impl Runtime for DockerRuntime {
 mod tests {
     use super::*;
     use crate::pause::VolumeRef;
+
+    #[test]
+    fn the_pause_record_sits_beside_the_state_file() {
+        assert_eq!(
+            pause_record_path(Path::new("/var/lib/openinfra/state")),
+            PathBuf::from("/var/lib/openinfra/state-pause-record")
+        );
+    }
+
+    #[test]
+    fn a_named_volume_must_be_local_and_under_docker_s_volume_directory() {
+        let root = Path::new(DOCKER_VOLUME_ROOT);
+        let ok = Path::new("/var/lib/docker/volumes/pg-data/_data");
+        assert_eq!(check_local_volume("local", ok, root).unwrap(), ok);
+        assert!(
+            check_local_volume("nfs", ok, root).is_err(),
+            "a non-local driver passed"
+        );
+        assert!(
+            check_local_volume("local", Path::new("/srv/volume"), root).is_err(),
+            "a mountpoint outside the directory passed"
+        );
+        assert!(
+            check_local_volume("local", root, root).is_err(),
+            "the directory itself passed"
+        );
+        assert!(
+            check_local_volume(
+                "local",
+                Path::new("/var/lib/docker/volumes/x/../../../etc"),
+                root
+            )
+            .is_err(),
+            "a .. component passed"
+        );
+    }
 
     #[test]
     fn overlap_covers_parents_children_and_the_volume_itself() {

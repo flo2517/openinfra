@@ -199,6 +199,28 @@ pub fn recover(rt: &dyn Runtime, record: &PauseRecord) -> Result<(), PauseError>
 
 pub use agent_core::gate::{Gate, StartMounts};
 
+/// Recovers a record a crash left, at Agent start. Never raises: a failure is logged
+/// and reported as `false`, so the Agent still starts, and the next start tries
+/// again. A missing record is nothing to recover.
+pub fn recover_at_start(rt: &dyn Runtime, record: &PauseRecord) -> bool {
+    if !record.exists() {
+        return true;
+    }
+    match recover(rt, record) {
+        Ok(()) => {
+            tracing::info!("a snapshot pause record left by a crash was recovered");
+            true
+        }
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "a snapshot pause record could not be recovered; the Agent starts anyway and the next start tries again"
+            );
+            false
+        }
+    }
+}
+
 /// Runs one read of a volume in use under a pause. The workload is resumed before
 /// this returns, on every path: when the read finishes, on error, and when the
 /// ceiling passes (the watchdog resumes it while the read is still running, and the
@@ -1000,5 +1022,50 @@ mod tests {
         );
         assert!(allowed_elsewhere, "a container on another path was refused");
         assert!(gate.check_start("new", &["vol"]).is_ok());
+    }
+
+    #[test]
+    fn a_failed_recovery_at_start_is_reported_and_the_record_is_kept_for_the_next_start() {
+        let (_d, record, _volume) = setup();
+        let rt = Fake::with(&["db"], &["db"]);
+        rt.fail_unpause.lock().unwrap().insert("db".into());
+        record.write(&["db".into()]).unwrap();
+        assert!(
+            !recover_at_start(rt.as_ref(), &record),
+            "a failure must be reported"
+        );
+        assert!(record.exists(), "the record was dropped on a failed resume");
+        // The next start, with the runtime answering, finishes the job.
+        rt.fail_unpause.lock().unwrap().clear();
+        assert!(recover_at_start(rt.as_ref(), &record));
+        assert!(!record.exists());
+        assert!(rt.paused_now().is_empty());
+    }
+
+    #[test]
+    fn a_held_volume_starts_again_as_soon_as_recovery_has_run() {
+        let (_d, record, _volume) = setup();
+        // The Agent died mid-pass: "db" is paused and its record is on disk.
+        let rt = Fake::with(&["db"], &["db"]);
+        record.write(&["db".into()]).unwrap();
+        // The restarted process has an empty gate, so nothing is refused before
+        // recovery either; after recovery the start path is open for the container.
+        let gate = Gate::new();
+        assert!(gate.check_start("db", &["vol"]).is_ok());
+        assert!(recover_at_start(rt.as_ref(), &record));
+        assert!(gate.check_start("db", &["vol"]).is_ok());
+        assert!(
+            rt.paused_now().is_empty(),
+            "the container stayed paused after recovery"
+        );
+    }
+
+    #[test]
+    fn a_vanished_container_does_not_block_the_start() {
+        let (_d, record, _volume) = setup();
+        record.write(&["gone".into()]).unwrap();
+        let rt = Fake::with(&[], &[]);
+        assert!(recover_at_start(rt.as_ref(), &record));
+        assert!(!record.exists());
     }
 }
