@@ -42,11 +42,8 @@ pub struct Timeouts {
     /// How long such a connection stays after a grant last got something. No
     /// shorter than `download`, which it must not cut.
     pub reader_idle: Duration,
-    /// How long a new reader connection cannot be pushed out by another key's,
-    /// so that it has time to show its grant.
-    pub reader_protected: Duration,
-    /// One source gets at most as many new reader places in this time as it
-    /// may hold at once.
+    /// One source, and one network, get at most as many new reader places in
+    /// this time as they may hold at once.
     pub reader_window: Duration,
 }
 
@@ -58,7 +55,6 @@ impl Default for Timeouts {
             download: Duration::from_secs(15 * 60),
             reader_grace: Duration::from_secs(5),
             reader_idle: Duration::from_secs(16 * 60),
-            reader_protected: Duration::from_secs(1),
             reader_window: Duration::from_secs(4),
         }
     }

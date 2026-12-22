@@ -244,8 +244,8 @@ read that image's layers. Giving it the storage key or the index would give it e
 4. **Bounds.** A node serves under one grant at most four times the bytes it names (counted in memory, so a
    restart resets it). Readers have their own connection and call limits, so that they do not use up the
    tenant's. A reader's connection has 5 seconds to show a valid grant, and when the places are taken a new
-   one replaces the oldest that has shown none and is at least a second old. A source takes no more new
-   places in 4 seconds than it may hold at once. A grant that is malformed, for another reader, under a key
+   one replaces the oldest that has shown none. An address (IPv4, or an IPv6 /64) takes no more new places
+   in 4 seconds than it may hold, and so does an IPv6 /48. A grant that is malformed, for another reader, under a key
    the node does not list or badly signed ends the connection it came on. A connection whose grants have
    stopped getting anything is closed after 16 minutes.
 5. **Data keys.** The keys of the granted objects travel in a sealed part of the workload spec that only
@@ -279,8 +279,12 @@ read that image's layers. Giving it the storage key or the index would give it e
   and the deletion at the end of the lease limit later reads and traffic, not what the provider knows.
 - A grant that leaks is useless without the reader's private key.
 - A node that lists a `grant_key_id` and reads the chain accepts TLS connections from keys it does not
-  know, within the reader limits. Strangers with many addresses opening connections all the time can still
-  keep a reader from getting a place, and so delay an image fetch. Tenants' own calls are not affected.
+  know, within the reader limits. A reader's place is protected only once a first read has been served
+  to it, so after the node has read the lease on the chain: until then enough newcomers can push it out,
+  and how well it is protected depends on how fast that read of the chain is. It delays an image fetch.
+  Tenants' own calls are not affected.
+- Everyone in one IPv6 /48 shares its bounds. A hosting company can put different customers in the same
+  /48, so a neighbour can use up a reader's share there. This is an accepted trade-off.
 - The node now depends on its chain source for grants, and only for them: while the source cannot be read,
   no grant is served.
 - "The lease runs" is what the node's source says: an operator who runs their own node, or a node that

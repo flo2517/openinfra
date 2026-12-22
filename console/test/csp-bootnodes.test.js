@@ -31,8 +31,13 @@ test('applyCsp rewrites only the marked block', () => {
   assert.ok(out.endsWith('<p>keep</p>'));
 });
 
-test('validateOrigins refuses wildcards, paths, plain ws and non-arrays', () => {
-  for (const bad of [['wss://*.example.org'], ['wss://host/path'], ['ws://127.0.0.1:30335'], ['https://x'], 'wss://x']) {
+test('validateOrigins refuses wildcards, paths, non-loopback plain ws and non-arrays', () => {
+  for (const bad of [['wss://*.example.org'], ['wss://host/path'], ['ws://boot.example.org:30335'], ['https://x'], 'wss://x']) {
     assert.throws(() => validateOrigins(bad), /bootnode|array/, JSON.stringify(bad));
   }
+});
+
+test('a loopback ws origin is accepted for the dev live check only', () => {
+  assert.deepEqual(validateOrigins(['ws://127.0.0.1:30335']), ['ws://127.0.0.1:30335']);
+  assert.match(cspLine(['ws://127.0.0.1:30335']), /connect-src 'self' ws:\/\/127\.0\.0\.1:30335;/);
 });

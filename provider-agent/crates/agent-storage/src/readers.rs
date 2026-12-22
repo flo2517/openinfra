@@ -1,12 +1,13 @@
 //! The connections of keys that are no tenant, let in to read under a grant
 //! (ADR-068 Amendment 1). Anyone can make such a key, so their places are few,
-//! and a connection that has shown no valid grant yields its place to a new one,
-//! though not before it had time to show one.
+//! and the oldest connection that has shown no valid grant yields its place to a
+//! new one. What keeps a flood from doing that to a reader before its first call
+//! is the number of new places an address and a network get in a window.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -16,10 +17,13 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, Sleep};
 
-/// Live connections of all readers, of one key, and from one source.
+/// Live connections of all readers, of one key, from one source (an IPv4
+/// address or an IPv6 /64) and from one network (an IPv4 address or an IPv6
+/// /48, often one site's, though a host may put several customers in one).
 pub const MAX_READER_CONNECTIONS: usize = 16;
 pub const MAX_CONNECTIONS_PER_READER: usize = 2;
 pub const MAX_READER_CONNECTIONS_PER_SOURCE: usize = 4;
+pub const MAX_READER_CONNECTIONS_PER_NETWORK: usize = 8;
 /// What a refused reader gets to receive the refusal before it is cut off.
 const LAST_WORD: Duration = Duration::from_secs(1);
 
@@ -27,6 +31,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The network of a source: the /48 of an IPv6 one, else the source itself.
+fn network_of(source: IpAddr) -> IpAddr {
+    match source {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 80))),
+        v4 => v4,
+    }
 }
 
 /// What the service and the connection of one reader share.
@@ -68,7 +80,6 @@ impl ReaderState {
 struct Slot {
     key: [u8; 32],
     source: IpAddr,
-    since: Instant,
     state: Arc<ReaderState>,
 }
 
@@ -88,32 +99,24 @@ pub(crate) struct Readers {
     grace: Duration,
     /// How long a connection stays after a grant last got something.
     idle: Duration,
-    /// How long a new connection cannot be pushed out by another key's.
-    protected: Duration,
-    /// The time over which the new places of a source are counted.
+    /// The time over which new places are counted.
     window: Duration,
 }
 
 impl Readers {
-    pub(crate) fn new(
-        grace: Duration,
-        idle: Duration,
-        protected: Duration,
-        window: Duration,
-    ) -> Arc<Self> {
+    pub(crate) fn new(grace: Duration, idle: Duration, window: Duration) -> Arc<Self> {
         Arc::new(Self {
             slots: Mutex::default(),
             grace,
             idle,
-            protected,
             window,
         })
     }
 
     /// Takes a place. When a bound is reached, the oldest connection under it
-    /// that has shown no valid grant gives way, once past its protected time
-    /// unless it is of the same key; if none can, there is no place. A source
-    /// also takes only so many new places in a window.
+    /// that has shown no valid grant gives way; if all have, there is no place.
+    /// A source and a network also take only as many new places in a window as
+    /// they may hold.
     pub(crate) fn admit(self: &Arc<Self>, key: [u8; 32], source: IpAddr) -> Option<Watch> {
         let mut slots = lock(&self.slots);
         let now = Instant::now();
@@ -124,19 +127,31 @@ impl Readers {
         {
             slots.admitted.pop_front();
         }
-        let recent = slots.admitted.iter().filter(|(_, from)| *from == source);
-        if recent.count() >= MAX_READER_CONNECTIONS_PER_SOURCE {
+        let network = network_of(source);
+        let (mut of_source, mut of_network) = (0, 0);
+        for (_, from) in &slots.admitted {
+            of_source += usize::from(*from == source);
+            of_network += usize::from(network_of(*from) == network);
+        }
+        if of_source >= MAX_READER_CONNECTIONS_PER_SOURCE
+            || of_network >= MAX_READER_CONNECTIONS_PER_NETWORK
+        {
             return None;
         }
         loop {
             let count = |counts: &dyn Fn(&Slot) -> bool| {
                 slots.open.values().filter(|slot| counts(slot)).count()
             };
-            let own = count(&|slot| slot.key == key) >= MAX_CONNECTIONS_PER_READER;
-            let under: &dyn Fn(&Slot) -> bool = if own {
+            let under: &dyn Fn(&Slot) -> bool = if count(&|slot| slot.key == key)
+                >= MAX_CONNECTIONS_PER_READER
+            {
                 &|slot| slot.key == key
             } else if count(&|slot| slot.source == source) >= MAX_READER_CONNECTIONS_PER_SOURCE {
                 &|slot| slot.source == source
+            } else if count(&|slot| network_of(slot.source) == network)
+                >= MAX_READER_CONNECTIONS_PER_NETWORK
+            {
+                &|slot| network_of(slot.source) == network
             } else if slots.open.len() >= MAX_READER_CONNECTIONS {
                 &|_| true
             } else {
@@ -145,11 +160,7 @@ impl Readers {
             let oldest = slots
                 .open
                 .iter()
-                .find(|(_, slot)| {
-                    under(slot)
-                        && !slot.state.granted.load(Ordering::Acquire)
-                        && (own || now - slot.since >= self.protected)
-                })
+                .find(|(_, slot)| under(slot) && !slot.state.granted.load(Ordering::Acquire))
                 .map(|(id, _)| *id)?;
             if let Some(evicted) = slots.open.remove(&oldest) {
                 evicted.state.close(Duration::ZERO);
@@ -170,7 +181,6 @@ impl Readers {
             Slot {
                 key,
                 source,
-                since: now,
                 state: Arc::clone(&state),
             },
         );
@@ -253,7 +263,6 @@ mod tests {
         Readers::new(
             Duration::from_secs(5),
             Duration::from_secs(60),
-            Duration::from_secs(1),
             Duration::from_secs(4),
         )
     }
@@ -266,14 +275,52 @@ mod tests {
             .map(|n| readers.admit([n; 32], source(n / 4)).unwrap())
             .collect();
         held[0].state().granted();
-        // Too new to give way: each had no time to show a grant.
-        assert!(readers.admit([100; 32], source(100)).is_none());
-        tokio::time::advance(Duration::from_secs(1)).await;
         let _newcomer = readers.admit([100; 32], source(100)).unwrap();
         // The first has shown a grant: the second gave way.
         assert!(!closed(&mut held[0]));
         assert!(closed(&mut held[1]));
         assert!(!closed(&mut held[2]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_flood_from_many_sources_does_not_keep_a_reader_out() {
+        let readers = readers();
+        // Sixteen sources, one new connection a second each.
+        let mut strangers = Vec::new();
+        for n in 0..16u8 {
+            strangers.push(readers.admit([n; 32], source(n)).unwrap());
+        }
+        for round in 0..20u8 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let mut reader = readers.admit([200; 32], source(200 + round % 8)).unwrap();
+            // Fifteen newcomers later it still has its place, so as long to
+            // show its grant.
+            for n in 0..15u8 {
+                strangers.push(readers.admit([n; 32], source(n)).unwrap());
+                assert!(!closed(&mut reader));
+            }
+            strangers.drain(..strangers.len().saturating_sub(16));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_sources_of_one_network_share_a_bound() {
+        let readers = readers();
+        // A /64 each, all in one /48.
+        let in_site = |n: u16| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, n, 0, 0, 0, 0));
+        let held: Vec<Watch> = (0..8u8)
+            .map(|n| readers.admit([n; 32], in_site(n.into())).unwrap())
+            .collect();
+        assert!(readers.admit([8; 32], in_site(8)).is_none());
+        // Another /48 is another network.
+        let other = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 0));
+        assert!(readers.admit([9; 32], other).is_some());
+        // Past the window, the oldest of the network gives way, not another's.
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let mut held = held;
+        let _newcomer = readers.admit([8; 32], in_site(8)).unwrap();
+        assert!(closed(&mut held[0]));
+        assert!(!closed(&mut held[1]));
     }
 
     #[tokio::test(start_paused = true)]
