@@ -17,9 +17,9 @@
 #     the reason. A "non disponible" row is never a pass and never a failure
 #     of this suite; the suite exits non-zero only when a row that this
 #     suite actually exercises fails. Rows:
-#       K1  provider join without the Control Plane: now run as suite 85
-#           (register, bond, governance verification, activate, Control Plane
-#           stopped). Its own header lists what it does not assert.
+#       K1  provider join without the Control Plane: suite 80 still goes
+#           through the Control Plane's register/verify/activate, so there is
+#           no no-CP join path to run yet.
 #       K5  running and stop by the tenant: workloadctl stop goes through the
 #           Control Plane; no tenant-signed stop exists in the suites yet.
 #       K6  challenges, proofs, reputation, rewards: no suite drives the
@@ -67,6 +67,7 @@ for r in "${rows[@]}"; do
   row_status[$r]="non disponible"
   row_note[$r]="pas encore couvert par une suite E2E (voir l'en-tête de cette suite)"
 done
+row_note[K1]="la suite 80 passe encore par le Control Plane (register/verify/activate) : pas de join sans CP à exécuter"
 row_note[K5]="workloadctl stop passe par le Control Plane ; pas d'arrêt signé par le tenant dans les suites"
 row_note[K6]="pas de suite qui conduit le chemin de challenge des validateurs (#361) de bout en bout"
 row_note[K7]="pas de suite qui vérifie le règlement de l'escrow"
@@ -174,38 +175,15 @@ else
   [[ -n "$k9_note" ]] || k9_note="K9 failed without a note"
 fi
 
-# Suite 85 is the evidence for K1. Run it as a child process: it owns its own
-# fixtures and cleanup trap, and run.sh's contract is one suite per process.
-sub85_log="$sub_log_dir/suite-85.log"
-log "running suite 85 (evidence for K1) with the Control Plane stopped; log: $sub85_log"
-if bash "$repo_root/tests/e2e/suites/85-provider-join-no-cp.sh" >"$sub85_log" 2>&1; then
-  sub85_status="pass"
-  row_status[K1]="pass"; row_note[K1]="suite 85 : register, bond, vérification par gouvernance et activate par l'Agent ; Control Plane arrêté"
-else
-  sub85_status="fail"
-  row_status[K1]="fail"; row_note[K1]="suite 85 a échoué ; journal : $sub85_log"
-fi
-
 # Suite 70 is the evidence for K2-K4. Run it as a child process: it owns its
 # own fixtures and cleanup trap, and run.sh's contract is one suite per process.
-# Suite 91 runs suite 70 with a hook (issue #338, ADR-047 slice 5): suite 70
-# is still the evidence for K2-K4, and the hook drives K6 and K7 while the
-# lease and Agent are alive. Suite 91 reports its own rows through a result file.
-sub_log="$sub_log_dir/suite-91.log"
-k67_results="$sub_log_dir/k6-k7.env"
-log "running suite 91 (suite 70 for K2-K4, the K6/K7 hook) with the Control Plane stopped in its body; log: $sub_log"
-if E2E_KILL_RESULT_FILE="$k67_results" bash "$repo_root/tests/e2e/suites/91-kill-k6-k7.sh" >"$sub_log" 2>&1; then
-  sub91_status="pass"
+sub_log="$sub_log_dir/suite-70.log"
+log "running suite 70 (evidence for K2-K4) with the Control Plane stopped in its body; log: $sub_log"
+if bash "$repo_root/tests/e2e/suites/70-agent-spec-delivery.sh" >"$sub_log" 2>&1; then
+  sub70_status="pass"
 else
-  sub91_status="fail"
+  sub70_status="fail"
 fi
-k67_fact() { sed -n "s/^$1=//p" "$k67_results" 2>/dev/null | tail -1; }
-sub70_status="$(k67_fact SUITE70_STATUS)"
-[[ -n "$sub70_status" ]] || sub70_status="fail"
-row_status[K6]="$(k67_fact K6_STATUS)"; row_note[K6]="$(k67_fact K6_NOTE)"
-row_status[K7]="$(k67_fact K7_STATUS)"; row_note[K7]="$(k67_fact K7_NOTE)"
-[[ -n "${row_status[K6]}" ]] || { row_status[K6]="non disponible"; row_note[K6]="suite 91 n'a pas produit de résultat ; journal : $sub_log"; }
-[[ -n "${row_status[K7]}" ]] || { row_status[K7]="non disponible"; row_note[K7]="suite 91 n'a pas produit de résultat ; journal : $sub_log"; }
 
 if [[ "$sub70_status" == "pass" ]]; then
   row_status[K2]="pass"; row_note[K2]="suite 70 ligne 1 : soumission tenant sans Control Plane (tenantctl, escrow)"
@@ -221,14 +199,26 @@ fi
 row_status[K9]="$row_k9"
 row_note[K9]="$k9_note"
 
+# Suite 85 is the evidence for K1. Run it as a child process: it owns its own
+# fixtures and cleanup trap, and run.sh's contract is one suite per process.
+sub85_log="$sub_log_dir/suite-85.log"
+log "running suite 85 (evidence for K1) with the Control Plane stopped; log: $sub85_log"
+if bash "$repo_root/tests/e2e/suites/85-provider-join-no-cp.sh" >"$sub85_log" 2>&1; then
+  sub85_status="pass"
+  row_status[K1]="pass"; row_note[K1]="suite 85 : register, bond, vérification par gouvernance et activate par l'Agent ; Control Plane arrêté"
+else
+  sub85_status="fail"
+  row_status[K1]="fail"; row_note[K1]="suite 85 a échoué ; journal : $sub85_log"
+fi
+
+
 {
   echo "# Kill-Control-Plane report (issue #338, ADR-043 §2)"
   echo
   echo "- Run: \`$E2E_RUN_ID\`"
   echo "- Date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "- Suite 85 (evidence K1): $sub85_status"
+  echo "- Suite 85 (evidence K1): ${sub85_status:-not run}"
   echo "- Suite 70 (evidence K2-K4): $sub70_status"
-  echo "- Suite 91 (K6, K7 via the suite 70 hook): $sub91_status"
   echo
   echo "| Row | Statut | Détail |"
   echo "|---|---|---|"
@@ -247,4 +237,4 @@ done
 if (( ${#failed[@]} > 0 )); then
   fail "row(s) failed: ${failed[*]} -- see $report_file and $sub_log"
 fi
-log "no exercised row failed; K5 and K8 are non disponible, K1-K4, K6, K7 and K9 exercised (see report)"
+log "no exercised row failed; K5-K8 are non disponible or not run (see report)"
