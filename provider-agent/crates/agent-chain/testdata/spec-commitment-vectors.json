@@ -26,12 +26,12 @@
       "refusal_contains": null
     },
     {
-      "name": "v2: unknown field 20 is accepted (not must-understand)",
+      "name": "v3: field 20 alone is must-understand (refused where unsupported)",
       "spec_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50a0461707031a00101",
-      "domain": "v2",
-      "hash": "d37406b4f69891637db9af0b4dd2fdc2428ff3fbdade7f49512a9ae6fcae7994",
-      "admit": "accept",
-      "refusal_contains": null
+      "domain": "v3",
+      "hash": "cc056e3073ae74f30f18d39dd78442f66aab3f6af7d9f8687fbb6c158950e5f3",
+      "admit": "refuse",
+      "refusal_contains": "unsupported must-understand field 20"
     },
     {
       "name": "v3: image layers field 17",

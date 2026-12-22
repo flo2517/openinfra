@@ -512,6 +512,13 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                 "image layers (field 17) are not supported by this Agent yet",
             ));
         }
+        // ADR-057 Amendment 4: a tenant key arrives only through a verified spec (field 20),
+        // so the push path refuses it, as it refuses field 19.
+        if !request.get_ref().tenant_public_key.is_empty() {
+            return Err(Status::failed_precondition(
+                "a tenant public key (field 20) is accepted only in a verified spec, not on the push path",
+            ));
+        }
         // ADR-058 (tenant side, amendment 3): the database block is refused on the push path too.
         if let Err(message) = secrets::refuse_database_block(request.get_ref().database.as_ref()) {
             return Err(Status::failed_precondition(message));

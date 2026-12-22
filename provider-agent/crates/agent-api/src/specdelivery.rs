@@ -410,14 +410,9 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // consumer before the deploy. The spec's commitment already binds the
         // key's bytes. An account whose key is not Ed25519 (sr25519, multisig)
         // cannot match and is refused with that reason.
-        let tenant_key = if request.tenant_public_key.is_empty() {
-            None
-        } else {
-            Some(verify_tenant_key(
-                &request.tenant_public_key,
-                &lease.consumer,
-            )?)
-        };
+        if !request.tenant_public_key.is_empty() {
+            verify_tenant_key(&request.tenant_public_key, &lease.consumer)?;
+        }
 
         // -- Deploy through the SAME executor the push path uses (its own
         // validations -- limits required, lease_end required, capacity --
@@ -436,38 +431,11 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             %container_id,
             "pull-path deploy succeeded from a verified tenant-signed spec (ADR-045 §3/§4)"
         );
-        // -- Bind the record: the verified key and the consumer account the
-        // delivery was checked against (ADR-057 Amendment 4, rule 5). If this
-        // write fails the record has no key, so snapshot orders for it are
-        // refused: the failure is logged, never a snapshot taken unbound.
-        if let Some(key) = tenant_key {
-            let bound = self
-                .local_state
-                .workload(&request.workload_id)
-                .map_err(|error| error.to_string())
-                .and_then(|mut record| {
-                    record.tenant = Some(lease.consumer);
-                    record.tenant_key = Some(key);
-                    self.local_state
-                        .store_workload(&record)
-                        .map_err(|error| error.to_string())
-                });
-            if let Err(error) = bound {
-                tracing::warn!(
-                    lease_id,
-                    workload_id = %request.workload_id,
-                    %error,
-                    "the tenant key could not be stored in the record: snapshot orders for this workload will be refused"
-                );
-            }
-        }
-        if let Some(submitter) = self.confirmations.as_ref() {
-            let queued = submitter.enqueue(lease_id);
-            info!(
-                lease_id,
-                queued, "deploy confirmation enqueued (single-flight queue)"
-            );
-        }
+        // -- The verified key is stored in the record when the executor creates it
+        // (before the first start), so a restart reads the same key. The consumer
+        // account is not written here: the record's `tenant` picks the workload's
+        // network, and a value set after the first start would move the workload
+        // on the next restart. It is set by the tenant-aware deploy, before a start.
         Ok(())
     }
 }

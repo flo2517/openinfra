@@ -1760,8 +1760,13 @@ impl DockerExecutor {
             .transpose()?;
         Ok((
             WorkloadRecord {
+                // ADR-057 Amendment 4: the verified key is stored with the record
+                // before the first start, never after it. The consumer account
+                // (`tenant`) is set by the tenant-aware deploy, which decides the
+                // network from it; it is not written here.
                 tenant: None,
-                tenant_key: None,
+                tenant_key: (!request.tenant_public_key.is_empty())
+                    .then(|| request.tenant_public_key.clone()),
                 workload_id: request.workload_id.clone(),
                 lease_id: request.lease_id.clone(),
                 image: request.image.clone(),
