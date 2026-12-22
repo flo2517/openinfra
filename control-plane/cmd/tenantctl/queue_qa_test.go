@@ -110,7 +110,7 @@ func TestQA3AckChecksTheEntryHashNotOnlyTheSequence(t *testing.T) {
 	rec := consumerRecord{QueueID: hex.EncodeToString([]byte("orders")), ProducerKey: hex.EncodeToString(producerShortIDBytes(p)),
 		Delivered: &consumerEntry{Sequence: 1, EntryHash: hex.EncodeToString(hash1[:])}}
 	ack := ackFrom(w.flags, []byte("orders"), p.ShortID())
-	if err := finishAck(recPath, &rec, w.replicas, 2, 10*time.Second, ack); err != nil {
+	if err := finishAck(recPath, &rec, w.replicas, 2, 10*time.Second, ack, false); err != nil {
 		t.Fatalf("ack 1: %v", err)
 	}
 	second, _ := w.read(2, 2, 10*time.Second)
@@ -119,7 +119,7 @@ func TestQA3AckChecksTheEntryHashNotOnlyTheSequence(t *testing.T) {
 	}
 	hash2, _ := queueentry.EntryHash(honest.e)
 	rec.Delivered = &consumerEntry{Sequence: 2, EntryHash: hex.EncodeToString(hash2[:])}
-	if err := finishAck(recPath, &rec, w.replicas, 2, 10*time.Second, ack); err != nil {
+	if err := finishAck(recPath, &rec, w.replicas, 2, 10*time.Second, ack, false); err != nil {
 		t.Fatalf("ack 2 at a quorum of the honest replicas: %v", err)
 	}
 	if len(rec.Owed) != 1 || rec.Owed[0].Replica != w.replicas[2].providerHex || rec.Owed[0].Sequence != 2 {

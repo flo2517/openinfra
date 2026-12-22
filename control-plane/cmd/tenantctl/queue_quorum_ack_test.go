@@ -53,12 +53,12 @@ func (a *ackWorld) receiveOn(t *testing.T, idx ...int) {
 	}
 }
 
-func (a *ackWorld) ack(t *testing.T, rec *consumerRecord, quorum int, fn func(replicaRef, uint64, [32]byte) error) error {
+func (a *ackWorld) ack(t *testing.T, rec *consumerRecord, quorum int, fn func(replicaRef, uint64, [32]byte, bool) error) error {
 	t.Helper()
 	if fn == nil {
 		fn = ackFrom(a.w.flags, []byte("orders"), a.w.producer.ShortID())
 	}
-	return finishAck(a.recPath, rec, a.w.replicas, quorum, 10*time.Second, fn)
+	return finishAck(a.recPath, rec, a.w.replicas, quorum, 10*time.Second, fn, false)
 }
 
 // At a quorum the entry is acknowledged in the record, and the replicas that did
@@ -88,11 +88,11 @@ func TestLateReplicaIsRetriedOnTheNextRun(t *testing.T) {
 	}
 	late := a.w.replicas[2].providerHex
 	var retried []string
-	accept := func(r replicaRef, seq uint64, _ [32]byte) error {
+	accept := func(r replicaRef, seq uint64, _ [32]byte, _ bool) error {
 		retried = append(retried, r.providerHex)
 		return nil
 	}
-	if err := finishAck(a.recPath, &a.rec, a.w.replicas, 2, 10*time.Second, accept); err != nil {
+	if err := finishAck(a.recPath, &a.rec, a.w.replicas, 2, 10*time.Second, accept, false); err != nil {
 		t.Fatal(err)
 	}
 	if len(retried) != 1 || retried[0] != late {
@@ -122,35 +122,6 @@ func TestBelowQuorumTheEntryStaysOpened(t *testing.T) {
 	stored, err := loadConsumerRecord(a.recPath, []byte("orders"), p.ShortID())
 	if err != nil || stored.Delivered == nil {
 		t.Fatalf("the opened entry must be saved: %+v %v", stored, err)
-	}
-}
-
-// While an opened entry is unacknowledged at a quorum, a read is refused before
-// any replica is asked for a new message.
-func TestReadIsRefusedWhileAnOpenedEntryIsUnacknowledged(t *testing.T) {
-	p := quorumProducer(t)
-	a := newAckWorld(t, p, 1, 3)
-	if err := a.ack(t, &a.rec, 2, nil); err == nil {
-		t.Fatal("setup: only one replica holds the entry, so the ack must not reach a quorum")
-	}
-	if err := saveConsumerRecord(a.recPath, a.rec); err != nil {
-		t.Fatal(err)
-	}
-	loaded := quorumPolicyOf(a.w)
-	prev := recoverPolicyLoader
-	recoverPolicyLoader = func(string, string, string, []byte) (recoverPolicy, error) { return loaded, nil }
-	defer func() { recoverPolicyLoader = prev }()
-	var out bytes.Buffer
-	src := quorumSource{bundlePath: "unused", chainURL: "unused", timeout: 10 * time.Second}
-	for _, r := range a.w.replicas {
-		src.addresses = append(src.addresses, replicaRef{providerHex: r.providerHex, provider: r.provider, addr: r.addr})
-	}
-	err := receiveQuorum(&out, &a.w.flags, []byte("orders"), a.w.req, src, nil, nil)
-	if err == nil || !strings.Contains(err.Error(), "refused") {
-		t.Fatalf("a read with an opened, unacked entry must refuse, got %v", err)
-	}
-	if out.Len() != 0 {
-		t.Fatalf("a refused read must print nothing, got %q", out.String())
 	}
 }
 

@@ -366,10 +366,16 @@ func (x *ReceiveResponse) GetDeadline() uint64 {
 }
 
 type AckRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	QueueId       []byte                 `protobuf:"bytes,1,opt,name=queue_id,json=queueId,proto3" json:"queue_id,omitempty"`
-	ProducerKey   []byte                 `protobuf:"bytes,2,opt,name=producer_key,json=producerKey,proto3" json:"producer_key,omitempty"`
-	Sequence      uint64                 `protobuf:"varint,3,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	QueueId     []byte                 `protobuf:"bytes,1,opt,name=queue_id,json=queueId,proto3" json:"queue_id,omitempty"`
+	ProducerKey []byte                 `protobuf:"bytes,2,opt,name=producer_key,json=producerKey,proto3" json:"producer_key,omitempty"`
+	Sequence    uint64                 `protobuf:"varint,3,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	// dead_letter asks the node to move the sequence to this consumer's dead
+	// letters instead of acknowledging it (ADR-060 Amendment 5). Only the
+	// consumer's own record decides when to send it; the node checks the hash.
+	DeadLetter bool `protobuf:"varint,4,opt,name=dead_letter,json=deadLetter,proto3" json:"dead_letter,omitempty"`
+	// entry_hash is the 32-byte entry hash the consumer delivered. Required with dead_letter.
+	EntryHash     []byte `protobuf:"bytes,5,opt,name=entry_hash,json=entryHash,proto3" json:"entry_hash,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -423,6 +429,20 @@ func (x *AckRequest) GetSequence() uint64 {
 		return x.Sequence
 	}
 	return 0
+}
+
+func (x *AckRequest) GetDeadLetter() bool {
+	if x != nil {
+		return x.DeadLetter
+	}
+	return false
+}
+
+func (x *AckRequest) GetEntryHash() []byte {
+	if x != nil {
+		return x.EntryHash
+	}
+	return nil
 }
 
 type AckResponse struct {
@@ -767,12 +787,16 @@ const file_openinfra_queue_v1_queue_proto_rawDesc = "" +
 	"\x0fprev_entry_hash\x18\x05 \x01(\fR\rprevEntryHash\x12\x14\n" +
 	"\x05group\x18\x06 \x01(\fR\x05group\x12'\n" +
 	"\x0fciphertext_hash\x18\a \x01(\fR\x0eciphertextHash\x12\x1a\n" +
-	"\bdeadline\x18\b \x01(\x04R\bdeadline\"f\n" +
+	"\bdeadline\x18\b \x01(\x04R\bdeadline\"\xa6\x01\n" +
 	"\n" +
 	"AckRequest\x12\x19\n" +
 	"\bqueue_id\x18\x01 \x01(\fR\aqueueId\x12!\n" +
 	"\fproducer_key\x18\x02 \x01(\fR\vproducerKey\x12\x1a\n" +
-	"\bsequence\x18\x03 \x01(\x04R\bsequence\"%\n" +
+	"\bsequence\x18\x03 \x01(\x04R\bsequence\x12\x1f\n" +
+	"\vdead_letter\x18\x04 \x01(\bR\n" +
+	"deadLetter\x12\x1d\n" +
+	"\n" +
+	"entry_hash\x18\x05 \x01(\fR\tentryHash\"%\n" +
 	"\vAckResponse\x12\x16\n" +
 	"\x06result\x18\x01 \x01(\tR\x06result\"R\n" +
 	"\x12DeadLettersRequest\x12\x19\n" +

@@ -60,6 +60,12 @@ message AckRequest {
   bytes queue_id = 1;
   bytes producer_key = 2;
   uint64 sequence = 3;
+  // dead_letter asks the node to move the sequence to this consumer's dead
+  // letters instead of acknowledging it (ADR-060 Amendment 5). Only the
+  // consumer's own record decides when to send it; the node checks the hash.
+  bool dead_letter = 4;
+  // entry_hash is the 32-byte entry hash the consumer delivered. Required with dead_letter.
+  bytes entry_hash = 5;
 }
 
 message AckResponse {

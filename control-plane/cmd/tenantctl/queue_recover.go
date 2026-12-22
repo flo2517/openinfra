@@ -69,6 +69,8 @@ const defaultRecoverTTL = 120 * time.Second
 type recoverPolicy struct {
 	replicas [][32]byte
 	quorum   int
+	// maxReceives is the policy's receive limit (ADR-060 §7). Zero means the default of 5.
+	maxReceives int
 }
 
 // recoverPolicyLoader reads the policy. Production checks the bundle against
@@ -94,7 +96,7 @@ func chainRecoverPolicy(bundlePath, chainURL, pallet string, queueID []byte) (re
 	if len(b.Replicas) == 0 {
 		return recoverPolicy{}, errors.New("the bundle carries no replica list")
 	}
-	return recoverPolicy{replicas: b.Replicas, quorum: int(b.Policy.WriteQuorum)}, nil
+	return recoverPolicy{replicas: b.Replicas, quorum: int(b.Policy.WriteQuorum), maxReceives: int(b.Policy.MaxReceives)}, nil
 }
 
 // bindReplicas gives each replica of the policy its address from the flags.

@@ -156,7 +156,7 @@ func TestReplicaRestartsAndRejoinsWithoutLoss(t *testing.T) {
 		return quorumReceive(replicas, expected, 2, []byte("orders"), p.ShortID(), 10*time.Second, receiveFrom(flags, req))
 	}
 	ackAll := func(rec *consumerRecord, recPath string) error {
-		return finishAck(recPath, rec, replicas, 2, 10*time.Second, ackFrom(flags, []byte("orders"), p.ShortID()))
+		return finishAck(recPath, rec, replicas, 2, 10*time.Second, ackFrom(flags, []byte("orders"), p.ShortID()), false)
 	}
 	recPath := consumerRecordPath(wallet, []byte("orders"))
 	rec := consumerRecord{QueueID: hex.EncodeToString([]byte("orders")), ProducerKey: hex.EncodeToString(producerShortIDBytes(p))}

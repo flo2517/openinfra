@@ -341,7 +341,7 @@ func (s *Store) segmentAckedByAll(c *chain, producer [32]byte, consumers [][32]b
 		seq := c.firstSeq + uint64(i)
 		for _, con := range consumers {
 			st := s.leases[leaseKey{queue: qh, producer: producer, consumer: con, seq: seq}]
-			if st == nil || !st.acked {
+			if st == nil || (!st.acked && !st.dead) {
 				return false
 			}
 		}

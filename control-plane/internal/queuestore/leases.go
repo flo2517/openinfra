@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/openinfra/network/internal/queueentry"
 )
 
 // ADR-071 §3: a consumer receives a message under a lease that expires at a
@@ -299,6 +301,48 @@ func (s *Store) Ack(queueID []byte, producer, consumer [32]byte, sequence uint64
 		return nil
 	}
 	return s.writeLease(lk, leaseKindAcked, *st)
+}
+
+// DeadLetterAck moves one sequence to this consumer's dead letters (ADR-060
+// Amendment 5). The consumer must hold a lease on it, and entryHash must be the
+// hash of the entry the store holds: a forged or wrong hash is refused. A
+// sequence this consumer already acknowledged is refused, so a replayed
+// dead-letter cannot undo an ack. Repeating a dead-letter is idempotent. The
+// node counts no deliveries: the consumer's own record decides when to send it.
+func (s *Store) DeadLetterAck(queueID []byte, producer, consumer [32]byte, sequence uint64, entryHash [32]byte) error {
+	if s.cfg.BlockHeight == nil {
+		return ErrNoBlockSource
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	qh, key := chainKey(queueID, producer)
+	c := s.chains[key]
+	if c == nil || sequence < c.firstSeq || sequence > c.tipSeq {
+		return ErrNotFound
+	}
+	lk := leaseKey{queue: qh, producer: producer, consumer: consumer, seq: sequence}
+	st := s.leases[lk]
+	if st == nil {
+		return errors.New("dead-letter without a lease")
+	}
+	if st.acked {
+		return errors.New("message is already acknowledged for this consumer; it cannot be dead-lettered")
+	}
+	stored, err := s.readLoc(c.locs[sequence-c.firstSeq])
+	if err != nil {
+		return err
+	}
+	got, err := queueentry.EntryHash(stored.Entry)
+	if err != nil {
+		return err
+	}
+	if got != entryHash {
+		return errors.New("entry hash does not match the stored entry; dead-letter refused")
+	}
+	if st.dead {
+		return nil
+	}
+	return s.writeLease(lk, leaseKindDead, *st)
 }
 
 // DeadLetters lists the sequences moved to this consumer's dead letters, in

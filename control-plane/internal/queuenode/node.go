@@ -565,6 +565,17 @@ func (n *Node) doAck(msg []byte, caller callerauth.Request) (proto.Message, erro
 	}
 	var pk [32]byte
 	copy(pk[:], b.ProducerKey)
+	if b.DeadLetter {
+		if len(b.EntryHash) != 32 {
+			return nil, status.Error(codes.InvalidArgument, "dead-letter needs a 32-byte entry_hash")
+		}
+		var eh [32]byte
+		copy(eh[:], b.EntryHash)
+		if err := n.cfg.Store.DeadLetterAck(b.QueueId, pk, caller.Account, b.Sequence, eh); err != nil {
+			return nil, status.Error(codes.NotFound, err.Error())
+		}
+		return &queuev1.AckResponse{Result: "dead-lettered"}, nil
+	}
 	if err := n.cfg.Store.Ack(b.QueueId, pk, caller.Account, b.Sequence); err != nil {
 		return nil, status.Error(codes.NotFound, err.Error())
 	}

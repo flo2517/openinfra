@@ -31,13 +31,26 @@ type consumerRecord struct {
 	// Quorum is set once this consumer has read or acked this queue through
 	// its policy. From then on the single-node ack refuses (Amendment 5).
 	Quorum bool `json:"quorum,omitempty"`
+	// Attempts counts the handovers of the opened entry AttemptSeq. It is saved
+	// before each handover, so a crash after the count still counts (ADR-060
+	// Amendment 5, dead letters). At the policy's max_receives the entry is
+	// dead-lettered instead of handed over again.
+	Attempts   uint32 `json:"attempts,omitempty"`
+	AttemptSeq uint64 `json:"attempt_seq,omitempty"`
+	// Dead lists the sequences this consumer dead-lettered: not processed, and
+	// the chain moved past them.
+	Dead []uint64 `json:"dead,omitempty"`
 }
+
+// defaultMaxReceives is ADR-060 §7's default when a policy leaves it at zero.
+const defaultMaxReceives = 5
 
 // owedAck is one replica that owes the ack of a sequence the consumer has acknowledged at a quorum.
 type owedAck struct {
 	Sequence  uint64 `json:"sequence"`
 	Replica   string `json:"replica"`
 	EntryHash string `json:"entry_hash,omitempty"`
+	Dead      bool   `json:"dead,omitempty"`
 }
 
 type consumerEntry struct {
@@ -119,6 +132,8 @@ func (r *consumerRecord) acceptDelivery(seq uint64, entryHash, prev [32]byte) er
 		return fmt.Errorf("sequence %d does not continue the acknowledged chain: refused", seq)
 	}
 	r.Delivered = &consumerEntry{Sequence: seq, EntryHash: hex.EncodeToString(entryHash[:])}
+	r.AttemptSeq = seq
+	r.Attempts = 1
 	return nil
 }
 
@@ -131,6 +146,21 @@ func (r *consumerRecord) acknowledge(seq uint64) error {
 	r.AckedSequence = seq
 	r.AckedEntryHash = r.Delivered.EntryHash
 	r.Delivered = nil
+	r.Attempts = 0
+	return nil
+}
+
+// deadLetter moves the chain past the opened sequence without processing it.
+// The entry hash is kept, so the next entry still continues the chain.
+func (r *consumerRecord) deadLetter(seq uint64) error {
+	if r.Delivered == nil || r.Delivered.Sequence != seq {
+		return fmt.Errorf("sequence %d was not opened by this consumer; nothing to dead-letter", seq)
+	}
+	r.AckedSequence = seq
+	r.AckedEntryHash = r.Delivered.EntryHash
+	r.Delivered = nil
+	r.Attempts = 0
+	r.Dead = append(r.Dead, seq)
 	return nil
 }
 
