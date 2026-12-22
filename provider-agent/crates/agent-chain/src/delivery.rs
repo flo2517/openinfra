@@ -53,7 +53,7 @@
 //! DeployRequest` (the PR body names the decision and its reasoning; the
 //! salt is ADR-045 §2's hiding field, the payload carries every field the
 //! Agent acts on). The chain never sees any of it; the on-chain commitment
-//! is only the 32-byte [`spec_hash_v2`](crate::codec::spec_hash_v2).
+//! is only the 32-byte [`spec_commitment`](crate::codec::spec_commitment).
 //!
 //! **Verification, in order (every step a named refusal).**
 //!
@@ -63,7 +63,7 @@
 //!    commitment; the handler's check 3 bounds the spec's limits by it).
 //! 3. An envelope opens under `info(genesis, lease_id)` -- wrong key, wrong
 //!    lease, wrong chain, or tampering all fail here, by construction.
-//! 4. `spec_hash_v2(spec_bytes)` equals the finalized lease's
+//! 4. `spec_commitment(spec_bytes)` equals the finalized lease's
 //!    `resource_hash` -- ADR-045's "the Agent refuses any spec whose hash
 //!    does not match the finalized commitment". A mismatch is NOT a veto:
 //!    HPKE base mode is unauthenticated (anyone can seal any spec_bytes to
@@ -494,7 +494,7 @@ impl SpecDelivery {
                              or corrupt delivery); trying the next locator"
                         );
                         failures.push(format!(
-                            "{base}: SPEC HASH MISMATCH (spec_hash_v2 {} != the finalized \
+                            "{base}: SPEC HASH MISMATCH (spec_commitment {} != the finalized \
                              lease's resource_hash {})",
                             hex::encode(computed),
                             hex::encode(lease.resource_hash),
@@ -520,7 +520,7 @@ impl SpecDelivery {
                         lease_id,
                         spec_bytes = verified.spec_bytes.len(),
                         "spec delivered and verified: envelope opened under the bound info, \
-                         spec_hash_v2 matches the finalized lease's resource_hash"
+                         spec_commitment matches the finalized lease's resource_hash"
                     );
                     return Ok(Fetched::Verified(Box::new(verified)));
                 }

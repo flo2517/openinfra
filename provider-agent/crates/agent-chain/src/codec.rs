@@ -630,9 +630,8 @@ pub const MUST_UNDERSTAND_FIELDS: &[u32] = &[17, 18, 19];
 /// The commitment of a spec (ADR-045 Amendment 6). The domain is chosen from the spec's own
 /// top-level fields: v3 when any must-understand field is present, v2 otherwise. Only the
 /// chosen domain is computed; a caller never picks one. The pinned spec is `salt ‖ proto`;
-/// the scan starts after the fixed `SPEC_SALT_BYTES`, so no caller can move it. The proto
-/// starts (the salt prefix for the pinned form, 0 for a bare proto). Bytes that do not scan
-/// are an error, never a v2 hash.
+/// the scan starts after the fixed `SPEC_SALT_BYTES`, so no caller can move it. Bytes that
+/// do not scan are an error, never a v2 hash.
 pub fn spec_commitment(spec_bytes: &[u8]) -> Result<[u8; 32], String> {
     commitment_at(spec_bytes, SPEC_SALT_BYTES)
 }

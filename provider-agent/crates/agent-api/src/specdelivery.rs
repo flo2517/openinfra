@@ -12,7 +12,7 @@
 //!
 //! - agent-chain's delivery component verifies what the CHANNEL can vouch
 //!   for: the envelope opens under the bound `info`, and
-//!   `spec_hash_v2(spec_bytes)` equals the finalized lease's
+//!   `spec_commitment(spec_bytes)` equals the finalized lease's
 //!   `resource_hash` (ADR-045's "the Agent refuses any spec whose hash does
 //!   not match the finalized commitment").
 //! - This hook verifies what only the deploy side can: the spec's limits
