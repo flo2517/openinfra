@@ -285,6 +285,18 @@ mod tests {
 
     const TENANT: [u8; 32] = [9; 32];
 
+    #[test]
+    fn a_name_follows_the_builder_pattern() {
+        assert!(valid_image_name("registry.example/fn"));
+        assert!(valid_image_name("a1-b2_c.d"));
+        assert!(!valid_image_name(""));
+        assert!(!valid_image_name("Upper/Case"));
+        assert!(!valid_image_name("-leading"));
+        assert!(!valid_image_name("double//sep"));
+        assert!(!valid_image_name("trailing-"));
+        assert!(!valid_image_name("has space"));
+    }
+
     #[tokio::test]
     async fn a_reserved_function_runs_once_and_a_repeated_nonce_is_refused_before_running() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -390,6 +402,29 @@ pub struct FunctionDeclaration {
     pub max_duration_ms: u64,
 }
 
+/// The builder's name pattern (control-plane tenantclient `digestRef`):
+/// `^[a-z0-9]+([._/:-][a-z0-9]+)*$`, applied before the `@sha256:` part.
+pub fn valid_image_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let is_sep = |b: u8| matches!(b, b'.' | b'_' | b'/' | b':' | b'-');
+    let mut after_sep = true; // the name must start with a letter or digit
+    for b in name.bytes() {
+        if is_sep(b) {
+            if after_sep {
+                return false; // no leading or doubled separator
+            }
+            after_sep = true;
+        } else if matches!(b, b'a'..=b'z' | b'0'..=b'9') {
+            after_sep = false;
+        } else {
+            return false;
+        }
+    }
+    !after_sep // the name must end with a letter or digit
+}
+
 /// Checks a declaration before anything is registered. Every refusal names its
 /// rule, so the Agent's log says why a spec was not admitted.
 pub fn validate_declaration(d: &FunctionDeclaration) -> Result<(), String> {
@@ -398,8 +433,12 @@ pub fn validate_declaration(d: &FunctionDeclaration) -> Result<(), String> {
             "the image must be pinned by digest (name@sha256:<hex>); a tag is refused".into(),
         );
     };
-    if name.is_empty() {
-        return Err("the image has no name before the digest".into());
+    if !valid_image_name(name) {
+        return Err(
+            "the image name must match the builder's pattern: lowercase letters and digits, \
+             with single separators . _ / : -"
+                .into(),
+        );
     }
     if digest.len() != 64
         || !digest

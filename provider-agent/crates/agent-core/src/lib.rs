@@ -231,10 +231,39 @@ pub struct ReservedFunctionSettings {
     pub memory_mb: u32,
 }
 
+/// FI1: functions are not served on the tenant listener until the image of each
+/// function is tied to its tenant (ADR-077: the lease's image comes from the tenant's own
+/// sealed copy). Until that is wired, the Agent refuses to start with both on, so the
+/// tenant path cannot serve an image nobody bound to a tenant. Remove this block when the
+/// tie lands; the connection point is the lease key that takes its tenant from
+/// TenantAccount (ADR-077 listener series, piece 1).
+pub fn validate_functions_on_listener(
+    settings: &FunctionsSettings,
+    tenant_listener_enabled: bool,
+) -> Result<(), String> {
+    if settings.enabled && tenant_listener_enabled {
+        return Err(
+            "functions on the tenant listener are blocked until each function image is tied to \
+             its tenant (FI1, ADR-077): turn off functions.enabled or tenant_listener.enabled"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Checks the function table before anything starts. Returns the first problem.
 pub fn validate_functions(settings: &FunctionsSettings) -> Result<(), String> {
     if !settings.enabled {
         return Ok(());
+    }
+    // FC1: a single cap is a start error. Both or neither: with neither, a reserved
+    // function may still run, and delivered functions are refused.
+    if (settings.max_delivered == 0) != (settings.max_delivered_memory_mb == 0) {
+        return Err(
+            "functions.max_delivered and functions.max_delivered_memory_mb must both be above \
+             zero, or both zero: one cap alone leaves delivered functions partly uncapped"
+                .into(),
+        );
     }
     if settings.reserved.is_empty()
         && (settings.max_delivered == 0 || settings.max_delivered_memory_mb == 0)
@@ -834,6 +863,33 @@ impl Default for AgentConfig {
 
 fn default_listen_address() -> String {
     "127.0.0.1:50052".to_string()
+}
+
+#[cfg(test)]
+mod function_listener_tests {
+    use super::*;
+
+    fn on(max_delivered: u32, max_mb: u64) -> FunctionsSettings {
+        FunctionsSettings {
+            enabled: true,
+            reserved: vec![],
+            max_delivered,
+            max_delivered_memory_mb: max_mb,
+        }
+    }
+
+    #[test]
+    fn functions_are_refused_on_the_tenant_listener_until_the_image_is_tied() {
+        assert!(validate_functions_on_listener(&on(4, 512), true).is_err());
+        assert!(validate_functions_on_listener(&on(4, 512), false).is_ok());
+    }
+
+    #[test]
+    fn a_single_delivery_cap_is_a_start_error() {
+        assert!(validate_functions(&on(4, 0)).is_err());
+        assert!(validate_functions(&on(0, 512)).is_err());
+        assert!(validate_functions(&on(4, 512)).is_ok());
+    }
 }
 
 #[cfg(test)]

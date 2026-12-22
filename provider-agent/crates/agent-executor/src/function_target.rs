@@ -66,6 +66,14 @@ impl DockerFunctionTarget {
                 "/tmp".to_string(),
                 "rw,noexec,nosuid,size=64m".to_string(),
             )])),
+            // FT1: the container's log file is bounded, so one call cannot fill the disk.
+            log_config: Some(bollard::models::HostConfigLogConfig {
+                typ: Some("json-file".to_string()),
+                config: Some(HashMap::from([
+                    ("max-size".to_string(), "1m".to_string()),
+                    ("max-file".to_string(), "1".to_string()),
+                ])),
+            }),
             ..Default::default()
         }
     }

@@ -171,9 +171,12 @@ impl SpecDeliveryHandler {
         };
         agent_core::invocation_service::validate_declaration(&declaration)
             .map_err(|reason| format!("the function block is refused: {reason}"))?;
-        if u64::from(block.memory_mb) > scheduled.ram {
+        // FC2: a function may run PER_FUNCTION_CONCURRENCY invocations at once, each with the
+        // function's memory, so the lease must cover all of them.
+        let slots = agent_core::invocation::PER_FUNCTION_CONCURRENCY as u64;
+        if u64::from(block.memory_mb) * slots > scheduled.ram {
             return Err(format!(
-                "function memory {} MB exceeds the on-chain commitment of {} MB for lease {lease_id}",
+                "function memory {} MB x {slots} slots exceeds the on-chain commitment of {} MB for lease {lease_id}",
                 block.memory_mb, scheduled.ram
             ));
         }
@@ -658,7 +661,8 @@ mod tests {
                 workload_id_hash: [0x44; 32],
                 provider: [0x11; 32],
                 cpu: 2000,
-                ram: 512,
+                // FC2: a function's four slots must fit this commitment (4 x 256 MB = 1024 MB).
+                ram: 4096,
                 storage: 10,
                 scheduled_at: 90,
             },
@@ -898,6 +902,31 @@ mod tests {
         assert_eq!(registry.registered.lock().unwrap().len(), 1);
     }
 
+    /// FC2, the lease half: a function's four slots must fit the memory the lease committed.
+    /// 256 MB x 4 = 1024 MB is over a 512 MB commitment, so it is refused.
+    #[tokio::test]
+    async fn a_function_needs_all_its_slots_committed_on_chain() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = Arc::new(RecordingRegistry::default());
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler = handler
+            .with_functions(Arc::clone(&registry) as Arc<_>)
+            .with_delivered_caps(DeliveredCaps {
+                max_count: 4,
+                max_memory_mb: 4096,
+            });
+        let mut short = verified_on(1, function_spec(&pinned('a'), 256, 0));
+        short.scheduled.ram = 512;
+        let err = handler
+            .on_verified_spec(short)
+            .await
+            .expect_err("256 MB x 4 slots is over a 512 MB commitment");
+        assert!(err.contains("x 4 slots"), "{err}");
+        assert!(registry.registered.lock().unwrap().is_empty());
+    }
+
     /// FC1: a delivered function is refused when either cap is unset, even with no other
     /// function and a reserved function configured elsewhere.
     #[tokio::test]
@@ -1069,6 +1098,13 @@ mod tests {
         });
         let (handler, _dir) = handler(Arc::clone(&executor), 0);
         let handler: &dyn VerifiedSpecHandler = &handler;
+        // This test is about workload limits against a 512 MB commitment, not the function
+        // slots: the shared helper commits 4096 MB for functions, so set 512 here.
+        let verified = |spec: Vec<u8>| {
+            let mut v = verified(spec);
+            v.scheduled.ram = 512;
+            v
+        };
 
         // 3 cores = 3000 millicores > the committed 2000.
         let error = handler

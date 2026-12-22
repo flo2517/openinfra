@@ -419,6 +419,8 @@ async fn record_bond_marker_best_effort(
 
 async fn handle_start(dev: bool) -> Result<()> {
     let config = load_config()?;
+    // FI1: read before config is moved below.
+    let tenant_listener_on = config.tenant_listener.enabled;
     // ADR-044 Amendment 1 rule 2 / required test 4: the configured bond
     // amount is resolved (and a below-MinProviderStake amount REFUSED)
     // before anything else starts -- in every chain mode, `off` included:
@@ -840,15 +842,17 @@ async fn handle_start(dev: bool) -> Result<()> {
                         let docker = agent_executor::function_target::connect().map_err(|e| {
                             anyhow::anyhow!("connect to Docker for the functions: {e}")
                         })?;
-                        handler = handler.with_functions(Arc::new(
-                            agent_executor::function_target::DockerFunctionRegistry::new(
-                                docker,
-                                Arc::clone(&function_service),
-                            ),
-                        ));
+                        // FC1: the registry goes to the handler only with both caps; with
+                        // either missing, no delivered function is registered.
                         if config.functions.max_delivered > 0
                             && config.functions.max_delivered_memory_mb > 0
                         {
+                            handler = handler.with_functions(Arc::new(
+                                agent_executor::function_target::DockerFunctionRegistry::new(
+                                    docker,
+                                    Arc::clone(&function_service),
+                                ),
+                            ));
                             handler = handler.with_delivered_caps(
                                 agent_api::specdelivery::DeliveredCaps {
                                     max_count: config.functions.max_delivered,
@@ -997,6 +1001,8 @@ async fn handle_start(dev: bool) -> Result<()> {
         // Portal listener keeps its own surface and mounts no function RPC.
         let invocation_core = if functions_settings.enabled {
             agent_core::validate_functions(&functions_settings).map_err(anyhow::Error::msg)?;
+            agent_core::validate_functions_on_listener(&functions_settings, tenant_listener_on)
+            .map_err(anyhow::Error::msg)?;
             if tenant_gate.is_none() {
                 anyhow::bail!(
                     "functions.enabled needs tenant_callers.enabled: invocations arrive through the tenant gate"
