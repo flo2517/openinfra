@@ -110,7 +110,9 @@ service that commits specs for its customers under its own account would put the
 The operator lists such accounts in `executor.tenant_network_denied_accounts`
 (`OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS`, 32-byte hex, comma-separated); their workloads
 stay on the shared network. The list applies to workloads deployed after it is set; a container
-that would have to be started again on a tenant network its account no longer gets is refused. The Agent knows no
+that would have to be started again on a tenant network its account no longer gets is refused. One
+already running keeps its network until the operator stops it; the Agent names it in its log at
+start. The Agent knows no
 Control Plane account on chain, so it adds none by itself: with tenant networks on, the list must be
 written, or the Agent does not start. It is meant to hold the Control Plane's account. An explicitly
 empty list (`[]`, or `none` in the variable) is accepted with a warning. Nothing may be granted on "same tenant"

@@ -2607,6 +2607,16 @@ impl DockerExecutor {
             match self.engine.inspect(container_id).await {
                 Ok(observation) => {
                     if observation.running {
+                        // ADR-079 §6: a change of the setting or of the excluded
+                        // accounts does not move a running container.
+                        let recorded = record.tenant.map(TenantAccount::from_committed_lease);
+                        if recorded.is_some() && self.tenant_policy.grant(recorded).is_none() {
+                            warn!(
+                                workload_id = %record.workload_id,
+                                "still running on a tenant network its account no longer gets: \
+                                 stop it to take it off"
+                            );
+                        }
                         // ADR-025 §3: an Agent restart between the
                         // container being confirmed running and
                         // rate_limit() completing -- or a tc qdisc lost
@@ -3948,11 +3958,12 @@ mod tests {
     /// grant. A new call here needs the same checks, then this count.
     #[test]
     fn only_the_engine_creates_and_starts_containers() {
+        // Bare names, so a call written as a path is seen too.
         const CALLS: [&str; 4] = [
-            ".create_container",
-            ".start_container",
-            ".restart_container",
-            ".connect_network",
+            "create_container",
+            "start_container",
+            "restart_container",
+            "connect_network",
         ];
         fn walk(directory: &Path, files: &mut Vec<std::path::PathBuf>) {
             for entry in fs::read_dir(directory).expect("read sources") {
@@ -3963,6 +3974,23 @@ mod tests {
                     files.push(path);
                 }
             }
+        }
+        /// The lines outside top-level test modules. A module ends at the first
+        /// closing brace in the first column, so a doubt leaves lines in.
+        fn without_test_modules(text: &str) -> Vec<&str> {
+            let mut kept = Vec::new();
+            let mut lines = text.lines().peekable();
+            while let Some(line) = lines.next() {
+                let module = lines
+                    .peek()
+                    .is_some_and(|next| next.starts_with("mod ") && next.ends_with('{'));
+                if line == "#[cfg(test)]" && module {
+                    lines.by_ref().find(|inner| *inner == "}");
+                } else {
+                    kept.push(line);
+                }
+            }
+            kept
         }
         let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -3980,10 +4008,10 @@ mod tests {
                 continue;
             }
             let text = fs::read_to_string(&file).expect("read");
-            let production = text.split("\n#[cfg(test)]").next().unwrap_or_default();
+            let production = without_test_modules(&text);
             for call in CALLS {
                 let count = production
-                    .lines()
+                    .iter()
                     .filter(|line| !line.trim_start().starts_with("//"))
                     .map(|line| line.matches(call).count())
                     .sum::<usize>();
@@ -3999,9 +4027,9 @@ mod tests {
             found,
             vec![
                 // The probe (and its retry after a pull), and `create`.
-                (engine.clone(), ".create_container", 4),
+                (engine.clone(), "create_container", 4),
                 // The probe, and `start`.
-                (engine, ".start_container", 2),
+                (engine, "start_container", 2),
             ]
         );
     }
