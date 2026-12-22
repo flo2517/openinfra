@@ -5197,6 +5197,7 @@ mod routing_tests {
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
             tsi_public_key: Vec::new(),
+            image_layers: None,
             image: "busybox:1.36".to_string(),
             limits: Some(agent_api::proto::ResourceLimits {
                 gpu_count: 0,
@@ -5223,6 +5224,7 @@ mod routing_tests {
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
             tsi_public_key: Vec::new(),
+            image_layers: None,
             image: String::new(),
             limits: Some(agent_api::proto::ResourceLimits {
                 gpu_count: 0,
