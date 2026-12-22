@@ -11,6 +11,11 @@ RUN cargo build --locked --release --package agent-cli \
 
 FROM debian:bookworm-slim@sha256:362e64223cc0da95422b3b13c045186fc0a81250e765d31c025fbddf257f6143
 
+# `nft`, for the `network-policy` command (ADR-079).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends nftables \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN groupadd --gid 65532 nonroot \
     && useradd --uid 65532 --gid 65532 --no-create-home --home-dir /var/lib/openinfra-agent nonroot \
     && install -d -o 65532 -g 65532 -m 0700 /var/lib/openinfra-agent

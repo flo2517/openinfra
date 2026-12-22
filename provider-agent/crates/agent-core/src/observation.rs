@@ -17,11 +17,14 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-/// Container output stream, as ADR-053 §4 names them.
+/// Container output stream, as ADR-053 §4 names them, plus the tenant metrics
+/// stream (ADR-053 §5-§6) so metric samples and alarm events share the same
+/// bounded, sequenced, sealed path as logs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stream {
     Stdout,
     Stderr,
+    Metrics,
 }
 
 impl Stream {
@@ -29,6 +32,7 @@ impl Stream {
         match self {
             Stream::Stdout => "stdout",
             Stream::Stderr => "stderr",
+            Stream::Metrics => "metrics",
         }
     }
 
@@ -36,6 +40,7 @@ impl Stream {
         match self {
             Stream::Stdout => 0,
             Stream::Stderr => 1,
+            Stream::Metrics => 2,
         }
     }
 }
@@ -99,7 +104,7 @@ pub struct LeaseBuffer {
     limits: BufferLimits,
     records: VecDeque<Record>,
     bytes: usize,
-    next_sequence: [u64; 2],
+    next_sequence: [u64; 3],
     gaps: Vec<GapRecord>,
     terminated: bool,
 }
@@ -117,7 +122,7 @@ impl LeaseBuffer {
             limits,
             records: VecDeque::new(),
             bytes: 0,
-            next_sequence: [0, 0],
+            next_sequence: [0, 0, 0],
             gaps: Vec::new(),
             terminated: false,
         })

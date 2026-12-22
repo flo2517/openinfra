@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. Not accepted. Refs #54 (gateway nodes), #348 (ADR-056, replica routing), #352 (ADR-066, on-demand invocation). Written at the coordinator's request, after the Phase 1 gate in ADR-038 Amendment 1 (Proposed). This document lifts no `AGENTS.md` prohibition and changes no code.
+Accepted, 2026-12-22, by the repository owner (Florian), who approved gateway nodes for load balancing and opened no port on his own box. The bond (open question 1), the revocation bound (2) and the metadata choice (3) follow the recommendations in the open questions below and are to be confirmed before the gateway pallet and any public listener. Refs #54 (gateway nodes), #348 (ADR-056, replica routing), #352 (ADR-066, on-demand invocation). Written at the coordinator's request, after the Phase 1 gate in ADR-038 Amendment 1 (Proposed). This document lifts no `AGENTS.md` prohibition and changes no code.
 
 **Numbering note.** `065` is ADR-065 (P2P mesh, PR #447), `066` is ADR-066 (on-demand invocation, PR #448), `067` is ADR-067 (caller-to-Agent authentication, proposed in #448's branch), and `068` is reserved for decentralized storage (#453). This file takes `069`.
 
@@ -24,6 +24,7 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 
 ### 2. Traffic is passed through, not terminated
 
+- The gateway **cannot read or alter tenant content only if the client uses TLS end to end** with the tenant's workload. Without that, the pass-through still carries plaintext past the gateway, and this ADR gives no protection for it.
 - The gateway **does not terminate TLS**. It reads only the SNI (or the route key) and forwards the TCP stream to the Agent-hosted endpoint. The tenant's certificate and keys stay with the tenant's workload.
 - This is the only way to meet the #54 rule that a malicious gateway cannot read or alter traffic. A terminating gateway would hold plaintext.
 - A **browser-facing** certificate is RSA (ADR-048: RSA only for browser-facing HTTPS). Ed25519 and NIST curves are not used on this path.
@@ -37,6 +38,10 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 
 ### 4. Abuse and amplification
 
+*Slice 1 note (2026-12-21).* The loopback slice bounds connections in total and per source address (defaults 256 and 16), and closes a connection after one minute with no bytes in either direction. These bounds need no product choice. The rate limits in open question 5 remain open.
+
+*Slice 1 note (2026-12-21).* New connections are spread round-robin over the routable replicas, in ascending lease order. A connection stays on the replica it was given until it ends. Load-aware spreading is not part of this slice.
+
 - Each gateway rate-limits per source address and per route. Limits are local policy, but a route's declared maximum is in the signed spec and the gateway enforces it.
 - A gateway never forwards to an address that is not a route's Agent endpoint, so it cannot be used to reach a third party (#54 amplification criterion).
 - The gateway does not authenticate public clients. Public traffic is public. Authentication of tenant-only paths is ADR-067's job, not this ADR's.
@@ -49,6 +54,8 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 ### 6. Degraded state is explicit
 
 - A route with zero live replicas, or no gateway for a workload, is an **explicit error** returned to the public client (503 with an error code). It is never a silent empty success and never reported as healthy (AGENTS.md: no success before confirmation).
+
+*Slice 1 note (2026-12-21).* This applies to an HTTP route only. A pass-through TCP route cannot send an error answer without reading the protocol, which §2 forbids. Such a route closes the connection and records the reason in the gateway's own log and counters. An explicit error answer is required only when an HTTP mode exists.
 
 ### 7. Phases
 
@@ -88,8 +95,55 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 
 ## Open questions for the accepting reviewer
 
-1. **Gateway registry shape**: a new pallet with a bond (recommended), or a field on the provider registry? Recommendation: new pallet, to keep the provider and gateway roles separate.
+1. **Gateway registry shape** (bond amount decided 2026-12-22, see the decision note after Amendment 1): a new pallet with a bond (recommended), or a field on the provider registry? Recommendation: new pallet, to keep the provider and gateway roles separate.
 2. **Revocation bound**: confirm "2 finalized blocks plus one table refresh", or give a number.
 3. **Metadata**: accept that a gateway sees the SNI or route key, or require ECH (not yet standard for every client)?
-4. **Gate order**: confirm G1 waits for ADR-065, not only for this ADR.
+4. **Gate order**: *Settled by the coordinator, 2026-12-21:* ADR-065 is accepted, so G1 needs only this ADR accepted.
 5. **Public-facing rate limits**: values are product choices.
+
+## Amendment 1 (Accepted): proof of endpoint ownership at the address (GW1b)
+
+*Accepted 2026-12-22, decided by the coordinator under Florian's delegation of technical acceptances (his answer "Oui" of 2026-12-21, 22:14 UTC). It is a technical choice that only tightens the design. It replaces an earlier draft that the security read found unsound.*
+
+**Problem.** A replica's endpoint is whatever address is registered for it. Nothing in the registry proves that the address is the Agent's, so the gateway would relay a caller's connection to a host the Agent does not run, from the gateway's own address. Section 4's claim that the gateway "cannot be used to reach a third party" needs proof that the endpoint belongs to the provider who owns the replica.
+
+**What it protects against.** A gateway or provider pointing public traffic at a third party's host, at a service that is not the tenant's workload, or at an old endpoint the provider no longer controls.
+
+**Mechanism.** The proof is made at the address itself, not in a registration record.
+
+1. Before a route is built, and again at each refresh, the gateway connects to the endpoint and sends a fresh challenge: 32 random bytes chosen by the gateway, the lease id, and the finalized block hash the gateway read the route at.
+2. The provider's Agent answers with a composite signature (ADR-050: Ed25519 and ML-DSA-65) over a domain-separated message that contains the challenge, the chain's genesis hash, the provider's account, the lease id, the exact endpoint string, and the block number the key was read at.
+3. The gateway verifies the answer against the provider key that is finalized at that block. Only then does it send traffic to the address.
+
+**Who chooses what.**
+- The block, and so the key, is chosen by the gateway at a finalized block it reads. A block named by the responder is never used.
+- The Agent signs only its own configured address and its own leases. The gateway compares the signed address with the address it actually called, and refuses on any difference.
+- Who may challenge (GP3b): an Agent answers only a challenge signed by a registered gateway. The signing key is the gateway's transport key, read from its registry entry at finalized state, and the signature covers a domain tag, the gateway's account and the whole challenge. A challenge is also refused when its nonce was seen in the window (replay). Each registered gateway has its own budget per window, so one gateway cannot use up another's. Unsigned challenges are refused and share no budget, so an arbitrary party cannot make an Agent sign and cannot take replicas out of routing by using up a shared cap.
+
+GP3c (added with #629): the Agent first checks that a challenge targets it (genesis, account, address and lease), before anything is charged. A challenge for another Agent, replayed here, costs nothing. The Agent then refuses a challenge whose finalized block is more than 20 blocks ahead of its own head (GP3d: the Agent's own lag margin, MaxFinalityLag) or more than 100 blocks old (proposed), and keeps each nonce for as long as its challenge can still be fresh. The total cap counts only challenges already admitted, so a refused challenge spends no shared budget. The per-source limit of Amendment 1 (GP3) still applies to the Agent's answers to anyone else's probe, and the total cap stays as a second bound.
+
+GP3e (replay across a head that reads lower, and across a restart): the Agent keeps the highest finalized head it has seen, so a head that reads lower again cannot drop a kept nonce. Nonces are kept in memory only, so after a restart the Agent refuses every challenge whose finalized block is at or below its startup head plus the lag margin (20 blocks). A challenge admitted just before a restart therefore cannot be replayed after it. The startup head is required by the gate's constructor, so no gate runs without one.
+- The probe follows the GW1 address policy (literal, public, not the gateway's own address) and backs off after a failure, so a failing endpoint cannot be used to hammer a host.
+- An answer is valid only on the connection that carried its challenge. There is no cache of answers.
+
+**Why each part is there.**
+- *Fresh challenge:* an old answer cannot be replayed to a new gateway or a new route.
+- *Genesis hash:* the same key on another chain cannot answer.
+- *Account and lease id:* a signed answer for one lease cannot be used for another lease or provider.
+- *Exact endpoint string:* a provider cannot sign for an address it does not serve, and the answer names the address actually connected to.
+- *Finalized key at the named block:* key rotation takes effect at a finalized block; an answer under a rotated-out key is refused.
+- *Refresh at each route rebuild:* a lost endpoint or a rotated key stops routing within the revocation bound (open question 2).
+
+**Remaining limits, stated plainly.**
+- An address can change between two refreshes. A host that loses its address keeps its route until the next refresh, within the revocation bound.
+- A proven host can forward elsewhere. The proof shows that the address is the provider's, not that the provider's service behind it is honest. Tenant TLS end to end (section 2) is what protects the content.
+
+**Not in this amendment.**
+- Whether the bond or slashing also applies to an endpoint that fails the proof (a security and money choice; open questions 1 and 3).
+- The revocation bound (open question 2).
+- Whether the gateway verifies the proof before or after the TLS handshake of the tenant's traffic. Both are possible; the choice changes what a gateway learns when it probes an address.
+
+**Gate.** Needed before any public listener, and before routes come from chain state for a caller other than tests (GW2 to GW4 and GW1b). For the public listener slice, also limit IPv6 to global unicast, and add a second cap per wider IPv6 prefix than /64.
+
+**Decided 2026-12-22 by the owner (open question 1, bond).** The gateway bond starts at 100, in the same unit as the validator dispute bond. Governance can change it. Reasoning: a gateway can disrupt traffic but holds no data, so it is priced below a provider's stake of 1,000. The amount is the owner's decision.
+

@@ -1,0 +1,24 @@
+syntax = "proto3";
+package openinfra.functions.v1;
+
+option go_package = "github.com/openinfra/network/protocol/generated/go/functions/v1;functionsv1";
+
+// ADR-061 Stage 1: invoke a reserved-lease function on the Agent that runs it.
+// The caller is authenticated by the tenant gate (ADR-067), not by this message.
+// Served only when the Agent's functions.enabled setting is on (off by default).
+service FunctionService {
+  rpc Invoke(InvokeRequest) returns (InvokeResponse);
+}
+
+message InvokeRequest {
+  uint64 lease_id = 1;
+  // Exactly 16 bytes. Each nonce is billed once per function.
+  bytes nonce = 2;
+  bytes body = 3;
+  // Requested time limit in milliseconds; the Agent clamps it to its cap.
+  uint64 timeout_ms = 4;
+}
+
+message InvokeResponse {
+  bytes output = 1;
+}

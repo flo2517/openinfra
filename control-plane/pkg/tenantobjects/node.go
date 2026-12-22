@@ -79,11 +79,15 @@ type Registry struct {
 // An unregistered, suspended or removed provider is refused, and so is any
 // read that fails.
 func (r Registry) NodeKey(ctx context.Context, account [32]byte) ([32]byte, error) {
-	var key [32]byte
 	head, err := r.RPC.FinalizedHead(ctx)
 	if err != nil {
-		return key, fmt.Errorf("read the finalized head: %w", err)
+		return [32]byte{}, fmt.Errorf("read the finalized head: %w", err)
 	}
+	return r.keyAt(ctx, account, head)
+}
+
+func (r Registry) keyAt(ctx context.Context, account [32]byte, head string) ([32]byte, error) {
+	var key [32]byte
 	record, found, err := r.RPC.Storage(ctx,
 		blockchainbridge.MapStorageKey("ProviderRegistry", "Providers", account[:]), head)
 	if err != nil {

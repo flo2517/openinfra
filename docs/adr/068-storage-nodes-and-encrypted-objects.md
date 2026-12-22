@@ -5,6 +5,9 @@
 Accepted (by the repository owner, 2026-12-21, via the project's decision card, as written, including the
 two corrections to ADR-055). It authorizes slices 1 to 3 of §9 and nothing else. Refs #58.
 
+Amended by [Amendment 1](#amendment-1-a-read-grant-for-an-agent-that-runs-a-tenants-image-accepted-2026-12-22-by-the-repository-owner)
+(2026-12-22): a tenant may let one Agent read named blobs, for a limited time (§3, §5).
+
 **Numbering note.** `065` is taken by the mesh proposal, `066` and `067` by the serverless proposals that
 were open when this was written.
 
@@ -209,3 +212,85 @@ Tests 6 and 11 of ADR-055 need the Portal or the signed manifest, and wait for t
   protection, and AGENTS.md makes protobuf the contract source.
 - **Padmé padding** instead of powers of two. It costs less disk and reveals more about size. It can be
   revisited with measurements.
+
+## Amendment 1: a read grant for an Agent that runs a tenant's image (Accepted 2026-12-22, by the repository owner)
+
+Refs #58, #345. Points 4 and 6 and the costs were made precise the same day, after the security review of
+the code and before it was merged: a grant ends with the lease at the latest, and the bounds on readers.
+They were then tightened so that the node itself checks the lease, which is what "during the lease only"
+means: the first version of this amendment let a grant outlive a lease that ended early. The signature
+context moved to `v2` with it, so that a node built for the first version accepts no grant made since.
+
+### Why
+
+A node serves a blob to the storage key that wrote it, and the data keys are in the tenant's index only
+(§3, §5). An Agent that runs a tenant's image ([ADR-077](077-image-layers-through-object-storage.md)) must
+read that image's layers. Giving it the storage key or the index would give it everything the tenant stored.
+
+### Decision
+
+1. **The grant.** The tenant signs a statement that names: the chain (genesis), its storage key, the
+   reader's key (the Agent's identity key), the lease, an expiry, and the blobs (identifier and sealed size).
+   It is signed with the composite of ADR-050 §1: the Ed25519 storage key and an ML-DSA-65 key kept beside
+   it, under the context `openinfra/storage-read-grant/v2`.
+2. **The operator's part.** A tenant entry of the node's configuration gains an optional `grant_key_id`,
+   the BLAKE2b-256 of the tenant's composite public key. Without it the node refuses every grant of that
+   tenant. It is the anchor for the post-quantum half, since TLS authentication here is Ed25519 only (§3).
+3. **The read.** The Agent connects with its own key and presents the grant with each `GetBlob` or
+   `ChallengeBlob`. The node serves the call only if the grant's reader is the key of the connection, the
+   tenant is listed with that grant key, both signature halves verify, the expiry is in the future and at
+   most 31 days ahead by the node's clock, the blob is in the grant and the grant's lease runs (point 6).
+   `PutBlob` and `DeleteBlob` take no grant. Nothing is stored on the node.
+4. **Bounds.** A node serves under one grant at most four times the bytes it names (counted in memory, so a
+   restart resets it). Readers have their own connection and call limits, so that they do not use up the
+   tenant's. A reader's connection has 5 seconds to show a valid grant, and when the places are taken a new
+   one replaces the oldest that has shown none and is at least a second old. A source takes no more new
+   places in 4 seconds than it may hold at once. A grant that is malformed, for another reader, under a key
+   the node does not list or badly signed ends the connection it came on. A connection whose grants have
+   stopped getting anything is closed after 16 minutes.
+5. **Data keys.** The keys of the granted objects travel in a sealed part of the workload spec that only
+   the lease's Agent opens, under the spec commitment with the image's layer list. The Agent uses them to
+   decrypt. They are never mounted in the workload and never put in its environment.
+6. **Life of a grant.** A grant holds only while its lease runs. Two places check it.
+   - **The tenant's tool**, before it signs, reads the lease on the chain. It refuses a lease that does not
+     belong to the account the tenant names, takes the registered key of the lease's provider as the
+     reader, refuses a lease that is over or disputed and an expiry past its end (less a margin of 20
+     blocks, counted from the best block, so that late finality does not lengthen it), and by default makes
+     the grant last the shorter of 24 hours and what is left of the lease.
+   - **The node**, at each call under a grant, reads the lease through its Agent's chain source (ADR-044 §2,
+     `pallet-lease::Leases`). The grant's chain must be that chain, the lease must be Created or Active on
+     the finalized head, the newest block the source knows must be before its end, and its provider must be
+     the reader's key. That compares the lease's provider account with the key: an Agent's account is its
+     identity key (ADR-044 §1.2), and where the registry names another key the node refuses. The provider's
+     status is not looked at. An answer is reused for 6 seconds, a failed read for 1. The node refuses
+     when it has no chain source (`chain_mode = off`), when the read fails and when the source is not
+     ready (another runtime version, finality too far behind). A node's operator who wants to serve grants
+     therefore runs the Agent with `chain_mode = verify` or `pull`.
+
+   So a lease that ends early (stopped, disputed) ends the grant, once that is finalized and the 6 seconds
+   have passed. A call already started finishes. A node that verifies `v2` makes this check; one that
+   does not check cannot verify a grant the tools make. The Agent checks that the grant's chain and lease are the ones it
+   serves. A renewed lease needs a new grant. At the end of the lease the Agent deletes its copies and the
+   keys.
+
+### What it costs
+
+- **The provider keeps what it was given.** Once delivered, it has the image and its data keys. The expiry
+  and the deletion at the end of the lease limit later reads and traffic, not what the provider knows.
+- A grant that leaks is useless without the reader's private key.
+- A node that lists a `grant_key_id` and reads the chain accepts TLS connections from keys it does not
+  know, within the reader limits. Strangers with many addresses opening connections all the time can still
+  keep a reader from getting a place, and so delay an image fetch. Tenants' own calls are not affected.
+- The node now depends on its chain source for grants, and only for them: while the source cannot be read,
+  no grant is served.
+- "The lease runs" is what the node's source says: an operator who runs their own node, or a node that
+  stopped following the chain within the finality bounds, decides what it sees. A provider controls its
+  own machine in any case, and this check protects the tenant's blobs on other providers' nodes.
+- There is no revocation of one grant: an operator ends all of a tenant's by removing its `grant_key_id`.
+
+### Tests required
+
+An expired grant, one too far ahead, another reader's key, a blob outside the grant, a changed grant, a
+signature with either half wrong, a tenant without `grant_key_id`, an exhausted allowance, a lease that is
+over or another provider's, and a node that cannot read the chain are refused;
+a grant never allows a write or a delete; Go and Rust agree on the signed grant through shared vectors.

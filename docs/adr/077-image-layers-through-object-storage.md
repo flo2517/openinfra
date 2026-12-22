@@ -70,6 +70,11 @@ each blob's digest itself, which is a second check on the content.
 - A layer that is missing from every configured node fails the deploy with a distinct error. It never
   falls back to a public registry for a digest it cannot verify.
 
+**Reading the nodes.** The Agent reads a layer's blobs with a read grant the tenant signed for this lease
+([ADR-068 Amendment 1](068-storage-nodes-and-encrypted-objects.md#amendment-1-a-read-grant-for-an-agent-that-runs-a-tenants-image-accepted-2026-12-22-by-the-repository-owner),
+accepted 2026-12-22). The layers' data keys travel in a sealed part of the spec that the Agent consumes and
+never mounts.
+
 ### 4. What is settled here, so the owner decides once
 
 | Question (ADR-052) | Settled by this ADR |

@@ -35,7 +35,7 @@ package blockchainbridge
 // Confirmation is storage-based, not event-based: after finality the
 // relay point-reads pallet-escrow's Escrows map at the finalized head
 // (last_evidence_sequence / state) -- the same decode-the-finalized-
-// storage approach EnsureLeaseActive/EnsureLeaseCompleted already use.
+// storage approach EnsureLeaseCreated/EnsureLeaseCompleted already use.
 // The design's "narrow event reader for EscrowStreamed/EscrowDegraded"
 // is satisfied observably (EscrowStreamed <=> last_evidence_sequence
 // advanced; EscrowDegraded <=> state == Degraded) without walking
@@ -101,6 +101,9 @@ const (
 	// contiguous. A wrong slot could at worst cause rejections -- which is
 	// why the honest, drift-guarded value is used anyway.
 	auraSlotSeconds int64 = 3
+	// BlockSeconds is the same figure for the tenant tooling, which turns the
+	// blocks left of a lease into time (ADR-068 Amendment 1).
+	BlockSeconds = auraSlotSeconds
 
 	// escrowMaxMeteringPeriodBlocks is the bridge's OWN pre-submission
 	// sanity bound on the CONVERTED period span (blocks) recorded in

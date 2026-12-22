@@ -296,7 +296,7 @@ func TestRetrySucceedingBeforeCapDoesNotTerminate(t *testing.T) {
 	}
 	item := workloadapi.Workload{WorkloadID: "workload", State: "DEPLOYING", Definition: definition, ProviderID: "provider", LeaseID: "42", Version: 4, AttemptCount: 9}
 	store := &recordingStore{item: item}
-	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052"}}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
 	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, successfulDispatcher{}, testRanker())
 	if err := worker.processOne(context.Background()); err != nil {
 		t.Fatal(err)
@@ -336,7 +336,7 @@ func TestDeployRetryReconcilesStatusBeforeIdempotentReplay(t *testing.T) {
 	item := workloadapi.Workload{WorkloadID: "workload", State: "DEPLOYING", Definition: definition, ProviderID: "provider", LeaseID: "42", Version: 4, AttemptCount: 1}
 	store := &recordingStore{item: item}
 	dispatcher := &reconcilingDispatcher{}
-	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052"}}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
 	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
 	if err := worker.processOne(context.Background()); err != nil {
 		t.Fatal(err)
@@ -370,7 +370,7 @@ func TestDeployingCarriesReservedEgressMbpsIntoTheDeployRequest(t *testing.T) {
 			}
 			item := workloadapi.Workload{WorkloadID: "workload", State: "DEPLOYING", Definition: definition, ProviderID: "provider", LeaseID: "42", Version: 1}
 			store := &recordingStore{item: item}
-			provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052"}}
+			provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
 			dispatcher := &capturingDispatcher{}
 			worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
 			if err := worker.processOne(context.Background()); err != nil {
@@ -404,7 +404,7 @@ func TestDeployingCarriesLeaseEndIntoTheDeployRequest(t *testing.T) {
 	}
 	item := workloadapi.Workload{WorkloadID: "workload", State: "DEPLOYING", Definition: definition, ProviderID: "provider", LeaseID: "42", Version: 1}
 	store := &recordingStore{item: item}
-	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052"}}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
 	dispatcher := &capturingDispatcher{}
 	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
 	before := time.Now().UTC()
@@ -439,7 +439,7 @@ func TestDeployingCarriesTheHashedDefinitionIntoTheDeployRequest(t *testing.T) {
 	}
 	item := workloadapi.Workload{WorkloadID: "workload", State: "DEPLOYING", Definition: definition, Image: "registry.example/app:1", ProviderID: "provider", LeaseID: "42", Version: 1}
 	store := &recordingStore{item: item}
-	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052"}}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
 	dispatcher := &capturingDispatcher{}
 	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
 	if err := worker.processOne(context.Background()); err != nil {
@@ -481,7 +481,7 @@ func TestDeployingBuildsAVmFlavoredDeployRequestWhenRequiresVmIsSet(t *testing.T
 		Version:       1,
 	}
 	store := &recordingStore{item: item}
-	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052"}}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
 	dispatcher := &capturingDispatcher{}
 	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
 	if err := worker.processOne(context.Background()); err != nil {
@@ -520,7 +520,7 @@ func TestDeployingBuildsAnOrdinaryContainerDeployRequestWhenRequiresVmIsUnset(t 
 	}
 	item := workloadapi.Workload{WorkloadID: "workload", State: "DEPLOYING", Definition: definition, Image: "busybox@sha256:" + strings.Repeat("b", 64), ProviderID: "provider", LeaseID: "42", Version: 1}
 	store := &recordingStore{item: item}
-	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052"}}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
 	dispatcher := &capturingDispatcher{}
 	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
 	if err := worker.processOne(context.Background()); err != nil {
@@ -678,6 +678,7 @@ func TestNoEligibleProviderErrorFallsBackWhenExclusionReasonsAreMixed(t *testing
 type recordingStore struct {
 	item                workloadapi.Workload
 	action, claimWorker string
+	retryCode           string
 	mutated             workloadapi.Workload
 	onChain             onChainAssignment
 }
@@ -713,7 +714,8 @@ func (s *recordingStore) MarkLeased(_ context.Context, item workloadapi.Workload
 	s.record("mark-leased", item)
 	return nil
 }
-func (s *recordingStore) RetryLater(_ context.Context, item workloadapi.Workload, _, _ string, _ time.Duration) error {
+func (s *recordingStore) RetryLater(_ context.Context, item workloadapi.Workload, code, _ string, _ time.Duration) error {
+	s.retryCode = code
 	s.record("retry", item)
 	return nil
 }
@@ -746,7 +748,10 @@ func (d staticDirectory) ListSchedulableProviders(context.Context) ([]agentmanag
 
 type successfulLeases struct{}
 
-func (successfulLeases) EnsureLeaseActive(context.Context, uint64, [32]byte, [32]byte, uint32) (blockchainbridge.FinalizedLease, error) {
+func (successfulLeases) EnsureLeaseCreated(context.Context, uint64, [32]byte, [32]byte, uint32) (blockchainbridge.FinalizedLease, error) {
+	return blockchainbridge.FinalizedLease{}, nil
+}
+func (successfulLeases) WaitLeaseActive(context.Context, uint64, [32]byte, [32]byte, uint32) (blockchainbridge.FinalizedLease, error) {
 	return blockchainbridge.FinalizedLease{}, nil
 }
 func (successfulLeases) EnsureLeaseCompleted(context.Context, uint64) (blockchainbridge.FinalizedLease, error) {

@@ -73,7 +73,26 @@ fi
 echo "== E2E run $E2E_RUN_ID: ${#suite_paths[@]} suite(s), ${suite_timeout}s each =="
 
 overall_start=$(date +%s)
+# Top up the Network Validators' accounts before every suite. Each validator is
+# funded 2500 and bonds 2000 at bootstrap, so it has about 500 free for fees.
+# Under a long run of suites (on-chain governance votes, the daemons' own
+# submissions) that margin runs out and a later suite's verify-provider fails
+# with "Inability to pay some fees" (batch 8, suite 75). fund-dev-providers.sh
+# verifies that each account's finalized free balance covers the amount; its
+# output is kept in the log, so the balances are visible per suite.
+topup_validators() {
+  local pub account
+  for pub in "$repo_root"/deployments/local/validators/*-public.hex; do
+    [[ -f "$pub" ]] || continue
+    account="$(tr -d '[:space:]' < "$pub")"
+    echo "validator top-up: $(basename "$pub" -public.hex) (account $account) before the next suite"
+    "$repo_root/deployments/scripts/fund-dev-providers.sh" "$account:validator-topup" 2>&1 \
+      | grep -E "verification|funded|short|FAIL|fail" | sed 's/^/  /' || true
+  done
+}
+
 for path in "${suite_paths[@]}"; do
+  topup_validators
   name="$(basename "$path" .sh)"
   echo
   echo "===== running suite: $name (timeout ${suite_timeout}s) ====="
