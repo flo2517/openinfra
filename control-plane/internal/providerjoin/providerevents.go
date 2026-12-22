@@ -67,6 +67,11 @@ func (s *Service) SubmitProviderEvent(ctx context.Context, request *controlplane
 	var expectedSigner [32]byte
 	copy(expectedSigner[:], identity.PublicKey)
 	if err := s.providerEvents.SubmitProviderSigned(ctx, peerProviderID, entry, expectedSigner); err != nil {
+		// ER2: a sequence already held by a different entry has its own code,
+		// so an Agent can tell it apart from an ordinary refusal.
+		if errors.Is(err, eventlog.ErrSequenceTaken) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
+		}
 		var rejected *eventlog.ErrRejected
 		if errors.As(err, &rejected) {
 			return nil, status.Error(codes.FailedPrecondition, rejected.Error())
