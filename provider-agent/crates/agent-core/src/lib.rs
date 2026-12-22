@@ -6,6 +6,7 @@ pub mod errors;
 pub mod eventlog;
 pub mod float;
 pub mod identity;
+pub mod keyfile;
 pub mod local_state;
 pub mod observation;
 pub mod queue_entry;
