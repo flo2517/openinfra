@@ -213,6 +213,8 @@ pub trait ContainerEngine: Send + Sync {
         Ok(false)
     }
     async fn remove(&self, container_id: &str) -> Result<(), ExecutorError>;
+    /// Removes a container and leaves its volumes on the host.
+    async fn remove_keeping_volumes(&self, container_id: &str) -> Result<(), ExecutorError>;
     /// Untags one image reference (ADR-077 J3). Never forced: Docker refuses while a
     /// container still uses the image, and that refusal is kept as an error.
     async fn remove_image_reference(&self, reference: &str) -> Result<(), ExecutorError>;
@@ -1587,6 +1589,19 @@ impl ContainerEngine for BollardEngine {
         })
     }
 
+    async fn remove_keeping_volumes(&self, container_id: &str) -> Result<(), ExecutorError> {
+        self.docker
+            .remove_container(
+                container_id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(container_error)
+    }
+
     async fn remove(&self, container_id: &str) -> Result<(), ExecutorError> {
         self.docker
             .remove_container(
@@ -2068,14 +2083,17 @@ impl DockerExecutor {
         }
         let Some(container_id) = record.container_id.clone() else {
             // Nothing was created (the deploy failed or never finished):
-            // there is only the record to close.
+            // there is only the record to close, and the volumes a container
+            // that no longer exists may have left.
             self.erase_secrets(workload_id);
+            self.drop_workload_volumes(workload_id).await;
             record.phase = WorkloadPhase::Stopped;
             self.state.store_workload(&record)?;
             return Ok(());
         };
         // A failed workload stays failed, but what it left behind goes.
         if record.phase == WorkloadPhase::Failed {
+            self.erase_secrets(workload_id);
             self.discard_container(&mut record).await;
             self.state.store_workload(&record)?;
             return Ok(());
@@ -2337,25 +2355,42 @@ impl DockerExecutor {
     }
 
     /// A container that failed to start, or to stay up, while its lease runs.
-    /// One that never started is empty and goes, with its volumes. Any other is
-    /// left stopped and kept with them: a retry starts it again, and a stop or
-    /// the lease's end removes them (ADR-079 §4). In doubt, it is kept.
+    /// One that never started is empty and goes, with its own volumes. Any
+    /// other is left stopped and kept with them: a retry starts it again, and a
+    /// stop or the lease's end removes them (ADR-079 §4). In doubt, it is kept.
+    /// One that no longer exists is forgotten, and its volumes stay.
     async fn abandon_failed_start(&self, record: &mut WorkloadRecord) {
         let Some(container_id) = record.container_id.clone() else {
             return;
         };
-        if matches!(self.engine.never_started(&container_id).await, Ok(true)) {
-            self.discard_container(record).await;
-            return;
-        }
-        let stopped = matches!(
-            self.engine.inspect(&container_id).await,
-            Ok(observation) if !observation.running
-        );
-        if !stopped {
-            if let Err(error) = self.engine.stop(&container_id).await {
-                warn!(%container_id, %error, "failed to stop a failed workload's container");
+        match self.engine.never_started(&container_id).await {
+            Ok(true) => {
+                // Not `discard_container`: that also drops what an earlier
+                // container of this workload left.
+                match self.engine.remove(&container_id).await {
+                    Ok(()) | Err(ExecutorError::NotFound(_)) => record.container_id = None,
+                    Err(error) => {
+                        warn!(%container_id, %error, "failed to remove a container that never started");
+                    }
+                }
+                return;
             }
+            Err(ExecutorError::NotFound(_)) => {
+                record.container_id = None;
+                return;
+            }
+            Ok(false) | Err(_) => {}
+        }
+        match self.engine.inspect(&container_id).await {
+            Ok(observation) if !observation.running => return,
+            Err(ExecutorError::NotFound(_)) => {
+                record.container_id = None;
+                return;
+            }
+            Ok(_) | Err(_) => {}
+        }
+        if let Err(error) = self.engine.stop(&container_id).await {
+            warn!(%container_id, %error, "failed to stop a failed workload's container");
         }
     }
 
@@ -2466,9 +2501,9 @@ impl DockerExecutor {
     /// "narrows never widens" reasoning are both about the enforcement
     /// actually being in place, not merely attempted -- so, unlike a rate
     /// limit failure, this is fatal to `deploy()`: the container (already
-    /// confirmed running by the caller) is stopped and removed
-    /// best-effort, the workload is marked `Failed`, and the error
-    /// propagates so the caller never reports success. This does trade
+    /// confirmed running by the caller) is stopped, the workload is marked
+    /// `Failed`, and the error propagates so the caller never reports
+    /// success. It is removed, its volumes left, only if it cannot be stopped. This does trade
     /// away the capacity-accounting nuance `apply_rate_limit_if_needed`'s
     /// own doc comment describes (marking `Failed` frees a capacity slot
     /// for what was, briefly, still-running resource usage) -- accepted
@@ -2502,11 +2537,13 @@ impl DockerExecutor {
                 %error,
                 "security-group enforcement could not be installed; stopping the workload rather than expose it unenforced"
             );
+            // Stopped, not removed: what it wrote stays (ADR-079 §4). One
+            // that cannot be stopped must not run without its rules.
             if let Err(stop_error) = self.engine.stop(container_id).await {
                 error!(%container_id, %stop_error, "failed to stop workload after a security-group enforcement failure");
-            }
-            if let Err(remove_error) = self.engine.remove(container_id).await {
-                error!(%container_id, %remove_error, "failed to remove workload after a security-group enforcement failure");
+                if let Err(remove_error) = self.engine.remove_keeping_volumes(container_id).await {
+                    error!(%container_id, %remove_error, "failed to remove workload after a security-group enforcement failure");
+                }
             }
             return Err(error);
         }
@@ -2817,6 +2854,9 @@ impl DockerExecutor {
                         // record, which the existing container_id
                         // (borrowed from record) would conflict with.
                         let container_id = container_id.to_string();
+                        // The record's flag is not proof: the interface may
+                        // be a new one. `tc qdisc replace` is idempotent.
+                        record.rate_limited = false;
                         self.apply_rate_limit_if_needed(&mut record, &container_id)
                             .await;
                         // ADR-035 §3: the identical drift-reconciliation
@@ -2928,11 +2968,10 @@ impl DockerExecutor {
             .unwrap_or(0);
         let mut stopped = Vec::new();
         for record in self.state.workloads()? {
-            // A failed workload is only revisited while its container is
-            // still there to remove (ADR-079 §4).
+            // A failed workload is stopped too: its container, or one that
+            // went before it, may have left data (ADR-079 §4).
             if record.runtime != WorkloadRuntime::Container
                 || record.phase == WorkloadPhase::Stopped
-                || (record.phase == WorkloadPhase::Failed && record.container_id.is_none())
             {
                 continue;
             }
@@ -3079,8 +3118,26 @@ impl DockerExecutor {
 
         if reservation == Reservation::Existing {
             if let Some(container_id) = record.container_id.clone() {
-                let observation = self.engine.inspect(&container_id).await?;
-                if observation.running {
+                let observation = match self.engine.inspect(&container_id).await {
+                    Ok(observation) => Some(observation),
+                    // Removed by someone else: the record forgets it and a new
+                    // one is created. Its volumes stay (ADR-079 §4).
+                    Err(ExecutorError::NotFound(_))
+                        if !matches!(
+                            record.phase,
+                            WorkloadPhase::Stopping | WorkloadPhase::Stopped
+                        ) =>
+                    {
+                        record.container_id = None;
+                        self.state.store_workload(&record)?;
+                        None
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                if observation
+                    .as_ref()
+                    .is_some_and(|observed| observed.running)
+                {
                     // Retried deploy() for an already-running container --
                     // e.g. the control-plane retrying a DEPLOYING attempt
                     // whose previous response was lost. Confirming
@@ -3103,6 +3160,7 @@ impl DockerExecutor {
                     {
                         record.phase = WorkloadPhase::Failed;
                         self.state.store_workload(&record)?;
+                        self.erase_secrets(&record.workload_id);
                         return Err(error.into());
                     }
                     record.phase = WorkloadPhase::Running;
@@ -3259,11 +3317,13 @@ impl DockerExecutor {
         };
 
         // A retried record may still say Failed or Lost: it takes its slot,
-        // and becomes subject to lease expiry, before the container runs.
-        if record.phase != WorkloadPhase::Starting {
-            record.phase = WorkloadPhase::Starting;
-            self.state.store_workload(&record)?;
-        }
+        // and becomes subject to lease expiry, before the container runs. A
+        // start gives it a new interface, which carries no rules and no
+        // ceiling: both are owed again.
+        record.phase = WorkloadPhase::Starting;
+        record.rate_limited = false;
+        record.security_groups_applied = false;
+        self.state.store_workload(&record)?;
         // The workload's own named volumes: a pass that reads one holds it.
         let volume_names: Vec<&str> = record
             .volume_mounts
@@ -3770,6 +3830,28 @@ mod tests {
         volume_sizes: StdMutex<Vec<Option<i64>>>,
         // Set to make start() fail.
         fail_start: std::sync::atomic::AtomicBool,
+        // The containers whose current interface carries rules, and a ceiling.
+        ruled: StdMutex<std::collections::HashSet<String>>,
+        limited: StdMutex<std::collections::HashSet<String>>,
+        removed_keeping_volumes: StdMutex<Vec<String>>,
+    }
+
+    impl FakeEngine {
+        fn exists(&self, container_id: &str) -> Result<(), ExecutorError> {
+            self.observations
+                .lock()
+                .expect("observations lock")
+                .contains_key(container_id)
+                .then_some(())
+                .ok_or_else(|| ExecutorError::NotFound(container_id.to_string()))
+        }
+
+        fn forget(&self, container_id: &str) {
+            self.observations
+                .lock()
+                .expect("observations lock")
+                .remove(container_id);
+        }
     }
 
     fn set(flag: &std::sync::atomic::AtomicBool, value: bool) {
@@ -3869,6 +3951,13 @@ mod tests {
             if is_set(&self.fail_start) {
                 return Err(ExecutorError::Engine("start failed".to_string()));
             }
+            self.exists(container_id)?;
+            // A start gives the container a new interface: nothing is on it.
+            self.ruled.lock().expect("ruled lock").remove(container_id);
+            self.limited
+                .lock()
+                .expect("limited lock")
+                .remove(container_id);
             self.started
                 .lock()
                 .expect("started lock")
@@ -3913,6 +4002,7 @@ mod tests {
             if is_set(&self.fail_never_started) {
                 return Err(ExecutorError::Engine("daemon unavailable".to_string()));
             }
+            self.exists(container_id)?;
             let started = self.started.lock().expect("started lock");
             Ok(!started.iter().any(|id| id == container_id))
         }
@@ -3930,7 +4020,19 @@ mod tests {
         }
 
         async fn remove(&self, container_id: &str) -> Result<(), ExecutorError> {
+            self.exists(container_id)?;
+            self.forget(container_id);
             self.removed
+                .lock()
+                .expect("removed lock")
+                .push(container_id.to_string());
+            Ok(())
+        }
+
+        async fn remove_keeping_volumes(&self, container_id: &str) -> Result<(), ExecutorError> {
+            self.exists(container_id)?;
+            self.forget(container_id);
+            self.removed_keeping_volumes
                 .lock()
                 .expect("removed lock")
                 .push(container_id.to_string());
@@ -3977,6 +4079,10 @@ mod tests {
             {
                 return Err(ExecutorError::Engine(reason.clone()));
             }
+            self.limited
+                .lock()
+                .expect("limited lock")
+                .insert(container_id.to_string());
             Ok(())
         }
 
@@ -3997,6 +4103,10 @@ mod tests {
             {
                 return Err(ExecutorError::Engine(reason.clone()));
             }
+            self.ruled
+                .lock()
+                .expect("ruled lock")
+                .insert(container_id.to_string());
             Ok(())
         }
 
@@ -5660,8 +5770,8 @@ mod tests {
 
         executor.deploy(request).await.expect_err("start fails");
 
+        // Its own volumes go with the container.
         assert_eq!(removed(&engine), ["container-1"]);
-        assert_eq!(dropped_volumes(&engine), std::slice::from_ref(&workload_id));
         let record = executor.state.workload(&workload_id).expect("record");
         assert_eq!(record.phase, WorkloadPhase::Failed);
         assert!(record.container_id.is_none() && !record.holds_slot());
@@ -5756,6 +5866,274 @@ mod tests {
         assert!(record.container_id.is_none() && !record.holds_slot());
     }
 
+    fn ruled_request() -> DeployRequest {
+        let mut request = request_with_security_context(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Some(agent_api::proto::PortSecurityContext { rules: vec![] }),
+        );
+        request.limits.as_mut().expect("limits").egress_mbps = 50;
+        request
+    }
+
+    fn enforced(engine: &FakeEngine, container_id: &str) -> (bool, bool) {
+        (
+            engine.ruled.lock().expect("ruled").contains(container_id),
+            engine
+                .limited
+                .lock()
+                .expect("limited")
+                .contains(container_id),
+        )
+    }
+
+    fn set_exited(engine: &FakeEngine, container_id: &str) {
+        engine
+            .observations
+            .lock()
+            .expect("observations lock")
+            .get_mut(container_id)
+            .expect("observed")
+            .running = false;
+    }
+
+    #[tokio::test]
+    async fn a_restart_puts_back_the_rules_and_the_ceiling() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = ruled_request();
+        let id = executor.deploy(request.clone()).await.expect("deploy");
+        assert_eq!(enforced(&engine, &id), (true, true));
+
+        set_exited(&engine, &id);
+        let again = executor.deploy(request).await.expect("restart");
+
+        assert_eq!(again, id);
+        assert_eq!(enforced(&engine, &id), (true, true));
+    }
+
+    #[tokio::test]
+    async fn recovery_puts_back_the_ceiling_the_record_says_is_there() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let id = executor.deploy(ruled_request()).await.expect("deploy");
+        // Restarted by someone else: a new interface with nothing on it.
+        engine.ruled.lock().expect("ruled").clear();
+        engine.limited.lock().expect("limited").clear();
+
+        executor.recover().await.expect("recover");
+
+        assert_eq!(enforced(&engine, &id), (true, true));
+    }
+
+    #[tokio::test]
+    async fn a_container_that_cannot_be_stopped_without_its_rules_is_removed_but_not_its_volumes() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        engine.security_group_failures.lock().expect("lock").insert(
+            "container-1".to_string(),
+            "nft: Operation not permitted".to_string(),
+        );
+        set(&engine.fail_stop, true);
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = ruled_request();
+        let workload_id = request.workload_id.clone();
+
+        executor
+            .deploy(request.clone())
+            .await
+            .expect_err("no rules");
+
+        assert_eq!(
+            *engine.removed_keeping_volumes.lock().expect("lock"),
+            ["container-1"]
+        );
+        assert!(removed(&engine).is_empty() && dropped_volumes(&engine).is_empty());
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert!(record.container_id.is_none() && !record.holds_slot());
+
+        let again = executor.deploy(request).await.expect("retry");
+        assert_eq!(again, "container-2");
+    }
+
+    #[tokio::test]
+    async fn a_workload_whose_container_is_gone_gets_a_new_one_and_keeps_its_volumes() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = new_request();
+        let workload_id = request.workload_id.clone();
+        executor.deploy(request.clone()).await.expect("deploy");
+        engine.forget("container-1");
+        executor.recover().await.expect("recover");
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Lost);
+
+        let again = executor.deploy(request).await.expect("retry");
+
+        assert_eq!(again, "container-2");
+        assert!(dropped_volumes(&engine).is_empty());
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Running);
+    }
+
+    #[tokio::test]
+    async fn volumes_of_a_gone_container_outlive_a_failed_replacement_until_the_lease_ends() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let mut request = new_request();
+        let lease_end = 1_700_000_000i64;
+        request.lease_end = Some(prost_types::Timestamp {
+            seconds: lease_end,
+            nanos: 0,
+        });
+        let workload_id = request.workload_id.clone();
+        executor.deploy(request.clone()).await.expect("deploy");
+        engine.forget("container-1");
+
+        // The replacement never starts: it goes, the earlier volumes do not.
+        set(&engine.fail_start, true);
+        executor.deploy(request).await.expect_err("start fails");
+        assert_eq!(removed(&engine), ["container-2"]);
+        assert!(dropped_volumes(&engine).is_empty());
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert!(record.container_id.is_none() && !record.holds_slot());
+
+        let end = UNIX_EPOCH + Duration::from_secs(lease_end as u64 + 121);
+        executor
+            .enforce_lease_expiry(end)
+            .await
+            .expect("expiry pass");
+        assert_eq!(dropped_volumes(&engine), [workload_id]);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_workload_is_not_created_again() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = new_request();
+        executor.deploy(request.clone()).await.expect("deploy");
+        executor.stop(&request.workload_id).await.expect("stop");
+
+        executor.deploy(request).await.expect_err("already stopped");
+
+        assert_eq!(engine.created.lock().expect("created").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stopping_a_failed_workload_erases_secrets_left_behind() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets_root = tempfile::tempdir().expect("secrets root");
+        std::fs::set_permissions(
+            secrets_root.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("owner-only secrets root");
+        let engine = Arc::new(FakeEngine::default());
+        let mut executor = executor(engine.clone(), directory.path(), 1);
+        executor.secret_store = SecretStore::allowing_disk(secrets_root.path());
+        set(&engine.fail_start, true);
+        set(&engine.fail_never_started, true);
+        let mut request = new_request();
+        request.secrets = vec![secret("db-password", "hunter2")];
+        let workload_id = request.workload_id.clone();
+        executor
+            .deploy(request.clone())
+            .await
+            .expect_err("start fails");
+        // As after a state write that failed once they were written again.
+        let left = executor
+            .secret_store
+            .materialize(&workload_id, &request.secrets)
+            .expect("write");
+
+        executor.stop(&workload_id).await.expect("stop");
+
+        assert!(!left.exists());
+    }
+
+    /// Against a real daemon and kernel: a start gives a container a new
+    /// interface, and its rules and ceiling are put on that one.
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon, nft and tc as root, and OPENINFRA_TEST_QUOTA_IMAGE"]
+    async fn docker_integration_a_restarted_container_has_its_rules_and_ceiling_again() {
+        let (Ok(image), Ok(probe_image)) = (
+            std::env::var("OPENINFRA_TEST_QUOTA_IMAGE"),
+            std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE"),
+        ) else {
+            return;
+        };
+        let directory = tempfile::tempdir().expect("directory");
+        let settings = ExecutorSettings {
+            max_workloads: 1,
+            max_cpu_cores: 1.0,
+            max_memory_mb: 256,
+            max_container_disk_mb: 16,
+            max_volume_disk_mb: 16,
+            isolation_probe_image: probe_image,
+            ..Default::default()
+        };
+        let executor = DockerExecutor::connect(open_local_state(directory.path()), settings)
+            .await
+            .expect("connect Docker");
+        let engine = BollardEngine::connect().expect("connect Docker");
+        let mut request = request_with_security_context(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Some(agent_api::proto::PortSecurityContext { rules: vec![] }),
+        );
+        request.image = image;
+        request.limits = Some(ResourceLimits {
+            cpu_cores: 0.25,
+            memory_mb: 64,
+            egress_mbps: 50,
+            gpu_count: 0,
+        });
+        let run = |program: &str, args: &[&str]| {
+            let output = std::process::Command::new(program)
+                .args(args)
+                .output()
+                .expect("run");
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+            )
+        };
+        let enforced = |id: String| {
+            let engine = &engine;
+            async move {
+                let pid = engine.container_pid(&id).await.expect("running");
+                let veth = bandwidth::resolve_veth_name(std::path::Path::new("/"), pid)
+                    .expect("interface");
+                let (_, qdiscs) = run("tc", &["qdisc", "show", "dev", &veth]);
+                assert!(qdiscs.contains("tbf"), "no ceiling on {veth}: {qdiscs}");
+                for chain in ["sg_in", "sg_out"] {
+                    let chain = format!("{chain}_{veth}");
+                    let (found, rules) =
+                        run("nft", &["list", "chain", "netdev", "openinfra_sg", &chain]);
+                    assert!(
+                        found && rules.contains("policy drop"),
+                        "no {chain}: {rules}"
+                    );
+                }
+                veth
+            }
+        };
+
+        let id = executor.deploy(request.clone()).await.expect("deploy");
+        let first = enforced(id.clone()).await;
+        engine.stop(&id).await.expect("stopped behind the Agent");
+        let again = executor.deploy(request.clone()).await.expect("restart");
+
+        assert_eq!(again, id);
+        assert_ne!(enforced(id).await, first, "a new interface");
+        executor.stop(&request.workload_id).await.expect("stop");
+    }
+
     /// Against a real daemon: what `never_started` reads is what Docker writes.
     #[tokio::test]
     #[ignore = "needs a Docker daemon and OPENINFRA_TEST_QUOTA_IMAGE"]
@@ -5820,6 +6198,41 @@ mod tests {
         for id in [broken, missing, good] {
             engine.remove(&id).await.expect("remove");
         }
+
+        // A removal takes the container's quota volumes, unless told not to.
+        let docker = Docker::connect_with_local_defaults().expect("Docker client");
+        let volumes = || async {
+            docker
+                .list_volumes::<String>(None)
+                .await
+                .expect("list volumes")
+                .volumes
+                .unwrap_or_default()
+                .len()
+        };
+        let workload = Uuid::new_v4().to_string();
+        let mut limited = spec(Vec::new());
+        limited.labels = HashMap::from([(WORKLOAD_ID_LABEL.to_string(), workload.clone())]);
+        limited.disk_quota = Some(DiskQuota {
+            container_bytes: 16 * MIB,
+            volume_bytes: 16 * MIB,
+        });
+        let before = volumes().await;
+        let removed_with = engine.create(&limited).await.expect("create");
+        assert!(volumes().await > before, "the image declares a volume");
+        engine.remove(&removed_with).await.expect("remove");
+        assert_eq!(volumes().await, before);
+
+        limited.name = format!("openinfra-test-{}", Uuid::new_v4());
+        let kept = engine.create(&limited).await.expect("create");
+        let with = volumes().await;
+        engine.remove_keeping_volumes(&kept).await.expect("remove");
+        assert_eq!(volumes().await, with);
+        engine
+            .remove_workload_volumes(&workload)
+            .await
+            .expect("remove volumes");
+        assert_eq!(volumes().await, before);
     }
 
     #[tokio::test]
@@ -6633,8 +7046,8 @@ mod tests {
         // (apply_security_groups_or_fail's own doc comment): unlike a
         // missing tc ceiling, a missing security-group ruleset must never
         // be silently left running -- deploy() fails, and the container
-        // Docker just started is stopped and removed rather than left
-        // running unenforced.
+        // Docker just started is stopped rather than left running
+        // unenforced. It is kept: it ran, and may have written.
         let directory = tempfile::tempdir().expect("directory");
         let engine = Arc::new(FakeEngine::default());
         engine
@@ -6667,19 +7080,13 @@ mod tests {
                 .contains(&"container-1".to_string()),
             "the unenforced container must be stopped rather than left running"
         );
-        assert!(
-            engine
-                .removed
-                .lock()
-                .expect("removed lock")
-                .contains(&"container-1".to_string()),
-            "the unenforced container must be removed rather than left running"
-        );
+        assert!(removed(&engine).is_empty() && dropped_volumes(&engine).is_empty());
         let record = executor
             .state
             .workload(&workload_id)
             .expect("workload record after failed deploy");
         assert_eq!(record.phase, WorkloadPhase::Failed);
+        assert_eq!(record.container_id.as_deref(), Some("container-1"));
         assert!(!record.security_groups_applied);
     }
 
