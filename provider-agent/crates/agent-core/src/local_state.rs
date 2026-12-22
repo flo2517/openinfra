@@ -1,3 +1,4 @@
+use crate::eventlog::ChainAnchor;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
@@ -34,6 +35,19 @@ const BOND_SATISFIED_KEY_PREFIX: &[u8] = b"bond_satisfied_observed/genesis/";
 const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const EVENT_HEAD_TREE: &str = "event_heads";
+/// Stored head: sequence (8) | event_id (32) | anchor lease (8) | anchor block (32) | last snapshot (8).
+const EVENT_HEAD_LEN: usize = 8 + 32 + 8 + 32 + 8;
+
+/// The stored state of one attestation chain. See `LocalState::event_head_record`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventHead {
+    pub sequence: u64,
+    pub event_id: [u8; 32],
+    /// The anchor the last accepted entry carries.
+    pub anchor: ChainAnchor,
+    /// Sequence of the last SNAPSHOT entry, 0 for none.
+    pub last_snapshot: u64,
+}
 const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
 const METERING_TREE: &str = "metering-cursors-v1";
 const FUNCTION_TREE: &str = "functions-v1";
@@ -393,18 +407,44 @@ impl LocalState {
         subject_type: &str,
         subject_id: &[u8],
     ) -> Result<Option<(u64, [u8; 32])>, LocalStateError> {
+        Ok(self
+            .event_head_record(subject_type, subject_id)?
+            .map(|head| (head.sequence, head.event_id)))
+    }
+
+    /// The full stored head: the last accepted entry, the anchor it carries,
+    /// and the sequence of the last snapshot (0 for none). Same error rule as
+    /// `event_head`.
+    pub fn event_head_record(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+    ) -> Result<Option<EventHead>, LocalStateError> {
         let key = event_head_key(subject_type, subject_id);
         let Some(value) = self.event_heads.get(&key)? else {
             return Ok(None);
         };
-        if value.len() != 8 + 32 {
+        if value.len() != EVENT_HEAD_LEN {
             return Err(LocalStateError::CorruptEventHead(describe_key(&key)));
         }
-        let mut sequence = [0u8; 8];
-        sequence.copy_from_slice(&value[..8]);
+        let read_u64 = |at: usize| {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&value[at..at + 8]);
+            u64::from_be_bytes(bytes)
+        };
         let mut event_id = [0u8; 32];
-        event_id.copy_from_slice(&value[8..]);
-        Ok(Some((u64::from_be_bytes(sequence), event_id)))
+        event_id.copy_from_slice(&value[8..40]);
+        let mut block_hash = [0u8; 32];
+        block_hash.copy_from_slice(&value[48..80]);
+        Ok(Some(EventHead {
+            sequence: read_u64(0),
+            event_id,
+            anchor: ChainAnchor {
+                lease_id: read_u64(40),
+                block_hash,
+            },
+            last_snapshot: read_u64(80),
+        }))
     }
 
     /// Persists one attestation request before it is queued, so a crash
@@ -444,25 +484,37 @@ impl LocalState {
     /// Records the accepted head for one subject and flushes it to disk
     /// before returning (sled's flush is an fsync). The head may only move
     /// forward by exactly one sequence, so a replayed or skipped advance is
-    /// refused.
+    /// refused. `snapshot` marks the entry as the subject's latest SNAPSHOT;
+    /// otherwise the last snapshot sequence is kept.
     pub fn advance_event_head(
         &self,
         subject_type: &str,
         subject_id: &[u8],
         sequence: u64,
         event_id: [u8; 32],
+        anchor: ChainAnchor,
+        snapshot: bool,
     ) -> Result<(), LocalStateError> {
         let key = event_head_key(subject_type, subject_id);
-        let expected_previous = match self.event_head(subject_type, subject_id)? {
-            Some((previous, _)) => previous.checked_add(1),
+        let previous = self.event_head_record(subject_type, subject_id)?;
+        let expected_previous = match &previous {
+            Some(head) => head.sequence.checked_add(1),
             None => Some(1),
         };
         if expected_previous != Some(sequence) {
             return Err(LocalStateError::EventHeadOutOfOrder(describe_key(&key)));
         }
-        let mut value = Vec::with_capacity(8 + 32);
+        let last_snapshot = if snapshot {
+            sequence
+        } else {
+            previous.map_or(0, |head| head.last_snapshot)
+        };
+        let mut value = Vec::with_capacity(EVENT_HEAD_LEN);
         value.extend_from_slice(&sequence.to_be_bytes());
         value.extend_from_slice(&event_id);
+        value.extend_from_slice(&anchor.lease_id.to_be_bytes());
+        value.extend_from_slice(&anchor.block_hash);
+        value.extend_from_slice(&last_snapshot.to_be_bytes());
         self.event_heads.insert(key, value)?;
         self.database.flush()?;
         Ok(())
@@ -1563,6 +1615,11 @@ fn describe_key(key: &[u8]) -> String {
 mod event_head_tests {
     use super::*;
 
+    const TEST_ANCHOR: ChainAnchor = ChainAnchor {
+        lease_id: 7,
+        block_hash: [3u8; 32],
+    };
+
     #[test]
     fn pending_attestations_survive_a_restart_in_order_until_removed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1587,10 +1644,24 @@ mod event_head_tests {
         {
             let state = LocalState::open(dir.path()).unwrap();
             state
-                .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 1, [1u8; 32])
+                .advance_event_head(
+                    "PROVIDER_ATTESTED",
+                    b"p:w1",
+                    1,
+                    [1u8; 32],
+                    TEST_ANCHOR,
+                    false,
+                )
                 .unwrap();
             state
-                .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 2, [2u8; 32])
+                .advance_event_head(
+                    "PROVIDER_ATTESTED",
+                    b"p:w1",
+                    2,
+                    [2u8; 32],
+                    TEST_ANCHOR,
+                    false,
+                )
                 .unwrap();
         }
         let state = LocalState::open(dir.path()).unwrap();
@@ -1609,18 +1680,85 @@ mod event_head_tests {
         let dir = tempfile::tempdir().unwrap();
         let state = LocalState::open(dir.path()).unwrap();
         assert!(state
-            .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 2, [1u8; 32])
+            .advance_event_head(
+                "PROVIDER_ATTESTED",
+                b"p:w1",
+                2,
+                [1u8; 32],
+                TEST_ANCHOR,
+                false
+            )
             .is_err());
         state
-            .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 1, [1u8; 32])
+            .advance_event_head(
+                "PROVIDER_ATTESTED",
+                b"p:w1",
+                1,
+                [1u8; 32],
+                TEST_ANCHOR,
+                false,
+            )
             .unwrap();
         assert!(state
-            .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 1, [9u8; 32])
+            .advance_event_head(
+                "PROVIDER_ATTESTED",
+                b"p:w1",
+                1,
+                [9u8; 32],
+                TEST_ANCHOR,
+                false
+            )
             .is_err());
         assert_eq!(
             state.event_head("PROVIDER_ATTESTED", b"p:w1").unwrap(),
             Some((1, [1u8; 32]))
         );
+    }
+
+    #[test]
+    fn the_last_snapshot_survives_later_entries_and_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let state = LocalState::open(dir.path()).unwrap();
+            state
+                .advance_event_head(
+                    "PROVIDER_ATTESTED",
+                    b"p:w1",
+                    1,
+                    [1u8; 32],
+                    TEST_ANCHOR,
+                    false,
+                )
+                .unwrap();
+            state
+                .advance_event_head(
+                    "PROVIDER_ATTESTED",
+                    b"p:w1",
+                    2,
+                    [2u8; 32],
+                    TEST_ANCHOR,
+                    true,
+                )
+                .unwrap();
+            state
+                .advance_event_head(
+                    "PROVIDER_ATTESTED",
+                    b"p:w1",
+                    3,
+                    [3u8; 32],
+                    TEST_ANCHOR,
+                    false,
+                )
+                .unwrap();
+        }
+        let state = LocalState::open(dir.path()).unwrap();
+        let head = state
+            .event_head_record("PROVIDER_ATTESTED", b"p:w1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(head.sequence, 3);
+        assert_eq!(head.last_snapshot, 2);
+        assert_eq!(head.anchor, TEST_ANCHOR);
     }
 
     #[test]
@@ -1634,7 +1772,14 @@ mod event_head_tests {
             Err(LocalStateError::CorruptEventHead(_))
         ));
         assert!(state
-            .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 1, [1u8; 32])
+            .advance_event_head(
+                "PROVIDER_ATTESTED",
+                b"p:w1",
+                1,
+                [1u8; 32],
+                TEST_ANCHOR,
+                false
+            )
             .is_err());
     }
 }

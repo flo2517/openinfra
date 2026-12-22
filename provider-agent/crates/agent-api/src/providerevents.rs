@@ -17,7 +17,10 @@
 use agent_chain::ChainVerifier;
 use agent_core::eventlog::{sign_entry, ChainAnchor, EntryFields, SignedEntry};
 use agent_core::identity::IdentityManager;
-use agent_core::local_state::LocalState;
+use agent_core::local_state::{EventHead, LocalState};
+use agent_core::provider_snapshot::{
+    sign_snapshot, snapshot_due, SnapshotCover, PROVIDER_SNAPSHOT_EVENT_TYPE,
+};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -59,14 +62,17 @@ pub trait EventHeadStore: Send + Sync {
 
     /// `None` when no entry has been accepted for the subject yet. An error
     /// (for example a corrupt stored value) must never read as `None`.
-    fn head(&self, subject_type: &str, subject_id: &[u8]) -> Result<Option<(u64, [u8; 32])>>;
-    /// Records a new head. Durable when it returns.
+    fn head(&self, subject_type: &str, subject_id: &[u8]) -> Result<Option<EventHead>>;
+    /// Records a new head. Durable when it returns. `snapshot` marks the entry
+    /// as the subject's latest SNAPSHOT.
     fn advance(
         &self,
         subject_type: &str,
         subject_id: &[u8],
         sequence: u64,
         event_id: [u8; 32],
+        anchor: ChainAnchor,
+        snapshot: bool,
     ) -> Result<()>;
 }
 
@@ -83,8 +89,8 @@ impl EventHeadStore for LocalState {
         Ok(self.pending_attestations()?)
     }
 
-    fn head(&self, subject_type: &str, subject_id: &[u8]) -> Result<Option<(u64, [u8; 32])>> {
-        Ok(self.event_head(subject_type, subject_id)?)
+    fn head(&self, subject_type: &str, subject_id: &[u8]) -> Result<Option<EventHead>> {
+        Ok(self.event_head_record(subject_type, subject_id)?)
     }
 
     fn advance(
@@ -93,8 +99,17 @@ impl EventHeadStore for LocalState {
         subject_id: &[u8],
         sequence: u64,
         event_id: [u8; 32],
+        anchor: ChainAnchor,
+        snapshot: bool,
     ) -> Result<()> {
-        Ok(self.advance_event_head(subject_type, subject_id, sequence, event_id)?)
+        Ok(self.advance_event_head(
+            subject_type,
+            subject_id,
+            sequence,
+            event_id,
+            anchor,
+            snapshot,
+        )?)
     }
 }
 
@@ -209,12 +224,16 @@ impl Signer {
         let subject_id = self.subject_id(workload_id);
         let _gate = self.gate.lock().await;
 
+        // A snapshot that is due comes before the next entry. If it cannot be
+        // sent, nothing new is signed, so the request is retried whole.
+        self.snapshot_if_due(&subject_id).await?;
+
         let (sequence, prev_event_hash) = match self.heads.head(PROVIDER_ATTESTED, &subject_id)? {
-            Some((previous, event_id)) => (
-                previous
+            Some(head) => (
+                head.sequence
                     .checked_add(1)
                     .ok_or_else(|| anyhow!("attestation sequence overflow"))?,
-                event_id,
+                head.event_id,
             ),
             None => (1, [0u8; 32]),
         };
@@ -234,9 +253,61 @@ impl Signer {
         // The Control Plane has the entry. If this write fails, the next
         // attempt reuses the sequence and the Control Plane rejects the
         // duplicate, so the error is surfaced rather than hidden.
-        self.heads
-            .advance(PROVIDER_ATTESTED, &subject_id, sequence, signed.event_id)?;
+        self.heads.advance(
+            PROVIDER_ATTESTED,
+            &subject_id,
+            sequence,
+            signed.event_id,
+            anchor,
+            false,
+        )?;
+
+        // The entry is accepted, so the attestation succeeds even if the
+        // snapshot that may now be due is not sent. The next attestation
+        // sends it first.
+        if let Err(e) = self.snapshot_if_due(&subject_id).await {
+            warn!(error = %e, "provider snapshot not sent; it is retried before the next attestation");
+        }
         Ok(signed)
+    }
+
+    /// Sends the SNAPSHOT that is due for this subject, if any (ADR-039
+    /// Amendment 2). The snapshot covers the latest entry and reuses its
+    /// anchor, so it needs nothing the head does not already hold.
+    async fn snapshot_if_due(&self, subject_id: &[u8]) -> Result<()> {
+        let Some(head) = self.heads.head(PROVIDER_ATTESTED, subject_id)? else {
+            return Ok(());
+        };
+        if !snapshot_due(head.last_snapshot, head.sequence) {
+            return Ok(());
+        }
+        let cover = SnapshotCover {
+            covered_sequence: head.sequence,
+            covered_event_id: head.event_id,
+            anchor_sequence: head.sequence,
+            anchor: head.anchor,
+        };
+        let snapshot = sign_snapshot(&*self.identity, subject_id, &cover).await?;
+        let fields = EntryFields {
+            subject_type: PROVIDER_ATTESTED,
+            subject_id,
+            sequence: snapshot.sequence,
+            prev_event_hash: snapshot.prev_event_hash,
+            event_type: PROVIDER_SNAPSHOT_EVENT_TYPE,
+            payload: &snapshot.payload,
+            chain_anchor: Some(snapshot.chain_anchor),
+        };
+        let envelope = envelope_for(&snapshot.signed, &fields, now_timestamp());
+        self.submitter.submit(envelope).await?;
+        self.heads.advance(
+            PROVIDER_ATTESTED,
+            subject_id,
+            snapshot.sequence,
+            snapshot.signed.event_id,
+            snapshot.chain_anchor,
+            true,
+        )?;
+        Ok(())
     }
 }
 
@@ -510,7 +581,32 @@ mod tests {
         }
     }
 
-    type HeadMap = HashMap<(String, Vec<u8>), (u64, [u8; 32])>;
+    /// Fails the first SNAPSHOT it is given, and records everything else.
+    #[derive(Default)]
+    struct SnapshotFailingOnce {
+        inner: RecordingSubmitter,
+        failed: Mutex<bool>,
+    }
+
+    #[async_trait]
+    impl EventSubmitter for SnapshotFailingOnce {
+        async fn submit(&self, envelope: sharedv1::EventEnvelope) -> Result<()> {
+            let fail_now = {
+                let mut failed = self.failed.lock().unwrap();
+                let fail_now = envelope.event_type == "SNAPSHOT" && !*failed;
+                if fail_now {
+                    *failed = true;
+                }
+                fail_now
+            };
+            if fail_now {
+                anyhow::bail!("control plane unreachable");
+            }
+            self.inner.submit(envelope).await
+        }
+    }
+
+    type HeadMap = HashMap<(String, Vec<u8>), EventHead>;
 
     /// Keeps heads in memory. Can be told to fail reads.
     #[derive(Default)]
@@ -521,7 +617,7 @@ mod tests {
     }
 
     impl EventHeadStore for MemoryHeads {
-        fn head(&self, subject_type: &str, subject_id: &[u8]) -> Result<Option<(u64, [u8; 32])>> {
+        fn head(&self, subject_type: &str, subject_id: &[u8]) -> Result<Option<EventHead>> {
             if *self.unreadable.lock().unwrap() {
                 anyhow::bail!("stored head is corrupt");
             }
@@ -530,7 +626,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .get(&(subject_type.to_string(), subject_id.to_vec()))
-                .copied())
+                .cloned())
         }
         fn advance(
             &self,
@@ -538,10 +634,24 @@ mod tests {
             subject_id: &[u8],
             sequence: u64,
             event_id: [u8; 32],
+            anchor: ChainAnchor,
+            snapshot: bool,
         ) -> Result<()> {
-            self.heads.lock().unwrap().insert(
-                (subject_type.to_string(), subject_id.to_vec()),
-                (sequence, event_id),
+            let mut heads = self.heads.lock().unwrap();
+            let key = (subject_type.to_string(), subject_id.to_vec());
+            let last_snapshot = if snapshot {
+                sequence
+            } else {
+                heads.get(&key).map_or(0, |head| head.last_snapshot)
+            };
+            heads.insert(
+                key,
+                EventHead {
+                    sequence,
+                    event_id,
+                    anchor,
+                    last_snapshot,
+                },
             );
             Ok(())
         }
@@ -625,6 +735,64 @@ mod tests {
         assert_eq!(sent[1].sequence, 2);
         assert_eq!(sent[1].prev_event_hash, first.event_id.to_vec());
         assert_eq!(sent[1].event_id, hex::encode(second.event_id));
+    }
+
+    #[tokio::test]
+    async fn no_snapshot_before_256_entries_and_one_after() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let emitter = emitter(submitter.clone());
+        for _ in 0..255 {
+            emitter.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+        }
+        assert_eq!(submitter.sent.lock().unwrap().len(), 255);
+        assert!(submitter
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|e| e.event_type != "SNAPSHOT"));
+
+        emitter.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+        let sent = submitter.sent.lock().unwrap();
+        assert_eq!(sent.len(), 257, "the 256th entry is followed by a snapshot");
+        let snapshot = &sent[256];
+        assert_eq!(snapshot.event_type, "SNAPSHOT");
+        assert_eq!(snapshot.sequence, 257);
+        assert_eq!(hex::encode(&snapshot.prev_event_hash), sent[255].event_id);
+        let payload = agent_core::provider_snapshot::decode_payload(&snapshot.payload).unwrap();
+        assert_eq!(payload.covered_sequence, 256);
+        assert_eq!(payload.anchor_sequence, 256);
+        assert_eq!(payload.covered_event_id, sent[255].event_id);
+        assert_eq!(snapshot.chain_anchor, sent[255].chain_anchor);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_that_cannot_be_sent_goes_before_the_next_entry() {
+        let submitter = Arc::new(SnapshotFailingOnce::default());
+        let emitter = ProviderEventEmitter::new(
+            Arc::new(SeedIdentity(SigningKey::from_bytes(&[0x42u8; 32]))),
+            "provider-a".to_string(),
+            submitter.clone(),
+            Arc::new(MemoryHeads::default()),
+            Arc::new(FixedAnchors { refuse: false }),
+        );
+        for _ in 0..256 {
+            emitter.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+        }
+        // The 256th entry was accepted, so its attestation succeeded. The
+        // snapshot was not sent, and the next attestation sends it first.
+        assert_eq!(submitter.inner.sent.lock().unwrap().len(), 256);
+        emitter.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+
+        let sent = submitter.inner.sent.lock().unwrap();
+        assert_eq!(sent.len(), 258);
+        assert_eq!(sent[256].event_type, "SNAPSHOT");
+        assert_eq!(sent[256].sequence, 257);
+        assert_eq!(
+            sent[257].sequence, 258,
+            "the new entry follows the snapshot"
+        );
+        assert_eq!(sent[257].event_type, "RUNNING");
     }
 
     #[tokio::test]
