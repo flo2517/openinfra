@@ -150,6 +150,48 @@ impl SecretStore {
         Ok(dir)
     }
 
+    /// ADR-051 §4 step 5 (live rotation): replaces one existing secret file of
+    /// a running workload with `value`, atomically (temp file, `fsync`, rename),
+    /// so the container reads the new value without a restart. Only a file that
+    /// already exists can be rotated; a new name is refused, because the mount
+    /// is fixed when the workload starts. The same memory-backed check as the
+    /// initial write applies. Values are never formatted into the error.
+    pub fn rotate(&self, workload_id: &str, name: &str, value: &[u8]) -> Result<(), ExecutorError> {
+        if Uuid::parse_str(workload_id).is_err() {
+            return Err(ExecutorError::InvalidRequest(
+                "workload_id must be a UUID".to_string(),
+            ));
+        }
+        validate_secrets(&[SecretFile {
+            name: name.to_string(),
+            value: value.to_vec(),
+        }])
+        .map_err(|reason| {
+            ExecutorError::InvalidRequest(format!("the rotated secret is refused: {reason}"))
+        })?;
+        if self.require_memory_backed {
+            let f_type = filesystem_type(&self.base)
+                .map_err(|e| io_error("inspect the secrets directory's filesystem", &e))?;
+            if !is_memory_backed(f_type) {
+                return Err(ExecutorError::InvalidRequest(
+                    "the secrets directory is not memory-backed: refusing to rotate onto a disk (ADR-051 §5)"
+                        .to_string(),
+                ));
+            }
+        }
+        let dir = self.dir_for(workload_id);
+        if !dir.join(name).is_file() {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "no secret named {name:?} is mounted for this workload"
+            )));
+        }
+        // A temp file left by a crashed earlier rotation would make create_new
+        // fail for every later attempt, so it is removed first.
+        let _ = fs::remove_file(dir.join(format!(".{name}.tmp")));
+        write_atomic(&dir, name, value)
+            .map_err(|e| io_error(&format!("rotate secret {name:?}"), &e))
+    }
+
     /// Overwrites each file with zeros, removes it, and removes the workload's
     /// directory. Idempotent: a missing directory is success.
     pub fn erase(&self, workload_id: &str) -> Result<(), ExecutorError> {
@@ -169,6 +211,39 @@ impl SecretStore {
             zero_and_remove(&path).map_err(|e| io_error("erase a secret file", &e))?;
         }
         fs::remove_dir(&dir).map_err(|e| io_error("remove the workload's secret directory", &e))
+    }
+}
+
+/// The Agent's rotation sink (ADR-051 §4 step 5): maps a lease to the workload
+/// that runs it, then rotates the named file in that workload's mount. The
+/// lease-to-workload map is supplied by the caller from the Agent's own record
+/// of running workloads, never from the mailbox.
+// Constructed by the Agent's acceptance loop, which lands with the deploy-path
+// slice (after #433, #438, #444). Until then only the tests build it.
+#[allow(dead_code)]
+pub struct LeaseSecretMount<F>
+where
+    F: Fn(u64) -> Option<String> + Send + Sync,
+{
+    pub store: SecretStore,
+    pub workload_for_lease: F,
+}
+
+impl<F> agent_core::secret_rotation::SecretMount for LeaseSecretMount<F>
+where
+    F: Fn(u64) -> Option<String> + Send + Sync,
+{
+    fn write_atomic(
+        &self,
+        lease_id: u64,
+        secret_name: &str,
+        value: &[u8],
+    ) -> Result<(), agent_core::secret_rotation::Failed> {
+        let workload_id =
+            (self.workload_for_lease)(lease_id).ok_or(agent_core::secret_rotation::Failed)?;
+        self.store
+            .rotate(&workload_id, secret_name, value)
+            .map_err(|_| agent_core::secret_rotation::Failed)
     }
 }
 
@@ -373,5 +448,114 @@ mod base_mode_tests {
         store.materialize(&id, &one_secret()).unwrap();
         assert!(store.dir_for(&id).join("postgres_password").exists());
         let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+    use agent_core::secret_rotation::{Failed, SecretMount};
+
+    fn file(name: &str, value: &[u8]) -> SecretFile {
+        SecretFile {
+            name: name.to_string(),
+            value: value.to_vec(),
+        }
+    }
+
+    fn mounted(tmp: &tempfile::TempDir, workload: &str) -> SecretStore {
+        let store = SecretStore::allowing_disk(tmp.path().join("secrets"));
+        store
+            .materialize(workload, &[file("db-password", b"first")])
+            .unwrap();
+        store
+    }
+
+    #[test]
+    fn rotate_replaces_the_file_and_keeps_it_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = Uuid::new_v4().to_string();
+        let store = mounted(&tmp, &w);
+        store.rotate(&w, "db-password", b"second").unwrap();
+        let path = store.dir_for(&w).join("db-password");
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        assert!(!store.dir_for(&w).join(".db-password.tmp").exists());
+    }
+
+    #[test]
+    fn rotate_refuses_a_name_that_was_not_mounted_at_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = Uuid::new_v4().to_string();
+        let store = mounted(&tmp, &w);
+        assert!(store.rotate(&w, "new-name", b"x").is_err());
+        assert!(!store.dir_for(&w).join("new-name").exists());
+    }
+
+    #[test]
+    fn rotate_refuses_a_non_uuid_workload_and_a_bad_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = Uuid::new_v4().to_string();
+        let store = mounted(&tmp, &w);
+        assert!(store.rotate("../escape", "db-password", b"x").is_err());
+        assert!(store.rotate(&w, "../etc", b"x").is_err());
+    }
+
+    #[test]
+    fn rotate_refuses_an_oversize_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = Uuid::new_v4().to_string();
+        let store = mounted(&tmp, &w);
+        let big = vec![7u8; 64 * 1024 + 1];
+        assert!(store.rotate(&w, "db-password", &big).is_err());
+        assert_eq!(
+            fs::read(store.dir_for(&w).join("db-password")).unwrap(),
+            b"first"
+        );
+    }
+
+    #[test]
+    fn a_stale_temp_file_from_a_crash_does_not_block_rotation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = Uuid::new_v4().to_string();
+        let store = mounted(&tmp, &w);
+        fs::write(store.dir_for(&w).join(".db-password.tmp"), b"leftover").unwrap();
+        store.rotate(&w, "db-password", b"second").unwrap();
+        assert_eq!(
+            fs::read(store.dir_for(&w).join("db-password")).unwrap(),
+            b"second"
+        );
+    }
+
+    #[test]
+    fn a_refusal_never_carries_the_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = Uuid::new_v4().to_string();
+        let store = mounted(&tmp, &w);
+        let secret = b"hunter2-canary-value";
+        let err = store.rotate(&w, "../bad", secret).unwrap_err();
+        assert!(!format!("{err:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn lease_mount_maps_the_lease_to_its_workload_or_refuses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = Uuid::new_v4().to_string();
+        let mount = LeaseSecretMount {
+            store: mounted(&tmp, &w),
+            workload_for_lease: {
+                let w = w.clone();
+                move |lease: u64| if lease == 7 { Some(w.clone()) } else { None }
+            },
+        };
+        mount.write_atomic(7, "db-password", b"via-lease").unwrap();
+        assert_eq!(
+            fs::read(mount.store.dir_for(&w).join("db-password")).unwrap(),
+            b"via-lease"
+        );
+        assert_eq!(mount.write_atomic(8, "db-password", b"x"), Err(Failed));
     }
 }

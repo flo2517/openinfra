@@ -335,6 +335,21 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         crate::secrets::refuse_database_block(request.database.as_ref())
             .map_err(|reason| format!("the spec's database block is refused: {reason}"))?;
 
+        // -- ADR-051 §4: persist the lease's rotation binding (the TSI public
+        // key the sealed spec commits, and the secret names) before the deploy,
+        // so a restarted Agent can still verify and apply SecretUpdates. It is
+        // written from the consumer-signed spec only, and write-once: a binding
+        // that differs from a stored one is refused, never replaced.
+        if !request.tsi_public_key.is_empty() || !request.secrets.is_empty() {
+            let binding = agent_core::local_state::RotationBinding {
+                tsi_public_key: request.tsi_public_key.clone(),
+                secret_names: request.secrets.iter().map(|s| s.name.clone()).collect(),
+            };
+            self.local_state
+                .store_rotation_binding(&lease_id.to_string(), &binding)
+                .map_err(|error| format!("the rotation binding is not stored: {error}"))?;
+        }
+
         // -- The chain fills the lease-sourced fields (module doc): the
         // spec body's own lease_id/lease_end are overwritten, never trusted.
         if request.workload_id.is_empty() {

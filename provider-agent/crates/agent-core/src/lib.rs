@@ -3,6 +3,7 @@ pub mod callerauth;
 pub mod composite;
 pub mod disconnect;
 pub mod endpoint_pool;
+pub mod endpoint_proof;
 pub mod epoch_fence;
 pub mod errors;
 pub mod eventlog;
@@ -14,13 +15,17 @@ pub mod local_state;
 pub mod observation;
 pub mod portal_keys;
 pub mod queue_entry;
+pub mod secret_pull;
+pub mod secret_rotation;
 pub mod secret_update;
+pub mod tenant;
 pub mod tenant_metrics;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub use portal_keys::{PortalKeyError, PortalKeys};
+pub use tenant::TenantAccount;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AgentConfig {
@@ -51,6 +56,46 @@ pub struct AgentConfig {
     /// must turn it on and give it an address.
     #[serde(default)]
     pub tenant_listener: TenantListenerSettings,
+    /// ADR-051 §4 live rotation: the secret-sync pass. Off by default, so a config
+    /// written before this field existed changes nothing.
+    #[serde(default)]
+    pub secret_sync: SecretSyncSettings,
+}
+
+/// ADR-051 §4: the pass that pulls signed SecretUpdates from the mailboxes and
+/// applies them to the running workloads' secret mounts.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct SecretSyncSettings {
+    /// Off by default. Only pull-mode Agents run the pass.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Seconds between passes. Values below `MIN_SECRET_SYNC_INTERVAL_SECS`
+    /// are raised to it.
+    #[serde(default = "default_secret_sync_interval_secs")]
+    pub interval_secs: u64,
+}
+
+/// The shortest pass interval. A tighter loop would hammer every mailbox.
+pub const MIN_SECRET_SYNC_INTERVAL_SECS: u64 = 10;
+
+fn default_secret_sync_interval_secs() -> u64 {
+    60
+}
+
+impl Default for SecretSyncSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_secs: default_secret_sync_interval_secs(),
+        }
+    }
+}
+
+impl SecretSyncSettings {
+    /// The effective interval: the configured value, never below the minimum.
+    pub fn effective_interval_secs(&self) -> u64 {
+        self.interval_secs.max(MIN_SECRET_SYNC_INTERVAL_SECS)
+    }
 }
 
 /// The storage node of ADR-068 §2: tenants' encrypted blobs on this
@@ -868,6 +913,7 @@ impl Default for AgentConfig {
             tenant_callers: TenantCallersSettings::default(),
             functions: FunctionsSettings::default(),
             tenant_listener: TenantListenerSettings::default(),
+            secret_sync: SecretSyncSettings::default(),
         }
     }
 }
@@ -1081,5 +1127,34 @@ mod function_config_tests {
             validate_functions(&static_lease).is_ok(),
             "static leases keep working"
         );
+    }
+}
+
+#[cfg(test)]
+mod secret_sync_settings_tests {
+    use super::*;
+
+    #[test]
+    fn the_pass_is_off_by_default_and_the_interval_has_a_floor() {
+        let settings = SecretSyncSettings::default();
+        assert!(!settings.enabled);
+        assert_eq!(settings.effective_interval_secs(), 60);
+        let fast = SecretSyncSettings {
+            enabled: true,
+            interval_secs: 1,
+        };
+        assert_eq!(
+            fast.effective_interval_secs(),
+            MIN_SECRET_SYNC_INTERVAL_SECS
+        );
+    }
+
+    #[test]
+    fn a_config_without_the_section_loads_with_the_pass_off() {
+        let config: AgentConfig = AgentConfig::default();
+        let mut value = serde_yaml::to_value(&config).expect("to yaml");
+        value.as_mapping_mut().expect("map").remove("secret_sync");
+        let loaded: AgentConfig = serde_yaml::from_value(value).expect("loads");
+        assert!(!loaded.secret_sync.enabled);
     }
 }
