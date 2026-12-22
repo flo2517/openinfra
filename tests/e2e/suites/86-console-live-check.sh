@@ -34,8 +34,9 @@ log_file="$log_dir/86-console-live-check.log"
 # The Compose provider-agent runs chain_mode: off, so it never announces an
 # offer (the first run of this suite failed on exactly that). Like suite 60's
 # verify Agent, this one joins through the Control Plane, runs on the host and
-# announces its own offer once Active (ADR-049 section 2). Its chain account is
-# its identity key (ADR-044 section 1.2), which is the offer account read below.
+# announces its own offer once Active (ADR-049 section 2). The offer is read under
+# the Agent's chain account, as `agent-cli account` reports it (suite 70 does the
+# same), which is not necessarily the id the join prints.
 test_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$test_dir\""
 peer_id="$(blockchain_node_peer_id)" || fail "cannot discover blockchain-node's p2p peer id"
@@ -49,21 +50,31 @@ provider_id="$(start_chain_verify_agent "$agent_dir" "$agent_port" "$chain_spec_
   || fail "the verify Agent failed to join/start"
 [[ "$provider_id" =~ ^[0-9a-f]{64}$ ]] || fail "the verify Agent's provider id is not 64-hex: '$provider_id'"
 log "verify Agent joined as $provider_id (chain_mode: verify, light_client, port $agent_port)"
+agent_chain_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account)" \
+  || fail "could not derive the verify Agent's chain account (agent-cli account in $agent_dir)"
+[[ "$agent_chain_account" =~ ^[0-9a-f]{64}$ ]] || fail "the verify Agent's chain account is not 64-hex: '$agent_chain_account'"
+log "chain account from agent-cli account: $agent_chain_account (join id: $provider_id)"
 offer_log="${E2E_LOG_DIR:-$(mktemp -d)}/86-agent-offer.log"
 mkdir -p "$(dirname "$offer_log")"
-if ! wait_until 180 5 "the verify Agent's on-chain resource offer (account $provider_id)" \
-  "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$provider_id"; then
+if ! wait_until 180 5 "the verify Agent's on-chain resource offer (account $agent_chain_account)" \
+  "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_chain_account"; then
   # The Agent's work dir is removed at cleanup, so keep its start log's offer and
   # chain lines for the report (the Agent's log carries no key material).
   {
     echo "--- verify Agent start.log: offer, chain, error and status lines (last 200) ---"
     grep -iE 'offer|announce|chain|error|warn|active|bond' "$agent_dir/start.log" 2>/dev/null | tail -n 200 || true
     echo "--- chainverify offer output ---"
-    "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$provider_id" 2>&1 || true
+    "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_chain_account" 2>&1 || true
+    echo "--- node heads (best and finalized) ---"
+    for m in system_health chain_getHeader chain_getFinalizedHead; do
+      curl -s --max-time 10 -H 'content-type: application/json' \
+        --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$m\",\"params\":[]}" "$chain_rpc" || echo "$m: no reply"
+      echo
+    done
   } > "$offer_log"
   # Printed here too: the job log is the report when the artifact cannot be read.
   cat "$offer_log"
-  fail "the verify Agent's on-chain resource offer never landed within 180s (account $provider_id); its log lines are in $offer_log"
+  fail "the verify Agent's on-chain resource offer never landed within 180s (account $agent_chain_account); its log lines are in $offer_log"
 fi
 log "the verify Agent's on-chain offer is present"
 
