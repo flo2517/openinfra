@@ -759,6 +759,11 @@ async fn handle_start(dev: bool) -> Result<()> {
     // disconnect gate is dropped in `pull` mode inside agent-api (ADR-044
     // §5 amending ADR-028 §2: the chain is the anchor for new work).
     let chain_verifier = agent_chain::build_verifier(&config.chain).await?;
+    // Minimum terms are read from the chain: without one, every deploy would
+    // be refused, so say so at start instead.
+    if config.chain.payment.is_some() && chain_verifier.is_none() {
+        anyhow::bail!("chain.payment needs a chain source: set chain_mode to verify or pull");
+    }
     // ADR-077: the loopback OCI mirror starts only when the owner turns it on.
     let image_layers_dir = config
         .executor
@@ -1274,6 +1279,9 @@ async fn handle_start(dev: bool) -> Result<()> {
                                 },
                             );
                         }
+                    }
+                    if let Some(settings) = config.chain.payment.clone() {
+                        handler = handler.with_payment_terms(settings, account);
                     }
                     let handler = Arc::new(handler);
                     Some(Arc::new(

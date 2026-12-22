@@ -459,6 +459,55 @@ impl AgentGrpcServer {
         }
     }
 
+    /// The provider's minimum terms (`[chain.payment]`), for a workload not
+    /// yet started. Unset lets every verified deploy through.
+    async fn check_payment(&self, req: &DeployRequest) -> Result<(), Status> {
+        let Some(settings) = self.config.chain.payment.as_ref() else {
+            return Ok(());
+        };
+        let refused = |reason: String| {
+            warn!(
+                lease_id = %req.lease_id,
+                workload_id = %req.workload_id,
+                %reason,
+                "deploy refused: escrow terms"
+            );
+            Status::failed_precondition(format!(
+                "escrow_terms (lease_id={}, workload_id={}): {reason}",
+                req.lease_id, req.workload_id
+            ))
+        };
+        let Some(chain) = self.chain.as_ref() else {
+            return Err(refused("no chain to read the escrow from".into()));
+        };
+        let records = self
+            .local_state
+            .workloads_for_lease(&req.lease_id)
+            .map_err(|error| Status::internal(format!("local state read failed: {error}")))?;
+        if records
+            .iter()
+            .any(|record| record.workload_id == req.workload_id && record.phase.consumes_capacity())
+        {
+            return Ok(());
+        }
+        let lease_id: u64 = req
+            .lease_id
+            .parse()
+            .map_err(|_| refused("the lease id is not a chain lease id".into()))?;
+        let account = self.chain_account().await?;
+        let budget = Duration::from_secs(self.config.chain.verification_timeout_secs);
+        match tokio::time::timeout(
+            budget,
+            agent_chain::terms::check(&**chain, settings, lease_id, &account, &asked_limits(req)),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(refusal)) => Err(refused(refusal.to_string())),
+            Err(_elapsed) => Err(refused("the chain did not answer in time".into())),
+        }
+    }
+
     /// This Agent's on-chain account: its Ed25519 identity public key
     /// (ADR-044 §1.2 -- the same 32-byte key the Control Plane bridge
     /// registered the provider under, so check 1 compares the lease's
@@ -659,6 +708,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                 }
             }
         }
+        self.check_payment(&req).await?;
 
         let (tx, rx) = oneshot::channel();
 
@@ -1098,6 +1148,30 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
 //     (verification_timeout_secs, default 10 s); expiry = refusal, never a
 //     hang and never a pass.
 // ---------------------------------------------------------------------------
+
+/// What a deploy asks for, in the units of the escrow's usage limits: the
+/// committed definition's requirements, or the pushed limits where higher.
+/// Egress is in megabits there and bills as megabytes, rounded up.
+pub(crate) fn asked_limits(req: &DeployRequest) -> agent_chain::payout::Limits {
+    let requirements = crate::openinfra::shared::v1::WorkloadDefinition::decode(
+        req.workload_definition.as_slice(),
+    )
+    .ok()
+    .and_then(|definition| definition.requirements)
+    .unwrap_or_default();
+    let limits = req.limits.unwrap_or_default();
+    let cpu = f64::from(requirements.cpu.max(limits.cpu_cores));
+    let egress_mbps = requirements
+        .bandwidth
+        .map_or(0, |bandwidth| bandwidth.egress_mbps)
+        .max(limits.egress_mbps);
+    agent_chain::payout::Limits {
+        cpu_millicores: (cpu * 1000.0).round() as u32,
+        ram_mb: requirements.ram_mb.max(limits.memory_mb).max(0) as u64,
+        storage_gb: requirements.storage_gb.max(0) as u64,
+        network_mb_per_second: (egress_mbps.max(0) as u64).div_ceil(8),
+    }
+}
 
 /// The canonical commitment formula, byte-identical to the Control Plane's
 /// `canonicalResourceHash` (control-plane/internal/orchestrator/worker.go:
@@ -4044,6 +4118,50 @@ mod tests {
             .add_metering_usage("workload-7", "7", Default::default())
             .expect("totals");
         assert_eq!(totals.cpu_core_seconds, 900);
+    }
+
+    /// With minimum terms set, a verified push on a lease with no escrow is
+    /// refused; without them the same push passes (the test below).
+    #[tokio::test]
+    async fn a_push_is_refused_when_the_lease_has_no_escrow_and_terms_are_asked() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let definition = definition(2.0, 4096, None);
+        let image =
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &lease_for(account, &definition, image));
+        let mut config = AgentConfig::default();
+        config.chain.payment = Some(agent_core::PaymentSettings {
+            min_price_cpu_core_second: 1,
+            min_price_ram_mb_second: 0,
+            min_price_storage_gb_second: 0,
+            min_price_network_mb: 0,
+            min_funded_secs: 3_600,
+            metering_schema_version: 1,
+        });
+        let (server, mut receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(Arc::clone(&chain) as Arc<dyn ChainVerifier>),
+            None,
+            config,
+        );
+        let request = Request::new(deploy_request(
+            "workload-7",
+            "7",
+            image,
+            definition,
+            Some(limits(2.0, 4096, 0)),
+        ));
+        let refusal = server.deploy(request).await.expect_err("refused");
+        assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            refusal.message().contains("escrow_terms")
+                && refusal.message().contains("has no escrow"),
+            "{}",
+            refusal.message()
+        );
+        assert!(receiver.try_recv().is_err(), "nothing reached the executor");
     }
 
     #[tokio::test]

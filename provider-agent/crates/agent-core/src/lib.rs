@@ -707,6 +707,41 @@ pub struct ChainSettings {
     /// Agent's other provider-signed writes.
     #[serde(default = "default_payout_release_daily_limit")]
     pub payout_release_daily_limit: u32,
+    /// What this provider asks before it starts a tenant's workload. Absent
+    /// (the default) starts any lease, funded or not. Present, the Agent
+    /// reads the lease's escrow and starts only on terms at least these.
+    /// Needs `chain_mode = verify|pull`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment: Option<PaymentSettings>,
+}
+
+/// The provider's minimum terms (`[chain.payment]`). Prices are in the unit of
+/// the escrow's price schedule; a minimum left out is zero.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PaymentSettings {
+    #[serde(default)]
+    pub min_price_cpu_core_second: u64,
+    #[serde(default)]
+    pub min_price_ram_mb_second: u64,
+    #[serde(default)]
+    pub min_price_storage_gb_second: u64,
+    #[serde(default)]
+    pub min_price_network_mb: u64,
+    /// The escrow must still cover this long at the lease's full limits.
+    #[serde(default = "default_min_funded_secs")]
+    pub min_funded_secs: u64,
+    /// The metering schema the escrow must name.
+    #[serde(default = "default_accepted_schema_version")]
+    pub metering_schema_version: u16,
+}
+
+fn default_min_funded_secs() -> u64 {
+    3_600
+}
+
+fn default_accepted_schema_version() -> u16 {
+    1
 }
 
 fn default_payout_release_daily_limit() -> u32 {
@@ -779,6 +814,7 @@ impl Default for ChainSettings {
             bond_amount: None,
             bond_fee_float: default_bond_fee_float(),
             payout_release_daily_limit: default_payout_release_daily_limit(),
+            payment: None,
         }
     }
 }

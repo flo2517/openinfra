@@ -252,6 +252,102 @@ pub fn decode_escrow_facts(bytes: &[u8]) -> Result<EscrowFacts, CodecError> {
     })
 }
 
+/// What the tenant committed at funding, for the check the Agent makes before
+/// it starts a workload (`crate::terms`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FundedTerms {
+    pub payer: [u8; 32],
+    pub provider: [u8; 32],
+    pub lease_id: u64,
+    pub max_charge: u64,
+    pub price: Price,
+    pub schema_version: u16,
+    /// Open: neither completed, refunded, disputed nor degraded.
+    pub funded: bool,
+    pub cumulative_charged: u64,
+}
+
+/// `pallet_escrow::PriceSchedule`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Price {
+    pub cpu_core_second: u64,
+    pub ram_mb_second: u64,
+    pub storage_gb_second: u64,
+    pub network_mb: u64,
+}
+
+/// `pallet_escrow::UsageLimits`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub cpu_millicores: u32,
+    pub ram_mb: u64,
+    pub storage_gb: u64,
+    pub network_mb_per_second: u64,
+}
+
+/// Decodes a whole `EscrowRecord`, like [`decode_escrow_facts`].
+pub fn decode_funded_terms(bytes: &[u8]) -> Result<FundedTerms, CodecError> {
+    let facts = decode_escrow_facts(bytes)?;
+    let mut reader = Reader {
+        bytes,
+        what: "Escrows value",
+    };
+    let mut payer = [0u8; 32];
+    payer.copy_from_slice(reader.take(32)?);
+    reader.take(32)?; // provider
+    let lease_id = reader.u64()?;
+    let max_charge = reader.u64()?;
+    let price = Price {
+        cpu_core_second: reader.u64()?,
+        ram_mb_second: reader.u64()?,
+        storage_gb_second: reader.u64()?,
+        network_mb: reader.u64()?,
+    };
+    let mut schema = [0u8; 2];
+    schema.copy_from_slice(reader.take(2)?);
+    reader.take(8 + 1 + 4)?; // last_evidence_sequence, state, funded_at
+    if reader.some()? {
+        reader.u32()?; // settled_at
+    }
+    reader.take(1)?; // disputed_once
+    let cumulative_charged = reader.u64()?;
+    Ok(FundedTerms {
+        payer,
+        provider: facts.provider,
+        lease_id,
+        max_charge,
+        price,
+        schema_version: u16::from_le_bytes(schema),
+        funded: facts.funded,
+        cumulative_charged,
+    })
+}
+
+/// `pallet_escrow::EscrowTerms[lease_id]`: the usage limits of a funded escrow.
+pub fn billing_limits_storage_key(lease_id: u64) -> Vec<u8> {
+    codec::map_storage_key(
+        ESCROW_PALLET_NAME,
+        "EscrowTerms",
+        &codec::encode_u64_key(lease_id),
+    )
+}
+
+pub fn decode_billing_limits(bytes: &[u8]) -> Result<Limits, CodecError> {
+    let mut reader = Reader {
+        bytes,
+        what: "EscrowTerms value",
+    };
+    let limits = Limits {
+        cpu_millicores: reader.u32()?,
+        ram_mb: reader.u64()?,
+        storage_gb: reader.u64()?,
+        network_mb_per_second: reader.u64()?,
+    };
+    reader.u64()?; // funded_at_secs
+    reader.finish()?;
+    Ok(limits)
+}
+
 /// `pallet_escrow::SettledUsage[lease_id]` (absent means all zero).
 pub fn settled_usage_storage_key(lease_id: u64) -> Vec<u8> {
     codec::map_storage_key(
