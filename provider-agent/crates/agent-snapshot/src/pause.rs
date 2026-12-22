@@ -152,7 +152,12 @@ fn sync_parent(path: &Path) -> io::Result<()> {
 /// Resumes the named containers that are paused. A container that is not paused is
 /// left alone. The record is cleared only when every one has resumed; otherwise it
 /// stays, and the next recovery tries again.
-fn release(rt: &dyn Runtime, record: &PauseRecord, ids: &[String]) -> Result<(), PauseError> {
+fn release(
+    rt: &dyn Runtime,
+    record: &PauseRecord,
+    ids: &[String],
+    clear: bool,
+) -> Result<(), PauseError> {
     let mut failed = Vec::new();
     for id in ids {
         match rt.is_paused(id) {
@@ -169,7 +174,11 @@ fn release(rt: &dyn Runtime, record: &PauseRecord, ids: &[String]) -> Result<(),
     if !failed.is_empty() {
         return Err(PauseError::Runtime(failed.join("; ")));
     }
-    record.clear()?;
+    // Only the pass's final release clears the record. A watchdog release leaves it
+    // in place, so every container a pass pauses is named until the pass ends.
+    if clear {
+        record.clear()?;
+    }
     Ok(())
 }
 
@@ -177,7 +186,7 @@ fn release(rt: &dyn Runtime, record: &PauseRecord, ids: &[String]) -> Result<(),
 /// record is cleared.
 pub fn recover(rt: &dyn Runtime, record: &PauseRecord) -> Result<(), PauseError> {
     let ids = record.read()?;
-    release(rt, record, &ids)
+    release(rt, record, &ids, true)
 }
 
 pub use agent_core::gate::{Gate, StartMounts};
@@ -246,7 +255,7 @@ pub fn read_in_one_moment<T, E: Display>(
         s.spawn(move || {
             if let Err(RecvTimeoutError::Timeout) = cancelled.recv_timeout(ceiling) {
                 expired_ref.store(true, Ordering::SeqCst);
-                let _ = guard_ref.resume();
+                let _ = guard_ref.unpause_only();
             }
         });
         let body = pause_then_read(rt, flush, volume, &ids, &expired, read);
@@ -278,6 +287,14 @@ fn pause_then_read<T, E: Display>(
     read: impl FnOnce() -> Result<T, E>,
 ) -> Result<Result<T, E>, PauseError> {
     for id in ids {
+        // No container is paused once the ceiling has passed: the watchdog has
+        // already resumed the ones paused so far, and the final release resumes
+        // the rest.
+        if expired.load(Ordering::SeqCst) {
+            return Err(PauseError::Runtime(
+                "the ceiling passed before every container was paused".into(),
+            ));
+        }
         rt.pause(id)
             .map_err(|e| PauseError::Runtime(format!("pause {id}: {e}")))?;
     }
@@ -305,12 +322,22 @@ struct ResumeOnDrop<'a> {
 }
 
 impl ResumeOnDrop<'_> {
+    /// The pass's final release: resumes its containers and clears the record.
     fn resume(&self) -> Result<(), PauseError> {
+        self.release(true)
+    }
+
+    /// The watchdog's release: resumes the containers and keeps the record.
+    fn unpause_only(&self) -> Result<(), PauseError> {
+        self.release(false)
+    }
+
+    fn release(&self, clear: bool) -> Result<(), PauseError> {
         // A process-wide lock would serialise releases; the record and runtime
         // calls are already idempotent, so one thread's release is enough.
         static RELEASE: Mutex<()> = Mutex::new(());
         let _g = RELEASE.lock().unwrap_or_else(|p| p.into_inner());
-        release(self.rt, self.record, &self.ids)
+        release(self.rt, self.record, &self.ids, clear)
     }
 }
 
@@ -334,6 +361,7 @@ mod tests {
         fail_pause: Option<String>,
         fail_unpause: Mutex<BTreeSet<String>>,
         pause_delay: Duration,
+        pause_calls: Mutex<Vec<String>>,
     }
 
     impl Fake {
@@ -381,6 +409,7 @@ mod tests {
             if self.fail_pause.as_deref() == Some(c) {
                 return Err("pause refused".into());
             }
+            self.pause_calls.lock().unwrap().push(c.to_string());
             std::thread::sleep(self.pause_delay);
             self.state.lock().unwrap().insert(c.to_string(), true);
             Ok(())
@@ -827,6 +856,48 @@ mod tests {
         assert!(
             !read_ran.load(Ordering::SeqCst),
             "the read ran past the ceiling"
+        );
+        assert!(rt.paused_now().is_empty(), "the workload stayed paused");
+        assert!(!record.exists());
+    }
+
+    #[test]
+    fn pz2_no_container_is_paused_after_the_ceiling_has_passed() {
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let names = ["a", "b", "c"];
+        let rt = Arc::new(Fake {
+            mounts: names
+                .iter()
+                .map(|n| Mount {
+                    container: n.to_string(),
+                    agent_owned: true,
+                })
+                .collect(),
+            state: Mutex::new(names.iter().map(|n| (n.to_string(), false)).collect()),
+            // Each pause call outlasts the ceiling, so the ceiling passes during "a".
+            pause_delay: Duration::from_millis(600),
+            ..Default::default()
+        });
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        let err = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            &volume,
+            Duration::from_millis(300),
+            || Ok::<_, String>(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PauseError::CeilingExceeded(_)), "got {err:?}");
+        assert_eq!(
+            *rt.pause_calls.lock().unwrap(),
+            vec!["a".to_string()],
+            "a pause call started after the ceiling had passed"
         );
         assert!(rt.paused_now().is_empty(), "the workload stayed paused");
         assert!(!record.exists());
