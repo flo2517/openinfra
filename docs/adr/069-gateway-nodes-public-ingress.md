@@ -147,3 +147,61 @@ GP3e (replay across a head that reads lower, and across a restart): the Agent ke
 
 **Decided 2026-12-22 by the owner (open question 1, bond).** The gateway bond starts at 100, in the same unit as the validator dispute bond. Governance can change it. Reasoning: a gateway can disrupt traffic but holds no data, so it is priced below a provider's stake of 1,000. The amount is the owner's decision.
 
+## Amendment 2: what the gateway reads, and the tenant's ingress declaration (Proposed, 2026-12-22)
+
+Refs #54. Proposed; security reads this text together with the code before the coordinator decides.
+
+### 1. What the gateway reads from finalized state
+
+Read-only, at one finalized block, for each lease of a group:
+
+- **(a) Lease status.** `pallet-lease` `Leases`: whether the lease is `Active`. The Agent already reads this under ADR-044 §2, so the gateway is a second reader of the same storage. Nothing new is stored.
+- **(b) Provider key and account.** `pallet-provider-registry`: the provider's composite public key and account. They are used for the endpoint proof (Amendment 1). The key comes from finalized state, never from the responder (GP4).
+- **(c) The tenant's ingress declaration.** Described in §2. It is not on chain.
+
+The gateway writes nothing to the chain.
+
+### 2. The ingress declaration
+
+The declaration is a small record the tenant signs and sends to the gateways it chooses. It is not the spec. The full spec, with the image, settings and sealed data, is never sent to a gateway (ADR-045).
+
+Fields, in this order, fixed width or length-prefixed:
+
+1. the route label: 1 to 63 bytes, lowercase letters, digits and hyphens. It is for display only;
+2. the route suffix: 16 bytes, the first 128 bits of the BLAKE2b-256 of the tenant's composite public key (the same anchor as ADR-068 Amendment 1 §2's `grant_key_id`);
+3. the lease id, u64 big endian;
+4. the workload port, u16 big endian;
+5. the chain's genesis hash, 32 bytes;
+6. the tenant's account, 32 bytes: the Ed25519 half of the composite key;
+7. the allowed gateway accounts: a count (u16), then each 32-byte account, sorted and without duplicates, at most 64;
+8. the revision, u64 big endian, strictly increasing per lease;
+9. the expiry, a finalized block number, u64 big endian.
+
+The signature is the composite signature (ADR-050 §1) over those bytes, under the context `openinfra/gateway-ingress/v1`. The composite public key travels with the declaration.
+
+### 3. What a gateway checks, in order
+
+1. The composite public key's Ed25519 half equals the tenant account on the finalized lease. The lease's tenant is read from finalized state. This is the same binding ADR-068 Amendment 1 uses for the read grant.
+2. The route suffix equals the first 16 bytes of the BLAKE2b-256 of the composite public key.
+3. The composite signature verifies over the declaration bytes.
+4. The lease is `Active` at the finalized block read.
+5. The gateway's own account is in the allowed list.
+6. The revision is higher than the last revision this gateway accepted for the lease. The last revision is stored on the gateway's disk, written atomically before the route opens, so a restart is not a replay window.
+7. The expiry is later than the finalized block.
+
+A failed check opens no route. A route ends at the declaration's expiry, when the lease leaves `Active`, or when a newer revision removes it. The revocation bound of §3 of this ADR still applies.
+
+### 4. Limit of the first link
+
+Until the ML-DSA half of tenant keys is on chain, the link from the tenant account to the declaration rests on the Ed25519 half alone, as in ADR-050 stage 1. The ML-DSA half is bound by the route suffix, which is a hash over both halves. A forged ML-DSA half would change the suffix, so it cannot be substituted without changing the name.
+
+### 5. Names
+
+A first-come name is refused. A tenant could sign first and take a name that someone else chose. The suffix is derived from the tenant's own key, so two tenants cannot produce the same suffix, and only the key holder can sign for it. The label is display only, and nothing about it is unique.
+
+Human-readable domain names need proof of control of the domain, which belongs to the decentralized DNS work (#55) and is out of scope here.
+
+### 6. What the gateway learns
+
+The route label and suffix, the port, the lease, the tenant account, the allowed gateway accounts, the endpoints, and the expiry. Not the content. The label is visible to the gateway only. Nothing here is published on chain.
+
