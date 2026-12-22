@@ -803,25 +803,29 @@ for `PROVIDER_ATTESTED` only. `WORKLOAD_LIFECYCLE` keeps its terminal-snapshot t
 
 ## Amendment 3 — the tenant's signatures are its finalized calls (Proposed, 2026-12-22)
 
-Status: Proposed. A technical choice, decided by the coordinator under the repository owner's delegation. Security reads this text before any code using it goes in a PR.
+Status: Proposed. A technical choice, decided by the coordinator under the repository owner's delegation. Security reads this text and the code together before any code using it goes in a PR.
 
-Context. Only v2 leases are signed by the tenant. The tenant's account key signs `schedule_workload` and `request_completion` on chain, and those calls are finalized in blocks. On the custodial paths the Control Plane's bridge account signs both the lease and the stop, so those leases have no tenant signature. The event log holds no tenant entries and no tenant key.
+Context. A lease's scheduling call carries a version as an argument, not as state. A version 2 call is signed by the consumer's account key, and `schedule_workload` and `request_completion` are finalized in blocks. On the custodial paths the Control Plane's bridge account signs the scheduling and stop calls. The chain proves only that the signing account signed; it does not prove that the account is a tenant. The event log holds no tenant entries and no tenant key.
 
 Decision.
 
-1. **Scope.** The tenant's signatures are its finalized calls, for v2 leases only. For v3.0 the proof is K9 on a v2 lease over pull. A custodial lease is reported as `custodial, no tenant signature`, never as passed.
+1. **Scope.** K9 reads the lease's scheduling block, whose number the chain keeps, and checks the call, its signer and its version. There are three results:
+   - version 2 call signed by the consumer: checked against the tenant's signature, the proof for v3.0 over pull;
+   - version 1 call: reported as `custodial, no tenant signature`, never as passed;
+   - no scheduling record: reported as `not verified`.
+   The result names the consumer account. It never says "tenant" for an account the chain cannot tie to a tenant.
 
-2. **Commitment.** A `PROVIDER_ATTESTED` deploy entry carries `spec_commitment`, the 32-byte commitment recorded for the lease at scheduling. A lease's commitment is fixed for its life: a change of spec needs a new schedule call and a new lease. Deploy-time secrets are inside the v2 commitment. SecretUpdates after deploy are not. The v1 commitment covers the workload definition and image only. K9 compares an entry with the commitment of the lease it anchors to.
+2. **Commitment.** A `PROVIDER_ATTESTED` deploy entry carries `spec_commitment`, the first argument of `schedule_workload` (`workload_id_hash`), which the lease record keeps as `resource_hash`. K9 compares with that field. A lease's commitment is fixed for its life: a change of spec needs a new schedule call and a new lease. Deploy-time secrets are inside the v2 commitment. SecretUpdates after deploy are not. The v1 commitment covers the workload definition and image only.
    The Agent signs only a commitment it verified itself. On the pull path, that is the delivery already checked. On the push path, the Agent reads the lease's commitment from the chain and checks the received spec against it. If it cannot, the entry carries no commitment value and says `commitment not verified`, and K9 reports it as unchecked. A hash passed along by the Control Plane is never trusted.
 
 3. **Stop reason.** A stop entry carries `stop_reason`, one of:
-   - `TENANT_REQUESTED`. The Agent writes it only after reading the tenant's finalized `request_completion` for this lease itself. K9 checks that the call is in a finalized block, signed by the lease's tenant, and ordered before the entry's anchor block.
-   - `CONTROL_PLANE_REQUESTED`. The normal case in push. The Agent claims no tenant call. K9 checks that the lease record names the Control Plane as requester. On a custodial lease the result is `custodial, no tenant signature`.
-   - `LEASE_ENDED`. K9 checks that the lease record is terminal and its end block is at or before the entry's anchor block.
+   - `TENANT_REQUESTED`. The Agent writes it only when the same test as K9 passes for the lease. K9 applies that test: the lease is Completed, `TerminalLeaseBlocks[lease]` = N, the body of block N holds `request_completion(lease)` signed by the lease's consumer, and N is at or before the anchor block's number. "The lease is Completed" alone is not reading the tenant's call.
+   - `CONTROL_PLANE_REQUESTED`. The normal case in push. The lease has no requester field, so this cannot be checked on chain. On a tenant-signed lease it gets its own result and is never passed as a tenant stop. On a custodial lease the result is `custodial, no tenant signature`.
+   - `LEASE_ENDED`. K9 compares the lease's `end` with the anchor block's number. An entry before the end fails. An entry at or after the end passes only if the lease is ended. A lease that never started has no end block and cannot be `LEASE_ENDED`.
    - `GOVERNANCE`, `PROVIDER_STATEMENT`, `PROVIDER_FAULT`, `ABANDONED`. v3.0 implements no check for these. K9 reports them as `not verified`. Each needs its own exact check in a later amendment before it can pass.
-   K9 looks for the tenant's call for `TENANT_REQUESTED`, not at the lease state alone, because governance or the provider's final statement can also end a lease.
+   A reason check compares with the anchor, which the provider picks when it signs. K9 proves that the label agrees with the chain, not when the container stopped. A pass is never a proof of uptime.
 
-4. **Reading state.** A call found in a block body does not prove that it succeeded. K9 uses the lease record and its terminal block, which are kept in state. It reads the one block body of the request to confirm the call is there. No archive node is needed for this. If that block is pruned, K9 reports `not verified`. A search of the lease pallet found no removal path for lease records; security confirms this, and the code PR adds a test that pins it.
+4. **Reading state.** A call found in a block body does not prove that it succeeded. K9 uses the lease record and `TerminalLeaseBlocks`, which are never removed, and reads only the one block body it needs. No archive node is needed. If that block's body is pruned, K9 reports `not verified`. A tenant call in a block after the anchor does not pass.
 
 5. **Signer.** K9 checks that the entry's signer is the provider of the lease it anchors to. Today the anchor check only looks whether the lease id exists (EA5). The code PR adds the provider check.
 
@@ -835,9 +839,13 @@ Consequences.
 
 Tests required (in the code PR).
 
-- An entry with a `spec_commitment` that differs from the lease's commitment fails K9.
+- Three scope results: version 2 call by the consumer; version 1 call; no scheduling record.
+- An entry whose `spec_commitment` differs from `resource_hash` fails K9.
 - A `commitment not verified` entry carries no commitment value and reads as unchecked.
-- `TENANT_REQUESTED` without a finalized `request_completion` by the lease's tenant fails. `CONTROL_PLANE_REQUESTED` on a custodial lease reports `custodial, no tenant signature`.
+- `TENANT_REQUESTED` without a finalized `request_completion` by the consumer fails. A tenant call in a block after the anchor does not pass.
+- `LEASE_ENDED` before the record's end fails; at the end with the lease still Active, passes only if the lease is ended.
+- `CONTROL_PLANE_REQUESTED` on a tenant-signed lease gives its own result.
 - `GOVERNANCE` and the other unchecked reasons report `not verified`.
 - An entry signed by a key that is not the lease's provider fails.
 - An entry of the old layout is not read as the new one.
+- Lease records and `TerminalLeaseBlocks` are never removed; a lease that never started has no end block.
