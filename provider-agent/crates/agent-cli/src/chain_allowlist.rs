@@ -16,16 +16,30 @@ use crate::mtls::ValidatorAllowlist;
 /// How often the finalized active set is read again.
 const CHAIN_ALLOWLIST_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Reads the persisted list: one 64-character hex key per line. `Ok(None)`
-/// when there is no file; an unreadable line or file is an error.
-pub fn load_persisted(path: &Path) -> Result<Option<Vec<[u8; 32]>>, String> {
+/// Reads the persisted list. The first line is `genesis <hex>`: a list whose
+/// genesis is not this chain's is refused, so a copy from another chain is
+/// never loaded. Then one 64-character hex key per line. `Ok(None)` when there
+/// is no file; a wrong genesis, a bad line or an unreadable file is an error.
+pub fn load_persisted(
+    path: &Path,
+    chain_genesis: [u8; 32],
+) -> Result<Option<Vec<[u8; 32]>>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("read {}: {err}", path.display())),
     };
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let header = lines
+        .next()
+        .and_then(|line| line.strip_prefix("genesis "))
+        .and_then(decode_hex_key)
+        .ok_or_else(|| format!("{}: no genesis header", path.display()))?;
+    if header != chain_genesis {
+        return Err(format!("{}: written for another chain", path.display()));
+    }
     let mut keys = Vec::new();
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+    for line in lines {
         keys.push(
             decode_hex_key(line)
                 .ok_or_else(|| format!("{}: a line is not a 32-byte hex key", path.display()))?,
@@ -34,9 +48,10 @@ pub fn load_persisted(path: &Path) -> Result<Option<Vec<[u8; 32]>>, String> {
     Ok(Some(keys))
 }
 
-/// Writes the list atomically (a temporary file, then a rename).
-pub fn persist(path: &Path, keys: &[[u8; 32]]) -> std::io::Result<()> {
-    let mut text = String::new();
+/// Writes the list atomically (a temporary file, then a rename), with the
+/// chain genesis as its first line.
+pub fn persist(path: &Path, chain_genesis: [u8; 32], keys: &[[u8; 32]]) -> std::io::Result<()> {
+    let mut text = format!("genesis {}\n", encode_hex_key(&chain_genesis));
     for key in keys {
         text.push_str(&encode_hex_key(key));
         text.push('\n');
@@ -50,7 +65,14 @@ pub fn persist(path: &Path, keys: &[[u8; 32]]) -> std::io::Result<()> {
 /// every `CHAIN_ALLOWLIST_INTERVAL`, persisting each good read. A failed read
 /// keeps the last list in force and is logged.
 pub fn spawn(verifier: Arc<dyn ChainVerifier>, allowlist: ValidatorAllowlist, path: PathBuf) {
-    match load_persisted(&path) {
+    let genesis = match verifier.genesis_hash() {
+        Some(genesis) => genesis,
+        None => {
+            warn!("validator allowlist: the chain source has no genesis; the on-disk copy is not used");
+            [0u8; 32]
+        }
+    };
+    match load_persisted(&path, genesis) {
         Ok(Some(keys)) => {
             info!(
                 count = keys.len(),
@@ -69,7 +91,7 @@ pub fn spawn(verifier: Arc<dyn ChainVerifier>, allowlist: ValidatorAllowlist, pa
             ticker.tick().await;
             match verifier.read_active_validator_set().await {
                 Ok(keys) => {
-                    if let Err(err) = persist(&path, &keys) {
+                    if let Err(err) = persist(&path, genesis, &keys) {
                         warn!(error = %err, "validator allowlist: could not persist the finalized list");
                     }
                     allowlist.set_from_chain(keys);
@@ -112,15 +134,15 @@ mod tests {
     fn a_persisted_list_round_trips() {
         let path = temp_path("roundtrip");
         let keys = vec![[0x11u8; 32], [0xabu8; 32]];
-        persist(&path, &keys).unwrap();
-        assert_eq!(load_persisted(&path).unwrap(), Some(keys));
+        persist(&path, [0x77u8; 32], &keys).unwrap();
+        assert_eq!(load_persisted(&path, [0x77u8; 32]).unwrap(), Some(keys));
     }
 
     #[test]
     fn a_missing_file_is_no_list_not_an_error() {
         let path = temp_path("missing");
         let _ = std::fs::remove_file(&path);
-        assert_eq!(load_persisted(&path).unwrap(), None);
+        assert_eq!(load_persisted(&path, [0x77u8; 32]).unwrap(), None);
     }
 
     #[test]
@@ -128,10 +150,21 @@ mod tests {
         let path = temp_path("corrupt");
         std::fs::write(
             &path,
-            format!("{}\nnot-a-key\n", encode_hex_key(&[0x22u8; 32])),
+            format!(
+                "genesis {}\n{}\nnot-a-key\n",
+                encode_hex_key(&[0x77u8; 32]),
+                encode_hex_key(&[0x22u8; 32])
+            ),
         )
         .unwrap();
-        assert!(load_persisted(&path).is_err());
+        assert!(load_persisted(&path, [0x77u8; 32]).is_err());
+    }
+
+    #[test]
+    fn a_list_from_another_chain_is_refused() {
+        let path = temp_path("other-chain");
+        persist(&path, [0x01u8; 32], &[[0x02u8; 32]]).unwrap();
+        assert!(load_persisted(&path, [0x03u8; 32]).is_err());
     }
 
     #[test]
