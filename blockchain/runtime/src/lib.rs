@@ -16,6 +16,8 @@ use polkadot_sdk::{
 };
 
 mod migrations;
+mod signature;
+pub use signature::AccountSignature;
 // Golden-byte fixtures (issue #276 item 1): the cross-workspace encoding
 // contract with `provider-agent/crates/agent-chain` -- test-only, no
 // production code path.
@@ -2799,7 +2801,17 @@ impl pallet_provider_slashing::Config for Runtime {
     type WeightInfo = ();
 }
 
-type Block = frame::runtime::types_common::BlockOf<Runtime, TxExtension>;
+/// FRAME's `types_common::BlockOf` with [`AccountSignature`] in place of
+/// `MultiSignature`.
+type Block = sp_runtime::generic::Block<
+    sp_runtime::generic::Header<u32, sp_runtime::traits::BlakeTwo256>,
+    sp_runtime::generic::UncheckedExtrinsic<
+        sp_runtime::MultiAddress<sp_runtime::AccountId32, ()>,
+        RuntimeCall,
+        AccountSignature,
+        TxExtension,
+    >,
+>;
 type RuntimeExecutive =
     Executive<Runtime, Block, frame_system::ChainContext<Runtime>, Runtime, AllPalletsWithSystem>;
 
@@ -5189,7 +5201,7 @@ mod tests {
     fn assemble_extrinsic(
         account: &[u8; 32],
         sig_type: u8,
-        signature: &[u8; 64],
+        signature: &[u8],
         call: &RuntimeCall,
         anchor: u64,
     ) -> Vec<u8> {
@@ -5401,6 +5413,26 @@ mod tests {
                 format!("{err:?}").contains("BadProof"),
                 "the refusal must name the signature check, got {err:?}"
             );
+
+            // ADR-049 test 10: a secp256k1 account cannot sign, although
+            // its signature is a correct one over this very payload.
+            let ec_pair = sp_core::ecdsa::Pair::from_seed(&[0xEC_u8; 32]);
+            let ec_public: [u8; 32] = sp_io::hashing::blake2_256(ec_pair.public().as_ref());
+            let ec_payload = signing_payload_for(&ed_call, &genesis, anchor, &anchor_hash);
+            let ec_sig = ec_pair.sign(&ec_payload);
+            assert!(sp_runtime::traits::Verify::verify(
+                &sp_runtime::MultiSignature::from(ec_sig),
+                &ec_payload[..],
+                &interface::AccountId::from(ec_public),
+            ));
+            let ec_bytes =
+                assemble_extrinsic(&ec_public, 0x02, ec_sig.as_ref(), &ed_call, anchor);
+            let ec_xt =
+                <Block as frame::traits::Block>::Extrinsic::decode(&mut ec_bytes.as_slice())
+                    .expect("the wire format is unchanged");
+            let err = RuntimeExecutive::apply_extrinsic(ec_xt)
+                .expect_err("a secp256k1 signature must be refused");
+            assert!(format!("{err:?}").contains("BadProof"), "got {err:?}");
         });
     }
 
