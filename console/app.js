@@ -58,13 +58,25 @@ async function main() {
     return;
   }
 
+  // Diagnostics for the live check: the last smoldot logs and errors, kept in memory only.
+  const diagnostics = [];
+  const note = (line) => {
+    diagnostics.push(line);
+    if (diagnostics.length > 200) diagnostics.shift();
+  };
+  window.openinfraDiagnostics = diagnostics;
+
   let last = null;
   const tick = () => renderStatus(describeStatus(last, Date.now()));
   let refreshTimer = null;
 
   const connection = connectChain({
     chainSpec,
-    onError: (message) => renderStatus({ state: 'error', text: 'Erreur du client léger : ' + message }),
+    onLog: ({ level, target, message }) => note(`smoldot[${level}] ${target}: ${message}`),
+    onError: (message) => {
+      note('error: ' + message);
+      renderStatus({ state: 'error', text: 'Erreur du client léger : ' + message });
+    },
     onNotification: (message) => {
       if (message.method !== 'chain_finalizedHead') return;
       const head = parseFinalizedHeader(message.params && message.params.result);
@@ -79,6 +91,7 @@ async function main() {
       const result = await listProviders((method, params) => connection.request(method, params), RESOURCE_MARKET_BOUNDS);
       renderCatalogue(result);
     } catch (error) {
+      note('catalogue: ' + error.message);
       catalogueStatus.textContent = 'Lecture du catalogue impossible : ' + error.message;
     }
   };
