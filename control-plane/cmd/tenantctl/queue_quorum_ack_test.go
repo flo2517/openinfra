@@ -9,6 +9,7 @@ import (
 
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/queueentry"
+	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 )
 
 // ackWorld is a world where every replica holds entry X at sequence 1 and a
@@ -42,8 +43,11 @@ func newAckWorld(t *testing.T, p *compositesig.PrivateKey, holders int, nodes in
 // read creates the leases on the given replicas by receiving from them.
 func (a *ackWorld) receiveOn(t *testing.T, idx ...int) {
 	t.Helper()
+	// A lease comes from a receive with visibility; the read itself takes none.
+	lease := &queuev1.ReceiveRequest{QueueId: a.w.req.QueueId, ProducerKey: a.w.req.ProducerKey,
+		VisibilityBlocks: 10, MaxReceives: 3}
 	for _, i := range idx {
-		if _, err := receiveFrom(a.w.flags, a.w.req)(a.w.replicas[i]); err != nil {
+		if _, err := receiveFrom(a.w.flags, lease)(a.w.replicas[i]); err != nil {
 			t.Fatalf("receive on replica %d: %v", i, err)
 		}
 	}

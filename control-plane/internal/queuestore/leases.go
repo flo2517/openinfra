@@ -253,6 +253,28 @@ func (s *Store) Receive(queueID []byte, producer, consumer [32]byte, visibilityB
 	return Stored{}, ErrNotFound
 }
 
+// Peek returns the oldest message this consumer has neither acked nor
+// dead-lettered. It takes no lease and counts no receive, so a read that
+// delivers nothing leaves no trace (Amendment 5, QA1). The lease is taken at
+// the ack, by Receive.
+func (s *Store) Peek(queueID []byte, producer, consumer [32]byte) (Stored, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	qh, key := chainKey(queueID, producer)
+	c := s.chains[key]
+	if c == nil || c.tipSeq == 0 {
+		return Stored{}, ErrNotFound
+	}
+	for seq := c.firstSeq; seq <= c.tipSeq; seq++ {
+		st := s.leases[leaseKey{queue: qh, producer: producer, consumer: consumer, seq: seq}]
+		if st != nil && (st.acked || st.dead) {
+			continue
+		}
+		return s.readLoc(c.locs[seq-c.firstSeq])
+	}
+	return Stored{}, ErrNotFound
+}
+
 // Ack records that a consumer has processed a sequence. It is final.
 func (s *Store) Ack(queueID []byte, producer, consumer [32]byte, sequence uint64) error {
 	if s.cfg.BlockHeight == nil {

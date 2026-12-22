@@ -151,7 +151,7 @@ func TestReplicaRestartsAndRejoinsWithoutLoss(t *testing.T) {
 		t.Fatal(err)
 	}
 	flags := queueFlags{wallet: wallet, genesisHex: hex.EncodeToString(genesis[:]), leaseID: 7, queueID: "orders", ttl: 5 * time.Minute}
-	req := &queuev1.ReceiveRequest{QueueId: []byte("orders"), VisibilityBlocks: 10, MaxReceives: 3, ProducerKey: producerShortIDBytes(p)}
+	req := &queuev1.ReceiveRequest{QueueId: []byte("orders"), VisibilityBlocks: 0, MaxReceives: 3, ProducerKey: producerShortIDBytes(p)}
 	read := func(expected uint64) (queueconsume.Result, []*queuev1.ReceiveResponse) {
 		return quorumReceive(replicas, expected, 2, []byte("orders"), p.ShortID(), 10*time.Second, receiveFrom(flags, req))
 	}

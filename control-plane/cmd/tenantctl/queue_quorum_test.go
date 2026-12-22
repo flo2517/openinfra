@@ -111,7 +111,7 @@ func newQuorumWorld(t *testing.T, producer *compositesig.PrivateKey, held ...[]s
 	}
 	w.flags = queueFlags{wallet: wallet, genesisHex: hex.EncodeToString(genesis[:]), leaseID: 7,
 		queueID: "orders", ttl: 5 * time.Minute}
-	w.req = &queuev1.ReceiveRequest{QueueId: []byte("orders"), VisibilityBlocks: 10, MaxReceives: 3,
+	w.req = &queuev1.ReceiveRequest{QueueId: []byte("orders"), VisibilityBlocks: 0, MaxReceives: 3,
 		ProducerKey: producerShortID(producer)}
 	return w
 }

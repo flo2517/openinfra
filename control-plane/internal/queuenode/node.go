@@ -514,7 +514,16 @@ func (n *Node) doReceive(msg []byte, caller callerauth.Request) (proto.Message, 
 	}
 	var pk [32]byte
 	copy(pk[:], b.ProducerKey)
-	st, err := n.cfg.Store.Receive(b.QueueId, pk, caller.Account, b.VisibilityBlocks, b.MaxReceives)
+	// Visibility zero is a read (Amendment 5, QA1): it takes no lease and counts
+	// no receive, so a quorum read that delivers nothing cannot dead-letter the
+	// entry. The lease is taken at the ack.
+	var st queuestore.Stored
+	var err error
+	if b.VisibilityBlocks == 0 {
+		st, err = n.cfg.Store.Peek(b.QueueId, pk, caller.Account)
+	} else {
+		st, err = n.cfg.Store.Receive(b.QueueId, pk, caller.Account, b.VisibilityBlocks, b.MaxReceives)
+	}
 	if err != nil {
 		return nil, status.Error(codes.NotFound, err.Error())
 	}

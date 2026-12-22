@@ -207,6 +207,9 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 		return fmt.Errorf("refused: %w", err)
 	}
 	expected := rec.AckedSequence + 1
+	// A read takes no lease and counts no receive (Amendment 5, QA1): visibility
+	// zero is a peek on the node. The lease is taken at the ack.
+	req.VisibilityBlocks = 0
 	d, responses := quorumReceive(replicas, expected, pol.quorum, queueBytes, producer, src.timeout,
 		receiveFrom(*f, req))
 	switch d.Verdict {
