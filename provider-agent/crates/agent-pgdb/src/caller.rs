@@ -268,7 +268,7 @@ fn database_record(
     let mut spec_hash = [0u8; 32];
     spec_hash.copy_from_slice(&h.finalize());
     WorkloadRecord {
-        workload_id: spec.workload_id.to_string(),
+        workload_id: crate::database_secret_key(spec.workload_id),
         tenant: Some(tenant.account()),
         lease_id: lease_id.to_string(),
         image: block.image.clone(),

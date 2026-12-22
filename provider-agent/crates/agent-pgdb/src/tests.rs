@@ -1098,7 +1098,7 @@ mod caller_tests {
         let (e, a) = (live_epoch(), policy_on());
         let p = path(true, &e, &a);
         let tenant = TenantAccount::from_committed_lease([7u8; 32]);
-        let key = database_key(&tenant, "lease-1").to_string();
+        let key = crate::database_secret_key(database_key(&tenant, "lease-1"));
         place(
             &engine,
             &st,
@@ -1168,7 +1168,7 @@ mod caller_tests {
             ..path(true, &e, &a)
         };
         let tenant = TenantAccount::from_committed_lease([7u8; 32]);
-        let key = database_key(&tenant, "lease-1").to_string();
+        let key = crate::database_secret_key(database_key(&tenant, "lease-1"));
         place(
             &engine,
             &st,
@@ -1264,7 +1264,9 @@ mod caller_tests {
         assert_eq!(engine.calls.lock().unwrap().len(), before);
         assert!(p
             .state
-            .workload(&database_key(&tenant, "lease-2").to_string())
+            .workload(&crate::database_secret_key(database_key(
+                &tenant, "lease-2"
+            )))
             .is_err());
     }
 
@@ -1276,5 +1278,14 @@ mod caller_tests {
         };
         assert!(spec_from_block(&reuse, Uuid::new_v4(), 1 << 30).is_err());
         assert!(spec_from_block(&block(), Uuid::new_v4(), 1 << 30).is_ok());
+    }
+
+    #[test]
+    fn a_database_record_is_in_a_key_space_no_workload_id_can_reach() {
+        let t = TenantAccount::from_committed_lease([7u8; 32]);
+        let key = crate::database_secret_key(database_key(&t, "lease-1"));
+        assert!(key.starts_with("pgdb-"));
+        // A tenant's workload id must be a plain UUID, so it can never equal a database key.
+        assert!(uuid::Uuid::parse_str(&key).is_err());
     }
 }

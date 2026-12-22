@@ -63,6 +63,13 @@ pub struct PgInstance {
     pub volume_name: String,
 }
 
+/// The key a database's record, secret directory and backup are named by (DP10): the prefix
+/// `pgdb-` and the database's UUID. A tenant's workload id is always a plain UUID, so the two spaces
+/// cannot meet.
+pub fn database_secret_key(workload: Uuid) -> String {
+    format!("pgdb-{workload}")
+}
+
 /// Checks the image is pinned by digest.
 pub fn validate_image(image: &str) -> Result<(), PgError> {
     let Some((repo, digest)) = image.split_once("@sha256:") else {
@@ -113,7 +120,7 @@ pub fn container_spec(
     labels.insert("openinfra.kind".to_string(), "managed-postgres".to_string());
     labels.insert(
         "openinfra.workload".to_string(),
-        spec.workload_id.to_string(),
+        database_secret_key(spec.workload_id),
     );
     ContainerSpec {
         // The tenant's own network, from `ContainerEngine::ensure_tenant_network` (ADR-079 §6).
@@ -212,7 +219,7 @@ async fn create_database(
     let network = engine.ensure_tenant_network(&placement.grant).await?;
     let secrets_dir = store
         .materialize(
-            &spec.workload_id.to_string(),
+            &database_secret_key(spec.workload_id),
             &[SecretFile {
                 name: PASSWORD_SECRET_NAME.to_string(),
                 value: password.as_bytes().to_vec(),
@@ -236,7 +243,7 @@ async fn create_database(
         }),
         Err(error) => {
             // A failed provision leaves no secret on disk: the container never existed.
-            let _ = store.erase(&spec.workload_id.to_string());
+            let _ = store.erase(&database_secret_key(spec.workload_id));
             Err(error)
         }
     }
@@ -270,7 +277,7 @@ pub async fn stop(
     engine.stop(&instance.container_id).await?;
     engine.remove(&instance.container_id).await?;
     store
-        .erase(&instance.workload_id.to_string())
+        .erase(&database_secret_key(instance.workload_id))
         .map_err(PgError::Engine)?;
     Ok(())
 }

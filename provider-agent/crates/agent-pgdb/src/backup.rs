@@ -55,7 +55,7 @@ pub async fn backup_job(
     );
     labels.insert(
         "openinfra.workload".to_string(),
-        spec.workload_id.to_string(),
+        crate::database_secret_key(spec.workload_id),
     );
     Ok(ContainerSpec {
         name: format!("openinfra-pgbackup-{}", spec.workload_id),
