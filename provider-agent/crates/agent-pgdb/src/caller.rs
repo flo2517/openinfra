@@ -18,6 +18,9 @@ pub trait EpochReader: Send + Sync {
 /// What the caller needs from the Agent: the flag, the container layer limit, the fence's
 /// staleness bound, the epoch reader and the tenant placement decision.
 pub struct DatabasePath<'a> {
+    /// This Agent's own account, from its identity key. The write gate compares the chain's
+    /// designated writer with this value, never with the writer the record names (DP5).
+    pub me: String,
     /// The flag (off by default). While off, any database block is refused.
     pub enabled: bool,
     /// Limit of the container's writable layer; the volume limit is the block's `storage_bytes`.
@@ -90,6 +93,23 @@ pub fn spec_from_block(
     })
 }
 
+/// The key the database's volume, container and secret directory are named from.
+pub fn database_key(tenant: &TenantAccount, lease_id: &str) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"openinfra-pg-key-v1");
+    h.update(tenant.account());
+    h.update((lease_id.len() as u64).to_be_bytes());
+    h.update(lease_id.as_bytes());
+    let digest = h.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // A UUIDv4-shaped value, so it reads like the other workload keys.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
 /// A password the Agent generates for the database role: 256 random bits, hex.
 fn generated_password() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
@@ -104,7 +124,7 @@ pub async fn place(
     store: &SecretStore,
     path: &DatabasePath<'_>,
     block: Option<&DatabaseBlock>,
-    workload_id: Uuid,
+    lease_id: &str,
     tenant: TenantAccount,
     now_ms: u64,
 ) -> Result<Option<(PgInstance, EpochFence<String>)>, PgError> {
@@ -112,10 +132,13 @@ pub async fn place(
         return Ok(None);
     };
     gate(path, Some(block))?;
-    let spec = spec_from_block(block, workload_id, path.container_bytes)?;
+    let key = database_key(&tenant, lease_id);
+    let spec = spec_from_block(block, key, path.container_bytes)?;
     let observed = path.epochs.finalized()?;
-    let mut fence = EpochFence::new(observed.writer.clone(), path.max_staleness_ms);
+    let mut fence = EpochFence::new(path.me.clone(), path.max_staleness_ms);
     fence.observe(observed, now_ms).map_err(PgError::Fenced)?;
+    // DP5: the record must name this Agent as the writer, or nothing is created.
+    fence.check_write(now_ms).map_err(PgError::Fenced)?;
     let placement = Placement::for_verified_tenant(path.policy, tenant)?;
     let password = generated_password();
     let instance = provision(engine, store, &spec, &password, &placement).await?;

@@ -849,7 +849,7 @@ mod backup_job_tests {
 #[cfg(test)]
 mod caller_tests {
     use super::*;
-    use crate::caller::{gate, place, spec_from_block, DatabasePath, EpochReader};
+    use crate::caller::{database_key, gate, place, spec_from_block, DatabasePath, EpochReader};
     use agent_api::proto::DatabaseBlock;
 
     struct Epoch(Result<Observation<String>, ()>);
@@ -900,6 +900,7 @@ mod caller_tests {
         policy: &'a agent_executor::TenantNetworkPolicy,
     ) -> DatabasePath<'a> {
         DatabasePath {
+            me: "agent-a".into(),
             enabled,
             container_bytes: 1 << 30,
             max_staleness_ms: 10_000,
@@ -930,7 +931,7 @@ mod caller_tests {
             &st,
             &path(false, &e, &a),
             Some(&block()),
-            Uuid::new_v4(),
+            "lease-1",
             TenantAccount::from_committed_lease([7u8; 32]),
             1,
         )
@@ -949,7 +950,7 @@ mod caller_tests {
             &st,
             &path(true, &e, &a),
             None,
-            Uuid::new_v4(),
+            "lease-1",
             TenantAccount::from_committed_lease([7u8; 32]),
             1,
         )
@@ -969,7 +970,7 @@ mod caller_tests {
             &st,
             &path(true, &e, &a),
             Some(&block()),
-            Uuid::new_v4(),
+            "lease-1",
             TenantAccount::from_committed_lease([7u8; 32]),
             1,
         )
@@ -994,7 +995,7 @@ mod caller_tests {
             &st,
             &path(true, &e, &a),
             Some(&block()),
-            Uuid::new_v4(),
+            "lease-1",
             TenantAccount::from_committed_lease([7u8; 32]),
             1,
         )
@@ -1035,5 +1036,40 @@ mod caller_tests {
         ] {
             assert!(spec_from_block(&bad, w, 1 << 30).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn a_record_naming_another_writer_creates_nothing() {
+        // DP5: this Agent is "agent-a" in the fixture. The record names "agent-b".
+        let engine = FakeEngine::default();
+        let st = store("caller-dp5");
+        let other = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-b".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let r = place(
+            &engine,
+            &st,
+            &path(true, &other, &a),
+            Some(&block()),
+            "lease-1",
+            TenantAccount::from_committed_lease([7u8; 32]),
+            1,
+        )
+        .await;
+        assert!(r.is_err());
+        assert!(engine.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_database_key_comes_from_the_tenant_and_the_lease_only() {
+        let t7 = TenantAccount::from_committed_lease([7u8; 32]);
+        let t8 = TenantAccount::from_committed_lease([8u8; 32]);
+        // Same tenant and lease: the same key. Another tenant or another lease: another key.
+        assert_eq!(database_key(&t7, "lease-1"), database_key(&t7, "lease-1"));
+        assert_ne!(database_key(&t7, "lease-1"), database_key(&t8, "lease-1"));
+        assert_ne!(database_key(&t7, "lease-1"), database_key(&t7, "lease-2"));
     }
 }

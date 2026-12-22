@@ -191,16 +191,6 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 .map_err(|reason| format!("the spec's secrets are refused: {reason}"))?;
         }
 
-        // -- ADR-058 (tenant side, amendment 3): the database block is refused by default.
-        decide_database_block(
-            self.database.as_deref(),
-            request.database.as_ref(),
-            &tenant,
-            &request.workload_id,
-        )
-        .await
-        .map_err(|reason| format!("the spec's database block is refused: {reason}"))?;
-
         // -- ADR-051 §4: persist the lease's rotation binding (the TSI public
         // key the sealed spec commits, and the secret names) before the deploy,
         // so a restarted Agent can still verify and apply SecretUpdates. It is
@@ -236,6 +226,10 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         if let Some(limits) = request.limits.as_ref() {
             check_limits_within_commitment(limits, &scheduled, lease_id)?;
         }
+        // DP8: the workload and the database block together must fit the commitment.
+        if let Some(block) = request.database.as_ref() {
+            check_database_within_commitment(block, request.limits.as_ref(), &scheduled, lease_id)?;
+        }
 
         // -- Check 4 (the push path's, unchanged): a confirmed lease needs
         // its local record still visible (lost state / foreign confirmation
@@ -270,6 +264,18 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 ));
             }
         }
+
+        // -- ADR-058 (tenant side, amendment 3), after every lease check (DP6): a database
+        // block is decided only for a spec that passed them, so nothing is created for a
+        // refused spec.
+        decide_database_block(
+            self.database.as_deref(),
+            request.database.as_ref(),
+            &tenant,
+            &request.workload_id,
+        )
+        .await
+        .map_err(|reason| format!("the spec's database block is refused: {reason}"))?;
 
         // -- Deploy through the SAME executor the push path uses (its own
         // validations -- limits required, lease_end required, capacity --
@@ -323,6 +329,54 @@ fn check_limits_within_commitment(
         return Err(format!(
             "limits.memory_mb {} exceeds the on-chain commitment of {} MB for lease {lease_id}",
             limits.memory_mb, scheduled.ram
+        ));
+    }
+    Ok(())
+}
+
+/// DP8: the database's CPU and memory, added to the workload's own, must fit the on-chain
+/// commitment. Figures round up, so a partial unit counts as a whole one. The storage figure is
+/// checked against the commitment's storage too.
+fn check_database_within_commitment(
+    block: &crate::proto::DatabaseBlock,
+    workload: Option<&ResourceLimits>,
+    scheduled: &agent_chain::codec::SchedulingRecord,
+    lease_id: u64,
+) -> Result<(), String> {
+    const MIB: u128 = 1024 * 1024;
+    const GIB: u128 = 1024 * 1024 * 1024;
+    let workload_millicores = workload
+        .map(|l| (f64::from(l.cpu_cores) * 1000.0).round().max(0.0) as u128)
+        .unwrap_or(0);
+    let database_millicores = u128::try_from(block.nano_cpus.max(0))
+        .unwrap_or(0)
+        .div_ceil(1_000_000);
+    if workload_millicores + database_millicores > u128::from(scheduled.cpu) {
+        return Err(format!(
+            "the workload and the database need {} millicores together, above the on-chain \
+             commitment of {} millicores for lease {lease_id}",
+            workload_millicores + database_millicores,
+            scheduled.cpu
+        ));
+    }
+    let workload_mb = workload.map(|l| l.memory_mb.max(0) as u128).unwrap_or(0);
+    let database_mb = u128::try_from(block.memory_bytes.max(0))
+        .unwrap_or(0)
+        .div_ceil(MIB);
+    if workload_mb + database_mb > u128::from(scheduled.ram) {
+        return Err(format!(
+            "the workload and the database need {} MB together, above the on-chain commitment \
+             of {} MB for lease {lease_id}",
+            workload_mb + database_mb,
+            scheduled.ram
+        ));
+    }
+    let database_gb = u128::from(block.storage_bytes).div_ceil(GIB);
+    if database_gb > u128::from(scheduled.storage) {
+        return Err(format!(
+            "the database storage of {database_gb} GB is above the on-chain commitment of {} GB \
+             for lease {lease_id}",
+            scheduled.storage
         ));
     }
     Ok(())
@@ -854,5 +908,85 @@ mod database_admission_tests {
             decide_database_block(Some(&rec), Some(&block), &tenant(), "w1").await,
             Err("no network".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod database_commitment_tests {
+    use super::*;
+
+    fn committed() -> agent_chain::codec::SchedulingRecord {
+        agent_chain::codec::SchedulingRecord {
+            workload_id_hash: [0u8; 32],
+            provider: [0u8; agent_chain::codec::ACCOUNT_ID_LEN],
+            cpu: 2000,
+            ram: 2048,
+            storage: 10,
+            scheduled_at: 1,
+        }
+    }
+
+    fn block(nano_cpus: i64, memory_bytes: i64, storage_bytes: u64) -> DatabaseBlock {
+        DatabaseBlock {
+            nano_cpus,
+            memory_bytes,
+            storage_bytes,
+            ..Default::default()
+        }
+    }
+
+    fn workload(cpu_cores: f32, memory_mb: i64) -> ResourceLimits {
+        ResourceLimits {
+            cpu_cores,
+            memory_mb,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_database_that_fits_with_the_workload_passes() {
+        let r = check_database_within_commitment(
+            &block(500_000_000, 512 << 20, 1 << 30),
+            Some(&workload(1.0, 1024)),
+            &committed(),
+            7,
+        );
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[test]
+    fn cpu_memory_and_storage_are_each_bounded_together_with_the_workload() {
+        // 1.5 cores of database plus 1.0 of workload is above 2 cores.
+        assert!(check_database_within_commitment(
+            &block(1_500_000_000, 1 << 20, 1 << 30),
+            Some(&workload(1.0, 0)),
+            &committed(),
+            7,
+        )
+        .is_err());
+        // Memory: 1 GiB of database plus 1100 MB of workload is above 2048 MB.
+        assert!(check_database_within_commitment(
+            &block(0, 1 << 30, 1 << 30),
+            Some(&workload(0.0, 1100)),
+            &committed(),
+            7,
+        )
+        .is_err());
+        // Storage: 11 GiB is above the 10 GB commitment.
+        assert!(
+            check_database_within_commitment(&block(0, 0, 11 << 30), None, &committed(), 7,)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_huge_database_figure_is_refused_and_never_wraps() {
+        assert!(check_database_within_commitment(
+            &block(i64::MAX, i64::MAX, u64::MAX),
+            None,
+            &committed(),
+            7,
+        )
+        .is_err());
     }
 }
