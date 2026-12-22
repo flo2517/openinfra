@@ -100,15 +100,6 @@ export function encodeLeaseCreateLeaseCall(args: { leaseId: bigint; provider: Ui
   ]);
 }
 
-/** Lease::update_lease_state: pallet 12, call 1. */
-export function encodeLeaseUpdateLeaseStateCall(args: { leaseId: bigint; newState: 0 | 1 | 2 | 3 | 4 }): Uint8Array {
-  return concatAll([
-    Uint8Array.of(12, 1),
-    leBytes(args.leaseId, 8),
-    Uint8Array.of(args.newState),
-  ]);
-}
-
 /** Lease::request_completion: pallet 12, call 2. */
 export function encodeLeaseRequestCompletionCall(args: { leaseId: bigint }): Uint8Array {
   return concatAll([
