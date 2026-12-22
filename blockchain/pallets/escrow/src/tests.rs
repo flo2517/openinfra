@@ -5666,3 +5666,72 @@ fn a_lapse_with_nothing_to_pay_is_applied_to_a_degraded_escrow() {
         lapses_with_the_deposit_returned(PAYER, EscrowState::Degraded);
     });
 }
+
+// --- ADR-045 Amendment 7: a cancelled lease ------------------------------
+
+#[test]
+fn a_cancelled_lease_refunds_its_escrow_without_the_refund_window() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(500));
+        assert_eq!(Balances::reserved_balance(PAYER), 500);
+
+        assert_ok!(Escrow::close_for_cancelled_lease(LEASE));
+
+        assert_eq!(Balances::reserved_balance(PAYER), 0);
+        assert_eq!(Balances::free_balance(PAYER), 1_000_000);
+        let escrow = crate::Escrows::<Test>::get(LEASE).unwrap();
+        assert_eq!(escrow.state, crate::EscrowState::Refunded);
+        assert_eq!(crate::PayerOpenEscrowCount::<Test>::get(PAYER), 0);
+        // Closing it again changes nothing.
+        assert_ok!(Escrow::close_for_cancelled_lease(LEASE));
+        assert_eq!(Balances::free_balance(PAYER), 1_000_000);
+    });
+}
+
+#[test]
+fn a_cancel_leaves_a_disputed_escrow_to_its_ruling() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(500));
+        assert_ok!(Escrow::dispute_escrow(
+            RuntimeOrigin::signed(PAYER),
+            LEASE,
+            [1u8; 32]
+        ));
+
+        assert_ok!(Escrow::close_for_cancelled_lease(LEASE));
+
+        assert_eq!(Balances::reserved_balance(PAYER), 500);
+        assert_eq!(
+            crate::Escrows::<Test>::get(LEASE).unwrap().state,
+            crate::EscrowState::Disputed
+        );
+    });
+}
+
+#[test]
+fn a_cancel_moves_no_money_while_paused_or_without_an_escrow() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(Escrow::close_for_cancelled_lease(LEASE));
+        assert_ok!(fund(500));
+        assert_ok!(Escrow::set_paused(RuntimeOrigin::root(), true));
+        assert_ok!(Escrow::close_for_cancelled_lease(LEASE));
+        assert_eq!(Balances::reserved_balance(PAYER), 500);
+    });
+}
+
+#[test]
+fn fund_escrow_refuses_a_lease_whose_term_has_ended() {
+    new_test_ext().execute_with(|| {
+        set_lease(
+            LEASE,
+            LeaseView {
+                provider: PROVIDER,
+                consumer: PAYER,
+                resources: None,
+                started: false,
+                over_since: Some(1),
+            },
+        );
+        assert_noop!(fund(500), crate::Error::<Test>::LeaseOver);
+    });
+}

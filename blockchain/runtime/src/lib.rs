@@ -442,7 +442,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // (new calls Governance::admit_validator and remove_member). Same step:
     // the migrated gates lose Root (ADR-049 §8), the sudo key dispatches the
     // emergency set only (§7) and secp256k1 signatures are refused (§4).
-    spec_version: 31,
+    // ADR-045 Amendment 7: bumped 31 -> 32, transaction_version 20 -> 21.
+    // pallet-scheduling gains cancel_unstarted_lease; no migration.
+    spec_version: 32,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -604,7 +606,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // vocabulary the bridge does not speak. No EXISTING call is
     // re-encoded. The agent-chain build constants are synced to 20/12 in
     // this same PR.
-    transaction_version: 20,
+    transaction_version: 21,
     system_version: 1,
 };
 
@@ -843,6 +845,11 @@ parameter_types! {
     // retry path, and abandoned capacity is released within hours instead
     // of persisting forever.
     pub const DeploymentTimeout: u32 = 4096;
+    // ADR-045 Amendment 7 (owner decision, 2026-12-22): a tenant who cancels
+    // an unstarted lease within about ten minutes of scheduling it loses the
+    // base scheduling deposit; later the provider is late and all of it is
+    // returned.
+    pub const CancelFeeWindow: u32 = 10 * MINUTES;
     pub const MaxLeaseDuration: u32 = 1_000_000;
     pub const DefaultReputation: u32 = 500;
     pub const MaxReputation: u32 = 1_000;
@@ -1594,6 +1601,13 @@ impl pallet_scheduling::LeaseCreator<interface::AccountId, BlockNumberFor<Runtim
     fn close_unstarted_lease(lease_id: u64) {
         pallet_openinfra_lease::Pallet::<Runtime>::close_unstarted(lease_id);
     }
+    fn lease_cancelled(lease_id: u64) {
+        // Closing fails only if the payer's reservation is already short.
+        // The escrow then stays funded and refundable after RefundWindow.
+        let _ = frame_support::storage::with_storage_layer(|| {
+            pallet_escrow::Pallet::<Runtime>::close_for_cancelled_lease(lease_id)
+        });
+    }
 }
 
 /// ADR-038 §4's terminal-transition hook (issue #252) + ADR-047 §4's
@@ -1795,6 +1809,12 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
             .saturating_add(db.writes(11))
     }
 
+    /// Measured (`SchedulingBench`): a funded escrow, cancelled inside the
+    /// fee window.
+    fn cancel_unstarted_lease() -> Weight {
+        measured(301_500_000, 5_361, 21, 16)
+    }
+
     fn confirm_deployed() -> Weight {
         // Measured (same run; median): ref_time 23_899_000 ps, reads 7,
         // writes 3, proof_size 427.
@@ -1906,6 +1926,7 @@ impl pallet_scheduling::Config for Runtime {
     type MaxSchedulableProviders = MaxSchedulableProviders;
     type MaxZoneLen = MaxZoneLen;
     type DeploymentTimeout = DeploymentTimeout;
+    type CancelFeeWindow = CancelFeeWindow;
     // ADR-046 §3/§4 (issue #230): the deposit's tagged holds and the
     // per-consumer pending bound. Currency = the same pallet-balances
     // instance every other economic path uses; the MutateHold half is
@@ -4964,6 +4985,74 @@ mod tests {
                 None,
                 "the empty-delivery lease is inert through terminalization"
             );
+
+            // ADR-045 Amendment 7: a cancel closes the funded escrow and ends
+            // the term at once.
+            let cancelled = sched(0xF3);
+            let fund = |lease_id| {
+                pallet_escrow::Pallet::<Runtime>::fund_escrow(
+                    RuntimeOrigin::signed(caller.clone()),
+                    lease_id,
+                    provider.clone(),
+                    MinEscrowAmount::get(),
+                    pallet_escrow::PriceSchedule {
+                        cpu_core_second: 1,
+                        ram_mb_second: 0,
+                        storage_gb_second: 0,
+                        network_mb: 0,
+                    },
+                    1,
+                    pallet_escrow::UsageLimits {
+                        cpu_millicores: 1_000,
+                        ram_mb: 100,
+                        storage_gb: 10,
+                        network_mb_per_second: 1,
+                    },
+                )
+            };
+            let funds = || {
+                (
+                    Balances::free_balance(&caller),
+                    Balances::reserved_balance(&caller),
+                )
+            };
+            assert_ok!(fund(cancelled));
+            let (free, reserved) = funds();
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::cancel_unstarted_lease(
+                    RuntimeOrigin::signed(caller.clone()),
+                    cancelled
+                )
+            );
+            // Nothing of this lease stays locked: the escrow is released, and
+            // an early cancel costs the base deposit.
+            let (free_after, reserved_after) = funds();
+            assert!(reserved_after < reserved - MinEscrowAmount::get());
+            assert_eq!(
+                free_after + reserved_after,
+                free + reserved - SchedulingDeposit::get()
+            );
+            assert_eq!(
+                pallet_escrow::Escrows::<Runtime>::get(cancelled)
+                    .expect("the escrow stays on record")
+                    .state,
+                pallet_escrow::EscrowState::Refunded
+            );
+            frame_support::assert_noop!(
+                pallet_openinfra_lease::Pallet::<Runtime>::activate_lease(
+                    RuntimeOrigin::signed(provider.clone()),
+                    cancelled
+                ),
+                pallet_openinfra_lease::Error::<Runtime>::LeaseEnded
+            );
+            let unfunded = sched(0xF4);
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::cancel_unstarted_lease(
+                    RuntimeOrigin::signed(caller.clone()),
+                    unfunded
+                )
+            );
+            frame_support::assert_noop!(fund(unfunded), pallet_escrow::Error::<Runtime>::LeaseOver);
         });
     }
 

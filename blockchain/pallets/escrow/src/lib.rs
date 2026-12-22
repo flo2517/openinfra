@@ -1631,7 +1631,8 @@ pub mod pallet {
         PayoutUnderDispute,
         /// The lease never started: nothing can be charged.
         LeaseNotStarted,
-        /// The lease's term is over: only a final statement is accepted.
+        /// The lease's term is over: only a final statement is accepted, and
+        /// no new escrow.
         LeaseOver,
         /// A started lease is refunded only once its term is over.
         LeaseStillRunning,
@@ -1671,6 +1672,9 @@ pub mod pallet {
                 Error::<T>::EscrowBelowMinimum
             );
             let lease = T::LeaseInspector::lease(lease_id).ok_or(Error::<T>::LeaseDoesNotExist)?;
+            // ADR-045 Amendment 7: a funding sent just before a cancel must
+            // not lock money on a closed lease.
+            ensure!(lease.over_since.is_none(), Error::<T>::LeaseOver);
             ensure!(lease.provider == provider, Error::<T>::NotLeaseProvider);
             ensure!(lease.consumer == payer, Error::<T>::NotLeaseConsumer);
             if let Some(resources) = lease.resources {
@@ -1877,37 +1881,7 @@ pub mod pallet {
                 Self::counted_from(lease_id, anchor).saturating_add(T::RefundWindow::get());
             ensure!(now >= unlock_at, Error::<T>::RefundWindowNotElapsed);
 
-            // Streaming: only the unstreamed remainder is still genuinely
-            // reserved for this escrow -- `cumulative_charged` has already
-            // left the reservation via `stream_settle` and cannot be
-            // reclaimed by a refund (settles exactly once, no double
-            // payment; see the module doc comment). Reduces to the
-            // original `max_charge` when nothing has streamed.
-            let remaining = escrow.max_charge.saturating_sub(escrow.cumulative_charged);
-            if !remaining.is_zero() {
-                let unreleased = T::Currency::unreserve(&escrow.payer, remaining);
-                ensure!(
-                    unreleased.is_zero(),
-                    Error::<T>::ReserveAccountingInconsistent
-                );
-            }
-
-            // Charges already held stay reserved for the provider.
-            escrow.state = EscrowState::Refunded;
-            escrow.settled_at = Some(now);
-            let amount = remaining;
-            let payer = escrow.payer.clone();
-            if !PayoutHolds::<T>::contains_key(lease_id) {
-                Self::decrement_payer_open_count(&escrow.payer);
-            }
-            Escrows::<T>::insert(lease_id, escrow);
-
-            Self::deposit_event(Event::EscrowRefunded {
-                lease_id,
-                payer,
-                amount,
-            });
-            Ok(())
+            Self::close_by_refund(lease_id, escrow, now)
         }
 
         /// Freeze an escrow pending governance resolution. Callable by
@@ -2439,6 +2413,64 @@ pub mod pallet {
     }
 
     impl<T: Config> Pallet<T> {
+        /// ADR-045 Amendment 7: closes the escrow of a lease its tenant
+        /// cancelled, without waiting for `RefundWindow`. A runtime entry
+        /// point, not an extrinsic. A disputed escrow is left to its ruling,
+        /// and a paused pallet moves no money (the payer can still refund
+        /// after the window).
+        pub fn close_for_cancelled_lease(lease_id: LeaseId) -> DispatchResult {
+            if EscrowPaused::<T>::get() {
+                return Ok(());
+            }
+            let Some(escrow) = Escrows::<T>::get(lease_id) else {
+                return Ok(());
+            };
+            if escrow.state != EscrowState::Funded {
+                return Ok(());
+            }
+            Self::close_by_refund(lease_id, escrow, frame_system::Pallet::<T>::block_number())
+        }
+
+        /// Returns the reservation not yet charged to the payer and marks the
+        /// escrow refunded.
+        fn close_by_refund(
+            lease_id: LeaseId,
+            mut escrow: EscrowRecord<T>,
+            now: BlockNumberFor<T>,
+        ) -> DispatchResult {
+            // Streaming: only the unstreamed remainder is still genuinely
+            // reserved for this escrow -- `cumulative_charged` has already
+            // left the reservation via `stream_settle` and cannot be
+            // reclaimed by a refund (settles exactly once, no double
+            // payment; see the module doc comment). Reduces to the
+            // original `max_charge` when nothing has streamed.
+            let remaining = escrow.max_charge.saturating_sub(escrow.cumulative_charged);
+            if !remaining.is_zero() {
+                let unreleased = T::Currency::unreserve(&escrow.payer, remaining);
+                ensure!(
+                    unreleased.is_zero(),
+                    Error::<T>::ReserveAccountingInconsistent
+                );
+            }
+
+            // Charges already held stay reserved for the provider.
+            escrow.state = EscrowState::Refunded;
+            escrow.settled_at = Some(now);
+            let amount = remaining;
+            let payer = escrow.payer.clone();
+            if !PayoutHolds::<T>::contains_key(lease_id) {
+                Self::decrement_payer_open_count(&escrow.payer);
+            }
+            Escrows::<T>::insert(lease_id, escrow);
+
+            Self::deposit_event(Event::EscrowRefunded {
+                lease_id,
+                payer,
+                amount,
+            });
+            Ok(())
+        }
+
         /// The exact byte sequence a [`MeteringSummary`]'s `signature`
         /// field must cover: the canonical off-chain metering signing
         /// layout itself (issue #234, option A) -- NOT a SCALE encoding of

@@ -161,6 +161,54 @@ mod scheduling {
         );
     }
 
+    /// ADR-045 Amendment 7: the tenant cancels inside the fee window -- the
+    /// abandon setup plus a funded escrow, so the deposit burn, the escrow
+    /// refund and the mesh removal are all on the measured path.
+    #[benchmark]
+    fn cancel_unstarted_lease() {
+        setup_candidates::<T>(1);
+        let caller = whitelisted_caller::<T::AccountId>();
+        T::endow_account(&caller, BENCH_ENDOWMENT);
+        let hash = workload_id_hash(2);
+        assert_ok!(pallet_scheduling::Pallet::<T>::schedule_workload(
+            RawOrigin::Signed(caller.clone()).into(),
+            hash,
+            pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+            requirements(),
+            constraints::<T>(),
+            T::MaxDuration::get(),
+            pallet_scheduling::SPEC_VERSION_V1,
+            delivery(),
+        ));
+        let lease_id = pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
+            .expect("setup scheduled")
+            .lease_id;
+        let provider = pallet_scheduling::ScheduledLeases::<T>::get(lease_id)
+            .expect("setup recorded")
+            .provider;
+        crate::fund_scheduled_escrow::<T>(&caller, lease_id);
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(caller), lease_id);
+
+        assert!(
+            pallet_scheduling::ScheduledLeases::<T>::get(lease_id).is_none(),
+            "the reverse index entry was removed"
+        );
+        assert_eq!(
+            pallet_resource_market::Committed::<T>::get(&provider),
+            pallet_resource_market::CapacityCommitment::default(),
+            "the reservation was released"
+        );
+        assert_eq!(
+            pallet_escrow::Escrows::<T>::get(lease_id)
+                .expect("the escrow stays on record")
+                .state,
+            pallet_escrow::EscrowState::Refunded,
+            "the escrow was refunded"
+        );
+    }
+
     /// The trusted-relayer confirmation writer: a real scheduled and
     /// activated lease (OQ6's gate passes), then the measured
     /// governance-gated confirmation.
