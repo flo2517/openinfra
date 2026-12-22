@@ -128,6 +128,19 @@ dev-up:
 		echo "dev-up: rerun \`make dev-up\` to retry funding; no need to \`make dev-clean\` first." >&2; \
 		exit 1; \
 	}
+	# A chain with a protocol fee and no treasury account settles no escrow
+	# (ADR-030, fail closed). The dev stack gives the fees to the funder
+	# account, which exists at genesis. Idempotent: an account already set is
+	# left as it is.
+	@echo "dev-up: setting the dev treasury account (idempotent)..." && \
+	cd control-plane && \
+	SUBSTRATE_RPC_URL="$${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}" \
+	SUBSTRATE_SIGNER_KEY_FILE="$(CURDIR)/deployments/local/certs/bridge-key.pem" \
+	$(GO) run ./cmd/controlplane-admin set-dev-treasury "$$(tr -d '[:space:]' < "$(CURDIR)/deployments/local/certs/funder-public.hex")" || { \
+		echo "dev-up: the core stack is up and healthy -- this failure is only in the dev treasury account: no escrow can be settled until it is set." >&2; \
+		echo "dev-up: rerun \`make dev-up\` to retry; no need to \`make dev-clean\` first." >&2; \
+		exit 1; \
+	}
 	# On-chain scheduling flag (issue #281, owner decision 2026-12-10):
 	# enable OnChainSchedulingEnabled AFTER the funding step -- the flip is
 	# ADR-038 §8's root act (sudo-wrapped set_on_chain_scheduling) and signs
