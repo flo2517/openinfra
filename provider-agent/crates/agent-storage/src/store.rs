@@ -42,6 +42,9 @@ pub struct Limits {
     pub max_blob_bytes: u64,
     /// The listed tenants and the bytes each may hold.
     pub tenants: HashMap<TenantKey, u64>,
+    /// The tenants that may grant a read (ADR-068 Amendment 1), each with the
+    /// BLAKE2b-256 of its composite public key.
+    pub grant_keys: HashMap<TenantKey, [u8; 32]>,
 }
 
 #[derive(Debug, Error)]
@@ -217,6 +220,15 @@ impl Store {
 
     pub fn allows(&self, tenant: &TenantKey) -> bool {
         self.limits.tenants.contains_key(tenant)
+    }
+
+    pub(crate) fn tenants(&self) -> impl Iterator<Item = &TenantKey> {
+        self.limits.tenants.keys()
+    }
+
+    /// Whom a read grant is accepted from.
+    pub fn grant_keys(&self) -> &HashMap<TenantKey, [u8; 32]> {
+        &self.limits.grant_keys
     }
 
     fn usage(&self) -> MutexGuard<'_, Usage> {
@@ -558,6 +570,7 @@ mod tests {
             min_blob_bytes: 1,
             max_blob_bytes: 4 * LEAF_BYTES as u64,
             tenants: HashMap::from([(ALICE, alice), (BOB, bob)]),
+            grant_keys: HashMap::new(),
         }
     }
 

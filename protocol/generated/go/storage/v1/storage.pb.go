@@ -214,8 +214,10 @@ func (x *PutBlobResponse) GetSizeBytes() uint64 {
 }
 
 type GetBlobRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	BlobId        []byte                 `protobuf:"bytes,1,opt,name=blob_id,json=blobId,proto3" json:"blob_id,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	BlobId []byte                 `protobuf:"bytes,1,opt,name=blob_id,json=blobId,proto3" json:"blob_id,omitempty"`
+	// Set by a reader that is not the blob's tenant (ADR-068 Amendment 1).
+	Grant         *ReadGrant `protobuf:"bytes,2,opt,name=grant,proto3" json:"grant,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -253,6 +255,13 @@ func (*GetBlobRequest) Descriptor() ([]byte, []int) {
 func (x *GetBlobRequest) GetBlobId() []byte {
 	if x != nil {
 		return x.BlobId
+	}
+	return nil
+}
+
+func (x *GetBlobRequest) GetGrant() *ReadGrant {
+	if x != nil {
+		return x.Grant
 	}
 	return nil
 }
@@ -394,9 +403,11 @@ func (*GetBlobResponse_Header) isGetBlobResponse_Part() {}
 func (*GetBlobResponse_Leaf) isGetBlobResponse_Part() {}
 
 type ChallengeBlobRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	BlobId        []byte                 `protobuf:"bytes,1,opt,name=blob_id,json=blobId,proto3" json:"blob_id,omitempty"`
-	LeafIndex     uint64                 `protobuf:"varint,2,opt,name=leaf_index,json=leafIndex,proto3" json:"leaf_index,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	BlobId    []byte                 `protobuf:"bytes,1,opt,name=blob_id,json=blobId,proto3" json:"blob_id,omitempty"`
+	LeafIndex uint64                 `protobuf:"varint,2,opt,name=leaf_index,json=leafIndex,proto3" json:"leaf_index,omitempty"`
+	// As in GetBlobRequest.
+	Grant         *ReadGrant `protobuf:"bytes,3,opt,name=grant,proto3" json:"grant,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -443,6 +454,13 @@ func (x *ChallengeBlobRequest) GetLeafIndex() uint64 {
 		return x.LeafIndex
 	}
 	return 0
+}
+
+func (x *ChallengeBlobRequest) GetGrant() *ReadGrant {
+	if x != nil {
+		return x.Grant
+	}
+	return nil
 }
 
 type ChallengeBlobResponse struct {
@@ -587,6 +605,214 @@ func (x *DeleteBlobResponse) GetDeleted() bool {
 	return false
 }
 
+// ADR-068 Amendment 1: a tenant lets one reader read named blobs, read only,
+// until a date. Only GetBlob and ChallengeBlob take one.
+type ReadGrant struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// An encoded ReadGrantBody. These exact bytes are what is signed.
+	Body []byte `protobuf:"bytes,1,opt,name=body,proto3" json:"body,omitempty"`
+	// The tenant's composite public key (ADR-050 §1): its Ed25519 storage key,
+	// then an ML-DSA-65 key. The node holds its BLAKE2b-256.
+	PublicKey []byte `protobuf:"bytes,2,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
+	// Composite signature over body, context "openinfra/storage-read-grant/v1".
+	Signature     []byte `protobuf:"bytes,3,opt,name=signature,proto3" json:"signature,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadGrant) Reset() {
+	*x = ReadGrant{}
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadGrant) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadGrant) ProtoMessage() {}
+
+func (x *ReadGrant) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadGrant.ProtoReflect.Descriptor instead.
+func (*ReadGrant) Descriptor() ([]byte, []int) {
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *ReadGrant) GetBody() []byte {
+	if x != nil {
+		return x.Body
+	}
+	return nil
+}
+
+func (x *ReadGrant) GetPublicKey() []byte {
+	if x != nil {
+		return x.PublicKey
+	}
+	return nil
+}
+
+func (x *ReadGrant) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+type ReadGrantBody struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The chain the lease is on. The node reads no chain: the reader checks it.
+	GenesisHash []byte `protobuf:"bytes,1,opt,name=genesis_hash,json=genesisHash,proto3" json:"genesis_hash,omitempty"`
+	// The tenant's storage key, whose blobs are granted. 32 bytes.
+	TenantKey []byte `protobuf:"bytes,2,opt,name=tenant_key,json=tenantKey,proto3" json:"tenant_key,omitempty"`
+	// The only key that may use the grant: the reader's TLS client key.
+	ReaderKey []byte `protobuf:"bytes,3,opt,name=reader_key,json=readerKey,proto3" json:"reader_key,omitempty"`
+	// The lease the reader serves. The reader checks it.
+	LeaseId uint64 `protobuf:"varint,4,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
+	// The node refuses the grant from this time on, by its own clock.
+	NotAfterUnix  uint64         `protobuf:"varint,5,opt,name=not_after_unix,json=notAfterUnix,proto3" json:"not_after_unix,omitempty"`
+	Blobs         []*GrantedBlob `protobuf:"bytes,6,rep,name=blobs,proto3" json:"blobs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadGrantBody) Reset() {
+	*x = ReadGrantBody{}
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadGrantBody) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadGrantBody) ProtoMessage() {}
+
+func (x *ReadGrantBody) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadGrantBody.ProtoReflect.Descriptor instead.
+func (*ReadGrantBody) Descriptor() ([]byte, []int) {
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *ReadGrantBody) GetGenesisHash() []byte {
+	if x != nil {
+		return x.GenesisHash
+	}
+	return nil
+}
+
+func (x *ReadGrantBody) GetTenantKey() []byte {
+	if x != nil {
+		return x.TenantKey
+	}
+	return nil
+}
+
+func (x *ReadGrantBody) GetReaderKey() []byte {
+	if x != nil {
+		return x.ReaderKey
+	}
+	return nil
+}
+
+func (x *ReadGrantBody) GetLeaseId() uint64 {
+	if x != nil {
+		return x.LeaseId
+	}
+	return 0
+}
+
+func (x *ReadGrantBody) GetNotAfterUnix() uint64 {
+	if x != nil {
+		return x.NotAfterUnix
+	}
+	return 0
+}
+
+func (x *ReadGrantBody) GetBlobs() []*GrantedBlob {
+	if x != nil {
+		return x.Blobs
+	}
+	return nil
+}
+
+type GrantedBlob struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	BlobId []byte                 `protobuf:"bytes,1,opt,name=blob_id,json=blobId,proto3" json:"blob_id,omitempty"`
+	// The size of the stored blob. The node's read allowance is computed from it.
+	SizeBytes     uint64 `protobuf:"varint,2,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GrantedBlob) Reset() {
+	*x = GrantedBlob{}
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GrantedBlob) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GrantedBlob) ProtoMessage() {}
+
+func (x *GrantedBlob) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GrantedBlob.ProtoReflect.Descriptor instead.
+func (*GrantedBlob) Descriptor() ([]byte, []int) {
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *GrantedBlob) GetBlobId() []byte {
+	if x != nil {
+		return x.BlobId
+	}
+	return nil
+}
+
+func (x *GrantedBlob) GetSizeBytes() uint64 {
+	if x != nil {
+		return x.SizeBytes
+	}
+	return 0
+}
+
 var File_openinfra_storage_v1_storage_proto protoreflect.FileDescriptor
 
 const file_openinfra_storage_v1_storage_proto_rawDesc = "" +
@@ -603,9 +829,10 @@ const file_openinfra_storage_v1_storage_proto_rawDesc = "" +
 	"\x0fPutBlobResponse\x12\x17\n" +
 	"\ablob_id\x18\x01 \x01(\fR\x06blobId\x12\x1d\n" +
 	"\n" +
-	"size_bytes\x18\x02 \x01(\x04R\tsizeBytes\")\n" +
+	"size_bytes\x18\x02 \x01(\x04R\tsizeBytes\"`\n" +
 	"\x0eGetBlobRequest\x12\x17\n" +
-	"\ablob_id\x18\x01 \x01(\fR\x06blobId\"O\n" +
+	"\ablob_id\x18\x01 \x01(\fR\x06blobId\x125\n" +
+	"\x05grant\x18\x02 \x01(\v2\x1f.openinfra.storage.v1.ReadGrantR\x05grant\"O\n" +
 	"\rGetBlobHeader\x12\x1d\n" +
 	"\n" +
 	"size_bytes\x18\x01 \x01(\x04R\tsizeBytes\x12\x1f\n" +
@@ -614,18 +841,37 @@ const file_openinfra_storage_v1_storage_proto_rawDesc = "" +
 	"\x0fGetBlobResponse\x12=\n" +
 	"\x06header\x18\x01 \x01(\v2#.openinfra.storage.v1.GetBlobHeaderH\x00R\x06header\x12\x14\n" +
 	"\x04leaf\x18\x02 \x01(\fH\x00R\x04leafB\x06\n" +
-	"\x04part\"N\n" +
+	"\x04part\"\x85\x01\n" +
 	"\x14ChallengeBlobRequest\x12\x17\n" +
 	"\ablob_id\x18\x01 \x01(\fR\x06blobId\x12\x1d\n" +
 	"\n" +
-	"leaf_index\x18\x02 \x01(\x04R\tleafIndex\"?\n" +
+	"leaf_index\x18\x02 \x01(\x04R\tleafIndex\x125\n" +
+	"\x05grant\x18\x03 \x01(\v2\x1f.openinfra.storage.v1.ReadGrantR\x05grant\"?\n" +
 	"\x15ChallengeBlobResponse\x12\x12\n" +
 	"\x04leaf\x18\x01 \x01(\fR\x04leaf\x12\x12\n" +
 	"\x04path\x18\x02 \x03(\fR\x04path\",\n" +
 	"\x11DeleteBlobRequest\x12\x17\n" +
 	"\ablob_id\x18\x01 \x01(\fR\x06blobId\".\n" +
 	"\x12DeleteBlobResponse\x12\x18\n" +
-	"\adeleted\x18\x01 \x01(\bR\adeleted2\x93\x03\n" +
+	"\adeleted\x18\x01 \x01(\bR\adeleted\"\\\n" +
+	"\tReadGrant\x12\x12\n" +
+	"\x04body\x18\x01 \x01(\fR\x04body\x12\x1d\n" +
+	"\n" +
+	"public_key\x18\x02 \x01(\fR\tpublicKey\x12\x1c\n" +
+	"\tsignature\x18\x03 \x01(\fR\tsignature\"\xea\x01\n" +
+	"\rReadGrantBody\x12!\n" +
+	"\fgenesis_hash\x18\x01 \x01(\fR\vgenesisHash\x12\x1d\n" +
+	"\n" +
+	"tenant_key\x18\x02 \x01(\fR\ttenantKey\x12\x1d\n" +
+	"\n" +
+	"reader_key\x18\x03 \x01(\fR\treaderKey\x12\x19\n" +
+	"\blease_id\x18\x04 \x01(\x04R\aleaseId\x12$\n" +
+	"\x0enot_after_unix\x18\x05 \x01(\x04R\fnotAfterUnix\x127\n" +
+	"\x05blobs\x18\x06 \x03(\v2!.openinfra.storage.v1.GrantedBlobR\x05blobs\"E\n" +
+	"\vGrantedBlob\x12\x17\n" +
+	"\ablob_id\x18\x01 \x01(\fR\x06blobId\x12\x1d\n" +
+	"\n" +
+	"size_bytes\x18\x02 \x01(\x04R\tsizeBytes2\x93\x03\n" +
 	"\x12StorageNodeService\x12X\n" +
 	"\aPutBlob\x12$.openinfra.storage.v1.PutBlobRequest\x1a%.openinfra.storage.v1.PutBlobResponse(\x01\x12X\n" +
 	"\aGetBlob\x12$.openinfra.storage.v1.GetBlobRequest\x1a%.openinfra.storage.v1.GetBlobResponse0\x01\x12h\n" +
@@ -645,7 +891,7 @@ func file_openinfra_storage_v1_storage_proto_rawDescGZIP() []byte {
 	return file_openinfra_storage_v1_storage_proto_rawDescData
 }
 
-var file_openinfra_storage_v1_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_openinfra_storage_v1_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_openinfra_storage_v1_storage_proto_goTypes = []any{
 	(*PutBlobHeader)(nil),         // 0: openinfra.storage.v1.PutBlobHeader
 	(*PutBlobRequest)(nil),        // 1: openinfra.storage.v1.PutBlobRequest
@@ -657,23 +903,29 @@ var file_openinfra_storage_v1_storage_proto_goTypes = []any{
 	(*ChallengeBlobResponse)(nil), // 7: openinfra.storage.v1.ChallengeBlobResponse
 	(*DeleteBlobRequest)(nil),     // 8: openinfra.storage.v1.DeleteBlobRequest
 	(*DeleteBlobResponse)(nil),    // 9: openinfra.storage.v1.DeleteBlobResponse
+	(*ReadGrant)(nil),             // 10: openinfra.storage.v1.ReadGrant
+	(*ReadGrantBody)(nil),         // 11: openinfra.storage.v1.ReadGrantBody
+	(*GrantedBlob)(nil),           // 12: openinfra.storage.v1.GrantedBlob
 }
 var file_openinfra_storage_v1_storage_proto_depIdxs = []int32{
-	0, // 0: openinfra.storage.v1.PutBlobRequest.header:type_name -> openinfra.storage.v1.PutBlobHeader
-	4, // 1: openinfra.storage.v1.GetBlobResponse.header:type_name -> openinfra.storage.v1.GetBlobHeader
-	1, // 2: openinfra.storage.v1.StorageNodeService.PutBlob:input_type -> openinfra.storage.v1.PutBlobRequest
-	3, // 3: openinfra.storage.v1.StorageNodeService.GetBlob:input_type -> openinfra.storage.v1.GetBlobRequest
-	6, // 4: openinfra.storage.v1.StorageNodeService.ChallengeBlob:input_type -> openinfra.storage.v1.ChallengeBlobRequest
-	8, // 5: openinfra.storage.v1.StorageNodeService.DeleteBlob:input_type -> openinfra.storage.v1.DeleteBlobRequest
-	2, // 6: openinfra.storage.v1.StorageNodeService.PutBlob:output_type -> openinfra.storage.v1.PutBlobResponse
-	5, // 7: openinfra.storage.v1.StorageNodeService.GetBlob:output_type -> openinfra.storage.v1.GetBlobResponse
-	7, // 8: openinfra.storage.v1.StorageNodeService.ChallengeBlob:output_type -> openinfra.storage.v1.ChallengeBlobResponse
-	9, // 9: openinfra.storage.v1.StorageNodeService.DeleteBlob:output_type -> openinfra.storage.v1.DeleteBlobResponse
-	6, // [6:10] is the sub-list for method output_type
-	2, // [2:6] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	0,  // 0: openinfra.storage.v1.PutBlobRequest.header:type_name -> openinfra.storage.v1.PutBlobHeader
+	10, // 1: openinfra.storage.v1.GetBlobRequest.grant:type_name -> openinfra.storage.v1.ReadGrant
+	4,  // 2: openinfra.storage.v1.GetBlobResponse.header:type_name -> openinfra.storage.v1.GetBlobHeader
+	10, // 3: openinfra.storage.v1.ChallengeBlobRequest.grant:type_name -> openinfra.storage.v1.ReadGrant
+	12, // 4: openinfra.storage.v1.ReadGrantBody.blobs:type_name -> openinfra.storage.v1.GrantedBlob
+	1,  // 5: openinfra.storage.v1.StorageNodeService.PutBlob:input_type -> openinfra.storage.v1.PutBlobRequest
+	3,  // 6: openinfra.storage.v1.StorageNodeService.GetBlob:input_type -> openinfra.storage.v1.GetBlobRequest
+	6,  // 7: openinfra.storage.v1.StorageNodeService.ChallengeBlob:input_type -> openinfra.storage.v1.ChallengeBlobRequest
+	8,  // 8: openinfra.storage.v1.StorageNodeService.DeleteBlob:input_type -> openinfra.storage.v1.DeleteBlobRequest
+	2,  // 9: openinfra.storage.v1.StorageNodeService.PutBlob:output_type -> openinfra.storage.v1.PutBlobResponse
+	5,  // 10: openinfra.storage.v1.StorageNodeService.GetBlob:output_type -> openinfra.storage.v1.GetBlobResponse
+	7,  // 11: openinfra.storage.v1.StorageNodeService.ChallengeBlob:output_type -> openinfra.storage.v1.ChallengeBlobResponse
+	9,  // 12: openinfra.storage.v1.StorageNodeService.DeleteBlob:output_type -> openinfra.storage.v1.DeleteBlobResponse
+	9,  // [9:13] is the sub-list for method output_type
+	5,  // [5:9] is the sub-list for method input_type
+	5,  // [5:5] is the sub-list for extension type_name
+	5,  // [5:5] is the sub-list for extension extendee
+	0,  // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_openinfra_storage_v1_storage_proto_init() }
@@ -695,7 +947,7 @@ func file_openinfra_storage_v1_storage_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_openinfra_storage_v1_storage_proto_rawDesc), len(file_openinfra_storage_v1_storage_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   10,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

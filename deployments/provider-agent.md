@@ -91,6 +91,7 @@ storage:
   tenants:                        # the only clients served
     - public_key: "<64 hex digits: the tenant's Ed25519 storage client key>"
       quota_bytes: 10000000000
+      # grant_key_id: "<64 hex digits>"   # lets this tenant grant reads to other keys
   # path: /var/lib/openinfra-storage   # default: <executor.state_path>-storage
 ```
 
@@ -99,6 +100,7 @@ storage:
 - The quota is subtracted from the storage capacity the Agent advertises. The figures are read at each heartbeat; the on-chain offer is read once at start.
 - Quotas count disk use: each blob counts its size and its leaf cache, rounded up to 4 KiB. A blob below 65,552 bytes (the smallest object) is refused. A held blob can be sent again to repair it even when the quota is full, one at a time per tenant.
 - The node shares the Agent's process, so it bounds itself: 8 connections and, with several tenants, half of the streams per tenant; 128 connections in total; 8 pending handshakes per source (an IPv4 address or an IPv6 /64). Tenants behind one source share that last limit.
+- **Read grants** ([ADR-068 Amendment 1](../docs/adr/068-storage-nodes-and-encrypted-objects.md)): with `grant_key_id` (what `tenantctl object grant-key` prints), a tenant can let another key read named blobs until a date. As soon as one tenant has it, any Ed25519 key gets through the TLS handshake, and is served only with a grant that verifies; a connection that shows none is closed after 30 seconds. Such readers have their own bounds: 16 connections, 2 per key, 4 per source, 2 calls at once per key, half of the node's streams in total. Their reads are not counted against the tenant's connections or streams. A grant is served up to four times the bytes it names. Without any `grant_key_id` the node accepts the listed tenant keys only, as before. Removing the id and restarting ends every grant of that tenant.
 - Blobs are files under `<path>/blobs/<tenant key>/<blob id>`. Removing a tenant from the list stops serving their blobs but does not delete them: delete the tenant's directory to reclaim the space.
 - To turn it off, set `enabled: false` and restart.
 

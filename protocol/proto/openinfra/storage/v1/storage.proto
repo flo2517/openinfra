@@ -49,6 +49,8 @@ message PutBlobResponse {
 
 message GetBlobRequest {
   bytes blob_id = 1;
+  // Set by a reader that is not the blob's tenant (ADR-068 Amendment 1).
+  ReadGrant grant = 2;
 }
 
 message GetBlobHeader {
@@ -68,6 +70,8 @@ message GetBlobResponse {
 message ChallengeBlobRequest {
   bytes blob_id = 1;
   uint64 leaf_index = 2;
+  // As in GetBlobRequest.
+  ReadGrant grant = 3;
 }
 
 message ChallengeBlobResponse {
@@ -83,4 +87,36 @@ message DeleteBlobRequest {
 message DeleteBlobResponse {
   // False when the node did not hold the blob.
   bool deleted = 1;
+}
+
+// ADR-068 Amendment 1: a tenant lets one reader read named blobs, read only,
+// until a date. Only GetBlob and ChallengeBlob take one.
+message ReadGrant {
+  // An encoded ReadGrantBody. These exact bytes are what is signed.
+  bytes body = 1;
+  // The tenant's composite public key (ADR-050 §1): its Ed25519 storage key,
+  // then an ML-DSA-65 key. The node holds its BLAKE2b-256.
+  bytes public_key = 2;
+  // Composite signature over body, context "openinfra/storage-read-grant/v1".
+  bytes signature = 3;
+}
+
+message ReadGrantBody {
+  // The chain the lease is on. The node reads no chain: the reader checks it.
+  bytes genesis_hash = 1;
+  // The tenant's storage key, whose blobs are granted. 32 bytes.
+  bytes tenant_key = 2;
+  // The only key that may use the grant: the reader's TLS client key.
+  bytes reader_key = 3;
+  // The lease the reader serves. The reader checks it.
+  uint64 lease_id = 4;
+  // The node refuses the grant from this time on, by its own clock.
+  uint64 not_after_unix = 5;
+  repeated GrantedBlob blobs = 6;
+}
+
+message GrantedBlob {
+  bytes blob_id = 1;
+  // The size of the stored blob. The node's read allowance is computed from it.
+  uint64 size_bytes = 2;
 }

@@ -49,6 +49,7 @@ fn limits(settings: &StorageSettings) -> Result<Limits> {
         bail!("storage.tenants is empty: the node would serve nobody");
     }
     let mut tenants = HashMap::new();
+    let mut grant_keys = HashMap::new();
     for tenant in &settings.tenants {
         let mut key: TenantKey = [0; 32];
         hex::decode_to_slice(&tenant.public_key, &mut key).with_context(|| {
@@ -66,12 +67,20 @@ fn limits(settings: &StorageSettings) -> Result<Limits> {
         if tenants.insert(key, tenant.quota_bytes).is_some() {
             bail!("storage.tenants: {} is listed twice", tenant.public_key);
         }
+        if let Some(id) = &tenant.grant_key_id {
+            let mut short_id = [0; 32];
+            hex::decode_to_slice(id, &mut short_id).with_context(|| {
+                format!("storage.tenants: grant_key_id `{id}` is not 64 hex digits")
+            })?;
+            grant_keys.insert(key, short_id);
+        }
     }
     Ok(Limits {
         quota_bytes: settings.quota_bytes,
         min_blob_bytes: MIN_BLOB_BYTES,
         max_blob_bytes: MAX_BLOB_BYTES,
         tenants,
+        grant_keys,
     })
 }
 
@@ -112,7 +121,9 @@ pub(crate) async fn start(
     let mut public_key = [0; 32];
     hex::decode_to_slice(identity.get_public_key().await?, &mut public_key)
         .context("the identity public key")?;
-    let tls = tls_config(Arc::clone(identity), public_key, tenants)?;
+    // Unknown keys get through TLS only if some tenant may grant them a read.
+    let readers = !limits.grant_keys.is_empty();
+    let tls = tls_config(Arc::clone(identity), public_key, tenants, readers)?;
     let path = directory(config);
     let store = Store::open(&path, limits)
         .with_context(|| format!("opening the storage directory {}", path.display()))?;
@@ -136,7 +147,8 @@ pub(crate) async fn start(
         directory = %path.display(),
         quota_bytes = config.storage.quota_bytes,
         tenants = config.storage.tenants.len(),
-        "storage node listening (ADR-068: listed tenants only, no payment, no retention promise)"
+        read_grants = readers,
+        "storage node listening (ADR-068: listed tenants and their read grants, no payment, no retention promise)"
     );
     tokio::spawn(async move {
         if let Err(error) = serve(listener, tls, service).await {
@@ -158,6 +170,7 @@ mod tests {
             tenants: vec![StorageTenant {
                 public_key: "ab".repeat(32),
                 quota_bytes: GB,
+                grant_key_id: Some("cd".repeat(32)),
             }],
             ..StorageSettings::default()
         }
@@ -179,13 +192,15 @@ mod tests {
     #[test]
     fn limits_are_refused_when_they_cannot_be_what_the_operator_meant() {
         assert_eq!(limits(&settings()).unwrap().tenants.len(), 1);
-        let breakages: [fn(&mut StorageSettings); 6] = [
+        assert_eq!(limits(&settings()).unwrap().grant_keys.len(), 1);
+        let breakages: [fn(&mut StorageSettings); 7] = [
             |s| s.quota_bytes = 0,
             |s| s.max_concurrent_streams = 0,
             |s| s.tenants.clear(),
             |s| s.tenants[0].public_key = "ab".into(),
             |s| s.tenants[0].quota_bytes = 0,
             |s| s.tenants.push(s.tenants[0].clone()),
+            |s| s.tenants[0].grant_key_id = Some("cd".into()),
         ];
         for (index, breakage) in breakages.into_iter().enumerate() {
             let mut broken = settings();

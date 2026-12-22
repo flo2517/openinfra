@@ -64,6 +64,11 @@ pub struct StorageTenant {
     pub public_key: String,
     /// Bytes this tenant may hold.
     pub quota_bytes: u64,
+    /// Hex BLAKE2b-256 of the tenant's composite public key, as `tenantctl
+    /// object grant-key` prints it. Without it, no read grant of this tenant is
+    /// accepted (ADR-068 Amendment 1).
+    #[serde(default)]
+    pub grant_key_id: Option<String>,
 }
 
 impl Default for StorageSettings {

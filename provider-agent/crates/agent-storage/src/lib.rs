@@ -8,11 +8,13 @@
 //! - [`merkle`]: the blob identifier and the audit paths;
 //! - [`store`]: the files on disk, the quotas, the atomic writes;
 //! - [`service`]: the `openinfra.storage.v1` gRPC service;
+//! - [`grant`]: the read grant of another reader (ADR-068 Amendment 1);
 //! - [`server`]: the listener and its TLS policy.
 //!
 //! The node **promises no retention**. It takes no payment and serves only the
-//! tenant keys its operator lists.
+//! tenant keys its operator lists, and the readers those tenants grant.
 
+pub mod grant;
 mod limit;
 pub mod merkle;
 pub mod server;

@@ -39,6 +39,28 @@ An S3 client can use the same storage through a gateway on your machine: see [S3
 - A `get` that is killed outright leaves a partial plaintext file `.download-*` beside `--out`.
 - The S3 gateway writes what it is about to send to a private temporary directory beside the bucket indexes and deletes it after the answer. Deleted is not overwritten: the plaintext may stay on the disk until the space is reused, so keep that disk encrypted.
 
+## Let one reader read some objects (read grant)
+
+Another key can read named objects, read only, until a date ([ADR-068 Amendment 1](../docs/adr/068-storage-nodes-and-encrypted-objects.md)): for example the Agent that runs one of your private images. Once per storage key:
+
+```bash
+tenantctl object grant-key --key storage.key   # creates storage.key.mldsa and prints the grant key id
+```
+
+Ask each node operator to list that id as your `grant_key_id` ([node setup](provider-agent.md#storage-node-adr-068)). Then, for each reader:
+
+```bash
+tenantctl object grant $base --root root.seed \
+  --reader <the Agent's identity key, hex> --lease <lease id> \
+  --name <object> --name <object> --ttl 24h --out read.grant
+```
+
+- The grant names the reader's key, the objects, the lease and an expiry (24 h by default, 30 days at most). Only the holder of that key can use it, and never to write or delete.
+- **A grant cannot be withdrawn**, and what a reader has downloaded stays with them. A node serves at most four times the bytes named, counted again after a restart, until the grant expires or you remove your `grant_key_id` from it.
+- The file does not contain the data keys: without them the reader gets ciphertext. Passing them sealed to the reader is the work of the client that deploys the workload, not of this command.
+- Keep `storage.key.mldsa` with `storage.key`. It is not encrypted, even when the key is a password-protected keystore. It signs nothing without the storage key. If you lose it, run `grant-key` again and give operators the new id.
+- The genesis hash in the grant is read from `--chain`; `--genesis` makes the command refuse any other.
+
 ## Upgrading
 
 The object index is now authenticated as a whole, not only entry by entry. For an index made by an earlier `tenantctl`:

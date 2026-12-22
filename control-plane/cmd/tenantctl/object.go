@@ -13,9 +13,13 @@ package main
 //	tenantctl object repair --name N --nodes ...
 //	tenantctl object prune                          ask again for unconfirmed deletions
 //	tenantctl object seal                           list an index written by an earlier version and, once confirmed, authenticate it
+//	tenantctl object grant-key --key storage.key    make the ML-DSA half of the grant key and print the id the node operators list
+//	tenantctl object grant  --reader <hex> --lease N --name N [--name N]... --ttl 24h --out F
+//	                                                let one reader, and no other, read those objects until then (ADR-068 Amendment 1)
 //
-// All but `key` take --index; all that reach a node take --key and --chain; put
-// and get take --root (`tenantctl secrets init`).
+// All but `key` and `grant-key` take --index; all that reach a node take --key
+// and --chain (`grant` reads the chain's genesis from it); put, get and grant
+// take --root (`tenantctl secrets init`).
 
 import (
 	"bufio"
@@ -30,11 +34,15 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/tenantsecrets"
 	"github.com/openinfra/network/pkg/tenantclient"
 	"github.com/openinfra/network/pkg/tenantobjects"
@@ -48,11 +56,27 @@ const objectUsage = `usage: tenantctl object key    --key <file>
    or: tenantctl object audit  --index <file> --key <file> --chain <json-rpc> --name <name>
    or: tenantctl object repair --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --name <name>
    or: tenantctl object prune  --index <file> --root <file> --key <file> --chain <json-rpc>
-   or: tenantctl object seal   --index <file> --root <file>`
+   or: tenantctl object seal   --index <file> --root <file>
+   or: tenantctl object grant-key --key <file>
+   or: tenantctl object grant  --index <file> --root <file> --key <file> --chain <json-rpc> --reader <agent key> --lease <id> --name <name> [--name <name>]... --out <file> [--ttl 24h] [--genesis <hex>]`
 
 type objectFlags struct {
 	index, root, key, chain, nodes, name, file, out string
 	replace, trustRPC                               bool
+	reader, lease, genesis                          string
+	names                                           nameList
+	ttl                                             time.Duration
+}
+
+// nameList is --name, which `grant` takes once per object. The other commands
+// use the last one given.
+type nameList []string
+
+func (n *nameList) String() string { return strings.Join(*n, ",") }
+
+func (n *nameList) Set(value string) error {
+	*n = append(*n, value)
+	return nil
 }
 
 // objectRequired names the flags each command cannot run without.
@@ -66,6 +90,9 @@ var objectRequired = map[string][]string{
 	"seal":   {"index", "root"},
 	"audit":  {"index", "key", "chain", "name"},
 	"repair": {"index", "root", "key", "chain", "nodes", "name"},
+
+	"grant-key": {"key"},
+	"grant":     {"index", "root", "key", "chain", "reader", "lease", "name", "out"},
 }
 
 func runObject(args []string, stdout, stderr io.Writer) error {
@@ -89,15 +116,22 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	flags.StringVar(&f.chain, "chain", "", "the chain's JSON-RPC endpoint (loopback, or remote with --trust-rpc)")
 	flags.BoolVar(&f.trustRPC, "trust-rpc", false, "accept a non-loopback --chain endpoint (ADR-062 §4 Stage A; prints a warning on every run)")
 	flags.StringVar(&f.nodes, "nodes", "", "storage nodes, comma-separated <account>@<host>:<port>")
-	flags.StringVar(&f.name, "name", "", "the object's name")
+	flags.Var(&f.names, "name", "the object's name (`grant`: once per object)")
 	flags.StringVar(&f.file, "file", "", "the file to store")
-	flags.StringVar(&f.out, "out", "", "where to write the object")
+	flags.StringVar(&f.out, "out", "", "where to write the object, or the grant")
+	flags.StringVar(&f.reader, "reader", "", "`grant`: the reader's Ed25519 key, 64 hex digits (the Agent's identity key)")
+	flags.StringVar(&f.lease, "lease", "", "`grant`: the lease the reader serves")
+	flags.StringVar(&f.genesis, "genesis", "", "`grant`: the genesis hash the chain at --chain must have")
+	flags.DurationVar(&f.ttl, "ttl", 24*time.Hour, "`grant`: how long the grant lasts, 720h at most")
 	flags.BoolVar(&f.replace, "replace", false, "replace an object of the same name")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
 	if flags.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	}
+	if len(f.names) > 0 {
+		f.name = f.names[len(f.names)-1]
 	}
 	for _, name := range required {
 		if flags.Lookup(name).Value.String() != "" {
@@ -128,7 +162,23 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		return nil
 	}
 
+	if command == "grant-key" {
+		mldsaSeed, err := compositesig.LoadOrCreateSeedFile(grantSeedPath(f.key))
+		if err != nil {
+			return err
+		}
+		grantKey, err := tenantobjects.NewGrantKey(key, mldsaSeed)
+		zeroBytes(mldsaSeed)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(stdout, grantKey.ID())
+		grantKey.Wipe()
+		return nil
+	}
+
 	config := tenantobjects.Config{IndexPath: f.index}
+	var rpc *blockchainbridge.RPCClient
 	if command != "ls" && command != "seal" {
 		endpoints, err := tenantclient.ParseEndpoints(f.chain)
 		if err != nil {
@@ -140,7 +190,7 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		if err := checkChainTrust(endpoints, f.trustRPC, stderr); err != nil {
 			return err
 		}
-		rpc, err := blockchainbridge.NewRPCClient(endpoints[0], &http.Client{Timeout: 15 * time.Second})
+		rpc, err = blockchainbridge.NewRPCClient(endpoints[0], &http.Client{Timeout: 15 * time.Second})
 		if err != nil {
 			return err
 		}
@@ -174,6 +224,8 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	switch command {
+	case "grant":
+		return writeGrant(ctx, store, rpc, key, f, stdout)
 	case "put":
 		source, err := os.Open(f.file)
 		if err != nil {
@@ -285,4 +337,80 @@ func confirmSeal(stdout io.Writer) func(tenantobjects.SealReport) bool {
 		answer, err := bufio.NewReader(sealAnswer).ReadString('\n')
 		return (err == nil || errors.Is(err, io.EOF)) && strings.TrimSpace(answer) == "yes"
 	}
+}
+
+// grantSeedPath is where the ML-DSA half of the grant key is kept, beside the
+// storage key.
+func grantSeedPath(keyPath string) string { return keyPath + ".mldsa" }
+
+// writeGrant signs a read grant for the named objects and writes it to --out.
+// Only the grant is written: what the reader needs to open the objects belongs
+// in a sealed spec, which this command does not make.
+func writeGrant(ctx context.Context, store *tenantobjects.Store, rpc *blockchainbridge.RPCClient, storage ed25519.PrivateKey, f objectFlags, stdout io.Writer) error {
+	terms := tenantobjects.GrantTerms{}
+	reader, err := hex.DecodeString(strings.TrimPrefix(f.reader, "0x"))
+	if err != nil || len(reader) != len(terms.Reader) {
+		return errors.New("--reader must be the reader's Ed25519 key, 64 hex digits")
+	}
+	copy(terms.Reader[:], reader)
+	if terms.Lease, err = strconv.ParseUint(f.lease, 10, 64); err != nil {
+		return fmt.Errorf("--lease: %q is not a lease id", f.lease)
+	}
+	if f.ttl <= 0 || f.ttl > tenantobjects.MaxGrantLifetime {
+		return fmt.Errorf("--ttl must be above 0 and %s at most", tenantobjects.MaxGrantLifetime)
+	}
+
+	// The ML-DSA half is not made here: a new one would have an id that no node
+	// operator has listed.
+	mldsaSeed, err := compositesig.ReadSeedFile(grantSeedPath(f.key))
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%s does not exist: run `tenantctl object grant-key --key %s` and give the id it prints to the node operators", grantSeedPath(f.key), f.key)
+	}
+	if err != nil {
+		return err
+	}
+	grantKey, err := tenantobjects.NewGrantKey(storage, mldsaSeed)
+	zeroBytes(mldsaSeed)
+	if err != nil {
+		return err
+	}
+	defer grantKey.Wipe()
+
+	hash, err := rpc.BlockHash(ctx, 0)
+	if err != nil {
+		return fmt.Errorf("read the chain's genesis: %w", err)
+	}
+	genesis, err := parseGenesisHex(hash)
+	if err != nil {
+		return fmt.Errorf("read the chain's genesis: %w", err)
+	}
+	if f.genesis != "" {
+		want, err := parseGenesisHex(f.genesis)
+		if err != nil {
+			return fmt.Errorf("--genesis: %w", err)
+		}
+		if *want != *genesis {
+			return fmt.Errorf("the node reports genesis %x, not the %x of --genesis: no grant made", *genesis, *want)
+		}
+	}
+	terms.Genesis = *genesis
+	terms.NotAfter = time.Now().Add(f.ttl)
+
+	grant, objects, err := store.Delegate(f.names, grantKey, terms)
+	if err != nil {
+		return err
+	}
+	for i := range objects {
+		objects[i].Key.Zero()
+	}
+	encoded, err := proto.Marshal(grant)
+	if err != nil {
+		return fmt.Errorf("encode the grant: %w", err)
+	}
+	if err := os.WriteFile(f.out, encoded, 0o600); err != nil {
+		return fmt.Errorf("write the grant: %w", err)
+	}
+	fmt.Fprintf(stdout, "wrote %s: reader %x may read %d object(s) for lease %d until %s\n",
+		f.out, terms.Reader, len(objects), terms.Lease, terms.NotAfter.UTC().Format(time.RFC3339))
+	return nil
 }

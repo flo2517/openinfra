@@ -8,11 +8,18 @@
 //! The node shares its process, and so its file descriptors, with the rest of
 //! the Agent: pending handshakes and live connections are bounded, in total and
 //! per source (IPv6 sources by /64) or tenant.
+//!
+//! A node that accepts read grants (ADR-068 Amendment 1) also lets in a key it
+//! does not know, since the reader is named in the grant and not in the node's
+//! configuration. Such connections have their own, smaller bounds, and one that
+//! shows no grant that verifies is closed.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -29,6 +36,7 @@ use rustls::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Sleep;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 use tokio_stream::wrappers::ReceiverStream;
@@ -46,6 +54,11 @@ const MAX_PENDING_PER_SOURCE: usize = 8;
 const MAX_CONNECTIONS: usize = 128;
 /// Live connections of one tenant key.
 pub const MAX_CONNECTIONS_PER_TENANT: usize = 8;
+/// Live connections of all the keys that are no tenant, of one of them, and
+/// from one source.
+pub const MAX_READER_CONNECTIONS: usize = 16;
+pub const MAX_CONNECTIONS_PER_READER: usize = 2;
+const MAX_READER_CONNECTIONS_PER_SOURCE: usize = 4;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// A connection is asked to close at this age; a client opens another.
@@ -68,6 +81,8 @@ pub(crate) fn ed25519_key(der: &[u8]) -> Option<[u8; 32]> {
 #[derive(Debug)]
 struct ListedTenants {
     keys: HashSet<TenantKey>,
+    /// Whether a key that is not listed may connect, to read under a grant.
+    readers: bool,
     provider: Arc<CryptoProvider>,
 }
 
@@ -85,7 +100,9 @@ impl ClientCertVerifier for ListedTenants {
         _now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
         match ed25519_key(end_entity.as_ref()) {
-            Some(key) if self.keys.contains(&key) => Ok(ClientCertVerified::assertion()),
+            Some(key) if self.readers || self.keys.contains(&key) => {
+                Ok(ClientCertVerified::assertion())
+            }
             _ => Err(rustls::Error::General(
                 "the client certificate is not over a listed tenant key".into(),
             )),
@@ -180,11 +197,12 @@ impl Signer for NodeKey {
 
 /// The node's TLS configuration: a certificate over the Agent's `identity`
 /// key, whose public half is `public_key`, and `tenants` as the only client
-/// keys.
+/// keys. With `readers`, any Ed25519 key gets through, to read under a grant.
 pub fn tls_config(
     identity: Arc<Ed25519IdentityManager>,
     public_key: [u8; 32],
     tenants: HashSet<TenantKey>,
+    readers: bool,
 ) -> anyhow::Result<ServerConfig> {
     let key = NodeKey {
         identity,
@@ -197,6 +215,7 @@ pub fn tls_config(
     let provider = Arc::new(agent_tls::openinfra_crypto_provider());
     let verifier = Arc::new(ListedTenants {
         keys: tenants,
+        readers,
         provider: Arc::clone(&provider),
     });
     let mut config = ServerConfig::builder_with_provider(provider)
@@ -216,18 +235,48 @@ fn source_of(address: IpAddr) -> IpAddr {
     }
 }
 
+/// What a call is told about its connection.
+#[derive(Debug, Clone)]
+pub(crate) struct Peer {
+    /// The Ed25519 key of the client certificate.
+    pub(crate) key: [u8; 32],
+    /// Set once a reader has shown a grant that verifies.
+    granted: Arc<AtomicBool>,
+}
+
+impl Peer {
+    pub(crate) fn granted(&self) {
+        self.granted.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The places a connection holds.
+enum Holding {
+    Tenant {
+        _place: Place<TenantKey>,
+    },
+    Reader {
+        _all: OwnedSemaphorePermit,
+        _key: Place<[u8; 32]>,
+        _source: Place<IpAddr>,
+    },
+}
+
 /// An accepted connection, holding its places until it is closed.
 struct Connection {
     stream: TlsStream<TcpStream>,
+    peer: Peer,
+    /// When a reader that has shown no grant is closed.
+    deadline: Option<Pin<Box<Sleep>>>,
     _total: OwnedSemaphorePermit,
-    _tenant: Place<TenantKey>,
+    _holding: Holding,
 }
 
 impl Connected for Connection {
-    type ConnectInfo = <TlsStream<TcpStream> as Connected>::ConnectInfo;
+    type ConnectInfo = Peer;
 
     fn connect_info(&self) -> Self::ConnectInfo {
-        self.stream.connect_info()
+        self.peer.clone()
     }
 }
 
@@ -237,6 +286,18 @@ impl AsyncRead for Connection {
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.peer.granted.load(Ordering::Relaxed) {
+            self.deadline = None;
+        }
+        // Polled here so that a silent connection is woken when its time is up.
+        if let Some(deadline) = self.deadline.as_mut() {
+            if deadline.as_mut().poll(context).is_ready() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "no read grant was presented",
+                )));
+            }
+        }
         Pin::new(&mut self.stream).poll_read(context, buffer)
     }
 }
@@ -262,19 +323,46 @@ impl AsyncWrite for Connection {
 /// The places of the live connections.
 struct Places {
     total: Arc<Semaphore>,
+    listed: HashSet<TenantKey>,
     tenants: Arc<PerKey<TenantKey>>,
+    readers: Arc<Semaphore>,
+    of_reader: Arc<PerKey<[u8; 32]>>,
+    of_source: Arc<PerKey<IpAddr>>,
+    reader_grace: Duration,
 }
 
 impl Places {
-    fn admit(&self, stream: TlsStream<TcpStream>) -> Option<Connection> {
-        let tenant = stream
+    fn admit(&self, stream: TlsStream<TcpStream>, source: IpAddr) -> Option<Connection> {
+        let key = stream
             .get_ref()
             .1
             .peer_certificates()
             .and_then(|certs| ed25519_key(certs.first()?.as_ref()))?;
+        let total = Arc::clone(&self.total).try_acquire_owned().ok()?;
+        let (holding, deadline) = if self.listed.contains(&key) {
+            let holding = Holding::Tenant {
+                _place: self.tenants.take(key)?,
+            };
+            (holding, None)
+        } else {
+            let holding = Holding::Reader {
+                _all: Arc::clone(&self.readers).try_acquire_owned().ok()?,
+                _key: self.of_reader.take(key)?,
+                _source: self.of_source.take(source)?,
+            };
+            (
+                holding,
+                Some(Box::pin(tokio::time::sleep(self.reader_grace))),
+            )
+        };
         Some(Connection {
-            _total: Arc::clone(&self.total).try_acquire_owned().ok()?,
-            _tenant: self.tenants.take(tenant)?,
+            peer: Peer {
+                key,
+                granted: Arc::default(),
+            },
+            deadline,
+            _total: total,
+            _holding: holding,
             stream,
         })
     }
@@ -286,13 +374,20 @@ impl Places {
 fn incoming(
     listener: TcpListener,
     acceptor: TlsAcceptor,
+    listed: HashSet<TenantKey>,
+    reader_grace: Duration,
 ) -> ReceiverStream<Result<Connection, io::Error>> {
     let (sender, receiver) = tokio::sync::mpsc::channel(16);
     let pending = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
     let sources: Arc<PerKey<IpAddr>> = PerKey::new(MAX_PENDING_PER_SOURCE);
     let places = Arc::new(Places {
         total: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+        listed,
         tenants: PerKey::new(MAX_CONNECTIONS_PER_TENANT),
+        readers: Arc::new(Semaphore::new(MAX_READER_CONNECTIONS)),
+        of_reader: PerKey::new(MAX_CONNECTIONS_PER_READER),
+        of_source: PerKey::new(MAX_READER_CONNECTIONS_PER_SOURCE),
+        reader_grace,
     });
     tokio::spawn(async move {
         loop {
@@ -321,7 +416,7 @@ fn incoming(
                 let outcome = handshake.await;
                 drop((slot, source));
                 match outcome {
-                    Ok(Ok(tls)) => match places.admit(tls) {
+                    Ok(Ok(tls)) => match places.admit(tls, source_of(peer.ip())) {
                         Some(connection) => {
                             let _ = sender.send(Ok(connection)).await;
                         }
@@ -342,6 +437,8 @@ pub async fn serve(
     config: ServerConfig,
     service: Service,
 ) -> Result<(), tonic::transport::Error> {
+    let listed = service.tenants();
+    let reader_grace = service.timeouts().reader_grace;
     let service = StorageNodeServiceServer::new(service)
         // A data message holds at most one leaf, plus its framing.
         .max_decoding_message_size(LEAF_BYTES + 1024)
@@ -353,7 +450,12 @@ pub async fn serve(
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
         .max_connection_age(MAX_CONNECTION_AGE)
         .add_service(service)
-        .serve_with_incoming(incoming(listener, TlsAcceptor::from(Arc::new(config))))
+        .serve_with_incoming(incoming(
+            listener,
+            TlsAcceptor::from(Arc::new(config)),
+            listed,
+            reader_grace,
+        ))
         .await
 }
 
