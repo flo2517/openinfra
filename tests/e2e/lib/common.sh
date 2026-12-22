@@ -634,29 +634,48 @@ node_genesis_hash() {
 # kept distinct: match (0), a real mismatch (1, GENESIS MISMATCH), and
 # unreadable (1, CANNOT CHECK GENESIS).
 genesis_matches_agent() {
-  local start_log="$1" node agent
+  # The genesis gate. Three outcomes, each with its own message. A mismatch and
+  # an unreadable hash both fail the start: an unreadable hash must not pass,
+  # or the gate would check nothing.
+  #   0  the Agent's genesis (abbreviated or full) matches the node's block 0
+  #   1  GENESIS GATE: MISMATCH
+  #   2  GENESIS GATE: UNREADABLE (node RPC or Agent log gave no hash)
+  local start_log="$1" node parts prefix suffix
   node="$(node_genesis_hash)"
   if [[ -z "$node" ]]; then
-    log "CANNOT CHECK GENESIS: the running node did not answer chain_getBlockHash(0) on 127.0.0.1:9944. This is not a mismatch."
-    return 1
+    log "GENESIS GATE: UNREADABLE -- the running node did not answer chain_getBlockHash(0) on 127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944). This is the gate, not the join."
+    return 2
   fi
-  agent="$(agent_genesis_hash "$start_log")"
-  if [[ -z "$agent" ]]; then
-    log "CANNOT CHECK GENESIS: the Agent's log in $start_log names no genesis hash. This is not a mismatch."
-    return 1
+  parts="$(agent_genesis_hash "$start_log")"
+  if [[ -z "$parts" ]]; then
+    log "GENESIS GATE: UNREADABLE -- the Agent's log in $start_log names no genesis hash. This is the gate, not the join."
+    return 2
   fi
-  if [[ "$node" != "$agent" ]]; then
-    log "GENESIS MISMATCH: the running node's genesis is $node, the Agent's chain spec gives $agent. The Agent cannot peer with the node. Run make dev-clean after the build, then make dev-up again."
-    return 1
+  prefix="${parts% *}"
+  suffix="${parts#* }"
+  if [[ "$node" == "0x$prefix"* && "$node" == *"$suffix" ]]; then
+    log "the Agent's chain spec genesis matches the running node ($node)"
+    return 0
   fi
-  log "the Agent's chain spec genesis matches the running node ($node)"
+  log "GENESIS GATE: MISMATCH -- the running node's genesis is $node, the Agent logged 0x$prefix...$suffix. The Agent cannot peer with the node. This is the gate, not the join. Run make dev-clean after the build, then make dev-up again."
+  return 1
 }
 
 # agent_genesis_hash <start_log> -- the genesis hash an Agent's light client
 # printed at startup (smoldot initializes with it), ANSI-stripped. Empty when
 # the log has none yet.
 agent_genesis_hash() {
-  log_grep "$1" -o 'genesis[^0-9a-fx]*0x[0-9a-f]\{64\}' 2>/dev/null | tail -1 | grep -o '0x[0-9a-f]\{64\}' | tail -1
+  # Prints "<prefix> <suffix>" of the genesis hash the Agent logged. The Agent
+  # abbreviates it ("Genesis hash: 0xe1a6…0c1c": hex, U+2026, hex), so the
+  # check compares the ends; a full 64-hex hash is printed as "<full> <full>".
+  local line
+  line="$(log_grep "$1" 'Genesis hash:' 2>/dev/null | tail -1)"
+  [[ -n "$line" ]] || return 0
+  if [[ "$line" =~ Genesis\ hash:\ 0x([0-9a-f]{4,64})…([0-9a-f]{4,64}) ]]; then
+    echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+  elif [[ "$line" =~ Genesis\ hash:\ 0x([0-9a-f]{64}) ]]; then
+    echo "${BASH_REMATCH[1]} ${BASH_REMATCH[1]}"
+  fi
 }
 
 # genesis_mismatch_diagnostic <start_log> -- prints both genesis hashes and fails
@@ -847,11 +866,13 @@ start_chain_mode_agent() {
   register_cleanup "kill $agent_pid >/dev/null 2>&1 || true; wait $agent_pid 2>/dev/null || true"
   # The genesis gate runs once the Agent has logged its spec's genesis, before
   # its join can time out for 15 minutes with no peer.
-  if wait_until 60 2 "the Agent's genesis line" grep -q -i "genesis" "$work_dir/start.log"; then
-    genesis_matches_agent "$work_dir/start.log" || return 1
-  else
-    log "CANNOT CHECK GENESIS: the Agent logged no genesis line within 60s; the join will show the outcome"
+  # Both a mismatch (1) and an unreadable hash (2) stop the start, each with
+  # its own GENESIS GATE message.
+  if ! wait_until 60 2 "the Agent's genesis hash line" grep -q "Genesis hash:" "$work_dir/start.log"; then
+    log "GENESIS GATE: UNREADABLE -- the Agent logged no genesis hash within 60s. This is the gate, not the join."
+    return 1
   fi
+  genesis_matches_agent "$work_dir/start.log" || return 1
 
   if ! wait_until 15 1 "heartbeat TTL for $provider_id" heartbeat_ttl_positive "$provider_id"; then
     log "${mode} agent in $work_dir never reported a live heartbeat"
