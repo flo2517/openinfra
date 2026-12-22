@@ -75,10 +75,13 @@ done
 
 agent_dir="$(mktemp -d)"
 agent_port=50132
-provider_id="$(start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
+# A per-run zone: the Agent declares it, and the workload asks for it, so the
+# chain can only place the lease on this Agent (stopped Agents stay on chain).
+zone_92="e2e-92-$(date +%s)-$RANDOM"
+provider_id="$(E2E_AGENT_ZONE="$zone_92" start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
   || fail "pull agent failed to join/start (see $agent_dir/start.log)"
 register_cleanup "kill \"\$(cat '$agent_dir/agent.pid' 2>/dev/null)\" >/dev/null 2>&1 || true"
-log "pull agent joined as $provider_id (mailbox http://127.0.0.1:${mailbox_port}, port $agent_port)"
+log "pull agent joined as $provider_id in zone $zone_92 (mailbox http://127.0.0.1:${mailbox_port}, port $agent_port)"
 
 wait_until 120 2 "the Agent's encryption key publication (start.log)" \
   grep -qE "encryption key published on chain|already carries this Agent's encryption key" "$agent_dir/start.log" \
@@ -107,7 +110,7 @@ PATH="$test_dir/bin:$PATH" TMPDIR="$test_dir" \
   OPENINFRA_E2E_WALLET="$tenant_key" \
   OPENINFRA_E2E_MAILBOX="http://127.0.0.1:${mailbox_port}" \
   OPENINFRA_E2E_CHAIN="$chain_rpc" \
-  OPENINFRA_E2E_ZONE="" \
+  OPENINFRA_E2E_ZONE="$zone_92" \
   OPENINFRA_E2E_LEASE_FILE="$lease_file" \
   bash "$repo_root/terraform/provider-openinfra/e2e/run.sh" || tf_status=$?
 
@@ -123,6 +126,7 @@ placed_on="$(grep -oE 'provider: +[0-9a-f]+' <<<"$status_out" | grep -oE '[0-9a-
 log "placement decision: lease $lease_id on provider ${placed_on:-unknown}, this suite's Agent is $provider_id"
 if [[ "$placed_on" != "$provider_id" ]]; then
   echo "$status_out" >&2
+  echo "placement diagnostics: zone $zone_92, Agent zone line: $(grep -E '^  zone:' "$agent_dir/config.yaml" 2>/dev/null || echo '<none>')" >&2
   echo "--- the Agent's last log lines ---" >&2
   tail -n 40 "$agent_dir/start.log" >&2 || true
   fail "lease $lease_id went to provider '${placed_on:-unknown}', not this suite's Agent $provider_id"
