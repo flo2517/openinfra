@@ -849,7 +849,9 @@ mod backup_job_tests {
 #[cfg(test)]
 mod caller_tests {
     use super::*;
-    use crate::caller::{database_key, gate, place, spec_from_block, DatabasePath, EpochReader};
+    use crate::caller::{
+        database_key, gate, place, recheck_write_gate, spec_from_block, DatabasePath, EpochReader,
+    };
     use agent_api::proto::DatabaseBlock;
     use agent_core::local_state::{LocalState, WorkloadPhase};
 
@@ -1079,6 +1081,107 @@ mod caller_tests {
         .await;
         assert!(r.is_err());
         assert!(engine.calls.lock().unwrap().is_empty());
+    }
+
+    /// DP15: a live database stops, and keeps its volume, once this Agent is no longer the writer.
+    #[tokio::test]
+    async fn a_database_stops_when_this_agent_is_no_longer_the_writer() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp15-stop");
+        let mine = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed while this Agent is the writer");
+        assert!(recheck_write_gate(&engine, &p, 2)
+            .await
+            .expect("recheck")
+            .is_empty());
+        assert!(!engine.calls.lock().unwrap().contains(&"stop".to_string()));
+
+        let theirs = Epoch(Ok(Observation {
+            epoch: 4,
+            writer: "agent-b".into(),
+            finalized_height: 11,
+        }));
+        let q = DatabasePath {
+            epochs: &theirs,
+            state,
+            ..path(true, &theirs, &a)
+        };
+        let stopped = recheck_write_gate(&engine, &q, 3).await.expect("recheck");
+        assert_eq!(stopped.len(), 1);
+        assert!(engine.calls.lock().unwrap().contains(&"stop".to_string()));
+        let held = state
+            .volume_retentions()
+            .expect("read")
+            .into_iter()
+            .find(|(id, _)| id == &stopped[0])
+            .expect("the volume is still held");
+        assert!(held.1.retained_until.is_some());
+    }
+
+    /// DP15: a database whose epoch cannot be read is stopped too; no reader means refused.
+    #[tokio::test]
+    async fn a_database_stops_when_the_epoch_cannot_be_read() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp15-noreader");
+        let mine = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let none = Epoch(Err(()));
+        let q = DatabasePath {
+            epochs: &none,
+            state,
+            ..path(true, &none, &a)
+        };
+        assert_eq!(
+            recheck_write_gate(&engine, &q, 2)
+                .await
+                .expect("recheck")
+                .len(),
+            1
+        );
     }
 
     #[test]

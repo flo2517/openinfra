@@ -256,6 +256,63 @@ pub async fn place(
     }
 }
 
+/// DP15: re-checks the write gate for every live database of this Agent, against a fresh read of the
+/// finalized epoch. A database whose Agent is no longer the writer, or whose epoch cannot be read, is
+/// stopped. Its volume is kept for the retention: the writer that follows may need the data. The caller
+/// runs this periodically and once after a restart. Returns the stopped database record ids.
+pub async fn recheck_write_gate(
+    engine: &dyn ContainerEngine,
+    path: &DatabasePath<'_>,
+    now_ms: u64,
+) -> Result<Vec<String>, PgError> {
+    use agent_core::local_state::{WorkloadPhase, DATABASE_VOLUME_RETENTION_SECS};
+    let live: Vec<_> = path
+        .state
+        .workloads()
+        .map_err(|error| PgError::Refused(format!("the records are not read: {error}")))?
+        .into_iter()
+        .filter(|record| {
+            agent_core::local_state::is_database_record_id(&record.workload_id)
+                && matches!(
+                    record.phase,
+                    WorkloadPhase::Starting | WorkloadPhase::Running
+                )
+        })
+        .collect();
+    if live.is_empty() {
+        return Ok(Vec::new());
+    }
+    // No reader, or a read that does not verify, counts as not the writer (DP15: "no reader" is refused).
+    let still_writer = match path.epochs.finalized() {
+        Ok(observed) => {
+            let mut fence = EpochFence::new(path.me.clone(), path.max_staleness_ms);
+            fence.observe(observed, now_ms).is_ok() && fence.check_write(now_ms).is_ok()
+        }
+        Err(_) => false,
+    };
+    if still_writer {
+        return Ok(Vec::new());
+    }
+    let until = (now_ms / 1000) as i64 + DATABASE_VOLUME_RETENTION_SECS;
+    let mut stopped = Vec::new();
+    for mut record in live {
+        if let Some(container) = record.container_id.clone() {
+            engine.stop(&container).await.map_err(|error| {
+                PgError::Refused(format!("the database could not be stopped: {error}"))
+            })?;
+        }
+        path.state
+            .retain_volume_until(&record.workload_id, until)
+            .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
+        record.phase = WorkloadPhase::Retained;
+        path.state
+            .store_workload(&record)
+            .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?;
+        stopped.push(record.workload_id.clone());
+    }
+    Ok(stopped)
+}
+
 /// The local-state record of a database: its workload id is the database key, never the id the
 /// tenant chose; its volume is the one `provision` creates.
 fn database_record(
