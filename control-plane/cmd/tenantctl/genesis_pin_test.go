@@ -241,3 +241,221 @@ func TestCheckStoredGenesisRefusesAGenesisThatDiffersFromThePin(t *testing.T) {
 		t.Fatal("another genesis must be refused against the pin")
 	}
 }
+
+// keyUses are the calls that read a wallet's key material. Every function that
+// reads the key must pin the genesis (EF4), or appear in nonChainKeyUses with the
+// reason it binds no chain genesis.
+var keyUses = map[string]bool{
+	"loadWalletSeed":        true,
+	"loadWalletComposite":   true,
+	"loadOrCreateMLDSASeed": true,
+	"LoadSeed":              true, // tenantwallet.LoadSeed
+	"AccountFromSeed":       true, // tenantclient.AccountFromSeed
+	"NewPrivateKey":         true, // compositesig.NewPrivateKey
+	"NewKeyFromSeed":        true, // ed25519.NewKeyFromSeed
+}
+
+// keyPrimitives read the key for their callers. Their callers are checked instead.
+var keyPrimitives = map[string]bool{
+	"loadWalletSeed":        true,
+	"loadWalletComposite":   true,
+	"loadOrCreateMLDSASeed": true,
+}
+
+// nonChainKeyUses lists the functions that read the wallet key and do not bind a
+// chain genesis, with the reason. A listed function must not sign for the chain.
+var nonChainKeyUses = map[string]string{
+	"runAccount":          "prints the account derived from the wallet; signs nothing",
+	"runAccountPublicKey": "prints the public keys of the wallet; signs nothing",
+	"runAccountBalance":   "reads the account's balance from the chain; signs nothing",
+	"printAccountNotice":  "prints the account of a keystore it migrates; signs nothing",
+	"runLoginSign":        "signs a dashboard login challenge (ADR-014), not a chain message",
+	"runObject":           "signs object-storage requests with the wallet key, not chain messages",
+	"runS3Serve":          "signs S3 requests with the wallet key, not chain messages",
+	"loadCompositeKey":    "loads the snapshot's own composite key file (--snapshot-key), not the wallet",
+}
+
+func callName(call *ast.CallExpr) (pkg, name string) {
+	switch f := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		if x, ok := f.X.(*ast.Ident); ok {
+			pkg = x.Name
+		}
+		return pkg, f.Sel.Name
+	case *ast.Ident:
+		return "", f.Name
+	}
+	return "", ""
+}
+
+type keyUser struct {
+	pos   string
+	reads bool
+	signs bool
+	pins  bool
+}
+
+// keyUsers maps each function that reads the wallet key to what it does.
+func keyUsers(fset *token.FileSet, files []*ast.File) map[string]keyUser {
+	out := map[string]keyUser{}
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil || keyPrimitives[fn.Name.Name] {
+				continue
+			}
+			var u keyUser
+			u.pos = fset.Position(fn.Pos()).String()
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				pkg, name := callName(call)
+				// hybridkem.NewPrivateKey reads a consumer's key, not the wallet's.
+				wallet := keyUses[name] && !(name == "NewPrivateKey" && pkg != "compositesig")
+				u.reads = u.reads || wallet
+				u.signs = u.signs || signingCalls[name] || (pkg == "queuequery" && name == "Core")
+				u.pins = u.pins || pinGuards[name]
+				return true
+			})
+			if u.reads {
+				out[fn.Name.Name] = u
+			}
+		}
+	}
+	return out
+}
+
+func packageFiles(t *testing.T) (*token.FileSet, []*ast.File) {
+	t.Helper()
+	fset := token.NewFileSet()
+	matches, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files []*ast.File
+	for _, name := range matches {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, file)
+	}
+	return fset, files
+}
+
+// TestEveryUseOfTheWalletKeyPinsOrIsListed fails when a function reads the
+// wallet's key (seed, composite, or account) without pinning the genesis and
+// without a reviewed entry in nonChainKeyUses.
+func TestEveryUseOfTheWalletKeyPinsOrIsListed(t *testing.T) {
+	fset, files := packageFiles(t)
+	var bad []string
+	for name, u := range keyUsers(fset, files) {
+		if u.pins {
+			continue
+		}
+		if _, listed := nonChainKeyUses[name]; listed {
+			continue
+		}
+		bad = append(bad, u.pos+" "+name)
+	}
+	sort.Strings(bad)
+	if len(bad) > 0 {
+		t.Fatalf("these functions read the wallet key without the genesis pin (call resolveSigningGenesis or checkStoredGenesis, or list them in nonChainKeyUses with a reason):\n%s", strings.Join(bad, "\n"))
+	}
+}
+
+// TestListedKeyUsesDoNotSignForTheChain keeps the list honest: each entry still
+// reads the key, gives a reason, and does not sign for the chain.
+func TestListedKeyUsesDoNotSignForTheChain(t *testing.T) {
+	fset, files := packageFiles(t)
+	users := keyUsers(fset, files)
+	for name, reason := range nonChainKeyUses {
+		if strings.TrimSpace(reason) == "" {
+			t.Errorf("%s: nonChainKeyUses needs a reason", name)
+		}
+		u, ok := users[name]
+		if !ok {
+			t.Errorf("%s is listed in nonChainKeyUses but no longer reads the wallet key: remove it", name)
+			continue
+		}
+		if u.signs || u.pins {
+			t.Errorf("%s is listed in nonChainKeyUses but signs for the chain or pins: remove it from the list", name)
+		}
+	}
+}
+
+// TestTheKeyGuardCatchesAKeyUseThatSkipsThePin checks the key check itself.
+func TestTheKeyGuardCatchesAKeyUseThatSkipsThePin(t *testing.T) {
+	src := `package main
+func leaks(w string) { loadWalletComposite(w) }
+func pinned(w string) { loadWalletSeed(w); resolveSigningGenesis(ctx, c, w, o, e) }
+func loadWalletSeed(p string) ([]byte, error) { return tenantwallet.LoadSeed(p, nil, nil) }
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "sample.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	users := keyUsers(fset, []*ast.File{file})
+	if len(users) != 2 || users["leaks"].pins || !users["pinned"].pins {
+		t.Fatalf("the key guard should read leaks (unpinned) and pinned (pinned) only, got %v", users)
+	}
+	if _, ok := users["loadWalletSeed"]; ok {
+		t.Fatal("primitives are checked through their callers, not themselves")
+	}
+}
+
+// TestCheckStoredGenesisPinsTheFirstUse covers queue send, ack, receive and
+// recover: a wallet with no pin records the genesis named on first use, and a
+// different one is refused afterwards.
+func TestCheckStoredGenesisPinsTheFirstUse(t *testing.T) {
+	wallet := pinTestWallet(t)
+	if err := checkStoredGenesis(wallet, genesisA); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := readGenesisPin(wallet)
+	if err != nil || stored == nil || *stored != genesisA {
+		t.Fatalf("the first use must pin the wallet, got %v %v", stored, err)
+	}
+	if err := checkStoredGenesis(wallet, genesisB); err == nil {
+		t.Fatal("a later use with another genesis must be refused")
+	}
+}
+
+// TestPinWriteIsAtomicAndPrivate checks that the pin is written through a
+// temporary file that is renamed into place, with mode 0600, and no temporary
+// file is left behind.
+func TestPinWriteIsAtomicAndPrivate(t *testing.T) {
+	wallet := pinTestWallet(t)
+	if err := writeGenesisPin(wallet, genesisA); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeGenesisPin(wallet, genesisB); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(wallet))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp-") {
+			t.Fatalf("a temporary file was left behind: %s", e.Name())
+		}
+	}
+	info, err := os.Stat(genesisPinPath(wallet))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("the pin must be mode 0600, got %v", info.Mode().Perm())
+	}
+	stored, err := readGenesisPin(wallet)
+	if err != nil || stored == nil || *stored != genesisB {
+		t.Fatalf("the pin must hold the last write, got %v %v", stored, err)
+	}
+}

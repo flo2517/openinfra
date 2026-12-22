@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/openinfra/network/pkg/tenantclient"
@@ -93,8 +94,33 @@ func readGenesisPin(walletPath string) (*[32]byte, error) {
 	return pinned, nil
 }
 
+// writeGenesisPin stores the pin atomically: a temporary file in the wallet's
+// folder, mode 0600, synced, then renamed over the pin, so a crash leaves either
+// the old pin or the new one, never a half-written file.
 func writeGenesisPin(walletPath string, genesis [32]byte) error {
-	return os.WriteFile(genesisPinPath(walletPath), []byte(hex.EncodeToString(genesis[:])+"\n"), 0o600)
+	path := genesisPinPath(walletPath)
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }() // a no-op once the rename has moved it
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.WriteString(hex.EncodeToString(genesis[:]) + "\n"); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
 
 // resolveSigningGenesis is the one genesis a signing command signs for. It
@@ -142,16 +168,26 @@ func resolveSigningGenesis(ctx context.Context, client *tenantclient.Client, wal
 	return want, nil
 }
 
-// checkStoredGenesis is for a command that names its genesis but has no chain to
-// read it from (queue send, ack and receive): it refuses a genesis that differs
-// from the wallet's pin. A wallet with no pin yet has nothing to check against.
+// checkStoredGenesis is for a command that names its genesis but does not read
+// the chain (queue send, ack, receive and recover). A wallet with a pin must name
+// that genesis. A wallet with no pin is pinned to the one named here, on first
+// use, like every other signing command. The command does not ask a node, so the
+// first named value is what the pin records: a tenant should name the genesis of
+// the network it means to use before the first send.
 func checkStoredGenesis(walletPath string, genesis [32]byte) error {
 	stored, err := readGenesisPin(walletPath)
 	if err != nil {
 		return err
 	}
-	if stored != nil && *stored != genesis {
-		return fmt.Errorf("the wallet is pinned to genesis %x but the command names %x: refusing to sign", *stored, genesis)
+	if stored != nil {
+		if *stored != genesis {
+			return fmt.Errorf("the wallet is pinned to genesis %x but the command names %x: refusing to sign", *stored, genesis)
+		}
+		return nil
 	}
+	if err := writeGenesisPin(walletPath, genesis); err != nil {
+		return fmt.Errorf("pin the wallet to genesis %x: %w", genesis, err)
+	}
+	fmt.Fprintf(os.Stderr, "tenantctl: pinned %s to genesis %x (later runs refuse a different one)\n", walletPath, genesis)
 	return nil
 }
