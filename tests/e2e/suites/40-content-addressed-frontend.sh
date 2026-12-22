@@ -105,6 +105,17 @@ docker run --rm --network host --ipc=host --user "$(id -u):$(id -g)" -e HOME=/tm
   "http://127.0.0.1:${gateway_port}/ipfs/${cid}/index.html" \
   || fail "the browser CSP check failed (ADR-037 §11(e))"
 
+# --- 1d) §10: the dashboard shell loads offline from its service-worker cache --
+# The real dashboard (served by the Control Plane, not a release tree): load it
+# once so the worker installs and takes control, cut the network, reload.
+offline_dir="$repo_root/tests/e2e/lib/offline-check"
+docker run --rm --network host --ipc=host --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v "$offline_dir:/pkg:ro" "$csp_image" \
+  sh -c 'cp -r /pkg /tmp/check && cd /tmp/check && npm install --ignore-scripts --no-audit --no-fund playwright-core@1.63.0 >/tmp/npm.log 2>&1 || { cat /tmp/npm.log; exit 3; }; exec node check.mjs "$1"' _ \
+  "http://${control_plane_http}/dashboard/" \
+  || fail "the dashboard did not load offline from its service-worker cache (ADR-037 §10)"
+log "§10: the dashboard shell loads offline from its service-worker cache"
+
 # --- 2) build, sign, and publish a real manifest for that CID -----------
 key_path="$work_dir/release-key"
 (cd "$repo_root/control-plane" && go run ./cmd/frontendrelease keygen -out "$key_path") \
@@ -201,16 +212,16 @@ elif [[ "$after_status" != "404" ]]; then
 fi
 # The dashboard caches the trusted origins for originAllowlistTTL (10 s,
 # control-plane/internal/dashboard/cors.go), so the cutoff takes effect within
-# that window, not in the same instant as the revoke. Poll for at most 30 s.
+# that window, not in the same instant as the revoke. Poll for at most 15 s.
 revoked_origin_status=""
-revoke_deadline=$(( $(date +%s) + 30 ))
+revoke_deadline=$(( $(date +%s) + 15 ))
 while (( $(date +%s) < revoke_deadline )); do
   revoked_origin_status="$(curl -s -o /dev/null -w '%{http_code}' \
     -H 'Origin: https://e2e-40-allowed.example.org' "http://${control_plane_http}/api/v1/me")"
   [[ "$revoked_origin_status" == "403" ]] && break
   sleep 2
 done
-[[ "$revoked_origin_status" == "403" ]] || fail "after the takedown the revoked release's origin = HTTP $revoked_origin_status after 30 s, want 403 (no longer trusted)"
+[[ "$revoked_origin_status" == "403" ]] || fail "after the takedown the revoked release's origin = HTTP $revoked_origin_status after 15 s, want 403 (no longer trusted)"
 log "takedown: the revoked release is no longer served, and its login origin stopped being trusted within the 10 s cache window"
 
 # --- 6) §11(c): the first gateway stops; the second still serves the content --
@@ -225,6 +236,7 @@ served_after_stop="$(curl -fsS -m 10 "http://127.0.0.1:${gateway_b_port}/ipfs/${
 log "with the first gateway stopped, the second still serves $cid byte for byte"
 
 # --- not covered here, stated rather than skipped ---------------------------
-# Offline cache and stale-cache behaviour (ADR-037 §10) need a Service Worker in
-# a real browser session across a network loss; this suite does not drive that.
-log "ADR-037 §11(a)/(b)/(c)/(d)/(e) and the takedown passed against the real stack; offline cache (§10) is not covered by this suite"
+# Stale-cache behaviour (ADR-037 §10: an old cached release after a revoke or a
+# supersede) is not driven: the worker keeps serving its cached shell until the
+# browser's own update cycle runs, which this suite does not wait for.
+log "ADR-037 §11(a)/(b)/(c)/(d)/(e), §10 offline shell and the takedown passed against the real stack"
