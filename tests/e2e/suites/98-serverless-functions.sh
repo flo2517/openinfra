@@ -14,11 +14,17 @@
 # that flag set, the provider Agent must run with functions.enabled and
 # tenant_listener.enabled on 127.0.0.1. The feature is off by default.
 #
-# Status: the gate and the precondition checks run. The deploy step cannot run yet:
-# the tenant tooling has no way to build DeployRequest field 18 (the function block)
-# and `tenantctl submit` has no function flag, so the suite fails at that step, loudly,
-# and does not pretend to pass. Not in CI; needs the full Compose stack and a
-# digest-pinned function image built on the host.
+# Status: the gate and the stack check run; the five steps do not run yet. Three
+# blockers, in order:
+#   a. the tenant builder for DeployRequest field 18 and `tenantctl submit
+#      --function-image` exist on the builder branch, not yet on this line;
+#   b. `tenantctl functions invoke` and the function table exist on this line only,
+#      and the Agent's config check (validate_functions) requires at least one
+#      statically reserved lease when functions are enabled, while a chain-delivered
+#      function gets its lease id only after the deploy: this conflict needs a decision;
+#   c. the digest-pinned function image must be built on the host (E2E_FUNCTION_IMAGE).
+# Until those are settled the suite fails at the deploy step, loudly, and does not
+# pretend to pass. Not in CI; needs the full Compose stack.
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
@@ -40,4 +46,4 @@ log "functions suite: tenant listener on loopback at $tenant_listener"
 # The function block cannot be built by the tenant tooling yet (no DeployRequest
 # field 18 builder, and `tenantctl submit` has no function flag), so the deploy step
 # is not implemented here. Fail at that step; do not stub it.
-fail "98-serverless-functions: cannot deploy a function yet: tenantctl has no way to submit a DeployRequest with the function block (field 18). Implement the tenant-side builder, then the five steps in this file's header."
+fail "98-serverless-functions: not runnable yet. See the Status block in this file's header: the builder is on the builder branch, the Agent's reserved-lease config conflicts with chain-delivered functions, and E2E_FUNCTION_IMAGE is not built."
