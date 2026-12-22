@@ -115,16 +115,13 @@ use crate::codec::{self, Lease, LeaseState, SchedulingRecord};
 use crate::hybridkem::{self, PrivateKey};
 use crate::verifier::{ChainError, ChainVerifier};
 
-/// The ADR-045 §4 size bound on an envelope (256 KiB): a larger answer is
-/// refused, never buffered (the mailbox enforces the same bound on Put;
-/// the client enforces it again because the mailbox is untrusted).
-/// The salt prefix of the pinned spec serialization (`salt(32) ‖ proto`).
-const SPEC_SALT_BYTES: usize = 32;
-
 /// DeployRequest fields this build understands (agent.proto). No must-understand block is
 /// supported yet, so every v3 spec (one carrying 17, 18 or 19) is refused.
 const SUPPORTED_DEPLOY_FIELDS: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16];
 
+/// The ADR-045 §4 size bound on an envelope (256 KiB): a larger answer is
+/// refused, never buffered (the mailbox enforces the same bound on Put;
+/// the client enforces it again because the mailbox is untrusted).
 pub const MAX_ENVELOPE_BYTES: usize = 256 * 1024;
 
 /// The bound on finding one lease's spec (not on deploying it): a slow or
@@ -476,13 +473,8 @@ impl SpecDelivery {
                     // candidate delivered a matching spec.
                     // ADR-045 Amendment 6: the commitment's domain comes from the spec's own fields,
                     // and a v3 spec this build does not fully support is refused before the compare.
-                    let admitted = codec::admit_spec_fields(
-                        &spec_bytes,
-                        SPEC_SALT_BYTES,
-                        SUPPORTED_DEPLOY_FIELDS,
-                    );
-                    let computed = match admitted
-                        .and_then(|()| codec::spec_commitment(&spec_bytes, SPEC_SALT_BYTES))
+                    let admitted = codec::admit_spec_fields(&spec_bytes, SUPPORTED_DEPLOY_FIELDS);
+                    let computed = match admitted.and_then(|()| codec::spec_commitment(&spec_bytes))
                     {
                         Ok(hash) => hash,
                         Err(reason) => {

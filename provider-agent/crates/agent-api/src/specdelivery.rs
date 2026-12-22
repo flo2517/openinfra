@@ -78,7 +78,7 @@ pub const BLOCK_TIME_MILLIS: u64 = 3_000;
 /// body names the decision). The salt is part of the committed bytes (the
 /// hash covers all of `spec_bytes`) but carries no deploy meaning -- the
 /// hook strips it and decodes the payload.
-pub const SPEC_SALT_LEN: usize = 32;
+pub const SPEC_SALT_LEN: usize = agent_chain::codec::SPEC_SALT_BYTES;
 
 /// The pull path's deploy hook. Constructed once per process (agent-cli,
 /// pull mode) from the executor, the confirmation queue, the chain verifier

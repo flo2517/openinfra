@@ -1,7 +1,7 @@
 {
-  "version": "spec-commitment-v1",
-  "rule": "domain v3 when a top-level must-understand field (17,18,19) is present, else v2; hash over the exact spec bytes; malformed bytes are refused",
-  "payload_offset": 0,
+  "version": "spec-commitment-v2",
+  "rule": "the pinned spec is salt(32) || proto; domain v3 when a top-level must-understand field (17,18,19) is present, else v2; hash over the exact spec bytes; malformed bytes (including a group-typed field) are refused",
+  "salt_bytes": 32,
   "supported_fields": [
     1,
     2,
@@ -19,63 +19,79 @@
   "cases": [
     {
       "name": "v2: field 1 only",
-      "spec_hex": "0a0461707031",
+      "spec_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50a0461707031",
       "domain": "v2",
-      "hash": "335235e0da45e853908cbe9ad11b444a9904570c1e4dd4c9ebd92902d70f6350",
+      "hash": "7016c3aca66c8eeee4e38b437c80cfe6ad3e089b762f6abc381db0a0f7ea41f1",
       "admit": "accept",
       "refusal_contains": null
     },
     {
       "name": "v2: unknown field 20 is accepted (not must-understand)",
-      "spec_hex": "0a0461707031a00101",
+      "spec_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50a0461707031a00101",
       "domain": "v2",
-      "hash": "51182cf4b3d5195ee94d6d8265d34d4b3d9156b72adbfcc800336bce5035dd23",
+      "hash": "d37406b4f69891637db9af0b4dd2fdc2428ff3fbdade7f49512a9ae6fcae7994",
       "admit": "accept",
       "refusal_contains": null
     },
     {
       "name": "v3: image layers field 17",
-      "spec_hex": "8a0103616263",
+      "spec_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a58a0103616263",
       "domain": "v3",
-      "hash": "f3b00d6807a3e047ec712dda45ae4197246835ba23c88a52b0e117667c8e8cc5",
+      "hash": "206c74225361b5728aa227ebdfd8d83fa411fd7544f723857d92ed4ab2e848a4",
       "admit": "refuse",
       "refusal_contains": "unsupported must-understand field 17"
     },
     {
       "name": "v3: function block field 18",
-      "spec_hex": "920103616263",
+      "spec_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5920103616263",
       "domain": "v3",
-      "hash": "793f00f5b5412ffd1d160b477b9806be84f19e7cf7ef3aa51be847672585870b",
+      "hash": "0a98b13378fecedb40b261e845ada69390c94a8f41f0c95d601ebb74af451ef3",
       "admit": "refuse",
       "refusal_contains": "unsupported must-understand field 18"
     },
     {
       "name": "v3: database block field 19",
-      "spec_hex": "9a0103616263",
+      "spec_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a59a0103616263",
       "domain": "v3",
-      "hash": "d37287bd0b2ce4980e2ab72116f4b3fca11ac4d5c8bd18e2a29440137e17195d",
+      "hash": "8d848728cc6e308d24da7cfb86de8974cc66ed6ea2e3d0f39fef8f9308873504",
       "admit": "refuse",
       "refusal_contains": "unsupported must-understand field 19"
     },
     {
       "name": "v3: field 20 with field 17",
-      "spec_hex": "8a0103616263a00101",
+      "spec_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a58a0103616263a00101",
       "domain": "v3",
-      "hash": "81c161d8a6ee138efc2a78c3f785c905983c8495918166c3f286ee9dc599bf3f",
+      "hash": "ae32c96e843869f11ec811b826b570562e93b1fdfefc185d9607fdd8644fb4e1",
       "admit": "refuse",
       "refusal_contains": "unsupported must-understand field 17"
     },
     {
       "name": "v3: unknown field 20 with field 18",
-      "spec_hex": "920103616263a00101",
+      "spec_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5920103616263a00101",
       "domain": "v3",
-      "hash": "326d1feaf01e31aabcae53bd6667ed64de385afcf9960266689b71c68503640d",
+      "hash": "09058423886dea15b5c5fce00130aa2824e6040c3450e8442a4a1a0c819ae65d",
       "admit": "refuse",
       "refusal_contains": "unsupported must-understand field 18"
     },
     {
+      "name": "v3: salt starts 7a 28 (a length prefix over the rest) and field 19 follows",
+      "spec_hex": "7a28a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50a04617070319a0103616263",
+      "domain": "v3",
+      "hash": "7a8133a0ad09fa0c8828649fd04e7da95cbfae4b5f0d564ca103a9e3805f8e26",
+      "admit": "refuse",
+      "refusal_contains": "unsupported must-understand field 19"
+    },
+    {
+      "name": "v2: group-typed unknown field 20 (start and end group) is refused",
+      "spec_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50a0461707031a301a401",
+      "domain": null,
+      "hash": null,
+      "admit": "refuse",
+      "refusal_contains": null
+    },
+    {
       "name": "malformed: length past the end",
-      "spec_hex": "0a0901",
+      "spec_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50a0901",
       "domain": null,
       "hash": null,
       "admit": "refuse",
@@ -83,7 +99,15 @@
     },
     {
       "name": "malformed: reserved wire type 3",
-      "spec_hex": "0b",
+      "spec_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50b",
+      "domain": null,
+      "hash": null,
+      "admit": "refuse",
+      "refusal_contains": null
+    },
+    {
+      "name": "malformed: salt shorter than the 32-byte prefix",
+      "spec_hex": "a5a5a5a5a5a5",
       "domain": null,
       "hash": null,
       "admit": "refuse",

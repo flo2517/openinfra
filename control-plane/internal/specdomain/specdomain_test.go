@@ -21,7 +21,7 @@ type vectorCase struct {
 }
 
 type vectorFile struct {
-	PayloadOffset   int                `json:"payload_offset"`
+	SaltBytes       int                `json:"salt_bytes"`
 	SupportedFields []protowire.Number `json:"supported_fields"`
 	Cases           []vectorCase       `json:"cases"`
 }
@@ -41,12 +41,15 @@ func loadVectors(t *testing.T) vectorFile {
 
 func TestSharedVectorsPassThroughTheOneCommitmentAndAdmission(t *testing.T) {
 	doc := loadVectors(t)
+	if doc.SaltBytes != SaltBytes {
+		t.Fatalf("the vectors use a %d-byte salt; the code uses %d", doc.SaltBytes, SaltBytes)
+	}
 	for _, c := range doc.Cases {
 		spec, err := hex.DecodeString(c.SpecHex)
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := Commitment(spec, doc.PayloadOffset)
+		got, err := Commitment(spec)
 		if c.Domain == nil {
 			if err == nil {
 				t.Fatalf("%s: a malformed spec has no commitment", c.Name)
@@ -62,7 +65,7 @@ func TestSharedVectorsPassThroughTheOneCommitmentAndAdmission(t *testing.T) {
 				t.Fatalf("%s: got %x want %s", c.Name, got, c.Hash)
 			}
 		}
-		admitErr := Admit(spec, doc.PayloadOffset, doc.SupportedFields)
+		admitErr := Admit(spec, doc.SupportedFields)
 		if c.Admit == "accept" {
 			if admitErr != nil {
 				t.Fatalf("%s: %v", c.Name, admitErr)
@@ -79,14 +82,21 @@ func TestSharedVectorsPassThroughTheOneCommitmentAndAdmission(t *testing.T) {
 }
 
 func TestAV3SpecNeverGetsTheV2Commitment(t *testing.T) {
-	layered := []byte{0x0a, 0x01, 'x', 0x8a, 0x01, 0x00}
-	v3, err := Commitment(layered, 0)
+	salt := make([]byte, SaltBytes)
+	layered := append(append([]byte{}, salt...), 0x0a, 0x01, 'x', 0x8a, 0x01, 0x00)
+	v3, err := Commitment(layered)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain := []byte{0x0a, 0x01, 'x'}
-	v2, _ := Commitment(plain, 0)
+	plain := append(append([]byte{}, salt...), 0x0a, 0x01, 'x')
+	v2, _ := Commitment(plain)
 	if v3 == v2 {
 		t.Fatal("the domains must differ for the same bytes")
+	}
+}
+
+func TestShortSpecHasNoCommitment(t *testing.T) {
+	if _, err := Commitment([]byte{0x0a, 0x01, 'x'}); err == nil {
+		t.Fatal("a spec shorter than its salt has no commitment")
 	}
 }
