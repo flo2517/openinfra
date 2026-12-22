@@ -10,10 +10,10 @@
 #   row 1  a full round: a round after the start closes as final with all
 #          three validators' submissions, read from the validator-scores
 #          closed-round history.
-#   row 2  a round with one validator stopped: once validator-3's submission
-#          for a later round is visible, its daemon is stopped. The round must
-#          still close as final with at least three submissions (the stopped
-#          validator's evidence was already on chain).
+#   row 2  a round with validator-3 stopped after its vote: once validator-3's
+#          submission for a later round is on chain, its daemon is stopped. The
+#          round closes with that vote and must close as final with at least
+#          three submissions, validator-3's included.
 #
 # Reads go through the dashboard (validator/health, validator/rounds and
 # validator-scores), so no new read path is needed. Round length is the
@@ -90,7 +90,8 @@ done
 [[ -n "$full_round" ]] || fail "no round after $start_round closed as final with 3 submissions within 20 minutes"
 log "row 1 PASS: round $full_round closed final with 3 submissions"
 
-# row 2: stop validator-3 after its submission for a later round is on chain.
+# row 2: stop validator-3 after its vote for a later round is on chain, so the
+# round closes with that vote.
 log "waiting for validator-3's submission on a round after $full_round"
 stop_round=""
 deadline=$((SECONDS + 1200))
@@ -126,6 +127,6 @@ done
 read -r stopped_status stopped_subs <<<"$stopped_result"
 [[ "$stopped_status" == "final" && "$stopped_subs" -ge 3 ]] \
   || fail "round $stop_round closed as '$stopped_status' with $stopped_subs submissions; expected final with at least 3"
-log "row 2 PASS: round $stop_round closed final with $stopped_subs submissions with validator-3 stopped"
+log "row 2 PASS: round $stop_round closed final with $stopped_subs submissions, validator-3's included, after validator-3 was stopped"
 
-log "PASS: full round $full_round and round $stop_round with one validator stopped both closed"
+log "PASS: full round $full_round and round $stop_round (validator-3 stopped after its vote) both closed final"
