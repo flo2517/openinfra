@@ -255,6 +255,10 @@ ensure_shared_binaries() {
   fi
 }
 
+# ADR-079 §5: the suites' Agents run on hosts whose disk cannot enforce a
+# quota, against the local Control Plane.
+export OPENINFRA_AGENT_ALLOW_UNENFORCED_DISK_QUOTA_DEV=true
+
 # agent_client_tls_env / agent_server_tls_env echo `export` lines for the
 # mTLS identities suites need; sourced with `eval "$(agent_client_tls_env)"`
 # rather than duplicated as literal `export FOO=...` blocks in each suite.

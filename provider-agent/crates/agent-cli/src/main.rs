@@ -1,5 +1,6 @@
 mod authz;
 mod channel_binding;
+mod disk_waiver;
 mod float;
 mod mtls;
 mod network_policy;
@@ -187,17 +188,36 @@ async fn handle_doctor() -> Result<()> {
     println!("Config: {}", if config_ok { "OK" } else { "MISSING" });
     println!("Docker: {}", if docker_ok { "OK" } else { "UNAVAILABLE" });
     println!("Network isolation: {}", isolation_status().await);
+    println!("Disk quota: {}", disk_quota_status().await);
     Ok(())
+}
+
+/// The engine `doctor` probes with: the one a deploy would use.
+fn probe_engine() -> Result<agent_executor::BollardEngine, agent_executor::ExecutorError> {
+    let image = load_config()
+        .map(|config| config.executor.isolation_probe_image)
+        .unwrap_or_else(|_| agent_core::default_isolation_probe_image());
+    Ok(agent_executor::BollardEngine::connect()?.with_probe_image(image))
+}
+
+/// ADR-079: runs the same probe a deploy runs.
+async fn disk_quota_status() -> String {
+    use agent_executor::ContainerEngine;
+    let outcome = match probe_engine() {
+        Ok(engine) => engine.verify_disk_quota().await,
+        Err(error) => Err(error),
+    };
+    match outcome {
+        Ok(()) => "OK".to_string(),
+        Err(error) => format!("NOT ENFORCED ({error})"),
+    }
 }
 
 /// ADR-079: runs the same probe a deploy runs.
 async fn isolation_status() -> String {
     use agent_executor::ContainerEngine;
-    let image = load_config()
-        .map(|config| config.executor.isolation_probe_image)
-        .unwrap_or_else(|_| agent_core::default_isolation_probe_image());
-    let outcome = match agent_executor::BollardEngine::connect() {
-        Ok(engine) => engine.with_probe_image(image).verify_isolation().await,
+    let outcome = match probe_engine() {
+        Ok(engine) => engine.verify_isolation().await,
         Err(error) => Err(error),
     };
     match outcome {
@@ -447,6 +467,12 @@ async fn handle_start(dev: bool) -> Result<()> {
     } else {
         load_trusted_config()?
     };
+    // ADR-079: refused before anything starts.
+    disk_waiver::check_vm_backend(
+        config.executor.vm_enabled,
+        &config.control_plane.endpoint_list(),
+    )
+    .await?;
     // FI1: read before config is moved below.
     let tenant_listener_on = config.tenant_listener.enabled;
     // ADR-044 Amendment 1 rule 2 / required test 4: the configured bond
@@ -794,10 +820,25 @@ async fn handle_start(dev: bool) -> Result<()> {
             }
         });
     }
+    let mut executor_settings = config.executor.clone();
+    if executor_settings.allow_unenforced_disk_quota_dev {
+        if disk_waiver::is_local_deployment(&config.control_plane.endpoint_list()).await {
+            warn!(
+                "executor.allow_unenforced_disk_quota_dev is SET: workloads run without a disk \
+                 quota on a host that cannot enforce one. Development only."
+            );
+        } else {
+            warn!(
+                "executor.allow_unenforced_disk_quota_dev is ignored: a Control Plane endpoint \
+                 is not local, so the disk quota is required (ADR-079)"
+            );
+            executor_settings.allow_unenforced_disk_quota_dev = false;
+        }
+    }
     let docker_executor = Arc::new(
         DockerExecutor::connect_with_gate(
             Arc::clone(&local_state),
-            config.executor.clone(),
+            executor_settings,
             pause_gate.clone(),
         )
         .await?
@@ -2225,6 +2266,15 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     }
     if let Some(value) = parse_env("OPENINFRA_AGENT_MAX_EGRESS_MBPS")? {
         config.executor.max_egress_mbps = value;
+    }
+    if let Some(value) = parse_env("OPENINFRA_AGENT_MAX_CONTAINER_DISK_MB")? {
+        config.executor.max_container_disk_mb = value;
+    }
+    if let Some(value) = parse_env("OPENINFRA_AGENT_MAX_VOLUME_DISK_MB")? {
+        config.executor.max_volume_disk_mb = value;
+    }
+    if let Some(value) = parse_env("OPENINFRA_AGENT_ALLOW_UNENFORCED_DISK_QUOTA_DEV")? {
+        config.executor.allow_unenforced_disk_quota_dev = value;
     }
     // ADR-051 §3/§5: where workload secrets are materialized (must be tmpfs).
     if let Some(value) = parse_env::<std::path::PathBuf>("OPENINFRA_AGENT_SECRETS_DIR")? {
