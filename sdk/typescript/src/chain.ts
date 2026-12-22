@@ -2,6 +2,7 @@
 // version, the account's next nonce and the era anchor (the finalized head).
 // Browser-safe. Each read is a JSON-RPC call through RpcClient.
 
+import { ss58Encode } from "./ss58.js";
 import { fromHex, toHex } from "./bytes.js";
 import { RpcClient, SUPPORTED_SPEC_VERSION, SUPPORTED_TRANSACTION_VERSION } from "./rpc.js";
 
@@ -32,8 +33,9 @@ export async function runtimeVersion(rpc: RpcClient): Promise<RuntimeVersion> {
   return { specVersion: v.specVersion, transactionVersion: v.transactionVersion };
 }
 
+/** The pool's next index for the account (counting transactions still pending). A node takes the account in SS58 form. */
 export async function nextNonce(rpc: RpcClient, accountHex: string): Promise<bigint> {
-  return BigInt(await rpc.call<number>("system_accountNextIndex", [`0x${accountHex}`]));
+  return BigInt(await rpc.call<number>("system_accountNextIndex", [ss58Encode(Buffer.from(accountHex, "hex"))]));
 }
 
 /** The finalized head as an era anchor: its number and its hash. */

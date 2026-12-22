@@ -341,6 +341,8 @@ type fakeChain struct {
 	storage     map[string][]byte
 	submitted   []string
 	methods     []string
+	pool        uint64 // the pool's next index for the account
+	expectSS58  string // the only account system_accountNextIndex accepts
 	specVersion uint32
 	txVersion   uint32
 	genesis     [32]byte
@@ -372,6 +374,20 @@ func (f *fakeChain) handler() http.HandlerFunc {
 		switch request.Method {
 		case "chain_getFinalizedHead":
 			result = "0x" + strings.Repeat("07", 32)
+		case "system_accountNextIndex":
+			// A node takes the account in SS58 form and refuses anything else.
+			var account string
+			_ = json.Unmarshal(request.Params[0], &account)
+			f.mu.Lock()
+			expect := f.expectSS58
+			f.mu.Unlock()
+			// With no expected account, any prefix-42 address (base58, starts with 5) passes.
+			ok := account == expect || (expect == "" && len(account) >= 47 && strings.HasPrefix(account, "5"))
+			if !ok {
+				http.Error(w, "Base 58 requirement is violated", http.StatusInternalServerError)
+				return
+			}
+			result = f.pool
 		case "chain_getHeader":
 			// The mortal-era anchor read (SignAndSubmit -> FinalizedEraAnchor):
 			// the header AT the finalized head, its number setting the era's
@@ -887,4 +903,33 @@ func mustSpecHash(t testing.TB, specBytes []byte) [32]byte {
 		t.Fatal(err)
 	}
 	return h
+}
+
+// The nonce comes from the pool (system_accountNextIndex), not from the finalized
+// account storage: a transaction still pending must count toward the next nonce.
+func TestAccountNonceIsThePoolsNextIndexNotTheFinalizedOne(t *testing.T) {
+	chain := newFakeChain()
+	chain.pool = 7 // one transaction pending; the finalized account is absent (nonce 0)
+	server := httptest.NewServer(chain.handler())
+	t.Cleanup(server.Close)
+	client, err := NewClient(server.URL, make([]byte, 32), server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain.mu.Lock()
+	chain.expectSS58 = SS58Address(client.account)
+	chain.mu.Unlock()
+
+	nonce, err := client.AccountNonce(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nonce != 7 {
+		t.Fatalf("AccountNonce = %d, want the pool's 7", nonce)
+	}
+	for _, m := range chain.methods {
+		if m == "state_getStorage" {
+			t.Fatal("the nonce must not be read from finalized storage")
+		}
+	}
 }
