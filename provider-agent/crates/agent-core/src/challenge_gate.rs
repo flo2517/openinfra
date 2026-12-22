@@ -1,22 +1,27 @@
-//! GP3b: who may make an Agent answer an endpoint-ownership challenge
+//! GP3b and GP3c: who may make an Agent answer an endpoint-ownership challenge
 //! (ADR-069 Amendment 1).
 //!
 //! An Agent that answers challenges on a reachable port must not sign for just
-//! anyone, or an attacker can use up the budget and get a provider's replicas
-//! dropped from routing. So a challenge is admitted only when:
+//! anyone. A challenge is admitted only when, in this order:
 //!
-//! 1. it is authenticated by a registered gateway: the gateway's account is in
-//!    the gateway registry, and the signature is by that gateway's transport key
-//!    (an Ed25519 public key, 32 bytes, as the registry stores it);
-//! 2. it is new: its nonce has not been seen in the window (no replay);
-//! 3. the gateway is within its own budget for the window.
+//! 1. it targets this Agent: genesis, account, address and lease are the Agent's
+//!    own (GP3c). A challenge made for another Agent costs nothing here;
+//! 2. it is fresh: its finalized block is not in the future and not older than
+//!    `max_age_blocks` (GP3c). A stale challenge is refused, so its nonce must be
+//!    kept only for as long as a challenge can still be fresh;
+//! 3. it is signed by a registered gateway: the signature by the gateway's
+//!    transport key (read from finalized state) covers the domain tag, the
+//!    gateway's account and the whole challenge;
+//! 4. its nonce was not seen while it can still be fresh (no replay);
+//! 5. the gateway is within its own budget for the window, and the total of
+//!    all gateways is within the total cap.
 //!
-//! Unsigned challenges are refused. There is no shared budget for them, so an
-//! unregistered party cannot consume anything the registered gateways need.
+//! Only steps 4 and 5 charge anything. The total cap counts admitted challenges
+//! only (GP3c): a refused challenge spends nothing shared. Unsigned challenges
+//! are refused before any charge.
 //!
-//! The registry lookup is a trait. The Agent does not read chain state yet
-//! (ADR-044 §2 lists its reads), so the production implementation that reads
-//! finalized `pallet-gateway` state waits for that scope to be accepted.
+//! The registry entry comes from the caller, read at finalized state (see
+//! `gateway_registry`). A missing or unreadable entry is refused.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -29,6 +34,11 @@ use crate::endpoint_proof::Challenge;
 /// ownership-proof context, so one signature cannot be used as the other.
 pub const CHALLENGE_AUTH_DOMAIN: &[u8] = b"openinfra/gateway-challenge-auth/v1\0";
 
+/// How old a challenge's finalized block may be, in blocks, before it is refused.
+/// Proposed value: 100 blocks (about 5 minutes at 3 s slots). Nonces are kept for
+/// this long, so a replay after it is always refused as stale.
+pub const DEFAULT_MAX_AGE_BLOCKS: u64 = 100;
+
 /// A gateway's registry entry as read at a finalized block (ADR-044 Amendment 4).
 /// The pallet keeps a record only while a gateway is registered and holds its
 /// bond, so a record with a zero bond is treated as not bonded.
@@ -38,16 +48,31 @@ pub struct GatewayEntry {
     pub bond: u64,
 }
 
+/// What this Agent is, so a challenge can be checked against it (GP3c step 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentIdentity {
+    pub genesis: [u8; 32],
+    pub account: [u8; 32],
+    pub address: String,
+    pub leases: std::collections::HashSet<u64>,
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum GateError {
+    #[error("the challenge does not target this Agent")]
+    NotForThisAgent,
+    #[error("the challenge's finalized block is outside the freshness window")]
+    Stale,
     #[error("the gateway is not registered")]
     Unregistered,
     #[error("the gateway's signature does not verify")]
     BadSignature,
-    #[error("the challenge nonce was seen in this window")]
+    #[error("the challenge nonce was seen while it is fresh")]
     Replay,
     #[error("the gateway is over its challenge budget for this window")]
     OverBudget,
+    #[error("the total challenge cap for this window is reached")]
+    OverTotal,
 }
 
 /// The bytes a gateway signs to authenticate a challenge.
@@ -62,45 +87,77 @@ pub fn auth_message(
     Ok(m)
 }
 
-/// Admits signed challenges, each registered gateway within its own budget.
+/// Admits signed challenges for one Agent.
 pub struct ChallengeGate {
+    identity: AgentIdentity,
     per_gateway: u32,
+    total: u32,
+    max_age_blocks: u64,
     window: Duration,
     budgets: HashMap<[u8; 32], (Instant, u32)>,
-    seen_nonces: HashMap<[u8; 32], Instant>,
+    total_start: Option<Instant>,
+    total_count: u32,
+    /// Nonce -> the finalized block of the challenge it came with.
+    seen_nonces: HashMap<[u8; 32], u64>,
 }
 
 impl ChallengeGate {
-    pub fn new(per_gateway: u32, window: Duration) -> Self {
+    pub fn new(
+        identity: AgentIdentity,
+        per_gateway: u32,
+        total: u32,
+        max_age_blocks: u64,
+        window: Duration,
+    ) -> Self {
         Self {
+            identity,
             per_gateway,
+            total,
+            max_age_blocks,
             window,
             budgets: HashMap::new(),
+            total_start: None,
+            total_count: 0,
             seen_nonces: HashMap::new(),
         }
     }
 
-    /// Admits a challenge from `gateway_account`, authenticated by `signature`.
-    /// `entry` is the registry entry read at finalized state, or `None` when the
-    /// read found nothing or failed. Either way the challenge is refused: a
-    /// gateway that left the registry, or a registry that cannot be read, gets
-    /// no answer.
-    /// A refused challenge is not answered and spends no budget of anyone else.
+    /// Admits a challenge from `gateway_account`, signed by `signature`.
+    ///
+    /// `entry` is the gateway's registry entry at finalized state, or `None` when
+    /// the read found nothing or failed. `head` is the finalized block number the
+    /// caller read. Only an admitted challenge is charged to a budget.
     pub fn admit(
         &mut self,
         entry: Option<GatewayEntry>,
         gateway_account: &[u8; 32],
         challenge: &Challenge,
         signature: &[u8; 64],
+        head: u64,
         now: Instant,
     ) -> Result<(), GateError> {
-        // Prune expired state, bounded.
-        if self.seen_nonces.len() > 100_000 {
-            self.seen_nonces.clear();
+        // Step 1: the challenge must be for this Agent. Nothing is charged.
+        let id = &self.identity;
+        if challenge.genesis != id.genesis
+            || challenge.account != id.account
+            || challenge.address != id.address
+            || !id.leases.contains(&challenge.lease)
+        {
+            return Err(GateError::NotForThisAgent);
         }
-        self.seen_nonces
-            .retain(|_, t| now.duration_since(*t) < self.window);
 
+        // Step 2: freshness. A challenge from the future or too old is refused,
+        // and nonces older than the window can no longer matter, so they go.
+        if challenge.finalized_block > head {
+            return Err(GateError::Stale);
+        }
+        if head.saturating_sub(challenge.finalized_block) > self.max_age_blocks {
+            return Err(GateError::Stale);
+        }
+        let floor = head.saturating_sub(self.max_age_blocks);
+        self.seen_nonces.retain(|_, block| *block >= floor);
+
+        // Step 3: the registry entry and the signature. No charge yet.
         let entry = match entry {
             Some(e) if e.bond > 0 => e,
             _ => return Err(GateError::Unregistered),
@@ -111,19 +168,33 @@ impl ChallengeGate {
         vk.verify(&msg, &Signature::from_bytes(signature))
             .map_err(|_| GateError::BadSignature)?;
 
+        // Step 4: replay.
         if self.seen_nonces.contains_key(&challenge.nonce) {
             return Err(GateError::Replay);
         }
 
-        let entry = self.budgets.entry(*gateway_account).or_insert((now, 0));
-        if now.duration_since(entry.0) >= self.window {
-            *entry = (now, 0);
+        // Step 5: budgets. Only here does anything get charged.
+        match self.total_start {
+            Some(t) if now.duration_since(t) < self.window => {}
+            _ => {
+                self.total_start = Some(now);
+                self.total_count = 0;
+            }
         }
-        if entry.1 >= self.per_gateway {
+        if self.total_count >= self.total {
+            return Err(GateError::OverTotal);
+        }
+        let entry_budget = self.budgets.entry(*gateway_account).or_insert((now, 0));
+        if now.duration_since(entry_budget.0) >= self.window {
+            *entry_budget = (now, 0);
+        }
+        if entry_budget.1 >= self.per_gateway {
             return Err(GateError::OverBudget);
         }
-        entry.1 += 1;
-        self.seen_nonces.insert(challenge.nonce, now);
+        entry_budget.1 += 1;
+        self.total_count += 1;
+        self.seen_nonces
+            .insert(challenge.nonce, challenge.finalized_block);
         Ok(())
     }
 }
@@ -161,8 +232,23 @@ mod tests {
         sk.sign(&auth_message(account, c).unwrap()).to_bytes()
     }
 
+    fn identity() -> AgentIdentity {
+        AgentIdentity {
+            genesis: [1; 32],
+            account: [2; 32],
+            address: "8.8.8.8:443".into(),
+            leases: [9u64].into_iter().collect(),
+        }
+    }
+
     fn gate(per_gateway: u32) -> ChallengeGate {
-        ChallengeGate::new(per_gateway, Duration::from_secs(60))
+        ChallengeGate::new(
+            identity(),
+            per_gateway,
+            1000,
+            DEFAULT_MAX_AGE_BLOCKS,
+            Duration::from_secs(60),
+        )
     }
 
     #[test]
@@ -171,7 +257,10 @@ mod tests {
         let mut g = gate(10);
         let c = challenge(1);
         let sig = sign(&gw.1, &gw.0, &c);
-        assert_eq!(g.admit(entry(&gw), &gw.0, &c, &sig, Instant::now()), Ok(()));
+        assert_eq!(
+            g.admit(entry(&gw), &gw.0, &c, &sig, 10, Instant::now()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -181,7 +270,7 @@ mod tests {
         let c = challenge(1);
         let sig = sign(&gw.1, &gw.0, &c);
         assert_eq!(
-            g.admit(None, &gw.0, &c, &sig, Instant::now()),
+            g.admit(None, &gw.0, &c, &sig, 10, Instant::now()),
             Err(GateError::Unregistered)
         );
     }
@@ -194,7 +283,7 @@ mod tests {
         let c = challenge(1);
         let sig = sign(&other.1, &gw.0, &c);
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &c, &sig, Instant::now()),
+            g.admit(entry(&gw), &gw.0, &c, &sig, 10, Instant::now()),
             Err(GateError::BadSignature)
         );
     }
@@ -207,7 +296,7 @@ mod tests {
         let sig = sign(&gw.1, &gw.0, &c);
         let other = challenge(2);
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &other, &sig, Instant::now()),
+            g.admit(entry(&gw), &gw.0, &other, &sig, 10, Instant::now()),
             Err(GateError::BadSignature)
         );
     }
@@ -219,9 +308,9 @@ mod tests {
         let c = challenge(1);
         let sig = sign(&gw.1, &gw.0, &c);
         let t0 = Instant::now();
-        assert_eq!(g.admit(entry(&gw), &gw.0, &c, &sig, t0), Ok(()));
+        assert_eq!(g.admit(entry(&gw), &gw.0, &c, &sig, 10, t0), Ok(()));
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &c, &sig, t0),
+            g.admit(entry(&gw), &gw.0, &c, &sig, 10, t0),
             Err(GateError::Replay)
         );
     }
@@ -235,19 +324,19 @@ mod tests {
         for n in 1..=2u8 {
             let c = challenge(n);
             assert_eq!(
-                g.admit(entry(&a), &a.0, &c, &sign(&a.1, &a.0, &c), t0),
+                g.admit(entry(&a), &a.0, &c, &sign(&a.1, &a.0, &c), 10, t0),
                 Ok(())
             );
         }
         let c3 = challenge(3);
         assert_eq!(
-            g.admit(entry(&a), &a.0, &c3, &sign(&a.1, &a.0, &c3), t0),
+            g.admit(entry(&a), &a.0, &c3, &sign(&a.1, &a.0, &c3), 10, t0),
             Err(GateError::OverBudget)
         );
         // The other registered gateway is not affected.
         let cb = challenge(4);
         assert_eq!(
-            g.admit(entry(&b), &b.0, &cb, &sign(&b.1, &b.0, &cb), t0),
+            g.admit(entry(&b), &b.0, &cb, &sign(&b.1, &b.0, &cb), 10, t0),
             Ok(())
         );
     }
@@ -259,13 +348,13 @@ mod tests {
         let t0 = Instant::now();
         let c1 = challenge(1);
         assert_eq!(
-            g.admit(entry(&a), &a.0, &c1, &sign(&a.1, &a.0, &c1), t0),
+            g.admit(entry(&a), &a.0, &c1, &sign(&a.1, &a.0, &c1), 10, t0),
             Ok(())
         );
         let c2 = challenge(2);
         let later = t0 + Duration::from_secs(61);
         assert_eq!(
-            g.admit(entry(&a), &a.0, &c2, &sign(&a.1, &a.0, &c2), later),
+            g.admit(entry(&a), &a.0, &c2, &sign(&a.1, &a.0, &c2), 10, later),
             Ok(())
         );
     }
@@ -343,12 +432,12 @@ mod tests {
         let t0 = Instant::now();
         let c = challenge(1);
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &c, &sign(&gw.1, &gw.0, &c), t0),
+            g.admit(entry(&gw), &gw.0, &c, &sign(&gw.1, &gw.0, &c), 10, t0),
             Ok(())
         );
         let c2 = challenge(2);
         assert_eq!(
-            g.admit(None, &gw.0, &c2, &sign(&gw.1, &gw.0, &c2), t0),
+            g.admit(None, &gw.0, &c2, &sign(&gw.1, &gw.0, &c2), 10, t0),
             Err(GateError::Unregistered)
         );
     }
@@ -363,8 +452,177 @@ mod tests {
             bond: 0,
         });
         assert_eq!(
-            g.admit(unbonded, &gw.0, &c, &sign(&gw.1, &gw.0, &c), Instant::now()),
+            g.admit(
+                unbonded,
+                &gw.0,
+                &c,
+                &sign(&gw.1, &gw.0, &c),
+                10,
+                Instant::now()
+            ),
             Err(GateError::Unregistered)
+        );
+    }
+
+    /// GP3c: a challenge made for another Agent, replayed here, costs nothing.
+    #[test]
+    fn a_replayed_challenge_for_another_agent_costs_nothing() {
+        let gw = gateway(5);
+        let mut victim = ChallengeGate::new(
+            AgentIdentity {
+                address: "1.1.1.1:443".into(),
+                ..identity()
+            },
+            1,
+            1000,
+            DEFAULT_MAX_AGE_BLOCKS,
+            Duration::from_secs(60),
+        );
+        let t0 = Instant::now();
+        // The gateway's challenge, made for the other Agent at 8.8.8.8:443.
+        let for_other = challenge(1);
+        let sig = sign(&gw.1, &gw.0, &for_other);
+        for _ in 0..50 {
+            assert_eq!(
+                victim.admit(entry(&gw), &gw.0, &for_other, &sig, 10, t0),
+                Err(GateError::NotForThisAgent)
+            );
+        }
+        // The budget is untouched: a challenge for this Agent is still admitted.
+        let mine = Challenge {
+            address: "1.1.1.1:443".into(),
+            ..challenge(2)
+        };
+        let sig_mine = sign(&gw.1, &gw.0, &mine);
+        assert_eq!(
+            victim.admit(entry(&gw), &gw.0, &mine, &sig_mine, 10, t0),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_challenge_for_another_lease_or_genesis_is_refused_before_charging() {
+        let gw = gateway(5);
+        let mut g = gate(1);
+        let t0 = Instant::now();
+        let other_lease = Challenge {
+            lease: 77,
+            ..challenge(3)
+        };
+        assert_eq!(
+            g.admit(
+                entry(&gw),
+                &gw.0,
+                &other_lease,
+                &sign(&gw.1, &gw.0, &other_lease),
+                10,
+                t0
+            ),
+            Err(GateError::NotForThisAgent)
+        );
+        let other_genesis = Challenge {
+            genesis: [9; 32],
+            ..challenge(4)
+        };
+        assert_eq!(
+            g.admit(
+                entry(&gw),
+                &gw.0,
+                &other_genesis,
+                &sign(&gw.1, &gw.0, &other_genesis),
+                10,
+                t0
+            ),
+            Err(GateError::NotForThisAgent)
+        );
+        let c = challenge(5);
+        assert_eq!(
+            g.admit(entry(&gw), &gw.0, &c, &sign(&gw.1, &gw.0, &c), 10, t0),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_stale_or_future_challenge_is_refused() {
+        let gw = gateway(5);
+        let mut g = gate(10);
+        let t0 = Instant::now();
+        let c = challenge(6); // finalized block 10
+        let sig = sign(&gw.1, &gw.0, &c);
+        assert_eq!(
+            g.admit(
+                entry(&gw),
+                &gw.0,
+                &c,
+                &sig,
+                10 + DEFAULT_MAX_AGE_BLOCKS + 1,
+                t0
+            ),
+            Err(GateError::Stale)
+        );
+        assert_eq!(
+            g.admit(entry(&gw), &gw.0, &c, &sig, 9, t0),
+            Err(GateError::Stale)
+        );
+    }
+
+    /// Nonces are kept while a challenge can still be fresh: a replay within the
+    /// window is refused as a replay, and after it as stale.
+    #[test]
+    fn a_replay_is_refused_while_fresh_and_stale_after() {
+        let gw = gateway(5);
+        let mut g = gate(10);
+        let t0 = Instant::now();
+        let c = challenge(7);
+        let sig = sign(&gw.1, &gw.0, &c);
+        assert_eq!(g.admit(entry(&gw), &gw.0, &c, &sig, 10, t0), Ok(()));
+        assert_eq!(
+            g.admit(entry(&gw), &gw.0, &c, &sig, 50, t0),
+            Err(GateError::Replay)
+        );
+        assert_eq!(
+            g.admit(
+                entry(&gw),
+                &gw.0,
+                &c,
+                &sig,
+                10 + DEFAULT_MAX_AGE_BLOCKS + 1,
+                t0
+            ),
+            Err(GateError::Stale)
+        );
+    }
+
+    /// The total cap counts only admitted challenges. Refused ones spend nothing.
+    #[test]
+    fn the_total_cap_counts_only_admitted_challenges() {
+        let a = gateway(5);
+        let mut g = ChallengeGate::new(
+            identity(),
+            10,
+            2,
+            DEFAULT_MAX_AGE_BLOCKS,
+            Duration::from_secs(60),
+        );
+        let t0 = Instant::now();
+        for n in 10..20u8 {
+            let c = challenge(n);
+            assert_eq!(
+                g.admit(None, &a.0, &c, &sign(&a.1, &a.0, &c), 10, t0),
+                Err(GateError::Unregistered)
+            );
+        }
+        for n in 1..=2u8 {
+            let c = challenge(n);
+            assert_eq!(
+                g.admit(entry(&a), &a.0, &c, &sign(&a.1, &a.0, &c), 10, t0),
+                Ok(())
+            );
+        }
+        let c3 = challenge(3);
+        assert_eq!(
+            g.admit(entry(&a), &a.0, &c3, &sign(&a.1, &a.0, &c3), 10, t0),
+            Err(GateError::OverTotal)
         );
     }
 }
