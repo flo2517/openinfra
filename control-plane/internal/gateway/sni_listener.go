@@ -46,6 +46,8 @@ var (
 	ErrGatewayNotBuilt = errors.New("the route's gateway must be built by New")
 	// ErrListenerStopped is returned by a second Serve on a listener that has stopped.
 	ErrListenerStopped = errors.New("the SNI listener has stopped and cannot serve again")
+	// ErrAlreadyServing is returned by a second Serve while the first is running.
+	ErrAlreadyServing = errors.New("the SNI listener is already serving")
 )
 
 // defaultSNIMaxLifetime caps a connection until its route is known. It matches
@@ -78,6 +80,15 @@ type SNIListener struct {
 	liveBySrc   map[string]int
 	hellos      int
 	hellosBySrc map[string]int
+	helloQ      []*helloSlot // unfinished hellos, oldest first
+	serving     bool
+}
+
+// helloSlot is one connection that has not finished its hello.
+type helloSlot struct {
+	src    string
+	client net.Conn
+	done   bool // released, or evicted by a newer hello
 }
 
 // NewSNIListener validates the configuration. It does not listen.
@@ -185,11 +196,16 @@ func (l *SNIListener) Serve(ctx context.Context) error {
 		return ErrDisabled
 	}
 	l.mu.Lock()
-	stopped := l.stopped
-	l.mu.Unlock()
-	if stopped {
+	if l.stopped {
+		l.mu.Unlock()
 		return ErrListenerStopped
 	}
+	if l.serving {
+		l.mu.Unlock()
+		return ErrAlreadyServing
+	}
+	l.serving = true
+	l.mu.Unlock()
 	ln, err := net.Listen("tcp", l.cfg.ListenAddr)
 	if err != nil {
 		return err
@@ -239,24 +255,69 @@ func (l *SNIListener) stop() {
 	}
 }
 
-// admitHello reserves a hello slot for a source, or refuses (SN2).
-func (l *SNIListener) admitHello(src string) bool {
+// admitHello reserves a hello slot for a source. When the source's share or the
+// total is full, the oldest unfinished hello is dropped to make room, so a newcomer
+// is not refused while a stalled client holds a slot (SN5). The dropped client is
+// closed after the lock is released.
+func (l *SNIListener) admitHello(src string, client net.Conn) (*helloSlot, bool) {
+	var evicted []*helloSlot
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.hellos >= l.cfg.MaxHellos || l.hellosBySrc[src] >= l.cfg.MaxHellosPerSource {
-		return false
+	if l.hellosBySrc[src] >= l.cfg.MaxHellosPerSource {
+		if v := l.oldestHello(src); v != nil {
+			l.dropHello(v)
+			evicted = append(evicted, v)
+		}
 	}
+	if l.hellos >= l.cfg.MaxHellos {
+		if v := l.oldestHello(""); v != nil {
+			l.dropHello(v)
+			evicted = append(evicted, v)
+		}
+	}
+	slot := &helloSlot{src: src, client: client}
+	l.helloQ = append(l.helloQ, slot)
 	l.hellos++
 	l.hellosBySrc[src]++
-	return true
+	l.mu.Unlock()
+	for _, v := range evicted {
+		_ = v.client.Close()
+	}
+	return slot, true
 }
 
-func (l *SNIListener) releaseHello(src string) {
+// oldestHello returns the oldest unfinished hello, of one source, or of any source
+// when src is empty. Callers hold l.mu.
+func (l *SNIListener) oldestHello(src string) *helloSlot {
+	for _, h := range l.helloQ {
+		if src == "" || h.src == src {
+			return h
+		}
+	}
+	return nil
+}
+
+// dropHello removes an unfinished hello from the queue and its counts. Callers hold l.mu.
+func (l *SNIListener) dropHello(h *helloSlot) {
+	for i, q := range l.helloQ {
+		if q == h {
+			l.helloQ = append(l.helloQ[:i], l.helloQ[i+1:]...)
+			break
+		}
+	}
+	h.done = true
+	l.hellos--
+	if l.hellosBySrc[h.src]--; l.hellosBySrc[h.src] == 0 {
+		delete(l.hellosBySrc, h.src)
+	}
+}
+
+// releaseHello ends a hello, whether it finished or was dropped. A dropped slot was
+// already removed, so releasing it again changes nothing.
+func (l *SNIListener) releaseHello(h *helloSlot) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.hellos--
-	if l.hellosBySrc[src]--; l.hellosBySrc[src] == 0 {
-		delete(l.hellosBySrc, src)
+	if !h.done {
+		l.dropHello(h)
 	}
 }
 
@@ -308,11 +369,12 @@ func (l *SNIListener) attach(sc *sniConn, backend net.Conn) bool {
 func (l *SNIListener) handle(client net.Conn) {
 	defer client.Close()
 	src := sourceKey(client.RemoteAddr().String())
-	if !l.admitHello(src) {
+	slot, ok := l.admitHello(src, client)
+	if !ok {
 		return
 	}
 	name, raw, err := ReadServerName(client, time.Now().Add(l.cfg.HelloTimeout))
-	l.releaseHello(src)
+	l.releaseHello(slot)
 	if err != nil {
 		return // same answer as an unknown name: nothing sent, nothing logged
 	}
