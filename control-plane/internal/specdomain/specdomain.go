@@ -17,6 +17,10 @@ import (
 const (
 	DomainV2 = "openinfra-spec-v2\x00"
 	DomainV3 = "openinfra-spec-v3\x00"
+
+	// SaltBytes is the fixed salt prefix of the pinned spec form (salt || proto). Both the
+	// scan and the decode start after exactly this many bytes; no caller can choose another.
+	SaltBytes = 32
 )
 
 // MustUnderstandFields switch a spec to v3. Keep equal to MUST_UNDERSTAND_FIELDS in agent-chain.
@@ -43,6 +47,11 @@ func TopLevelFields(payload []byte) ([]protowire.Number, error) {
 		if n < 0 {
 			return nil, protowire.ParseError(n)
 		}
+		// Groups are refused, as the Rust scan refuses them: a group-typed field has no
+		// place in a proto3 spec, and the two sides must refuse the same bytes.
+		if typ == protowire.StartGroupType || typ == protowire.EndGroupType {
+			return nil, fmt.Errorf("specdomain: group-typed field %d refused", num)
+		}
 		payload = payload[n:]
 		m := protowire.ConsumeFieldValue(num, typ, payload)
 		if m < 0 {
@@ -55,15 +64,12 @@ func TopLevelFields(payload []byte) ([]protowire.Number, error) {
 }
 
 // Commitment returns sha256(domain || specBytes) for the domain the spec's own fields
-// select. payloadOffset is where the proto starts: the salt prefix length for the pinned
-// form, 0 for a bare proto. A payload that does not scan has no commitment.
-func Commitment(specBytes []byte, payloadOffset int) ([32]byte, error) {
-	if payloadOffset < 0 || payloadOffset > len(specBytes) {
-		return [32]byte{}, errors.New("specdomain: the spec is shorter than its salt prefix")
-	}
-	fields, err := TopLevelFields(specBytes[payloadOffset:])
+// select. The scan starts after the fixed SaltBytes prefix. A payload that does not scan
+// has no commitment.
+func Commitment(specBytes []byte) ([32]byte, error) {
+	fields, err := scanPinned(specBytes)
 	if err != nil {
-		return [32]byte{}, fmt.Errorf("specdomain: the payload does not scan: %w", err)
+		return [32]byte{}, err
 	}
 	domain := DomainV2
 	if NeedsV3(fields) {
@@ -81,13 +87,10 @@ func Commitment(specBytes []byte, payloadOffset int) ([32]byte, error) {
 // Amendment 6). A v2 spec is admitted as before, unknown fields included. A v3 spec is
 // admitted only when every must-understand field and every other top-level field is in
 // supported.
-func Admit(specBytes []byte, payloadOffset int, supported []protowire.Number) error {
-	if payloadOffset < 0 || payloadOffset > len(specBytes) {
-		return errors.New("specdomain: the spec is shorter than its salt prefix")
-	}
-	fields, err := TopLevelFields(specBytes[payloadOffset:])
+func Admit(specBytes []byte, supported []protowire.Number) error {
+	fields, err := scanPinned(specBytes)
 	if err != nil {
-		return fmt.Errorf("specdomain: the payload does not scan: %w", err)
+		return err
 	}
 	if !NeedsV3(fields) {
 		return nil
@@ -107,6 +110,18 @@ func Admit(specBytes []byte, payloadOffset int, supported []protowire.Number) er
 		}
 	}
 	return nil
+}
+
+// scanPinned reads the top-level fields after the fixed salt prefix of a pinned spec.
+func scanPinned(specBytes []byte) ([]protowire.Number, error) {
+	if len(specBytes) < SaltBytes {
+		return nil, errors.New("specdomain: the spec is shorter than its salt prefix")
+	}
+	fields, err := TopLevelFields(specBytes[SaltBytes:])
+	if err != nil {
+		return nil, fmt.Errorf("specdomain: the payload does not scan: %w", err)
+	}
+	return fields, nil
 }
 
 func contains(list []protowire.Number, f protowire.Number) bool {

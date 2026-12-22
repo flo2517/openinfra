@@ -53,7 +53,7 @@
 //! DeployRequest` (the PR body names the decision and its reasoning; the
 //! salt is ADR-045 §2's hiding field, the payload carries every field the
 //! Agent acts on). The chain never sees any of it; the on-chain commitment
-//! is only the 32-byte [`spec_hash_v2`](crate::codec::spec_hash_v2).
+//! is only the 32-byte [`spec_commitment`](crate::codec::spec_commitment).
 //!
 //! **Verification, in order (every step a named refusal).**
 //!
@@ -63,7 +63,7 @@
 //!    commitment; the handler's check 3 bounds the spec's limits by it).
 //! 3. An envelope opens under `info(genesis, lease_id)` -- wrong key, wrong
 //!    lease, wrong chain, or tampering all fail here, by construction.
-//! 4. `spec_hash_v2(spec_bytes)` equals the finalized lease's
+//! 4. `spec_commitment(spec_bytes)` equals the finalized lease's
 //!    `resource_hash` -- ADR-045's "the Agent refuses any spec whose hash
 //!    does not match the finalized commitment". A mismatch is NOT a veto:
 //!    HPKE base mode is unauthenticated (anyone can seal any spec_bytes to
@@ -115,16 +115,13 @@ use crate::codec::{self, Lease, LeaseState, SchedulingRecord};
 use crate::hybridkem::{self, PrivateKey};
 use crate::verifier::{ChainError, ChainVerifier};
 
-/// The ADR-045 §4 size bound on an envelope (256 KiB): a larger answer is
-/// refused, never buffered (the mailbox enforces the same bound on Put;
-/// the client enforces it again because the mailbox is untrusted).
-/// The salt prefix of the pinned spec serialization (`salt(32) ‖ proto`).
-const SPEC_SALT_BYTES: usize = 32;
-
 /// DeployRequest fields this build understands (agent.proto). No must-understand block is
 /// supported yet, so every v3 spec (one carrying 17, 18 or 19) is refused.
 const SUPPORTED_DEPLOY_FIELDS: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16];
 
+/// The ADR-045 §4 size bound on an envelope (256 KiB): a larger answer is
+/// refused, never buffered (the mailbox enforces the same bound on Put;
+/// the client enforces it again because the mailbox is untrusted).
 pub const MAX_ENVELOPE_BYTES: usize = 256 * 1024;
 
 /// The bound on finding one lease's spec (not on deploying it): a slow or
@@ -476,13 +473,8 @@ impl SpecDelivery {
                     // candidate delivered a matching spec.
                     // ADR-045 Amendment 6: the commitment's domain comes from the spec's own fields,
                     // and a v3 spec this build does not fully support is refused before the compare.
-                    let admitted = codec::admit_spec_fields(
-                        &spec_bytes,
-                        SPEC_SALT_BYTES,
-                        SUPPORTED_DEPLOY_FIELDS,
-                    );
-                    let computed = match admitted
-                        .and_then(|()| codec::spec_commitment(&spec_bytes, SPEC_SALT_BYTES))
+                    let admitted = codec::admit_spec_fields(&spec_bytes, SUPPORTED_DEPLOY_FIELDS);
+                    let computed = match admitted.and_then(|()| codec::spec_commitment(&spec_bytes))
                     {
                         Ok(hash) => hash,
                         Err(reason) => {
@@ -502,7 +494,7 @@ impl SpecDelivery {
                              or corrupt delivery); trying the next locator"
                         );
                         failures.push(format!(
-                            "{base}: SPEC HASH MISMATCH (spec_hash_v2 {} != the finalized \
+                            "{base}: SPEC HASH MISMATCH (spec_commitment {} != the finalized \
                              lease's resource_hash {})",
                             hex::encode(computed),
                             hex::encode(lease.resource_hash),
@@ -528,7 +520,7 @@ impl SpecDelivery {
                         lease_id,
                         spec_bytes = verified.spec_bytes.len(),
                         "spec delivered and verified: envelope opened under the bound info, \
-                         spec_hash_v2 matches the finalized lease's resource_hash"
+                         spec_commitment matches the finalized lease's resource_hash"
                     );
                     return Ok(Fetched::Verified(Box::new(verified)));
                 }
