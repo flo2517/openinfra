@@ -31,9 +31,10 @@
 # The last line is the digest-pinned reference to pass as E2E_FUNCTION_IMAGE.
 #
 # Status: the five steps are written but have NOT been run. The sandbox cannot run the
-# real chain or Docker, so this is code checked by bash -n only. Step 3 and step 4 read
-# the Agent's own log: each call logs "function invocation" with start=cold for the
-# first call since the function was registered in that process, and start=warm after.
+# real chain or Docker, so this is code checked by bash -n only. Each call creates and
+# starts its own container and removes it afterwards, so every call is a cold start and
+# this build has no warm start. Steps 3 and 4 read the Agent's log for the line
+# "function container started" with start=cold, one per call.
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
@@ -70,7 +71,7 @@ if [[ -z "${E2E_FUNCTION_IMAGE:-}" ]]; then
 fi
 ensure_shared_binaries
 
-# The Agent logs each invocation at INFO (the cold and warm signal steps 3 and 4 read).
+# The Agent logs each container start at INFO (the signal steps 3 and 4 read).
 export RUST_LOG="${RUST_LOG:-info}"
 chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
 tenant_port="${E2E_TENANT_LISTENER_PORT:-9444}"
@@ -142,7 +143,12 @@ invoke_as() {
 }
 # The owner's call on a function whose input "hi" is hex 6869: the image echoes "ok:6869".
 owner_call_ok() { [[ "$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)" == "ok:6869" ]]; }
-owner_call_refused() { ! invoke_as "$owner_seed" "$lease" hi >/dev/null 2>&1; }
+# Once the lease has ended and the sweep has removed its function, the Agent answers
+# NotFound with this exact text. A refusal with any other text does not count.
+owner_call_not_found() {
+  ! invoke_as "$owner_seed" "$lease" hi >/dev/null 2>&1 \
+    && grep -q 'code = NotFound desc = no such function on this Agent' "$test_dir/invoke.err"
+}
 
 # --- step 1: the owner deploys one function under its own lease and calls it --
 submit_out="$test_dir/submit.out"
@@ -168,21 +174,24 @@ log "step 1 ok: lease $lease, owner call returned ok:6869"
 if invoke_as "$other_seed" "$lease" hi >/dev/null 2>&1; then
   fail "step 2: a second tenant's call on lease $lease was served"
 fi
+# The gate's generic refusal, exactly: the second tenant learns nothing more than that.
+grep -q 'code = PermissionDenied desc = caller is not authorized for this RPC' "$test_dir/invoke.err" \
+  || fail "step 2: the second tenant was refused, but not with the gate's refusal: $(cat "$test_dir/invoke.err")"
 log "step 2 ok: the second tenant's call on lease $lease was refused"
 
-# count_starts <kind>: how many "function invocation" lines the Agent logged with that start.
-count_starts() { grep -cE "function invocation.*start=\"?$1\"?" "$agent_dir/start.log" 2>/dev/null || true; }
+# count_starts <kind>: how many "function container started" lines the Agent logged with that start.
+count_starts() { grep -cE "function container started.*start=\"?$1\"?" "$agent_dir/start.log" 2>/dev/null || true; }
 
-# --- step 3: the first call was a cold start and repeated calls are warm ------
-[[ "$(count_starts cold)" -ge 1 ]] || fail "step 3: the Agent never logged a cold start (see $agent_dir/start.log)"
-warm_before="$(count_starts warm)"
+# --- step 3: each call starts its own container (cold); no warm start exists ---
+cold_before="$(count_starts cold)"
 first="$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)"
 second="$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)"
 [[ "$first" == "ok:6869" && "$second" == "ok:6869" ]] \
   || fail "step 3: repeated calls did not both return ok:6869 (got '$first' then '$second')"
-[[ "$(count_starts warm)" -eq $((warm_before + 2)) ]] \
-  || fail "step 3: the two repeated calls were not logged as warm starts (see $agent_dir/start.log)"
-log "step 3 ok: a cold start was logged, and the two repeated calls were logged as warm starts"
+[[ "$(count_starts cold)" -eq $((cold_before + 2)) ]] \
+  || fail "step 3: the two calls did not each log a container start (see $agent_dir/start.log)"
+[[ "$(count_starts warm)" -eq 0 ]] || fail "step 3: a warm start was logged, which this build does not produce"
+log "step 3 ok: each of the two calls logged its own cold container start; no warm start in this build"
 
 # --- step 4: SIGKILL the Agent, restart it, and the owner's next call succeeds -
 agent_pid="$(cat "$agent_pid_file")"
@@ -207,8 +216,8 @@ log "step 4 ok: after SIGKILL and restart the owner's call returned ok:6869, log
 # --- step 5: stop the lease; the function is no longer served -----------------
 "$E2E_BIN_DIR/tenantctl" stop --wallet "$owner_seed" --chain "$chain_rpc" --lease-id "$lease" \
   || fail "step 5: tenantctl stop failed for lease $lease"
-wait_until 180 5 "step 5: the stopped lease's call is refused" owner_call_refused \
-  || fail "step 5: the owner's call on stopped lease $lease was still served"
-log "step 5 ok: after stop, the owner's call on lease $lease is refused"
+wait_until 180 5 "step 5: the stopped lease's function is gone" owner_call_not_found \
+  || fail "step 5: the owner's call on stopped lease $lease did not end in NotFound: $(cat "$test_dir/invoke.err" 2>/dev/null)"
+log "step 5 ok: after stop, the owner's call on lease $lease ends in NotFound: no such function on this Agent"
 
 log "98-serverless-functions: all five steps passed"

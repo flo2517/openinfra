@@ -145,6 +145,10 @@ impl InvocationTarget for DockerFunctionTarget {
             .start_container::<String>(&created.id, None)
             .await
             .map_err(|e| format!("start: {e}"))?;
+        // Every call creates and starts its own container (above) and removes it after
+        // (the guard). So each call is a cold start: this build has no warm start, because
+        // no container is reused between calls.
+        tracing::info!(lease_id, container = %name, start = "cold", "function container started");
         let mut waits = self.docker.wait_container::<String>(&created.id, None);
         let status = waits
             .next()
