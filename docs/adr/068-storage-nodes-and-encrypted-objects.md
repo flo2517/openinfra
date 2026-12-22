@@ -5,6 +5,9 @@
 Accepted (by the repository owner, 2026-12-21, via the project's decision card, as written, including the
 two corrections to ADR-055). It authorizes slices 1 to 3 of §9 and nothing else. Refs #58.
 
+Amended by [Amendment 1](#amendment-1-a-read-grant-for-an-agent-that-runs-a-tenants-image-accepted-2026-12-22-by-the-repository-owner)
+(2026-12-22): a tenant may let one Agent read named blobs, for a limited time (§3, §5).
+
 **Numbering note.** `065` is taken by the mesh proposal, `066` and `067` by the serverless proposals that
 were open when this was written.
 
@@ -209,3 +212,51 @@ Tests 6 and 11 of ADR-055 need the Portal or the signed manifest, and wait for t
   protection, and AGENTS.md makes protobuf the contract source.
 - **Padmé padding** instead of powers of two. It costs less disk and reveals more about size. It can be
   revisited with measurements.
+
+## Amendment 1: a read grant for an Agent that runs a tenant's image (Accepted 2026-12-22, by the repository owner)
+
+Refs #58, #345.
+
+### Why
+
+A node serves a blob to the storage key that wrote it, and the data keys are in the tenant's index only
+(§3, §5). An Agent that runs a tenant's image ([ADR-077](077-image-layers-through-object-storage.md)) must
+read that image's layers. Giving it the storage key or the index would give it everything the tenant stored.
+
+### Decision
+
+1. **The grant.** The tenant signs a statement that names: the chain (genesis), its storage key, the
+   reader's key (the Agent's identity key), the lease, an expiry, and the blobs (identifier and sealed size).
+   It is signed with the composite of ADR-050 §1: the Ed25519 storage key and an ML-DSA-65 key kept beside
+   it, under the context `openinfra/storage-read-grant/v1`.
+2. **The operator's part.** A tenant entry of the node's configuration gains an optional `grant_key_id`,
+   the BLAKE2b-256 of the tenant's composite public key. Without it the node refuses every grant of that
+   tenant. It is the anchor for the post-quantum half, since TLS authentication here is Ed25519 only (§3).
+3. **The read.** The Agent connects with its own key and presents the grant with each `GetBlob` or
+   `ChallengeBlob`. The node serves the call only if the grant's reader is the key of the connection, the
+   tenant is listed with that grant key, both signature halves verify, the expiry is in the future and at
+   most 31 days ahead by the node's clock, and the blob is in the grant. `PutBlob` and `DeleteBlob` take no
+   grant. Nothing is stored on the node.
+4. **Bounds.** A node serves under one grant at most four times the bytes it names (counted in memory, so a
+   restart resets it). Readers have their own connection and call limits, so that they do not use up the
+   tenant's, and a reader's connection that shows no valid grant within 30 seconds is closed.
+5. **Data keys.** The keys of the granted objects travel in a sealed part of the workload spec that only
+   the lease's Agent opens, under the spec commitment with the image's layer list. The Agent uses them to
+   decrypt. They are never mounted in the workload and never put in its environment.
+6. **Life of a grant.** The Agent checks that the grant's chain and lease are the ones it serves. A renewed
+   lease needs a new grant. At the end of the lease the Agent deletes its copies and the keys.
+
+### What it costs
+
+- **The provider keeps what it was given.** Once delivered, it has the image and its data keys. The expiry
+  and the deletion at the end of the lease limit later reads and traffic, not what the provider knows.
+- A grant that leaks is useless without the reader's private key.
+- A node that lists a `grant_key_id` accepts TLS connections from keys it does not know, within the reader
+  limits. Strangers can fill those and delay an image fetch. Tenants' own calls are not affected.
+- The node cannot tell whether a lease has ended: it reads no chain. The expiry is its only bound.
+
+### Tests required
+
+An expired grant, one too far ahead, another reader's key, a blob outside the grant, a changed grant, a
+signature with either half wrong, a tenant without `grant_key_id` and an exhausted allowance are refused;
+a grant never allows a write or a delete; Go and Rust agree on the signed grant through shared vectors.
