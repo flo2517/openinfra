@@ -725,7 +725,10 @@ type DatabaseBlock struct {
 	Username     string `protobuf:"bytes,9,opt,name=username,proto3" json:"username,omitempty"`
 	Database     string `protobuf:"bytes,10,opt,name=database,proto3" json:"database,omitempty"`
 	// The tenant's server public key, 32 bytes. Pinned by clients.
-	ServerKey     []byte `protobuf:"bytes,11,opt,name=server_key,json=serverKey,proto3" json:"server_key,omitempty"`
+	ServerKey []byte `protobuf:"bytes,11,opt,name=server_key,json=serverKey,proto3" json:"server_key,omitempty"`
+	// ADR-075 Amendment 1: the lease whose retained volume this database takes over. Empty
+	// means a fresh volume. The Agent refuses a non-empty value until the reuse path is accepted.
+	ReuseLeaseId  string `protobuf:"bytes,12,opt,name=reuse_lease_id,json=reuseLeaseId,proto3" json:"reuse_lease_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -835,6 +838,13 @@ func (x *DatabaseBlock) GetServerKey() []byte {
 		return x.ServerKey
 	}
 	return nil
+}
+
+func (x *DatabaseBlock) GetReuseLeaseId() string {
+	if x != nil {
+		return x.ReuseLeaseId
+	}
+	return ""
 }
 
 // The layers of one image, named by the digest of its manifest. The manifest
@@ -2438,7 +2448,7 @@ const file_openinfra_agent_v1_agent_proto_rawDesc = "" +
 	"\x0etsi_public_key\x18\x10 \x01(\fR\ftsiPublicKey\x12B\n" +
 	"\fimage_layers\x18\x11 \x01(\v2\x1f.openinfra.agent.v1.ImageLayersR\vimageLayers\x12<\n" +
 	"\bfunction\x18\x12 \x01(\v2 .openinfra.agent.v1.FunctionSpecR\bfunction\x12=\n" +
-	"\bdatabase\x18\x13 \x01(\v2!.openinfra.agent.v1.DatabaseBlockR\bdatabase\"\xcc\x02\n" +
+	"\bdatabase\x18\x13 \x01(\v2!.openinfra.agent.v1.DatabaseBlockR\bdatabase\"\xf2\x02\n" +
 	"\rDatabaseBlock\x12\x16\n" +
 	"\x06engine\x18\x01 \x01(\tR\x06engine\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\rR\aversion\x12\x14\n" +
@@ -2453,7 +2463,8 @@ const file_openinfra_agent_v1_agent_proto_rawDesc = "" +
 	"\bdatabase\x18\n" +
 	" \x01(\tR\bdatabase\x12\x1d\n" +
 	"\n" +
-	"server_key\x18\v \x01(\fR\tserverKey\"6\n" +
+	"server_key\x18\v \x01(\fR\tserverKey\x12$\n" +
+	"\x0ereuse_lease_id\x18\f \x01(\tR\freuseLeaseId\"6\n" +
 	"\vImageLayers\x12'\n" +
 	"\x0fmanifest_digest\x18\x01 \x01(\tR\x0emanifestDigest\"v\n" +
 	"\fFunctionSpec\x12!\n" +
