@@ -65,7 +65,7 @@ object() {
   shift
   local flags=(--index "$work/index.json")
   [[ "$command" == ls ]] || flags+=(--key "$work/storage.key" --chain "$chain")
-  case "$command" in put | get) flags+=(--root "$work/root.seed") ;; esac
+  case "$command" in put | get | rm | repair | prune) flags+=(--root "$work/root.seed") ;; esac
   "$tenantctl" object "$command" "${flags[@]}" "$@"
 }
 

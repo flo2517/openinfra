@@ -12,12 +12,13 @@ package main
 //	tenantctl object audit  --name N
 //	tenantctl object repair --name N --nodes ...
 //	tenantctl object prune                          ask again for unconfirmed deletions
-//	tenantctl object seal                           authenticate an index written by an earlier version
+//	tenantctl object seal                           list an index written by an earlier version and, once confirmed, authenticate it
 //
 // All but `key` take --index; all that reach a node take --key and --chain; put
 // and get take --root (`tenantctl secrets init`).
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
@@ -29,6 +30,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -42,10 +44,10 @@ const objectUsage = `usage: tenantctl object key    --key <file>
    or: tenantctl object put    --index <file> --root <file> --key <file> --chain <json-rpc> --nodes <account>@<host>:<port>,... --name <name> --file <file> [--replace]
    or: tenantctl object get    --index <file> --root <file> --key <file> --chain <json-rpc> --name <name> --out <file>
    or: tenantctl object ls     --index <file>
-   or: tenantctl object rm     --index <file> --key <file> --chain <json-rpc> --name <name>
+   or: tenantctl object rm     --index <file> --root <file> --key <file> --chain <json-rpc> --name <name>
    or: tenantctl object audit  --index <file> --key <file> --chain <json-rpc> --name <name>
-   or: tenantctl object repair --index <file> --key <file> --chain <json-rpc> --nodes ... --name <name>
-   or: tenantctl object prune  --index <file> --key <file> --chain <json-rpc>
+   or: tenantctl object repair --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --name <name>
+   or: tenantctl object prune  --index <file> --root <file> --key <file> --chain <json-rpc>
    or: tenantctl object seal   --index <file> --root <file>`
 
 type objectFlags struct {
@@ -59,11 +61,11 @@ var objectRequired = map[string][]string{
 	"put":    {"index", "root", "key", "chain", "nodes", "name", "file"},
 	"get":    {"index", "root", "key", "chain", "name", "out"},
 	"ls":     {"index"},
-	"rm":     {"index", "key", "chain", "name"},
-	"prune":  {"index", "key", "chain"},
+	"rm":     {"index", "root", "key", "chain", "name"},
+	"prune":  {"index", "root", "key", "chain"},
 	"seal":   {"index", "root"},
 	"audit":  {"index", "key", "chain", "name"},
-	"repair": {"index", "key", "chain", "nodes", "name"},
+	"repair": {"index", "root", "key", "chain", "nodes", "name"},
 }
 
 func runObject(args []string, stdout, stderr io.Writer) error {
@@ -200,7 +202,7 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 			fmt.Fprintf(stdout, "%d\t%d holders\t%q\n", object.Size, len(object.Holders), object.Name)
 		}
 	case "seal":
-		sealed, err := store.Seal()
+		sealed, err := store.Seal(confirmSeal(stdout))
 		if err != nil {
 			return err
 		}
@@ -245,4 +247,34 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "%q: %d good copies\n", f.name, len(result.Good))
 	}
 	return nil
+}
+
+// sealAnswer is read for the confirmation of `object seal`.
+var sealAnswer io.Reader = os.Stdin
+
+// confirmSeal shows what an unauthenticated index names and asks for a "yes":
+// authenticating it vouches for all of it, deletions `prune` would ask for
+// included.
+func confirmSeal(stdout io.Writer) func(tenantobjects.SealReport) bool {
+	return func(report tenantobjects.SealReport) bool {
+		fmt.Fprintf(stdout, "This index is not authenticated. It names %d object(s):\n", len(report.Objects))
+		for _, object := range report.Objects {
+			fmt.Fprintf(stdout, "  %q  %d bytes  blob %x\n", object.Name, object.Size, object.BlobID)
+			for _, holder := range object.Holders {
+				fmt.Fprintf(stdout, "      on %q\n", holder)
+			}
+		}
+		if len(report.Leftovers) > 0 {
+			fmt.Fprintf(stdout, "and %d leftover blob(s) that `prune` would delete:\n", len(report.Leftovers))
+			for _, leftover := range report.Leftovers {
+				fmt.Fprintf(stdout, "  blob %x\n", leftover.BlobID)
+				for _, node := range leftover.Nodes {
+					fmt.Fprintf(stdout, "      on %q\n", node)
+				}
+			}
+		}
+		fmt.Fprint(stdout, "Authenticate it only if all of this is yours. Type yes: ")
+		answer, err := bufio.NewReader(sealAnswer).ReadString('\n')
+		return (err == nil || errors.Is(err, io.EOF)) && strings.TrimSpace(answer) == "yes"
+	}
 }
