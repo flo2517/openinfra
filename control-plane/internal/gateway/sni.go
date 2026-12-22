@@ -98,6 +98,8 @@ func parseClientHelloName(body []byte) (string, error) {
 		return "", ErrHelloMalformed
 	}
 	e := cursor{b: exts}
+	var name string
+	seen := false
 	for !e.empty() {
 		typ, ok := e.u16()
 		if !ok {
@@ -110,9 +112,20 @@ func parseClientHelloName(body []byte) (string, error) {
 		if typ != extServerName {
 			continue
 		}
-		return serverNameList(data)
+		if seen {
+			return "", ErrHelloMalformed // SN3: TLS allows one server_name extension
+		}
+		seen = true
+		n, err := serverNameList(data)
+		if err != nil {
+			return "", err
+		}
+		name = n
 	}
-	return "", ErrNoServerName
+	if !seen {
+		return "", ErrNoServerName
+	}
+	return name, nil
 }
 
 func serverNameList(data []byte) (string, error) {
@@ -122,27 +135,36 @@ func serverNameList(data []byte) (string, error) {
 		return "", ErrHelloMalformed
 	}
 	n := cursor{b: list}
+	var name string
+	found := false
 	for !n.empty() {
 		typ, ok := n.u8()
 		if !ok {
 			return "", ErrHelloMalformed
 		}
-		name, ok := n.vec16()
+		nm, ok := n.vec16()
 		if !ok {
 			return "", ErrHelloMalformed
 		}
 		if typ != nameTypeHostName {
 			continue
 		}
+		if found {
+			return "", ErrHelloMalformed // SN3: one host name per hello
+		}
 		// DNS names are case-insensitive: ASCII upper case is lowered before the
 		// exact match. Anything else that is not a plain name is still refused.
-		lower := lowerASCII(name)
+		lower := lowerASCII(nm)
 		if !plainHostName(lower) {
 			return "", ErrHostNameRefused
 		}
-		return string(lower), nil
+		name = string(lower)
+		found = true
 	}
-	return "", ErrNoServerName
+	if !found {
+		return "", ErrNoServerName
+	}
+	return name, nil
 }
 
 // lowerASCII returns b with ASCII upper case lowered. Other bytes are unchanged.

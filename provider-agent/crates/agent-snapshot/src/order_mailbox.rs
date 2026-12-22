@@ -24,24 +24,34 @@
 //!
 //! A hostile mailbox costs at most a timeout and a body cap per fetch, and at most
 //! [`MAX_FETCHES_PER_ROUND`] fetches per round.
+//!
+//! Invariant (SR1): a sequence carries a single order forever. The tenant never signs a second
+//! order at a sequence it has used, even when the first has expired. The scan may pass a dead
+//! sequence and record the advance, and once it has passed one it never reads that sequence
+//! again. Showing an old entry again, or writing a new one at a used sequence, would lose the
+//! new order; the tenant takes the next sequence instead.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_chain::hybridkem::PrivateKey;
 
 use crate::caller::AgentIdentity;
 use crate::envelope;
-use crate::order::{self, verify_order, Expected, SnapshotOrder};
+use crate::order::{self, verify_order, Expected, OrderError, SnapshotOrder};
+use crate::run;
 
 /// The largest sealed order accepted from a mailbox.
 pub const MAX_ENVELOPE: usize = 64 * 1024;
 /// The largest status line and headers accepted.
 pub const MAX_HEAD: usize = 8 * 1024;
-/// How many sequences past the ledger's last one one lease's read looks at. A tenant that
-/// writes its next order again at a sequence the reader skipped is read on the next round.
+/// How many positions one lease's scan may step over (absent or skipped) before it stops. Dead
+/// positions (expired, validly signed) do not count, since the ledger advances past them.
 pub const MAX_LOOKAHEAD: u64 = 4;
+/// The most dead positions one pass may advance over. Past it the scan stops and the ledger
+/// moves to the last dead position; the next pass continues from there.
+pub const MAX_DEAD_PER_PASS: u64 = 16;
 /// Fetches one round may make, across every lease. A round stops at this count.
 pub const MAX_FETCHES_PER_ROUND: usize = 16;
 
@@ -49,6 +59,8 @@ pub const MAX_FETCHES_PER_ROUND: usize = 16;
 pub enum MailboxError {
     /// The connection, the write, the read or the timeout failed.
     Transport,
+    /// The read's overall deadline passed before the reply was complete (SO6).
+    DeadlineExceeded,
     /// The reply is not a 200 or 404 with an exact, bounded body.
     BadReply,
 }
@@ -71,15 +83,22 @@ impl OrderMailbox {
         }
     }
 
-    /// The sealed envelope at `lease_id`/`sequence`, or `None` when there is none.
-    pub fn fetch(&self, lease_id: u64, sequence: u64) -> Result<Option<Vec<u8>>, MailboxError> {
-        self.get(&format!("/snapshot-orders/{lease_id}/{sequence}"))
+    /// The sealed envelope at `lease_id`/`sequence`, or `None` when there is none. The whole
+    /// read, connect included, must finish by `deadline` (SO6): a slow reply cannot hold the
+    /// call past it, however it trickles.
+    pub fn fetch(
+        &self,
+        lease_id: u64,
+        sequence: u64,
+        deadline: Instant,
+    ) -> Result<Option<Vec<u8>>, MailboxError> {
+        self.get(&format!("/snapshot-orders/{lease_id}/{sequence}"), deadline)
     }
 
     /// The lowest sequence the mailbox holds for `lease_id`, or `None` when it holds none.
     /// The mailbox is not trusted for this: the caller uses it only as a scan start.
-    pub fn lowest(&self, lease_id: u64) -> Result<Option<u64>, MailboxError> {
-        let Some(body) = self.get(&format!("/snapshot-orders/{lease_id}"))? else {
+    pub fn lowest(&self, lease_id: u64, deadline: Instant) -> Result<Option<u64>, MailboxError> {
+        let Some(body) = self.get(&format!("/snapshot-orders/{lease_id}"), deadline)? else {
             return Ok(None);
         };
         let text = std::str::from_utf8(&body).map_err(|_| MailboxError::BadReply)?;
@@ -88,13 +107,19 @@ impl OrderMailbox {
             .map_err(|_| MailboxError::BadReply)
     }
 
-    /// One GET of `path` under the mailbox's prefix; a 404 is `None`.
-    fn get(&self, path: &str) -> Result<Option<Vec<u8>>, MailboxError> {
-        let mut stream = TcpStream::connect_timeout(&self.addr, self.timeout)
+    /// One GET of `path` under the mailbox's prefix, within `deadline`; a 404 is `None`.
+    fn get(&self, path: &str, deadline: Instant) -> Result<Option<Vec<u8>>, MailboxError> {
+        let remaining = |now: Instant| -> Result<Duration, MailboxError> {
+            deadline
+                .checked_duration_since(now)
+                .filter(|d| !d.is_zero())
+                .map(|d| d.min(self.timeout))
+                .ok_or(MailboxError::DeadlineExceeded)
+        };
+        let mut stream = TcpStream::connect_timeout(&self.addr, remaining(Instant::now())?)
             .map_err(|_| MailboxError::Transport)?;
         stream
-            .set_read_timeout(Some(self.timeout))
-            .and_then(|_| stream.set_write_timeout(Some(self.timeout)))
+            .set_write_timeout(Some(remaining(Instant::now())?))
             .map_err(|_| MailboxError::Transport)?;
         let request = format!(
             "GET {}{path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
@@ -103,12 +128,26 @@ impl OrderMailbox {
         stream
             .write_all(request.as_bytes())
             .map_err(|_| MailboxError::Transport)?;
-        let limit = (MAX_HEAD + MAX_ENVELOPE + 1) as u64;
+        let limit = MAX_HEAD + MAX_ENVELOPE + 1;
         let mut raw = Vec::new();
-        stream
-            .take(limit)
-            .read_to_end(&mut raw)
-            .map_err(|_| MailboxError::Transport)?;
+        let mut chunk = [0u8; 4096];
+        while raw.len() < limit {
+            stream
+                .set_read_timeout(Some(remaining(Instant::now())?))
+                .map_err(|_| MailboxError::Transport)?;
+            let want = chunk.len().min(limit - raw.len());
+            match stream.read(&mut chunk[..want]) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Err(MailboxError::DeadlineExceeded)
+                }
+                Err(_) => return Err(MailboxError::Transport),
+            }
+        }
         parse_reply(&raw)
     }
 }
@@ -159,37 +198,56 @@ pub struct Target<'a> {
     pub last_sequence: Option<u64>,
     /// The finalized block height the order is judged at.
     pub now_block: u64,
-    /// The lowest sequence the mailbox still holds (see [`OrderMailbox::lowest`]). Only a
-    /// place to start the scan after a long outage: the scan never starts below the ledger's
-    /// next sequence, and the ledger is not moved by it.
+    /// The lowest sequence the mailbox still holds (see [`OrderMailbox::lowest`]). Only a place
+    /// to start the scan after a long outage: the scan never starts below the ledger's next
+    /// sequence, and the ledger is not moved by it.
     pub lowest_held: Option<u64>,
 }
 
-/// One fetch and its checks. `Ok(Some)` is an order the caller will accept on its order
-/// checks; `Ok(None)` is anything else at that sequence, which is skipped.
-fn check_entry(
+/// What one position of the mailbox holds, as far as the reader can tell (SO3).
+#[derive(Debug, PartialEq, Eq)]
+enum Position {
+    /// A valid order the caller will accept on its order checks.
+    Order(Box<SnapshotOrder>),
+    /// Nothing there. A position may be written later, so it is not dead.
+    Absent,
+    /// Something that does not open, decode, match or verify. The mailbox host could have put
+    /// it there and may replace it, so it never moves the ledger; the scan steps over it.
+    Skip,
+    /// Validly signed by the lease's tenant and expired at the finalized head. An expired order
+    /// can never run again, because the head only moves forward, so the ledger may advance past it.
+    Dead,
+}
+
+/// What a scan of one lease found: an order to run now, and the sequence the ledger may advance
+/// to first. `advance_to` covers only the unbroken run of dead positions from the start.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Scan {
+    pub order: Option<SnapshotOrder>,
+    pub advance_to: Option<u64>,
+}
+
+/// One position and its checks. A read that fails is an error (SO1); anything else is a
+/// `Position`.
+fn check_position(
     mailbox: &OrderMailbox,
     key: &PrivateKey,
     t: &Target<'_>,
     sequence: u64,
-) -> Result<Option<SnapshotOrder>, MailboxError> {
-    let Some(envelope_bytes) = mailbox.fetch(t.lease_id, sequence)? else {
-        return Ok(None);
+    deadline: Instant,
+) -> Result<Position, MailboxError> {
+    let Some(envelope_bytes) = mailbox.fetch(t.lease_id, sequence, deadline)? else {
+        return Ok(Position::Absent);
     };
     let info = envelope::info(&t.identity.chain_genesis, t.lease_id, sequence);
     let Ok(plain) = envelope::open(key, &info, &envelope_bytes) else {
-        return Ok(None);
+        return Ok(Position::Skip);
     };
     let Ok(decoded) = order::decode(&plain) else {
-        return Ok(None);
+        return Ok(Position::Skip);
     };
     if decoded.sequence != sequence || decoded.lease_id != t.lease_id {
-        return Ok(None);
-    }
-    // The pass refuses any mode but CRASH_CONSISTENT (run.rs) before it records a sequence,
-    // so such an order would hold the lease; the reader skips it, as it skips other refusals.
-    if decoded.consistency != order::CONSISTENCY_CRASH {
-        return Ok(None);
+        return Ok(Position::Skip);
     }
     let expected = Expected {
         chain_genesis: t.identity.chain_genesis,
@@ -200,61 +258,139 @@ fn check_entry(
         now_block: t.now_block,
     };
     match verify_order(&decoded, &expected) {
-        Ok(()) => Ok(Some(decoded)),
-        Err(_) => Ok(None),
+        Ok(()) => {}
+        // Expiry is checked after the tenant, target and consistency checks, so an expired
+        // order here already passed them; its signature decides whether it is dead.
+        Err(OrderError::Expired { .. }) => {
+            return Ok(if order::signature_is_valid(&decoded, t.tenant_key) {
+                Position::Dead
+            } else {
+                Position::Skip
+            });
+        }
+        Err(_) => return Ok(Position::Skip),
     }
+    // The pass refuses any mode but CRASH_CONSISTENT (run.rs) before it records a sequence.
+    if decoded.consistency != order::CONSISTENCY_CRASH {
+        return Ok(Position::Skip);
+    }
+    // SO4: the pass opens the wrapper after the interval is spent; an order whose wrapper the
+    // provider cannot open is skipped here instead.
+    // SR4: the DEK opened for this check is wiped at once; the pass opens its own copy later.
+    match run::unwrap_dek(key, &decoded) {
+        Ok(mut dek) => zeroize::Zeroize::zeroize(&mut dek),
+        Err(_) => return Ok(Position::Skip),
+    }
+    Ok(Position::Order(Box::new(decoded)))
 }
 
-/// Scans the window for one lease, spending at most `budget` fetches. Returns the first
-/// acceptable order and the fetches used. A read that fails stops the scan and is returned
-/// as the error (SO1): the position was not read, so a later position is not taken past it.
+/// Scans one lease from its next sequence, spending at most `budget` fetches. Absent and
+/// skipped positions count against [`MAX_LOOKAHEAD`]; dead positions do not, so a run of
+/// expired orders can be passed, but the fetch budget still bounds them. A read that fails
+/// stops the scan with an error (SO1).
 fn scan(
     mailbox: &OrderMailbox,
     key: &PrivateKey,
     t: &Target<'_>,
     budget: usize,
-) -> (Result<Option<SnapshotOrder>, MailboxError>, usize) {
-    let next = t.last_sequence.map_or(1, |last| last.saturating_add(1));
-    // The hint can only move the start up, never below the ledger's next sequence.
-    let first = t.lowest_held.map_or(next, |low| low.max(next));
-    let mut used = 0;
-    for sequence in first..first.saturating_add(MAX_LOOKAHEAD) {
-        if used >= budget {
-            break;
-        }
+    deadline: Instant,
+) -> (Result<Scan, MailboxError>, usize) {
+    // SR3: the start is checked, never saturated: after u64::MAX nothing can follow, and the
+    // scan must not fetch a sequence at or below the ledger's last.
+    let mut sequence = match t.last_sequence {
+        None => 1,
+        Some(last) => match last.checked_add(1) {
+            Some(next) => next,
+            None => {
+                return (
+                    Ok(Scan {
+                        order: None,
+                        advance_to: None,
+                    }),
+                    0,
+                )
+            }
+        },
+    };
+    // The mailbox's lowest held sequence can only move the start up, never below the ledger.
+    if let Some(low) = t.lowest_held {
+        sequence = sequence.max(low);
+    }
+    let mut used = 0usize;
+    let mut stepped = 0u64;
+    let mut dead_through: Option<u64> = None;
+    let mut unbroken = true;
+    let mut dead = 0u64;
+    while used < budget && stepped < MAX_LOOKAHEAD && dead < MAX_DEAD_PER_PASS {
         used += 1;
-        match check_entry(mailbox, key, t, sequence) {
-            Ok(Some(order)) => return (Ok(Some(order)), used),
-            Ok(None) => {}
+        match check_position(mailbox, key, t, sequence, deadline) {
             Err(e) => return (Err(e), used),
+            Ok(Position::Order(order)) => {
+                return (
+                    Ok(Scan {
+                        order: Some(*order),
+                        advance_to: dead_through,
+                    }),
+                    used,
+                )
+            }
+            Ok(Position::Dead) => {
+                dead += 1;
+                if unbroken {
+                    dead_through = Some(sequence);
+                }
+            }
+            Ok(Position::Absent) | Ok(Position::Skip) => {
+                unbroken = false;
+                stepped += 1;
+            }
+        }
+        match sequence.checked_add(1) {
+            Some(next) => sequence = next,
+            None => break,
         }
     }
-    (Ok(None), used)
+    (
+        Ok(Scan {
+            order: None,
+            advance_to: dead_through,
+        }),
+        used,
+    )
 }
 
-/// The next acceptable order of one lease, within the look-ahead window.
+/// The next order of one lease (and the sequence the ledger may advance to first).
 pub fn read_next_order(
     mailbox: &OrderMailbox,
     key: &PrivateKey,
     t: &Target<'_>,
-) -> Result<Option<SnapshotOrder>, MailboxError> {
-    scan(mailbox, key, t, usize::MAX).0
+    deadline: Instant,
+) -> Result<Scan, MailboxError> {
+    scan(mailbox, key, t, usize::MAX, deadline).0
 }
 
-/// One round over several leases, at most [`MAX_FETCHES_PER_ROUND`] fetches in all. Each
-/// lease's result is its own. Leases that do not fit in the round's budget are not read.
+/// One round over several leases, at most [`MAX_FETCHES_PER_ROUND`] fetches in all, and one
+/// deadline for the round (SO6). The round starts at `start` and wraps (SO5): the caller
+/// advances `start` each round, so no lease is always the last one read. Each lease's result
+/// is its own; a lease that does not fit in the budget is not read this round.
 pub fn read_round(
     mailbox: &OrderMailbox,
     key: &PrivateKey,
     targets: &[Target<'_>],
-) -> Vec<(u64, Result<Option<SnapshotOrder>, MailboxError>)> {
+    start: usize,
+    deadline: Instant,
+) -> Vec<(u64, Result<Scan, MailboxError>)> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
     let mut budget = MAX_FETCHES_PER_ROUND;
     let mut out = Vec::new();
-    for t in targets {
+    for i in 0..targets.len() {
         if budget == 0 {
             break;
         }
-        let (result, used) = scan(mailbox, key, t, budget);
+        let t = &targets[(start + i) % targets.len()];
+        let (result, used) = scan(mailbox, key, t, budget, deadline);
         budget -= used;
         out.push((t.lease_id, result));
     }
@@ -277,6 +413,12 @@ mod tests {
     const VOLUME: [u8; 32] = [4; 32];
     const NOW: u64 = 1_000;
 
+    /// One fixed provider key for the tests: the DEK wrapper of every order is sealed to it.
+    fn provider() -> (agent_chain::hybridkem::PublicKey, PrivateKey) {
+        let private = hybridkem::PrivateKey::from_seed(&[42u8; 32]).unwrap();
+        (private.public_key(), private)
+    }
+
     fn identity() -> AgentIdentity {
         AgentIdentity {
             chain_genesis: GENESIS,
@@ -286,6 +428,13 @@ mod tests {
 
     /// An order signed by `tenant`, for `lease`/`sequence`, expiring at `expires`.
     fn signed(tenant: &CompositeKeyPair, lease: u64, sequence: u64, expires: u64) -> SnapshotOrder {
+        let (public, _) = provider();
+        let wrapper = hybridkem::seal(
+            &public,
+            &order::dek_wrap_info(&GENESIS, lease, &VOLUME, &[9; 32]),
+            &[7u8; 32],
+        )
+        .unwrap();
         let mut o = SnapshotOrder {
             chain_genesis: GENESIS,
             provider_id: PROVIDER,
@@ -295,7 +444,7 @@ mod tests {
             sequence,
             consistency: order::CONSISTENCY_CRASH,
             expires_at_block: expires,
-            dek_wrapper: vec![5; 16],
+            dek_wrapper: wrapper,
             tenant_public_key: tenant.public_key(),
             signature: Vec::new(),
         };
@@ -367,6 +516,15 @@ mod tests {
         OrderMailbox::new(addr, "mailbox.test", "/v1/", Duration::from_secs(5))
     }
 
+    /// A read with a generous deadline; the deadline tests call the reader directly.
+    fn read_next_order_by(
+        m: &OrderMailbox,
+        k: &PrivateKey,
+        t: &Target<'_>,
+    ) -> Result<Option<SnapshotOrder>, MailboxError> {
+        super::read_next_order(m, k, t, Instant::now() + Duration::from_secs(10)).map(|s| s.order)
+    }
+
     fn target(key: &[u8], last: Option<u64>) -> Target<'_> {
         Target {
             identity: identity(),
@@ -382,10 +540,10 @@ mod tests {
     #[test]
     fn the_next_order_is_fetched_by_sequence_checked_and_returned() {
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
-        let (public, private) = hybridkem::generate_keypair().unwrap();
+        let (public, private) = provider();
         let (addr, requests) = server(vec![ok(&sealed_order(&public, &live_order(&tenant, 7, 1)))]);
         let key = tenant.public_key();
-        let got = read_next_order(&mailbox(addr), &private, &target(&key, None))
+        let got = read_next_order_by(&mailbox(addr), &private, &target(&key, None))
             .unwrap()
             .expect("an order");
         assert_eq!(got.sequence, 1);
@@ -398,67 +556,24 @@ mod tests {
     #[test]
     fn the_window_starts_after_the_last_recorded_sequence() {
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
-        let (public, private) = hybridkem::generate_keypair().unwrap();
+        let (public, private) = provider();
         let (addr, requests) = server(vec![ok(&sealed_order(&public, &live_order(&tenant, 7, 6)))]);
         let key = tenant.public_key();
-        read_next_order(&mailbox(addr), &private, &target(&key, Some(5))).unwrap();
+        read_next_order_by(&mailbox(addr), &private, &target(&key, Some(5))).unwrap();
         assert_eq!(
             requests.recv().unwrap(),
             "GET /v1/snapshot-orders/7/6 HTTP/1.1"
         );
-    }
-
-    #[test]
-    fn the_lowest_held_hint_starts_the_window_above_the_ledger_only() {
-        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
-        let (public, private) = hybridkem::generate_keypair().unwrap();
-        let key = tenant.public_key();
-        // Hint above the ledger's next sequence (after an outage): the scan starts at the hint.
-        let (addr, requests) = server(vec![ok(&sealed_order(&public, &live_order(&tenant, 7, 9)))]);
-        let t = Target {
-            lowest_held: Some(9),
-            ..target(&key, Some(5))
-        };
-        read_next_order(&mailbox(addr), &private, &t).unwrap();
-        assert_eq!(
-            requests.recv().unwrap(),
-            "GET /v1/snapshot-orders/7/9 HTTP/1.1"
-        );
-        // Hint below the ledger's next sequence: it is ignored, the ledger position stands.
-        let (addr, requests) = server(vec![ok(&sealed_order(&public, &live_order(&tenant, 7, 6)))]);
-        let t = Target {
-            lowest_held: Some(2),
-            ..target(&key, Some(5))
-        };
-        read_next_order(&mailbox(addr), &private, &t).unwrap();
-        assert_eq!(
-            requests.recv().unwrap(),
-            "GET /v1/snapshot-orders/7/6 HTTP/1.1"
-        );
-    }
-
-    #[test]
-    fn the_mailbox_reports_its_lowest_held_sequence_or_none() {
-        let (addr, requests) = server(vec![ok(b"5"), not_found()]);
-        assert_eq!(mailbox(addr).lowest(7), Ok(Some(5)));
-        assert_eq!(
-            requests.recv().unwrap(),
-            "GET /v1/snapshot-orders/7 HTTP/1.1"
-        );
-        let (addr, _requests) = server(vec![not_found()]);
-        assert_eq!(mailbox(addr).lowest(7), Ok(None));
-        let (addr, _requests) = server(vec![ok(b"five")]);
-        assert_eq!(mailbox(addr).lowest(7), Err(MailboxError::BadReply));
     }
 
     #[test]
     fn a_missing_window_is_none_and_costs_at_most_the_window() {
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
-        let (_public, private) = hybridkem::generate_keypair().unwrap();
+        let (_public, private) = provider();
         let (addr, requests) = server(vec![not_found(); MAX_LOOKAHEAD as usize]);
         let key = tenant.public_key();
         assert_eq!(
-            read_next_order(&mailbox(addr), &private, &target(&key, None)),
+            read_next_order_by(&mailbox(addr), &private, &target(&key, None)),
             Ok(None)
         );
         for n in 1..=MAX_LOOKAHEAD {
@@ -472,7 +587,7 @@ mod tests {
     #[test]
     fn an_expired_order_at_the_next_sequence_does_not_hold_the_lease() {
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
-        let (public, private) = hybridkem::generate_keypair().unwrap();
+        let (public, private) = provider();
         let expired = signed(&tenant, 7, 1, NOW - 1);
         let valid = live_order(&tenant, 7, 2);
         let (addr, requests) = server(vec![
@@ -480,7 +595,7 @@ mod tests {
             ok(&sealed_order(&public, &valid)),
         ]);
         let key = tenant.public_key();
-        let got = read_next_order(&mailbox(addr), &private, &target(&key, None))
+        let got = read_next_order_by(&mailbox(addr), &private, &target(&key, None))
             .unwrap()
             .expect("the valid order past the expired one");
         assert_eq!(got.sequence, 2);
@@ -495,37 +610,96 @@ mod tests {
     }
 
     #[test]
-    fn a_lease_whose_window_is_only_expired_gets_a_new_order_on_a_later_round() {
+    fn the_lowest_held_hint_starts_the_scan_above_the_ledger_only() {
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
-        let (public, private) = hybridkem::generate_keypair().unwrap();
+        let (public, private) = provider();
+        let key = tenant.public_key();
+        // Hint above the ledger's next sequence (after an outage): the scan starts at the hint.
+        let (addr, requests) = server(vec![ok(&sealed_order(&public, &live_order(&tenant, 7, 9)))]);
+        let t = Target {
+            lowest_held: Some(9),
+            ..target(&key, Some(5))
+        };
+        read_next_order_by(&mailbox(addr), &private, &t).unwrap();
+        assert_eq!(
+            requests.recv().unwrap(),
+            "GET /v1/snapshot-orders/7/9 HTTP/1.1"
+        );
+        // Hint below the ledger's next sequence: ignored, the ledger position stands.
+        let (addr, requests) = server(vec![ok(&sealed_order(&public, &live_order(&tenant, 7, 6)))]);
+        let t = Target {
+            lowest_held: Some(2),
+            ..target(&key, Some(5))
+        };
+        read_next_order_by(&mailbox(addr), &private, &t).unwrap();
+        assert_eq!(
+            requests.recv().unwrap(),
+            "GET /v1/snapshot-orders/7/6 HTTP/1.1"
+        );
+    }
+
+    #[test]
+    fn the_mailbox_reports_its_lowest_held_sequence_or_none() {
+        let deadline = || Instant::now() + Duration::from_secs(10);
+        let (addr, requests) = server(vec![ok(b"5"), not_found()]);
+        assert_eq!(mailbox(addr).lowest(7, deadline()), Ok(Some(5)));
+        assert_eq!(
+            requests.recv().unwrap(),
+            "GET /v1/snapshot-orders/7 HTTP/1.1"
+        );
+        let (addr, _requests) = server(vec![not_found()]);
+        assert_eq!(mailbox(addr).lowest(7, deadline()), Ok(None));
+        let (addr, _requests) = server(vec![ok(b"five")]);
+        assert_eq!(
+            mailbox(addr).lowest(7, deadline()),
+            Err(MailboxError::BadReply)
+        );
+    }
+
+    #[test]
+    fn a_dead_sequence_is_not_read_again_once_the_scan_has_advanced_past_it() {
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (public, private) = provider();
         let key = tenant.public_key();
         let expired = signed(&tenant, 7, 1, NOW - 1);
         let mut round_one = vec![ok(&sealed_order(&public, &expired))];
-        round_one.extend(vec![not_found(); MAX_LOOKAHEAD as usize - 1]);
+        round_one.extend(vec![not_found(); MAX_LOOKAHEAD as usize]);
         let (addr, _r) = server(round_one);
+        let got = super::read_next_order(
+            &mailbox(addr),
+            &private,
+            &target(&key, None),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap();
         assert_eq!(
-            read_next_order(&mailbox(addr), &private, &target(&key, None)),
-            Ok(None)
+            got,
+            Scan {
+                order: None,
+                advance_to: Some(1)
+            }
         );
-        // The tenant writes a new order at the same sequence; the ledger was not written,
-        // so sequence 1 is still free.
-        let fresh = live_order(&tenant, 7, 1);
-        let (addr, _r) = server(vec![ok(&sealed_order(&public, &fresh))]);
-        let got = read_next_order(&mailbox(addr), &private, &target(&key, None))
-            .unwrap()
-            .expect("the new order at the same sequence");
-        assert_eq!(got.sequence, 1);
+        // SR1: a sequence carries one order forever. The caller records the advance, so the
+        // next scan starts past sequence 1 and never asks for it again; a new order the tenant
+        // might write at 1 is not read, and the lease goes on at 2.
+        let (addr, requests) = server(vec![not_found(); MAX_LOOKAHEAD as usize]);
+        let got = read_next_order_by(&mailbox(addr), &private, &target(&key, Some(1))).unwrap();
+        assert_eq!(got, None);
+        assert_eq!(
+            requests.recv().unwrap(),
+            "GET /v1/snapshot-orders/7/2 HTTP/1.1"
+        );
     }
 
     #[test]
     fn an_entry_sealed_for_another_sequence_is_skipped() {
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
-        let (public, private) = hybridkem::generate_keypair().unwrap();
+        let (public, private) = provider();
         let wrong = seal(&public, 7, 2, &order::encode(&live_order(&tenant, 7, 1)));
         let valid = live_order(&tenant, 7, 2);
         let (addr, _r) = server(vec![ok(&wrong), ok(&sealed_order(&public, &valid))]);
         let key = tenant.public_key();
-        let got = read_next_order(&mailbox(addr), &private, &target(&key, None))
+        let got = read_next_order_by(&mailbox(addr), &private, &target(&key, None))
             .unwrap()
             .unwrap();
         assert_eq!(got.sequence, 2);
@@ -535,7 +709,7 @@ mod tests {
     fn a_forged_order_signed_by_another_key_is_skipped() {
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
         let forger = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
-        let (public, private) = hybridkem::generate_keypair().unwrap();
+        let (public, private) = provider();
         let mut forged = live_order(&forger, 7, 1);
         forged.tenant_public_key = tenant.public_key();
         let valid = live_order(&tenant, 7, 2);
@@ -544,7 +718,7 @@ mod tests {
             ok(&sealed_order(&public, &valid)),
         ]);
         let key = tenant.public_key();
-        let got = read_next_order(&mailbox(addr), &private, &target(&key, None))
+        let got = read_next_order_by(&mailbox(addr), &private, &target(&key, None))
             .unwrap()
             .unwrap();
         assert_eq!(got.sequence, 2);
@@ -553,7 +727,7 @@ mod tests {
     #[test]
     fn an_order_in_the_wrong_consistency_mode_is_skipped() {
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
-        let (public, private) = hybridkem::generate_keypair().unwrap();
+        let (public, private) = provider();
         let mut quiesced = live_order(&tenant, 7, 1);
         quiesced.consistency = order::CONSISTENCY_QUIESCED;
         quiesced.signature = tenant
@@ -565,7 +739,7 @@ mod tests {
             ok(&sealed_order(&public, &valid)),
         ]);
         let key = tenant.public_key();
-        let got = read_next_order(&mailbox(addr), &private, &target(&key, None))
+        let got = read_next_order_by(&mailbox(addr), &private, &target(&key, None))
             .unwrap()
             .unwrap();
         assert_eq!(got.sequence, 2);
@@ -574,11 +748,11 @@ mod tests {
     #[test]
     fn a_404_is_definitive_and_the_scan_goes_on_to_the_next_sequence() {
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
-        let (public, private) = hybridkem::generate_keypair().unwrap();
+        let (public, private) = provider();
         let valid = live_order(&tenant, 7, 2);
         let (addr, _r) = server(vec![not_found(), ok(&sealed_order(&public, &valid))]);
         let key = tenant.public_key();
-        let got = read_next_order(&mailbox(addr), &private, &target(&key, None))
+        let got = read_next_order_by(&mailbox(addr), &private, &target(&key, None))
             .unwrap()
             .unwrap();
         assert_eq!(got.sequence, 2);
@@ -587,7 +761,7 @@ mod tests {
     #[test]
     fn a_bad_reply_stops_the_lease_for_the_round_and_nothing_above_is_read() {
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
-        let (public, private) = hybridkem::generate_keypair().unwrap();
+        let (public, private) = provider();
         let valid = live_order(&tenant, 7, 2);
         let (addr, requests) = server(vec![
             b"garbage with no head end".to_vec(),
@@ -595,7 +769,7 @@ mod tests {
         ]);
         let key = tenant.public_key();
         assert_eq!(
-            read_next_order(&mailbox(addr), &private, &target(&key, None)),
+            read_next_order_by(&mailbox(addr), &private, &target(&key, None)),
             Err(MailboxError::BadReply)
         );
         assert_eq!(
@@ -615,17 +789,17 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        let (_public, private) = hybridkem::generate_keypair().unwrap();
+        let (_public, private) = provider();
         let key = [0u8; 1984];
         assert_eq!(
-            read_next_order(&mailbox(addr), &private, &target(&key, None)),
+            read_next_order_by(&mailbox(addr), &private, &target(&key, None)),
             Err(MailboxError::Transport)
         );
     }
 
     #[test]
     fn one_lease_that_cannot_be_read_does_not_stop_the_next_lease_in_the_round() {
-        let (_public, private) = hybridkem::generate_keypair().unwrap();
+        let (_public, private) = provider();
         let (addr, _r) = server({
             let mut replies = vec![b"garbage".to_vec()];
             replies.extend(vec![not_found(); MAX_LOOKAHEAD as usize]);
@@ -642,10 +816,25 @@ mod tests {
                 ..target(&key, None)
             },
         ];
-        let results = read_round(&mailbox(addr), &private, &targets);
+        let results = read_round(
+            &mailbox(addr),
+            &private,
+            &targets,
+            0,
+            Instant::now() + Duration::from_secs(10),
+        );
         assert_eq!(results.len(), 2);
         assert_eq!(results[0], (1, Err(MailboxError::BadReply)));
-        assert_eq!(results[1], (2, Ok(None)));
+        assert_eq!(
+            results[1],
+            (
+                2,
+                Ok(Scan {
+                    order: None,
+                    advance_to: None
+                })
+            )
+        );
     }
 
     #[test]
@@ -674,18 +863,110 @@ mod tests {
             let _held = listener.accept();
             thread::sleep(Duration::from_secs(3));
         });
-        let (_public, private) = hybridkem::generate_keypair().unwrap();
+        let (_public, private) = provider();
         let slow = OrderMailbox::new(addr, "mailbox.test", "/v1/", Duration::from_millis(300));
         let key = [0u8; 1984];
         let started = std::time::Instant::now();
-        let out = read_next_order(&slow, &private, &target(&key, None));
-        assert_eq!(out, Err(MailboxError::Transport));
+        let out = read_next_order_by(&slow, &private, &target(&key, None));
+        assert_eq!(out, Err(MailboxError::DeadlineExceeded));
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
+    fn a_reply_that_trickles_in_cannot_hold_the_read_past_its_deadline() {
+        // SO6: one byte every 150 ms never times out a per-read timeout, but the deadline binds.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n");
+                for _ in 0..40 {
+                    thread::sleep(Duration::from_millis(150));
+                    if stream.write_all(b"x").is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let (_public, private) = provider();
+        let key = [0u8; 1984];
+        let started = std::time::Instant::now();
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let out = super::read_next_order(&mailbox(addr), &private, &target(&key, None), deadline);
+        assert_eq!(out, Err(MailboxError::DeadlineExceeded));
+        assert!(started.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn a_read_past_its_deadline_makes_no_request() {
+        let (_public, private) = provider();
+        let key = [0u8; 1984];
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let past = Instant::now() - Duration::from_millis(1);
+        let out = super::read_next_order(&mailbox(addr), &private, &target(&key, None), past);
+        assert_eq!(out, Err(MailboxError::DeadlineExceeded));
+    }
+
+    #[test]
+    fn the_round_start_rotates_so_no_lease_is_always_last() {
+        let (_public, private) = provider();
+        let (addr, _r) = server(vec![not_found(); 3 * MAX_FETCHES_PER_ROUND]);
+        let key = [0u8; 1984];
+        let targets: Vec<Target<'_>> = (0..10u64)
+            .map(|lease_id| Target {
+                lease_id,
+                ..target(&key, None)
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut seen = std::collections::BTreeSet::new();
+        for start in [0usize, 4, 8] {
+            let round = read_round(&mailbox(addr), &private, &targets, start, deadline);
+            assert_eq!(round.len(), MAX_FETCHES_PER_ROUND / MAX_LOOKAHEAD as usize);
+            seen.extend(round.iter().map(|(lease, _)| *lease));
+        }
+        assert_eq!(
+            seen.len(),
+            10,
+            "three rounds from rotating starts read every lease"
+        );
+    }
+
+    #[test]
+    fn an_order_whose_wrapper_the_provider_cannot_open_is_skipped() {
+        // SO4: the wrapper is sealed to another key, so the pass could not open it. The reader
+        // skips it, and the next sequence is read.
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (public, private) = provider();
+        let (other_public, _other) = hybridkem::generate_keypair().unwrap();
+        let mut unwrappable = live_order(&tenant, 7, 1);
+        unwrappable.dek_wrapper = hybridkem::seal(
+            &other_public,
+            &order::dek_wrap_info(&GENESIS, 7, &VOLUME, &unwrappable.snapshot_id),
+            &[7u8; 32],
+        )
+        .unwrap();
+        unwrappable.signature = tenant
+            .sign(ORDER_CONTEXT, &unwrappable.signed_message())
+            .unwrap();
+        let valid = live_order(&tenant, 7, 2);
+        let (addr, _r) = server(vec![
+            ok(&sealed_order(&public, &unwrappable)),
+            ok(&sealed_order(&public, &valid)),
+        ]);
+        let key = tenant.public_key();
+        let got = read_next_order_by(&mailbox(addr), &private, &target(&key, None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.sequence, 2);
+    }
+
+    #[test]
     fn one_round_makes_at_most_the_fetch_cap_across_all_leases() {
-        let (_public, private) = hybridkem::generate_keypair().unwrap();
+        let (_public, private) = provider();
         let (addr, _r) = server(vec![not_found(); MAX_FETCHES_PER_ROUND]);
         let key = [0u8; 1984];
         let targets: Vec<Target<'_>> = (1..=10u64)
@@ -694,11 +975,234 @@ mod tests {
                 ..target(&key, None)
             })
             .collect();
-        let results = read_round(&mailbox(addr), &private, &targets);
+        let results = read_round(
+            &mailbox(addr),
+            &private,
+            &targets,
+            0,
+            Instant::now() + Duration::from_secs(10),
+        );
         assert_eq!(
             results.len(),
             MAX_FETCHES_PER_ROUND / MAX_LOOKAHEAD as usize
         );
+    }
+
+    fn ok_reply(public: &hybridkem::PublicKey, o: &SnapshotOrder) -> Vec<u8> {
+        ok(&sealed_order(public, o))
+    }
+
+    #[test]
+    fn a_run_of_expired_orders_from_the_start_advances_the_ledger_past_them() {
+        // SO3: positions 1 and 2 are validly signed and expired, 3 is live.
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (public, private) = provider();
+        let (addr, _r) = server(vec![
+            ok_reply(&public, &signed(&tenant, 7, 1, NOW - 2)),
+            ok_reply(&public, &signed(&tenant, 7, 2, NOW - 1)),
+            ok_reply(&public, &live_order(&tenant, 7, 3)),
+        ]);
+        let key = tenant.public_key();
+        let got = super::read_next_order(
+            &mailbox(addr),
+            &private,
+            &target(&key, None),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(got.order.unwrap().sequence, 3);
+        assert_eq!(got.advance_to, Some(2));
+    }
+
+    #[test]
+    fn a_dead_run_does_not_count_against_the_step_over_limit() {
+        // More expired positions than MAX_LOOKAHEAD, then a live one: the live one is read.
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (public, private) = provider();
+        let dead = MAX_LOOKAHEAD + 2;
+        let mut replies: Vec<Vec<u8>> = (1..=dead)
+            .map(|n| ok_reply(&public, &signed(&tenant, 7, n, NOW - 1)))
+            .collect();
+        replies.push(ok_reply(&public, &live_order(&tenant, 7, dead + 1)));
+        let (addr, _r) = server(replies);
+        let key = tenant.public_key();
+        let got = super::read_next_order(
+            &mailbox(addr),
+            &private,
+            &target(&key, None),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(got.order.unwrap().sequence, dead + 1);
+        assert_eq!(got.advance_to, Some(dead));
+    }
+
+    #[test]
+    fn a_long_run_of_dead_positions_is_bounded_per_pass() {
+        // More dead positions than MAX_DEAD_PER_PASS: the pass stops after the bound, advances the
+        // ledger to the last dead position it passed, and reads nothing above it.
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (public, private) = provider();
+        let total = MAX_DEAD_PER_PASS + 4;
+        let replies: Vec<Vec<u8>> = (1..=total)
+            .map(|n| ok_reply(&public, &signed(&tenant, 7, n, NOW - 1)))
+            .collect();
+        let (addr, requests) = server(replies);
+        let key = tenant.public_key();
+        let got = super::read_next_order(
+            &mailbox(addr),
+            &private,
+            &target(&key, None),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            Scan {
+                order: None,
+                advance_to: Some(MAX_DEAD_PER_PASS)
+            }
+        );
+        let asked = (1..=total)
+            .take_while(|_| requests.recv_timeout(Duration::from_millis(200)).is_ok())
+            .count() as u64;
+        assert_eq!(
+            asked, MAX_DEAD_PER_PASS,
+            "no position above the bound is asked for"
+        );
+    }
+
+    #[test]
+    fn a_gap_breaks_the_dead_run_so_the_ledger_does_not_pass_a_live_position() {
+        // Position 2 is absent (it may still be written): the ledger may advance to 1 only.
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (public, private) = provider();
+        let (addr, _r) = server(vec![
+            ok_reply(&public, &signed(&tenant, 7, 1, NOW - 1)),
+            not_found(),
+            ok_reply(&public, &signed(&tenant, 7, 3, NOW - 1)),
+            not_found(),
+            not_found(),
+            not_found(),
+        ]);
+        let key = tenant.public_key();
+        let got = super::read_next_order(
+            &mailbox(addr),
+            &private,
+            &target(&key, None),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            Scan {
+                order: None,
+                advance_to: Some(1)
+            }
+        );
+    }
+
+    #[test]
+    fn an_expired_entry_with_a_bad_signature_is_skipped_and_never_advances_the_ledger() {
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let forger = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (public, private) = provider();
+        let mut forged = signed(&forger, 7, 1, NOW - 1);
+        forged.tenant_public_key = tenant.public_key();
+        let (addr, _r) = server(vec![
+            ok_reply(&public, &forged),
+            ok_reply(&public, &live_order(&tenant, 7, 2)),
+        ]);
+        let key = tenant.public_key();
+        let got = super::read_next_order(
+            &mailbox(addr),
+            &private,
+            &target(&key, None),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(got.order.unwrap().sequence, 2);
+        assert_eq!(got.advance_to, None);
+    }
+
+    #[test]
+    fn an_unopenable_entry_is_stepped_over_without_advancing_the_ledger() {
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (public, private) = provider();
+        let (addr, _r) = server(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nxxxxx".to_vec(),
+            ok_reply(&public, &live_order(&tenant, 7, 2)),
+        ]);
+        let key = tenant.public_key();
+        let got = super::read_next_order(
+            &mailbox(addr),
+            &private,
+            &target(&key, None),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(got.order.unwrap().sequence, 2);
+        assert_eq!(got.advance_to, None);
+    }
+
+    #[test]
+    fn the_step_over_limit_stops_a_scan_of_garbage() {
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (public, private) = provider();
+        let mut replies: Vec<Vec<u8>> =
+            (0..MAX_LOOKAHEAD).map(|_| ok(b"not an envelope")).collect();
+        replies.push(ok_reply(
+            &public,
+            &live_order(&tenant, 7, MAX_LOOKAHEAD + 1),
+        ));
+        let (addr, requests) = server(replies);
+        let key = tenant.public_key();
+        let got = super::read_next_order(
+            &mailbox(addr),
+            &private,
+            &target(&key, None),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            Scan {
+                order: None,
+                advance_to: None
+            }
+        );
+        for n in 1..=MAX_LOOKAHEAD {
+            assert_eq!(
+                requests.recv().unwrap(),
+                format!("GET /v1/snapshot-orders/7/{n} HTTP/1.1")
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_position_stops_the_lease_and_advances_nothing() {
+        // SO1 with SO3: a bad reply at 1 stops the scan; a dead entry above it is not reached.
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (public, private) = provider();
+        let (addr, requests) = server(vec![
+            b"garbage with no head end".to_vec(),
+            ok_reply(&public, &signed(&tenant, 7, 2, NOW - 1)),
+        ]);
+        let key = tenant.public_key();
+        assert_eq!(
+            super::read_next_order(
+                &mailbox(addr),
+                &private,
+                &target(&key, None),
+                Instant::now() + Duration::from_secs(10)
+            ),
+            Err(MailboxError::BadReply)
+        );
+        assert_eq!(
+            requests.recv().unwrap(),
+            "GET /v1/snapshot-orders/7/1 HTTP/1.1"
+        );
+        assert!(requests.recv_timeout(Duration::from_millis(300)).is_err());
     }
 
     #[test]

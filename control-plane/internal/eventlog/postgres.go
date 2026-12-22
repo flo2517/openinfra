@@ -349,6 +349,32 @@ func (r *PostgresRepository) ExportSubject(ctx context.Context, subjectType Subj
 	return entries, rows.Err()
 }
 
+// LatestEntry returns the stored entry with the highest sequence of one
+// subject, if the subject has any entries.
+func (r *PostgresRepository) LatestEntry(ctx context.Context, subjectType SubjectType, subjectID []byte) (Entry, bool, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT event_id, subject_id, sequence, prev_event_hash, event_type, payload, payload_hash,
+		       chain_anchor_lease_id, chain_anchor_block_hash, signer_public_key, signature, composite_signature, recorded_at
+		FROM event_log
+		WHERE subject_type=$1 AND subject_id=$2
+		ORDER BY sequence DESC
+		LIMIT 1`,
+		string(subjectType), subjectID,
+	)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return Entry{}, false, rows.Err()
+	}
+	entry, err := scanEntry(rows, subjectType)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	return entry, true, rows.Err()
+}
+
 // ExportSince pages through every subject_id of subjectType whose
 // sequence=1 event was recorded after sinceRecordedAt, for a witness
 // discovering subjects it has not seen before -- ExportSubject alone
@@ -551,11 +577,13 @@ func (r *PostgresRepository) SubmitProviderSigned(ctx context.Context, providerI
 	case SubjectProviderAttested:
 		// subject_id is "<provider_id>:<workload_id>". Only the submitting
 		// provider may write its own chain, whatever workload it names.
-		prefix, rest, found := strings.Cut(string(entry.SubjectID), ":")
-		if !found || prefix != providerID {
+		// Compare the whole provider id, so an id that itself contains ":"
+		// cannot be read as another provider's prefix.
+		prefix := providerID + ":"
+		if !strings.HasPrefix(string(entry.SubjectID), prefix) {
 			return reject(ErrNotSubjectOwner)
 		}
-		workloadID = rest
+		workloadID = string(entry.SubjectID[len(prefix):])
 	default:
 		return reject(ErrSubjectTypeNotProviderSignable)
 	}
@@ -584,10 +612,18 @@ func (r *PostgresRepository) SubmitProviderSigned(ctx context.Context, providerI
 			return reject(err)
 		}
 	}
+	// ER1: an identical resend of an entry already stored is a success, and
+	// it is answered before the anchor is read. The anchor's block may have
+	// been pruned by now, and the stored entry is already proof of it.
+	if entry.ChainAnchor != nil && r.anchors == nil {
+		return ErrAnchorCheckUnavailable
+	}
+	if stored, found, err := r.entryAtSequence(ctx, entry.SubjectType, entry.SubjectID, entry.Sequence); err != nil {
+		return fmt.Errorf("eventlog: load the entry at the sequence: %w", err)
+	} else if found && sameStoredEntry(stored, entry) {
+		return nil
+	}
 	if entry.ChainAnchor != nil {
-		if r.anchors == nil {
-			return ErrAnchorCheckUnavailable
-		}
 		anchored, err := r.anchors.LeaseExistsAtBlock(entry.ChainAnchor.LeaseID, entry.ChainAnchor.BlockHash)
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrAnchorCheckUnavailable, err)

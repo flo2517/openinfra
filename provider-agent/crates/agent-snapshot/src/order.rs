@@ -231,6 +231,19 @@ pub fn verify_order(order: &SnapshotOrder, exp: &Expected<'_>) -> Result<(), Ord
     .map_err(|_| OrderError::BadSignature)
 }
 
+/// Whether the order is validly signed by `tenant_key` under ORDER_CONTEXT. Used by the reader
+/// alone: an expired order is "dead" (SO3) only when its signature verifies.
+pub fn signature_is_valid(order: &SnapshotOrder, tenant_key: &[u8]) -> bool {
+    order.tenant_public_key == tenant_key
+        && composite::verify(
+            tenant_key,
+            ORDER_CONTEXT,
+            &order.signed_message(),
+            &order.signature,
+        )
+        .is_ok()
+}
+
 /// Refuses a sequence that is not above the last one used for this lease. The
 /// sequence is strictly increasing per lease, whatever the snapshot ID.
 pub fn check_replay(ledger: &dyn ReplayLedger, order: &SnapshotOrder) -> Result<(), OrderError> {

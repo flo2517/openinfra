@@ -245,3 +245,72 @@ func TestSubmitProviderSignedRefusesADifferentEntryAtATakenSequence(t *testing.T
 		t.Fatalf("event_log_rejections = %d, want the refusal recorded", n)
 	}
 }
+
+// ER1: an identical resend is answered as a success before the anchor is read.
+// The anchor's block may be pruned by then, so the check must not depend on it.
+func TestSubmitProviderSignedAnswersAnIdenticalResendWithoutReadingTheAnchor(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	workloadID := seedProviderWorkload(t, ctx, pool, "provider-a", signer)
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+
+	entry := providerEntry(t, signer, workloadID, &eventlog.ChainAnchor{LeaseID: 7})
+	if err := repository.SubmitProviderSigned(ctx, "provider-a", entry, signer.PublicKey()); err != nil {
+		t.Fatalf("first submit: %v", err)
+	}
+	// The anchor can no longer be read (its block is pruned).
+	repository.SetChainAnchorChecker(anchorStub{err: errors.New("block pruned")})
+	if err := repository.SubmitProviderSigned(ctx, "provider-a", entry, signer.PublicKey()); err != nil {
+		t.Fatalf("identical resend with an unreadable anchor = %v, want nil", err)
+	}
+}
+
+// ER2: a sequence held by a different entry has its own code, so an Agent can
+// tell it apart from an ordinary refusal.
+func TestSubmitProviderEventTakenSequenceHasItsOwnCode(t *testing.T) {
+	if !errors.Is(&eventlog.ErrRejected{Reason: eventlog.ErrSequenceTaken}, eventlog.ErrSequenceTaken) {
+		t.Fatal("a taken-sequence rejection must unwrap to ErrSequenceTaken")
+	}
+}
+
+// HR1: the subject prefix is compared as the whole provider id. An id with a
+// colon in it cannot be read as another provider's prefix.
+func TestSubmitProviderSignedComparesTheWholeProviderID(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	workloadID := seedProviderWorkload(t, ctx, pool, "provider:a", signer)
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+
+	entry := providerEntry(t, signer, workloadID, &eventlog.ChainAnchor{LeaseID: 7})
+	if err := repository.SubmitProviderSigned(ctx, "provider", entry, signer.PublicKey()); err == nil {
+		t.Fatal("provider \"provider\" wrote a chain named for \"provider:a\"; want refusal")
+	}
+	if err := repository.SubmitProviderSigned(ctx, "provider:a", entry, signer.PublicKey()); err != nil {
+		t.Fatalf("the owner with a colon in its id = %v, want nil", err)
+	}
+}
+
+type unreachableAnchors struct{}
+
+func (unreachableAnchors) LeaseExistsAtBlock(uint64, [32]byte) (bool, error) {
+	return false, errors.New("node unreachable")
+}
+
+// An anchor that cannot be read fails closed, after the sequence lookup.
+func TestSubmitProviderSignedFailsClosedWhenAnchorCheckErrors(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(unreachableAnchors{})
+	entry := eventlog.Entry{
+		SubjectType: eventlog.SubjectWorkloadLifecycle,
+		SubjectID:   []byte("11111111-1111-1111-1111-111111111111"),
+		Sequence:    2,
+		ChainAnchor: &eventlog.ChainAnchor{LeaseID: 7},
+	}
+	err := repository.SubmitProviderSigned(ctx, "provider-a", entry, [32]byte{})
+	if !errors.Is(err, eventlog.ErrAnchorCheckUnavailable) {
+		t.Fatalf("SubmitProviderSigned() = %v, want ErrAnchorCheckUnavailable", err)
+	}
+}
