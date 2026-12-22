@@ -1764,6 +1764,13 @@ fn resolve_dispute_without_shortfall_never_emits_writeoff_event() {
             !found,
             "EscrowShortfallWrittenOff must not fire when nothing is actually short"
         );
+        assert!(
+            !System::events().into_iter().any(|record| matches!(
+                record.event,
+                RuntimeEvent::Escrow(crate::Event::DisputeMovedNoFunds { .. })
+            )),
+            "this resolution moved funds"
+        );
     });
 }
 
@@ -1905,6 +1912,16 @@ fn dispute_of_normally_refunded_escrow_does_not_drain_unrelated_escrow() {
                 RuntimeEvent::Escrow(crate::Event::EscrowShortfallWrittenOff { .. })
             )),
             "nothing of the refunded escrow was expected to be reserved"
+        );
+        assert!(
+            System::events().into_iter().any(|record| matches!(
+                record.event,
+                RuntimeEvent::Escrow(crate::Event::DisputeMovedNoFunds {
+                    lease_id: LEASE,
+                    paid_out: 0,
+                })
+            )),
+            "the refund was already complete, so the resolution moved nothing"
         );
     });
 }
@@ -2830,6 +2847,48 @@ fn stream_settle_caps_and_degrades_when_period_exceeds_remaining_cap() {
         assert_eq!(escrow.state, EscrowState::Degraded);
         assert_eq!(escrow.cumulative_charged, 50);
         assert_eq!(escrow.settled_at, Some(1));
+    });
+}
+
+// Issue #184: a dispute over an escrow whose streamed charge was already
+// released, with the remainder refunded, moves nothing and reports no
+// shortfall.
+#[test]
+fn a_dispute_after_everything_was_paid_says_that_it_moved_nothing() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(200));
+        assert_ok!(Escrow::stream_settle(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            stream_evidence(LEASE, 1, 0, 10, 10) // charge = 20
+        ));
+        release(LEASE);
+        System::set_block_number(System::block_number() + RefundWindow::get() + 1);
+        assert_ok!(Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE));
+        assert_ok!(Escrow::dispute_escrow(
+            RuntimeOrigin::signed(PAYER),
+            LEASE,
+            [1u8; 32]
+        ));
+        System::reset_events();
+        assert_ok!(Escrow::resolve_dispute(
+            RuntimeOrigin::root(),
+            LEASE,
+            DisputeOutcome::PayProvider(20)
+        ));
+
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000_020);
+        assert!(System::events().into_iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::Escrow(crate::Event::DisputeMovedNoFunds {
+                lease_id: LEASE,
+                paid_out: 20,
+            })
+        )));
+        assert!(!System::events().into_iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::Escrow(crate::Event::EscrowShortfallWrittenOff { .. })
+        )));
     });
 }
 

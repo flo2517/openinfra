@@ -1359,6 +1359,16 @@ pub mod pallet {
             provider: T::AccountId,
             released_amount: BalanceOf<T>,
         },
+        /// Issue #184: a dispute was resolved on an escrow that had already
+        /// been settled and held nothing, so the resolution could not move
+        /// any funds, whatever its outcome. `paid_out` is what had reached
+        /// the provider (fee included) before the dispute. Nothing is short:
+        /// [`Event::EscrowShortfallWrittenOff`] is only for money that
+        /// should still have been reserved and was not.
+        DisputeMovedNoFunds {
+            lease_id: LeaseId,
+            paid_out: BalanceOf<T>,
+        },
     }
 
     #[pallet::error]
@@ -1843,6 +1853,7 @@ pub mod pallet {
             // Whether this escrow still occupies a slot in
             // `PayerOpenEscrowCount`.
             let counted = escrow.settled_at.is_none() || !held.is_zero();
+            let nothing_to_move = !counted;
             // A confirmed shortfall on the account (see the module doc
             // comment's reserve-contamination note): pay what is actually
             // there, take no fee, and report the rest.
@@ -1928,6 +1939,12 @@ pub mod pallet {
                 provider_amount,
                 payer_amount,
             });
+            if nothing_to_move {
+                Self::deposit_event(Event::DisputeMovedNoFunds {
+                    lease_id,
+                    paid_out: released,
+                });
+            }
             if !shortfall.is_zero() {
                 Self::deposit_event(Event::EscrowShortfallWrittenOff {
                     lease_id,
