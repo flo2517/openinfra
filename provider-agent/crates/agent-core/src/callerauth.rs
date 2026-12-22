@@ -450,6 +450,10 @@ pub const PER_PREFIX_RECORDS: usize = 4;
 /// full or a source is unknown. Past it, unknown sources are refused unread.
 pub const GLOBAL_FAILURES_PER_SECOND: u32 = 200;
 
+/// How long a source that passed a full check stays known (N6). A known source
+/// reads while the global budget is spent and is not held by its prefix record (N5).
+pub const KNOWN_SOURCE_SECS: u64 = 4 * 60 * 60;
+
 /// The /24 (IPv4) or /48 (IPv6) bucket of a source, so one prefix cannot fill
 /// the table with its own records.
 type Bucket = (bool, [u8; 6]);
@@ -483,6 +487,28 @@ struct LimiterState {
     known: HashMap<SourceKey, u64>,
     budget_second: u64,
     budget_used: u32,
+    /// The second of the last prune, so a prune runs at most once a second (N5, N7).
+    pruned_at: u64,
+}
+
+/// Drops one source's record and its share of the prefix count.
+fn forget(state: &mut LimiterState, key: &SourceKey) {
+    if state.records.remove(key).is_some() {
+        let b = bucket_of(key);
+        if let Some(n) = state.per_bucket.get_mut(&b) {
+            *n -= 1;
+            if *n == 0 {
+                state.per_bucket.remove(&b);
+            }
+        }
+    }
+}
+
+fn known_at(state: &LimiterState, source: &SourceKey, now: u64) -> bool {
+    state
+        .known
+        .get(source)
+        .is_some_and(|at| now.saturating_sub(*at) < KNOWN_SOURCE_SECS)
 }
 
 /// Fixed-window limit on refused requests, keyed by source address. Only a
@@ -520,7 +546,8 @@ impl FailureLimiter {
     }
 
     /// Whether `source` may make another attempt at `now`: not in lockout,
-    /// itself or through its prefix.
+    /// itself or, for an unknown source, through its prefix. A known source is
+    /// held only by its own record (N5).
     pub fn allows(&self, source: &SourceKey, now: u64) -> bool {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state
@@ -530,10 +557,19 @@ impl FailureLimiter {
         {
             return false;
         }
+        if known_at(&state, source, now) {
+            return true;
+        }
         !state
             .bucket_windows
             .get(&bucket_of(source))
             .is_some_and(|w| self.in_lockout(w, now))
+    }
+
+    /// Whether `source` passed a full check within the last [`KNOWN_SOURCE_SECS`].
+    pub fn is_known(&self, source: &SourceKey, now: u64) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        known_at(&state, source, now)
     }
 
     /// Whether the gate may read the body of a request from `source` before
@@ -544,7 +580,7 @@ impl FailureLimiter {
             return false;
         }
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.known.contains_key(source) {
+        if known_at(&state, source, now) {
             return true;
         }
         let used = if state.budget_second == now {
@@ -560,6 +596,11 @@ impl FailureLimiter {
     pub fn record_success(&self, source: &SourceKey, now: u64) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if !state.known.contains_key(source) && state.known.len() >= self.max_keys {
+            state
+                .known
+                .retain(|_, at| now.saturating_sub(*at) < KNOWN_SOURCE_SECS);
+        }
+        if !state.known.contains_key(source) && state.known.len() >= self.max_keys {
             if let Some(oldest) = state
                 .known
                 .iter()
@@ -572,6 +613,32 @@ impl FailureLimiter {
         state.known.insert(*source, now);
     }
 
+    /// Drops what no longer counts: records and shared windows whose window has
+    /// closed, and known sources past their lifetime (N5, N6, N7). Runs at most
+    /// once a second, so a record never counts toward a prefix after its window.
+    fn prune(&self, state: &mut LimiterState, now: u64) {
+        if state.pruned_at == now {
+            return;
+        }
+        state.pruned_at = now;
+        let window_secs = self.window_secs;
+        let closed: Vec<SourceKey> = state
+            .records
+            .iter()
+            .filter(|(_, w)| now.saturating_sub(w.start) >= window_secs)
+            .map(|(k, _)| *k)
+            .collect();
+        for key in &closed {
+            forget(state, key);
+        }
+        state
+            .bucket_windows
+            .retain(|_, w| now.saturating_sub(w.start) < window_secs);
+        state
+            .known
+            .retain(|_, at| now.saturating_sub(*at) < KNOWN_SOURCE_SECS);
+    }
+
     /// Records one refused attempt from `source` at `now`.
     pub fn record_failure(&self, source: &SourceKey, now: u64) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -580,6 +647,7 @@ impl FailureLimiter {
             state.budget_used = 0;
         }
         state.budget_used = state.budget_used.saturating_add(1);
+        self.prune(&mut state, now);
         let window_secs = self.window_secs;
         let fresh = |w: &Window| now.saturating_sub(w.start) < window_secs;
 
@@ -596,7 +664,14 @@ impl FailureLimiter {
 
         let bucket = bucket_of(source);
         if state.per_bucket.get(&bucket).copied().unwrap_or(0) >= PER_PREFIX_RECORDS {
-            // The prefix is limited as a whole, through one shared record.
+            // The prefix is limited as a whole, through one shared record. The
+            // shared records are bounded by the table too (N7): past the bound a
+            // failure counts only against the global budget.
+            if !state.bucket_windows.contains_key(&bucket)
+                && state.bucket_windows.len() >= self.max_keys
+            {
+                return;
+            }
             let w = state.bucket_windows.entry(bucket).or_insert(Window {
                 start: now,
                 count: 0,
@@ -620,16 +695,7 @@ impl FailureLimiter {
                 .min_by_key(|(_, w)| w.start)
                 .map(|(k, _)| *k);
             match victim {
-                Some(key) => {
-                    state.records.remove(&key);
-                    let b = bucket_of(&key);
-                    if let Some(n) = state.per_bucket.get_mut(&b) {
-                        *n -= 1;
-                        if *n == 0 {
-                            state.per_bucket.remove(&b);
-                        }
-                    }
-                }
+                Some(key) => forget(&mut state, &key),
                 // Everything is in lockout: the failure counts only against the budget.
                 None => return,
             }
@@ -1438,5 +1504,104 @@ mod tests {
         let state = limiter.state.lock().unwrap();
         assert_eq!(state.records.len(), 2);
         assert!(!state.records.contains_key(&[1; 16]));
+    }
+}
+
+#[cfg(test)]
+mod prefix_and_lifetime_tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    fn v4(s: &str) -> SourceKey {
+        source_key(s.parse::<IpAddr>().unwrap())
+    }
+
+    /// N5: a known source of a prefix is not refused by the prefix's shared record
+    /// while the prefix is in lockout.
+    #[test]
+    fn a_prefix_record_does_not_refuse_a_known_source() {
+        let l = FailureLimiter::new(20, 60, 64);
+        for last in 1..=4u8 {
+            l.record_failure(&v4(&format!("10.0.0.{last}")), 1000);
+        }
+        let known = v4("10.0.0.9");
+        l.record_success(&known, 1000);
+        for _ in 0..20 {
+            l.record_failure(&v4("10.0.0.5"), 1000);
+        }
+        assert!(
+            l.allows(&known, 1000),
+            "a known source of the prefix is not refused by the prefix record"
+        );
+        assert!(
+            !l.allows(&v4("10.0.0.7"), 1000),
+            "an unknown source of the prefix is held by the prefix record"
+        );
+    }
+
+    /// N5: records whose window has closed do not count toward their prefix, so
+    /// an old failure does not keep a prefix shared for ever.
+    #[test]
+    fn closed_records_do_not_count_toward_a_prefix() {
+        let l = FailureLimiter::new(20, 60, 64);
+        for last in 1..=4u8 {
+            l.record_failure(&v4(&format!("192.0.2.{last}")), 100);
+        }
+        l.record_failure(&v4("192.0.2.5"), 5000);
+        let state = l.state.lock().unwrap();
+        assert!(
+            state
+                .per_bucket
+                .get(&bucket_of(&v4("192.0.2.5")))
+                .copied()
+                .unwrap_or(0)
+                <= 1,
+            "closed records do not count toward the prefix"
+        );
+        assert!(
+            state.bucket_windows.is_empty(),
+            "no shared window for a closed prefix"
+        );
+    }
+
+    /// N6: a known source expires after its lifetime, so it is no longer read
+    /// while the global budget is spent.
+    #[test]
+    fn a_known_source_expires_after_its_lifetime() {
+        let l = FailureLimiter::new(1, 60, 64);
+        let known = v4("192.0.2.1");
+        l.record_success(&known, 0);
+        assert!(l.is_known(&known, 1), "known within its lifetime");
+        let other = v4("198.51.100.1");
+        let now = 4 * 60 * 60 + 1;
+        for _ in 0..GLOBAL_FAILURES_PER_SECOND {
+            l.record_failure(&other, now);
+        }
+        assert!(!l.is_known(&known, now), "known sources expire");
+        assert!(
+            !l.may_read(&known, now),
+            "an expired source reads only while the budget has room"
+        );
+    }
+
+    /// N7: the shared prefix windows are bounded by the table, not by the number
+    /// of prefixes. Each prefix takes its records at its own time, so the earlier
+    /// prefixes' records are evicted and each later prefix reaches a shared window.
+    #[test]
+    fn the_shared_prefix_windows_are_bounded_by_the_table() {
+        let l = FailureLimiter::new(20, 60, 8);
+        for p in 0..50u8 {
+            let now = 1000 + u64::from(p);
+            for a in 1..=5u8 {
+                l.record_failure(&v4(&format!("10.{p}.0.{a}")), now);
+            }
+        }
+        let state = l.state.lock().unwrap();
+        assert!(
+            state.bucket_windows.len() <= 8,
+            "{} shared windows for a table of 8",
+            state.bucket_windows.len()
+        );
+        assert!(state.records.len() <= 8);
     }
 }

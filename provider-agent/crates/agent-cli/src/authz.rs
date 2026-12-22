@@ -89,6 +89,8 @@ pub struct TenantGate {
     pre_auth: Arc<tokio::sync::Semaphore>,
     /// Pending pre-authentication reads per source, at most `PER_SOURCE_PENDING_READS` (N2).
     pending: std::sync::Mutex<std::collections::HashMap<SourceKey, usize>>,
+    /// Read slots that unknown sources may hold, at most `UNKNOWN_PRE_AUTH_READS` (N4).
+    unknown: Arc<tokio::sync::Semaphore>,
 }
 
 /// Unauthenticated body reads in progress at once: this bounds the memory held
@@ -98,9 +100,21 @@ pub const PRE_AUTH_READS: usize = 32;
 /// Pre-authentication reads one source may hold at once (N2).
 pub const PER_SOURCE_PENDING_READS: usize = 4;
 
+/// The read slots unknown sources may hold together (N4). The rest stay free for
+/// sources that passed a full check, so a flood of unknown sources cannot take
+/// every slot from a tenant that is already known.
+pub const UNKNOWN_PRE_AUTH_READS: usize = 16;
+
 /// The longest a body may take to arrive before authentication. A stalled body
 /// is a failed check against its source and releases its slot (N2).
 pub const PRE_AUTH_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The slots one pre-authentication body read holds, released together on drop.
+pub struct PreAuthRead {
+    _source: SourceRead,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    _unknown: Option<tokio::sync::OwnedSemaphorePermit>,
+}
 
 /// A pending read of one source, released on drop.
 struct SourceRead {
@@ -121,6 +135,25 @@ impl Drop for SourceRead {
 }
 
 impl TenantGate {
+    /// Takes the slots for reading one request body before authentication: the
+    /// source's share, a global slot, and, for an unknown source, one of the
+    /// unknown sources' slots (N4). `None` when any is full.
+    pub fn reserve_read(self: &Arc<Self>, source: SourceKey, now: u64) -> Option<PreAuthRead> {
+        let known = self.limiter.is_known(&source, now);
+        let source_read = self.reserve_source_read(source)?;
+        let unknown = if known {
+            None
+        } else {
+            Some(self.unknown.clone().try_acquire_owned().ok()?)
+        };
+        let slot = self.pre_auth.clone().try_acquire_owned().ok()?;
+        Some(PreAuthRead {
+            _source: source_read,
+            _slot: slot,
+            _unknown: unknown,
+        })
+    }
+
     fn reserve_source_read(self: &Arc<Self>, source: SourceKey) -> Option<SourceRead> {
         let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         let n = pending.entry(source).or_insert(0);
@@ -157,6 +190,7 @@ impl TenantGate {
             rpcs: rpcs.to_vec(),
             pre_auth: Arc::new(tokio::sync::Semaphore::new(PRE_AUTH_READS)),
             pending: std::sync::Mutex::new(std::collections::HashMap::new()),
+            unknown: Arc::new(tokio::sync::Semaphore::new(UNKNOWN_PRE_AUTH_READS)),
         })
     }
 
@@ -394,12 +428,10 @@ where
                     gate.limiter.record_failure(&src, now_secs());
                     return Ok(refused());
                 }
-                // Pre-authentication memory is bounded in total (G7): a read
-                // that finds no free slot is refused unread.
-                let Some(source_read) = gate.reserve_source_read(src) else {
-                    return Ok(refused());
-                };
-                let Ok(read_slot) = gate.pre_auth.clone().try_acquire_owned() else {
+                // Pre-authentication memory is bounded in total (G7) and per
+                // kind of source (N2, N4): a read that finds no free slot is
+                // refused unread.
+                let Some(reservation) = gate.reserve_read(src, now_secs()) else {
                     return Ok(refused());
                 };
                 // The body is read under a size bound and a deadline, so an oversized
@@ -412,10 +444,9 @@ where
                     )),
                 )
                 .await;
-                // The read slot is released once the body is read (N1): it does not
-                // stay held through the handler.
-                drop(read_slot);
-                drop(source_read);
+                // The read slots are released once the body is read (N1): they do
+                // not stay held through the handler.
+                drop(reservation);
                 let bytes = match read {
                     Ok(Ok(collected)) => collected.to_bytes(),
                     _ => {
@@ -921,17 +952,30 @@ mod tenant_tests {
         );
     }
 
-    /// N1: the read slot is released once the body is read, not held by the handler.
-    /// Stands in for the handler by asking the slots directly after a read.
+    /// N4: unknown sources hold at most UNKNOWN_PRE_AUTH_READS read slots together,
+    /// so a source that passed a full check keeps a free slot.
     #[tokio::test]
-    async fn a_read_slot_is_free_again_before_the_handler_runs() {
-        let g = gate(&[PATH]);
-        let slots = Arc::clone(&g.pre_auth);
-        let before = slots.available_permits();
-        let permit = slots.clone().try_acquire_owned().expect("a slot");
-        assert_eq!(slots.available_permits(), before - 1);
-        drop(permit);
-        assert_eq!(slots.available_permits(), before);
+    async fn unknown_sources_cannot_take_every_read_slot() {
+        let g = Arc::new(gate(&[PATH]));
+        let now = now_secs();
+        let mut held = Vec::new();
+        for n in 0..=UNKNOWN_PRE_AUTH_READS as u8 {
+            let source: SourceKey = [0x40 + n; 16];
+            if let Some(read) = g.reserve_read(source, now) {
+                held.push(read);
+            }
+        }
+        assert_eq!(
+            held.len(),
+            UNKNOWN_PRE_AUTH_READS,
+            "unknown sources hold only their share of the read slots"
+        );
+        let known: SourceKey = [0x90; 16];
+        g.limiter.record_success(&known, now);
+        assert!(
+            g.reserve_read(known, now).is_some(),
+            "a known source still gets a read slot"
+        );
     }
 
     /// G7: with no read slot free, a tenant request is refused before its body is read.
@@ -1368,6 +1412,111 @@ mod transport_tests {
     /// N1 and N2 over a real connection: 32 stalled bodies from one source (the whole
     /// pre-authentication pool before the fix) must not stop a legitimate tenant from
     /// another source, and every read slot is free once the calls are over.
+    /// Answers after a delay and counts the requests that reached it.
+    #[derive(Clone)]
+    struct SlowTenantSvc {
+        entered: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl NamedService for SlowTenantSvc {
+        const NAME: &'static str = SERVICE;
+    }
+    impl Service<http::Request<BoxBody>> for SlowTenantSvc {
+        type Response = http::Response<BoxBody>;
+        type Error = Infallible;
+        type Future = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Self::Response, Infallible>> + Send>,
+        >;
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            Poll::Ready(Ok(()))
+        }
+        fn call(&mut self, _: http::Request<BoxBody>) -> Self::Future {
+            let entered = Arc::clone(&self.entered);
+            Box::pin(async move {
+                entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let body = tonic::body::boxed(http_body_util::Full::new(
+                    tonic::codegen::Bytes::from_static(&EMPTY_FRAME),
+                ));
+                let mut response = http::Response::new(body);
+                response
+                    .headers_mut()
+                    .insert("grpc-status", http::HeaderValue::from_static("0"));
+                Ok(response)
+            })
+        }
+    }
+
+    /// N1: a read slot is released once its body is read, not held by the handler.
+    /// 32 admitted calls sit in a slow handler: every read slot is free while they
+    /// run, and a call from another known source is served.
+    #[tokio::test]
+    async fn read_slots_are_free_while_admitted_calls_run_in_the_handler() {
+        let gate = Arc::new(serving_gate());
+        let now = now_secs();
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let addr = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let layer = GateLayer::new(PortalKeys::default(), ValidatorAllowlist::default())
+                .with_shared_tenant_gate(Arc::clone(&gate));
+            let svc = SlowTenantSvc {
+                entered: Arc::clone(&entered),
+            };
+            tokio::spawn(
+                Server::builder()
+                    .layer(layer)
+                    .add_service(svc)
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+            );
+            addr
+        };
+        let expires = now_secs() + 60;
+        let sources: Vec<std::net::IpAddr> = (2..=34u8)
+            .map(|n| format!("127.0.0.{n}").parse().unwrap())
+            .collect();
+        for ip in &sources {
+            gate.limiter.record_success(&source_key(*ip), now);
+        }
+        let mut calls = Vec::new();
+        for (n, ip) in sources[..32].iter().enumerate() {
+            let channel = connect_from(addr, *ip).await;
+            let nonce = [0x80 + n as u8; 16];
+            let signature = sign(&EMPTY_FRAME, nonce, expires);
+            let account = caller().verifying_key().to_bytes();
+            calls.push(tokio::spawn(async move {
+                call_on(channel, account, nonce, expires, &signature).await
+            }));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while entered.load(std::sync::atomic::Ordering::SeqCst) < 32 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the admitted calls did not reach the handler"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            gate.pre_auth.available_permits(),
+            PRE_AUTH_READS,
+            "no read slot is held by a call that is in the handler"
+        );
+        let other = connect_from(addr, sources[32]).await;
+        let nonce = [0xc0u8; 16];
+        let signature = sign(&EMPTY_FRAME, nonce, expires);
+        call_on(
+            other,
+            caller().verifying_key().to_bytes(),
+            nonce,
+            expires,
+            &signature,
+        )
+        .await
+        .expect("another source is served while 32 calls run in the handler");
+        for call in calls {
+            call.await.unwrap().expect("each admitted call is served");
+        }
+    }
+
     #[tokio::test]
     async fn a_stalled_source_does_not_block_a_legitimate_tenant_over_tcp() {
         let gate = Arc::new(serving_gate());
