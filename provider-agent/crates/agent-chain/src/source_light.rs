@@ -64,7 +64,12 @@ const WEDGE_WINDOW: Duration = Duration::from_secs(300);
 /// The wait before the first rebuild attempt after a failure. It doubles after
 /// each attempt up to BACKOFF_CAP, and a usable response resets it.
 const BACKOFF_FIRST: Duration = Duration::from_secs(5);
-const BACKOFF_CAP: Duration = Duration::from_secs(300);
+const BACKOFF_CAP: Duration = Duration::from_secs(30 * 60);
+
+/// How far past the gate's own staleness bound the finalized head may be
+/// before the client is rebuilt on its own schedule. A stale head with
+/// answering RPCs is the case a lost event leaves behind in release builds.
+const STALE_GRACE: Duration = Duration::from_secs(5 * 60);
 
 /// What the Agent answers while the client is being rebuilt, and after a
 /// one-shot command has spent its single rebuild.
@@ -178,18 +183,29 @@ enum WatchAction {
     GiveUp,
 }
 
-/// Decides when the embedded client must be rebuilt. A closed response stream
-/// is a sure sign and rebuilds at once, with a growing wait between attempts.
-/// Repeated timeouts rebuild only after WEDGE_WINDOW without a usable response.
-/// A usable response resets everything. A one-shot command may rebuild only
-/// `rebuild_budget` times before it gives up.
+/// Decides when the embedded client must be rebuilt. Three triggers:
+/// - a closed response stream rebuilds at once, then waits grow;
+/// - repeated timeouts rebuild only after WEDGE_WINDOW without a usable
+///   response;
+/// - a finalized head stale beyond the gate's bound plus STALE_GRACE rebuilds
+///   on its own schedule, so answering RPCs cannot hide a head that stopped.
+///
+/// A usable response resets only the exchange schedule, never the stale one,
+/// so answering RPCs cannot turn a stale head into a rebuild loop. The stale
+/// schedule resets only when the head moves again. Every rebuild, whatever its
+/// trigger, uses the one-shot budget.
 #[derive(Debug)]
 struct WedgeWatch {
     /// Start of the current run of timeouts, if one is open.
     failing_since: Option<Instant>,
-    /// The earliest moment the next rebuild attempt may run.
+    /// The earliest moment the next exchange-triggered rebuild may run.
     next_attempt: Option<Instant>,
     backoff: Duration,
+    /// The finalized head is stale beyond the bound, as of the last check.
+    stale: bool,
+    /// The earliest moment the next stale-triggered rebuild may run.
+    stale_next: Option<Instant>,
+    stale_backoff: Duration,
     rebuilds_left: Option<u32>,
     given_up: bool,
 }
@@ -200,6 +216,9 @@ impl WedgeWatch {
             failing_since: None,
             next_attempt: None,
             backoff: BACKOFF_FIRST,
+            stale: false,
+            stale_next: None,
+            stale_backoff: BACKOFF_FIRST,
             rebuilds_left: rebuild_budget,
             given_up: false,
         }
@@ -222,6 +241,49 @@ impl WedgeWatch {
         if !due || self.next_attempt.is_some_and(|at| now < at) {
             return WatchAction::Keep;
         }
+        match self.take_rebuild() {
+            WatchAction::Rebuild => {
+                self.failing_since = None;
+                self.next_attempt = Some(now + self.backoff);
+                self.backoff = (self.backoff * 2).min(BACKOFF_CAP);
+                WatchAction::Rebuild
+            }
+            other => other,
+        }
+    }
+
+    /// Records the finalized head's age and says whether a stale rebuild is
+    /// due. `stale_for` is None until the client has synced, which is never
+    /// stale. `may_rebuild` is false when another trigger already rebuilt in
+    /// this step: the flag is still updated, but no second rebuild runs.
+    fn observe_stale(
+        &mut self,
+        now: Instant,
+        stale_for: Option<Duration>,
+        limit: Duration,
+        may_rebuild: bool,
+    ) -> WatchAction {
+        self.stale = stale_for.is_some_and(|age| age >= limit + STALE_GRACE);
+        if !self.stale {
+            self.stale_next = None;
+            self.stale_backoff = BACKOFF_FIRST;
+            return WatchAction::Keep;
+        }
+        if self.given_up || !may_rebuild || self.stale_next.is_some_and(|at| now < at) {
+            return WatchAction::Keep;
+        }
+        match self.take_rebuild() {
+            WatchAction::Rebuild => {
+                self.stale_next = Some(now + self.stale_backoff);
+                self.stale_backoff = (self.stale_backoff * 2).min(BACKOFF_CAP);
+                WatchAction::Rebuild
+            }
+            other => other,
+        }
+    }
+
+    /// Spends one rebuild from the budget, or gives up when none is left.
+    fn take_rebuild(&mut self) -> WatchAction {
         if self.rebuilds_left == Some(0) {
             self.given_up = true;
             return WatchAction::GiveUp;
@@ -229,26 +291,46 @@ impl WedgeWatch {
         if let Some(left) = self.rebuilds_left.as_mut() {
             *left -= 1;
         }
-        self.failing_since = None;
-        self.next_attempt = Some(now + self.backoff);
-        self.backoff = (self.backoff * 2).min(BACKOFF_CAP);
         WatchAction::Rebuild
     }
 }
 
-/// Records one exchange and carries out the watch's verdict. A rebuild tears
-/// the old chain down first (its response stream ends and smoldot's services
-/// stop) and then starts a fresh client from the same spec. If the rebuild
-/// fails, `live` stays empty: reads are refused, and the next attempt follows
-/// the backoff. Running workloads are never touched here.
+/// Records one exchange and the head's age, then carries out the watch's
+/// verdict. A rebuild tears the old chain down first (its response stream ends
+/// and smoldot's services stop) and then starts a fresh client from the same
+/// spec. If the rebuild fails, `live` stays empty: reads are refused, and the
+/// next attempt follows the backoff. Running workloads are never touched here.
+/// The state changes of the stale trigger are logged once each, not per rebuild.
 fn act_on(
     watch: &mut WedgeWatch,
     now: Instant,
     exchange: Exchange,
+    stale_for: Option<Duration>,
+    stale_limit: Duration,
     live: &mut Option<StartedClient>,
     specification: &str,
 ) {
-    let action = watch.observe(now, exchange);
+    let was_stale = watch.stale;
+    let exchange_action = watch.observe(now, exchange);
+    let stale_action = watch.observe_stale(
+        now,
+        stale_for,
+        stale_limit,
+        exchange_action == WatchAction::Keep,
+    );
+    if watch.stale && !was_stale {
+        tracing::warn!(
+            "finalized head is stale beyond the readiness bound plus grace; \
+             rebuilding the embedded client on a growing schedule (capped at 30 min)"
+        );
+    } else if !watch.stale && was_stale {
+        tracing::info!("finalized head is moving again; stale rebuild schedule cleared");
+    }
+    let action = if exchange_action == WatchAction::Keep {
+        stale_action
+    } else {
+        exchange_action
+    };
     if action == WatchAction::Keep {
         return;
     }
@@ -262,10 +344,7 @@ fn act_on(
         );
         return;
     }
-    tracing::error!(
-        "light client wedged: rebuilding the embedded client. Reads are refused \
-         until it syncs again"
-    );
+    tracing::warn!("rebuilding the embedded light client; reads are refused until it syncs again");
     match start_client(specification) {
         Ok(fresh) => *live = Some(fresh),
         Err(error) => tracing::error!(
@@ -386,6 +465,8 @@ impl LightClientSource {
         let mut live = Some(start_client(&specification)?);
         let (commands_tx, mut commands_rx) = mpsc::unbounded_channel();
         let tracker = Arc::new(Mutex::new(FinalityTracker::new()));
+        let watch_tracker = Arc::clone(&tracker);
+        let stale_limit = max_finality_stale;
         tokio::spawn(async move {
             // Owns the embedded client for the source's lifetime; every command
             // is one JSON-RPC request whose response is matched by id and
@@ -418,10 +499,16 @@ impl LightClientSource {
                     ),
                 };
                 let _ = responder.send(outcome);
+                let stale_for = watch_tracker
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .staleness(Instant::now());
                 act_on(
                     &mut watch,
                     Instant::now(),
                     exchange,
+                    stale_for,
+                    stale_limit,
                     &mut live,
                     &specification,
                 );
@@ -938,6 +1025,8 @@ mod wedge_tests {
         Duration::from_secs(n)
     }
 
+    const LIMIT: Duration = Duration::from_secs(300);
+
     #[test]
     fn a_client_that_keeps_answering_is_never_rebuilt() {
         let base = Instant::now();
@@ -1014,7 +1103,8 @@ mod wedge_tests {
     }
 
     #[test]
-    fn the_backoff_is_capped() {
+    fn the_backoff_is_capped_at_thirty_minutes() {
+        assert_eq!(BACKOFF_CAP, Duration::from_secs(30 * 60));
         let base = Instant::now();
         let mut watch = WedgeWatch::new(None);
         let mut now = base;
@@ -1036,7 +1126,6 @@ mod wedge_tests {
             WatchAction::Keep
         );
         assert_eq!(watch.backoff, BACKOFF_FIRST);
-        // With the backoff reset, a closed stream rebuilds at once again.
         assert_eq!(
             watch.observe(base + secs(2), Exchange::Ended),
             WatchAction::Rebuild
@@ -1052,8 +1141,6 @@ mod wedge_tests {
             watch.observe(base + WEDGE_WINDOW, Exchange::Silent),
             WatchAction::Rebuild
         );
-        // The rebuilt client times out again: its window opens at +1 s, so no
-        // second rebuild is due before WEDGE_WINDOW has passed again.
         let again = base + WEDGE_WINDOW + secs(1);
         assert_eq!(watch.observe(again, Exchange::Silent), WatchAction::Keep);
         assert_eq!(
@@ -1064,6 +1151,145 @@ mod wedge_tests {
             watch.observe(again + WEDGE_WINDOW, Exchange::Silent),
             WatchAction::Rebuild
         );
+    }
+
+    #[test]
+    fn a_head_within_the_bound_plus_grace_is_not_rebuilt() {
+        let base = Instant::now();
+        let mut watch = WedgeWatch::new(None);
+        let age = LIMIT + STALE_GRACE - secs(1);
+        assert_eq!(
+            watch.observe_stale(base, Some(age), LIMIT, true),
+            WatchAction::Keep
+        );
+        assert!(!watch.stale);
+    }
+
+    #[test]
+    fn a_head_stale_beyond_the_bound_plus_grace_rebuilds_at_once() {
+        let base = Instant::now();
+        let mut watch = WedgeWatch::new(None);
+        let age = LIMIT + STALE_GRACE + secs(1);
+        assert_eq!(
+            watch.observe_stale(base, Some(age), LIMIT, true),
+            WatchAction::Rebuild
+        );
+        assert!(watch.stale);
+    }
+
+    #[test]
+    fn stale_rebuilds_follow_a_growing_delay_capped_at_thirty_minutes() {
+        let base = Instant::now();
+        let mut watch = WedgeWatch::new(None);
+        let age = Some(LIMIT + STALE_GRACE + secs(3600));
+        let mut now = base;
+        for _ in 0..20 {
+            assert_eq!(
+                watch.observe_stale(now, age, LIMIT, true),
+                WatchAction::Rebuild
+            );
+            assert!(watch.stale_backoff <= BACKOFF_CAP);
+            now += BACKOFF_CAP;
+        }
+        assert_eq!(watch.stale_backoff, BACKOFF_CAP);
+        // Between attempts nothing happens: one second after a rebuild, no rebuild.
+        assert_eq!(
+            watch.observe_stale(now, age, LIMIT, true),
+            WatchAction::Rebuild
+        );
+        assert_eq!(
+            watch.observe_stale(now + secs(1), age, LIMIT, true),
+            WatchAction::Keep
+        );
+    }
+
+    #[test]
+    fn answering_reads_do_not_reset_the_stale_schedule() {
+        let base = Instant::now();
+        let mut watch = WedgeWatch::new(None);
+        let age = Some(LIMIT + STALE_GRACE + secs(1));
+        assert_eq!(
+            watch.observe_stale(base, age, LIMIT, true),
+            WatchAction::Rebuild
+        );
+        // Responses keep arriving; the head is still stale. No rebuild loop.
+        assert_eq!(
+            watch.observe(base + secs(1), Exchange::Responded),
+            WatchAction::Keep
+        );
+        assert_eq!(
+            watch.observe_stale(base + secs(2), age, LIMIT, true),
+            WatchAction::Keep
+        );
+        assert_eq!(
+            watch.observe_stale(base + secs(5), age, LIMIT, true),
+            WatchAction::Rebuild
+        );
+    }
+
+    #[test]
+    fn a_head_moving_again_clears_the_stale_state_and_its_schedule() {
+        let base = Instant::now();
+        let mut watch = WedgeWatch::new(None);
+        let age = Some(LIMIT + STALE_GRACE + secs(1));
+        assert_eq!(
+            watch.observe_stale(base, age, LIMIT, true),
+            WatchAction::Rebuild
+        );
+        assert_eq!(
+            watch.observe_stale(base + secs(1), Some(secs(10)), LIMIT, true),
+            WatchAction::Keep
+        );
+        assert!(!watch.stale);
+        assert_eq!(watch.stale_backoff, BACKOFF_FIRST);
+        // Stale again later: the schedule starts over, so it rebuilds at once.
+        assert_eq!(
+            watch.observe_stale(base + secs(2), age, LIMIT, true),
+            WatchAction::Rebuild
+        );
+    }
+
+    #[test]
+    fn no_staleness_is_reported_before_the_client_has_synced() {
+        let base = Instant::now();
+        let mut watch = WedgeWatch::new(None);
+        assert_eq!(
+            watch.observe_stale(base, None, LIMIT, true),
+            WatchAction::Keep
+        );
+        assert!(!watch.stale);
+    }
+
+    #[test]
+    fn a_stale_head_flags_the_state_even_when_another_trigger_rebuilt() {
+        let base = Instant::now();
+        let mut watch = WedgeWatch::new(None);
+        let age = Some(LIMIT + STALE_GRACE + secs(1));
+        assert_eq!(
+            watch.observe_stale(base, age, LIMIT, false),
+            WatchAction::Keep
+        );
+        assert!(watch.stale);
+        assert_eq!(
+            watch.observe_stale(base, age, LIMIT, true),
+            WatchAction::Rebuild
+        );
+    }
+
+    #[test]
+    fn stale_rebuilds_spend_the_one_shot_budget() {
+        let base = Instant::now();
+        let mut watch = WedgeWatch::new(Some(1));
+        let age = Some(LIMIT + STALE_GRACE + secs(1));
+        assert_eq!(
+            watch.observe_stale(base, age, LIMIT, true),
+            WatchAction::Rebuild
+        );
+        assert_eq!(
+            watch.observe_stale(base + secs(6), age, LIMIT, true),
+            WatchAction::GiveUp
+        );
+        assert!(watch.given_up);
     }
 
     #[test]
@@ -1083,7 +1309,6 @@ mod wedge_tests {
             WatchAction::GiveUp
         );
         assert!(watch.given_up);
-        // Once it has given up, the watch says nothing more.
         assert_eq!(
             watch.observe(again + WEDGE_WINDOW + secs(1), Exchange::Ended),
             WatchAction::Keep
