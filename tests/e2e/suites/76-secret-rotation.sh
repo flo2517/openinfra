@@ -197,6 +197,12 @@ head_hash="$(curl -s -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0
 head_number_hex="$(curl -s -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"chain_getHeader\",\"params\":[\"$head_hash\"]}" "$chain_rpc" | grep -oE '"number":"0x[0-9a-f]+"' | grep -oE '0x[0-9a-f]+' | head -1 || true)"
 [[ -n "$head_number_hex" ]] || fail "row 2: could not read the finalized head's number"
 secret_not_after=$(( head_number_hex + 2000 ))
+# The lease's delivery locator is this suite's loopback mailbox. Locators the tenant names
+# on chain are refused as non-public unless the dev opt-in is set (chain.allow_non_public_
+# locators_dev, default false, never for production). Set it for this suite's Agent only.
+sed -i "s|^  mailboxes: \[.*\]$|&\n  allow_non_public_locators_dev: true|" "$agent_dir/config.yaml"
+grep -q "^  allow_non_public_locators_dev: true$" "$agent_dir/config.yaml" \
+  || fail "config.yaml: the dev locator opt-in was not written for this suite's Agent"
 export OPENINFRA_SECRET_SYNC_ENABLED=true
 restart_agent
 "$E2E_BIN_DIR/tenantctl" secret-update \
