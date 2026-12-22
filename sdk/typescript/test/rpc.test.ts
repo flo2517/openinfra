@@ -39,7 +39,7 @@ function serve(answers: Record<string, unknown>): Promise<{ server: Server; url:
 test("the reads return the genesis, the runtime, the nonce and the finalized anchor", async () => {
   const { server, url, seen } = await serve({
     chain_getBlockHash: GENESIS,
-    state_getRuntimeVersion: { specVersion: 25, transactionVersion: 15 },
+    state_getRuntimeVersion: { specVersion: 27, transactionVersion: 16 },
     system_accountNextIndex: 7,
     chain_getFinalizedHead: HEAD,
     chain_getHeader: { number: "0x2a" },
@@ -47,7 +47,7 @@ test("the reads return the genesis, the runtime, the nonce and the finalized anc
   try {
     const rpc = new RpcClient(url);
     assert.equal(Buffer.from(await genesisHash(rpc)).toString("hex"), "ab".repeat(32));
-    assert.deepEqual(await runtimeVersion(rpc), { specVersion: 25, transactionVersion: 15 });
+    assert.deepEqual(await runtimeVersion(rpc), { specVersion: 27, transactionVersion: 16 });
     assert.equal(await nextNonce(rpc, "00".repeat(32)), 7n);
     const anchor = await finalizedAnchor(rpc);
     assert.equal(anchor.number, 42n);
@@ -74,12 +74,12 @@ test("a JSON-RPC error from the node is an RpcError", async () => {
 test("the preflight refuses a wrong genesis and a wrong runtime, and accepts the expected pair", async () => {
   const good = await serve({
     chain_getBlockHash: GENESIS,
-    state_getRuntimeVersion: { specVersion: 25, transactionVersion: 15 },
+    state_getRuntimeVersion: { specVersion: 27, transactionVersion: 16 },
   });
   try {
     const rpc = new RpcClient(good.url);
     const result = await preflight(rpc, { genesis: fromHex("ab".repeat(32)) });
-    assert.equal(result.version.specVersion, 25);
+    assert.equal(result.version.specVersion, 27);
     await assert.rejects(() => preflight(rpc, { genesis: fromHex("00".repeat(32)) }), /genesis/);
   } finally {
     good.server.close();
