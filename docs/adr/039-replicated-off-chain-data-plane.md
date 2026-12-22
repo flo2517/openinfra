@@ -759,7 +759,7 @@ PR #456 added ingest for provider-signed entries. It accepts only `WORKLOAD_LIFE
 
 - The Control Plane's `WORKLOAD_LIFECYCLE` chain and each provider's `PROVIDER_ATTESTED` chain have one writer each. No sequence collides across them.
 - A witness follows two chains per workload to rebuild its full history. This is the cost of separate writers.
-- Attestations on the Agent side carry no ChainAnchor until the Agent knows the lease's creation block. `DeployRequest.scheduling_block_hash` is the scheduling decision's block, not the lease's creation block, so it is not used as an anchor. Ingest accepts unanchored entries. This is a named gap.
+- *Superseded by the addendum below:* attestations are anchored. `DeployRequest.scheduling_block_hash` is the scheduling decision's block, not the lease's creation block, so it is not used as an anchor. Ingest accepts unanchored entries. This is a named gap.
 
 ### Tests required
 
@@ -771,6 +771,54 @@ PR #456 added ingest for provider-signed entries. It accepts only `WORKLOAD_LIFE
 ### Open questions
 
 - Should `PROVIDER_ATTESTED` entries carry ADR-050 composite signatures? Today they are dropped at ingest, as for all provider-signed entries.
+
+### Addendum: emission on deploy and stop (Proposed, 2026-12-22)
+
+Status: Proposed. The coordinator decides technical ADR changes under the repository owner's delegation. This addendum adds to Amendment 1. It does not change §1 to §6.
+
+Context. The subject class, ingest rule and persisted Agent heads above are on main. What was missing was the Agent emitting its deploy and stop outcomes, and an anchor for them. The consequence noted above, that attestations carry no anchor, is now closed by the decision below.
+
+Decision.
+
+1. **Emission is off by default.** The Agent emits `PROVIDER_ATTESTED` entries for deploy and stop outcomes only when `OPENINFRA_AGENT_ATTESTATION_ENABLED` is exactly `true`. Without it the Agent sends nothing new. Turning it on is a rollout step, not a code change.
+2. **Anchor from the chain, not from the scheduler.** Before it signs an attestation, the Agent reads the lease on chain at the finalized head, and anchors the entry to that finalized block (§5). The anchor shows that the lease existed at that block. It does not claim the lease's creation block. Without a chain verifier the Agent attests nothing, since there is no lease to anchor to.
+3. **Heads are persisted.** Each subject's head is written to disk before the call returns and moves forward by exactly one sequence. A corrupt stored head makes the Agent refuse to sign. It never restarts a chain at sequence 1.
+4. **Sign once, send the stored bytes.** Deploy and stop do not wait on the network: the request is persisted and queued, and a worker signs it. The signed envelope is written to a per-subject outbox before its first send. Every retry sends those same bytes. The Agent signs nothing new for a subject until the entry before it is acknowledged, so a subject's entries are sent in order with no gap. A head advances only on acceptance.
+5. **Retry on a clock until accepted; refuse explicitly.** A failed send is retried with the same bytes on a capped clock, however long the outage lasts. Only an explicit refusal in the Agent's own checks (a head that disagrees with the Control Plane, or a proof that does not verify) stops a subject, with a visible error, until the next start. A refusal is never retried on the clock.
+   **Known limit (EA7), today's behaviour.** The Control Plane's own refusal of an entry (for example a taken sequence, or an anchor that is not finalized) comes back as an error that the Agent cannot yet tell from an outage. The Agent therefore retries that same entry on the capped clock, and it does not stop the subject. The distinct code for a taken sequence (`AlreadyExists`) is returned by the Control Plane but not yet read by the Agent. Until the fix lands, three things hold:
+   - One worker serves every workload of the Agent, and the queue is replayed in order. One refused entry, or one lease without an anchor, therefore holds back the attestations of all the Agent's workloads, and that holds also after a restart.
+   - At 10,000 waiting requests, new ones are dropped (and logged).
+   - Each retry writes a rejection line at the Control Plane, without end, for as long as the refusal lasts.
+   The planned fix: the Agent recognises a permanent refusal and stops that entry's subject only, persisted across restarts, so a stopped subject never delays the others, and the retries of an outage back off on the capped clock. The stop is recorded for the operator. The Agent never signs a second entry at a used sequence to get past a refusal.
+6. **Head check before signing.** Before the first signature for a subject in each run, and whenever the Agent has no local head for it, the Agent reads the Control Plane's head for that subject (`GetProviderSubjectHead`, read-only). The head must carry the Agent's own valid signature. A head ahead of local state is adopted, which covers a restored disk. A head behind or diverging is refused. With no local head and no answer, nothing is signed.
+   **Known limit (EA4b), today's behaviour.** With a local head and no answer, the Agent today goes on from its local head without the Control Plane's answer. If the Control Plane has moved past that local head, the Agent then signs a second, different entry at a sequence already used. The planned fix: the Agent signs nothing for a subject until the Control Plane has answered the head read for it. A failed read means wait and retry on the capped clock.
+7. **Bounded queue.** The pending queue has a fixed limit. Past it, new requests are refused and logged. Nothing already pending is dropped.
+
+Consequences.
+
+- Attestation is now a deliberate, switchable behaviour of the Agent. Operators who have not enabled it see no change.
+- The anchor proves a lease existed at a finalized block. A verifier that needs the creation block still needs another source for it.
+- Known limit, no local head. An Agent that has lost its local state relies on the Control Plane's head. If the Control Plane holds an older head that the Agent really signed, the Agent can continue from it and sign a second entry at a sequence already used. The Agent cannot detect this alone. It would be shown by an external witness, or by anyone holding both entries. The limit is accepted until witnesses exist (EW1).
+- Switch. The Agent emits nothing new unless `OPENINFRA_AGENT_ATTESTATION_ENABLED` is exactly `true`. Both known limits above (EA7 and EA4b) hold for as long as that switch is on, so the switch stays off until both fixes are in.
+- Queue bound. Under a long outage the queue can fill. Entries refused at the bound are logged, and nothing signed is dropped.
+
+Tests required.
+
+- With the flag unset, a deploy or stop produces no entry (Agent, unit test).
+- With the flag set, the entry carries an anchor from the finalized read, and its sequence links to the stored head (Agent, unit test).
+- A stored head that is corrupt makes signing refuse (Agent, unit test, already in place).
+- A deploy completes while the Control Plane is unreachable, and the entry is sent later (Agent, unit test with the queue).
+- Outage between deploy and stop: the stop is not signed before the deploy is acknowledged, and both are sent in order (Agent, unit test).
+- A lost answer: the same bytes are sent again (Agent, unit test).
+- A crash after acceptance: the entry is sent again unchanged, and the head advances once (Agent, unit test).
+- A restored disk adopts the Control Plane head only when the Agent's own signature verifies, and refuses a head it did not sign (Agent, unit test).
+- With no local head and no answer, nothing is signed; with a local head, the Agent goes on (Agent, unit test).
+- The queue bound refuses new requests and keeps the pending ones (Agent, unit test).
+- An identical resend is answered as a success before the anchor is read (Control Plane, unit test).
+
+Open questions.
+
+- Whether the anchor should instead name the lease's creation block, once the Control Plane records it. This needs a decision by the coordinator.
 
 ## Amendment 2 — snapshots for the provider-attested class (Accepted 2026-12-22, decided by the coordinator under Florian's delegation)
 
