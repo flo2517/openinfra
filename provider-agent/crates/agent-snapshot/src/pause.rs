@@ -88,6 +88,14 @@ impl From<agent_core::gate::GateRefused> for PauseError {
     }
 }
 
+/// A volume a pass reads: its Docker name (what the gate compares) and the path
+/// that holds its data (what the runtime and the read use).
+#[derive(Clone, Copy)]
+pub struct VolumeRef<'a> {
+    pub name: &'a str,
+    pub path: &'a Path,
+}
+
 /// The error a runtime returns for a container that no longer exists. A record that
 /// names such a container has nothing left to resume, so the release counts it done.
 pub const CONTAINER_GONE: &str = "container is gone";
@@ -200,10 +208,11 @@ pub fn read_in_one_moment<T, E: Display>(
     flush: &dyn Flush,
     gate: &Gate,
     record: &PauseRecord,
-    volume: &Path,
+    volume: VolumeRef<'_>,
     ceiling: Duration,
     read: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, PauseError> {
+    let (volume_name, volume) = (volume.name, volume.path);
     // A record left by a crash must be recovered first, even when its containers
     // are already paused: otherwise the pass would run with the record still there.
     if record.exists() {
@@ -238,7 +247,7 @@ pub fn read_in_one_moment<T, E: Display>(
         }
         Err(e) => return Err(e.into()),
     }
-    gate.hold(&ids, volume);
+    gate.hold(&ids, volume_name);
     let guard = ResumeOnDrop {
         rt,
         record,
@@ -264,7 +273,7 @@ pub fn read_in_one_moment<T, E: Display>(
     });
 
     let resumed = guard.resume();
-    gate.release_all(&ids, volume);
+    gate.release_all(&ids, volume_name);
     if expired.load(Ordering::SeqCst) {
         return Err(PauseError::CeilingExceeded(ceiling));
     }
@@ -477,7 +486,10 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(rt_for_read.paused_now().len()),
         )
@@ -508,7 +520,10 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+            },
             Duration::from_secs(5),
             || Err::<(), _>("disk gone"),
         )
@@ -533,7 +548,10 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+            },
             Duration::from_millis(50),
             || {
                 std::thread::sleep(Duration::from_millis(400));
@@ -568,7 +586,10 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(()),
         )
@@ -593,7 +614,10 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(()),
         )
@@ -621,7 +645,10 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(()),
         );
@@ -670,7 +697,10 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(()),
         )
@@ -686,7 +716,10 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(9),
         )
@@ -709,7 +742,10 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(7),
         )
@@ -734,7 +770,10 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(gate_in_read.check_start("db", &[]).is_err()),
         )
@@ -761,7 +800,10 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(rt_for_read.paused_now()),
         )
@@ -804,7 +846,10 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+            },
             Duration::from_secs(5),
             || Ok::<_, String>(()),
         )
@@ -841,7 +886,10 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+            },
             Duration::from_millis(100),
             || {
                 read_ran.store(true, Ordering::SeqCst);
@@ -888,7 +936,10 @@ mod tests {
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+            },
             Duration::from_millis(300),
             || Ok::<_, String>(()),
         )
@@ -925,22 +976,20 @@ mod tests {
             all_paused: AtomicBool::new(false),
         };
         let gate_in_read = gate.clone();
-        let volume_in_read = volume.clone();
         let (refused_on_volume, allowed_elsewhere) = read_in_one_moment(
             rt.as_ref(),
             &flush,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+            },
             Duration::from_secs(5),
             || {
                 Ok::<_, String>((
-                    gate_in_read
-                        .check_start("new", &[volume_in_read.as_path()])
-                        .is_err(),
-                    gate_in_read
-                        .check_start("other", &[Path::new("/elsewhere")])
-                        .is_ok(),
+                    gate_in_read.check_start("new", &["vol"]).is_err(),
+                    gate_in_read.check_start("other", &["elsewhere"]).is_ok(),
                 ))
             },
         )
@@ -950,6 +999,6 @@ mod tests {
             "a new container on the held volume was allowed"
         );
         assert!(allowed_elsewhere, "a container on another path was refused");
-        assert!(gate.check_start("new", &[volume.as_path()]).is_ok());
+        assert!(gate.check_start("new", &["vol"]).is_ok());
     }
 }

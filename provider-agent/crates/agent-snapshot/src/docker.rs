@@ -49,7 +49,7 @@ impl DockerRuntime {
     /// volume a pass is reading, is refused until the pass ends.
     pub fn start(&self, container: &str, mounts: StartMounts) -> Result<(), String> {
         self.gate
-            .check_start(container, mounts.paths())
+            .check_start(container, mounts.names())
             .map_err(|e| e.to_string())?;
         self.tokio
             .block_on(
@@ -144,6 +144,7 @@ impl Runtime for DockerRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pause::VolumeRef;
 
     #[test]
     fn overlap_covers_parents_children_and_the_volume_itself() {
@@ -217,7 +218,10 @@ mod tests {
             &crate::pause::SyncFs,
             &gate,
             &record,
-            &volume,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+            },
             crate::pause::DEFAULT_PAUSE_CEILING,
             || {
                 let paused = rt.is_paused(&created.id)?;
