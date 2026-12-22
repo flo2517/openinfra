@@ -310,6 +310,7 @@ set +e
   --mailboxes "http://127.0.0.1:${mailbox_port}" \
   --image "docker.io/library/busybox:1.36" \
   --workload-id "$row2_workload" \
+  --zone "$zone_70" \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
   --duration-blocks 20000 \
   --no-deliver \
@@ -385,6 +386,7 @@ set +e
   --mailboxes "$dead_mailbox" \
   --image "docker.io/library/busybox:1.36" \
   --workload-id "$row3_workload" \
+  --zone "$zone_70" \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
   --duration-blocks 20000 \
   --wait-secs 120 >"$row3_out" 2>&1
