@@ -47,9 +47,12 @@ const rawKeyBytes = 32
 // User is a tenant identity. Nothing else in the MVP hangs off it yet
 // (no profile, no email) -- it exists to give workloads a stable owner.
 type User struct {
-	UserID      string
-	DisplayName string
-	CreatedAt   time.Time
+	UserID string
+	// SubjectScope is the authenticating key's event-log scope (see
+	// ScopeAllows). It is set only by Authenticate.
+	SubjectScope []string
+	DisplayName  string
+	CreatedAt    time.Time
 	// Role is ADR-016's dashboard-authorization tier: RoleTenant (the
 	// default for every user, existing or new), RoleOperatorReadOnly, or
 	// RoleOperatorAdmin (both only reachable via an explicit
