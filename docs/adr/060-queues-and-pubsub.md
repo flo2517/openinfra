@@ -414,6 +414,52 @@ Options, with the recommendation first:
 3. **Drop dead-lettering; leave a skipped message in the store with no marker.** Simplest, but loses the signed record of
    the move, and a consumer cannot tell a skipped message from one that was never delivered.
 
+## Amendment 2 (Proposed, 2026-12-21): where the queue service runs and who verifies
+
+Proposed for the owner's decision. It changes no accepted rule. It refines §3 and §8 for the tenant path, which the
+ADR-067 gate now covers. Refs #351.
+
+**Problem.** §8 makes a queue node a separate process with no Control Plane credential. §3 has the node refuse
+unsigned requests itself. The gate (ADR-067, `TENANT_RPCS` in PLUG_IN.md) is in the Agent, and PLUG_IN forbids a
+second verifier. Nothing says which one is authoritative for a queue request.
+
+**Decision (recommended).**
+
+1. **The Agent is the only tenant-facing listener.** It serves `/openinfra.queue.v1.QueueService/{Append,Receive,Ack,DeadLetters}`
+   on its own port, as the storage node does (ADR-068 §2, `agent-storage`). The gate runs first: it refuses an
+   unauthenticated request, rate-limits it (C6), and checks the caller against the lease on finalized chain state.
+2. **The queue node re-verifies every request.** The Agent forwards the original signed request (headers and gRPC
+   frame) to the queue node over loopback, authenticated by the Agent's identity. The node runs the same checks
+   again, so §3 holds: an unsigned or stale request is refused by the node. Gate and node both verify, and the gate
+   is an early refusal, not the only check.
+3. **Append verifies the composite producer signature.** A tenant's long-lived key is composite (§3). The entry's
+   `producer_key` stays 32 bytes: it is the short id, `blake2b-256(public key)` (ADR-050 §1). The Append body carries
+   the full composite public key, which the node checks against the short id, then verifies the signature over the
+   canonical entry bytes with the context `openinfra-queue-entry-v1` (`control-plane/internal/compositesig`).
+4. **The node has no Control Plane credential.** It reads finalized chain state with its own RPC configuration, as
+   a bounded locator (§5). It needs the chain genesis hash and the provider account to rebuild the signed digest.
+
+**Trade-off.** A forged request must pass both the gate and the node. A compromised Agent can still forward requests
+it has accepted, but it cannot make the node accept a request that the node itself cannot verify, and the node
+holds only ciphertext (§10).
+
+**Options.**
+
+1. **Recommended: gate then node, both verify (above).** One signature scheme per request, with the node as the
+   authority for the queue.
+2. **Node only, no gate.** The Agent forwards unchecked. Simpler, but the rate limit (C6) and the chain lease check
+   then run only in the node, which duplicates the gate's work.
+3. **Gate only, node trusts the Agent.** Rejected: it drops §3's requirement that the node refuse unsigned requests.
+
+**Tests required before any endpoint is exposed.**
+
+- E1: an Agent-forwarded request with a forged Ed25519 signature is refused by the node.
+- E2: an Append whose composite producer signature is missing a component is refused by the node (ADR-060 T5).
+- E3: an Append whose full public key does not hash to `producer_key` is refused.
+- E4: a Receive from a caller who is not the lease consumer is refused by the node, even when the gate passed.
+- E5: a request signed for one method cannot be replayed as another (C7).
+- E6: the node refuses to start with its loopback listener disabled by configuration (default off).
+
 ## Known gaps (recorded 2026-12-21)
 
 - **Power-loss durability is untested.** The store's fsync-before-ack is tested only against a SIGKILL of a process
@@ -421,7 +467,33 @@ Options, with the recommendation first:
   harness. Neither ran in the build environment, so no test claims power-loss safety.
 - **Separate dead-letter queue** waits for the queue registry gate (ADR-073). Until it is accepted, dead letters are
   the per-consumer marker of amendment 1.
-- **Endpoint** for queue receive and ack is prepared (`control-plane/internal/queueapi`, not registered on any
-  listener). Wiring it waits for #476 conditions C5 to C7.
+- **Endpoint** placement is decided in Amendment 2 (the Agent gate, then the loopback queue node). Nothing is exposed
+  to tenants until #476 conditions C5 to C7 are wired in the Agent. No Control Plane queue handler exists.
 - **Replication** of the Q1 store across real nodes is wired (ADR-070 quorum over StoreNode) but off by default, and
   no endpoint carries it yet.
+
+## Amendment 3: sealing, payload_hash, and what a consumer needs to open (Accepted 2026-12-21, decided by the coordinator under Florian's delegation)
+
+**What exists.** `tenantctl queue send` seals the plaintext itself (`internal/queuepayload`): X-Wing HPKE to the consumer's hybrid key, with its own context labels.
+
+- `payload_hash = sha256("openinfra-queue-payload-v1\0" || salt || plaintext)`, with a fresh 32-byte salt per message.
+- The salt travels inside the sealed body, never in the entry. A plain hash of a low-entropy message could be guessed by anyone who sees the entry, so the salt is what stops that.
+- The HPKE info is `"openinfra-queue-seal-v1\0" || u32le(len(queue_id)) || queue_id || message_id`, where `message_id` is the ADR-060 §Entry id, which depends on `payload_hash`.
+
+**The gap this amendment closes.** The consumer could not open a body. The HPKE info needs `message_id`, which needs `payload_hash`, and the signature check needs the rest of the signed core. `ReceiveResponse` carried only `sequence`, `ciphertext` and `signature`.
+
+**Accepted.** `ReceiveResponse` gains these fields. They are additive: old readers ignore them, and the signed entry is unchanged.
+
+| Field | Type | Why the consumer needs it |
+|---|---|---|
+| `payload_hash = 4` | bytes, 32 | HPKE info and the salted commitment |
+| `prev_entry_hash = 5` | bytes, 32 | rebuilds the signed core |
+| `group = 6` | bytes | rebuilds the signed core |
+| `ciphertext_hash = 7` | bytes, 32 | rebuilds the signed core, and checks the body |
+| `deadline = 8` | uint64 | rebuilds the signed core |
+
+**Consumer checks, in order.** The node is trusted for none of these, but this amendment does not make the consumer stateful. The consumer pins the producer's composite public key. It then: (1) checks that the pinned key's short id is the producer it asked for; (2) checks that the body hashes to `ciphertext_hash`; (3) rebuilds the entry core from the requested queue and producer and the returned fields, and verifies the producer's composite signature with the pinned key; (4) opens the body and checks the salted `payload_hash`. Only then does it print the plaintext (base64, so binary payloads print distinctly). It never acknowledges on an error. `tenantctl queue receive` implements this with `--consumer-private-file` and `--producer-pub-file`, and the tests alter each field as a lying node would.
+
+**What a lying node can still do (remains after this amendment).** The consumer keeps no record between receives, so a node can replay an old, validly signed entry of the same queue and producer, reorder entries, or withhold them. Signatures and hashes don't prevent that. A per-queue record of the last accepted sequence and entry hash is the next step, in a later PR. Nothing in this amendment can be proven against a lying node: the consumer and the producer can only check what the node returns, never that the node stored, kept or delivered a given entry. A node that holds a fork at a sequence can be detected by a producer's resend, not prevented. The sender's recovery from a lost reply (a pending entry that is kept, never dropped, and probed before any new entry is signed) is in the recovery PR; in this PR a stuck pending entry stays stuck, and `--abandon-pending` is removed. The entry's `deadline` is signed but not checked or shown to the consumer yet. The signed core binds the queue id only, so queue ids must be unique across the chain until the registry (ADR-073, policy amendment) binds the owner.
+
+**Not decided here.** Where a consumer publishes its hybrid public key, and where a producer's key is published for pinning. Until the registry (ADR-073) exists, both are files.

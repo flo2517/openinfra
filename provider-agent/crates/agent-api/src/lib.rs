@@ -549,6 +549,17 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             return Err(Status::invalid_argument(message));
         }
 
+        // ADR-051 §3: the TSI public key decides who may rotate a tenant's
+        // secrets, so it is honoured only from the consumer-signed sealed spec.
+        // A push-path DeployRequest that names one is refused, never stored.
+        if let Err(message) = secrets::refuse_custodial_tsi(&req.tsi_public_key) {
+            warn!(
+                workload_id = %req.workload_id,
+                "deploy refused: TSI key on the push path"
+            );
+            return Err(Status::invalid_argument(message));
+        }
+
         // Issue #228 Phase A slice 2 (ADR-044 §3, design §3.1): the chain
         // verification runs strictly AFTER the disconnect gate above and
         // BEFORE the CmdDeploy event -- before the executor is called, for
@@ -2523,6 +2534,7 @@ mod tests {
 
     fn limits(cpu_cores: f32, memory_mb: i64, egress_mbps: i32) -> ResourceLimits {
         ResourceLimits {
+            gpu_count: 0,
             cpu_cores,
             memory_mb,
             egress_mbps,
@@ -2531,6 +2543,7 @@ mod tests {
 
     fn workload_record(workload_id: &str, lease_id: &str, phase: WorkloadPhase) -> WorkloadRecord {
         WorkloadRecord {
+            gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: lease_id.to_string(),
             image: "busybox:1.36".to_string(),

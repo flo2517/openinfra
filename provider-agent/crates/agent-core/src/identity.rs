@@ -6,7 +6,6 @@ use rand::rngs::OsRng;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
-use zeroize::Zeroizing;
 
 #[async_trait]
 pub trait IdentityManager: Send + Sync {
@@ -73,20 +72,11 @@ impl Ed25519IdentityManager {
         })
     }
 
-    /// The Ed25519 identity key as PKCS#8 v1 DER (RFC 8410 §7), for a TLS
-    /// certificate over this identity (ADR-068 §3). It is the private key:
-    /// the buffer wipes itself and must not be logged or written out.
-    pub fn tls_private_key_pkcs8(&self) -> Zeroizing<Vec<u8>> {
-        // SEQUENCE { version 0, AlgorithmIdentifier { id-Ed25519 },
-        // OCTET STRING { OCTET STRING (32-byte seed) } }
-        const PREFIX: [u8; 16] = [
-            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
-            0x04, 0x20,
-        ];
-        let mut der = Zeroizing::new(Vec::with_capacity(PREFIX.len() + 32));
-        der.extend_from_slice(&PREFIX);
-        der.extend_from_slice(&Zeroizing::new(self.signing_key.to_bytes())[..]);
-        der
+    /// Signs synchronously with the identity key, for the TLS handshake of the
+    /// storage node (ADR-068 §3): a TLS stack cannot await, and the key stays
+    /// here instead of being copied into it.
+    pub fn sign_tls(&self, message: &[u8]) -> [u8; 64] {
+        self.signing_key.sign(message).to_bytes()
     }
 
     /// Path of the ML-DSA seed that completes this identity into the

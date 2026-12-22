@@ -329,6 +329,22 @@ jobs:
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
         run: cargo test --workspace --locked
+      - name: Test the mesh tunnel on kernel WireGuard (ADR-065)
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        # The runner has the WireGuard module and Docker, which a provider
+        # host has and `cargo test` alone does not exercise: two real
+        # containers, the helper's kernel path, one tunnel. Built as the
+        # runner user, only the test binary runs as root.
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq wireguard-tools iputils-ping
+          docker pull -q alpine:3.20
+          bin="$(cargo test -p agent-mesh --test tunnel --no-run --locked --message-format=json \
+            | jq -r 'select(.target.name == "tunnel" and .executable != null) | .executable')"
+          sudo env OPENINFRA_MESH_TEST_LINK=kernel OPENINFRA_MESH_TEST_IMAGE=alpine:3.20 \
+            "$bin" --ignored
 
   protocol:
     name: Protocol / Protobuf
@@ -712,7 +728,27 @@ jobs:
             echo "  cargo run -q -p tenant-codegen -- ../${COMMITTED} > ../${MANIFEST}"
             exit 1
           fi
-          echo "Runtime metadata and the call manifest match."
+          # The type graph of the calls is generated the same way, and the TypeScript
+          # encoders are generated from it (ADR-062 §5).
+          TYPES=sdk/metadata/tenant-call-types.json
+          (cd blockchain && cargo run -q --locked -p tenant-codegen -- --types "${EXPORTED}") > "${RUNNER_TEMP}/tenant-call-types.json"
+          if ! cmp -s "${RUNNER_TEMP}/tenant-call-types.json" "${TYPES}"; then
+            echo "::error::${TYPES} differs from the type graph generated from this runtime (ADR-062 §5)."
+            echo "Refresh it from the repository root:"
+            echo "  cd blockchain && cargo run -q -p tenant-codegen -- --types ../${COMMITTED} > ../${TYPES}"
+            exit 1
+          fi
+          # The runtime's declared spec and transaction versions are read from the same
+          # metadata, so the SDKs pin the numbers the runtime itself declares.
+          VERSION=sdk/metadata/runtime-version.json
+          (cd blockchain && cargo run -q --locked -p tenant-codegen -- --version "${EXPORTED}") > "${RUNNER_TEMP}/runtime-version.json"
+          if ! cmp -s "${RUNNER_TEMP}/runtime-version.json" "${VERSION}"; then
+            echo "::error::${VERSION} differs from the runtime version read from this runtime's metadata."
+            echo "Refresh it from the repository root:"
+            echo "  cd blockchain && cargo run -q -p tenant-codegen -- --version ../${COMMITTED} > ../${VERSION}"
+            exit 1
+          fi
+          echo "Runtime metadata, call manifest, type graph and runtime version match."
       - name: Upload the runtime metadata
         if: always() && steps.guard.outputs.run == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -958,8 +994,8 @@ jobs:
   tenant-sdk:
     # ADR-062 Stages D and E: the TypeScript SDK and the Terraform provider
     # are client-side modules outside control-plane/, so the Control Plane
-    # job never runs them. The TypeScript tests also read the Go-generated
-    # vectors in sdk/vectors, so this job is the cross-language check.
+    # job never runs them. The TypeScript and Python tests also read the
+    # Go-generated vectors in sdk/vectors, so this job is the cross-language check.
     name: Tenant SDK / TypeScript and Terraform
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -980,9 +1016,20 @@ jobs:
       - name: Install TypeScript SDK dependencies
         working-directory: sdk/typescript
         run: npm ci
+      - name: Regenerate the TypeScript call encoders and check they are committed
+        working-directory: sdk/typescript
+        run: |
+          node tools/generate-calls.mjs
+          git diff --exit-code -- src/generated
       - name: Build and test the TypeScript SDK against the Go vectors
         working-directory: sdk/typescript
         run: npm test
+      - name: Test the Python SDK against the Go vectors and the runtime manifest
+        working-directory: sdk/python
+        run: |
+          python3 -m venv "$RUNNER_TEMP/py-sdk"
+          "$RUNNER_TEMP/py-sdk/bin/pip" install --quiet -c constraints.txt -e ".[test]"
+          "$RUNNER_TEMP/py-sdk/bin/python" -m pytest -q
       - name: Verify the Go vectors are not stale
         working-directory: control-plane
         run: go test -count=1 ./pkg/tenantclient/ -run SDKVectors

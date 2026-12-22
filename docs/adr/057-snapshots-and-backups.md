@@ -518,3 +518,185 @@ through the existing `docker-socket-proxy` allow-list (ADR-034 security notes), 
 (c) The exact deterministic archive behaviour of the Rust and Go tar libraries on the target providers. (d) The
 first Go release with `crypto/mldsa` (ADR-050 §Context, unconfirmed there). (e) The exact ADR-055 open questions
 3–10, which were read only in part. No code was built or run. This ADR changes documentation only.
+
+## Amendment 1 (Accepted): exact byte layout, reader rules and the sealed format
+
+Status: Accepted by the repository owner on 2026-12-21, with every extended attribute refused in v1 (open decision R3 on namespaces stays open). It is written so that a second implementation (the Rust Agent, another provider) reproduces the same bytes. Implemented in `control-plane/pkg/tenantsnapshot` (#349: format in PR #497, manifest signature in PR #498). §3.1 and §3.2 give the rules; this amendment gives the bytes and the reader's obligations. The body formula of §3.3 is superseded by D below.
+
+All integers are little-endian unless marked big-endian. `‖` is concatenation.
+
+**A. ARCHIVE_V1 record stream (§3.1).**
+
+```
+stream := root-record ‖ record* ‖ end
+root-record := record with path "."  (kind 2, dataLen 0); always the first record
+record := u16 pathLen | path[pathLen] | u8 kind | u32 mode | u32 uid | u32 gid | i64 mtime | u64 dataLen | data[dataLen]
+end    := u16 0                      (the stream ends here; no byte may follow)
+```
+
+Writer and reader rules (a reader refuses any stream that breaks one):
+
+- `path` of the root is `.`. Other paths: UTF-8, no NUL byte, no `\`, not starting with `/`, every segment non-empty and not `.` or `..`; pathLen ≤ 4096.
+- Paths after the root are strictly increasing in byte order, with no duplicates.
+- The parent of every record is an earlier record of kind 2 (directory). The root is the parent of top-level records.
+- `kind` is 1 (regular file, `data` = content), 2 (directory, `dataLen` 0), or 3 (symbolic link, `data` = link text, 1 to 4096 bytes, not absolute, not escaping the volume by lexical join). Any other value is refused.
+- `mode` is within `0o7777` (permission bits and setuid, setgid, sticky).
+- A stream ends at the end record: no byte may follow it, and a stream is never empty, since the root record is always present.
+- Link rule, as an algorithm: the link text is non-empty, at most 4096 bytes, valid UTF-8, with no NUL byte and no leading `/`. Let `segments` start as the segments of the directory part of the record path (empty for a top-level record). For each segment of the link text: an empty or `.` segment is skipped; `..` pops the last element of `segments` and is refused if none is left; any other segment is pushed. The link is inside the volume exactly when this succeeds.
+- Refused on the writer side, with no partial output: hard links, devices, FIFOs, sockets, and any extended attribute. Extended attributes are detected by `llistxattr` on the tenant side.
+- **Open decision for the owner (R3):** v1 refuses an entry with an extended attribute in any namespace. On SELinux hosts every file carries `security.selinux`, so every snapshot of such a host would be refused. Choose which namespaces are host-managed and ignored (for example `security.selinux`), and the rule for them, before the first real volume is snapshotted. Until then the refusal stands, so the failure is closed.
+- Limits: `dataLen` ≤ 2^40 bytes per record.
+
+Known gap: names that are valid on Linux but not UTF-8 are refused, so a snapshot of such a volume fails closed. Names containing `\` are refused for the same reason (a Windows-side extractor could misread them).
+
+**B. Blocks and hashes (§3.2).** Unchanged. The stream is cut into 4096-byte blocks, the last zero-padded; `stream_len` is the unpadded length.
+
+```
+leaf_i       := SHA-256("openinfra-snapshot-leaf-v1\0" ‖ u64_le(i) ‖ block_i)
+node         := SHA-256("openinfra-snapshot-node-v1\0" ‖ left ‖ right)     (odd node promoted unchanged)
+content_root := SHA-256("openinfra-snapshot-root-v1\0" ‖ tree_root ‖ u64_le(stream_len))
+```
+
+A reader refuses a non-zero byte in the padding of the last block.
+
+**C. Block keys, nonces and chunks (§3.2, changed).**
+
+- Each pass has a fresh `pass_salt` (32 random bytes), stored in the manifest as the field `pass_salt`. It is distinct from the commitment `salt` of §4.3.
+- The block key is derived per pass:
+
+```
+block_key := HKDF-SHA256(ikm = DEK, salt = pass_salt, info = "openinfra-snapshot-block-key-v1\0" ‖ snapshot_id[32], L = 32)
+```
+
+- A sealer is single-use: one DEK and one snapshot ID encrypt one pass. A retry is a new order with a new DEK and snapshot ID. The opening side has its own type and cannot seal.
+- Each block is sealed with ChaCha20-Poly1305 under `block_key`:
+
+```
+nonce_i  := u64_le(i) ‖ 0x00000000       (12 bytes; i is the global block index, from 0)
+aad_i    := "openinfra-snapshot-block-v1\0" ‖ snapshot_id[32] ‖ u64_le(i)
+sealed_i := AEAD_Seal(block_key, nonce_i, block_i, aad_i)      (4096 + 16 bytes)
+```
+
+- Chunks: every chunk holds exactly 256 consecutive sealed blocks, except the last, which holds the rest. Its `ciphertext_len` is `blocks × 4112`. Its `ciphertext_digest` is SHA-256 of the chunk ciphertext. A reader checks the length of every chunk against this cut before it decrypts anything, and refuses a manifest that cuts differently.
+- Bounds: `1 ≤ stream_len ≤ 2^40`. A reader refuses other values before any count is computed.
+
+**D. Manifest signature (§3.3, changed).** The manifest bytes are the encoded manifest as stored. Its encoding stays open until the protobuf surface is accepted (ADR-055 G8).
+
+```
+manifest_hash  := SHA-256(manifest_bytes)
+signed_message := SHA-256("openinfra-snapshot-sig-v1\0" ‖ chain_genesis[32] ‖ snapshot_id[32] ‖ manifest_hash)
+signature      := compositesig.Sign(ctx = "openinfra-snapshot-manifest-v1", msg = signed_message)
+```
+
+- `compositesig` is the ADR-050 §1 composite construction (`control-plane/internal/compositesig`, Rust mirror in `agent-core`). Both halves sign the framed message `"openinfra-composite-v1\0" ‖ paramset(1) ‖ len(ctx) (u16 big-endian) ‖ ctx ‖ message`. The Ed25519 half signs that framed message, not the bare `signed_message`. The big-endian length is the only big-endian field in this format.
+- Only `Composite65` (Ed25519 + ML-DSA-65) is accepted for a snapshot manifest. A signature valid under one half only is refused.
+- Anchors: the verifier takes `tenant_key_id` (blake2b-256 of the composite public key) from its own anchor, never from the manifest, and takes `chain_genesis` and `snapshot_id` from one source compared with the manifest.
+
+**E. Pinned vectors.** The Go tests `TestVectors` and `TestSignedMessageVector` pin these values; a Rust implementation must reproduce them.
+
+| Name | Input | Output |
+|---|---|---|
+| content root, text | `openinfra-snapshot-vector-v1` | `099bf974f3f24ceb22f66f7059d9a397ffe7f290e25275a0a7017eb2f2d6b230` |
+| content root, exact block | `pattern(4096)`, `pattern(i) = i mod 251` | `72ffecfaabe36e3e1204a0931a447b63e261d3158092111d95c52f951c360a1b` |
+| content root, odd count (3 blocks) | `pattern(2·4096 + 5)` | `7ad926b6951261d0921958cf438fb03b9def29792663a8cc219825fd242f3063` |
+| record stream, small tree | the entries of `vectorStream` in the test: root, `a.txt`, `d/`, symlink `d/l` | `01002e02e8010000e8030000e803000000f153650000000000000000000000000500612e74787401a0010000e8030000e803000001f15365000000000500000000000000616c70686101006402ed010000000000000000000002f153650000000000000000000000000300642f6c03ff010000000000000000000003f153650000000008000000000000002e2e2f612e7478740000` |
+| content root, small tree | the stream above | `198792b166fec067e119e7d2b60c707cc0c8618d8027c105e86291690e3fab4a` |
+| sealed block 0 digest | DEK = 32 bytes of `0x11`, id = 32 bytes of `0x22`, pass_salt = 32 bytes of `0x33`, block = `pattern(4096)`, index 0, AAD per C | `cfa3ba22a2ff4d4ed5571e6ba86543d16d7ba3791989ad8abbdbaf8d78462a09` |
+| signed message | chain_genesis = 32 bytes of `0x44`, id = 32 bytes of `0x22`, manifest bytes `"manifest"` | `4e6bb50448327b769e71f6f97ddef8d01910c900c31e34e6a811111b65aaf778` |
+
+**F. Open points, not decided here.** Extraction rules on restore (ADR-057 §5) are a separate slice, with their own conditions: the stream is hostile input; links are never resolved while writing; the volume is mounted only after the content root is verified. The Agent-side archiver must open the volume by handle, not by path. Restore output is staging until `Open` returns nil.
+
+## Amendment 2 (Proposed): fixed manifest encoding (closes ADR-055 G8 for snapshots)
+
+Status: Accepted by the repository owner on 2026-12-21 (decision card answer). Written for the security review's condition M1: the verifier must decode the summary from the very bytes that were signed, and must not take it from the caller. A protobuf message would need a consumer analysis and a canonical-encoding rule; a fixed byte layout needs neither, so this amendment uses one. Implementation: `control-plane/pkg/tenantsnapshot/manifest_v1.go` (`ManifestV1.Encode`, `DecodeManifestV1`, `OpenSnapshot`).
+
+**Layout (little-endian).** Fields in this order, no optional fields:
+
+```
+magic[8] "OISNAPMF" | u16 format=1 | snapshot_id[32] | chain_genesis[32] | tenant_key_id[32]
+| u16 tsi_len | tsi_pub[tsi_len]            (Composite65 public key, 1984 bytes)
+| u8 serialization=1 (ARCHIVE_V1) | u32 block_size=4096 | u64 stream_len
+| content_root[32] | pass_salt[32] | commit_salt[32] | u64 created_at_block
+| u8 consistency (1 CRASH_CONSISTENT, 2 QUIESCED) | u8 reserved=0
+| u32 chunk_count | chunk_count × (u32 index | ciphertext_digest[32] | u64 ciphertext_len)
+```
+
+- `parent_snapshot_id` is absent in v1. Incremental snapshots need their own format version.
+- A decoder refuses: a wrong magic or format, a `tsi_len` of 0 or above 4096, a serialization other than 1, a block size other than 4096, `stream_len` of 0 or above 2^40, a consistency other than 1 or 2, a non-zero reserved byte, a `chunk_count` other than the canonical cut of `stream_len`, a chunk whose index is not its position, and trailing bytes. The encoder applies the same rules.
+- The encoding is canonical: one manifest has exactly one byte string, so the signature over those bytes is unambiguous.
+- Manifest bytes hold the content root and the chunk digests. They must stay encrypted at rest (the manifest is confidential, ADR-012 §3).
+
+**Verification (one entry point, `OpenSnapshot`).** In this order:
+
+1. Verify the composite signature over `SignedMessage(anchor.genesis, anchor.snapshot_id, manifest_bytes)` (Amendment 1 §D) with the anchor's tenant key id and public key. Nothing is decoded before this succeeds.
+2. Decode the manifest bytes (refusals above).
+3. Compare the decoded tenant key, public key, genesis and snapshot ID with the anchor. A mismatch is refused.
+4. Open the chunks with the summary taken from the decoded fields, not from anywhere else (Amendment 1 §C).
+
+The anchor is supplied by the verifier from its own source. The manifest never supplies it.
+
+**Vectors.** A pinned manifest encoding is a requirement before a second implementation relies on it. Until then, the Go round-trip tests stand in (`TestManifestEncodeDecodeRoundTrip`, `TestOpenSnapshotHappyPath`).
+
+**Restore limits (review E1, E2, E3).** A snapshot with a setuid or setgid mode is refused, not stripped, because the mode is hashed. Its record count is bounded at 2^20 before any write. A link's mode must be 0777. The archiver applies the same two bounds when it writes, so a volume with a setuid or setgid file, or with more than 2^20 − 1 records (the root counts, the end marker does not), is refused before any chunk is sealed: such a volume cannot be snapshotted in v1, and no snapshot is produced that restore would refuse.
+
+## Amendment 3 (Accepted): v1 storage of sealed chunks, packed objects, tenant-client restore
+
+Status: Accepted, decided by the coordinator under the owner's delegation of 2026-12-21 (the recommended option). It is a deviation from ADR-057 §2. Implementation: `pkg/tenantsnapshot/upload.go` and `packed.go` (the tenant service is on `claude/project-thread-g0fdo8-packing`; the ADR text is on this branch).
+
+**Decision requested.** Whether v1 restores snapshots only through the tenant's own client. Recommended: yes. Restore to another provider is a separate ADR (below).
+
+**Layout.** Sealed chunks are stored with the storage client's ordinary `Put`, not one per object. Each object holds up to 63 consecutive sealed chunks, concatenated in index order: 63 × 1,052,672 bytes = 66,318,336 bytes, just under 64 MiB, so the padding is about 1%. Objects are named `snapshots/<snapshot_id>/objects/<object number>`. The location of chunk `i` is derived from its index: object `i / 63`, offset `(i mod 63) × 1,052,672`. The manifest does not change. The manifest is written after the objects, and its signature after the manifest, so a snapshot without a manifest is never complete.
+
+**What this means in practice.**
+
+- Restoring a snapshot, on the same or on another provider, requires the tenant's client to be online. The client reads the storage index, the secrets root and the objects, then gives the provider the sealed bytes or the plaintext to verify.
+- Moving a volume to another provider is therefore a tenant action that the tenant's client carries out. The provider cannot do it alone.
+- Snapshot creation is unchanged. It needs the tenant's client too, because the tenant signs the manifest.
+
+**What is not solved.**
+
+- **Double encryption (cost, not a weakness).** Each chunk is encrypted once by the snapshot layer and once by the storage client, with two keys, both AEAD. The measured cost on 64 MiB here: the snapshot seal runs at about 494 MB/s, one emulated second AEAD layer at about 874 MB/s (order of magnitude only; the storage client's own format may differ).
+- **Provider-to-provider restore (D3).** A storage node serves a blob only to the storage key that wrote it. Another provider cannot fetch a snapshot, even with the locations and the outer key. That needs a tenant-signed read authorization in the node protocol, which needs its own ADR (ADR-068 amendment or a new ADR). It is out of v1.
+
+**Alternatives considered.**
+
+- (a) An entry point in the storage client for already-sealed bytes. It removes the double encryption, but needs an ADR-068 amendment: the client must not be able to tell ciphertext from plaintext, and the snapshot layer then owns padding (nodes refuse blobs under 65,552 bytes), key freshness and erasure. It does not solve provider-to-provider restore. Not chosen for v1: it changes the storage layer for no gain in v1.
+- (b) Packed objects through the ordinary `Put`, as above. Chosen.
+
+**Next ADR (not written here).** Provider-to-provider restore: a tenant-signed read authorization for storage nodes, and the restore order that carries it.
+
+## Amendment 4 (Proposed): the snapshot order, its replay rule and its ledger
+
+Status: Accepted 2026-12-21, decided by the coordinator under the repository owner's delegation. It fixes the bytes of the tenant's order (§4.1 step 1), which §4.1 does not give, and the rules an Agent applies before it reads the volume. Implementation: `provider-agent/crates/agent-snapshot/src/order.rs`, `ledger.rs`, `run.rs` (the archiver PR; not wired to any caller yet).
+
+**Signed message.** The tenant signs, with its composite key under the context `openinfra-snapshot-order-v2`:
+
+```
+ORDER_DOMAIN ("openinfra-snapshot-order-v2\0")
+‖ chain_genesis (32)        ‖ provider_id (32)      ‖ lease_id (u64 LE)
+‖ volume_id (32)            ‖ snapshot_id (32)      ‖ sequence (u64 LE)
+‖ consistency (u8: 1 CRASH_CONSISTENT, 2 QUIESCED)
+‖ expires_at_block (u64 LE) ‖ SHA-256(dek_wrapper)
+```
+
+The order carries `dek_wrapper`, the snapshot DEK sealed to the provider (ADR-045 §3). The signature covers its hash, so a relay cannot attach another wrapper to a valid signature. The order's bytes outside the signed message are its `tenant_public_key` and the signature.
+
+**Checks, in this order, before the volume is read.**
+
+1. The Agent's own lease tenant key must match the order's `tenant_public_key`.
+2. `chain_genesis`, `provider_id`, `lease_id` and `volume_id` must equal the Agent's own values. A signed order moved to another lease or provider is refused.
+3. The consistency mode is 1 or 2. Mode 2 is refused until ADR-057 stage 3.
+4. `expires_at_block` is not below the finalized block height the Agent observes now (expired).
+5. `expires_at_block` is at most `now + MAX_ORDER_LIFETIME_BLOCKS` (14,400 blocks: 12 hours at the 3-second block time, `BLOCK_TIME_SECS`). A longer order is refused.
+6. The composite signature verifies (both halves, ADR-050 §1).
+7. **Replay.** `sequence` is strictly greater than the highest sequence recorded for the same `lease_id`. The rule is per lease, not per snapshot ID, so an older order cannot come back after a newer one whatever its snapshot ID, and another lease cannot use up this lease's sequence.
+
+**Ledger.** The highest sequence per lease is an append-only file of `"<lease_id> <sequence>\n"` lines. A record is synced to disk before the pass starts. A failed record refuses the pass. On load, bytes after the last newline are dropped: they were never synced, so no pass started under them. A malformed complete line fails the open, and the Agent refuses to snapshot rather than guess. The ledger is local to the Agent's state directory and is not replicated.
+
+**DEK unwrapping.** After the checks above and before the sequence is recorded, the Agent opens `dek_wrapper` with the provider's encryption key (ADR-045 §3 HPKE, X-Wing), under the label `dek_wrap_info(chain_genesis, lease_id, volume_id, snapshot_id)`: the domain `openinfra-snapshot-dek-wrap-v1\0` followed by those fields. The wrapper therefore opens only for this snapshot on this lease, chain and volume, and no other envelope opens as one (security review O3). The plaintext must be exactly 32 bytes. A wrapper that does not open, or is not 32 bytes, refuses the pass and burns no sequence. The DEK and the opened buffer are zeroed after the pass.
+
+**Ledger, marker and loss.** The ledger is an append-only file of `"<lease_id> <sequence>\n"` lines, synced before a pass starts. A failed record refuses the pass. On load, bytes after the last newline are dropped, since they were never synced. A malformed complete line fails the open. A marker file, written with the first ledger, tells a first start from a lost file. If the ledger is missing while the marker exists, the Agent records the block at which it noticed the loss plus `MAX_ORDER_LIFETIME_BLOCKS` in a loss file, refuses snapshots until that block, and then starts an empty ledger. By then every order that could be replayed has expired.
+
+**Limits.** (a) A copy of the whole state directory taken before a sequence was recorded still carries its ledger and marker, and the Agent cannot see it. (b) Deleting the marker and the ledger together looks like a first start, and the Agent cannot tell it from one. In both cases only the order's expiry bounds a replay, to at most 12 hours after the Agent first sees the order. The guard needs a finalized height from its caller and refuses to open without one. The ledger is local to the Agent's state directory and is not replicated.
+
+**Not decided here.** The value of the expiry cap and of the block time (design choices for the owner's review; the block time is taken from the runtime's slot duration), and how the Agent learns the finalized block height it compares with. Wiring rules, not yet written: one ledger writer per state directory (file lock), one pass at a time per lease, and a minimum interval between accepted orders, because each accepted order costs a full pass.

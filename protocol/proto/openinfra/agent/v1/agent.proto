@@ -202,6 +202,13 @@ message DeployRequest {
   // field -- the Agent's own spec-delivery gate refuses a spec carrying
   // secrets it cannot yet mount rather than running the workload without them.
   repeated SecretFile secrets = 12;
+  // ADR-051 §3 / §4: the tenant's secrets identity (TSI) public key, a
+  // composite Ed25519 + ML-DSA-65 key (ADR-050 §1), as the sealed spec commits
+  // it. The Agent verifies every SecretUpdate for this workload against it and
+  // never skips that check. Empty means the workload cannot rotate: the Agent
+  // refuses its updates with a clear error. Fields 13-15 are reserved for
+  // images (ADR-052), so this is 16.
+  bytes tsi_public_key = 16;
 }
 
 // ADR-051 §3: one named secret value. `name` becomes a file name in the
@@ -305,6 +312,10 @@ message ResourceLimits {
   // this slice; ingress shaping is a known, deliberately deferred
   // asymmetry (see the ADR).
   int32 egress_mbps = 3;
+  // ADR-054 §4: how many whole GPUs this workload needs. 0 (the default) means
+  // none. The Agent picks the devices; a request can never name one. An Agent
+  // with GPU passthrough disabled refuses a non-zero value.
+  int32 gpu_count = 4;
 }
 
 message DeployResponse {

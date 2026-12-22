@@ -49,3 +49,8 @@ export function signEnvelope(seed: Uint8Array, genesis: Uint8Array, leaseId: big
   const signature = sign(null, digest, privateKeyFromSeed(seed));
   return concat(Uint8Array.of(SCHEME_ED25519), new Uint8Array(signature));
 }
+
+/** An Ed25519 signature over an arbitrary message (the extrinsic's signing payload). */
+export function signMessage(seed: Uint8Array, message: Uint8Array): Uint8Array {
+  return new Uint8Array(sign(null, message, privateKeyFromSeed(seed)));
+}

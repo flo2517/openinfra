@@ -11,4 +11,7 @@ export {
   LOCATOR_LEN,
   MAX_DELIVERY_LOCATORS,
 } from "./calls.js";
-export { envelopeDigest, signEnvelope, publicKeyFromSeed, DOMAIN_PREFIX, SCHEME_ED25519 } from "./envelope.js";
+export { envelopeDigest, signEnvelope, signMessage, publicKeyFromSeed, DOMAIN_PREFIX, SCHEME_ED25519 } from "./envelope.js";
+export { blake2b256 } from "./blake2b.js";
+export { encodeMortalEra, signingPayload, buildSignedExtrinsic, RUNTIME_EXTRINSIC_VERSION, type EraAnchor, type RuntimeVersion } from "./extrinsic.js";
+export { deriveSpecSalt, SALT_INFO_PREFIX } from "./salt.js";

@@ -1,9 +1,11 @@
-// The tenant's extrinsic calls, encoded by hand exactly as the Go client
-// (pkg/tenantclient) encodes them. Indices are pinned to the runtime and
-// checked by the cross-language vectors in sdk/vectors.
+// The tenant's extrinsic calls. The encoders are generated from the runtime
+// metadata (src/generated, built by tools/generate-calls.mjs, ADR-062 §5); this
+// file keeps the SDK's public shape and the protocol limits. The cross-language
+// vectors (sdk/vectors) and the manifest test pin the result to the Go encoder
+// and to the runtime.
 
-import { concat, fromHex, u16le, u32le, u64le } from "./bytes.js";
-import { compact } from "./scale.js";
+import { fromHex } from "./bytes.js";
+import { encodeLeaseRequestCompletionCall, encodeSchedulingScheduleWorkloadCall } from "./generated/calls.generated.js";
 
 export const SCHEDULING_PALLET_INDEX = 19;
 export const SCHEDULE_WORKLOAD_CALL_INDEX = 0;
@@ -30,7 +32,7 @@ export interface ScheduleParams {
 
 /** request_completion(lease_id): pallet 12, call 2, then the lease id as u64 LE. */
 export function encodeRequestCompletion(leaseId: bigint): Uint8Array {
-  return concat(Uint8Array.of(LEASE_PALLET_INDEX, REQUEST_COMPLETION_CALL_INDEX), u64le(leaseId));
+  return encodeLeaseRequestCompletionCall({ leaseId });
 }
 
 /** schedule_workload(...) with the trailing delivery argument (ADR-045 §4). */
@@ -42,30 +44,26 @@ export function encodeScheduleWorkload(p: ScheduleParams): Uint8Array {
   if (p.locators.length > MAX_DELIVERY_LOCATORS) {
     throw new RangeError(`at most ${MAX_DELIVERY_LOCATORS} delivery locators`);
   }
-  const zone = new TextEncoder().encode(p.zone);
-  const parts: Uint8Array[] = [
-    Uint8Array.of(SCHEDULING_PALLET_INDEX, SCHEDULE_WORKLOAD_CALL_INDEX),
-    specHash,
-    Uint8Array.of(p.profile),
-    u32le(p.cpuMillicores),
-    u64le(p.ramMB),
-    u64le(p.storageGB),
-    compact(BigInt(zone.length)),
-    zone,
-    u16le(p.minReputationBps),
-    Uint8Array.of(p.requiresVM ? 1 : 0),
-    u32le(p.durationBlocks),
-    Uint8Array.of(SPEC_VERSION_V2),
-    compact(BigInt(p.locators.length)),
-  ];
-  for (const locator of p.locators) {
+  const delivery = p.locators.map((locator) => {
     const bytes = new TextEncoder().encode(locator);
     if (bytes.length > LOCATOR_LEN) {
       throw new RangeError(`locator is ${bytes.length} bytes, the limit is ${LOCATOR_LEN}`);
     }
     const padded = new Uint8Array(LOCATOR_LEN);
     padded.set(bytes);
-    parts.push(padded);
-  }
-  return concat(...parts);
+    return padded;
+  });
+  return encodeSchedulingScheduleWorkloadCall({
+    workloadIdHash: specHash,
+    profile: p.profile,
+    requirements: { cpuMillicores: p.cpuMillicores, ramMb: p.ramMB, storageGb: p.storageGB },
+    constraints: {
+      requiredZone: new TextEncoder().encode(p.zone),
+      minReputationBps: p.minReputationBps,
+      requiresVm: p.requiresVM,
+    },
+    duration: p.durationBlocks,
+    specVersion: SPEC_VERSION_V2,
+    delivery,
+  });
 }

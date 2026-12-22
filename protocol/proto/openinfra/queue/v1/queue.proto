@@ -1,0 +1,74 @@
+// Queue RPCs for ADR-060 (Stage Q1 hosting, Amendment 2). Package and service
+// names are this thread's own; they do not collide with the serverless thread.
+// Each full path is added to TENANT_RPCS only after its ADR-067 review.
+// Not yet in protocol/: the Agent gate it needs is on #478, which is open.
+syntax = "proto3";
+
+package openinfra.queue.v1;
+
+option go_package = "github.com/openinfra/network/protocol/generated/go/queue/v1;queuev1";
+
+service QueueService {
+  rpc Append(AppendRequest) returns (AppendResponse);
+  rpc Receive(ReceiveRequest) returns (ReceiveResponse);
+  rpc Ack(AckRequest) returns (AckResponse);
+  rpc DeadLetters(DeadLettersRequest) returns (DeadLettersResponse);
+}
+
+message AppendRequest {
+  bytes queue_id = 1;
+  bytes producer_key = 2;        // 32-byte short id, blake2b-256 of the composite public key
+  uint64 sequence = 3;
+  bytes prev_entry_hash = 4;     // 32 bytes
+  bytes group = 5;
+  bytes payload_hash = 6;        // 32 bytes
+  bytes ciphertext_hash = 7;     // 32 bytes, sha256 of ciphertext
+  uint64 deadline = 8;           // finalized block number
+  bytes composite_public_key = 9;
+  bytes producer_signature = 10;
+  bytes ciphertext = 11;
+}
+
+message AppendResponse {
+  string result = 1;             // "stored" or "already_stored"
+}
+
+message ReceiveRequest {
+  bytes queue_id = 1;
+  bytes producer_key = 2;
+  uint64 visibility_blocks = 3;
+  uint32 max_receives = 4;
+}
+
+message ReceiveResponse {
+  uint64 sequence = 1;
+  bytes ciphertext = 2;
+  bytes signature = 3;             // the producer's composite signature over the entry core
+  // Entry fields the consumer needs to rebuild the signed core and to open the
+  // payload (ADR-060 Amendment 3). The consumer checks all of them; the node is
+  // not trusted for any of them.
+  bytes payload_hash = 4;          // 32 bytes
+  bytes prev_entry_hash = 5;       // 32 bytes
+  bytes group = 6;
+  bytes ciphertext_hash = 7;       // 32 bytes, sha256 of ciphertext
+  uint64 deadline = 8;             // finalized block number
+}
+
+message AckRequest {
+  bytes queue_id = 1;
+  bytes producer_key = 2;
+  uint64 sequence = 3;
+}
+
+message AckResponse {
+  string result = 1;
+}
+
+message DeadLettersRequest {
+  bytes queue_id = 1;
+  bytes producer_key = 2;
+}
+
+message DeadLettersResponse {
+  repeated uint64 sequences = 1;
+}
