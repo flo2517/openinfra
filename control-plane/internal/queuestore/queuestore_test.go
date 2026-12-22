@@ -486,3 +486,31 @@ func TestRetentionFreesNothingWithoutAConsumerList(t *testing.T) {
 		t.Fatalf("no consumer list: removed %d, want 0", removed)
 	}
 }
+
+// The freed-segment count is what the node reports: it rises by exactly the
+// segments a sweep frees and stays put when nothing is freed.
+func TestFreedSegmentsCountsEachFree(t *testing.T) {
+	dir, c := t.TempDir(), &clock{time.Unix(1_000_000, 0)}
+	cf := cfg(dir, c)
+	cf.MaxSegmentBytes = 200
+	cf.Retention = 24 * time.Hour
+	con := [32]byte{21}
+	cf.Consumers = func([]byte) [][32]byte { return [][32]byte{con} }
+	cf.BlockHeight = func() uint64 { return 100 }
+	s, _ := Open(cf)
+	defer s.Close()
+	es, cts, sigs := seq(t, 1, 10, [32]byte{})
+	appendAll(t, s, es, cts, sigs)
+	ackAll(t, s, con)
+	c.t = c.t.Add(48 * time.Hour)
+	n, err := s.Sweep()
+	if err != nil || n == 0 {
+		t.Fatalf("sweep freed %d (%v)", n, err)
+	}
+	if got := s.FreedSegments(); got != int64(n) {
+		t.Fatalf("FreedSegments = %d, want %d", got, n)
+	}
+	if n2, _ := s.Sweep(); n2 != 0 || s.FreedSegments() != int64(n) {
+		t.Fatalf("a second sweep frees %d; the total must stay at %d", n2, n)
+	}
+}

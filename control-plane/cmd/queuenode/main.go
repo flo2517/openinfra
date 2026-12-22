@@ -75,6 +75,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	listen := fs.String("listen", "127.0.0.1:0", "loopback address to serve on")
 	chainRPC := fs.String("chain-rpc", "", "the chain's JSON-RPC URL (required)")
 	pallet := fs.String("pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
+	sweepEvery := fs.Duration("sweep-every", time.Minute, "how often to free acked segments past retention; 0 turns the sweep off")
 	storeDir := fs.String("store-dir", "", "queue store directory (required)")
 	replayDir := fs.String("replay-dir", "", "replay cache directory (required)")
 	genesisHex := fs.String("genesis-hex", "", "chain genesis hash, 32 bytes hex (required)")
@@ -160,8 +161,34 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	}
 	defer node.Close()
 	fmt.Fprintf(out, "queue node serving on %s (leases read from the finalized chain)\n", node.Addr())
+	if *sweepEvery > 0 {
+		go sweepLoop(store, *sweepEvery, out, stop)
+	}
 	<-stop
 	return nil
+}
+
+// sweepLoop frees acked segments past retention on a timer and reports each
+// pass that freed something, with the running total. Without a consumer list
+// Sweep frees nothing, so the loop is harmless on a node with no policy.
+func sweepLoop(store *queuestore.Store, every time.Duration, out io.Writer, stop <-chan struct{}) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			n, err := store.Sweep()
+			if err != nil {
+				fmt.Fprintf(out, "sweep: %v\n", err)
+				continue
+			}
+			if n > 0 {
+				fmt.Fprintf(out, "sweep: freed %d segments (total %d)\n", n, store.FreedSegments())
+			}
+		}
+	}
 }
 
 func hex32(s string) ([32]byte, error) {

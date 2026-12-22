@@ -120,6 +120,8 @@ type Store struct {
 	lfiles map[string]fsFile // queueHex -> leases.log
 	trunc  []TruncationReport
 	closed bool
+	// freedSegments counts segments Sweep has freed since the store opened.
+	freedSegments int64
 }
 
 // Truncations returns every tail cut during Open, in the order they happened.
@@ -323,6 +325,7 @@ func (s *Store) Sweep() (int, error) {
 			s.queues[qh] -= freed
 			c.segs = c.segs[1:]
 			removed++
+			s.freedSegments++
 		}
 	}
 	return removed, nil
@@ -344,6 +347,13 @@ func (s *Store) segmentAckedByAll(c *chain, producer [32]byte, consumers [][32]b
 		}
 	}
 	return true
+}
+
+// FreedSegments returns how many segments Sweep has freed since the store opened.
+func (s *Store) FreedSegments() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.freedSegments
 }
 
 // Close releases every file handle.
