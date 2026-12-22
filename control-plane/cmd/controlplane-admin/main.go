@@ -68,6 +68,10 @@
 //     dev spec (no override flag: production validators propose and vote with
 //     their own tooling). Idempotent: already Verified/Active is a no-op
 //     (exit 0), a live identical proposal is resumed. make dev-up runs it.
+//   - set-dev-treasury: DEV TOOL. Sets pallet-escrow's treasury account when
+//     none is set (sudo-wrapped set_treasury_account), without which no escrow
+//     can be settled. Refuses any chain that is not a dev spec and never
+//     replaces an account. make dev-up runs it.
 //   - portal-key (ADR-027 Amendment 1): prints the public key an Agent
 //     operator pins to accept this Portal. Read-only, needs no credential.
 //
@@ -126,6 +130,8 @@ func run(args []string) error {
 		return runFundAccount(ctx, args)
 	case "set-on-chain-scheduling":
 		return runSetOnChainScheduling(ctx, args)
+	case "set-dev-treasury":
+		return runSetDevTreasury(ctx, args)
 	case "verify-provider":
 		return runVerifyProvider(ctx, args)
 	case "export-workload-log":
@@ -680,6 +686,68 @@ func runSetOnChainScheduling(ctx context.Context, args []string) error {
 	return nil
 }
 
+// runSetDevTreasury gives a development chain a treasury account, without which
+// no escrow can be settled (ADR-030: the fee is not zero by default). It never
+// replaces an account and refuses any chain that is not a dev spec: on a real
+// network, who receives the fees is the owner's and governance's choice.
+func runSetDevTreasury(ctx context.Context, args []string) error {
+	if len(args) != 2 {
+		return errors.New("usage: controlplane-admin set-dev-treasury <account-hex>")
+	}
+	account, err := parseAccountHex(args[1])
+	if err != nil {
+		return fmt.Errorf("parse account: %w", err)
+	}
+	rpcURL := os.Getenv("SUBSTRATE_RPC_URL")
+	if rpcURL == "" {
+		return errors.New("SUBSTRATE_RPC_URL is required")
+	}
+	signerKeyFile := os.Getenv("SUBSTRATE_SIGNER_KEY_FILE")
+	if signerKeyFile == "" {
+		return errors.New("SUBSTRATE_SIGNER_KEY_FILE is required (the dev chain's bridge/sudo key)")
+	}
+	chain, err := blockchainbridge.NewRPCClient(rpcURL, &http.Client{})
+	if err != nil {
+		return fmt.Errorf("configure Substrate RPC client: %w", err)
+	}
+	chainName, err := chain.SystemChain(ctx)
+	if err != nil {
+		return fmt.Errorf("read the chain spec name (system_chain): %w", err)
+	}
+	if !blockchainbridge.IsDevChainSpecName(chainName) {
+		return fmt.Errorf("REFUSING to set a treasury account: the chain at %s reports spec name %q, which is not a dev spec", rpcURL, chainName)
+	}
+	registrar, err := blockchainbridge.NewRegistrarFromPKCS8File(chain, signerKeyFile)
+	if err != nil {
+		return fmt.Errorf("configure bridge signer: %w", err)
+	}
+	// The bridge key also signs for the Control Plane, so a submission can
+	// lose its nonce: each attempt re-reads finalized state first.
+	const maxAttempts = 5
+	for attempt := 1; ; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		already, state, err := registrar.EnsureTreasuryAccount(attemptCtx, account)
+		cancel()
+		if err == nil {
+			if already {
+				fmt.Printf("a treasury account is already set (%x) -- nothing submitted\n", state.Account)
+			} else {
+				fmt.Printf("treasury account %x set (read back from finalized storage, head %s)\n", state.Account, state.Head)
+			}
+			return nil
+		}
+		if attempt >= maxAttempts {
+			return fmt.Errorf("set_treasury_account failed after %d attempts: %w", maxAttempts, err)
+		}
+		fmt.Fprintf(os.Stderr, "controlplane-admin: attempt %d failed (%v) -- retrying in 3s\n", attempt, err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
+
 // runVerifyProvider is ADR-049 Amendment 3's dev verification tool -- see the
 // package doc comment. Usage:
 //
@@ -810,5 +878,5 @@ func parseUpholdOrReject(value string) (bool, error) {
 }
 
 func usageError() error {
-	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> | fund-account <account-hex> <amount> | set-on-chain-scheduling --enable|--disable [--i-know-this-is-not-dev] | verify-provider <provider-hex> --validator-key <pem-file> [--validator-key <pem-file> ...] [--timeout <duration>] [--timelock-wait <duration>] | portal-key [agent-client-certificate.pem]>")
+	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> | fund-account <account-hex> <amount> | set-on-chain-scheduling --enable|--disable [--i-know-this-is-not-dev] | set-dev-treasury <account-hex> | verify-provider <provider-hex> --validator-key <pem-file> [--validator-key <pem-file> ...] [--timeout <duration>] [--timelock-wait <duration>] | portal-key [agent-client-certificate.pem]>")
 }
