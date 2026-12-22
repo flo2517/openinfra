@@ -34,8 +34,8 @@ type entry struct {
 
 // entryMessage is what an entry's tag covers: everything that says what the
 // object is, under the name it has. Holders are left out: they only say where
-// to ask, and whatever a node answers is checked against the blob id. A missing
-// or removed entry is not detected; that needs a sequence over the whole index.
+// to ask, and whatever a node answers is checked against the blob id. The
+// index as a whole has its own tag, which covers them.
 func entryMessage(name string, e entry) []byte {
 	message := []byte("openinfra-object-index-entry-v1\x00")
 	for _, field := range [][]byte{[]byte(name), e.ObjectID, e.BlobID, e.WrappedKey} {
@@ -73,8 +73,56 @@ func checkEntry(root *tenantsecrets.Root, name string, e entry) error {
 	return nil
 }
 
-// ErrIndexEntry refuses an index entry the secrets root did not write.
-var ErrIndexEntry = errors.New("tenantobjects: the index entry is not authentic")
+var (
+	// ErrIndex refuses an index the secrets root did not write.
+	ErrIndex = errors.New("tenantobjects: the index is not authentic")
+	// ErrIndexEntry refuses one of its entries; it is an ErrIndex.
+	ErrIndexEntry = fmt.Errorf("%w: an entry", ErrIndex)
+)
+
+// indexMessage is what the tag of a whole index covers: all of it, so that no
+// entry, holder or leftover blob can be added, changed or dropped, and the name
+// of its file, which is the bucket's, so that one bucket's index does not pass
+// for another's. An older copy of the same index still passes: nothing outside
+// the file says which is the latest.
+func indexMessage(path string, i index) ([]byte, error) {
+	i.Tag = nil
+	body, err := json.Marshal(i)
+	if err != nil {
+		return nil, fmt.Errorf("tenantobjects: encode the index: %w", err)
+	}
+	name := filepath.Base(path)
+	message := []byte("openinfra-object-index-v1\x00")
+	message = binary.BigEndian.AppendUint32(message, uint32(len(name))) //nolint:gosec // a file name
+	return append(append(message, name...), body...), nil
+}
+
+// namesNothing reports an index with nothing to read, ask for or delete.
+func (i index) namesNothing() bool { return len(i.Objects) == 0 && len(i.Leftovers) == 0 }
+
+// checkIndex verifies the tag of a whole index when the root is at hand.
+func checkIndex(root *tenantsecrets.Root, path string, i index) error {
+	if root == nil || (len(i.Tag) == 0 && i.namesNothing()) {
+		return nil
+	}
+	if len(i.Tag) == 0 {
+		return fmt.Errorf("%w: %s has no tag. If an earlier version of tenantctl wrote it, `tenantctl object seal` "+
+			"lists what it names before authenticating it; otherwise do not use it", ErrIndex, path)
+	}
+	message, err := indexMessage(path, i)
+	if err != nil {
+		return err
+	}
+	want, err := root.ObjectIndexTag(message)
+	if err != nil {
+		return err
+	}
+	if !hmac.Equal(i.Tag, want) {
+		return fmt.Errorf("%w: %s was changed, was written under another secrets root, or is not under its own file name",
+			ErrIndex, path)
+	}
+	return nil
+}
 
 type index struct {
 	Version int              `json:"version"`
@@ -84,6 +132,10 @@ type index struct {
 	// tenant could not name those blobs again, and they would count against its
 	// quota for good.
 	Leftovers []leftover `json:"leftovers,omitempty"`
+	// Sequence counts the writes of this index.
+	Sequence uint64 `json:"sequence,omitempty"`
+	// Tag authenticates the whole index; see indexMessage.
+	Tag []byte `json:"tag,omitempty"`
 }
 
 type leftover struct {

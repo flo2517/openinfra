@@ -2,18 +2,23 @@ package s3gateway
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/openinfra/network/internal/tenantsecrets"
 	"github.com/openinfra/network/pkg/tenantobjects"
 )
 
@@ -299,5 +304,65 @@ func TestStoreErrorsAreServerErrorsWithoutDetail(t *testing.T) {
 	f.expect(w, http.StatusServiceUnavailable, "ServiceUnavailable")
 	if strings.Contains(w.Body.String(), "tenantobjects") {
 		t.Fatal(w.Body)
+	}
+}
+
+type noNodes struct{}
+
+func (noNodes) NodeKey(context.Context, [32]byte) ([32]byte, error) {
+	return [32]byte{}, errors.New("no node")
+}
+
+// With the real store, a body that does not match is refused before the store
+// writes anything or asks a node: its index is written first thing once the
+// whole body has been read.
+func TestABodyThatDoesNotMatchNeverReachesTheIndex(t *testing.T) {
+	root, err := tenantsecrets.GenerateRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nodes []tenantobjects.NodeAddress
+	for account := range byte(tenantobjects.Replicas) {
+		nodes = append(nodes, tenantobjects.NodeAddress{Account: [32]byte{account + 1}, HostPort: "127.0.0.1:1"})
+	}
+	directory := t.TempDir()
+	gateway, err := New(Config{
+		Credentials: testCredentials, Directory: directory, Nodes: nodes,
+		Open: func(index string) (Bucket, error) {
+			return tenantobjects.Open(tenantobjects.Config{IndexPath: index, Root: root, Key: key, Keys: noNodes{}})
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fixture{t: t, gateway: gateway, directory: directory}
+	index := filepath.Join(directory, "bucket.json")
+	untouched := func() {
+		t.Helper()
+		if left, err := os.ReadDir(directory); err != nil || len(left) != 0 {
+			t.Fatalf("the refused body left %v (%v)", left, err)
+		}
+	}
+
+	r := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:9000/bucket/k", strings.NewReader("tampered"))
+	sum := sha256.Sum256([]byte("original"))
+	sign(r, hex.EncodeToString(sum[:]))
+	w := httptest.NewRecorder()
+	gateway.ServeHTTP(w, r)
+	f.expect(w, http.StatusBadRequest, "BadDigest")
+	untouched()
+	f.expect(f.do(http.MethodPut, "/bucket/k", "hello", "X-Amz-Checksum-Crc32", "AAAAAA=="),
+		http.StatusBadRequest, "BadDigest")
+	untouched()
+
+	// The same store does go to the nodes, and writes its index, for a body
+	// that matches.
+	f.expect(f.do(http.MethodPut, "/bucket/k", "hello"), http.StatusServiceUnavailable, "ServiceUnavailable")
+	if _, err := os.Stat(index); err != nil {
+		t.Fatal(err)
 	}
 }

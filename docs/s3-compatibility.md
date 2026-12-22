@@ -64,4 +64,5 @@ Presigned URLs are refused (`403`).
 - **Durability** is that of [the storage layer](../deployments/object-storage.md): three copies, two needed for a success, **no retention promise**.
 - **Writes** to one bucket run one at a time.
 - **Checksums** sent with an upload (CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256) are verified. None is returned on a download.
-- The plaintext of a download passes through a private temporary directory under `--buckets`, removed after the answer. A gateway that is killed leaves it until the next start.
+- The plaintext of a download passes through a private temporary directory under `--buckets`, deleted (not overwritten) after the answer. A gateway that is killed leaves it until the next start.
+- **The signature does not always cover the body.** A body whose SHA-256 the client signs is verified, as is every checksum sent with it, but `UNSIGNED-PAYLOAD` is accepted, as AWS clients use it for some uploads. Whoever captures such a signed request on your machine can send it again with another body for 15 minutes. Run the gateway on a machine whose other users you trust, and keep it running while clients use its port.

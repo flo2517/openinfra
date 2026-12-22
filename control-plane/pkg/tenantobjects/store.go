@@ -128,7 +128,7 @@ func failures(all []NodeFailure) error {
 
 // List returns the objects of the index, by name.
 func (s *Store) List() ([]Object, error) {
-	loaded, err := loadIndex(s.indexPath)
+	loaded, err := s.load()
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +242,7 @@ func (s *Store) Put(ctx context.Context, name string, source io.Reader, nodes []
 		return result, err
 	}
 	defer unlock()
-	loaded, err := loadIndex(s.indexPath)
+	loaded, err := s.load()
 	if err != nil {
 		return result, err
 	}
@@ -295,7 +295,7 @@ func (s *Store) Put(ctx context.Context, name string, source io.Reader, nodes []
 		candidates[i] = address.String()
 	}
 	loaded.setLeftover(id[:], candidates)
-	if err := loaded.save(s.indexPath); err != nil {
+	if err := s.save(&loaded); err != nil {
 		return result, err
 	}
 	var attempted []string
@@ -319,7 +319,7 @@ func (s *Store) Put(ctx context.Context, name string, source io.Reader, nodes []
 		// A failed upload may still have landed: ask every node tried.
 		unconfirmed := s.deleteBlob(ctx, attempted, id)
 		loaded.setLeftover(id[:], nodesOf(unconfirmed))
-		saveErr := loaded.save(s.indexPath)
+		saveErr := s.save(&loaded)
 		left := slices.DeleteFunc(unconfirmed, func(f NodeFailure) bool { return !slices.Contains(result.Holders, f.Node) })
 		err := fmt.Errorf("%w: %d of %d: %w", ErrQuorum, len(result.Holders), Replicas, failures(result.Failures))
 		if len(left) > 0 {
@@ -343,7 +343,7 @@ func (s *Store) Put(ctx context.Context, name string, source io.Reader, nodes []
 	if replaced {
 		loaded.setLeftover(previous.BlobID, previous.Holders)
 	}
-	if err := loaded.save(s.indexPath); err != nil {
+	if err := s.save(&loaded); err != nil {
 		s.deleteBlob(ctx, result.Holders, id)
 		return PutResult{Failures: result.Failures}, err
 	}
@@ -355,7 +355,7 @@ func (s *Store) Put(ctx context.Context, name string, source io.Reader, nodes []
 }
 
 func (s *Store) entry(name string) (entry, Hash, error) {
-	loaded, err := loadIndex(s.indexPath)
+	loaded, err := s.load()
 	if err != nil {
 		return entry{}, Hash{}, err
 	}
@@ -449,15 +449,15 @@ func (s *Store) Get(ctx context.Context, name, destination string) ([]NodeFailur
 // only copy of the wrapped key, then asks the holders to delete. It returns the
 // holders that did not confirm; their ciphertext can no longer be opened.
 func (s *Store) Remove(ctx context.Context, name string) ([]NodeFailure, error) {
-	if s.dialer == nil {
-		return nil, errors.New("tenantobjects: remove needs the storage key")
+	if s.dialer == nil || s.root == nil {
+		return nil, errors.New("tenantobjects: remove needs the storage key and the secrets root")
 	}
 	unlock, err := lockIndex(s.indexPath)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-	loaded, err := loadIndex(s.indexPath)
+	loaded, err := s.load()
 	if err != nil {
 		return nil, err
 	}
@@ -470,7 +470,7 @@ func (s *Store) Remove(ctx context.Context, name string) ([]NodeFailure, error) 
 	if !damaged {
 		loaded.setLeftover(e.BlobID, e.Holders)
 	}
-	if err := loaded.save(s.indexPath); err != nil {
+	if err := s.save(&loaded); err != nil {
 		return nil, err
 	}
 	if damaged {
@@ -494,13 +494,55 @@ func nodesOf(failed []NodeFailure) []string {
 // deleting a blob twice is harmless.
 func (s *Store) settle(loaded *index, blob []byte, failed []NodeFailure) {
 	loaded.setLeftover(blob, nodesOf(failed))
-	_ = loaded.save(s.indexPath)
+	_ = s.save(loaded)
 }
 
-// Seal authenticates the entries that carry no tag, written before entries had
-// one. It is the tenant saying that the index is as they left it, so it is
-// never done on its own. It returns how many it sealed.
-func (s *Store) Seal() (int, error) {
+// load reads the index and, with the secrets root at hand, checks that the
+// root wrote it.
+func (s *Store) load() (index, error) {
+	loaded, err := loadIndex(s.indexPath)
+	if err != nil {
+		return loaded, err
+	}
+	return loaded, checkIndex(s.root, s.indexPath, loaded)
+}
+
+// save authenticates the index and writes it. Every write needs the root: an
+// index written without it would be refused by the next read.
+func (s *Store) save(i *index) error {
+	i.Sequence++
+	message, err := indexMessage(s.indexPath, *i)
+	if err != nil {
+		return err
+	}
+	if i.Tag, err = s.root.ObjectIndexTag(message); err != nil {
+		return err
+	}
+	return i.save(s.indexPath)
+}
+
+// SealReport is everything an index that is not authenticated names, for its
+// owner to check before vouching for it.
+type SealReport struct {
+	Objects []Object
+	// Leftovers are blobs `prune` would ask the listed nodes to delete.
+	Leftovers []SealLeftover
+}
+
+// SealLeftover is one blob no object names and the nodes that may hold it.
+type SealLeftover struct {
+	BlobID []byte
+	Nodes  []string
+}
+
+// ErrNotSealed means Seal was not confirmed and changed nothing.
+var ErrNotSealed = errors.New("tenantobjects: the index was left as it is")
+
+// Seal authenticates an index written before indexes were, once confirm has
+// accepted what it names, and returns the number of its objects. It changes
+// nothing in an index the root already vouches for, and refuses one whose tag
+// does not verify.
+func (s *Store) Seal(confirm func(SealReport) bool) (int, error) {
 	if s.root == nil {
 		return 0, errors.New("tenantobjects: seal needs the secrets root")
 	}
@@ -513,27 +555,43 @@ func (s *Store) Seal() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	sealed := 0
+	if len(loaded.Tag) != 0 || loaded.namesNothing() {
+		return len(loaded.Objects), checkIndex(s.root, s.indexPath, loaded)
+	}
+	var report SealReport
 	for name, e := range loaded.Objects {
 		if len(e.Tag) != 0 {
-			continue
+			if err := checkEntry(s.root, name, e); err != nil {
+				return 0, err
+			}
+		} else {
+			// A key that does not open under this root is not this tenant's.
+			// One that does proves nothing: anyone can wrap a key to the root.
+			if len(e.ObjectID) != tenantsecrets.ObjectIDSize {
+				return 0, fmt.Errorf("tenantobjects: the index entry of %q is damaged", name)
+			}
+			key, err := s.root.UnwrapObjectKey([tenantsecrets.ObjectIDSize]byte(e.ObjectID), e.WrappedKey)
+			if err != nil {
+				return 0, fmt.Errorf("tenantobjects: the key of %q does not open under this root: %w", name, err)
+			}
+			key.Zero()
 		}
-		// Only a key that opens under this root is taken as this tenant's.
-		if len(e.ObjectID) != tenantsecrets.ObjectIDSize {
-			return 0, fmt.Errorf("tenantobjects: the index entry of %q is damaged", name)
-		}
-		key, err := s.root.UnwrapObjectKey([tenantsecrets.ObjectIDSize]byte(e.ObjectID), e.WrappedKey)
-		if err != nil {
-			return 0, fmt.Errorf("tenantobjects: the key of %q does not open under this root: %w", name, err)
-		}
-		key.Zero()
+		report.Objects = append(report.Objects, describe(name, e))
+	}
+	sort.Slice(report.Objects, func(i, j int) bool { return report.Objects[i].Name < report.Objects[j].Name })
+	for _, l := range loaded.Leftovers {
+		report.Leftovers = append(report.Leftovers, SealLeftover{slices.Clone(l.BlobID), slices.Clone(l.Nodes)})
+	}
+	if confirm == nil || !confirm(report) {
+		return 0, ErrNotSealed
+	}
+	for name, e := range loaded.Objects {
 		if err := tagEntry(s.root, name, &e); err != nil {
 			return 0, err
 		}
 		loaded.Objects[name] = e
-		sealed++
 	}
-	return sealed, loaded.save(s.indexPath)
+	return len(loaded.Objects), s.save(&loaded)
 }
 
 // PruneResult is what a prune left.
@@ -547,15 +605,16 @@ type PruneResult struct {
 // Prune asks again for every deletion that was not confirmed.
 func (s *Store) Prune(ctx context.Context) (PruneResult, error) {
 	var result PruneResult
-	if s.dialer == nil {
-		return result, errors.New("tenantobjects: prune needs the storage key")
+	// What it deletes is named by the index, which the root must vouch for.
+	if s.dialer == nil || s.root == nil {
+		return result, errors.New("tenantobjects: prune needs the storage key and the secrets root")
 	}
 	unlock, err := lockIndex(s.indexPath)
 	if err != nil {
 		return result, err
 	}
 	defer unlock()
-	loaded, err := loadIndex(s.indexPath)
+	loaded, err := s.load()
 	if err != nil {
 		return result, err
 	}
@@ -576,7 +635,7 @@ func (s *Store) Prune(ctx context.Context) (PruneResult, error) {
 		}
 		result.Failures = append(result.Failures, failed...)
 	}
-	return result, loaded.save(s.indexPath)
+	return result, s.save(&loaded)
 }
 
 // AuditResult is one holder's answer to a challenge. A nil Err means it proved
@@ -628,21 +687,21 @@ type RepairResult struct {
 
 // Repair reads every holder's copy in full, rewrites the damaged or missing
 // ones and, if fewer than Replicas are good, copies the blob to other nodes of
-// distinct accounts from candidates. It needs no key: it moves ciphertext.
+// distinct accounts from candidates. It moves ciphertext: it opens nothing.
 //
 // A holder that could not be repaired stays in the index, so that Remove still
 // asks it to delete.
 func (s *Store) Repair(ctx context.Context, name string, candidates []NodeAddress) (RepairResult, error) {
 	var result RepairResult
-	if s.dialer == nil {
-		return result, errors.New("tenantobjects: repair needs the storage key")
+	if s.dialer == nil || s.root == nil {
+		return result, errors.New("tenantobjects: repair needs the storage key and the secrets root")
 	}
 	unlock, err := lockIndex(s.indexPath)
 	if err != nil {
 		return result, err
 	}
 	defer unlock()
-	loaded, err := loadIndex(s.indexPath)
+	loaded, err := s.load()
 	if err != nil {
 		return result, err
 	}
@@ -700,7 +759,7 @@ func (s *Store) Repair(ctx context.Context, name string, candidates []NodeAddres
 		}
 	}
 	loaded.Objects[name] = e
-	if err := loaded.save(s.indexPath); err != nil {
+	if err := s.save(&loaded); err != nil {
 		return result, err
 	}
 	if len(good) < Replicas {

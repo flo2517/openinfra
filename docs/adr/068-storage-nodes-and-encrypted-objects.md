@@ -130,6 +130,13 @@ for SigV4. A Portal may only relay ciphertext through the storage protocol.
 It serves the operations of ADR-055 §5 and answers `NotImplemented` to every other one. `ETag` is
 `blob_id`. It has one local namespace per bucket name and no byte-range reads (ADR-055 open question 10).
 
+**Limit: the signature does not always cover the body.** The gateway verifies the SHA-256 of a body whenever
+the client signs one, and every `x-amz-checksum-*` the client sends, but it also accepts `UNSIGNED-PAYLOAD`:
+AWS clients use it by default for some uploads (the AWS CLI 2's `s3 cp`, boto3's multipart parts), and
+refusing it would shut them out. Whoever obtains such a signed request can send it again with another body
+within the 15-minute signature window. Getting one takes reading the machine's loopback traffic, which takes
+administrator rights there, or listening on the gateway's port while the gateway is not running.
+
 ### 9. Slices
 
 | Slice | Content | Needs |
