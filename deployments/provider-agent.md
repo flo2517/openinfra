@@ -130,6 +130,8 @@ The light client checks finality and state itself, so a boot peer cannot forge e
 
 Two configured peers do not prove two honest ones. Finality proofs protect against forged state. The rule only makes keeping an Agent on stale state more expensive. The staleness bound (`max_finality_stale_secs`) refuses new work on its own in every mode.
 
+The staleness bound covers a finalized head that stops. It does not cover a head that is slowed down: a head that still moves, but one block every few minutes instead of one every few seconds, counts as healthy. A check on the finalized block's timestamp for that case is planned as a separate change.
+
 ### Phase B (pull) dispatch — `chain_mode: pull` (ADR-044 §4, issue #228)
 
 `pull` is Phase B's mode: **verify's checks and confirmations, plus the watch loop and the fail-closed abandon path**. The Agent then learns what to run from **finalized chain state**, not from the Control Plane:

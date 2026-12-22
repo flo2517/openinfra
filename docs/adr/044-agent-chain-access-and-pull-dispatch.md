@@ -514,9 +514,9 @@ The pallet has no suspended or unbonding state. A gateway is either registered w
 
 The Agent reads no other gateway state and writes nothing to the chain. If the registry cannot be read or does not decode, the Agent refuses every challenge. It keeps no cache of entries and does not fall back to an unsigned answer.
 
-## Amendment 5 — the eclipse rule for the light client source (Proposed, 2026-12-22)
+## Amendment 5 — the eclipse rule for the light client source (Accepted, 2026-12-22)
 
-**Status: Proposed.** The coordinator approved the rule's shape on 2026-12-22. Security reads it before merge; it is not yet accepted.
+**Status: Accepted, decided by the coordinator under Florian's delegation (2026-12-22).** Security has no objection to the code with `warn` as the default. The limits below were added after that review, as text only.
 
 **Context.** The light source verifies GRANDPA finality and every storage read against the finalized state root (§1, §2). A boot peer therefore cannot forge state or finality. It can still withhold blocks, and if every peer an Agent dials is controlled by one party, that party can keep the Agent on a stale view that is still valid. The wall-clock bound in the readiness gate (§5, `FinalityStalled`) already refuses new work once the finalized head stops moving. This amendment raises the cost of the remaining attack, an eclipse by a few boot peers.
 
@@ -533,6 +533,10 @@ The Agent reads no other gateway state and writes nothing to the chain. If the r
 **What running workloads see.** Neither mode stops a running workload, and signed stops are never refused by this rule.
 
 **What the rule does not prove.** Two configured peers do not prove two honest ones. Finality proofs protect against forged state. The census only makes keeping an Agent on stale state more expensive.
+
+**Limits.**
+- The pin fixes the bytes of the spec file, not the chain's history. A pinned spec with an old starting point does not stop a branch signed by a former authority set. The staleness bound is the only guard against that case.
+- The census counts the boot peers listed in the spec, not the peers the Agent is really connected to. A spec can list two peers that never answer, and the rule counts both.
 
 **Rollout.**
 - This release ships `warn` as the default, so no Agent stops taking leases on upgrade.
