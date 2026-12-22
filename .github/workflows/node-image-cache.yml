@@ -26,13 +26,25 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      # Same build argument as e2e-suites.yml: empty on main.
-      NODE_FEATURES: ""
+      # Same build argument as deployments/docker-compose.yml's blockchain-node
+      # (fast-governance) and e2e-suites.yml. The cache must be built with the
+      # same arguments the stack builds with, or its layers never match.
+      NODE_FEATURES: "fast-governance"
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Check the node build argument against docker-compose.yml
+        run: |
+          set -euo pipefail
+          compose_value="$(grep -E '^[[:space:]]+NODE_FEATURES:' deployments/docker-compose.yml | head -1 | sed -E 's/.*NODE_FEATURES:[[:space:]]*//; s/[[:space:]]+$//')"
+          if [[ "$compose_value" != "$NODE_FEATURES" ]]; then
+            echo "NODE_FEATURES is '$NODE_FEATURES' in this workflow but '$compose_value' in deployments/docker-compose.yml" >&2
+            exit 1
+          fi
+          echo "node build argument matches docker-compose.yml: '$NODE_FEATURES'"
 
       - name: Compute the node cache key
         id: key

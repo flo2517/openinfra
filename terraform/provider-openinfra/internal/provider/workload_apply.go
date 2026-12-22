@@ -114,22 +114,44 @@ func (r *WorkloadResource) Create(ctx context.Context, req resource.CreateReques
 		resp.Diagnostics.AddError("openinfra_workload salt", "the spec salt must be 32 bytes")
 		return
 	}
+	// Each attribute is checked against the width its wire field carries before
+	// anything is signed, so an out-of-range value is refused rather than wrapped.
+	cpuMillicores, err := boundedAttr("cpu_millicores", m.CPUMillicores.ValueInt64(), 1<<32-1)
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload cpu_millicores", err.Error())
+		return
+	}
+	ramMB, err := boundedAttr("ram_mb", m.RAMMB.ValueInt64(), 1<<63-1)
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload ram_mb", err.Error())
+		return
+	}
+	storageGB, err := boundedAttr("storage_gb", m.StorageGB.ValueInt64(), 1<<63-1)
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload storage_gb", err.Error())
+		return
+	}
+	durationBlocks, err := boundedAttr("duration_blocks", m.DurationBlocks.ValueInt64(), 1<<32-1)
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload duration_blocks", err.Error())
+		return
+	}
 	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
 		Spec: tenantclient.SpecInputs{
 			WorkloadID: workloadID,
 			Image:      m.Image.ValueString(),
-			CPUCores:   float32(m.CPUMillicores.ValueInt64()) / 1000.0,
-			MemoryMB:   m.RAMMB.ValueInt64(),
+			CPUCores:   float32(cpuMillicores) / 1000.0,
+			MemoryMB:   ramMB,
 			Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
 		},
 		Salt: salt,
 		Params: tenantclient.ScheduleParams{
 			Profile:          defaultProfile,
-			CPUMillicores:    uint32(m.CPUMillicores.ValueInt64()),
-			RAMMB:            uint64(m.RAMMB.ValueInt64()),
-			StorageGB:        uint64(m.StorageGB.ValueInt64()),
+			CPUMillicores:    uint32(cpuMillicores),
+			RAMMB:            uint64(ramMB),
+			StorageGB:        uint64(storageGB),
 			Zone:             m.Zone.ValueString(),
-			DurationBlocks:   uint32(m.DurationBlocks.ValueInt64()),
+			DurationBlocks:   uint32(durationBlocks),
 			DeliveryLocators: mailboxes,
 		},
 		WaitTimeout:  submitWait,
