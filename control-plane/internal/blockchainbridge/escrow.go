@@ -571,10 +571,15 @@ const settlementColumns = `settlement_id, lease_id, sequence, evidence_id, kind,
 func (s *settlementStore) claimQueued(ctx context.Context, limit int, backoff time.Duration) ([]claimedSettlement, error) {
 	rows, err := s.pool.Query(ctx, `
 		WITH candidate AS (
-			SELECT settlement_id FROM escrow_settlements
-			WHERE status = $1
-			  AND (attempts = 0 OR updated_at <= now() - $2::interval)
-			ORDER BY created_at
+			SELECT cand.settlement_id FROM escrow_settlements AS cand
+			WHERE cand.status = $1
+			  AND (cand.attempts = 0 OR cand.updated_at <= now() - $2::interval)
+			  AND NOT EXISTS (
+			    SELECT 1 FROM escrow_settlements AS earlier
+			    WHERE earlier.lease_id = cand.lease_id
+			      AND earlier.sequence < cand.sequence
+			      AND earlier.status IN ($5, $6))
+			ORDER BY cand.created_at
 			FOR UPDATE SKIP LOCKED
 			LIMIT $3
 		)
@@ -585,7 +590,8 @@ func (s *settlementStore) claimQueued(ctx context.Context, limit int, backoff ti
 		RETURNING es.settlement_id, es.lease_id, es.sequence, es.evidence_id, es.kind, es.period_start,
 		          es.period_end, es.charge_total, es.onchain_start, es.onchain_end, es.status, es.tx_hash,
 		          es.block_number, es.block_hash, es.attempts, es.last_error, es.created_at, es.updated_at`,
-		settlementStatusQueued, backoff.String(), limit, settlementStatusSubmitting)
+		settlementStatusQueued, backoff.String(), limit, settlementStatusSubmitting,
+		settlementStatusQueued, settlementStatusSubmitting)
 	if err != nil {
 		return nil, err
 	}
@@ -1014,18 +1020,6 @@ func (r *SettlementRelay) processSettlementRow(ctx context.Context, claimed clai
 	}
 	if err := r.store.recordConversion(ctx, settlement.SettlementID, start, end); err != nil {
 		return outcomeRequeued, err
-	}
-
-	// Outbox-side ordering check (design §3.3): a sequence the outbox
-	// already settled or superseded for this lease can never be accepted
-	// again.
-	maxSequence, found, err := r.store.maxAcceptedSequence(ctx, settlement.LeaseID)
-	if err != nil {
-		return outcomeRequeued, err
-	}
-	if found && settlement.Sequence <= maxSequence {
-		return r.supersedeRow(ctx, settlement,
-			fmt.Sprintf("outbox already holds sequence %d for this lease", maxSequence))
 	}
 
 	// Chain-side pre-read: the escrow is the authority on what it has

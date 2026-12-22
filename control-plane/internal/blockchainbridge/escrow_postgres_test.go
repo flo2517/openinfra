@@ -347,3 +347,41 @@ func TestRecordConversionAndInclusion(t *testing.T) {
 		t.Fatalf("status = %s, want submitting (inclusion is not finality)", stored.Status)
 	}
 }
+
+// A later sequence of a lease must not overtake an earlier one that is still
+// queued (in its backoff) or submitting: the chain applies evidence in
+// sequence order, so an earlier period claimed later would never be paid.
+func TestClaimQueuedHoldsALaterSequenceBehindAnEarlierOne(t *testing.T) {
+	ctx, f := newSettlementFixture(t)
+	first := f.seedSettlement(t, 42, 1, settlementKindStream, settlementStatusQueued, 1, 0)
+	f.seedSettlement(t, 42, 2, settlementKindStream, settlementStatusQueued, 0, 0)
+	store := &settlementStore{pool: f.pool}
+
+	claimed, err := store.claimQueued(ctx, 10, time.Minute)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if len(claimed) != 0 {
+		t.Fatalf("claimed %d rows while sequence 1 waits out its backoff, want 0", len(claimed))
+	}
+
+	if _, err := f.pool.Exec(ctx,
+		`UPDATE escrow_settlements SET updated_at = now() - interval '2 minutes' WHERE settlement_id = $1`, first); err != nil {
+		t.Fatalf("age sequence 1: %v", err)
+	}
+	claimed, err = store.claimQueued(ctx, 10, time.Minute)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if len(claimed) != 1 || claimed[0].Settlement.Sequence != 1 {
+		t.Fatalf("claimed %+v, want only sequence 1", claimed)
+	}
+
+	claimed, err = store.claimQueued(ctx, 10, time.Minute)
+	if err != nil {
+		t.Fatalf("claim while sequence 1 is submitting: %v", err)
+	}
+	if len(claimed) != 0 {
+		t.Fatalf("claimed sequence %d while sequence 1 is submitting, want none", claimed[0].Settlement.Sequence)
+	}
+}
