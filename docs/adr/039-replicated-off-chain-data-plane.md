@@ -825,7 +825,7 @@ Decision.
    - `GOVERNANCE`, `PROVIDER_STATEMENT`, `PROVIDER_FAULT`, `ABANDONED`. v3.0 implements no check for these. K9 reports them as `not verified`. Each needs its own exact check in a later amendment before it can pass.
    A reason check compares with the anchor, which the provider picks when it signs. K9 proves that the label agrees with the chain, not when the container stopped. A pass is never a proof of uptime.
 
-4. **Reading state.** A call found in a block body does not prove that it succeeded. K9 uses the lease record and `TerminalLeaseBlocks`, which are never removed, and reads only the one block body it needs. No archive node is needed. If that block's body is pruned, K9 reports `not verified`. A tenant call in a block after the anchor does not pass.
+4. **Reading state.** A call found in a block body does not prove that it succeeded. K9 uses the lease record and `TerminalLeaseBlocks`, which are never removed, and reads only the one block body it needs. No archive node is needed. If that block's body is pruned, K9 reports `not verified`. A tenant call in a block after the anchor does not pass. A verifier that looks for a call of an identity in a block also looks inside `act_as` (pallet-keys). It counts that call only if the extrinsic succeeded and its signer was the identity's present key at that block (`KeyHistory`). The pallet emits `ActedAs { identity, key }` on success. A call whose wrapper the verifier does not know is refused, never skipped as if absent.
 
 5. **Signer.** K9 checks that the entry's signer is the provider of the lease it anchors to. Today the anchor check only looks whether the lease id exists (EA5). The code PR adds the provider check.
 
