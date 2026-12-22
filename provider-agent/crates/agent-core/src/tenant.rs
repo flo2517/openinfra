@@ -7,7 +7,7 @@
 /// (`VerifiedSpec::tenant` in `agent-chain`). Never from a field of a
 /// request, and never from a lease the Control Plane pushes: the account on
 /// a custodial lease is the Control Plane's own, shared by all its users.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TenantAccount([u8; 32]);
 
 impl TenantAccount {

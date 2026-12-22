@@ -1,3 +1,11 @@
+pub mod function_tie;
+pub mod image_layers_switch;
+pub mod layer_fetch;
+pub mod lease_layers;
+pub mod lease_mirror;
+pub mod oci_mirror;
+pub mod tenant;
+pub use tenant::TenantAccount;
 pub mod alarm;
 pub mod callerauth;
 pub mod challenge_gate;
@@ -22,7 +30,6 @@ pub mod queue_entry;
 pub mod secret_pull;
 pub mod secret_rotation;
 pub mod secret_update;
-pub mod tenant;
 pub mod tenant_metrics;
 pub mod trusted_file;
 
@@ -30,7 +37,6 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub use portal_keys::{PortalKeyError, PortalKeys};
-pub use tenant::TenantAccount;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AgentConfig {

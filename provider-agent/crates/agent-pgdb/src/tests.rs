@@ -19,6 +19,12 @@ struct FakeEngine {
 
 #[async_trait]
 impl ContainerEngine for FakeEngine {
+    async fn remove_image_reference(&self, _reference: &str) -> Result<(), ExecutorError> {
+        Ok(())
+    }
+    async fn image_references(&self) -> Result<Vec<String>, ExecutorError> {
+        Ok(Vec::new())
+    }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
         self.calls.lock().unwrap().push("create".into());
         self.created.lock().unwrap().push(spec.clone());

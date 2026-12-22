@@ -196,6 +196,11 @@ pub trait ContainerEngine: Send + Sync {
     async fn stop(&self, container_id: &str) -> Result<(), ExecutorError>;
     async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError>;
     async fn remove(&self, container_id: &str) -> Result<(), ExecutorError>;
+    /// Untags one image reference (ADR-077 J3). Never forced: Docker refuses while a
+    /// container still uses the image, and that refusal is kept as an error.
+    async fn remove_image_reference(&self, reference: &str) -> Result<(), ExecutorError>;
+    /// Every image reference Docker holds on this host.
+    async fn image_references(&self) -> Result<Vec<String>, ExecutorError>;
     /// ADR-025 §2: this workload's cumulative bandwidth counters, read
     /// from the host side of its veth pair. See `bandwidth::read_bandwidth`
     /// for the exact mechanism.
@@ -1176,6 +1181,31 @@ impl ContainerEngine for BollardEngine {
             .map_err(container_error)
     }
 
+    async fn remove_image_reference(&self, reference: &str) -> Result<(), ExecutorError> {
+        match self.docker.remove_image(reference, None, None).await {
+            Ok(_) => Ok(()),
+            // Already gone: the removal is done.
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(()),
+            Err(error) => Err(container_error(error)),
+        }
+    }
+
+    async fn image_references(&self) -> Result<Vec<String>, ExecutorError> {
+        let images = self
+            .docker
+            .list_images::<String>(None)
+            .await
+            .map_err(container_error)?;
+        // Images pulled by digest (the mirror's references) appear under RepoDigests,
+        // not RepoTags, so both lists are read (IW1).
+        Ok(images
+            .into_iter()
+            .flat_map(|image| image.repo_tags.into_iter().chain(image.repo_digests))
+            .collect())
+    }
+
     async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError> {
         let response = self
             .docker
@@ -1500,8 +1530,26 @@ pub enum ExecutorError {
     VmDisabled,
 }
 
+/// The file, in the blob folder, that remembers the mirror address of the last start.
+const MIRROR_ADDRESS_FILE: &str = ".mirror-address";
+
+/// The layer records the loopback mirror serves from, and the mirror's address.
+/// Set only when the owner turned the mirror on (ADR-077).
+#[derive(Clone)]
+pub struct ImageLayerRecords {
+    pub records: Arc<std::sync::RwLock<agent_core::lease_layers::LeaseLayers>>,
+    pub mirror: String,
+    /// The folder the layer fetch writes blobs into, one file per digest.
+    pub blob_dir: std::path::PathBuf,
+    /// ID2: the disk limit for stored layers, from the switch (`OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES`).
+    pub disk_limit_bytes: u64,
+}
+
 pub struct DockerExecutor {
     engine: Arc<dyn ContainerEngine>,
+    /// ADR-077: `None` unless the mirror is on. Then lease end removes this
+    /// lease's references, and start-up removes stale ones.
+    image_layers: Option<ImageLayerRecords>,
     state: Arc<LocalState>,
     settings: ExecutorSettings,
     /// ADR-051: where this executor materializes a workload's secrets.
@@ -1577,6 +1625,7 @@ impl DockerExecutor {
             secret_store: SecretStore::new(settings.secrets_dir.clone()),
             settings,
             gpu_devices: Vec::new(),
+            image_layers: None,
             operation_lock: Mutex::new(()),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
@@ -1599,11 +1648,211 @@ impl DockerExecutor {
             secret_store: SecretStore::new(settings.secrets_dir.clone()),
             settings,
             gpu_devices: Vec::new(),
+            image_layers: None,
             operation_lock: Mutex::new(()),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
             network_meters: Default::default(),
         })
+    }
+
+    /// Stop with the operation lock already held. `stop` adds the ADR-077 lease-end hook.
+    async fn stop_locked(&self, workload_id: &str) -> Result<()> {
+        // ADR-028 §4: Stop is idempotent for a workload_id already
+        // Stopped/Failed, and for one this Agent has never heard of --
+        // stopping something that is already stopped, or that isn't (or
+        // is no longer) known here, is not a failure condition. This is
+        // what makes a Stop redelivered after a reconnect a safe no-op
+        // rather than a surfaced error.
+        let mut record = match self.state.workload(workload_id) {
+            Ok(record) => record,
+            Err(LocalStateError::WorkloadNotFound(_)) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if record.runtime != WorkloadRuntime::Container {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "workload {workload_id} is not a container workload"
+            ))
+            .into());
+        }
+        if record.phase == WorkloadPhase::Stopped {
+            return Ok(());
+        }
+        let Some(container_id) = record.container_id.clone() else {
+            // Nothing was created (the deploy failed or never finished):
+            // there is only the record to close.
+            self.erase_secrets(workload_id);
+            record.phase = WorkloadPhase::Stopped;
+            self.state.store_workload(&record)?;
+            return Ok(());
+        };
+        // A failed workload stays failed, but what it left behind goes.
+        if record.phase == WorkloadPhase::Failed {
+            self.discard_container(&mut record).await;
+            self.state.store_workload(&record)?;
+            return Ok(());
+        }
+        record.phase = WorkloadPhase::Stopping;
+        self.state.store_workload(&record)?;
+        // Issue #17: a stopped container is also removed, or it stays on the
+        // host forever. A container that no longer exists is already both.
+        match self.stop_and_remove(&container_id).await {
+            Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+        // ADR-051 §5: the secrets are erased once the container that mounted
+        // them is gone (idempotent: a workload without secrets has no
+        // directory).
+        self.erase_secrets(workload_id);
+        record.phase = WorkloadPhase::Stopped;
+        self.state.store_workload(&record)?;
+        info!(%workload_id, %container_id, "Docker confirmed workload stopped");
+        Ok(())
+    }
+
+    /// Turns on the layer records (ADR-077). Without this call nothing is removed.
+    pub fn with_image_layers(mut self, layers: ImageLayerRecords) -> Self {
+        self.image_layers = Some(layers);
+        self
+    }
+
+    /// Lease end for one workload (J3, IW1, IW4). The serving record is dropped at once,
+    /// so the listener refuses the lease. Its references stay pending until Docker
+    /// confirms each removal, and every pending reference is retried here. Blobs no live
+    /// lease covers are deleted. A failure is logged and never blocks the stop.
+    async fn release_image_layers(&self, workload_id: &str) {
+        if self.image_layers.is_none() {
+            return;
+        }
+        let record = match self.state.workload(workload_id) {
+            Ok(record) => record,
+            Err(error) => {
+                warn!(%workload_id, %error, "image layers: no record to end the lease from");
+                return;
+            }
+        };
+        let Ok(lease) = record.lease_id.parse::<u64>() else {
+            return;
+        };
+        self.release_lease_layers(lease).await;
+    }
+
+    /// Ends a lease's image layers by its on-chain number: its references go pending, its
+    /// blobs are deleted unless another live lease needs them (FI3). Used by the stop path
+    /// for workloads and by the function sweep at the end of a function's lease.
+    pub async fn release_lease_layers(&self, lease: u64) {
+        let Some(layers) = &self.image_layers else {
+            return;
+        };
+        let ended = match layers.records.write() {
+            Ok(mut guard) => guard.end_lease_number(lease, &layers.mirror),
+            Err(_) => {
+                warn!(
+                    lease,
+                    "image layers: records poisoned, references kept for restart"
+                );
+                return;
+            }
+        };
+        self.retry_image_removals().await;
+        self.delete_unused_blobs(&ended.blobs);
+    }
+
+    /// Asks Docker again for every reference still pending. A reference leaves the list
+    /// only when Docker confirms the removal. Returns how many were confirmed.
+    async fn retry_image_removals(&self) -> usize {
+        let Some(layers) = &self.image_layers else {
+            return 0;
+        };
+        let pending = match layers.records.read() {
+            Ok(guard) => guard.pending_removals(),
+            Err(_) => return 0,
+        };
+        let mut confirmed = 0;
+        for reference in pending {
+            match self.engine.remove_image_reference(&reference).await {
+                Ok(()) => {
+                    if let Ok(mut guard) = layers.records.write() {
+                        guard.finish_removal(&reference);
+                    }
+                    confirmed += 1;
+                }
+                Err(error) => {
+                    warn!(%reference, %error, "image layers: reference kept, retried later")
+                }
+            }
+        }
+        confirmed
+    }
+
+    /// Deletes the Agent's own copies of blobs that no live lease covers (IW4).
+    fn delete_unused_blobs(&self, candidates: &[agent_core::lease_layers::Digest]) {
+        let Some(layers) = &self.image_layers else {
+            return;
+        };
+        // IW7: the in-use set is read and the files deleted under one write lock, so a fetch
+        // that registers in between cannot lose its file.
+        let Ok(guard) = layers.records.write() else {
+            return;
+        };
+        let in_use = guard.digests_in_use();
+        agent_core::layer_fetch::remove_unused_blobs(&layers.blob_dir, candidates, &in_use);
+    }
+
+    /// Start-up (J5, IW1, IW4). Removes every reference under the mirror's address,
+    /// because the records that named them died with the last process, and deletes every
+    /// blob file in the blob folder. Unreadable workload records mean nothing is removed.
+    /// A reference Docker refuses (in use) stays, since Docker refuses those.
+    pub async fn reconcile_image_layers(&self) -> Result<usize, ExecutorError> {
+        let Some(layers) = &self.image_layers else {
+            return Ok(0);
+        };
+        if let Err(error) = self.state.workloads() {
+            warn!(%error, "image layers: workload records unreadable, removing nothing");
+            return Ok(0);
+        }
+        let references = self.engine.image_references().await?;
+        let mut stale = match layers.records.read() {
+            Ok(guard) => guard.references_to_remove(&layers.mirror, &references),
+            Err(_) => return Ok(0),
+        };
+        // The address the mirror used at the last start is remembered in the blob folder.
+        // If it changed, the references under the old address are this Agent's too (IW low).
+        let address_file = layers.blob_dir.join(MIRROR_ADDRESS_FILE);
+        if let Ok(previous) = std::fs::read_to_string(&address_file) {
+            let previous = previous.trim();
+            // IW8: the remembered address is a removal prefix only if it is a loopback address.
+            let loopback = previous
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|address| address.ip().is_loopback());
+            if !previous.is_empty() && previous != layers.mirror && loopback {
+                if let Ok(guard) = layers.records.read() {
+                    stale.extend(guard.references_to_remove(previous, &references));
+                }
+            }
+        }
+        let mut removed = 0;
+        for reference in stale {
+            match self.engine.remove_image_reference(&reference).await {
+                Ok(()) => removed += 1,
+                Err(error) => {
+                    warn!(%reference, %error, "image layers: stale reference not removed")
+                }
+            }
+        }
+        removed += self.retry_image_removals().await;
+        let _ = std::fs::write(&address_file, &layers.mirror);
+        let stored: Vec<agent_core::lease_layers::Digest> = std::fs::read_dir(&layers.blob_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                agent_core::lease_layers::Digest::parse(&format!("sha256:{name}")).ok()
+            })
+            .collect();
+        self.delete_unused_blobs(&stored);
+        Ok(removed)
     }
 
     /// Makes the enumerated GPUs assignable. Ignored unless
@@ -2571,56 +2820,10 @@ impl Executor for DockerExecutor {
 
     async fn stop(&self, workload_id: &str) -> Result<()> {
         let _guard = self.operation_lock.lock().await;
-        // ADR-028 §4: Stop is idempotent for a workload_id already
-        // Stopped/Failed, and for one this Agent has never heard of --
-        // stopping something that is already stopped, or that isn't (or
-        // is no longer) known here, is not a failure condition. This is
-        // what makes a Stop redelivered after a reconnect a safe no-op
-        // rather than a surfaced error.
-        let mut record = match self.state.workload(workload_id) {
-            Ok(record) => record,
-            Err(LocalStateError::WorkloadNotFound(_)) => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        if record.runtime != WorkloadRuntime::Container {
-            return Err(ExecutorError::InvalidRequest(format!(
-                "workload {workload_id} is not a container workload"
-            ))
-            .into());
-        }
-        if record.phase == WorkloadPhase::Stopped {
-            return Ok(());
-        }
-        let Some(container_id) = record.container_id.clone() else {
-            // Nothing was created (the deploy failed or never finished):
-            // there is only the record to close.
-            self.erase_secrets(workload_id);
-            record.phase = WorkloadPhase::Stopped;
-            self.state.store_workload(&record)?;
-            return Ok(());
-        };
-        // A failed workload stays failed, but what it left behind goes.
-        if record.phase == WorkloadPhase::Failed {
-            self.discard_container(&mut record).await;
-            self.state.store_workload(&record)?;
-            return Ok(());
-        }
-        record.phase = WorkloadPhase::Stopping;
-        self.state.store_workload(&record)?;
-        // Issue #17: a stopped container is also removed, or it stays on the
-        // host forever. A container that no longer exists is already both.
-        match self.stop_and_remove(&container_id).await {
-            Ok(()) | Err(ExecutorError::NotFound(_)) => {}
-            Err(error) => return Err(error.into()),
-        }
-        // ADR-051 §5: the secrets are erased once the container that mounted
-        // them is gone (idempotent: a workload without secrets has no
-        // directory).
-        self.erase_secrets(workload_id);
-        record.phase = WorkloadPhase::Stopped;
-        self.state.store_workload(&record)?;
-        info!(%workload_id, %container_id, "Docker confirmed workload stopped");
-        Ok(())
+        let result = self.stop_locked(workload_id).await;
+        // ADR-077: stop is the lease end, from the Stop RPC and from lease expiry alike.
+        self.release_image_layers(workload_id).await;
+        result
     }
 
     async fn get_status(&self, workload_id: &str) -> Result<WorkloadStatus> {
@@ -2926,6 +3129,10 @@ mod tests {
 
     #[derive(Default)]
     struct FakeEngine {
+        // ADR-077: image references Docker holds, removed ones, and removals it refuses.
+        image_refs: StdMutex<Vec<String>>,
+        removed_images: StdMutex<Vec<String>>,
+        refused_image_removals: StdMutex<Vec<String>>,
         created: StdMutex<Vec<ContainerSpec>>,
         started: StdMutex<Vec<String>>,
         stopped: StdMutex<Vec<String>>,
@@ -2982,6 +3189,27 @@ mod tests {
 
     #[async_trait]
     impl ContainerEngine for FakeEngine {
+        async fn remove_image_reference(&self, reference: &str) -> Result<(), ExecutorError> {
+            if self
+                .refused_image_removals
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r == reference)
+            {
+                return Err(ExecutorError::Engine("image is in use".to_string()));
+            }
+            self.removed_images
+                .lock()
+                .unwrap()
+                .push(reference.to_string());
+            Ok(())
+        }
+
+        async fn image_references(&self) -> Result<Vec<String>, ExecutorError> {
+            Ok(self.image_refs.lock().unwrap().clone())
+        }
+
         async fn verify_isolation(&self) -> Result<(), ExecutorError> {
             if is_set(&self.fail_isolation) {
                 return Err(ExecutorError::Engine("not isolated".to_string()));
@@ -6124,6 +6352,244 @@ mod tests {
             .remove_container(&container_id, None)
             .await
             .expect("clean up the container this test created");
+    }
+    /// ADR-077 J3 / J5: lease end and start-up remove only this Agent's mirror
+    /// references, never by image id, never forced.
+    mod image_layer_references {
+        use super::*;
+        use agent_core::lease_layers::{
+            canonical_manifest, reference_for, Digest, LeaseKey, LeaseLayers,
+        };
+        use agent_core::TenantAccount;
+        use std::sync::RwLock;
+
+        const MIRROR: &str = "127.0.0.1:5055";
+        const FOREIGN: &str =
+            "docker.io/library/busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+        // Accepts one manifest for one lease and returns the reference Docker would hold.
+        fn tenant(byte: u8) -> TenantAccount {
+            TenantAccount::from_committed_lease([byte; 32])
+        }
+        fn accept(
+            layers: &mut LeaseLayers,
+            tenant: TenantAccount,
+            lease: u64,
+            seed: u8,
+        ) -> (String, Digest) {
+            let config_bytes = vec![seed];
+            let layer_bytes = vec![seed.wrapping_add(100)];
+            let config = Digest::of(&config_bytes);
+            let layer = Digest::of(&layer_bytes);
+            let bytes = canonical_manifest(
+                "application/vnd.docker.distribution.manifest.v2+json",
+                ("application/vnd.docker.container.image.v1+json", 1, &config),
+                &[(
+                    "application/vnd.docker.image.rootfs.diff.tar.gzip",
+                    1,
+                    &layer,
+                )],
+            );
+            let manifest = Digest::of(&bytes);
+            let key = LeaseKey { tenant, lease };
+            let name = layers.open_lease(key);
+            layers.record_opened(key, &config).unwrap();
+            layers.record_opened(key, &layer).unwrap();
+            layers.record_opened(key, &manifest).unwrap();
+            layers.accept_manifest(key, &manifest, &bytes).unwrap();
+            (reference_for(MIRROR, &name, &manifest), manifest)
+        }
+
+        fn executor_with(
+            engine: Arc<FakeEngine>,
+            path: &std::path::Path,
+            layers: Arc<RwLock<LeaseLayers>>,
+        ) -> DockerExecutor {
+            let blob_dir = path.join("blobs");
+            std::fs::create_dir_all(&blob_dir).expect("blob dir");
+            executor(engine, path, 4).with_image_layers(ImageLayerRecords {
+                records: layers,
+                mirror: MIRROR.to_string(),
+                blob_dir,
+                disk_limit_bytes: u64::MAX,
+            })
+        }
+
+        fn request_on_lease(lease: &str) -> DeployRequest {
+            let mut req = request(Uuid::new_v4(), Uuid::new_v4());
+            req.lease_id = lease.to_string();
+            // RD5: with layers on, the entrance requires a pinned image.
+            req.image = format!("registry.example/app@sha256:{}", "e".repeat(64));
+            req
+        }
+
+        #[tokio::test]
+        async fn lease_end_removes_its_own_reference_and_no_other() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let mut layers = LeaseLayers::new();
+            // Two leases pull the same image: the same digest under two lease names.
+            let (ref_a, _) = accept(&mut layers, tenant(1), 42, 7);
+            let (ref_b, _) = accept(&mut layers, tenant(2), 43, 7);
+            assert_ne!(ref_a, ref_b);
+            let layers = Arc::new(RwLock::new(layers));
+            let executor = executor_with(engine.clone(), directory.path(), layers.clone());
+            let req = request_on_lease("42");
+            let workload_id = req.workload_id.clone();
+            executor.deploy(req).await.expect("deploy");
+
+            executor.stop(&workload_id).await.expect("stop");
+
+            assert_eq!(*engine.removed_images.lock().unwrap(), vec![ref_a]);
+            assert!(layers
+                .read()
+                .unwrap()
+                .references_to_remove(MIRROR, std::slice::from_ref(&ref_b))
+                .is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_refused_removal_does_not_block_the_end_of_the_lease() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let mut layers = LeaseLayers::new();
+            let (ref_a, _) = accept(&mut layers, tenant(1), 42, 7);
+            engine.refused_image_removals.lock().unwrap().push(ref_a);
+            let executor = executor_with(
+                engine.clone(),
+                directory.path(),
+                Arc::new(RwLock::new(layers)),
+            );
+            let req = request_on_lease("42");
+            let workload_id = req.workload_id.clone();
+            executor.deploy(req).await.expect("deploy");
+
+            executor
+                .stop(&workload_id)
+                .await
+                .expect("stop still succeeds");
+
+            assert!(engine.removed_images.lock().unwrap().is_empty());
+            // IW1: the reference is still pending, not forgotten.
+            let layers = executor.image_layers.as_ref().unwrap().records.clone();
+            assert_eq!(layers.read().unwrap().pending_removals().len(), 1);
+            // Docker accepts the removal on the next try, and the list empties.
+            engine.refused_image_removals.lock().unwrap().clear();
+            assert_eq!(executor.retry_image_removals().await, 1);
+            assert!(layers.read().unwrap().pending_removals().is_empty());
+        }
+
+        #[tokio::test]
+        async fn start_up_removes_stale_mirror_references_and_keeps_foreign_images() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let stale = format!("{MIRROR}/{}@sha256:{}", "a".repeat(32), "2".repeat(64));
+            engine.image_refs.lock().unwrap().extend([
+                stale.clone(),
+                FOREIGN.to_string(),
+                "busybox:1.36".to_string(),
+            ]);
+            let executor = executor_with(
+                engine.clone(),
+                directory.path(),
+                Arc::new(RwLock::new(LeaseLayers::new())),
+            );
+
+            let removed = executor.reconcile_image_layers().await.expect("reconcile");
+
+            assert_eq!(removed, 1);
+            assert_eq!(*engine.removed_images.lock().unwrap(), vec![stale]);
+        }
+
+        #[tokio::test]
+        async fn start_up_cleans_the_references_of_a_previous_mirror_address() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let old = format!(
+                "127.0.0.1:5056/{}@sha256:{}",
+                "d".repeat(32),
+                "5".repeat(64)
+            );
+            engine
+                .image_refs
+                .lock()
+                .unwrap()
+                .extend([old.clone(), FOREIGN.to_string()]);
+            let blob_dir = directory.path().join("blobs");
+            std::fs::create_dir_all(&blob_dir).unwrap();
+            std::fs::write(blob_dir.join(MIRROR_ADDRESS_FILE), "127.0.0.1:5056").unwrap();
+            let executor = executor_with(
+                engine.clone(),
+                directory.path(),
+                Arc::new(RwLock::new(LeaseLayers::new())),
+            );
+
+            let removed = executor.reconcile_image_layers().await.expect("reconcile");
+
+            assert_eq!(removed, 1);
+            assert_eq!(*engine.removed_images.lock().unwrap(), vec![old]);
+            assert_eq!(
+                std::fs::read_to_string(blob_dir.join(MIRROR_ADDRESS_FILE)).unwrap(),
+                MIRROR
+            );
+        }
+
+        #[tokio::test]
+        async fn start_up_ignores_a_remembered_address_that_is_not_loopback() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            // A damaged file names another registry: its references must not be removed.
+            let foreign = format!("10.0.0.9:5000/{}@sha256:{}", "e".repeat(32), "6".repeat(64));
+            engine.image_refs.lock().unwrap().push(foreign.clone());
+            let blob_dir = directory.path().join("blobs");
+            std::fs::create_dir_all(&blob_dir).unwrap();
+            std::fs::write(blob_dir.join(MIRROR_ADDRESS_FILE), "10.0.0.9:5000").unwrap();
+            let executor = executor_with(
+                engine.clone(),
+                directory.path(),
+                Arc::new(RwLock::new(LeaseLayers::new())),
+            );
+
+            assert_eq!(
+                executor.reconcile_image_layers().await.expect("reconcile"),
+                0
+            );
+            assert!(engine.removed_images.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn start_up_leaves_an_in_use_reference_in_place() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let stale = format!("{MIRROR}/{}@sha256:{}", "b".repeat(32), "3".repeat(64));
+            engine.image_refs.lock().unwrap().push(stale.clone());
+            engine.refused_image_removals.lock().unwrap().push(stale);
+            let executor = executor_with(
+                engine.clone(),
+                directory.path(),
+                Arc::new(RwLock::new(LeaseLayers::new())),
+            );
+
+            assert_eq!(
+                executor.reconcile_image_layers().await.expect("reconcile"),
+                0
+            );
+        }
+
+        #[tokio::test]
+        async fn without_the_mirror_nothing_is_removed() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let stale = format!("{MIRROR}/{}@sha256:{}", "c".repeat(32), "4".repeat(64));
+            engine.image_refs.lock().unwrap().push(stale);
+            let executor = executor(engine.clone(), directory.path(), 4);
+
+            assert_eq!(
+                executor.reconcile_image_layers().await.expect("reconcile"),
+                0
+            );
+            assert!(engine.removed_images.lock().unwrap().is_empty());
+        }
     }
 }
 
