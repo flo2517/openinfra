@@ -170,6 +170,10 @@ func applyProgress(path string, genesis [32]byte, lease uint64, stream string, r
 	if !r.Started {
 		return nil
 	}
+	if prev := findPoint(file, genesisHex, lease, stream); acceptLaterStart && prev != nil && r.From > prev.FirstSequence {
+		fmt.Fprintf(stderr, "accepted: the stream starts at sequence %d, after the %d remembered; the verified start moves to %d\n",
+			r.From, prev.FirstSequence, r.From)
+	}
 	link, ok := linkOf(r.Spans, r.Last)
 	if !ok {
 		return errors.New("progress: the verified point is not in any batch")
