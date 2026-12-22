@@ -33,6 +33,85 @@ pub const HBA_FILE_NAME: &str = "pg_hba.conf";
 pub const SERVER_CERT_NAME: &str = "server.crt";
 pub const SERVER_KEY_NAME: &str = "server.key";
 
+/// The entrypoint's superuser: a fixed internal name. The tenant never gets this role.
+pub const ADMIN_USER: &str = "openinfra_admin";
+/// The tenant's SCRAM verifier, from the tenant's sealed secrets (DP16 revision 3).
+pub const SCRAM_VERIFIER_NAME: &str = "scram_verifier";
+
+/// The only tenant secret names a database workload may carry (DP16 revision 3). Any other name is
+/// refused, and so is a missing one. The Agent's own files never come from the tenant.
+pub fn check_tenant_secret_names(names: &[&str]) -> Result<(), PgError> {
+    const REQUIRED: [&str; 3] = [SERVER_CERT_NAME, SERVER_KEY_NAME, SCRAM_VERIFIER_NAME];
+    for name in names {
+        if !REQUIRED.contains(name) {
+            return Err(PgError::Refused(format!(
+                "the database refuses the tenant secret {name}: only server.crt, server.key and scram_verifier are allowed"
+            )));
+        }
+    }
+    for required in REQUIRED {
+        if !names.contains(&required) {
+            return Err(PgError::Refused(format!(
+                "the database needs the tenant secret {required}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The SCRAM-SHA-256 verifier format (RFC 5802 as PostgreSQL stores it): the iteration count, a base64
+/// salt, and the base64 of StoredKey and ServerKey, each 32 bytes. Checked before it goes into SQL.
+pub fn validate_scram_verifier(verifier: &str) -> Result<(), PgError> {
+    let refused = || PgError::Refused("the SCRAM verifier is not in SCRAM-SHA-256 format".into());
+    let rest = verifier
+        .strip_prefix("SCRAM-SHA-256$")
+        .ok_or_else(refused)?;
+    let (iter_salt, keys) = rest.split_once('$').ok_or_else(refused)?;
+    let (iterations, salt) = iter_salt.split_once(':').ok_or_else(refused)?;
+    let (stored, server) = keys.split_once(':').ok_or_else(refused)?;
+    let iterations: u32 = iterations.parse().map_err(|_| refused())?;
+    if !(4096..=1_000_000).contains(&iterations) {
+        return Err(refused());
+    }
+    let b64 = |text: &str, decoded_len: usize| {
+        text.len() == base64_len(decoded_len)
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+    };
+    if !(salt.len() >= 16 && b64(salt, salt.len() * 3 / 4)) || !b64(stored, 32) || !b64(server, 32)
+    {
+        return Err(refused());
+    }
+    Ok(())
+}
+
+/// Length of the padded base64 text of `bytes` bytes.
+fn base64_len(bytes: usize) -> usize {
+    bytes.div_ceil(3) * 4
+}
+
+/// The init script (DP16 revision 3): creates the tenant's role with the verified SCRAM verifier, and
+/// its database owned by that role. The role is not a superuser and cannot create roles or databases.
+/// The identifiers are validated plain names, quoted; the verifier is validated and contains no quote.
+pub fn init_sql(database: &str, role: &str, verifier: &str) -> Result<String, PgError> {
+    // Reuses the identifier rule of hba_conf, so one check covers both.
+    hba_conf(database, role)?;
+    // The tenant's role is never the superuser, never a built-in pg_ role, never the Agent's own.
+    if role == "postgres" || role.starts_with("pg_") || role == ADMIN_USER {
+        return Err(PgError::Refused(
+            "the tenant's role cannot be postgres, a pg_ role, or the Agent's own superuser".into(),
+        ));
+    }
+    validate_scram_verifier(verifier)?;
+    Ok(format!(
+        "CREATE ROLE \"{role}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{verifier}';\n\
+         CREATE DATABASE \"{database}\" OWNER \"{role}\";\n\
+         REVOKE CONNECT ON DATABASE \"{database}\" FROM PUBLIC;\n\
+         GRANT CONNECT ON DATABASE \"{database}\" TO \"{role}\";\n"
+    ))
+}
+
 /// The access file (DP16 revision 3): the superuser is local only; the tenant's role reaches its own
 /// database over TLS with SCRAM and nothing else; every other connection is rejected.
 pub fn hba_conf(database: &str, role: &str) -> Result<String, PgError> {
@@ -211,8 +290,10 @@ pub fn container_spec(
         gpu_device_ids: Vec::new(),
         env: vec![
             format!("{PASSWORD_FILE_ENV}={SECRETS_MOUNT_PATH}/{PASSWORD_SECRET_NAME}"),
-            format!("POSTGRES_USER={}", spec.username),
-            format!("POSTGRES_DB={}", spec.database),
+            // The entrypoint's own superuser is the Agent's fixed internal name, never the tenant's role
+            // (DP16 revision 3): the tenant's role is created by the init script, without superuser rights.
+            format!("POSTGRES_USER={ADMIN_USER}"),
+            "POSTGRES_DB=postgres".to_string(),
         ],
         cmd: server_command(),
         disk_quota: Some(spec.disk_limits),
@@ -416,5 +497,74 @@ mod access_tests {
         assert!(check_start_files(&dir).is_ok());
         std::fs::remove_file(dir.join(SERVER_KEY_NAME)).expect("remove");
         assert!(check_start_files(&dir).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tenant_material_tests {
+    use super::*;
+
+    fn verifier() -> String {
+        // 16-byte salt, two 32-byte keys, 4096 iterations (the shape PostgreSQL writes).
+        format!(
+            "SCRAM-SHA-256$4096:{}${}:{}",
+            "c2FsdHNhbHRzYWx0c2FsdA==",
+            "A".repeat(43) + "=",
+            "B".repeat(43) + "="
+        )
+    }
+
+    #[test]
+    fn the_tenant_secret_names_are_exactly_the_three_reserved_ones() {
+        assert!(check_tenant_secret_names(&[
+            SERVER_CERT_NAME,
+            SERVER_KEY_NAME,
+            SCRAM_VERIFIER_NAME
+        ])
+        .is_ok());
+        assert!(check_tenant_secret_names(&[SERVER_CERT_NAME, SERVER_KEY_NAME]).is_err());
+        assert!(check_tenant_secret_names(&[
+            SERVER_CERT_NAME,
+            SERVER_KEY_NAME,
+            SCRAM_VERIFIER_NAME,
+            "extra"
+        ])
+        .is_err());
+        assert!(check_tenant_secret_names(&[
+            "pg_hba.conf",
+            SERVER_KEY_NAME,
+            SERVER_CERT_NAME,
+            SCRAM_VERIFIER_NAME
+        ])
+        .is_err());
+        assert!(check_tenant_secret_names(&[
+            PASSWORD_SECRET_NAME,
+            SERVER_KEY_NAME,
+            SERVER_CERT_NAME,
+            SCRAM_VERIFIER_NAME
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn a_verifier_must_have_the_scram_shape() {
+        assert!(validate_scram_verifier(&verifier()).is_ok());
+        assert!(validate_scram_verifier("md5abc").is_err());
+        assert!(validate_scram_verifier("SCRAM-SHA-256$10:c2FsdHNhbHRzYWx0c2FsdA==$A:B").is_err());
+        // A quote or a space has no place in a verifier and must never reach SQL.
+        assert!(validate_scram_verifier(&verifier().replace('A', "'")).is_err());
+        assert!(validate_scram_verifier(&format!("{}; DROP", verifier())).is_err());
+    }
+
+    #[test]
+    fn the_init_script_makes_a_plain_role_that_owns_only_its_database() {
+        let sql = init_sql("tenantdb", "tenant_app", &verifier()).expect("sql");
+        assert!(
+            sql.contains("CREATE ROLE \"tenant_app\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE")
+        );
+        assert!(sql.contains("CREATE DATABASE \"tenantdb\" OWNER \"tenant_app\""));
+        assert!(sql.contains("REVOKE CONNECT ON DATABASE \"tenantdb\" FROM PUBLIC"));
+        assert!(init_sql("tenantdb", "postgres", &verifier()).is_err());
+        assert!(init_sql("tenantdb\"; DROP", "tenant_app", &verifier()).is_err());
     }
 }

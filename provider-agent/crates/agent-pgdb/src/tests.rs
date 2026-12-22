@@ -1135,6 +1135,23 @@ mod caller_tests {
         assert!(withdraw(&engine, &st, &p, &tenant, "lease-1").await.is_ok());
     }
 
+    /// DP16 revision 3: the entrypoint's superuser is the Agent's fixed name, never the tenant's role.
+    #[test]
+    fn the_entrypoint_superuser_is_never_the_tenant_role() {
+        let mut s = spec();
+        s.username = "tenant_app".into();
+        s.database = "tenantdb".into();
+        let container = container_spec(&s, std::env::temp_dir(), &granted_network());
+        assert!(container
+            .env
+            .iter()
+            .any(|e| e == &format!("POSTGRES_USER={ADMIN_USER}")));
+        assert!(!container
+            .env
+            .iter()
+            .any(|e| e == "POSTGRES_USER=tenant_app"));
+    }
+
     /// DP15: a live database stops, and keeps its volume, once this Agent is no longer the writer.
     #[tokio::test]
     async fn a_database_stops_when_this_agent_is_no_longer_the_writer() {
