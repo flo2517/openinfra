@@ -52,11 +52,11 @@ chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
 # --- prerequisite 1: the delivery runtime is deployed -----------------------
 # tenantctl encodes schedule_workload WITH the delivery argument (ADR-045
 # §4): the pair below must be the chain's, or the call decode refuses.
-tenant_spec_version="$(grep -oE 'SupportedSpecVersion\s*=\s*[0-9]+' "$repo_root/control-plane/pkg/tenantclient/runtime_version_generated.go" | grep -oE '[0-9]+') || true)"
-tenant_tx_version="$(grep -oE 'SupportedTransactionVersion\s*=\s*[0-9]+' "$repo_root/control-plane/pkg/tenantclient/runtime_version_generated.go" | grep -oE '[0-9]+') || true)"
+tenant_spec_version="$(grep -oE 'SupportedSpecVersion\s*=\s*[0-9]+' "$repo_root/control-plane/pkg/tenantclient/runtime_version_generated.go" | grep -oE '[0-9]+' || true)"
+tenant_tx_version="$(grep -oE 'SupportedTransactionVersion\s*=\s*[0-9]+' "$repo_root/control-plane/pkg/tenantclient/runtime_version_generated.go" | grep -oE '[0-9]+' || true)"
 chain_version_json="$(curl -s -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"state_getRuntimeVersion","params":[]}' "$chain_rpc" || true)"
-chain_spec_version="$(grep -oE '"specVersion":[0-9]+' <<<"$chain_version_json" | grep -oE '[0-9]+') || true)"
-chain_tx_version="$(grep -oE '"transactionVersion":[0-9]+' <<<"$chain_version_json" | grep -oE '[0-9]+') || true)"
+chain_spec_version="$(grep -oE '"specVersion":[0-9]+' <<<"$chain_version_json" | grep -oE '[0-9]+' || true)"
+chain_tx_version="$(grep -oE '"transactionVersion":[0-9]+' <<<"$chain_version_json" | grep -oE '[0-9]+' || true)"
 if [[ -z "$tenant_spec_version" || -z "$tenant_tx_version" || -z "$chain_spec_version" || -z "$chain_tx_version" ]]; then
   fail "a runtime version is empty (tenantctl spec=$tenant_spec_version tx=$tenant_tx_version, chain spec=$chain_spec_version tx=$chain_tx_version): the constants moved, or the chain did not answer state_getRuntimeVersion"
 fi
@@ -213,7 +213,7 @@ restart_agent
   || fail "row 2: tenantctl secret-update (version 2) failed"
 wait_until 120 3 "the host secret file to hold v2 (the sync pass applies it)" \
   bash -c "[[ \"\$(cat '$host_file')\" == value-two ]]" \
-  || fail "row 2: the Agent did not apply version 2 within 120 s (see $agent_dir/start.log)"
+  || { grep -iE 'secret|sync|rotation|update' "$agent_dir/start.log" 2>/dev/null | tail -n 60 >&2 || true; fail "row 2: the Agent did not apply version 2 within 120 s (see $agent_dir/start.log)"; }
 [[ "$(container_db "$row1_workload")" == "value-two" ]] || fail "row 2: the container does not see v2"
 on_requests="$(grep -c "/secret-updates/" "$count_file" || true)"
 [[ "$on_requests" -gt 0 ]] || fail "row 2: the counting forwarder saw no requests with the setting on (the counter is not a valid control)"
