@@ -2318,6 +2318,8 @@ impl DockerExecutor {
                 // (`tenant`) is set by the tenant-aware deploy, which decides the
                 // network from it; it is not written here.
                 tenant: None,
+                volume_uuid: (request.volumes.len() == 1)
+                    .then(|| request.volumes[0].volume_id.clone()),
                 tenant_key: (!request.tenant_public_key.is_empty())
                     .then(|| request.tenant_public_key.clone()),
                 workload_id: request.workload_id.clone(),
@@ -4029,6 +4031,39 @@ mod tests {
         assert!(record.tenant.is_none());
     }
 
+    #[tokio::test]
+    async fn a_single_volume_is_recorded_by_uuid_and_several_volumes_are_not() {
+        let directory = tempfile::tempdir().expect("directory");
+        let one = Uuid::new_v4().to_string();
+        let mut single = request(Uuid::new_v4(), Uuid::new_v4());
+        single.volumes = vec![agent_api::proto::VolumeAttachment {
+            volume_id: one.clone(),
+            mount_path: "/data".to_string(),
+            read_only: false,
+        }];
+        let single_id = single.workload_id.clone();
+        let executor = executor(Arc::new(FakeEngine::default()), directory.path(), 2);
+        executor.deploy(single).await.expect("deploy");
+        let record = executor.state.workload(&single_id).expect("record");
+        assert_eq!(record.volume_uuid.as_deref(), Some(one.as_str()));
+
+        let mut several = request(Uuid::new_v4(), Uuid::new_v4());
+        several.volumes = (0..2)
+            .map(|i| agent_api::proto::VolumeAttachment {
+                volume_id: Uuid::new_v4().to_string(),
+                mount_path: format!("/data{i}"),
+                read_only: false,
+            })
+            .collect();
+        let several_id = several.workload_id.clone();
+        executor.deploy(several).await.expect("deploy two volumes");
+        let record = executor.state.workload(&several_id).expect("record");
+        assert!(
+            record.volume_uuid.is_none(),
+            "two volumes: no single order target"
+        );
+    }
+
     fn gpu_executor(
         engine: Arc<FakeEngine>,
         path: &std::path::Path,
@@ -4364,6 +4399,7 @@ mod tests {
         let workload_id = Uuid::new_v4().to_string();
         let candidate = agent_core::local_state::WorkloadRecord {
             tenant: None,
+            volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: workload_id.clone(),
@@ -6801,6 +6837,7 @@ mod routing_tests {
     fn record(workload_id: &str, runtime: WorkloadRuntime) -> WorkloadRecord {
         WorkloadRecord {
             tenant: None,
+            volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),

@@ -160,6 +160,7 @@ func NewStreamInterceptor(repository Repository, limiter RateLimiter) grpc.Strea
 		}
 
 		ctx = WithUserID(ctx, user.UserID)
+		ctx = WithSubjectScope(ctx, user.SubjectScope)
 		return handler(srv, wrappedServerStream{ServerStream: ss, ctx: ctx})
 	}
 }
