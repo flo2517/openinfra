@@ -46,6 +46,9 @@ pub const LIVENESS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// with `timeout` applied to the read. Whatever goes wrong answers `Unknown`: a timeout, an
 /// error, or a task that died before it sent. The closure never panics, from a blocking thread
 /// or from an async task, and it does not depend on the thread it runs on.
+///
+/// Called from an async task, the closure blocks that worker thread for up to `timeout` while it
+/// waits. The fetch runs on a blocking thread, so the closure is meant for that use.
 pub fn liveness_closure(
     leases: std::sync::Arc<dyn FinalizedLeases>,
     handle: tokio::runtime::Handle,
