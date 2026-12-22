@@ -60,13 +60,7 @@ func (c *RPCClient) FinalizedProviderAccounts(ctx context.Context) ([][32]byte, 
 		if len(keys) == 0 {
 			break
 		}
-		for _, key := range keys {
-			account, err := decodeProviderAccountFromKey(key)
-			if err != nil {
-				return nil, err
-			}
-			accounts = append(accounts, account)
-		}
+		accounts = append(accounts, accountsFromKeys(keys)...)
 		if len(keys) < maxProviderKeysPerPage {
 			break
 		}
@@ -77,6 +71,21 @@ func (c *RPCClient) FinalizedProviderAccounts(ctx context.Context) ([][32]byte, 
 		startKey = keys[len(keys)-1]
 	}
 	return accounts, nil
+}
+
+// accountsFromKeys decodes the account of each key that decodes. A key that
+// does not decode names no account and is skipped, so one bad key cannot stop
+// the whole listing: the caller keeps the other providers (KS5).
+func accountsFromKeys(keys []string) [][32]byte {
+	var accounts [][32]byte
+	for _, key := range keys {
+		account, err := decodeProviderAccountFromKey(key)
+		if err != nil {
+			continue
+		}
+		accounts = append(accounts, account)
+	}
+	return accounts
 }
 
 // stateGetKeysPaged calls state_getKeysPaged(prefix, count, startKey, at)
