@@ -10,6 +10,7 @@
 //! mailbox locators are NOT read here: the sync loop reads them from the
 //! lease's on-chain delivery locators each round (the chain is the authority).
 
+use crate::codec::LeaseState;
 use agent_core::local_state::RotationBinding;
 use agent_core::secret_rotation::Context;
 
@@ -24,9 +25,9 @@ pub trait ChainFacts: Send + Sync {
     async fn finalized_head_number(&self) -> Result<u64, String>;
     /// The genesis hash the chain is bound to, when the source knows it.
     fn genesis(&self) -> Option<[u8; 32]>;
-    /// The lease's on-chain `end` block: `Ok(None)` when no such lease is
-    /// recorded, `Err` when the read itself fails.
-    async fn lease_end(&self, lease_id: u64) -> Result<Option<u64>, String>;
+    /// The lease's on-chain `end` block and state: `Ok(None)` when no such lease
+    /// is recorded, `Err` when the read itself fails.
+    async fn lease_facts(&self, lease_id: u64) -> Result<Option<(u64, LeaseState)>, String>;
 }
 
 impl<T: ChainVerifier + ?Sized> ChainFacts for T {
@@ -41,10 +42,10 @@ impl<T: ChainVerifier + ?Sized> ChainFacts for T {
         ChainVerifier::genesis_hash(self)
     }
 
-    async fn lease_end(&self, lease_id: u64) -> Result<Option<u64>, String> {
+    async fn lease_facts(&self, lease_id: u64) -> Result<Option<(u64, LeaseState)>, String> {
         ChainVerifier::read_lease(self, lease_id)
             .await
-            .map(|lease| lease.map(|lease| u64::from(lease.end)))
+            .map(|lease| lease.map(|lease| (u64::from(lease.end), lease.state)))
             .map_err(|error| error.to_string())
     }
 }
@@ -116,17 +117,22 @@ pub async fn lease_round<C: ChainFacts + ?Sized>(
                 lease: lease_id,
                 reason,
             })?;
-    // The runtime treats a lease as live while block_number < end, so the
-    // first block at `end` already ends it. An unreadable lease refuses too.
-    let end = chain
-        .lease_end(lease_id)
+    // A lease is live while its state is not terminal and block_number < end: the
+    // same rule the terminal-lease sweep applies (SU7). Completed, Expired and
+    // Disputed leases refuse even before their end block. An unreadable lease refuses.
+    let (end, state) = chain
+        .lease_facts(lease_id)
         .await
         .map_err(|reason| RoundError::Chain {
             lease: lease_id,
             reason,
         })?
         .ok_or(RoundError::LeaseUnreadable(lease_id))?;
-    if finalized_head >= end {
+    let terminal = matches!(
+        state,
+        LeaseState::Completed | LeaseState::Expired | LeaseState::Disputed
+    );
+    if terminal || finalized_head >= end {
         return Err(RoundError::LeaseEnded {
             lease: lease_id,
             end,
@@ -398,7 +404,7 @@ mod tests {
     struct FakeChain {
         genesis: Option<[u8; 32]>,
         head: Result<u64, String>,
-        end: Result<Option<u64>, String>,
+        end: Result<Option<(u64, LeaseState)>, String>,
     }
 
     impl ChainFacts for FakeChain {
@@ -408,7 +414,7 @@ mod tests {
         fn genesis(&self) -> Option<[u8; 32]> {
             self.genesis
         }
-        async fn lease_end(&self, _lease_id: u64) -> Result<Option<u64>, String> {
+        async fn lease_facts(&self, _lease_id: u64) -> Result<Option<(u64, LeaseState)>, String> {
             self.end.clone()
         }
     }
@@ -428,12 +434,33 @@ mod tests {
         FakeChain {
             genesis,
             head,
-            end: Ok(Some(END)),
+            end: Ok(Some((END, LeaseState::Active))),
         }
     }
 
     async fn round_at(head: u64) -> Result<LeaseRound, RoundError> {
         lease_round(&chain(Some(GENESIS), Ok(head)), GENESIS, 7, &binding(&[1])).await
+    }
+
+    #[tokio::test]
+    async fn a_terminal_lease_refuses_before_its_end_block() {
+        // SU7: a lease completed, expired or disputed before `end` is not live.
+        for state in [
+            LeaseState::Completed,
+            LeaseState::Expired,
+            LeaseState::Disputed,
+        ] {
+            let fake = FakeChain {
+                genesis: Some(GENESIS),
+                head: Ok(50),
+                end: Ok(Some((END, state))),
+            };
+            let r = lease_round(&fake, GENESIS, 7, &binding(&[1])).await;
+            assert!(
+                matches!(r, Err(RoundError::LeaseEnded { lease: 7, .. })),
+                "{state:?} must refuse before its end block, got {r:?}"
+            );
+        }
     }
 
     #[tokio::test]
