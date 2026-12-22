@@ -7,6 +7,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { fromHex } from "../src/bytes.js";
 import { finalizedAnchor, genesisHash, nextNonce, preflight, runtimeVersion } from "../src/chain.js";
+import { SPEC_VERSION, TRANSACTION_VERSION } from "../src/generated/runtimeVersion.generated.js";
 import { RpcClient, RpcError } from "../src/rpc.js";
 
 const GENESIS = "0x" + "ab".repeat(32);
@@ -39,7 +40,7 @@ function serve(answers: Record<string, unknown>): Promise<{ server: Server; url:
 test("the reads return the genesis, the runtime, the nonce and the finalized anchor", async () => {
   const { server, url, seen } = await serve({
     chain_getBlockHash: GENESIS,
-    state_getRuntimeVersion: { specVersion: 26, transactionVersion: 16 },
+    state_getRuntimeVersion: { specVersion: SPEC_VERSION, transactionVersion: TRANSACTION_VERSION },
     system_accountNextIndex: 7,
     chain_getFinalizedHead: HEAD,
     chain_getHeader: { number: "0x2a" },
@@ -47,7 +48,7 @@ test("the reads return the genesis, the runtime, the nonce and the finalized anc
   try {
     const rpc = new RpcClient(url);
     assert.equal(Buffer.from(await genesisHash(rpc)).toString("hex"), "ab".repeat(32));
-    assert.deepEqual(await runtimeVersion(rpc), { specVersion: 26, transactionVersion: 16 });
+    assert.deepEqual(await runtimeVersion(rpc), { specVersion: SPEC_VERSION, transactionVersion: TRANSACTION_VERSION });
     assert.equal(await nextNonce(rpc, "00".repeat(32)), 7n);
     const anchor = await finalizedAnchor(rpc);
     assert.equal(anchor.number, 42n);
@@ -74,19 +75,19 @@ test("a JSON-RPC error from the node is an RpcError", async () => {
 test("the preflight refuses a wrong genesis and a wrong runtime, and accepts the expected pair", async () => {
   const good = await serve({
     chain_getBlockHash: GENESIS,
-    state_getRuntimeVersion: { specVersion: 26, transactionVersion: 16 },
+    state_getRuntimeVersion: { specVersion: SPEC_VERSION, transactionVersion: TRANSACTION_VERSION },
   });
   try {
     const rpc = new RpcClient(good.url);
     const result = await preflight(rpc, { genesis: fromHex("ab".repeat(32)) });
-    assert.equal(result.version.specVersion, 26);
+    assert.equal(result.version.specVersion, SPEC_VERSION);
     await assert.rejects(() => preflight(rpc, { genesis: fromHex("00".repeat(32)) }), /genesis/);
   } finally {
     good.server.close();
   }
   const newer = await serve({
     chain_getBlockHash: GENESIS,
-    state_getRuntimeVersion: { specVersion: 26, transactionVersion: 15 },
+    state_getRuntimeVersion: { specVersion: SPEC_VERSION + 1, transactionVersion: TRANSACTION_VERSION },
   });
   try {
     await assert.rejects(
