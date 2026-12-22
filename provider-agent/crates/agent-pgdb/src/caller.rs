@@ -39,6 +39,11 @@ pub struct DatabasePath<'a> {
     pub state: &'a LocalState,
     /// The Docker capacity ceiling (`max_workloads`). A database takes one slot like a workload.
     pub max_workloads: usize,
+    /// The disk this Agent offers, in bytes. A placement is refused before anything is created
+    /// when its volume, with every database volume already held or retained, would not fit
+    /// (ADR-075 Amendment 1). The offer is refreshed only at start, so this check is the local
+    /// guard in between.
+    pub disk_capacity_bytes: i64,
 }
 
 /// Refuses a block while the flag is off. `Ok(false)` means the spec has no database.
@@ -171,6 +176,17 @@ pub async fn place(
         return Err(PgError::Refused(
             "this tenant already keeps the maximum of retained database volumes on this provider \
              (ADR-075 Amendment 1)"
+                .into(),
+        ));
+    }
+    let held = path
+        .state
+        .database_volume_bytes_held()
+        .map_err(|error| PgError::Refused(format!("the disk is not read: {error}")))?;
+    if held.saturating_add(spec.disk_limits.volume_bytes) > path.disk_capacity_bytes {
+        return Err(PgError::Refused(
+            "this Agent's disk does not fit the database's volume beside the volumes it already \
+             holds or retains (ADR-075 Amendment 1); nothing was created"
                 .into(),
         ));
     }

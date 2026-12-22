@@ -677,6 +677,16 @@ impl LocalState {
         Ok(total)
     }
 
+    /// The bytes every database volume on this Agent holds or has been promised: pending placements
+    /// and retained volumes alike. A new placement is admitted only if it fits beside them.
+    pub fn database_volume_bytes_held(&self) -> Result<i64, LocalStateError> {
+        let mut total: i64 = 0;
+        for (_, entry) in self.volume_retentions()? {
+            total = total.saturating_add(entry.volume_bytes.max(0));
+        }
+        Ok(total)
+    }
+
     /// Drops an entry once its volume is wiped, or once its placement failed before any volume
     /// was created.
     pub fn end_volume_retention(&self, workload_id: &str) -> Result<(), LocalStateError> {

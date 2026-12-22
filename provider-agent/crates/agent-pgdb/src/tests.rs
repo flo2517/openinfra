@@ -917,6 +917,7 @@ mod caller_tests {
             policy,
             state: fresh_state(),
             max_workloads: 8,
+            disk_capacity_bytes: 1 << 40,
         }
     }
 
@@ -1223,5 +1224,46 @@ mod caller_tests {
         .await;
         assert!(r.is_err());
         assert!(engine.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_volume_that_does_not_fit_beside_the_held_ones_creates_nothing() {
+        let engine = FakeEngine::default();
+        let st = store("caller-disk");
+        let (e, a) = (live_epoch(), policy_on());
+        let mut p = path(true, &e, &a);
+        // The disk holds exactly one of the fixture's 1 GiB volumes.
+        p.disk_capacity_bytes = 1 << 30;
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .unwrap();
+        let before = engine.calls.lock().unwrap().len();
+        let refused = place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-2",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await;
+        assert!(refused.is_err());
+        assert_eq!(engine.calls.lock().unwrap().len(), before);
+        assert!(p
+            .state
+            .workload(&database_key(&tenant, "lease-2").to_string())
+            .is_err());
     }
 }
