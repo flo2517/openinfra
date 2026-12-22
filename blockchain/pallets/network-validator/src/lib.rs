@@ -61,6 +61,7 @@
 extern crate alloc;
 
 use frame_support::{
+    dispatch::Pays,
     pallet_prelude::*,
     sp_runtime::traits::{Saturating, UniqueSaturatedInto, Zero},
     traits::{Currency, EnsureOrigin, Get, Hooks, ReservableCurrency},
@@ -876,7 +877,7 @@ pub mod pallet {
             score_bps: u16,
             sample_count: u32,
             payload_hash: [u8; 32],
-        ) -> DispatchResult {
+        ) -> DispatchResultWithPostInfo {
             let validator = ensure_signed(origin)?;
             ensure!(
                 Self::is_active(&validator),
@@ -944,6 +945,7 @@ pub mod pallet {
                 },
             )?;
 
+            let pays_fee = Self::duty_fee(&provider);
             Self::deposit_event(Event::EvidenceSubmitted {
                 provider,
                 validator,
@@ -951,7 +953,7 @@ pub mod pallet {
                 dimension,
                 score_bps,
             });
-            Ok(())
+            Ok(pays_fee.into())
         }
 
         /// Close a round once `MinQuorum` independent submissions exist,
@@ -969,7 +971,7 @@ pub mod pallet {
             provider: T::AccountId,
             round: u64,
             dimension: ScoreDimension,
-        ) -> DispatchResult {
+        ) -> DispatchResultWithPostInfo {
             let caller = ensure_signed(origin)?;
             ensure!(Self::is_active(&caller), Error::<T>::NotAnActiveValidator);
             ensure!(
@@ -1038,6 +1040,7 @@ pub mod pallet {
                 T::ValidatorRewards::accrue(&entry.validator, points)?;
             }
 
+            let pays_fee = Self::duty_fee(&provider);
             Self::deposit_event(Event::RoundClosed {
                 provider,
                 round,
@@ -1047,7 +1050,7 @@ pub mod pallet {
                 committee_target,
                 rewarded: accepted.len() as u32,
             });
-            Ok(())
+            Ok(pays_fee.into())
         }
 
         /// Contest a closed round within `DisputeWindow` blocks. Callable
@@ -1294,6 +1297,20 @@ pub mod pallet {
             });
             let mean = (total / considered.len() as u32).min(10_000) as u16;
             (considered, mean)
+        }
+
+        /// Who pays for a validator duty that succeeded (ADR-046 §2):
+        /// refunded when the scored account holds a provider bond. The
+        /// calls accept any account as `provider`, so without that
+        /// condition a validator could write evidence about invented
+        /// accounts at no cost. A refused or repeated call returns an
+        /// error and keeps its fee.
+        fn duty_fee(provider: &T::AccountId) -> Pays {
+            if T::ProviderBondInspector::has_open_bond(provider) {
+                Pays::No
+            } else {
+                Pays::Yes
+            }
         }
 
         /// True only for a registered validator whose status is `Active`

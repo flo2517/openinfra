@@ -532,6 +532,8 @@ fn submit(validator: u64, dimension: ScoreDimension, score: u16) -> sp_runtime::
         10,
         payload_hash_for(validator),
     )
+    .map(|_| ())
+    .map_err(|error| error.error)
 }
 
 #[test]
@@ -851,6 +853,68 @@ fn a_closed_round_rejects_new_evidence_and_cannot_close_twice() {
         );
         // Exactly one reputation update, despite the repeated attempts.
         assert_eq!(recorded().len(), 1);
+    });
+}
+
+// ADR-046 §2: a validator duty that succeeds is refunded when the scored
+// account holds a provider bond; a refused or repeated call keeps its fee.
+fn duty_evidence(validator: u64) -> frame_support::dispatch::DispatchResultWithPostInfo {
+    NetworkValidator::submit_evidence(
+        RuntimeOrigin::signed(validator),
+        PROVIDER,
+        ROUND,
+        ScoreDimension::Compute,
+        7_000,
+        10,
+        payload_hash_for(validator),
+    )
+}
+
+fn duty_close(validator: u64) -> frame_support::dispatch::DispatchResultWithPostInfo {
+    NetworkValidator::close_round(
+        RuntimeOrigin::signed(validator),
+        PROVIDER,
+        ROUND,
+        ScoreDimension::Compute,
+    )
+}
+
+#[test]
+fn successful_duties_about_a_bonded_provider_are_free_and_repeats_are_not() {
+    use frame_support::dispatch::Pays;
+    new_test_ext().execute_with(|| {
+        enter_scoring_round();
+        register_validators(6);
+        set_has_open_bond(PROVIDER, true);
+        let assigned = committee();
+        for member in assigned.iter().take(3) {
+            assert_eq!(duty_evidence(*member).expect("accepted").pays_fee, Pays::No);
+        }
+        let repeated = duty_evidence(assigned[0]).expect_err("duplicate");
+        assert_eq!(repeated.post_info.pays_fee, Pays::Yes);
+
+        enter_closing_round();
+        assert_eq!(duty_close(assigned[0]).expect("closed").pays_fee, Pays::No);
+        let again = duty_close(assigned[1]).expect_err("already closed");
+        assert_eq!(again.post_info.pays_fee, Pays::Yes);
+    });
+}
+
+#[test]
+fn duties_about_an_account_without_a_bond_keep_their_fee() {
+    use frame_support::dispatch::Pays;
+    new_test_ext().execute_with(|| {
+        enter_scoring_round();
+        register_validators(6);
+        let assigned = committee();
+        for member in assigned.iter().take(3) {
+            assert_eq!(
+                duty_evidence(*member).expect("accepted").pays_fee,
+                Pays::Yes
+            );
+        }
+        enter_closing_round();
+        assert_eq!(duty_close(assigned[0]).expect("closed").pays_fee, Pays::Yes);
     });
 }
 
