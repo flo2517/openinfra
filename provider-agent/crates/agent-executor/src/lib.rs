@@ -2102,7 +2102,7 @@ impl DockerExecutor {
         }
         // A stop is final: the Agent never starts this workload again on its
         // own (ADR-079), even if what follows fails.
-        if record.deployed_commitment.take().is_some() {
+        if record.verified_deploy.take().is_some() {
             self.state.store_workload(&record)?;
         }
         let Some(container_id) = record.container_id.clone() else {
@@ -2856,7 +2856,7 @@ impl DockerExecutor {
                 volume_mounts: volume_mounts.clone(),
                 security_group_rules: security_group_rules.clone(),
                 security_groups_applied: false,
-                deployed_commitment: None,
+                verified_deploy: None,
                 gpu_devices: Vec::new(),
             },
             ContainerSpec {
@@ -3520,8 +3520,10 @@ impl DockerExecutor {
         };
         if record.runtime != WorkloadRuntime::Container
             || record.phase != WorkloadPhase::Failed
-            || record.deployed_commitment.is_none()
+            || record.verified_deploy.is_none()
             || record.tenant != Some(consumer)
+            // Closed with its lease (ADR-029): it never runs again.
+            || self.state.is_retired(workload_id)?
         {
             return Ok(false);
         }
@@ -6200,6 +6202,39 @@ mod tests {
         assert_eq!(enforced(&engine, &id), (true, true));
     }
 
+    fn verified() -> agent_core::local_state::VerifiedDeploy {
+        agent_core::local_state::VerifiedDeploy {
+            commitment: [0x33; 32],
+            cpu_millicores: 250,
+            ram_mb: 64,
+            storage_gb: 0,
+            network_mb_per_second: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retired_workload_is_not_restarted_even_if_its_container_stays() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let (workload_id, id) = a_failed_tenant_workload(&engine, &executor, new_request()).await;
+        set(&engine.fail_remove, true);
+
+        executor
+            .retire(&workload_id)
+            .await
+            .expect_err("removal fails");
+
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Failed);
+        assert_eq!(record.container_id.as_deref(), Some(id.as_str()));
+        assert!(!executor
+            .restart_kept(&workload_id, tenant(1).account())
+            .await
+            .expect("closed"));
+        assert_eq!(engine.started.lock().expect("started").len(), 1);
+    }
+
     /// A verified tenant's workload that ran, went down and was marked Failed.
     async fn a_failed_tenant_workload(
         engine: &Arc<FakeEngine>,
@@ -6213,7 +6248,7 @@ mod tests {
             .expect("deploy");
         executor
             .state
-            .set_deployed_commitment(&workload_id, &id, &[0x33; 32])
+            .set_verified_deploy(&workload_id, &id, verified())
             .expect("commitment");
         set_exited(engine, &id);
         executor.recover().await.expect("recover");
@@ -6318,7 +6353,7 @@ mod tests {
         // Nor does a delivery that reports late bring the right back.
         executor
             .state
-            .set_deployed_commitment(&workload_id, &id, &[0x33; 32])
+            .set_verified_deploy(&workload_id, &id, verified())
             .expect("late");
         assert!(!executor
             .restart_kept(&workload_id, tenant(1).account())
@@ -6594,7 +6629,7 @@ mod tests {
         // The restart the Agent makes on its own, without the spec.
         executor
             .state
-            .set_deployed_commitment(&request.workload_id, &id, &[0x33; 32])
+            .set_verified_deploy(&request.workload_id, &id, verified())
             .expect("commitment");
         engine.stop(&id).await.expect("stopped behind the Agent");
         executor.recover().await.expect("recover");
@@ -6868,7 +6903,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
-            deployed_commitment: None,
+            verified_deploy: None,
         };
         // reserve_workload (not store_workload -- that requires an
         // existing row) is deploy()'s own first step: reserve the
@@ -9674,7 +9709,7 @@ mod routing_tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
-            deployed_commitment: None,
+            verified_deploy: None,
         }
     }
 

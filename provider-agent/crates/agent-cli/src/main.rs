@@ -1349,6 +1349,9 @@ async fn handle_start(dev: bool) -> Result<()> {
             let sync_key = encryption_keypair
                 .as_ref()
                 .map(|(private, _)| private.clone());
+            // The handler also restarts kept containers, behind the same
+            // payment check as a first start.
+            let mut restarts = None;
             let delivery = match encryption_keypair {
                 Some((private, _public)) => {
                     // ADR-061 Stage 1 / ADR-045 Amendment 5: one invocation service for the whole
@@ -1389,6 +1392,7 @@ async fn handle_start(dev: bool) -> Result<()> {
                         handler = handler.with_payment_terms(settings, account);
                     }
                     let handler = Arc::new(handler);
+                    restarts = Some(Arc::clone(&handler));
                     Some(Arc::new(
                         agent_chain::delivery::SpecDelivery::with_options(
                             Arc::clone(verifier),
@@ -1436,7 +1440,10 @@ async fn handle_start(dev: bool) -> Result<()> {
                 Arc::clone(&local_state),
                 abandon_submitter,
                 delivery,
-                Some(Arc::new(ExecutorLeaseActions(Arc::clone(&executor)))),
+                Some(Arc::new(ExecutorLeaseActions {
+                    executor: Arc::clone(&executor),
+                    restarts,
+                })),
             );
             info!(
                 mailboxes = config.chain.mailboxes.len(),
@@ -3020,24 +3027,28 @@ fn control_plane_client_identity(state: &LocalState) -> Result<Option<(String, S
 }
 
 /// The pull watcher's actions on a deployed workload go through the executor:
-/// the stop the gRPC Stop path runs (ADR-043 K5), and the restart of a kept
-/// container (ADR-079 §4).
-struct ExecutorLeaseActions(Arc<dyn agent_api::Executor>);
+/// the stop the gRPC Stop path runs (ADR-043 K5). A kept container is
+/// restarted through the delivery handler (ADR-079 §4).
+struct ExecutorLeaseActions {
+    executor: Arc<dyn agent_api::Executor>,
+    /// `None` without a delivery component: nothing is restarted.
+    restarts: Option<Arc<agent_api::specdelivery::SpecDeliveryHandler>>,
+}
 
 #[async_trait::async_trait]
 impl agent_chain::pull::LeaseActions for ExecutorLeaseActions {
     async fn stop_workload(&self, workload_id: &str) -> Result<(), String> {
-        self.0
+        self.executor
             .stop(workload_id)
             .await
             .map_err(|error| error.to_string())
     }
 
     async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool, String> {
-        self.0
-            .restart_kept(workload_id, consumer)
-            .await
-            .map_err(|error| error.to_string())
+        match self.restarts.as_ref() {
+            Some(handler) => handler.restart_kept(workload_id, consumer).await,
+            None => Ok(false),
+        }
     }
 }
 

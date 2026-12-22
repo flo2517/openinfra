@@ -788,7 +788,7 @@ impl PullWatcher {
             .filter(|record| {
                 record.phase == WorkloadPhase::Failed
                     && record.container_id.is_some()
-                    && record.deployed_commitment.is_some()
+                    && record.verified_deploy.is_some()
             })
             .collect();
         if restartable.is_empty() {
@@ -815,7 +815,7 @@ impl PullWatcher {
             return Ok(());
         }
         let Some(record) = restartable.into_iter().find(|record| {
-            record.deployed_commitment == Some(lease.resource_hash)
+            record.verified_deploy.map(|deploy| deploy.commitment) == Some(lease.resource_hash)
                 && record.tenant == Some(lease.consumer)
         }) else {
             return Ok(());
@@ -1146,7 +1146,7 @@ mod tests {
                     volume_mounts: Vec::new(),
                     security_group_rules: None,
                     security_groups_applied: false,
-                    deployed_commitment: None,
+                    verified_deploy: None,
                 },
                 8,
             )
@@ -1395,7 +1395,14 @@ mod tests {
         let mut record = fx.local_state.workload(workload_id).expect("record");
         record.phase = WorkloadPhase::Failed;
         record.tenant = Some(tenant);
-        record.deployed_commitment = commitment;
+        record.verified_deploy =
+            commitment.map(|commitment| agent_core::local_state::VerifiedDeploy {
+                commitment,
+                cpu_millicores: 1000,
+                ram_mb: 64,
+                storage_gb: 0,
+                network_mb_per_second: 0,
+            });
         fx.local_state.store_workload(&record).expect("store");
         fx.chain
             .with_scheduled(7, &scheduled_record(fx.account, 90));
@@ -1514,7 +1521,7 @@ mod tests {
                         volume_mounts: Vec::new(),
                         security_group_rules: None,
                         security_groups_applied: false,
-                        deployed_commitment: None,
+                        verified_deploy: None,
                         gpu_devices: Vec::new(),
                     },
                     8,

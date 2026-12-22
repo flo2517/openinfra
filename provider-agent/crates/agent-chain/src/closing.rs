@@ -373,6 +373,7 @@ mod tests {
                     volume_uuid: None,
                     security_group_rules: None,
                     security_groups_applied: false,
+                    verified_deploy: None,
                     tenant: None,
                     tenant_network: false,
                     tenant_key: None,
