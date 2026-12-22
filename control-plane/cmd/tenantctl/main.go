@@ -101,6 +101,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "queue" {
 		return runQueue(args[1:], os.Stdout)
 	}
+	if len(args) > 0 && args[0] == "snapshot" {
+		return runSnapshot(args[1:], os.Stdout, os.Stderr)
+	}
 	if len(args) == 0 || args[0] != "submit" {
 		fmt.Fprintln(os.Stderr, `usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]`)
 		fmt.Fprintln(os.Stderr, "   or: tenantctl account --wallet <seed-file>   (prints the tenant's chain account -- fund it first: deployments/scripts/fund-dev-providers.sh)")
@@ -112,8 +115,9 @@ func run(args []string) error {
 		fmt.Fprintln(os.Stderr, "   or: tenantctl secrets init|phrase|recover --root <seed-file>   (the tenant secrets root of ADR-051: create it, show its recovery phrase, or rebuild it from the phrase)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl object key|put|get|ls|rm|audit|repair|prune|seal   (encrypted objects on providers' storage nodes, ADR-068)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl s3 credentials|serve   (S3 gateway on this machine over the same objects, loopback only, ADR-068 §8)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl snapshot keygen|create|verify|restore|run|prune   (tenant snapshots and backups, ADR-057)")
 		if len(args) > 0 {
-			return fmt.Errorf("unknown subcommand %q (only `submit`, `account`, `login-sign`, `put-envelope`, `status`, `stop`, `keystore`, `secrets` and `object` exist)", args[0])
+			return fmt.Errorf("unknown subcommand %q (only `submit`, `account`, `login-sign`, `put-envelope`, `status`, `stop`, `keystore`, `secrets`, `object`, `queue` and `snapshot` exist)", args[0])
 		}
 		return errors.New("a subcommand is required (`submit`, `account`, `login-sign`, `put-envelope`, `keystore` or `secrets`)")
 	}
