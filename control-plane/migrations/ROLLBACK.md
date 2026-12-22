@@ -28,12 +28,21 @@ Run manually (against a real database, never against `$POSTGRES_DB` in the
 Compose dev stack unless you mean it) with `psql -f`, applying each block in
 the order below, top to bottom.
 
-## 000031_metering_final_statement.sql
+## 000032_metering_final_statement.sql
 ```sql
-ALTER TABLE metering_evidence DROP COLUMN IF EXISTS final_statement;
+DROP INDEX IF EXISTS metering_evidence_lease_totals_idx;
+ALTER TABLE metering_evidence
+    DROP COLUMN IF EXISTS final_statement,
+    DROP COLUMN IF EXISTS total_cpu_core_seconds,
+    DROP COLUMN IF EXISTS total_ram_mb_seconds,
+    DROP COLUMN IF EXISTS total_storage_gb_seconds,
+    DROP COLUMN IF EXISTS total_network_egress_mb,
+    DROP COLUMN IF EXISTS total_network_ingress_mb,
+    DROP COLUMN IF EXISTS total_gpu_seconds;
 ```
-Rolling back loses which evidence rows were signed as final. Their signatures
-cover the flag, so those rows can no longer be re-verified or settled.
+Rolling back loses the signed totals and which evidence rows were signed as
+final. Signatures cover both, so those rows can no longer be re-verified or
+settled.
 
 ## 000029_workload_lease_release.sql
 ```sql

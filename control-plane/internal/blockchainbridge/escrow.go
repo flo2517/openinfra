@@ -634,8 +634,9 @@ func (s *settlementStore) claimQueued(ctx context.Context, limit int, backoff ti
 func (s *settlementStore) evidenceFor(ctx context.Context, evidenceID string) (settlementEvidence, error) {
 	var evidence settlementEvidence
 	err := s.pool.QueryRow(ctx, `
-		SELECT workload_id, lease_id, sequence, signature, cpu_core_seconds, ram_mb_seconds, storage_gb_seconds,
-		       network_egress_mb, network_ingress_mb, gpu_seconds, metering_schema_version, final_statement
+		SELECT workload_id, lease_id, sequence, signature, total_cpu_core_seconds, total_ram_mb_seconds,
+		       total_storage_gb_seconds, total_network_egress_mb, total_network_ingress_mb, total_gpu_seconds,
+		       metering_schema_version, final_statement
 		FROM metering_evidence
 		WHERE evidence_id = $1`, evidenceID).
 		Scan(&evidence.WorkloadID, &evidence.LeaseID, &evidence.Sequence, &evidence.Signature, &evidence.CPUCoreSeconds,

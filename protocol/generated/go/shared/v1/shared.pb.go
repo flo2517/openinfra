@@ -1423,6 +1423,9 @@ type MeteringSummary struct {
 	// (ADR-029 §1) -- explicit integer units, never a float, matching this
 	// wire protocol's existing no-implicit-float convention for anything
 	// that touches billing/chain.
+	// Fields 7 to 12 are totals since the lease began, not figures for
+	// period_start..period_end alone (ADR-029 Amendment 1). A total never goes
+	// down, so one statement covers any that were lost before it.
 	CpuCoreSeconds   uint64 `protobuf:"varint,7,opt,name=cpu_core_seconds,json=cpuCoreSeconds,proto3" json:"cpu_core_seconds,omitempty"`
 	RamMbSeconds     uint64 `protobuf:"varint,8,opt,name=ram_mb_seconds,json=ramMbSeconds,proto3" json:"ram_mb_seconds,omitempty"`
 	StorageGbSeconds uint64 `protobuf:"varint,9,opt,name=storage_gb_seconds,json=storageGbSeconds,proto3" json:"storage_gb_seconds,omitempty"`

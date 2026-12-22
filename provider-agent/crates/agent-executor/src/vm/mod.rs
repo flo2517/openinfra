@@ -760,17 +760,21 @@ impl Executor for VmExecutor {
         let period = self
             .state
             .next_metering_period(workload_id, now, max_period_seconds)?;
+        // Nothing is added for a VM yet; the lease's totals still go out.
+        let totals =
+            self.state
+                .add_metering_usage(workload_id, &record.lease_id, Default::default())?;
         Ok(UsageSample {
             lease_id: record.lease_id,
             sequence: period.sequence,
             period_start: period.period_start,
             period_end: period.period_end,
-            cpu_core_seconds: 0,
-            ram_mb_seconds: 0,
-            storage_gb_seconds: 0,
-            network_egress_mb: 0,
-            network_ingress_mb: 0,
-            gpu_seconds: 0,
+            cpu_core_seconds: totals.cpu_core_seconds,
+            ram_mb_seconds: totals.ram_mb_seconds,
+            storage_gb_seconds: totals.storage_gb_seconds,
+            network_egress_mb: totals.network_egress_mb,
+            network_ingress_mb: totals.network_ingress_mb,
+            gpu_seconds: totals.gpu_seconds,
             final_statement: period.is_final(record.phase, now),
         })
     }

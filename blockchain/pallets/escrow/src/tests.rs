@@ -700,13 +700,18 @@ fn complete_and_payout_rejects_lease_id_mismatch() {
 }
 
 #[test]
-fn complete_and_payout_rejects_charge_exceeding_cap() {
+fn complete_and_payout_caps_a_charge_over_the_escrow_and_degrades() {
     new_test_ext().execute_with(|| {
         assert_ok!(fund(50)); // charged_amount(80) > max_charge(50)
-        assert_noop!(
-            Escrow::complete_and_payout(RuntimeOrigin::signed(OTHER), LEASE, normal_evidence()),
-            crate::Error::<Test>::ChargedAmountExceedsCap
-        );
+        assert_ok!(Escrow::complete_and_payout(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            normal_evidence()
+        ));
+        let escrow = Escrow::escrows(LEASE).unwrap();
+        assert_eq!(escrow.state, EscrowState::Degraded);
+        assert_eq!(escrow.cumulative_charged, 50);
+        assert_eq!(Balances::reserved_balance(PAYER), 50);
     });
 }
 
@@ -2572,7 +2577,7 @@ fn stream_settle_accumulates_across_multiple_periods() {
         assert_ok!(Escrow::stream_settle(
             RuntimeOrigin::signed(OTHER),
             LEASE,
-            stream_evidence(LEASE, 2, 10, 20, 5) // charge 10
+            stream_evidence(LEASE, 2, 10, 20, 15) // total 15, charge 10
         ));
         release(LEASE);
         assert_eq!(Balances::free_balance(PROVIDER), 1_000_030);
@@ -2682,7 +2687,7 @@ fn stream_settle_accepts_a_period_starting_exactly_at_the_previous_periods_end()
         assert_ok!(Escrow::stream_settle(
             RuntimeOrigin::signed(OTHER),
             LEASE,
-            stream_evidence(LEASE, 2, 10, 20, 1) // period_start == last_period_end
+            stream_evidence(LEASE, 2, 10, 20, 11) // period_start == last_period_end
         ));
     });
 }
@@ -2955,7 +2960,7 @@ fn complete_and_payout_finalizes_a_streamed_escrow_and_refunds_true_remainder() 
             stream_evidence(LEASE, 1, 0, 10, 10) // charge 20
         ));
         // Lease ends / terminates early: one final settlement call.
-        let final_evidence = last_statement(LEASE, 2, 10, 15, 5); // charge 10
+        let final_evidence = last_statement(LEASE, 2, 10, 15, 15); // total 15, charge 10
         assert_ok!(Escrow::complete_and_payout(
             RuntimeOrigin::signed(OTHER),
             LEASE,
@@ -2985,7 +2990,7 @@ fn complete_and_payout_after_streaming_settles_exactly_once() {
         assert_ok!(Escrow::complete_and_payout(
             RuntimeOrigin::signed(OTHER),
             LEASE,
-            last_statement(LEASE, 2, 10, 15, 5)
+            last_statement(LEASE, 2, 10, 15, 15)
         ));
         assert_noop!(
             Escrow::stream_settle(
@@ -3007,11 +3012,7 @@ fn complete_and_payout_after_streaming_settles_exactly_once() {
 }
 
 #[test]
-fn complete_and_payout_after_streaming_rejects_charge_exceeding_remaining_cap() {
-    // Deliberately different behavior from `stream_settle`: the manual
-    // final settlement call fails closed rather than silently capping --
-    // see the module doc comment's "Explicit degradation" section for why
-    // the two calls diverge here.
+fn complete_and_payout_after_streaming_caps_at_the_remaining_amount() {
     new_test_ext().execute_with(|| {
         assert_ok!(fund(30));
         assert_ok!(Escrow::stream_settle(
@@ -3019,15 +3020,15 @@ fn complete_and_payout_after_streaming_rejects_charge_exceeding_remaining_cap() 
             LEASE,
             stream_evidence(LEASE, 1, 0, 10, 10) // charge 20, remaining_cap now 10
         ));
-        let too_much = last_statement(LEASE, 2, 10, 20, 10); // charge 20 > remaining 10
-        assert_noop!(
-            Escrow::complete_and_payout(RuntimeOrigin::signed(OTHER), LEASE, too_much),
-            crate::Error::<Test>::ChargedAmountExceedsCap
-        );
-        // Escrow is untouched -- still Funded, still streamable.
+        // A total of 20 adds 20 more, over the 10 that remain.
+        assert_ok!(Escrow::complete_and_payout(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            last_statement(LEASE, 2, 10, 20, 20)
+        ));
         let escrow = Escrow::escrows(LEASE).unwrap();
-        assert_eq!(escrow.state, EscrowState::Funded);
-        assert_eq!(escrow.cumulative_charged, 20);
+        assert_eq!(escrow.state, EscrowState::Degraded);
+        assert_eq!(escrow.cumulative_charged, 30);
     });
 }
 
@@ -3393,12 +3394,12 @@ fn invariant_streaming_conserves_total_balance_across_scenarios() {
             assert_ok!(Escrow::stream_settle(
                 RuntimeOrigin::signed(OTHER),
                 LEASE,
-                stream_evidence(LEASE, 2, 10, 20, 5)
+                stream_evidence(LEASE, 2, 10, 20, 15)
             ));
             assert_ok!(Escrow::complete_and_payout(
                 RuntimeOrigin::signed(OTHER),
                 LEASE,
-                last_statement(LEASE, 3, 20, 25, 1)
+                last_statement(LEASE, 3, 20, 25, 16)
             ));
         },
         || {
@@ -4658,7 +4659,7 @@ fn a_statement_is_billed_for_at_most_the_time_elapsed_since_funding() {
             Escrow::escrows(LEASE).unwrap().cumulative_charged,
             100 * SMALL_LIMITS_PER_SECOND
         );
-        assert_eq!(Escrow::billing_terms(LEASE).unwrap().billed_seconds, 100);
+        assert_eq!(Escrow::settled_usage(LEASE).ram_mb_seconds, 100 * 10);
 
         // The same 100 s cannot be billed again.
         assert_ok!(stream(greedy(3, 7_200, 10_800)));
@@ -4669,18 +4670,235 @@ fn a_statement_is_billed_for_at_most_the_time_elapsed_since_funding() {
     });
 }
 
+/// A periodic statement of the running total of CPU core-seconds, with the
+/// other counters at zero.
+fn cpu_total(sequence: u64, total: u64) -> MeteringSummary {
+    stream_evidence(LEASE, sequence, sequence * 10, sequence * 10 + 10, total)
+}
+
+fn charged() -> u64 {
+    Escrow::escrows(LEASE).unwrap().cumulative_charged
+}
+
 #[test]
-fn a_statement_is_billed_for_at_most_its_own_period() {
+fn a_later_statement_covers_the_skipped_ones() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        assert_ok!(stream(cpu_total(1, 10)));
+        // Statements 2 to 6 never reach the chain.
+        assert_ok!(stream(cpu_total(7, 70)));
+        assert_eq!(charged(), 70 * 2);
+    });
+}
+
+#[test]
+fn a_second_final_statement_is_refused() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        let settle =
+            |evidence| Escrow::complete_and_payout(RuntimeOrigin::signed(OTHER), LEASE, evidence);
+        let last = |sequence, total| {
+            let mut evidence = cpu_total(sequence, total);
+            evidence.final_statement = true;
+            evidence.signature = provider_pair()
+                .sign(&Escrow::metering_signing_payload(&evidence))
+                .0;
+            evidence
+        };
+        assert_ok!(settle(last(1, 10)));
+        // A later sequence and a higher total change nothing.
+        assert_noop!(settle(last(2, 50)), crate::Error::<Test>::EscrowNotFunded);
+        assert_noop!(
+            stream(cpu_total(2, 50)),
+            crate::Error::<Test>::EscrowNotFunded
+        );
+        assert_eq!(charged(), 20);
+    });
+}
+
+#[test]
+fn a_lease_running_at_the_upgrade_charges_only_what_its_totals_add() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        // Charged and paid before the upgrade, from figures of one period.
+        assert_ok!(stream(cpu_total(1, 100)));
+        pass_dispute_window();
+        assert_ok!(Escrow::release_payout(RuntimeOrigin::signed(OTHER), LEASE));
+        crate::SettledUsage::<Test>::remove(LEASE);
+        crate::EscrowTerms::<Test>::remove(LEASE);
+
+        // The Agent's totals start at zero with the upgrade, so its first ones
+        // may be below the figures charged before.
+        assert_ok!(stream(cpu_total(2, 30)));
+        assert_eq!(charged(), (100 + 30) * 2);
+        assert_ok!(stream(cpu_total(3, 50)));
+        assert_eq!(charged(), (100 + 50) * 2);
+        assert_noop!(
+            stream(cpu_total(4, 49)),
+            crate::Error::<Test>::TotalBelowSettled
+        );
+    });
+}
+
+#[test]
+fn a_statement_signed_in_the_old_format_is_refused() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        let mut evidence = periodic(normal_evidence());
+        let payload = Escrow::metering_signing_payload(&evidence);
+        let mut old = b"openinfra-metering-v1\0".to_vec();
+        old.extend_from_slice(&payload[crate::METERING_SIGNING_DOMAIN.len()..]);
+        evidence.signature = provider_pair().sign(&old).0;
+        assert_noop!(stream(evidence), crate::Error::<Test>::InvalidSignature);
+    });
+}
+
+#[test]
+fn a_total_below_the_settled_one_is_refused() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        assert_ok!(stream(periodic(normal_evidence())));
+        // Each counter in turn goes one below what was settled.
+        for counter in 0..6 {
+            let mut lower = normal_evidence();
+            lower.sequence = 2;
+            lower.period_start = 100;
+            lower.period_end = 110;
+            match counter {
+                0 => lower.cpu_core_seconds -= 1,
+                1 => lower.ram_mb_seconds -= 1,
+                2 => lower.storage_gb_seconds -= 1,
+                3 => lower.network_egress_mb -= 1,
+                4 => lower.network_ingress_mb -= 1,
+                _ => lower.gpu_seconds -= 1,
+            }
+            assert_noop!(
+                stream(periodic(lower)),
+                crate::Error::<Test>::TotalBelowSettled
+            );
+        }
+        assert_eq!(charged(), 80);
+    });
+}
+
+#[test]
+fn a_catch_up_statement_is_neither_blocked_nor_over_the_limits() {
     new_test_ext().execute_with(|| {
         set_now(5_000);
         assert_ok!(fund_as(PAYER, PROVIDER, small_limits()));
-        set_now(50_000);
+        set_now(5_010);
         assert_ok!(stream(greedy(1, 0, 10)));
-        assert_eq!(
-            Escrow::escrows(LEASE).unwrap().cumulative_charged,
-            10 * SMALL_LIMITS_PER_SECOND
-        );
+        assert_eq!(charged(), 10 * SMALL_LIMITS_PER_SECOND);
+        // An hour with nothing delivered, then one statement with a short
+        // period: the whole hour is payable, and no second more.
+        set_now(8_610);
+        assert_ok!(stream(greedy(2, 3_600, 3_610)));
+        assert_eq!(charged(), 3_610 * SMALL_LIMITS_PER_SECOND);
     });
+}
+
+/// Small deterministic generator, so that a failing case can be replayed.
+struct Steps(u64);
+
+impl Steps {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % bound
+    }
+}
+
+/// Settle `totals`, `(chain time, cpu, ram, storage, egress, ingress)`, and
+/// return what the escrow charged.
+fn charged_over(
+    max_charge: u64,
+    limits: UsageLimits,
+    totals: &[(u64, [u64; 5])],
+    only_the_last: bool,
+) -> u64 {
+    let mut result = 0;
+    new_test_ext().execute_with(|| {
+        set_now(5_000);
+        assert_ok!(Escrow::fund_escrow(
+            RuntimeOrigin::signed(PAYER),
+            LEASE,
+            PROVIDER,
+            max_charge,
+            price(),
+            1,
+            limits
+        ));
+        for (index, (now, [cpu, ram, storage, egress, ingress])) in totals.iter().enumerate() {
+            let last = index + 1 == totals.len();
+            if only_the_last && !last {
+                continue;
+            }
+            set_now(*now);
+            let mut evidence = signed_evidence(
+                &provider_pair(),
+                LEASE,
+                index as u64 + 1,
+                index as u64 * 10,
+                index as u64 * 10 + 10,
+                *cpu,
+                *ram,
+                *storage,
+                *egress,
+                *ingress,
+                0,
+                1,
+            );
+            if !last {
+                evidence = periodic(evidence);
+                // A charge over the escrow closes it: later ones are refused.
+                if Escrow::escrows(LEASE).unwrap().state == EscrowState::Funded {
+                    assert_ok!(stream(evidence));
+                }
+            } else if Escrow::escrows(LEASE).unwrap().state == EscrowState::Funded {
+                assert_ok!(Escrow::complete_and_payout(
+                    RuntimeOrigin::signed(OTHER),
+                    LEASE,
+                    evidence
+                ));
+            }
+        }
+        result = charged();
+    });
+    result
+}
+
+#[test]
+fn charging_in_one_go_or_in_steps_gives_the_same_total() {
+    for seed in 0..60u64 {
+        let mut steps = Steps(seed);
+        // Limits that bind on some runs and not on others, and budgets that
+        // are exhausted on some.
+        let limits = UsageLimits {
+            cpu_millicores: 1 + steps.below(3_000) as u32,
+            ram_mb: 1 + steps.below(40),
+            storage_gb: 1 + steps.below(8),
+            network_mb_per_second: 1 + steps.below(4),
+        };
+        let max_charge = 1_000 + steps.below(200_000);
+        let mut now = 5_000;
+        let mut running = [0u64; 5];
+        let totals: Vec<(u64, [u64; 5])> = (0..10)
+            .map(|_| {
+                now += 1 + steps.below(500);
+                for counter in &mut running {
+                    *counter += steps.below(2_000);
+                }
+                (now, running)
+            })
+            .collect();
+        assert_eq!(
+            charged_over(max_charge, limits, &totals, false),
+            charged_over(max_charge, limits, &totals, true),
+            "seed {seed}"
+        );
+    }
 }
 
 #[test]
@@ -4779,7 +4997,7 @@ fn a_steady_stream_does_not_postpone_its_own_payout() {
                 i + 1,
                 i * 10,
                 (i + 1) * 10,
-                10
+                10 * (i + 1)
             )));
         }
         // Block 28. Charges of blocks 1 to 13 are paid; later ones are held.

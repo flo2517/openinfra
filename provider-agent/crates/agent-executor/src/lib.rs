@@ -15,7 +15,7 @@ use agent_api::proto::{get_workload_status_response::State, DeployRequest};
 use agent_api::{Executor, UsageSample, WorkloadStatus};
 use agent_core::local_state::{
     LocalState, LocalStateError, Reservation, SecurityGroupDirection, SecurityGroupProtocol,
-    SecurityGroupRule, VolumeMount, WorkloadPhase, WorkloadRecord, WorkloadRuntime,
+    SecurityGroupRule, UsageTotals, VolumeMount, WorkloadPhase, WorkloadRecord, WorkloadRuntime,
 };
 use agent_core::{ExecutorSettings, TenantAccount};
 use anyhow::Result;
@@ -3545,58 +3545,72 @@ impl Executor for DockerExecutor {
             },
             None => None,
         };
-        let usage = match sampled {
-            Some(counters) => {
-                let mut meters = self
-                    .usage_meters
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let previous = meters.get(workload_id).copied();
-                let (meter, usage) = usage_meter::observe(
-                    previous,
+        // Egress comes from the workload's veth byte counter (the same host-side read the
+        // bandwidth limiter uses).
+        let egress_bytes = match record.container_id.as_deref() {
+            Some(container_id) => match self.engine.bandwidth(container_id).await {
+                Ok(bandwidth) => Some(bandwidth.egress_bytes_total),
+                Err(error) => {
+                    warn!(workload_id, error = %error, "egress sample failed; billing deferred to the next sample");
+                    None
+                }
+            },
+            None => None,
+        };
+        // The statement carries the lease's running totals (ADR-029
+        // Amendment 1). The meters only restart from zero with the Agent; the
+        // totals do not.
+        let totals = {
+            let mut meters = self
+                .usage_meters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut network_meters = self
+                .network_meters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let observed = sampled.map(|counters| {
+                usage_meter::observe(
+                    meters.get(workload_id).copied(),
                     now,
                     counters.cpu_total_ns,
                     counters.memory_bytes,
-                );
+                )
+            });
+            let egress = egress_bytes.map(|bytes| {
+                usage_meter::observe_egress(network_meters.get(workload_id).copied(), bytes)
+            });
+            let usage = observed.map_or_else(Default::default, |(_, usage)| usage);
+            // The meters move only once the usage is in the totals.
+            let totals = self.state.add_metering_usage(
+                workload_id,
+                &record.lease_id,
+                UsageTotals {
+                    cpu_core_seconds: usage.cpu_core_seconds,
+                    ram_mb_seconds: usage.ram_mb_seconds,
+                    network_egress_mb: egress.map_or(0, |(_, mb)| mb),
+                    ..UsageTotals::default()
+                },
+            )?;
+            if let Some((meter, _)) = observed {
                 meters.insert(workload_id.to_string(), meter);
-                usage
             }
-            None => usage_meter::PeriodUsage::default(),
-        };
-        // Egress comes from the workload's veth byte counter (the same host-side read the
-        // bandwidth limiter uses). A failed read bills nothing now, and the next sample's
-        // delta covers the gap, as CPU and RAM do.
-        let network_egress_mb = match record.container_id.as_deref() {
-            Some(container_id) => match self.engine.bandwidth(container_id).await {
-                Ok(bandwidth) => {
-                    let mut meters = self
-                        .network_meters
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let previous = meters.get(workload_id).copied();
-                    let (meter, mb) =
-                        usage_meter::observe_egress(previous, bandwidth.egress_bytes_total);
-                    meters.insert(workload_id.to_string(), meter);
-                    mb
-                }
-                Err(error) => {
-                    warn!(workload_id, error = %error, "egress sample failed; billing deferred to the next sample");
-                    0
-                }
-            },
-            None => 0,
+            if let Some((meter, _)) = egress {
+                network_meters.insert(workload_id.to_string(), meter);
+            }
+            totals
         };
         Ok(UsageSample {
             lease_id: record.lease_id,
             sequence: period.sequence,
             period_start: period.period_start,
             period_end: period.period_end,
-            cpu_core_seconds: usage.cpu_core_seconds,
-            ram_mb_seconds: usage.ram_mb_seconds,
-            storage_gb_seconds: 0,
-            network_egress_mb,
-            network_ingress_mb: 0,
-            gpu_seconds: 0,
+            cpu_core_seconds: totals.cpu_core_seconds,
+            ram_mb_seconds: totals.ram_mb_seconds,
+            storage_gb_seconds: totals.storage_gb_seconds,
+            network_egress_mb: totals.network_egress_mb,
+            network_ingress_mb: totals.network_ingress_mb,
+            gpu_seconds: totals.gpu_seconds,
             final_statement: period.is_final(record.phase, now),
         })
     }
@@ -6674,6 +6688,67 @@ mod tests {
             record.rate_limited,
             "rate_limited must be true once recover()'s retry succeeds"
         );
+    }
+
+    #[tokio::test]
+    async fn a_usage_summary_carries_egress_running_totals_across_an_agent_restart() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let workload = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = workload.workload_id.clone();
+        let mb = 1024 * 1024;
+        let read = |engine: &FakeEngine, container: &str, egress_bytes_total: u64| {
+            engine
+                .bandwidth_readings
+                .lock()
+                .expect("bandwidth readings lock")
+                .insert(
+                    container.to_string(),
+                    Ok(WorkloadBandwidth {
+                        ingress_bytes_total: 0,
+                        egress_bytes_total,
+                        window_started_at: std::time::UNIX_EPOCH,
+                    }),
+                );
+        };
+        let now = 1_700_000_000;
+
+        let first = executor(engine.clone(), directory.path(), 2);
+        let container = first.deploy(workload).await.expect("deploy");
+        // The first reading is the baseline, then each sample adds its delta.
+        read(&engine, &container, 0);
+        first
+            .usage_summary(&workload_id, now, 3600)
+            .await
+            .expect("baseline");
+        read(&engine, &container, 3 * mb);
+        let sample = first
+            .usage_summary(&workload_id, now + 60, 3600)
+            .await
+            .expect("sample");
+        assert_eq!(sample.network_egress_mb, 3);
+        read(&engine, &container, 5 * mb);
+        let sample = first
+            .usage_summary(&workload_id, now + 120, 3600)
+            .await
+            .expect("sample");
+        assert_eq!(sample.network_egress_mb, 5);
+        drop(first);
+
+        // A restarted Agent has no meter, only the persisted totals.
+        let second = executor(engine.clone(), directory.path(), 2);
+        read(&engine, &container, 9 * mb);
+        let sample = second
+            .usage_summary(&workload_id, now + 180, 3600)
+            .await
+            .expect("sample");
+        assert_eq!(sample.network_egress_mb, 5);
+        read(&engine, &container, 10 * mb);
+        let sample = second
+            .usage_summary(&workload_id, now + 240, 3600)
+            .await
+            .expect("sample");
+        assert_eq!(sample.network_egress_mb, 6);
     }
 
     #[tokio::test]

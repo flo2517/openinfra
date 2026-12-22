@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::identity::IdentityManager;
-use agent_core::local_state::{LocalState, LocalStateError, PayoutAttempt};
+use agent_core::local_state::{LocalState, LocalStateError, MeteringFloor, PayoutAttempt};
 use tracing::{info, warn};
 
 use crate::codec::{self, CodecError};
@@ -125,6 +125,11 @@ pub struct PayoutHold {
 pub struct EscrowFacts {
     pub provider: [u8; 32],
     pub disputed: bool,
+    /// Open: neither completed, refunded, disputed nor degraded.
+    pub funded: bool,
+    pub last_evidence_sequence: u64,
+    /// Unix seconds.
+    pub last_period_end: u64,
 }
 
 struct Reader<'a> {
@@ -216,7 +221,8 @@ pub fn decode_escrow_facts(bytes: &[u8]) -> Result<EscrowFacts, CodecError> {
     reader.take(32)?; // payer
     let mut provider = [0u8; 32];
     provider.copy_from_slice(reader.take(32)?);
-    reader.take(8 + 8 + 4 * 8 + 2 + 8)?; // lease_id .. last_evidence_sequence
+    reader.take(8 + 8 + 4 * 8 + 2)?; // lease_id .. metering_schema_version
+    let last_evidence_sequence = reader.u64()?;
     let state = reader.u8()?;
     if state > 4 {
         return Err(CodecError::InvalidFormat(format!(
@@ -227,7 +233,8 @@ pub fn decode_escrow_facts(bytes: &[u8]) -> Result<EscrowFacts, CodecError> {
     if reader.some()? {
         reader.u32()?; // settled_at
     }
-    reader.take(1 + 8 + 8)?; // disputed_once, cumulative_charged, last_period_end
+    reader.take(1 + 8)?; // disputed_once, cumulative_charged
+    let last_period_end = reader.u64()?;
     for _ in 0..2 {
         // last_period_end_block, last_streamed_at
         if reader.some()? {
@@ -239,7 +246,71 @@ pub fn decode_escrow_facts(bytes: &[u8]) -> Result<EscrowFacts, CodecError> {
         provider,
         // `EscrowState::Disputed` is the fourth variant.
         disputed: state == 3,
+        funded: state == 0,
+        last_evidence_sequence,
+        last_period_end,
     })
+}
+
+/// `pallet_escrow::SettledUsage[lease_id]` (absent means all zero).
+pub fn settled_usage_storage_key(lease_id: u64) -> Vec<u8> {
+    codec::map_storage_key(
+        ESCROW_PALLET_NAME,
+        "SettledUsage",
+        &codec::encode_u64_key(lease_id),
+    )
+}
+
+/// The totals the chain has settled for a lease of this `account`, with the
+/// last statement it accepted. `None` when there is no escrow, or it pays
+/// another provider.
+pub async fn read_metering_floor(
+    verifier: &dyn ChainVerifier,
+    account: &[u8; 32],
+    lease_id: u64,
+) -> Result<Option<MeteringFloor>, ReleaseError> {
+    verifier.readiness().await?;
+    let Some(escrow) = verifier
+        .read_storage_finalized(&escrow_storage_key(lease_id))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let escrow = decode_escrow_facts(&escrow)?;
+    if &escrow.provider != account {
+        return Ok(None);
+    }
+    let totals = match verifier
+        .read_storage_finalized(&settled_usage_storage_key(lease_id))
+        .await?
+    {
+        Some(bytes) => decode_settled_usage(&bytes)?,
+        None => MeteringFloor::default(),
+    };
+    Ok(Some(MeteringFloor {
+        last_sequence: escrow.last_evidence_sequence,
+        last_period_end: escrow.last_period_end,
+        ..totals
+    }))
+}
+
+/// Decodes `pallet_escrow::UsageTotals`. The sequence and period end, which
+/// the escrow record holds, are left at zero.
+pub fn decode_settled_usage(bytes: &[u8]) -> Result<MeteringFloor, CodecError> {
+    let mut reader = Reader {
+        bytes,
+        what: "SettledUsage value",
+    };
+    let totals = MeteringFloor {
+        cpu_core_seconds: reader.u64()?,
+        ram_mb_seconds: reader.u64()?,
+        storage_gb_seconds: reader.u64()?,
+        network_mb: reader.u64()?,
+        gpu_seconds: reader.u64()?,
+        ..MeteringFloor::default()
+    };
+    reader.finish()?;
+    Ok(totals)
 }
 
 /// What [`decide_release`] concluded.
@@ -546,8 +617,9 @@ pub async fn sweep(
 /// The sweep's cadence. Holds last many minutes, so a slow one is enough.
 pub const PAYOUT_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
-/// The daemon's payout loop (`verify` and `pull` modes). A `daily_limit` of 0
-/// starts nothing. Must be constructed from within a Tokio runtime context.
+/// The daemon's payout loop (`verify` and `pull` modes), which also closes the
+/// escrows nobody else closed ([`crate::closing`]). A `daily_limit` of 0 starts
+/// nothing. Must be constructed from within a Tokio runtime context.
 pub fn spawn_payout_loop(
     verifier: Arc<dyn ChainVerifier>,
     identity: Arc<dyn IdentityManager>,
@@ -556,12 +628,13 @@ pub fn spawn_payout_loop(
     daily_limit: u32,
 ) {
     if daily_limit == 0 {
-        info!("chain.payout_release_daily_limit = 0: this Agent does not call release_payout");
+        info!("chain.payout_release_daily_limit = 0: this Agent neither calls release_payout nor closes escrows");
         return;
     }
     tokio::spawn(async move {
         let timing = SubmitTiming::default();
         let mut discovery = Discovery::default();
+        let mut closed = BTreeSet::new();
         loop {
             if let Err(error) = sweep(
                 &*verifier,
@@ -575,6 +648,23 @@ pub fn spawn_payout_loop(
             .await
             {
                 warn!(%error, "payout sweep skipped; retried later");
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            if let Err(error) = crate::closing::sweep(
+                &*verifier,
+                &*identity,
+                &account,
+                &local_state,
+                now,
+                &timing,
+                &mut closed,
+            )
+            .await
+            {
+                warn!(%error, "closing sweep skipped; retried later");
             }
             tokio::time::sleep(PAYOUT_CHECK_INTERVAL).await;
         }
@@ -686,6 +776,9 @@ mod tests {
         let account = [1u8; 32];
         let escrow = EscrowFacts {
             provider: account,
+            last_evidence_sequence: 0,
+            last_period_end: 0,
+            funded: true,
             disputed: false,
         };
         let held = PayoutHold {
@@ -733,6 +826,9 @@ mod tests {
         let account = [1u8; 32];
         let escrow = EscrowFacts {
             provider: account,
+            last_evidence_sequence: 0,
+            last_period_end: 0,
+            funded: true,
             disputed: false,
         };
         let held = hold(40, 100);
@@ -1023,5 +1119,47 @@ mod tests {
         assert_eq!(discovery.leases.len() as u64, total);
         assert!(discovery.cursor.is_none());
         assert_eq!(discovery.idle_passes, SWEEPS_BETWEEN_SCANS);
+    }
+
+    #[tokio::test]
+    async fn the_metering_floor_is_what_the_chain_settled_for_this_provider() {
+        let chain = TestChain::default();
+        let account = [7u8; 32];
+        let mut escrow = escrow_bytes(&account, 0);
+        // last_evidence_sequence, after payer .. metering_schema_version.
+        escrow[114..122].copy_from_slice(&40u64.to_le_bytes());
+        // last_period_end, before the two trailing options.
+        let end = escrow.len() - 2;
+        escrow[end - 8..end].copy_from_slice(&1_700_000_000u64.to_le_bytes());
+        let settled: Vec<u8> = [900u64, 800, 700, 12, 0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        {
+            let mut storage = chain.storage.lock().unwrap();
+            storage.insert(escrow_storage_key(9), escrow);
+            storage.insert(settled_usage_storage_key(9), settled);
+        }
+
+        assert_eq!(
+            read_metering_floor(&chain, &account, 9).await.unwrap(),
+            Some(MeteringFloor {
+                last_sequence: 40,
+                last_period_end: 1_700_000_000,
+                cpu_core_seconds: 900,
+                ram_mb_seconds: 800,
+                storage_gb_seconds: 700,
+                network_mb: 12,
+                gpu_seconds: 0,
+            })
+        );
+        assert_eq!(
+            read_metering_floor(&chain, &[8; 32], 9).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            read_metering_floor(&chain, &account, 10).await.unwrap(),
+            None
+        );
     }
 }

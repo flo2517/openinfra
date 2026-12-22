@@ -41,6 +41,12 @@ const FUNCTION_TREE: &str = "functions-v1";
 /// ADR-051 §4: per-lease rotation binding (TSI public key and secret names),
 /// written at deploy so a restarted Agent can still verify SecretUpdates.
 const ROTATION_TREE: &str = "secret-rotation-bindings-v1";
+// ADR-029 Amendment 1: the usage totals each lease has reached, which every
+// statement carries.
+const METERING_TOTALS_TREE: &str = "metering-totals-v1";
+// ADR-029 Amendment 1: how often the Agent tried to close an escrow itself,
+// per chain genesis and lease.
+const CLOSING_TREE: &str = "closing-statements-v1";
 // ADR-029 Amendment 1: the Agent's own record of the release_payout calls it
 // sent, so a restart neither re-sends one that may still land nor resets the
 // fee budget. Keys are scoped to the chain's genesis.
@@ -66,6 +72,8 @@ pub enum LocalStateError {
     MeteringSequenceOverflow(String),
     #[error("stored metering cursor for workload {0} is corrupt")]
     CorruptMeteringCursor(String),
+    #[error("stored metering totals for lease {0} are corrupt")]
+    CorruptMeteringTotals(String),
     #[error("workload state serialization failed: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("workload {0} was not found")]
@@ -337,6 +345,108 @@ pub enum Reservation {
     Existing,
 }
 
+/// The usage a lease has reached since it began (ADR-029 Amendment 1). Each
+/// statement signs these totals, and each counter only goes up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsageTotals {
+    pub cpu_core_seconds: u64,
+    pub ram_mb_seconds: u64,
+    pub storage_gb_seconds: u64,
+    pub network_egress_mb: u64,
+    pub network_ingress_mb: u64,
+    pub gpu_seconds: u64,
+}
+
+impl UsageTotals {
+    fn saturating_add(self, other: Self) -> Self {
+        Self {
+            cpu_core_seconds: self.cpu_core_seconds.saturating_add(other.cpu_core_seconds),
+            ram_mb_seconds: self.ram_mb_seconds.saturating_add(other.ram_mb_seconds),
+            storage_gb_seconds: self
+                .storage_gb_seconds
+                .saturating_add(other.storage_gb_seconds),
+            network_egress_mb: self
+                .network_egress_mb
+                .saturating_add(other.network_egress_mb),
+            network_ingress_mb: self
+                .network_ingress_mb
+                .saturating_add(other.network_ingress_mb),
+            gpu_seconds: self.gpu_seconds.saturating_add(other.gpu_seconds),
+        }
+    }
+
+    /// Raises each counter to the settled one. The chain keeps one network
+    /// figure for both directions, so a shortfall there goes to egress.
+    fn at_least(self, floor: &MeteringFloor) -> Self {
+        Self {
+            cpu_core_seconds: self.cpu_core_seconds.max(floor.cpu_core_seconds),
+            ram_mb_seconds: self.ram_mb_seconds.max(floor.ram_mb_seconds),
+            storage_gb_seconds: self.storage_gb_seconds.max(floor.storage_gb_seconds),
+            network_egress_mb: self
+                .network_egress_mb
+                .max(floor.network_mb.saturating_sub(self.network_ingress_mb)),
+            network_ingress_mb: self.network_ingress_mb,
+            gpu_seconds: self.gpu_seconds.max(floor.gpu_seconds),
+        }
+    }
+
+    fn encode(&self) -> [u8; 48] {
+        let mut bytes = [0u8; 48];
+        let (slots, _) = bytes.as_chunks_mut::<8>();
+        for (slot, value) in slots.iter_mut().zip([
+            self.cpu_core_seconds,
+            self.ram_mb_seconds,
+            self.storage_gb_seconds,
+            self.network_egress_mb,
+            self.network_ingress_mb,
+            self.gpu_seconds,
+        ]) {
+            *slot = value.to_be_bytes();
+        }
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let bytes: &[u8; 48] = bytes.try_into().ok()?;
+        let mut values = [0u64; 6];
+        let (slots, _) = bytes.as_chunks::<8>();
+        for (value, slot) in values.iter_mut().zip(slots) {
+            *value = u64::from_be_bytes(*slot);
+        }
+        let [cpu_core_seconds, ram_mb_seconds, storage_gb_seconds, network_egress_mb, network_ingress_mb, gpu_seconds] =
+            values;
+        Some(Self {
+            cpu_core_seconds,
+            ram_mb_seconds,
+            storage_gb_seconds,
+            network_egress_mb,
+            network_ingress_mb,
+            gpu_seconds,
+        })
+    }
+}
+
+/// The Agent's own tries to close the escrow of one lease.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClosingAttempt {
+    /// The block the current wait started at.
+    pub since_block: u64,
+    pub attempts: u32,
+}
+
+/// What the chain has settled for a lease.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MeteringFloor {
+    pub last_sequence: u64,
+    /// Unix seconds.
+    pub last_period_end: u64,
+    pub cpu_core_seconds: u64,
+    pub ram_mb_seconds: u64,
+    pub storage_gb_seconds: u64,
+    pub network_mb: u64,
+    pub gpu_seconds: u64,
+}
+
 /// One workload's next signed usage-evidence window, returned by
 /// `next_metering_period`. `sequence` is the value the caller must place
 /// on the `MeteringSummary` it signs and sends; `period_start`/
@@ -421,6 +531,8 @@ pub struct LocalState {
     event_heads: sled::Tree,
     event_outbox: sled::Tree,
     pending_attestations: sled::Tree,
+    metering_totals: sled::Tree,
+    closing: sled::Tree,
     payouts: sled::Tree,
     workload_lock: Mutex<()>,
 }
@@ -435,6 +547,8 @@ impl LocalState {
         let event_heads = database.open_tree(EVENT_HEAD_TREE)?;
         let event_outbox = database.open_tree(EVENT_OUTBOX_TREE)?;
         let pending_attestations = database.open_tree(PENDING_ATTESTATION_TREE)?;
+        let metering_totals = database.open_tree(METERING_TOTALS_TREE)?;
+        let closing = database.open_tree(CLOSING_TREE)?;
         let payouts = database.open_tree(PAYOUT_TREE)?;
         Ok(Self {
             database,
@@ -445,6 +559,8 @@ impl LocalState {
             event_heads,
             event_outbox,
             pending_attestations,
+            metering_totals,
+            closing,
             payouts,
             workload_lock: Mutex::new(()),
         })
@@ -652,6 +768,115 @@ impl LocalState {
                 Err(_) => continue,
             }
         }
+    }
+
+    /// Adds one period's usage to the lease's running totals and returns
+    /// them. They are kept per lease and workload, so that lease numbers
+    /// starting again on a new chain do not pick up old totals. Persists first: a statement is never signed with totals that a
+    /// restart could lose.
+    pub fn add_metering_usage(
+        &self,
+        workload_id: &str,
+        lease_id: &str,
+        usage: UsageTotals,
+    ) -> Result<UsageTotals, LocalStateError> {
+        self.update_metering_totals(workload_id, lease_id, |totals| totals.saturating_add(usage))
+    }
+
+    /// Starts the lease's totals, and the workload's cursor, no lower than
+    /// what the chain has already settled. Changes nothing on an Agent that
+    /// kept its state, since the chain only settles what it signed.
+    pub fn raise_metering_floor(
+        &self,
+        workload_id: &str,
+        lease_id: &str,
+        floor: MeteringFloor,
+    ) -> Result<(), LocalStateError> {
+        if floor.last_sequence == 0 {
+            return Ok(());
+        }
+        self.update_metering_totals(workload_id, lease_id, |totals| totals.at_least(&floor))?;
+        loop {
+            let current = self.metering.get(workload_id.as_bytes())?;
+            let (sequence, period_start) = match current.as_deref() {
+                Some(bytes) => decode_metering_cursor(workload_id, bytes)?,
+                None => (0, 0),
+            };
+            let next = encode_metering_cursor(
+                sequence.max(floor.last_sequence),
+                period_start.max(floor.last_period_end),
+            );
+            if current.as_deref() == Some(next.as_slice()) {
+                return Ok(());
+            }
+            if self
+                .metering
+                .compare_and_swap(
+                    workload_id.as_bytes(),
+                    current.as_deref(),
+                    Some(next.as_slice()),
+                )?
+                .is_ok()
+            {
+                self.metering.flush()?;
+                return Ok(());
+            }
+        }
+    }
+
+    fn update_metering_totals(
+        &self,
+        workload_id: &str,
+        lease_id: &str,
+        update: impl Fn(UsageTotals) -> UsageTotals,
+    ) -> Result<UsageTotals, LocalStateError> {
+        let key = format!("{lease_id}/{workload_id}");
+        loop {
+            let current = self.metering_totals.get(key.as_bytes())?;
+            let totals = match current.as_deref() {
+                Some(bytes) => UsageTotals::decode(bytes)
+                    .ok_or_else(|| LocalStateError::CorruptMeteringTotals(lease_id.to_string()))?,
+                None => UsageTotals::default(),
+            };
+            let next = update(totals);
+            if self
+                .metering_totals
+                .compare_and_swap(
+                    key.as_bytes(),
+                    current.as_deref(),
+                    Some(next.encode().as_slice()),
+                )?
+                .is_ok()
+            {
+                self.metering_totals.flush()?;
+                return Ok(next);
+            }
+        }
+    }
+
+    pub fn closing_attempt(
+        &self,
+        genesis_hash: &[u8; 32],
+        lease_id: u64,
+    ) -> Result<Option<ClosingAttempt>, LocalStateError> {
+        self.closing
+            .get(payout_key(genesis_hash, Some(lease_id)))?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(LocalStateError::from))
+            .transpose()
+    }
+
+    pub fn put_closing_attempt(
+        &self,
+        genesis_hash: &[u8; 32],
+        lease_id: u64,
+        attempt: &ClosingAttempt,
+    ) -> Result<(), LocalStateError> {
+        self.closing.insert(
+            payout_key(genesis_hash, Some(lease_id)),
+            serde_json::to_vec(attempt)?,
+        )?;
+        self.closing.flush()?;
+        Ok(())
     }
 
     pub fn payout_attempt(
@@ -1691,6 +1916,69 @@ mod tests {
             .expect("second metering period");
         assert_eq!(second.period_start, first.period_end);
         assert_eq!(second.period_end, first.period_end + 3600);
+    }
+
+    fn cpu(cpu_core_seconds: u64) -> UsageTotals {
+        UsageTotals {
+            cpu_core_seconds,
+            ..UsageTotals::default()
+        }
+    }
+
+    #[test]
+    fn metering_totals_survive_a_restart() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        {
+            let state = LocalState::open(directory.path()).expect("open");
+            state.add_metering_usage("w", "7", cpu(30)).expect("first");
+            state
+                .add_metering_usage("x", "8", cpu(1))
+                .expect("other lease");
+        }
+        let state = LocalState::open(directory.path()).expect("reopen");
+        assert_eq!(
+            state.add_metering_usage("w", "7", cpu(5)).expect("second"),
+            cpu(35)
+        );
+        // The same lease number under another workload starts from zero.
+        assert_eq!(
+            state.add_metering_usage("y", "7", cpu(2)).expect("new"),
+            cpu(2)
+        );
+    }
+
+    #[test]
+    fn a_lost_state_starts_again_from_what_the_chain_settled() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state = LocalState::open(directory.path()).expect("open");
+        let floor = MeteringFloor {
+            last_sequence: 40,
+            last_period_end: 1_700_000_000,
+            cpu_core_seconds: 900,
+            network_mb: 12,
+            ..MeteringFloor::default()
+        };
+        state.raise_metering_floor("w", "7", floor).expect("raise");
+        let period = state
+            .next_metering_period("w", 1_700_000_060, 3600)
+            .expect("period");
+        assert_eq!(period.sequence, 41);
+        assert_eq!(period.period_start, 1_700_000_000);
+        let totals = state.add_metering_usage("w", "7", cpu(5)).expect("add");
+        assert_eq!(totals.cpu_core_seconds, 905);
+        assert_eq!(totals.network_egress_mb + totals.network_ingress_mb, 12);
+
+        // The same floor again, and an older one, change nothing.
+        state.raise_metering_floor("w", "7", floor).expect("again");
+        assert_eq!(
+            state.add_metering_usage("w", "7", cpu(0)).expect("read"),
+            totals
+        );
+        let period = state
+            .next_metering_period("w", 1_700_000_120, 3600)
+            .expect("period");
+        assert_eq!(period.sequence, 42);
+        assert_eq!(period.period_start, 1_700_000_060);
     }
 
     #[test]

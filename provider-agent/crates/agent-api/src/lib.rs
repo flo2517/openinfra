@@ -41,8 +41,11 @@ pub use openinfra::agent::v1 as proto;
 
 use crate::openinfra::shared::v1::MeteringSummary;
 use crate::proto::*;
+use agent_chain::metering::{Statement, MAX_METERING_PERIOD_SECONDS, METERING_SCHEMA_VERSION};
+use agent_chain::payout::read_metering_floor;
 use agent_chain::submit::ConfirmationSubmitter;
 use agent_chain::verifier::ChainVerifier;
+use agent_core::local_state::UsageTotals;
 use agent_core::{
     disconnect::DisconnectState,
     identity::IdentityManager,
@@ -113,28 +116,9 @@ pub const MAX_BANDWIDTH_PROBE_BYTES: usize = 8 * 1024 * 1024;
 const BANDWIDTH_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const BANDWIDTH_RATE_LIMIT_MAX_CALLS: u32 = 10;
 
-// ADR-029 §6 / issue #20: GetUsageSummary's signing domain, and the
-// explicit metering-evidence schema version this Agent build produces
-// (ADR-029 §1/§7 -- a future dimension/unit change bumps this rather
-// than silently reinterpreting old evidence). Mirrored verbatim on the
-// Control Plane side (control-plane/internal/metering) for both the
-// domain string and the canonical byte layout below -- deliberately a
-// hand-rolled encoding, not a proto marshal, for the same reason
-// SolveChallenge/MeasureBandwidth already use one (agreement no longer
-// depends on prost and protobuf-go producing byte-identical output).
-const METERING_DOMAIN: &[u8] = b"openinfra-metering-v2\0";
 /// ADR-050 stage 1: composite signature context of metering evidence; must
 /// equal the Control Plane's metering.CompositeContext.
 const METERING_COMPOSITE_CONTEXT: &str = "openinfra/metering/v1";
-const METERING_SCHEMA_VERSION: u32 = 1;
-// Bounds one GetUsageSummary call's claimed period_end - period_start
-// (ADR-029 §6/§7's MaxMeteringPeriodSeconds, mirrored here on the
-// producing side; the Control Plane enforces its own bound
-// independently and is the authoritative check). One hour: short enough
-// that a lost/delayed relay does not accumulate an unbounded backlog of
-// unbilled usage in a single summary, long enough not to require a
-// GetUsageSummary call more than once an hour under normal operation.
-const MAX_METERING_PERIOD_SECONDS: u64 = 3600;
 
 // ADR-044 §3 / issue #228: the two additive `bytes` fields on the
 // proto-generated DeployRequest (+48 bytes) push CmdDeploy's size
@@ -176,18 +160,12 @@ pub struct WorkloadStatus {
 /// `lease_id`/`sequence`/`period_start`/`period_end` are real, sourced
 /// from the Agent's own durable local state
 /// (`agent_core::local_state::LocalState::next_metering_period`) -- not
-/// stubs. **The five usage counters are honest zero stubs in this PR**:
-/// no per-container CPU/RAM/storage/network metric collection exists
-/// yet anywhere in this codebase (bollard's container stats API is
-/// unused; `agent-inventory` only reads host-level, not per-container,
-/// resources). Wiring real collection is explicitly out of scope here
-/// and tracked as its own follow-up issue (see the implementing PR's
-/// description) -- returning fabricated non-zero numbers instead would
-/// violate this repository's "never fake numbers as real" instruction
-/// far more than an honest, documented zero does. Every value here still
-/// flows through the same signed, bounded, replay-resistant evidence
-/// pipeline a later PR's real collector will populate without any wire
-/// or schema change.
+/// stubs.
+///
+/// The six counters are totals since the lease began (ADR-029 Amendment 1),
+/// kept beside the cursor. CPU and RAM of containers grow with the metered
+/// usage (ADR-078); nothing adds to the others yet, so they stay at zero
+/// unless recovered from the chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageSample {
     pub lease_id: String,
@@ -408,65 +386,79 @@ fn bandwidth_signed_bytes(
     signed
 }
 
-/// Builds the exact byte sequence signed (and, hashed, correlated as
-/// `evidence_hash`) for a `GetUsageSummary` response (ADR-029 §6, issue
-/// #20). Mirrored byte-for-byte in Go by
-/// `control-plane/internal/metering`'s verification code -- a mismatch
-/// there means every metering signature fails verification.
-///
-/// ```text
-/// METERING_DOMAIN
-///   ++ be_u32(len(workload_id)) ++ workload_id
-///   ++ be_u32(len(lease_id)) ++ lease_id
-///   ++ be_u64(sequence)
-///   ++ be_u64(period_start)
-///   ++ be_u64(period_end)
-///   ++ be_u32(metering_schema_version)
-///   ++ be_u64(cpu_core_seconds)
-///   ++ be_u64(ram_mb_seconds)
-///   ++ be_u64(storage_gb_seconds)
-///   ++ be_u64(network_egress_mb)
-///   ++ be_u64(network_ingress_mb)
-///   ++ be_u64(gpu_seconds)
-///   ++ u8(final_statement)  (0 or 1)
-/// ```
-///
-/// `workload_id`/`lease_id` are variable-length and get an explicit
-/// big-endian u32 length prefix (matching `solve_challenge`'s and
-/// `bandwidth_signed_bytes`'s existing framing convention for
-/// variable-length fields); every counter is already fixed-width.
+/// The bytes signed (and hashed into `evidence_hash`) for a
+/// `GetUsageSummary` response (ADR-029 §6, issue #20). The layout is
+/// [`agent_chain::metering`]'s, shared with the Agent's own closing call.
 fn metering_signed_bytes(summary: &MeteringSummary) -> Vec<u8> {
-    let mut signed = Vec::with_capacity(
-        METERING_DOMAIN.len()
-            + 4
-            + summary.workload_id.len()
-            + 4
-            + summary.lease_id.len()
-            + 8 * 8
-            + 4
-            + 1,
-    );
-    signed.extend_from_slice(METERING_DOMAIN);
-    signed.extend_from_slice(&(summary.workload_id.len() as u32).to_be_bytes());
-    signed.extend_from_slice(summary.workload_id.as_bytes());
-    signed.extend_from_slice(&(summary.lease_id.len() as u32).to_be_bytes());
-    signed.extend_from_slice(summary.lease_id.as_bytes());
-    signed.extend_from_slice(&summary.sequence.to_be_bytes());
-    signed.extend_from_slice(&summary.period_start.to_be_bytes());
-    signed.extend_from_slice(&summary.period_end.to_be_bytes());
-    signed.extend_from_slice(&summary.metering_schema_version.to_be_bytes());
-    signed.extend_from_slice(&summary.cpu_core_seconds.to_be_bytes());
-    signed.extend_from_slice(&summary.ram_mb_seconds.to_be_bytes());
-    signed.extend_from_slice(&summary.storage_gb_seconds.to_be_bytes());
-    signed.extend_from_slice(&summary.network_egress_mb.to_be_bytes());
-    signed.extend_from_slice(&summary.network_ingress_mb.to_be_bytes());
-    signed.extend_from_slice(&summary.gpu_seconds.to_be_bytes());
-    signed.push(u8::from(summary.final_statement));
-    signed
+    Statement {
+        workload_id: &summary.workload_id,
+        lease_id: &summary.lease_id,
+        sequence: summary.sequence,
+        period_start: summary.period_start,
+        period_end: summary.period_end,
+        schema_version: summary.metering_schema_version,
+        totals: UsageTotals {
+            cpu_core_seconds: summary.cpu_core_seconds,
+            ram_mb_seconds: summary.ram_mb_seconds,
+            storage_gb_seconds: summary.storage_gb_seconds,
+            network_egress_mb: summary.network_egress_mb,
+            network_ingress_mb: summary.network_ingress_mb,
+            gpu_seconds: summary.gpu_seconds,
+        },
+        final_statement: summary.final_statement,
+    }
+    .signed_bytes()
 }
+
+/// Bound on the chain read of one usage summary; the Control Plane gives the
+/// whole call 10 s.
+const METERING_FLOOR_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// This Agent's gRPC service implementation.
 impl AgentGrpcServer {
+    /// ADR-029 Amendment 1: an Agent that lost its state starts the lease's
+    /// totals from what the chain has settled. Without the read the statement
+    /// goes out as it is: the chain refuses a lower total, and the next call
+    /// reads again.
+    async fn recover_metering_floor(&self, workload_id: &str) {
+        let Some(chain) = self.chain.as_ref() else {
+            return;
+        };
+        let Ok(record) = self.local_state.workload(workload_id) else {
+            return;
+        };
+        let Ok(lease_id) = record.lease_id.parse::<u64>() else {
+            return;
+        };
+        let read = async {
+            let account = self
+                .chain_account()
+                .await
+                .map_err(|status| status.message().to_string())?;
+            read_metering_floor(&**chain, &account, lease_id)
+                .await
+                .map_err(|error| error.to_string())
+        };
+        let floor = match tokio::time::timeout(METERING_FLOOR_TIMEOUT, read).await {
+            Ok(Ok(Some(floor))) => floor,
+            Ok(Ok(None)) => return,
+            Ok(Err(error)) => {
+                warn!(workload_id, %error, "could not read the settled usage totals");
+                return;
+            }
+            Err(_) => {
+                warn!(workload_id, "reading the settled usage totals timed out");
+                return;
+            }
+        };
+        if let Err(error) =
+            self.local_state
+                .raise_metering_floor(workload_id, &record.lease_id, floor)
+        {
+            warn!(workload_id, %error, "could not store the settled usage totals");
+        }
+    }
+
     /// This Agent's on-chain account: its Ed25519 identity public key
     /// (ADR-044 §1.2 -- the same 32-byte key the Control Plane bridge
     /// registered the provider under, so check 1 compares the lease's
@@ -907,6 +899,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
+        self.recover_metering_floor(&req.workload_id).await;
         let sample = self
             .executor
             .usage_summary(&req.workload_id, now, MAX_METERING_PERIOD_SECONDS)
@@ -3960,6 +3953,98 @@ mod tests {
     }
 
     // --- The success path (ADR-044 required test 3, Agent-side half) --------
+
+    // The same file checks the Go Control Plane and the TypeScript and Python
+    // SDKs.
+    #[test]
+    fn metering_signed_bytes_equal_the_shared_vectors() {
+        use ed25519_dalek::Signer;
+
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../sdk/vectors/metering-statement.json"
+        ))
+        .expect("vectors parse");
+        let seed: [u8; 32] = hex::decode(vectors["test_only_seed"].as_str().expect("seed"))
+            .expect("hex")
+            .try_into()
+            .expect("32 bytes");
+        let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let statements = vectors["statements"].as_array().expect("statements");
+        assert!(!statements.is_empty());
+        for vector in statements {
+            let text = |name: &str| vector[name].as_str().expect("string").to_string();
+            let number = |name: &str| text(name).parse::<u64>().expect("u64");
+            let summary = MeteringSummary {
+                workload_id: text("workload_id"),
+                lease_id: text("lease_id"),
+                sequence: number("sequence"),
+                period_start: number("period_start"),
+                period_end: number("period_end"),
+                metering_schema_version: vector["metering_schema_version"]
+                    .as_u64()
+                    .expect("version") as u32,
+                cpu_core_seconds: number("cpu_core_seconds"),
+                ram_mb_seconds: number("ram_mb_seconds"),
+                storage_gb_seconds: number("storage_gb_seconds"),
+                network_egress_mb: number("network_egress_mb"),
+                network_ingress_mb: number("network_ingress_mb"),
+                gpu_seconds: number("gpu_seconds"),
+                final_statement: vector["final_statement"].as_bool().expect("flag"),
+            };
+            let signed = metering_signed_bytes(&summary);
+            assert_eq!(hex::encode(&signed), text("signed_bytes"));
+            assert_eq!(hex::encode(key.sign(&signed).to_bytes()), text("signature"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_usage_summary_starts_from_what_the_chain_settled() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let chain = Arc::new(MockChain::new());
+        // An escrow of this Agent: payer, provider, lease .. schema, last
+        // sequence 40, state .. options, last period end.
+        let mut escrow = vec![0x22; 32];
+        escrow.extend_from_slice(&account);
+        escrow.extend_from_slice(&[0; 8 + 8 + 4 * 8 + 2]);
+        escrow.extend_from_slice(&40u64.to_le_bytes());
+        escrow.extend_from_slice(&[0; 1 + 4 + 1 + 1 + 8]);
+        escrow.extend_from_slice(&1_700_000_000u64.to_le_bytes());
+        escrow.extend_from_slice(&[0, 0]);
+        let settled: Vec<u8> = [900u64, 0, 0, 0, 0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        {
+            let mut storage = chain.storage.lock().unwrap();
+            storage.insert(agent_chain::payout::escrow_storage_key(7), escrow);
+            storage.insert(agent_chain::payout::settled_usage_storage_key(7), settled);
+        }
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(Arc::clone(&chain) as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        let local_state = Arc::clone(&server.local_state);
+        local_state
+            .reserve_workload(
+                &workload_record("workload-7", "7", WorkloadPhase::Running),
+                4,
+            )
+            .expect("reserve");
+
+        server.recover_metering_floor("workload-7").await;
+
+        let period = local_state
+            .next_metering_period("workload-7", 1_700_000_060, 3600)
+            .expect("period");
+        assert_eq!((period.sequence, period.period_start), (41, 1_700_000_000));
+        let totals = local_state
+            .add_metering_usage("workload-7", "7", Default::default())
+            .expect("totals");
+        assert_eq!(totals.cpu_core_seconds, 900);
+    }
 
     #[tokio::test]
     async fn a_matching_push_deploys_and_the_confirmation_lands_from_the_agents_own_account() {

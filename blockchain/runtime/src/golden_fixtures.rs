@@ -307,6 +307,37 @@ fn regenerate_fixtures() -> Vec<(&'static str, Vec<u8>)> {
     let release_call = RuntimeCall::Escrow(pallet_escrow::Call::release_payout {
         lease_id: FIXTURE_LEASE_ID,
     });
+    // The closing call the Agent signs itself when nobody else sent it.
+    let complete_call = RuntimeCall::Escrow(pallet_escrow::Call::complete_and_payout {
+        lease_id: FIXTURE_LEASE_ID,
+        evidence: pallet_escrow::MeteringSummary {
+            workload_id: b"workload-7"
+                .to_vec()
+                .try_into()
+                .expect("ten bytes fit the bound"),
+            lease_id: FIXTURE_LEASE_ID,
+            sequence: 5,
+            period_start: 1_700_000_000,
+            period_end: 1_700_003_600,
+            metering_schema_version: 1,
+            cpu_core_seconds: 11,
+            ram_mb_seconds: 22,
+            storage_gb_seconds: 33,
+            network_egress_mb: 44,
+            network_ingress_mb: 55,
+            gpu_seconds: 66,
+            final_statement: true,
+            signature: [0x77; 64],
+        },
+    });
+    // What an Agent that lost its state starts its usage totals from.
+    let settled_usage = pallet_escrow::UsageTotals {
+        cpu_core_seconds: 11,
+        ram_mb_seconds: 22,
+        storage_gb_seconds: 33,
+        network_mb: 44,
+        gpu_seconds: 55,
+    };
 
     vec![
         ("lease.bin", lease.encode()),
@@ -322,6 +353,12 @@ fn regenerate_fixtures() -> Vec<(&'static str, Vec<u8>)> {
         ("escrow_record.bin", escrow_record.encode()),
         ("payout_hold.bin", payout_hold.encode()),
         ("call_release_payout.bin", release_call.encode()),
+        ("call_complete_and_payout.bin", complete_call.encode()),
+        ("settled_usage.bin", settled_usage.encode()),
+        (
+            "storage_key_settled_usage.bin",
+            pallet_escrow::SettledUsage::<Runtime>::hashed_key_for(FIXTURE_LEASE_ID),
+        ),
         (
             "storage_key_escrow.bin",
             pallet_escrow::Escrows::<Runtime>::hashed_key_for(FIXTURE_LEASE_ID),

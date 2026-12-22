@@ -317,6 +317,9 @@ message MeteringSummary {
   // (ADR-029 §1) -- explicit integer units, never a float, matching this
   // wire protocol's existing no-implicit-float convention for anything
   // that touches billing/chain.
+  // Fields 7 to 12 are totals since the lease began, not figures for
+  // period_start..period_end alone (ADR-029 Amendment 1). A total never goes
+  // down, so one statement covers any that were lost before it.
   uint64 cpu_core_seconds = 7;
   uint64 ram_mb_seconds = 8;
   uint64 storage_gb_seconds = 9;

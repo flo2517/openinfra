@@ -119,28 +119,21 @@
 //! suites needed to change for this reason -- confirmed by running them
 //! unmodified against the generalized code.
 //!
-//! **Period accounting: increments, never cumulative-since-start.** Each
-//! [`MeteringSummary`] already carries its own `period_start`/`period_end`
-//! (ADR-029 Sec6; Unix seconds, exactly as the Agent signed them -- #234)
-//! bounded by `MaxMeteringPeriodSeconds` -- a bound that only
-//! makes sense if a period is a short, incremental window, not "usage since
-//! the lease began" (which would keep growing across a long-running lease
-//! until it *always* exceeded the bound). Streaming leans on this: each
-//! evidence submission reports usage for its own window only, and a new
-//! `escrow.last_period_end` field (defaults to zero at funding) requires
-//! `evidence.period_start >= escrow.last_period_end`
-//! ([`Error::MeteringPeriodOverlap`]) -- closing a real double-accrual vector
-//! the pre-existing `sequence > last_evidence_sequence` replay check does
-//! *not* close on its own: `sequence` only has to increase, it says nothing
-//! about which period range a given sequence number covers, so a forged
-//! evidence record could otherwise re-claim an already-paid period under a
-//! fresh, higher sequence number and be paid for it twice.
+//! **Running totals, not increments (ADR-029 Amendment 1 §6).** Each
+//! [`MeteringSummary`] carries its counters as totals since the lease began,
+//! so a later statement covers every earlier one and none is lost by being
+//! skipped. The escrow charges the difference with the totals it has already
+//! settled ([`SettledUsage`]) and refuses a statement with a smaller total.
+//! `period_start`/`period_end` (Unix seconds, as signed, #234) still name the
+//! window the statement closes, bounded by `MaxMeteringPeriodSeconds`, and
+//! `evidence.period_start >= escrow.last_period_end` still holds
+//! ([`Error::MeteringPeriodOverlap`]).
 //!
-//! **Explicit degradation, not silent unpayable debt.** [`Pallet::stream_settle`]
-//! deliberately diverges from `complete_and_payout`'s fail-closed convention
-//! (`ChargedAmountExceedsCap`, an outright error) for exactly one case: a
-//! period whose verified, computed charge would exceed what remains of
-//! `max_charge`. Erroring the whole call there would discard real, already
+//! **Explicit degradation, not silent unpayable debt.** When a statement's
+//! verified, computed charge would exceed what remains of `max_charge`,
+//! neither [`Pallet::stream_settle`] nor `complete_and_payout` errors: with
+//! running totals one final statement must charge what ten partial ones
+//! would have. Erroring the whole call there would discard real, already
 //! cryptographically verified usage the payer *could* still afford up to the
 //! cap -- a lost-accrual outcome issue #51 explicitly rules out. Instead,
 //! the payout is capped at the remaining balance, the escrow moves to the
@@ -243,16 +236,18 @@
 //!
 //! * An escrow belongs to the lease's two parties: [`Pallet::fund_escrow`]
 //!   takes the lease's `consumer` as payer and its `provider` as payee.
-//! * A statement is billed for at most the escrow's [`UsageLimits`] over
-//!   the chain time elapsed since funding ([`BillingTerms`]).
+//! * An escrow is billed at most its [`UsageLimits`] over the chain time
+//!   elapsed since funding ([`BillingTerms`]), across all its statements.
+//! * A statement carries running totals ([`SettledUsage`]).
 //! * A charge stays reserved on the payer's account until the dispute
 //!   window after it has closed ([`PayoutHolds`], released by
 //!   [`Pallet::release_payout`] or by the next statement).
 //! * The provider signs whether a statement is the lease's last one
 //!   ([`MeteringSummary::final_statement`]).
 //!
-//! Both maps are additive: an escrow funded before them carries no
-//! [`BillingTerms`] (its usage is billed as signed) and no held charge.
+//! These maps are additive: an escrow funded before them carries no
+//! [`BillingTerms`] (its usage is billed without limits), no settled totals
+//! and no held charge.
 
 extern crate alloc;
 
@@ -358,29 +353,80 @@ impl<AccountId> LeaseInspector<AccountId> for () {
     }
 }
 
-/// The counters of one statement, after the escrow's limits.
-struct Usage {
-    cpu_core_seconds: u64,
-    ram_mb_seconds: u64,
-    storage_gb_seconds: u64,
-    network_mb: u64,
+/// Usage counted since a lease began.
+#[derive(
+    Clone,
+    Copy,
+    codec::Decode,
+    codec::DecodeWithMemTracking,
+    codec::Encode,
+    Debug,
+    Default,
+    Eq,
+    codec::MaxEncodedLen,
+    PartialEq,
+    scale_info::TypeInfo,
+)]
+pub struct UsageTotals {
+    pub cpu_core_seconds: u64,
+    pub ram_mb_seconds: u64,
+    pub storage_gb_seconds: u64,
+    /// Egress and ingress together.
+    pub network_mb: u64,
+    /// Reserved; not priced.
+    pub gpu_seconds: u64,
 }
 
-impl Usage {
-    /// Bound each counter by `limits` over `window` seconds. Rounds down, so
-    /// a statement never bills more than the limits allow.
-    fn bound(&mut self, limits: &UsageLimits, window: u64) {
-        let cpu = u64::from(limits.cpu_millicores).saturating_mul(window) / 1_000;
+impl UsageTotals {
+    /// Bound each priced counter by `limits` over `seconds`. Rounds down, so
+    /// an escrow is never billed more than its limits allow.
+    fn bound(&mut self, limits: &UsageLimits, seconds: u64) {
+        let cpu = u64::from(limits.cpu_millicores).saturating_mul(seconds) / 1_000;
         self.cpu_core_seconds = self.cpu_core_seconds.min(cpu);
         self.ram_mb_seconds = self
             .ram_mb_seconds
-            .min(limits.ram_mb.saturating_mul(window));
+            .min(limits.ram_mb.saturating_mul(seconds));
         self.storage_gb_seconds = self
             .storage_gb_seconds
-            .min(limits.storage_gb.saturating_mul(window));
+            .min(limits.storage_gb.saturating_mul(seconds));
         self.network_mb = self
             .network_mb
-            .min(limits.network_mb_per_second.saturating_mul(window));
+            .min(limits.network_mb_per_second.saturating_mul(seconds));
+    }
+
+    /// Whether no counter is below `other`'s.
+    fn covers(&self, other: &Self) -> bool {
+        self.cpu_core_seconds >= other.cpu_core_seconds
+            && self.ram_mb_seconds >= other.ram_mb_seconds
+            && self.storage_gb_seconds >= other.storage_gb_seconds
+            && self.network_mb >= other.network_mb
+            && self.gpu_seconds >= other.gpu_seconds
+    }
+
+    /// The larger of each counter.
+    fn max(self, other: Self) -> Self {
+        Self {
+            cpu_core_seconds: self.cpu_core_seconds.max(other.cpu_core_seconds),
+            ram_mb_seconds: self.ram_mb_seconds.max(other.ram_mb_seconds),
+            storage_gb_seconds: self.storage_gb_seconds.max(other.storage_gb_seconds),
+            network_mb: self.network_mb.max(other.network_mb),
+            gpu_seconds: self.gpu_seconds.max(other.gpu_seconds),
+        }
+    }
+
+    /// What each counter has gained since `earlier`.
+    fn since(&self, earlier: &Self) -> Self {
+        Self {
+            cpu_core_seconds: self
+                .cpu_core_seconds
+                .saturating_sub(earlier.cpu_core_seconds),
+            ram_mb_seconds: self.ram_mb_seconds.saturating_sub(earlier.ram_mb_seconds),
+            storage_gb_seconds: self
+                .storage_gb_seconds
+                .saturating_sub(earlier.storage_gb_seconds),
+            network_mb: self.network_mb.saturating_sub(earlier.network_mb),
+            gpu_seconds: self.gpu_seconds.saturating_sub(earlier.gpu_seconds),
+        }
     }
 }
 
@@ -666,8 +712,7 @@ pub mod pallet {
         pub network_mb_per_second: u64,
     }
 
-    /// An escrow's usage bound and how much of the elapsed time it has
-    /// already billed.
+    /// An escrow's usage bound and when its clock started.
     #[derive(
         Clone,
         Copy,
@@ -684,9 +729,6 @@ pub mod pallet {
         pub limits: UsageLimits,
         /// Chain time at funding, Unix seconds.
         pub funded_at_secs: u64,
-        /// Seconds already billed; never more than the time elapsed since
-        /// `funded_at_secs`, whatever periods the statements claim.
-        pub billed_seconds: u64,
     }
 
     /// Charged, still reserved on the payer, payable after `release_at`.
@@ -1000,6 +1042,8 @@ pub mod pallet {
         /// encodes it as the off-chain layout's be_u32, byte-identical for
         /// every value representable in u16.
         pub metering_schema_version: u16,
+        /// This counter and the five below are totals since the lease
+        /// began, not figures for `period_start..period_end` alone.
         pub cpu_core_seconds: u64,
         pub ram_mb_seconds: u64,
         pub storage_gb_seconds: u64,
@@ -1080,6 +1124,13 @@ pub mod pallet {
     #[pallet::getter(fn billing_terms)]
     pub type EscrowTerms<T: Config> =
         StorageMap<_, Blake2_128Concat, LeaseId, BillingTerms, OptionQuery>;
+
+    /// The usage totals each escrow has settled (ADR-029 Amendment 1 §6).
+    /// The Provider Agent reads them back if it loses its own count.
+    #[pallet::storage]
+    #[pallet::getter(fn settled_usage)]
+    pub type SettledUsage<T: Config> =
+        StorageMap<_, Blake2_128Concat, LeaseId, UsageTotals, ValueQuery>;
 
     /// Charges not yet paid out (ADR-029 Amendment 1). Absent when nothing
     /// is held.
@@ -1350,8 +1401,8 @@ pub mod pallet {
         MeteringPeriodTooLong,
         /// A checked arithmetic operation over usage x price overflowed.
         ArithmeticOverflow,
-        /// The computed `charged_amount` exceeds `max_charge`.
-        ChargedAmountExceedsCap,
+        /// A counter of the statement is below the total already settled.
+        TotalBelowSettled,
         /// A `ReservableCurrency` reserve/unreserve/repatriate call moved
         /// less than expected -- the reserved balance this pallet tracks
         /// no longer matches what is actually reserved on-chain for this
@@ -1519,7 +1570,6 @@ pub mod pallet {
                 BillingTerms {
                     limits,
                     funded_at_secs: T::UnixTime::now().as_secs(),
-                    billed_seconds: 0,
                 },
             );
             PayerOpenEscrowCount::<T>::mutate(&payer, |count| *count = count.saturating_add(1));
@@ -1560,25 +1610,21 @@ pub mod pallet {
 
             // Shared with `stream_settle`: schema check, signature
             // verification, sequence-replay and period-bound/overlap
-            // checks, and `compute_charge` -- see `verify_and_charge`'s own
-            // doc comment. Streaming (issue #51): this cap is expressed
-            // relative to `cumulative_charged`, which stays zero for a
-            // non-streamed escrow, so this reduces to exactly the
-            // pre-streaming `charged_amount <= escrow.max_charge` check.
-            let (charged_amount, terms) = Self::verify_and_charge(lease_id, &escrow, &evidence)?;
+            // checks, and the charge for what the totals add -- see
+            // `verify_and_charge`'s own doc comment.
+            let (requested_amount, settled) =
+                Self::verify_and_charge(lease_id, &escrow, &evidence)?;
             let remaining_cap = escrow.max_charge.saturating_sub(escrow.cumulative_charged);
-            ensure!(
-                charged_amount <= remaining_cap,
-                Error::<T>::ChargedAmountExceedsCap
-            );
+            // Capped like `stream_settle`: one closing statement charges
+            // what the partial ones it covers would have.
+            let charged_amount = requested_amount.min(remaining_cap);
+            let capped = requested_amount > remaining_cap;
             // Refuse a settlement that could not be paid out later (no
             // treasury configured) now, while nothing has changed.
             Self::split_fee(charged_amount)?;
             Self::release_matured(lease_id, &escrow)?;
             Self::hold_charge(lease_id, charged_amount);
-            if let Some(terms) = terms {
-                EscrowTerms::<T>::insert(lease_id, terms);
-            }
+            SettledUsage::<T>::insert(lease_id, settled);
 
             // Streaming: the remainder returned to the payer is measured
             // against `remaining_cap`, not the escrow's full `max_charge`
@@ -1596,7 +1642,11 @@ pub mod pallet {
             }
 
             let evidence_hash = evidence.blake2_256();
-            escrow.state = EscrowState::Completed;
+            escrow.state = if capped {
+                EscrowState::Degraded
+            } else {
+                EscrowState::Completed
+            };
             escrow.last_evidence_sequence = evidence.sequence;
             escrow.last_period_end = evidence.period_end;
             escrow.cumulative_charged = escrow.cumulative_charged.saturating_add(charged_amount);
@@ -1616,10 +1666,18 @@ pub mod pallet {
 
             Self::deposit_event(Event::EscrowSettled {
                 lease_id,
-                provider,
+                provider: provider.clone(),
                 charged_amount,
                 evidence_hash,
             });
+            if capped {
+                Self::deposit_event(Event::EscrowDegraded {
+                    lease_id,
+                    provider,
+                    capped_amount: charged_amount,
+                    requested_amount,
+                });
+            }
             Ok(())
         }
 
@@ -1944,10 +2002,8 @@ pub mod pallet {
         /// (ADR-029 Sec4.2/Sec9). See the module doc comment's "Streaming
         /// settlement" section for the full design, including why this is
         /// a distinct call rather than a flag on `complete_and_payout`
-        /// (this call caps-and-degrades on an over-cap period instead of
-        /// erroring the whole call, a deliberate divergence from
-        /// `complete_and_payout`'s fail-closed convention -- see
-        /// [`Error::ChargedAmountExceedsCap`] vs [`EscrowState::Degraded`]).
+        /// (this one leaves the escrow open). Both cap an over-cap charge
+        /// and move to [`EscrowState::Degraded`].
         #[pallet::call_index(8)]
         #[pallet::weight(T::WeightInfo::stream_settle())]
         pub fn stream_settle(
@@ -1966,7 +2022,7 @@ pub mod pallet {
                 Error::<T>::EscrowNotFunded
             );
 
-            let (period_charge, terms) = Self::verify_and_charge(lease_id, &escrow, &evidence)?;
+            let (period_charge, settled) = Self::verify_and_charge(lease_id, &escrow, &evidence)?;
             let remaining_cap = escrow.max_charge.saturating_sub(escrow.cumulative_charged);
 
             // Explicit degradation (module doc comment): cap the payout at
@@ -1985,9 +2041,7 @@ pub mod pallet {
             Self::split_fee(this_charge)?;
             Self::release_matured(lease_id, &escrow)?;
             Self::hold_charge(lease_id, this_charge);
-            if let Some(terms) = terms {
-                EscrowTerms::<T>::insert(lease_id, terms);
-            }
+            SettledUsage::<T>::insert(lease_id, settled);
 
             let evidence_hash = evidence.blake2_256();
             let now = frame_system::Pallet::<T>::block_number();
@@ -2233,7 +2287,7 @@ pub mod pallet {
             lease_id: LeaseId,
             escrow: &EscrowRecord<T>,
             evidence: &MeteringSummary,
-        ) -> Result<(BalanceOf<T>, Option<BillingTerms>), DispatchError> {
+        ) -> Result<(BalanceOf<T>, UsageTotals), DispatchError> {
             ensure!(
                 evidence.metering_schema_version == escrow.metering_schema_version,
                 Error::<T>::MeteringSchemaVersionMismatch
@@ -2269,7 +2323,7 @@ pub mod pallet {
                 Error::<T>::MeteringPeriodOverlap
             );
 
-            let mut usage = Usage {
+            let totals = UsageTotals {
                 cpu_core_seconds: evidence.cpu_core_seconds,
                 ram_mb_seconds: evidence.ram_mb_seconds,
                 storage_gb_seconds: evidence.storage_gb_seconds,
@@ -2277,19 +2331,28 @@ pub mod pallet {
                     .network_egress_mb
                     .checked_add(evidence.network_ingress_mb)
                     .ok_or(Error::<T>::ArithmeticOverflow)?,
+                gpu_seconds: evidence.gpu_seconds,
             };
-            let terms = EscrowTerms::<T>::get(lease_id).map(|mut terms| {
-                let unbilled = T::UnixTime::now()
-                    .as_secs()
-                    .saturating_sub(terms.funded_at_secs)
-                    .saturating_sub(terms.billed_seconds);
-                let window = period_len.min(unbilled);
-                usage.bound(&terms.limits, window);
-                terms.billed_seconds = terms.billed_seconds.saturating_add(window);
-                terms
-            });
+            let settled = SettledUsage::<T>::get(lease_id);
+            ensure!(totals.covers(&settled), Error::<T>::TotalBelowSettled);
 
-            Ok((Self::compute_charge(&escrow.price, &usage)?, terms))
+            // The limits cover all the time since funding, so a statement
+            // that catches up on skipped ones is bounded like them.
+            let mut billable = totals;
+            if let Some(terms) = EscrowTerms::<T>::get(lease_id) {
+                let elapsed = T::UnixTime::now()
+                    .as_secs()
+                    .saturating_sub(terms.funded_at_secs);
+                billable.bound(&terms.limits, elapsed);
+            }
+            // The bound only grows with time; `max` keeps the stored totals
+            // from going back should the chain clock ever do.
+            let billed = billable.max(settled);
+
+            Ok((
+                Self::compute_charge(&escrow.price, &billed.since(&settled))?,
+                billed,
+            ))
         }
 
         /// The sum of an escrow's held charges.
@@ -2445,7 +2508,7 @@ pub mod pallet {
         /// through `AtLeast32BitUnsigned`.
         fn compute_charge(
             price: &PriceSchedule,
-            usage: &Usage,
+            usage: &UsageTotals,
         ) -> Result<BalanceOf<T>, DispatchError> {
             let cpu = usage
                 .cpu_core_seconds

@@ -709,9 +709,10 @@ The payer declares `UsageLimits` at funding: CPU millicores, RAM MB, storage GB 
 second. For a lease with on-chain resources, the CPU, RAM and storage limits must equal them
 (`UsageLimitsMismatch`). Bandwidth is not scheduled on-chain, so it is the payer's declaration alone.
 
-Each statement is billed over a window of `min(period_end - period_start, chain seconds since
-funding - seconds already billed)`, and each counter is capped at its limit times that window. The
-chain clock is `pallet-timestamp`. The limits and the billed seconds are stored in a new map,
+Each counter is billed up to its limit times the chain seconds elapsed since funding. The counters
+are totals since the lease began (§6), so the bound applies to the whole lease: a statement that
+catches up after a gap is payable in full, and no sequence of statements is payable above it. The
+chain clock is `pallet-timestamp`. The limits and the funding time are stored in a new map,
 `EscrowTerms`.
 
 ### 3. A charge is held until the dispute window ends
@@ -753,7 +754,51 @@ signed under v1 is no longer accepted.
 ### 5. Upgrade
 
 The runtime change bumps `spec_version`, and `transaction_version` because `fund_escrow` and
-`MeteringSummary` change shape. `EscrowRecord` is unchanged and the two new maps are additive, so
+`MeteringSummary` change shape. `EscrowRecord` is unchanged and the new maps are additive, so
 there is no storage migration. An escrow funded before the upgrade has no terms: its statements are
 billed as signed, and its new charges are held like any other. The Provider Agent, the Control Plane
 and the runtime must be upgraded together, since statements signed with v1 are refused.
+
+### 6. A statement carries running totals
+
+Accepted 2026-12-22, decided by the coordinator under Florian's delegation.
+
+The six counters of `MeteringSummary` are totals since the lease began, not figures for
+`period_start..period_end`. The signed layout keeps the fields and their order.
+
+- The escrow keeps the totals it has settled in `SettledUsage`. A statement with any total below them
+  is refused (`TotalBelowSettled`). The chain compares the two network directions as one figure.
+- The charge is the price of the billable totals (§2) minus what is already settled, so charging in
+  one statement or in ten gives the same amount. A statement that never reaches the chain is covered
+  by the next one.
+- `complete_and_payout`, like `stream_settle`, charges at most what is left of `max_charge` and then
+  leaves the escrow `Degraded`, instead of refusing the statement. This replaces §4.2's
+  `ChargedAmountExceedsCap` check.
+- Disputes and refunds apply to the settled amount, as before.
+- The Agent stores the totals before signing them, so they survive a restart. The meter starts from
+  zero again and only adds to them.
+- An Agent that lost its local state reads `Escrows` and `SettledUsage` from finalized state before
+  it signs, and starts from what is settled, including the last sequence and period end. Usage it had
+  reported but that was never settled is then billed only once new usage passes it. With
+  `chain_mode = off` there is no such read: the chain refuses its statements until the new totals
+  pass the settled ones.
+- The Control Plane refuses a total below the highest one it accepted for the lease and its
+  workload, and the invoice line prices what a statement adds.
+- The closing call does not depend on one sender. When the escrow of a stopped workload is still
+  open an hour after the Agent first sees it, the Agent (`chain_mode` `verify` or `pull`) signs a
+  final statement of the totals and calls `complete_and_payout` itself. It tries five times, one hour
+  apart, then logs an error. `chain.payout_release_daily_limit = 0` disables this too.
+
+Known limits:
+
+- A lease running at the upgrade keeps what was already charged, and its totals start at zero with
+  the new Agent. Usage between the chain upgrade and the Agent upgrade is not billed. An escrow
+  funded before the upgrade has no usage limits.
+- If no statement is accepted for the refund window, the payer can take back what was not charged.
+- Usage above the locked `max_charge` or the funded limits is not paid.
+- An Agent that lost its local state loses the usage it had not settled, and does not close escrows
+  of workloads it no longer has a record of.
+- With `chain_mode = off` the Agent closes nothing: a closing statement that the Control Plane fails
+  to deliver stays undelivered until someone submits it.
+- A workload that failed rather than stopped signs no final statement: its escrow stays open until
+  the payer refunds it or a dispute is ruled.

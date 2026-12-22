@@ -45,6 +45,9 @@ const CompositeContext = "openinfra/metering/v1"
 //	  ++ be_u64(network_ingress_mb)
 //	  ++ be_u64(gpu_seconds)
 //	  ++ u8(final_statement)  (0 or 1)
+//
+// The six counters are totals since the lease began, not figures for the
+// period alone. sdk/vectors/metering-statement.json pins these bytes.
 func signedBytes(summary *sharedv1.MeteringSummary) []byte {
 	workloadID := []byte(summary.WorkloadId)
 	leaseID := []byte(summary.LeaseId)
