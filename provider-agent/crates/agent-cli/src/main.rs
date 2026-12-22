@@ -2850,6 +2850,35 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// OPENINFRA_AGENT_ATTESTATION_ENABLED=true turns on the provider-signed
+/// deploy and stop entries (ADR-076). Anything else leaves them off.
+fn provider_events_enabled() -> bool {
+    provider_events_flag(
+        std::env::var("OPENINFRA_AGENT_ATTESTATION_ENABLED")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Only the exact value "true" turns the flag on.
+fn provider_events_flag(value: Option<&str>) -> bool {
+    value == Some("true")
+}
+
+#[cfg(test)]
+mod provider_events_flag_tests {
+    use super::provider_events_flag;
+
+    #[test]
+    fn attestation_is_off_unless_the_flag_is_exactly_true() {
+        assert!(!provider_events_flag(None));
+        assert!(!provider_events_flag(Some("")));
+        assert!(!provider_events_flag(Some("1")));
+        assert!(!provider_events_flag(Some("TRUE")));
+        assert!(provider_events_flag(Some("true")));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3621,12 +3650,4 @@ mod tests {
             "code must match too"
         );
     }
-}
-
-/// OPENINFRA_AGENT_ATTESTATION_ENABLED=true turns on the provider-signed
-/// deploy and stop entries (ADR-076). Anything else leaves them off.
-fn provider_events_enabled() -> bool {
-    std::env::var("OPENINFRA_AGENT_ATTESTATION_ENABLED")
-        .map(|value| value == "true")
-        .unwrap_or(false)
 }
