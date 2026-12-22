@@ -1,0 +1,15 @@
+[package]
+name = "agent-snapshot"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+agent-chain = { path = "../agent-chain" }
+zeroize = "1"
+agent-core = { path = "../agent-core" }
+libc = "0.2"
+sha2 = "0.10"
+hkdf = "0.12"
+chacha20poly1305 = "0.10"
+thiserror = "1.0"
+rand = "0.8"

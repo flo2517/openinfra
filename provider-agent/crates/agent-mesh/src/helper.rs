@@ -3,11 +3,14 @@
 //! This is a security boundary (ADR-065 §5): the caller is the unprivileged
 //! Agent, and may be compromised. So the helper takes no interface name, path,
 //! address or command from it, and only ever touches the network namespace of
-//! a running container labelled as the Agent's own, for the lease named.
+//! a running container labelled as the Agent's own, for the lease named. It
+//! configures a mesh only in a namespace that is that container's alone, and
+//! only for a container that cannot administer it.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
@@ -15,13 +18,14 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::Mutex;
+use zeroize::Zeroizing;
 
 use crate::addressing::{interface_name, overlay_address, MAX_MEMBERS, PREFIX_LEN};
-use crate::protocol::{Handshake, Peer, Request, Response, MAX_MESSAGE};
+use crate::protocol::{read_line, Handshake, Peer, Request, Response};
 use crate::secret::Key;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -29,13 +33,21 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Seconds (ADR-065 §7).
 const KEEPALIVE: &str = "25";
+/// Where `ip`, `wg` and `nsenter` are looked for, whatever the helper was
+/// started with.
+const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// What the helper needs to know about a container.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Container {
     /// `None` when it is not running.
     pub pid: Option<u32>,
     pub labels: HashMap<String, String>,
+    /// Docker's `NetworkMode`: a network's name, `host`, `container:<id>`...
+    pub network_mode: String,
+    pub privileged: bool,
+    /// Capabilities added to Docker's default set.
+    pub cap_add: Vec<String>,
 }
 
 pub trait Containers: Send + Sync {
@@ -92,10 +104,24 @@ fn find_link(listing: &str, name: &str, kind: &str) -> Result<Link, String> {
     })
 }
 
+/// Whether this process is in the host's network namespace, taken to be PID 1's.
+/// Meaningful only in the host's PID namespace, where the helper has to run.
+pub fn in_host_network_namespace() -> std::io::Result<bool> {
+    let inode = |path: &str| std::fs::metadata(path).map(|found| found.ino());
+    Ok(inode("/proc/self/ns/net")? == inode("/proc/1/ns/net")?)
+}
+
 /// An open handle on a container's network namespace. Holding it open pins the
 /// namespace, so a recycled PID cannot redirect the commands that follow.
 struct Namespace {
     handle: File,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Configure,
+    /// Removing what is there is allowed whatever the container may do.
+    Remove,
 }
 
 impl Namespace {
@@ -112,6 +138,9 @@ async fn run(argv: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
     let program = argv[0];
     let mut child = Command::new(program)
         .args(&argv[1..])
+        // Nothing inherited can change what runs or how.
+        .env_clear()
+        .env("PATH", PATH)
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -170,6 +199,45 @@ fn check_owned(container: &Container, lease_id: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// A mesh goes only into a namespace the container has to itself, and only if
+/// the workload cannot reconfigure it: the tunnel's socket stays in the host
+/// namespace, so administering the interface reaches beyond the container.
+fn check_confined(container: &Container) -> Result<(), String> {
+    let mode = container.network_mode.as_str();
+    if mode == "host" || mode.starts_with("container:") || mode.starts_with("ns:") {
+        return Err("container shares a network namespace".into());
+    }
+    if container.privileged {
+        return Err("container is privileged".into());
+    }
+    let administers = container.cap_add.iter().any(|capability| {
+        let name = capability.to_ascii_uppercase();
+        matches!(
+            name.strip_prefix("CAP_").unwrap_or(&name),
+            "ALL" | "NET_ADMIN" | "SYS_ADMIN"
+        )
+    });
+    if administers {
+        return Err("container can administer its network".into());
+    }
+    Ok(())
+}
+
+/// A peer's endpoint is reached from the host namespace, so it must name
+/// another host.
+fn usable_endpoint(endpoint: SocketAddr) -> bool {
+    let address = endpoint.ip().to_canonical();
+    let local_or_group = match address {
+        IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast() || v4.octets()[0] == 0,
+        IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 == 0xfe80,
+    };
+    endpoint.port() != 0
+        && !address.is_loopback()
+        && !address.is_unspecified()
+        && !address.is_multicast()
+        && !local_or_group
+}
+
 fn check_peers(peers: &[Peer]) -> Result<(), String> {
     if peers.len() >= usize::from(MAX_MEMBERS) {
         return Err("more peers than a network can have".into());
@@ -182,6 +250,9 @@ fn check_peers(peers: &[Peer]) -> Result<(), String> {
         }
         if !keys.insert(peer.public_key.0) {
             return Err("peer key repeated".into());
+        }
+        if peer.endpoint.is_some_and(|e| !usable_endpoint(e)) {
+            return Err("peer endpoint is not another host's address".into());
         }
     }
     Ok(())
@@ -211,17 +282,22 @@ impl<C: Containers> Helper<C> {
     }
 
     /// The namespace of the lease's container, `None` if the container is gone
-    /// or stopped, and an error if it is not the lease's to touch.
+    /// or stopped, and an error if it is not the lease's to touch. `purpose`
+    /// says whether a mesh is being put there or taken away.
     async fn namespace(
         &self,
         lease_id: u64,
         container_id: &str,
+        purpose: Purpose,
     ) -> Result<Option<Namespace>, String> {
         check_container_id(container_id)?;
         let Some(container) = self.inspect(container_id).await? else {
             return Ok(None);
         };
         check_owned(&container, lease_id)?;
+        if purpose == Purpose::Configure {
+            check_confined(&container)?;
+        }
         let Some(pid) = container.pid else {
             return Ok(None);
         };
@@ -312,7 +388,7 @@ impl<C: Containers> Helper<C> {
             return Err("listen port outside the configured range".into());
         }
         let ns = self
-            .namespace(lease_id, container_id)
+            .namespace(lease_id, container_id, Purpose::Configure)
             .await?
             .ok_or("container is not running")?;
         let name = interface_name(lease_id);
@@ -395,7 +471,7 @@ impl<C: Containers> Helper<C> {
     ) -> Result<Vec<Handshake>, String> {
         check_peers(peers)?;
         let ns = self
-            .namespace(lease_id, container_id)
+            .namespace(lease_id, container_id, Purpose::Configure)
             .await?
             .ok_or("container is not running")?;
         let name = interface_name(lease_id);
@@ -403,7 +479,9 @@ impl<C: Containers> Helper<C> {
         // Removals first: a revoked peer goes even if adding another fails.
         let current = run_in(&ns, &["wg", "show", &name, "peers"], None).await?;
         for text in current.split_whitespace() {
-            let wanted = peers.iter().any(|p| p.public_key.to_base64() == text);
+            let wanted = peers
+                .iter()
+                .any(|p| p.public_key.to_base64().as_str() == text);
             if !wanted {
                 run_in(&ns, &["wg", "set", &name, "peer", text, "remove"], None).await?;
             }
@@ -417,8 +495,7 @@ impl<C: Containers> Helper<C> {
             let psk = peer
                 .preshared_key
                 .as_ref()
-                .map(Key::to_base64)
-                .unwrap_or_default();
+                .map_or_else(|| Zeroizing::new(String::new()), Key::to_base64);
             let mut argv = vec![
                 "wg",
                 "set",
@@ -444,7 +521,10 @@ impl<C: Containers> Helper<C> {
     async fn detach(&self, lease_id: u64, container_id: &str) -> Result<(), String> {
         let name = interface_name(lease_id);
         // A container that is gone took its namespace and interface with it.
-        if let Some(ns) = self.namespace(lease_id, container_id).await? {
+        let ns = self
+            .namespace(lease_id, container_id, Purpose::Remove)
+            .await?;
+        if let Some(ns) = ns {
             if self.link(Some(&ns), &name).await? == Link::Mesh {
                 run_in(&ns, &["ip", "link", "del", "dev", &name], None).await?;
             }
@@ -484,16 +564,10 @@ async fn answer<C: Containers>(
         tracing::warn!(uid, "refused a mesh helper caller");
         return Ok(());
     }
-    let mut line = String::new();
-    let read = async {
-        BufReader::new((&mut stream).take(MAX_MESSAGE))
-            .read_line(&mut line)
-            .await
-    };
-    tokio::time::timeout(READ_TIMEOUT, read)
+    let line = tokio::time::timeout(READ_TIMEOUT, read_line(&mut stream))
         .await
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-    let response = match serde_json::from_str::<Request>(&line) {
+    let response = match serde_json::from_slice::<Request>(&line) {
         Ok(request) => helper.handle(request).await,
         // The parse error could quote the request, which may hold a key.
         Err(_) => Response {
@@ -529,6 +603,8 @@ mod tests {
                 ("openinfra.managed".into(), managed.into()),
                 ("openinfra.lease_id".into(), lease.into()),
             ]),
+            network_mode: "openinfra-workloads".into(),
+            ..Default::default()
         }
     }
 
@@ -569,6 +645,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_shared_namespace_or_a_network_administrator_is_not_configured() {
+        let mode = |network_mode: &str| Container {
+            network_mode: network_mode.into(),
+            ..container("true", "7")
+        };
+        let cap = |name: &str| Container {
+            cap_add: vec![name.into()],
+            ..container("true", "7")
+        };
+        let privileged = Container {
+            privileged: true,
+            ..container("true", "7")
+        };
+        let set_peers = Request::SetPeers {
+            lease_id: 7,
+            container_id: ID.into(),
+            peers: Vec::new(),
+        };
+        for (refused, why) in [
+            (mode("host"), "shares a network namespace"),
+            (mode("container:abc"), "shares a network namespace"),
+            (mode("ns:/var/run/netns/x"), "shares a network namespace"),
+            (privileged, "privileged"),
+            (cap("NET_ADMIN"), "administer"),
+            (cap("CAP_SYS_ADMIN"), "administer"),
+            (cap("all"), "administer"),
+        ] {
+            for request in [attach(ID, 0, 51820), set_peers.clone()] {
+                let error = refusal(refused.clone(), request).await;
+                assert!(error.contains(why), "{error}");
+            }
+        }
+        assert!(check_confined(&cap("NET_BIND_SERVICE")).is_ok());
+        assert!(check_confined(&mode("bridge")).is_ok());
+    }
+
+    #[test]
+    fn a_peer_endpoint_must_be_another_hosts_address() {
+        let usable = |text: &str| usable_endpoint(text.parse().unwrap());
+        for text in ["203.0.113.9:51820", "10.0.0.2:51820", "[2001:db8::1]:51820"] {
+            assert!(usable(text), "{text}");
+        }
+        for text in [
+            "203.0.113.9:0",
+            "127.0.0.1:51820",
+            "0.0.0.0:51820",
+            "0.1.2.3:51820",
+            "224.0.0.1:51820",
+            "255.255.255.255:51820",
+            "169.254.169.254:51820",
+            "[::1]:51820",
+            "[::]:51820",
+            "[ff02::1]:51820",
+            "[fe80::1]:51820",
+            "[::ffff:127.0.0.1]:51820",
+        ] {
+            assert!(!usable(text), "{text}");
+        }
+    }
+
+    #[tokio::test]
     async fn arguments_out_of_bounds_are_refused() {
         let owned = || container("true", "7");
         for id in ["", "short", "../../etc/passwd", "--help-me-please"] {
@@ -586,7 +723,12 @@ mod tests {
             endpoint: None,
             preshared_key: None,
         };
+        let local = Peer {
+            endpoint: Some("127.0.0.1:51820".parse().unwrap()),
+            ..peer(1, 2)
+        };
         for peers in [
+            vec![local],
             vec![peer(1, 16)],
             vec![peer(1, 2), peer(2, 2)],
             vec![peer(1, 2), peer(1, 3)],
@@ -622,7 +764,7 @@ mod tests {
     #[test]
     fn handshakes_are_read_from_wg_output() {
         let key = Key([3; 32]).to_base64();
-        let parsed = parse_handshakes(&format!("{key}\t0\n{key}\t17\ngarbage\n"));
+        let parsed = parse_handshakes(&format!("{0}\t0\n{0}\t17\ngarbage\n", *key));
         assert_eq!(parsed.len(), 2);
         assert_eq!((parsed[0].at, parsed[1].at), (None, Some(17)));
     }

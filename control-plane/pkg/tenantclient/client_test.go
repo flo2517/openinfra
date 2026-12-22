@@ -840,3 +840,40 @@ func TestSubmitRefusesANonUUIDWorkloadIDBeforeSigning(t *testing.T) {
 		t.Fatal("the flow must have started (the runtime-version read) before refusing the id")
 	}
 }
+
+func TestBuildSpecBytesCarriesTheGPUCountOnlyWhenAsked(t *testing.T) {
+	salt := make([]byte, SaltLen)
+	inputs := SpecInputs{
+		WorkloadID: "67e55044-10b1-426f-9247-bb680e5fe0c8",
+		Image:      "docker.io/library/nginx:latest",
+		CPUCores:   1,
+		MemoryMB:   256,
+		Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
+	}
+	without, err := BuildSpecBytes(inputs, salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs.GPUCount = 2
+	with, err := BuildSpecBytes(inputs, salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var request agentv1.DeployRequest
+	if err := proto.Unmarshal(with[SaltLen:], &request); err != nil {
+		t.Fatal(err)
+	}
+	if got := request.GetLimits().GetGpuCount(); got != 2 {
+		t.Fatalf("gpu_count = %d, want 2", got)
+	}
+	// Asking for no GPU must not change what was committed before.
+	if len(with) <= len(without) {
+		t.Fatalf("the GPU spec (%d bytes) should extend the plain one (%d)", len(with), len(without))
+	}
+	for _, bad := range []int32{-1, MaxGPUsPerWorkload + 1} {
+		inputs.GPUCount = bad
+		if _, err := BuildSpecBytes(inputs, salt); err == nil {
+			t.Fatalf("a GPU count of %d must be refused", bad)
+		}
+	}
+}

@@ -5,7 +5,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use agent_core::{identity::Ed25519IdentityManager, AgentConfig, StorageSettings};
+use agent_core::{
+    identity::{Ed25519IdentityManager, IdentityManager},
+    AgentConfig, StorageSettings,
+};
 use agent_inventory::{InventoryManager, SystemResources};
 use agent_storage::{
     server::{serve, tls_config},
@@ -100,10 +103,16 @@ pub(crate) fn host_inventory(
 }
 
 /// Binds the storage port and serves it in the background.
-pub(crate) async fn start(config: &AgentConfig, identity: &Ed25519IdentityManager) -> Result<()> {
+pub(crate) async fn start(
+    config: &AgentConfig,
+    identity: &Arc<Ed25519IdentityManager>,
+) -> Result<()> {
     let limits = limits(&config.storage)?;
     let tenants: HashSet<TenantKey> = limits.tenants.keys().copied().collect();
-    let tls = tls_config(&identity.tls_private_key_pkcs8(), tenants)?;
+    let mut public_key = [0; 32];
+    hex::decode_to_slice(identity.get_public_key().await?, &mut public_key)
+        .context("the identity public key")?;
+    let tls = tls_config(Arc::clone(identity), public_key, tenants)?;
     let path = directory(config);
     let store = Store::open(&path, limits)
         .with_context(|| format!("opening the storage directory {}", path.display()))?;

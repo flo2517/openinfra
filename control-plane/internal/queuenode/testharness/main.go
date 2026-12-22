@@ -107,6 +107,7 @@ func main() {
 		Genesis:    genesis,
 		Provider:   provider,
 		ReplayDir:  filepath.Join(state, "replay"),
+		Height:     func() (uint64, error) { return 100, nil },
 	})
 	if err != nil {
 		log.Fatal(err)
