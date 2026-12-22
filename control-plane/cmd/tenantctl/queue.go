@@ -19,6 +19,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/openinfra/network/internal/callerauth"
+	"github.com/openinfra/network/internal/hybridkem"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 )
 
@@ -81,15 +82,17 @@ func queueHex32(name, s string) ([32]byte, error) {
 
 func runQueue(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: tenantctl queue receive|ack [flags]")
+		return errors.New("usage: tenantctl queue send|receive|ack [flags]")
 	}
 	switch args[0] {
 	case "receive":
 		return runQueueReceive(args[1:], out)
 	case "ack":
 		return runQueueAck(args[1:], out)
+	case "send":
+		return runQueueSend(args[1:], out)
 	}
-	return fmt.Errorf("unknown queue command %q (create and send are not built yet)", args[0])
+	return fmt.Errorf("unknown queue command %q (create is not built yet)", args[0])
 }
 
 func runQueueReceive(args []string, out io.Writer) error {
@@ -98,14 +101,30 @@ func runQueueReceive(args []string, out io.Writer) error {
 	registerQueueFlags(fs, &f)
 	visibility := fs.Uint64("visibility-blocks", 10, "blocks a received message stays hidden")
 	maxReceives := fs.Uint64("max-receives", 3, "receives before the message is dead-lettered")
+	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex (use this for queues made by `queue create` and `queue send`)")
+	consumerPrivate := fs.String("consumer-private-file", "", "the consumer's hybrid private key (hex, mode 600): opens the payload and prints it")
+	producerPub := fs.String("producer-pub-file", "", "the producer's composite public key, pinned by the consumer (hex): required with --consumer-private-file")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	queueBytes := []byte(f.queueID)
+	if *queueIDHex != "" {
+		b, err := hex.DecodeString(*queueIDHex)
+		if err != nil || len(b) == 0 {
+			return errors.New("--queue-id-hex must be hex")
+		}
+		queueBytes = b
+		f.queueID = *queueIDHex
 	}
 	if err := f.check(); err != nil {
 		return err
 	}
+	open := *consumerPrivate != "" || *producerPub != ""
+	if open && (*consumerPrivate == "" || *producerPub == "") {
+		return errors.New("opening needs both --consumer-private-file and --producer-pub-file")
+	}
 	req := &queuev1.ReceiveRequest{
-		QueueId:          []byte(f.queueID),
+		QueueId:          queueBytes,
 		VisibilityBlocks: *visibility,
 		MaxReceives:      uint32(*maxReceives),
 	}
@@ -113,14 +132,33 @@ func runQueueReceive(args []string, out io.Writer) error {
 	if req.ProducerKey, err = hexBytes32(f.producerHex, "--producer-hex"); err != nil {
 		return err
 	}
+	var sk *hybridkem.PrivateKey
+	var pinned []byte
+	if open {
+		// Read the keys before the node is asked: a bad key file refuses first.
+		if sk, err = readConsumerPrivateKey(*consumerPrivate); err != nil {
+			return err
+		}
+		if pinned, err = readPinnedProducerKey(*producerPub); err != nil {
+			return err
+		}
+	}
 	var resp queuev1.ReceiveResponse
 	if err := callQueue(&f, "Receive", req, &resp); err != nil {
 		return err
 	}
-	return json.NewEncoder(out).Encode(map[string]any{
-		"sequence":          resp.Sequence,
-		"ciphertext_base64": base64.StdEncoding.EncodeToString(resp.Ciphertext),
-	})
+	if !open {
+		return json.NewEncoder(out).Encode(map[string]any{
+			"sequence":          resp.Sequence,
+			"ciphertext_base64": base64.StdEncoding.EncodeToString(resp.Ciphertext),
+		})
+	}
+	plaintext, err := openReceived(&resp, queueBytes, [32]byte(req.ProducerKey), pinned, sk)
+	if err != nil {
+		// Nothing is printed, and nothing is acknowledged.
+		return fmt.Errorf("refused: %w", err)
+	}
+	return writeOpened(out, resp.Sequence, plaintext)
 }
 
 func runQueueAck(args []string, out io.Writer) error {

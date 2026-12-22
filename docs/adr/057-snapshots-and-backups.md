@@ -637,15 +637,15 @@ The anchor is supplied by the verifier from its own source. The manifest never s
 
 **Vectors.** A pinned manifest encoding is a requirement before a second implementation relies on it. Until then, the Go round-trip tests stand in (`TestManifestEncodeDecodeRoundTrip`, `TestOpenSnapshotHappyPath`).
 
-**Restore limits (review E1, E2, E3).** A snapshot with a setuid or setgid mode is refused, not stripped, because the mode is hashed. Its record count is bounded at 2^20 before any write. A link's mode must be 0777.
+**Restore limits (review E1, E2, E3).** A snapshot with a setuid or setgid mode is refused, not stripped, because the mode is hashed. Its record count is bounded at 2^20 before any write. A link's mode must be 0777. The archiver applies the same two bounds when it writes, so a volume with a setuid or setgid file, or with more than 2^20 − 1 records (the root counts, the end marker does not), is refused before any chunk is sealed: such a volume cannot be snapshotted in v1, and no snapshot is produced that restore would refuse.
 
-## Amendment 3 (Proposed): v1 storage of sealed chunks, packed objects, tenant-client restore
+## Amendment 3 (Accepted): v1 storage of sealed chunks, packed objects, tenant-client restore
 
 Status: Accepted, decided by the coordinator under the owner's delegation of 2026-12-21 (the recommended option). It is a deviation from ADR-057 §2. Implementation: `pkg/tenantsnapshot/upload.go` and `packed.go` (the tenant service is on `claude/project-thread-g0fdo8-packing`; the ADR text is on this branch).
 
 **Decision requested.** Whether v1 restores snapshots only through the tenant's own client. Recommended: yes. Restore to another provider is a separate ADR (below).
 
-**Layout.** Sealed chunks are stored with the storage client's ordinary `Put`, not one per object. Each object holds up to 63 consecutive sealed chunks, concatenated in index order: 63 × 1,052,672 bytes = 66,060,096 bytes, just under 64 MiB, so the padding is about 1%. Objects are named `snapshots/<snapshot_id>/objects/<object number>`. The location of chunk `i` is derived from its index: object `i / 63`, offset `(i mod 63) × 1,052,672`. The manifest does not change. The manifest is written after the objects, and its signature after the manifest, so a snapshot without a manifest is never complete.
+**Layout.** Sealed chunks are stored with the storage client's ordinary `Put`, not one per object. Each object holds up to 63 consecutive sealed chunks, concatenated in index order: 63 × 1,052,672 bytes = 66,318,336 bytes, just under 64 MiB, so the padding is about 1%. Objects are named `snapshots/<snapshot_id>/objects/<object number>`. The location of chunk `i` is derived from its index: object `i / 63`, offset `(i mod 63) × 1,052,672`. The manifest does not change. The manifest is written after the objects, and its signature after the manifest, so a snapshot without a manifest is never complete.
 
 **What this means in practice.**
 
@@ -664,3 +664,39 @@ Status: Accepted, decided by the coordinator under the owner's delegation of 202
 - (b) Packed objects through the ordinary `Put`, as above. Chosen.
 
 **Next ADR (not written here).** Provider-to-provider restore: a tenant-signed read authorization for storage nodes, and the restore order that carries it.
+
+## Amendment 4 (Proposed): the snapshot order, its replay rule and its ledger
+
+Status: Accepted 2026-12-21, decided by the coordinator under the repository owner's delegation. It fixes the bytes of the tenant's order (§4.1 step 1), which §4.1 does not give, and the rules an Agent applies before it reads the volume. Implementation: `provider-agent/crates/agent-snapshot/src/order.rs`, `ledger.rs`, `run.rs` (the archiver PR; not wired to any caller yet).
+
+**Signed message.** The tenant signs, with its composite key under the context `openinfra-snapshot-order-v2`:
+
+```
+ORDER_DOMAIN ("openinfra-snapshot-order-v2\0")
+‖ chain_genesis (32)        ‖ provider_id (32)      ‖ lease_id (u64 LE)
+‖ volume_id (32)            ‖ snapshot_id (32)      ‖ sequence (u64 LE)
+‖ consistency (u8: 1 CRASH_CONSISTENT, 2 QUIESCED)
+‖ expires_at_block (u64 LE) ‖ SHA-256(dek_wrapper)
+```
+
+The order carries `dek_wrapper`, the snapshot DEK sealed to the provider (ADR-045 §3). The signature covers its hash, so a relay cannot attach another wrapper to a valid signature. The order's bytes outside the signed message are its `tenant_public_key` and the signature.
+
+**Checks, in this order, before the volume is read.**
+
+1. The Agent's own lease tenant key must match the order's `tenant_public_key`.
+2. `chain_genesis`, `provider_id`, `lease_id` and `volume_id` must equal the Agent's own values. A signed order moved to another lease or provider is refused.
+3. The consistency mode is 1 or 2. Mode 2 is refused until ADR-057 stage 3.
+4. `expires_at_block` is not below the finalized block height the Agent observes now (expired).
+5. `expires_at_block` is at most `now + MAX_ORDER_LIFETIME_BLOCKS` (14,400 blocks: 12 hours at the 3-second block time, `BLOCK_TIME_SECS`). A longer order is refused.
+6. The composite signature verifies (both halves, ADR-050 §1).
+7. **Replay.** `sequence` is strictly greater than the highest sequence recorded for the same `lease_id`. The rule is per lease, not per snapshot ID, so an older order cannot come back after a newer one whatever its snapshot ID, and another lease cannot use up this lease's sequence.
+
+**Ledger.** The highest sequence per lease is an append-only file of `"<lease_id> <sequence>\n"` lines. A record is synced to disk before the pass starts. A failed record refuses the pass. On load, bytes after the last newline are dropped: they were never synced, so no pass started under them. A malformed complete line fails the open, and the Agent refuses to snapshot rather than guess. The ledger is local to the Agent's state directory and is not replicated.
+
+**DEK unwrapping.** After the checks above and before the sequence is recorded, the Agent opens `dek_wrapper` with the provider's encryption key (ADR-045 §3 HPKE, X-Wing), under the label `dek_wrap_info(chain_genesis, lease_id, volume_id, snapshot_id)`: the domain `openinfra-snapshot-dek-wrap-v1\0` followed by those fields. The wrapper therefore opens only for this snapshot on this lease, chain and volume, and no other envelope opens as one (security review O3). The plaintext must be exactly 32 bytes. A wrapper that does not open, or is not 32 bytes, refuses the pass and burns no sequence. The DEK and the opened buffer are zeroed after the pass.
+
+**Ledger, marker and loss.** The ledger is an append-only file of `"<lease_id> <sequence>\n"` lines, synced before a pass starts. A failed record refuses the pass. On load, bytes after the last newline are dropped, since they were never synced. A malformed complete line fails the open. A marker file, written with the first ledger, tells a first start from a lost file. If the ledger is missing while the marker exists, the Agent records the block at which it noticed the loss plus `MAX_ORDER_LIFETIME_BLOCKS` in a loss file, refuses snapshots until that block, and then starts an empty ledger. By then every order that could be replayed has expired.
+
+**Limits.** (a) A copy of the whole state directory taken before a sequence was recorded still carries its ledger and marker, and the Agent cannot see it. (b) Deleting the marker and the ledger together looks like a first start, and the Agent cannot tell it from one. In both cases only the order's expiry bounds a replay, to at most 12 hours after the Agent first sees the order. The guard needs a finalized height from its caller and refuses to open without one. The ledger is local to the Agent's state directory and is not replicated.
+
+**Not decided here.** The value of the expiry cap and of the block time (design choices for the owner's review; the block time is taken from the runtime's slot duration), and how the Agent learns the finalized block height it compares with. Wiring rules, not yet written: one ledger writer per state directory (file lock), one pass at a time per lease, and a minimum interval between accepted orders, because each accepted order costs a full pass.

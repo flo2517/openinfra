@@ -20,6 +20,33 @@ import {
 } from "../src/index.js";
 
 interface Vectors {
+  blake2b_256: { input: string; digest: string }[];
+  extrinsic: {
+    name: string;
+    seed: string;
+    account: string;
+    genesis: string;
+    call: string;
+    nonce: number;
+    spec_version: number;
+    transaction_version: number;
+    anchor_number: number;
+    anchor_hash: string;
+    signing_payload: string;
+    signature: string;
+    extrinsic: string;
+  }[];
+  spec_payload: {
+    name: string;
+    workload_id: string;
+    image: string;
+    cpu_cores: number;
+    memory_mb: number;
+    egress_mbps: number;
+    runtime: number;
+    secrets: { name: string; value: string }[] | null;
+    payload: string;
+  }[];
   compact: { value: number; hex: string }[];
   request_completion: { lease_id: number; call: string }[];
   schedule_workload: {
@@ -123,4 +150,48 @@ test("the derived spec salt equals the Go vectors and refuses a non-canonical id
     () => deriveSpecSalt(fromHex(first.seed), fromHex(first.genesis), first.workload_id.replace(/-/g, "")),
     RangeError,
   );
+});
+
+test("blake2b-256 equals Go's golang.org/x/crypto/blake2b for every vector", async () => {
+  const { blake2b256 } = await import("../src/blake2b.js");
+  for (const v of vectors.blake2b_256) {
+    assert.equal(toHex(blake2b256(fromHex(v.input))), v.digest, `blake2b-256 of ${v.input.length / 2} bytes`);
+  }
+});
+
+test("the signing payload, signature and signed extrinsic equal the Go vectors", async () => {
+  const { signingPayload, buildSignedExtrinsic } = await import("../src/extrinsic.js");
+  const { signMessage, publicKeyFromSeed } = await import("../src/envelope.js");
+  assert.ok(vectors.extrinsic.length >= 2, "the vector file has extrinsic cases");
+  for (const v of vectors.extrinsic) {
+    const anchor = { number: BigInt(v.anchor_number), hash: fromHex(v.anchor_hash) };
+    const version = { specVersion: v.spec_version, transactionVersion: v.transaction_version };
+    const seed = fromHex(v.seed);
+    const payload = signingPayload(fromHex(v.call), BigInt(v.nonce), version, fromHex(v.genesis), anchor);
+    assert.equal(toHex(payload), v.signing_payload, `signing payload for ${v.name}`);
+    assert.equal(toHex(publicKeyFromSeed(seed)), v.account, `account for ${v.name}`);
+    const signature = signMessage(seed, payload);
+    assert.equal(toHex(signature), v.signature, `signature for ${v.name}`);
+    const extrinsic = buildSignedExtrinsic(
+      fromHex(v.account), fromHex(v.call), BigInt(v.nonce), signature, anchor,
+    );
+    assert.equal(toHex(extrinsic), v.extrinsic, `extrinsic for ${v.name}`);
+  }
+});
+
+test("the DeployRequest payload equals the Go encoder for every spec vector", async () => {
+  const { encodeSpecPayload } = await import("../src/deployRequest.js");
+  assert.ok(vectors.spec_payload.length >= 3, "the vector file has spec payload cases");
+  for (const v of vectors.spec_payload) {
+    const got = encodeSpecPayload({
+      workloadId: v.workload_id,
+      image: v.image,
+      cpuCores: v.cpu_cores,
+      memoryMb: BigInt(v.memory_mb),
+      egressMbps: v.egress_mbps,
+      runtime: v.runtime,
+      secrets: (v.secrets ?? []).map((s) => ({ name: s.name, value: new TextEncoder().encode(s.value) })),
+    });
+    assert.equal(toHex(got), v.payload, `payload for ${v.name}`);
+  }
 });

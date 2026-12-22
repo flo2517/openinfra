@@ -23,6 +23,31 @@ use tokio::net::UnixListener;
 
 const LEASE_A: u64 = 9_000_001;
 const LEASE_B: u64 = 9_000_002;
+/// The helper refuses a loopback endpoint, so the peers meet on an address of
+/// the documentation range that the test adds to the machine.
+const ENDPOINT: &str = "192.0.2.77";
+
+/// The address, for as long as the test runs.
+struct HostAddress;
+
+impl HostAddress {
+    fn add() -> Self {
+        let added = Command::new("ip")
+            .args(["addr", "replace", &format!("{ENDPOINT}/32"), "dev", "lo"])
+            .status()
+            .expect("ip");
+        assert!(added.success(), "cannot add the test address");
+        HostAddress
+    }
+}
+
+impl Drop for HostAddress {
+    fn drop(&mut self) {
+        let _ = Command::new("ip")
+            .args(["addr", "del", &format!("{ENDPOINT}/32"), "dev", "lo"])
+            .status();
+    }
+}
 
 fn image() -> Option<String> {
     std::env::var("OPENINFRA_MESH_TEST_IMAGE").ok()
@@ -148,7 +173,13 @@ fn source(workloads: [(&Workload, u64); 2]) -> Source {
             ("openinfra.lease_id".into(), lease_id.to_string()),
         ]);
         let pid = Some(workload.pid);
-        (workload.id.clone(), Container { pid, labels })
+        let container = Container {
+            pid,
+            labels,
+            network_mode: "bridge".into(),
+            ..Default::default()
+        };
+        (workload.id.clone(), container)
     });
     Source::Fake(known.collect())
 }
@@ -157,7 +188,7 @@ fn peer(public_key: Key, slot: u8, port: u16) -> Peer {
     Peer {
         public_key,
         slot,
-        endpoint: Some(format!("127.0.0.1:{port}").parse().unwrap()),
+        endpoint: Some(format!("{ENDPOINT}:{port}").parse().unwrap()),
         preshared_key: Some(Key([42; 32])),
     }
 }
@@ -165,6 +196,7 @@ fn peer(public_key: Key, slot: u8, port: u16) -> Peer {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root, ip, wg, nsenter, ping and wireguard-go"]
 async fn two_namespaces_reach_each_other_until_the_peer_is_removed() {
+    let _address = HostAddress::add();
     let a = Workload::start("aaaaaaaaaaaa", LEASE_A);
     let b = Workload::start("bbbbbbbbbbbb", LEASE_B);
     let dir = tempfile::tempdir().unwrap();

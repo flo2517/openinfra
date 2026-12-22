@@ -2,21 +2,29 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// A WireGuard key, public or not. `Debug` hides it, so that a private or
-/// pre-shared key cannot reach a log through a derived `Debug`.
+/// pre-shared key cannot reach a log through a derived `Debug`, and it is
+/// wiped when dropped.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Key(pub [u8; 32]);
 
+impl Drop for Key {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 impl Key {
     /// The base64 form `wg` reads and writes.
-    pub fn to_base64(&self) -> String {
-        STANDARD.encode(self.0)
+    pub fn to_base64(&self) -> Zeroizing<String> {
+        Zeroizing::new(STANDARD.encode(self.0))
     }
 
     pub fn from_base64(text: &str) -> Option<Self> {
-        let bytes = STANDARD.decode(text.trim()).ok()?;
-        bytes.try_into().ok().map(Key)
+        let bytes = Zeroizing::new(STANDARD.decode(text.trim()).ok()?);
+        bytes.as_slice().try_into().ok().map(Key)
     }
 }
 
@@ -34,7 +42,7 @@ impl Serialize for Key {
 
 impl<'de> Deserialize<'de> for Key {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
+        let text = Zeroizing::new(String::deserialize(deserializer)?);
         Key::from_base64(&text).ok_or_else(|| D::Error::custom("not a 32-byte base64 key"))
     }
 }
