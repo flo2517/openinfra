@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -204,5 +205,37 @@ func TestAnEndpointOutsideThePolicyIsNotPublished(t *testing.T) {
 	}
 	if _, err := g.pick(); !errors.Is(err, replicaroute.ErrNoRoutableReplica) {
 		t.Fatalf("a refused endpoint was routed: %v", err)
+	}
+}
+
+type slowProber struct{ delay time.Duration }
+
+func (s slowProber) Probe(ctx context.Context, _ string, _ []byte, _ Challenge) error {
+	select {
+	case <-time.After(s.delay):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// GR3: probes run together, so a refresh with several slow probes takes about
+// one probe's time, not the sum.
+func TestProbesRunTogether(t *testing.T) {
+	targets := map[uint64]Target{}
+	for i := uint64(1); i <= 5; i++ {
+		targets[i] = target(fmt.Sprintf("127.0.0.1:%d", 9000+i), 2)
+	}
+	src := &fakeView{found: true, view: viewWith(10, targets)}
+	_, b := builderFor(t, src, slowProber{delay: 300 * time.Millisecond})
+	start := time.Now()
+	if err := b.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("five 300 ms probes took %v; they should run together", took)
+	}
+	if len(b.Routed()) != 5 {
+		t.Fatalf("routed %d leases, want 5", len(b.Routed()))
 	}
 }

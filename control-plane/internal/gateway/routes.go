@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/openinfra/network/internal/replicaroute"
@@ -122,24 +123,44 @@ func (b *RouteBuilder) Refresh(ctx context.Context) error {
 		return err
 	}
 
+	// GR3: the probes run together under one budget shorter than the slack
+	// between the refresh interval and the ttl. Two slow replicas cannot push a
+	// healthy lease past its deadline.
+	type outcome struct {
+		lease uint64
+		err   error
+	}
+	pctx, cancel := context.WithTimeout(ctx, ProbeBudget)
+	defer cancel()
+	results := make(chan outcome, len(candidates))
+	var wg sync.WaitGroup
 	for _, lease := range candidates {
 		t := view.Targets[lease]
 		c, err := b.challenge(lease, t, view)
 		if err != nil {
-			b.drop(lease)
+			results <- outcome{lease: lease, err: err}
 			continue
 		}
-		if err := b.prober.Probe(ctx, t.Endpoint, t.Key, c); err != nil {
-			log.Printf("gateway: lease %d skipped, proof refused: %v", lease, err)
-			b.drop(lease)
+		wg.Add(1)
+		go func(lease uint64, t Target, c Challenge) {
+			defer wg.Done()
+			results <- outcome{lease: lease, err: b.prober.Probe(pctx, t.Endpoint, t.Key, c)}
+		}(lease, t, c)
+	}
+	wg.Wait()
+	close(results)
+	for r := range results {
+		if r.err != nil {
+			log.Printf("gateway: lease %d skipped, proof refused: %v", r.lease, r.err)
+			b.drop(r.lease)
 			continue
 		}
 		b.gw.Record(replicaroute.Observation{
-			Lease: lease, Observer: SelfObserver, Sequence: view.Number,
+			Lease: r.lease, Observer: SelfObserver, Sequence: view.Number,
 			Healthy: true, Deadline: b.now().Add(b.ttl),
 		})
-		b.routed[lease] = true
-		b.endpoints[lease] = t.Endpoint
+		b.routed[r.lease] = true
+		b.endpoints[r.lease] = view.Targets[r.lease].Endpoint
 	}
 	return b.publish()
 }
@@ -161,6 +182,9 @@ func (b *RouteBuilder) publish() error {
 const (
 	DefaultRefreshInterval = 10 * time.Second
 	DefaultRouteTTL        = DefaultRefreshInterval + 2*3*time.Second
+	// ProbeBudget bounds one refresh's probes together. It must stay below the
+	// slack ttl - interval (6 s), so a healthy lease outlives a slow probe.
+	ProbeBudget = 4 * time.Second
 )
 
 // Jittered spreads a base interval by up to 10% either way, so gateways do not

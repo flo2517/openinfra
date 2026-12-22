@@ -59,7 +59,7 @@ func TestMessageGoldenVector(t *testing.T) {
 func TestHonestAnswerProvesTheEndpoint(t *testing.T) {
 	k := testKey(t)
 	c := testChallenge(t, "8.8.8.8:443", 9)
-	sig, err := Answer(k, "8.8.8.8:443", map[uint64]bool{9: true}, c.Genesis, c.Account, c)
+	sig, err := Answer(k, map[uint64]string{9: "8.8.8.8:443"}, c.Genesis, c.Account, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,10 +71,10 @@ func TestHonestAnswerProvesTheEndpoint(t *testing.T) {
 func TestTheResponderSignsOnlyItsOwnAddressAndLeases(t *testing.T) {
 	k := testKey(t)
 	c := testChallenge(t, "8.8.8.8:443", 9)
-	if _, err := Answer(k, "1.1.1.1:443", map[uint64]bool{9: true}, c.Genesis, c.Account, c); !errors.Is(err, ErrProofRefused) {
+	if _, err := Answer(k, map[uint64]string{9: "1.1.1.1:443"}, c.Genesis, c.Account, c); !errors.Is(err, ErrProofRefused) {
 		t.Fatalf("a foreign address must be refused, got %v", err)
 	}
-	if _, err := Answer(k, "8.8.8.8:443", map[uint64]bool{10: true}, c.Genesis, c.Account, c); !errors.Is(err, ErrProofRefused) {
+	if _, err := Answer(k, map[uint64]string{10: "8.8.8.8:443"}, c.Genesis, c.Account, c); !errors.Is(err, ErrProofRefused) {
 		t.Fatalf("a foreign lease must be refused, got %v", err)
 	}
 }
@@ -82,7 +82,7 @@ func TestTheResponderSignsOnlyItsOwnAddressAndLeases(t *testing.T) {
 func TestAnAnswerDoesNotProveAnyOtherChallenge(t *testing.T) {
 	k := testKey(t)
 	c := testChallenge(t, "8.8.8.8:443", 9)
-	sig, _ := Answer(k, "8.8.8.8:443", map[uint64]bool{9: true}, c.Genesis, c.Account, c)
+	sig, _ := Answer(k, map[uint64]string{9: "8.8.8.8:443"}, c.Genesis, c.Account, c)
 
 	mutations := map[string]func(Challenge) Challenge{
 		"fresh nonce (replay)": func(x Challenge) Challenge { x.Nonce[0] ^= 1; return x },
@@ -104,7 +104,7 @@ func TestAnotherKeyCannotProve(t *testing.T) {
 	k := testKey(t)
 	other, _ := compositesig.NewPrivateKey(compositesig.Composite65, bytes.Repeat([]byte{9}, compositesig.SeedSize))
 	c := testChallenge(t, "8.8.8.8:443", 9)
-	sig, _ := Answer(other, "8.8.8.8:443", map[uint64]bool{9: true}, c.Genesis, c.Account, c)
+	sig, _ := Answer(other, map[uint64]string{9: "8.8.8.8:443"}, c.Genesis, c.Account, c)
 	if err := Verify(k.PublicKey(), c, sig); !errors.Is(err, ErrProofRefused) {
 		t.Fatalf("a signature by another key must be refused, got %v", err)
 	}
@@ -217,13 +217,13 @@ func TestResponderRefusesAForeignGenesisOrAccount(t *testing.T) {
 	k := testKey(t)
 	c := testChallenge(t, "8.8.8.8:443", 9)
 	leases := map[uint64]bool{9: true}
-	if _, err := Answer(k, c.Address, leases, [32]byte{0xEE}, c.Account, c); !errors.Is(err, ErrProofRefused) {
+	if _, err := Answer(k, pubOf(leases, c.Address), [32]byte{0xEE}, c.Account, c); !errors.Is(err, ErrProofRefused) {
 		t.Fatalf("a foreign genesis must be refused, got %v", err)
 	}
-	if _, err := Answer(k, c.Address, leases, c.Genesis, [32]byte{0xEE}, c); !errors.Is(err, ErrProofRefused) {
+	if _, err := Answer(k, pubOf(leases, c.Address), c.Genesis, [32]byte{0xEE}, c); !errors.Is(err, ErrProofRefused) {
 		t.Fatalf("a foreign account must be refused, got %v", err)
 	}
-	if _, err := Answer(k, c.Address, leases, c.Genesis, c.Account, c); err != nil {
+	if _, err := Answer(k, pubOf(leases, c.Address), c.Genesis, c.Account, c); err != nil {
 		t.Fatalf("its own genesis and account must be answered: %v", err)
 	}
 }
@@ -328,7 +328,7 @@ func TestWriteGoCrossVector(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := vectorChallenge()
-	sig, err := Answer(k, c.Address, map[uint64]bool{c.Lease: true}, c.Genesis, c.Account, c)
+	sig, err := Answer(k, map[uint64]string{c.Lease: c.Address}, c.Genesis, c.Account, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,4 +465,14 @@ func TestWideIPv6PrefixCapCountsAcrossSixtyFourBitSubnets(t *testing.T) {
 	if !g.admit(sourceKey("[2001:db8:2::5]:1")) {
 		t.Fatal("another /48 must not be affected")
 	}
+}
+
+// pubOf maps every lease of the set to one host:port, the test form of the
+// per-lease published map (GR1).
+func pubOf(leases map[uint64]bool, addr string) map[uint64]string {
+	out := make(map[uint64]string, len(leases))
+	for l := range leases {
+		out[l] = addr
+	}
+	return out
 }

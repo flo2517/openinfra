@@ -71,8 +71,7 @@ impl Challenge {
 /// must not vouch for another chain's lease of the same number.
 pub fn answer(
     key: &CompositeKeyPair,
-    own_address: &str,
-    own_leases: &HashSet<u64>,
+    published: &std::collections::HashMap<u64, String>,
     own_genesis: &[u8; 32],
     own_account: &[u8; 32],
     challenge: &Challenge,
@@ -83,14 +82,18 @@ pub fn answer(
     if &challenge.account != own_account {
         return Err(ProofError::ForeignAccount);
     }
-    if challenge.address != own_address {
+    // GR1: the Agent answers only for the host and port it published for this
+    // lease. A port of another lease, or of the Agent's own services, is not
+    // one it published for this lease, so it is refused.
+    let own = match published.get(&challenge.lease) {
+        Some(own) => own,
+        None => return Err(ProofError::ForeignLease(challenge.lease)),
+    };
+    if challenge.address != *own {
         return Err(ProofError::ForeignAddress {
             challenged: challenge.address.clone(),
-            own: own_address.to_string(),
+            own: own.clone(),
         });
-    }
-    if !own_leases.contains(&challenge.lease) {
-        return Err(ProofError::ForeignLease(challenge.lease));
     }
     let msg = challenge.message()?;
     key.sign(PROOF_CONTEXT, &msg)
@@ -186,6 +189,11 @@ pub fn verify(public_key: &[u8], challenge: &Challenge, sig: &[u8]) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    /// Test helper: every lease of the set published at one address.
+    fn pub_map(leases: &HashSet<u64>, address: &str) -> std::collections::HashMap<u64, String> {
+        leases.iter().map(|l| (*l, address.to_string())).collect()
+    }
+
     use super::*;
     use crate::composite::ParamSet;
 
@@ -237,7 +245,14 @@ mod tests {
         let k = key();
         let c = fixed_challenge();
         let leases: HashSet<u64> = [c.lease].into_iter().collect();
-        let sig = answer(&k, &c.address, &leases, &c.genesis, &c.account, &c).unwrap();
+        let sig = answer(
+            &k,
+            &pub_map(&leases, &c.address),
+            &c.genesis,
+            &c.account,
+            &c,
+        )
+        .unwrap();
         verify(&k.public_key(), &c, &sig).unwrap();
         let mut other = c.clone();
         other.nonce[0] ^= 1;
@@ -253,12 +268,18 @@ mod tests {
         let c = fixed_challenge();
         let leases: HashSet<u64> = [c.lease].into_iter().collect();
         assert!(matches!(
-            answer(&k, "1.1.1.1:443", &leases, &c.genesis, &c.account, &c),
+            answer(
+                &k,
+                &pub_map(&leases, "1.1.1.1:443"),
+                &c.genesis,
+                &c.account,
+                &c
+            ),
             Err(ProofError::ForeignAddress { .. })
         ));
         let other: HashSet<u64> = [99].into_iter().collect();
         assert_eq!(
-            answer(&k, &c.address, &other, &c.genesis, &c.account, &c),
+            answer(&k, &pub_map(&other, &c.address), &c.genesis, &c.account, &c),
             Err(ProofError::ForeignLease(c.lease))
         );
     }
@@ -326,13 +347,25 @@ mod tests {
         let mut foreign_genesis = c.genesis;
         foreign_genesis[0] ^= 0xff;
         assert_eq!(
-            answer(&k, &c.address, &leases, &foreign_genesis, &c.account, &c),
+            answer(
+                &k,
+                &pub_map(&leases, &c.address),
+                &foreign_genesis,
+                &c.account,
+                &c
+            ),
             Err(ProofError::ForeignGenesis)
         );
         let mut foreign_account = c.account;
         foreign_account[0] ^= 0xff;
         assert_eq!(
-            answer(&k, &c.address, &leases, &c.genesis, &foreign_account, &c),
+            answer(
+                &k,
+                &pub_map(&leases, &c.address),
+                &c.genesis,
+                &foreign_account,
+                &c
+            ),
             Err(ProofError::ForeignAccount)
         );
     }
@@ -360,7 +393,14 @@ mod tests {
         let k = key();
         let c = fixed_challenge();
         let leases: HashSet<u64> = [c.lease].into_iter().collect();
-        let sig = answer(&k, &c.address, &leases, &c.genesis, &c.account, &c).unwrap();
+        let sig = answer(
+            &k,
+            &pub_map(&leases, &c.address),
+            &c.genesis,
+            &c.account,
+            &c,
+        )
+        .unwrap();
         let v = serde_json::json!({
             "public_key_hex": hex::encode(k.public_key()),
             "nonce_hex": hex::encode(c.nonce),
@@ -381,5 +421,34 @@ mod tests {
             serde_json::to_string_pretty(&v).unwrap() + "\n",
         )
         .unwrap();
+    }
+
+    /// GR1: a challenge for the lease's own host and port is answered; the same
+    /// host with another port, or another lease's port, is refused.
+    #[test]
+    fn the_responder_answers_only_the_published_port_of_the_lease() {
+        let k = key();
+        let c = fixed_challenge();
+        let mut published = std::collections::HashMap::new();
+        published.insert(c.lease, c.address.clone());
+        assert!(answer(&k, &published, &c.genesis, &c.account, &c).is_ok());
+
+        let other_port = Challenge {
+            address: "8.8.8.8:8080".into(),
+            ..c.clone()
+        };
+        assert!(matches!(
+            answer(&k, &published, &c.genesis, &c.account, &other_port),
+            Err(ProofError::ForeignAddress { .. })
+        ));
+
+        let other_lease = Challenge {
+            lease: c.lease + 1,
+            ..c.clone()
+        };
+        assert!(matches!(
+            answer(&k, &published, &c.genesis, &c.account, &other_lease),
+            Err(ProofError::ForeignLease(_))
+        ));
     }
 }
