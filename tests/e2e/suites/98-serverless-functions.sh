@@ -30,11 +30,10 @@
 #   docker stop e2e-fn-registry
 # The last line is the digest-pinned reference to pass as E2E_FUNCTION_IMAGE.
 #
-# Status: the gate runs; the five steps do not run yet. Still missing: a fixture in
-# lib/common.sh that starts the Agent with functions enabled and the tenant listener on
-# loopback (start_provider_agent has no such option), and a live run of the steps,
-# which this sandbox cannot do without the full stack. The suite fails loudly at the
-# deploy step rather than passing.
+# Status: the gate runs, and the suite starts a real Agent with functions on and the
+# tenant listener on loopback (write_functions_section + start_provider_agent's extra
+# section). The five steps are not implemented, so the suite fails loudly after the
+# Agent starts rather than passing. Nothing here has run against a live stack yet.
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
@@ -55,4 +54,13 @@ require_stack_up postgres control-plane blockchain-node docker-socket-proxy
 tenant_listener="127.0.0.1:${E2E_TENANT_LISTENER_PORT:-9444}"
 log "functions suite: image $E2E_FUNCTION_IMAGE, tenant listener on loopback at $tenant_listener"
 
-fail "98-serverless-functions: not runnable yet. The fixture that starts the Agent with functions and the loopback tenant listener is missing from lib/common.sh (see the Status block in this file's header)."
+# The Agent with functions on and the tenant listener on loopback (the fixture in
+# lib/common.sh). Only this suite passes the extra section.
+work_dir="$(mktemp -d)"
+register_cleanup "rm -rf \"$work_dir\""
+section="$(mktemp)"
+register_cleanup "rm -f \"$section\""
+write_functions_section "$section" "${E2E_TENANT_LISTENER_PORT:-9444}"
+start_provider_agent "$work_dir" "${E2E_FUNCTIONS_AGENT_PORT:-9443}" "" "$section"
+
+fail "98-serverless-functions: the Agent starts with functions on, but the five steps are not implemented yet (see the Status block in this file's header)."

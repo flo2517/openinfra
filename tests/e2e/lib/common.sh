@@ -394,8 +394,27 @@ prepare_agent_for_bonded_join() {
   log "$label agent funded ($agent_account) for a bonded join"
 }
 
+# write_functions_section <file> <tenant_port>: the config block that turns on
+# reserved-lease functions (ADR-061 Stage 1) and the tenant listener, on loopback only,
+# with the delivered-function caps set (no static lease in the suite, so the caps are
+# required). Used by suite 98 only; nothing else calls it.
+write_functions_section() {
+  local file="$1" port="$2"
+  [[ "$port" =~ ^[0-9]+$ ]] || { log "write_functions_section: the port must be a number"; return 1; }
+  cat >"$file" <<YAML
+functions:
+  enabled: true
+  reserved: []
+  max_delivered: 4
+  max_delivered_memory_mb: 512
+tenant_listener:
+  enabled: true
+  address: 127.0.0.1:${port}
+YAML
+}
+
 start_provider_agent() {
-  local work_dir="$1" listen_port="$2" storage_section="${3:-}"
+  local work_dir="$1" listen_port="$2" storage_section="${3:-}" extra_section="${4:-}"
   mkdir -p "$work_dir"
   register_cleanup "rm -rf \"$work_dir\""
   (
@@ -410,6 +429,12 @@ start_provider_agent() {
     sed -i '/^storage:/,$d' "$work_dir/config.yaml"
     cat "$storage_section" >>"$work_dir/config.yaml"
     grep -q "^  enabled: true$" "$work_dir/config.yaml" || { log "the storage section was not written"; return 1; }
+  fi
+
+  # Optional extra top-level config (suite 98's functions and loopback tenant listener).
+  # Appended before the join; empty by default, so no other suite changes.
+  if [[ -n "$extra_section" ]]; then
+    cat "$extra_section" >>"$work_dir/config.yaml"
   fi
 
   # ADR-036 §1 / ADR-049: becoming ACTIVE needs the provider's own bond, which
