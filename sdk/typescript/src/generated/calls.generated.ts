@@ -100,6 +100,39 @@ export function encodeLeaseCreateLeaseCall(args: { leaseId: bigint; provider: Ui
   ]);
 }
 
+/** Lease::activate_lease: pallet 12, call 3. */
+export function encodeLeaseActivateLeaseCall(args: { leaseId: bigint }): Uint8Array {
+  return concatAll([
+    Uint8Array.of(12, 3),
+    leBytes(args.leaseId, 8),
+  ]);
+}
+
+/** Lease::expire_lease: pallet 12, call 4. */
+export function encodeLeaseExpireLeaseCall(args: { leaseId: bigint }): Uint8Array {
+  return concatAll([
+    Uint8Array.of(12, 4),
+    leBytes(args.leaseId, 8),
+  ]);
+}
+
+/** Lease::dispute_lease: pallet 12, call 5. */
+export function encodeLeaseDisputeLeaseCall(args: { leaseId: bigint; reasonHash: Uint8Array }): Uint8Array {
+  return concatAll([
+    Uint8Array.of(12, 5),
+    leBytes(args.leaseId, 8),
+    fixedBytes(args.reasonHash, 32),
+  ]);
+}
+
+/** Lease::resolve_lease_dispute: pallet 12, call 6. */
+export function encodeLeaseResolveLeaseDisputeCall(args: { leaseId: bigint }): Uint8Array {
+  return concatAll([
+    Uint8Array.of(12, 6),
+    leBytes(args.leaseId, 8),
+  ]);
+}
+
 /** Lease::request_completion: pallet 12, call 2. */
 export function encodeLeaseRequestCompletionCall(args: { leaseId: bigint }): Uint8Array {
   return concatAll([
