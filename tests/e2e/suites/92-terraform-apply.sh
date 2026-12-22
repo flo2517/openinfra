@@ -149,5 +149,9 @@ if [[ "$placed_on" != "$agent_account" ]]; then
   fail "lease $lease_id went to provider '${placed_on:-unknown}', not this suite's Agent account $agent_account"
 fi
 
+if [[ "$tf_status" -ne 0 ]]; then
+  echo "--- the pull Agent's start.log tail (why the lease did not go Active) ---" >&2
+  tail -n 60 "$agent_dir/start.log" >&2 || true
+fi
 [[ "$tf_status" -eq 0 ]] || fail "terraform run failed (exit $tf_status) after placement on this Agent"
 log "PASS: terraform apply, read-back, no-change plan and destroy on this suite's Agent"
