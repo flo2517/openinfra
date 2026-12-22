@@ -755,6 +755,27 @@ async fn handle_start(dev: bool) -> Result<()> {
             tracing::error!(error = %error, "the snapshot pause recovery task failed; the Agent starts anyway");
         }
     }
+    // A pause record a crash left is also recovered on a timer, so a container held
+    // by a record cannot stay paused for long. Each run is a no-op with no record.
+    {
+        let state_path = config.executor.state_path.clone();
+        let gate = pause_gate.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                let path = state_path.clone();
+                let gate = gate.clone();
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    agent_snapshot::docker::recover_pauses_at_start(&path, gate)
+                })
+                .await
+                {
+                    tracing::error!(error = %error, "the snapshot pause recovery timer task failed");
+                }
+            }
+        });
+    }
     let docker_executor = Arc::new(
         DockerExecutor::connect_with_gate(
             Arc::clone(&local_state),
