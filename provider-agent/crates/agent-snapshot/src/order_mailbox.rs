@@ -43,6 +43,9 @@ pub const MAX_HEAD: usize = 8 * 1024;
 /// How many positions one lease's scan may step over (absent or skipped) before it stops. Dead
 /// positions (expired, validly signed) do not count, since the ledger advances past them.
 pub const MAX_LOOKAHEAD: u64 = 4;
+/// The most dead positions one pass may advance over. Past it the scan stops and the ledger
+/// moves to the last dead position; the next pass continues from there.
+pub const MAX_DEAD_PER_PASS: u64 = 16;
 /// Fetches one round may make, across every lease. A round stops at this count.
 pub const MAX_FETCHES_PER_ROUND: usize = 16;
 
@@ -268,7 +271,8 @@ fn scan(
     let mut stepped = 0u64;
     let mut dead_through: Option<u64> = None;
     let mut unbroken = true;
-    while used < budget && stepped < MAX_LOOKAHEAD {
+    let mut dead = 0u64;
+    while used < budget && stepped < MAX_LOOKAHEAD && dead < MAX_DEAD_PER_PASS {
         used += 1;
         match check_position(mailbox, key, t, sequence, deadline) {
             Err(e) => return (Err(e), used),
@@ -282,6 +286,7 @@ fn scan(
                 )
             }
             Ok(Position::Dead) => {
+                dead += 1;
                 if unbroken {
                     dead_through = Some(sequence);
                 }
@@ -931,6 +936,41 @@ mod tests {
         .unwrap();
         assert_eq!(got.order.unwrap().sequence, dead + 1);
         assert_eq!(got.advance_to, Some(dead));
+    }
+
+    #[test]
+    fn a_long_run_of_dead_positions_is_bounded_per_pass() {
+        // More dead positions than MAX_DEAD_PER_PASS: the pass stops after the bound, advances the
+        // ledger to the last dead position it passed, and reads nothing above it.
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (public, private) = provider();
+        let total = MAX_DEAD_PER_PASS + 4;
+        let replies: Vec<Vec<u8>> = (1..=total)
+            .map(|n| ok_reply(&public, &signed(&tenant, 7, n, NOW - 1)))
+            .collect();
+        let (addr, requests) = server(replies);
+        let key = tenant.public_key();
+        let got = super::read_next_order(
+            &mailbox(addr),
+            &private,
+            &target(&key, None),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            Scan {
+                order: None,
+                advance_to: Some(MAX_DEAD_PER_PASS)
+            }
+        );
+        let asked = (1..=total)
+            .take_while(|_| requests.recv_timeout(Duration::from_millis(200)).is_ok())
+            .count() as u64;
+        assert_eq!(
+            asked, MAX_DEAD_PER_PASS,
+            "no position above the bound is asked for"
+        );
     }
 
     #[test]
