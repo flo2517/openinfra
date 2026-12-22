@@ -42,3 +42,33 @@ func TestEncryptionKeysStorageKeyMatchesTheSharedGoldens(t *testing.T) {
 		}
 	}
 }
+
+// The ScheduledWorkloads keys the Python sealing wait reads (sdk/python/tenant_sdk/delivery.py) must equal
+// MapStorageKey("Scheduling", "ScheduledWorkloads", spec_hash), as recorded in sdk/vectors/scheduling-storage-go.json.
+func TestScheduledWorkloadsStorageKeyMatchesTheSharedGoldens(t *testing.T) {
+	_, file, _, _ := runtime.Caller(0)
+	path := filepath.Join(filepath.Dir(file), "..", "..", "..", "sdk", "vectors", "scheduling-storage-go.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	var rows []struct {
+		SpecHash   string `json:"spec_hash"`
+		StorageKey string `json:"storage_key"`
+	}
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	if len(rows) == 0 {
+		t.Fatal("the scheduling storage-key file has no rows")
+	}
+	for _, row := range rows {
+		spec, err := hex.DecodeString(row.SpecHash)
+		if err != nil || len(spec) != 32 {
+			t.Fatalf("spec hash %q is not 32 bytes of hex", row.SpecHash)
+		}
+		if got := MapStorageKey("Scheduling", "ScheduledWorkloads", spec); got != row.StorageKey {
+			t.Fatalf("ScheduledWorkloads key for %s = %s, the shared golden is %s", row.SpecHash, got, row.StorageKey)
+		}
+	}
+}
