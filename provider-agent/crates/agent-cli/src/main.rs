@@ -1,7 +1,6 @@
 mod authz;
 mod channel_binding;
 mod disk_waiver;
-#[allow(dead_code)] // wired by the deploy/stop emission change, see event_emit.rs
 mod event_emit;
 mod float;
 mod mtls;
