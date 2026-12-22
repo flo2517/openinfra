@@ -259,11 +259,24 @@ async fn handle_bond(amount: Option<u64>) -> Result<()> {
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let account = chain_account_from_identity(&identity).await?;
     let bond_amount = bond_amount_for(&config, amount)?;
+    // One handle for the whole process (sled takes an exclusive lock on the
+    // directory; a second open while this one is alive, or one that races
+    // a just-dropped handle, fails). Opened before the bond is placed so a
+    // state directory that cannot be opened refuses the bond up front.
+    let state = LocalState::open_bounded(&config.executor.state_path)?;
     // Any mode, `off` included (rule 3 / required test 5): the configured
     // source is built directly. An unconfigured or remote source is a loud
     // config error here exactly as on the mode-gated path.
     let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
-    run_bond_once(&config, &identity, &account, bond_amount, verifier.as_ref()).await
+    run_bond_once(
+        &config,
+        &identity,
+        &account,
+        bond_amount,
+        verifier.as_ref(),
+        &state,
+    )
+    .await
 }
 
 /// ADR-049 stage D's one-shot registration (`agent-cli register`): works in ANY
@@ -380,6 +393,7 @@ async fn run_bond_once(
     account: &[u8; 32],
     bond_amount: u64,
     verifier: &dyn agent_chain::ChainVerifier,
+    state: &LocalState,
 ) -> Result<()> {
     use agent_chain::bond::{BondError, BondOutcome, ReleasePolicy};
     match agent_chain::bond::bond_once(
@@ -394,7 +408,7 @@ async fn run_bond_once(
     .await
     {
         Ok(BondOutcome::Bonded { requested, stake }) => {
-            record_bond_marker_best_effort(config, verifier, stake).await;
+            record_bond_marker_best_effort(state, verifier, stake).await;
             println!(
                 "Bonded {requested}: the finalized chain now carries this provider's bond \
                  (stake {stake} >= MinProviderStake {}); the Control Plane activates once it \
@@ -404,7 +418,7 @@ async fn run_bond_once(
             Ok(())
         }
         Ok(BondOutcome::AlreadyBonded { stake }) => {
-            record_bond_marker_best_effort(config, verifier, stake).await;
+            record_bond_marker_best_effort(state, verifier, stake).await;
             println!(
                 "Already bonded: the finalized chain carries stake {stake} >= MinProviderStake \
                  {}; nothing submitted (ADR-044 Amendment 1 rule 2: never a top-up beyond the \
@@ -460,7 +474,7 @@ async fn run_bond_once(
 /// Issue #331: the marker is keyed by the chain's genesis hash, so it is
 /// read from the verifier (the chain the bond landed on).
 async fn record_bond_marker_best_effort(
-    config: &AgentConfig,
+    state: &LocalState,
     verifier: &dyn agent_chain::ChainVerifier,
     stake: u64,
 ) {
@@ -478,23 +492,13 @@ async fn record_bond_marker_best_effort(
             return;
         }
     };
-    match LocalState::open(&config.executor.state_path) {
-        Ok(state) => {
-            if let Err(error) = state.record_bond_satisfied_observed(&genesis) {
-                warn!(
-                    %error,
-                    "the bond is on chain, but the durable bond-satisfied marker could not \
-                     be recorded: a future automatic tick after an operator release might \
-                     re-bond -- fix the Agent's local state (owner directive 2026-12-09)"
-                );
-            }
-        }
-        Err(error) => warn!(
+    if let Err(error) = state.record_bond_satisfied_observed(&genesis) {
+        warn!(
             %error,
-            "could not open the Agent's local state to record the durable bond-satisfied \
-             marker: a future automatic tick after an operator release might re-bond (owner \
-             directive 2026-12-09)"
-        ),
+            "the bond is on chain, but the durable bond-satisfied marker could not \
+             be recorded: a future automatic tick after an operator release might \
+             re-bond -- fix the Agent's local state (owner directive 2026-12-09)"
+        );
     }
 }
 
@@ -1402,6 +1406,10 @@ async fn handle_start(dev: bool) -> Result<()> {
 async fn handle_join(dev: bool) -> Result<()> {
     let mut config = load_config()?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
+    // One handle for the whole join (issue #283 class): the bond-satisfied
+    // marker and the leaf certificate below both write through it, so the
+    // join never drops a handle and reopens the same directory.
+    let state = LocalState::open_bounded(&config.executor.state_path)?;
     let public_key = hex::decode(identity.get_public_key().await?)?;
     // ADR-050 stage 1: the composite Ed25519 + ML-DSA-65 identity built on
     // the same Ed25519 key (provider id unchanged). A Control Plane that
@@ -1657,7 +1665,7 @@ async fn handle_join(dev: bool) -> Result<()> {
                                         *stake
                                     }
                                 };
-                                record_bond_marker_best_effort(&config, &**verifier, stake).await;
+                                record_bond_marker_best_effort(&state, &**verifier, stake).await;
                                 info!(
                                     ?outcome,
                                     "join bond step: the Agent placed its own bond (ADR-044 \
@@ -1774,7 +1782,6 @@ async fn handle_join(dev: bool) -> Result<()> {
             .map(|timestamp| timestamp.seconds)
             .ok_or_else(|| anyhow::anyhow!("Control Plane issued a certificate with no expiry"))?;
         let serial = pki::leaf_certificate_serial(&joined.certificate_pem)?;
-        let state = LocalState::open(&config.executor.state_path)?;
         state.store_leaf_certificate(&LeafCertificate {
             private_key_pem: keypair.private_key_pem.clone(),
             certificate_pem: joined.certificate_pem.clone(),
@@ -3484,12 +3491,17 @@ mod tests {
         let verifier = agent_chain::build_verifier_any_mode(&config.chain)
             .await
             .expect("the one-shot builds the configured source in off mode");
+        // One handle for the one-shot, as in production: the marker is read
+        // back through the same handle, never through a reopened directory.
+        let state = LocalState::open_bounded(&config.executor.state_path)
+            .expect("open the one-shot's local state");
         run_bond_once(
             &config,
             &identity,
             &account,
             agent_chain::bond::MIN_PROVIDER_STAKE,
             &*verifier,
+            &state,
         )
         .await
         .expect("the off-mode one-shot bonds");
@@ -3520,22 +3532,7 @@ mod tests {
         assert!(node.bond.lock().unwrap().is_some());
         // Owner directive 2026-12-09: the one-shot recorded the durable
         // bond-satisfied marker (a later daemon start never auto-re-bonds a
-        // bond this one-shot placed). Reopen bounded on sled's async lock
-        // release (the #283 flake class -- agent-core's test twin).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let state = loop {
-            match LocalState::open(&config.executor.state_path) {
-                Ok(state) => break state,
-                Err(error) if error.to_string().contains("could not acquire lock") => {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "sled db lock still held after 10s: {error}"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(error) => panic!("open local state: {error}"),
-            }
-        };
+        // bond this one-shot placed).
         assert!(
             state
                 .bond_satisfied_observed(&[0xbbu8; 32])
