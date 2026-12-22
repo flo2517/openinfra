@@ -3,8 +3,9 @@
 //! identity. A certificate chain says who issued a certificate, not which role
 //! its holder has, so the Agent never infers a Portal from a CA.
 
+use crate::trusted_file::{read_trusted, TrustedFileError};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Upper bound on pinned keys, so the set stays small: the ADR-064 endpoint
 /// list is bounded too, and rotation needs only a few spare entries.
@@ -17,8 +18,8 @@ const MAX_PORTAL_KEYS_FILE_BYTES: u64 = 16 * 1024;
 pub enum PortalKeyError {
     #[error("{source_name}: a Portal key must be 64 hexadecimal characters (a raw Ed25519 public key), got {value:?}")]
     Malformed { source_name: String, value: String },
-    #[error("cannot read portal_keys_file {path}: {reason}")]
-    File { path: PathBuf, reason: String },
+    #[error("portal_keys_file: {0}")]
+    File(#[source] TrustedFileError),
     #[error("{count} Portal keys configured; the maximum is {MAX_PORTAL_KEYS}")]
     TooMany { count: usize },
 }
@@ -40,6 +41,15 @@ impl PortalKeys {
         self.0.len()
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &[u8; 32]> {
+        self.0.iter()
+    }
+
+    /// The keys of this set that `other` does not hold.
+    pub fn not_in<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = &'a [u8; 32]> {
+        self.0.difference(&other.0)
+    }
+
     /// The union of the inline list and the optional file. The file holds one
     /// key per line; blank lines and lines starting with `#` are ignored.
     /// Any malformed entry is an error: a silently skipped key would look like
@@ -51,7 +61,9 @@ impl PortalKeys {
         }
         if let Some(path) = file {
             let source_name = path.display().to_string();
-            for line in read_bounded(path)?.lines().map(str::trim) {
+            let contents =
+                read_trusted(path, MAX_PORTAL_KEYS_FILE_BYTES).map_err(PortalKeyError::File)?;
+            for line in contents.lines().map(str::trim) {
                 if line.is_empty() || line.starts_with('#') {
                     continue;
                 }
@@ -82,30 +94,18 @@ fn parse_key(source_name: &str, value: &str) -> Result<[u8; 32], PortalKeyError>
         })
 }
 
-fn read_bounded(path: &Path) -> Result<String, PortalKeyError> {
-    use std::io::Read;
-
-    let fail = |reason: String| PortalKeyError::File {
-        path: path.to_path_buf(),
-        reason,
-    };
-    let mut contents = String::new();
-    std::fs::File::open(path)
-        .map_err(|error| fail(error.to_string()))?
-        .take(MAX_PORTAL_KEYS_FILE_BYTES + 1)
-        .read_to_string(&mut contents)
-        .map_err(|error| fail(error.to_string()))?;
-    if contents.len() as u64 > MAX_PORTAL_KEYS_FILE_BYTES {
-        return Err(fail(format!(
-            "larger than {MAX_PORTAL_KEYS_FILE_BYTES} bytes"
-        )));
-    }
-    Ok(contents)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_file(path: &Path, contents: &str) {
+        std::fs::write(path, contents).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
 
     fn hex_key(byte: u8) -> String {
         hex::encode([byte; 32])
@@ -120,11 +120,10 @@ mod tests {
     fn inline_and_file_keys_are_combined() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("portals");
-        std::fs::write(
+        write_file(
             &path,
-            format!("# next key\n\n{}\n{}\n", hex_key(2), hex_key(1)),
-        )
-        .unwrap();
+            &format!("# next key\n\n{}\n{}\n", hex_key(2), hex_key(1)),
+        );
         let keys = PortalKeys::load(&[hex_key(1)], Some(&path)).unwrap();
         assert_eq!(keys.len(), 2);
         assert!(keys.contains(&[1; 32]) && keys.contains(&[2; 32]));
@@ -149,7 +148,7 @@ mod tests {
         let missing = dir.path().join("absent");
         assert!(matches!(
             PortalKeys::load(&[], Some(&missing)),
-            Err(PortalKeyError::File { .. })
+            Err(PortalKeyError::File(_))
         ));
     }
 
@@ -157,15 +156,29 @@ mod tests {
     fn oversized_file_and_oversized_set_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("portals");
-        std::fs::write(&path, "#".repeat(17 * 1024)).unwrap();
+        write_file(&path, &"#".repeat(17 * 1024));
         assert!(matches!(
             PortalKeys::load(&[], Some(&path)),
-            Err(PortalKeyError::File { .. })
+            Err(PortalKeyError::File(_))
         ));
         let many: Vec<String> = (0..=MAX_PORTAL_KEYS as u8).map(hex_key).collect();
         assert!(matches!(
             PortalKeys::load(&many, None),
             Err(PortalKeyError::TooMany { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_others_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("portals");
+        write_file(&path, &hex_key(1));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(matches!(
+            PortalKeys::load(&[], Some(&path)),
+            Err(PortalKeyError::File(TrustedFileError::Writable { .. }))
         ));
     }
 }
