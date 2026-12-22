@@ -833,7 +833,7 @@ fn complete_and_payout_rejects_unregistered_provider() {
 }
 
 #[test]
-fn complete_and_payout_rejects_multiplication_overflow() {
+fn a_charge_too_large_to_compute_is_capped_at_max_charge() {
     new_test_ext().execute_with(|| {
         assert_ok!(Escrow::fund_escrow(
             RuntimeOrigin::signed(PAYER),
@@ -861,10 +861,14 @@ fn complete_and_payout_rejects_multiplication_overflow() {
             0,
             1,
         );
-        assert_noop!(
-            Escrow::complete_and_payout(RuntimeOrigin::signed(OTHER), LEASE, evidence),
-            crate::Error::<Test>::ArithmeticOverflow
-        );
+        assert_ok!(Escrow::complete_and_payout(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            evidence
+        ));
+        let escrow = crate::Escrows::<Test>::get(LEASE).unwrap();
+        assert_eq!(escrow.state, EscrowState::Degraded);
+        assert_eq!(escrow.cumulative_charged, 1_000);
     });
 }
 

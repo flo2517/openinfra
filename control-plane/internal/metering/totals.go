@@ -10,11 +10,13 @@ type Usage struct {
 
 // Since returns what these totals add to prior, the highest totals already
 // accepted for the lease, and false when a total is below it. As on chain,
-// the two network directions are compared as one figure.
+// the two network directions are compared as one figure, and a sum too large
+// for it is refused.
 func (totals Usage) Since(prior Usage) (Usage, bool) {
 	network := totals.NetworkEgressMB + totals.NetworkIngressMB
 	priorNetwork := prior.NetworkEgressMB + prior.NetworkIngressMB
-	if totals.CPUCoreSeconds < prior.CPUCoreSeconds ||
+	if network < totals.NetworkEgressMB || priorNetwork < prior.NetworkEgressMB ||
+		totals.CPUCoreSeconds < prior.CPUCoreSeconds ||
 		totals.RAMMBSeconds < prior.RAMMBSeconds ||
 		totals.StorageGBSeconds < prior.StorageGBSeconds ||
 		network < priorNetwork ||

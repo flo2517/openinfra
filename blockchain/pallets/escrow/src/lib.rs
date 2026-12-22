@@ -2862,27 +2862,18 @@ pub mod pallet {
             price: &PriceSchedule,
             usage: &UsageTotals,
         ) -> Result<BalanceOf<T>, DispatchError> {
-            let cpu = usage
+            // A sum too large for the type is over every cap, so it stops at
+            // the maximum and the escrow's cap then applies to it.
+            let total = usage
                 .cpu_core_seconds
-                .checked_mul(price.cpu_core_second)
-                .ok_or(Error::<T>::ArithmeticOverflow)?;
-            let ram = usage
-                .ram_mb_seconds
-                .checked_mul(price.ram_mb_second)
-                .ok_or(Error::<T>::ArithmeticOverflow)?;
-            let storage = usage
-                .storage_gb_seconds
-                .checked_mul(price.storage_gb_second)
-                .ok_or(Error::<T>::ArithmeticOverflow)?;
-            let network = usage
-                .network_mb
-                .checked_mul(price.network_mb)
-                .ok_or(Error::<T>::ArithmeticOverflow)?;
-            let total: u64 = cpu
-                .checked_add(ram)
-                .and_then(|value| value.checked_add(storage))
-                .and_then(|value| value.checked_add(network))
-                .ok_or(Error::<T>::ArithmeticOverflow)?;
+                .saturating_mul(price.cpu_core_second)
+                .saturating_add(usage.ram_mb_seconds.saturating_mul(price.ram_mb_second))
+                .saturating_add(
+                    usage
+                        .storage_gb_seconds
+                        .saturating_mul(price.storage_gb_second),
+                )
+                .saturating_add(usage.network_mb.saturating_mul(price.network_mb));
             BalanceOf::<T>::try_from(total).map_err(|_| Error::<T>::ArithmeticOverflow.into())
         }
 

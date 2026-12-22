@@ -1,6 +1,9 @@
 package metering
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 func TestUsageSince(t *testing.T) {
 	prior := Usage{CPUCoreSeconds: 10, RAMMBSeconds: 20, StorageGBSeconds: 30, NetworkEgressMB: 4, NetworkIngressMB: 6, GPUSeconds: 5}
@@ -27,5 +30,15 @@ func TestUsageSince(t *testing.T) {
 		if _, ok := lower.Since(prior); ok {
 			t.Errorf("%s: a lower total was accepted", name)
 		}
+	}
+}
+
+func TestSinceRefusesANetworkSumThatDoesNotFit(t *testing.T) {
+	wrapping := Usage{NetworkEgressMB: math.MaxUint64, NetworkIngressMB: 2}
+	if _, ok := wrapping.Since(Usage{}); ok {
+		t.Error("a wrapped total was accepted")
+	}
+	if _, ok := (Usage{NetworkEgressMB: 1}).Since(wrapping); ok {
+		t.Error("a wrapped prior total was accepted")
 	}
 }
