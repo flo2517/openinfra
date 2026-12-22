@@ -100,8 +100,17 @@ as `openinfra-<workload_id>`. Nobody else reaches them there, and §1 applies to
 the Agent ([ADR-045](045-tenant-identity-and-spec-delivery.md)) whose hash is the lease's
 commitment: the account that signed that commitment. No request field names a tenant, and a lease the
 Control Plane pushes never has one, because the account on such a lease is the Control Plane's own.
-A workload without a verified tenant stays on the shared network of §1. An account that commits specs
-for several people is one tenant.
+A workload without a verified tenant stays on the shared network of §1.
+
+**One tenant is one account, not one person.** The chain does not say who is behind an account: a
+service that commits specs for its customers under its own account would put them all on one network.
+The operator lists such accounts in `executor.tenant_network_denied_accounts`
+(`OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS`, 32-byte hex, comma-separated); their workloads
+stay on the shared network. The list applies to workloads deployed after it is set. The Agent knows no
+Control Plane account on chain, so it adds none by itself: with tenant networks on, the list must be
+written, or the Agent does not start. It is meant to hold the Control Plane's account. An explicitly
+empty list (`[]`, or `none` in the variable) is accepted with a warning. Nothing may be granted on "same tenant"
+alone: a service on such a network still authenticates its callers.
 
 **The networks.** One Docker bridge per tenant, labelled with the account, IPv6 disabled, on one of
 16 interface names (`oinfra1` to `oinfra16`). The nftables table covers every `oinfra*` interface:

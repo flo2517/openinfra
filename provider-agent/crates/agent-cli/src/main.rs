@@ -2083,6 +2083,11 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     if let Some(value) = parse_env("OPENINFRA_AGENT_TENANT_NETWORKS")? {
         config.executor.tenant_networks = value;
     }
+    if let Some(list) = parse_env::<String>("OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS")?
+        .and_then(|raw| parse_denied_accounts(&raw))
+    {
+        config.executor.tenant_network_denied_accounts = Some(list);
+    }
     // ADR-051 §3/§5: where workload secrets are materialized (must be tmpfs).
     if let Some(value) = parse_env::<std::path::PathBuf>("OPENINFRA_AGENT_SECRETS_DIR")? {
         config.executor.secrets_dir = value;
@@ -2120,6 +2125,21 @@ where
         Err(env::VarError::NotPresent) => Ok(None),
         Err(error) => Err(anyhow::anyhow!("{name} is set but unreadable: {error}")),
     }
+}
+
+/// Comma-separated accounts, or `none` for an explicitly empty list. A blank
+/// value counts as not set, because Compose passes one for an unset variable.
+fn parse_denied_accounts(raw: &str) -> Option<Vec<String>> {
+    if raw.trim() == "none" {
+        return Some(Vec::new());
+    }
+    let accounts: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|account| !account.is_empty())
+        .map(String::from)
+        .collect();
+    (!accounts.is_empty()).then_some(accounts)
 }
 
 fn persist_config(config: &AgentConfig) -> Result<()> {
@@ -2463,6 +2483,18 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_blank_denied_list_is_not_set_and_none_is_empty() {
+        for blank in ["", "  ", ","] {
+            assert_eq!(super::parse_denied_accounts(blank), None, "{blank:?}");
+        }
+        assert_eq!(super::parse_denied_accounts("none"), Some(Vec::new()));
+        assert_eq!(
+            super::parse_denied_accounts(" aa, bb ,"),
+            Some(vec!["aa".to_string(), "bb".to_string()])
+        );
+    }
+
     use super::*;
     use std::sync::Mutex;
 

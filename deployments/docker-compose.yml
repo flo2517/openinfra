@@ -363,6 +363,7 @@ services:
       # cannot enforce a disk quota; its Control Plane is local.
       OPENINFRA_AGENT_ALLOW_UNENFORCED_DISK_QUOTA_DEV: ${PROVIDER_AGENT_ALLOW_UNENFORCED_DISK_QUOTA_DEV:-true}
       OPENINFRA_AGENT_TENANT_NETWORKS: ${PROVIDER_AGENT_TENANT_NETWORKS:-false}
+      OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS: ${PROVIDER_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS:-}
       # ADR-027 §2/§6: TLS_CERT_FILE/TLS_KEY_FILE deliberately unset --
       # this Agent enrolls dynamically via CompleteJoin (a fresh
       # self-signed bootstrap identity, then the Control-Plane-issued
@@ -468,6 +469,7 @@ services:
       OPENINFRA_AGENT_MAX_EGRESS_MBPS: ${PROVIDER_AGENT_MAX_EGRESS_MBPS:-10000}
       OPENINFRA_AGENT_ALLOW_UNENFORCED_DISK_QUOTA_DEV: ${PROVIDER_AGENT_ALLOW_UNENFORCED_DISK_QUOTA_DEV:-true}
       OPENINFRA_AGENT_TENANT_NETWORKS: ${PROVIDER_AGENT_TENANT_NETWORKS:-false}
+      OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS: ${PROVIDER_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS:-}
       # ADR-027 §2/§6: TLS_CERT_FILE/TLS_KEY_FILE deliberately unset --
       # this Agent enrolls dynamically via CompleteJoin (a fresh
       # self-signed bootstrap identity, then the Control-Plane-issued
@@ -532,6 +534,7 @@ services:
       OPENINFRA_AGENT_MAX_EGRESS_MBPS: ${PROVIDER_AGENT_MAX_EGRESS_MBPS:-10000}
       OPENINFRA_AGENT_ALLOW_UNENFORCED_DISK_QUOTA_DEV: ${PROVIDER_AGENT_ALLOW_UNENFORCED_DISK_QUOTA_DEV:-true}
       OPENINFRA_AGENT_TENANT_NETWORKS: ${PROVIDER_AGENT_TENANT_NETWORKS:-false}
+      OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS: ${PROVIDER_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS:-}
       # ADR-027 §2/§6: TLS_CERT_FILE/TLS_KEY_FILE deliberately unset --
       # this Agent enrolls dynamically via CompleteJoin (a fresh
       # self-signed bootstrap identity, then the Control-Plane-issued

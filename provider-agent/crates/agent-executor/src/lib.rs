@@ -55,10 +55,12 @@ const NANOS_PER_CPU: f64 = 1_000_000_000.0;
 /// an ordinary NAT bridge: workloads reach the internet.
 const WORKLOAD_NETWORK_NAME: &str = "openinfra-isolated";
 
-/// Docker's bridge-driver option naming the host interface.
 const TENANT_NETWORK_PREFIX: &str = "openinfra-tenant-";
 /// Its value is the tenant's account, in hex.
 const TENANT_LABEL: &str = "openinfra.tenant";
+/// Docker's bridge-driver option for traffic between a bridge's containers.
+const ICC_OPTION: &str = "com.docker.network.bridge.enable_icc";
+/// Docker's bridge-driver option naming the host interface.
 const BRIDGE_NAME_OPTION: &str = "com.docker.network.bridge.name";
 
 /// ADR-054 §5: the Docker device request for the assigned GPUs, through the
@@ -671,19 +673,7 @@ impl BollardEngine {
             .await
         {
             Ok(network) => {
-                let bridge = network
-                    .options
-                    .as_ref()
-                    .and_then(|options| options.get(BRIDGE_NAME_OPTION));
-                if bridge.map(String::as_str) != Some(isolation::BRIDGE_NAME)
-                    || network.enable_ipv6 == Some(true)
-                {
-                    return Err(ExecutorError::Engine(format!(
-                        "network {WORKLOAD_NETWORK_NAME} exists with other settings than the \
-                         Agent's; remove it so it can be created again"
-                    )));
-                }
-                return Ok(());
+                return check_workload_network(&network);
             }
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
@@ -704,10 +694,7 @@ impl BollardEngine {
             // proxy's HTTP API, never dockerd's own command line).
             enable_ipv6: false,
             options: HashMap::from([
-                (
-                    "com.docker.network.bridge.enable_icc".to_string(),
-                    "false".to_string(),
-                ),
+                (ICC_OPTION.to_string(), "false".to_string()),
                 (
                     BRIDGE_NAME_OPTION.to_string(),
                     isolation::BRIDGE_NAME.to_string(),
@@ -904,6 +891,28 @@ impl BollardEngine {
         }
         outcome
     }
+}
+
+/// Refuses a network that has the shared network's name but lets workloads
+/// reach each other, has IPv6, or is on a bridge the policy is not keyed on.
+fn check_workload_network(network: &bollard::models::Network) -> Result<(), ExecutorError> {
+    let option = |name: &str| {
+        network
+            .options
+            .as_ref()
+            .and_then(|options| options.get(name))
+            .map(String::as_str)
+    };
+    if option(BRIDGE_NAME_OPTION) != Some(isolation::BRIDGE_NAME)
+        || option(ICC_OPTION) != Some("false")
+        || network.enable_ipv6 == Some(true)
+    {
+        return Err(ExecutorError::Engine(format!(
+            "network {WORKLOAD_NETWORK_NAME} exists with other settings than the Agent's; \
+             remove it so it can be created again"
+        )));
+    }
+    Ok(())
 }
 
 fn tenant_network_name(tenant: TenantAccount) -> String {
@@ -1598,6 +1607,8 @@ pub struct DockerExecutor {
     /// Held in memory only: a restart re-baselines, which bills nothing for
     /// the gap (bounded loss, never billed upward).
     usage_meters: std::sync::Mutex<HashMap<String, usage_meter::UsageMeter>>,
+    /// Accounts that never get a tenant network.
+    denied_tenants: HashSet<[u8; 32]>,
 }
 
 type VolumeSet = Arc<std::sync::Mutex<HashSet<String>>>;
@@ -1654,6 +1665,7 @@ impl DockerExecutor {
                     .with_probe_image(settings.isolation_probe_image.clone()),
             ),
             state,
+            denied_tenants: Self::denied_tenants(&settings)?,
             secret_store: SecretStore::new(settings.secrets_dir.clone()),
             settings,
             gpu_devices: Vec::new(),
@@ -1675,6 +1687,7 @@ impl DockerExecutor {
         Ok(Self {
             engine,
             state,
+            denied_tenants: Self::denied_tenants(&settings)?,
             secret_store: SecretStore::new(settings.secrets_dir.clone()),
             settings,
             gpu_devices: Vec::new(),
@@ -1771,6 +1784,47 @@ impl DockerExecutor {
                 warn!(%container_id, %error, "failed to remove a failed workload's container");
             }
         }
+    }
+
+    /// The accounts without a tenant network. With tenant networks on, the
+    /// list must have been written: the Agent cannot know which accounts
+    /// submit for several people, so silence is not taken to mean none.
+    fn denied_tenants(settings: &ExecutorSettings) -> Result<HashSet<[u8; 32]>, ExecutorError> {
+        let denied = match &settings.tenant_network_denied_accounts {
+            Some(denied) => denied.as_slice(),
+            None if settings.tenant_networks => {
+                return Err(ExecutorError::InvalidRequest(
+                    "executor.tenant_networks is on but \
+                     executor.tenant_network_denied_accounts \
+                     (OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS) is not set: list in it the \
+                     Control Plane's account and every other account that submits workloads for \
+                     several people, or set it to an empty list (`[]`, or `none` in the \
+                     variable) if there is none"
+                        .to_string(),
+                ))
+            }
+            None => &[],
+        };
+        if settings.tenant_networks && denied.is_empty() {
+            warn!(
+                "executor.tenant_network_denied_accounts is empty: every account gets a tenant \
+                 network, including one that submits workloads for several people"
+            );
+        }
+        denied
+            .iter()
+            .map(|text| {
+                let mut account = [0; 32];
+                hex::decode_to_slice(text.strip_prefix("0x").unwrap_or(text), &mut account)
+                    .map_err(|_| {
+                        ExecutorError::InvalidRequest(format!(
+                            "tenant_network_denied_accounts: {text:?} is not an account of 64 \
+                             hex digits"
+                        ))
+                    })?;
+                Ok(account)
+            })
+            .collect()
     }
 
     fn disk_quota(&self) -> Result<DiskQuota, ExecutorError> {
@@ -2418,12 +2472,25 @@ impl DockerExecutor {
         let (mut candidate, mut spec) = self.deployment(&request)?;
         candidate.tenant = tenant
             .filter(|_| self.settings.tenant_networks)
-            .map(|tenant| tenant.account());
+            .map(|tenant| tenant.account())
+            .filter(|account| !self.denied_tenants.contains(account));
         self.refuse_volumes_being_deleted(&candidate.volume_mounts)?;
         let reservation = self
             .state
             .reserve_workload(&candidate, self.settings.max_workloads)?;
         let mut record = self.state.workload(&candidate.workload_id)?;
+        // One workload is one tenant's: its network is never another's.
+        if record
+            .tenant
+            .zip(candidate.tenant)
+            .is_some_and(|(recorded, asking)| recorded != asking)
+        {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "workload {} belongs to another tenant",
+                record.workload_id
+            ))
+            .into());
+        }
         if reservation == Reservation::Existing
             && record.phase == WorkloadPhase::Stopped
             && record.container_id.is_none()
@@ -3451,6 +3518,7 @@ mod tests {
     fn tenant_executor(engine: Arc<FakeEngine>, path: &std::path::Path) -> DockerExecutor {
         let settings = ExecutorSettings {
             tenant_networks: true,
+            tenant_network_denied_accounts: Some(Vec::new()),
             ..Default::default()
         };
         DockerExecutor::with_engine(engine, open_local_state(path), settings).expect("executor")
@@ -3504,6 +3572,134 @@ mod tests {
             .expect("deploy");
         assert_eq!(networks_of(&engine), vec![None]);
         assert!(!has_network(&engine, tenant(1)));
+    }
+
+    fn denying_executor(
+        engine: Arc<FakeEngine>,
+        path: &std::path::Path,
+        account: String,
+    ) -> Result<DockerExecutor, ExecutorError> {
+        let settings = ExecutorSettings {
+            tenant_networks: true,
+            tenant_network_denied_accounts: Some(vec![account]),
+            ..Default::default()
+        };
+        DockerExecutor::with_engine(engine, open_local_state(path), settings)
+    }
+
+    #[tokio::test]
+    async fn a_denied_accounts_workloads_stay_isolated() {
+        for account in [hex::encode([1; 32]), format!("0x{}", hex::encode([1; 32]))] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let executor =
+                denying_executor(engine.clone(), directory.path(), account).expect("executor");
+            for who in [1, 1, 2] {
+                executor
+                    .deploy_for_tenant(new_request(), tenant(who))
+                    .await
+                    .expect("deploy");
+            }
+            assert_eq!(
+                networks_of(&engine),
+                vec![None, None, Some(tenant_network_name(tenant(2)))]
+            );
+            assert!(!has_network(&engine, tenant(1)));
+        }
+    }
+
+    fn settings_with(
+        tenant_networks: bool,
+        denied: Option<Vec<String>>,
+    ) -> Result<(), ExecutorError> {
+        let directory = tempfile::tempdir().expect("directory");
+        let settings = ExecutorSettings {
+            tenant_networks,
+            tenant_network_denied_accounts: denied,
+            ..Default::default()
+        };
+        DockerExecutor::with_engine(
+            Arc::new(FakeEngine::default()),
+            open_local_state(directory.path()),
+            settings,
+        )
+        .map(|_| ())
+    }
+
+    #[test]
+    fn tenant_networks_without_the_denied_list_stop_the_agent() {
+        let error = settings_with(true, None).expect_err("no list").to_string();
+        for named in [
+            "tenant_network_denied_accounts",
+            "OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS",
+            "Control Plane's account",
+        ] {
+            assert!(error.contains(named), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_explicitly_empty_denied_list_is_accepted() {
+        settings_with(true, Some(Vec::new())).expect("empty list");
+    }
+
+    #[test]
+    fn the_denied_list_is_not_needed_without_tenant_networks() {
+        settings_with(false, None).expect("off");
+    }
+
+    #[test]
+    fn a_mistyped_denied_account_stops_the_agent() {
+        for bad in ["", "0x12", "5GrwvaEF", &"g".repeat(64)] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            assert!(
+                denying_executor(engine, directory.path(), bad.to_string()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_workload_never_changes_tenant() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let request = new_request();
+        executor
+            .deploy_for_tenant(request.clone(), tenant(1))
+            .await
+            .expect("deploy");
+        executor
+            .deploy_for_tenant(request, tenant(2))
+            .await
+            .expect_err("another tenant");
+        assert!(has_network(&engine, tenant(1)));
+        assert!(!has_network(&engine, tenant(2)));
+    }
+
+    #[test]
+    fn a_shared_network_that_lets_workloads_talk_is_refused() {
+        let good = || bollard::models::Network {
+            options: Some(HashMap::from([
+                (
+                    BRIDGE_NAME_OPTION.to_string(),
+                    isolation::BRIDGE_NAME.to_string(),
+                ),
+                (ICC_OPTION.to_string(), "false".to_string()),
+            ])),
+            ..Default::default()
+        };
+        assert!(check_workload_network(&good()).is_ok());
+        for value in [Some("true"), None] {
+            let mut network = good();
+            let options = network.options.as_mut().expect("options");
+            match value {
+                Some(value) => options.insert(ICC_OPTION.to_string(), value.to_string()),
+                None => options.remove(ICC_OPTION),
+            };
+            assert!(check_workload_network(&network).is_err(), "{value:?}");
+        }
     }
 
     #[tokio::test]
@@ -6427,6 +6623,7 @@ mod tests {
             isolation_probe_image: probe_image,
             allow_unenforced_disk_quota_dev: true,
             tenant_networks: true,
+            tenant_network_denied_accounts: Some(Vec::new()),
             ..Default::default()
         };
         let connect = |settings: ExecutorSettings| async {

@@ -40,6 +40,12 @@ Off by default. With `OPENINFRA_AGENT_TENANT_NETWORKS=true`, the workloads of on
 other on a network of their own, by address or as `openinfra-<workload_id>` (ADR-079 §6). Only
 specs delivered to the Agent have a tenant (chain mode `pull`): pushed deployments stay isolated.
 
+- A tenant is an account, not a person. List in
+  `OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS` (32-byte hex, comma-separated) every account that
+  submits workloads for several people, such as a Control Plane or a reseller that delivers specs
+  under its own account: their workloads then stay isolated from each other. With tenant networks
+  on, the Agent does not start until the list is set: put the Control Plane's account in it, or
+  `none` (`[]` in the configuration file) if no such account exists.
 - A host holds 16 such networks, one per tenant. Docker's default address pools hold about 31
   networks in all, shared with anything else on the host; `default-address-pools` in `daemon.json`
   raises that.
