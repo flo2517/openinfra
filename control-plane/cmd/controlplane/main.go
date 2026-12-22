@@ -226,7 +226,7 @@ func run() error {
 	// exactly the "operated, monitored, and rolled back independently"
 	// property ADR-039 §11 calls for. registrar already implements
 	// eventlog.Signer (blockchainbridge/eventsigning.go): the identical
-	// Ed25519 bridge-account key EnsureActive/EnsureLeaseActive/
+	// Ed25519 bridge-account key EnsureActive/EnsureLeaseCreated/
 	// EnsureLeaseCompleted already sign every on-chain extrinsic with,
 	// reused here for Control-Plane-originated event_log entries per
 	// ADR-039 §3 -- no new key infrastructure.
@@ -281,6 +281,17 @@ func run() error {
 	// `max_vm_workloads`/`vm_enabled` already use on the Agent side of
 	// this same ADR.
 	workloadService.SetVMImageAllowlist(splitNonEmpty(envOrDefault("VM_IMAGE_ALLOWLIST", "")))
+	// Per-owner ceiling on non-terminal workloads (REQUESTED through
+	// STOPPING). Parsed strictly: a malformed or non-positive value stops
+	// startup, because silently falling back or treating 0 as unlimited
+	// would weaken the quota without anyone noticing.
+	maxActiveWorkloads, err := envIntStrict("TENANT_MAX_ACTIVE_WORKLOADS", workloadapi.DefaultMaxActiveWorkloadsPerOwner)
+	if err != nil {
+		return err
+	}
+	if err := workloadService.SetMaxActiveWorkloads(maxActiveWorkloads); err != nil {
+		return fmt.Errorf("TENANT_MAX_ACTIVE_WORKLOADS: %w", err)
+	}
 	providerRepository := providerjoin.NewPostgresRepository(pool)
 	service := providerjoin.NewService(providerRepository, providerjoin.NewRedisHeartbeatStore(redisClient), registrar)
 	service.SetWorkloadService(workloadService)
@@ -326,6 +337,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure Provider Agent client: %w", err)
 	}
+	logPortalKey(os.Getenv("AGENT_CLIENT_TLS_CERT_FILE"))
 	// pallet-resource-market's on-chain Offers are published by each Agent with
 	// its own key (announce_offer, ADR-049 §2 / issue #337): the Control Plane
 	// has no offer writer.
@@ -446,6 +458,7 @@ func run() error {
 		releaseRepository = releaseRepository.WithTrustedCompositePublicKey(frontendReleaseCompositeKey)
 	}
 	dashboardServer := dashboard.New(pool, redisClient, chainClient, walletService, userRepository, authLimiter, workloadService).
+		WithUserLimiter(limiter).
 		WithAllowedOrigins(allowedOrigins).
 		WithFrontendReleases(releaseRepository).
 		WithFrontendReleaseTrustKey(frontendReleaseTrustedKey).
@@ -478,7 +491,7 @@ func run() error {
 	openstackTokenRateLimit := envIntOrDefault("OPENSTACK_TOKEN_RATE_LIMIT_PER_MINUTE", 30)
 	openstackTokenLimiter := ratelimit.NewRedisLimiter(redisClient, openstackTokenRateLimit, 60)
 	openstackAPIServer := &http.Server{
-		Handler:           openstackapi.New(pool, userRepository, projects.NewPostgresRepository(pool), workloadService, workloadRepository, directory, agentClient, openstackAPIBaseURL, openstackTokenLimiter).Handler(),
+		Handler:           openstackapi.New(pool, userRepository, projects.NewPostgresRepository(pool), workloadService, workloadRepository, directory, agentClient, openstackAPIBaseURL, openstackTokenLimiter, limiter).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
@@ -742,6 +755,21 @@ func splitNonEmpty(csv string) []string {
 	return result
 }
 
+// envIntStrict is envIntOrDefault for a setting where a malformed value must
+// stop startup rather than fall back: an unset variable returns fallback,
+// and anything set must parse as an integer.
+func envIntStrict(name string, fallback int) (int, error) {
+	value, ok := os.LookupEnv(name)
+	if !ok || value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer, got %q", name, value)
+	}
+	return parsed, nil
+}
+
 func envIntOrDefault(name string, fallback int) int {
 	value := os.Getenv(name)
 	if value == "" {
@@ -753,4 +781,21 @@ func envIntOrDefault(name string, fallback int) int {
 		return fallback
 	}
 	return parsed
+}
+
+// logPortalKey prints the public key Agent operators pin to accept this Portal
+// (ADR-027 Amendment 1). It never stops the start-up: the same file was just
+// loaded as a working client identity.
+func logPortalKey(certificateFile string) {
+	certificate, err := os.ReadFile(certificateFile)
+	if err != nil {
+		slog.Warn("cannot read the Agent client certificate to report the Portal key", "error", err)
+		return
+	}
+	key, err := pki.PortalKey(certificate)
+	if err != nil {
+		slog.Warn("cannot derive the Portal key Agents pin", "error", err)
+		return
+	}
+	slog.Info("Agents accept this Portal once they list its key in control_plane.portal_keys", "portal_key", key)
 }

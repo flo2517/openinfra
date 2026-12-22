@@ -97,6 +97,21 @@ pub fn refuse_custodial_secrets(secrets: &[SecretFile]) -> Result<(), String> {
     }
 }
 
+/// The push-path refusal for the TSI key (ADR-051 §3). The key arrives only
+/// inside the tenant's sealed spec; a Control Plane or Portal that sets it on a
+/// push-path DeployRequest would choose who may rotate the tenant's secrets.
+pub fn refuse_custodial_tsi(tsi_public_key: &[u8]) -> Result<(), String> {
+    if tsi_public_key.is_empty() {
+        Ok(())
+    } else {
+        Err(
+            "this DeployRequest names a TSI public key over the Control Plane's push path: \
+             the key is honoured only from the tenant's sealed spec (ADR-051 §3) and was not stored"
+                .to_string(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +193,34 @@ mod tests {
     #[test]
     fn the_push_path_refuses_any_secret() {
         assert!(refuse_custodial_secrets(&[]).is_ok());
+        assert!(refuse_custodial_tsi(&[]).is_ok());
+        assert!(refuse_custodial_tsi(&[1u8; 32]).is_err());
         assert!(refuse_custodial_secrets(&[secret("a", 1)]).is_err());
+    }
+}
+
+/// The refusal for a managed database block (ADR-058, tenant side, amendment 3). The database
+/// path is not enabled on this Agent, so a spec or a push-path request that sets field 19 is
+/// refused, and nothing is created or stored.
+pub fn refuse_database_block(database: Option<&crate::proto::DatabaseBlock>) -> Result<(), String> {
+    match database {
+        None => Ok(()),
+        Some(_) => Err(
+            "this DeployRequest carries a managed database block (ADR-058): the database path \
+             is not enabled on this Agent, so nothing was created"
+                .into(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod database_block_tests {
+    use super::*;
+
+    #[test]
+    fn a_database_block_is_refused_by_default_and_absent_passes() {
+        assert!(refuse_database_block(None).is_ok());
+        let block = crate::proto::DatabaseBlock::default();
+        assert!(refuse_database_block(Some(&block)).is_err());
     }
 }

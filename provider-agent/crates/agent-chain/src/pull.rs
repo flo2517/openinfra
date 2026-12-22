@@ -58,10 +58,12 @@
 //! dedupe above makes push+pull converge on one deployment either way.
 //!
 //! **J3's activation question (docs/228-phase-a-design.md §8), stated
-//! honestly.** The push path's check 1 requires `Active` (J3's strictness).
-//! An on-chain-scheduled lease is created `Created` and reaches `Active`
-//! only through a transition today made by the Control Plane's bridge -- the
-//! CP authority ADR-043 removes in the end state. The watcher therefore
+//! honestly.** ADR-045 Amendment 2 (issue #337) settles it: the push path's
+//! check 1 accepts `Created | Active`, because an on-chain-scheduled lease is
+//! created `Created` and is activated by the PROVIDER's own signature
+//! (`activate_lease`, submitted by [`crate::submit::ConfirmationSubmitter`]
+//! once the workload is RUNNING, before `confirm_deployed_by_provider`) --
+//! the Control Plane's root-key activation is gone. The watcher therefore
 //! does NOT require `Active` for its own actions: abandonment works on a
 //! `Created` lease (the runtime's `abandon_unstarted_lease` checks no lease
 //! state), and an awaiting-spec `Created` lease is tracked, not refused.
@@ -69,9 +71,10 @@
 //! [`crate::delivery`]'s module doc: the chain's own finalized
 //! `schedule_workload` decision -- atomic capacity reservation + lease
 //! creation, read at the verified finalized head -- IS the authorization a
-//! `Created`-state on-chain lease carries; requiring a CP-signed activation
-//! would re-introduce the authority this path exists to remove. The runtime
-//! agrees (OQ6's confirmation gate: `Created` is confirmable).
+//! `Created`-state on-chain lease carries. A pull-triggered deploy reaches
+//! the same confirmation queue as a push, so it is activated and confirmed
+//! by the same worker. The runtime agrees (OQ6's confirmation gate:
+//! `Created` is confirmable).
 //!
 //! **Gates.** Slice 1's readiness gate (spec-version exact match + lag +
 //! wall-clock staleness) is applied to the pull path: a cycle runs only on
@@ -199,6 +202,10 @@ struct WatcherState {
     /// or decode error inside the delivery component: transient-looking,
     /// retried every cycle, logged once per lease per process lifetime).
     delivery_failed: HashSet<u64>,
+    /// On-chain leases logged once as awaiting a spec with no envelope found
+    /// at any candidate. Without this line a missing delivery was silent: a
+    /// 404 at every locator, or no candidate at all, looked like nothing.
+    delivery_pending: HashSet<u64>,
     /// Successful abandon enqueues per lease (capped at
     /// [`ABANDON_ENQUEUE_LIMIT`]).
     abandon_enqueues: HashMap<u64, u32>,
@@ -584,7 +591,16 @@ impl PullWatcher {
                         );
                     }
                 }
-                Ok(DeliveryOutcome::Nothing) => {}
+                Ok(DeliveryOutcome::Nothing) => {
+                    if self.mark_once(&WatcherSetsRef::DeliveryPending, lease_id) {
+                        info!(
+                            lease_id,
+                            "pull watcher: no envelope found yet at any candidate locator \
+                             (on-chain locators plus configured mailboxes); still polling, \
+                             and the DeploymentTimeout abandons the lease if none arrives"
+                        );
+                    }
+                }
                 Err(error) => {
                     // A chain read/decode failure inside the delivery
                     // component: retried every cycle (the next cycle's
@@ -756,6 +772,7 @@ impl PullWatcher {
             WatcherSetsRef::OffchainExpired => state.offchain_expired.insert(lease_id),
             WatcherSetsRef::DeliveryRefused => state.delivery_refused.insert(lease_id),
             WatcherSetsRef::DeliveryFailed => state.delivery_failed.insert(lease_id),
+            WatcherSetsRef::DeliveryPending => state.delivery_pending.insert(lease_id),
         }
     }
 }
@@ -770,6 +787,7 @@ enum WatcherSetsRef {
     OffchainExpired,
     DeliveryRefused,
     DeliveryFailed,
+    DeliveryPending,
 }
 
 /// Enumerates every key under a map prefix, bounded by
@@ -895,6 +913,7 @@ mod tests {
         local_state
             .reserve_workload(
                 &agent_core::local_state::WorkloadRecord {
+                    gpu_devices: Vec::new(),
                     workload_id: workload_id.to_string(),
                     lease_id: lease_id.to_string(),
                     image: "busybox:1.36".to_string(),
@@ -1422,11 +1441,10 @@ mod tests {
         // delivery locator pointing at the mailbox.
         let lease_id = 7u64;
         let spec = {
-            // The pinned serialization's payload is opaque to the delivery
-            // component (the hook decodes it): any bytes whose v2 hash the
-            // lease commits to will do -- the commitment check is the point.
+            // The pinned serialization's payload must scan as proto3 (a valid
+            // top-level field), and the lease commits to its v2 hash.
             let mut spec = vec![0xa5u8; 32];
-            spec.extend_from_slice(b"payload-bytes-for-the-delivery-test");
+            spec.extend_from_slice(&[0x0a, 0x04, b't', b'e', b's', b't']);
             spec
         };
         let mut lease = active_lease(account);
@@ -1506,7 +1524,7 @@ mod tests {
 
     fn delivery_spec_bytes() -> Vec<u8> {
         let mut spec = vec![0xa5u8; 32];
-        spec.extend_from_slice(b"payload-bytes-for-the-delivery-test");
+        spec.extend_from_slice(&[0x0a, 0x04, b't', b'e', b's', b't']);
         spec
     }
 

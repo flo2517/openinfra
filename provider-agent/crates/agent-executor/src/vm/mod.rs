@@ -246,6 +246,7 @@ impl VmExecutor {
         hasher.update(request.memory_mb.to_be_bytes());
         let spec_hash: [u8; 32] = hasher.finalize().into();
         Ok(WorkloadRecord {
+            gpu_devices: Vec::new(),
             workload_id: request.workload_id.clone(),
             lease_id: request.lease_id.clone(),
             image: request.vm_image_url.clone(),
@@ -333,6 +334,16 @@ impl VmExecutor {
             )));
         }
 
+        if reservation == Reservation::Existing
+            && record.phase == WorkloadPhase::Stopped
+            && record.vm_handle.is_none()
+        {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "workload {} was already stopped",
+                record.workload_id
+            )));
+        }
+
         if reservation == Reservation::Existing {
             if let Some(handle) = record.vm_handle.clone() {
                 let observation = self.engine.inspect(&handle).await?;
@@ -360,13 +371,23 @@ impl VmExecutor {
         // gate itself (Docker's own registry already enforces content
         // addressing by digest; a qcow2 blob over plain HTTPS has no
         // such built-in guarantee).
-        let image_path = image::fetch_and_verify_image(
+        let image_path = match image::fetch_and_verify_image(
             self.image_fetcher.as_ref(),
             &self.settings.vm_image_cache_dir,
             &request.vm_image_url,
             &request.vm_image_sha256,
         )
-        .await?;
+        .await
+        {
+            Ok(image_path) => image_path,
+            Err(error) => {
+                if record.vm_handle.is_none() {
+                    record.phase = WorkloadPhase::Failed;
+                    self.state.store_workload(&record)?;
+                }
+                return Err(error);
+            }
+        };
 
         let handle = match record.vm_handle.clone() {
             Some(handle) => handle,
@@ -378,7 +399,14 @@ impl VmExecutor {
                     image_path,
                     firmware_path: PathBuf::new(),
                 };
-                let handle = self.engine.create(&spec).await?;
+                let handle = match self.engine.create(&spec).await {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        record.phase = WorkloadPhase::Failed;
+                        self.state.store_workload(&record)?;
+                        return Err(error);
+                    }
+                };
                 record.vm_handle = Some(handle.clone());
                 record.phase = WorkloadPhase::Starting;
                 if let Err(error) = self.state.store_workload(&record) {
@@ -391,6 +419,12 @@ impl VmExecutor {
             }
         };
 
+        // As in DockerExecutor::deploy: a retried record takes its slot
+        // before the VM boots.
+        if record.phase != WorkloadPhase::Starting {
+            record.phase = WorkloadPhase::Starting;
+            self.state.store_workload(&record)?;
+        }
         if let Err(error) = self.engine.start(&handle).await {
             record.phase = WorkloadPhase::Failed;
             self.state.store_workload(&record)?;
@@ -427,23 +461,40 @@ impl VmExecutor {
                 "workload {workload_id} is not a VM workload"
             )));
         }
-        if matches!(record.phase, WorkloadPhase::Stopped | WorkloadPhase::Failed) {
+        if record.phase == WorkloadPhase::Stopped {
             return Ok(());
         }
-        let handle = record.vm_handle.clone().ok_or_else(|| {
-            ExecutorError::StateConfirmation(format!("workload {workload_id} has no VM handle"))
-        })?;
+        let Some(handle) = record.vm_handle.clone() else {
+            record.phase = WorkloadPhase::Stopped;
+            self.state.store_workload(&record)?;
+            return Ok(());
+        };
+        if record.phase == WorkloadPhase::Failed {
+            return Ok(());
+        }
         record.phase = WorkloadPhase::Stopping;
         self.state.store_workload(&record)?;
-        self.engine.stop(&handle).await?;
-        let observation = self.engine.inspect(&handle).await?;
-        if observation.running {
-            return Err(ExecutorError::StateConfirmation(handle));
+        match self.shut_down(&handle).await {
+            // A VM that no longer exists is already shut down; remove()
+            // still clears what was left on the host.
+            Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+            Err(error) => return Err(error),
         }
-        self.engine.remove(&handle).await?;
+        match self.engine.remove(&handle).await {
+            Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
         record.phase = WorkloadPhase::Stopped;
         self.state.store_workload(&record)?;
         info!(%workload_id, %handle, "Cloud Hypervisor confirmed VM stopped");
+        Ok(())
+    }
+
+    async fn shut_down(&self, handle: &str) -> Result<(), ExecutorError> {
+        self.engine.stop(handle).await?;
+        if self.engine.inspect(handle).await?.running {
+            return Err(ExecutorError::StateConfirmation(handle.to_string()));
+        }
         Ok(())
     }
 
@@ -456,7 +507,7 @@ impl VmExecutor {
     /// by `DockerExecutor::recover` is never touched twice.
     async fn recover(&self) -> Result<(), ExecutorError> {
         for mut record in self.state.workloads()? {
-            if record.runtime != WorkloadRuntime::Vm {
+            if record.runtime != WorkloadRuntime::Vm || record.phase == WorkloadPhase::Stopped {
                 continue;
             }
             let Some(handle) = record.vm_handle.clone() else {
@@ -515,10 +566,7 @@ impl VmExecutor {
             if record.runtime != WorkloadRuntime::Vm {
                 continue;
             }
-            if !matches!(
-                record.phase,
-                WorkloadPhase::Starting | WorkloadPhase::Running
-            ) {
+            if matches!(record.phase, WorkloadPhase::Stopped | WorkloadPhase::Failed) {
                 continue;
             }
             let Some(lease_end) = record.lease_end else {
@@ -607,6 +655,13 @@ impl VmDeployRequest {
         // a duplicate integer field (see agent.proto's DeployRequest.vm
         // doc comment), so it must itself already be a positive whole
         // number here.
+        // ADR-054 §5: VM GPU passthrough (VFIO) is out of scope; refuse
+        // rather than boot a VM without the GPU it asked for.
+        if limits.gpu_count != 0 {
+            return Err(ExecutorError::InvalidRequest(
+                "GPUs are not supported for VM workloads".to_string(),
+            ));
+        }
         if !limits.cpu_cores.is_finite()
             || limits.cpu_cores <= 0.0
             || limits.cpu_cores.fract() != 0.0
@@ -740,11 +795,17 @@ mod tests {
         // Per-handle configured failure for rate_limit(); absent means
         // succeed.
         rate_limit_failures: StdMutex<HashMap<String, String>>,
+        // Set to make create() / stop() fail.
+        fail_create: std::sync::atomic::AtomicBool,
+        fail_stop: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
     impl VmEngine for FakeVmEngine {
         async fn create(&self, spec: &VmSpec) -> Result<String, ExecutorError> {
+            if self.fail_create.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ExecutorError::Engine("create failed".to_string()));
+            }
             self.created
                 .lock()
                 .expect("created lock")
@@ -778,6 +839,17 @@ mod tests {
         }
 
         async fn stop(&self, handle: &str) -> Result<(), ExecutorError> {
+            if self.fail_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ExecutorError::Engine("VMM busy".to_string()));
+            }
+            if !self
+                .observations
+                .lock()
+                .expect("observations lock")
+                .contains_key(handle)
+            {
+                return Err(ExecutorError::NotFound(handle.to_string()));
+            }
             self.stopped
                 .lock()
                 .expect("stopped lock")
@@ -1031,6 +1103,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_vm_create_frees_the_slot_and_stop_closes_the_record() {
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            1,
+            cache.path().to_path_buf(),
+        );
+        let failing = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        engine
+            .fail_create
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(vm_executor.deploy(failing.clone()).await.is_err());
+        let wrong_image = request(Uuid::new_v4(), Uuid::new_v4(), &"0".repeat(64));
+        assert!(vm_executor.deploy(wrong_image.clone()).await.is_err());
+        for request in [&failing, &wrong_image] {
+            let record = vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record");
+            assert_eq!(record.phase, WorkloadPhase::Failed);
+            vm_executor.stop(&request.workload_id).await.expect("stop");
+        }
+
+        engine
+            .fail_create
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(vm_executor.deploy(failing).await.is_err(), "stopped");
+        vm_executor
+            .deploy(request(Uuid::new_v4(), Uuid::new_v4(), &digest))
+            .await
+            .expect("free slot");
+    }
+
+    #[tokio::test]
+    async fn vm_expiry_covers_stopping_and_lost_records() {
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            1,
+            cache.path().to_path_buf(),
+        );
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        let handle = vm_executor.deploy(request.clone()).await.expect("deploy");
+        let now = UNIX_EPOCH + std::time::Duration::from_secs(4_102_445_000);
+        let phase = || {
+            vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record")
+                .phase
+        };
+
+        engine
+            .fail_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(vm_executor
+            .enforce_lease_expiry(now)
+            .await
+            .expect("expiry")
+            .is_empty());
+        assert_eq!(phase(), WorkloadPhase::Stopping);
+
+        // The VM is gone altogether by the next pass.
+        let mut record = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        record.phase = WorkloadPhase::Lost;
+        vm_executor.state.store_workload(&record).expect("store");
+        engine
+            .observations
+            .lock()
+            .expect("observations")
+            .remove(&handle);
+        engine
+            .fail_stop
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            vm_executor.enforce_lease_expiry(now).await.expect("expiry"),
+            vec![request.workload_id.clone()]
+        );
+        assert_eq!(phase(), WorkloadPhase::Stopped);
+    }
+
+    #[tokio::test]
     async fn enforce_lease_expiry_stops_a_vm_past_its_lease_end() {
         let directory = tempfile::tempdir().expect("dir");
         let cache = directory.path().join("cache");
@@ -1218,8 +1385,12 @@ mod tests {
         agent_api::proto::DeployRequest {
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
+            tsi_public_key: Vec::new(),
+            image_layers: None,
+            database: None,
             image: String::new(),
             limits: Some(agent_api::proto::ResourceLimits {
+                gpu_count: 0,
                 cpu_cores: 2.0,
                 memory_mb: 1024,
                 egress_mbps: 0,

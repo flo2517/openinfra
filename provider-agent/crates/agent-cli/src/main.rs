@@ -1,3 +1,4 @@
+mod authz;
 mod channel_binding;
 mod float;
 mod mtls;
@@ -424,6 +425,14 @@ async fn handle_start(dev: bool) -> Result<()> {
     // bond and never a config that only fails later at bond time.
     let bond_amount = agent_chain::bond::resolve_bond_amount(config.chain.bond_amount)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
+    // ADR-027 Amendment 1: who may command this Agent is resolved before
+    // anything starts, so a missing or malformed key is a start-up refusal.
+    // The --dev listener is loopback plaintext and identifies no caller.
+    let portals = if dev {
+        agent_core::PortalKeys::default()
+    } else {
+        authz::startup_portal_keys(&config)?
+    };
     // Issue #228 Phase A (ADR-044 §8, design §7.2/§7.3): build the chain
     // verifier from config at startup. `chain_mode = off` (the default)
     // builds nothing and changes nothing -- today's behaviour exactly
@@ -688,8 +697,14 @@ async fn handle_start(dev: bool) -> Result<()> {
     tokio::spawn(async move {
         run_renewal_loop(renewal_config, dev, renewal_state, renewal_identity).await;
     });
-    let docker_executor =
-        Arc::new(DockerExecutor::connect(Arc::clone(&local_state), config.executor.clone()).await?);
+    let docker_executor = Arc::new(
+        DockerExecutor::connect(Arc::clone(&local_state), config.executor.clone())
+            .await?
+            .with_gpu_devices(enumerated_gpu_refs(
+                &config.executor,
+                &agent_inventory::NvidiaSmiProbe,
+            )),
+    );
     // ADR-028 §3: reuses the same 15s cadence as the heartbeat loop above
     // (no new timer). Runs unconditionally, connected or not -- see
     // DockerExecutor::enforce_lease_expiry's own doc comment for why this
@@ -885,21 +900,24 @@ async fn handle_start(dev: bool) -> Result<()> {
     // agent_api::MAX_BANDWIDTH_PROBE_BYTES (8 MiB) plus a fixed margin for
     // protobuf/gRPC framing overhead beyond the raw payload bytes.
     const BANDWIDTH_MESSAGE_SIZE_LIMIT: usize = agent_api::MAX_BANDWIDTH_PROBE_BYTES + 64 * 1024;
-    let router = tonic::transport::Server::builder().add_service(
-        ProviderAgentServiceServer::new(server)
-            .max_decoding_message_size(BANDWIDTH_MESSAGE_SIZE_LIMIT)
-            .max_encoding_message_size(BANDWIDTH_MESSAGE_SIZE_LIMIT),
-    );
+    let service = ProviderAgentServiceServer::new(server)
+        .max_decoding_message_size(BANDWIDTH_MESSAGE_SIZE_LIMIT)
+        .max_encoding_message_size(BANDWIDTH_MESSAGE_SIZE_LIMIT);
     if dev {
         if !addr.ip().is_loopback() {
             anyhow::bail!("plaintext development Agent requires a loopback listen address")
         }
         info!(%addr, "gRPC server listening in loopback plaintext development mode");
-        router.serve(addr).await?;
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve(addr)
+            .await?;
     } else {
         let certificate = fs::read(env::var("AGENT_TLS_CERT_FILE")?)?;
         let private_key = fs::read(env::var("AGENT_TLS_KEY_FILE")?)?;
-        let client_ca = fs::read(env::var("AGENT_TLS_CLIENT_CA_FILE")?)?;
+        if env::var_os("AGENT_TLS_CLIENT_CA_FILE").is_some() {
+            info!("AGENT_TLS_CLIENT_CA_FILE is no longer used: callers are identified by key");
+        }
         // ADR-013 §3: tonic's ServerTlsConfig has no hook for a custom
         // rustls ClientCertVerifier, so this builds the rustls::ServerConfig
         // by hand (mtls::build_server_config) and drives the listener
@@ -910,12 +928,19 @@ async fn handle_start(dev: bool) -> Result<()> {
             addr,
             &certificate,
             &private_key,
-            &client_ca,
-            validator_allowlist,
+            portals.clone(),
+            validator_allowlist.clone(),
         )
         .await?;
-        info!(%addr, "gRPC server listening with mandatory mTLS (Control Plane CA or allowlisted Network Validator key)");
-        router.serve_with_incoming(incoming).await?;
+        info!(%addr, portal_keys = portals.len(), "gRPC server listening with mandatory mTLS (pinned Portal keys and active Network Validator keys)");
+        tonic::transport::Server::builder()
+            .add_service(authz::Authorized::new(
+                service,
+                portals,
+                validator_allowlist,
+            ))
+            .serve_with_incoming(incoming)
+            .await?;
     }
     Ok(())
 }
@@ -1812,6 +1837,26 @@ fn resource_capability(
     }
 }
 
+/// ADR-054 §5: the devices the executor may assign. Probes only when
+/// passthrough is enabled; a failed probe leaves no assignable GPU.
+fn enumerated_gpu_refs(
+    settings: &agent_core::ExecutorSettings,
+    probe: &dyn agent_inventory::GpuProbe,
+) -> Vec<String> {
+    if !settings.gpu_passthrough {
+        return Vec::new();
+    }
+    let inventory = agent_inventory::gpu_inventory(probe);
+    if let Some(error) = &inventory.error {
+        warn!(%error, "GPU passthrough enabled but discovery failed; no GPU is assignable");
+    }
+    inventory
+        .devices
+        .into_iter()
+        .map(|device| device.device_ref)
+        .collect()
+}
+
 /// ADR-054 §3.2: `count` is authoritative and equals `devices.len()`.
 fn gpu_capability(gpu: &agent_inventory::GpuInventory) -> sharedv1::GpuCapability {
     if let Some(error) = &gpu.error {
@@ -1841,6 +1886,9 @@ fn load_config() -> Result<AgentConfig> {
         .validate()
         .map_err(|reason| anyhow::anyhow!("invalid config.yaml: {reason}"))?;
     apply_executor_env_overrides(&mut config)?;
+    if let Some(path) = parse_env::<std::path::PathBuf>("OPENINFRA_AGENT_PORTAL_KEYS_FILE")? {
+        config.control_plane.portal_keys_file = Some(path);
+    }
     Ok(config)
 }
 
@@ -2289,6 +2337,45 @@ mod tests {
         fn drop(&mut self) {
             env::remove_var(self.name);
         }
+    }
+
+    struct FakeGpus(Option<Vec<agent_inventory::GpuDevice>>);
+
+    impl agent_inventory::GpuProbe for FakeGpus {
+        fn list_devices(
+            &self,
+        ) -> Result<Vec<agent_inventory::GpuDevice>, agent_inventory::gpu::GpuProbeError> {
+            self.0.clone().ok_or_else(|| {
+                agent_inventory::gpu::GpuProbeError::CommandUnavailable("fake".to_string())
+            })
+        }
+    }
+
+    fn fake_gpu(device_ref: &str) -> agent_inventory::GpuDevice {
+        agent_inventory::GpuDevice {
+            model: "Tesla T4".to_string(),
+            vram_total_mb: 15_360,
+            device_ref: device_ref.to_string(),
+        }
+    }
+
+    #[test]
+    fn gpus_are_assignable_only_when_passthrough_is_on_and_the_probe_succeeds() {
+        let mut settings = agent_core::ExecutorSettings::default();
+        let found = FakeGpus(Some(vec![fake_gpu("0"), fake_gpu("1")]));
+        assert!(enumerated_gpu_refs(&settings, &found).is_empty());
+        settings.gpu_passthrough = true;
+        assert_eq!(enumerated_gpu_refs(&settings, &found), ["0", "1"]);
+        assert!(enumerated_gpu_refs(&settings, &FakeGpus(None)).is_empty());
+    }
+
+    #[test]
+    fn the_advertised_count_matches_the_devices() {
+        let inventory = agent_inventory::gpu_inventory(&FakeGpus(Some(vec![fake_gpu("0")])));
+        let capability = gpu_capability(&inventory);
+        assert_eq!(capability.count, 1);
+        assert_eq!(capability.devices.len(), 1);
+        assert_eq!(capability.devices[0].device_ref, "0");
     }
 
     #[test]

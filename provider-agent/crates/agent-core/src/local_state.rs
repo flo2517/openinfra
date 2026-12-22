@@ -206,6 +206,10 @@ pub struct WorkloadRecord {
     /// fabricate" principle for locally-synthesized authority.
     #[serde(default)]
     pub lease_end: Option<i64>,
+    /// ADR-054 §4: the Agent-local GPU refs assigned to this workload. They
+    /// stay held until the record is `Stopped` or `Failed`.
+    #[serde(default)]
+    pub gpu_devices: Vec<String>,
     /// ADR-034 §3/§7: the Cinder volumes this workload's container was
     /// deployed with, mirroring `DeployRequest.volumes`. Used by
     /// `recover()` to detect drift after an Agent restart (does each
@@ -508,8 +512,36 @@ impl LocalState {
                     candidate.workload_id.clone(),
                 ));
             }
+            // A Failed or Lost record holds no slot: retrying it needs a
+            // free one again.
+            if matches!(existing.phase, WorkloadPhase::Failed | WorkloadPhase::Lost) {
+                self.check_capacity(candidate.runtime, max_active)?;
+                // Nothing was ever created for it, so the retry starts
+                // from the new request and takes the slot now.
+                if existing.container_id.is_none() && existing.vm_handle.is_none() {
+                    self.workloads.insert(
+                        candidate.workload_id.as_bytes(),
+                        serde_json::to_vec(candidate)?,
+                    )?;
+                    self.workloads.flush()?;
+                }
+            }
             return Ok(Reservation::Existing);
         }
+        self.check_capacity(candidate.runtime, max_active)?;
+        self.workloads.insert(
+            candidate.workload_id.as_bytes(),
+            serde_json::to_vec(candidate)?,
+        )?;
+        self.workloads.flush()?;
+        Ok(Reservation::New)
+    }
+
+    fn check_capacity(
+        &self,
+        runtime: WorkloadRuntime,
+        max_active: usize,
+    ) -> Result<(), LocalStateError> {
         let active = self
             .workloads
             .iter()
@@ -519,19 +551,12 @@ impl LocalState {
             })
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
-            .filter(|record| {
-                record.runtime == candidate.runtime && record.phase.consumes_capacity()
-            })
+            .filter(|record| record.runtime == runtime && record.phase.consumes_capacity())
             .count();
         if active >= max_active {
             return Err(LocalStateError::WorkloadCapacity(max_active));
         }
-        self.workloads.insert(
-            candidate.workload_id.as_bytes(),
-            serde_json::to_vec(candidate)?,
-        )?;
-        self.workloads.flush()?;
-        Ok(Reservation::New)
+        Ok(())
     }
 
     pub fn workload(&self, workload_id: &str) -> Result<WorkloadRecord, LocalStateError> {
@@ -926,6 +951,7 @@ mod tests {
     fn workload_mapping_survives_reopen_and_enforces_conflicts() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let record = WorkloadRecord {
+            gpu_devices: Vec::new(),
             workload_id: "workload-1".to_string(),
             lease_id: "lease-1".to_string(),
             image: "example@sha256:digest".to_string(),
@@ -970,6 +996,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let state = LocalState::open(directory.path()).expect("open state");
         let record = |workload_id: &str, lease_id: &str| WorkloadRecord {
+            gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: lease_id.to_string(),
             image: "example@sha256:digest".to_string(),
@@ -1008,6 +1035,58 @@ mod tests {
     }
 
     #[test]
+    fn retrying_a_failed_record_needs_a_free_slot() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open state");
+        let record = |id: &str, phase: WorkloadPhase| WorkloadRecord {
+            gpu_devices: Vec::new(),
+            workload_id: id.to_string(),
+            lease_id: "lease".to_string(),
+            image: "example:tag".to_string(),
+            spec_hash: [1; 32],
+            container_id: None,
+            vm_handle: None,
+            runtime: WorkloadRuntime::Container,
+            phase,
+            egress_mbps: 0,
+            rate_limited: false,
+            lease_end: Some(1_700_000_000),
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            security_groups_applied: false,
+        };
+        let first = record("w1", WorkloadPhase::Provisioning);
+        state.reserve_workload(&first, 1).expect("reserve");
+        state
+            .store_workload(&record("w1", WorkloadPhase::Failed))
+            .expect("fail");
+        state
+            .reserve_workload(&record("w2", WorkloadPhase::Provisioning), 1)
+            .expect("the failed record freed its slot");
+
+        assert!(matches!(
+            state.reserve_workload(&first, 1),
+            Err(LocalStateError::WorkloadCapacity(1))
+        ));
+        assert_eq!(
+            state.workload("w1").expect("w1").phase,
+            WorkloadPhase::Failed
+        );
+
+        state
+            .store_workload(&record("w2", WorkloadPhase::Stopped))
+            .expect("stop");
+        assert_eq!(
+            state.reserve_workload(&first, 1).expect("retry"),
+            Reservation::Existing
+        );
+        assert_eq!(
+            state.workload("w1").expect("w1").phase,
+            WorkloadPhase::Provisioning
+        );
+    }
+
+    #[test]
     fn reserve_workload_counts_container_and_vm_capacity_independently() {
         // ADR-033 §6: a VM's per-instance overhead is not comparable to
         // a container's, so max_workloads and max_vm_workloads must be
@@ -1016,6 +1095,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let state = LocalState::open(directory.path()).expect("open state");
         let container_record = |id: &str| WorkloadRecord {
+            gpu_devices: Vec::new(),
             workload_id: id.to_string(),
             lease_id: "lease".to_string(),
             image: "example:tag".to_string(),
@@ -1032,6 +1112,7 @@ mod tests {
             security_groups_applied: false,
         };
         let vm_record = |id: &str| WorkloadRecord {
+            gpu_devices: Vec::new(),
             workload_id: id.to_string(),
             lease_id: "lease".to_string(),
             image: "https://example.com/image.qcow2".to_string(),
