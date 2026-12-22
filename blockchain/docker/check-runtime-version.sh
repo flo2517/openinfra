@@ -24,6 +24,14 @@ if [[ -z "$source_spec" || -z "$source_tx" ]]; then
 fi
 
 port=${CHECK_RUNTIME_RPC_PORT:-19944}
+# The dev chain spec needs a sudo public key file (chain_spec.rs). The runtime
+# version does not depend on the key, so a fixed all-zero stand-in is enough
+# when the caller has not set one. Same stand-in as the benchmark job in ci.yml:
+# deterministic, and no secret is involved.
+if [[ -z "${OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE:-}" ]]; then
+  export OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE="/tmp/check-runtime-version-sudo-pub.hex"
+  printf '0000000000000000000000000000000000000000000000000000000000000000' > "$OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE"
+fi
 "$node_bin" --dev --tmp --rpc-port "$port" --port 30399 --no-prometheus --no-telemetry \
   >/tmp/check-runtime-version-node.log 2>&1 &
 node_pid=$!
