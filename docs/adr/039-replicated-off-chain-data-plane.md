@@ -783,19 +783,31 @@ Decision.
 1. **Emission is off by default.** The Agent emits `PROVIDER_ATTESTED` entries for deploy and stop outcomes only when `OPENINFRA_AGENT_ATTESTATION_ENABLED` is exactly `true`. Without it the Agent sends nothing new. Turning it on is a rollout step, not a code change.
 2. **Anchor from the chain, not from the scheduler.** Before it signs an attestation, the Agent reads the lease on chain at the finalized head, and anchors the entry to that finalized block (§5). The anchor shows that the lease existed at that block. It does not claim the lease's creation block. Without a chain verifier the Agent attests nothing, since there is no lease to anchor to.
 3. **Heads are persisted.** Each subject's head is written to disk before the call returns and moves forward by exactly one sequence. A corrupt stored head makes the Agent refuse to sign. It never restarts a chain at sequence 1.
-4. **Deploy and stop do not wait on the network.** The signed entry is written to the local queue inline. The queue sends it in the background, and a failed send is retried at the same position. This is the intended behaviour. The wiring that enforces it is part of the snapshot PR, not of the first emission PR.
+4. **Sign once, send the stored bytes.** Deploy and stop do not wait on the network: the request is persisted and queued, and a worker signs it. The signed envelope is written to a per-subject outbox before its first send. Every retry sends those same bytes. The Agent signs nothing new for a subject until the entry before it is acknowledged, so a subject's entries are sent in order with no gap. A head advances only on acceptance.
+5. **Retry on a clock until accepted; refuse explicitly.** A failed send is retried with the same bytes on a capped clock, however long the outage lasts. Only an explicit refusal (a head that disagrees with the Control Plane, or a proof that does not verify) stops a subject, with a visible error, until the next start. A refusal is never retried on the clock.
+6. **Head check before signing.** Before the first signature for a subject in each run, and whenever the Agent has no local head for it, the Agent reads the Control Plane's head for that subject (`GetProviderSubjectHead`, read-only). The head must carry the Agent's own valid signature. A head ahead of local state is adopted, which covers a restored disk. A head behind or diverging is refused. With no local head and no answer, nothing is signed. With a local head and no answer, the Agent goes on with the local head.
+7. **Bounded queue.** The pending queue has a fixed limit. Past it, new requests are refused and logged. Nothing already pending is dropped.
 
 Consequences.
 
 - Attestation is now a deliberate, switchable behaviour of the Agent. Operators who have not enabled it see no change.
 - The anchor proves a lease existed at a finalized block. A verifier that needs the creation block still needs another source for it.
+- Known limit, no local head. An Agent that has lost its local state relies on the Control Plane's head. If the Control Plane holds an older head that the Agent really signed, the Agent can continue from it and sign a second entry at a sequence already used. The Agent cannot detect this alone. It would be shown by an external witness, or by anyone holding both entries. The limit is accepted until witnesses exist (EW1).
+- Queue bound. Under a long outage the queue can fill. Entries refused at the bound are logged, and nothing signed is dropped.
 
 Tests required.
 
 - With the flag unset, a deploy or stop produces no entry (Agent, unit test).
 - With the flag set, the entry carries an anchor from the finalized read, and its sequence links to the stored head (Agent, unit test).
 - A stored head that is corrupt makes signing refuse (Agent, unit test, already in place).
-- A deploy completes while the Control Plane is unreachable, and the entry is sent later (Agent, unit test with the queue; wiring PR).
+- A deploy completes while the Control Plane is unreachable, and the entry is sent later (Agent, unit test with the queue).
+- Outage between deploy and stop: the stop is not signed before the deploy is acknowledged, and both are sent in order (Agent, unit test).
+- A lost answer: the same bytes are sent again (Agent, unit test).
+- A crash after acceptance: the entry is sent again unchanged, and the head advances once (Agent, unit test).
+- A restored disk adopts the Control Plane head only when the Agent's own signature verifies, and refuses a head it did not sign (Agent, unit test).
+- With no local head and no answer, nothing is signed; with a local head, the Agent goes on (Agent, unit test).
+- The queue bound refuses new requests and keeps the pending ones (Agent, unit test).
+- An identical resend is answered as a success before the anchor is read (Control Plane, unit test).
 
 Open questions.
 
