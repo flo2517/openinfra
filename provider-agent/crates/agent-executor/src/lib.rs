@@ -828,6 +828,17 @@ fn quota_volume(target: &str, size_bytes: i64) -> bollard::models::Mount {
     }
 }
 
+/// What the operator reads when the probe fails: what was found, and the one
+/// supported setup.
+fn disk_quota_refusal(driver: &str, detail: &str) -> String {
+    format!(
+        "this host does not enforce disk quotas ({detail}; Docker storage driver: {driver}). \
+         Docker needs the overlay2 storage driver with its data directory on XFS mounted with \
+         pquota. The containerd image store, the default of new Docker Engine 29 installs, does \
+         not enforce them. See \"Disk quota\" in deployments/provider-agent.md"
+    )
+}
+
 /// The limit the disk probe sets on itself, and then writes past.
 const DISK_PROBE_LIMIT_BYTES: i64 = 16 * MIB;
 
@@ -1007,11 +1018,8 @@ impl ContainerEngine for BollardEngine {
     }
 
     async fn verify_disk_quota(&self) -> Result<(), ExecutorError> {
-        let refused = |detail: String| {
-            ExecutorError::Engine(format!(
-                "this host does not enforce disk quotas ({detail}); see ADR-079 for the \
-                 supported Docker storage setups"
-            ))
+        let refused = |driver: String, detail: String| {
+            ExecutorError::Engine(disk_quota_refusal(&driver, &detail))
         };
         let host_config = HostConfig {
             memory: Some(128 * MIB),
@@ -1024,11 +1032,17 @@ impl ContainerEngine for BollardEngine {
             mounts: Some(vec![quota_volume("/v", DISK_PROBE_LIMIT_BYTES)]),
             ..Default::default()
         };
-        match self.run_probe(disk_probe_script(), host_config).await {
-            Ok(0) => Ok(()),
-            Ok(code) => Err(refused(format!("probe exit {code}"))),
-            Err(error) => Err(refused(error.to_string())),
-        }
+        let detail = match self.run_probe(disk_probe_script(), host_config).await {
+            Ok(0) => return Ok(()),
+            Ok(code) => format!("probe exit {code}"),
+            Err(error) => error.to_string(),
+        };
+        // Only to tell the operator what to change: the probe already decided.
+        let driver = self.docker.info().await.ok().and_then(|info| info.driver);
+        Err(refused(
+            driver.unwrap_or_else(|| "unknown".to_string()),
+            detail,
+        ))
     }
 
     async fn verify_isolation(&self) -> Result<(), ExecutorError> {

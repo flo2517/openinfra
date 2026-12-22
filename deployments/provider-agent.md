@@ -42,9 +42,14 @@ capped. The Agent checks that the limit really stops writes and refuses to deplo
 ([ADR-079](../docs/adr/079-workload-isolation.md)). `openinfra-agent doctor` prints
 `Disk quota: OK`.
 
-Docker enforces both limits with the `overlay2` driver on XFS mounted with `pquota`. To set that up
-with Docker Engine on Linux, WSL included (not Docker Desktop). Images, containers and volumes
-already in `/var/lib/docker` are hidden by the new mount: move or back up what you need first.
+Docker enforces both limits with the `overlay2` driver on XFS mounted with `pquota`. New Docker
+Engine 29 installs use the containerd image store instead (`docker info` shows the storage driver
+`overlayfs`), which accepts the size option and ignores it, on XFS too: switch to `overlay2` as
+below. Images and containers kept by the containerd store are not visible after the switch.
+
+To set that up with Docker Engine on Linux, WSL included (not Docker Desktop). Images, containers
+and volumes already in `/var/lib/docker` are hidden by the new mount: move or back up what you need
+first.
 
 ```bash
 sudo apt-get install -y xfsprogs
