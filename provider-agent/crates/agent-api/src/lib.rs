@@ -2609,6 +2609,7 @@ mod tests {
     fn workload_record(workload_id: &str, lease_id: &str, phase: WorkloadPhase) -> WorkloadRecord {
         WorkloadRecord {
             tenant: None,
+            volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),

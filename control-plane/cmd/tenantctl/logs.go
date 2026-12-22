@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/hybridkem"
@@ -34,7 +36,7 @@ func runLogs(args []string) error {
 	leaseID := flags.Uint64("lease-id", 0, "the lease whose logs to read")
 	batchesDir := flags.String("batches", "", "directory of sealed batch files (*.sealed) from the sink")
 	statementPath := flags.String("statement", "", "the provider's key statement file")
-	pinPath := flags.String("pin", "", "the file that pins the provider's composite key on first use")
+	pinPath := flags.String("pin", "", "the file that pins each provider's composite key per chain, on first use")
 	keystorePath := flags.String("observation-keystore", "", "the tenant's observation keystore (tenantctl keystore observation)")
 	streamName := flags.String("stream", "stdout", "stdout or stderr")
 	acceptChangedKey := flags.Bool("accept-changed-key", false, "accept a provider key that differs from the pinned one (only after a rotation you expect)")
@@ -42,6 +44,9 @@ func runLogs(args []string) error {
 	index := flags.String("index", "", "the tenant's object index (with --from-storage)")
 	root := flags.String("root", "", "the tenant's secrets root file (with --from-storage)")
 	key := flags.String("key", "", "the wallet seed file, for the storage client key (with --from-storage)")
+	acceptLaterStart := flags.Bool("accept-later-start", false, "accept that the stream now starts later, e.g. after retention removed its old batches (shorter or re-sealed streams still alert). For a single read by a person, not for scripts: it moves the remembered start")
+	raw := flags.Bool("raw", false, "print payload control bytes as they are (default: escaped, so a payload cannot forge or hide a report line)")
+	strict := flags.Bool("strict", false, "exit 3 when a gap is declared, 4 when the stream has no closing record (for scripts)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -104,7 +109,7 @@ func runLogs(args []string) error {
 	if err != nil {
 		return fmt.Errorf("key statement: %w", err)
 	}
-	if err := providerkey.CheckPin(*pinPath, composite, *acceptChangedKey); err != nil {
+	if err := providerkey.CheckPin(*pinPath, genesis, lease.Provider[:], composite, *acceptChangedKey); err != nil {
 		return err
 	}
 
@@ -125,43 +130,173 @@ func runLogs(args []string) error {
 	if err != nil {
 		return err
 	}
-	return printVerifiedLogs(os.Stdout, observationKey, genesis, composite, batches, time.Now())
+	report, err := reportVerifiedLogs(os.Stdout, os.Stderr, observationKey, genesis, composite, batches, time.Now(), *raw)
+	if err != nil {
+		return err
+	}
+	if err := applyProgress(progressPath(*pinPath), genesis, *leaseID, *streamName, report, *acceptLaterStart, os.Stderr); err != nil {
+		return err
+	}
+	if *strict {
+		return report.strictError()
+	}
+	return nil
+}
+
+// logReport is what the reader knows about a stream after reading it.
+type logReport struct {
+	// Gaps are the ranges every verified batch declared as not recorded, in order.
+	Gaps []observationbatch.Gap
+	// Spans are the verified batches, with their links, for the progress check.
+	Spans []linkSpan
+	// Started, From and Last are the verified range: the first and last verified sequence.
+	Started bool
+	From    uint64
+	Last    uint64
+	// ClosingRecord is whether the stream says it ended. The batch format has no
+	// closing record yet (ADR-053 Amendment 4), so it is always false.
+	ClosingRecord bool
+}
+
+// exitCodeError lets a script tell the reasons apart: 3 for a declared gap, 4 for a
+// stream with no closing record.
+type exitCodeError struct {
+	code int
+	msg  string
+}
+
+func (e exitCodeError) Error() string { return e.msg }
+
+// strictError is nil only when the stream is complete: no gap and a closing record.
+func (r logReport) strictError() error {
+	if len(r.Gaps) > 0 {
+		return exitCodeError{code: 3, msg: fmt.Sprintf("%d declared gap(s) in the stream", len(r.Gaps))}
+	}
+	if !r.ClosingRecord {
+		return exitCodeError{code: 4, msg: "the stream has no closing record, so it is not complete"}
+	}
+	return nil
 }
 
 // printVerifiedLogs opens the batches in order, prints the records, and reports the
 // verified coverage. A break stops the read: the batches after it are not shown.
 func printVerifiedLogs(out io.Writer, key *hybridkem.PrivateKey, genesis [32]byte, signer []byte, batches []observationbatch.Sealed, now time.Time) error {
+	_, err := reportVerifiedLogs(out, out, key, genesis, signer, batches, now, false)
+	return err
+}
+
+// reportVerifiedLogs writes the records to out and the report to report (stderr in the
+// CLI, so a payload's own text cannot pose as a report line). Payload control bytes are
+// escaped unless raw is set. It returns what it found about the stream: its declared gaps
+// and whether it has a closing record.
+func reportVerifiedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesis [32]byte, signer []byte, batches []observationbatch.Sealed, now time.Time, raw bool) (logReport, error) {
 	var chain observationbatch.Chain
 	var breakErr error
+	var found logReport
 	for _, sealed := range batches {
-		opened, err := chain.Accept(key, genesis, signer, sealed)
+		// Advance a copy, and keep it only when the batch also covers its range exactly.
+		trial := chain
+		opened, err := trial.Accept(key, genesis, signer, sealed)
 		if err != nil {
 			breakErr = fmt.Errorf("batch starting at sequence %d: %w", sealed.Header.FirstSequence, err)
 			break
 		}
+		if err := checkCoverage(opened.Header, opened.Records, opened.Gaps); err != nil {
+			breakErr = fmt.Errorf("batch starting at sequence %d: %w", sealed.Header.FirstSequence, err)
+			break
+		}
+		chain = trial
+		found.Spans = append(found.Spans, linkSpan{First: opened.Header.FirstSequence, Last: opened.Header.LastSequence, Link: observationbatch.Link(sealed)})
 		for _, record := range opened.Records {
-			fmt.Fprintf(out, "%d\t%s\n", record.Sequence, record.Payload)
+			fmt.Fprintf(out, "%d\t%s\n", record.Sequence, payloadText(record.Payload, raw))
+		}
+		for _, gap := range opened.Gaps {
+			found.Gaps = append(found.Gaps, gap)
+			fmt.Fprintf(report, "declared gap: sequences %d through %d were not recorded (%d records, %d bytes dropped)\n",
+				gap.FirstSequence, gap.LastSequence, gap.DroppedRecords, gap.DroppedBytes)
 		}
 	}
 	from, fromStart, started := chain.Coverage()
 	last, receivedAtMs, hasRecords := chain.Verified()
+	found.Started, found.From, found.Last = started, from, last
 	switch {
 	case !started:
-		fmt.Fprintln(out, "no batch verified: nothing is known about this stream")
+		fmt.Fprintln(report, "no batch verified: nothing is known about this stream")
 	case fromStart:
-		fmt.Fprintf(out, "verified from sequence %d through %d\n", from, last)
+		fmt.Fprintf(report, "verified from sequence %d through %d\n", from, last)
 	default:
-		fmt.Fprintf(out, "verified from sequence %d, nothing known before it, through %d\n", from, last)
+		fmt.Fprintf(report, "verified from sequence %d, nothing known before it, through %d\n", from, last)
 	}
 	if hasRecords {
 		age := now.Sub(time.UnixMilli(int64(receivedAtMs))).Round(time.Second)
-		fmt.Fprintf(out, "last verified record was received %s ago; the log is not claimed to be complete\n", age)
+		fmt.Fprintf(report, "last verified record was received %s ago; the log is not claimed to be complete\n", age)
 	}
-	return breakErr
+	if breakErr == nil {
+		// The format has no closing record yet: the stream ends without one, and
+		// the reader does not show it as complete.
+		fmt.Fprintln(report, "no closing record: the stream ends without one, so it is not shown as complete")
+	}
+	return found, breakErr
+}
+
+// payloadText returns the payload with control characters escaped (raw leaves it as is):
+// a newline or an escape sequence in a payload then cannot start a line of its own.
+func payloadText(payload []byte, raw bool) string {
+	if raw {
+		return string(payload)
+	}
+	var b strings.Builder
+	for len(payload) > 0 {
+		r, size := utf8.DecodeRune(payload)
+		if (r == utf8.RuneError && size == 1) || unicode.IsControl(r) {
+			fmt.Fprintf(&b, "\\x%02x", payload[0])
+			payload = payload[1:]
+			continue
+		}
+		b.Write(payload[:size])
+		payload = payload[size:]
+	}
+	return b.String()
+}
+
+// checkCoverage refuses a batch whose records and declared gaps do not cover its header
+// range exactly once, in order. The provider numbers the records, so this keeps the
+// report honest when the Agent has a fault; it is not a defence against a provider.
+func checkCoverage(h observationbatch.Header, records []observationbatch.Record, gaps []observationbatch.Gap) error {
+	type span struct{ first, last uint64 }
+	spans := make([]span, 0, len(records)+len(gaps))
+	for _, r := range records {
+		spans = append(spans, span{r.Sequence, r.Sequence})
+	}
+	for _, g := range gaps {
+		if g.LastSequence < g.FirstSequence {
+			return fmt.Errorf("gap %d..%d is empty", g.FirstSequence, g.LastSequence)
+		}
+		spans = append(spans, span{g.FirstSequence, g.LastSequence})
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i].first < spans[j].first })
+	next := h.FirstSequence
+	for _, sp := range spans {
+		if sp.first != next {
+			return fmt.Errorf("sequence %d is neither a record nor a declared gap", next)
+		}
+		if sp.last < sp.first || sp.last > h.LastSequence {
+			return fmt.Errorf("sequences %d through %d are outside the batch's range", sp.first, sp.last)
+		}
+		next = sp.last + 1
+	}
+	if next != h.LastSequence+1 {
+		return fmt.Errorf("the batch's range ends at %d, but its contents stop at %d", h.LastSequence, next-1)
+	}
+	return nil
 }
 
 // readSealedBatches reads the lease's batches of one stream from dir, sorted by
 // first sequence. Files that belong to another lease or stream are skipped.
+// maxSealedFileBytes bounds one sealed file before it is read: the envelope and signature
+// limits plus the fixed layout's header.
+const maxSealedFileBytes = observationbatch.MaxEnvelopeBytes + observationbatch.MaxSignatureBytes + 1024
+
 func readSealedBatches(dir string, leaseID uint64, stream observationbatch.Stream) ([]observationbatch.Sealed, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -171,6 +306,13 @@ func readSealedBatches(dir string, leaseID uint64, stream observationbatch.Strea
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sealed") {
 			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return nil, fmt.Errorf("stat %s: %w", entry.Name(), err)
+		}
+		if info.Size() > maxSealedFileBytes {
+			return nil, fmt.Errorf("%s: %d bytes is over the sealed-file limit", entry.Name(), info.Size())
 		}
 		blob, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {

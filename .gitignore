@@ -47,3 +47,4 @@ deployments/testnet/material/
 
 # Cargo keeps a crate's own binaries in src/bin/: source, not build output.
 !**/src/bin/
+/out/

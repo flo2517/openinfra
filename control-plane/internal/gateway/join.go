@@ -1,0 +1,128 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"sync"
+)
+
+// Declared joins the ingress caller to the route builder (ADR-069 Amendment 2).
+// Decide is the only way a decision reaches the join (GJ2).
+//
+// Per lease the join keeps the highest revision it has applied, open or
+// withdrawn. A decision at or below that revision changes nothing, so an
+// opening at revision N cannot reopen a route after a withdrawal at N+1 (GJ1).
+// The memory is kept for the life of the process. After a restart it starts
+// empty, and the revision store, which persists the highest revision recorded
+// per (lease, gateway) pair, refuses any older declaration before it reaches
+// the join. The store's crash window (see revstore.go) is the only gap.
+type Declared struct {
+	mu     sync.Mutex
+	routes map[uint64]declaredRoute
+}
+
+type declaredRoute struct {
+	revision uint64
+	open     bool
+	endpoint string
+	expiry   uint64
+}
+
+// NewDeclared returns an empty join: no lease routes until a declaration opens it.
+func NewDeclared() *Declared {
+	return &Declared{routes: map[uint64]declaredRoute{}}
+}
+
+// Decide runs the caller on one declaration at the given head and applies its
+// decision to the join. An error leaves the join unchanged.
+//
+// The caller does chain reads and a store write, so it runs without the join's
+// lock. Only the apply step takes the lock. Results may arrive in any order, and
+// the per-lease revision check in record puts them in revision order anyway.
+//
+// A withdrawal takes effect at the next route refresh. If the chain cannot be
+// read, the route ends at its ttl (DefaultRouteTTL), the revocation bound.
+func (d *Declared) Decide(ctx context.Context, c *IngressCaller, decl IngressDeclaration, head uint64) (Decision, error) {
+	if c == nil {
+		return Decision{}, errors.New("declared join needs an ingress caller")
+	}
+	dec, err := c.Decide(ctx, decl, head)
+	// GJ6: a revision the caller stored is applied even when the call then
+	// returns an error (a refused port or expiry). Otherwise the old route stays
+	// listed after a newer declaration was recorded. The tenant must sign a new
+	// revision to open it again.
+	if dec.Recorded {
+		d.mu.Lock()
+		d.record(decl, dec)
+		d.mu.Unlock()
+	}
+	return dec, err
+}
+
+// record applies one decision. Callers hold d.mu.
+func (d *Declared) record(decl IngressDeclaration, dec Decision) {
+	cur, seen := d.routes[decl.Lease]
+	if seen && decl.Revision <= cur.revision {
+		return // GJ1: not above the highest revision applied for this lease
+	}
+	switch {
+	case dec.Open:
+		d.routes[decl.Lease] = declaredRoute{revision: decl.Revision, open: true, endpoint: dec.Endpoint, expiry: decl.Expiry}
+	case dec.Recorded:
+		d.routes[decl.Lease] = declaredRoute{revision: decl.Revision}
+	}
+}
+
+// Joined is the RouteSource the route builder reads. It passes the chain's view
+// of a group through, but keeps only the leases whose latest applied declaration
+// is open, still in force at the view's block (expiry after the block), and
+// on the endpoint the Agent published for it.
+type Joined struct {
+	inner    RouteSource
+	declared *Declared
+}
+
+var errJoinNeedsSources = errors.New("joined source needs a chain source and a declared set")
+
+// NewJoined wraps a chain source with the caller's decisions.
+func NewJoined(inner RouteSource, declared *Declared) (*Joined, error) {
+	if inner == nil || declared == nil {
+		return nil, errJoinNeedsSources
+	}
+	return &Joined{inner: inner, declared: declared}, nil
+}
+
+// FinalizedView implements RouteSource. A read error or an unknown group is
+// returned as the inner source returned it, so the route builder's fail-closed
+// rules still apply.
+func (j *Joined) FinalizedView(ctx context.Context, commitment [32]byte) (FinalizedView, bool, error) {
+	view, found, err := j.inner.FinalizedView(ctx, commitment)
+	if err != nil || !found {
+		return view, found, err
+	}
+	j.declared.mu.Lock()
+	defer j.declared.mu.Unlock()
+	kept := make(map[uint64]Target, len(view.Targets))
+	for lease, t := range view.Targets {
+		r, ok := j.declared.routes[lease]
+		if !ok || !r.open || r.expiry <= view.Number || r.endpoint != t.Endpoint {
+			continue
+		}
+		kept[lease] = t
+	}
+	view.Targets = kept
+	j.declared.expire(view.Number)
+	return view, true, nil
+}
+
+// expire closes the open routes whose declaration ended at or before block, and
+// drops their endpoint and expiry. The revision floor stays: an older revision
+// can outlive a newer withdrawal, so the floor is what keeps GJ1 true (GJ4).
+// Callers hold d.mu.
+func (d *Declared) expire(block uint64) {
+	for lease, r := range d.routes {
+		if r.open && r.expiry <= block {
+			d.routes[lease] = declaredRoute{revision: r.revision}
+		}
+	}
+}

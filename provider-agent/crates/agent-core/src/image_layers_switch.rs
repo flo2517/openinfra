@@ -11,9 +11,9 @@ pub struct SwitchInputs<'a> {
     pub enabled: bool,
     pub pull_mode: bool,
     pub bind: &'a str,
-    /// True only once a layer source is configured. Nothing sets it until the tenant
-    /// storage read grant is accepted (ADR-068 amendment), so the switch cannot be on in
-    /// production yet.
+    /// True only once a layer source is wired into the download. The source directory key
+    /// (`OPENINFRA_AGENT_IMAGE_LAYERS_SOURCE_DIR`) does not set it yet (ADR-077 LS1), so with the
+    /// switch on, start-up refuses.
     pub source_configured: bool,
     pub disk_limit_bytes: Option<u64>,
 }

@@ -8,10 +8,12 @@ GOFMT ?= $(shell command -v gofmt 2>/dev/null || echo /usr/local/go/bin/gofmt)
 BUF_VERSION ?= v1.72.0
 PROTO_TOOL_BIN := $(CURDIR)/protocol/.tools/bin
 
-.PHONY: help fmt lint test test-agent test-control-plane test-blockchain proto proto-tools sdk-sync sdk-dump dev-up dev-down dev-clean e2e e2e-happy-path e2e-multi-provider e2e-chaos e2e-migrations
+RUNTIME_REFERENCE_OUT ?= out/runtime-reference
+
+.PHONY: help runtime-reference fmt lint test test-agent test-control-plane test-blockchain proto proto-tools sdk-sync sdk-dump dev-up dev-down dev-clean e2e e2e-happy-path e2e-multi-provider e2e-chaos e2e-migrations
 
 help:
-	@echo "fmt lint test test-agent test-control-plane test-blockchain proto sdk-sync sdk-dump dev-up dev-down dev-clean e2e e2e-happy-path e2e-multi-provider e2e-chaos e2e-migrations"
+	@echo "fmt lint test test-agent test-control-plane test-blockchain proto sdk-sync sdk-dump dev-up dev-down dev-clean e2e e2e-happy-path e2e-multi-provider e2e-chaos e2e-migrations runtime-reference"
 
 fmt:
 	cd provider-agent && cargo fmt --all -- --check
@@ -42,6 +44,11 @@ test-control-plane:
 
 test-blockchain:
 	cd blockchain && cargo test --workspace
+
+# The runtime wasm a runtime upgrade is authorized by, and its hashes. Needs Docker with BuildKit.
+runtime-reference:
+	docker build -f deployments/runtime-reference/Dockerfile --target export --output type=local,dest=$(RUNTIME_REFERENCE_OUT) blockchain
+	cat $(RUNTIME_REFERENCE_OUT)/openinfra_runtime.hashes
 
 proto-tools:
 	mkdir -p $(PROTO_TOOL_BIN)

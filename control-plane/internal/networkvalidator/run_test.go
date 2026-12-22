@@ -1,6 +1,7 @@
 package networkvalidator
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -53,6 +54,12 @@ type fakeChain struct {
 	// upgrade), which the daemon mirrors by passing Committee a nil seed.
 	roundSeedHex   string
 	submittedCalls [][]byte // decoded call bytes (pallet_index, call_index, ...) per accepted extrinsic
+	// What the Rounds and Evidence maps answer, for every key: whether the
+	// round is closed, and who has a submission on chain.
+	roundClosed bool
+	evidenceBy  [][32]byte
+	// closeLands marks the round closed as soon as a close_round arrives.
+	closeLands bool
 }
 
 func (f *fakeChain) handler(w http.ResponseWriter, r *http.Request) {
@@ -204,6 +211,14 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 				return nil, nil
 			}
 			return f.roundSeedHex, nil
+		case 105: // Rounds or Evidence: prefix(32)+hash(16)+account(32)+hash(8)+round(8)+hash(8)+dimension(1)
+			if bytes.HasPrefix(decoded, storagePrefix("NetworkValidator", "Rounds")) {
+				if !f.roundClosed {
+					return nil, nil
+				}
+				return "0x" + hex.EncodeToString(make([]byte, 17)), nil // a RoundResult, status Final
+			}
+			return "0x" + hex.EncodeToString(scaleEncodeSubmissions(f.evidenceBy)), nil
 		case 80: // System::Account map entry: prefix(32)+hash(16)+account(32)
 			return "0x00000000", nil // 4-byte nonce = 0
 		default:
@@ -238,6 +253,9 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		}
 		call := append([]byte{}, extrinsic[2+fixedHeaderLen:]...)
 		f.submittedCalls = append(f.submittedCalls, call)
+		if f.closeLands && len(call) >= 2 && call[0] == 16 && call[1] == 6 {
+			f.roundClosed = true
+		}
 		digest := blake2b.Sum256(extrinsic)
 		return "0x" + hex.EncodeToString(digest[:]), nil
 	default:
@@ -251,8 +269,8 @@ func (f *fakeChain) calls() [][]byte {
 	return append([][]byte{}, f.submittedCalls...)
 }
 
-// advancePastRoundEnd moves the fake chain's finalized head to the first
-// block of the next round (the loop's RoundLength is 100 throughout these
+// advancePastRoundEnd moves the fake chain's finalized head far enough into
+// the next round for every one of three close turns to have come (the loop's RoundLength is 100 throughout these
 // tests) AND clears the provider list, in one locked step: no poll tick
 // can then observe the intermediate state and start work for the new
 // round, which would add evidence submissions the test's exact-count
@@ -262,7 +280,7 @@ func (f *fakeChain) calls() [][]byte {
 func (f *fakeChain) advancePastRoundEnd() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.blockNumber = (f.blockNumber/100 + 1) * 100
+	f.blockNumber = (f.blockNumber/100+1)*100 + 2*DefaultCloseTurnBlocks
 	// Empty, NOT nil: a nil slice marshals to JSON null, which
 	// RPCClient.call (the non-nullable variant stateGetKeysPaged uses)
 	// rejects as "returned no result" -- every tick would then error out
@@ -329,6 +347,8 @@ func startValidatorLoop(t *testing.T, fake *fakeAgentServer, configure ...func(*
 		blockNumber:    4200, // round 42 at the test's RoundLength of 100
 		activeSetSCALE: scaleEncodeAccountIdVec([][32]byte{self}),
 		providerKeys:   []string{buildProviderStorageKeyHex(provider)},
+		// Two other validators' submissions make a quorum with our own.
+		evidenceBy: [][32]byte{self, fill32(0x01), fill32(0x02)},
 	}
 	chainServer := httptest.NewServer(http.HandlerFunc(chain.handler))
 	t.Cleanup(chainServer.Close)
@@ -363,11 +383,10 @@ func startValidatorLoop(t *testing.T, fake *fakeAgentServer, configure ...func(*
 		Registrar:  registrar,
 		Challenger: challenger,
 
-		RoundLength:               RoundLength(100),
-		PollInterval:              30 * time.Millisecond,
-		CloseAttemptDelay:         60 * time.Millisecond,
-		CloseAttemptRetryInterval: 30 * time.Millisecond,
-		MaxCloseAttempts:          2,
+		RoundLength:       RoundLength(100),
+		PollInterval:      30 * time.Millisecond,
+		CloseAttemptDelay: 60 * time.Millisecond,
+		MaxCloseAttempts:  2,
 		// Fast enough that it never blocks TestRunSubmitsNothingForAn-
 		// UnscorableNetworkDimension's default assertion (several rounds
 		// of probes inside a ~3s budget at a 30ms poll interval); a test

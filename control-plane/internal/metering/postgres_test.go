@@ -490,3 +490,36 @@ func TestPostgresStoresTheVerifiedCompositeSignature(t *testing.T) {
 		t.Fatal("schema accepted a composite signature of the wrong size")
 	}
 }
+
+// Evidence accepted while the lease's workload is STOPPING is its last period,
+// so its settlement row is terminal (issue #237). Otherwise it stays a stream.
+func TestPostgresEvidenceForAStoppingWorkloadIsTerminal(t *testing.T) {
+	ctx, f := newPostgresFixture(t)
+	if _, err := f.pool.Exec(ctx, `UPDATE workloads SET state = 'STOPPING' WHERE lease_id = 42`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.RecordUsage(ctx, f.providerID, f.signedResponse(1, uint64(f.now.Unix()))); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+	var kind string
+	if err := f.pool.QueryRow(ctx, `SELECT kind FROM escrow_settlements WHERE lease_id = 42 AND sequence = 1`).Scan(&kind); err != nil {
+		t.Fatal(err)
+	}
+	if kind != "terminal" {
+		t.Fatalf("settlement kind = %s, want terminal for a stopping workload", kind)
+	}
+}
+
+func TestPostgresEvidenceForARunningWorkloadStaysStream(t *testing.T) {
+	ctx, f := newPostgresFixture(t)
+	if _, err := f.service.RecordUsage(ctx, f.providerID, f.signedResponse(1, uint64(f.now.Unix()))); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+	var kind string
+	if err := f.pool.QueryRow(ctx, `SELECT kind FROM escrow_settlements WHERE lease_id = 42 AND sequence = 1`).Scan(&kind); err != nil {
+		t.Fatal(err)
+	}
+	if kind != "stream" {
+		t.Fatalf("settlement kind = %s, want stream for a running workload", kind)
+	}
+}

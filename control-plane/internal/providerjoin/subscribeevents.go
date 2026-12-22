@@ -2,8 +2,10 @@ package providerjoin
 
 import (
 	"encoding/hex"
+	"log/slog"
 
 	"github.com/openinfra/network/internal/eventlog"
+	"github.com/openinfra/network/internal/userauth"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 	"google.golang.org/grpc/codes"
@@ -29,6 +31,13 @@ func (s *Service) SubscribeEvents(request *controlplanev1.SubscribeEventsRequest
 	}
 	if request.GetSubjectType() == "" || len(request.GetSubjectId()) == 0 {
 		return status.Error(codes.InvalidArgument, "subject_type and subject_id are required")
+	}
+	// #215: the credential must be scoped to this subject. Anything outside
+	// the scope is refused before the exporter runs, and the refusal is logged.
+	if !userauth.ScopeAllows(userauth.SubjectScopeFrom(stream.Context()), request.GetSubjectType(), string(request.GetSubjectId())) {
+		slog.Warn("providerjoin: refused SubscribeEvents outside the key's subject scope",
+			"subject_type", request.GetSubjectType(), "subject_id", string(request.GetSubjectId()))
+		return status.Error(codes.PermissionDenied, "this credential is not scoped to that subject")
 	}
 	entries, err := s.eventExporter.ExportSubject(stream.Context(), eventlog.SubjectType(request.GetSubjectType()), request.GetSubjectId(), request.GetSinceSequence(), eventExportLimit)
 	if err != nil {
