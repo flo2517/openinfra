@@ -99,7 +99,9 @@ until the code of items 1 to 7 and their tests are on main.
 3. **Capacity.** A retained volume still counts against the provider's disk capacity until it is wiped, so the
    same capacity is not sold twice.
 4. **Per-tenant cap on database volumes.** At placement, one tenant account may hold at most 4 database volumes
-   on one provider, live and retained together. The count is taken when the database is placed, so leases that end
+   on one provider, live and retained together. This replaces the earlier cap of two retained volumes. It is a
+   provider capacity limit: it has no effect on price. Decided by the coordinator under the owner's delegation
+   (technical ADR decision, 2026-12-22). The count is taken when the database is placed, so leases that end
    together cannot take the tenant past the cap. A tenant cannot get free storage by chaining short leases.
    A retained volume holds only its disk: it takes no workload slot and no CPU or memory.
 5. **Same tenant only.** Within the 7 days, only the same tenant account may place a database that takes over the
