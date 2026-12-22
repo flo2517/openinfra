@@ -1,81 +1,31 @@
-//! Second mTLS client class for the Agent's gRPC server (ADR-013 §3).
+//! Who may open a TLS session with the Agent's gRPC server (ADR-027
+//! Amendment 1, ADR-013 §3).
 //!
-//! Before this module, the Agent trusted exactly one thing: a client
-//! certificate chaining to the Control Plane's CA
-//! (`tonic::transport::ServerTlsConfig::client_ca_root`). ADR-013 adds a
-//! second, independent trust basis: a client certificate is also accepted
-//! if its raw Ed25519 public key is in the most recently
-//! `ReportHeartbeat`-pushed Network Validator allowlist, even though that
-//! certificate is self-signed and never chains to the Control Plane's CA
-//! (ADR-011 §2's explicit no-separate-validator-PKI decision).
+//! Two classes of client key exist, both matched on the raw Ed25519 public key
+//! of the leaf certificate:
 //!
-//! `tonic::transport::ServerTlsConfig` has no hook to plug in a custom
-//! `rustls::server::danger::ClientCertVerifier` -- it always builds one of
-//! rustls's fixed verifiers internally from a single CA `Certificate`
-//! (see the vendored `tonic-0.12.3/src/transport/service/tls.rs`, which is
-//! not part of tonic's public API). So this module drops one layer lower:
-//! it builds a `rustls::ServerConfig` by hand with a custom verifier, then
-//! feeds `tokio_rustls::TlsAcceptor`-wrapped connections into
-//! `tonic::transport::Server::serve_with_incoming`, tonic's public escape
-//! hatch for exactly this case. `tokio_rustls::server::TlsStream<T>`
-//! already implements tonic's `Connected` trait (`tonic`'s "tls" feature
-//! provides a blanket impl for the very type `tokio_rustls::TlsAcceptor`
-//! produces), so no adapter type is needed to satisfy
-//! `serve_with_incoming`'s bounds.
+//! - a Portal key pinned in the Agent's configuration (`PortalKeys`);
+//! - a Network Validator key in the most recently `ReportHeartbeat`-pushed
+//!   allowlist (`ValidatorAllowlist`).
 //!
-//! Ported from rustls 0.21's `ClientCertVerifier` trait (tonic 0.10) to
-//! rustls 0.23's `server::danger::ClientCertVerifier` (tonic 0.12+) --
-//! same two-trust-basis logic, on a reshaped trait surface:
+//! No certificate authority takes part: the handshake signature proves the
+//! peer holds the key, and the key itself is the identity, so who signed the
+//! certificate and its validity dates carry no weight. What each class may
+//! call is decided per RPC by `authz`.
 //!
-//! - `verify_client_cert`'s `end_entity`/`intermediates` are now
-//!   `&CertificateDer<'_>`/`&[CertificateDer<'_>]` (the `rustls-pki-types`
-//!   DER newtypes replacing 0.21's bare `rustls::Certificate(Vec<u8>)`),
-//!   and `now` is a `pki_types::UnixTime` rather than `std::time::
-//!   SystemTime`. The CA-chain-or-allowlisted-key decision logic itself is
-//!   unchanged: try the CA path first, only fall back to the allowlist on
-//!   its failure, never let the allowlist override a successful CA
-//!   verification.
-//! - `client_auth_root_subjects` is renamed `root_hint_subjects` (same
-//!   contract: the subjects the server hints to the client during the
-//!   handshake).
-//! - `AllowAnyAuthenticatedClient::new(roots)` (a concrete rustls type) is
-//!   replaced by `WebPkiClientVerifier::builder(Arc::new(roots)).build()`
-//!   (a fallible builder returning `Arc<dyn ClientCertVerifier>`) -- the
-//!   same "require a certificate chaining to one of these roots" CA
-//!   verifier, just constructed through 0.23's builder API. `ca` below
-//!   holds that trait object instead of the old concrete type.
-//! - `verify_tls12_signature`/`verify_tls13_signature` are new *required*
-//!   trait methods in 0.23 (0.21 supplied them as default methods backed
-//!   by the same webpki verification internally, so the old impl never
-//!   had to mention them). Delegated here to `self.ca`'s own
-//!   implementation, which is exactly the same "does this signature
-//!   verify against the presented certificate's own SubjectPublicKeyInfo"
-//!   check the old default performed -- it validates the handshake
-//!   signature against whatever certificate was presented, independent of
-//!   how that certificate's trust was established, so it applies
-//!   identically to a CA-chained certificate and an allowlisted
-//!   self-signed one. A validator cannot pass this verifier without a
-//!   valid signature over its self-signed certificate's own key, matching
-//!   how a Control-Plane-issued client can't either -- exactly the same
-//!   guarantee the 0.21 code's doc comment described, now explicit
-//!   instead of inherited.
-//! - `supported_verify_schemes` is the third new required method, and the
-//!   one place this module deliberately does *not* delegate: ADR-048 §2
-//!   (issue #242) restricts it to `ED25519` only. webpki's default list
-//!   -- what rustls 0.21 used internally -- also accepts
-//!   ECDSA_NISTP256_SHA256 and the RSA/PSS schemes; ADR-048 §1 prohibits
-//!   every NIST curve, and every OpenInfra leaf certificate is Ed25519
-//!   (ADR-027's issuance rule, plus ADR-048's move of the dev server
-//!   certificate off RSA), so no legitimate client needs any other
-//!   scheme. Listing only ED25519 is what makes an RSA or ECDSA client
-//!   certificate fail the handshake even when its chain verifies: rustls
-//!   offers the peer only the schemes in this list for its
-//!   CertificateVerify.
+//! `tonic::transport::ServerTlsConfig` has no hook for a custom
+//! `rustls::server::danger::ClientCertVerifier`, so this module builds the
+//! `rustls::ServerConfig` by hand and feeds `tokio_rustls`-accepted streams
+//! into `tonic::transport::Server::serve_with_incoming`, tonic's public escape
+//! hatch for exactly this case. `tokio_rustls::server::TlsStream<T>` already
+//! implements tonic's `Connected` trait, so RPC handlers still see the peer
+//! certificate.
 
+use agent_core::PortalKeys;
 use rustls::client::danger::HandshakeSignatureValid;
+use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::server::WebPkiClientVerifier;
 use rustls::{DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme};
 use std::collections::HashSet;
 use std::io::Cursor;
@@ -122,43 +72,31 @@ impl ValidatorAllowlist {
     }
 }
 
-/// Accepts a client certificate under either trust basis ADR-013 §3
-/// describes. `verify_client_cert` tries the unchanged Control-Plane-CA
-/// chain check first; only on its failure does it fall back to an exact
-/// raw-public-key match against `allowlist`. The fallback can only ever
-/// *add* acceptance on top of the pre-existing CA path -- it never runs,
-/// and can never override, a successful CA verification.
+/// Accepts a client certificate whose Ed25519 key is a pinned Portal key or an
+/// allowlisted Network Validator key, and nothing else.
 ///
-/// Signature verification (that the peer actually holds the private key
-/// for the certificate it presented) is unaffected: `verify_tls12_signature`/
-/// `verify_tls13_signature` below, delegated to `self.ca`, validate the
-/// handshake signature against whatever certificate was presented,
-/// independent of how that certificate's trust was established. A
-/// validator cannot pass this verifier without a valid signature over its
-/// self-signed certificate's own key, matching how a Control-Plane-issued
-/// client can't either.
-///
-/// `#[derive(Debug)]`: rustls 0.23's `ClientCertVerifier` trait requires
-/// `Debug` (0.21's did not) -- `ca`'s `Arc<dyn ClientCertVerifier>` and
-/// `ValidatorAllowlist` both already implement it.
+/// `verify_tls13_signature` checks that the peer holds the private key of the
+/// certificate it presented, which is what makes matching the public key alone
+/// sufficient.
 #[derive(Debug)]
-struct AllowlistClientCertVerifier {
-    ca: Arc<dyn ClientCertVerifier>,
-    allowlist: ValidatorAllowlist,
+struct PinnedClientCertVerifier {
+    portals: PortalKeys,
+    validators: ValidatorAllowlist,
+    /// ADR-048 §2: the ED25519-only verification set of the shared provider.
+    algorithms: WebPkiSupportedAlgorithms,
 }
 
-impl AllowlistClientCertVerifier {
-    fn new(client_ca_roots: RootCertStore, allowlist: ValidatorAllowlist) -> anyhow::Result<Self> {
-        let ca = WebPkiClientVerifier::builder(Arc::new(client_ca_roots))
-            .build()
-            .map_err(|error| {
-                anyhow::anyhow!("build Control-Plane-CA client certificate verifier: {error}")
-            })?;
-        Ok(Self { ca, allowlist })
+impl PinnedClientCertVerifier {
+    fn new(portals: PortalKeys, validators: ValidatorAllowlist) -> Self {
+        Self {
+            portals,
+            validators,
+            algorithms: agent_tls::openinfra_crypto_provider().signature_verification_algorithms,
+        }
     }
 }
 
-impl ClientCertVerifier for AllowlistClientCertVerifier {
+impl ClientCertVerifier for PinnedClientCertVerifier {
     fn offer_client_auth(&self) -> bool {
         true
     }
@@ -167,41 +105,36 @@ impl ClientCertVerifier for AllowlistClientCertVerifier {
         true
     }
 
+    /// No CA hints: a Portal or validator certificate is matched by key, and a
+    /// hint would make some clients withhold a certificate not issued by it.
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
-        self.ca.root_hint_subjects()
+        &[]
     }
 
     fn verify_client_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        now: UnixTime,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        if let Ok(verified) = self.ca.verify_client_cert(end_entity, intermediates, now) {
-            return Ok(verified);
-        }
         match extract_ed25519_raw_public_key(end_entity.as_ref()) {
-            Some(key) if self.allowlist.contains(&key) => Ok(ClientCertVerified::assertion()),
+            Some(key) if self.portals.contains(&key) || self.validators.contains(&key) => {
+                Ok(ClientCertVerified::assertion())
+            }
             _ => Err(rustls::Error::General(
-                "client certificate is neither Control-Plane-issued nor an allowlisted Network Validator key"
+                "client key is neither a pinned Portal key nor an active Network Validator key"
                     .into(),
             )),
         }
     }
 
-    // Required as of rustls 0.23 (0.21 supplied these as default trait
-    // methods); delegated to the CA verifier's own implementation, which
-    // checks the signature against the presented certificate's own
-    // SubjectPublicKeyInfo only -- unaffected by which of the two trust
-    // bases above accepted the certificate. See this module's doc comment
-    // for the full old-API-to-new-API mapping.
     fn verify_tls12_signature(
         &self,
         message: &[u8],
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.ca.verify_tls12_signature(message, cert, dss)
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
     }
 
     fn verify_tls13_signature(
@@ -210,19 +143,11 @@ impl ClientCertVerifier for AllowlistClientCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.ca.verify_tls13_signature(message, cert, dss)
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
     }
 
-    // ADR-048 §2 (issue #242): ED25519 only -- deliberately NOT delegated
-    // to the webpki-backed CA verifier like the two methods above.
-    // webpki's default list includes ECDSA_NISTP256_SHA256 and the
-    // RSA/PSS schemes; ADR-048 §1 prohibits every NIST curve, and every
-    // OpenInfra leaf certificate is Ed25519, so no legitimate client
-    // needs another scheme. Restricting the list is what makes an RSA or
-    // ECDSA client certificate fail the handshake even when its chain
-    // verifies: rustls offers the peer only these schemes for its
-    // CertificateVerify. See this module's doc comment for the full
-    // old-API-to-new-API mapping.
+    // ADR-048 §2 (issue #242): ED25519 only. rustls offers the peer only the
+    // schemes in this list for its CertificateVerify.
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         vec![SignatureScheme::ED25519]
     }
@@ -234,7 +159,7 @@ impl ClientCertVerifier for AllowlistClientCertVerifier {
 /// byte-offset heuristic: the extracted bytes gate the allowlist decision,
 /// so extracting the wrong bytes here would be a real authorization bug,
 /// not just a cosmetic one.
-fn extract_ed25519_raw_public_key(der: &[u8]) -> Option<[u8; 32]> {
+pub(crate) fn extract_ed25519_raw_public_key(der: &[u8]) -> Option<[u8; 32]> {
     let (_, certificate) = x509_parser::parse_x509_certificate(der).ok()?;
     let spki = certificate.public_key();
     if spki.algorithm.algorithm != x509_parser::oid_registry::OID_SIG_ED25519 {
@@ -272,26 +197,19 @@ pub(crate) fn load_root_store(pem: &[u8]) -> anyhow::Result<RootCertStore> {
 }
 
 /// Builds the `rustls::ServerConfig` backing the Agent's mTLS listener:
-/// server identity from `certificate_pem`/`private_key_pem`, and the dual
-/// CA-chain-or-allowlisted-key client verifier described on
-/// `AllowlistClientCertVerifier`. `allowlist` is a live handle -- the
-/// caller updates it after each successful heartbeat, and every
-/// subsequent handshake reads whatever is currently there.
+/// server identity from `certificate_pem`/`private_key_pem`, and the pinned-key
+/// client verifier. `validators` is a live handle -- the caller updates it
+/// after each successful heartbeat, and every subsequent handshake reads
+/// whatever is currently there.
 pub fn build_server_config(
     certificate_pem: &[u8],
     private_key_pem: &[u8],
-    client_ca_pem: &[u8],
-    allowlist: ValidatorAllowlist,
+    portals: PortalKeys,
+    validators: ValidatorAllowlist,
 ) -> anyhow::Result<rustls::ServerConfig> {
     let cert_chain = load_cert_chain(certificate_pem)?;
     let private_key = load_private_key(private_key_pem)?;
-    let roots = load_root_store(client_ca_pem)?;
-    // rustls 0.23's `ServerConfig::builder()` already resolves the
-    // process-default `CryptoProvider` (aws-lc-rs, pulled in transitively
-    // via tokio-rustls's default features) on its own -- 0.21's
-    // `.with_safe_defaults()` step no longer exists because there is no
-    // longer a choice to make explicit here.
-    let verifier = Arc::new(AllowlistClientCertVerifier::new(roots, allowlist)?);
+    let verifier = Arc::new(PinnedClientCertVerifier::new(portals, validators));
     let mut config = rustls::ServerConfig::builder()
         .with_client_cert_verifier(verifier)
         .with_single_cert(cert_chain, private_key)?;
@@ -361,10 +279,10 @@ pub async fn serve_incoming(
     addr: SocketAddr,
     certificate_pem: &[u8],
     private_key_pem: &[u8],
-    client_ca_pem: &[u8],
-    allowlist: ValidatorAllowlist,
+    portals: PortalKeys,
+    validators: ValidatorAllowlist,
 ) -> anyhow::Result<ReceiverStream<Result<TlsStream<TcpStream>, std::io::Error>>> {
-    let config = build_server_config(certificate_pem, private_key_pem, client_ca_pem, allowlist)?;
+    let config = build_server_config(certificate_pem, private_key_pem, portals, validators)?;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind(addr).await?;
     Ok(incoming(listener, acceptor))
@@ -391,9 +309,9 @@ mod tests {
     /// self-signed cert with its own known raw Ed25519 key (models a
     /// Network Validator's cert, per ADR-011 §2).
     struct Fixture {
-        client_ca_pem: Vec<u8>,
         ca_issued_client_der: Vec<u8>,
         ca_issued_client_key_pem: Vec<u8>,
+        ca_issued_client_raw_key: [u8; 32],
         self_signed_der: Vec<u8>,
         self_signed_raw_key: [u8; 32],
         server_cert_pem: Vec<u8>,
@@ -402,7 +320,7 @@ mod tests {
 
     fn build_fixture() -> Fixture {
         // Every test below eventually builds a rustls ServerConfig/
-        // ClientConfig or constructs AllowlistClientCertVerifier directly,
+        // ClientConfig or constructs PinnedClientCertVerifier directly,
         // each needing the process-default CryptoProvider resolved -- see
         // install_default_crypto_provider's doc comment.
         install_default_crypto_provider();
@@ -436,8 +354,8 @@ mod tests {
         let server_cert = server_params.self_signed(&server_key).unwrap();
 
         Fixture {
-            client_ca_pem: ca_cert.pem().into_bytes(),
             ca_issued_client_der: client_cert.der().to_vec(),
+            ca_issued_client_raw_key: client_key.public_key_raw().try_into().unwrap(),
             ca_issued_client_key_pem: client_key.serialize_pem().into_bytes(),
             self_signed_der: validator_cert.der().to_vec(),
             self_signed_raw_key: raw_key,
@@ -454,29 +372,45 @@ mod tests {
         assert_eq!(extracted, fixture.self_signed_raw_key);
     }
 
+    fn verify(
+        verifier: &PinnedClientCertVerifier,
+        der: &[u8],
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        verifier.verify_client_cert(&CertificateDer::from(der.to_vec()), &[], UnixTime::now())
+    }
+
     #[test]
-    fn ca_chained_certificate_is_accepted_without_allowlist_entry() {
+    fn ca_issued_certificate_is_accepted_only_when_its_key_is_pinned() {
         let fixture = build_fixture();
-        let roots = load_root_store(&fixture.client_ca_pem).unwrap();
-        let verifier =
-            AllowlistClientCertVerifier::new(roots, ValidatorAllowlist::new() /* empty */).unwrap();
-        let end_entity = CertificateDer::from(fixture.ca_issued_client_der);
-        let result = verifier.verify_client_cert(&end_entity, &[], UnixTime::now());
-        assert!(
-            result.is_ok(),
-            "CA-chained certificate must still be accepted: {result:?}"
+        let unpinned = PinnedClientCertVerifier::new(
+            PortalKeys::from_iter([fixture.self_signed_raw_key]),
+            ValidatorAllowlist::new(),
         );
+        assert!(verify(&unpinned, &fixture.ca_issued_client_der).is_err());
+
+        let pinned = PinnedClientCertVerifier::new(
+            PortalKeys::from_iter([fixture.ca_issued_client_raw_key]),
+            ValidatorAllowlist::new(),
+        );
+        assert!(verify(&pinned, &fixture.ca_issued_client_der).is_ok());
+    }
+
+    #[test]
+    fn empty_configuration_accepts_no_certificate() {
+        let fixture = build_fixture();
+        let verifier =
+            PinnedClientCertVerifier::new(PortalKeys::default(), ValidatorAllowlist::new());
+        assert!(verify(&verifier, &fixture.ca_issued_client_der).is_err());
+        assert!(verify(&verifier, &fixture.self_signed_der).is_err());
     }
 
     #[test]
     fn allowlisted_self_signed_validator_key_is_accepted() {
         let fixture = build_fixture();
-        let roots = load_root_store(&fixture.client_ca_pem).unwrap();
         let allowlist = ValidatorAllowlist::new();
         allowlist.set([fixture.self_signed_raw_key]);
-        let verifier = AllowlistClientCertVerifier::new(roots, allowlist).unwrap();
-        let end_entity = CertificateDer::from(fixture.self_signed_der);
-        let result = verifier.verify_client_cert(&end_entity, &[], UnixTime::now());
+        let verifier = PinnedClientCertVerifier::new(PortalKeys::default(), allowlist);
+        let result = verify(&verifier, &fixture.self_signed_der);
         assert!(
             result.is_ok(),
             "allowlisted validator key must be accepted: {result:?}"
@@ -484,28 +418,11 @@ mod tests {
     }
 
     #[test]
-    fn certificate_neither_ca_chained_nor_allowlisted_is_rejected() {
-        let fixture = build_fixture();
-        let roots = load_root_store(&fixture.client_ca_pem).unwrap();
-        // Allowlist is non-empty but doesn't contain this certificate's key.
-        let allowlist = ValidatorAllowlist::new();
-        allowlist.set([[0xAA; 32]]);
-        let verifier = AllowlistClientCertVerifier::new(roots, allowlist).unwrap();
-        let end_entity = CertificateDer::from(fixture.self_signed_der);
-        let result = verifier.verify_client_cert(&end_entity, &[], UnixTime::now());
-        assert!(
-            result.is_err(),
-            "neither CA-chained nor allowlisted certificate must be rejected"
-        );
-    }
-
-    #[test]
     fn superseded_allowlist_entry_is_no_longer_accepted() {
         let fixture = build_fixture();
-        let roots = load_root_store(&fixture.client_ca_pem).unwrap();
         let allowlist = ValidatorAllowlist::new();
         allowlist.set([fixture.self_signed_raw_key]);
-        let verifier = AllowlistClientCertVerifier::new(roots, allowlist.clone()).unwrap();
+        let verifier = PinnedClientCertVerifier::new(PortalKeys::default(), allowlist.clone());
         let end_entity = CertificateDer::from(fixture.self_signed_der.clone());
 
         // First handshake: this validator is active, so it's accepted.
@@ -531,7 +448,7 @@ mod tests {
         let config = build_server_config(
             &fixture.server_cert_pem,
             &fixture.server_key_pem,
-            &fixture.client_ca_pem,
+            PortalKeys::default(),
             ValidatorAllowlist::new(),
         );
         assert!(config.is_ok(), "server config build failed: {config:?}");
@@ -579,9 +496,9 @@ mod tests {
     /// default, and a NIST-curve signature) and no RSA scheme.
     #[test]
     fn supported_verify_schemes_are_ed25519_only() {
-        let fixture = build_fixture();
-        let roots = load_root_store(&fixture.client_ca_pem).unwrap();
-        let verifier = AllowlistClientCertVerifier::new(roots, ValidatorAllowlist::new()).unwrap();
+        install_default_crypto_provider();
+        let verifier =
+            PinnedClientCertVerifier::new(PortalKeys::default(), ValidatorAllowlist::new());
         assert_eq!(
             verifier.supported_verify_schemes(),
             vec![SignatureScheme::ED25519]
@@ -590,14 +507,14 @@ mod tests {
 
     /// End-to-end sanity check that `build_server_config` + `incoming`'s
     /// `TlsAcceptor` actually complete a real TLS 1.3 handshake against a
-    /// real client, on top of the focused `AllowlistClientCertVerifier`
+    /// real client, on top of the focused `PinnedClientCertVerifier`
     /// unit tests above (which already cover all four
     /// accept/reject/allowlist-supersession cases directly). This proves
     /// the plumbing (cert/key loading, ALPN, `serve_with_incoming`'s
     /// `TlsAcceptor` usage) works, not just the verifier logic in
     /// isolation.
     #[tokio::test]
-    async fn full_handshake_accepts_ca_chained_client() {
+    async fn full_handshake_accepts_pinned_client() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let fixture = build_fixture();
@@ -605,7 +522,7 @@ mod tests {
         let server_config = build_server_config(
             &fixture.server_cert_pem,
             &fixture.server_key_pem,
-            &fixture.client_ca_pem,
+            PortalKeys::from_iter([fixture.ca_issued_client_raw_key]),
             ValidatorAllowlist::new(),
         )
         .unwrap();
