@@ -99,10 +99,12 @@ printf 'replayed-value' >"$test_dir/db-replay"
 printf 'forged-value' >"$test_dir/db-forged"
 
 restart_agent() {
-  local pid
+  local pid before
   pid="$(cat "$agent_dir/agent.pid" 2>/dev/null || true)"
   [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
   [[ -n "$pid" ]] && wait "$pid" 2>/dev/null || true
+  # start.log is appended to, so only the lines the new Agent writes count.
+  before="$(wc -l <"$agent_dir/start.log" 2>/dev/null || echo 0)"
   eval "$(agent_server_tls_env)"
   ( cd "$agent_dir" || exit 1
     exec "$E2E_BIN_DIR/agent-cli" start >>"$agent_dir/start.log" 2>&1
@@ -110,12 +112,20 @@ restart_agent() {
   local new_pid=$!
   echo "$new_pid" >"$agent_dir/agent.pid"
   register_cleanup "kill $new_pid >/dev/null 2>&1 || true; wait $new_pid 2>/dev/null || true"
-  # A restart re-verifies the chain before the first heartbeat, so it gets a
-  # wider window than a cold start. On failure the Agent's own log goes to the
-  # job log, since the uploaded artifacts are not readable from outside.
-  if ! wait_until 90 2 "heartbeat TTL after the Agent restart" heartbeat_ttl_positive "$provider_id"; then
+  # The Control Plane stays STOPPED through this suite (the AC above), and it is the
+  # only writer of the heartbeat key, so a heartbeat can never appear here. The
+  # restart is judged by the Agent's own start-up instead: its gRPC server is
+  # listening, written by this process, and the process is still alive after a
+  # settle period (a crash on start must fail the row).
+  if ! wait_until 90 2 "the restarted Agent's gRPC server" \
+    bash -c "tail -n +$((before + 1)) '$agent_dir/start.log' | grep -q 'gRPC server listening'"; then
     tail -n 60 "$agent_dir/start.log" >&2 || true
-    fail "the Agent did not report a heartbeat after restart"
+    fail "the restarted Agent did not start its gRPC server"
+  fi
+  sleep 10
+  if ! kill -0 "$new_pid" 2>/dev/null; then
+    tail -n 60 "$agent_dir/start.log" >&2 || true
+    fail "the Agent exited after the restart"
   fi
 }
 
