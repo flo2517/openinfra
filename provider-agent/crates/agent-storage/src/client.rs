@@ -22,9 +22,7 @@ use tonic::transport::{Channel, Endpoint, Uri};
 
 use crate::merkle::{self, Hash, LEAF_BYTES};
 use crate::storagev1::storage_node_service_client::StorageNodeServiceClient;
-use crate::storagev1::{
-    put_blob_request, DeleteBlobRequest, PutBlobHeader, PutBlobRequest,
-};
+use crate::storagev1::{put_blob_request, DeleteBlobRequest, PutBlobHeader, PutBlobRequest};
 
 /// Nodes that must hold a blob for a put to succeed (ADR-068 §6: `w = 2` of `r = 3`).
 pub const WRITE_QUORUM: usize = 2;
@@ -229,7 +227,10 @@ impl tower_service::Service<Uri> for Connector {
     }
 }
 
-fn tls_client(target: &NodeTarget, identity: &ClientIdentity) -> Result<Arc<ClientConfig>, rustls::Error> {
+fn tls_client(
+    target: &NodeTarget,
+    identity: &ClientIdentity,
+) -> Result<Arc<ClientConfig>, rustls::Error> {
     let provider = Arc::new(agent_tls::openinfra_crypto_provider());
     let mut config = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -238,10 +239,7 @@ fn tls_client(target: &NodeTarget, identity: &ClientIdentity) -> Result<Arc<Clie
             spki_key: target.public_key,
             provider,
         }))
-        .with_client_auth_cert(
-            vec![identity.certificate.clone()],
-            identity.key.clone_key(),
-        )?;
+        .with_client_auth_cert(vec![identity.certificate.clone()], identity.key.clone_key())?;
     config.alpn_protocols = vec![b"h2".to_vec()];
     Ok(Arc::new(config))
 }

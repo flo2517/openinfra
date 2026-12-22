@@ -987,7 +987,9 @@ async fn a_node_with_no_grant_key_lets_no_unlisted_key_connect() {
 
 #[tokio::test]
 async fn a_put_is_accepted_when_two_of_three_nodes_hold_it_and_refused_below_that() {
-    use agent_storage::client::{put_replicated, ClientError, ClientIdentity as Identity, NodeTarget};
+    use agent_storage::client::{
+        put_replicated, ClientError, ClientIdentity as Identity, NodeTarget,
+    };
 
     let tenant = Tenant::new();
     let stranger = Tenant::new();
@@ -1013,7 +1015,9 @@ async fn a_put_is_accepted_when_two_of_three_nodes_hold_it_and_refused_below_tha
     assert_eq!(report.blob_id, id);
     assert_eq!(report.accepted.len(), 2);
     assert_eq!(report.refused.len(), 1);
-    let mut client = connect(&holds_a, Some(identity(&tenant.key))).await.unwrap();
+    let mut client = connect(&holds_a, Some(identity(&tenant.key)))
+        .await
+        .unwrap();
     assert_eq!(get(&mut client, id).await.unwrap().1, bytes);
 
     // With one acceptor out of three, the put fails and the copy it wrote is removed.
