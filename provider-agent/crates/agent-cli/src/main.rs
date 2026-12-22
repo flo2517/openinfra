@@ -2204,9 +2204,8 @@ fn spawn_secret_sync(
     config: &agent_core::AgentConfig,
 ) -> Result<()> {
     use agent_chain::secret_round::{
-        backoff_ms, mailbox_sources, sync_pass, LeaseFailures, LeasePass, LeaseSources, SyncPolicy,
+        backoff_ms, mailbox_sources, sync_pass, LeaseFailures, LeaseSources, SyncPolicy,
     };
-    use agent_core::secret_rotation::SyncOutcome;
     use std::collections::HashMap;
 
     let versions_path = PathBuf::from(format!(
@@ -2290,15 +2289,7 @@ fn spawn_secret_sync(
             )
             .await;
             for (lease, pass) in results {
-                let failed = match pass {
-                    LeasePass::Skipped(_) => true,
-                    LeasePass::Synced(entries) => entries.iter().any(|entry| {
-                        matches!(
-                            entry.outcome,
-                            SyncOutcome::SourceUnavailable | SyncOutcome::Refused(_)
-                        )
-                    }),
-                };
+                let failed = agent_chain::secret_round::pass_failed(&pass);
                 if failed {
                     let count = failures.record_failure(lease);
                     let delay = backoff_ms(&policy, count, u64::from(count).wrapping_mul(7919));

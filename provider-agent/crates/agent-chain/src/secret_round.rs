@@ -210,6 +210,23 @@ impl LeaseFailures {
     }
 }
 
+/// Whether a lease's pass counts as a failure for the back-off (SU5). A stale
+/// version is success: the mailbox keeps serving the newest update after it was
+/// applied, so a pass that finds the current version is the normal state. An
+/// unreachable mailbox, any other refusal, or a skipped lease is a failure.
+pub fn pass_failed(pass: &LeasePass) -> bool {
+    use agent_core::secret_rotation::{Refusal, SyncOutcome};
+    match pass {
+        LeasePass::Skipped(_) => true,
+        LeasePass::Synced(entries) => entries.iter().any(|entry| match entry.outcome {
+            SyncOutcome::SourceUnavailable => true,
+            SyncOutcome::Refused(Refusal::StaleVersion) => false,
+            SyncOutcome::Refused(_) => true,
+            SyncOutcome::Applied(_) | SyncOutcome::NothingPending => false,
+        }),
+    }
+}
+
 /// One lease's outcome in a sync pass, for each of its secrets.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PassEntry {
@@ -469,6 +486,25 @@ mod tests {
                 .unwrap_err(),
             RoundError::Chain { lease: 7, .. }
         ));
+    }
+
+    #[test]
+    fn a_stale_version_is_success_for_the_back_off() {
+        // SU5: after one rotation the mailbox still serves that version, so a stale
+        // answer must not put the lease into back-off.
+        use agent_core::secret_rotation::{Refusal, SyncOutcome};
+        let entry = |outcome| PassEntry {
+            lease_id: 7,
+            secret_name: "db".to_string(),
+            outcome,
+        };
+        let stale = LeasePass::Synced(vec![entry(SyncOutcome::Refused(Refusal::StaleVersion))]);
+        assert!(!pass_failed(&stale));
+        let unreachable = LeasePass::Synced(vec![entry(SyncOutcome::SourceUnavailable)]);
+        assert!(pass_failed(&unreachable));
+        let bad = LeasePass::Synced(vec![entry(SyncOutcome::Refused(Refusal::BadSignature))]);
+        assert!(pass_failed(&bad));
+        assert!(pass_failed(&LeasePass::Skipped(RoundError::NoTsiKey(7))));
     }
 
     #[tokio::test]
