@@ -21,7 +21,9 @@ func (s *Store) GetPrefix(ctx context.Context, prefix, dir string) ([]string, er
 		if !strings.HasPrefix(object.Name, prefix) {
 			continue
 		}
-		dest := filepath.Join(dir, fmt.Sprintf("%06d.object", len(names)))
+		// The file keeps the object's own name with slashes replaced, so it ends as the object does
+		// (a sealed batch ends .sealed) and no two objects share a file.
+		dest := filepath.Join(dir, strings.ReplaceAll(object.Name, "/", "_"))
 		failed, err := s.Get(ctx, object.Name, dest)
 		if err != nil {
 			return names, fmt.Errorf("object %s: %w", object.Name, err)

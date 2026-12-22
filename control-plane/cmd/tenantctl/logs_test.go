@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -143,5 +144,146 @@ func TestReadSealedBatchesFiltersByLeaseAndStream(t *testing.T) {
 func TestObservationObjectPrefix(t *testing.T) {
 	if got := observationObjectPrefix(42, "stdout"); got != "observation/42/stdout/" {
 		t.Fatalf("prefix = %q", got)
+	}
+}
+
+// The committed vector (written by the Rust Agent's write_go_vector) declares sequence 1
+// as a gap in its first batch. The reader must say so, with the same counts.
+func TestLogsReportsTheDeclaredGapOfTheSharedVector(t *testing.T) {
+	v, sk, genesis, signer := loadLogsVector(t)
+	var out bytes.Buffer
+	report, err := reportVerifiedLogs(&out, &out, sk, genesis, signer, []observationbatch.Sealed{v.sealed(t, 0), v.sealed(t, 2)}, time.Now(), false)
+	if err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	want := "declared gap: sequences 1 through 1 were not recorded (1 records, 4 bytes dropped)"
+	if !strings.Contains(out.String(), want) {
+		t.Fatalf("declared gap not reported; want %q in:\n%s", want, out.String())
+	}
+	if len(report.Gaps) != 1 || report.Gaps[0].FirstSequence != 1 || report.Gaps[0].DroppedBytes != 4 {
+		t.Fatalf("report gaps = %+v", report.Gaps)
+	}
+	if !strings.Contains(out.String(), "no closing record") {
+		t.Fatalf("a stream without a closing record must say so:\n%s", out.String())
+	}
+}
+
+// --strict: a declared gap is exit 3, and a stream with no closing record is exit 4.
+func TestStrictExitCodesSeparateGapsFromAnOpenStream(t *testing.T) {
+	gapped := logReport{Gaps: []observationbatch.Gap{{FirstSequence: 1, LastSequence: 1}}}
+	var ec exitCodeError
+	if err := gapped.strictError(); !errors.As(err, &ec) || ec.code != 3 {
+		t.Fatalf("a declared gap must exit 3, got %v", err)
+	}
+	open := logReport{}
+	if err := open.strictError(); !errors.As(err, &ec) || ec.code != 4 {
+		t.Fatalf("no closing record must exit 4, got %v", err)
+	}
+	closed := logReport{ClosingRecord: true}
+	if err := closed.strictError(); err != nil {
+		t.Fatalf("a complete stream must pass --strict, got %v", err)
+	}
+}
+
+// A payload with a newline and an escape sequence cannot print a line of the report,
+// and the report goes to its own writer, so it is never mixed with the records.
+func TestPayloadCannotForgeOrHideAReportLine(t *testing.T) {
+	forged := []byte("x\nverified from sequence 0 through 9\n\x1b[2J\xc2\x9b")
+	text := payloadText(forged, false)
+	if strings.ContainsAny(text, "\n\x1b") || strings.Contains(text, "\u009b") {
+		t.Fatalf("control bytes survived: %q", text)
+	}
+	if payloadText(forged, true) != string(forged) {
+		t.Fatal("--raw must print the payload as it is")
+	}
+
+	v, sk, genesis, signer := loadLogsVector(t)
+	var records, report bytes.Buffer
+	if _, err := reportVerifiedLogs(&records, &report, sk, genesis, signer, []observationbatch.Sealed{v.sealed(t, 0), v.sealed(t, 2)}, time.Now(), false); err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	if strings.Contains(records.String(), "declared gap") || strings.Contains(records.String(), "verified from") {
+		t.Fatal("report lines leaked into the records output")
+	}
+	if !strings.Contains(report.String(), "declared gap") {
+		t.Fatal("the report must be on its own writer")
+	}
+}
+
+// A batch whose records and gaps leave a sequence uncovered is refused, not shown as coverage.
+func TestCoverageRefusesAHole(t *testing.T) {
+	h := observationbatch.Header{FirstSequence: 0, LastSequence: 3}
+	rec := func(seq uint64) observationbatch.Record { return observationbatch.Record{Sequence: seq} }
+	if err := checkCoverage(h, []observationbatch.Record{rec(0), rec(2), rec(3)}, nil); err == nil {
+		t.Fatal("a silent hole at sequence 1 must be refused")
+	}
+	gap := []observationbatch.Gap{{FirstSequence: 1, LastSequence: 1}}
+	if err := checkCoverage(h, []observationbatch.Record{rec(0), rec(2), rec(3)}, gap); err != nil {
+		t.Fatalf("a declared gap covers the hole: %v", err)
+	}
+	if err := checkCoverage(h, []observationbatch.Record{rec(0), rec(0), rec(2), rec(3)}, gap); err == nil {
+		t.Fatal("a duplicate record must be refused")
+	}
+}
+
+// A file over the sealed-file limit is refused before it is read.
+func TestOversizeSealedFileIsRefusedBeforeRead(t *testing.T) {
+	dir := t.TempDir()
+	big := make([]byte, maxSealedFileBytes+1)
+	if err := os.WriteFile(filepath.Join(dir, "big.sealed"), big, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSealedBatches(dir, 42, observationbatch.StreamStdout); err == nil {
+		t.Fatal("an oversize file must be refused")
+	}
+}
+
+// The reader's file path on the Agent's own output: readSealedBatches takes the .sealed
+// files the fetch leaves, and the report shows the gap the Agent declared.
+func TestReaderOverTheAgentWrittenFiles(t *testing.T) {
+	const dir = "../../pkg/tenantobjects/testdata/agent-written"
+	raw, err := os.ReadFile(filepath.Join(dir, "keys.json"))
+	if err != nil {
+		t.Fatalf("read keys: %v", err)
+	}
+	var k struct {
+		GenesisHex         string `json:"genesis_hex"`
+		RecipientSeedHex   string `json:"recipient_seed_hex"`
+		SignerPublicKeyHex string `json:"signer_public_key_hex"`
+		LeaseID            uint64 `json:"lease_id"`
+	}
+	if err := json.Unmarshal(raw, &k); err != nil {
+		t.Fatalf("parse keys: %v", err)
+	}
+	seed, _ := hex.DecodeString(k.RecipientSeedHex)
+	sk, err := hybridkem.NewPrivateKey(seed)
+	if err != nil {
+		t.Fatalf("recipient key: %v", err)
+	}
+	var genesis [32]byte
+	gb, _ := hex.DecodeString(k.GenesisHex)
+	copy(genesis[:], gb)
+	signer, _ := hex.DecodeString(k.SignerPublicKeyHex)
+
+	batches, err := readSealedBatches(dir, k.LeaseID, observationbatch.StreamStdout)
+	if err != nil {
+		t.Fatalf("read the Agent's files: %v", err)
+	}
+	if len(batches) != 3 {
+		t.Fatalf("read %d batches, want 3", len(batches))
+	}
+	var out, report bytes.Buffer
+	found, err := reportVerifiedLogs(&out, &report, sk, genesis, signer, batches, time.Now(), false)
+	if err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	if len(found.Gaps) != 1 {
+		t.Fatalf("gaps = %+v", found.Gaps)
+	}
+	if !strings.Contains(report.String(), "declared gap: sequences 1 through 1 were not recorded (1 records, 6 bytes dropped)") {
+		t.Fatalf("the Agent's gap is not in the report:\n%s", report.String())
+	}
+	if !strings.Contains(report.String(), "verified from sequence 0 through 5") {
+		t.Fatalf("coverage:\n%s", report.String())
 	}
 }
