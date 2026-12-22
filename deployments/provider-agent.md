@@ -119,6 +119,19 @@ The script (1) discovers the chain node's p2p identity from its logs, (2) export
 
 `tests/e2e/suites/60-agent-chain-verify.sh` carries the #228 E2E acceptance criteria: a push whose lease was never finalized on chain is refused `lease_absent` (which also carries the "push-without-lease" row and the "not yet finalized" reading — reads target the finalized head only); a real lease of *another* provider pushed to this Agent is refused `lease_provider_mismatch` (ADR-044's compromised-pusher threat row); the Agent is killed **literally** (SIGKILL) between local `RUNNING` and the on-chain confirmation, restarted, and its confirmation lands **exactly once** (ADR-044 required test 7's E2E half); and a disposable **pull-mode** Agent (Phase B) is the suite's only schedulable candidate for a submitted workload — the verified push deploys it while the Agent's finalized-chain watch loop discovers the same lease and converges on the local record, so push+pull deploy **exactly once** (asserted at the watcher's convergence log, the Control Plane's view, and the Docker container count). The rows are reported row by row per ADR-043 §2. `off`-mode equivalence is structural: the wiring is opt-in/default-off and no existing suite is modified; a full `tests/e2e/run.sh` matrix run proves it.
 
+### Eclipse rule for the light client (ADR-044 Amendment 5)
+
+The light client checks finality and state itself, so a boot peer cannot forge either. Keeping the Agent on a stale but valid view is the remaining risk, and the eclipse rule raises its cost. It needs two settings in the `chain:` section of `config.yaml`:
+
+- `chain_spec_sha256`: the sha256 (hex) of the chain spec file. The Agent refuses to start if the file does not match. Without it the Agent is *unpinned*, which counts as below the rule.
+- `min_boot_peers` (default 2): the number of distinct boot peers the spec must list. Peers are distinct when neither their peer id nor their address was already counted.
+
+`eclipse_enforcement` is `warn` by default in this release. Below the rule the Agent logs `ECLIPSE_RISK` and keeps taking new work. With `refuse` it refuses new deployments on both paths until the rule is met. Running workloads and signed stops are never affected.
+
+Two configured peers do not prove two honest ones. Finality proofs protect against forged state. The rule only makes keeping an Agent on stale state more expensive. The staleness bound (`max_finality_stale_secs`) refuses new work on its own in every mode.
+
+The staleness bound covers a finalized head that stops. It does not cover a head that is slowed down: a head that still moves, for example one block per limit, counts as healthy while each new block arrives inside the limit. A check on the finalized block's timestamp for that case is planned as a separate change.
+
 ### Phase B (pull) dispatch — `chain_mode: pull` (ADR-044 §4, issue #228)
 
 `pull` is Phase B's mode: **verify's checks and confirmations, plus the watch loop and the fail-closed abandon path**. The Agent then learns what to run from **finalized chain state**, not from the Control Plane:

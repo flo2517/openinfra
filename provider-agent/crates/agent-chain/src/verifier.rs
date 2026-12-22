@@ -202,6 +202,12 @@ pub enum ReadinessRefusal {
     FinalityLag { lag: u64, max: u64 },
     #[error("finalized head has not advanced for {stale_secs}s (bound {bound_secs}s): finality appears stalled")]
     FinalityStalled { stale_secs: u64, bound_secs: u64 },
+    #[error("ECLIPSE_RISK: {boot_peers} distinct boot peers (minimum {minimum}), chain spec pinned: {pinned}; new deployments are refused until the minimum and a pin are met (ADR-044 Amendment 5)")]
+    EclipseRisk {
+        boot_peers: usize,
+        minimum: usize,
+        pinned: bool,
+    },
 }
 
 /// The readiness gate as a pure function (design §3.2 check 0): runtime
@@ -445,7 +451,11 @@ pub trait ChainVerifier: Send + Sync {
             max_finality_lag,
             max_finality_stale,
         )
-        .map_err(ChainError::Readiness)
+        .map_err(ChainError::Readiness)?;
+        match crate::eclipse::eclipse_refusal(self.eclipse_guard().as_ref()) {
+            Some(refusal) => Err(ChainError::Readiness(refusal)),
+            None => Ok(()),
+        }
     }
 
     /// The runtime versions this verifier accepts. Build-time constants
@@ -463,6 +473,12 @@ pub trait ChainVerifier: Send + Sync {
     /// wall-clock bound"): the finalized head must have advanced within this
     /// window.
     fn max_finality_stale(&self) -> Duration;
+
+    /// ADR-044 Amendment 5: the eclipse rule's state for this source. `None`
+    /// for a source with no boot peers (the operator node).
+    fn eclipse_guard(&self) -> Option<crate::eclipse::EclipseGuard> {
+        None
+    }
 }
 
 #[cfg(test)]
