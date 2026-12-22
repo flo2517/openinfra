@@ -343,6 +343,23 @@ pub trait ChainVerifier: Send + Sync {
     /// (OptionQuery/ValueQuery absence), never an error.
     async fn read_storage_finalized(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ChainError>;
 
+    /// The active Network Validator set at the verified finalized head
+    /// (`pallet_network_validator::ActiveValidatorSet`). The chain is the only
+    /// authority for who may challenge an Agent when the source is a chain
+    /// client (ADR-013 amendment, validator allowlist). An absent value is an
+    /// empty set, never an error.
+    async fn read_active_validator_set(&self) -> Result<Vec<[u8; 32]>, ChainError> {
+        let value = self
+            .read_storage_finalized(&crate::codec::active_validator_set_storage_key())
+            .await?;
+        match value {
+            None => Ok(Vec::new()),
+            Some(bytes) => {
+                crate::codec::decode_active_validator_set(&bytes).map_err(ChainError::Decode)
+            }
+        }
+    }
+
     /// Enumerate storage keys under a prefix at the verified finalized head
     /// (`state_getKeysPaged`), at most `count` per call, optionally resuming
     /// after `start_key` (the pagination seam; `None` = from the beginning of
