@@ -5666,10 +5666,10 @@ mod tests {
     /// references, never by image id, never forced.
     mod image_layer_references {
         use super::*;
-        use agent_core::TenantAccount;
         use agent_core::lease_layers::{
             canonical_manifest, reference_for, Digest, LeaseKey, LeaseLayers,
         };
+        use agent_core::TenantAccount;
         use std::sync::RwLock;
 
         const MIRROR: &str = "127.0.0.1:5055";
@@ -5899,7 +5899,6 @@ mod tests {
             );
             assert!(engine.removed_images.lock().unwrap().is_empty());
         }
-
     }
 }
 
