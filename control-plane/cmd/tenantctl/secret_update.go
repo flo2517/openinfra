@@ -6,7 +6,7 @@ package main
 // signature for the Agent), and PUT it to one mailbox.
 //
 //	tenantctl secret-update --wallet <seed> --tsi-seed <file> --chain <json-rpc> \
-//	    --mailbox <url> --lease-id <n> --provider <hex32> --secret-name <name> \
+//	    --mailbox <url> --lease-id <n> [--provider <hex32>] --secret-name <name> \
 //	    --value-file <file> --version <n> --not-after <block>
 //
 // The value is sealed to the provider's published encryption key (HPKE X-Wing,
@@ -24,6 +24,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -127,7 +128,7 @@ func runSecretUpdate(args []string) error {
 	notAfter := flags.Uint64("not-after", 0, "the block number after which the Agent must refuse this update")
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are not verified against finalized headers (ADR-062 §4 Stage A)")
 	flags.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: tenantctl secret-update --wallet <seed> --tsi-seed <file> --chain <json-rpc> --mailbox <url> --lease-id <n> --provider <hex32> --secret-name <name> --value-file <file> --version <n> --not-after <block>")
+		fmt.Fprintln(os.Stderr, "usage: tenantctl secret-update --wallet <seed> --tsi-seed <file> --chain <json-rpc> --mailbox <url> --lease-id <n> [--provider <hex32>] --secret-name <name> --value-file <file> --version <n> --not-after <block>")
 		flags.PrintDefaults()
 	}
 	genesisOpts := genesisFlags(flags)
@@ -135,7 +136,7 @@ func runSecretUpdate(args []string) error {
 		return err
 	}
 	var missing []string
-	for name, v := range map[string]string{"--wallet": *walletPath, "--tsi-seed": *tsiPath, "--chain": *chainRPC, "--mailbox": *mailboxURL, "--provider": *providerHex, "--secret-name": *secretName, "--value-file": *valuePath} {
+	for name, v := range map[string]string{"--wallet": *walletPath, "--tsi-seed": *tsiPath, "--chain": *chainRPC, "--mailbox": *mailboxURL, "--secret-name": *secretName, "--value-file": *valuePath} {
 		if v == "" {
 			missing = append(missing, name)
 		}
@@ -152,26 +153,33 @@ func runSecretUpdate(args []string) error {
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required flags: %s", strings.Join(missing, ", "))
 	}
-	provider, err := hex.DecodeString(strings.TrimPrefix(*providerHex, "0x"))
-	if err != nil || len(provider) != 32 {
-		return errors.New("--provider must be 32 bytes as hex")
+	// --provider is optional: the provider is taken from the lease on chain, and the
+	// flag only cross-checks it (SV2).
+	var providerCheck []byte
+	if *providerHex != "" {
+		decoded, err := hex.DecodeString(strings.TrimPrefix(*providerHex, "0x"))
+		if err != nil || len(decoded) != 32 {
+			return errors.New("--provider must be 32 bytes as hex")
+		}
+		providerCheck = decoded
 	}
 	seed, err := loadWalletSeed(*walletPath)
 	if err != nil {
 		return err
 	}
 	defer zeroBytes(seed)
-	tsiSeed, err := compositesig.ReadSeedFile(*tsiPath)
+	tsiSeed, err := compositesig.ReadCompositeSeedFile(*tsiPath)
 	if err != nil {
 		return fmt.Errorf("read the TSI seed: %w", err)
 	}
+	defer zeroBytes(tsiSeed)
 	tsiKey, err := compositesig.NewPrivateKey(compositesig.Composite65, tsiSeed)
 	if err != nil {
 		return fmt.Errorf("the TSI seed: %w", err)
 	}
-	value, err := os.ReadFile(*valuePath)
+	value, err := readValueFile(*valuePath)
 	if err != nil {
-		return fmt.Errorf("read the value file: %w", err)
+		return err
 	}
 	defer zeroBytes(value)
 
@@ -195,8 +203,38 @@ func runSecretUpdate(args []string) error {
 	if err != nil {
 		return fmt.Errorf("the signatures bind the chain's genesis: %w", err)
 	}
-	var providerID [32]byte
-	copy(providerID[:], provider)
+	// The lease is read at the finalized head (SV2): the wallet must be its consumer,
+	// the lease must be Active, and the provider is the lease's own.
+	lease, leaseFound, err := client.Lease(ctx, *leaseID)
+	if err != nil {
+		return fmt.Errorf("read lease %d: %w", *leaseID, err)
+	}
+	if !leaseFound {
+		return fmt.Errorf("lease %d does not exist at the finalized head: no update is sent", *leaseID)
+	}
+	consumerKey := ed25519.NewKeyFromSeed(seed)
+	consumer := consumerKey.Public().(ed25519.PublicKey)
+	if lease.State != leaseStateActive {
+		return fmt.Errorf("lease %d is not active (state %d): no update is sent", *leaseID, lease.State)
+	}
+	if !bytes.Equal(lease.Consumer[:], consumer) {
+		return errors.New("the wallet is not this lease's consumer: no update is sent")
+	}
+	if providerCheck != nil && !bytes.Equal(providerCheck, lease.Provider[:]) {
+		return errors.New("--provider is not this lease's provider: no update is sent")
+	}
+	providerID := lease.Provider
+	// The deadline is a real block: after the finalized head, and within a bounded window.
+	head, err := finalizedHeadNumber(ctx, client)
+	if err != nil {
+		return err
+	}
+	if *notAfter <= head {
+		return fmt.Errorf("--not-after %d is at or behind the finalized head %d: no update is sent", *notAfter, head)
+	}
+	if *notAfter-head > secretUpdateMaxWindowBlocks {
+		return fmt.Errorf("--not-after %d is more than %d blocks past the finalized head %d: no update is sent", *notAfter, secretUpdateMaxWindowBlocks, head)
+	}
 	encBytes, found, err := client.EncryptionKey(ctx, providerID)
 	if err != nil {
 		return fmt.Errorf("read the provider's encryption key: %w", err)
@@ -209,7 +247,7 @@ func runSecretUpdate(args []string) error {
 		return fmt.Errorf("the provider's encryption key: %w", err)
 	}
 
-	req, err := buildSecretUpdate(genesis, *leaseID, *secretName, *version, *notAfter, value, providerKey, ed25519.NewKeyFromSeed(seed), tsiKey)
+	req, err := buildSecretUpdate(genesis, *leaseID, *secretName, *version, *notAfter, value, providerKey, consumerKey, tsiKey)
 	if err != nil {
 		return err
 	}
@@ -222,4 +260,54 @@ func runSecretUpdate(args []string) error {
 		return fmt.Errorf("the mailbox refused the secret update (HTTP %d)", status)
 	}
 	return nil
+}
+
+// leaseStateActive is the lease state byte of an Active lease (pallet-lease).
+const leaseStateActive = 1
+
+// secretUpdateMaxWindowBlocks bounds how far past the finalized head a SecretUpdate's
+// deadline may lie (SV3): a deadline far ahead would keep an old update usable for long.
+const secretUpdateMaxWindowBlocks = 14400
+
+// finalizedHeadNumber reads the finalized head's block number.
+func finalizedHeadNumber(ctx context.Context, client *tenantclient.Client) (uint64, error) {
+	hash, err := client.FinalizedHead(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("read the finalized head: %w", err)
+	}
+	header, err := client.RPC().HeaderAt(ctx, hash)
+	if err != nil {
+		return 0, fmt.Errorf("read the finalized header: %w", err)
+	}
+	number, err := strconv.ParseUint(strings.TrimPrefix(header.Number, "0x"), 16, 64)
+	if err != nil {
+		return 0, fmt.Errorf("the finalized header's number: %w", err)
+	}
+	return number, nil
+}
+
+// readValueFile reads the value, refusing a file over the limit before reading it
+// (the size is checked first, and the read itself is bounded).
+func readValueFile(path string) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("read the value file: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("read the value file: %w", err)
+	}
+	if info.Size() > MaxSecretValueBytes {
+		return nil, fmt.Errorf("the value file is over %d bytes", MaxSecretValueBytes)
+	}
+	value, err := io.ReadAll(io.LimitReader(file, MaxSecretValueBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read the value file: %w", err)
+	}
+	if len(value) > MaxSecretValueBytes {
+		zeroBytes(value)
+		return nil, fmt.Errorf("the value file is over %d bytes", MaxSecretValueBytes)
+	}
+	return value, nil
 }
