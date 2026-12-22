@@ -430,6 +430,8 @@ impl<S: BatchStore> BatchWriter<S> {
             });
         }
         let name = object_name(header.lease_id, header.stream, header.first_sequence);
+        // The store refuses other bytes at a name it already holds (Conflict), so a chain
+        // that diverged from the store is never forked over (OW1b).
         self.store.put(&name, &encode_sealed(&sealed))?;
         let advanced = ChainState {
             started: true,

@@ -128,6 +128,7 @@ struct Drops {
     bytes: AtomicU64,
     frozen: AtomicBool,
     refusals: AtomicU64,
+    diverged: AtomicBool,
 }
 
 /// A stream's health: whether a batch is frozen waiting for the store, and how many
@@ -136,6 +137,8 @@ struct Drops {
 pub struct StreamHealth {
     pub frozen: bool,
     pub refusals: u64,
+    /// The store holds other bytes at the next sequence: the stream stopped sealing.
+    pub diverged: bool,
 }
 
 /// The result of [`PipelineSender::offer`].
@@ -184,6 +187,7 @@ impl PipelineSender {
         StreamHealth {
             frozen: self.drops.frozen.load(Ordering::SeqCst),
             refusals: self.drops.refusals.load(Ordering::Relaxed),
+            diverged: self.drops.diverged.load(Ordering::SeqCst),
         }
     }
 
@@ -374,8 +378,8 @@ impl Worker {
             // Already covered by a recorded batch, or a repeat: nothing new.
             return;
         }
-        if pending.frozen {
-            // The attempted batch's bytes are fixed. This record is counted as dropped; the
+        if pending.frozen || self.drops.diverged.load(Ordering::SeqCst) {
+            // The attempted batch's bytes are fixed, or the stream stopped sealing. This record is counted as dropped; the
             // hole it leaves is declared in a later range, once the pending batch is through.
             self.drops.records.fetch_add(1, Ordering::Relaxed);
             self.drops
@@ -417,6 +421,9 @@ impl Worker {
     /// The retry runs on the flush interval, so it never blocks the workload.
     fn flush<S: BatchStore>(&self, writer: &mut BatchWriter<S>, pending: &mut Pending) {
         let Some(first) = pending.first else { return };
+        if self.drops.diverged.load(Ordering::SeqCst) {
+            return;
+        }
         if pending.frozen {
             if pending.next_retry.is_some_and(|at| Instant::now() < at) {
                 return;
@@ -436,6 +443,10 @@ impl Worker {
                     self.drops.frozen.store(false, Ordering::SeqCst);
                     pending.frozen = false;
                 }
+                Err(ChainError::Conflict(name)) => {
+                    self.drops.diverged.store(true, Ordering::SeqCst);
+                    warn!(%name, "chain diverged from the store; the stream stopped sealing");
+                }
                 Err(error) => {
                     self.drops.refusals.fetch_add(1, Ordering::Relaxed);
                     pending.retry_delay =
@@ -454,6 +465,10 @@ impl Worker {
         };
         match writer.write(header, &pending.records, &pending.gaps) {
             Ok(_) => *pending = Pending::default(),
+            Err(ChainError::Conflict(name)) => {
+                self.drops.diverged.store(true, Ordering::SeqCst);
+                warn!(%name, "chain diverged from the store; the stream stopped sealing");
+            }
             Err(error) => {
                 warn!(%error, first, last = pending.last, "observation batch write refused; frozen until it is written");
                 self.drops.refusals.fetch_add(1, Ordering::Relaxed);
@@ -873,6 +888,53 @@ mod tests {
 
         let names = store.inner.names();
         assert_no_silent_gap(&f, &store.inner, &names, 39);
+    }
+
+    #[test]
+    fn a_store_holding_other_bytes_at_the_next_name_stops_the_stream_as_diverged() {
+        let f = fixture();
+        let inner = MemoryStore::new();
+        inner
+            .put(
+                &crate::observation_chain::object_name(LEASE, Stream::Stdout, 0),
+                b"other chain",
+            )
+            .unwrap();
+        let store = Arc::new(FlakyStore {
+            inner,
+            failures: AtomicU32::new(0),
+        });
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(2),
+            &slots(),
+        )
+        .unwrap();
+        running.sender.offer(record(0));
+        running.sender.offer(record(1));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !running.sender.health().diverged && Instant::now() < deadline {
+            thread::sleep(FLUSH);
+        }
+        assert!(running.sender.health().diverged);
+        assert!(!running.sender.health().frozen);
+        running.finish();
+        assert_eq!(
+            store
+                .inner
+                .get(&crate::observation_chain::object_name(
+                    LEASE,
+                    Stream::Stdout,
+                    0
+                ))
+                .unwrap()
+                .unwrap(),
+            b"other chain",
+            "the other chain's object is not overwritten"
+        );
     }
 
     #[test]
