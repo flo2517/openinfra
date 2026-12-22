@@ -167,3 +167,38 @@ func TestAMalformedPathIsRefused(t *testing.T) {
 		t.Fatalf("want 400, got %d", rec.Code)
 	}
 }
+
+func TestTheIdenticalRecordAgainIsAcceptedAndADifferentOneAtTheSameTimeIsNot(t *testing.T) {
+	wire, key := epRecord(t, 8, epNow-5, "a:1")
+	other, _ := epRecord(t, 8, epNow-5, "b:1")
+	s := storeAt(registry(key))
+	if _, err := s.Put(wire, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(wire, nil); err != nil {
+		t.Fatalf("the identical record again must be accepted, got %v", err)
+	}
+	if _, err := s.Put(other, nil); !errors.Is(err, ErrRecordStale) {
+		t.Fatalf("a different record at the same signed_at must be refused, got %v", err)
+	}
+}
+
+// A mailbox that restarts loses its memory. The Agent's next re-send of its
+// current bytes refills it, with no new signature.
+func TestAMailboxThatLostItsMemoryIsRefilledByTheAgentsResend(t *testing.T) {
+	wire, key := epRecord(t, 9, epNow-5, "203.0.113.5:7443")
+	before := storeAt(registry(key))
+	if _, err := before.Put(wire, nil); err != nil {
+		t.Fatal(err)
+	}
+	after := storeAt(registry(key)) // the restart: an empty store
+	if _, ok := after.Get(key); ok {
+		t.Fatal("a restarted store starts empty")
+	}
+	if _, err := after.Put(wire, nil); err != nil {
+		t.Fatalf("the Agent's resend must refill the store, got %v", err)
+	}
+	if got, ok := after.Get(key); !ok || !bytes.Equal(got, wire) {
+		t.Fatal("the store must hold the resent record")
+	}
+}

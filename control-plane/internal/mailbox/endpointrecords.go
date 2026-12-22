@@ -1,6 +1,7 @@
 package mailbox
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -22,7 +23,8 @@ import (
 //
 // One record per provider key. Ordering is by signed_at alone: a PUT whose
 // signed_at is not newer than the stored one is refused (409), never
-// overwritten. The store is in memory, like SecretUpdateStore; providers
+// overwritten, except that the identical bytes again are accepted (204), so
+// an Agent can re-send its current record to refill a mailbox that restarted. The store is in memory, like SecretUpdateStore; providers
 // republish on a timer, so a restart costs one publication interval.
 //
 // Refusals: 400 malformed path or unreadable body, 403 the record does not
@@ -97,6 +99,12 @@ func (s *EndpointRecordStore) Put(wire []byte, want *[32]byte) ([32]byte, error)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if held, ok := s.signedAt[rec.ProviderPublicKey]; ok {
+		// The same bytes again are a success: an Agent re-sends its current
+		// record every few minutes, so a mailbox that lost its memory is
+		// refilled within minutes, not at the next signing.
+		if rec.SignedAt == held && bytes.Equal(s.records[rec.ProviderPublicKey], wire) {
+			return rec.ProviderPublicKey, nil
+		}
 		if rec.SignedAt <= held {
 			return zero, ErrRecordStale
 		}
