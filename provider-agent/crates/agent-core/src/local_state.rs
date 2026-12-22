@@ -33,6 +33,8 @@ const BOND_SATISFIED_KEY_PREFIX: &[u8] = b"bond_satisfied_observed/genesis/";
 // Pre-#331 unkeyed key. Read only by legacy_bond_satisfied_marker_present (#355).
 const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
 const WORKLOAD_TREE: &str = "workloads-v1";
+/// Lease id to the spec commitment its workload was deployed from.
+const COMMITMENT_TREE: &str = "deployed-commitments-v1";
 const EVENT_HEAD_TREE: &str = "event_heads";
 const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
 const EVENT_OUTBOX_TREE: &str = "event_outbox";
@@ -378,6 +380,7 @@ pub struct LocalState {
     metering: sled::Tree,
     functions: sled::Tree,
     rotations: sled::Tree,
+    commitments: sled::Tree,
     event_heads: sled::Tree,
     event_outbox: sled::Tree,
     pending_attestations: sled::Tree,
@@ -391,6 +394,7 @@ impl LocalState {
         let metering = database.open_tree(METERING_TREE)?;
         let functions = database.open_tree(FUNCTION_TREE)?;
         let rotations = database.open_tree(ROTATION_TREE)?;
+        let commitments = database.open_tree(COMMITMENT_TREE)?;
         let event_heads = database.open_tree(EVENT_HEAD_TREE)?;
         let event_outbox = database.open_tree(EVENT_OUTBOX_TREE)?;
         let pending_attestations = database.open_tree(PENDING_ATTESTATION_TREE)?;
@@ -400,6 +404,7 @@ impl LocalState {
             metering,
             functions,
             rotations,
+            commitments,
             event_heads,
             event_outbox,
             pending_attestations,
@@ -772,6 +777,28 @@ impl LocalState {
             return Err(LocalStateError::WorkloadCapacity(max_active));
         }
         Ok(())
+    }
+
+    /// Records the on-chain spec commitment a lease's workload was deployed
+    /// from, once the verified deploy succeeded.
+    pub fn store_deployed_commitment(
+        &self,
+        lease_id: &str,
+        commitment: &[u8; 32],
+    ) -> Result<(), LocalStateError> {
+        self.commitments
+            .insert(lease_id.as_bytes(), commitment.as_slice())?;
+        self.commitments.flush()?;
+        Ok(())
+    }
+
+    /// `None` when no verified deploy was recorded for the lease, or the
+    /// stored value is not a commitment.
+    pub fn deployed_commitment(&self, lease_id: &str) -> Result<Option<[u8; 32]>, LocalStateError> {
+        Ok(self
+            .commitments
+            .get(lease_id.as_bytes())?
+            .and_then(|value| value.as_ref().try_into().ok()))
     }
 
     /// Record a lease's rotation binding at deploy (ADR-051 §4). Write-once:

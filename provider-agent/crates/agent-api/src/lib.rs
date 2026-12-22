@@ -215,6 +215,12 @@ pub trait Executor: Send + Sync {
     ) -> anyhow::Result<String> {
         self.deploy(req).await
     }
+    /// Starts again the kept container of a failed workload whose tenant is
+    /// `consumer`. The caller has checked the finalized lease. Returns whether
+    /// it started one.
+    async fn restart_kept(&self, _workload_id: &str, _consumer: [u8; 32]) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     async fn stop(&self, workload_id: &str) -> anyhow::Result<()>;
     async fn get_status(&self, workload_id: &str) -> anyhow::Result<WorkloadStatus>;
     /// `now`/`max_period_seconds` are passed down rather than read

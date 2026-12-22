@@ -1297,7 +1297,7 @@ async fn handle_start(dev: bool) -> Result<()> {
                 Arc::clone(&local_state),
                 abandon_submitter,
                 delivery,
-                Some(Arc::new(ExecutorTerminalStop(Arc::clone(&executor)))),
+                Some(Arc::new(ExecutorLeaseActions(Arc::clone(&executor)))),
             );
             info!(
                 mailboxes = config.chain.mailboxes.len(),
@@ -2880,15 +2880,23 @@ fn control_plane_client_identity(state: &LocalState) -> Result<Option<(String, S
         .map(|leaf| (leaf.certificate_pem, leaf.private_key_pem)))
 }
 
-/// ADR-043 K5: the pull watcher's terminal-lease sweep stops a container
-/// through the executor (the same stop the gRPC Stop path runs).
-struct ExecutorTerminalStop(Arc<dyn agent_api::Executor>);
+/// The pull watcher's actions on a deployed workload go through the executor:
+/// the stop the gRPC Stop path runs (ADR-043 K5), and the restart of a kept
+/// container (ADR-079 §4).
+struct ExecutorLeaseActions(Arc<dyn agent_api::Executor>);
 
 #[async_trait::async_trait]
-impl agent_chain::pull::TerminalStop for ExecutorTerminalStop {
+impl agent_chain::pull::LeaseActions for ExecutorLeaseActions {
     async fn stop_workload(&self, workload_id: &str) -> Result<(), String> {
         self.0
             .stop(workload_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool, String> {
+        self.0
+            .restart_kept(workload_id, consumer)
             .await
             .map_err(|error| error.to_string())
     }

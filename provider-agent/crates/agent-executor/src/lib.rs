@@ -212,6 +212,11 @@ pub trait ContainerEngine: Send + Sync {
     async fn never_started(&self, _container_id: &str) -> Result<bool, ExecutorError> {
         Ok(false)
     }
+    /// Whether the container ran to a clean end: it exited with status 0 while
+    /// this host has been up. One that went down with the host did not.
+    async fn exited_cleanly(&self, _container_id: &str) -> Result<bool, ExecutorError> {
+        Ok(false)
+    }
     async fn remove(&self, container_id: &str) -> Result<(), ExecutorError>;
     /// Removes a container and leaves its volumes on the host.
     async fn remove_keeping_volumes(&self, container_id: &str) -> Result<(), ExecutorError>;
@@ -1573,6 +1578,20 @@ impl ContainerEngine for BollardEngine {
             && state.started_at.as_deref() == Some("0001-01-01T00:00:00Z"))
     }
 
+    async fn exited_cleanly(&self, container_id: &str) -> Result<bool, ExecutorError> {
+        let response = self
+            .docker
+            .inspect_container(container_id, None)
+            .await
+            .map_err(container_error)?;
+        let state = response.state.unwrap_or_default();
+        Ok(finished_cleanly(
+            state.exit_code,
+            state.finished_at.as_deref(),
+            host_boot_time(),
+        ))
+    }
+
     async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError> {
         let response = self
             .docker
@@ -2830,7 +2849,9 @@ impl DockerExecutor {
             };
             match self.engine.inspect(container_id).await {
                 Ok(observation) => {
-                    if observation.running {
+                    if observation.running && runs_without_its_rules(&record) {
+                        // It stays Failed; the lease pass stops it.
+                    } else if observation.running {
                         // ADR-079 §6: a change of the setting or of the excluded
                         // accounts does not move a running container.
                         let recorded =
@@ -2879,7 +2900,10 @@ impl DockerExecutor {
                     warn!(workload_id = %record.workload_id, %error, "persisted container is unavailable");
                     // Its volumes may be the tenant's only copy: they stay until
                     // the stop, or the end of the lease (ADR-079 §4).
-                    record.phase = WorkloadPhase::Lost;
+                    // A failed one stays failed: it keeps its slot.
+                    if record.phase != WorkloadPhase::Failed {
+                        record.phase = WorkloadPhase::Lost;
+                    }
                 }
             }
             // ADR-034 §3: drift detection for this record's Cinder
@@ -2966,6 +2990,7 @@ impl DockerExecutor {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_secs() as i64)
             .unwrap_or(0);
+        self.stop_unenforced().await?;
         let mut stopped = Vec::new();
         for record in self.state.workloads()? {
             // A failed workload is stopped too: its container, or one that
@@ -3064,6 +3089,41 @@ pub async fn collect_workload_bandwidth(
         }
     }
     readings
+}
+
+/// Exit status 0 reached since the host booted. A time that cannot be read
+/// counts as reached: in doubt the workload is not run a second time.
+fn finished_cleanly(exit_code: Option<i64>, finished_at: Option<&str>, boot: Option<i64>) -> bool {
+    if exit_code != Some(0) {
+        return false;
+    }
+    let finished = finished_at.and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok());
+    match (finished, boot) {
+        // Docker's zero time: it never ran.
+        (Some(finished), _) if finished.timestamp() <= 0 => false,
+        (Some(finished), Some(boot)) => finished.timestamp() >= boot,
+        _ => true,
+    }
+}
+
+/// Seconds since the epoch at which this host booted.
+fn host_boot_time() -> Option<i64> {
+    std::fs::read_to_string("/proc/stat")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Whether the record says its container must not be running: its security
+/// rules were never installed and it failed.
+fn runs_without_its_rules(record: &WorkloadRecord) -> bool {
+    record.runtime == WorkloadRuntime::Container
+        && record.phase == WorkloadPhase::Failed
+        && record.security_group_rules.is_some()
+        && !record.security_groups_applied
 }
 
 /// The account whose own network the workload's container is on, if any.
@@ -3173,34 +3233,7 @@ impl DockerExecutor {
             }
         }
 
-        // ADR-079: nothing is created or started on a host that does not
-        // enforce the network policy. The record, not this call, says which
-        // network the workload is on.
-        let recorded = tenant_on_its_network(&record).map(TenantAccount::from_committed_lease);
-        let grant = self.tenant_policy.grant(recorded);
-        // The record predates a change of the setting or of the excluded
-        // accounts. Without a container yet, the shared network is stricter; an
-        // existing one is on the tenant's network and is not started there.
-        if recorded.is_some() && grant.is_none() && record.container_id.is_none() {
-            record.tenant_network = false;
-        }
-        let isolation = match grant {
-            Some(grant) => self.engine.ensure_tenant_network(&grant).await.map(Some),
-            None if record.tenant_network => Err(ExecutorError::InvalidRequest(format!(
-                "workload {} is on a network its account no longer gets: stop it and deploy \
-                 it again",
-                record.workload_id
-            ))),
-            None => self.engine.verify_isolation().await.map(|()| None),
-        };
-        match isolation {
-            Ok(network) => spec.network = network,
-            Err(error) => {
-                record.phase = WorkloadPhase::Failed;
-                self.state.store_workload(&record)?;
-                return Err(error.into());
-            }
-        }
+        spec.network = self.place_on_network(&mut record).await?;
 
         // ADR-054 §4: assign (or re-check) devices before anything is created
         // or started. Fail closed: never run with fewer GPUs than requested.
@@ -3316,6 +3349,48 @@ impl DockerExecutor {
             }
         };
 
+        self.start_and_confirm(&mut record, &container_id).await?;
+        Ok(container_id)
+    }
+
+    /// ADR-079: nothing is created or started on a host that does not enforce
+    /// the network policy. The record, not the call, says which network the
+    /// workload is on.
+    async fn place_on_network(&self, record: &mut WorkloadRecord) -> Result<Option<TenantNetwork>> {
+        let recorded = tenant_on_its_network(record).map(TenantAccount::from_committed_lease);
+        let grant = self.tenant_policy.grant(recorded);
+        // The record predates a change of the setting or of the excluded
+        // accounts. Without a container yet, the shared network is stricter; an
+        // existing one is on the tenant's network and is not started there.
+        if recorded.is_some() && grant.is_none() && record.container_id.is_none() {
+            record.tenant_network = false;
+        }
+        let isolation = match grant {
+            Some(grant) => self.engine.ensure_tenant_network(&grant).await.map(Some),
+            None if record.tenant_network => Err(ExecutorError::InvalidRequest(format!(
+                "workload {} is on a network its account no longer gets: stop it and deploy \
+                 it again",
+                record.workload_id
+            ))),
+            None => self.engine.verify_isolation().await.map(|()| None),
+        };
+        match isolation {
+            Ok(network) => Ok(network),
+            Err(error) => {
+                record.phase = WorkloadPhase::Failed;
+                self.state.store_workload(record)?;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Starts an existing container and reports success only once Docker says
+    /// it runs, under its rate limit and security rules.
+    async fn start_and_confirm(
+        &self,
+        record: &mut WorkloadRecord,
+        container_id: &str,
+    ) -> Result<()> {
         // A retried record may still say Failed or Lost: it takes its slot,
         // and becomes subject to lease expiry, before the container runs. A
         // start gives it a new interface, which carries no rules and no
@@ -3323,7 +3398,7 @@ impl DockerExecutor {
         record.phase = WorkloadPhase::Starting;
         record.rate_limited = false;
         record.security_groups_applied = false;
-        self.state.store_workload(&record)?;
+        self.state.store_workload(record)?;
         // The workload's own named volumes: a pass that reads one holds it.
         let volume_names: Vec<&str> = record
             .volume_mounts
@@ -3335,28 +3410,27 @@ impl DockerExecutor {
         } else {
             agent_core::gate::StartMounts::Volumes(&volume_names)
         };
-        if let Err(error) = self.engine.start(&container_id, mounts).await {
-            self.abandon_failed_start(&mut record).await;
+        if let Err(error) = self.engine.start(container_id, mounts).await {
+            self.abandon_failed_start(record).await;
             record.phase = WorkloadPhase::Failed;
-            self.state.store_workload(&record)?;
+            self.state.store_workload(record)?;
             self.erase_secrets(&record.workload_id);
             return Err(error.into());
         }
-        let observation = self.engine.inspect(&container_id).await?;
+        let observation = self.engine.inspect(container_id).await?;
         if !observation.running {
-            self.abandon_failed_start(&mut record).await;
+            self.abandon_failed_start(record).await;
             record.phase = WorkloadPhase::Failed;
-            self.state.store_workload(&record)?;
+            self.state.store_workload(record)?;
             self.erase_secrets(&record.workload_id);
-            return Err(ExecutorError::StateConfirmation(container_id).into());
+            return Err(ExecutorError::StateConfirmation(container_id.to_string()).into());
         }
         // ADR-025 §3: the fourth quota, applied only now that Docker has
         // actually allocated the container's veth pair (start + a
         // confirmed running observation, same ordering the ADR requires).
         // See apply_rate_limit_if_needed's doc comment for why a failure
         // here does not fail deploy() or mark the workload Failed.
-        self.apply_rate_limit_if_needed(&mut record, &container_id)
-            .await;
+        self.apply_rate_limit_if_needed(record, container_id).await;
         // ADR-035 §3: installed at the same point, same ordering
         // guarantee (container start + confirmed running observation) --
         // "There is no window where the interface exists with an implicit
@@ -3365,19 +3439,91 @@ impl DockerExecutor {
         // apply_security_groups_or_fail's own doc comment for the full
         // reasoning.
         if let Err(error) = self
-            .apply_security_groups_or_fail(&mut record, &container_id)
+            .apply_security_groups_or_fail(record, container_id)
             .await
         {
-            self.abandon_failed_start(&mut record).await;
+            self.abandon_failed_start(record).await;
             record.phase = WorkloadPhase::Failed;
-            self.state.store_workload(&record)?;
+            self.state.store_workload(record)?;
             self.erase_secrets(&record.workload_id);
             return Err(error.into());
         }
         record.phase = WorkloadPhase::Running;
-        self.state.store_workload(&record)?;
+        self.state.store_workload(record)?;
         info!(workload_id = %record.workload_id, %container_id, "Docker confirmed workload running");
-        Ok(container_id)
+        Ok(())
+    }
+
+    /// Starts again the kept container of a failed workload of `consumer`,
+    /// with the checks of a first start (ADR-079 §4). Nothing is created: its
+    /// image, limits, mounts and data are those of the verified deploy.
+    /// Returns whether it started one.
+    async fn restart_locked(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool> {
+        let mut record = match self.state.workload(workload_id) {
+            Ok(record) => record,
+            Err(LocalStateError::WorkloadNotFound(_)) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if record.runtime != WorkloadRuntime::Container
+            || record.phase != WorkloadPhase::Failed
+            || record.tenant != Some(consumer)
+        {
+            return Ok(false);
+        }
+        let Some(container_id) = record.container_id.clone() else {
+            return Ok(false);
+        };
+        match self.engine.inspect(&container_id).await {
+            Ok(observation) if observation.running => return Ok(false),
+            Ok(_) => {}
+            Err(ExecutorError::NotFound(_)) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        if self.engine.exited_cleanly(&container_id).await? {
+            return Ok(false);
+        }
+        self.refuse_volumes_being_deleted(&record.volume_mounts)?;
+        self.place_on_network(&mut record).await?;
+        if !record.gpu_devices.is_empty() {
+            let count = record.gpu_devices.len();
+            self.assign_gpus(&mut record, count).await?;
+        }
+        self.start_and_confirm(&mut record, &container_id).await?;
+        Ok(true)
+    }
+
+    /// A container whose security rules could not be installed, and that could
+    /// then be neither stopped nor removed, is stopped here (ADR-079 §4).
+    async fn stop_unenforced(&self) -> Result<()> {
+        let _guard = self.operation_lock.lock().await;
+        for record in self.state.workloads()? {
+            if !runs_without_its_rules(&record) {
+                continue;
+            }
+            let Some(container_id) = record.container_id.as_deref() else {
+                continue;
+            };
+            let running = match self.engine.inspect(container_id).await {
+                Ok(observation) => observation.running,
+                Err(ExecutorError::NotFound(_)) => false,
+                Err(error) => {
+                    warn!(workload_id = %record.workload_id, %error, "cannot tell whether a workload without its security rules still runs");
+                    continue;
+                }
+            };
+            if !running {
+                continue;
+            }
+            match self.engine.stop(container_id).await {
+                Ok(()) => {
+                    warn!(workload_id = %record.workload_id, "stopped a workload that ran without its security rules");
+                }
+                Err(error) => {
+                    error!(workload_id = %record.workload_id, %error, "a workload still runs without its security rules; will retry on the next pass");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Removes a tenant's network once none of their workloads has a
@@ -3449,6 +3595,11 @@ impl Executor for DockerExecutor {
         tenant: TenantAccount,
     ) -> Result<String> {
         self.deploy_and_tidy(request, Some(tenant)).await
+    }
+
+    async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool> {
+        let _guard = self.operation_lock.lock().await;
+        self.restart_locked(workload_id, consumer).await
     }
 
     async fn stop(&self, workload_id: &str) -> Result<()> {
@@ -3730,6 +3881,10 @@ impl Executor for RoutingExecutor {
         }
     }
 
+    async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool> {
+        self.docker.restart_kept(workload_id, consumer).await
+    }
+
     async fn stop(&self, workload_id: &str) -> Result<()> {
         let runtime = self.runtime_of(workload_id);
         self.executor_for(runtime)?.stop(workload_id).await
@@ -3834,6 +3989,10 @@ mod tests {
         ruled: StdMutex<std::collections::HashSet<String>>,
         limited: StdMutex<std::collections::HashSet<String>>,
         removed_keeping_volumes: StdMutex<Vec<String>>,
+        // Set to make remove_keeping_volumes() fail.
+        fail_remove: std::sync::atomic::AtomicBool,
+        // The containers that ran to a clean end.
+        clean_exits: StdMutex<std::collections::HashSet<String>>,
     }
 
     impl FakeEngine {
@@ -4029,7 +4188,18 @@ mod tests {
             Ok(())
         }
 
+        async fn exited_cleanly(&self, container_id: &str) -> Result<bool, ExecutorError> {
+            Ok(self
+                .clean_exits
+                .lock()
+                .expect("clean exits")
+                .contains(container_id))
+        }
+
         async fn remove_keeping_volumes(&self, container_id: &str) -> Result<(), ExecutorError> {
+            if is_set(&self.fail_remove) {
+                return Err(ExecutorError::Engine("daemon unavailable".to_string()));
+            }
             self.exists(container_id)?;
             self.forget(container_id);
             self.removed_keeping_volumes
@@ -5928,6 +6098,156 @@ mod tests {
         assert_eq!(enforced(&engine, &id), (true, true));
     }
 
+    /// A verified tenant's workload that ran, went down and was marked Failed.
+    async fn a_failed_tenant_workload(
+        engine: &Arc<FakeEngine>,
+        executor: &DockerExecutor,
+        request: DeployRequest,
+    ) -> (String, String) {
+        let workload_id = request.workload_id.clone();
+        let id = executor
+            .deploy_for_tenant(request, tenant(1))
+            .await
+            .expect("deploy");
+        set_exited(engine, &id);
+        executor.recover().await.expect("recover");
+        assert_eq!(phase(executor, &workload_id), WorkloadPhase::Failed);
+        (workload_id, id)
+    }
+
+    #[tokio::test]
+    async fn a_failed_workload_is_restarted_for_its_tenant_under_its_rules() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let (workload_id, id) = a_failed_tenant_workload(&engine, &executor, ruled_request()).await;
+        engine.ruled.lock().expect("ruled").clear();
+        engine.limited.lock().expect("limited").clear();
+        let owner = tenant(1).account();
+
+        for (who, wl) in [
+            (tenant(2).account(), workload_id.as_str()),
+            (owner, "unknown"),
+        ] {
+            assert!(!executor.restart_kept(wl, who).await.expect("refused"));
+        }
+        assert!(executor
+            .restart_kept(&workload_id, owner)
+            .await
+            .expect("restart"));
+
+        assert_eq!(phase(&executor, &workload_id), WorkloadPhase::Running);
+        assert_eq!(enforced(&engine, &id), (true, true));
+        assert_eq!(engine.created.lock().expect("created").len(), 1);
+        // A running workload is left alone.
+        assert!(!executor
+            .restart_kept(&workload_id, owner)
+            .await
+            .expect("running"));
+    }
+
+    #[tokio::test]
+    async fn a_workload_that_ended_cleanly_or_fails_the_first_start_checks_is_not_restarted() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let (workload_id, id) = a_failed_tenant_workload(&engine, &executor, ruled_request()).await;
+        let owner = tenant(1).account();
+        let starts = || engine.started.lock().expect("started").len();
+
+        engine.clean_exits.lock().expect("lock").insert(id.clone());
+        assert!(!executor
+            .restart_kept(&workload_id, owner)
+            .await
+            .expect("finished"));
+        engine.clean_exits.lock().expect("lock").clear();
+
+        set(&engine.fail_tenant_network, true);
+        executor
+            .restart_kept(&workload_id, owner)
+            .await
+            .expect_err("no network policy");
+        assert_eq!(starts(), 1);
+        set(&engine.fail_tenant_network, false);
+
+        set(&engine.fail_start, true);
+        executor
+            .restart_kept(&workload_id, owner)
+            .await
+            .expect_err("start fails");
+        assert_eq!(phase(&executor, &workload_id), WorkloadPhase::Failed);
+        assert!(removed(&engine).is_empty() && dropped_volumes(&engine).is_empty());
+
+        set(&engine.fail_start, false);
+        engine
+            .security_group_failures
+            .lock()
+            .expect("lock")
+            .insert(id.clone(), "nft: Operation not permitted".to_string());
+        executor
+            .restart_kept(&workload_id, owner)
+            .await
+            .expect_err("no rules");
+        assert_eq!(phase(&executor, &workload_id), WorkloadPhase::Failed);
+        assert!(!engine.observations.lock().expect("lock")[&id].running);
+    }
+
+    #[tokio::test]
+    async fn a_container_left_running_without_its_rules_is_stopped_on_a_later_pass() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        engine.security_group_failures.lock().expect("lock").insert(
+            "container-1".to_string(),
+            "nft: Operation not permitted".to_string(),
+        );
+        set(&engine.fail_stop, true);
+        set(&engine.fail_remove, true);
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = ruled_request();
+        let workload_id = request.workload_id.clone();
+        let running = || engine.observations.lock().expect("lock")["container-1"].running;
+
+        executor.deploy(request).await.expect_err("no rules");
+        assert!(running());
+        // Neither a restart of the Agent nor a pass that fails takes it for running well.
+        executor.recover().await.expect("recover");
+        executor
+            .enforce_lease_expiry(UNIX_EPOCH)
+            .await
+            .expect("pass");
+        assert!(running());
+        assert_eq!(phase(&executor, &workload_id), WorkloadPhase::Failed);
+
+        set(&engine.fail_stop, false);
+        executor
+            .enforce_lease_expiry(UNIX_EPOCH)
+            .await
+            .expect("pass");
+        assert!(!running());
+        assert!(removed(&engine).is_empty() && dropped_volumes(&engine).is_empty());
+    }
+
+    #[test]
+    fn only_a_clean_exit_since_boot_counts_as_finished() {
+        let after = Some("2026-01-02T00:00:00.5Z");
+        let before = Some("2025-12-31T00:00:00Z");
+        let boot = Some(1_767_225_600); // 2026-01-01T00:00:00Z
+        assert!(finished_cleanly(Some(0), after, boot));
+        assert!(
+            !finished_cleanly(Some(0), before, boot),
+            "went down with the host"
+        );
+        assert!(!finished_cleanly(Some(137), after, boot));
+        assert!(!finished_cleanly(
+            Some(0),
+            Some("0001-01-01T00:00:00Z"),
+            boot
+        ));
+        // In doubt it is not run again.
+        assert!(finished_cleanly(Some(0), Some("?"), boot));
+        assert!(finished_cleanly(Some(0), before, None));
+    }
+
     #[tokio::test]
     async fn a_container_that_cannot_be_stopped_without_its_rules_is_removed_but_not_its_volumes() {
         let directory = tempfile::tempdir().expect("directory");
@@ -6124,13 +6444,26 @@ mod tests {
             }
         };
 
-        let id = executor.deploy(request.clone()).await.expect("deploy");
+        let id = executor
+            .deploy_for_tenant(request.clone(), tenant(1))
+            .await
+            .expect("deploy");
         let first = enforced(id.clone()).await;
         engine.stop(&id).await.expect("stopped behind the Agent");
         let again = executor.deploy(request.clone()).await.expect("restart");
 
         assert_eq!(again, id);
-        assert_ne!(enforced(id).await, first, "a new interface");
+        let second = enforced(id.clone()).await;
+        assert_ne!(second, first, "a new interface");
+
+        // The restart the Agent makes on its own, without the spec.
+        engine.stop(&id).await.expect("stopped behind the Agent");
+        executor.recover().await.expect("recover");
+        assert!(executor
+            .restart_kept(&request.workload_id, tenant(1).account())
+            .await
+            .expect("restart"));
+        assert_ne!(enforced(id).await, second, "a new interface");
         executor.stop(&request.workload_id).await.expect("stop");
     }
 
@@ -6194,6 +6527,21 @@ mod tests {
         assert!(!engine.never_started(&good).await.expect("running"));
         engine.stop(&good).await.expect("stop");
         assert!(!engine.never_started(&good).await.expect("stopped"));
+
+        // What `exited_cleanly` reads: only a status 0 counts, not a kill nor
+        // a container that never ran.
+        assert!(!engine.exited_cleanly(&broken).await.expect("never ran"));
+        assert!(!engine.exited_cleanly(&good).await.expect("killed"));
+        let done = engine
+            .create(&spec(vec!["true".to_string()]))
+            .await
+            .expect("create");
+        engine.start(&done, no_mounts()).await.expect("start");
+        while engine.inspect(&done).await.expect("inspect").running {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        assert!(engine.exited_cleanly(&done).await.expect("finished"));
+        engine.remove(&done).await.expect("remove");
 
         for id in [broken, missing, good] {
             engine.remove(&id).await.expect("remove");
