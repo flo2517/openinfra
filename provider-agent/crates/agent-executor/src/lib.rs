@@ -4387,6 +4387,10 @@ mod tests {
             .map(|(file, _, count)| (file, count))
             .collect();
         let expected = [
+            // ADR-077 I2: the finalized lease's consumer, for a function's tie.
+            ("agent-api/src/functionsweep.rs", 1),
+            // ADR-077 I2: the finalized lease's consumer, for a function's tenant.
+            ("agent-api/src/specdelivery.rs", 1),
             ("agent-chain/src/delivery.rs", 1),
             // The definition.
             ("agent-core/src/tenant.rs", 1),
