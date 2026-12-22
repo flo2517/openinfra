@@ -130,6 +130,7 @@ func runSecretUpdate(args []string) error {
 		fmt.Fprintln(os.Stderr, "usage: tenantctl secret-update --wallet <seed> --tsi-seed <file> --chain <json-rpc> --mailbox <url> --lease-id <n> --provider <hex32> --secret-name <name> --value-file <file> --version <n> --not-after <block>")
 		flags.PrintDefaults()
 	}
+	genesisOpts := genesisFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -188,9 +189,11 @@ func runSecretUpdate(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	genesis, err := client.GenesisHash(ctx)
+	// The genesis is pinned the same way as the other signing commands (EF4): the
+	// signatures bind the checked genesis, and a mismatch with the wallet's pin refuses.
+	genesis, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr)
 	if err != nil {
-		return fmt.Errorf("read the chain's genesis (the signatures bind it): %w", err)
+		return fmt.Errorf("the signatures bind the chain's genesis: %w", err)
 	}
 	var providerID [32]byte
 	copy(providerID[:], provider)
