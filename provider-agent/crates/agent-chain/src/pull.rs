@@ -1018,6 +1018,7 @@ mod tests {
                 &agent_core::local_state::WorkloadRecord {
                     tenant: None,
                     tenant_network: false,
+                    volume_uuid: None,
                     tenant_key: None,
                     gpu_devices: Vec::new(),
                     workload_id: workload_id.to_string(),
@@ -1277,6 +1278,7 @@ mod tests {
                     &agent_core::local_state::WorkloadRecord {
                         tenant: None,
                         tenant_network: false,
+                        volume_uuid: None,
                         tenant_key: None,
                         workload_id: workload_id.clone(),
                         lease_id: lease_id.to_string(),

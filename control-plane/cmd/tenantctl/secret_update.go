@@ -203,9 +203,19 @@ func runSecretUpdate(args []string) error {
 	if err != nil {
 		return fmt.Errorf("the signatures bind the chain's genesis: %w", err)
 	}
-	// The lease is read at the finalized head (SV2): the wallet must be its consumer,
-	// the lease must be Active, and the provider is the lease's own.
-	lease, leaseFound, err := client.Lease(ctx, *leaseID)
+	// Every chain read is pinned to one finalized head (SV5): the lease, the deadline
+	// check and the provider's key all describe the same block.
+	headHash, err := client.FinalizedHead(ctx)
+	if err != nil {
+		return fmt.Errorf("read the finalized head: %w", err)
+	}
+	head, err := finalizedHeadNumberAt(ctx, client, headHash)
+	if err != nil {
+		return err
+	}
+	// The lease is read at that head (SV2): the wallet must be its consumer,
+	// the lease must be Active and not past its end (SV4), and the provider is the lease's own.
+	lease, leaseFound, err := client.LeaseAt(ctx, *leaseID, headHash)
 	if err != nil {
 		return fmt.Errorf("read lease %d: %w", *leaseID, err)
 	}
@@ -217,6 +227,9 @@ func runSecretUpdate(args []string) error {
 	if lease.State != leaseStateActive {
 		return fmt.Errorf("lease %d is not active (state %d): no update is sent", *leaseID, lease.State)
 	}
+	if head >= uint64(lease.End) {
+		return fmt.Errorf("lease %d ended at block %d, the finalized head is %d: no update is sent", *leaseID, lease.End, head)
+	}
 	if !bytes.Equal(lease.Consumer[:], consumer) {
 		return errors.New("the wallet is not this lease's consumer: no update is sent")
 	}
@@ -225,17 +238,13 @@ func runSecretUpdate(args []string) error {
 	}
 	providerID := lease.Provider
 	// The deadline is a real block: after the finalized head, and within a bounded window.
-	head, err := finalizedHeadNumber(ctx, client)
-	if err != nil {
-		return err
-	}
 	if *notAfter <= head {
 		return fmt.Errorf("--not-after %d is at or behind the finalized head %d: no update is sent", *notAfter, head)
 	}
 	if *notAfter-head > secretUpdateMaxWindowBlocks {
 		return fmt.Errorf("--not-after %d is more than %d blocks past the finalized head %d: no update is sent", *notAfter, secretUpdateMaxWindowBlocks, head)
 	}
-	encBytes, found, err := client.EncryptionKey(ctx, providerID)
+	encBytes, found, err := client.EncryptionKeyAt(ctx, providerID, headHash)
 	if err != nil {
 		return fmt.Errorf("read the provider's encryption key: %w", err)
 	}
@@ -269,12 +278,8 @@ const leaseStateActive = 1
 // deadline may lie (SV3): a deadline far ahead would keep an old update usable for long.
 const secretUpdateMaxWindowBlocks = 14400
 
-// finalizedHeadNumber reads the finalized head's block number.
-func finalizedHeadNumber(ctx context.Context, client *tenantclient.Client) (uint64, error) {
-	hash, err := client.FinalizedHead(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("read the finalized head: %w", err)
-	}
+// finalizedHeadNumberAt reads the block number of the given finalized head hash.
+func finalizedHeadNumberAt(ctx context.Context, client *tenantclient.Client, hash string) (uint64, error) {
 	header, err := client.RPC().HeaderAt(ctx, hash)
 	if err != nil {
 		return 0, fmt.Errorf("read the finalized header: %w", err)

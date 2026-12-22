@@ -248,6 +248,7 @@ impl VmExecutor {
         Ok(WorkloadRecord {
             tenant: None,
             tenant_network: false,
+            volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: request.workload_id.clone(),
