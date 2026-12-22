@@ -766,6 +766,55 @@ mod tests {
         assert_eq!(snapshot.chain_anchor, sent[255].chain_anchor);
     }
 
+    /// Gives a different anchor on every read, so any anchor taken from a
+    /// fresh read instead of the stored entry would show up as a mismatch.
+    #[derive(Default)]
+    struct ShiftingAnchors {
+        reads: Mutex<u8>,
+    }
+
+    #[async_trait]
+    impl LeaseAnchorSource for ShiftingAnchors {
+        async fn anchor_for_lease(&self, lease_id: u64) -> Result<ChainAnchor> {
+            let mut reads = self.reads.lock().unwrap();
+            *reads = reads.wrapping_add(1);
+            Ok(ChainAnchor {
+                lease_id,
+                block_hash: [*reads; 32],
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_cover_comes_only_from_the_stored_chain() {
+        // PS1: the covered entry, its anchor and the snapshot's anchor are read
+        // from the Agent's own stored head. A fresh read of the lease would now
+        // return a different anchor, and the snapshot must not carry it.
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let emitter = ProviderEventEmitter::new(
+            Arc::new(SeedIdentity(SigningKey::from_bytes(&[0x42u8; 32]))),
+            "provider-a".to_string(),
+            submitter.clone(),
+            Arc::new(MemoryHeads::default()),
+            Arc::new(ShiftingAnchors::default()),
+        );
+        for _ in 0..256 {
+            emitter.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+        }
+        let sent = submitter.sent.lock().unwrap();
+        let covered = &sent[255];
+        let snapshot = &sent[256];
+        assert_eq!(snapshot.event_type, "SNAPSHOT");
+        assert_eq!(snapshot.chain_anchor, covered.chain_anchor);
+        let payload = agent_core::provider_snapshot::decode_payload(&snapshot.payload).unwrap();
+        assert_eq!(payload.covered_event_id, covered.event_id);
+        assert_eq!(payload.anchor_sequence, payload.covered_sequence);
+        assert_eq!(
+            snapshot.prev_event_hash,
+            hex::decode(&covered.event_id).unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn a_snapshot_that_cannot_be_sent_goes_before_the_next_entry() {
         let submitter = Arc::new(SnapshotFailingOnce::default());
