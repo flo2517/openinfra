@@ -31,44 +31,28 @@ function concatAll(parts: Uint8Array[]): Uint8Array {
   return concat(...parts);
 }
 
-// A compact argument is a non-negative integer; anything else is refused before it is encoded.
-export function checkedCompact(name: string, value: number | bigint): bigint {
-  if (typeof value === "number" && !Number.isSafeInteger(value)) {
-    throw new RangeError(`${name} must be a safe integer, got ${value}`);
-  }
-  const big = BigInt(value);
-  if (big < 0n) throw new RangeError(`${name} must be at least 0, got ${big}`);
-  return big;
-}
-
-// A unit enum argument is one of its variant indices; any other value is refused.
-export function checkedVariant(name: string, value: number, members: number[]): number {
-  if (!members.includes(value)) throw new RangeError(`${name} must be one of ${members.join(", ")}, got ${value}`);
-  return value;
-}
-
-export interface Args132 {
+export interface Args133 {
   cpuMillicores: number;
   ramMb: bigint;
   storageGb: bigint;
 }
 
-export function encodeArgs132(value: Args132): Uint8Array {
+export function encodeArgs133(value: Args133): Uint8Array {
   return concatAll([leBytes(value.cpuMillicores, 4, "value.cpuMillicores"), leBytes(value.ramMb, 8, "value.ramMb"), leBytes(value.storageGb, 8, "value.storageGb")]);
 }
 
-export interface Args133 {
+export interface Args134 {
   requiredZone: Uint8Array;
   minReputationBps: number;
   requiresVm: boolean;
 }
 
-export function encodeArgs133(value: Args133): Uint8Array {
+export function encodeArgs134(value: Args134): Uint8Array {
   return concatAll([concatAll([compact(BigInt(value.requiredZone.length)), value.requiredZone]), leBytes(value.minReputationBps, 2, "value.minReputationBps"), Uint8Array.of(value.requiresVm ? 1 : 0)]);
 }
 
 /** Scheduling::schedule_workload: pallet 19, call 0. */
-export function encodeSchedulingScheduleWorkloadCall(args: { workloadIdHash: Uint8Array; profile: number; requirements: Args132; constraints: Args133; duration: number; specVersion: number; delivery: Uint8Array[] }): Uint8Array {
+export function encodeSchedulingScheduleWorkloadCall(args: { workloadIdHash: Uint8Array; profile: number; requirements: Args133; constraints: Args134; duration: number; specVersion: number; delivery: Uint8Array[] }): Uint8Array {
   return concatAll([
     Uint8Array.of(19, 0),
     fixedBytes(args.workloadIdHash, 32),
