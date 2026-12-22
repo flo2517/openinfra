@@ -697,7 +697,8 @@ func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64) (F
 	if lease.State == leaseStateCompleted {
 		return lease, nil
 	}
-	if lease.State != leaseStateActive {
+	// A consumer also ends a lease it disputes (ADR-029 Amendment 2).
+	if lease.State != leaseStateActive && lease.State != leaseStateDisputed {
 		return FinalizedLease{}, fmt.Errorf("lease %d cannot transition from state %d to Completed", leaseID, lease.State)
 	}
 	expected := lease
@@ -737,7 +738,7 @@ func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64) (F
 		if lease.State == leaseStateCompleted {
 			return lease, nil
 		}
-		if lease.State != leaseStateActive {
+		if lease.State != leaseStateActive && lease.State != leaseStateDisputed {
 			return FinalizedLease{}, fmt.Errorf("lease %d reached unexpected state %d while completing", leaseID, lease.State)
 		}
 		select {

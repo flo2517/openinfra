@@ -1637,6 +1637,8 @@ pub mod pallet {
         LeaseStillRunning,
         /// The time to rule on this dispute has passed.
         DisputeLapsed,
+        /// Only the payer can dispute a settled escrow.
+        SettledDisputeByProvider,
     }
 
     #[pallet::call]
@@ -1959,6 +1961,10 @@ pub mod pallet {
                         !escrow.disputed_once && !lapsed_own,
                         Error::<T>::EscrowAlreadyDisputedOnce
                     );
+                    // Nothing above what was measured is still reserved, so no
+                    // ruling could give the provider more: its dispute would
+                    // only lose it the deposit.
+                    ensure!(who == escrow.payer, Error::<T>::SettledDisputeByProvider);
                     let settled_at = escrow.settled_at.unwrap_or(escrow.funded_at);
                     let now = frame_system::Pallet::<T>::block_number();
                     let deadline = Self::counted_from(lease_id, settled_at)
@@ -2413,11 +2419,19 @@ pub mod pallet {
             let _submitter = ensure_signed(origin)?;
             ensure!(!EscrowPaused::<T>::get(), Error::<T>::Paused);
             let mut escrow = Escrows::<T>::get(lease_id).ok_or(Error::<T>::EscrowNotFound)?;
+            let was_disputed = escrow.state == EscrowState::Disputed;
             Self::lapse_if_due(lease_id, &mut escrow)?;
             ensure!(
                 escrow.state != EscrowState::Disputed,
                 Error::<T>::PayoutUnderDispute
             );
+            // A call that applied a lapse succeeds with nothing to pay: the
+            // escrow may be back in a state that no other call can act on,
+            // and the opener's deposit comes back with the lapse.
+            if was_disputed {
+                Self::try_release_matured(lease_id, &escrow);
+                return Ok(());
+            }
             let released = Self::release_matured(lease_id, &escrow)?;
             ensure!(!released.is_zero(), Error::<T>::NothingToRelease);
             Ok(())

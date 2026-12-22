@@ -835,8 +835,10 @@ accepted the same day, decided by the coordinator under the owner's delegation.
 `resolve_dispute` had no deadline, so a dispute could hold both sides' money for ever. A dispute
 with no ruling after 7 days lapses: the provider is paid for what its accepted statements measured
 and the payer gets the rest. The escrow returns to the state it had before the dispute, and the
-usual rules finish it. The next `refund_escrow`, `release_payout` or settlement call applies the
-lapse, so there is no new call and no block hook.
+usual rules finish it. The next `refund_escrow`, `release_payout`, settlement or dispute call
+applies the lapse, so there is no new call and no block hook. A lapse is only applied by a call
+that succeeds, so `release_payout`, which anyone may send, succeeds when it applies one, also with
+nothing to pay: no deposit can stay held.
 
 - Time spent under a dispute counts toward no deadline (refund, dispute window, payout hold), and
   time under the emergency pause counts toward none either.
@@ -850,13 +852,19 @@ The deposit is lost only when the ruling goes against the caller, so it comes ba
 lapses.
 
 A lost deposit is burned. After a split ruling the caller gets it back only if the ruling gives them
-more than the signed measurements alone would.
+more than the signed measurements alone would: an equal amount burns the deposit for both sides.
+
+Only the payer can dispute a settled escrow (`Completed`, `Refunded` or `Degraded`). Nothing above
+the measured amounts is still reserved there, so no ruling could give the provider more, and its
+deposit would always be lost (`SettledDisputeByProvider`).
 
 ### 3. An exhausted escrow
 
 The tenant is warned and the Provider Agent stops the container one hour later. The warning is the
 chain's record of the escrow (`Degraded`) and the Agent's log. A chain that cannot be read stops
-nothing.
+nothing. The Agent also counts for itself: when what it has measured and not yet collected is more
+than what is left in the escrow, the same rule applies, whatever the escrow's state. Without this,
+a tenant could fund the minimum, dispute at once, and run for 7 days for that amount.
 
 ### 4. An early stop
 
@@ -879,7 +887,12 @@ a lease it never started.
 - An accepted closing statement moves an `Active` lease to `Completed`, with the usual terminal
   effects. It cannot fail, and it leaves a lease in any other state alone.
 - `expire_lease` also takes a `Disputed` lease once its end block has passed. This amends ADR-045
-  Amendment 2, under which only an adjudication left that state.
+  Amendment 2, under which only an adjudication left that state. After the end block a lease
+  dispute has no effect: anyone expires the lease, and the provider's reward follows as if it had
+  not been disputed.
+- `request_completion` also takes a `Disputed` lease: the tenant gives up its dispute and ends the
+  lease. Without this, a tenant that disputed a dead provider's lease could not get its money back
+  before the end block. This amends ADR-045 Amendment 2 too. The dispute flag decides no money.
 
 ### 6. What the Provider Agent does (`chain_mode` `verify` or `pull`)
 
@@ -890,9 +903,10 @@ a lease it never started.
   still holds `min_funded_secs` of use at those limits. A chain that cannot be read refuses the
   start. Unset, a lease with no escrow runs as before.
 - `chain.exhausted_stop_secs` (one hour, `0` off): a running workload whose escrow is `Degraded`,
-  `Refunded` or `Completed` is warned about and stopped this long after, and such a lease is not
-  started again. A lease with no escrow is not concerned. The limits are fixed at funding, so only
-  the state is read again while it runs. The wait restarts with the Agent.
+  `Refunded` or `Completed`, or holds less than what the Agent measured and has not collected, is
+  warned about and stopped this long after, and such a lease is not started again. A lease with no
+  escrow is not concerned. The Agent measures the workload at each look. The wait restarts with
+  the Agent.
 
 Once a dispute has lapsed, the Agent sends the closing statement or `release_payout` itself, which
 applies the lapse.

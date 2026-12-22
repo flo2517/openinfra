@@ -1929,10 +1929,10 @@ fn dispute_of_normally_refunded_escrow_does_not_drain_unrelated_escrow() {
         assert_eq!(Balances::reserved_balance(PAYER), 200);
         assert_eq!(Balances::free_balance(PAYER), 999_800);
 
-        // Still within DisputeWindow of A's refund -- the provider disputes
+        // Still within DisputeWindow of A's refund -- the payer disputes
         // it, exactly once, as ADR-029 Sec4.4 allows.
         assert_ok!(Escrow::dispute_escrow(
-            RuntimeOrigin::signed(PROVIDER),
+            RuntimeOrigin::signed(PAYER),
             LEASE,
             [3u8; 32]
         ));
@@ -5171,8 +5171,13 @@ fn a_dispute_cannot_raise_a_closed_escrows_total() {
             LEASE,
             normal_evidence()
         ));
+        // The provider could gain nothing from disputing it.
+        assert_noop!(
+            Escrow::dispute_escrow(RuntimeOrigin::signed(PROVIDER), LEASE, [1u8; 32]),
+            crate::Error::<Test>::SettledDisputeByProvider
+        );
         assert_ok!(Escrow::dispute_escrow(
-            RuntimeOrigin::signed(PROVIDER),
+            RuntimeOrigin::signed(PAYER),
             LEASE,
             [1u8; 32]
         ));
@@ -5475,7 +5480,36 @@ fn a_dispute_nobody_rules_on_lapses_and_every_deadline_starts_again() {
         System::set_block_number(106 + DisputeWindow::get());
         assert_ok!(release_payout());
 
-        // The opener used its right; the other party still has its own.
+        // The opener used its right. The escrow is settled, so the provider
+        // has nothing to dispute it for.
+        assert_noop!(
+            dispute(PAYER),
+            crate::Error::<Test>::EscrowAlreadyDisputedOnce
+        );
+        assert_noop!(
+            dispute(PROVIDER),
+            crate::Error::<Test>::SettledDisputeByProvider
+        );
+    });
+}
+
+#[test]
+fn a_provider_collects_from_a_lapsed_dispute_with_no_call_of_the_payers() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        assert_ok!(stream_cpu(1, 10));
+        assert_ok!(dispute(PAYER));
+        let lapsed = 1 + DisputeLapse::get();
+        System::set_block_number(lapsed);
+        assert_ok!(release_payout());
+        assert_eq!(escrow_state(), EscrowState::Funded);
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000_000);
+        System::set_block_number(lapsed + DisputeWindow::get() + 1);
+        assert_ok!(release_payout());
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000_000 + 20);
+
+        // The opener used its right; the other party still has its own, and
+        // then neither has one.
         assert_noop!(
             dispute(PAYER),
             crate::Error::<Test>::EscrowAlreadyDisputedOnce
@@ -5490,22 +5524,6 @@ fn a_dispute_nobody_rules_on_lapses_and_every_deadline_starts_again() {
             dispute(PAYER),
             crate::Error::<Test>::EscrowAlreadyDisputedOnce
         );
-    });
-}
-
-#[test]
-fn a_provider_collects_from_a_lapsed_dispute_with_no_call_of_the_payers() {
-    new_test_ext().execute_with(|| {
-        assert_ok!(fund(1_000));
-        assert_ok!(stream_cpu(1, 10));
-        assert_ok!(dispute(PAYER));
-        let lapsed = 1 + DisputeLapse::get();
-        System::set_block_number(lapsed);
-        assert_noop!(release_payout(), crate::Error::<Test>::NothingToRelease);
-        System::set_block_number(lapsed + DisputeWindow::get() + 1);
-        assert_ok!(release_payout());
-        assert_eq!(escrow_state(), EscrowState::Funded);
-        assert_eq!(Balances::free_balance(PROVIDER), 1_000_000 + 20);
     });
 }
 
@@ -5580,5 +5598,71 @@ fn a_pause_does_not_count_toward_a_disputes_lapse() {
         assert_ok!(Escrow::set_paused(RuntimeOrigin::root(), false));
         System::set_block_number(499 + DisputeLapse::get());
         assert_ok!(resolve(DisputeOutcome::RefundPayer));
+    });
+}
+
+/// A dispute lapses back to the state it was raised from. One `release_payout`
+/// applies that, also when there is nothing to pay, and the deposit is back.
+fn lapses_with_the_deposit_returned(opener: u64, from: EscrowState) {
+    let free = Balances::free_balance(opener);
+    assert_ok!(dispute(opener));
+    assert_eq!(Balances::free_balance(opener), free - 10);
+    assert_noop!(release_payout(), crate::Error::<Test>::PayoutUnderDispute);
+
+    System::set_block_number(System::block_number() + DisputeLapse::get());
+    assert_ok!(release_payout());
+    assert_eq!(escrow_state(), from);
+    assert!(Balances::free_balance(opener) >= free);
+    assert!(crate::Disputes::<Test>::get(LEASE).is_none());
+}
+
+#[test]
+fn a_lapse_with_nothing_to_pay_is_applied_on_a_lease_that_never_started() {
+    new_test_ext().execute_with(|| {
+        DEPOSIT.set(10);
+        assert_ok!(fund(1_000));
+        let mut view =
+            <TestLeaseInspector as crate::LeaseInspector<u64>>::lease(LEASE).expect("a lease");
+        view.started = false;
+        set_lease(LEASE, view);
+        lapses_with_the_deposit_returned(PROVIDER, EscrowState::Funded);
+    });
+}
+
+#[test]
+fn a_lapse_with_nothing_to_pay_is_applied_to_a_completed_escrow() {
+    new_test_ext().execute_with(|| {
+        DEPOSIT.set(10);
+        assert_ok!(fund(1_000));
+        // A closing statement that charged nothing holds nothing.
+        assert_ok!(Escrow::complete_and_payout(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            final_evidence(1, 0)
+        ));
+        lapses_with_the_deposit_returned(PAYER, EscrowState::Completed);
+    });
+}
+
+#[test]
+fn a_lapse_with_nothing_to_pay_is_applied_to_a_refunded_escrow() {
+    new_test_ext().execute_with(|| {
+        DEPOSIT.set(10);
+        assert_ok!(fund(1_000));
+        end_lease(LEASE);
+        System::set_block_number(1 + RefundWindow::get());
+        assert_ok!(refund());
+        lapses_with_the_deposit_returned(PAYER, EscrowState::Refunded);
+    });
+}
+
+#[test]
+fn a_lapse_with_nothing_to_pay_is_applied_to_a_degraded_escrow() {
+    new_test_ext().execute_with(|| {
+        DEPOSIT.set(10);
+        assert_ok!(fund(20));
+        assert_ok!(stream_cpu(1, 1_000));
+        assert_eq!(escrow_state(), EscrowState::Degraded);
+        lapses_with_the_deposit_returned(PAYER, EscrowState::Degraded);
     });
 }

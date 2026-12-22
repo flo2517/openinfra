@@ -678,7 +678,7 @@ fn transitions_into_terminal_states_from_other_states_are_rejected_without_firin
             set_state(7, LeaseState::Expired),
             Error::<Test>::InvalidStateTransition
         );
-        // Before its end, Disputed's only exit is Completed.
+        // Before its end, a Disputed lease does not expire.
         assert_ok!(set_state(7, LeaseState::Active));
         assert_ok!(set_state(7, LeaseState::Disputed));
         assert_noop!(
@@ -852,7 +852,7 @@ fn request_completion_by_anyone_else_is_rejected() {
 }
 
 #[test]
-fn request_completion_is_active_only_and_strict() {
+fn request_completion_takes_a_started_lease_once() {
     new_test_ext().execute_with(|| {
         // A Created lease has not started: ADR-045 §5 moves an ACTIVE
         // lease; the un-started path is ADR-038's abandon.
@@ -873,9 +873,8 @@ fn request_completion_is_active_only_and_strict() {
             Error::<Test>::InvalidStateTransition
         );
 
-        // A Disputed lease's only exit is root-gated (ADR-047): a
-        // separate lease (7 is terminal now), Active -> Disputed, then
-        // the consumer's stop is refused.
+        // A Disputed lease: a separate one (7 is terminal now),
+        // Active -> Disputed. The consumer gives up its dispute and stops.
         assert_ok!(Lease::create_lease(
             RuntimeOrigin::signed(1),
             8,
@@ -886,9 +885,11 @@ fn request_completion_is_active_only_and_strict() {
         assert_ok!(set_state(8, LeaseState::Active));
         assert_ok!(set_state(8, LeaseState::Disputed));
         assert_noop!(
-            Lease::request_completion(RuntimeOrigin::signed(1), 8),
-            Error::<Test>::InvalidStateTransition
+            Lease::request_completion(RuntimeOrigin::signed(2), 8),
+            Error::<Test>::NotTheConsumer
         );
+        assert_ok!(Lease::request_completion(RuntimeOrigin::signed(1), 8));
+        assert_eq!(Lease::leases(8).unwrap().state, LeaseState::Completed);
 
         // Unknown lease: LeaseNotFound (the consumer check needs the
         // record -- absence fails first).
