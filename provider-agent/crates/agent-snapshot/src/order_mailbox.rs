@@ -178,7 +178,7 @@ pub struct Target<'a> {
 #[derive(Debug, PartialEq, Eq)]
 enum Position {
     /// A valid order the caller will accept on its order checks.
-    Order(SnapshotOrder),
+    Order(Box<SnapshotOrder>),
     /// Nothing there. A position may be written later, so it is not dead.
     Absent,
     /// Something that does not open, decode, match or verify. The mailbox host could have put
@@ -249,7 +249,7 @@ fn check_position(
     if run::unwrap_dek(key, &decoded).is_err() {
         return Ok(Position::Skip);
     }
-    Ok(Position::Order(decoded))
+    Ok(Position::Order(Box::new(decoded)))
 }
 
 /// Scans one lease from its next sequence, spending at most `budget` fetches. Absent and
@@ -275,7 +275,7 @@ fn scan(
             Ok(Position::Order(order)) => {
                 return (
                     Ok(Scan {
-                        order: Some(order),
+                        order: Some(*order),
                         advance_to: dead_through,
                     }),
                     used,
