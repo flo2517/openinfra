@@ -113,19 +113,24 @@ func (l *Lock) Release() error {
 }
 
 // Selection is what pruning would do: the entries kept and the entries removed.
+// Unverified entries are never removed automatically: a failure may be
+// temporary (storage nodes down), and destroying a key loses a backup for good.
+// They are reported, and removed only when named in DestroyUnverified.
 type Selection struct {
-	Keep   []CatalogEntry
-	Remove []CatalogEntry
+	Keep       []CatalogEntry
+	Remove     []CatalogEntry
+	Unverified []string
 	// Reason is set when nothing is pruned, for example when fewer than keepLast
 	// snapshots verify.
 	Reason string
 }
 
-// Select keeps the newest keepLast entries that verify and removes every other
-// entry. Nothing is removed when fewer than keepLast entries verify. The catalog
-// is append-only, so its order is creation order and the newest entry is the
-// last one (the timestamp can tie within a second).
-func Select(ctx context.Context, entries []CatalogEntry, keepLast int, verify func(context.Context, json.RawMessage) error) (Selection, error) {
+// Select keeps the newest keepLast entries that verify. Older verified entries
+// are removed. An entry that does not verify is never removed unless its ID is
+// in destroy. Nothing is removed when fewer than keepLast entries verify. The
+// catalog is append-only, so its order is creation order and the newest entry
+// is the last one (the timestamp can tie within a second).
+func Select(ctx context.Context, entries []CatalogEntry, keepLast int, verify func(context.Context, json.RawMessage) error, destroy map[string]bool) (Selection, error) {
 	if keepLast < 1 {
 		return Selection{}, errors.New("tenantsnapshot: keep-last must be at least 1")
 	}
@@ -133,7 +138,14 @@ func Select(ctx context.Context, entries []CatalogEntry, keepLast int, verify fu
 	verified := 0
 	for i := len(entries) - 1; i >= 0; i-- {
 		e := entries[i]
-		if verified < keepLast && verify(ctx, e.Anchor) == nil {
+		if verify(ctx, e.Anchor) != nil {
+			sel.Unverified = append(sel.Unverified, e.SnapshotID)
+			if destroy[e.SnapshotID] {
+				sel.Remove = append(sel.Remove, e)
+			}
+			continue
+		}
+		if verified < keepLast {
 			verified++
 			sel.Keep = append(sel.Keep, e)
 			continue
@@ -175,12 +187,12 @@ func drop(entries []CatalogEntry, id string) []CatalogEntry {
 
 // RunResult says what a run did.
 type RunResult struct {
-	Created   string
-	Kept      int
-	Pruned    []string
-	NoPrune   string
-	DryRun    bool
-	Unchanged bool
+	Created    string
+	Kept       int
+	Pruned     []string
+	Unverified []string // reported, never removed unless named
+	NoPrune    string
+	DryRun     bool
 }
 
 // Options control one run.
@@ -189,6 +201,9 @@ type Options struct {
 	LockPath    string
 	KeepLast    int  // 0 means no pruning
 	Apply       bool // destroy keys (prune only)
+	// DestroyUnverified names unverified snapshots whose keys may be destroyed.
+	// Nothing else is destroyed for failing verification.
+	DestroyUnverified []string
 	// Hook is called at named stages; a non-nil error stops the run there. The
 	// tests use it to simulate a crash.
 	Hook func(stage string) error
@@ -244,13 +259,18 @@ func PruneRun(ctx context.Context, o Options, b Backend) (RunResult, error) {
 }
 
 func prunePlan(ctx context.Context, o Options, entries []CatalogEntry, b Backend, res RunResult) (RunResult, error) {
-	sel, err := Select(ctx, entries, o.KeepLast, b.Verify)
+	destroy := map[string]bool{}
+	for _, id := range o.DestroyUnverified {
+		destroy[id] = true
+	}
+	sel, err := Select(ctx, entries, o.KeepLast, b.Verify, destroy)
 	if err != nil {
 		return res, err
 	}
 	if err := stage(o.Hook, "before-prune"); err != nil {
 		return res, err
 	}
+	res.Unverified = sel.Unverified
 	if sel.Reason != "" {
 		res.NoPrune = sel.Reason
 		res.Kept = len(sel.Keep)

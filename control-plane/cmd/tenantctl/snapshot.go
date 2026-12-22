@@ -106,6 +106,7 @@ func snapshotRun(command string, args []string, stdout, stderr io.Writer) error 
 		stream, anchorOut, anchorIn, dst, volume, archiver                string
 		keepLast                                                          int
 		yes, trustRPC                                                     bool
+		destroyUnverified                                                 string
 	)
 	flags := flag.NewFlagSet("tenantctl snapshot "+command, flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -125,6 +126,7 @@ func snapshotRun(command string, args []string, stdout, stderr io.Writer) error 
 	flags.StringVar(&archiver, "archiver", "", "run: the archive-to-file bridge (agent-snapshot)")
 	flags.IntVar(&keepLast, "keep-last", 0, "run: prune to the newest N verified snapshots (only when given); prune: required")
 	flags.BoolVar(&yes, "yes", false, "prune: destroy the keys (without it, a dry run)")
+	flags.StringVar(&destroyUnverified, "destroy-unverified", "", "run, prune: comma-separated IDs of unverified snapshots whose keys to destroy (named, never automatic)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -289,10 +291,11 @@ func snapshotRun(command string, args []string, stdout, stderr io.Writer) error 
 			},
 		}
 		opts := tenantsnapshot.Options{
-			CatalogPath: filepath.Join(vaultDir, "catalog.json"),
-			LockPath:    filepath.Join(vaultDir, "run.lock"),
-			KeepLast:    keepLast,
-			Apply:       yes,
+			CatalogPath:       filepath.Join(vaultDir, "catalog.json"),
+			LockPath:          filepath.Join(vaultDir, "run.lock"),
+			KeepLast:          keepLast,
+			Apply:             yes,
+			DestroyUnverified: splitLocators(destroyUnverified),
 		}
 		if command == "run" {
 			opts.Apply = keepGiven // an explicit --keep-last is the consent to prune
@@ -316,6 +319,9 @@ func printRun(w io.Writer, command string, res tenantsnapshot.RunResult) {
 	}
 	if res.NoPrune != "" {
 		fmt.Fprintln(w, "nothing pruned: "+res.NoPrune)
+	}
+	for _, id := range res.Unverified {
+		fmt.Fprintln(w, "does not verify, kept (destroy only with --destroy-unverified "+id+"): "+id)
 	}
 	if res.DryRun {
 		fmt.Fprintln(w, "dry run: would remove (add --yes to destroy the keys):")
@@ -387,10 +393,7 @@ func snapshotCreate(ctx context.Context, a snapshotCreateArgs) (snapshotAnchor, 
 			return snapshotAnchor{}, err
 		}
 	}
-	if err := a.vault.Save(params.SnapshotID, params.DEK); err != nil {
-		return snapshotAnchor{}, err
-	}
-	m, err := tenantsnapshot.Create(ctx, a.put, params, stream)
+	m, err := tenantsnapshot.Create(ctx, a.vault, a.put, params, stream)
 	if err != nil {
 		return snapshotAnchor{}, err
 	}

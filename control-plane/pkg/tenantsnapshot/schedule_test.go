@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -152,9 +154,79 @@ func TestUnverifiedOlderSnapshotsArePrunedWhileKeepIsMet(t *testing.T) {
 	if _, err := PruneRun(context.Background(), o, f.backend()); err != nil {
 		t.Fatal(err)
 	}
-	if got := ids(t, o.CatalogPath); len(got) != 2 || got[0] != "s3" || got[1] != "s4" {
-		t.Fatalf("catalog = %v, want [s3 s4]", got)
+	// s2 does not verify and is never destroyed automatically: it stays, and is
+	// reported. s1 is an older verified snapshot beyond keep, so it goes.
+	if got := ids(t, o.CatalogPath); len(got) != 3 || got[0] != "s2" || got[1] != "s3" || got[2] != "s4" {
+		t.Fatalf("catalog = %v, want [s2 s3 s4]", got)
 	}
+	for _, id := range f.forgotten {
+		if id == "s2" {
+			t.Fatal("an unverified snapshot was destroyed automatically")
+		}
+	}
+}
+
+// An unverified snapshot is destroyed only when its ID is named.
+func TestUnverifiedSnapshotDestroyedOnlyWhenNamed(t *testing.T) {
+	f := newFake()
+	o := opts(t, 0, true)
+	for i := 0; i < 3; i++ {
+		if _, err := Run(context.Background(), o, f.backend()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.bad["s2"] = true
+	o.KeepLast = 1
+	res, err := PruneRun(context.Background(), o, f.backend())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Unverified) != 1 || res.Unverified[0] != "s2" {
+		t.Fatalf("unverified = %v, want [s2]", res.Unverified)
+	}
+	for _, id := range f.forgotten {
+		if id == "s2" {
+			t.Fatal("s2 was destroyed without being named")
+		}
+	}
+	o.DestroyUnverified = []string{"s2"}
+	if _, err := PruneRun(context.Background(), o, f.backend()); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, id := range f.forgotten {
+		if id == "s2" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("named s2 was not destroyed: forgotten %v", f.forgotten)
+	}
+}
+
+// The run lock is an flock, so the kernel releases it when the holder dies. A
+// real process that takes the lock and exits without releasing it must not block
+// the next run.
+func TestLockIsReleasedWhenTheHolderDies(t *testing.T) {
+	if os.Getenv("TENANTSNAPSHOT_HOLD_LOCK") != "" {
+		lock, err := AcquireLock(os.Getenv("TENANTSNAPSHOT_HOLD_LOCK"))
+		if err != nil {
+			os.Exit(3)
+		}
+		_ = lock
+		os.Exit(0) // die holding the lock, without Release
+	}
+	path := filepath.Join(t.TempDir(), "run.lock")
+	cmd := exec.Command(os.Args[0], "-test.run=TestLockIsReleasedWhenTheHolderDies")
+	cmd.Env = append(os.Environ(), "TENANTSNAPSHOT_HOLD_LOCK="+path)
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("the holder process: %v", err)
+	}
+	lock, err := AcquireLock(path)
+	if err != nil {
+		t.Fatalf("after the holder died the lock is still taken: %v", err)
+	}
+	lock.Release()
 }
 
 func TestPruneIsADryRunByDefault(t *testing.T) {
