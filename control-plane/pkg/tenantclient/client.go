@@ -105,9 +105,11 @@ const (
 // runtime renumbers and this pair does not follow).
 // 19/11 after ADR-047 slice 6/6 removed calculate_reward and RewardOrigin:
 // a call removal moves transaction_version, so this pair moves with it.
+// 26/16 after ADR-045 Amendment 2 (issue #337): pallet-lease lost
+// update_lease_state and gained the signed lease calls.
 const (
-	SupportedSpecVersion        = 25
-	SupportedTransactionVersion = 15
+	SupportedSpecVersion        = 26
+	SupportedTransactionVersion = 16
 )
 
 // Errors, all named refusals.
@@ -253,26 +255,12 @@ func (c *Client) EnsureVersion(ctx context.Context) error {
 	return nil
 }
 
-// AccountNonce reads the tenant account's nonce at the finalized head (the
-// bridge's own finalized-nonce pattern: the System::Account storage's first
-// four bytes; an absent account is nonce 0).
+// AccountNonce reads the next nonce the pool accepts for the tenant account:
+// system_accountNextIndex, which counts transactions still pending. The finalized
+// nonce would reuse the nonce of a pending transaction, and the pool would refuse
+// it as outdated. An absent account has nonce 0, which the node reports itself.
 func (c *Client) AccountNonce(ctx context.Context) (uint64, error) {
-	head, err := c.rpc.FinalizedHead(ctx)
-	if err != nil {
-		return 0, err
-	}
-	key := blockchainbridge.MapStorageKey("System", "Account", c.account[:])
-	value, found, err := c.rpc.Storage(ctx, key, head)
-	if err != nil {
-		return 0, err
-	}
-	if !found {
-		return 0, nil
-	}
-	if len(value) < 4 {
-		return 0, errors.New("tenantclient: system account storage is shorter than its nonce")
-	}
-	return uint64(binary.LittleEndian.Uint32(value[:4])), nil
+	return c.rpc.AccountNextIndex(ctx, SS58Address(c.account))
 }
 
 // ScheduleParams is schedule_workload's argument set (the tenant's request).

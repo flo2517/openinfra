@@ -319,6 +319,33 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  # ADR-079: loads the workload network policy in the Docker host's network
+  # namespace and reloads it, so a firewall reload does not leave the host
+  # without it. It holds NET_ADMIN over the host network and nothing else; the
+  # Agents only check the result, and refuse to deploy without it.
+  workload-network-policy:
+    build:
+      context: ..
+      dockerfile: provider-agent/Dockerfile
+    entrypoint: ["/usr/local/bin/openinfra-agent", "network-policy", "apply", "--watch", "10"]
+    network_mode: host
+    user: "0:0"
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      OPENINFRA_WORKLOAD_ALLOW: ${PROVIDER_AGENT_WORKLOAD_ALLOW:-}
+    healthcheck:
+      test: ["CMD", "nft", "list", "table", "inet", "openinfra_isolation"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
   provider-agent:
     build:
       context: ..
@@ -343,13 +370,16 @@ services:
       TLS_SERVER_NAME: control-plane
       AGENT_TLS_CERT_FILE: /run/openinfra-tls/agent-server.crt
       AGENT_TLS_KEY_FILE: /run/openinfra-tls/agent-server.key
-      AGENT_TLS_CLIENT_CA_FILE: /run/openinfra-tls/ca.crt
+      OPENINFRA_AGENT_PORTAL_KEYS_FILE: /run/openinfra-tls/portal-public.hex
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     ports:
       - "127.0.0.1:${PROVIDER_AGENT_PORT:-50052}:50052"
     volumes:
       - ./local/agent:/var/lib/openinfra-agent
-      - ./local/certs:/run/openinfra-tls:ro
+      - ./local/certs/ca.crt:/run/openinfra-tls/ca.crt:ro
+      - ./local/certs/agent-server.crt:/run/openinfra-tls/agent-server.crt:ro
+      - ./local/certs/agent-server.key:/run/openinfra-tls/agent-server.key:ro
+      - ./local/certs/portal-public.hex:/run/openinfra-tls/portal-public.hex:ro
       # Issue #228 Phase A slice 3 (design §7.4, OQ5): the Agent's chain-spec
       # directory, read-only -- deployments/local/chain/ holds the generated
       # dev sudo key (already mounted this way into blockchain-node) and, once
@@ -371,6 +401,8 @@ services:
       control-plane:
         condition: service_healthy
       docker-socket-proxy:
+        condition: service_healthy
+      workload-network-policy:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "/usr/local/bin/openinfra-agent-healthcheck"]
@@ -441,13 +473,16 @@ services:
       TLS_SERVER_NAME: control-plane
       AGENT_TLS_CERT_FILE: /run/openinfra-tls/agent-server.crt
       AGENT_TLS_KEY_FILE: /run/openinfra-tls/agent-server.key
-      AGENT_TLS_CLIENT_CA_FILE: /run/openinfra-tls/ca.crt
+      OPENINFRA_AGENT_PORTAL_KEYS_FILE: /run/openinfra-tls/portal-public.hex
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     ports:
       - "127.0.0.1:${PROVIDER_AGENT_2_PORT:-50053}:50052"
     volumes:
       - ./local/agent-2:/var/lib/openinfra-agent
-      - ./local/certs:/run/openinfra-tls:ro
+      - ./local/certs/ca.crt:/run/openinfra-tls/ca.crt:ro
+      - ./local/certs/agent-server.crt:/run/openinfra-tls/agent-server.crt:ro
+      - ./local/certs/agent-server.key:/run/openinfra-tls/agent-server.key:ro
+      - ./local/certs/portal-public.hex:/run/openinfra-tls/portal-public.hex:ro
     networks:
       - default
       - docker-executor
@@ -455,6 +490,8 @@ services:
       control-plane:
         condition: service_healthy
       docker-socket-proxy:
+        condition: service_healthy
+      workload-network-policy:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "/usr/local/bin/openinfra-agent-healthcheck"]
@@ -498,13 +535,16 @@ services:
       TLS_SERVER_NAME: control-plane
       AGENT_TLS_CERT_FILE: /run/openinfra-tls/agent-server.crt
       AGENT_TLS_KEY_FILE: /run/openinfra-tls/agent-server.key
-      AGENT_TLS_CLIENT_CA_FILE: /run/openinfra-tls/ca.crt
+      OPENINFRA_AGENT_PORTAL_KEYS_FILE: /run/openinfra-tls/portal-public.hex
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     ports:
       - "127.0.0.1:${PROVIDER_AGENT_3_PORT:-50054}:50052"
     volumes:
       - ./local/agent-3:/var/lib/openinfra-agent
-      - ./local/certs:/run/openinfra-tls:ro
+      - ./local/certs/ca.crt:/run/openinfra-tls/ca.crt:ro
+      - ./local/certs/agent-server.crt:/run/openinfra-tls/agent-server.crt:ro
+      - ./local/certs/agent-server.key:/run/openinfra-tls/agent-server.key:ro
+      - ./local/certs/portal-public.hex:/run/openinfra-tls/portal-public.hex:ro
     networks:
       - default
       - docker-executor
@@ -512,6 +552,8 @@ services:
       control-plane:
         condition: service_healthy
       docker-socket-proxy:
+        condition: service_healthy
+      workload-network-policy:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "/usr/local/bin/openinfra-agent-healthcheck"]
@@ -575,7 +617,7 @@ services:
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     volumes:
       - ./local/validators:/run/openinfra-validator:ro
-      - ./local/certs:/run/openinfra-tls:ro
+      - ./local/certs/ca.crt:/run/openinfra-tls/ca.crt:ro
     networks:
       - default
     depends_on:
@@ -623,7 +665,7 @@ services:
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     volumes:
       - ./local/validators:/run/openinfra-validator:ro
-      - ./local/certs:/run/openinfra-tls:ro
+      - ./local/certs/ca.crt:/run/openinfra-tls/ca.crt:ro
     networks:
       - default
     depends_on:
@@ -661,7 +703,7 @@ services:
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     volumes:
       - ./local/validators:/run/openinfra-validator:ro
-      - ./local/certs:/run/openinfra-tls:ro
+      - ./local/certs/ca.crt:/run/openinfra-tls/ca.crt:ro
     networks:
       - default
     depends_on:

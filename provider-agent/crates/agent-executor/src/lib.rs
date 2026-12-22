@@ -1,9 +1,13 @@
 mod bandwidth;
+pub mod container_stats;
+pub mod function_target;
 pub mod gpu_assignment;
+pub mod isolation;
 pub mod observation_logs;
 mod rate_limit;
-mod secret_store;
+pub mod secret_store;
 mod security_group;
+pub mod usage_meter;
 pub mod vm;
 
 use agent_api::proto::{get_workload_status_response::State, DeployRequest};
@@ -17,7 +21,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 pub use bandwidth::WorkloadBandwidth;
 use bollard::container::{
-    Config, CreateContainerOptions, RemoveContainerOptions, StopContainerOptions,
+    Config, CreateContainerOptions, MemoryStatsStats, RemoveContainerOptions, StopContainerOptions,
 };
 use bollard::image::CreateImageOptions;
 use bollard::models::{DeviceRequest, HostConfig};
@@ -45,27 +49,15 @@ use uuid::Uuid;
 const MIB: i64 = 1024 * 1024;
 const NANOS_PER_CPU: f64 = 1_000_000_000.0;
 
-/// Issue #174: every workload container is attached to this dedicated
-/// bridge network instead of implicitly joining Docker's default bridge,
-/// with inter-container communication (ICC) disabled on it -- see
-/// `BollardEngine::ensure_workload_network`'s doc comment for the
-/// mechanism and `BollardEngine::create`'s call site for where it's
-/// applied. Two workload containers on this network can each still reach
-/// the outside world (this is an ordinary NAT'd bridge, not `internal:
-/// true`), but Docker refuses to forward traffic *between* them.
-///
-/// This is deliberately orthogonal to ADR-010's WireGuard-attach path
-/// (`control-plane/internal/wireguard`'s `AttachNamespace`): that backend
-/// resolves a workload's container PID and operates directly on its
-/// network *namespace* (the same technique this crate's own
-/// `bandwidth::resolve_veth_name` uses -- matching a host-side interface
-/// by the container `eth0`'s `iflink`), never through Docker's own
-/// network abstraction. Which bridge a container's `eth0` happens to be
-/// attached to has no bearing on that -- confirmed by inspection, and
-/// exercised by this crate's `docker_integration_isolates_workload_
-/// containers_from_each_other` test alongside the existing WireGuard/
-/// veth-resolution tests, which keep passing unmodified.
-const WORKLOAD_NETWORK_NAME: &str = "openinfra-workloads";
+/// Every workload container is attached to this dedicated bridge network,
+/// never to Docker's default bridge. Inter-container communication is disabled
+/// on it (issue #174), IPv6 is off, and its host interface has the fixed name
+/// [`isolation::BRIDGE_NAME`] the ADR-079 policy is keyed on. It is otherwise
+/// an ordinary NAT bridge: workloads reach the internet.
+const WORKLOAD_NETWORK_NAME: &str = "openinfra-isolated";
+
+/// Docker's bridge-driver option naming the host interface.
+const BRIDGE_NAME_OPTION: &str = "com.docker.network.bridge.name";
 
 /// ADR-054 §5: the Docker device request for the assigned GPUs, through the
 /// NVIDIA Container Toolkit. `None` when there are none, so a non-GPU
@@ -147,10 +139,26 @@ pub struct ContainerObservation {
     pub status: String,
 }
 
+/// #146: one container's cumulative counters, as Docker's stats report them at
+/// the moment of the sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContainerUsage {
+    /// Total CPU time the container has used, in nanoseconds.
+    pub cpu_total_ns: u64,
+    /// Working set now, in bytes: usage minus reclaimable file cache, never
+    /// below zero (see `usage_counters`). `None` when Docker reports no cache
+    /// breakdown, so memory is not billed for that sample.
+    pub memory_bytes: Option<u64>,
+}
+
 #[async_trait]
 pub trait ContainerEngine: Send + Sync {
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError>;
-    async fn start(&self, container_id: &str) -> Result<(), ExecutorError>;
+    async fn start(
+        &self,
+        container_id: &str,
+        mounts: agent_core::gate::StartMounts<'_>,
+    ) -> Result<(), ExecutorError>;
     async fn stop(&self, container_id: &str) -> Result<(), ExecutorError>;
     async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError>;
     async fn remove(&self, container_id: &str) -> Result<(), ExecutorError>;
@@ -158,6 +166,15 @@ pub trait ContainerEngine: Send + Sync {
     /// from the host side of its veth pair. See `bandwidth::read_bandwidth`
     /// for the exact mechanism.
     async fn bandwidth(&self, container_id: &str) -> Result<WorkloadBandwidth, ExecutorError>;
+    /// #146: one sample of this container's CPU and memory counters. `None`
+    /// means the engine cannot sample (the default, so test fakes need no
+    /// change); the caller then bills nothing for the interval.
+    async fn usage_counters(
+        &self,
+        _container_id: &str,
+    ) -> Result<Option<ContainerUsage>, ExecutorError> {
+        Ok(None)
+    }
     /// ADR-025 §3: applies this workload's reserved egress rate as a host-
     /// side `tc` ceiling against its veth pair. Callers must only invoke
     /// this when `egress_mbps > 0` (see `RateLimiter::apply`'s doc
@@ -185,6 +202,13 @@ pub trait ContainerEngine: Send + Sync {
         Err(ExecutorError::Engine(
             "this engine does not support Neutron security groups".to_string(),
         ))
+    }
+    /// ADR-079: succeeds only if the host refuses workloads the addresses
+    /// the default policy names. Called before a workload is created or
+    /// started; a failure refuses the deploy. Engines without a network of
+    /// their own (test doubles) have nothing to check.
+    async fn verify_isolation(&self) -> Result<(), ExecutorError> {
+        Ok(())
     }
     /// ADR-034 §1/§2: creates the named Docker volume if it does not
     /// already exist ("nothing is created on any provider host until
@@ -437,14 +461,26 @@ fn connect_docker() -> Result<Docker, bollard::errors::Error> {
 
 pub struct BollardEngine {
     docker: Docker,
+    /// ADR-079: what the isolation probe runs.
+    probe_image: String,
     rate_limiter: RateLimiter,
     security_group_enforcer: SecurityGroupEnforcer,
+    /// Shared with the snapshot pass: a container that mounts a volume being read
+    /// cannot start until the pass ends.
+    gate: agent_core::gate::Gate,
 }
 
 impl BollardEngine {
     pub fn connect() -> Result<Self, ExecutorError> {
+        Self::connect_with_gate(agent_core::gate::Gate::new())
+    }
+
+    /// Connects with the gate the snapshot passes hold volumes in.
+    pub fn connect_with_gate(gate: agent_core::gate::Gate) -> Result<Self, ExecutorError> {
         Ok(Self {
+            gate,
             docker: connect_docker().map_err(|error| ExecutorError::Engine(error.to_string()))?,
+            probe_image: agent_core::default_isolation_probe_image(),
             rate_limiter: RateLimiter::new(Arc::new(SystemCommandRunner)),
             // ADR-035 Consequences: reuses the same `CAP_NET_ADMIN` grant
             // ADR-025 §3 already backs `rate_limiter` with -- a second
@@ -453,6 +489,12 @@ impl BollardEngine {
             // command-execution abstraction.
             security_group_enforcer: SecurityGroupEnforcer::new(Arc::new(SystemCommandRunner)),
         })
+    }
+
+    /// Replaces the image of the isolation probe (ADR-079).
+    pub fn with_probe_image(mut self, image: String) -> Self {
+        self.probe_image = image;
+        self
     }
 
     /// Issue #154: pulls `image` (any reference bollard's `from_image`
@@ -536,7 +578,21 @@ impl BollardEngine {
             .inspect_network::<String>(WORKLOAD_NETWORK_NAME, None)
             .await
         {
-            Ok(_) => return Ok(()),
+            Ok(network) => {
+                let bridge = network
+                    .options
+                    .as_ref()
+                    .and_then(|options| options.get(BRIDGE_NAME_OPTION));
+                if bridge.map(String::as_str) != Some(isolation::BRIDGE_NAME)
+                    || network.enable_ipv6 == Some(true)
+                {
+                    return Err(ExecutorError::Engine(format!(
+                        "network {WORKLOAD_NETWORK_NAME} exists with other settings than the \
+                         Agent's; remove it so it can be created again"
+                    )));
+                }
+                return Ok(());
+            }
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
             }) => {}
@@ -554,10 +610,17 @@ impl BollardEngine {
             // startup flag (which this codebase has no way to set: the
             // Agent only ever reaches Docker through docker-socket-
             // proxy's HTTP API, never dockerd's own command line).
-            options: HashMap::from([(
-                "com.docker.network.bridge.enable_icc".to_string(),
-                "false".to_string(),
-            )]),
+            enable_ipv6: false,
+            options: HashMap::from([
+                (
+                    "com.docker.network.bridge.enable_icc".to_string(),
+                    "false".to_string(),
+                ),
+                (
+                    BRIDGE_NAME_OPTION.to_string(),
+                    isolation::BRIDGE_NAME.to_string(),
+                ),
+            ]),
             ..Default::default()
         };
         match docker.create_network(options).await {
@@ -602,6 +665,96 @@ pub(crate) fn check_env(env: &[String]) -> Result<(), ExecutorError> {
         }
     }
     Ok(())
+}
+
+impl BollardEngine {
+    /// Runs [`isolation::probe_script`] in a throwaway container on the
+    /// workload network. Returns its exit code.
+    async fn run_probe(&self) -> Result<i64, ExecutorError> {
+        let engine_error = |error: bollard::errors::Error| ExecutorError::Engine(error.to_string());
+        let options = CreateContainerOptions {
+            name: format!("openinfra-probe-{}", uuid::Uuid::new_v4()),
+            platform: None,
+        };
+        let config = Config {
+            image: Some(self.probe_image.clone()),
+            cmd: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                isolation::probe_script(),
+            ]),
+            labels: Some(HashMap::from([(
+                "openinfra.probe".to_string(),
+                "isolation".to_string(),
+            )])),
+            host_config: Some(HostConfig {
+                memory: Some(32 * MIB),
+                memory_swap: Some(32 * MIB),
+                pids_limit: Some(32),
+                readonly_rootfs: Some(true),
+                security_opt: Some(vec!["no-new-privileges:true".to_string()]),
+                cap_drop: Some(vec!["ALL".to_string()]),
+                network_mode: Some(WORKLOAD_NETWORK_NAME.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let id = match self
+            .docker
+            .create_container(Some(options.clone()), config.clone())
+            .await
+        {
+            Ok(response) => response.id,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => {
+                self.pull_image(&self.probe_image).await?;
+                self.docker
+                    .create_container(Some(options), config)
+                    .await
+                    .map_err(engine_error)?
+                    .id
+            }
+            Err(error) => return Err(engine_error(error)),
+        };
+        let exit = async {
+            self.docker
+                .start_container::<String>(&id, None)
+                .await
+                .map_err(engine_error)?;
+            match self.docker.wait_container::<String>(&id, None).next().await {
+                Some(Ok(response)) => Ok(response.status_code),
+                Some(Err(bollard::errors::Error::DockerContainerWaitError { code, .. })) => {
+                    Ok(code)
+                }
+                Some(Err(error)) => Err(engine_error(error)),
+                None => Err(ExecutorError::Engine(
+                    "the isolation probe reported no exit status".to_string(),
+                )),
+            }
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(30), exit)
+            .await
+            .unwrap_or_else(|_| {
+                Err(ExecutorError::Engine(
+                    "the isolation probe did not finish".to_string(),
+                ))
+            });
+        if let Err(error) = self
+            .docker
+            .remove_container(
+                &id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+        {
+            warn!(container_id = %id, %error, "failed to remove the isolation probe");
+        }
+        outcome
+    }
 }
 
 /// The create request for one workload container.
@@ -739,7 +892,25 @@ impl ContainerEngine for BollardEngine {
         }
     }
 
-    async fn start(&self, container_id: &str) -> Result<(), ExecutorError> {
+    async fn verify_isolation(&self) -> Result<(), ExecutorError> {
+        Self::ensure_workload_network(&self.docker).await?;
+        match self.run_probe().await? {
+            0 => Ok(()),
+            code => Err(ExecutorError::Engine(format!(
+                "network isolation is not in place on the Docker host (probe exit {code}): \
+                 load it with `openinfra-agent network-policy apply`"
+            ))),
+        }
+    }
+
+    async fn start(
+        &self,
+        container_id: &str,
+        mounts: agent_core::gate::StartMounts<'_>,
+    ) -> Result<(), ExecutorError> {
+        self.gate
+            .check_start(container_id, mounts.names())
+            .map_err(|e| ExecutorError::Engine(e.to_string()))?;
         self.docker
             .start_container::<String>(container_id, None)
             .await
@@ -801,6 +972,45 @@ impl ContainerEngine for BollardEngine {
             .ok_or_else(|| ExecutorError::Engine("container has no started_at".to_string()))
             .and_then(parse_docker_timestamp)?;
         bandwidth::read_bandwidth(Path::new("/"), pid, started_at)
+    }
+
+    async fn usage_counters(
+        &self,
+        container_id: &str,
+    ) -> Result<Option<ContainerUsage>, ExecutorError> {
+        // One-shot, non-streaming: a single cumulative reading per call.
+        let options = bollard::container::StatsOptions {
+            stream: false,
+            one_shot: true,
+        };
+        let mut stats = self.docker.stats(container_id, Some(options));
+        let Some(reading) = futures_util::StreamExt::next(&mut stats).await else {
+            return Ok(None);
+        };
+        let reading = reading.map_err(container_error)?;
+        // Billing rule (to confirm by Florian): memory is the working set,
+        // usage minus reclaimable file cache, so the kernel's page cache is
+        // never billed to a tenant. Without the cache breakdown nothing is
+        // recorded for memory, and the gap is reported instead.
+        let memory_bytes = match (reading.memory_stats.usage, reading.memory_stats.stats) {
+            (Some(usage), Some(MemoryStatsStats::V1(v1))) => {
+                Some(usage.saturating_sub(v1.total_inactive_file))
+            }
+            (Some(usage), Some(MemoryStatsStats::V2(v2))) => {
+                Some(usage.saturating_sub(v2.inactive_file))
+            }
+            _ => {
+                warn!(
+                    container_id,
+                    "memory cache breakdown missing; memory not metered for this sample"
+                );
+                None
+            }
+        };
+        Ok(Some(ContainerUsage {
+            cpu_total_ns: reading.cpu_stats.cpu_usage.total_usage,
+            memory_bytes,
+        }))
     }
 
     async fn rate_limit(&self, container_id: &str, egress_mbps: i32) -> Result<(), ExecutorError> {
@@ -1038,6 +1248,10 @@ pub struct DockerExecutor {
     operation_lock: Mutex<()>,
     /// Volumes whose deletion is in progress: no deploy may mount them.
     deleting_volumes: VolumeSet,
+    /// #146: per-workload usage accumulators between `usage_summary` calls.
+    /// Held in memory only: a restart re-baselines, which bills nothing for
+    /// the gap (bounded loss, never billed upward).
+    usage_meters: std::sync::Mutex<HashMap<String, usage_meter::UsageMeter>>,
 }
 
 type VolumeSet = Arc<std::sync::Mutex<HashSet<String>>>;
@@ -1077,15 +1291,29 @@ impl DockerExecutor {
         state: Arc<LocalState>,
         settings: ExecutorSettings,
     ) -> Result<Self, ExecutorError> {
+        Self::connect_with_gate(state, settings, agent_core::gate::Gate::new()).await
+    }
+
+    /// Connects with the gate the snapshot passes hold volumes in, so a container
+    /// that mounts a volume being read cannot start until the pass ends.
+    pub async fn connect_with_gate(
+        state: Arc<LocalState>,
+        settings: ExecutorSettings,
+        gate: agent_core::gate::Gate,
+    ) -> Result<Self, ExecutorError> {
         Self::validate_settings(&settings)?;
         let executor = Self {
-            engine: Arc::new(BollardEngine::connect()?),
+            engine: Arc::new(
+                BollardEngine::connect_with_gate(gate)?
+                    .with_probe_image(settings.isolation_probe_image.clone()),
+            ),
             state,
             secret_store: SecretStore::new(settings.secrets_dir.clone()),
             settings,
             gpu_devices: Vec::new(),
             operation_lock: Mutex::new(()),
             deleting_volumes: VolumeSet::default(),
+            usage_meters: Default::default(),
         };
         executor.recover().await?;
         Ok(executor)
@@ -1106,6 +1334,7 @@ impl DockerExecutor {
             gpu_devices: Vec::new(),
             operation_lock: Mutex::new(()),
             deleting_volumes: VolumeSet::default(),
+            usage_meters: Default::default(),
         })
     }
 
@@ -1854,6 +2083,14 @@ impl Executor for DockerExecutor {
             }
         }
 
+        // ADR-079: nothing is created or started on a host that does not
+        // enforce the network policy.
+        if let Err(error) = self.engine.verify_isolation().await {
+            record.phase = WorkloadPhase::Failed;
+            self.state.store_workload(&record)?;
+            return Err(error.into());
+        }
+
         // ADR-054 §4: assign (or re-check) devices before anything is created
         // or started. Fail closed: never run with fewer GPUs than requested.
         let gpu_count = request
@@ -1944,7 +2181,18 @@ impl Executor for DockerExecutor {
             record.phase = WorkloadPhase::Starting;
             self.state.store_workload(&record)?;
         }
-        if let Err(error) = self.engine.start(&container_id).await {
+        // The workload's own named volumes: a pass that reads one holds it.
+        let volume_names: Vec<&str> = record
+            .volume_mounts
+            .iter()
+            .map(|mount| mount.volume_name.as_str())
+            .collect();
+        let mounts = if volume_names.is_empty() {
+            agent_core::gate::StartMounts::NoVolumes
+        } else {
+            agent_core::gate::StartMounts::Volumes(&volume_names)
+        };
+        if let Err(error) = self.engine.start(&container_id, mounts).await {
             record.phase = WorkloadPhase::Failed;
             self.state.store_workload(&record)?;
             self.erase_secrets(&record.workload_id);
@@ -2093,16 +2341,13 @@ impl Executor for DockerExecutor {
     /// agent-api's `executor_status_error` maps it to `NotFound`, the
     /// same way `get_status` already does for a missing workload.
     ///
-    /// **The five usage counters below are honest zero stubs** -- see
-    /// `UsageSample`'s own doc comment. No per-container CPU/RAM/storage
-    /// metric source exists anywhere in this codebase yet (bollard's
-    /// container stats API -- `Docker::stats` -- is not called by
-    /// `ContainerEngine`/`BollardEngine` today), and this workload's
-    /// live network byte counters (`bandwidth::read_bandwidth`) need a
-    /// container PID this method has no cheap way to obtain without a
-    /// second Docker inspect call per invocation -- deliberately left
-    /// for the real-collection follow-up issue named in the implementing
-    /// PR's description, rather than half-wiring one dimension now.
+    /// #146 (ADR-078): CPU and RAM come from Docker's container stats,
+    /// metered by `usage_meter` with the cumulative floors ADR-078 requires.
+    /// A failed sample bills nothing now and is billed by the next
+    /// successful one, since its usage is inside that sample's delta.
+    ///
+    /// Still zero: storage (no per-container disk metric yet) and network
+    /// and GPU (bandwidth needs a container PID per call, a separate slice).
     async fn usage_summary(
         &self,
         workload_id: &str,
@@ -2113,13 +2358,41 @@ impl Executor for DockerExecutor {
         let period = self
             .state
             .next_metering_period(workload_id, now, max_period_seconds)?;
+        let sampled = match record.container_id.as_deref() {
+            Some(container_id) => match self.engine.usage_counters(container_id).await {
+                Ok(counters) => counters,
+                Err(error) => {
+                    warn!(workload_id, error = %error, "usage sample failed; billing deferred to the next sample");
+                    None
+                }
+            },
+            None => None,
+        };
+        let usage = match sampled {
+            Some(counters) => {
+                let mut meters = self
+                    .usage_meters
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let previous = meters.get(workload_id).copied();
+                let (meter, usage) = usage_meter::observe(
+                    previous,
+                    now,
+                    counters.cpu_total_ns,
+                    counters.memory_bytes,
+                );
+                meters.insert(workload_id.to_string(), meter);
+                usage
+            }
+            None => usage_meter::PeriodUsage::default(),
+        };
         Ok(UsageSample {
             lease_id: record.lease_id,
             sequence: period.sequence,
             period_start: period.period_start,
             period_end: period.period_end,
-            cpu_core_seconds: 0,
-            ram_mb_seconds: 0,
+            cpu_core_seconds: usage.cpu_core_seconds,
+            ram_mb_seconds: usage.ram_mb_seconds,
             storage_gb_seconds: 0,
             network_egress_mb: 0,
             network_ingress_mb: 0,
@@ -2328,6 +2601,8 @@ mod tests {
         fail_ensure_volume: std::sync::atomic::AtomicBool,
         // Set to make stop() fail, leaving the container running.
         fail_stop: std::sync::atomic::AtomicBool,
+        // Set to make verify_isolation() fail: a host without the policy.
+        fail_isolation: std::sync::atomic::AtomicBool,
     }
 
     fn set(flag: &std::sync::atomic::AtomicBool, value: bool) {
@@ -2340,6 +2615,13 @@ mod tests {
 
     #[async_trait]
     impl ContainerEngine for FakeEngine {
+        async fn verify_isolation(&self) -> Result<(), ExecutorError> {
+            if is_set(&self.fail_isolation) {
+                return Err(ExecutorError::Engine("not isolated".to_string()));
+            }
+            Ok(())
+        }
+
         async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
             if is_set(&self.fail_create) {
                 return Err(ExecutorError::Engine("image pull failed".to_string()));
@@ -2362,7 +2644,11 @@ mod tests {
             Ok(id)
         }
 
-        async fn start(&self, container_id: &str) -> Result<(), ExecutorError> {
+        async fn start(
+            &self,
+            container_id: &str,
+            _mounts: agent_core::gate::StartMounts<'_>,
+        ) -> Result<(), ExecutorError> {
             self.started
                 .lock()
                 .expect("started lock")
@@ -2640,6 +2926,30 @@ mod tests {
             .expect("stop");
         executor.deploy(first.clone()).await.expect("retry");
         assert_eq!(phase(&executor, &first.workload_id), WorkloadPhase::Running);
+    }
+
+    /// ADR-079: a host that does not enforce the network policy runs nothing.
+    #[tokio::test]
+    async fn a_host_without_the_network_policy_refuses_the_deploy() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        set(&engine.fail_isolation, true);
+        assert!(executor.deploy(request.clone()).await.is_err());
+        assert!(engine.created.lock().expect("created").is_empty());
+        assert!(engine.started.lock().expect("started").is_empty());
+        assert_eq!(
+            phase(&executor, &request.workload_id),
+            WorkloadPhase::Failed
+        );
+
+        set(&engine.fail_isolation, false);
+        executor.deploy(request.clone()).await.expect("retry");
+        assert_eq!(
+            phase(&executor, &request.workload_id),
+            WorkloadPhase::Running
+        );
     }
 
     #[tokio::test]
@@ -5046,6 +5356,40 @@ mod tests {
         collected
     }
 
+    /// ADR-079: the probe passes only on a host that has the policy loaded.
+    /// Opt-in: needs a real Docker daemon on this host, root and `nft`, and
+    /// `OPENINFRA_TEST_ISOLATION_PROBE_IMAGE` naming an image with `sh`,
+    /// `ip`, `awk` and busybox `nc` with `-v`. It removes the policy table and
+    /// loads it again, and leaves it loaded.
+    #[tokio::test]
+    async fn docker_integration_the_probe_passes_only_with_the_policy() {
+        let Ok(image) = std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE") else {
+            return;
+        };
+        let engine = BollardEngine::connect()
+            .expect("connect Docker")
+            .with_probe_image(image);
+        let nft = |args: &[&str]| {
+            std::process::Command::new("nft")
+                .args(args)
+                .status()
+                .expect("run nft")
+        };
+        let _ = nft(&["delete", "table", "inet", isolation::TABLE_NAME]);
+        engine
+            .verify_isolation()
+            .await
+            .expect_err("no policy: the probe must fail");
+
+        let policy = tempfile::NamedTempFile::new().expect("file");
+        fs::write(policy.path(), isolation::ruleset(&[], &[])).expect("write");
+        assert!(nft(&["-f", policy.path().to_str().expect("path")]).success());
+        engine
+            .verify_isolation()
+            .await
+            .expect("with the policy the probe passes");
+    }
+
     // Issue #154: confirmed live -- a workload with a valid, correctly
     // pinned image reference got stuck retrying forever because create()
     // never pulled an image it didn't already have cached, and 404'd every
@@ -5197,6 +5541,9 @@ mod routing_tests {
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
             tsi_public_key: Vec::new(),
+            image_layers: None,
+            database: None,
+            function: None,
             image: "busybox:1.36".to_string(),
             limits: Some(agent_api::proto::ResourceLimits {
                 gpu_count: 0,
@@ -5223,6 +5570,9 @@ mod routing_tests {
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
             tsi_public_key: Vec::new(),
+            image_layers: None,
+            database: None,
+            function: None,
             image: String::new(),
             limits: Some(agent_api::proto::ResourceLimits {
                 gpu_count: 0,
@@ -5433,5 +5783,32 @@ mod env_guard_tests {
         assert!(check_env(&["A-B=1".to_string()]).is_err());
         assert!(check_env(&["A=1".to_string(), "B=2".to_string()]).is_ok());
         assert!(check_env(&[]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod start_gate_tests {
+    use super::*;
+    use agent_core::gate::{Gate, StartMounts};
+
+    // The gate answers before any Docker call, so these need no daemon.
+    #[tokio::test]
+    async fn a_start_on_a_volume_being_read_is_refused_and_another_is_not_gated() {
+        let gate = Gate::new();
+        gate.hold(&["db".to_string()], "pg-data");
+        let engine = BollardEngine::connect_with_gate(gate.clone()).expect("connect");
+        let refused = engine
+            .start("new", StartMounts::Volumes(&["pg-data"]))
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("snapshot pass"), "{refused}");
+        let elsewhere = engine
+            .start("new", StartMounts::Volumes(&["other"]))
+            .await
+            .unwrap_err();
+        assert!(
+            !elsewhere.to_string().contains("snapshot pass"),
+            "{elsewhere}"
+        );
     }
 }

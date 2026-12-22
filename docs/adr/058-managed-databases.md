@@ -444,3 +444,65 @@ Checked in this session, against the sources named:
   on any network, and whether ADR-055's branch changes before its PR merges. The design makes no claim
   about any of them beyond what this document states.
 - No build or test was run: this is a docs-only change (`git diff --stat` shows only this file).
+
+## Amendment 3: tenant side of the single-instance database
+
+Status: Accepted 2026-12-22, decided by the coordinator under the owner's delegation for technical ADRs. Refs #350, ADR-045 (amendment 6), ADR-051, ADR-057, ADR-076, ADR-079.
+The tenant port of ADR-067 (amendment 2) and any public endpoint (ADR-069) are not part of this amendment and remain the owner's decision.
+Scope: the Stage 1 database only: one member, PostgreSQL 18, hybrid TLS group only. Replicas and public endpoints are not covered.
+
+### 1. The request
+- The tenant places a `database` block (field 19 of the spec, ADR-045 amendment 6) in the sealed envelope of an ordinary lease. No new on-chain record.
+- The block holds: engine (`postgresql`), major version (`18`), image digest, storage size in bytes, memory and CPU limits, username, database name, and the server key of section 4. Members = 1.
+- The Agent validates it: digest pinned (64 hex), identifiers plain SQL, version 18 only.
+
+### 2. Image and TLS
+- PostgreSQL 18 by digest, one member. PostgreSQL 16 is not used: its build has no `ssl_groups` setting and its OpenSSL has no ML-KEM, so it cannot offer the hybrid group.
+- Group: `ssl_groups = 'X25519MLKEM768'` only. Plain X25519 is not listed, so a client cannot fall back to it. Clients need OpenSSL 3.5 or newer.
+- Certificate: ECDSA P-256 signed with SHA-256. An Ed25519 certificate broke SCRAM channel binding on the client side ("could not find digest for NID UNDEF").
+- Check: `tests/e2e/checks/pg18-hybrid-check-v2.sh`. One run on a PostgreSQL 18 server passed on 2026-12-22: a hybrid connection with TLS 1.3 and channel binding required succeeded, and a plain-X25519 client was refused. The script prints the image digest it tested; suite 93 records it.
+
+### 3. Reachability
+- The database is reachable only from the tenant's own workloads, on a network that belongs to that tenant alone.
+- No port is published to the host. The Agent reports the database as "private, same provider network only".
+
+### 4. Server key (option A)
+- The tenant generates the server key (ECDSA P-256) and puts its public key in the signed definition. The hash of the definition is on chain.
+- The key reaches the member as a secret file through the sealed envelope (read-only, memory-backed, ADR-051), never in the environment.
+- On failover, the new member receives the same key, so client trust does not change.
+- Cost: the tenant keeps the key. Losing it means reissuing it and re-pinning clients.
+
+### 5. Password rotation
+Steps, each recorded before the next:
+1. Write the new password file atomically (rename).
+2. `ALTER ROLE` with a SCRAM-SHA-256 verifier. The old password is refused for new connections at once.
+3. End all sessions of the role at once (`pg_terminate_backend`). Decided: no grace period.
+
+A crash resumes from the recorded step; a repeated step sets the same target.
+Verified: unit tests with a fake admin (order, resume after step 1, empty password refused, SCRAM verifier against the RFC 7677 vector); and on a PostgreSQL 16 stand-in, the old password fails at once, the new one connects, and open sessions end.
+Not verified: a crash between steps 2 and 3 on a real server; anything on PostgreSQL 18.
+
+### 6. Limit of the design
+The provider runs the database process, so the provider can read the data of a running database. The design does not prevent this. It protects the tenant's key material at rest and in transit, and the epoch fence (ADR-076) stops a stale writer. Confidentiality against the running provider is outside Stage 1.
+
+### 7. Backup and restore
+1. Method: a consistent base backup with `pg_basebackup -X stream` against the running server, over TLS with channel binding required. A clean stop is not used for a current writer.
+2. Fence: the backup checks the epoch fence first and is refused if the writer is not current. There is no clean-stop fallback. The fence is checked again when the stream ends; if the writer or epoch changed, no trailer is written.
+3. Where it runs: a backup container on the tenant network (section 8), pinned by digest, with resource limits, no published port, and no route outside the tenant network.
+4. Role: a dedicated role with the replication attribute only, its own credential (password file, never the environment), created for the job and removed when the job ends. `pg_hba` has one line, for that role only.
+5. No tenant key enters the backup container or the Agent. The stream is sealed on the tenant side (tenantobjects: 3 copies, quorum 2, trailer with epoch, length and SHA-256).
+6. Transport to the tenant side: reuse the ADR-057 archiver if it fits. If the transport needs the tenant port of ADR-067 amendment 2, the build stops at that interface.
+7. Restore: fetch into an empty data directory with mode 0700, start PostgreSQL on it, and read a row back. Suite 93 runs this on PostgreSQL 18.
+
+### 8. Network rules (ADR-079)
+8. The database runs only on the tenant network. The Agent refuses a database block when tenant networks are off (`OPENINFRA_AGENT_TENANT_NETWORKS`), and for an account on the denied list.
+9. A database and its backup job set `ContainerSpec::network` from `ContainerEngine::ensure_tenant_network`. Nothing else attaches the network. Outside development, both are refused without an enforced disk quota (ADR-079 section 4); the development waiver (section 5) is refused outside loopback and private endpoints.
+10. A tenant network is removed only when no workload record of that tenant has a container. A database keeps its workload record for as long as its data exists.
+11. The `network` and `disk_quota` fields and `ensure_tenant_network` come from ADR-079 patches not yet merged; rules 8 to 10 take effect when they merge.
+12. The tenant is taken from the lease read at a finalized block (`VerifiedSpec::tenant()`), never from a request field. The database is deployed through `Executor::deploy_for_tenant`.
+13. `WorkloadRecord::tenant` keeps the network of the database, so the stop path and the removal of empty tenant networks can see it. Rule 10 depends on this record.
+
+### 9. Conditions and open items
+- A database is not offered to tenants before suite 93 has passed, quota included.
+- Not yet proven: the enforced disk quota on the real image; a crash between rotation steps 2 and 3 on a real server; backup and restore on PostgreSQL 18 beyond suite 93.
+- Decided here: option A for the server key; immediate session end on rotation; a dedicated backup role with one `pg_hba` line.

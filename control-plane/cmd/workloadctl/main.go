@@ -67,8 +67,11 @@ func run(args []string) error {
 	// unrelated TLS/dial error would otherwise mask the actual mistake.
 	switch args[0] {
 	case "submit":
-		if len(args) != 6 {
-			return errors.New("usage: workloadctl submit <image@sha256:digest> <cpu-cores> <ram-mb> <storage-gb> <duration-seconds>")
+		// Optional trailing `--zone <zone>` (WorkloadConstraints.required_zone):
+		// a hard placement filter, off-chain and on-chain, so a suite can steer
+		// a workload to the disposable Agent that declared that zone.
+		if len(args) != 6 && !(len(args) == 8 && args[6] == "--zone" && args[7] != "") {
+			return errors.New("usage: workloadctl submit <image@sha256:digest> <cpu-cores> <ram-mb> <storage-gb> <duration-seconds> [--zone <zone>]")
 		}
 	case "get":
 		if len(args) != 2 {
@@ -96,7 +99,11 @@ func run(args []string) error {
 
 	switch args[0] {
 	case "submit":
-		return submit(ctx, client, apiKey, args[1], args[2], args[3], args[4], args[5])
+		zone := ""
+		if len(args) == 8 {
+			zone = args[7]
+		}
+		return submit(ctx, client, apiKey, args[1], args[2], args[3], args[4], args[5], zone)
 	case "get":
 		return get(ctx, client, apiKey, args[1])
 	case "stop":
@@ -107,7 +114,7 @@ func run(args []string) error {
 }
 
 func usageError() error {
-	return errors.New("usage: workloadctl {submit <image@sha256:digest> <cpu-cores> <ram-mb> <storage-gb> <duration-seconds> | get <workload-id> | stop <workload-id>}")
+	return errors.New("usage: workloadctl {submit <image@sha256:digest> <cpu-cores> <ram-mb> <storage-gb> <duration-seconds> [--zone <zone>] | get <workload-id> | stop <workload-id>}")
 }
 
 // connect dials the Control Plane over mTLS using the same
@@ -196,7 +203,7 @@ func withAuth(ctx context.Context, apiKey string) context.Context {
 	return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+apiKey)
 }
 
-func submit(ctx context.Context, client controlplanev1.ControlPlaneServiceClient, apiKey, image, cpuArg, ramArg, storageArg, durationArg string) error {
+func submit(ctx context.Context, client controlplanev1.ControlPlaneServiceClient, apiKey, image, cpuArg, ramArg, storageArg, durationArg, zone string) error {
 	cpu, err := parseFloat32(cpuArg, "cpu-cores")
 	if err != nil {
 		return err
@@ -232,6 +239,9 @@ func submit(ctx context.Context, client controlplanev1.ControlPlaneServiceClient
 			},
 			DurationSeconds: duration,
 		},
+	}
+	if zone != "" {
+		request.Definition.Constraints = &sharedv1.WorkloadConstraints{RequiredZone: zone}
 	}
 
 	callCtx, cancel := context.WithTimeout(withAuth(ctx, apiKey), 15*time.Second)
