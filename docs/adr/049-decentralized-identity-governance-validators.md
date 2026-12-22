@@ -1283,7 +1283,8 @@ Off chain, the old key keeps working wherever a verifier has not moved. Each of 
 `Provider.public_key` from finalized state and refuses a retired key before rotation counts as
 protection there (for a provider with two keys a rotation changes nothing off chain): the
 Control Plane, storage nodes (write and read grants), gateways (join), snapshot orders, validators'
-probes and the event-log verifier.
+probes, the event-log verifier and the Agent's validator allowlist (`ActiveValidatorSet` lists
+identities, so the Agent reads each one's present key).
 
 ### Limits that stay
 

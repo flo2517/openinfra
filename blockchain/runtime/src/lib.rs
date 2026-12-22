@@ -2976,6 +2976,13 @@ impl pallet_scheduling_benchmarks::Config for Runtime {
         }
         .into()
     }
+
+    fn keys_remark() -> RuntimeCall {
+        frame_system::Call::<Runtime>::remark {
+            remark: alloc::vec::Vec::new(),
+        }
+        .into()
+    }
 }
 
 #[cfg(feature = "runtime-benchmarks")]
@@ -2996,6 +3003,7 @@ mod benches {
         // ADR-049 stage A (issue #333): pallet-governance's four extrinsics.
         [pallet_governance, GovernanceBench::<Runtime>]
         [pallet_escrow, EscrowBench::<Runtime>]
+        [pallet_keys, KeysBench::<Runtime>]
         [pallet_network_validator, RatingsBench::<Runtime>]
     );
 }
@@ -3089,6 +3097,7 @@ impl_runtime_apis! {
             use frame_benchmarking::BenchmarkList;
             use pallet_scheduling_benchmarks::{
                 escrow::EscrowBench,
+                keys::KeysBench,
                 ratings::RatingsBench,
                 GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
             };
@@ -3109,6 +3118,7 @@ impl_runtime_apis! {
             use frame_benchmarking::BenchmarkBatch;
             use pallet_scheduling_benchmarks::{
                 escrow::EscrowBench,
+                keys::KeysBench,
                 ratings::RatingsBench,
                 GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
             };

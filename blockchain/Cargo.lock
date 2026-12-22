@@ -10621,6 +10621,7 @@ dependencies = [
  "frame-system",
  "pallet-escrow",
  "pallet-governance",
+ "pallet-keys",
  "pallet-network-validator",
  "pallet-openinfra-lease",
  "pallet-provider-registry",
