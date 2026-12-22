@@ -4,8 +4,9 @@
 // or remote service.
 //
 // It serves the operations of ADR-055 §5 (PutObject, GetObject, HeadObject,
-// DeleteObject, ListObjectsV2) and answers NotImplemented to every other one,
-// including a request header or parameter whose meaning it would have to drop.
+// DeleteObject, ListObjectsV2) and, under its amendment, multipart uploads and
+// byte ranges. It answers NotImplemented to everything else, including a
+// request header or parameter whose meaning it would have to drop.
 package s3gateway
 
 import (
@@ -14,6 +15,7 @@ import (
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -29,6 +31,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/openinfra/network/internal/tenantsecrets"
 	"github.com/openinfra/network/pkg/tenantobjects"
 )
 
@@ -38,14 +41,18 @@ type Bucket interface {
 	Stat(name string) (tenantobjects.Object, error)
 	Put(ctx context.Context, name string, source io.Reader, nodes []tenantobjects.NodeAddress, replace bool) (tenantobjects.PutResult, error)
 	Get(ctx context.Context, name, destination string) ([]tenantobjects.NodeFailure, error)
+	GetRange(ctx context.Context, object tenantobjects.Object, offset, length uint64, sink io.Writer) ([]tenantobjects.NodeFailure, error)
 	Remove(ctx context.Context, name string) ([]tenantobjects.NodeFailure, error)
 }
 
 // Config is what the gateway serves with.
 type Config struct {
 	Credentials Credentials
-	// Directory holds one object index per bucket, <bucket>.json.
+	// Directory holds one object index per bucket, <bucket>.json, and the
+	// parts of unfinished uploads.
 	Directory string
+	// Root encrypts those parts.
+	Root *tenantsecrets.Root
 	// Open returns the bucket kept in the index file.
 	Open func(index string) (Bucket, error)
 	// Nodes are where new objects are put.
@@ -60,20 +67,35 @@ type Gateway struct {
 	now    func() time.Time
 	// writes serializes the writers of one bucket: they share an index.
 	writes sync.Map
+	// downloads bounds the reads that hold a connection to a node: a client
+	// asks for many ranges at once, and a node takes few connections.
+	downloads chan struct{}
+	uploads   *uploads
+	// keepAlive is how often the answer to a long completion says it is alive.
+	keepAlive time.Duration
 }
+
+const maxDownloads = 4
 
 // New checks the configuration and returns the handler.
 func New(config Config) (*Gateway, error) {
 	if config.Credentials.AccessKeyID == "" || config.Credentials.SecretAccessKey == "" {
 		return nil, errors.New("s3gateway: credentials are required")
 	}
-	if config.Directory == "" || config.Open == nil {
-		return nil, errors.New("s3gateway: a bucket directory and a store are required")
+	if config.Directory == "" || config.Open == nil || config.Root == nil {
+		return nil, errors.New("s3gateway: a bucket directory, a store and the secrets root are required")
 	}
 	if config.Log == nil {
 		config.Log = log.New(io.Discard, "", 0)
 	}
-	return &Gateway{config: config, now: time.Now}, nil
+	staged, err := loadUploads(filepath.Join(config.Directory, uploadsDirectory), time.Now())
+	if err != nil {
+		return nil, fmt.Errorf("s3gateway: read the unfinished uploads: %w", err)
+	}
+	return &Gateway{
+		config: config, now: time.Now, uploads: staged,
+		downloads: make(chan struct{}, maxDownloads), keepAlive: 10 * time.Second,
+	}, nil
 }
 
 type apiError struct {
@@ -118,12 +140,24 @@ func (e *apiError) write(w http.ResponseWriter, r *http.Request) {
 // fail maps a store error to S3. What it may say about nodes and local paths
 // goes to the log only.
 func (g *Gateway) fail(w http.ResponseWriter, r *http.Request, err error) {
+	g.describeError(r, err).write(w, r)
+}
+
+// describeError logs err and returns what the client is told about it.
+func (g *Gateway) describeError(r *http.Request, err error) *apiError {
 	response := &apiError{http.StatusInternalServerError, "InternalError", "the gateway failed; see its log"}
+	var refused *apiError
 	switch {
+	case errors.As(err, &refused):
+		return refused
 	case errors.Is(err, tenantobjects.ErrNoSuchObject):
 		response = errNoSuchKey
 	case errors.Is(err, errBadDigest):
 		response = &apiError{http.StatusBadRequest, "BadDigest", "the body does not match its digest"}
+	case errors.Is(err, errBadFraming), errors.Is(err, io.ErrUnexpectedEOF):
+		response = &apiError{http.StatusBadRequest, "IncompleteBody", "the body is cut short or malformed"}
+	case errors.Is(err, tenantobjects.ErrObjectChanged):
+		response = &apiError{http.StatusServiceUnavailable, "ServiceUnavailable", "the object was replaced during the read"}
 	case errors.Is(err, tenantobjects.ErrObjectTooLarge):
 		response = errTooLarge
 	case errors.Is(err, tenantobjects.ErrQuorum):
@@ -134,8 +168,11 @@ func (g *Gateway) fail(w http.ResponseWriter, r *http.Request, err error) {
 		response = &apiError{http.StatusServiceUnavailable, "SlowDown", "another process is writing this bucket"}
 	}
 	g.config.Log.Printf("%s %q: %v", r.Method, r.URL.Path, err)
-	response.write(w, r)
+	return response
 }
+
+// Error makes a refusal something a store operation can return.
+func (e *apiError) Error() string { return e.code + ": " + e.message }
 
 var errTooLarge = &apiError{http.StatusBadRequest, "EntityTooLarge", "objects are at most 256 MiB"}
 
@@ -164,11 +201,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bucket, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
-	if !bucketName.MatchString(bucket) || strings.Contains(bucket, "..") {
-		if bucket == "" {
-			errNotImplemented("listing buckets is not supported").write(w, r)
-			return
-		}
+	if r.URL.Path == "/" {
+		g.listBuckets(w, r, payload)
+		return
+	}
+	if !validBucket(bucket) {
 		(&apiError{http.StatusBadRequest, "InvalidBucketName", "the bucket name is not valid"}).write(w, r)
 		return
 	}
@@ -177,54 +214,130 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		errInvalidRequest("malformed query string").write(w, r)
 		return
 	}
-	if unsupported := unsupportedHeader(r.Header); unsupported != "" {
+	operation, refused := route(r.Method, key, query)
+	if unsupported := unsupportedHeader(r.Header, operation, payload); unsupported != "" {
 		errNotImplemented("the header "+unsupported+" is not supported").write(w, r)
 		return
 	}
-	if key == "" {
-		if r.Method == http.MethodGet && query.Get("list-type") == "2" {
-			g.list(w, r, bucket, query)
-			return
-		}
-		errNotImplemented("this bucket operation is not supported").write(w, r)
+	if refused != nil {
+		refused.write(w, r)
 		return
 	}
-	// SDKs name the operation in x-id; any other parameter asks for more.
-	for name := range query {
-		if name != "x-id" {
-			errNotImplemented("the parameter "+name+" is not supported").write(w, r)
-			return
-		}
+	if operation == opList {
+		g.list(w, r, bucket, query)
+		return
 	}
 	if !utf8.ValidString(key) || len(key) > 1024 {
 		(&apiError{http.StatusBadRequest, "KeyTooLongError", "a key is at most 1024 bytes of UTF-8"}).write(w, r)
 		return
 	}
-	switch r.Method {
-	case http.MethodPut:
+	switch operation {
+	case opPut:
 		g.put(w, r, bucket, key, payload)
-	case http.MethodGet:
+	case opGet:
 		g.get(w, r, bucket, key)
-	case http.MethodHead:
+	case opHead:
 		g.head(w, r, bucket, key)
-	case http.MethodDelete:
+	case opDelete:
 		g.delete(w, r, bucket, key)
-	default:
-		errNotImplemented("this operation is not supported").write(w, r)
+	case opCreateUpload:
+		g.createUpload(w, r, bucket, key)
+	case opUploadPart:
+		g.uploadPart(w, r, bucket, key, query, payload)
+	case opCompleteUpload:
+		g.completeUpload(w, r, bucket, key, query.Get("uploadId"), payload)
+	case opAbortUpload:
+		g.abortUpload(w, r, bucket, key, query.Get("uploadId"))
 	}
+}
+
+type operation int
+
+const (
+	opUnknown operation = iota
+	opList
+	opListBuckets
+	opPut
+	opGet
+	opHead
+	opDelete
+	opCreateUpload
+	opUploadPart
+	opCompleteUpload
+	opAbortUpload
+)
+
+// route names the operation a request asks for.
+func route(method, key string, query url.Values) (operation, *apiError) {
+	if key == "" {
+		if method == http.MethodGet && query.Get("list-type") == "2" {
+			return opList, nil
+		}
+		return opUnknown, errNotImplemented("this bucket operation is not supported")
+	}
+	// SDKs name the operation in x-id; any other parameter asks for more.
+	var parameters []string
+	for name := range query {
+		if name != "x-id" {
+			parameters = append(parameters, name)
+		}
+	}
+	slices.Sort(parameters)
+	switch method + " " + strings.Join(parameters, "&") {
+	case "PUT ":
+		return opPut, nil
+	case "GET ":
+		return opGet, nil
+	case "HEAD ":
+		return opHead, nil
+	case "DELETE ":
+		return opDelete, nil
+	case "POST uploads":
+		return opCreateUpload, nil
+	case "PUT partNumber&uploadId":
+		return opUploadPart, nil
+	case "POST uploadId":
+		return opCompleteUpload, nil
+	case "DELETE uploadId":
+		return opAbortUpload, nil
+	}
+	if len(parameters) > 0 {
+		return opUnknown, errNotImplemented("the parameters " + strings.Join(parameters, ", ") + " are not supported")
+	}
+	return opUnknown, errNotImplemented("this operation is not supported")
 }
 
 // unsupportedHeader returns a header of the request that asks for something the
 // gateway does not do. Ignoring it would be a silent partial success.
-func unsupportedHeader(header http.Header) string {
-	for name := range header {
+func unsupportedHeader(header http.Header, op operation, payload string) string {
+	// A chunked body is read on the two operations that store one.
+	chunked := payload == streamingUnsigned && (op == opPut || op == opUploadPart)
+	for name, values := range header {
 		lower := strings.ToLower(name)
 		switch lower {
 		case "x-amz-date", "x-amz-content-sha256", "x-amz-user-agent",
 			"x-amz-sdk-checksum-algorithm", "x-amz-checksum-mode":
 			continue
-		case "range", "if-match", "if-none-match", "if-modified-since", "if-unmodified-since",
-			"cache-control", "content-disposition", "content-encoding", "expires":
+		case "x-amz-decoded-content-length", "x-amz-trailer":
+			if chunked {
+				continue
+			}
+		case "content-encoding":
+			if chunked && len(values) == 1 && values[0] == "aws-chunked" {
+				continue
+			}
+			return lower
+		case "range", "if-match":
+			if op == opGet {
+				continue
+			}
+			return lower
+		case "x-amz-mp-object-size":
+			if op == opCompleteUpload {
+				continue
+			}
+		case "if-none-match", "if-modified-since", "if-unmodified-since",
+			"cache-control", "content-disposition", "expires":
 			return lower
 		}
 		if strings.HasPrefix(lower, "x-amz-") && !strings.HasPrefix(lower, "x-amz-checksum-") {
@@ -260,11 +373,16 @@ func etag(object tenantobjects.Object) string {
 }
 
 func (g *Gateway) put(w http.ResponseWriter, r *http.Request, bucket, key, payload string) {
-	if r.ContentLength > tenantobjects.MaxObjectSize {
+	length, refused := bodyLength(r, payload)
+	if refused != nil {
+		refused.write(w, r)
+		return
+	}
+	if length > tenantobjects.MaxObjectSize {
 		errTooLarge.write(w, r)
 		return
 	}
-	body, refused := verify(http.MaxBytesReader(w, r.Body, tenantobjects.MaxObjectSize+1), payload, r.Header)
+	body, refused := verify(limitBody(w, r, tenantobjects.MaxObjectSize), payload, r.Header)
 	if refused != nil {
 		refused.write(w, r)
 		return
@@ -291,8 +409,24 @@ func (g *Gateway) put(w http.ResponseWriter, r *http.Request, bucket, key, paylo
 	w.WriteHeader(http.StatusOK)
 }
 
+// bodyLength is the length of the content a request carries, -1 if it does not
+// say.
+func bodyLength(r *http.Request, payload string) (int64, *apiError) {
+	if payload == streamingUnsigned {
+		return decodedLength(r.Header)
+	}
+	return r.ContentLength, nil
+}
+
+// limitBody bounds the bytes read off the connection for content of at most
+// size bytes: a chunked body carries its framing on top.
+func limitBody(w http.ResponseWriter, r *http.Request, size int64) io.ReadCloser {
+	return http.MaxBytesReader(w, r.Body, size+size/64+64<<10)
+}
+
 func describe(w http.ResponseWriter, object tenantobjects.Object) {
 	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Content-Length", strconv.FormatUint(object.Size, 10))
 	w.Header().Set("ETag", etag(object))
 	w.Header().Set("Last-Modified", object.Modified.UTC().Format(http.TimeFormat))
@@ -312,8 +446,8 @@ func (g *Gateway) head(w http.ResponseWriter, r *http.Request, bucket, key strin
 	describe(w, object)
 }
 
-// get downloads and verifies the whole object before the first byte of the
-// answer, so that a client never receives part of an object as a success. The
+// get downloads and verifies what was asked before the first byte of the
+// answer, so that a client never receives part of it as a success. The
 // plaintext passes through a private directory beside the index.
 func (g *Gateway) get(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	store, err := g.open(bucket)
@@ -326,6 +460,22 @@ func (g *Gateway) get(w http.ResponseWriter, r *http.Request, bucket, key string
 		g.fail(w, r, err)
 		return
 	}
+	if !matches(r, object) {
+		errPreconditionFailed.write(w, r)
+		return
+	}
+	offset, length, partial, refused := parseRange(r.Header.Get("Range"), object.Size)
+	if refused != nil {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", object.Size))
+		refused.write(w, r)
+		return
+	}
+	select {
+	case g.downloads <- struct{}{}:
+		defer func() { <-g.downloads }()
+	case <-r.Context().Done():
+		return
+	}
 	directory, err := os.MkdirTemp(g.config.Directory, downloadPrefix+"*")
 	if err != nil {
 		g.fail(w, r, err)
@@ -333,8 +483,17 @@ func (g *Gateway) get(w http.ResponseWriter, r *http.Request, bucket, key string
 	}
 	defer func() { _ = os.RemoveAll(directory) }()
 	destination := filepath.Join(directory, "object")
-	failed, err := store.Get(r.Context(), key, destination)
+	var failed []tenantobjects.NodeFailure
+	if partial {
+		failed, err = getRange(r.Context(), store, object, offset, length, destination)
+	} else {
+		failed, err = store.Get(r.Context(), key, destination)
+	}
 	g.warn(failed)
+	if errors.Is(err, tenantobjects.ErrObjectChanged) && r.Header.Get("If-Match") != "" {
+		errPreconditionFailed.write(w, r)
+		return
+	}
 	if err != nil {
 		g.fail(w, r, err)
 		return
@@ -350,12 +509,27 @@ func (g *Gateway) get(w http.ResponseWriter, r *http.Request, bucket, key string
 		g.fail(w, r, err)
 		return
 	}
-	// The object may have been replaced since Stat: describe the bytes read.
-	if current, err := store.Stat(key); err == nil {
-		object = current
+	size := uint64(info.Size()) //nolint:gosec // a file size is not negative
+	if !partial {
+		// The object may have been replaced since Stat: describe the bytes
+		// read.
+		if current, err := store.Stat(key); err == nil {
+			object = current
+		}
+		object.Size = size
+		if !matches(r, object) {
+			errPreconditionFailed.write(w, r)
+			return
+		}
+		describe(w, object)
+		_, _ = io.Copy(w, file)
+		return
 	}
-	object.Size = uint64(info.Size()) //nolint:gosec // a file size is not negative
+	total := object.Size
+	object.Size = size
 	describe(w, object)
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, offset+length-1, total))
+	w.WriteHeader(http.StatusPartialContent)
 	_, _ = io.Copy(w, file)
 }
 
@@ -401,10 +575,66 @@ type listedObject struct {
 	StorageClass string
 }
 
+func validBucket(name string) bool {
+	return bucketName.MatchString(name) && !strings.Contains(name, "..")
+}
+
+type listedBucket struct {
+	Name         string
+	CreationDate string
+}
+
+// listBuckets names the buckets that have an index: those something was put
+// in. Its date is that of the index file's last change.
+func (g *Gateway) listBuckets(w http.ResponseWriter, r *http.Request, payload string) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		errInvalidRequest("malformed query string").write(w, r)
+		return
+	}
+	query.Del("x-id")
+	if r.Method != http.MethodGet || len(query) > 0 {
+		errNotImplemented("this operation is not supported").write(w, r)
+		return
+	}
+	if unsupported := unsupportedHeader(r.Header, opListBuckets, payload); unsupported != "" {
+		errNotImplemented("the header "+unsupported+" is not supported").write(w, r)
+		return
+	}
+	// In name order, which is S3's order.
+	entries, err := os.ReadDir(g.config.Directory)
+	if err != nil {
+		g.fail(w, r, err)
+		return
+	}
+	var buckets []listedBucket
+	for _, entry := range entries {
+		name, ok := strings.CutSuffix(entry.Name(), ".json")
+		if !ok || !entry.Type().IsRegular() || !validBucket(name) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			g.fail(w, r, err)
+			return
+		}
+		buckets = append(buckets, listedBucket{name, info.ModTime().UTC().Format(listTime)})
+	}
+	writeXML(w, http.StatusOK, struct {
+		XMLName xml.Name       `xml:"http://s3.amazonaws.com/doc/2006-03-01/ ListAllMyBucketsResult"`
+		Buckets []listedBucket `xml:"Buckets>Bucket"`
+	}{Buckets: buckets})
+}
+
+type commonPrefix struct {
+	Prefix string
+}
+
 type listResult struct {
 	XMLName               xml.Name `xml:"http://s3.amazonaws.com/doc/2006-03-01/ ListBucketResult"`
 	Name                  string
 	Prefix                string
+	Delimiter             string `xml:",omitempty"`
 	KeyCount              int
 	MaxKeys               int
 	EncodingType          string `xml:",omitempty"`
@@ -412,6 +642,7 @@ type listResult struct {
 	ContinuationToken     string         `xml:",omitempty"`
 	NextContinuationToken string         `xml:",omitempty"`
 	Contents              []listedObject `xml:",omitempty"`
+	CommonPrefixes        []commonPrefix `xml:",omitempty"`
 }
 
 const maxKeys = 1000
@@ -421,8 +652,8 @@ func (g *Gateway) list(w http.ResponseWriter, r *http.Request, bucket string, qu
 		switch name {
 		case "list-type", "prefix", "continuation-token", "max-keys", "encoding-type", "x-id":
 		case "delimiter":
-			if query.Get(name) != "" {
-				errNotImplemented("delimiter is not supported; list recursively").write(w, r)
+			if value := query.Get(name); value != "" && value != "/" {
+				errNotImplemented(`the only delimiter supported is "/"`).write(w, r)
 				return
 			}
 		case "fetch-owner":
@@ -438,6 +669,7 @@ func (g *Gateway) list(w http.ResponseWriter, r *http.Request, bucket string, qu
 	result := listResult{
 		Name: bucket, Prefix: query.Get("prefix"), MaxKeys: maxKeys,
 		EncodingType: query.Get("encoding-type"), ContinuationToken: query.Get("continuation-token"),
+		Delimiter: query.Get("delimiter"),
 	}
 	if result.EncodingType != "" && result.EncodingType != "url" {
 		errInvalidRequest("encoding-type must be url").write(w, r)
@@ -451,7 +683,8 @@ func (g *Gateway) list(w http.ResponseWriter, r *http.Request, bucket string, qu
 		}
 		result.MaxKeys = min(n, maxKeys)
 	}
-	// The token is the last key of the previous page.
+	// The token is the last entry of the previous page: a key, or a common
+	// prefix.
 	after, err := base64.RawURLEncoding.DecodeString(result.ContinuationToken)
 	if err != nil {
 		errInvalidRequest("unknown continuation token").write(w, r)
@@ -467,33 +700,78 @@ func (g *Gateway) list(w http.ResponseWriter, r *http.Request, bucket string, qu
 		g.fail(w, r, err)
 		return
 	}
-	// List returns names in byte order, which is S3's order.
-	objects = slices.DeleteFunc(objects, func(object tenantobjects.Object) bool {
-		return !strings.HasPrefix(object.Name, result.Prefix) || (len(after) > 0 && object.Name <= string(after))
-	})
-	if len(objects) > result.MaxKeys {
-		objects = objects[:result.MaxKeys]
-		if len(objects) > 0 {
-			result.IsTruncated = true
-			result.NextContinuationToken = base64.RawURLEncoding.EncodeToString([]byte(objects[len(objects)-1].Name))
-		}
-	}
 	written := func(value string) string {
 		if result.EncodingType == "url" {
 			return encode(value, true)
 		}
 		return value
 	}
-	for _, object := range objects {
+	page, prefixes, last := listPage(objects, result.Prefix, result.Delimiter, string(after), result.MaxKeys)
+	if last != "" {
+		result.IsTruncated = true
+		result.NextContinuationToken = base64.RawURLEncoding.EncodeToString([]byte(last))
+	}
+	for _, object := range page {
 		result.Contents = append(result.Contents, listedObject{
 			Key:          written(object.Name),
-			LastModified: object.Modified.UTC().Format("2006-01-02T15:04:05.000Z"),
+			LastModified: object.Modified.UTC().Format(listTime),
 			ETag:         etag(object),
 			Size:         object.Size,
 			StorageClass: "STANDARD",
 		})
 	}
-	result.Prefix = written(result.Prefix)
-	result.KeyCount = len(result.Contents)
+	for _, prefix := range prefixes {
+		result.CommonPrefixes = append(result.CommonPrefixes, commonPrefix{written(prefix)})
+	}
+	result.Prefix, result.Delimiter = written(result.Prefix), written(result.Delimiter)
+	result.KeyCount = len(result.Contents) + len(result.CommonPrefixes)
 	writeXML(w, http.StatusOK, result)
+}
+
+const listTime = "2006-01-02T15:04:05.000Z"
+
+// listPage returns at most limit entries that follow after, which is empty or
+// the last entry of the page before. objects are in byte order, S3's order.
+// With a delimiter, the keys that share the text up to its first occurrence
+// past prefix are one entry, their common prefix: it takes their place in the
+// order, counts as one and is never split between pages. last is the token of
+// the next page, empty if there is none.
+func listPage(objects []tenantobjects.Object, prefix, delimiter, after string, limit int) (
+	page []tenantobjects.Object, prefixes []string, last string) {
+	group := func(name string) string {
+		if delimiter == "" || !strings.HasPrefix(name, prefix) {
+			return ""
+		}
+		before, _, found := strings.Cut(name[len(prefix):], delimiter)
+		if !found {
+			return ""
+		}
+		return prefix + before + delimiter
+	}
+	// After a common prefix, every key under it has been listed.
+	listed := ""
+	if after != "" && group(after) == after {
+		listed = after
+	}
+	previous := ""
+	for _, object := range objects {
+		if !strings.HasPrefix(object.Name, prefix) || (after != "" && object.Name <= after) {
+			continue
+		}
+		common := group(object.Name)
+		if common != "" && common == listed {
+			continue
+		}
+		if len(page)+len(prefixes) == limit {
+			return page, prefixes, previous
+		}
+		if common != "" {
+			prefixes = append(prefixes, common)
+			listed, previous = common, common
+		} else {
+			page = append(page, object)
+			previous = object.Name
+		}
+	}
+	return page, prefixes, ""
 }

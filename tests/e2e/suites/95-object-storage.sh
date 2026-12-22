@@ -8,7 +8,8 @@
 #
 # Asserted: three copies and identical bytes back; an audit that names a lost
 # copy and a repair that restores it; a damaged copy that repair detects and
-# replaces; put, get, list and delete through `tenantctl s3 serve`; a read and a
+# replaces; put, get, list, delete, multipart upload and byte range through
+# `tenantctl s3 serve`; a read and a
 # 2-of-3 write with one node's Agent stopped; a storage
 # key the operators did not list is refused; `rm` leaves no blob on any node.
 #
@@ -132,10 +133,40 @@ s3_status() {
 cmp "$work/big" "$work/s3.out" || fail "S3 get came back different"
 [[ "$(s3_status "$s3/e2e-bucket?list-type=2&prefix=dir%2F")" == 200 ]] || fail "S3 list"
 grep -q '<Key>dir/big</Key>' "$work/s3.out" || fail "S3 list does not name the object"
+[[ "$(s3_status "$s3/e2e-bucket?list-type=2&delimiter=%2F")" == 200 ]] || fail "S3 list with a delimiter"
+grep -q '<Prefix>dir/</Prefix></CommonPrefixes>' "$work/s3.out" || fail "S3 list does not name the common prefix"
+[[ "$(s3_status "$s3/")" == 200 ]] || fail "S3 list buckets"
+grep -q '<Name>e2e-bucket</Name>' "$work/s3.out" || fail "S3 does not list the bucket"
 [[ "$(s3_status -X DELETE "$s3/e2e-bucket/dir/big")" == 204 ]] || fail "S3 delete"
 [[ "$(s3_status "$s3/e2e-bucket/dir/big")" == 404 ]] || fail "S3 get after delete"
-[[ "$(s3_status -X POST "$s3/e2e-bucket/dir/big?uploads")" == 501 ]] || fail "S3 multipart was not refused"
-log "the S3 gateway stores, returns, lists and deletes"
+
+# A multipart upload of two parts makes one object; a byte range of it; an
+# aborted upload is gone.
+start_upload() {
+  [[ "$(s3_status -X POST "$s3/e2e-bucket/mp?uploads")" == 200 ]] || fail "S3 create multipart upload"
+  upload="$(sed -n 's/.*<UploadId>\([0-9a-f]*\)<\/UploadId>.*/\1/p' "$work/s3.out")"
+}
+start_upload
+parts=""
+for n in 1 2; do
+  [[ "$(s3_status -D "$work/s3.headers" -T "$work/big" "$s3/e2e-bucket/mp?partNumber=$n&uploadId=$upload")" == 200 ]] \
+    || fail "S3 upload part $n"
+  etag="$(tr -d '\r"' <"$work/s3.headers" | sed -n 's/^[Ee][Tt]ag: //p')"
+  parts+="<Part><PartNumber>$n</PartNumber><ETag>$etag</ETag></Part>"
+done
+[[ "$(s3_status -X POST --data-binary "<CompleteMultipartUpload>$parts</CompleteMultipartUpload>" \
+  "$s3/e2e-bucket/mp?uploadId=$upload")" == 200 ]] || fail "S3 complete multipart upload"
+cat "$work/big" "$work/big" >"$work/twice"
+[[ "$(s3_status "$s3/e2e-bucket/mp")" == 200 ]] || fail "S3 get of a multipart object"
+cmp "$work/twice" "$work/s3.out" || fail "the multipart object came back different"
+[[ "$(s3_status -r 100-199 "$s3/e2e-bucket/mp")" == 206 ]] || fail "S3 byte range"
+cmp <(head -c 200 "$work/twice" | tail -c 100) "$work/s3.out" || fail "the byte range came back different"
+[[ "$(s3_status -X DELETE "$s3/e2e-bucket/mp")" == 204 ]] || fail "S3 delete of a multipart object"
+start_upload
+[[ "$(s3_status -T "$work/big" "$s3/e2e-bucket/mp?partNumber=1&uploadId=$upload")" == 200 ]] || fail "S3 upload part"
+[[ "$(s3_status -X DELETE "$s3/e2e-bucket/mp?uploadId=$upload")" == 204 ]] || fail "S3 abort multipart upload"
+[[ "$(s3_status "$s3/e2e-bucket/mp")" == 404 ]] || fail "an aborted upload left an object"
+log "the S3 gateway stores, returns, lists and deletes, in one piece and in parts"
 
 kill "$(cat "$work/node-1/agent.pid")"
 round_trip big

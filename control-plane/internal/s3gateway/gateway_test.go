@@ -6,7 +6,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -107,6 +109,12 @@ func (b *memoryBucket) Get(_ context.Context, name, destination string) ([]tenan
 	return nil, os.WriteFile(destination, b.objects[name], 0o600)
 }
 
+func (b *memoryBucket) GetRange(_ context.Context, object tenantobjects.Object, offset, length uint64,
+	sink io.Writer) ([]tenantobjects.NodeFailure, error) {
+	_, err := sink.Write(b.objects[object.Name][offset : offset+length])
+	return nil, err
+}
+
 func (b *memoryBucket) Remove(_ context.Context, name string) ([]tenantobjects.NodeFailure, error) {
 	if _, ok := b.objects[name]; !ok {
 		return nil, tenantobjects.ErrNoSuchObject
@@ -153,20 +161,32 @@ type fixture struct {
 	gateway   *Gateway
 	bucket    *memoryBucket
 	directory string
+	root      *tenantsecrets.Root
 }
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	f := &fixture{t: t, bucket: &memoryBucket{objects: map[string][]byte{}}, directory: t.TempDir()}
-	gateway, err := New(Config{
-		Credentials: testCredentials, Directory: f.directory,
-		Open: func(string) (Bucket, error) { return f.bucket, nil },
-	})
+	root, err := tenantsecrets.GenerateRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.gateway = gateway
+	f.root = root
+	f.restart()
 	return f
+}
+
+// restart replaces the gateway with a new one over the same directory.
+func (f *fixture) restart() {
+	f.t.Helper()
+	gateway, err := New(Config{
+		Credentials: testCredentials, Directory: f.directory, Root: f.root,
+		Open: func(string) (Bucket, error) { return f.bucket, nil },
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.gateway = gateway
 }
 
 func (f *fixture) do(method, target, body string, headers ...string) *httptest.ResponseRecorder {
@@ -237,18 +257,32 @@ func TestWhatIsNotServedSaysSoAndChangesNothing(t *testing.T) {
 		method, target string
 		headers        []string
 	}{
-		{http.MethodGet, "/", nil},
+		{http.MethodPut, "/", nil},
+		{http.MethodGet, "/?acl", nil},
+		{http.MethodGet, "/", []string{"Range", "bytes=0-0"}},
 		{http.MethodPut, "/bucket", nil},
 		{http.MethodHead, "/bucket", nil},
 		{http.MethodGet, "/bucket", nil},
-		{http.MethodGet, "/bucket?list-type=2&delimiter=%2F", nil},
-		{http.MethodPost, "/bucket/k?uploads", nil},
+		{http.MethodGet, "/bucket?list-type=2&delimiter=-", nil},
+		{http.MethodGet, "/bucket?uploads", nil},
+		{http.MethodGet, "/bucket/k?uploadId=00000000000000000000000000000000", nil},
+		{http.MethodGet, "/bucket/k?partNumber=1", nil},
 		{http.MethodPost, "/bucket?delete", nil},
 		{http.MethodGet, "/bucket/k?acl", nil},
 		{http.MethodGet, "/bucket/k?versionId=1", nil},
 		{http.MethodPut, "/bucket/k?tagging", nil},
 		{http.MethodDelete, "/bucket/k?tagging", nil},
-		{http.MethodGet, "/bucket/k", []string{"Range", "bytes=0-0"}},
+		{http.MethodGet, "/bucket/k", []string{"Range", "bytes=0-0,1-1"}},
+		{http.MethodGet, "/bucket/k", []string{"Range", "lines=0-0"}},
+		{http.MethodPut, "/bucket/k", []string{"Range", "bytes=0-0"}},
+		{http.MethodHead, "/bucket/k", []string{"Range", "bytes=0-0"}},
+		{http.MethodHead, "/bucket/k", []string{"If-Match", "*"}},
+		{http.MethodDelete, "/bucket/k", []string{"If-Match", "*"}},
+		{http.MethodGet, "/bucket/k", []string{"If-None-Match", "*"}},
+		{http.MethodPut, "/bucket/k?partNumber=1&uploadId=00000000000000000000000000000000",
+			[]string{"X-Amz-Copy-Source", "bucket/other"}},
+		{http.MethodPut, "/bucket/k", []string{"X-Amz-Trailer", "x-amz-checksum-crc32"}},
+		{http.MethodPut, "/bucket/k", []string{"Content-Encoding", "aws-chunked"}},
 		{http.MethodPut, "/bucket/k", []string{"X-Amz-Copy-Source", "bucket/other"}},
 		{http.MethodPut, "/bucket/k", []string{"X-Amz-Meta-Owner", "a"}},
 		{http.MethodPut, "/bucket/k", []string{"X-Amz-Server-Side-Encryption", "AES256"}},
@@ -331,7 +365,7 @@ func TestABodyThatDoesNotMatchNeverReachesTheIndex(t *testing.T) {
 	}
 	directory := t.TempDir()
 	gateway, err := New(Config{
-		Credentials: testCredentials, Directory: directory, Nodes: nodes,
+		Credentials: testCredentials, Directory: directory, Root: root, Nodes: nodes,
 		Open: func(index string) (Bucket, error) {
 			return tenantobjects.Open(tenantobjects.Config{IndexPath: index, Root: root, Key: key, Keys: noNodes{}})
 		},
@@ -359,10 +393,104 @@ func TestABodyThatDoesNotMatchNeverReachesTheIndex(t *testing.T) {
 		http.StatusBadRequest, "BadDigest")
 	untouched()
 
+	zero := "0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n"
+	f.expect(f.chunked("/bucket/k", "5\r\nhello\r\n"+zero, 5), http.StatusBadRequest, "BadDigest")
+	untouched()
+
 	// The same store does go to the nodes, and writes its index, for a body
 	// that matches.
 	f.expect(f.do(http.MethodPut, "/bucket/k", "hello"), http.StatusServiceUnavailable, "ServiceUnavailable")
 	if _, err := os.Stat(index); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// page reads one answer to ListObjectsV2: its entries, keys and common
+// prefixes, and the token of the next page.
+func (f *fixture) page(query string) (keys, prefixes []string, token string) {
+	f.t.Helper()
+	w := f.do(http.MethodGet, "/bucket?list-type=2"+query, "")
+	f.expect(w, http.StatusOK, "ListBucketResult")
+	var result listResult
+	if err := xml.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		f.t.Fatal(err)
+	}
+	for _, object := range result.Contents {
+		keys = append(keys, object.Key)
+	}
+	for _, common := range result.CommonPrefixes {
+		prefixes = append(prefixes, common.Prefix)
+	}
+	if result.KeyCount != len(keys)+len(prefixes) || result.IsTruncated != (result.NextContinuationToken != "") {
+		f.t.Fatalf("%s", w.Body)
+	}
+	return keys, prefixes, result.NextContinuationToken
+}
+
+func TestListWithADelimiter(t *testing.T) {
+	f := newFixture(t)
+	names := []string{"a", "a-", "a/", "a/1", "a/2", "a/b/3", "a0", "b/1", "b/2", "b/3", "c", "d//e"}
+	for _, name := range names {
+		f.bucket.objects[name] = []byte("v")
+	}
+	for _, c := range []struct {
+		prefix         string
+		keys, prefixes []string
+	}{
+		{"", []string{"a", "a-", "a0", "c"}, []string{"a/", "b/", "d/"}},
+		{"a/", []string{"a/", "a/1", "a/2"}, []string{"a/b/"}},
+		{"a", []string{"a", "a-", "a0"}, []string{"a/"}},
+		{"d/", nil, []string{"d//"}},
+		{"nothing/", nil, nil},
+	} {
+		// Whatever the page size, every entry comes once, in order, and a
+		// common prefix is never repeated on a later page.
+		for limit := 1; limit <= len(names)+1; limit++ {
+			var keys, prefixes, entries []string
+			token := ""
+			for pages := 0; ; pages++ {
+				k, p, next := f.page(fmt.Sprintf("&delimiter=%%2F&prefix=%s&max-keys=%d&continuation-token=%s",
+					url.QueryEscape(c.prefix), limit, token))
+				if len(k)+len(p) > limit || (next != "" && len(k)+len(p) != limit) || pages > len(names) {
+					t.Fatalf("prefix %q limit %d: page %v %v, next %q", c.prefix, limit, k, p, next)
+				}
+				onPage := slices.Concat(k, p)
+				slices.Sort(onPage)
+				keys, prefixes, entries = append(keys, k...), append(prefixes, p...), append(entries, onPage...)
+				if token = next; token == "" {
+					break
+				}
+			}
+			if !slices.Equal(keys, c.keys) || !slices.Equal(prefixes, c.prefixes) || !slices.IsSorted(entries) {
+				t.Errorf("prefix %q limit %d: keys %q, prefixes %q", c.prefix, limit, keys, prefixes)
+			}
+		}
+	}
+	w := f.do(http.MethodGet, "/bucket?list-type=2&delimiter=%2F&prefix=a%2F&encoding-type=url", "")
+	f.expect(w, http.StatusOK, "<Delimiter>/</Delimiter>")
+	f.expect(w, http.StatusOK, "<CommonPrefixes><Prefix>a/b/</Prefix></CommonPrefixes>")
+}
+
+func TestListBuckets(t *testing.T) {
+	f := newFixture(t)
+	f.expect(f.do(http.MethodGet, "/", ""), http.StatusOK, "ListAllMyBucketsResult")
+	for _, name := range []string{"zeta.json", "alpha.json", "alpha.json.lock", "Not.json", "notes.txt", "a..b.json"} {
+		if err := os.WriteFile(filepath.Join(f.directory, name), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(f.directory, "folder.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.create("/beta/k") // an unfinished upload makes no bucket
+	w := f.do(http.MethodGet, "/?x-id=ListBuckets", "")
+	var result struct {
+		Names []string `xml:"Buckets>Bucket>Name"`
+	}
+	if err := xml.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(result.Names, []string{"alpha", "zeta"}) {
+		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 }
