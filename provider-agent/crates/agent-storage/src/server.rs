@@ -43,7 +43,8 @@ use crate::limit::{PerKey, Place};
 use crate::merkle::LEAF_BYTES;
 use crate::readers::{ReaderState, Readers, Watch};
 pub use crate::readers::{
-    MAX_CONNECTIONS_PER_READER, MAX_READER_CONNECTIONS, MAX_READER_CONNECTIONS_PER_SOURCE,
+    MAX_CONNECTIONS_PER_READER, MAX_READER_CONNECTIONS, MAX_READER_CONNECTIONS_PER_NETWORK,
+    MAX_READER_CONNECTIONS_PER_SOURCE,
 };
 use crate::service::Service;
 use crate::storagev1::storage_node_service_server::StorageNodeServiceServer;
@@ -402,7 +403,6 @@ pub async fn serve(
     let readers = Readers::new(
         timeouts.reader_grace,
         timeouts.reader_idle,
-        timeouts.reader_protected,
         timeouts.reader_window,
     );
     let service = StorageNodeServiceServer::new(service)
