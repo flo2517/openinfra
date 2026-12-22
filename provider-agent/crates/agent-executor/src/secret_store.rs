@@ -518,6 +518,9 @@ mod rotation_tests {
             b"via-lease"
         );
         assert_eq!(mount.write_atomic(8, "db-password", b"x"), Err(Failed));
+    }
+}
+
 #[cfg(test)]
 mod base_mode_tests {
     use super::*;
