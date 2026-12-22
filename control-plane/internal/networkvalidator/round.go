@@ -91,3 +91,14 @@ func ResolveRoundLength(ctx context.Context, chain *blockchainbridge.RPCClient) 
 	}
 	return RoundLength(length), nil
 }
+
+// ResolveMinQuorum reads the chain's MinQuorum runtime constant. When the
+// read fails it returns the value the runtime ships with, together with the
+// error, so the caller can warn.
+func ResolveMinQuorum(ctx context.Context, chain *blockchainbridge.RPCClient) (uint32, error) {
+	quorum, err := chain.NetworkValidatorQuorum(ctx)
+	if err != nil {
+		return blockchainbridge.NetworkValidatorMinQuorum, err
+	}
+	return quorum, nil
+}

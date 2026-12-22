@@ -2,6 +2,10 @@
 
 pub use pallet::*;
 
+/// First lease id reserved for on-chain scheduling's allocator;
+/// `create_lease` accepts only ids below it.
+pub const RESERVED_ID_BASE: u64 = 1u64 << 32;
+
 use frame_support::{dispatch::DispatchResult, weights::Weight};
 
 pub trait ProviderLookup<AccountId> {
@@ -121,7 +125,7 @@ impl WeightInfo for () {
 
 #[frame_support::pallet]
 pub mod pallet {
-    use super::{OnLeaseTerminal, ProviderLookup, WeightInfo};
+    use super::{OnLeaseTerminal, ProviderLookup, WeightInfo, RESERVED_ID_BASE};
     use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
     use frame_support::{
         ensure,
@@ -239,6 +243,8 @@ pub mod pallet {
         /// ADR-045 Amendment 2: `activate_lease` at or after the lease's
         /// `end` -- a lease whose term is over can no longer start.
         LeaseEnded,
+        /// Ids from `RESERVED_ID_BASE` upward belong to on-chain scheduling.
+        LeaseIdReserved,
     }
 
     impl<T: Config> Pallet<T> {
@@ -433,6 +439,7 @@ pub mod pallet {
             duration: BlockNumberFor<T>,
         ) -> DispatchResult {
             let consumer = ensure_signed(origin)?;
+            ensure!(lease_id < RESERVED_ID_BASE, Error::<T>::LeaseIdReserved);
             Self::create_lease_internal(consumer, lease_id, provider, resource_hash, duration)
         }
 

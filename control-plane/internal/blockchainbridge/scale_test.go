@@ -245,10 +245,10 @@ func TestRuntimeBlockNumberIsU32(t *testing.T) {
 
 // TestAuraSlotDurationMatchesRuntime is the drift guard for
 // auraSlotSeconds: the runtime must still wire pallet-aura's
-// SlotDuration to MinimumPeriodTimesTwo over a ConstU64 MinimumPeriod
-// (in milliseconds), and 2 × MinimumPeriod must equal the converter's
-// slot constant. Changing either side without the other fails here
-// instead of silently skewing every unix -> block conversion.
+// SlotDuration to MinimumPeriodTimesTwo over a MinimumPeriod of half
+// BLOCK_TIME_MS, and BLOCK_TIME_MS must equal the converter's slot
+// constant. Changing either side without the other fails here instead
+// of silently skewing every unix -> block conversion.
 func TestAuraSlotDurationMatchesRuntime(t *testing.T) {
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
@@ -259,22 +259,27 @@ func TestAuraSlotDurationMatchesRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
 	}
-	minimumPeriod := regexp.MustCompile(`MinimumPeriod = frame::traits::ConstU64<([\d_]+)>`).FindSubmatch(contents)
-	if minimumPeriod == nil {
-		t.Fatalf("could not find pallet_timestamp's MinimumPeriod = ConstU64<N> in %s", path)
+	blockTime := regexp.MustCompile(`pub const BLOCK_TIME_MS: u64 = ([\d_]+);`).FindSubmatch(contents)
+	if blockTime == nil {
+		t.Fatalf("could not find BLOCK_TIME_MS in %s", path)
 	}
-	millis, err := strconv.Atoi(strings.ReplaceAll(string(minimumPeriod[1]), "_", ""))
+	millis, err := strconv.Atoi(strings.ReplaceAll(string(blockTime[1]), "_", ""))
 	if err != nil {
-		t.Fatalf("parse MinimumPeriod %q: %v", minimumPeriod[1], err)
+		t.Fatalf("parse BLOCK_TIME_MS %q: %v", blockTime[1], err)
+	}
+	minimumPeriod := regexp.MustCompile(`MinimumPeriod = frame::traits::ConstU64<\{ BLOCK_TIME_MS / 2 \}>`)
+	if !minimumPeriod.Match(contents) {
+		t.Fatalf("%s no longer derives pallet_timestamp's MinimumPeriod from BLOCK_TIME_MS; "+
+			"re-derive auraSlotSeconds in control-plane/internal/blockchainbridge/escrow.go", path)
 	}
 	slotDuration := regexp.MustCompile(`type SlotDuration = pallet_aura::MinimumPeriodTimesTwo<Runtime>`)
 	if !slotDuration.Match(contents) {
 		t.Fatalf("%s no longer wires pallet-aura's SlotDuration to MinimumPeriodTimesTwo; "+
 			"re-derive auraSlotSeconds in control-plane/internal/blockchainbridge/escrow.go", path)
 	}
-	if int64(millis)*2/1000 != auraSlotSeconds {
-		t.Fatalf("runtime MinimumPeriod %d ms × 2 = %d s, but auraSlotSeconds = %d -- update the constant",
-			millis, int64(millis)*2/1000, auraSlotSeconds)
+	if int64(millis) != auraSlotSeconds*1000 {
+		t.Fatalf("runtime BLOCK_TIME_MS = %d, but auraSlotSeconds = %d -- update the constant",
+			millis, auraSlotSeconds)
 	}
 }
 

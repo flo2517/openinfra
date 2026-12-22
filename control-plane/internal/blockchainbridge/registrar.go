@@ -502,8 +502,8 @@ const (
 	// provider's own activate() is the only way to Active). No call is added,
 	// removed or re-encoded, so transaction_version is unchanged. The Control
 	// Plane's EnsureActive is READ-ONLY from here on: it signs no Sudo::sudo.
-	supportedSpecVersion        = 27
-	supportedTransactionVersion = 16
+	supportedSpecVersion        = 28
+	supportedTransactionVersion = 17
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0

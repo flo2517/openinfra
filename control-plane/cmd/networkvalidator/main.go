@@ -259,6 +259,13 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 		fmt.Fprintf(os.Stderr, "networkvalidator: WARNING -- could not read RoundLength from runtime metadata (%v); falling back to %d blocks (the runtime constant's value). On a chain predating ADR-047 §1 this is expected; on an upgraded chain, check node RPC access.\n", roundLengthErr, networkvalidator.DefaultRoundLengthBlocks)
 	}
 
+	// The quorum decides whether a close is worth calling, so it is read from
+	// the chain too.
+	minQuorum, minQuorumErr := networkvalidator.ResolveMinQuorum(context.Background(), chain)
+	if minQuorumErr != nil {
+		fmt.Fprintf(os.Stderr, "networkvalidator: WARNING -- could not read MinQuorum from runtime metadata (%v); falling back to %d\n", minQuorumErr, minQuorum)
+	}
+
 	pollInterval := networkvalidator.DefaultPollInterval
 	if raw := os.Getenv("POLL_INTERVAL_SECONDS"); raw != "" {
 		parsed, err := strconv.ParseUint(raw, 10, 32)
@@ -289,6 +296,7 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 		Registrar:    registrar,
 		Challenger:   challenger,
 		RoundLength:  roundLength,
+		MinQuorum:    minQuorum,
 		PollInterval: pollInterval,
 	})
 	if errors.Is(err, context.Canceled) {

@@ -247,12 +247,12 @@ pub mod pallet {
         type Validators: ValidatorSet<Self::AccountId>;
 
         /// Blocks after a proposal is created during which it can collect
-        /// votes (ADR-049 §1: 1 800, ~3 h at 6 s blocks).
+        /// votes (ADR-049 §1: ~3 h, 3 600 blocks of 3 s in the runtime).
         #[pallet::constant]
         type VotingPeriod: Get<BlockNumberFor<Self>>;
 
         /// Blocks between approval and the first block the call is
-        /// executable (ADR-049 §1: 14 400, ~1 day at 6 s blocks).
+        /// executable (ADR-049 §1: ~1 day, 28 800 blocks of 3 s in the runtime).
         #[pallet::constant]
         type ExecutionDelay: Get<BlockNumberFor<Self>>;
 

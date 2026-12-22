@@ -88,12 +88,11 @@ const (
 	// pallet-aura's SlotDuration to pallet_aura::MinimumPeriodTimesTwo over
 	// pallet_timestamp's MinimumPeriod = ConstU64<1_500> milliseconds
 	// (blockchain/runtime/src/lib.rs), i.e. 3000 ms, and the running dev
-	// chain produces four blocks per twelve seconds. The design document's
-	// §3.3 guessed 6 s from the runtime's "~1 day at 6s blocks" sizing
-	// comments -- those comments size window constants conservatively; they
-	// do not describe the actual block time. TestAuraSlotDurationMatchesRuntime
-	// fails if the runtime's MinimumPeriod or SlotDuration wiring changes,
-	// so this constant can never drift silently.
+	// chain produces four blocks per twelve seconds. The runtime names it
+	// BLOCK_TIME_MS and derives its window constants from it. (The design
+	// document's §3.3 guessed 6 s.) TestAuraSlotDurationMatchesRuntime
+	// fails if BLOCK_TIME_MS or the SlotDuration wiring changes, so this
+	// constant can never drift silently.
 	//
 	// Per design J2 the exact value is not price-critical: the on-chain
 	// charge comes from the signed usage counters, never from the converted
@@ -112,7 +111,8 @@ const (
 	// 86_400 SECONDS (Get<u64>, blockchain/runtime/src/lib.rs) compared
 	// against the evidence's raw Unix-second period span, while this
 	// bound stays in the block domain and is deliberately stricter
-	// (14_400 blocks at the 3 s slot ~ 12 h, vs the runtime's ~1 day).
+	// (14_400 blocks at the 3 s slot ~ 12 h, vs the runtime's ~1 day of
+	// seconds).
 	// The Agent caps its own summaries at 3600 s, so neither bound is
 	// reachable by a well-formed submission; a wrong value here can
 	// only reject an over-long period early, never change what the

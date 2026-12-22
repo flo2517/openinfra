@@ -182,28 +182,23 @@
 //! *remaining* reservation, never claw back a payment this pallet already
 //! made on cryptographically verified evidence.
 //!
-//! **The slashing seam (issue #52), explicit and undecided by design.**
-//! Issue #52 (provider stake slashing) is not implemented anywhere in this
-//! codebase and is blocked on its own not-yet-accepted ADR (ADR-018 Sec5);
-//! nothing here calls into it or assumes its shape. The seam this pallet
-//! *does* commit to: once a period's charge has been repatriated to the
-//! provider via [`Pallet::stream_settle`] or `complete_and_payout`, those
-//! funds have left this escrow's reservation and this pallet has no
-//! mechanism -- today or seamed in for later -- to pull them back from the
-//! provider's free balance. This is not a gap specific to streaming: it is
-//! the exact same boundary [`Pallet::resolve_dispute`]'s existing
-//! `funds_still_reserved` branch already enforces for a single-shot escrow
-//! disputed after it completed (ADR-029 Sec4.4) -- "already paid" has always
-//! meant "outside this pallet's reach" here, streaming just creates more
-//! opportunities to reach that state mid-lease instead of only at the end.
-//! If a future, separately-ADR'd slashing mechanism needs to claw back a
-//! specific period's payout after the fact, it must act on the provider's
-//! own bonded stake (which does not exist yet either -- ADR-029 Sec5's
-//! finding that `pallet-provider-registry` has no `Currency`/bonding
-//! association still holds), not on this escrow's already-released
+//! **Slashing and released funds (issue #52).** Provider slashing for
+//! availability lives in `pallet-provider-slashing` (ADR-036). It acts on the
+//! provider's registry bond and never on an escrow, and this pallet does not
+//! call into it. Once a period's charge has been repatriated to the provider
+//! via [`Pallet::stream_settle`] or `complete_and_payout`, those funds have
+//! left this escrow's reservation and this pallet has no mechanism to pull
+//! them back from the provider's free balance. This is not a gap specific to
+//! streaming: it is the exact same boundary [`Pallet::resolve_dispute`]'s
+//! existing `funds_still_reserved` branch already enforces for a single-shot
+//! escrow disputed after it completed (ADR-029 Sec4.4) -- "already paid" has
+//! always meant "outside this pallet's reach" here, streaming just creates
+//! more opportunities to reach that state mid-lease instead of only at the
+//! end. A penalty after the fact can only come from the provider's own bonded
+//! stake, not from this escrow's already-released
 //! reservation. `evidence_hash` in [`Event::EscrowStreamed`] is deliberately
 //! carried through unchanged from `EscrowSettled`'s existing shape so that a
-//! later slashing mechanism has the same hash-correlated handle into #20's
+//! later penalty mechanism has the same hash-correlated handle into #20's
 //! off-chain evidence archive that dispute resolution already relies on.
 //!
 //! **Bounded per-block work, restated.** No `on_initialize`/`on_finalize`

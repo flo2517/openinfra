@@ -218,6 +218,29 @@ fn creates_a_bounded_unique_lease() {
 }
 
 #[test]
+fn ids_of_the_scheduler_range_are_refused() {
+    new_test_ext().execute_with(|| {
+        assert_noop!(
+            Lease::create_lease(
+                RuntimeOrigin::signed(1),
+                crate::RESERVED_ID_BASE,
+                2,
+                [3; 32],
+                20
+            ),
+            Error::<Test>::LeaseIdReserved
+        );
+        assert_ok!(Lease::create_lease(
+            RuntimeOrigin::signed(1),
+            crate::RESERVED_ID_BASE - 1,
+            2,
+            [3; 32],
+            20
+        ));
+    });
+}
+
+#[test]
 fn rejects_invalid_provider_and_duration() {
     new_test_ext().execute_with(|| {
         assert_noop!(
