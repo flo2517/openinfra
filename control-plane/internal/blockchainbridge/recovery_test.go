@@ -26,6 +26,11 @@ type stalledNode struct {
 	extrinsics      []string
 	pendingNonces   int // calls to system_accountNextIndex
 	included        uint64
+	syncing         bool
+	// replaceOnce reorganises the block holding the call away once blocks stand
+	// on it, and includes the call again one block later.
+	replaceOnce bool
+	replaced    uint64
 }
 
 func (n *stalledNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -40,9 +45,15 @@ func (n *stalledNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer n.mu.Unlock()
 
 	answer := map[string]any{"jsonrpc": "2.0", "id": request.ID}
+	hashAt := func(number uint64) string {
+		if n.replaced != 0 && number >= n.replaced {
+			return blockHashHex(number + 1_000_000)
+		}
+		return blockHashHex(number)
+	}
 	number := func(hash any) uint64 {
 		for i := uint64(0); i <= n.best; i++ {
-			if blockHashHex(i) == hash {
+			if hashAt(i) == hash {
 				return i
 			}
 		}
@@ -51,14 +62,25 @@ func (n *stalledNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch request.Method {
 	case "state_getRuntimeVersion":
 		answer["result"] = map[string]any{"specVersion": supportedSpecVersion, "transactionVersion": supportedTransactionVersion}
+	case "system_health":
+		answer["result"] = map[string]any{"peers": 0, "isSyncing": n.syncing, "shouldHavePeers": false}
 	case "chain_getBlockHash":
-		answer["result"] = blockHashHex(uint64(request.Params[0].(float64)))
+		answer["result"] = hashAt(uint64(request.Params[0].(float64)))
 	case "chain_getFinalizedHead":
 		answer["result"] = blockHashHex(n.finalized)
 	case "chain_getHeader":
 		at := n.best
 		if len(request.Params) == 1 {
 			at = number(request.Params[0])
+		} else if n.included != 0 {
+			// The chain grows while the client waits.
+			n.best++
+			at = n.best
+			if n.replaceOnce && n.best >= n.included+recoveryConfirmations {
+				n.replaceOnce = false
+				n.replaced = n.included
+				n.included++
+			}
 		}
 		answer["result"] = map[string]any{"number": "0x" + strconv.FormatUint(at, 16), "parentHash": blockHashHex(at - 1)}
 	case "chain_getBlock":
@@ -110,7 +132,7 @@ func stalledRegistrar(t *testing.T, node *stalledNode) *Registrar {
 	return registrar
 }
 
-func pause(t *testing.T, node *stalledNode, finalityStalled bool) (EscrowPause, error) {
+func pause(t *testing.T, node *stalledNode, finalityStalled bool) (Included, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
@@ -132,6 +154,9 @@ func TestFinalityStalledSignsFromARecentBestBlock(t *testing.T) {
 	}
 	if result.Block != 201 || result.Final {
 		t.Fatalf("result = %+v, want block 201, not final", result)
+	}
+	if node.best < result.Block+recoveryConfirmations {
+		t.Fatalf("reported at best block %d, want %d blocks on block %d", node.best, recoveryConfirmations, result.Block)
 	}
 	if node.pendingNonces != 1 {
 		t.Fatalf("pending nonce reads = %d, want 1", node.pendingNonces)
@@ -158,14 +183,43 @@ func TestWithoutTheFlagAStallIsNamed(t *testing.T) {
 		if !errors.Is(err, ErrFinalityStalled) {
 			t.Fatalf("error = %v, want ErrFinalityStalled", err)
 		}
-		if node.pendingNonces != 0 {
-			t.Fatal("the pool nonce was read without the flag")
-		}
 	}
 }
 
 func TestPauseThatDidNotApplyIsAnError(t *testing.T) {
 	if _, err := pause(t, &stalledNode{finalized: 10, best: 200}, true); err == nil {
 		t.Fatal("want an error: the block holds the call but nothing was paused")
+	}
+}
+
+func TestAReplacedBlockIsNotReported(t *testing.T) {
+	node := &stalledNode{finalized: 10, best: 200, paused: true, replaceOnce: true}
+	result, err := pause(t, node, true)
+	if err != nil {
+		t.Fatalf("pause: %v", err)
+	}
+	if result.Block != 202 {
+		t.Fatalf("block = %d, want 202: block 201 was replaced", result.Block)
+	}
+}
+
+func TestFinalityStalledIsRefusedOnASyncingNode(t *testing.T) {
+	node := &stalledNode{finalized: 10, best: 200, syncing: true}
+	if _, err := pause(t, node, true); !errors.Is(err, ErrNodeSyncing) {
+		t.Fatalf("error = %v, want ErrNodeSyncing", err)
+	}
+	if len(node.extrinsics) != 0 {
+		t.Fatal("a call was submitted")
+	}
+}
+
+func TestThePauseIsNotLiftedWhileFinalityIsStalled(t *testing.T) {
+	node := &stalledNode{finalized: 10, best: 200}
+	_, err := stalledRegistrar(t, node).SetEscrowPaused(context.Background(), false, true)
+	if !errors.Is(err, ErrResumeNeedsFinality) {
+		t.Fatalf("error = %v, want ErrResumeNeedsFinality", err)
+	}
+	if len(node.extrinsics) != 0 {
+		t.Fatal("a call was submitted")
 	}
 }

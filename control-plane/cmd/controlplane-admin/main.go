@@ -59,7 +59,8 @@
 //     pallet-escrow, sent with the sudo key. --finality-stalled is for a
 //     chain that stopped finalizing, where a call signed from the finalized
 //     head is refused: it signs from a recent best block instead. Off unless
-//     passed, and refused while finality keeps up
+//     passed; refused while finality keeps up, while the node is syncing and
+//     with --resume
 //     (internal/blockchainbridge/recovery.go).
 //   - verify-provider (ADR-049 Amendment 3, issue #337): DEV TOOL. A provider
 //     is verified (Registered -> Verified) by a governance proposal run by
@@ -688,7 +689,7 @@ func runSetOnChainScheduling(ctx context.Context, args []string) error {
 	return nil
 }
 
-const setEscrowPauseUsage = "usage: controlplane-admin set-escrow-pause --pause|--resume [--finality-stalled]"
+const setEscrowPauseUsage = "usage: controlplane-admin set-escrow-pause --pause [--finality-stalled] | --resume"
 
 type escrowPauseArgs struct {
 	pause, finalityStalled bool
@@ -713,6 +714,9 @@ func parseSetEscrowPause(args []string) (escrowPauseArgs, error) {
 	}
 	if !given {
 		return escrowPauseArgs{}, errors.New(setEscrowPauseUsage)
+	}
+	if parsed.finalityStalled && !parsed.pause {
+		return escrowPauseArgs{}, blockchainbridge.ErrResumeNeedsFinality
 	}
 	return parsed, nil
 }
@@ -753,7 +757,7 @@ func runSetEscrowPause(ctx context.Context, args []string) error {
 	}
 	state := "finalized"
 	if !result.Final {
-		state = "NOT finalized: check it again once finality resumes"
+		state = "NOT finalized: check it again once finality resumes; sending the pause again is safe"
 	}
 	fmt.Printf("escrow paused=%t in block %d (%s)\n", parsed.pause, result.Block, state)
 	return nil
@@ -889,5 +893,5 @@ func parseUpholdOrReject(value string) (bool, error) {
 }
 
 func usageError() error {
-	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> | fund-account <account-hex> <amount> | set-on-chain-scheduling --enable|--disable [--i-know-this-is-not-dev] | set-escrow-pause --pause|--resume [--finality-stalled] | verify-provider <provider-hex> --validator-key <pem-file> [--validator-key <pem-file> ...] [--timeout <duration>] [--timelock-wait <duration>] | portal-key [agent-client-certificate.pem]>")
+	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> | fund-account <account-hex> <amount> | set-on-chain-scheduling --enable|--disable [--i-know-this-is-not-dev] | set-escrow-pause --pause [--finality-stalled] | --resume | verify-provider <provider-hex> --validator-key <pem-file> [--validator-key <pem-file> ...] [--timeout <duration>] [--timelock-wait <duration>] | portal-key [agent-client-certificate.pem]>")
 }

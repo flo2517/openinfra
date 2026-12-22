@@ -20,6 +20,8 @@ import (
 // The risk that choice carries: a call anchored at a block that is not final
 // is valid only on a chain holding that block. If the block is reorganised
 // away the call is dropped, and a call seen in a best block can still leave it.
+// So such a call is reported only once recoveryConfirmations blocks stand on
+// it, and it can be sent again.
 
 const (
 	// recoveryMinLag is how far finality must trail the best block before a
@@ -30,6 +32,9 @@ const (
 	// that a short reorganisation does not drop the call. It leaves
 	// mortalEraPeriod-recoveryAnchorDepth blocks to include it in.
 	recoveryAnchorDepth = 8
+	// recoveryConfirmations is how many blocks must follow the one holding a
+	// call anchored this way before it is reported as applied.
+	recoveryConfirmations = 6
 
 	escrowSetPausedCallIndex = 5
 )
@@ -41,6 +46,17 @@ var ErrFinalityNotStalled = errors.New("finality is not stalled")
 // ErrFinalityStalled marks the failure of a call signed from the finalized head
 // while finality trails far behind.
 var ErrFinalityStalled = errors.New("finality is stalled")
+
+// ErrNodeSyncing refuses to sign from the best block of a node that is still
+// catching up: that block may be far from the head of the chain.
+var ErrNodeSyncing = errors.New("the node is syncing")
+
+// ErrResumeNeedsFinality refuses lifting the pause while finality is stalled.
+// Recovery does not need it: it is the last step, once finality is back.
+var ErrResumeNeedsFinality = errors.New("the pause is lifted once finality is back, not with a call signed from a block that is not final")
+
+// ErrCallDropped reports a call that did not stay on the best chain.
+var ErrCallDropped = errors.New("the call did not stay on the chain: send it again")
 
 // FinalityLag is the distance between the best block and the finalized one.
 type FinalityLag struct {
@@ -75,6 +91,13 @@ func ReadFinalityLag(ctx context.Context, rpc *RPCClient) (FinalityLag, error) {
 // unfinalizedAnchor returns the era anchor used while finality is stalled, or
 // ErrFinalityNotStalled.
 func unfinalizedAnchor(ctx context.Context, rpc *RPCClient) (EraAnchor, error) {
+	health, err := rpc.Health(ctx)
+	if err != nil {
+		return EraAnchor{}, err
+	}
+	if health.IsSyncing {
+		return EraAnchor{}, fmt.Errorf("%w: wait until it has caught up, or use another node", ErrNodeSyncing)
+	}
 	lag, err := ReadFinalityLag(ctx, rpc)
 	if err != nil {
 		return EraAnchor{}, err
@@ -97,98 +120,161 @@ func unfinalizedAnchor(ctx context.Context, rpc *RPCClient) (EraAnchor, error) {
 	return EraAnchor{Number: number, Hash: hash}, nil
 }
 
-// EscrowPause reports where a pause or resume call landed.
-type EscrowPause struct {
+// Included is the block a call of this file landed in.
+type Included struct {
 	Block uint64
 	// Final is false when the block was not finalized when it was read, as
 	// is always so while finality is stalled.
 	Final bool
+
+	at inclusionBlock
+	// head is the block the inclusion was last checked from.
+	head string
 }
 
-// SetEscrowPaused sends sudo(Escrow.set_paused) and waits until a block shows
-// the new value. The signer must hold the sudo key.
-//
-// With finalityStalled false the call is anchored at the finalized head, like
-// every other call of the bridge, and the result is read from finalized
-// blocks. With true it is anchored at a recent best block, the nonce counts the
-// pool, and the result is read from the best chain.
-func (r *Registrar) SetEscrowPaused(ctx context.Context, paused, finalityStalled bool) (EscrowPause, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	version, genesis, err := r.signingChain(ctx)
-	if err != nil {
-		return EscrowPause{}, err
-	}
-	var anchor EraAnchor
-	var nonce uint64
-	if finalityStalled {
-		if anchor, err = unfinalizedAnchor(ctx, r.rpc); err != nil {
-			return EscrowPause{}, err
-		}
-		nonce, err = r.pendingAccountNonce(ctx)
-	} else {
-		if anchor, err = r.finalizedEraAnchor(ctx); err != nil {
-			return EscrowPause{}, err
-		}
-		nonce, err = r.finalizedAccountNonce(ctx)
-	}
-	if err != nil {
-		return EscrowPause{}, err
+// SetEscrowPaused sends sudo(Escrow.set_paused) and waits until the chain shows
+// the new value. The signer must hold the sudo key. See submitIncluded for
+// finalityStalled, with which only pausing is allowed. Sending the pause again
+// is harmless.
+func (r *Registrar) SetEscrowPaused(ctx context.Context, paused, finalityStalled bool) (Included, error) {
+	if finalityStalled && !paused {
+		return Included{}, ErrResumeNeedsFinality
 	}
 	value := byte(0)
 	if paused {
 		value = 1
 	}
 	call := []byte{sudoPalletIndex, sudoCallIndex, escrowPalletIndex, escrowSetPausedCallIndex, value}
+	included, err := r.submitIncluded(ctx, call, finalityStalled)
+	if err != nil {
+		return Included{}, err
+	}
+	// A call that sudo dispatched and that failed leaves the extrinsic
+	// successful, so the stored value is what counts.
+	// Read at the newest block the call was checked against, not only at the one
+	// holding it: what counts is what the chain holds now.
+	stored, found, err := r.rpc.Storage(ctx, escrowPausedStorageKey(), included.head)
+	if err != nil {
+		return Included{}, err
+	}
+	got := found && len(stored) == 1 && stored[0] == 1
+	if got != paused {
+		return Included{}, fmt.Errorf("block %d holds the call but the escrow pause reads %t: is the signer the sudo key?", included.Block, got)
+	}
+	return included, nil
+}
+
+// submitIncluded signs call with this account, submits it once and waits until
+// a block holds it, then reports a failed dispatch as an error. The nonce
+// counts the pool, since other processes may sign with the same key.
+//
+// With finalityStalled false the call is anchored at the finalized head, like
+// every other call of the bridge, and searched for in finalized blocks. With
+// true it is anchored at a recent best block and searched for on the best
+// chain.
+func (r *Registrar) submitIncluded(ctx context.Context, call []byte, finalityStalled bool) (Included, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	version, genesis, err := r.signingChain(ctx)
+	if err != nil {
+		return Included{}, err
+	}
+	var anchor EraAnchor
+	if finalityStalled {
+		anchor, err = unfinalizedAnchor(ctx, r.rpc)
+	} else {
+		anchor, err = r.finalizedEraAnchor(ctx)
+	}
+	if err != nil {
+		return Included{}, err
+	}
+	nonce, err := r.pendingAccountNonce(ctx)
+	if err != nil {
+		return Included{}, err
+	}
 	extrinsic, hash, err := r.signCall(call, nonce, 0, version, genesis, anchor)
 	if err != nil {
-		return EscrowPause{}, err
+		return Included{}, err
 	}
 	submitted, err := r.rpc.SubmitExtrinsic(ctx, "0x"+hex.EncodeToString(extrinsic))
 	if err != nil {
 		if !finalityStalled {
 			err = r.explainStall(ctx, err)
 		}
-		return EscrowPause{}, err
+		return Included{}, err
 	}
 	if submitted != "0x"+hex.EncodeToString(hash[:]) {
-		return EscrowPause{}, errors.New("Substrate returned an unexpected extrinsic hash")
+		return Included{}, errors.New("Substrate returned an unexpected extrinsic hash")
 	}
 
 	next := anchor.Number + 1
 	ticker := time.NewTicker(r.pollInterval)
 	defer ticker.Stop()
+	var included *inclusionBlock
 	for {
 		lag, err := ReadFinalityLag(ctx, r.rpc)
-		var included *inclusionBlock
-		if err == nil {
+		if err == nil && included == nil {
 			upTo := lag.Finalized
 			if finalityStalled {
 				upTo = lag.Best
 			}
 			included, err = r.findIncluded(ctx, &next, upTo, hash)
 		}
+		var head string
+		if err == nil && included != nil {
+			// A finalized block stays. Any other can be replaced until enough
+			// blocks stand on it, and possibly after.
+			switch {
+			case !finalityStalled || included.number <= lag.Finalized:
+				head = included.hash
+			case lag.Best >= included.number+recoveryConfirmations:
+				head, err = r.canonicalHead(ctx, *included, lag.Best)
+				if err == nil && head == "" {
+					// Replaced: the pool holds the call again, or nothing does.
+					included, next = nil, anchor.Number+1
+				}
+			}
+		}
 		// A read cut short by ctx is the timeout below, not a failure of its own.
 		if err != nil && ctx.Err() == nil {
-			return EscrowPause{}, err
+			return Included{}, err
 		}
-		if included != nil {
-			if err := r.checkEscrowPause(ctx, *included, paused); err != nil {
-				return EscrowPause{}, err
+		if err == nil && head != "" {
+			failure, err := r.dispatchFailureIn(ctx, *included)
+			if err != nil {
+				return Included{}, err
 			}
-			return EscrowPause{Block: included.number, Final: included.number <= lag.Finalized}, nil
+			if failure != nil {
+				return Included{}, fmt.Errorf("the call failed: %w", failure)
+			}
+			return Included{Block: included.number, Final: included.number <= lag.Finalized, at: *included, head: head}, nil
 		}
 		select {
 		case <-ctx.Done():
-			err := fmt.Errorf("the call was submitted but not seen in a block: %w", ctx.Err())
-			if !finalityStalled {
-				err = r.explainStall(context.WithoutCancel(ctx), err)
+			if finalityStalled {
+				return Included{}, fmt.Errorf("%w (%w)", ErrCallDropped, ctx.Err())
 			}
-			return EscrowPause{}, err
+			err := fmt.Errorf("the call was submitted but not seen in a block: %w", ctx.Err())
+			return Included{}, r.explainStall(context.WithoutCancel(ctx), err)
 		case <-ticker.C:
 		}
 	}
+}
+
+// canonicalHead returns the hash of block best when the best chain still holds
+// included, and "" when that block was replaced.
+func (r *Registrar) canonicalHead(ctx context.Context, included inclusionBlock, best uint64) (string, error) {
+	head, found, err := r.rpc.BlockHashAt(ctx, best)
+	if err != nil || !found {
+		return "", err
+	}
+	// Read after the head, so that a replacement in between is seen.
+	hash, found, err := r.rpc.BlockHashAt(ctx, included.number)
+	if err != nil || !found || hash != included.hash {
+		return "", err
+	}
+	return head, nil
 }
 
 // explainStall adds ErrFinalityStalled to the failure of a call signed from the
@@ -201,28 +287,6 @@ func (r *Registrar) explainStall(ctx context.Context, err error) error {
 		return err
 	}
 	return fmt.Errorf("%w (the finalized head is %d blocks behind the best block): %w", ErrFinalityStalled, lag.Blocks(), err)
-}
-
-// checkEscrowPause reports whether the included call did what it asked. A call
-// that sudo dispatched and that failed leaves the extrinsic successful, so the
-// stored value is what counts.
-func (r *Registrar) checkEscrowPause(ctx context.Context, included inclusionBlock, paused bool) error {
-	failure, err := r.dispatchFailureIn(ctx, included)
-	if err != nil {
-		return err
-	}
-	if failure != nil {
-		return fmt.Errorf("sudo(Escrow.set_paused) failed: %w", failure)
-	}
-	value, found, err := r.rpc.Storage(ctx, escrowPausedStorageKey(), included.hash)
-	if err != nil {
-		return err
-	}
-	got := found && len(value) == 1 && value[0] == 1
-	if got != paused {
-		return fmt.Errorf("block %d holds the call but the escrow pause is still %t: is the signer the sudo key?", included.number, got)
-	}
-	return nil
 }
 
 func escrowPausedStorageKey() string {

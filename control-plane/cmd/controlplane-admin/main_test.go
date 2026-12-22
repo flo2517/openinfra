@@ -180,7 +180,7 @@ func TestSetEscrowPauseSignsFromAnUnfinalizedBlockOnlyWhenAsked(t *testing.T) {
 	if err != nil || !parsed.finalityStalled || !parsed.pause {
 		t.Fatalf("flagged pause: %+v, %v", parsed, err)
 	}
-	for _, args := range [][]string{nil, {"--finality-stalled"}, {"--pause", "--resume"}, {"--pause", "--force"}} {
+	for _, args := range [][]string{nil, {"--finality-stalled"}, {"--pause", "--resume"}, {"--pause", "--force"}, {"--resume", "--finality-stalled"}} {
 		if _, err := parseSetEscrowPause(args); err == nil {
 			t.Fatalf("%v: want an error", args)
 		}
