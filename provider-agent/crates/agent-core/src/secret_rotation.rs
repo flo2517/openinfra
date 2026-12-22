@@ -71,11 +71,40 @@ impl Refusal {
 pub struct Failed;
 
 /// Persisted last-applied version per (lease, secret). Stores numbers only.
+/// One (lease, secret) version record (SU1c). `written` is false between "version N
+/// recorded" and "version N written to the mount", so a crash or failure in between
+/// is visible to the next pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VersionRecord {
+    pub version: u64,
+    pub written: bool,
+}
+
+/// States of a (lease, secret) record, and the rule for each incoming version N:
+/// - absent or {v, written} with N > v: record {N, pending}, write, record {N, written};
+/// - {N, pending}: rewrite N, then record {N, written};
+/// - {N, written}, or any record with N < v: refused as stale.
 pub trait VersionStore {
-    /// The last applied version, `Ok(0)` when none was ever recorded. A read
-    /// or a malformed record is an error, never a 0.
-    fn last_applied(&self, lease_id: u64, secret_id: &[u8; 32]) -> Result<u64, Failed>;
-    fn persist(&self, lease_id: u64, secret_id: &[u8; 32], version: u64) -> Result<(), Failed>;
+    /// The stored record. An absent record is `{0, written}`. A read or a malformed
+    /// record is an error, never a 0.
+    fn record(&self, lease_id: u64, secret_id: &[u8; 32]) -> Result<VersionRecord, Failed>;
+    fn put(&self, lease_id: u64, secret_id: &[u8; 32], record: VersionRecord)
+        -> Result<(), Failed>;
+    /// The last recorded version (pending or written), `Ok(0)` when none.
+    fn last_applied(&self, lease_id: u64, secret_id: &[u8; 32]) -> Result<u64, Failed> {
+        Ok(self.record(lease_id, secret_id)?.version)
+    }
+    /// Record a version as written. Kept for callers that record a finished version.
+    fn persist(&self, lease_id: u64, secret_id: &[u8; 32], version: u64) -> Result<(), Failed> {
+        self.put(
+            lease_id,
+            secret_id,
+            VersionRecord {
+                version,
+                written: true,
+            },
+        )
+    }
 }
 
 /// The provider's envelope opener (ADR-045 §3 X-Wing, `info` from
@@ -133,12 +162,12 @@ pub fn accept_update(
         &u.signature,
     )
     .map_err(|_: CompositeError| Refusal::BadSignature)?;
-    // 3. Strictly newer than the persisted last-applied version. An unreadable
-    // store refuses: it is never taken as "no version yet".
-    let last = versions
-        .last_applied(u.lease_id, &u.secret_id)
+    // 3. The stored record decides (SU1c). A lower version is always refused, and
+    // so is the stored version once it is written. A pending one is rewritten.
+    let rec = versions
+        .record(u.lease_id, &u.secret_id)
         .map_err(|_| Refusal::VersionUnreadable)?;
-    if u.version <= last {
+    if u.version < rec.version || (u.version == rec.version && rec.written) {
         return Err(Refusal::StaleVersion);
     }
     // 4. Open the envelope, bound to this lease, secret and version.
@@ -149,17 +178,34 @@ pub fn accept_update(
             .open(&info, &u.envelope)
             .map_err(|_| Refusal::OpenFailed)?,
     );
-    // 5. Write the value to the mount first (the old file stays until the rename),
-    // then record the version. A failed write leaves the stored version unchanged,
-    // so the same update is applied on the next pass. A crash or a failed persist
-    // after the write leaves the old version stored, and the next pass writes the
-    // same value again: idempotent, so the update is never counted as done while
-    // the mount still holds the old value (SU1b).
+    // 5. Three steps (SU1c): record "N, not yet written", write the mount, record
+    // "N, written". A failure or a crash after any step leaves a record the next pass
+    // handles: a lower version is refused while N is recorded, N is rewritten while
+    // it is pending, and a written N is refused as stale.
+    if u.version > rec.version {
+        versions
+            .put(
+                u.lease_id,
+                &u.secret_id,
+                VersionRecord {
+                    version: u.version,
+                    written: false,
+                },
+            )
+            .map_err(|_| Refusal::PersistFailed)?;
+    }
     mount
         .write_atomic(u.lease_id, secret_name, &value.0)
         .map_err(|_| Refusal::WriteFailed)?;
     versions
-        .persist(u.lease_id, &u.secret_id, u.version)
+        .put(
+            u.lease_id,
+            &u.secret_id,
+            VersionRecord {
+                version: u.version,
+                written: true,
+            },
+        )
         .map_err(|_| Refusal::PersistFailed)?;
     Ok(u.version)
 }
@@ -168,20 +214,30 @@ pub fn accept_update(
 /// the sled-backed store lands with the executor slice.
 #[derive(Default)]
 pub struct MemoryVersions {
-    inner: Mutex<HashMap<(u64, [u8; 32]), u64>>,
+    inner: Mutex<HashMap<(u64, [u8; 32]), VersionRecord>>,
 }
 
 impl VersionStore for MemoryVersions {
-    fn last_applied(&self, lease_id: u64, secret_id: &[u8; 32]) -> Result<u64, Failed> {
+    fn record(&self, lease_id: u64, secret_id: &[u8; 32]) -> Result<VersionRecord, Failed> {
         let m = self.inner.lock().map_err(|_| Failed)?;
-        Ok(m.get(&(lease_id, *secret_id)).copied().unwrap_or(0))
+        Ok(m.get(&(lease_id, *secret_id))
+            .copied()
+            .unwrap_or(VersionRecord {
+                version: 0,
+                written: true,
+            }))
     }
 
-    fn persist(&self, lease_id: u64, secret_id: &[u8; 32], version: u64) -> Result<(), Failed> {
+    fn put(
+        &self,
+        lease_id: u64,
+        secret_id: &[u8; 32],
+        record: VersionRecord,
+    ) -> Result<(), Failed> {
         self.inner
             .lock()
             .map_err(|_| Failed)?
-            .insert((lease_id, *secret_id), version);
+            .insert((lease_id, *secret_id), record);
         Ok(())
     }
 }
@@ -224,25 +280,44 @@ impl SledVersions {
 }
 
 impl VersionStore for SledVersions {
-    fn last_applied(&self, lease_id: u64, secret_id: &[u8; 32]) -> Result<u64, Failed> {
+    fn record(&self, lease_id: u64, secret_id: &[u8; 32]) -> Result<VersionRecord, Failed> {
         match self
             .tree
             .get(Self::key(lease_id, secret_id))
             .map_err(|_| Failed)?
         {
-            None => Ok(0),
-            Some(bytes) if bytes.len() == 8 => {
-                let mut b = [0u8; 8];
-                b.copy_from_slice(&bytes);
-                Ok(u64::from_le_bytes(b))
-            }
+            None => Ok(VersionRecord {
+                version: 0,
+                written: true,
+            }),
+            // Records from before SU1c hold only the version, and it was written.
+            Some(bytes) if bytes.len() == 8 => Ok(VersionRecord {
+                version: u64::from_le_bytes(bytes[..8].try_into().map_err(|_| Failed)?),
+                written: true,
+            }),
+            Some(bytes) if bytes.len() == 9 => Ok(VersionRecord {
+                version: u64::from_le_bytes(bytes[..8].try_into().map_err(|_| Failed)?),
+                written: match bytes[8] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Failed),
+                },
+            }),
             Some(_) => Err(Failed),
         }
     }
 
-    fn persist(&self, lease_id: u64, secret_id: &[u8; 32], version: u64) -> Result<(), Failed> {
+    fn put(
+        &self,
+        lease_id: u64,
+        secret_id: &[u8; 32],
+        record: VersionRecord,
+    ) -> Result<(), Failed> {
+        let mut bytes = [0u8; 9];
+        bytes[..8].copy_from_slice(&record.version.to_le_bytes());
+        bytes[8] = u8::from(record.written);
         self.tree
-            .insert(Self::key(lease_id, secret_id), &version.to_le_bytes())
+            .insert(Self::key(lease_id, secret_id), &bytes[..])
             .map_err(|_| Failed)?;
         self.tree.flush().map_err(|_| Failed)?;
         Ok(())
@@ -410,15 +485,10 @@ mod tests {
     struct BrokenVersions;
 
     impl VersionStore for BrokenVersions {
-        fn last_applied(&self, _lease_id: u64, _secret_id: &[u8; 32]) -> Result<u64, Failed> {
+        fn record(&self, _: u64, _: &[u8; 32]) -> Result<VersionRecord, Failed> {
             Err(Failed)
         }
-        fn persist(
-            &self,
-            _lease_id: u64,
-            _secret_id: &[u8; 32],
-            _version: u64,
-        ) -> Result<(), Failed> {
+        fn put(&self, _: u64, _: &[u8; 32], _: VersionRecord) -> Result<(), Failed> {
             Err(Failed)
         }
     }
@@ -610,10 +680,13 @@ mod tests {
     struct NoPersist;
 
     impl VersionStore for NoPersist {
-        fn last_applied(&self, _: u64, _: &[u8; 32]) -> Result<u64, Failed> {
-            Ok(0)
+        fn record(&self, _: u64, _: &[u8; 32]) -> Result<VersionRecord, Failed> {
+            Ok(VersionRecord {
+                version: 0,
+                written: true,
+            })
         }
-        fn persist(&self, _: u64, _: &[u8; 32], _: u64) -> Result<(), Failed> {
+        fn put(&self, _: u64, _: &[u8; 32], _: VersionRecord) -> Result<(), Failed> {
             Err(Failed)
         }
     }
@@ -637,7 +710,14 @@ mod tests {
             ),
             Err(Refusal::WriteFailed)
         );
-        assert_eq!(versions.last_applied(LEASE, &v2.secret_id), Ok(0));
+        // SU1c: the record is N pending; the retry writes N and marks it written.
+        assert_eq!(
+            versions.record(LEASE, &v2.secret_id),
+            Ok(VersionRecord {
+                version: 2,
+                written: false
+            })
+        );
         let mount = FileMount { root: root.clone() };
         assert_eq!(
             accept_update(
@@ -673,7 +753,7 @@ mod tests {
             ),
             Err(Refusal::PersistFailed)
         );
-        assert_eq!(fs::read(root.join("7").join("db-password")).unwrap(), b"v2");
+        assert!(!root.join("7").join("db-password").exists());
         let versions = MemoryVersions::default();
         assert_eq!(
             accept_update(
@@ -686,7 +766,198 @@ mod tests {
             ),
             Ok(2)
         );
-        assert_eq!(versions.last_applied(LEASE, &v2.secret_id), Ok(2));
+        assert_eq!(
+            versions.record(LEASE, &v2.secret_id),
+            Ok(VersionRecord {
+                version: 2,
+                written: true
+            })
+        );
+    }
+
+    /// Fails the puts of one kind: pending records, or written ones (SU1c steps).
+    struct Picky {
+        inner: MemoryVersions,
+        fail_pending: bool,
+        fail_written: bool,
+    }
+
+    impl VersionStore for Picky {
+        fn record(&self, l: u64, s: &[u8; 32]) -> Result<VersionRecord, Failed> {
+            self.inner.record(l, s)
+        }
+        fn put(&self, l: u64, s: &[u8; 32], r: VersionRecord) -> Result<(), Failed> {
+            if (r.written && self.fail_written) || (!r.written && self.fail_pending) {
+                return Err(Failed);
+            }
+            self.inner.put(l, s, r)
+        }
+    }
+
+    #[test]
+    fn su1c_a_failed_pending_record_writes_nothing_and_applies_later() {
+        let k = tsi();
+        let pk = k.public_key();
+        let root = tmpdir("su1c-pending");
+        let mount = FileMount { root: root.clone() };
+        let v2 = signed(&k, 2, 1000, b"v2");
+        let picky = Picky {
+            inner: MemoryVersions::default(),
+            fail_pending: true,
+            fail_written: false,
+        };
+        assert_eq!(
+            accept_update(
+                &ctx(&pk, 900),
+                &picky,
+                &PassOpener { fail: false },
+                &mount,
+                "db-password",
+                &v2
+            ),
+            Err(Refusal::PersistFailed)
+        );
+        assert!(!root.join("7").join("db-password").exists());
+        assert_eq!(
+            picky.record(LEASE, &v2.secret_id),
+            Ok(VersionRecord {
+                version: 0,
+                written: true
+            })
+        );
+        let ok = Picky {
+            inner: MemoryVersions::default(),
+            fail_pending: false,
+            fail_written: false,
+        };
+        assert_eq!(
+            accept_update(
+                &ctx(&pk, 900),
+                &ok,
+                &PassOpener { fail: false },
+                &mount,
+                "db-password",
+                &v2
+            ),
+            Ok(2)
+        );
+    }
+
+    #[test]
+    fn su1c_a_failed_written_record_is_rewritten_and_then_refused_as_stale() {
+        // The mount has v2 but v2 is still pending: the retry rewrites v2 and marks it
+        // written. A replay of v2 after that is refused.
+        let k = tsi();
+        let pk = k.public_key();
+        let root = tmpdir("su1c-written");
+        let mount = FileMount { root: root.clone() };
+        let v2 = signed(&k, 2, 1000, b"v2");
+        let picky = Picky {
+            inner: MemoryVersions::default(),
+            fail_pending: false,
+            fail_written: true,
+        };
+        assert_eq!(
+            accept_update(
+                &ctx(&pk, 900),
+                &picky,
+                &PassOpener { fail: false },
+                &mount,
+                "db-password",
+                &v2
+            ),
+            Err(Refusal::PersistFailed)
+        );
+        assert_eq!(fs::read(root.join("7").join("db-password")).unwrap(), b"v2");
+        assert_eq!(
+            picky.record(LEASE, &v2.secret_id),
+            Ok(VersionRecord {
+                version: 2,
+                written: false
+            })
+        );
+        let ok = Picky {
+            inner: MemoryVersions::default(),
+            fail_pending: false,
+            fail_written: false,
+        };
+        ok.put(
+            LEASE,
+            &v2.secret_id,
+            VersionRecord {
+                version: 2,
+                written: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            accept_update(
+                &ctx(&pk, 900),
+                &ok,
+                &PassOpener { fail: false },
+                &mount,
+                "db-password",
+                &v2
+            ),
+            Ok(2)
+        );
+        assert_eq!(
+            accept_update(
+                &ctx(&pk, 900),
+                &ok,
+                &PassOpener { fail: false },
+                &mount,
+                "db-password",
+                &v2
+            ),
+            Err(Refusal::StaleVersion)
+        );
+    }
+
+    #[test]
+    fn su1c_a_lower_version_is_refused_while_a_newer_one_is_pending() {
+        // The write of v2 failed and v2 is pending: an older signed v1 must not replace it.
+        let k = tsi();
+        let pk = k.public_key();
+        let root = tmpdir("su1c-lower");
+        let mount = FileMount { root: root.clone() };
+        let v1 = signed(&k, 1, 1000, b"v1");
+        let v2 = signed(&k, 2, 1000, b"v2");
+        let versions = MemoryVersions::default();
+        assert_eq!(
+            accept_update(
+                &ctx(&pk, 900),
+                &versions,
+                &PassOpener { fail: false },
+                &BrokenMount,
+                "db-password",
+                &v2
+            ),
+            Err(Refusal::WriteFailed)
+        );
+        assert_eq!(
+            accept_update(
+                &ctx(&pk, 900),
+                &versions,
+                &PassOpener { fail: false },
+                &mount,
+                "db-password",
+                &v1
+            ),
+            Err(Refusal::StaleVersion)
+        );
+        assert!(!root.join("7").join("db-password").exists());
+        assert_eq!(
+            accept_update(
+                &ctx(&pk, 900),
+                &versions,
+                &PassOpener { fail: false },
+                &mount,
+                "db-password",
+                &v2
+            ),
+            Ok(2)
+        );
     }
 
     #[test]

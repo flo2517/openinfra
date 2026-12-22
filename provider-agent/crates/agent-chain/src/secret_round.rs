@@ -350,6 +350,15 @@ fn combine(
 /// own deadline; this bounds the sum over a lease's secrets and sources.
 pub const LEASE_PASS_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The lease the last pass dispatched last (SU3c).
+static LAST_SERVED: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+/// The index of the first lease after `last` in `ids` (sorted), wrapping to 0.
+fn first_after(ids: &[u64], last: Option<u64>) -> usize {
+    last.and_then(|last| ids.iter().position(|id| *id > last))
+        .unwrap_or(0)
+}
+
 /// Leases synced at the same time. One slow mailbox must not hold up the other
 /// leases (SU3): each lease's fetches run on their own OS thread.
 const SYNC_THREADS: usize = 8;
@@ -372,10 +381,15 @@ pub async fn sync_pass<C: ChainFacts + ?Sized>(
             Err(error) => results.push((*lease_id, LeasePass::Skipped(error))),
         }
     }
+    // Each pass starts after the lease the previous pass served last, so the same
+    // slow leases never always go first (SU3c).
+    prepared.sort_by_key(|entry| entry.0);
+    let last = LAST_SERVED.lock().ok().and_then(|guard| *guard);
+    let ids: Vec<u64> = prepared.iter().map(|entry| entry.0).collect();
+    prepared.rotate_left(first_after(&ids, last));
     // The fetches block on the mailbox, so they run off the async workers. A queue
     // of SYNC_THREADS workers takes the next lease as soon as it is free, so one slow
     // lease never holds back the others (SU3b).
-    let deadline = std::time::Instant::now() + LEASE_PASS_BUDGET;
     let synced = off_the_async_workers(|| {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let done = std::sync::Mutex::new(Vec::with_capacity(prepared.len()));
@@ -388,6 +402,8 @@ pub async fn sync_pass<C: ChainFacts + ?Sized>(
                     else {
                         break;
                     };
+                    // Each lease's budget starts when a worker takes it up (SU3c).
+                    let deadline = std::time::Instant::now() + LEASE_PASS_BUDGET;
                     let pass = LeasePass::Synced(sync_lease(
                         round,
                         binding,
@@ -405,6 +421,11 @@ pub async fn sync_pass<C: ChainFacts + ?Sized>(
         });
         done.into_inner().unwrap_or_default()
     });
+    if let Some(served_last) = prepared.last().map(|entry| entry.0) {
+        if let Ok(mut guard) = LAST_SERVED.lock() {
+            *guard = Some(served_last);
+        }
+    }
     results.extend(synced);
     // Binding order, as the caller expects, whichever leases were skipped.
     results.sort_by_key(|(lease, _)| bindings.iter().position(|(id, _)| id == lease));
@@ -900,6 +921,16 @@ mod tests {
         assert!(entries
             .iter()
             .all(|entry| entry.outcome == SyncOutcome::SourceUnavailable));
+    }
+
+    #[test]
+    fn a_pass_starts_after_the_lease_the_last_pass_served() {
+        // SU3c: after lease 2, the next pass starts at 3; after the last, it wraps to 1.
+        let ids = [1, 2, 3];
+        assert_eq!(first_after(&ids, None), 0);
+        assert_eq!(first_after(&ids, Some(2)), 2);
+        assert_eq!(first_after(&ids, Some(3)), 0);
+        assert_eq!(first_after(&ids, Some(0)), 0);
     }
 
     #[tokio::test]
