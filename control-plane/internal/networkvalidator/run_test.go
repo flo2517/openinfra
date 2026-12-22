@@ -211,6 +211,9 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		}
 	case "state_getKeysPaged":
 		return f.providerKeys, nil
+	case "system_accountNextIndex":
+		// The daemon signs with the pool's next nonce; this fake's stays 0.
+		return 0, nil
 	case "author_submitExtrinsic":
 		var args []string
 		_ = json.Unmarshal(params, &args)

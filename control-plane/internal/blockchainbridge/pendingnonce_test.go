@@ -2,11 +2,15 @@ package blockchainbridge
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"golang.org/x/crypto/blake2b"
 )
 
 // pendingNonceRPC answers the three JSON-RPC methods the nonce helpers use. The
@@ -130,5 +134,72 @@ func TestPendingNonceIsReadAgainOnEachCall(t *testing.T) {
 	}
 	if reads != 2 {
 		t.Fatalf("system_accountNextIndex read %d times; want 2", reads)
+	}
+}
+
+// Another process took the slot between the nonce read and the submission: the
+// call is signed again with the new nonce and no tip, so the other transaction
+// stays in the pool.
+func TestSubmitDirectPendingSignsAgainInsteadOfRaisingTheTip(t *testing.T) {
+	var signed [][]byte
+	reads := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params []any           `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		response := map[string]any{"jsonrpc": "2.0", "id": req.ID}
+		hash := "0x" + strings.Repeat("11", 32)
+		switch req.Method {
+		case "state_getRuntimeVersion":
+			response["result"] = map[string]any{"specVersion": supportedSpecVersion, "transactionVersion": supportedTransactionVersion}
+		case "chain_getBlockHash", "chain_getFinalizedHead":
+			response["result"] = hash
+		case "chain_getHeader":
+			response["result"] = map[string]any{"number": "0x10", "parentHash": hash}
+		case "system_accountNextIndex":
+			response["result"] = 7 + reads
+			reads++
+		case "author_submitExtrinsic":
+			extrinsic, err := decodeHex(req.Params[0].(string))
+			if err != nil {
+				t.Error(err)
+			}
+			signed = append(signed, extrinsic)
+			if len(signed) == 1 {
+				response["error"] = map[string]any{"code": 1014, "message": "Priority is too low"}
+				break
+			}
+			digest := blake2b.Sum256(extrinsic)
+			response["result"] = "0x" + hex.EncodeToString(digest[:])
+		default:
+			t.Errorf("unexpected RPC method %q", req.Method)
+		}
+		_ = json.NewEncoder(w).Encode(response)
+	}))
+	defer server.Close()
+	rpc, err := NewRPCClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer := newPKCS8TestRegistrar(t, rpc, "validator")
+
+	if err := signer.SubmitDirectPending(context.Background(), []byte{16, 5}); err != nil {
+		t.Fatal(err)
+	}
+	if len(signed) != 2 {
+		t.Fatalf("submitted %d extrinsics, want 2", len(signed))
+	}
+	for i, want := range []uint64{7, 8} {
+		nonce, ok := extrinsicNonce(signed[i])
+		if !ok || nonce != want {
+			t.Errorf("submission %d: nonce %d, want %d", i, nonce, want)
+		}
+		// The call is the last two bytes; the tip is the byte before it.
+		if tip := signed[i][len(signed[i])-3]; tip != 0 {
+			t.Errorf("submission %d: tip byte %d, want 0", i, tip)
+		}
 	}
 }
