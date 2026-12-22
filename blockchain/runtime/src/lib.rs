@@ -1095,44 +1095,21 @@ impl pallet_grandpa::Config for Runtime {
     type EquivocationReportSystem = ();
 }
 
-/// ADR-049 §7 (issue #336, stage D): calls only a GOVERNANCE proposal may
-/// perform from now on. `Root` is reachable by the sudo key (through
-/// `Sudo::sudo*`) and by governance (through `GovernanceRootCalls`), so
-/// "governance only" cannot be expressed in the call's own origin check:
-/// it is enforced here, on the sudo side.
-///
-/// - `System::authorize_upgrade` / `authorize_upgrade_without_checks`: the
-///   runtime upgrade. A new runtime is authorised by a governance proposal
-///   carrying only the code HASH (a few bytes, so it fits a proposal);
-///   `System::apply_authorized_upgrade(code)` is then permissionless and
-///   checks the hash -- the SDK's preimage-free upgrade pattern.
-/// - `System::set_code` / `set_code_without_checks`: the direct, unhashed
-///   upgrade the sudo key used to have.
-/// - `Sudo::set_key`: rotating the sudo key itself.
-/// - raw storage writes, which reach the same things.
-/// - every `Balances` call.
-fn is_governance_only_call(call: &RuntimeCall) -> bool {
+/// ADR-049 §7: the bounded emergency set, the only calls the sudo key may
+/// dispatch with `Root`. Today that is the escrow circuit breaker
+/// (`PauseOrigin`). It is an allow-list: a call added to any pallet is
+/// refused until it is listed here, which takes an ADR that classifies it as
+/// an emergency action.
+fn is_emergency_call(call: &RuntimeCall) -> bool {
     matches!(
         call,
-        RuntimeCall::System(
-            frame_system::Call::set_code { .. }
-                | frame_system::Call::set_code_without_checks { .. }
-                | frame_system::Call::authorize_upgrade { .. }
-                | frame_system::Call::authorize_upgrade_without_checks { .. }
-                // Raw storage writes reach the same things as an upgrade.
-                | frame_system::Call::set_storage { .. }
-                | frame_system::Call::kill_storage { .. }
-                | frame_system::Call::kill_prefix { .. }
-        ) | RuntimeCall::Sudo(pallet_sudo::Call::set_key { .. })
-            // Moving or changing funds is not part of ADR-049 §7's emergency
-            // set. The whole pallet, so that a new call is refused by default.
-            | RuntimeCall::Balances(_)
+        RuntimeCall::Escrow(pallet_escrow::Call::set_paused { .. })
     )
 }
 
 /// The calls an executed governance proposal dispatches with `Root`
-/// (`pallet_governance::Config::RootCalls`): exactly the governance-only
-/// calls that need `Root` and are small enough to be proposed. `set_code`
+/// (`pallet_governance::Config::RootCalls`): the runtime upgrade and the sudo
+/// key rotation, which need `Root` and are small enough to be proposed. `set_code`
 /// itself is NOT listed -- a runtime blob exceeds `MaxCallSize`; the hash
 /// authorisation is the path.
 pub struct GovernanceRootCalls;
@@ -1149,11 +1126,10 @@ impl frame_support::traits::Contains<RuntimeCall> for GovernanceRootCalls {
 }
 
 /// The call type `pallet-sudo` dispatches as `Root`. SCALE-identical to
-/// [`RuntimeCall`] (a single-field newtype), so the Control Plane bridge's
-/// `Sudo::sudo(call)` encoding is unchanged -- but a governance-only call
-/// (see [`is_governance_only_call`]) is refused at dispatch: the sudo key no
-/// longer upgrades the runtime or rotates itself outside governance
-/// (ADR-049 §7). Every other `Root` call the bridge makes keeps working.
+/// [`RuntimeCall`] (a single-field newtype), so the `Sudo::sudo(call)`
+/// encoding is unchanged -- but every call outside the emergency set (see
+/// [`is_emergency_call`]) is refused at dispatch with `CallFiltered`
+/// (ADR-049 §7).
 #[derive(
     Clone,
     PartialEq,
@@ -1179,7 +1155,7 @@ impl frame_support::traits::UnfilteredDispatchable for SudoCall {
         self,
         origin: RuntimeOrigin,
     ) -> frame_support::dispatch::DispatchResultWithPostInfo {
-        if is_governance_only_call(&self.0) {
+        if !is_emergency_call(&self.0) {
             return Err(frame_system::Error::<Runtime>::CallFiltered.into());
         }
         self.0.dispatch_bypass_filter(origin)
@@ -5425,8 +5401,7 @@ mod tests {
                 &ec_payload[..],
                 &interface::AccountId::from(ec_public),
             ));
-            let ec_bytes =
-                assemble_extrinsic(&ec_public, 0x02, ec_sig.as_ref(), &ed_call, anchor);
+            let ec_bytes = assemble_extrinsic(&ec_public, 0x02, ec_sig.as_ref(), &ed_call, anchor);
             let ec_xt =
                 <Block as frame::traits::Block>::Extrinsic::decode(&mut ec_bytes.as_slice())
                     .expect("the wire format is unchanged");
@@ -7541,9 +7516,8 @@ mod tests {
 
     // --- ADR-049 stage D (issue #336): upgrades and the sudo key ------------
 
-    /// The sudo key (the Control Plane bridge's account) is refused every
-    /// governance-only call -- wrapped (`Sudo::sudo`) or direct
-    /// (`Sudo::set_key`) -- while its ordinary root calls keep working.
+    /// The sudo key dispatches the emergency set and nothing else -- wrapped
+    /// (`Sudo::sudo`) or direct (`Sudo::set_key`).
     /// A governance proposal then authorises a runtime upgrade by HASH and
     /// rotates the sudo key, both as Root, after quorum and timelock; the
     /// upgrade is applied permissionlessly against the authorised hash.
@@ -7591,23 +7565,18 @@ mod tests {
                     .expect("Sudid was emitted")
             };
 
-            // 1. The sudo key keeps its ordinary root calls (the bridge's job):
-            // the provider registers itself, the bridge attests it Verified.
-            assert_ok!(ProviderRegistry::register_provider(
-                RuntimeOrigin::signed(provider.clone()),
-                [3u8; 32],
-            ));
-            assert_eq!(
-                sudo_result(RuntimeCall::ProviderRegistry(
-                    pallet_provider_registry::Call::set_status {
-                        provider: provider.clone(),
-                        status: pallet_provider_registry::ProviderStatus::Verified,
-                    }
-                )),
-                Ok(())
-            );
+            // 1. The sudo key can stop the escrows in an emergency, and resume.
+            for paused in [true, false] {
+                assert_eq!(
+                    sudo_result(RuntimeCall::Escrow(pallet_escrow::Call::set_paused {
+                        paused
+                    })),
+                    Ok(())
+                );
+                assert_eq!(pallet_escrow::EscrowPaused::<Runtime>::get(), paused);
+            }
 
-            // 2. ... and is refused every governance-only call, wrapped:
+            // 2. ... and is refused everything else. Upgrades and its own key:
             for call in [
                 RuntimeCall::System(frame_system::Call::set_code { code: code.clone() }),
                 RuntimeCall::System(frame_system::Call::set_code_without_checks {
@@ -7629,6 +7598,20 @@ mod tests {
                 RuntimeCall::System(frame_system::Call::kill_prefix {
                     prefix: b":".to_vec(),
                     subkeys: 1,
+                }),
+                // ... and the ordinary root calls, wrapped once or twice.
+                RuntimeCall::System(frame_system::Call::remark { remark: vec![] }),
+                RuntimeCall::ProviderRegistry(pallet_provider_registry::Call::set_status {
+                    provider: provider.clone(),
+                    status: pallet_provider_registry::ProviderStatus::Verified,
+                }),
+                RuntimeCall::Escrow(pallet_escrow::Call::set_treasury_account {
+                    new_account: new_sudo_key.clone(),
+                }),
+                RuntimeCall::Sudo(pallet_sudo::Call::sudo {
+                    call: alloc::boxed::Box::new(SudoCall(RuntimeCall::Escrow(
+                        pallet_escrow::Call::set_paused { paused: true },
+                    ))),
                 }),
             ] {
                 assert_eq!(

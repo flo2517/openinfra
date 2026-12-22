@@ -1151,3 +1151,10 @@ The accepted principle does not cover these. Each has a recommendation.
 
 This must be implemented and rehearsed on a test network before the chain carries real value. It is
 not needed for a test network, which can be restarted from genesis.
+
+## Implementation note: the sudo key is held to the emergency set (§7)
+
+`pallet-sudo` now dispatches only the calls of the bounded emergency set, today
+`Escrow::set_paused`. Amendment 2 item 1 refused a named list and let every other call through; this is
+an allow-list, so a call added to any pallet is refused until it is classified as an emergency action
+here. `Sudo::remove_key` stays a direct call. `Grandpa::note_stalled` is not in the set.
