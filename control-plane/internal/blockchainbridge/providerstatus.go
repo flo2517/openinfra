@@ -73,14 +73,14 @@ func liveProvidersFromValues(accounts [][32]byte, values [][]byte) (map[[32]byte
 
 // FinalizedLiveProviders returns the Verified and Active providers at the
 // finalized head, keyed by account, and how many records it skipped. A key
-// that does not decode is skipped inside FinalizedProviderAccounts (#718). It reads
+// that does not decode is skipped and counted inside FinalizedProviderAccountsCounted (#718). It reads
 // the Providers values in JSON-RPC batches of providerListBatch, so one read
 // costs a few round trips, not one per registered provider (KS6). The whole
 // read is bounded by providerListTimeout.
 func (c *RPCClient) FinalizedLiveProviders(ctx context.Context) (map[[32]byte]uint8, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, providerListTimeout)
 	defer cancel()
-	accounts, err := c.FinalizedProviderAccounts(ctx)
+	accounts, skippedKeys, err := c.FinalizedProviderAccountsCounted(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -89,7 +89,7 @@ func (c *RPCClient) FinalizedLiveProviders(ctx context.Context) (map[[32]byte]ui
 		return nil, 0, err
 	}
 	live := map[[32]byte]uint8{}
-	skipped := 0
+	skipped := skippedKeys
 	for start := 0; start < len(accounts); start += providerListBatch {
 		end := start + providerListBatch
 		if end > len(accounts) {
