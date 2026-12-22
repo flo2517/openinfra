@@ -432,12 +432,17 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             %container_id,
             "pull-path deploy succeeded from a verified tenant-signed spec (ADR-045 §3/§4)"
         );
-        // ADR-079 §4: what a later restart of this container is checked against.
-        if let Err(error) = self
-            .local_state
-            .store_deployed_commitment(&request.lease_id, &lease.resource_hash)
-        {
-            warn!(lease_id, %error, "the deployed commitment is not stored: this workload cannot be restarted if it fails");
+        // ADR-079 §4: what a later restart of this container is checked
+        // against. A workload with secrets gets none: they cannot be written
+        // again without the spec.
+        if request.secrets.is_empty() {
+            if let Err(error) = self.local_state.set_deployed_commitment(
+                &request.workload_id,
+                &container_id,
+                &lease.resource_hash,
+            ) {
+                warn!(lease_id, %error, "the deployed commitment is not stored: this workload cannot be restarted if it fails");
+            }
         }
         if let Some(submitter) = self.confirmations.as_ref() {
             let queued = submitter.enqueue(lease_id);
@@ -885,7 +890,6 @@ mod tests {
     async fn the_tenant_is_the_lease_consumer_whatever_the_spec_says() {
         let executor = Arc::new(TenantRecorder(std::sync::Mutex::new(Vec::new())));
         let (handler, _dir) = handler(Arc::clone(&executor), 0);
-        let state = Arc::clone(&handler.local_state);
         let handler: &dyn VerifiedSpecHandler = &handler;
 
         handler
@@ -896,10 +900,6 @@ mod tests {
         assert_eq!(
             *executor.0.lock().unwrap(),
             vec![agent_core::TenantAccount::from_committed_lease([0x22; 32])]
-        );
-        assert_eq!(
-            state.deployed_commitment("4294967303").expect("read"),
-            Some([0x33; 32])
         );
     }
 

@@ -776,27 +776,24 @@ impl PullWatcher {
         let Some(actions) = self.actions.as_ref() else {
             return Ok(());
         };
-        let key = lease_id.to_string();
-        let (records, commitment) = match self
-            .local_state
-            .workloads_for_lease(&key)
-            .and_then(|records| Ok((records, self.local_state.deployed_commitment(&key)?)))
-        {
-            Ok(found) => found,
+        let records = match self.local_state.workloads_for_lease(&lease_id.to_string()) {
+            Ok(records) => records,
             Err(error) => {
                 warn!(lease_id, %error, "pull watcher: local-state read failed; no restart");
                 return Ok(());
             }
         };
-        let Some(record) = records
+        let restartable: Vec<_> = records
             .iter()
-            .find(|record| record.phase == WorkloadPhase::Failed && record.container_id.is_some())
-        else {
+            .filter(|record| {
+                record.phase == WorkloadPhase::Failed
+                    && record.container_id.is_some()
+                    && record.deployed_commitment.is_some()
+            })
+            .collect();
+        if restartable.is_empty() {
             return Ok(());
-        };
-        let Some(commitment) = commitment else {
-            return Ok(());
-        };
+        }
         if self
             .lock_state()
             .restarts
@@ -814,11 +811,15 @@ impl PullWatcher {
         if !matches!(lease.state, LeaseState::Created | LeaseState::Active)
             || head_number >= u64::from(lease.end)
             || lease.provider != self.account
-            || lease.resource_hash != commitment
-            || record.tenant != Some(lease.consumer)
         {
             return Ok(());
         }
+        let Some(record) = restartable.into_iter().find(|record| {
+            record.deployed_commitment == Some(lease.resource_hash)
+                && record.tenant == Some(lease.consumer)
+        }) else {
+            return Ok(());
+        };
         {
             let mut state = self.lock_state();
             let backoff = state.restarts.entry(lease_id).or_insert(RestartBackoff {
@@ -1145,6 +1146,7 @@ mod tests {
                     volume_mounts: Vec::new(),
                     security_group_rules: None,
                     security_groups_applied: false,
+                    deployed_commitment: None,
                 },
                 8,
             )
@@ -1393,12 +1395,8 @@ mod tests {
         let mut record = fx.local_state.workload(workload_id).expect("record");
         record.phase = WorkloadPhase::Failed;
         record.tenant = Some(tenant);
+        record.deployed_commitment = commitment;
         fx.local_state.store_workload(&record).expect("store");
-        if let Some(commitment) = commitment {
-            fx.local_state
-                .store_deployed_commitment("7", &commitment)
-                .expect("store commitment");
-        }
         fx.chain
             .with_scheduled(7, &scheduled_record(fx.account, 90));
         let actions = Arc::new(RecordingStop::default());
@@ -1516,6 +1514,7 @@ mod tests {
                         volume_mounts: Vec::new(),
                         security_group_rules: None,
                         security_groups_applied: false,
+                        deployed_commitment: None,
                         gpu_devices: Vec::new(),
                     },
                     8,

@@ -33,8 +33,6 @@ const BOND_SATISFIED_KEY_PREFIX: &[u8] = b"bond_satisfied_observed/genesis/";
 // Pre-#331 unkeyed key. Read only by legacy_bond_satisfied_marker_present (#355).
 const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
 const WORKLOAD_TREE: &str = "workloads-v1";
-/// Lease id to the spec commitment its workload was deployed from.
-const COMMITMENT_TREE: &str = "deployed-commitments-v1";
 const EVENT_HEAD_TREE: &str = "event_heads";
 const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
 const EVENT_OUTBOX_TREE: &str = "event_outbox";
@@ -288,6 +286,11 @@ pub struct WorkloadRecord {
     /// backward-compat reason as `rate_limited`.
     #[serde(default)]
     pub security_groups_applied: bool,
+    /// The on-chain spec commitment of the verified deploy that started this
+    /// workload. While it is set, the Agent may restart the kept container on
+    /// its own (ADR-079); a stop clears it.
+    #[serde(default)]
+    pub deployed_commitment: Option<[u8; 32]>,
 }
 
 impl WorkloadRecord {
@@ -380,7 +383,6 @@ pub struct LocalState {
     metering: sled::Tree,
     functions: sled::Tree,
     rotations: sled::Tree,
-    commitments: sled::Tree,
     event_heads: sled::Tree,
     event_outbox: sled::Tree,
     pending_attestations: sled::Tree,
@@ -394,7 +396,6 @@ impl LocalState {
         let metering = database.open_tree(METERING_TREE)?;
         let functions = database.open_tree(FUNCTION_TREE)?;
         let rotations = database.open_tree(ROTATION_TREE)?;
-        let commitments = database.open_tree(COMMITMENT_TREE)?;
         let event_heads = database.open_tree(EVENT_HEAD_TREE)?;
         let event_outbox = database.open_tree(EVENT_OUTBOX_TREE)?;
         let pending_attestations = database.open_tree(PENDING_ATTESTATION_TREE)?;
@@ -404,7 +405,6 @@ impl LocalState {
             metering,
             functions,
             rotations,
-            commitments,
             event_heads,
             event_outbox,
             pending_attestations,
@@ -779,28 +779,6 @@ impl LocalState {
         Ok(())
     }
 
-    /// Records the on-chain spec commitment a lease's workload was deployed
-    /// from, once the verified deploy succeeded.
-    pub fn store_deployed_commitment(
-        &self,
-        lease_id: &str,
-        commitment: &[u8; 32],
-    ) -> Result<(), LocalStateError> {
-        self.commitments
-            .insert(lease_id.as_bytes(), commitment.as_slice())?;
-        self.commitments.flush()?;
-        Ok(())
-    }
-
-    /// `None` when no verified deploy was recorded for the lease, or the
-    /// stored value is not a commitment.
-    pub fn deployed_commitment(&self, lease_id: &str) -> Result<Option<[u8; 32]>, LocalStateError> {
-        Ok(self
-            .commitments
-            .get(lease_id.as_bytes())?
-            .and_then(|value| value.as_ref().try_into().ok()))
-    }
-
     /// Record a lease's rotation binding at deploy (ADR-051 §4). Write-once:
     /// an existing binding that differs is refused, never replaced, so a
     /// later deploy cannot swap in another tenant's TSI key.
@@ -874,6 +852,35 @@ impl LocalState {
         }
         self.workloads
             .insert(record.workload_id.as_bytes(), serde_json::to_vec(record)?)?;
+        self.workloads.flush()?;
+        Ok(())
+    }
+
+    /// Sets the commitment on the workload a verified deploy just started.
+    /// Nothing is written unless it still runs that container, so a stop that
+    /// came in between wins.
+    pub fn set_deployed_commitment(
+        &self,
+        workload_id: &str,
+        container_id: &str,
+        commitment: &[u8; 32],
+    ) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let Some(encoded) = self.workloads.get(workload_id.as_bytes())? else {
+            return Err(LocalStateError::WorkloadNotFound(workload_id.to_string()));
+        };
+        let mut record: WorkloadRecord = serde_json::from_slice(&encoded)?;
+        if record.phase != WorkloadPhase::Running
+            || record.container_id.as_deref() != Some(container_id)
+        {
+            return Ok(());
+        }
+        record.deployed_commitment = Some(*commitment);
+        self.workloads
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
         self.workloads.flush()?;
         Ok(())
     }
@@ -1329,6 +1336,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            deployed_commitment: None,
         };
         {
             let state = LocalState::open(directory.path()).expect("open state");
@@ -1378,6 +1386,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            deployed_commitment: None,
         };
         state
             .reserve_workload(&record("w1", "42"), 8)
@@ -1425,6 +1434,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            deployed_commitment: None,
         };
         let first = record("w1", WorkloadPhase::Provisioning);
         state.reserve_workload(&first, 1).expect("reserve");
@@ -1485,6 +1495,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            deployed_commitment: None,
         };
         let vm_record = |id: &str| WorkloadRecord {
             tenant: None,
@@ -1506,6 +1517,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            deployed_commitment: None,
         };
 
         // A container workload at max_active=1 fills the Container

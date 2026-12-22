@@ -77,12 +77,17 @@ is gone keeps no tenant network, which holds no data.
 
 On the tenant-signed path a confirmed lease is not deployed again, and a mailbox drops its spec
 (ADR-045 §4). The Agent starts the kept container of a failed workload itself instead, while the
-finalized lease is confirmed, running, and still has the commitment and the tenant recorded at the
-verified deploy. It goes through the checks of a first start, sends no second confirmation, and
-waits longer after each attempt, up to an hour. A container that exited with status 0 since the host
-booted is taken as finished. Secrets are erased when a start fails and do not outlive a reboot, so a
-workload with secrets may not start again: it stays stopped, with its data, until the stop or the
-lease's end. A workload deployed before its commitment was recorded is not restarted either.
+finalized lease is confirmed and running and matches the workload's own record of the verified
+deploy: the same commitment and the same tenant. It goes through the checks of a first start, sends
+no second confirmation, and waits longer after each attempt, up to an hour. A stop is final: it
+erases that record of the commitment before anything else, so a container whose removal fails is not
+started again. A workload with secrets has no such record, since they cannot be written again
+without the spec: it stays stopped, with its data, until the stop or the lease's end. A workload
+deployed before commitments were recorded is not restarted either. A container that exited with
+status 0 since the host booted is taken as finished, so a job that finished before a reboot runs
+again after it. Rules that were never installed for a start, because the Agent stopped in between,
+are installed when it returns as on a first start: if that fails, the workload is stopped and marked
+failed (ADR-035 §3 covers the reapplication of rules already installed).
 
 A function container (ADR-061) has a read-only root, and a function image that declares a volume is
 refused. Every container, a probe included, is created through one check in the Agent: a network the

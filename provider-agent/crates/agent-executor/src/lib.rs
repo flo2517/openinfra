@@ -2100,6 +2100,11 @@ impl DockerExecutor {
         if record.phase == WorkloadPhase::Stopped {
             return Ok(());
         }
+        // A stop is final: the Agent never starts this workload again on its
+        // own (ADR-079), even if what follows fails.
+        if record.deployed_commitment.take().is_some() {
+            self.state.store_workload(&record)?;
+        }
         let Some(container_id) = record.container_id.clone() else {
             // Nothing was created (the deploy failed or never finished):
             // there is only the record to close, and the volumes a container
@@ -2811,6 +2816,7 @@ impl DockerExecutor {
                 volume_mounts: volume_mounts.clone(),
                 security_group_rules: security_group_rules.clone(),
                 security_groups_applied: false,
+                deployed_commitment: None,
                 gpu_devices: Vec::new(),
             },
             ContainerSpec {
@@ -2880,16 +2886,24 @@ impl DockerExecutor {
                         record.rate_limited = false;
                         self.apply_rate_limit_if_needed(&mut record, &container_id)
                             .await;
-                        // ADR-035 §3: the identical drift-reconciliation
-                        // need as the rate limit immediately above, for
-                        // nftables state instead of a tc qdisc -- see
-                        // apply_security_groups_if_needed's own doc
-                        // comment for why recover() uses the soft
-                        // (log-and-retry) variant rather than
-                        // apply_security_groups_or_fail.
-                        self.apply_security_groups_if_needed(&mut record, &container_id)
-                            .await;
-                        record.phase = WorkloadPhase::Running;
+                        // ADR-035 §3: rules installed for this start are
+                        // reapplied, and a failure leaves them in place to be
+                        // retried. Rules never installed are installed as on
+                        // a first start: without them the workload stops.
+                        if record.security_groups_applied {
+                            self.apply_security_groups_if_needed(&mut record, &container_id)
+                                .await;
+                            record.phase = WorkloadPhase::Running;
+                        } else if self
+                            .apply_security_groups_or_fail(&mut record, &container_id)
+                            .await
+                            .is_ok()
+                        {
+                            record.phase = WorkloadPhase::Running;
+                        } else {
+                            record.phase = WorkloadPhase::Failed;
+                            self.erase_secrets(&record.workload_id);
+                        }
                     } else if record.phase == WorkloadPhase::Stopping {
                         record.phase = WorkloadPhase::Stopped;
                     } else {
@@ -3466,6 +3480,7 @@ impl DockerExecutor {
         };
         if record.runtime != WorkloadRuntime::Container
             || record.phase != WorkloadPhase::Failed
+            || record.deployed_commitment.is_none()
             || record.tenant != Some(consumer)
         {
             return Ok(false);
@@ -3989,7 +4004,7 @@ mod tests {
         ruled: StdMutex<std::collections::HashSet<String>>,
         limited: StdMutex<std::collections::HashSet<String>>,
         removed_keeping_volumes: StdMutex<Vec<String>>,
-        // Set to make remove_keeping_volumes() fail.
+        // Set to make remove() and remove_keeping_volumes() fail.
         fail_remove: std::sync::atomic::AtomicBool,
         // The containers that ran to a clean end.
         clean_exits: StdMutex<std::collections::HashSet<String>>,
@@ -4179,6 +4194,9 @@ mod tests {
         }
 
         async fn remove(&self, container_id: &str) -> Result<(), ExecutorError> {
+            if is_set(&self.fail_remove) {
+                return Err(ExecutorError::Engine("daemon unavailable".to_string()));
+            }
             self.exists(container_id)?;
             self.forget(container_id);
             self.removed
@@ -6109,6 +6127,10 @@ mod tests {
             .deploy_for_tenant(request, tenant(1))
             .await
             .expect("deploy");
+        executor
+            .state
+            .set_deployed_commitment(&workload_id, &id, &[0x33; 32])
+            .expect("commitment");
         set_exited(engine, &id);
         executor.recover().await.expect("recover");
         assert_eq!(phase(executor, &workload_id), WorkloadPhase::Failed);
@@ -6190,6 +6212,35 @@ mod tests {
             .expect_err("no rules");
         assert_eq!(phase(&executor, &workload_id), WorkloadPhase::Failed);
         assert!(!engine.observations.lock().expect("lock")[&id].running);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_workload_is_not_restarted_even_if_its_container_stays() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let (workload_id, id) = a_failed_tenant_workload(&engine, &executor, new_request()).await;
+        set(&engine.fail_remove, true);
+
+        executor.stop(&workload_id).await.expect("stop");
+
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Failed);
+        assert_eq!(record.container_id.as_deref(), Some(id.as_str()));
+        assert!(!executor
+            .restart_kept(&workload_id, tenant(1).account())
+            .await
+            .expect("stopped"));
+        // Nor does a delivery that reports late bring the right back.
+        executor
+            .state
+            .set_deployed_commitment(&workload_id, &id, &[0x33; 32])
+            .expect("late");
+        assert!(!executor
+            .restart_kept(&workload_id, tenant(1).account())
+            .await
+            .expect("stopped"));
+        assert_eq!(engine.started.lock().expect("started").len(), 1);
     }
 
     #[tokio::test]
@@ -6457,6 +6508,10 @@ mod tests {
         assert_ne!(second, first, "a new interface");
 
         // The restart the Agent makes on its own, without the spec.
+        executor
+            .state
+            .set_deployed_commitment(&request.workload_id, &id, &[0x33; 32])
+            .expect("commitment");
         engine.stop(&id).await.expect("stopped behind the Agent");
         executor.recover().await.expect("recover");
         assert!(executor
@@ -6729,6 +6784,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            deployed_commitment: None,
         };
         // reserve_workload (not store_workload -- that requires an
         // existing row) is deploy()'s own first step: reserve the
@@ -7470,81 +7526,44 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn recover_reapplies_security_groups_without_failing_the_workload() {
-        // The soft-failure counterpart: recover() must reconcile a
-        // security-group application that never succeeded (e.g. an Agent
-        // restart between container start and apply_security_groups
-        // completing), but -- unlike deploy() -- a failed reapplication
-        // attempt here must not tear down an already-running workload
-        // (apply_security_groups_if_needed's own doc comment).
+    /// A running workload whose rules recovery fails to install, with the
+    /// record saying whether they were installed for this start.
+    async fn recover_with_failing_rules(applied: bool) -> (WorkloadRecord, bool) {
         let directory = tempfile::tempdir().expect("directory");
         let engine = Arc::new(FakeEngine::default());
-        engine
-            .security_group_failures
-            .lock()
-            .expect("security group failures lock")
-            .insert(
-                "container-1".to_string(),
-                "nft: temporarily unavailable".to_string(),
-            );
         let executor = executor(engine.clone(), directory.path(), 1);
-        let request = request_with_security_context(
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Some(agent_api::proto::PortSecurityContext { rules: vec![] }),
-        );
+        let request = new_request();
         let workload_id = request.workload_id.clone();
-
-        // The first deploy() itself fails closed (fatal, per the test
-        // above) -- to reach recover() with a *Running* record whose
-        // security_groups_applied is false, this simulates the narrower
-        // real-world race the ADR names (Agent restart between the
-        // container being confirmed running and apply_security_groups
-        // completing) by writing that state directly rather than through
-        // deploy()'s own all-or-nothing path.
-        engine
-            .security_group_failures
-            .lock()
-            .expect("security group failures lock")
-            .remove("container-1");
-        let mut without_context = request.clone();
-        without_context.security_context = None;
-        executor
-            .deploy(without_context)
-            .await
-            .expect("deploy without a security context first");
-        let mut record = executor
-            .state
-            .workload(&workload_id)
-            .expect("workload record");
+        executor.deploy(request).await.expect("deploy");
+        let mut record = executor.state.workload(&workload_id).expect("record");
         record.security_group_rules = Some(vec![]);
-        record.security_groups_applied = false;
-        executor
-            .state
-            .store_workload(&record)
-            .expect("store record simulating the restart race");
-        engine
-            .security_group_failures
-            .lock()
-            .expect("security group failures lock")
-            .insert(
-                "container-1".to_string(),
-                "nft: temporarily unavailable".to_string(),
-            );
+        record.security_groups_applied = applied;
+        executor.state.store_workload(&record).expect("store");
+        engine.security_group_failures.lock().expect("lock").insert(
+            "container-1".to_string(),
+            "nft: temporarily unavailable".to_string(),
+        );
 
         executor.recover().await.expect("recover");
 
-        let record = executor
-            .state
-            .workload(&workload_id)
-            .expect("workload record after recover");
-        assert_eq!(
-            record.phase,
-            WorkloadPhase::Running,
-            "a failed reapplication attempt in recover() must not fail the workload"
-        );
-        assert!(!record.security_groups_applied);
+        let record = executor.state.workload(&workload_id).expect("record");
+        let running = engine.observations.lock().expect("lock")["container-1"].running;
+        (record, running)
+    }
+
+    #[tokio::test]
+    async fn recover_keeps_a_workload_whose_installed_rules_cannot_be_reapplied() {
+        let (record, running) = recover_with_failing_rules(true).await;
+        assert_eq!(record.phase, WorkloadPhase::Running);
+        assert!(running);
+    }
+
+    #[tokio::test]
+    async fn recover_stops_a_workload_whose_rules_were_never_installed() {
+        // The Agent stopped between the start and the rules.
+        let (record, running) = recover_with_failing_rules(false).await;
+        assert_eq!(record.phase, WorkloadPhase::Failed);
+        assert!(record.container_id.is_some() && !running);
     }
 
     #[tokio::test]
@@ -9409,6 +9428,7 @@ mod routing_tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            deployed_commitment: None,
         }
     }
 
