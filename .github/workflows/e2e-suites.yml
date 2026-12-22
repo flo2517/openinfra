@@ -57,7 +57,7 @@ jobs:
           [[ ${#names[@]} -gt 0 ]] || { echo "e2e-suites: no suites requested" >&2; exit 1; }
           onchain=false
           for n in "${names[@]}"; do
-            case "$n" in 60-*|70-*) onchain=true ;; esac
+            case "$n" in 60-*|70-*|86-*) onchain=true ;; esac
           done
           {
             echo "names=${names[*]}"

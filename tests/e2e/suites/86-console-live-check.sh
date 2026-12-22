@@ -61,6 +61,8 @@ if ! wait_until 180 5 "the verify Agent's on-chain resource offer (account $prov
     echo "--- chainverify offer output ---"
     "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$provider_id" 2>&1 || true
   } > "$offer_log"
+  # Printed here too: the job log is the report when the artifact cannot be read.
+  cat "$offer_log"
   fail "the verify Agent's on-chain resource offer never landed within 180s (account $provider_id); its log lines are in $offer_log"
 fi
 log "the verify Agent's on-chain offer is present"
