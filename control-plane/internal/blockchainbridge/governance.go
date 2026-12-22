@@ -326,10 +326,12 @@ type VerifyProviderOptions struct {
 	ExecuteWeightBound GovernanceWeight
 	// PollInterval is how often finalized state is re-read (default 500ms).
 	PollInterval time.Duration
-	// StepTimeout bounds how long one submission's effect is awaited in
-	// finalized storage before it is resubmitted (default 90s).
+	// StepTimeout bounds how long one submission is awaited before it is
+	// resubmitted (default 30s). It must be well under the voting period, which
+	// is 30 blocks (about 90s) in a fast-governance build. A transaction that
+	// another one evicted is noticed sooner, from the account's finalized nonce.
 	StepTimeout time.Duration
-	// MaxSubmitAttempts bounds submissions per step (default 3).
+	// MaxSubmitAttempts bounds submissions per step (default 5).
 	MaxSubmitAttempts int
 	// RetryDelay is the pause after a failed submission (default 3s).
 	RetryDelay time.Duration
@@ -349,10 +351,10 @@ func (o *VerifyProviderOptions) applyDefaults() {
 		o.PollInterval = 500 * time.Millisecond
 	}
 	if o.StepTimeout <= 0 {
-		o.StepTimeout = 90 * time.Second
+		o.StepTimeout = 30 * time.Second
 	}
 	if o.MaxSubmitAttempts <= 0 {
-		o.MaxSubmitAttempts = 3
+		o.MaxSubmitAttempts = 5
 	}
 	if o.RetryDelay <= 0 {
 		o.RetryDelay = 3 * time.Second
@@ -687,7 +689,7 @@ func (v *verifier) bestEffortExpire(ctx context.Context, signer *Registrar, id u
 	if ctx.Err() != nil {
 		return
 	}
-	if err := signer.SubmitDirect(ctx, encodeGovernanceExpireCall(id)); err != nil {
+	if err := signer.SubmitDirectPending(ctx, encodeGovernanceExpireCall(id)); err != nil {
 		v.opts.logf("best-effort expire(%d) was not submitted: %v", id, err)
 		return
 	}
@@ -793,7 +795,8 @@ func (v *verifier) submitUntil(ctx context.Context, label string, signer *Regist
 		} else if ok {
 			return nil
 		}
-		if err := signer.SubmitDirect(ctx, call); err != nil {
+		submission, err := signer.submitPending(ctx, call)
+		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -806,14 +809,20 @@ func (v *verifier) submitUntil(ctx context.Context, label string, signer *Regist
 			}
 			continue
 		}
+		v.opts.logf("%s: submitted extrinsic 0x%x (nonce %d)", label, submission.hash, submission.nonce)
 		waitCtx, cancel := context.WithTimeout(ctx, v.opts.StepTimeout)
-		ok, err := v.waitUntil(waitCtx, done)
+		ok, err := v.awaitSubmission(waitCtx, label, signer, submission, done)
 		cancel()
 		if ok {
 			return nil
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		var failed *dispatchFailure
+		if errors.As(err, &failed) {
+			// The same call would fail the same way again.
+			return fmt.Errorf("%s: %w", label, err)
 		}
 		if err != nil {
 			lastErr = err
@@ -823,6 +832,57 @@ func (v *verifier) submitUntil(ctx context.Context, label string, signer *Regist
 		v.opts.logf("%s: attempt %d/%d: %v", label, attempt, v.opts.MaxSubmitAttempts, lastErr)
 	}
 	return fmt.Errorf("%s: failed after %d submission attempts: %w", label, v.opts.MaxSubmitAttempts, lastErr)
+}
+
+// awaitSubmission polls until done holds, ctx ends, or the submission's fate is
+// known to be a failure: included in a finalized block with a dispatch error
+// (a *dispatchFailure), or never included although the account's finalized
+// nonce has passed it (errEvicted). ok=false with a nil error means the wait
+// timed out. Failing to read the chain for the fate is not an error: the wait
+// goes on.
+func (v *verifier) awaitSubmission(ctx context.Context, label string, signer *Registrar, submission pendingSubmission, done func(context.Context) (bool, error)) (bool, error) {
+	next := submission.anchor + 1
+	var included *inclusionBlock
+	for {
+		// The nonce is read before the block scan, so the scan covers the head
+		// the nonce was read at.
+		var used bool
+		if included == nil {
+			nonce, nonceErr := signer.finalizedAccountNonce(ctx)
+			found, scanErr := signer.findFinalized(ctx, &next, submission.hash)
+			if scanErr == nil {
+				included = found
+				used = found == nil && nonceErr == nil && nonce > submission.nonce
+				if found != nil {
+					v.opts.logf("%s: included in finalized block %d", label, found.number)
+				}
+			}
+		}
+		ok, err := done(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return false, nil
+			}
+			return false, err
+		}
+		if ok {
+			return true, nil
+		}
+		if included != nil {
+			failure, err := signer.dispatchFailureIn(ctx, *included)
+			if err == nil && failure != nil {
+				return false, failure
+			}
+		}
+		if used {
+			return false, errEvicted
+		}
+		select {
+		case <-ctx.Done():
+			return false, nil
+		case <-time.After(v.opts.PollInterval):
+		}
+	}
 }
 
 // waitUntil polls done until it holds, ctx ends, or done errors with something

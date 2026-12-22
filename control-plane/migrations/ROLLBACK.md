@@ -344,3 +344,8 @@ trace at all that migrations ever ran here:
 ```sql
 DROP TABLE IF EXISTS schema_migrations;
 ```
+
+## 000031_api_key_subject_scope.sql
+```sql
+ALTER TABLE api_keys DROP COLUMN IF EXISTS subject_scope;
+```

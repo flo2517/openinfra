@@ -101,6 +101,14 @@ impl ParamSet {
 }
 
 /// `blake2b-256` of a composite public key (ADR-050 §1 short id).
+/// BLAKE2b-256 of arbitrary bytes, the digest `short_id` uses.
+pub fn short_id_of_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = blake2_rfc::blake2b::blake2b(32, &[], bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_bytes());
+    out
+}
+
 pub fn short_id(public_key: &[u8]) -> [u8; 32] {
     let digest = blake2_rfc::blake2b::blake2b(32, &[], public_key);
     let mut out = [0u8; 32];

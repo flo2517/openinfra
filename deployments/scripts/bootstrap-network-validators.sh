@@ -91,19 +91,32 @@ go_status() {
     "$GO" run ./cmd/networkvalidator status 2>&1
 }
 
-# is_registered treats any failure to even run `status` (a transient RPC
-# hiccup, not just "not registered yet") as "not registered": the safe
-# direction to be wrong in is under-reporting registration and re-
-# attempting funding/registration (harmless -- a repeat transfer costs
-# the funder account a negligible amount of its 1,000,000-unit genesis
-# balance, and a repeat register_validator fails harmlessly as
-# AlreadyRegistered, see pallet-network-validator's register_validator),
-# never over-reporting it and silently skipping a validator that in fact
-# still needs bootstrapping.
+# is_registered reads the exit code of the built networkvalidator binary (see
+# build_networkvalidator), not the text it prints: 0 means this signer has a
+# validator record on the finalized chain, 3 means it does not (exitNotRegistered
+# in cmd/networkvalidator). Any other failure, including a transient RPC error,
+# counts as not registered. That is the safe direction to be wrong in: it
+# under-reports registration and re-attempts funding or registration, which is
+# harmless (a repeat transfer costs the funder a negligible amount, and a repeat
+# register_validator fails as AlreadyRegistered, see pallet-network-validator's
+# register_validator).
+
+build_networkvalidator() {
+  if [[ -n "${NETWORKVALIDATOR_BIN:-}" ]]; then
+    return 0
+  fi
+  local bin
+  bin=$(mktemp -d)/networkvalidator || return 1
+  "$GO" build -o "$bin" ./cmd/networkvalidator || return 1
+  NETWORKVALIDATOR_BIN=$bin
+}
+
 is_registered() {
-  local key_file=$1 output
-  output=$(go_status "$key_file") || return 1
-  ! grep -q "not registered" <<<"$output"
+  local key_file=$1 rc=0
+  build_networkvalidator || return 1
+  SUBSTRATE_RPC_URL="$SUBSTRATE_RPC_URL" VALIDATOR_SIGNER_KEY_FILE="$key_file" \
+    "$NETWORKVALIDATOR_BIN" status >/dev/null 2>&1 || rc=$?
+  [[ $rc -eq 0 ]]
 }
 
 bootstrap_one() {
@@ -146,7 +159,21 @@ bootstrap_one() {
       sleep 3
     done
     if [[ "$funded" -ne 1 ]]; then
-      echo "bootstrap-network-validators: $service funding failed after $attempt attempts; last \`fund-account\` output:" >&2
+      # Name the actual error, not just the attempt count: the last
+      # matching line is the RPC or runtime reason; the full output follows
+      # for anything the pattern misses. The runtime version is printed
+      # too, because a spec/transaction version mismatch between the
+      # Control Plane and the running runtime fails every attempt the same
+      # way.
+      local last_error runtime_version
+      last_error=$(grep -iE 'error|unsupported|refus|inability|banned|priority|invalid|failed' <<<"$fund_output" | tail -n 1 || true)
+      runtime_version=$(curl --silent --max-time 5 -H 'content-type: application/json' \
+        --data '{"jsonrpc":"2.0","id":1,"method":"state_getRuntimeVersion","params":[]}' \
+        "$SUBSTRATE_RPC_URL/" 2>/dev/null | grep -oE '"specVersion":[0-9]+|"transactionVersion":[0-9]+' | tr '\n' ' ' || true)
+      echo "bootstrap-network-validators: $service funding failed after $attempt attempts" >&2
+      echo "bootstrap-network-validators: last error: ${last_error:-<no matching line; see full output below>}" >&2
+      echo "bootstrap-network-validators: chain runtime: ${runtime_version:-<state_getRuntimeVersion unavailable>}" >&2
+      echo "bootstrap-network-validators: full last \`fund-account\` output:" >&2
       echo "$fund_output" >&2
       exit 1
     fi

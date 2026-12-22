@@ -163,7 +163,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these jobs:
 
 ## Security model
 
-- **Transport.** mTLS everywhere between the Control Plane and Agents. Internal certificates are Ed25519 only (RSA is allowed only for browser-facing HTTPS), and only X25519 or hybrid X25519MLKEM768 key exchange. NIST curves are refused in Go, in rustls and on the node's p2p transport ([ADR-048](docs/adr/048-no-nist-p256.md)).
+- **Transport.** mTLS everywhere between the Control Plane and Agents. Internal certificates are Ed25519 only (RSA is allowed only for browser-facing HTTPS), and only X25519 or hybrid X25519MLKEM768 key exchange. NIST curves are refused in Go, in rustls and on the node's p2p transport ([ADR-048](docs/adr/048-no-nist-p256.md)). An Agent takes commands only from the Portal keys its operator configured ([ADR-027 Amendment 1](docs/adr/027-mtls-pki-enrollment-rotation-revocation.md)).
 - **Post-quantum migration.** Long-lived identities are moving to composite Ed25519 + ML-DSA signatures, and stored encryption to hybrid X25519 + ML-KEM ([ADR-050](docs/adr/050-post-quantum-hybrid-signatures.md)).
 - **Workloads.** Every container gets CPU, memory and PID quotas, `cap_drop: ALL` and `no-new-privileges`. The Agent reaches Docker only through `docker-socket-proxy`.
 - **`CAP_NET_ADMIN`.** The Agent holds this one capability, to enforce each workload's egress reservation with `tc` ([ADR-025 §3](docs/adr/025-bandwidth-usage-reporting-and-rate-limit-enforcement.md)).

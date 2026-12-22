@@ -202,13 +202,90 @@ message DeployRequest {
   // field -- the Agent's own spec-delivery gate refuses a spec carrying
   // secrets it cannot yet mount rather than running the workload without them.
   repeated SecretFile secrets = 12;
+  // ADR-052 §4 (issue #345): the tenant's signatures over `image`'s digest.
+  // Carried inside the spec envelope, so the spec_hash commits to them.
+  // Carried, not enforced: the Agent verifies them report-only, and refusal
+  // stays off until the tenant can sign (ADR-052 Stage 2). Empty (the
+  // default) changes nothing: an unsigned spec encodes to the same bytes it
+  // did before this field existed, so its spec_hash is unchanged.
+  repeated ImageSignature image_signatures = 13;
   // ADR-051 §3 / §4: the tenant's secrets identity (TSI) public key, a
   // composite Ed25519 + ML-DSA-65 key (ADR-050 §1), as the sealed spec commits
   // it. The Agent verifies every SecretUpdate for this workload against it and
   // never skips that check. Empty means the workload cannot rotate: the Agent
-  // refuses its updates with a clear error. Fields 13-15 are reserved for
+  // refuses its updates with a clear error. Fields 14-15 are reserved for
   // images (ADR-052), so this is 16.
   bytes tsi_public_key = 16;
+  // ADR-077: the image's layers as tenant-owned objects. Must-understand (ADR-058
+  // amendment): a spec that carries it commits under the v3 domain, and an Agent
+  // that does not support it refuses the spec. Present, not yet supported by the
+  // Agent, until the mirror is wired.
+  ImageLayers image_layers = 17;
+  // ADR-045 Amendment 5 / ADR-061 Stage 1: present only for a serverless
+  // function. An Agent that does not know this field ignores it (proto3), so it
+  // would run the spec as an ordinary workload; the Agent that knows it refuses
+  // a function spec on the workload path and admits it only to the function table.
+  FunctionSpec function = 18;
+  // ADR-058 (tenant side, amendment 3), section 1: a managed PostgreSQL database. Until the
+  // Agent's database path is enabled, an Agent refuses a spec or a push-path request that sets
+  // this field.
+  DatabaseBlock database = 19;
+  // Snapshots (ADR-057 Amendment 4, rule 5): the tenant's composite public key
+  // (Ed25519 + ML-DSA-65, ADR-050 §1). Optional: only a spec that wants
+  // snapshots carries it. At delivery the Agent checks the spec's hash against
+  // the on-chain commitment, the Ed25519 half against the finalized lease's
+  // consumer account, and the key's length and form; any mismatch refuses the
+  // spec. Field 20 is committed under spec v3 like fields 17-19. An Agent
+  // without the feature refuses the spec as an unknown field.
+  bytes tenant_public_key = 20;
+}
+
+// ADR-058 (tenant side, amendment 3), section 1: one single-member PostgreSQL database. Stage 1
+// accepts only engine "postgresql", version 18 and members 1.
+message DatabaseBlock {
+  string engine = 1;
+  uint32 version = 2;
+  // Repository plus digest: "<repo>@sha256:<64 lowercase hex>". A tag is refused.
+  string image = 3;
+  uint32 members = 4;
+  uint64 storage_bytes = 5;
+  int64 memory_bytes = 6;
+  int64 nano_cpus = 7;
+  int64 pids_limit = 8;
+  string username = 9;
+  string database = 10;
+  // The tenant's server public key, 32 bytes. Pinned by clients.
+  bytes server_key = 11;
+  // ADR-075 Amendment 1: the lease whose retained volume this database takes over. Empty
+  // means a fresh volume. A non-empty value is refused by the Agent until the reuse path is
+  // accepted. Today the refusal comes from the database gate (field 19 is refused by default and
+  // no admission is wired); the explicit refusal of this field is kept for when that gate lifts.
+  string reuse_lease_id = 12;
+}
+
+// The layers of one image, named by the digest of its manifest. The manifest
+// names the config and layers, and each is a tenant object named by its digest.
+message ImageLayers {
+  string manifest_digest = 1;
+}
+
+// ADR-045 Amendment 5: the function block of a sealed spec.
+message FunctionSpec {
+  // The image as name@sha256:<64 lowercase hex>. A tag is refused (ADR-061 §3).
+  string image_digest = 1;
+  // 1..=512 MiB (ADR-061 Q3).
+  uint32 memory_mb = 2;
+  // 0 means the Agent's default; a value above the Agent's cap is refused.
+  uint64 max_duration_ms = 3;
+}
+
+// ADR-052 §4: one publisher's signature over a container image digest.
+message ImageSignature {
+  // Composite Ed25519 + ML-DSA-65 public key of the publisher (ADR-050 §1).
+  bytes publisher_public_key = 1;
+  // Composite signature over the digest, verified by agent-core's
+  // image_signature module under its image-signature context.
+  bytes signature = 2;
 }
 
 // ADR-051 §3: one named secret value. `name` becomes a file name in the

@@ -22,7 +22,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::Mutex;
-use zeroize::Zeroizing;
 
 use crate::addressing::{interface_name, overlay_address, MAX_MEMBERS, PREFIX_LEN};
 use crate::protocol::{read_line, Handshake, Peer, Request, Response};
@@ -491,11 +490,7 @@ impl<C: Containers> Helper<C> {
             let address = overlay_address(peer.slot).ok_or("slot out of range")?;
             let allowed = format!("{address}/32");
             let endpoint = peer.endpoint.map(|e| e.to_string());
-            // An empty input clears a pre-shared key.
-            let psk = peer
-                .preshared_key
-                .as_ref()
-                .map_or_else(|| Zeroizing::new(String::new()), Key::to_base64);
+            let psk = peer.preshared_key.to_base64();
             let mut argv = vec![
                 "wg",
                 "set",
@@ -721,7 +716,7 @@ mod tests {
             public_key: Key([key; 32]),
             slot,
             endpoint: None,
-            preshared_key: None,
+            preshared_key: Key([9; 32]),
         };
         let local = Peer {
             endpoint: Some("127.0.0.1:51820".parse().unwrap()),
@@ -741,6 +736,49 @@ mod tests {
             };
             let error = refusal(owned(), request).await;
             assert!(error.contains("peer"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_without_a_preshared_key_is_refused_before_anything_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("mesh.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let uid = std::fs::metadata(&socket).unwrap().uid();
+        let helper = Arc::new(Helper::new(
+            One(container("true", "7")),
+            51820..=51999,
+            LinkKind::Kernel,
+        ));
+        tokio::spawn(serve(helper, listener, uid));
+        let whole = serde_json::to_value(Request::SetPeers {
+            lease_id: 7,
+            container_id: ID.into(),
+            peers: vec![Peer {
+                public_key: Key([1; 32]),
+                slot: 1,
+                endpoint: None,
+                preshared_key: Key([2; 32]),
+            }],
+        })
+        .unwrap();
+        let mut null = whole.clone();
+        null["peers"][0]["preshared_key"] = serde_json::Value::Null;
+        let mut absent = whole.clone();
+        absent["peers"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("preshared_key");
+        assert!(serde_json::from_value::<Request>(whole).is_ok());
+        for request in [null, absent] {
+            let mut stream = UnixStream::connect(&socket).await.unwrap();
+            stream
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let line = read_line(&mut stream).await.unwrap();
+            let reply: Response = serde_json::from_slice(&line).unwrap();
+            assert_eq!(reply.error.as_deref(), Some("unreadable request"));
         }
     }
 

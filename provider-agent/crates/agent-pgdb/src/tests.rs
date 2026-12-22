@@ -12,16 +12,29 @@ struct FakeEngine {
     created: Mutex<Vec<ContainerSpec>>,
     calls: Mutex<Vec<String>>,
     fail_volume: bool,
+    fail_isolation: bool,
+    fail_disk_quota: bool,
+    volume_sizes: Mutex<Vec<Option<i64>>>,
 }
 
 #[async_trait]
 impl ContainerEngine for FakeEngine {
+    async fn remove_image_reference(&self, _reference: &str) -> Result<(), ExecutorError> {
+        Ok(())
+    }
+    async fn image_references(&self) -> Result<Vec<String>, ExecutorError> {
+        Ok(Vec::new())
+    }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
         self.calls.lock().unwrap().push("create".into());
         self.created.lock().unwrap().push(spec.clone());
         Ok("c-1".into())
     }
-    async fn start(&self, _id: &str) -> Result<(), ExecutorError> {
+    async fn start(
+        &self,
+        _id: &str,
+        _mounts: agent_core::gate::StartMounts<'_>,
+    ) -> Result<(), ExecutorError> {
         self.calls.lock().unwrap().push("start".into());
         Ok(())
     }
@@ -45,7 +58,24 @@ impl ContainerEngine for FakeEngine {
     async fn rate_limit(&self, _id: &str, _mbps: i32) -> Result<(), ExecutorError> {
         Ok(())
     }
-    async fn ensure_volume(&self, _name: &str) -> Result<(), ExecutorError> {
+    async fn verify_isolation(&self) -> Result<(), ExecutorError> {
+        if self.fail_isolation {
+            return Err(ExecutorError::Engine("no network policy".into()));
+        }
+        Ok(())
+    }
+    async fn verify_disk_quota(&self) -> Result<(), ExecutorError> {
+        if self.fail_disk_quota {
+            return Err(ExecutorError::Engine("no disk quota".into()));
+        }
+        Ok(())
+    }
+    async fn ensure_volume(
+        &self,
+        _name: &str,
+        size_bytes: Option<i64>,
+    ) -> Result<(), ExecutorError> {
+        self.volume_sizes.lock().unwrap().push(size_bytes);
         if self.fail_volume {
             return Err(ExecutorError::InvalidRequest("volume refused".into()));
         }
@@ -68,6 +98,10 @@ fn spec() -> PgSpec {
         memory_bytes: 512 * 1024 * 1024,
         nano_cpus: 1_000_000_000,
         pids_limit: 256,
+        disk_limits: agent_executor::DiskQuota {
+            container_bytes: 1024 * 1024 * 1024,
+            volume_bytes: 2 * 1024 * 1024 * 1024,
+        },
         username: "tenant".into(),
         database: "app".into(),
     }
@@ -129,6 +163,7 @@ fn instance_for(s: &PgSpec) -> PgInstance {
     PgInstance {
         container_id: "c-1".into(),
         workload_id: s.workload_id,
+        volume_name: s.volume_name.clone(),
     }
 }
 
@@ -209,6 +244,38 @@ async fn the_container_step_stores_the_password_as_a_file_and_creates_once() {
     let file = std::fs::read(dir.join(PASSWORD_SECRET_NAME)).unwrap();
     assert_eq!(file, b"pw-secret-value");
     assert!(!created[0].env.join("\n").contains("pw-secret-value"));
+    assert_eq!(created[0].disk_quota, Some(s.disk_limits));
+    assert_eq!(
+        *engine.volume_sizes.lock().unwrap(),
+        vec![Some(s.disk_limits.volume_bytes)]
+    );
+}
+
+#[tokio::test]
+async fn a_host_without_the_policy_or_the_quota_creates_nothing() {
+    for (fail_isolation, fail_disk_quota) in [(true, false), (false, true)] {
+        let engine = FakeEngine {
+            fail_isolation,
+            fail_disk_quota,
+            ..Default::default()
+        };
+        let st = store("refused");
+        let s = spec();
+        assert!(create_database(&engine, &st, &s, "pw").await.is_err());
+        assert!(engine.calls.lock().unwrap().is_empty());
+        assert!(engine.volume_sizes.lock().unwrap().is_empty());
+        assert!(!st.dir_for(&s.workload_id.to_string()).exists());
+    }
+}
+
+#[tokio::test]
+async fn nothing_starts_once_the_policy_is_gone() {
+    let mut engine = FakeEngine::default();
+    let st = store("unloaded");
+    let inst = create_database(&engine, &st, &spec(), "pw").await.unwrap();
+    engine.fail_isolation = true;
+    assert!(start(&engine, &fence_writer(2), &inst, 1).await.is_err());
+    assert!(!engine.calls.lock().unwrap().contains(&"start".to_string()));
 }
 
 #[tokio::test]
@@ -260,6 +327,7 @@ async fn backup_is_an_explicit_stub() {
     let inst = PgInstance {
         container_id: "c".into(),
         workload_id: Uuid::new_v4(),
+        volume_name: "data".into(),
     };
     assert!(matches!(
         backup(&inst).await,

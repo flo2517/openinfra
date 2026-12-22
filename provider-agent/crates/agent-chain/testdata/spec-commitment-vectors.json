@@ -26,12 +26,12 @@
       "refusal_contains": null
     },
     {
-      "name": "v2: unknown field 20 is accepted (not must-understand)",
+      "name": "v3: field 20 alone is must-understand (refused where unsupported)",
       "spec_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50a0461707031a00101",
-      "domain": "v2",
-      "hash": "d37406b4f69891637db9af0b4dd2fdc2428ff3fbdade7f49512a9ae6fcae7994",
-      "admit": "accept",
-      "refusal_contains": null
+      "domain": "v3",
+      "hash": "cc056e3073ae74f30f18d39dd78442f66aab3f6af7d9f8687fbb6c158950e5f3",
+      "admit": "refuse",
+      "refusal_contains": "unsupported must-understand field 20"
     },
     {
       "name": "v3: image layers field 17",
@@ -112,6 +112,14 @@
       "hash": null,
       "admit": "refuse",
       "refusal_contains": null
+    },
+    {
+      "name": "v3: the tenant builder's function block (field 18, digest, 128 MiB, 5000 ms)",
+      "spec_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50a2436376535353034342d313062312d343236662d393234372d62623638306535666530633822009201650a5d72656769737472792e6578616d706c652f666e3a31407368613235363a30313233343536373839616263646566303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566108001188827",
+      "domain": "v3",
+      "hash": "2e27c38d06961c3c966e78e67b565bab3190277ee70c68212dea23b18898648b",
+      "admit": "refuse",
+      "refusal_contains": "unsupported must-understand field 18"
     }
   ]
 }

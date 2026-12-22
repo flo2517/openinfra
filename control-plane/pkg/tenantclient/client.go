@@ -105,15 +105,8 @@ const (
 // runtime renumbers and this pair does not follow).
 // 19/11 after ADR-047 slice 6/6 removed calculate_reward and RewardOrigin:
 // a call removal moves transaction_version, so this pair moves with it.
-// 26/16 after ADR-045 Amendment 2 (issue #337): pallet-lease lost
-// update_lease_state and gained the signed lease calls.
-// 27/16 after ADR-049 Amendment 3 (issue #337): provider verification moves to
-// governance (VerificationOrigin) and StatusOrigin is deleted -- no call is
-// added, removed or re-encoded, so only spec_version moves.
-const (
-	SupportedSpecVersion        = 27
-	SupportedTransactionVersion = 16
-)
+// SupportedSpecVersion and SupportedTransactionVersion are generated into
+// runtime_version_generated.go (make sdk-sync), from the runtime metadata.
 
 // Errors, all named refusals.
 var (
@@ -156,6 +149,8 @@ type Client struct {
 	httpClient *http.Client
 	privateKey ed25519.PrivateKey
 	account    [32]byte
+	// pinned, when set, is the one chain genesis this client signs for (see PinGenesis).
+	pinned *[32]byte
 }
 
 // NewClient builds the client from a chain endpoint and the tenant's 32-byte
@@ -256,26 +251,12 @@ func (c *Client) EnsureVersion(ctx context.Context) error {
 	return nil
 }
 
-// AccountNonce reads the tenant account's nonce at the finalized head (the
-// bridge's own finalized-nonce pattern: the System::Account storage's first
-// four bytes; an absent account is nonce 0).
+// AccountNonce reads the next nonce the pool accepts for the tenant account:
+// system_accountNextIndex, which counts transactions still pending. The finalized
+// nonce would reuse the nonce of a pending transaction, and the pool would refuse
+// it as outdated. An absent account has nonce 0, which the node reports itself.
 func (c *Client) AccountNonce(ctx context.Context) (uint64, error) {
-	head, err := c.rpc.FinalizedHead(ctx)
-	if err != nil {
-		return 0, err
-	}
-	key := blockchainbridge.MapStorageKey("System", "Account", c.account[:])
-	value, found, err := c.rpc.Storage(ctx, key, head)
-	if err != nil {
-		return 0, err
-	}
-	if !found {
-		return 0, nil
-	}
-	if len(value) < 4 {
-		return 0, errors.New("tenantclient: system account storage is shorter than its nonce")
-	}
-	return uint64(binary.LittleEndian.Uint32(value[:4])), nil
+	return c.rpc.AccountNextIndex(ctx, SS58Address(c.account))
 }
 
 // ScheduleParams is schedule_workload's argument set (the tenant's request).
@@ -543,6 +524,7 @@ func (c *Client) WaitForScheduledWorkload(
 // FinalizedLease is the lease record the delivery step needs.
 type FinalizedLease struct {
 	Provider     [32]byte
+	Consumer     [32]byte
 	ResourceHash [32]byte
 	State        byte
 	Start, End   uint32
@@ -551,11 +533,17 @@ type FinalizedLease struct {
 // Lease reads pallet_lease::Leases[lease_id] at the finalized head (the
 // 105-byte fixed layout the Rust codec and registrar.go pin).
 func (c *Client) Lease(ctx context.Context, leaseID uint64) (FinalizedLease, bool, error) {
-	var lease FinalizedLease
 	head, err := c.rpc.FinalizedHead(ctx)
 	if err != nil {
-		return lease, false, err
+		return FinalizedLease{}, false, err
 	}
+	return c.LeaseAt(ctx, leaseID, head)
+}
+
+// LeaseAt reads Leases[lease_id] at the given block hash, so a caller that
+// reads several items can pin them all to one head (SV5).
+func (c *Client) LeaseAt(ctx context.Context, leaseID uint64, head string) (FinalizedLease, bool, error) {
+	var lease FinalizedLease
 	value, found, err := c.rpc.Storage(ctx, blockchainbridge.LeaseStorageKey(leaseID), head)
 	if err != nil || !found {
 		return lease, false, err
@@ -564,6 +552,7 @@ func (c *Client) Lease(ctx context.Context, leaseID uint64) (FinalizedLease, boo
 		return lease, false, fmt.Errorf("tenantclient: Leases[%d] is %d bytes, expected exactly 105", leaseID, len(value))
 	}
 	copy(lease.Provider[:], value[:32])
+	copy(lease.Consumer[:], value[32:64])
 	copy(lease.ResourceHash[:], value[64:96])
 	lease.Start = binary.LittleEndian.Uint32(value[96:100])
 	lease.End = binary.LittleEndian.Uint32(value[100:104])
@@ -580,6 +569,11 @@ func (c *Client) EncryptionKey(ctx context.Context, provider [32]byte) ([]byte, 
 	if err != nil {
 		return nil, false, err
 	}
+	return c.EncryptionKeyAt(ctx, provider, head)
+}
+
+// EncryptionKeyAt reads EncryptionKeys[provider] at the given block hash (SV5).
+func (c *Client) EncryptionKeyAt(ctx context.Context, provider [32]byte, head string) ([]byte, bool, error) {
 	value, found, err := c.rpc.Storage(ctx, blockchainbridge.EncryptionKeysStorageKey(provider), head)
 	if err != nil || !found {
 		return nil, false, err

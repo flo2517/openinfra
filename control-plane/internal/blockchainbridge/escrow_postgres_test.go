@@ -253,8 +253,29 @@ func TestHoldQueuedUndoesTheAttemptIncrement(t *testing.T) {
 	if stored.Status != settlementStatusQueued {
 		t.Fatalf("held row status = %s, want queued", stored.Status)
 	}
-	if stored.Attempts != 0 {
-		t.Fatalf("held row attempts = %d, want 0 (a hold must not consume the attempt budget)", stored.Attempts)
+	if stored.Attempts != 1 {
+		t.Fatalf("held row attempts = %d, want 1 (the hold undoes this claim's increment and keeps the earlier attempt)", stored.Attempts)
+	}
+}
+
+func TestHoldQueuedKeepsTheCountAndTheBackoffFloor(t *testing.T) {
+	ctx, f := newSettlementFixture(t)
+	settlementID := f.seedSettlement(t, 43, 1, settlementKindStream, settlementStatusSubmitting, 3, 0)
+
+	store := &settlementStore{pool: f.pool}
+	if err := store.holdQueued(ctx, settlementID, "disputed"); err != nil {
+		t.Fatalf("holdQueued: %v", err)
+	}
+	stored := f.settlement(t, settlementID)
+	if stored.Attempts != 2 {
+		t.Fatalf("held row attempts = %d, want 2 (never reset to zero)", stored.Attempts)
+	}
+	claimed, err := store.claimQueued(ctx, 10, time.Hour)
+	if err != nil {
+		t.Fatalf("claimQueued: %v", err)
+	}
+	if len(claimed) != 0 {
+		t.Fatalf("a held row was re-claimed inside the backoff floor (%d claimed)", len(claimed))
 	}
 }
 
@@ -324,5 +345,41 @@ func TestRecordConversionAndInclusion(t *testing.T) {
 	}
 	if stored.Status != settlementStatusSubmitting {
 		t.Fatalf("status = %s, want submitting (inclusion is not finality)", stored.Status)
+	}
+}
+
+// The claim floor carries jitter of up to half the backoff, so retries from
+// several rows spread over a window instead of coming due together.
+func TestClaimQueuedJitterSpreadsRetriesPastTheFloor(t *testing.T) {
+	ctx, f := newSettlementFixture(t)
+	store := &settlementStore{pool: f.pool}
+	backoff := time.Hour
+
+	pastEveryFloor := f.seedSettlement(t, 60, 1, settlementKindStream, settlementStatusQueued, 1, 2*time.Hour)
+	insideFloor := f.seedSettlement(t, 61, 1, settlementKindStream, settlementStatusQueued, 1, 30*time.Minute)
+	var window []string
+	for i := 0; i < 40; i++ {
+		window = append(window, f.seedSettlement(t, int64(100+i), 1, settlementKindStream, settlementStatusQueued, 1, time.Hour+15*time.Minute))
+	}
+
+	if _, err := store.claimQueued(ctx, 100, backoff); err != nil {
+		t.Fatalf("claimQueued: %v", err)
+	}
+	if got := f.settlement(t, pastEveryFloor).Status; got != settlementStatusSubmitting {
+		t.Fatalf("a row past the largest possible floor is %s, want submitting", got)
+	}
+	if got := f.settlement(t, insideFloor).Status; got != settlementStatusQueued {
+		t.Fatalf("a row inside the plain floor is %s, want queued", got)
+	}
+	claimed := 0
+	for _, id := range window {
+		if f.settlement(t, id).Status == settlementStatusSubmitting {
+			claimed++
+		}
+	}
+	// Each row in the window is due with probability 1/2 (jitter is uniform over
+	// [0, backoff/2)). Forty rows all due, or none due, would mean no jitter.
+	if claimed == 0 || claimed == len(window) {
+		t.Fatalf("claimed %d of %d rows in the jitter window; retries are not spread", claimed, len(window))
 	}
 }

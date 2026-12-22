@@ -462,15 +462,25 @@ mod version_tests {
     use super::*;
 
     /// The committed metadata declares the runtime version that the SDKs pin.
+    /// The expected numbers come from the runtime's own `VERSION` declaration,
+    /// so a runtime change does not need an edit here.
     #[test]
-    fn the_committed_metadata_declares_spec_27_and_transaction_16() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../sdk/metadata/runtime-metadata.hex"
-        );
-        let metadata = load(path);
-        let out = runtime_version(&metadata);
-        assert!(out.contains("\"spec_version\": 27"), "{out}");
-        assert!(out.contains("\"transaction_version\": 16"), "{out}");
+    fn the_committed_metadata_declares_the_runtime_versions() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
+        let source = std::fs::read_to_string(format!("{root}/blockchain/runtime/src/lib.rs"))
+            .expect("runtime source");
+        let declaration = source
+            .split_once("pub const VERSION: RuntimeVersion")
+            .expect("VERSION declaration")
+            .1;
+        let out = runtime_version(&load(&format!("{root}/sdk/metadata/runtime-metadata.hex")));
+        for field in ["spec_version", "transaction_version"] {
+            let value = declaration
+                .split_once(&format!("\n    {field}: "))
+                .and_then(|(_, rest)| rest.split_once(','))
+                .expect("field in the VERSION declaration")
+                .0;
+            assert!(out.contains(&format!("\"{field}\": {value}")), "{out}");
+        }
     }
 }

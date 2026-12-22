@@ -128,7 +128,13 @@ func (r *Registrar) confirmTransfer(ctx context.Context, dest [32]byte, amount u
 	}
 }
 
-type inclusionBlock struct{ hash, parentHash string }
+type inclusionBlock struct {
+	hash, parentHash string
+	number           uint64
+	// index is the extrinsic's position in the block, which is how
+	// System.Events names it.
+	index uint32
+}
 
 // findFinalized scans finalized blocks from *next for the extrinsic with
 // hash, advancing *next past each block that does not hold it. It returns nil
@@ -150,13 +156,13 @@ func (r *Registrar) findFinalized(ctx context.Context, next *uint64, hash [32]by
 		if err != nil {
 			return nil, err
 		}
-		for _, encoded := range block.Extrinsics {
+		for index, encoded := range block.Extrinsics {
 			raw, err := decodeHex(encoded)
 			if err != nil {
 				return nil, fmt.Errorf("decode block %d extrinsic: %w", *next, err)
 			}
 			if blake2b.Sum256(raw) == hash {
-				return &inclusionBlock{hash: blockHash, parentHash: block.Header.ParentHash}, nil
+				return &inclusionBlock{hash: blockHash, parentHash: block.Header.ParentHash, number: *next, index: uint32(index)}, nil
 			}
 		}
 	}

@@ -169,13 +169,11 @@ func TestAppendProviderSignedIdempotentReplay(t *testing.T) {
 	if err := appendOnce(); err != nil {
 		t.Fatalf("expected the first append to succeed, got %v", err)
 	}
-	err := appendOnce()
-	if err == nil {
-		t.Fatal("expected replaying the identical event to be rejected, not silently re-accepted")
-	}
-	var rejected *eventlog.ErrRejected
-	if !errors.As(err, &rejected) {
-		t.Fatalf("expected *eventlog.ErrRejected, got %T: %v", err, err)
+	// A byte-identical resend answers success and stores nothing new (the
+	// Agent's answer may have been lost; see ErrSequenceTaken). The row count
+	// below still proves nothing was stored twice.
+	if err := appendOnce(); err != nil {
+		t.Fatalf("expected the identical resend to succeed, got %v", err)
 	}
 
 	entries, err := repository.ExportSubject(ctx, eventlog.SubjectWorkloadLifecycle, subjectID, 0, 0)
@@ -307,6 +305,7 @@ func TestPruneRequiresWitnessAcknowledgement(t *testing.T) {
 		return entry
 	}
 
+	repository.SetControlPlaneKey(signer.PublicKey())
 	appendOne("SCHEDULING")
 	appendOne("LEASE_PENDING")
 	snapshot := appendOne("SNAPSHOT")

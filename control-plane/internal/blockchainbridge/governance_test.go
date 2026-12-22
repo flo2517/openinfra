@@ -397,6 +397,10 @@ func (c *govTestChain) dispatch(method string, params []json.RawMessage) (any, e
 			return nil, err
 		}
 		return c.storage(key)
+	case "system_accountNextIndex":
+		// The fake applies each extrinsic at once and keeps no nonce, so nothing
+		// is ever pending: the pool's next index is the finalized one, 0.
+		return uint64(0), nil
 	case "author_submitExtrinsic":
 		var encoded string
 		if err := json.Unmarshal(params[0], &encoded); err != nil {

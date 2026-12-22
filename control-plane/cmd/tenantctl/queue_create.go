@@ -22,6 +22,7 @@ import (
 // are computed here (ADR-073 Amendment 1, Proposed), not taken as input.
 func runQueueCreate(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("queue create", flag.ContinueOnError)
+	genesisOpts := genesisFlags(fs)
 	walletPath := fs.String("wallet", "", "the tenant's wallet seed file or keystore (the queue's owner)")
 	chainRPC := fs.String("chain", "", "the chain's JSON-RPC endpoint (loopback, or remote with --trust-rpc)")
 	queueIDHex := fs.String("queue-id-hex", "", "optional 32-byte random queue id; generated when empty")
@@ -71,6 +72,9 @@ func runQueueCreate(args []string, out io.Writer) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	if _, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr); err != nil {
+		return err
+	}
 	extrinsic, err := client.RegisterQueue(ctx, idHash, commitment)
 	if err != nil {
 		return err

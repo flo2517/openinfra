@@ -22,6 +22,13 @@ import (
 // (see PostgresRepository.AppendControlPlaneSigned's doc comment).
 var ErrConflict = errors.New("eventlog: append lost a race for the next sequence")
 
+// ErrSequenceTaken is returned when a provider-signed entry names a sequence
+// that already holds a different entry. Only a byte-identical resubmission
+// is accepted at a taken sequence (EA2 in #664's review): it answers success,
+// so a lost answer heals. Anything else at a taken sequence is refused here,
+// and the refusal is recorded as a rejection row, which is the count.
+var ErrSequenceTaken = errors.New("eventlog: this sequence already holds a different entry")
+
 // ErrRejected wraps the reason AppendProviderSigned quarantined an entry
 // into event_log_rejections instead of accepting it.
 type ErrRejected struct{ Reason error }
@@ -36,10 +43,31 @@ func (e *ErrRejected) Unwrap() error { return e.Reason }
 type PostgresRepository struct {
 	pool    *pgxpool.Pool
 	anchors ChainAnchorChecker
+	// controlPlaneKey is the Control Plane's own event-signing key. ADR-039 §8
+	// requires a witness beyond the Control Plane itself before pruning, so acks
+	// from this key never count. Until it is set, acks and pruning fail closed.
+	controlPlaneKey    [32]byte
+	hasControlPlaneKey bool
 }
 
 func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 	return &PostgresRepository{pool: pool}
+}
+
+// ErrControlPlaneKeyUnset is returned by RecordWitnessAck and Prune until
+// SetControlPlaneKey has been called: the §8 independence check cannot be
+// evaluated without the Control Plane's key.
+var ErrControlPlaneKeyUnset = errors.New("eventlog: the Control Plane's event key is not set")
+
+// ErrControlPlaneWitness is returned when an ack names the Control Plane's own
+// key. Such an ack is not an independent witness under ADR-039 §8.
+var ErrControlPlaneWitness = errors.New("eventlog: a witness ack from the Control Plane's own key does not count toward pruning")
+
+// SetControlPlaneKey records the Control Plane's own event-signing key (the
+// same key it signs SNAPSHOT and other events with).
+func (r *PostgresRepository) SetControlPlaneKey(key [32]byte) {
+	r.controlPlaneKey = key
+	r.hasControlPlaneKey = true
 }
 
 // SetChainAnchorChecker enables the ADR-039 §5 anchor check that
@@ -168,6 +196,19 @@ func (r *PostgresRepository) AppendProviderSigned(ctx context.Context, tx pgx.Tx
 	sequence, prevHash, err := r.head(ctx, tx, entry.SubjectType, entry.SubjectID)
 	if err != nil {
 		return fmt.Errorf("eventlog: read head: %w", err)
+	}
+	if entry.Sequence >= 1 && entry.Sequence <= sequence {
+		// A taken sequence. The same entry again, byte for byte, is success:
+		// the first answer was lost and the Agent is resending it. A different
+		// entry at this sequence is an equivocation attempt and is refused.
+		stored, found, err := r.entryAtSequence(ctx, entry.SubjectType, entry.SubjectID, entry.Sequence)
+		if err != nil {
+			return fmt.Errorf("eventlog: load the entry at a taken sequence: %w", err)
+		}
+		if found && sameStoredEntry(stored, entry) {
+			return nil
+		}
+		return reject(ErrSequenceTaken, fmt.Sprintf("sequence %d is taken", entry.Sequence))
 	}
 	if entry.Sequence != sequence+1 {
 		return reject(errors.New("sequence is not the next expected value for this subject"), fmt.Sprintf("expected %d, got %d", sequence+1, entry.Sequence))
@@ -308,6 +349,32 @@ func (r *PostgresRepository) ExportSubject(ctx context.Context, subjectType Subj
 	return entries, rows.Err()
 }
 
+// LatestEntry returns the stored entry with the highest sequence of one
+// subject, if the subject has any entries.
+func (r *PostgresRepository) LatestEntry(ctx context.Context, subjectType SubjectType, subjectID []byte) (Entry, bool, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT event_id, subject_id, sequence, prev_event_hash, event_type, payload, payload_hash,
+		       chain_anchor_lease_id, chain_anchor_block_hash, signer_public_key, signature, composite_signature, recorded_at
+		FROM event_log
+		WHERE subject_type=$1 AND subject_id=$2
+		ORDER BY sequence DESC
+		LIMIT 1`,
+		string(subjectType), subjectID,
+	)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return Entry{}, false, rows.Err()
+	}
+	entry, err := scanEntry(rows, subjectType)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	return entry, true, rows.Err()
+}
+
 // ExportSince pages through every subject_id of subjectType whose
 // sequence=1 event was recorded after sinceRecordedAt, for a witness
 // discovering subjects it has not seen before -- ExportSubject alone
@@ -382,6 +449,12 @@ func scanEntry(row rowScanner, subjectType SubjectType) (Entry, error) {
 // evidence of. Idempotent: acking the same (event, witness) pair twice is
 // a no-op, not an error.
 func (r *PostgresRepository) RecordWitnessAck(ctx context.Context, eventID [32]byte, witnessPublicKey [32]byte) error {
+	if !r.hasControlPlaneKey {
+		return ErrControlPlaneKeyUnset
+	}
+	if witnessPublicKey == r.controlPlaneKey {
+		return ErrControlPlaneWitness
+	}
 	_, err := r.pool.Exec(ctx, `
 		INSERT INTO event_log_witness_acks (event_id, witness_public_key)
 		VALUES ($1,$2)
@@ -402,6 +475,14 @@ func (r *PostgresRepository) RecordWitnessAck(ctx context.Context, eventID [32]b
 // Returns 0 rows deleted (not an error) whenever no eligible witnessed
 // snapshot exists yet.
 func (r *PostgresRepository) Prune(ctx context.Context, subjectType SubjectType, subjectID []byte, retentionWindow time.Duration) (int64, error) {
+	// Blocked in code until the external-witness ack path (EW1) exists, not
+	// only in the ADR text.
+	if subjectType == SubjectProviderAttested {
+		return 0, ErrProviderChainPruneBlocked
+	}
+	if !r.hasControlPlaneKey {
+		return 0, ErrControlPlaneKeyUnset
+	}
 	var snapshotSequence int64
 	var snapshotEventID []byte
 	err := r.pool.QueryRow(ctx, `
@@ -409,10 +490,12 @@ func (r *PostgresRepository) Prune(ctx context.Context, subjectType SubjectType,
 		FROM event_log
 		WHERE event_log.subject_type=$1 AND event_log.subject_id=$2 AND event_log.event_type='SNAPSHOT'
 		  AND event_log.recorded_at <= now() - $3::interval
-		  AND EXISTS (SELECT 1 FROM event_log_witness_acks WHERE event_log_witness_acks.event_id = event_log.event_id)
+		  AND EXISTS (SELECT 1 FROM event_log_witness_acks
+		              WHERE event_log_witness_acks.event_id = event_log.event_id
+		                AND event_log_witness_acks.witness_public_key <> $4)
 		ORDER BY event_log.sequence DESC
 		LIMIT 1`,
-		string(subjectType), subjectID, retentionWindow.String(),
+		string(subjectType), subjectID, retentionWindow.String(), r.controlPlaneKey[:],
 	).Scan(&snapshotSequence, &snapshotEventID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, nil
@@ -420,12 +503,32 @@ func (r *PostgresRepository) Prune(ctx context.Context, subjectType SubjectType,
 	if err != nil {
 		return 0, err
 	}
-	command, err := r.pool.Exec(ctx, `
+	// Acks on the pruned events go in the same transaction, because the ack
+	// table references event_log. Only the snapshot's witnesses gate pruning,
+	// so these rows no longer carry anything the rule depends on.
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM event_log_witness_acks
+		WHERE event_id IN (
+			SELECT event_id FROM event_log
+			WHERE subject_type=$1 AND subject_id=$2 AND sequence < $3)`,
+		string(subjectType), subjectID, snapshotSequence,
+	); err != nil {
+		return 0, err
+	}
+	command, err := tx.Exec(ctx, `
 		DELETE FROM event_log
 		WHERE subject_type=$1 AND subject_id=$2 AND sequence < $3`,
 		string(subjectType), subjectID, snapshotSequence,
 	)
 	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return 0, err
 	}
 	return command.RowsAffected(), nil
@@ -474,18 +577,53 @@ func (r *PostgresRepository) SubmitProviderSigned(ctx context.Context, providerI
 	case SubjectProviderAttested:
 		// subject_id is "<provider_id>:<workload_id>". Only the submitting
 		// provider may write its own chain, whatever workload it names.
-		prefix, rest, found := strings.Cut(string(entry.SubjectID), ":")
-		if !found || prefix != providerID {
+		// Compare the whole provider id, so an id that itself contains ":"
+		// cannot be read as another provider's prefix.
+		prefix := providerID + ":"
+		if !strings.HasPrefix(string(entry.SubjectID), prefix) {
 			return reject(ErrNotSubjectOwner)
 		}
-		workloadID = rest
+		workloadID = string(entry.SubjectID[len(prefix):])
 	default:
 		return reject(ErrSubjectTypeNotProviderSignable)
 	}
-	if entry.ChainAnchor != nil {
-		if r.anchors == nil {
-			return ErrAnchorCheckUnavailable
+	if entry.SubjectType == SubjectProviderAttested && entry.EventType == providerSnapshotEventType {
+		// ADR-039 Amendment 2: the snapshot must match the entries it names,
+		// checked on receipt. A database error is not a rejection.
+		payload, err := DecodeProviderSnapshotPayload(entry.Payload)
+		if err != nil {
+			return reject(err)
 		}
+		covered, found, err := r.entryAtSequence(ctx, entry.SubjectType, entry.SubjectID, payload.CoveredSequence)
+		if err != nil {
+			return fmt.Errorf("eventlog: load the entry a snapshot covers: %w", err)
+		}
+		if !found {
+			return reject(fmt.Errorf("%w: sequence %d is not in the log", ErrSnapshotCheck, payload.CoveredSequence))
+		}
+		anchored, found, err := r.entryAtSequence(ctx, entry.SubjectType, entry.SubjectID, payload.AnchorSequence)
+		if err != nil {
+			return fmt.Errorf("eventlog: load the anchor entry of a snapshot: %w", err)
+		}
+		if !found {
+			return reject(fmt.Errorf("%w: anchor sequence %d is not in the log", ErrSnapshotCheck, payload.AnchorSequence))
+		}
+		if err := CheckProviderSnapshot(entry, payload, covered, anchored); err != nil {
+			return reject(err)
+		}
+	}
+	// ER1: an identical resend of an entry already stored is a success, and
+	// it is answered before the anchor is read. The anchor's block may have
+	// been pruned by now, and the stored entry is already proof of it.
+	if entry.ChainAnchor != nil && r.anchors == nil {
+		return ErrAnchorCheckUnavailable
+	}
+	if stored, found, err := r.entryAtSequence(ctx, entry.SubjectType, entry.SubjectID, entry.Sequence); err != nil {
+		return fmt.Errorf("eventlog: load the entry at the sequence: %w", err)
+	} else if found && sameStoredEntry(stored, entry) {
+		return nil
+	}
+	if entry.ChainAnchor != nil {
 		anchored, err := r.anchors.LeaseExistsAtBlock(entry.ChainAnchor.LeaseID, entry.ChainAnchor.BlockHash)
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrAnchorCheckUnavailable, err)
@@ -515,4 +653,35 @@ func (r *PostgresRepository) SubmitProviderSigned(ctx context.Context, providerI
 		return fmt.Errorf("eventlog: commit provider-signed append: %w", err)
 	}
 	return nil
+}
+
+// entryAtSequence loads the entry at one sequence of a subject, if it exists.
+func (r *PostgresRepository) entryAtSequence(ctx context.Context, subjectType SubjectType, subjectID []byte, sequence uint64) (Entry, bool, error) {
+	if sequence == 0 {
+		return Entry{}, false, nil
+	}
+	entries, err := r.ExportSubject(ctx, subjectType, subjectID, sequence-1, 1)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	if len(entries) == 0 || entries[0].Sequence != sequence {
+		return Entry{}, false, nil
+	}
+	return entries[0], true, nil
+}
+
+// sameStoredEntry reports whether an incoming entry is the one already stored
+// at its sequence. The event id covers the core fields and the signature covers
+// the anchor and the signer, so the id, the signature and the anchor are enough.
+func sameStoredEntry(stored, incoming Entry) bool {
+	if stored.EventID != incoming.EventID || stored.Signature != incoming.Signature {
+		return false
+	}
+	if (stored.ChainAnchor == nil) != (incoming.ChainAnchor == nil) {
+		return false
+	}
+	if stored.ChainAnchor == nil {
+		return true
+	}
+	return *stored.ChainAnchor == *incoming.ChainAnchor
 }

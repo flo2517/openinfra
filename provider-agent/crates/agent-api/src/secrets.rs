@@ -198,3 +198,29 @@ mod tests {
         assert!(refuse_custodial_secrets(&[secret("a", 1)]).is_err());
     }
 }
+
+/// The refusal for a managed database block (ADR-058, tenant side, amendment 3). The database
+/// path is not enabled on this Agent, so a spec or a push-path request that sets field 19 is
+/// refused, and nothing is created or stored.
+pub fn refuse_database_block(database: Option<&crate::proto::DatabaseBlock>) -> Result<(), String> {
+    match database {
+        None => Ok(()),
+        Some(_) => Err(
+            "this DeployRequest carries a managed database block (ADR-058): the database path \
+             is not enabled on this Agent, so nothing was created"
+                .into(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod database_block_tests {
+    use super::*;
+
+    #[test]
+    fn a_database_block_is_refused_by_default_and_absent_passes() {
+        assert!(refuse_database_block(None).is_ok());
+        let block = crate::proto::DatabaseBlock::default();
+        assert!(refuse_database_block(Some(&block)).is_err());
+    }
+}

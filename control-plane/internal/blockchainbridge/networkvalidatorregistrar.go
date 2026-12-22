@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // pallet-network-validator lives at construct_runtime! pallet_index 16
@@ -96,20 +98,20 @@ func (r *Registrar) Account() [ed25519.PublicKeySize]byte {
 func (r *Registrar) RegisterValidator(ctx context.Context, stake uint64) error {
 	call := []byte{networkValidatorPalletIndex, registerValidatorCallIndex}
 	call = binary.LittleEndian.AppendUint64(call, stake)
-	return r.SubmitDirect(ctx, call)
+	return r.SubmitDirectPending(ctx, call)
 }
 
 // RequestExit submits request_exit, starting the unbonding period. Once
 // UnbondingPeriod blocks have finalized with no pending assignment,
 // WithdrawUnbonded releases the stake.
 func (r *Registrar) RequestExit(ctx context.Context) error {
-	return r.SubmitDirect(ctx, []byte{networkValidatorPalletIndex, requestExitCallIndex})
+	return r.SubmitDirectPending(ctx, []byte{networkValidatorPalletIndex, requestExitCallIndex})
 }
 
 // WithdrawUnbonded submits withdraw_unbonded, releasing a stake whose
 // unbonding period has already elapsed.
 func (r *Registrar) WithdrawUnbonded(ctx context.Context) error {
-	return r.SubmitDirect(ctx, []byte{networkValidatorPalletIndex, withdrawUnbondedCallIndex})
+	return r.SubmitDirectPending(ctx, []byte{networkValidatorPalletIndex, withdrawUnbondedCallIndex})
 }
 
 // SubmitEvidence submits pallet-network-validator's submit_evidence
@@ -123,7 +125,7 @@ func (r *Registrar) WithdrawUnbonded(ctx context.Context) error {
 // score_bps is u16 LE, sample_count is u32 LE, payload_hash is 32 raw
 // bytes.
 func (r *Registrar) SubmitEvidence(ctx context.Context, provider [32]byte, round uint64, dimension ScoreDimension, scoreBps uint16, sampleCount uint32, payloadHash [32]byte) error {
-	return r.SubmitDirect(ctx, encodeSubmitEvidenceCall(provider, round, dimension, scoreBps, sampleCount, payloadHash))
+	return r.SubmitDirectPending(ctx, encodeSubmitEvidenceCall(provider, round, dimension, scoreBps, sampleCount, payloadHash))
 }
 
 // encodeSubmitEvidenceCall is split out from SubmitEvidence so its exact
@@ -152,7 +154,7 @@ func encodeSubmitEvidenceCall(provider [32]byte, round uint64, dimension ScoreDi
 // pass) must expect and treat as normal, not as an error to retry
 // aggressively.
 func (r *Registrar) CloseRound(ctx context.Context, provider [32]byte, round uint64, dimension ScoreDimension) error {
-	return r.SubmitDirect(ctx, encodeCloseRoundCall(provider, round, dimension))
+	return r.SubmitDirectPending(ctx, encodeCloseRoundCall(provider, round, dimension))
 }
 
 // encodeCloseRoundCall mirrors encodeSubmitEvidenceCall's reasoning: split
@@ -184,7 +186,7 @@ func encodeCloseRoundCall(provider [32]byte, round uint64, dimension ScoreDimens
 // existing pattern, is the natural way to close that gap, not attempted
 // here since it wasn't asked for).
 func (r *Registrar) DisputeRound(ctx context.Context, provider [32]byte, round uint64, dimension ScoreDimension) error {
-	return r.SubmitDirect(ctx, encodeDisputeRoundCall(provider, round, dimension))
+	return r.SubmitDirectPending(ctx, encodeDisputeRoundCall(provider, round, dimension))
 }
 
 func encodeDisputeRoundCall(provider [32]byte, round uint64, dimension ScoreDimension) []byte {
@@ -269,18 +271,7 @@ func (r *Registrar) SubmitDirect(ctx context.Context, call []byte) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	version, err := r.rpc.RuntimeVersion(ctx)
-	if err != nil {
-		return err
-	}
-	if version.SpecVersion != supportedSpecVersion || version.TransactionVersion != supportedTransactionVersion {
-		return fmt.Errorf("unsupported runtime version spec=%d transaction=%d", version.SpecVersion, version.TransactionVersion)
-	}
-	genesisHex, err := r.rpc.BlockHash(ctx, 0)
-	if err != nil {
-		return err
-	}
-	genesis, err := fixedHash(genesisHex)
+	version, genesis, err := r.signingChain(ctx)
 	if err != nil {
 		return err
 	}
@@ -290,6 +281,98 @@ func (r *Registrar) SubmitDirect(ctx context.Context, call []byte) error {
 	}
 	_, err = r.submitSigned(ctx, call, nonce, version, genesis)
 	return err
+}
+
+// SubmitDirectPending is SubmitDirect for an account that more than one
+// process signs with, as a validator's key is: the networkvalidator daemon,
+// verify-provider and the validator's own commands. The nonce is the next one
+// the pool will accept (system_accountNextIndex), not the finalized one, so a
+// pending transaction of another process is not reused. A "priority too low"
+// refusal means another process took the slot in between: the nonce is read
+// again and the call signed with the new one. The tip is never raised, because
+// a higher tip would evict that other transaction from the pool.
+func (r *Registrar) SubmitDirectPending(ctx context.Context, call []byte) error {
+	_, err := r.submitPending(ctx, call)
+	return err
+}
+
+// pendingAccountNonce returns the account's next nonce counting transactions
+// still in the pool.
+func (r *Registrar) pendingAccountNonce(ctx context.Context) (uint64, error) {
+	return r.rpc.AccountNextIndex(ctx, SS58Account(r.account))
+}
+
+// maxNonceRetries bounds how often submitPending signs again after losing the
+// nonce to another transaction.
+const maxNonceRetries = 8
+
+// pendingSubmission identifies an extrinsic the pool accepted: enough to find
+// it in a finalized block, or to tell that another one took its nonce.
+type pendingSubmission struct {
+	hash  [32]byte
+	nonce uint64
+	// anchor is the finalized block number at signing: the extrinsic can only
+	// be included after it.
+	anchor uint64
+}
+
+func (r *Registrar) submitPending(ctx context.Context, call []byte) (pendingSubmission, error) {
+	var none pendingSubmission
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	version, genesis, err := r.signingChain(ctx)
+	if err != nil {
+		return none, err
+	}
+	for attempt := 0; ; attempt++ {
+		nonce, err := r.pendingAccountNonce(ctx)
+		if err != nil {
+			return none, err
+		}
+		anchor, err := r.finalizedEraAnchor(ctx)
+		if err != nil {
+			return none, err
+		}
+		extrinsic, hash, err := r.signCall(call, nonce, 0, version, genesis, anchor)
+		if err != nil {
+			return none, err
+		}
+		submitted, err := r.rpc.SubmitExtrinsic(ctx, "0x"+hex.EncodeToString(extrinsic))
+		if err == nil {
+			if submitted != "0x"+hex.EncodeToString(hash[:]) {
+				return none, errors.New("Substrate returned an unexpected extrinsic hash")
+			}
+			return pendingSubmission{hash: hash, nonce: nonce, anchor: anchor.Number}, nil
+		}
+		if !IsPriorityTooLow(err) || attempt >= maxNonceRetries {
+			return none, err
+		}
+		select {
+		case <-ctx.Done():
+			return none, ctx.Err()
+		case <-time.After(r.pollInterval):
+		}
+	}
+}
+
+// signingChain reads what every signature binds: the runtime version this
+// bridge was built for and the genesis hash.
+func (r *Registrar) signingChain(ctx context.Context) (RuntimeVersion, [32]byte, error) {
+	var genesis [32]byte
+	version, err := r.rpc.RuntimeVersion(ctx)
+	if err != nil {
+		return version, genesis, err
+	}
+	if version.SpecVersion != supportedSpecVersion || version.TransactionVersion != supportedTransactionVersion {
+		return version, genesis, fmt.Errorf("unsupported runtime version spec=%d transaction=%d", version.SpecVersion, version.TransactionVersion)
+	}
+	genesisHex, err := r.rpc.BlockHash(ctx, 0)
+	if err != nil {
+		return version, genesis, err
+	}
+	genesis, err = fixedHash(genesisHex)
+	return version, genesis, err
 }
 
 // ValidatorRecord mirrors pallet_network_validator::pallet::ValidatorRecord.

@@ -6,26 +6,32 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use agent_core::composite::{CompositeKeyPair, ParamSet};
 use agent_core::identity::{Ed25519IdentityManager, IdentityManager};
+use agent_storage::grant;
+use agent_storage::lease::Leases;
 use agent_storage::merkle::{self, Hash, LEAF_BYTES};
 use agent_storage::server::{serve, tls_config, MAX_CONNECTIONS_PER_TENANT};
 use agent_storage::service::{Service, Timeouts};
 use agent_storage::storagev1::storage_node_service_client::StorageNodeServiceClient;
 use agent_storage::storagev1::{
     get_blob_response, put_blob_request, ChallengeBlobRequest, DeleteBlobRequest, GetBlobRequest,
-    PutBlobHeader, PutBlobRequest,
+    GrantedBlob, PutBlobHeader, PutBlobRequest, ReadGrant, ReadGrantBody,
 };
 use agent_storage::store::{Limits, Store};
 use agent_storage::MAX_BLOB_BYTES;
 use hyper_util::rt::TokioIo;
+use prost::Message;
 use rcgen::{CertificateParams, KeyPair, PKCS_ED25519};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::client::TlsStream;
 use tonic::transport::{Channel, Endpoint, Uri};
@@ -90,6 +96,7 @@ impl ServerCertVerifier for PinnedNode {
 #[derive(Clone)]
 struct Connector {
     config: Arc<ClientConfig>,
+    dials: Arc<AtomicUsize>,
 }
 
 impl tower_service::Service<Uri> for Connector {
@@ -103,6 +110,7 @@ impl tower_service::Service<Uri> for Connector {
 
     fn call(&mut self, uri: Uri) -> Self::Future {
         let config = Arc::clone(&self.config);
+        self.dials.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
             let address = uri.authority().expect("authority").to_string();
             let tcp = TcpStream::connect(address).await?;
@@ -144,6 +152,57 @@ impl Drop for Node {
 }
 
 async fn node(tenants: &[&Tenant], streams: usize, timeouts: Timeouts) -> Node {
+    node_with_grant_keys(tenants, HashMap::new(), streams, timeouts, None).await
+}
+
+/// The chain of a test node: the provider of each running lease, or that it
+/// cannot be read.
+#[derive(Default)]
+struct Chain {
+    running: Mutex<HashMap<u64, [u8; 32]>>,
+    down: AtomicBool,
+}
+
+#[tonic::async_trait]
+impl Leases for Chain {
+    async fn running_provider(
+        &self,
+        genesis: &[u8; 32],
+        id: u64,
+    ) -> Result<Option<[u8; 32]>, String> {
+        if self.down.load(Ordering::Relaxed) {
+            return Err("down".to_string());
+        }
+        // The test grants are of this chain.
+        if genesis != &[9; 32] {
+            return Ok(None);
+        }
+        Ok(self.running.lock().unwrap().get(&id).copied())
+    }
+}
+
+/// Every connection of a test comes from one address: no bound on how often.
+fn reader_timeouts() -> Timeouts {
+    Timeouts {
+        reader_window: Duration::ZERO,
+        ..Timeouts::default()
+    }
+}
+
+/// A chain on which the reader runs the lease the test grants name.
+fn running(reader: &Tenant) -> Arc<Chain> {
+    let chain = Chain::default();
+    chain.running.lock().unwrap().insert(1, reader.public_key());
+    Arc::new(chain)
+}
+
+async fn node_with_grant_keys(
+    tenants: &[&Tenant],
+    grant_keys: HashMap<[u8; 32], [u8; 32]>,
+    streams: usize,
+    timeouts: Timeouts,
+    chain: Option<Arc<Chain>>,
+) -> Node {
     let dir = tempfile::tempdir().unwrap();
     let identity = Ed25519IdentityManager::generate(dir.path().join("identity")).unwrap();
     let public_key: [u8; 32] = hex::decode(identity.get_public_key().await.unwrap())
@@ -158,13 +217,18 @@ async fn node(tenants: &[&Tenant], streams: usize, timeouts: Timeouts) -> Node {
             .iter()
             .map(|t| (t.public_key(), 32 * LEAF_BYTES as u64))
             .collect::<HashMap<_, _>>(),
+        grant_keys,
     };
+    let readers = !limits.grant_keys.is_empty();
     let store = Store::open(dir.path(), limits).unwrap();
     let keys: HashSet<_> = tenants.iter().map(|t| t.public_key()).collect();
-    let config = tls_config(Arc::new(identity), public_key, keys).unwrap();
+    let config = tls_config(Arc::new(identity), public_key, keys, readers).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
-    let service = Service::new(store, streams, timeouts);
+    let mut service = Service::new(store, streams, timeouts);
+    if let Some(chain) = chain {
+        service = service.with_leases(chain);
+    }
     let server = tokio::spawn(async move {
         serve(listener, config, service).await.unwrap();
     });
@@ -203,10 +267,7 @@ fn forbidden_curve_identity() -> ClientIdentity {
     )
 }
 
-async fn connect(
-    node: &Node,
-    client: Option<ClientIdentity>,
-) -> Result<StorageNodeServiceClient<Channel>, tonic::transport::Error> {
+fn tls_client(node: &Node, client: Option<ClientIdentity>) -> Arc<ClientConfig> {
     let provider = Arc::new(agent_tls::openinfra_crypto_provider());
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -223,10 +284,27 @@ async fn connect(
         None => builder.with_no_client_auth(),
     };
     config.alpn_protocols = vec![b"h2".to_vec()];
+    Arc::new(config)
+}
+
+async fn connect(
+    node: &Node,
+    client: Option<ClientIdentity>,
+) -> Result<StorageNodeServiceClient<Channel>, tonic::transport::Error> {
+    connect_counting(node, client, Arc::default()).await
+}
+
+/// `dials` counts the connections the channel makes: it reconnects on its own.
+async fn connect_counting(
+    node: &Node,
+    client: Option<ClientIdentity>,
+    dials: Arc<AtomicUsize>,
+) -> Result<StorageNodeServiceClient<Channel>, tonic::transport::Error> {
     let channel = Endpoint::from_shared(format!("http://{}", node.address))
         .unwrap()
         .connect_with_connector(Connector {
-            config: Arc::new(config),
+            config: tls_client(node, client),
+            dials,
         })
         .await?;
     Ok(StorageNodeServiceClient::new(channel).max_decoding_message_size(4 * LEAF_BYTES))
@@ -272,6 +350,7 @@ async fn get(
     let mut stream = client
         .get_blob(GetBlobRequest {
             blob_id: id.to_vec(),
+            grant: None,
         })
         .await?
         .into_inner();
@@ -306,6 +385,7 @@ async fn a_tenant_stores_reads_audits_and_deletes_a_blob() {
         .challenge_blob(ChallengeBlobRequest {
             blob_id: id.to_vec(),
             leaf_index: 3,
+            grant: None,
         })
         .await
         .unwrap()
@@ -424,6 +504,7 @@ async fn a_stalled_upload_times_out_and_the_node_refuses_rather_than_queues() {
         idle: Duration::from_millis(500),
         upload: Duration::from_secs(30),
         download: Duration::from_secs(30),
+        ..Timeouts::default()
     };
     let node = node(&[&tenant], 1, timeouts).await;
     let mut client = connect(&node, Some(identity(&tenant.key))).await.unwrap();
@@ -509,9 +590,548 @@ async fn a_download_over_its_time_bound_says_so_and_leaves_can_still_be_fetched(
         .challenge_blob(ChallengeBlobRequest {
             blob_id: id.to_vec(),
             leaf_index: 1,
+            grant: None,
         })
         .await
         .unwrap()
         .into_inner();
     assert_eq!(second.leaf, bytes[LEAF_BYTES..]);
+}
+
+// ADR-068 Amendment 1: a reader that is no tenant, with a grant.
+
+/// A tenant whose storage key is the Ed25519 half of a composite grant key.
+fn granting_tenant(byte: u8) -> (Tenant, CompositeKeyPair) {
+    let composite = CompositeKeyPair::from_seed(ParamSet::Composite65, &[byte; 64]).unwrap();
+    // PKCS#8 of an Ed25519 private key: a fixed header, then the seed.
+    let mut der = hex::decode("302e020100300506032b657004220420").unwrap();
+    der.extend_from_slice(&[byte; 32]);
+    let key = KeyPair::try_from(&PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der))).unwrap();
+    let tenant = Tenant { key };
+    assert_eq!(tenant.public_key(), composite.public_key()[..32]);
+    (tenant, composite)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn sign_grant(
+    key: &CompositeKeyPair,
+    reader: &Tenant,
+    not_after: u64,
+    blobs: &[(Hash, usize)],
+) -> ReadGrant {
+    let body = ReadGrantBody {
+        genesis_hash: vec![9; 32],
+        tenant_key: key.public_key()[..32].to_vec(),
+        reader_key: reader.public_key().to_vec(),
+        lease_id: 1,
+        not_after_unix: not_after,
+        blobs: blobs
+            .iter()
+            .map(|(id, size)| GrantedBlob {
+                blob_id: id.to_vec(),
+                size_bytes: *size as u64,
+            })
+            .collect(),
+    }
+    .encode_to_vec();
+    ReadGrant {
+        signature: key.sign(grant::CONTEXT, &body).unwrap(),
+        public_key: key.public_key(),
+        body,
+    }
+}
+
+async fn read_under(
+    client: &mut StorageNodeServiceClient<Channel>,
+    id: Hash,
+    grant: &ReadGrant,
+) -> Result<Vec<u8>, Status> {
+    let mut stream = client
+        .get_blob(GetBlobRequest {
+            blob_id: id.to_vec(),
+            grant: Some(grant.clone()),
+        })
+        .await?
+        .into_inner();
+    let mut bytes = Vec::new();
+    while let Some(message) = stream.message().await? {
+        if let Some(get_blob_response::Part::Leaf(leaf)) = message.part {
+            bytes.extend(leaf);
+        }
+    }
+    Ok(bytes)
+}
+
+async fn challenge_under(
+    client: &mut StorageNodeServiceClient<Channel>,
+    id: Hash,
+    grant: &ReadGrant,
+) -> Result<Vec<u8>, Status> {
+    let answer = client
+        .challenge_blob(ChallengeBlobRequest {
+            blob_id: id.to_vec(),
+            leaf_index: 0,
+            grant: Some(grant.clone()),
+        })
+        .await?;
+    Ok(answer.into_inner().leaf)
+}
+
+#[tokio::test]
+async fn a_reader_reads_what_it_is_granted_and_nothing_else() {
+    let (tenant, key) = granting_tenant(1);
+    // A second tenant that the operator lists with no grant key.
+    let (other, other_key) = granting_tenant(2);
+    let reader = Tenant::new();
+    let node = node_with_grant_keys(
+        &[&tenant, &other],
+        HashMap::from([(tenant.public_key(), key.short_id())]),
+        8,
+        reader_timeouts(),
+        Some(running(&reader)),
+    )
+    .await;
+    let mut owner = connect(&node, Some(identity(&tenant.key))).await.unwrap();
+    let (granted_bytes, granted, _) = blob(LEAF_BYTES + 5, 0);
+    let (withheld_bytes, withheld, _) = blob(100, 7);
+    put(&mut owner, &granted_bytes, granted).await.unwrap();
+    put(&mut owner, &withheld_bytes, withheld).await.unwrap();
+    let mut second = connect(&node, Some(identity(&other.key))).await.unwrap();
+    put(&mut second, &withheld_bytes, withheld).await.unwrap();
+
+    let size = granted_bytes.len();
+    let good = sign_grant(&key, &reader, unix_now() + 600, &[(granted, size)]);
+    let mut client = connect(&node, Some(identity(&reader.key))).await.unwrap();
+    assert_eq!(
+        read_under(&mut client, granted, &good).await.unwrap(),
+        granted_bytes
+    );
+    assert_eq!(
+        challenge_under(&mut client, granted, &good).await.unwrap(),
+        granted_bytes[..LEAF_BYTES]
+    );
+
+    let denied = [
+        ("outside the grant", withheld, good.clone()),
+        (
+            "expired",
+            granted,
+            sign_grant(&key, &reader, unix_now(), &[(granted, size)]),
+        ),
+        (
+            "another reader's",
+            granted,
+            sign_grant(&key, &tenant, unix_now() + 600, &[(granted, size)]),
+        ),
+        (
+            "of a tenant with no grant key",
+            withheld,
+            sign_grant(&other_key, &reader, unix_now() + 600, &[(withheld, 100)]),
+        ),
+    ];
+    // Each on a connection of its own: a forged grant ends the one it came on.
+    drop(client);
+    for (what, id, grant) in &denied {
+        for get in [true, false] {
+            let mut fresh = connect(&node, Some(identity(&reader.key))).await.unwrap();
+            let outcome = if get {
+                read_under(&mut fresh, *id, grant).await
+            } else {
+                challenge_under(&mut fresh, *id, grant).await
+            };
+            assert_eq!(
+                outcome.unwrap_err().code(),
+                Code::PermissionDenied,
+                "{what}"
+            );
+        }
+    }
+    // The connections just dropped give up their places.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut client = connect(&node, Some(identity(&reader.key))).await.unwrap();
+
+    // Without a grant the reader is nobody, and a grant never writes.
+    assert_eq!(
+        get(&mut client, granted).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        put(&mut client, &withheld_bytes, withheld)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    let delete = DeleteBlobRequest {
+        blob_id: granted.to_vec(),
+    };
+    assert_eq!(
+        client.delete_blob(delete).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(get(&mut owner, granted).await.unwrap().1, granted_bytes);
+}
+
+#[tokio::test]
+async fn a_grant_is_served_up_to_four_times_what_it_names() {
+    let (tenant, key) = granting_tenant(3);
+    let reader = Tenant::new();
+    let node = node_with_grant_keys(
+        &[&tenant],
+        HashMap::from([(tenant.public_key(), key.short_id())]),
+        8,
+        reader_timeouts(),
+        Some(running(&reader)),
+    )
+    .await;
+    let mut owner = connect(&node, Some(identity(&tenant.key))).await.unwrap();
+    let (bytes, id, _) = blob(1000, 0);
+    put(&mut owner, &bytes, id).await.unwrap();
+
+    let grant = sign_grant(&key, &reader, unix_now() + 600, &[(id, 1000)]);
+    let mut client = connect(&node, Some(identity(&reader.key))).await.unwrap();
+    for _ in 0..4 {
+        read_under(&mut client, id, &grant).await.unwrap();
+    }
+    for outcome in [
+        read_under(&mut client, id, &grant).await,
+        challenge_under(&mut client, id, &grant).await,
+    ] {
+        assert_eq!(outcome.unwrap_err().code(), Code::ResourceExhausted);
+    }
+    // A new connection does not start the count again.
+    let mut again = connect(&node, Some(identity(&reader.key))).await.unwrap();
+    assert_eq!(
+        read_under(&mut again, id, &grant).await.unwrap_err().code(),
+        Code::ResourceExhausted
+    );
+    // The tenant's own reads are not counted.
+    for _ in 0..6 {
+        get(&mut owner, id).await.unwrap();
+    }
+}
+
+/// Reads until the node closes the connection, for at most `within`.
+async fn closed_within(tls: &mut TlsStream<TcpStream>, within: Duration) -> bool {
+    let mut buffer = [0; 1024];
+    tokio::time::timeout(within, async {
+        while matches!(tls.read(&mut buffer).await, Ok(read) if read > 0) {}
+    })
+    .await
+    .is_ok()
+}
+
+async fn raw(node: &Node, key: &KeyPair) -> TlsStream<TcpStream> {
+    let tcp = TcpStream::connect(&node.address).await.unwrap();
+    tokio_rustls::TlsConnector::from(tls_client(node, Some(identity(key))))
+        .connect(ServerName::try_from("node").unwrap(), tcp)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_reader_connection_that_shows_no_grant_is_closed_or_gives_way() {
+    let (tenant, key) = granting_tenant(4);
+    let reader = Tenant::new();
+    let timeouts = Timeouts {
+        reader_grace: Duration::from_secs(2),
+        ..reader_timeouts()
+    };
+    let node = node_with_grant_keys(
+        &[&tenant],
+        HashMap::from([(tenant.public_key(), key.short_id())]),
+        8,
+        timeouts,
+        Some(running(&reader)),
+    )
+    .await;
+
+    // A silent reader is closed; a silent tenant is not.
+    let mut silent = raw(&node, &reader.key).await;
+    let mut owner_link = raw(&node, &tenant.key).await;
+    assert!(closed_within(&mut silent, Duration::from_secs(10)).await);
+    assert!(!closed_within(&mut owner_link, Duration::from_secs(1)).await);
+
+    // Two connections for one reader key: a third takes the place of the
+    // first, which has shown nothing, and not of the second.
+    let mut first = raw(&node, &reader.key).await;
+    let mut second = raw(&node, &reader.key).await;
+    let _third = raw(&node, &reader.key).await;
+    assert!(closed_within(&mut first, Duration::from_millis(500)).await);
+    assert!(!closed_within(&mut second, Duration::from_millis(100)).await);
+    drop((first, second, _third));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Once it has shown a grant, a connection stays past the grace.
+    let mut owner = connect(&node, Some(identity(&tenant.key))).await.unwrap();
+    let (bytes, id, _) = blob(100, 0);
+    put(&mut owner, &bytes, id).await.unwrap();
+    let grant = sign_grant(&key, &reader, unix_now() + 600, &[(id, 100)]);
+    let dials = Arc::new(AtomicUsize::new(0));
+    let mut client = connect_counting(&node, Some(identity(&reader.key)), Arc::clone(&dials))
+        .await
+        .unwrap();
+    read_under(&mut client, id, &grant).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    read_under(&mut client, id, &grant).await.unwrap();
+    assert_eq!(dials.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_forged_grant_ends_the_connection_and_no_other_is_looked_at() {
+    let (tenant, key) = granting_tenant(5);
+    let reader = Tenant::new();
+    let node = node_with_grant_keys(
+        &[&tenant],
+        HashMap::from([(tenant.public_key(), key.short_id())]),
+        8,
+        reader_timeouts(),
+        Some(running(&reader)),
+    )
+    .await;
+    let mut owner = connect(&node, Some(identity(&tenant.key))).await.unwrap();
+    let (bytes, id, _) = blob(100, 0);
+    put(&mut owner, &bytes, id).await.unwrap();
+
+    let good = sign_grant(&key, &reader, unix_now() + 600, &[(id, 100)]);
+    let mut forged = good.clone();
+    forged.signature[0] ^= 1;
+    let dials = Arc::new(AtomicUsize::new(0));
+    let mut client = connect_counting(&node, Some(identity(&reader.key)), Arc::clone(&dials))
+        .await
+        .unwrap();
+    for grant in [&forged, &good] {
+        let status = read_under(&mut client, id, grant).await.unwrap_err();
+        assert_eq!(status.code(), Code::PermissionDenied);
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The first call after it may find the old connection gone.
+    let _ = read_under(&mut client, id, &good).await;
+    read_under(&mut client, id, &good).await.unwrap();
+    assert_eq!(dials.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn a_grant_holds_only_while_its_lease_runs_on_the_chain() {
+    let (tenant, key) = granting_tenant(6);
+    let reader = Tenant::new();
+    let elsewhere = Tenant::new();
+    let down = running(&reader);
+    down.down.store(true, Ordering::Relaxed);
+    let cases = [
+        ("the lease runs", Some(running(&reader)), None),
+        (
+            "the lease is over",
+            Some(Arc::default()),
+            Some(Code::PermissionDenied),
+        ),
+        (
+            "the lease is another provider's",
+            Some(running(&elsewhere)),
+            Some(Code::PermissionDenied),
+        ),
+        (
+            "the chain cannot be read",
+            Some(down),
+            Some(Code::Unavailable),
+        ),
+        (
+            "the node reads no chain",
+            None,
+            Some(Code::PermissionDenied),
+        ),
+    ];
+    for (what, chain, refused) in cases {
+        let node = node_with_grant_keys(
+            &[&tenant],
+            HashMap::from([(tenant.public_key(), key.short_id())]),
+            8,
+            reader_timeouts(),
+            chain,
+        )
+        .await;
+        let mut owner = connect(&node, Some(identity(&tenant.key))).await.unwrap();
+        let (bytes, id, _) = blob(100, 0);
+        put(&mut owner, &bytes, id).await.unwrap();
+        let grant = sign_grant(&key, &reader, unix_now() + 600, &[(id, 100)]);
+        let mut client = connect(&node, Some(identity(&reader.key))).await.unwrap();
+        for outcome in [
+            read_under(&mut client, id, &grant).await,
+            challenge_under(&mut client, id, &grant).await,
+        ] {
+            assert_eq!(outcome.err().map(|status| status.code()), refused, "{what}");
+        }
+        // The tenant's own reads do not depend on the chain.
+        get(&mut owner, id).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_node_with_no_grant_key_lets_no_unlisted_key_connect() {
+    let tenant = Tenant::new();
+    let stranger = Tenant::new();
+    let node = node(&[&tenant], 4, Timeouts::default()).await;
+    let (_, id, _) = blob(100, 0);
+    if let Ok(mut client) = connect(&node, Some(identity(&stranger.key))).await {
+        let status = get(&mut client, id).await.unwrap_err();
+        assert_ne!(status.code(), Code::NotFound);
+        assert_ne!(status.code(), Code::PermissionDenied);
+    }
+}
+
+#[tokio::test]
+async fn a_put_is_accepted_when_two_of_three_nodes_hold_it_and_refused_below_that() {
+    use agent_storage::client::{
+        put_replicated, ClientError, ClientIdentity as Identity, NodeTarget,
+    };
+
+    let tenant = Tenant::new();
+    let stranger = Tenant::new();
+    let holds_a = node(&[&tenant], 4, Timeouts::default()).await;
+    let holds_b = node(&[&tenant], 4, Timeouts::default()).await;
+    // This node lists only another tenant, so it refuses ours.
+    let refuses = node(&[&stranger], 4, Timeouts::default()).await;
+    let (certificate, key) = identity(&tenant.key);
+    let who = Identity { certificate, key };
+    let target = |n: &Node| NodeTarget {
+        address: n.address.clone(),
+        public_key: n.public_key,
+    };
+    let (bytes, id, _) = blob(2 * LEAF_BYTES + 5, 3);
+
+    let report = put_replicated(
+        &[target(&holds_a), target(&holds_b), target(&refuses)],
+        &who,
+        &bytes,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.blob_id, id);
+    assert_eq!(report.accepted.len(), 2);
+    assert_eq!(report.refused.len(), 1);
+    let mut client = connect(&holds_a, Some(identity(&tenant.key)))
+        .await
+        .unwrap();
+    assert_eq!(get(&mut client, id).await.unwrap().1, bytes);
+
+    // With one acceptor out of three, the put fails. The copy the node already held stays.
+    let error = put_replicated(
+        &[target(&holds_a), target(&refuses), target(&refuses)],
+        &who,
+        &bytes,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        ClientError::TooFewAccepted {
+            accepted: 1,
+            total: 3,
+            required: 2
+        }
+    ));
+}
+
+#[tokio::test]
+async fn a_node_that_accepts_and_never_answers_is_refused_within_the_timeout() {
+    use agent_storage::client::{
+        put_replicated_within, ClientError, ClientIdentity as Identity, NodeTarget,
+    };
+
+    // A listener that takes every connection and says nothing on it.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+
+    let tenant = Tenant::new();
+    let (certificate, key) = identity(&tenant.key);
+    let who = Identity { certificate, key };
+    let target = NodeTarget {
+        address,
+        public_key: [7; 32],
+    };
+    let (bytes, _, _) = blob(LEAF_BYTES + 1, 5);
+
+    let started = std::time::Instant::now();
+    let error = put_replicated_within(&[target], &who, &bytes, Duration::from_millis(300))
+        .await
+        .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the call ends at its timeout, not when the node would answer"
+    );
+    assert!(matches!(
+        error,
+        ClientError::TooFewAccepted {
+            accepted: 0,
+            total: 1,
+            required: 2
+        }
+    ));
+    silent.abort();
+}
+
+#[tokio::test]
+async fn a_failed_put_never_removes_a_copy_already_stored() {
+    use agent_storage::client::{
+        put_replicated, ClientError, ClientIdentity as Identity, NodeTarget,
+    };
+
+    let tenant = Tenant::new();
+    let stranger = Tenant::new();
+    let node_a = node(&[&tenant], 4, Timeouts::default()).await;
+    let node_b = node(&[&tenant], 4, Timeouts::default()).await;
+    let refuses = node(&[&stranger], 4, Timeouts::default()).await;
+    let (certificate, key) = identity(&tenant.key);
+    let who = Identity { certificate, key };
+    let target = |n: &Node| NodeTarget {
+        address: n.address.clone(),
+        public_key: n.public_key,
+    };
+    let (bytes, id, _) = blob(LEAF_BYTES + 9, 6);
+
+    // Stored on A and B.
+    put_replicated(
+        &[target(&node_a), target(&node_b), target(&refuses)],
+        &who,
+        &bytes,
+    )
+    .await
+    .unwrap();
+    // A retry that reaches only A fails, and must not remove A's copy.
+    assert!(matches!(
+        put_replicated(
+            &[target(&node_a), target(&refuses), target(&refuses)],
+            &who,
+            &bytes
+        )
+        .await,
+        Err(ClientError::TooFewAccepted { accepted: 1, .. })
+    ));
+    // A retry that reaches only B fails, and must not remove B's copy.
+    assert!(matches!(
+        put_replicated(
+            &[target(&refuses), target(&node_b), target(&refuses)],
+            &who,
+            &bytes
+        )
+        .await,
+        Err(ClientError::TooFewAccepted { accepted: 1, .. })
+    ));
+
+    let mut on_a = connect(&node_a, Some(identity(&tenant.key))).await.unwrap();
+    assert_eq!(get(&mut on_a, id).await.unwrap().1, bytes);
+    let mut on_b = connect(&node_b, Some(identity(&tenant.key))).await.unwrap();
+    assert_eq!(get(&mut on_b, id).await.unwrap().1, bytes);
 }

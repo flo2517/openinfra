@@ -67,7 +67,7 @@
 #      with the delivery argument and bumped the pair; tenantctl's constants
 #      track main at merge time and #295 -- in flight toward 14/7 -- would
 #      resync them again if it merges first; see
-#      pkg/tenantclient/client.go). The gate reads
+#      pkg/tenantclient/runtime_version_generated.go). The gate reads
 #      state_getRuntimeVersion and fails with both pairs named.
 #   2. OnChainSchedulingEnabled is ON (the root flip -- ADR-038 §8; since
 #      issue #281's tool, `make dev-up` enables it -- idempotently, after
@@ -147,13 +147,13 @@ chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
 # --- prerequisite 1: the delivery runtime is deployed -----------------------
 # tenantctl encodes schedule_workload WITH the delivery argument (ADR-045
 # §4): the pair below must be the chain's, or the call decode refuses.
-tenant_spec_version="$(grep -oE 'SupportedSpecVersion\s*=\s*[0-9]+' "$repo_root/control-plane/pkg/tenantclient/client.go" | grep -oE '[0-9]+')"
-tenant_tx_version="$(grep -oE 'SupportedTransactionVersion\s*=\s*[0-9]+' "$repo_root/control-plane/pkg/tenantclient/client.go" | grep -oE '[0-9]+')"
+tenant_spec_version="$(grep -oE 'SupportedSpecVersion\s*=\s*[0-9]+' "$repo_root/control-plane/pkg/tenantclient/runtime_version_generated.go" | grep -oE '[0-9]+')"
+tenant_tx_version="$(grep -oE 'SupportedTransactionVersion\s*=\s*[0-9]+' "$repo_root/control-plane/pkg/tenantclient/runtime_version_generated.go" | grep -oE '[0-9]+')"
 chain_version_json="$(curl -s -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"state_getRuntimeVersion","params":[]}' "$chain_rpc")"
 chain_spec_version="$(grep -oE '"specVersion":[0-9]+' <<<"$chain_version_json" | grep -oE '[0-9]+')"
 chain_tx_version="$(grep -oE '"transactionVersion":[0-9]+' <<<"$chain_version_json" | grep -oE '[0-9]+')"
 if [[ "$chain_spec_version" != "$tenant_spec_version" || "$chain_tx_version" != "$tenant_tx_version" ]]; then
-  fail "the chain's runtime version (spec=$chain_spec_version tx=$chain_tx_version) is not the pair tenantctl encodes against (spec=$tenant_spec_version tx=$tenant_tx_version): the delivery runtime (#296 -- schedule_workload's delivery argument + DeliveryLocators) is not deployed to this stack -- rebuild/redeploy the node image from main, and sync tenantctl's constants in lockstep if main renumbered again (pkg/tenantclient/client.go)"
+  fail "the chain's runtime version (spec=$chain_spec_version tx=$chain_tx_version) is not the pair tenantctl encodes against (spec=$tenant_spec_version tx=$tenant_tx_version): the delivery runtime (#296 -- schedule_workload's delivery argument + DeliveryLocators) is not deployed to this stack -- rebuild/redeploy the node image from main, and sync tenantctl's constants in lockstep if main renumbered again (pkg/tenantclient/runtime_version_generated.go)"
 fi
 log "runtime version gate passed (spec=$chain_spec_version tx=$chain_tx_version -- the delivery runtime)"
 
@@ -323,7 +323,41 @@ log "tenant funded ($tenant_account) via fund-dev-providers.sh"
 # --workload-id at submit time instead of failing at the Agent's deploy
 # gate -- internal/tenantclient is another flow's territory.)
 row1_workload="$(uuidgen)"
-row1_image="docker.io/library/busybox:1.36"
+# ADR-052 Stage 0: the Agent refuses tag-only images, so both images are
+# passed by the digest Docker resolved for them, not by tag.
+docker pull -q docker.io/library/busybox:1.36 >/dev/null
+busybox_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/busybox:1.36)"
+docker pull -q docker.io/library/alpine:3.20 >/dev/null
+alpine_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/alpine:3.20)"
+
+# On a row 1 deploy failure, keep what decides it: the container's inspect
+# state (status, exit code, error, OOM flag), its last log lines, and the
+# Agent's start.log. Written under the suite's log folder (E2E_LOG_DIR, which
+# the nightly run uploads through the filtered copy) so they survive cleanup.
+row1_deploy_diagnostics() {
+  local workload="$1" diag_dir="${E2E_LOG_DIR:-$test_dir}"
+  mkdir -p "$diag_dir" 2>/dev/null || return 0
+  {
+    echo "# row 1 container inspect (workload $workload)"
+    docker ps -a --filter "name=openinfra-${workload}" --format '{{.ID}} {{.Image}} {{.Status}}' || true
+    local id
+    for id in $(docker ps -a --filter "name=openinfra-${workload}" --format '{{.ID}}' || true); do
+      docker inspect --format 'status={{.State.Status}} running={{.State.Running}} exit_code={{.State.ExitCode}} oom_killed={{.State.OOMKilled}} error={{.State.Error}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}' "$id" 2>&1 || true
+      echo "# last container log lines ($id)"
+      docker logs --tail 50 "$id" 2>&1 || true
+    done
+  } >"$diag_dir/row1-container-inspect.log" 2>&1
+  cp -f "$agent_dir/start.log" "$diag_dir/row1-agent-start.log" 2>/dev/null || true
+  log "row 1 diagnostics written: $diag_dir/row1-container-inspect.log and row1-agent-start.log"
+  cat "$diag_dir/row1-container-inspect.log" >&2 || true
+}
+# registry.k8s.io/pause, not busybox: the workload carries no command (the
+# tenant submit has no command flag), so busybox's default `sh` reads EOF
+# and exits at once. The Agent's executor then finds the container not
+# running after start and fails with "did not reach the required state"
+# (agent-executor, deploy path). pause sits idle, as the other suites use it.
+docker pull -q registry.k8s.io/pause:3.9 >/dev/null
+row1_image="$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)"
 tenant_out="$test_dir/tenant-row1.out"
 set +e
 "$E2E_BIN_DIR/tenantctl" submit \
@@ -350,8 +384,20 @@ row1_provider="$(sed -n 's/^provider: *//p' "$tenant_out" | head -1)"
 # never delivered here (the watcher only handles leases naming its own account),
 # so fail at once with the two accounts instead of waiting for a deploy that
 # cannot happen.
-[[ "$row1_provider" == "$provider_id" ]] \
-  || fail "row 1: the lease landed on provider $row1_provider, not on this suite's pull Agent $provider_id (zone $zone_70) -- the zone did not steer the chain's choice (see the tenantctl output in $tenant_out)"
+# provider_id above is the Control Plane's join id, sha256 of the Agent's public
+# key (providerjoin/service.go). The lease's provider is the chain account, which
+# is the raw public key itself (agent-cli account). Compare like with like.
+pull_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account 2>/dev/null | tr -d '[:space:]')"
+[[ "$pull_account" =~ ^[0-9a-f]{64}$ ]] || fail "row 1: agent-cli account did not print a 64-hex chain account in $agent_dir"
+if [[ "$row1_provider" != "$pull_account" ]]; then
+  log "row 1 diagnostics: submitted zone=$zone_70"
+  log "row 1 diagnostics: pull Agent join id=$provider_id, chain account=$pull_account, lease provider=$row1_provider"
+  log "row 1 diagnostics: Agent zone line: $(grep -E '^  zone:' "$agent_dir/config.yaml" 2>/dev/null || echo '<none>')"
+  log "row 1 diagnostics: Agent offer lines: $(grep -iE 'offer|zone' "$agent_dir/start.log" 2>/dev/null | tail -n 5 | tr '\n' ' ' || true)"
+  log "row 1 diagnostics: chainverify offer for the lease provider: $("$E2E_BIN_DIR/chainverify" offer --account "$row1_provider" --rpc "$chain_rpc" 2>&1 | tr '\n' ' ' || true)"
+  log "row 1 diagnostics: chainverify offer for the pull Agent: $("$E2E_BIN_DIR/chainverify" offer --account "$pull_account" --rpc "$chain_rpc" 2>&1 | tr '\n' ' ' || true)"
+  fail "row 1: the lease landed on provider $row1_provider, not on this suite's pull Agent (chain account $pull_account, zone $zone_70) -- the zone did not steer the chain's choice (see the tenantctl output in $tenant_out and the diagnostics above)"
+fi
 grep -q "delivery:.*HTTP 200" "$tenant_out" || fail "row 1: the envelope was not delivered (HTTP 200 expected; see $tenant_out)"
 log "row 1: tenant submitted + delivered (lease $row1_lease, provider $row1_provider) with NO Control Plane running"
 
@@ -367,6 +413,7 @@ wait_until 180 3 "the Agent to deploy the delivered spec (start.log)" \
     # scroll out of a plain tail -- surface it explicitly before the dump.
     grep -E "delivery refused|deploy hook refused|executor refused|SPEC HASH MISMATCH|failed to open" "$agent_dir/start.log" | head -5 >&2 || true
     tail -50 "$agent_dir/start.log" >&2
+    row1_deploy_diagnostics "$row1_workload"
     fail "row 1: the Agent never deployed the delivered spec (see $agent_dir/start.log)"
   }
 log "row 1: the Agent deployed the verified spec (pull-path deploy succeeded)"
@@ -434,23 +481,6 @@ wait_until 120 3 "the Agent to remove the container of the stopped workload" \
   || { tail -30 "$agent_dir/start.log" >&2 || true; fail "row 1 K5: the Agent did not remove the container for $row1_workload after the tenant's stop (see $agent_dir/start.log)"; }
 echo "row 1 K5  tenant-signed stop with no Control Plane: PASS (request_completion signed by the consumer -> finalized Completed -> Agent removed the container)"
 
-# --- optional hook for suite 91 (ADR-043 K6/K7, issue #338) ------------------
-# Off by default: suite 70's behavior is unchanged unless E2E_SUITE70_HOOK
-# names a script. The hook runs here, with the lease still on chain and the
-# Agent still up (so it can fetch the signed usage summary), and before this
-# suite's cleanup stack tears the Agent down. Its exit status is logged, never
-# turned into a failure of suite 70: the hook reports its own rows.
-if [[ -n "${E2E_SUITE70_HOOK:-}" ]]; then
-  log "running the suite 70 hook $E2E_SUITE70_HOOK (lease $row1_lease, Agent still up)"
-  E2E_HOOK_LEASE="$row1_lease" \
-  E2E_HOOK_PROVIDER="$row1_provider" \
-  E2E_HOOK_WORKLOAD="$row1_workload" \
-  E2E_HOOK_AGENT_ENDPOINT="https://127.0.0.1:${agent_port}" \
-  E2E_HOOK_CHAIN_RPC="$chain_rpc" \
-  E2E_HOOK_TENANT_SEED="$tenant_seed" \
-    bash "$E2E_SUITE70_HOOK" || log "suite 70 hook exited non-zero (its own result file says why)"
-fi
-
 # --- row 2: mismatched spec refused ------------------------------------------
 # Schedule a lease committing spec A (tenantctl --no-deliver: sealed, not
 # PUT), then PUT spec B's envelope (specseal -- a DIFFERENT image => a
@@ -464,8 +494,9 @@ set +e
   --wallet "$tenant_seed" \
   --chain "$chain_rpc" \
   --mailboxes "http://127.0.0.1:${mailbox_port}" \
-  --image "docker.io/library/busybox:1.36" \
+  --image "$busybox_ref" \
   --workload-id "$row2_workload" \
+  --zone "$zone_70" \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
   --duration-blocks 20000 \
   --no-deliver \
@@ -489,7 +520,7 @@ mismatch_salt="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   --provider "$row1_provider" \
   --lease-id "$row2_lease" \
   --workload-id "$row2_mismatch_workload" \
-  --image "docker.io/library/alpine:3.20" \
+  --image "$alpine_ref" \
   --salt-hex "$mismatch_salt" \
   --out "$mismatch_envelope" >/dev/null \
   || fail "row 2: specseal failed to seal the mismatched spec"
@@ -539,8 +570,9 @@ set +e
   --wallet "$tenant_seed" \
   --chain "$chain_rpc" \
   --mailboxes "$dead_mailbox" \
-  --image "docker.io/library/busybox:1.36" \
+  --image "$busybox_ref" \
   --workload-id "$row3_workload" \
+  --zone "$zone_70" \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
   --duration-blocks 20000 \
   --wait-secs 120 >"$row3_out" 2>&1

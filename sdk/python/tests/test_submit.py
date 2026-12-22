@@ -9,9 +9,12 @@ import pytest
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from tenant_sdk.runtime_version import SPEC_VERSION, TRANSACTION_VERSION
 from tenant_sdk.envelope import public_key_from_seed
 from tenant_sdk.extrinsic import EraAnchor, RuntimeVersion, blake2b256, build_signed_extrinsic, sign_payload, signing_payload
 from tenant_sdk.rpc import JsonRpc
+from tenant_sdk.runtime_version import SPEC_VERSION, TRANSACTION_VERSION
+from tenant_sdk.ss58 import SS58Error, ss58_decode
 from tenant_sdk.submit import submit_call
 
 GENESIS = bytes([0xAB]) * 32
@@ -31,8 +34,16 @@ def _serve(answers):
             if method == "chain_getBlockHash":
                 reply = answers.get("genesis", "0x" + GENESIS.hex())
             elif method == "state_getRuntimeVersion":
-                reply = {"specVersion": answers.get("spec", 27), "transactionVersion": answers.get("tx", 16)}
+                reply = {"specVersion": answers.get("spec", SPEC_VERSION), "transactionVersion": answers.get("tx", TRANSACTION_VERSION)}
             elif method == "system_accountNextIndex":
+                # A node takes the account in SS58 form and refuses anything else.
+                try:
+                    accepted = ss58_decode(params[0]) == public_key_from_seed(SEED)
+                except (SS58Error, TypeError, IndexError):
+                    accepted = False
+                if not accepted:
+                    raw = json.dumps({"jsonrpc": "2.0", "id": body["id"], "error": {"code": -32602, "message": "Base 58 requirement is violated"}}).encode()
+                    return self._send(raw)
                 reply = 5
             elif method == "chain_getFinalizedHead":
                 reply = "0x" + HEAD.hex()
@@ -70,7 +81,7 @@ def test_the_submitted_extrinsic_is_the_signed_call_and_its_signature_verifies()
         server.shutdown()
     assert result == "0x" + "ee" * 32
     assert len(submitted) == 1
-    version = RuntimeVersion(27, 16)
+    version = RuntimeVersion(SPEC_VERSION, TRANSACTION_VERSION)
     anchor = EraAnchor(number=42, hash=HEAD)
     account = public_key_from_seed(SEED)
     payload = signing_payload(CALL, 5, version, GENESIS, anchor)
@@ -94,7 +105,7 @@ def test_a_chain_on_another_genesis_is_refused_before_anything_is_submitted():
 
 
 def test_a_runtime_other_than_the_pinned_pair_is_refused_before_anything_is_submitted():
-    server, url, submitted = _serve({"spec": 26})
+    server, url, submitted = _serve({"spec": SPEC_VERSION + 1})
     try:
         with pytest.raises(ValueError, match="refusing to sign"):
             submit_call(JsonRpc(url).call, SEED, CALL, GENESIS)
@@ -125,7 +136,6 @@ def test_any_other_submission_error_is_raised():
 def test_the_generated_version_constants_equal_the_committed_json():
     import pathlib
 
-    from tenant_sdk.runtime_version import SPEC_VERSION, TRANSACTION_VERSION
 
     committed = json.loads((pathlib.Path(__file__).resolve().parents[3] / "sdk" / "metadata" / "runtime-version.json").read_text())
     assert SPEC_VERSION == committed["spec_version"]
