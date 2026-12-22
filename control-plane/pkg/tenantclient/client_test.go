@@ -258,8 +258,9 @@ func TestBuildSpecBytesIsSaltPlusPayload(t *testing.T) {
 func TestSpecHashIsTheV2Formula(t *testing.T) {
 	// The formula, recomputed independently here (the committed vectors file
 	// pins it cross-language; this pins THIS package's wiring to it).
-	specBytes := []byte("some spec bytes")
-	hash := SpecHash(specBytes)
+	// salt(32) || a valid proto payload (field 1, "x"): no must-understand field, so v2.
+	specBytes := append(make([]byte, SaltLen), 0x0a, 0x01, 'x')
+	hash := mustSpecHash(t, specBytes)
 	h := sha256.New()
 	h.Write([]byte("openinfra-spec-v2\x00"))
 	h.Write(specBytes)
@@ -483,7 +484,7 @@ func TestFlowEndToEndOverFakeChainAndFakeMailboxes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	specHash := SpecHash(specBytes)
+	specHash := mustSpecHash(t, specBytes)
 
 	// Plant the chain state: the provider's key, the scheduling decision,
 	// and the lease (all exist by the time the flow reads them).
@@ -582,7 +583,7 @@ func TestFlowEndToEndOverFakeChainAndFakeMailboxes(t *testing.T) {
 	if hex.EncodeToString(plaintext) != hex.EncodeToString(specBytes) {
 		t.Fatal("the delivered plaintext must be the exact committed spec bytes")
 	}
-	if SpecHash(plaintext) != result.SpecHash {
+	if mustSpecHash(t, plaintext) != result.SpecHash {
 		t.Fatal("the delivered spec's hash must be the committed one")
 	}
 	// The extrinsic was submitted (exactly one).
@@ -628,7 +629,7 @@ func TestFlowRefusesAMismatchedLeaseHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	specHash := SpecHash(specBytes)
+	specHash := mustSpecHash(t, specBytes)
 	wrongHash := specHash
 	wrongHash[0] ^= 0xff
 
@@ -709,7 +710,7 @@ func TestFlowRefusesAProviderWithoutAnEncryptionKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	specHash := SpecHash(specBytes)
+	specHash := mustSpecHash(t, specBytes)
 
 	chain.mu.Lock()
 	account := client.Account()
@@ -876,4 +877,14 @@ func TestBuildSpecBytesCarriesTheGPUCountOnlyWhenAsked(t *testing.T) {
 			t.Fatalf("a GPU count of %d must be refused", bad)
 		}
 	}
+}
+
+// mustSpecHash is SpecHash for tests: a spec that does not scan fails the test.
+func mustSpecHash(t testing.TB, specBytes []byte) [32]byte {
+	t.Helper()
+	h, err := SpecHash(specBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
 }

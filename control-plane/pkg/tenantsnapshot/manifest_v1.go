@@ -180,6 +180,13 @@ func DecodeManifestV1(data []byte) (ManifestV1, error) {
 	if uint64(count) != (nBlocks+BlocksPerChunk-1)/BlocksPerChunk {
 		return m, fmt.Errorf("%w: chunk count %d does not match stream length", ErrManifestEncoding, count)
 	}
+	// Security review M1e: each chunk record is 44 bytes (index, digest, length).
+	// Refuse a count the input cannot hold before the slice is allocated, so a
+	// short input cannot ask for tens of megabytes.
+	const chunkRecordLen = 4 + 32 + 8
+	if uint64(r.Len()) < uint64(count)*chunkRecordLen {
+		return m, fmt.Errorf("%w: truncated", ErrManifestEncoding)
+	}
 	m.Chunks = make([]ChunkInfo, count)
 	for i := range m.Chunks {
 		c := &m.Chunks[i]

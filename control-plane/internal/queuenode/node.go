@@ -27,8 +27,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/openinfra/network/internal/queueregistry"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -48,14 +50,15 @@ import (
 // The RPC paths. The caller signs the path (ADR-067), so each route accepts
 // exactly the one path it serves.
 const (
-	ServiceName      = "openinfra.queue.v1.QueueService"
-	PathAppend       = "/" + ServiceName + "/Append"
-	PathReceive      = "/" + ServiceName + "/Receive"
-	PathAck          = "/" + ServiceName + "/Ack"
-	PathDeadLetters  = "/" + ServiceName + "/DeadLetters"
-	appendContext    = "openinfra-queue-entry-v1"
-	maxMessageBytes  = 1 << 20
-	frameHeaderBytes = 5
+	ServiceName        = "openinfra.queue.v1.QueueService"
+	PathAppend         = "/" + ServiceName + "/Append"
+	PathReceive        = "/" + ServiceName + "/Receive"
+	PathAck            = "/" + ServiceName + "/Ack"
+	PathDeadLetters    = "/" + ServiceName + "/DeadLetters"
+	PathDeadLetterRead = "/" + ServiceName + "/DeadLetterRead"
+	appendContext      = "openinfra-queue-entry-v1"
+	maxMessageBytes    = 1 << 20
+	frameHeaderBytes   = 5
 )
 
 // Caller metadata headers, as the Agent gate forwards them (see authz.rs).
@@ -95,10 +98,68 @@ type Config struct {
 	ReplayDir string
 	// Now is injected for tests. Nil means time.Now.
 	Now func() time.Time
-	// Height reads the chain's finalized height. Append needs it for the
-	// deadline rule (ADR-060 Amendment 4): an entry at or past its deadline is
-	// refused. A nil Height or a failed read refuses every Append.
-	Height func() (uint64, error)
+	// Admissions holds the queues the node has admitted (ADR-073 policy
+	// amendment). A nil store refuses every queue: nothing is served unadmitted.
+	Admissions AdmissionStore
+	// Registry is the chain read behind the admission and its freshness check.
+	// A failed read refuses.
+	Registry queueregistry.Chain
+}
+
+// AdmissionStore returns the admission for a queue, if the owner has handed
+// its policy to this node and the node has checked it.
+type AdmissionStore interface {
+	Admitted(queueID []byte) (*queueregistry.Admitted, bool)
+}
+
+// admit returns the current admission for queueID, or refuses.
+func (n *Node) admit(queueID []byte) (*queueregistry.Admitted, error) {
+	if n.cfg.Admissions == nil || n.cfg.Registry == nil {
+		return nil, errors.New("no queue admission is configured")
+	}
+	a, ok := n.cfg.Admissions.Admitted(queueID)
+	if !ok {
+		return nil, errors.New("queue is not admitted to this node")
+	}
+	if err := a.Current(n.cfg.Registry); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+// admitError maps an admission failure to its status. A chain that cannot be
+// read is an outage: the sender may retry, so it is Unavailable. Any other
+// admission failure is a refusal: PermissionDenied.
+func admitError(err error) error {
+	if errors.Is(err, queueregistry.ErrChainUnreadable) {
+		return status.Error(codes.Unavailable, err.Error())
+	}
+	return status.Error(codes.PermissionDenied, err.Error())
+}
+
+// admitProducer is the Append check: the entry's producer must be listed.
+func (n *Node) admitProducer(queueID, compositePub []byte) error {
+	a, err := n.admit(queueID)
+	if err != nil {
+		return err
+	}
+	if !a.AllowsProducer(compositePub) {
+		return errors.New("producer is not listed for this queue")
+	}
+	return nil
+}
+
+// admitConsumer is the check for Receive, Ack and DeadLetters: the caller must
+// be a listed consumer.
+func (n *Node) admitConsumer(queueID []byte, account [32]byte) error {
+	a, err := n.admit(queueID)
+	if err != nil {
+		return err
+	}
+	if !a.AllowsConsumer(account) {
+		return errors.New("caller is not a listed consumer of this queue")
+	}
+	return nil
 }
 
 // Node serves the four queue operations over loopback gRPC.
@@ -107,6 +168,12 @@ type Node struct {
 	replay   *replayCache
 	listener net.Listener
 	server   *grpc.Server
+	held     queryLimiter
+	// gate serializes the Append deadline check with its write, and the
+	// held-entry query's height read with its lookup (QR3), so a query never
+	// sees a height newer than the entries it looks at.
+	gate  sync.Mutex
+	floor *heightFloor
 }
 
 var (
@@ -174,7 +241,11 @@ func New(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("queuenode: replay cache: %w", err)
 	}
-	return &Node{cfg: cfg, replay: rc}, nil
+	floor, err := openHeightFloor(cfg.ReplayDir)
+	if err != nil {
+		return nil, fmt.Errorf("queuenode: height floor: %w", err)
+	}
+	return &Node{cfg: cfg, replay: rc, floor: floor}, nil
 }
 
 // Start binds the loopback listener and serves in the background.
@@ -221,6 +292,8 @@ func (n *Node) serviceDesc() *grpc.ServiceDesc {
 			{MethodName: "Receive", Handler: n.unary(PathReceive, n.doReceive)},
 			{MethodName: "Ack", Handler: n.unary(PathAck, n.doAck)},
 			{MethodName: "DeadLetters", Handler: n.unary(PathDeadLetters, n.doDeadLetters)},
+			{MethodName: "DeadLetterRead", Handler: n.unary(PathDeadLetterRead, n.doDeadLetterRead)},
+			{MethodName: "HeldEntry", Handler: n.heldEntryHandler()},
 		},
 	}
 }
@@ -359,21 +432,12 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 	if err := proto.Unmarshal(msg, &b); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	if err := n.admitProducer(b.QueueId, b.CompositePublicKey); err != nil {
+		return nil, admitError(err)
+	}
 	e, err := entryOf(&b)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	// ADR-060 Amendment 4: an entry whose deadline is at or below the finalized
-	// height is refused, so no node can accept it after that.
-	if n.cfg.Height == nil {
-		return nil, status.Error(codes.Unavailable, "no finalized height is configured; refusing")
-	}
-	height, err := n.cfg.Height()
-	if err != nil {
-		return nil, status.Error(codes.Unavailable, "the finalized height cannot be read; refusing")
-	}
-	if e.Deadline <= height {
-		return nil, status.Error(codes.FailedPrecondition, "the entry's deadline has passed")
 	}
 	// E3: the full composite key must hash to the producer's short id.
 	if compositesig.ShortID(b.CompositePublicKey) != e.ProducerKey {
@@ -386,6 +450,18 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 	// E2: a missing or short component fails here.
 	if err := compositesig.Verify(b.CompositePublicKey, appendContext, core, b.ProducerSignature); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+	n.gate.Lock()
+	defer n.gate.Unlock()
+	// ADR-060 Amendment 4: an entry whose deadline is at or below the finalized
+	// height is refused. No node can accept it after that, which is what makes
+	// an abandon of a pending entry final. The height is the floor (QR3).
+	height, err := n.finalHeight()
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, "the finalized height cannot be read; refusing")
+	}
+	if e.Deadline <= height {
+		return nil, status.Error(codes.FailedPrecondition, "the entry's deadline has passed")
 	}
 	if err := n.cfg.Store.Append(e, b.ProducerSignature, b.Ciphertext); err != nil {
 		switch {
@@ -400,6 +476,16 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 		}
 	}
 	return &queuev1.AppendResponse{Result: "stored"}, nil
+}
+
+// finalHeight reads the chain's finalized height and raises the floor to it.
+// The caller holds n.gate.
+func (n *Node) finalHeight() (uint64, error) {
+	h, err := n.cfg.Registry.FinalizedHeight()
+	if err != nil {
+		return 0, err
+	}
+	return n.floor.observe(h)
 }
 
 func entryOf(b *queuev1.AppendRequest) (queueentry.Entry, error) {
@@ -435,9 +521,21 @@ func (n *Node) doReceive(msg []byte, caller callerauth.Request) (proto.Message, 
 	if err := n.leaseConsumer(caller); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
 	}
+	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
+		return nil, admitError(err)
+	}
 	var pk [32]byte
 	copy(pk[:], b.ProducerKey)
-	st, err := n.cfg.Store.Receive(b.QueueId, pk, caller.Account, b.VisibilityBlocks, b.MaxReceives)
+	// Visibility zero is a read (Amendment 5, QA1): it takes no lease and counts
+	// no receive, so a quorum read that delivers nothing cannot dead-letter the
+	// entry. The lease is taken at the ack.
+	var st queuestore.Stored
+	var err error
+	if b.VisibilityBlocks == 0 {
+		st, err = n.cfg.Store.Peek(b.QueueId, pk, caller.Account)
+	} else {
+		st, err = n.cfg.Store.Receive(b.QueueId, pk, caller.Account, b.VisibilityBlocks, b.MaxReceives)
+	}
 	if err != nil {
 		return nil, status.Error(codes.NotFound, err.Error())
 	}
@@ -451,6 +549,61 @@ func (n *Node) doReceive(msg []byte, caller callerauth.Request) (proto.Message, 
 		CiphertextHash: st.Entry.CiphertextHash[:],
 		Deadline:       st.Entry.Deadline,
 	}, nil
+}
+
+// DeadLetterPageBytes caps the bodies in one DeadLetterRead page. A page always
+// holds at least one entry, and an entry is at most queuestore.MaxEntryBytes,
+// so one page stays well under the 4 MiB gRPC message limit.
+const DeadLetterPageBytes = 2 << 20
+
+// doDeadLetterRead returns the caller's own dead-lettered entries with their
+// bodies. It is read-only and uses the same checks as DeadLetters: the caller
+// must be the consumer on the policy and the consumer of the lease.
+func (n *Node) doDeadLetterRead(msg []byte, caller callerauth.Request) (proto.Message, error) {
+	var b queuev1.DeadLetterReadRequest
+	if err := proto.Unmarshal(msg, &b); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
+		return nil, admitError(err)
+	}
+	if err := n.leaseConsumer(caller); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
+		return nil, admitError(err)
+	}
+	var pk [32]byte
+	copy(pk[:], b.ProducerKey)
+	out := &queuev1.DeadLetterReadResponse{}
+	size := 0
+	for _, seq := range n.cfg.Store.DeadLetters(b.QueueId, pk, caller.Account) {
+		if seq <= b.AfterSequence {
+			continue
+		}
+		st, err := n.cfg.Store.Get(b.QueueId, pk, seq)
+		if err != nil {
+			return nil, status.Error(codes.NotFound, err.Error())
+		}
+		cost := len(st.Ciphertext) + len(st.Signature)
+		if len(out.Entries) > 0 && size+cost > DeadLetterPageBytes {
+			out.More = true
+			break
+		}
+		size += cost
+		out.NextAfter = seq
+		out.Entries = append(out.Entries, &queuev1.ReceiveResponse{
+			Sequence:       st.Entry.Sequence,
+			Ciphertext:     st.Ciphertext,
+			Signature:      st.Signature,
+			PayloadHash:    st.Entry.PayloadHash[:],
+			PrevEntryHash:  st.Entry.PrevEntryHash[:],
+			Group:          st.Entry.Group,
+			CiphertextHash: st.Entry.CiphertextHash[:],
+			Deadline:       st.Entry.Deadline,
+		})
+	}
+	return out, nil
 }
 
 // leaseConsumer enforces E4: the caller must be the lease's consumer on
@@ -468,11 +621,28 @@ func (n *Node) doAck(msg []byte, caller callerauth.Request) (proto.Message, erro
 	if err := proto.Unmarshal(msg, &b); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
+		return nil, admitError(err)
+	}
 	if err := n.leaseConsumer(caller); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
 	}
+	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
+		return nil, admitError(err)
+	}
 	var pk [32]byte
 	copy(pk[:], b.ProducerKey)
+	if b.DeadLetter {
+		if len(b.EntryHash) != 32 {
+			return nil, status.Error(codes.InvalidArgument, "dead-letter needs a 32-byte entry_hash")
+		}
+		var eh [32]byte
+		copy(eh[:], b.EntryHash)
+		if err := n.cfg.Store.DeadLetterAck(b.QueueId, pk, caller.Account, b.Sequence, eh); err != nil {
+			return nil, status.Error(codes.NotFound, err.Error())
+		}
+		return &queuev1.AckResponse{Result: "dead-lettered"}, nil
+	}
 	if err := n.cfg.Store.Ack(b.QueueId, pk, caller.Account, b.Sequence); err != nil {
 		return nil, status.Error(codes.NotFound, err.Error())
 	}
@@ -484,8 +654,14 @@ func (n *Node) doDeadLetters(msg []byte, caller callerauth.Request) (proto.Messa
 	if err := proto.Unmarshal(msg, &b); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
+		return nil, admitError(err)
+	}
 	if err := n.leaseConsumer(caller); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
+		return nil, admitError(err)
 	}
 	var pk [32]byte
 	copy(pk[:], b.ProducerKey)

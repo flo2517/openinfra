@@ -39,12 +39,12 @@ import (
 	"errors"
 	"fmt"
 	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/specdomain"
 
 	"github.com/google/uuid"
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/tenantsecrets"
 )
@@ -53,7 +53,7 @@ import (
 const MaxGPUsPerWorkload = 16
 
 // SaltLen is ADR-045 §2's salt size (32 bytes).
-const SaltLen = 32
+const SaltLen = specdomain.SaltBytes
 
 // SpecInputs is the workload the tenant wants run: the spec's deploy-relevant
 // fields (the chain-sourced lease_id/lease_end are NOT inputs -- the Agent
@@ -197,6 +197,6 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 // (blockchainbridge.CanonicalSpecHashV2) and the cross-language vectors pin.
 // This is the value schedule_workload's workload_id_hash carries and the
 // lease's resource_hash becomes.
-func SpecHash(specBytes []byte) [32]byte {
-	return blockchainbridge.CanonicalSpecHashV2(specBytes)
+func SpecHash(specBytes []byte) ([32]byte, error) {
+	return specdomain.Commitment(specBytes)
 }
