@@ -55,6 +55,12 @@
 //     read-back value from finalized storage, never an assumed success.
 //     make dev-up wires `--enable` in after the dev funding step,
 //     idempotently.
+//   - set-escrow-pause (ADR-049 §7): the emergency circuit breaker on
+//     pallet-escrow, sent with the sudo key. --finality-stalled is for a
+//     chain that stopped finalizing, where a call signed from the finalized
+//     head is refused: it signs from a recent best block instead. Off unless
+//     passed, and refused while finality keeps up
+//     (internal/blockchainbridge/recovery.go).
 //   - verify-provider (ADR-049 Amendment 3, issue #337): DEV TOOL. A provider
 //     is verified (Registered -> Verified) by a governance proposal run by
 //     the validators, never by the Control Plane. This subcommand plays the
@@ -126,6 +132,8 @@ func run(args []string) error {
 		return runFundAccount(ctx, args)
 	case "set-on-chain-scheduling":
 		return runSetOnChainScheduling(ctx, args)
+	case "set-escrow-pause":
+		return runSetEscrowPause(ctx, args)
 	case "verify-provider":
 		return runVerifyProvider(ctx, args)
 	case "export-workload-log":
@@ -680,6 +688,77 @@ func runSetOnChainScheduling(ctx context.Context, args []string) error {
 	return nil
 }
 
+const setEscrowPauseUsage = "usage: controlplane-admin set-escrow-pause --pause|--resume [--finality-stalled]"
+
+type escrowPauseArgs struct {
+	pause, finalityStalled bool
+}
+
+func parseSetEscrowPause(args []string) (escrowPauseArgs, error) {
+	var parsed escrowPauseArgs
+	given := false
+	for _, arg := range args {
+		switch arg {
+		case "--pause", "--resume":
+			if given {
+				return escrowPauseArgs{}, errors.New("set-escrow-pause takes exactly one of --pause or --resume")
+			}
+			parsed.pause = arg == "--pause"
+			given = true
+		case "--finality-stalled":
+			parsed.finalityStalled = true
+		default:
+			return escrowPauseArgs{}, fmt.Errorf("unknown argument %q -- %s", arg, setEscrowPauseUsage)
+		}
+	}
+	if !given {
+		return escrowPauseArgs{}, errors.New(setEscrowPauseUsage)
+	}
+	return parsed, nil
+}
+
+// runSetEscrowPause pauses or resumes pallet-escrow with the sudo key.
+func runSetEscrowPause(ctx context.Context, args []string) error {
+	parsed, err := parseSetEscrowPause(args[1:])
+	if err != nil {
+		return err
+	}
+	rpcURL := os.Getenv("SUBSTRATE_RPC_URL")
+	if rpcURL == "" {
+		return errors.New("SUBSTRATE_RPC_URL is required")
+	}
+	signerKeyFile := os.Getenv("SUBSTRATE_SIGNER_KEY_FILE")
+	if signerKeyFile == "" {
+		return errors.New("SUBSTRATE_SIGNER_KEY_FILE is required (the sudo key)")
+	}
+	chain, err := blockchainbridge.NewRPCClient(rpcURL, &http.Client{})
+	if err != nil {
+		return fmt.Errorf("configure Substrate RPC client: %w", err)
+	}
+	registrar, err := blockchainbridge.NewRegistrarFromPKCS8File(chain, signerKeyFile)
+	if err != nil {
+		return fmt.Errorf("configure signer: %w", err)
+	}
+	if parsed.finalityStalled {
+		fmt.Fprintln(os.Stderr, "controlplane-admin: --finality-stalled: the call will be signed from a block that is NOT finalized, and is dropped if that block is reorganised away")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	result, err := registrar.SetEscrowPaused(ctx, parsed.pause, parsed.finalityStalled)
+	if err != nil {
+		if errors.Is(err, blockchainbridge.ErrFinalityStalled) {
+			return fmt.Errorf("set_paused(%t): %w -- run again with --finality-stalled", parsed.pause, err)
+		}
+		return fmt.Errorf("set_paused(%t): %w", parsed.pause, err)
+	}
+	state := "finalized"
+	if !result.Final {
+		state = "NOT finalized: check it again once finality resumes"
+	}
+	fmt.Printf("escrow paused=%t in block %d (%s)\n", parsed.pause, result.Block, state)
+	return nil
+}
+
 // runVerifyProvider is ADR-049 Amendment 3's dev verification tool -- see the
 // package doc comment. Usage:
 //
@@ -810,5 +889,5 @@ func parseUpholdOrReject(value string) (bool, error) {
 }
 
 func usageError() error {
-	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> | fund-account <account-hex> <amount> | set-on-chain-scheduling --enable|--disable [--i-know-this-is-not-dev] | verify-provider <provider-hex> --validator-key <pem-file> [--validator-key <pem-file> ...] [--timeout <duration>] [--timelock-wait <duration>] | portal-key [agent-client-certificate.pem]>")
+	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> | fund-account <account-hex> <amount> | set-on-chain-scheduling --enable|--disable [--i-know-this-is-not-dev] | set-escrow-pause --pause|--resume [--finality-stalled] | verify-provider <provider-hex> --validator-key <pem-file> [--validator-key <pem-file> ...] [--timeout <duration>] [--timelock-wait <duration>] | portal-key [agent-client-certificate.pem]>")
 }

@@ -144,13 +144,18 @@ func (r *Registrar) findFinalized(ctx context.Context, next *uint64, hash [32]by
 	if err != nil {
 		return nil, err
 	}
-	for ; *next <= finalized.Number; *next++ {
+	return r.findIncluded(ctx, next, finalized.Number, hash)
+}
+
+// findIncluded is findFinalized up to block upTo of the node's best chain.
+func (r *Registrar) findIncluded(ctx context.Context, next *uint64, upTo uint64, hash [32]byte) (*inclusionBlock, error) {
+	for ; *next <= upTo; *next++ {
 		blockHash, found, err := r.rpc.BlockHashAt(ctx, *next)
 		if err != nil {
 			return nil, err
 		}
 		if !found {
-			return nil, fmt.Errorf("finalized block %d has no hash", *next)
+			return nil, fmt.Errorf("block %d has no hash", *next)
 		}
 		block, err := r.rpc.Block(ctx, blockHash)
 		if err != nil {
