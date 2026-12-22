@@ -61,8 +61,9 @@ func (f *testFixture) signedResponse(sequence, periodEnd uint64) *agentv1.GetUsa
 
 func TestRecordUsageAcceptsAValidSignedSummary(t *testing.T) {
 	f := newTestFixture(t)
-	// An epoch covering the period prices it as before.
-	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
+	// An epoch covering the period prices it, and the owner has switched network charges on.
+	// (With the switch off, which is the default, network is measured but priced at zero.)
+	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour), NetworkCharges: true})
 	result, err := f.service.RecordUsage(context.Background(), f.providerID, f.signedResponse(1, uint64(f.now.Unix())))
 	if err != nil {
 		t.Fatalf("RecordUsage: %v", err)
