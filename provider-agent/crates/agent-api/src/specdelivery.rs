@@ -431,6 +431,13 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             %container_id,
             "pull-path deploy succeeded from a verified tenant-signed spec (ADR-045 §3/§4)"
         );
+        if let Some(submitter) = self.confirmations.as_ref() {
+            let queued = submitter.enqueue(lease_id);
+            info!(
+                lease_id,
+                queued, "deploy confirmation enqueued (single-flight queue)"
+            );
+        }
         // -- The verified key is stored in the record when the executor creates it
         // (before the first start), so a restart reads the same key. The consumer
         // account is not written here: the record's `tenant` picks the workload's
@@ -743,6 +750,96 @@ mod tests {
             ),
             dir,
         )
+    }
+
+    /// A successful delivery queues exactly one deploy confirmation; a refused delivery
+    /// queues none. The on-chain confirmation is what marks a pulled deployment as done.
+    #[tokio::test]
+    async fn a_delivery_queues_one_confirmation_and_a_refused_one_queues_none() {
+        use agent_chain::submit::SubmitTiming;
+        let timing = SubmitTiming {
+            finality_wait: std::time::Duration::from_secs(600),
+            poll_interval: std::time::Duration::from_secs(600),
+            max_attempts: 1,
+            retry_backoff: std::time::Duration::from_secs(600),
+        };
+        let identity_dir = tempfile::tempdir().expect("identity dir");
+        let identity: Arc<dyn agent_core::identity::IdentityManager> = Arc::new(
+            agent_core::identity::Ed25519IdentityManager::generate(
+                identity_dir.path().join("identity.key"),
+            )
+            .expect("identity"),
+        );
+        let submitter_for = |identity: Arc<dyn agent_core::identity::IdentityManager>| {
+            Arc::new(ConfirmationSubmitter::with_timing(
+                Arc::new(ConfirmationChain { confirmation: 0 }),
+                identity,
+                [0u8; 32],
+                timing.clone(),
+            ))
+        };
+
+        // A valid delivery: one confirmation is queued.
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let submitter = submitter_for(identity.clone());
+        let (state, _dir) = local_state();
+        let handler = SpecDeliveryHandler::new(
+            Arc::clone(&executor) as Arc<dyn Executor>,
+            Some(Arc::clone(&submitter)),
+            Arc::new(ConfirmationChain { confirmation: 0 }),
+            state,
+        );
+        let handler_ref: &dyn VerifiedSpecHandler = &handler;
+        handler_ref
+            .on_verified_spec(verified(spec_bytes("tenant-wl-confirm-1", 1.0, 256)))
+            .await
+            .expect("the valid delivery succeeds");
+        assert_eq!(executor.deploys.lock().unwrap().len(), 1);
+        assert_eq!(
+            submitter.pending(),
+            1,
+            "a successful delivery queues one confirmation"
+        );
+
+        // A refused delivery (a tenant key that is not this lease's consumer): nothing is queued.
+        let refused_executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let refused_submitter = submitter_for(identity.clone());
+        let (refused_state, _refused_dir) = local_state();
+        let refused_handler = SpecDeliveryHandler::new(
+            Arc::clone(&refused_executor) as Arc<dyn Executor>,
+            Some(Arc::clone(&refused_submitter)),
+            Arc::new(ConfirmationChain { confirmation: 0 }),
+            refused_state,
+        );
+        let key = agent_core::composite::CompositeKeyPair::generate(
+            agent_core::composite::ParamSet::Composite65,
+        )
+        .expect("key")
+        .public_key();
+        let mut payload = DeployRequest {
+            workload_id: "tenant-wl-confirm-2".to_string(),
+            image: "docker.io/library/nginx:latest".to_string(),
+            tenant_public_key: key,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut spec = vec![0x5a; SPEC_SALT_LEN];
+        spec.append(&mut payload);
+        let refused_handler_ref: &dyn VerifiedSpecHandler = &refused_handler;
+        refused_handler_ref
+            .on_verified_spec(verified(spec))
+            .await
+            .expect_err("a key that is not the consumer's is refused");
+        assert!(refused_executor.deploys.lock().unwrap().is_empty());
+        assert_eq!(
+            refused_submitter.pending(),
+            0,
+            "a refused delivery queues no confirmation"
+        );
     }
 
     #[tokio::test]

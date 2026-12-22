@@ -1714,6 +1714,30 @@ mod tests {
         assert!(!status.message().contains("CANARY-VALUE-123"));
     }
 
+    /// ADR-057 Amendment 4: a tenant key arrives only through a verified spec. A push
+    /// carrying field 20 is refused before it reaches the executor.
+    #[tokio::test]
+    async fn deploy_over_the_push_path_refuses_a_tenant_key_and_never_reaches_the_executor() {
+        let (identity, _dir) = test_identity();
+        let (server, _dir) = test_server(identity);
+        let status = server
+            .deploy(Request::new(DeployRequest {
+                workload_id: "22222222-2222-2222-2222-222222222222".to_string(),
+                lease_id: "1".to_string(),
+                image: "busybox:1.36".to_string(),
+                tenant_public_key: vec![7u8; 1984],
+                ..Default::default()
+            }))
+            .await
+            .expect_err("a push carrying a tenant key must be refused");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            status.message().contains("field 20"),
+            "{}",
+            status.message()
+        );
+    }
+
     #[tokio::test]
     async fn deploy_is_allowed_again_immediately_after_reconnecting() {
         let (identity, _dir) = test_identity();

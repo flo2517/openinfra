@@ -3284,6 +3284,39 @@ mod tests {
         );
     }
 
+    /// ADR-057 Amendment 4: the verified tenant key is stored when the record is created,
+    /// before the first start, and a restart reads the same key. The consumer account is not
+    /// written by the deploy itself.
+    #[tokio::test]
+    async fn the_verified_tenant_key_is_stored_at_creation_and_survives_a_restart() {
+        let directory = tempfile::tempdir().expect("directory");
+        let key = vec![0x42u8; 1984];
+        let mut req = request(Uuid::new_v4(), Uuid::new_v4());
+        req.tenant_public_key = key.clone();
+        let workload_id = req.workload_id.clone();
+        {
+            let engine = Arc::new(FakeEngine::default());
+            let executor = executor(engine.clone(), directory.path(), 2);
+            executor.deploy(req).await.expect("deploy");
+            let record = executor.state.workload(&workload_id).expect("record");
+            assert_eq!(record.tenant_key.as_deref(), Some(key.as_slice()));
+            assert!(
+                record.tenant.is_none(),
+                "the deploy does not set the consumer account"
+            );
+            let created = engine.created.lock().expect("created lock");
+            assert_eq!(created.len(), 1, "one start, with the key already stored");
+        }
+        // A restart: a fresh executor on the same state directory reads the same key.
+        let restarted = executor(Arc::new(FakeEngine::default()), directory.path(), 2);
+        let record = restarted
+            .state
+            .workload(&workload_id)
+            .expect("record after restart");
+        assert_eq!(record.tenant_key.as_deref(), Some(key.as_slice()));
+        assert!(record.tenant.is_none());
+    }
+
     fn gpu_executor(
         engine: Arc<FakeEngine>,
         path: &std::path::Path,
