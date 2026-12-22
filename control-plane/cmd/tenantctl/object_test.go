@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/openinfra/network/internal/tenantsecrets"
 )
 
 func TestObjectCommandsRefuseBadInvocations(t *testing.T) {
@@ -56,5 +58,33 @@ func TestObjectLsOfANewIndexIsEmpty(t *testing.T) {
 	var out bytes.Buffer
 	if err := runObject([]string{"ls", "--index", filepath.Join(t.TempDir(), "i")}, &out, io.Discard); err != nil || out.Len() != 0 {
 		t.Fatalf("%q, %v", out.String(), err)
+	}
+}
+
+func TestObjectLsSaysWhenTheIndexIsNotVerified(t *testing.T) {
+	dir := t.TempDir()
+	root, err := tenantsecrets.GenerateRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootFile := filepath.Join(dir, "root")
+	if err := root.Save(rootFile); err != nil {
+		t.Fatal(err)
+	}
+	index := filepath.Join(dir, "index")
+
+	var out, warnings bytes.Buffer
+	if err := runObject([]string{"ls", "--index", index}, &out, &warnings); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(warnings.String(), "not verified") || out.Len() != 0 {
+		t.Fatalf("without --root: stdout %q, stderr %q", out.String(), warnings.String())
+	}
+	warnings.Reset()
+	if err := runObject([]string{"ls", "--index", index, "--root", rootFile}, &out, &warnings); err != nil {
+		t.Fatal(err)
+	}
+	if warnings.Len() != 0 {
+		t.Fatalf("with --root: stderr %q", warnings.String())
 	}
 }
