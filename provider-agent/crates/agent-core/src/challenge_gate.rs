@@ -69,6 +69,8 @@ pub enum GateError {
     NotForThisAgent,
     #[error("the challenge's finalized block is outside the freshness window")]
     Stale,
+    #[error("the challenge's finalized block is at or below this Agent's startup head")]
+    BeforeStartup,
     #[error("the gateway is not registered")]
     Unregistered,
     #[error("the gateway's signature does not verify")]
@@ -100,6 +102,14 @@ pub struct ChallengeGate {
     total: u32,
     max_age_blocks: u64,
     future_skew_blocks: u64,
+    /// GP3e: the highest finalized head the gate has seen. Pruning and freshness
+    /// use it, so a lower head reported later cannot drop nonces or make an
+    /// older challenge look fresh.
+    highest_head: u64,
+    /// GP3e: challenges at or below this block are refused. It is the startup
+    /// head plus the future skew, since a challenge admitted just before a restart
+    /// can name a block that far ahead, and its nonce is gone after the restart.
+    refuse_at_or_below: u64,
     window: Duration,
     budgets: HashMap<[u8; 32], (Instant, u32)>,
     total_start: Option<Instant>,
@@ -109,8 +119,13 @@ pub struct ChallengeGate {
 }
 
 impl ChallengeGate {
+    /// `startup_head` is the finalized head read at start-up. It is required, so
+    /// the wiring cannot forget it: the nonces of the previous run are lost, and
+    /// every challenge at or below `startup_head + DEFAULT_FUTURE_SKEW_BLOCKS` is
+    /// refused until the head moves past it (GP3e).
     pub fn new(
         identity: AgentIdentity,
+        startup_head: u64,
         per_gateway: u32,
         total: u32,
         max_age_blocks: u64,
@@ -127,6 +142,8 @@ impl ChallengeGate {
             total_start: None,
             total_count: 0,
             seen_nonces: HashMap::new(),
+            highest_head: startup_head,
+            refuse_at_or_below: startup_head.saturating_add(DEFAULT_FUTURE_SKEW_BLOCKS),
         }
     }
 
@@ -160,8 +177,15 @@ impl ChallengeGate {
             return Err(GateError::NotForThisAgent);
         }
 
+        // GP3e: the head used for every check is the highest seen, never lower.
+        self.highest_head = self.highest_head.max(head);
+        let head = self.highest_head;
+
         // Step 2: freshness. A challenge from the future or too old is refused,
         // and nonces older than the window can no longer matter, so they go.
+        if challenge.finalized_block <= self.refuse_at_or_below {
+            return Err(GateError::BeforeStartup);
+        }
         if challenge.finalized_block > head.saturating_add(self.future_skew_blocks) {
             return Err(GateError::Stale);
         }
@@ -231,7 +255,7 @@ mod tests {
             genesis: [1; 32],
             account: [2; 32],
             lease: 9,
-            finalized_block: 10,
+            finalized_block: 100,
             finalized_block_hash: [3; 32],
             address: "8.8.8.8:443".into(),
         }
@@ -258,6 +282,7 @@ mod tests {
     fn gate(per_gateway: u32) -> ChallengeGate {
         ChallengeGate::new(
             identity(),
+            0,
             per_gateway,
             1000,
             DEFAULT_MAX_AGE_BLOCKS,
@@ -272,7 +297,7 @@ mod tests {
         let c = challenge(1);
         let sig = sign(&gw.1, &gw.0, &c);
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &c, &sig, 10, Instant::now()),
+            g.admit(entry(&gw), &gw.0, &c, &sig, 100, Instant::now()),
             Ok(())
         );
     }
@@ -284,7 +309,7 @@ mod tests {
         let c = challenge(1);
         let sig = sign(&gw.1, &gw.0, &c);
         assert_eq!(
-            g.admit(None, &gw.0, &c, &sig, 10, Instant::now()),
+            g.admit(None, &gw.0, &c, &sig, 100, Instant::now()),
             Err(GateError::Unregistered)
         );
     }
@@ -297,7 +322,7 @@ mod tests {
         let c = challenge(1);
         let sig = sign(&other.1, &gw.0, &c);
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &c, &sig, 10, Instant::now()),
+            g.admit(entry(&gw), &gw.0, &c, &sig, 100, Instant::now()),
             Err(GateError::BadSignature)
         );
     }
@@ -310,7 +335,7 @@ mod tests {
         let sig = sign(&gw.1, &gw.0, &c);
         let other = challenge(2);
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &other, &sig, 10, Instant::now()),
+            g.admit(entry(&gw), &gw.0, &other, &sig, 100, Instant::now()),
             Err(GateError::BadSignature)
         );
     }
@@ -322,9 +347,9 @@ mod tests {
         let c = challenge(1);
         let sig = sign(&gw.1, &gw.0, &c);
         let t0 = Instant::now();
-        assert_eq!(g.admit(entry(&gw), &gw.0, &c, &sig, 10, t0), Ok(()));
+        assert_eq!(g.admit(entry(&gw), &gw.0, &c, &sig, 100, t0), Ok(()));
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &c, &sig, 10, t0),
+            g.admit(entry(&gw), &gw.0, &c, &sig, 100, t0),
             Err(GateError::Replay)
         );
     }
@@ -338,19 +363,19 @@ mod tests {
         for n in 1..=2u8 {
             let c = challenge(n);
             assert_eq!(
-                g.admit(entry(&a), &a.0, &c, &sign(&a.1, &a.0, &c), 10, t0),
+                g.admit(entry(&a), &a.0, &c, &sign(&a.1, &a.0, &c), 100, t0),
                 Ok(())
             );
         }
         let c3 = challenge(3);
         assert_eq!(
-            g.admit(entry(&a), &a.0, &c3, &sign(&a.1, &a.0, &c3), 10, t0),
+            g.admit(entry(&a), &a.0, &c3, &sign(&a.1, &a.0, &c3), 100, t0),
             Err(GateError::OverBudget)
         );
         // The other registered gateway is not affected.
         let cb = challenge(4);
         assert_eq!(
-            g.admit(entry(&b), &b.0, &cb, &sign(&b.1, &b.0, &cb), 10, t0),
+            g.admit(entry(&b), &b.0, &cb, &sign(&b.1, &b.0, &cb), 100, t0),
             Ok(())
         );
     }
@@ -362,13 +387,13 @@ mod tests {
         let t0 = Instant::now();
         let c1 = challenge(1);
         assert_eq!(
-            g.admit(entry(&a), &a.0, &c1, &sign(&a.1, &a.0, &c1), 10, t0),
+            g.admit(entry(&a), &a.0, &c1, &sign(&a.1, &a.0, &c1), 100, t0),
             Ok(())
         );
         let c2 = challenge(2);
         let later = t0 + Duration::from_secs(61);
         assert_eq!(
-            g.admit(entry(&a), &a.0, &c2, &sign(&a.1, &a.0, &c2), 10, later),
+            g.admit(entry(&a), &a.0, &c2, &sign(&a.1, &a.0, &c2), 100, later),
             Ok(())
         );
     }
@@ -446,12 +471,12 @@ mod tests {
         let t0 = Instant::now();
         let c = challenge(1);
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &c, &sign(&gw.1, &gw.0, &c), 10, t0),
+            g.admit(entry(&gw), &gw.0, &c, &sign(&gw.1, &gw.0, &c), 100, t0),
             Ok(())
         );
         let c2 = challenge(2);
         assert_eq!(
-            g.admit(None, &gw.0, &c2, &sign(&gw.1, &gw.0, &c2), 10, t0),
+            g.admit(None, &gw.0, &c2, &sign(&gw.1, &gw.0, &c2), 100, t0),
             Err(GateError::Unregistered)
         );
     }
@@ -471,7 +496,7 @@ mod tests {
                 &gw.0,
                 &c,
                 &sign(&gw.1, &gw.0, &c),
-                10,
+                100,
                 Instant::now()
             ),
             Err(GateError::Unregistered)
@@ -487,6 +512,7 @@ mod tests {
                 address: "1.1.1.1:443".into(),
                 ..identity()
             },
+            0,
             1,
             1000,
             DEFAULT_MAX_AGE_BLOCKS,
@@ -498,7 +524,7 @@ mod tests {
         let sig = sign(&gw.1, &gw.0, &for_other);
         for _ in 0..50 {
             assert_eq!(
-                victim.admit(entry(&gw), &gw.0, &for_other, &sig, 10, t0),
+                victim.admit(entry(&gw), &gw.0, &for_other, &sig, 100, t0),
                 Err(GateError::NotForThisAgent)
             );
         }
@@ -509,7 +535,7 @@ mod tests {
         };
         let sig_mine = sign(&gw.1, &gw.0, &mine);
         assert_eq!(
-            victim.admit(entry(&gw), &gw.0, &mine, &sig_mine, 10, t0),
+            victim.admit(entry(&gw), &gw.0, &mine, &sig_mine, 100, t0),
             Ok(())
         );
     }
@@ -551,7 +577,7 @@ mod tests {
         );
         let c = challenge(5);
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &c, &sign(&gw.1, &gw.0, &c), 10, t0),
+            g.admit(entry(&gw), &gw.0, &c, &sign(&gw.1, &gw.0, &c), 100, t0),
             Ok(())
         );
     }
@@ -563,18 +589,18 @@ mod tests {
         let mut g = gate(10);
         let t0 = Instant::now();
         let ahead = Challenge {
-            finalized_block: 10 + DEFAULT_FUTURE_SKEW_BLOCKS,
+            finalized_block: 100 + DEFAULT_FUTURE_SKEW_BLOCKS,
             ..challenge(8)
         };
         let sig = sign(&gw.1, &gw.0, &ahead);
-        assert_eq!(g.admit(entry(&gw), &gw.0, &ahead, &sig, 10, t0), Ok(()));
+        assert_eq!(g.admit(entry(&gw), &gw.0, &ahead, &sig, 100, t0), Ok(()));
         let beyond = Challenge {
-            finalized_block: 10 + DEFAULT_FUTURE_SKEW_BLOCKS + 1,
+            finalized_block: 100 + DEFAULT_FUTURE_SKEW_BLOCKS + 1,
             ..challenge(9)
         };
         let sig2 = sign(&gw.1, &gw.0, &beyond);
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &beyond, &sig2, 10, t0),
+            g.admit(entry(&gw), &gw.0, &beyond, &sig2, 100, t0),
             Err(GateError::Stale)
         );
     }
@@ -592,18 +618,20 @@ mod tests {
                 &gw.0,
                 &c,
                 &sig,
-                10 + DEFAULT_MAX_AGE_BLOCKS + 1,
+                100 + DEFAULT_MAX_AGE_BLOCKS + 1,
                 t0
             ),
             Err(GateError::Stale)
         );
         let far_future = Challenge {
-            finalized_block: 10 + DEFAULT_FUTURE_SKEW_BLOCKS + 5,
+            finalized_block: 100 + DEFAULT_FUTURE_SKEW_BLOCKS + 5,
             ..challenge(10)
         };
         let sig_f = sign(&gw.1, &gw.0, &far_future);
+        // A fresh gate: the highest head seen is only 10 here.
+        let mut fresh = gate(10);
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &far_future, &sig_f, 10, t0),
+            fresh.admit(entry(&gw), &gw.0, &far_future, &sig_f, 100, t0),
             Err(GateError::Stale)
         );
     }
@@ -617,7 +645,7 @@ mod tests {
         let t0 = Instant::now();
         let c = challenge(7);
         let sig = sign(&gw.1, &gw.0, &c);
-        assert_eq!(g.admit(entry(&gw), &gw.0, &c, &sig, 10, t0), Ok(()));
+        assert_eq!(g.admit(entry(&gw), &gw.0, &c, &sig, 100, t0), Ok(()));
         assert_eq!(
             g.admit(entry(&gw), &gw.0, &c, &sig, 50, t0),
             Err(GateError::Replay)
@@ -628,7 +656,7 @@ mod tests {
                 &gw.0,
                 &c,
                 &sig,
-                10 + DEFAULT_MAX_AGE_BLOCKS + 1,
+                100 + DEFAULT_MAX_AGE_BLOCKS + 1,
                 t0
             ),
             Err(GateError::Stale)
@@ -641,6 +669,7 @@ mod tests {
         let a = gateway(5);
         let mut g = ChallengeGate::new(
             identity(),
+            0,
             10,
             2,
             DEFAULT_MAX_AGE_BLOCKS,
@@ -650,21 +679,84 @@ mod tests {
         for n in 10..20u8 {
             let c = challenge(n);
             assert_eq!(
-                g.admit(None, &a.0, &c, &sign(&a.1, &a.0, &c), 10, t0),
+                g.admit(None, &a.0, &c, &sign(&a.1, &a.0, &c), 100, t0),
                 Err(GateError::Unregistered)
             );
         }
         for n in 1..=2u8 {
             let c = challenge(n);
             assert_eq!(
-                g.admit(entry(&a), &a.0, &c, &sign(&a.1, &a.0, &c), 10, t0),
+                g.admit(entry(&a), &a.0, &c, &sign(&a.1, &a.0, &c), 100, t0),
                 Ok(())
             );
         }
         let c3 = challenge(3);
         assert_eq!(
-            g.admit(entry(&a), &a.0, &c3, &sign(&a.1, &a.0, &c3), 10, t0),
+            g.admit(entry(&a), &a.0, &c3, &sign(&a.1, &a.0, &c3), 100, t0),
             Err(GateError::OverTotal)
+        );
+    }
+
+    /// GP3e: a head reported lower than one already seen cannot drop a nonce
+    /// that is still fresh, so the replay is refused.
+    #[test]
+    fn a_lower_reported_head_cannot_drop_a_nonce() {
+        let gw = gateway(5);
+        let mut g = gate(10);
+        let t0 = Instant::now();
+        let c = Challenge {
+            finalized_block: 40,
+            ..challenge(11)
+        };
+        let sig = sign(&gw.1, &gw.0, &c);
+        assert_eq!(g.admit(entry(&gw), &gw.0, &c, &sig, 50, t0), Ok(()));
+        // A stale read reports head 10. The nonce must still be remembered.
+        assert_eq!(
+            g.admit(entry(&gw), &gw.0, &c, &sig, 100, t0),
+            Err(GateError::Replay)
+        );
+    }
+
+    /// GP3e: a challenge admitted just before a restart, at a block up to the
+    /// skew ahead of the head, is refused after the restart, since its nonce is
+    /// gone. A challenge past the refusal line is admitted as usual.
+    #[test]
+    fn an_admitted_challenge_ahead_is_refused_after_a_restart() {
+        let gw = gateway(5);
+        let t0 = Instant::now();
+        let ahead = Challenge {
+            finalized_block: 60,
+            ..challenge(21)
+        };
+        let sig = sign(&gw.1, &gw.0, &ahead);
+        let mut before = gate(10);
+        assert_eq!(
+            before.admit(entry(&gw), &gw.0, &ahead, &sig, 50, t0),
+            Ok(())
+        );
+
+        // Restart at head 50: a new gate, with no nonces.
+        let mut after = ChallengeGate::new(
+            identity(),
+            50,
+            10,
+            1000,
+            DEFAULT_MAX_AGE_BLOCKS,
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            after.admit(entry(&gw), &gw.0, &ahead, &sig, 50, t0),
+            Err(GateError::BeforeStartup),
+            "the replay after a restart must be refused"
+        );
+        let past = Challenge {
+            finalized_block: 50 + DEFAULT_FUTURE_SKEW_BLOCKS + 1,
+            ..challenge(22)
+        };
+        let sig_p = sign(&gw.1, &gw.0, &past);
+        assert_eq!(
+            after.admit(entry(&gw), &gw.0, &past, &sig_p, 60, t0),
+            Ok(())
         );
     }
 }
