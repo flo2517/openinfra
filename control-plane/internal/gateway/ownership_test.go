@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -159,4 +161,203 @@ func readFull(c net.Conn, b []byte) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// vectorChallenge is the fixed challenge both sides use for the cross-language
+// check: every field is set, so a byte-order or length mistake shows up.
+func vectorChallenge() Challenge {
+	var c Challenge
+	for i := range c.Nonce {
+		c.Nonce[i] = byte(0x10 + i)
+		c.Genesis[i] = byte(0x20 + i)
+		c.Account[i] = byte(0x30 + i)
+		c.FinalizedBlockHash[i] = byte(0x40 + i)
+	}
+	c.Lease = 0x0102030405060708
+	c.FinalizedBlock = 0x1112131415161718
+	c.Address = "203.0.113.9:4443"
+	return c
+}
+
+type proofVector struct {
+	Seed           string `json:"seed_hex"`
+	PublicKey      string `json:"public_key_hex"`
+	Nonce          string `json:"nonce_hex"`
+	Genesis        string `json:"genesis_hex"`
+	Account        string `json:"account_hex"`
+	Lease          uint64 `json:"lease"`
+	FinalizedBlock uint64 `json:"finalized_block"`
+	BlockHash      string `json:"finalized_block_hash_hex"`
+	Address        string `json:"address"`
+	Message        string `json:"message_hex"`
+	Signature      string `json:"signature_hex"`
+}
+
+func toVector(t *testing.T, seed []byte, k *compositesig.PrivateKey, c Challenge, sig []byte) proofVector {
+	t.Helper()
+	return proofVector{
+		Seed:           hex.EncodeToString(seed),
+		PublicKey:      hex.EncodeToString(k.PublicKey()),
+		Nonce:          hex.EncodeToString(c.Nonce[:]),
+		Genesis:        hex.EncodeToString(c.Genesis[:]),
+		Account:        hex.EncodeToString(c.Account[:]),
+		Lease:          c.Lease,
+		FinalizedBlock: c.FinalizedBlock,
+		BlockHash:      hex.EncodeToString(c.FinalizedBlockHash[:]),
+		Address:        c.Address,
+		Message:        hex.EncodeToString(c.Message()),
+		Signature:      hex.EncodeToString(sig),
+	}
+}
+
+// TestWriteGoCrossVector regenerates testdata/endpoint-proof-go.json. It runs
+// only when OPENINFRA_WRITE_PROOF_VECTOR is set, so the committed file is
+// stable.
+func TestWriteGoCrossVector(t *testing.T) {
+	if os.Getenv("OPENINFRA_WRITE_PROOF_VECTOR") == "" {
+		t.Skip("set OPENINFRA_WRITE_PROOF_VECTOR=1 to regenerate the vector")
+	}
+	seed := bytes.Repeat([]byte{7}, compositesig.SeedSize)
+	k, err := compositesig.NewPrivateKey(compositesig.Composite65, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := vectorChallenge()
+	sig, err := Answer(k, c.Address, map[uint64]bool{c.Lease: true}, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ := json.MarshalIndent(toVector(t, seed, k, c, sig), "", "  ")
+	if err := os.WriteFile("testdata/endpoint-proof-go.json", append(out, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestVerifiesTheRustVector checks a signature made by the Rust responder
+// (agent-core/src/endpoint_proof.rs) against this Go verifier.
+func TestVerifiesTheRustVector(t *testing.T) {
+	raw, err := os.ReadFile("testdata/endpoint-proof-rust.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v proofVector
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	c := challengeFromVector(t, v)
+	if hex.EncodeToString(c.Message()) != v.Message {
+		t.Fatal("Go and Rust disagree on the message bytes")
+	}
+	pub, _ := hex.DecodeString(v.PublicKey)
+	sig, _ := hex.DecodeString(v.Signature)
+	if err := Verify(pub, c, sig); err != nil {
+		t.Fatalf("the Rust signature must verify in Go: %v", err)
+	}
+}
+
+func challengeFromVector(t *testing.T, v proofVector) Challenge {
+	t.Helper()
+	var c Challenge
+	for name, pair := range map[string]struct {
+		dst *[32]byte
+		src string
+	}{"nonce": {&c.Nonce, v.Nonce}, "genesis": {&c.Genesis, v.Genesis}, "account": {&c.Account, v.Account}, "block hash": {&c.FinalizedBlockHash, v.BlockHash}} {
+		b, err := hex.DecodeString(pair.src)
+		if err != nil || len(b) != 32 {
+			t.Fatalf("%s: bad hex", name)
+		}
+		copy(pair.dst[:], b)
+	}
+	c.Lease, c.FinalizedBlock, c.Address = v.Lease, v.FinalizedBlock, v.Address
+	return c
+}
+
+func TestProberRefusesABadPolicyTargetWithoutDialing(t *testing.T) {
+	p := NewProber(time.Now, false, map[string]bool{})
+	err := p.Probe(context.Background(), "169.254.169.254:80", nil, Challenge{})
+	if !errors.Is(err, ErrEndpointRefused) {
+		t.Fatalf("a metadata address must be refused before any dial, got %v", err)
+	}
+}
+
+func TestProberBacksOffAfterAFailure(t *testing.T) {
+	clk := time.Unix(1_700_000_000, 0)
+	now := func() time.Time { return clk }
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	go func() {
+		for {
+			c, err := silent.Accept()
+			if err != nil {
+				return
+			}
+			c.Close() // no answer: every probe fails
+		}
+	}()
+	p := NewProber(now, true, map[string]bool{})
+	ep := silent.Addr().String()
+	c := vectorChallenge()
+	k := testKey(t)
+	if err := p.Probe(context.Background(), ep, k.PublicKey(), c); err == nil {
+		t.Fatal("a silent endpoint must fail the probe")
+	}
+	if err := p.Probe(context.Background(), ep, k.PublicKey(), c); !errors.Is(err, ErrBackingOff) {
+		t.Fatalf("the next probe must back off, got %v", err)
+	}
+	clk = clk.Add(2 * time.Second)
+	if err := p.Probe(context.Background(), ep, k.PublicKey(), c); errors.Is(err, ErrBackingOff) {
+		t.Fatal("after the window the probe may run again")
+	}
+	if p.Failures(ep) != 2 {
+		t.Fatalf("want 2 failures, got %d", p.Failures(ep))
+	}
+}
+
+func TestChallengeLimiterBoundsOneSource(t *testing.T) {
+	clk := time.Unix(1_700_000_000, 0)
+	l := NewChallengeLimiter(func() time.Time { return clk }, 2, time.Minute)
+	if !l.Allow("a") || !l.Allow("a") {
+		t.Fatal("two challenges per window must be answered")
+	}
+	if l.Allow("a") {
+		t.Fatal("the third challenge from one source must be refused")
+	}
+	if !l.Allow("b") {
+		t.Fatal("another source is not affected")
+	}
+}
+
+func TestGlobalUnicastOnlyForIPv6(t *testing.T) {
+	for _, ep := range []string{"[fc00::1]:443", "[fe80::1]:443", "[ff02::1]:443", "[::1]:443", "[3fff::1]:443"} {
+		if err := validateEndpoint(ep, false, map[string]bool{}); !errors.Is(err, ErrEndpointRefused) {
+			t.Errorf("%s must be refused, got %v", ep, err)
+		}
+	}
+	if err := validateEndpoint("[2606:4700:4700::1111]:443", false, map[string]bool{}); err != nil {
+		t.Fatalf("a global unicast IPv6 literal must be accepted: %v", err)
+	}
+}
+
+func TestWideIPv6PrefixCapCountsAcrossSixtyFourBitSubnets(t *testing.T) {
+	g, err := New(Config{ListenAddr: "127.0.0.1:0", Group: []uint64{1},
+		Endpoints: map[uint64]string{1: "127.0.0.1:9"}, AllowLoopbackEndpoints: true,
+		Quorum: 1, Now: time.Now, MaxConnsPerWidePrefix: 2, MaxConnsPerSource: 100,
+		MaxNewPerSecond: 100, MaxNewPerSecondPerSource: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := sourceKey("[2001:db8:1:1::5]:1")
+	b := sourceKey("[2001:db8:1:2::5]:1") // another /64, same /48
+	if !g.admit(a) || !g.admit(b) {
+		t.Fatal("two connections in one /48 must be admitted")
+	}
+	if g.admit(sourceKey("[2001:db8:1:3::9]:1")) {
+		t.Fatal("a third connection from the same /48 must be refused")
+	}
+	if !g.admit(sourceKey("[2001:db8:2::5]:1")) {
+		t.Fatal("another /48 must not be affected")
+	}
 }
