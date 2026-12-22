@@ -82,6 +82,33 @@ func (t *Table) Record(obs Observation) bool {
 	return true
 }
 
+// Forget drops every observation of a lease at once. A revoked or deregistered
+// lease must stop routing at the next refresh, not when its deadlines run out.
+func (t *Table) Forget(lease uint64) int {
+	removed := 0
+	for k := range t.latest {
+		if k.lease == lease {
+			delete(t.latest, k)
+			removed++
+		}
+	}
+	return removed
+}
+
+// Prune drops observations whose deadline has passed, so the table keeps only
+// what can still matter (GW4). It reports how many entries were removed.
+func (t *Table) Prune() int {
+	now := t.cfg.Now()
+	removed := 0
+	for k, obs := range t.latest {
+		if !obs.Deadline.After(now) {
+			delete(t.latest, k)
+			removed++
+		}
+	}
+	return removed
+}
+
 // Routable reports whether a lease has at least Quorum distinct observers whose
 // latest accepted observation is healthy and still valid now.
 func (t *Table) Routable(lease uint64) bool {

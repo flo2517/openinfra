@@ -11,7 +11,7 @@ on:
       suites:
         description: >-
           Suite numbers to run, in order, separated by spaces. Allowed:
-          60 70 75 80 90 95 97. Suite 90 needs no extra setup; 60 and 70 need the
+          60 70 75 80 86 90 95 97 98. Suite 90 needs no extra setup; 60 and 70 need the
           on-chain scheduling flag, which this workflow sets for the whole run.
         required: true
         default: "60 70"
@@ -29,6 +29,11 @@ jobs:
   e2e:
     name: E2E suites on one stack
     runs-on: ubuntu-24.04
+    env:
+      # Build argument of the node image (blockchain/Dockerfile). It is part of
+      # the node cache key so two builds with different features never share
+      # a node cache. Empty on main, where the Dockerfile takes no feature flag.
+      NODE_FEATURES: ""
     timeout-minutes: 240
     steps:
       - name: Check out repository
@@ -43,7 +48,7 @@ jobs:
           REQUESTED: ${{ inputs.suites }}
         run: |
           set -euo pipefail
-          allowed="60 70 75 80 90 95 97"
+          allowed="60 70 75 80 86 90 95 97 98"
           names=()
           for token in $REQUESTED; do
             case " $allowed " in
@@ -57,7 +62,7 @@ jobs:
           [[ ${#names[@]} -gt 0 ]] || { echo "e2e-suites: no suites requested" >&2; exit 1; }
           onchain=false
           for n in "${names[@]}"; do
-            case "$n" in 60-*|70-*) onchain=true ;; esac
+            case "$n" in 60-*|70-*|86-*) onchain=true ;; esac
           done
           {
             echo "names=${names[*]}"
@@ -73,13 +78,35 @@ jobs:
             control-plane/go.sum
             protocol/generated/go/go.sum
 
-      - name: Restore the BuildKit build cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - name: Restore the node image cache (exact key)
+        id: restore-node
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/buildx-node-cache
+          # Exact key, no restore-keys: the node is compiled from blockchain/
+          # and its build arguments only. Branches restore only: the node cache
+          # is written on main alone (node-image-cache.yml), so a branch never
+          # adds its own ~1 GB copy to the repository's 10 GB cache.
+          key: buildx-node-v1-${{ hashFiles('blockchain/**') }}-${{ env.NODE_FEATURES }}
+
+      - name: Restore the other images' build cache
+        id: restore-other
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/buildx-cache
-          key: buildx-cache-${{ hashFiles('blockchain/**', 'control-plane/**', 'provider-agent/**', 'protocol/**', 'deployments/**', '**/Cargo.lock', '**/go.sum') }}
+          # Partial restore is allowed here: BuildKit matches layers by content,
+          # so an older cache only saves work. The Rust target cache is a
+          # BuildKit cache mount that this workflow does not save, so no stale
+          # cargo state can come back through this cache. Only main saves it.
+          key: buildx-cache-v2-${{ hashFiles('control-plane/**', 'provider-agent/**', 'protocol/**', 'deployments/**', '**/Cargo.lock', '**/go.sum') }}
           restore-keys: |
-            buildx-cache-
+            buildx-cache-v2-
+
+      - name: Compute the other images' cache key
+        id: keys
+        env:
+          OTHER_KEY: buildx-cache-v2-${{ hashFiles('control-plane/**', 'provider-agent/**', 'protocol/**', 'deployments/**', '**/Cargo.lock', '**/go.sum') }}
+        run: echo "other=$OTHER_KEY" >> "$GITHUB_OUTPUT"
 
       - name: Disk before the build
         run: |
@@ -90,6 +117,7 @@ jobs:
         uses: ./.github/actions/dev-stack
         with:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
+          node-cache-dir: ${{ runner.temp }}/buildx-node-cache
           onchain-scheduling: ${{ steps.plan.outputs.onchain }}
 
       - name: Check the runtime version served by the node
@@ -103,14 +131,49 @@ jobs:
           echo "source spec_version=$source_spec, served spec_version=$served_spec"
           [[ "$served_spec" == "$source_spec" ]] || { echo "e2e-suites: the node serves spec $served_spec, the source declares $source_spec" >&2; exit 1; }
 
-      - name: Run the requested suites in order
+      - name: Save the other images' build cache (main only, new key)
+        if: github.ref == 'refs/heads/main' && steps.restore-other.outputs.cache-matched-key != steps.keys.outputs.other
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/buildx-cache
+          key: ${{ steps.keys.outputs.other }}
+
+      - name: Run the requested suites, one after another
         env:
           NAMES: ${{ steps.plan.outputs.names }}
         run: |
-          set -o pipefail
+          set -uo pipefail
+          # Every requested suite runs, even after a failure. Each run is
+          # reported; the job ends red if any failed. Between suites, services a
+          # failed suite may have stopped (suite 70 stops the Control Plane for
+          # its no-control-plane row) are brought back with `compose up -d`.
+          failed=0
+          summary=""
           # shellcheck disable=SC2086 -- the names were validated above; word splitting is intended
-          E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
-            tests/e2e/run.sh $NAMES
+          for name in $NAMES; do
+            echo "::group::suite $name"
+            # E2E_FUNCTIONS is read by suite 98 only (its gate), as on main: set only when that suite runs.
+            fn=0
+            case " $name " in *" 98-"*) fn=1 ;; esac
+            E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
+              tests/e2e/run.sh "$name"
+            rc=$?
+            echo "::endgroup::"
+            if [[ $rc -eq 0 ]]; then
+              summary+="$name: PASS"$'\n'
+            else
+              summary+="$name: FAIL (exit $rc)"$'\n'
+              failed=1
+              echo "::warning::suite $name failed (exit $rc); restoring stopped services before the next suite"
+            fi
+            docker compose --env-file .env -f deployments/docker-compose.yml up -d >/dev/null 2>&1 || true
+          done
+          echo "Suite results:"
+          printf '%s' "$summary"
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            { echo "## E2E suite results"; printf '%s' "$summary" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$failed"
 
       - name: Collect the logs and reports (no secrets, no config)
         id: collect

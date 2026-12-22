@@ -81,21 +81,19 @@
 //!    "nothing usable here" -- only the CHAIN decides a lease is confirmed
 //!    or terminal, and the watcher's state guard reads it every cycle.
 //!
-//! **J3, stated (pull.rs's module doc names the boundary).** The push
-//! path's check 1 requires `Active`; an on-chain-scheduled lease is created
-//! `Created` and today only the Control Plane's bridge activates it -- the
-//! authority ADR-043 removes. This module does NOT require `Active` for the
-//! pull path, and the reasoning is the one pull.rs's doc asks the DEPLOY
-//! trigger to settle: J3 guards the PUSH path against a compromised Control
-//! Plane activating-or-not a lease at will; the pull path has no Control
-//! Plane in the loop. What authorizes a pull deploy instead is stronger: a
-//! FINALIZED `schedule_workload` decision that atomically reserved the
-//! provider's capacity and created the lease (ADR-038 §2's atomicity), read
-//! at the verified finalized head, naming this Agent, with the spec
-//! commitment matching. A `Created`-state on-chain-scheduled lease IS the
-//! chain's commitment; requiring a CP-signed activation would re-introduce
-//! the very authority this path exists to remove. The runtime's own
-//! confirmation gate agrees (OQ6: Created is confirmable).
+//! **J3, stated (pull.rs's module doc names the boundary).** Since ADR-045
+//! Amendment 2 (issue #337) the push path's check 1 accepts `Created | Active`
+//! too: an on-chain-scheduled lease is created `Created` and the PROVIDER
+//! activates it itself (`activate_lease`, signed by the Agent after the
+//! workload is RUNNING -- submit.rs), no longer the Control Plane's root-key
+//! bridge. This module therefore never needed `Active` for the pull path, and
+//! the reasoning is the one pull.rs's doc asks the DEPLOY trigger to settle:
+//! what authorizes a pull deploy is a FINALIZED `schedule_workload` decision
+//! that atomically reserved the provider's capacity and created the lease
+//! (ADR-038 §2's atomicity), read at the verified finalized head, naming this
+//! Agent, with the spec commitment matching. A `Created`-state on-chain-
+//! scheduled lease IS the chain's commitment. The runtime's own confirmation
+//! gate agrees (OQ6: Created is confirmable).
 //!
 //! **Bounds.** Per delivery attempt: one pass over ≤2 on-chain locators +
 //! the operator-configured mailboxes, each GET bounded by the HTTP client's
@@ -118,8 +116,9 @@ use crate::verifier::{ChainError, ChainVerifier};
 /// DeployRequest fields this build understands (agent.proto). No must-understand block is
 /// supported yet, so every v3 spec (one carrying 17, 18 or 19) is refused.
 /// The DeployRequest fields this build supports. Field 17 is not one of them until
-/// the mirror is wired: a spec carrying it is refused (ADR-077, F17-1).
-pub const SUPPORTED_DEPLOY_FIELDS: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16];
+/// the mirror is wired: a spec carrying it is refused (ADR-077, F17-1). Field 18 is the
+/// function block (ADR-045 Amendment 5): it is admitted only to the function table.
+pub const SUPPORTED_DEPLOY_FIELDS: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 18];
 
 /// The ADR-045 §4 size bound on an envelope (256 KiB): a larger answer is
 /// refused, never buffered (the mailbox enforces the same bound on Put;
@@ -159,6 +158,15 @@ pub struct VerifiedSpec {
     /// estimate's block anchor.
     pub head_number: u64,
     pub head_hash: [u8; 32],
+}
+
+impl VerifiedSpec {
+    /// The tenant the workload belongs to: the account that committed this
+    /// spec, read from the finalized lease whose `resource_hash` the spec
+    /// matches.
+    pub fn tenant(&self) -> agent_core::TenantAccount {
+        agent_core::TenantAccount::from_committed_lease(self.lease.consumer)
+    }
 }
 
 /// The deploy hook: implemented above this crate (agent-api's
@@ -577,7 +585,7 @@ impl SpecDelivery {
     /// its trailing NULs, validated like an operator-configured mailbox. A
     /// locator that fails validation is skipped loudly (chain data is
     /// untrusted input like any mailbox answer).
-    async fn onchain_locators(&self, lease_id: u64) -> Result<Vec<String>, ChainError> {
+    pub async fn onchain_locators(&self, lease_id: u64) -> Result<Vec<String>, ChainError> {
         let value = self
             .verifier
             .read_storage_finalized(&codec::delivery_locators_storage_key(lease_id))
@@ -902,16 +910,16 @@ impl HostResolver for SystemHostResolver {
 /// mailbox still sees the URL the tenant named), and its path prefix (a
 /// base may carry one) is preserved in the URL.
 #[derive(Debug, Clone)]
-struct DialTarget {
+pub(crate) struct DialTarget {
     /// `http://ip:port` (IPv6 bracketed): the URL origin the socket
     /// connects to -- the checked IP, verbatim.
-    base: String,
+    pub(crate) base: String,
     /// The locator's path prefix ("" when none): kept between the origin
     /// and `/envelopes/{id}` exactly as the configured URL carried it.
-    path: String,
+    pub(crate) path: String,
     /// The locator's original authority (`host` or `host:port`): the
     /// `Host` header of the GET.
-    host_header: String,
+    pub(crate) host_header: String,
 }
 
 /// Resolves + policy-checks one on-chain locator and returns its dial
@@ -921,7 +929,7 @@ struct DialTarget {
 /// refuses the locator in full), and the FIRST answer is what gets
 /// dialled -- the hostname is never handed to the HTTP client, so a
 /// second, rebound, DNS answer can never reach the socket.
-async fn resolve_locator_target(
+pub(crate) async fn resolve_locator_target(
     resolver: &dyn HostResolver,
     allow_non_public_locators_dev: bool,
     base: &str,
@@ -1505,6 +1513,36 @@ mod tests {
         assert!(matches!(outcome, DeliveryOutcome::Nothing), "{outcome:?}");
         assert!(started.elapsed() <= DELIVERY_ATTEMPT_TIMEOUT + Duration::from_secs(1));
         assert!(handler.specs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_verified_spec_names_the_lease_consumer_as_its_tenant() {
+        let lease_id = 7u64;
+        // A payload that scans as proto3: field 1, 62 bytes.
+        let mut spec = vec![0xa5u8; 32];
+        spec.extend_from_slice(&[0x0a, 62]);
+        spec.extend_from_slice(&[b'x'; 62]);
+        let (chain, private, envelope) = scheduled_lease(lease_id, &spec);
+        let port = spawn_mailbox("200 OK", envelope).await;
+        let handler = Arc::new(RecordingHandler {
+            specs: Mutex::new(Vec::new()),
+        });
+        let delivery = SpecDelivery::new(
+            chain as Arc<dyn ChainVerifier>,
+            private,
+            vec![format!("http://127.0.0.1:{port}")],
+            Arc::clone(&handler) as Arc<dyn VerifiedSpecHandler>,
+        )
+        .expect("delivery builds");
+
+        delivery.try_deliver(lease_id).await.expect("attempt");
+
+        let specs = handler.specs.lock().unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(
+            specs[0].tenant(),
+            agent_core::TenantAccount::from_committed_lease([0x22; 32])
+        );
     }
 
     /// The minimal HTTP/1.1 responder (the pull.rs fixture's shape): every

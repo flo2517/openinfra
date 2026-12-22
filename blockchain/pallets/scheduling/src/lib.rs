@@ -154,6 +154,10 @@ pub trait LeaseCreator<AccountId, BlockNumber> {
     /// schedule_workload creates both atomically, and pallet-lease never
     /// removes a lease).
     fn lease_state(lease_id: u64) -> Option<LeaseState>;
+    /// Ends the term of a lease that never started (ADR-045 Amendment 2:
+    /// after abandonment there is no lease left to activate). A no-op for
+    /// a lease in any other state.
+    fn close_unstarted_lease(lease_id: u64);
 }
 
 /// The mirror-maintenance seam (ADR-038 §3): pallet-resource-market and
@@ -869,8 +873,8 @@ pub mod pallet {
         /// a marker written after (or without a provable) terminalization
         /// would make that duration meaningless -- and would let a
         /// provider retroactively manufacture deployment evidence for a
-        /// lease it let die. Created, Active, and Disputed remain
-        /// confirmable: Disputed is NOT terminal (pallet-lease's only
+        /// lease it let die. A Created lease is refused too
+        /// (LeaseNotStarted). Disputed is NOT terminal (pallet-lease's only
         /// exit from it is Completed), and what gates settlement of a
         /// disputed lease is ADR-047 Amendment 1's payment conditions --
         /// not the marker. Refusing to confirm Disputed leases would
@@ -895,6 +899,9 @@ pub mod pallet {
         /// hold's own TokenError detail is not part of this pallet's
         /// error space; the named refusal is.
         InsufficientDepositFunds,
+        /// The lease is still `Created`: the provider activates it before
+        /// confirming its deployment (see ensure_lease_confirmable).
+        LeaseNotStarted,
     }
 
     #[pallet::call]
@@ -1227,6 +1234,8 @@ pub mod pallet {
 
             T::CapacityLedger::release(&record.provider, record.cpu, record.ram, record.storage);
             ScheduledLeases::<T>::remove(lease_id);
+            // Abandonment ends the lease: it can no longer be activated.
+            T::LeaseCreator::close_unstarted_lease(lease_id);
             // ADR-045 §4 (issue #229 slice 2): the delivery locators die
             // with the workload's scheduling record. Abandonment IS an
             // end for the workload -- and the ONLY end a record-less
@@ -1343,9 +1352,8 @@ pub mod pallet {
         /// into an error.
         ///
         /// OQ6's gate (issue #228 Phase A follow-up, ADR-047 §4): the
-        /// lease must be alive on-chain (Created, Active, or Disputed --
-        /// see Error::LeaseTerminalOrExpired for why Disputed stays
-        /// confirmable). A terminal or state-less lease is refused: the
+        /// lease must have started (Active or Disputed -- `Created` is
+        /// refused with `LeaseNotStarted`; see ensure_lease_confirmable). A terminal or state-less lease is refused: the
         /// marker feeds settle_provider_reward's eligibility, and §4's
         /// duration runs FROM this marker's block TO the terminal block,
         /// so confirming after (or without provable) terminalization
@@ -1413,10 +1421,15 @@ pub mod pallet {
     impl<T: Config> Pallet<T> {
         /// OQ6's confirmation gate (issue #228 Phase A follow-up;
         /// ADR-047 §4's duration input): the deploy-confirmation marker
-        /// may only be WRITTEN while the lease is alive on-chain --
-        /// Created, Active, or Disputed. Completed and Expired are
-        /// terminal (pallet-lease's transition table offers no exit from
-        /// them), and a missing state record fails closed: a scheduling
+        /// may only be WRITTEN once the lease has started and before it
+        /// ends -- Active or Disputed.
+        ///
+        /// `Created` is refused: the marker records the deployment of a
+        /// started lease. The provider activates first (`activate_lease`),
+        /// then confirms.
+        ///
+        /// Completed and Expired are terminal (pallet-lease's transition
+        /// table offers no exit from them), and a missing state record fails closed: a scheduling
         /// record without a lease record is an inconsistency, not a
         /// confirmable lease (it cannot arise in production --
         /// schedule_workload creates both atomically and pallet-lease
@@ -1448,13 +1461,13 @@ pub mod pallet {
         /// terminalized (ADR-044 §6's restart safety, and the same
         /// replay-first convention #250 settled for confirm_deployed).
         fn ensure_lease_confirmable(lease_id: u64) -> Result<(), Error<T>> {
-            let state =
-                T::LeaseCreator::lease_state(lease_id).ok_or(Error::<T>::LeaseTerminalOrExpired)?;
-            ensure!(
-                !matches!(state, LeaseState::Completed | LeaseState::Expired),
-                Error::<T>::LeaseTerminalOrExpired
-            );
-            Ok(())
+            match T::LeaseCreator::lease_state(lease_id) {
+                Some(LeaseState::Active | LeaseState::Disputed) => Ok(()),
+                Some(LeaseState::Created) => Err(Error::<T>::LeaseNotStarted),
+                Some(LeaseState::Completed | LeaseState::Expired) | None => {
+                    Err(Error::<T>::LeaseTerminalOrExpired)
+                }
+            }
         }
 
         /// ADR-047 §4's terminal-block registration entry: records the

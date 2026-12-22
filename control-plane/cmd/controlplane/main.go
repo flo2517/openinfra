@@ -226,7 +226,7 @@ func run() error {
 	// exactly the "operated, monitored, and rolled back independently"
 	// property ADR-039 §11 calls for. registrar already implements
 	// eventlog.Signer (blockchainbridge/eventsigning.go): the identical
-	// Ed25519 bridge-account key EnsureActive/EnsureLeaseActive/
+	// Ed25519 bridge-account key EnsureActive/EnsureLeaseCreated/
 	// EnsureLeaseCompleted already sign every on-chain extrinsic with,
 	// reused here for Control-Plane-originated event_log entries per
 	// ADR-039 §3 -- no new key infrastructure.
@@ -237,6 +237,8 @@ func run() error {
 	// whatever event_log history already exists even if this specific
 	// Control Plane process is presently not appending to it.
 	eventLogRepository := eventlog.NewPostgresRepository(pool)
+	// ADR-039 §8: acks from the Control Plane's own key never gate pruning.
+	eventLogRepository.SetControlPlaneKey(registrar.PublicKey())
 	// Parsed as a real boolean (strconv.ParseBool: 1/t/TRUE/true/... and
 	// their negatives), not compared against the literal "true": a
 	// case-sensitive equality check silently DISABLED the audit log for

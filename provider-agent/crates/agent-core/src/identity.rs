@@ -81,6 +81,12 @@ impl Ed25519IdentityManager {
 
     /// Path of the ML-DSA seed that completes this identity into the
     /// ADR-050 composite key: the Ed25519 key file's path plus `.mldsa`.
+    /// The Ed25519 seed of the provider key. The tenant listener builds its
+    /// certificate from it (ADR-067 §1); nothing else reads it.
+    pub fn ed25519_seed(&self) -> [u8; 32] {
+        self.signing_key.to_bytes()
+    }
+
     pub fn mldsa_seed_path(&self) -> PathBuf {
         let mut path = self.key_path.clone().into_os_string();
         path.push(".mldsa");

@@ -9,6 +9,12 @@ inputs:
   buildx-cache-dir:
     description: Host directory for the BuildKit local cache (must be restored before this action)
     required: true
+  node-cache-dir:
+    description: >-
+      Host directory for the node image's BuildKit cache (its own restore with
+      an exact key). Empty uses buildx-cache-dir.
+    required: false
+    default: ""
   onchain-scheduling:
     description: Value for OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED in .env (true or false)
     required: false
@@ -48,6 +54,7 @@ runs:
       shell: bash
       env:
         BUILDX_CACHE_DIR: ${{ inputs.buildx-cache-dir }}
+        BUILDX_NODE_CACHE_DIR: ${{ inputs.node-cache-dir }}
         # Compose 5 builds through bake by default, and bake refuses the local
         # cache directory without an fs entitlement (run 50854086793). Classic
         # `docker buildx build` takes the same cache flags without it.
@@ -55,4 +62,5 @@ runs:
       run: |
         set -euo pipefail
         mkdir -p "$BUILDX_CACHE_DIR"
+        if [[ -n "$BUILDX_NODE_CACHE_DIR" ]]; then mkdir -p "$BUILDX_NODE_CACHE_DIR"; fi
         make dev-up COMPOSE_EXTRA="-f deployments/docker-compose.ci-cache.yml"

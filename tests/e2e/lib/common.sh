@@ -394,8 +394,27 @@ prepare_agent_for_bonded_join() {
   log "$label agent funded ($agent_account) for a bonded join"
 }
 
+# write_functions_section <file> <tenant_port>: the config block that turns on
+# reserved-lease functions (ADR-061 Stage 1) and the tenant listener, on loopback only,
+# with the delivered-function caps set (no static lease in the suite, so the caps are
+# required). Used by suite 98 only; nothing else calls it.
+write_functions_section() {
+  local file="$1" port="$2"
+  [[ "$port" =~ ^[0-9]+$ ]] || { log "write_functions_section: the port must be a number"; return 1; }
+  cat >"$file" <<YAML
+functions:
+  enabled: true
+  reserved: []
+  max_delivered: 4
+  max_delivered_memory_mb: 512
+tenant_listener:
+  enabled: true
+  address: 127.0.0.1:${port}
+YAML
+}
+
 start_provider_agent() {
-  local work_dir="$1" listen_port="$2" storage_section="${3:-}"
+  local work_dir="$1" listen_port="$2" storage_section="${3:-}" extra_section="${4:-}"
   mkdir -p "$work_dir"
   register_cleanup "rm -rf \"$work_dir\""
   (
@@ -410,6 +429,12 @@ start_provider_agent() {
     sed -i '/^storage:/,$d' "$work_dir/config.yaml"
     cat "$storage_section" >>"$work_dir/config.yaml"
     grep -q "^  enabled: true$" "$work_dir/config.yaml" || { log "the storage section was not written"; return 1; }
+  fi
+
+  # Optional extra top-level config (suite 98's functions and loopback tenant listener).
+  # Appended before the join; empty by default, so no other suite changes.
+  if [[ -n "$extra_section" ]]; then
+    cat "$extra_section" >>"$work_dir/config.yaml"
   fi
 
   # ADR-036 §1 / ADR-049: becoming ACTIVE needs the provider's own bond, which
@@ -438,6 +463,14 @@ start_provider_agent() {
   fi
   register_cleanup "redis_exec DEL \"openinfra:heartbeat:$provider_id\" >/dev/null 2>&1 || true"
   register_cleanup "psql_exec \"DELETE FROM provider_chain_registrations WHERE provider_id='$provider_id'; DELETE FROM provider_join_completions WHERE provider_id='$provider_id'; DELETE FROM provider_join_challenges WHERE provider_id='$provider_id'; DELETE FROM providers WHERE provider_id='$provider_id';\" >/dev/null 2>&1 || true"
+
+  # A suite whose daemon must read the chain (95: the storage node checks a read
+  # grant's lease there) sets E2E_AGENT_CHAIN_MODE for that agent.
+  if [[ -n "${E2E_AGENT_CHAIN_MODE:-}" ]]; then
+    sed -i "s/^  chain_mode: off$/  chain_mode: ${E2E_AGENT_CHAIN_MODE}/" "$work_dir/config.yaml"
+    grep -q "^  chain_mode: ${E2E_AGENT_CHAIN_MODE}$" "$work_dir/config.yaml" \
+      || { log "config.yaml: chain_mode was not set to ${E2E_AGENT_CHAIN_MODE}"; return 1; }
+  fi
 
   eval "$(agent_server_tls_env)"
   # `exec` here, not `cd ... && agent-cli start`: without it, bash forks a
@@ -688,7 +721,7 @@ start_chain_verify_agent() {
 # operator-configured mailbox). Echoes the provider_id on success, non-zero
 # on failure.
 start_chain_mode_agent() {
-  local work_dir="$1" listen_port="$2" chain_spec_path="$3" pid_file="$4" mode="$5" mailboxes_url="${6:-}"
+  local work_dir="$1" listen_port="$2" chain_spec_path="$3" pid_file="$4" mode="$5" mailboxes_url="${6:-}" extra_section="${7:-}"
   [[ "$mode" == "verify" || "$mode" == "pull" ]] || {
     log "start_chain_mode_agent: unknown chain mode '$mode' (verify|pull)"
     return 1
@@ -745,6 +778,11 @@ start_chain_mode_agent() {
       grep -q "^  mailboxes: \[${mailboxes_url}\]$" config.yaml || { echo "config.yaml: mailboxes was not set to ${mailboxes_url}" >&2; exit 1; }
     fi
   )
+
+  # Optional extra top-level config (suite 98's functions block); empty by default.
+  if [[ -n "$extra_section" ]]; then
+    cat "$extra_section" >>"$work_dir/config.yaml"
+  fi
 
   # ADR-046 §2 operational float, BEFORE the join (owner decision
   # 2026-12-09, B2 option 1 -- ADR-044 Amendment 1 rule 5: "No Control

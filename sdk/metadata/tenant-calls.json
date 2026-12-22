@@ -17,7 +17,10 @@
       "index": 12,
       "calls": [
         {"name": "create_lease", "index": 0, "args": [{"name": "lease_id", "type": "u64"}, {"name": "provider", "type": "AccountId32"}, {"name": "resource_hash", "type": "[u8; 32]"}, {"name": "duration", "type": "u32"}]},
-        {"name": "update_lease_state", "index": 1, "args": [{"name": "lease_id", "type": "u64"}, {"name": "new_state", "type": "LeaseState"}]},
+        {"name": "activate_lease", "index": 3, "args": [{"name": "lease_id", "type": "u64"}]},
+        {"name": "expire_lease", "index": 4, "args": [{"name": "lease_id", "type": "u64"}]},
+        {"name": "dispute_lease", "index": 5, "args": [{"name": "lease_id", "type": "u64"}, {"name": "reason_hash", "type": "[u8; 32]"}]},
+        {"name": "resolve_lease_dispute", "index": 6, "args": [{"name": "lease_id", "type": "u64"}]},
         {"name": "request_completion", "index": 2, "args": [{"name": "lease_id", "type": "u64"}]}
       ]
     }

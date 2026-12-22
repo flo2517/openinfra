@@ -189,7 +189,7 @@ fn peer(public_key: Key, slot: u8, port: u16) -> Peer {
         public_key,
         slot,
         endpoint: Some(format!("{ENDPOINT}:{port}").parse().unwrap()),
-        preshared_key: Some(Key([42; 32])),
+        preshared_key: Key([42; 32]),
     }
 }
 

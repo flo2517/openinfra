@@ -153,6 +153,10 @@ services:
       - --rpc-port=9944
       - --rpc-methods=safe
       - --rpc-cors=all
+      # Dev-only browser light client (console C0, ADR-063): smoldot in a browser can
+      # only dial WebSocket, so the node also listens on ws. The host binds loopback only.
+      - --listen-addr=/ip4/0.0.0.0/tcp/30333
+      - --listen-addr=/ip4/0.0.0.0/tcp/30335/ws
       - --prometheus-external
     environment:
       OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE: /run/openinfra-chain/bridge-public.hex
@@ -178,6 +182,7 @@ services:
     ports:
       - "127.0.0.1:9944:9944"
       - "127.0.0.1:30333:30333"
+      - "127.0.0.1:30335:30335"
     volumes:
       - substrate-data:/var/lib/openinfra
       - ./local/chain:/run/openinfra-chain:ro
@@ -319,6 +324,33 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  # ADR-079: loads the workload network policy in the Docker host's network
+  # namespace and reloads it, so a firewall reload does not leave the host
+  # without it. It holds NET_ADMIN over the host network and nothing else; the
+  # Agents only check the result, and refuse to deploy without it.
+  workload-network-policy:
+    build:
+      context: ..
+      dockerfile: provider-agent/Dockerfile
+    entrypoint: ["/usr/local/bin/openinfra-agent", "network-policy", "apply", "--watch", "10"]
+    network_mode: host
+    user: "0:0"
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      OPENINFRA_WORKLOAD_ALLOW: ${PROVIDER_AGENT_WORKLOAD_ALLOW:-}
+    healthcheck:
+      test: ["CMD", "nft", "list", "table", "inet", "openinfra_isolation"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
   provider-agent:
     build:
       context: ..
@@ -374,6 +406,8 @@ services:
       control-plane:
         condition: service_healthy
       docker-socket-proxy:
+        condition: service_healthy
+      workload-network-policy:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "/usr/local/bin/openinfra-agent-healthcheck"]
@@ -462,6 +496,8 @@ services:
         condition: service_healthy
       docker-socket-proxy:
         condition: service_healthy
+      workload-network-policy:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "/usr/local/bin/openinfra-agent-healthcheck"]
       interval: 5s
@@ -521,6 +557,8 @@ services:
       control-plane:
         condition: service_healthy
       docker-socket-proxy:
+        condition: service_healthy
+      workload-network-policy:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "/usr/local/bin/openinfra-agent-healthcheck"]
