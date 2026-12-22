@@ -1193,6 +1193,38 @@ pub mod pallet {
     #[pallet::getter(fn treasury_account)]
     pub type TreasuryAccount<T: Config> = StorageValue<_, T::AccountId, OptionQuery>;
 
+    /// What a new chain starts with. Both fields left out keeps the storage
+    /// defaults: `DefaultFeeBasisPoints` and no treasury, a state in which no
+    /// escrow can be settled. The chain spec builders refuse that state; this
+    /// build step only refuses a fee written out with no account, or above
+    /// `MaxFeeBasisPoints`.
+    #[pallet::genesis_config]
+    #[derive(frame_support::DefaultNoBound)]
+    pub struct GenesisConfig<T: Config> {
+        pub treasury_account: Option<T::AccountId>,
+        pub fee_basis_points: Option<u16>,
+    }
+
+    #[pallet::genesis_build]
+    impl<T: Config> BuildGenesisConfig for GenesisConfig<T> {
+        fn build(&self) {
+            if let Some(fee) = self.fee_basis_points {
+                assert!(
+                    fee <= T::MaxFeeBasisPoints::get(),
+                    "escrow genesis: the fee is above MaxFeeBasisPoints"
+                );
+                assert!(
+                    fee == 0 || self.treasury_account.is_some(),
+                    "escrow genesis: a non-zero fee needs a treasury account"
+                );
+                FeeBasisPoints::<T>::put(fee);
+            }
+            if let Some(account) = &self.treasury_account {
+                TreasuryAccount::<T>::put(account);
+            }
+        }
+    }
+
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {

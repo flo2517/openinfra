@@ -2952,6 +2952,14 @@ pub mod genesis_config_presets {
             sudo: SudoConfig {
                 key: Some(sp_keyring::Sr25519Keyring::Alice.to_account_id())
             },
+            // Without a treasury that exists no escrow can be settled
+            // (ADR-030).
+            balances: pallet_balances::GenesisConfig {
+                balances: vec![(sp_keyring::Sr25519Keyring::Alice.to_account_id(), 1_000_000)]
+            },
+            escrow: pallet_escrow::GenesisConfig {
+                treasury_account: Some(sp_keyring::Sr25519Keyring::Alice.to_account_id())
+            },
         })
     }
     pub fn get_preset(id: &PresetId) -> Option<Vec<u8>> {
@@ -2985,6 +2993,36 @@ mod tests {
     use super::*;
     use codec::Encode;
     use polkadot_sdk::sp_runtime::traits::TxBaseImplication;
+
+    /// A chain with a fee and no treasury account that exists can settle no
+    /// escrow (ADR-030): no named preset may start that way.
+    #[test]
+    fn every_genesis_preset_starts_with_a_treasury_that_exists() {
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        for name in genesis_config_presets::preset_names() {
+            let patch: serde_json::Value = serde_json::from_slice(
+                &genesis_config_presets::get_preset(&name).expect("the preset exists"),
+            )
+            .expect("the preset is JSON");
+            // As a chain spec does: the patch over the default configuration.
+            let mut full = serde_json::to_value(RuntimeGenesisConfig::default())
+                .expect("the default configuration serializes");
+            for (pallet, fields) in patch.as_object().expect("the preset is an object") {
+                for (field, value) in fields.as_object().expect("a pallet's fields") {
+                    full[pallet][field] = value.clone();
+                }
+            }
+            let config: RuntimeGenesisConfig =
+                serde_json::from_value(full).expect("the preset is a genesis config");
+            let mut ext: sp_io::TestExternalities =
+                config.build_storage().expect("the preset builds").into();
+            ext.execute_with(|| {
+                let treasury =
+                    pallet_escrow::TreasuryAccount::<Runtime>::get().expect("a treasury is set");
+                assert!(System::account_exists(&treasury));
+            });
+        }
+    }
 
     /// ADR-049 Amendment 3's pin: the DEFAULT build carries ADR-049 §1's
     /// governance periods (about 3 hours of voting, about 1 day of timelock).

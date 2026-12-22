@@ -5182,3 +5182,47 @@ fn release_payout_is_refused_while_paused_or_unsigned() {
         assert_noop!(release_call(), crate::Error::<Test>::Paused);
     });
 }
+
+fn genesis(
+    treasury_account: Option<u64>,
+    fee_basis_points: Option<u16>,
+) -> sp_io::TestExternalities {
+    let mut storage = frame_system::GenesisConfig::<Test>::default()
+        .build_storage()
+        .unwrap();
+    crate::GenesisConfig::<Test> {
+        treasury_account,
+        fee_basis_points,
+    }
+    .assimilate_storage(&mut storage)
+    .unwrap();
+    storage.into()
+}
+
+#[test]
+fn genesis_stores_the_treasury_and_the_fee_it_is_given() {
+    genesis(Some(9), Some(250)).execute_with(|| {
+        assert_eq!(Escrow::treasury_account(), Some(9));
+        assert_eq!(Escrow::fee_basis_points(), 250);
+    });
+    genesis(Some(9), None).execute_with(|| {
+        assert_eq!(Escrow::treasury_account(), Some(9));
+        assert_eq!(Escrow::fee_basis_points(), 100);
+    });
+    genesis(None, Some(0)).execute_with(|| {
+        assert_eq!(Escrow::treasury_account(), None);
+        assert_eq!(Escrow::fee_basis_points(), 0);
+    });
+}
+
+#[test]
+#[should_panic(expected = "a non-zero fee needs a treasury account")]
+fn genesis_refuses_a_written_fee_with_no_treasury() {
+    genesis(None, Some(100));
+}
+
+#[test]
+#[should_panic(expected = "the fee is above MaxFeeBasisPoints")]
+fn genesis_refuses_a_fee_above_the_cap() {
+    genesis(Some(9), Some(2_001));
+}
