@@ -540,6 +540,7 @@ func (c *Client) WaitForScheduledWorkload(
 // FinalizedLease is the lease record the delivery step needs.
 type FinalizedLease struct {
 	Provider     [32]byte
+	Consumer     [32]byte
 	ResourceHash [32]byte
 	State        byte
 	Start, End   uint32
@@ -561,6 +562,7 @@ func (c *Client) Lease(ctx context.Context, leaseID uint64) (FinalizedLease, boo
 		return lease, false, fmt.Errorf("tenantclient: Leases[%d] is %d bytes, expected exactly 105", leaseID, len(value))
 	}
 	copy(lease.Provider[:], value[:32])
+	copy(lease.Consumer[:], value[32:64])
 	copy(lease.ResourceHash[:], value[64:96])
 	lease.Start = binary.LittleEndian.Uint32(value[96:100])
 	lease.End = binary.LittleEndian.Uint32(value[100:104])
