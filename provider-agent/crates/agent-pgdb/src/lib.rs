@@ -109,6 +109,32 @@ pub fn check_server_pin(cert_pem: &[u8], server_key: &[u8]) -> Result<(), PgErro
     Ok(())
 }
 
+/// DP16 revision 3.2: the private key matches the certificate. The check uses the same provider the
+/// Agent's TLS uses. "Unknown" (the key type cannot say what its public key is) is a refusal, never a match.
+pub fn check_server_key_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<(), PgError> {
+    let refused =
+        |why: &str| PgError::Refused(format!("the server key does not start the database: {why}"));
+    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut &cert_pem[..])
+            .collect::<Result<_, _>>()
+            .map_err(|_| refused("the certificate is not PEM"))?;
+    if certs.is_empty() {
+        return Err(refused("no certificate"));
+    }
+    let key = rustls_pemfile::private_key(&mut &key_pem[..])
+        .map_err(|_| refused("the key is not PEM"))?
+        .ok_or_else(|| refused("no private key"))?;
+    let provider = agent_tls::openinfra_crypto_provider();
+    let certified = rustls::sign::CertifiedKey::from_der(certs, key, &provider)
+        .map_err(|_| refused("the key does not load or does not match the certificate"))?;
+    match certified.keys_match() {
+        Ok(()) => Ok(()),
+        Err(_) => Err(refused(
+            "the key does not match the certificate, or cannot be checked",
+        )),
+    }
+}
+
 /// Length of the padded base64 text of `bytes` bytes.
 fn base64_len(bytes: usize) -> usize {
     bytes.div_ceil(3) * 4
@@ -613,5 +639,30 @@ mod pin_tests {
         assert!(check_server_pin(cert_pem.as_bytes(), &other).is_err());
         assert!(check_server_pin(cert_pem.as_bytes(), &pin[..31]).is_err());
         assert!(check_server_pin(b"not a certificate", &pin).is_err());
+    }
+}
+
+#[cfg(test)]
+mod key_pair_tests {
+    use super::*;
+
+    #[test]
+    fn a_key_from_another_certificate_is_refused() {
+        let first = rcgen::generate_simple_self_signed(vec!["db.test".to_string()]).expect("first");
+        let second =
+            rcgen::generate_simple_self_signed(vec!["db.test".to_string()]).expect("second");
+        let cert = first.cert.pem();
+        assert!(
+            check_server_key_pair(cert.as_bytes(), first.key_pair.serialize_pem().as_bytes())
+                .is_ok()
+        );
+        assert!(
+            check_server_key_pair(cert.as_bytes(), second.key_pair.serialize_pem().as_bytes())
+                .is_err()
+        );
+        assert!(
+            check_server_key_pair(b"not pem", first.key_pair.serialize_pem().as_bytes()).is_err()
+        );
+        assert!(check_server_key_pair(cert.as_bytes(), b"not a key").is_err());
     }
 }
