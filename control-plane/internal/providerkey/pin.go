@@ -22,7 +22,7 @@ var ErrOldPinFormat = errors.New("providerkey: the pin file is in the old single
 
 type pinEntry struct {
 	GenesisHex            string `json:"genesis_hex"`
-	ProviderEd25519Hex    string `json:"provider_ed25519_hex"`
+	ProviderAccountHex    string `json:"provider_account_hex"`
 	CompositePublicKeyHex string `json:"composite_public_key_hex"`
 }
 
@@ -31,7 +31,9 @@ type pinFile struct {
 	Pins    []pinEntry `json:"pins"`
 }
 
-// CheckPin pins the composite key of one provider on one chain at path, on first use.
+// CheckPin pins the composite key of one provider account on one chain at path, on first use.
+// The account is the chain's provider id, so the pin follows the provider's record and not
+// its signing key.
 // Each (genesis, provider) has its own pin, so a file can hold several providers and a
 // read of another provider's lease is never mistaken for a key change. A different key
 // for the same (genesis, provider) is ErrPinChanged, unless acceptChange is set, in which
@@ -57,7 +59,7 @@ func CheckPin(path string, genesis [32]byte, provider []byte, pub []byte, accept
 		file = pinFile{Version: pinVersion}
 	}
 	for i, entry := range file.Pins {
-		if entry.GenesisHex != genesisHex || entry.ProviderEd25519Hex != providerHex {
+		if entry.GenesisHex != genesisHex || entry.ProviderAccountHex != providerHex {
 			continue
 		}
 		if entry.CompositePublicKeyHex == current {
@@ -69,7 +71,7 @@ func CheckPin(path string, genesis [32]byte, provider []byte, pub []byte, accept
 		file.Pins[i].CompositePublicKeyHex = current
 		return writePin(path, file)
 	}
-	file.Pins = append(file.Pins, pinEntry{GenesisHex: genesisHex, ProviderEd25519Hex: providerHex, CompositePublicKeyHex: current})
+	file.Pins = append(file.Pins, pinEntry{GenesisHex: genesisHex, ProviderAccountHex: providerHex, CompositePublicKeyHex: current})
 	return writePin(path, file)
 }
 

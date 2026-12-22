@@ -108,7 +108,7 @@ func runLogs(args []string) error {
 	if err != nil {
 		return fmt.Errorf("key statement: %w", err)
 	}
-	if err := providerkey.CheckPin(*pinPath, genesis, chainKey[:], composite, *acceptChangedKey); err != nil {
+	if err := providerkey.CheckPin(*pinPath, genesis, lease.Provider[:], composite, *acceptChangedKey); err != nil {
 		return err
 	}
 
