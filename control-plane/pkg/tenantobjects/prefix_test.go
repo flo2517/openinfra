@@ -3,9 +3,9 @@ package tenantobjects
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -39,8 +39,8 @@ func TestGetPrefixFetchesOnlyThePrefixWithTheirPlaintext(t *testing.T) {
 	if len(files) != 2 {
 		t.Fatalf("wrote %d files, want 2", len(files))
 	}
-	for i, name := range names {
-		got, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("%06d.object", i)))
+	for _, name := range names {
+		got, err := os.ReadFile(filepath.Join(dir, strings.ReplaceAll(name, "/", "_")))
 		if err != nil || !bytes.Equal(got, mine[name]) {
 			t.Fatalf("%s: plaintext differs (%v)", name, err)
 		}

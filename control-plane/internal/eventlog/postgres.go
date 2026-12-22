@@ -22,6 +22,13 @@ import (
 // (see PostgresRepository.AppendControlPlaneSigned's doc comment).
 var ErrConflict = errors.New("eventlog: append lost a race for the next sequence")
 
+// ErrSequenceTaken is returned when a provider-signed entry names a sequence
+// that already holds a different entry. Only a byte-identical resubmission
+// is accepted at a taken sequence (EA2 in #664's review): it answers success,
+// so a lost answer heals. Anything else at a taken sequence is refused here,
+// and the refusal is recorded as a rejection row, which is the count.
+var ErrSequenceTaken = errors.New("eventlog: this sequence already holds a different entry")
+
 // ErrRejected wraps the reason AppendProviderSigned quarantined an entry
 // into event_log_rejections instead of accepting it.
 type ErrRejected struct{ Reason error }
@@ -190,6 +197,19 @@ func (r *PostgresRepository) AppendProviderSigned(ctx context.Context, tx pgx.Tx
 	if err != nil {
 		return fmt.Errorf("eventlog: read head: %w", err)
 	}
+	if entry.Sequence >= 1 && entry.Sequence <= sequence {
+		// A taken sequence. The same entry again, byte for byte, is success:
+		// the first answer was lost and the Agent is resending it. A different
+		// entry at this sequence is an equivocation attempt and is refused.
+		stored, found, err := r.entryAtSequence(ctx, entry.SubjectType, entry.SubjectID, entry.Sequence)
+		if err != nil {
+			return fmt.Errorf("eventlog: load the entry at a taken sequence: %w", err)
+		}
+		if found && sameStoredEntry(stored, entry) {
+			return nil
+		}
+		return reject(ErrSequenceTaken, fmt.Sprintf("sequence %d is taken", entry.Sequence))
+	}
 	if entry.Sequence != sequence+1 {
 		return reject(errors.New("sequence is not the next expected value for this subject"), fmt.Sprintf("expected %d, got %d", sequence+1, entry.Sequence))
 	}
@@ -327,6 +347,32 @@ func (r *PostgresRepository) ExportSubject(ctx context.Context, subjectType Subj
 		entries = append(entries, entry)
 	}
 	return entries, rows.Err()
+}
+
+// LatestEntry returns the stored entry with the highest sequence of one
+// subject, if the subject has any entries.
+func (r *PostgresRepository) LatestEntry(ctx context.Context, subjectType SubjectType, subjectID []byte) (Entry, bool, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT event_id, subject_id, sequence, prev_event_hash, event_type, payload, payload_hash,
+		       chain_anchor_lease_id, chain_anchor_block_hash, signer_public_key, signature, composite_signature, recorded_at
+		FROM event_log
+		WHERE subject_type=$1 AND subject_id=$2
+		ORDER BY sequence DESC
+		LIMIT 1`,
+		string(subjectType), subjectID,
+	)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return Entry{}, false, rows.Err()
+	}
+	entry, err := scanEntry(rows, subjectType)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	return entry, true, rows.Err()
 }
 
 // ExportSince pages through every subject_id of subjectType whose
@@ -612,4 +658,20 @@ func (r *PostgresRepository) entryAtSequence(ctx context.Context, subjectType Su
 		return Entry{}, false, nil
 	}
 	return entries[0], true, nil
+}
+
+// sameStoredEntry reports whether an incoming entry is the one already stored
+// at its sequence. The event id covers the core fields and the signature covers
+// the anchor and the signer, so the id, the signature and the anchor are enough.
+func sameStoredEntry(stored, incoming Entry) bool {
+	if stored.EventID != incoming.EventID || stored.Signature != incoming.Signature {
+		return false
+	}
+	if (stored.ChainAnchor == nil) != (incoming.ChainAnchor == nil) {
+		return false
+	}
+	if stored.ChainAnchor == nil {
+		return true
+	}
+	return *stored.ChainAnchor == *incoming.ChainAnchor
 }

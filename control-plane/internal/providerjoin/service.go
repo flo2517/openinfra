@@ -177,6 +177,7 @@ type Service struct {
 	renewalNonces  RenewalNonceStore
 	eventExporter  EventExporter
 	providerEvents ProviderEventSink
+	providerHeads  ProviderHeadSource
 }
 
 func (s *Service) SetWorkloadService(workloads WorkloadService) { s.workloads = workloads }

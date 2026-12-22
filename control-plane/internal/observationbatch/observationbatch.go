@@ -279,6 +279,12 @@ func (c *Chain) Accept(recipient *hybridkem.PrivateKey, genesis [32]byte, signer
 	if c.started && (sealed.Header.LeaseID != c.lease || sealed.Header.Stream != c.stream) {
 		return Opened{}, ErrChainBreak
 	}
+	// A batch must start right after the last one verified. A jump between batches is
+	// never a legitimate gap: the Agent declares gaps inside a batch, so a hole here is
+	// a cut or a re-sealed range.
+	if !sequenceFollows(c.started, c.lastSequence, sealed.Header.FirstSequence) {
+		return Opened{}, ErrChainBreak
+	}
 	opened, err := Open(recipient, genesis, signerPublicKey, sealed)
 	if err != nil {
 		return Opened{}, err
@@ -317,6 +323,15 @@ func (c *Chain) Coverage() (from uint64, fromStart bool, ok bool) {
 // batch must carry its predecessor's link. Before that, a batch starting at sequence
 // 0 must carry the zero link, and a batch starting later is a starting point and
 // may carry any link except the zero one. A zero link anywhere else is refused.
+// sequenceFollows is the sequence rule: the first batch may start anywhere, every later
+// batch starts at the one after the last verified sequence.
+func sequenceFollows(started bool, lastSequence, firstSequence uint64) bool {
+	if !started {
+		return true
+	}
+	return firstSequence == lastSequence+1
+}
+
 func linkAllowed(started bool, last [32]byte, firstSequence uint64, link [32]byte) bool {
 	zero := [32]byte{}
 	switch {

@@ -9,18 +9,19 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use agent_core::callerauth::{CallerAuthError, FinalizedLeases, LeaseView};
+use agent_core::callerauth::{CallerAuthError, FinalizedLeases, LeaseView, LeaseViewState};
 
 use crate::codec::{self, Lease, LeaseState};
 use crate::verifier::ChainVerifier;
 
 /// The caller check's view of a decoded lease.
 pub fn lease_view(lease: &Lease) -> LeaseView {
-    LeaseView {
-        provider: lease.provider,
-        consumer: lease.consumer,
-        active: lease.state == LeaseState::Active,
-    }
+    let state = match lease.state {
+        LeaseState::Created => LeaseViewState::Created,
+        LeaseState::Active => LeaseViewState::Active,
+        LeaseState::Completed | LeaseState::Expired | LeaseState::Disputed => LeaseViewState::Ended,
+    };
+    LeaseView::new(lease.provider, lease.consumer, state)
 }
 
 /// One read of `pallet-lease::Leases[lease_id]` at the finalized head.

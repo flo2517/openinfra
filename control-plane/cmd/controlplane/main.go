@@ -296,6 +296,7 @@ func run() error {
 	service.SetEventExporter(eventLogRepository)
 	// ADR-039 §3 / issue #339: accept Provider Agent-signed event entries.
 	service.SetProviderEventSink(eventLogRepository)
+	service.SetProviderHeadSource(eventLogRepository)
 	// ADR-039 §5: verify each provider-signed entry's chain anchor against the
 	// finalized canonical chain before storing it.
 	eventLogRepository.SetChainAnchorChecker(blockchainbridge.NewChainAnchorVerifier(chainClient))

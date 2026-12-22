@@ -198,3 +198,50 @@ func TestSubmitProviderSignedRefusesAnotherProvidersAttestationChain(t *testing.
 		t.Fatalf("event_log rows = %d after a refused attestation, want 0", n)
 	}
 }
+
+// A byte-identical resubmission at a taken sequence answers success, so an
+// Agent whose answer was lost can send the same entry again and be done.
+func TestSubmitProviderSignedAcceptsTheSameEntryAgain(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	workloadID := seedProviderWorkload(t, ctx, pool, "provider-a", signer)
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+
+	entry := providerEntry(t, signer, workloadID, &eventlog.ChainAnchor{LeaseID: 7})
+	for attempt := 1; attempt <= 2; attempt++ {
+		if err := repository.SubmitProviderSigned(ctx, "provider-a", entry, signer.PublicKey()); err != nil {
+			t.Fatalf("attempt %d: SubmitProviderSigned() = %v, want nil", attempt, err)
+		}
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log`); n != 1 {
+		t.Fatalf("event_log rows = %d, want 1", n)
+	}
+}
+
+// A different entry at a taken sequence is refused and recorded, and the stored
+// entry is unchanged. This is the equivocation case (EA1, EA2).
+func TestSubmitProviderSignedRefusesADifferentEntryAtATakenSequence(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	workloadID := seedProviderWorkload(t, ctx, pool, "provider-a", signer)
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+
+	running := providerEntry(t, signer, workloadID, &eventlog.ChainAnchor{LeaseID: 7})
+	if err := repository.SubmitProviderSigned(ctx, "provider-a", running, signer.PublicKey()); err != nil {
+		t.Fatalf("first entry: %v", err)
+	}
+	stopped := eventlog.Sign(signer, eventlog.SubjectWorkloadLifecycle, []byte(workloadID), 1, eventlog.ZeroHash, "STOPPED", []byte(`{"state":"STOPPED"}`), &eventlog.ChainAnchor{LeaseID: 7})
+	err := repository.SubmitProviderSigned(ctx, "provider-a", stopped, signer.PublicKey())
+	var rejected *eventlog.ErrRejected
+	if !errors.As(err, &rejected) || !errors.Is(rejected.Reason, eventlog.ErrSequenceTaken) {
+		t.Fatalf("SubmitProviderSigned() = %v, want a rejection for a taken sequence", err)
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log`); n != 1 {
+		t.Fatalf("event_log rows = %d, want the one stored entry", n)
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log_rejections`); n < 1 {
+		t.Fatalf("event_log_rejections = %d, want the refusal recorded", n)
+	}
+}
