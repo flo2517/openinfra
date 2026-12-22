@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -280,44 +282,133 @@ func TestTheStoreIsLockedAgainstASecondProcess(t *testing.T) {
 	}
 }
 
-func TestWritesAreRateLimitedPerPairButAWithdrawalCountsAtOnce(t *testing.T) {
+// fakeTimers records the store's scheduled flushes and runs them on demand.
+type fakeTimers struct {
+	durs    []time.Duration
+	pending []func()
+	stopped int
+}
+
+func (f *fakeTimers) schedule(d time.Duration, fn func()) func() {
+	f.durs = append(f.durs, d)
+	idx := len(f.pending)
+	f.pending = append(f.pending, fn)
+	return func() {
+		f.stopped++
+		if idx < len(f.pending) {
+			f.pending[idx] = nil
+		}
+	}
+}
+
+// fire runs every scheduled flush that has not been stopped.
+func (f *fakeTimers) fire() {
+	ps := f.pending
+	f.pending = nil
+	for _, fn := range ps {
+		if fn != nil {
+			fn()
+		}
+	}
+}
+
+func diskLines(t *testing.T, path string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.HasPrefix(l, "A ") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func lineRevision(t *testing.T, line string) uint64 {
+	t.Helper()
+	f := strings.Fields(line)
+	r, err := strconv.ParseUint(f[3], 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// A pair has a burst of three writes: a normal withdrawal is written at once.
+func TestANormalWithdrawalIsWrittenAtOnce(t *testing.T) {
 	c := &storeClock{t: time.Unix(1, 0)}
 	path := filepath.Join(t.TempDir(), "rev.log")
 	s := openStore(t, path, c)
-	s.minInterval = 10 * time.Second
+	defer s.Close()
+	fake := &fakeTimers{}
+	s.minInterval, s.schedule = 10*time.Second, fake.schedule
 	gw := [32]byte{9}
-	if err := s.Accept(7, gw, 1, [32]byte{1}); err != nil {
-		t.Fatal(err)
+	for r := uint64(1); r <= 2; r++ {
+		if err := s.Accept(7, gw, r, [32]byte{byte(r)}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	// A newer revision inside the interval takes effect in memory at once.
-	if err := s.Accept(7, gw, 2, [32]byte{2}); err != nil {
-		t.Fatalf("a newer revision inside the interval was refused: %v", err)
+	if got := diskLines(t, path); len(got) != 2 || lineRevision(t, got[1]) != 2 {
+		t.Fatalf("the withdrawal was not written at once: %v", got)
 	}
-	if last, _ := s.Last(7, gw); last != 2 {
-		t.Fatalf("the newer revision is not in effect: %d", last)
+	if len(fake.durs) != 0 {
+		t.Fatal("a timer was armed for a write that had allowance")
 	}
-	// Not on disk yet: a crash now would reload revision 1.
-	s.Close()
-	s2 := openStore(t, path, c)
-	if last, _ := s2.Last(7, gw); last != 1 {
-		t.Fatalf("the disk write did not wait for its interval: %d", last)
-	}
-	s2.Close()
+}
 
-	s = openStore(t, path, c)
-	s.minInterval = 10 * time.Second
-	if err := s.Accept(7, gw, 2, [32]byte{2}); err != nil {
-		t.Fatal(err)
+// Past the burst, a flood is deferred: the newest revision reaches the disk when
+// the timer fires, with no decision and no FlushDue call.
+func TestAFloodIsWrittenByTheTimerWithoutACaller(t *testing.T) {
+	c := &storeClock{t: time.Unix(1, 0)}
+	path := filepath.Join(t.TempDir(), "rev.log")
+	s := openStore(t, path, c)
+	defer s.Close()
+	fake := &fakeTimers{}
+	s.minInterval, s.schedule = 10*time.Second, fake.schedule
+	gw := [32]byte{9}
+	for r := uint64(1); r <= 4; r++ {
+		if err := s.Accept(7, gw, r, [32]byte{byte(r)}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	c.t = c.t.Add(11 * time.Second)
-	if err := s.FlushDue(); err != nil {
-		t.Fatal(err)
+	if got := diskLines(t, path); len(got) != DefaultWriteBurst {
+		t.Fatalf("the burst was not %d immediate writes: %d", DefaultWriteBurst, len(got))
+	}
+	if len(fake.durs) != 1 || fake.durs[0] < 9*time.Second || fake.durs[0] > 11*time.Second {
+		t.Fatalf("the deferred write was not scheduled for about one interval: %v", fake.durs)
+	}
+	c.t = c.t.Add(fake.durs[0])
+	fake.fire()
+	got := diskLines(t, path)
+	if len(got) != DefaultWriteBurst+1 || lineRevision(t, got[len(got)-1]) != 4 {
+		t.Fatalf("the timer did not write the newest revision: %v", got)
+	}
+}
+
+// Close writes what is still pending and stops the timer.
+func TestCloseWritesWhatIsPending(t *testing.T) {
+	c := &storeClock{t: time.Unix(1, 0)}
+	path := filepath.Join(t.TempDir(), "rev.log")
+	s := openStore(t, path, c)
+	fake := &fakeTimers{}
+	s.minInterval, s.schedule = 10*time.Second, fake.schedule
+	gw := [32]byte{9}
+	for r := uint64(1); r <= 5; r++ {
+		if err := s.Accept(7, gw, r, [32]byte{byte(r)}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	s.Close()
-	s3 := openStore(t, path, c)
-	defer s3.Close()
-	if last, _ := s3.Last(7, gw); last != 2 {
-		t.Fatalf("the flushed revision did not reach the disk: %d", last)
+	if fake.stopped == 0 {
+		t.Fatal("the timer was not stopped on close")
+	}
+	s2 := openStore(t, path, c)
+	defer s2.Close()
+	if last, _ := s2.Last(7, gw); last != 5 {
+		t.Fatalf("a pending revision was lost on close: %d", last)
 	}
 }
 

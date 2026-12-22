@@ -26,10 +26,31 @@ var ErrStoreLocked = errors.New("revision store is held by another process")
 // The gateway must be restarted; the store then reloads what is on disk.
 var ErrStoreBroken = errors.New("revision store is broken: restart the gateway")
 
-// DefaultMinWriteInterval limits how often one (lease, gateway) pair may write
-// to disk (proposed: 10 s). A newer revision is still in memory at once, so a
-// withdrawal closes its route immediately; only the disk write waits (review).
+// DefaultMinWriteInterval is the refill time of a pair's write allowance
+// (proposed: 10 s). A pair may write DefaultWriteBurst times at once, then once
+// per interval. A newer revision is in memory at once, so a withdrawal closes its
+// route immediately; a write that is over the allowance waits for a timer.
 const DefaultMinWriteInterval = 10 * time.Second
+
+// DefaultWriteBurst is how many writes one pair may make at once: a normal
+// withdrawal is written at once, and only a flood waits.
+const DefaultWriteBurst = 3
+
+// timerFunc runs f after d and returns a stop function. The store uses it for
+// the deferred flush; tests replace it with a fake clock's timer.
+type timerFunc func(d time.Duration, f func()) (stop func())
+
+func systemTimer(d time.Duration, f func()) func() {
+	t := time.AfterFunc(d, f)
+	return func() { t.Stop() }
+}
+
+// bucket is one pair's write allowance: tokens refill at one per interval, up to
+// the burst.
+type bucket struct {
+	tokens float64
+	last   time.Time
+}
 
 // compactAfter is the number of log lines beyond the live entries at which the
 // log is rewritten as a snapshot.
@@ -59,10 +80,15 @@ type RevisionStore struct {
 	log         *os.File
 	live        map[pairKey]recorded
 	dirty       map[pairKey]struct{} // in memory, not yet on disk
-	lastWrite   map[pairKey]time.Time
+	buckets     map[pairKey]*bucket
 	lines       int
 	minInterval time.Duration
+	burst       int
 	now         func() time.Time
+	schedule    timerFunc
+	stopTimer   func()
+	timerArmed  bool
+	closed      bool
 	broken      bool
 }
 
@@ -79,7 +105,8 @@ func OpenRevisionStore(path string, now func() time.Time) (*RevisionStore, error
 	}
 	s := &RevisionStore{
 		path: path, lock: lock, live: map[pairKey]recorded{}, dirty: map[pairKey]struct{}{},
-		lastWrite: map[pairKey]time.Time{}, minInterval: DefaultMinWriteInterval, now: now,
+		buckets: map[pairKey]*bucket{}, minInterval: DefaultMinWriteInterval,
+		burst: DefaultWriteBurst, now: now, schedule: systemTimer,
 	}
 	if err := s.load(); err != nil {
 		s.Close()
@@ -94,9 +121,24 @@ func OpenRevisionStore(path string, now func() time.Time) (*RevisionStore, error
 	return s, nil
 }
 
-// Close releases the log and the lock. Revisions still in memory are not written:
-// the caller should FlushDue first when it wants them on disk.
+// Close writes every revision still in memory, stops the timer, and releases the
+// log and the lock.
 func (s *RevisionStore) Close() error {
+	s.mu.Lock()
+	if !s.closed && !s.broken {
+		for k := range s.dirty {
+			if err := s.writeLocked(k); err != nil {
+				log.Printf("gateway: revision store close could not write: %v", err)
+				break
+			}
+		}
+	}
+	if s.stopTimer != nil {
+		s.stopTimer()
+		s.stopTimer = nil
+	}
+	s.closed = true
+	s.mu.Unlock()
 	if s.log != nil {
 		s.log.Close()
 	}
@@ -109,12 +151,12 @@ func (s *RevisionStore) Close() error {
 
 // Accept records a declaration for (lease, gateway). It is idempotent: the same
 // revision with the same digest is accepted again, with no write (GR6c). A newer
-// revision is in memory before Accept returns, so it takes effect at once; it is
-// written to disk now, or by FlushDue when the pair's write interval has passed.
+// revision is in memory before Accept returns, so it takes effect at once. It is
+// written now while the pair has allowance, and otherwise by the timer or at Close.
 func (s *RevisionStore) Accept(lease uint64, gateway [32]byte, revision uint64, digest [32]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.broken {
+	if s.broken || s.closed {
 		return ErrStoreBroken
 	}
 	k := pairKey{lease, gateway}
@@ -129,11 +171,12 @@ func (s *RevisionStore) Accept(lease uint64, gateway [32]byte, revision uint64, 
 	}
 	now := s.now()
 	s.live[k] = recorded{revision: revision, digest: digest}
-	if t, ok := s.lastWrite[k]; ok && now.Sub(t) < s.minInterval {
+	if !s.takeToken(k, now) {
 		s.dirty[k] = struct{}{}
+		s.armTimerLocked(now)
 		return nil
 	}
-	if err := s.writeLocked(k, now); err != nil {
+	if err := s.writeLocked(k); err != nil {
 		if had {
 			s.live[k] = prev
 		} else {
@@ -144,31 +187,100 @@ func (s *RevisionStore) Accept(lease uint64, gateway [32]byte, revision uint64, 
 	return nil
 }
 
-// FlushDue writes, for every pair that has a revision in memory, the newest one,
-// once the pair's write interval has passed. The caller runs it before a decision.
+// takeToken spends one write from the pair's allowance, refilled at one per
+// interval up to the burst. A zero interval disables the limit.
+func (s *RevisionStore) takeToken(k pairKey, now time.Time) bool {
+	if s.minInterval <= 0 {
+		return true
+	}
+	b := s.buckets[k]
+	if b == nil {
+		b = &bucket{tokens: float64(s.burst), last: now}
+		s.buckets[k] = b
+	}
+	elapsed := now.Sub(b.last)
+	b.tokens += float64(elapsed) / float64(s.minInterval)
+	if b.tokens > float64(s.burst) {
+		b.tokens = float64(s.burst)
+	}
+	b.last = now
+	if b.tokens >= 1 {
+		b.tokens--
+		return true
+	}
+	return false
+}
+
+// armTimerLocked schedules one flush for the pair that gets its next write
+// allowance first. Nothing depends on a caller calling FlushDue.
+func (s *RevisionStore) armTimerLocked(now time.Time) {
+	if s.timerArmed || len(s.dirty) == 0 || s.minInterval <= 0 {
+		return
+	}
+	var wait time.Duration = -1
+	for k := range s.dirty {
+		b := s.buckets[k]
+		need := time.Duration(0)
+		if b != nil && b.tokens < 1 {
+			need = time.Duration((1 - b.tokens) * float64(s.minInterval))
+		}
+		if wait < 0 || need < wait {
+			wait = need
+		}
+	}
+	if wait < time.Millisecond {
+		wait = time.Millisecond
+	}
+	s.timerArmed = true
+	s.stopTimer = s.schedule(wait, s.onTimer)
+}
+
+// onTimer is the scheduled flush. It runs FlushDue under the lock and re-arms
+// itself while a pair is still waiting.
+func (s *RevisionStore) onTimer() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.timerArmed = false
+	s.stopTimer = nil
+	if s.closed || s.broken {
+		return
+	}
+	if err := s.flushDueLocked(); err != nil {
+		log.Printf("gateway: revision store write failed: %v", err)
+	}
+}
+
+// FlushDue writes, for every pair with a revision in memory and an allowance
+// left, the newest one. The timer does the same on its own; this is for callers
+// that want it done now.
 func (s *RevisionStore) FlushDue() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.broken {
 		return ErrStoreBroken
 	}
+	return s.flushDueLocked()
+}
+
+func (s *RevisionStore) flushDueLocked() error {
 	now := s.now()
 	var first error
 	for k := range s.dirty {
-		if t, ok := s.lastWrite[k]; ok && now.Sub(t) < s.minInterval {
+		if !s.takeToken(k, now) {
 			continue
 		}
-		if err := s.writeLocked(k, now); err != nil && first == nil {
+		if err := s.writeLocked(k); err != nil && first == nil {
 			first = err
 		}
 	}
+	s.armTimerLocked(now)
 	return first
 }
 
 // writeLocked appends the newest revision of k to the log and syncs it. A failed
 // write leaves the file in an unknown state, so the store becomes broken rather
 // than appending after a partial line.
-func (s *RevisionStore) writeLocked(k pairKey, now time.Time) error {
+func (s *RevisionStore) writeLocked(k pairKey) error {
 	r := s.live[k]
 	line := fmt.Sprintf("A %d %s %d %s\n", k.lease, hex.EncodeToString(k.gateway[:]), r.revision, hex.EncodeToString(r.digest[:]))
 	if _, err := s.log.WriteString(line); err != nil {
@@ -180,7 +292,6 @@ func (s *RevisionStore) writeLocked(k pairKey, now time.Time) error {
 		return err
 	}
 	s.lines++
-	s.lastWrite[k] = now
 	delete(s.dirty, k)
 	if err := s.maybeCompact(); err != nil {
 		// The revision is on disk. The compaction is retried at the next write,
@@ -225,7 +336,7 @@ func (s *RevisionStore) Forget(lease uint64) error {
 	for k := range s.live {
 		if k.lease == lease {
 			delete(s.live, k)
-			delete(s.lastWrite, k)
+			delete(s.buckets, k)
 			delete(s.dirty, k)
 		}
 	}
@@ -318,9 +429,6 @@ func (s *RevisionStore) maybeCompact() error {
 	s.lines = len(s.live)
 	for k := range s.dirty {
 		delete(s.dirty, k)
-	}
-	for k := range s.live {
-		s.lastWrite[k] = s.now()
 	}
 	return nil
 }
