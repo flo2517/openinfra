@@ -782,3 +782,66 @@ fn a_placement_comes_only_from_the_executor_policy_for_the_verified_tenant() {
         Err(PgError::Refused(_))
     ));
 }
+
+mod backup_job_tests {
+    use super::*;
+    use crate::backup::backup_job;
+    use agent_core::epoch_fence::Observation;
+
+    fn writer(epoch: u32) -> EpochFence<String> {
+        let mut f = EpochFence::new("agent-a".to_string(), 10_000);
+        f.observe(
+            Observation {
+                epoch,
+                writer: "agent-a".to_string(),
+                finalized_height: 1,
+            },
+            0,
+        )
+        .unwrap();
+        f
+    }
+
+    #[tokio::test]
+    async fn the_job_takes_the_placements_network_and_requires_scram() {
+        let engine = FakeEngine::default();
+        let s = spec();
+        let job = backup_job(
+            &engine,
+            &s,
+            &writer(3),
+            &good_placement(),
+            0,
+            "pg-host",
+            "backup_job",
+            std::path::PathBuf::from("/tmp/unused"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            job.network.as_ref().map(|n| n.name().to_string()),
+            Some(granted_network().name().to_string())
+        );
+        assert!(job.env.iter().any(|e| e == "PGREQUIREAUTH=scram-sha-256"));
+        assert_eq!(job.disk_quota, Some(s.disk_limits));
+    }
+
+    #[tokio::test]
+    async fn the_job_is_refused_when_the_fence_is_not_current() {
+        let engine = FakeEngine::default();
+        let empty = EpochFence::new("agent-a".to_string(), 10_000);
+        assert!(backup_job(
+            &engine,
+            &spec(),
+            &empty,
+            &good_placement(),
+            0,
+            "pg-host",
+            "backup_job",
+            std::path::PathBuf::from("/tmp/unused"),
+        )
+        .await
+        .is_err());
+        assert!(engine.calls.lock().unwrap().is_empty());
+    }
+}

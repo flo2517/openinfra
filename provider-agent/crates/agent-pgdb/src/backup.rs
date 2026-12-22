@@ -7,9 +7,9 @@
 //! allows writes. A refused fence refuses the backup; there is no clean-stop fallback for a
 //! writer that is not current.
 
-use crate::{validate_ident, validate_image, PgError, PgSpec, SECRETS_MOUNT_PATH};
+use crate::{validate_ident, validate_image, PgError, PgSpec, Placement, SECRETS_MOUNT_PATH};
 use agent_core::epoch_fence::EpochFence;
-use agent_executor::{ContainerSpec, TenantNetwork};
+use agent_executor::{ContainerEngine, ContainerSpec};
 use std::path::PathBuf;
 
 /// The job's password file, under the secrets mount. The file holds one `.pgpass` line.
@@ -22,16 +22,20 @@ pub const PGPASS_ENV: &str = "PGPASSFILE";
 /// `host` is the instance's name on the tenant's own network, and `network` is that network from
 /// `ContainerEngine::ensure_tenant_network`. The job joins only that network, with the disk limits
 /// of the database and no published port. The placement must allow the tenant (ADR-079 §6).
-pub fn backup_job(
+#[allow(clippy::too_many_arguments)] // each input is distinct and checked: engine, spec, fence, placement, time, host, role, secrets
+pub async fn backup_job(
+    engine: &dyn ContainerEngine,
     spec: &PgSpec,
     fence: &EpochFence<String>,
+    placement: &Placement,
     now_ms: u64,
     host: &str,
     job_role: &str,
     secrets_dir: PathBuf,
-    network: &TenantNetwork,
 ) -> Result<ContainerSpec, PgError> {
     fence.check_write(now_ms).map_err(PgError::Fenced)?;
+    // DP1: the job's network is the placement's tenant network, derived here, never passed in.
+    let network = engine.ensure_tenant_network(&placement.grant).await?;
     validate_image(&spec.image)?;
     validate_ident("backup role", job_role)?;
     if host.is_empty()
@@ -66,10 +70,13 @@ pub fn backup_job(
         secrets_dir: Some(secrets_dir),
         gpu_device_ids: Vec::new(),
         disk_quota: Some(spec.disk_limits),
-        network: Some(network.clone()),
-        env: vec![format!(
-            "{PGPASS_ENV}={SECRETS_MOUNT_PATH}/{PGPASS_SECRET_NAME}"
-        )],
+        network: Some(network),
+        env: vec![
+            format!("{PGPASS_ENV}={SECRETS_MOUNT_PATH}/{PGPASS_SECRET_NAME}"),
+            // Refuses any server that does not answer with SCRAM: a container under the database's
+            // name gets no clear password (review DP1).
+            "PGREQUIREAUTH=scram-sha-256".to_string(),
+        ],
         cmd: vec![
             "pg_basebackup".into(),
             "-h".into(),

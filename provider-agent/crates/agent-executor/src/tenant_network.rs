@@ -14,8 +14,8 @@ const PREFIX: &str = "openinfra-tenant-";
 
 /// Which accounts get a network of their own on this host.
 ///
-/// ```
-/// // Needs the `test-support` feature (or a test build of this crate).
+/// Not compiled here: the example needs the `test-support` feature (`policy_for_tests`).
+/// ```text
 /// let settings = agent_core::ExecutorSettings {
 ///     tenant_networks: true,
 ///     tenant_network_denied_accounts: Some(Vec::new()),
