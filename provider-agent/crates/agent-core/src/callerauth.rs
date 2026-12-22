@@ -642,11 +642,17 @@ impl FailureLimiter {
     /// Records one refused attempt from `source` at `now`.
     pub fn record_failure(&self, source: &SourceKey, now: u64) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.budget_second != now {
-            state.budget_second = now;
-            state.budget_used = 0;
+        // A known source is limited by its own record only (N9): it never shares a
+        // prefix record, and its failures do not spend the budget that protects
+        // unknown sources, since its own record bounds them.
+        let known = known_at(&state, source, now);
+        if !known {
+            if state.budget_second != now {
+                state.budget_second = now;
+                state.budget_used = 0;
+            }
+            state.budget_used = state.budget_used.saturating_add(1);
         }
-        state.budget_used = state.budget_used.saturating_add(1);
         self.prune(&mut state, now);
         let window_secs = self.window_secs;
         let fresh = |w: &Window| now.saturating_sub(w.start) < window_secs;
@@ -663,7 +669,7 @@ impl FailureLimiter {
         }
 
         let bucket = bucket_of(source);
-        if state.per_bucket.get(&bucket).copied().unwrap_or(0) >= PER_PREFIX_RECORDS {
+        if !known && state.per_bucket.get(&bucket).copied().unwrap_or(0) >= PER_PREFIX_RECORDS {
             // The prefix is limited as a whole, through one shared record. The
             // shared records are bounded by the table too (N7): past the bound a
             // failure counts only against the global budget.
@@ -1603,5 +1609,54 @@ mod prefix_and_lifetime_tests {
             state.bucket_windows.len()
         );
         assert!(state.records.len() <= 8);
+    }
+}
+
+#[cfg(test)]
+mod known_source_tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    fn v4(s: &str) -> SourceKey {
+        source_key(s.parse::<IpAddr>().unwrap())
+    }
+
+    /// N9: a known source of a prefix that already holds four records is still
+    /// locked out by its own failures, and its neighbours stay allowed.
+    #[test]
+    fn a_known_source_in_a_full_prefix_is_locked_out_by_its_own_failures() {
+        let l = FailureLimiter::new(20, 60, 64);
+        for last in 1..=4u8 {
+            l.record_failure(&v4(&format!("192.0.2.{last}")), 1000);
+        }
+        let known = v4("192.0.2.9");
+        l.record_success(&known, 1000);
+        for _ in 0..20 {
+            l.record_failure(&known, 1000);
+        }
+        assert!(
+            !l.allows(&known, 1000),
+            "the known source is refused after 20 failures"
+        );
+        assert!(
+            l.allows(&v4("192.0.2.50"), 1000),
+            "a neighbour that is not known is not held by the known source's failures"
+        );
+    }
+
+    /// N9: a known source's failures do not spend the global budget that protects
+    /// unknown sources.
+    #[test]
+    fn a_known_sources_failures_do_not_spend_the_unknown_budget() {
+        let l = FailureLimiter::new(20, 60, 64);
+        let known = v4("198.51.100.9");
+        l.record_success(&known, 1000);
+        for _ in 0..(GLOBAL_FAILURES_PER_SECOND * 5) {
+            l.record_failure(&known, 1000);
+        }
+        assert!(
+            l.may_read(&v4("203.0.113.1"), 1000),
+            "an unknown source is still read while the budget has room"
+        );
     }
 }
