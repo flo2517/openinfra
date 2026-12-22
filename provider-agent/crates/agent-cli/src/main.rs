@@ -1002,7 +1002,7 @@ async fn handle_start(dev: bool) -> Result<()> {
         let invocation_core = if functions_settings.enabled {
             agent_core::validate_functions(&functions_settings).map_err(anyhow::Error::msg)?;
             agent_core::validate_functions_on_listener(&functions_settings, tenant_listener_on)
-            .map_err(anyhow::Error::msg)?;
+                .map_err(anyhow::Error::msg)?;
             if tenant_gate.is_none() {
                 anyhow::bail!(
                     "functions.enabled needs tenant_callers.enabled: invocations arrive through the tenant gate"
