@@ -1017,6 +1017,7 @@ mod tests {
             .reserve_workload(
                 &agent_core::local_state::WorkloadRecord {
                     tenant: None,
+                    tenant_network: false,
                     volume_uuid: None,
                     tenant_key: None,
                     gpu_devices: Vec::new(),
@@ -1277,6 +1278,7 @@ mod tests {
                 .reserve_workload(
                     &agent_core::local_state::WorkloadRecord {
                         tenant: None,
+                        tenant_network: false,
                         volume_uuid: None,
                         tenant_key: None,
                         workload_id: workload_id.clone(),

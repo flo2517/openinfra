@@ -31,6 +31,22 @@ function concatAll(parts: Uint8Array[]): Uint8Array {
   return concat(...parts);
 }
 
+// A compact argument is a non-negative integer; anything else is refused before it is encoded.
+export function checkedCompact(name: string, value: number | bigint): bigint {
+  if (typeof value === "number" && !Number.isSafeInteger(value)) {
+    throw new RangeError(`${name} must be a safe integer, got ${value}`);
+  }
+  const big = BigInt(value);
+  if (big < 0n) throw new RangeError(`${name} must be at least 0, got ${big}`);
+  return big;
+}
+
+// A unit enum argument is one of its variant indices; any other value is refused.
+export function checkedVariant(name: string, value: number, members: number[]): number {
+  if (!members.includes(value)) throw new RangeError(`${name} must be one of ${members.join(", ")}, got ${value}`);
+  return value;
+}
+
 export interface Args132 {
   cpuMillicores: number;
   ramMb: bigint;

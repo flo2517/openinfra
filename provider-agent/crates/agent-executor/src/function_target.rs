@@ -17,6 +17,8 @@ use bollard::models::HostConfig;
 use bollard::Docker;
 use futures_util::StreamExt;
 
+use crate::{BollardEngine, ContainerEngine, Writes};
+
 /// One CPU, in Docker's nano units.
 pub const FUNCTION_NANO_CPUS: i64 = 1_000_000_000;
 /// Processes and threads a function may have at once.
@@ -133,31 +135,34 @@ impl InvocationTarget for DockerFunctionTarget {
             host_config: Some(self.host_config()),
             ..Default::default()
         };
-        let created = self
-            .docker
-            .create_container(
-                Some(CreateContainerOptions {
-                    name: name.as_str(),
+        // ADR-079: the same checks as a workload, at create and at start.
+        let engine = BollardEngine::over(self.docker.clone());
+        let id = engine
+            .create_checked(
+                CreateContainerOptions {
+                    name: name.clone(),
                     platform: None,
-                }),
+                },
                 config,
+                Writes::Nothing,
             )
             .await
+            .map_err(|e| format!("create: {e}"))?
             .map_err(|e| format!("create: {e}"))?;
         // From here the guard removes the container however this ends.
         let _cleanup = Cleanup {
             docker: self.docker.clone(),
-            id: created.id.clone(),
+            id: id.clone(),
         };
-        self.docker
-            .start_container::<String>(&created.id, None)
+        engine
+            .start(&id, agent_core::gate::StartMounts::NoVolumes)
             .await
             .map_err(|e| format!("start: {e}"))?;
         // Every call creates and starts its own container (above) and removes it after
         // (the guard). So each call is a cold start: this build has no warm start, because
         // no container is reused between calls.
         tracing::info!(lease_id, container = %name, start = "cold", "function container started");
-        let mut waits = self.docker.wait_container::<String>(&created.id, None);
+        let mut waits = self.docker.wait_container::<String>(&id, None);
         let status = waits
             .next()
             .await
@@ -171,7 +176,7 @@ impl InvocationTarget for DockerFunctionTarget {
         }
         let mut output = Vec::new();
         let mut logs = self.docker.logs::<String>(
-            &created.id,
+            &id,
             Some(LogsOptions {
                 stdout: true,
                 ..Default::default()

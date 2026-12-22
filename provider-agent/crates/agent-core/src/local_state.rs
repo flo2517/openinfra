@@ -33,6 +33,9 @@ const BOND_SATISFIED_KEY_PREFIX: &[u8] = b"bond_satisfied_observed/genesis/";
 // Pre-#331 unkeyed key. Read only by legacy_bond_satisfied_marker_present (#355).
 const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
 const WORKLOAD_TREE: &str = "workloads-v1";
+const EVENT_HEAD_TREE: &str = "event_heads";
+const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
+const EVENT_OUTBOX_TREE: &str = "event_outbox";
 const METERING_TREE: &str = "metering-cursors-v1";
 const FUNCTION_TREE: &str = "functions-v1";
 /// ADR-051 §4: per-lease rotation binding (TSI public key and secret names),
@@ -51,6 +54,10 @@ pub enum LocalStateError {
     CorruptSequence,
     #[error("heartbeat sequence overflow")]
     SequenceOverflow,
+    #[error("stored event-log head for {0} is corrupt")]
+    CorruptEventHead(String),
+    #[error("event-log head for {0} would move out of order")]
+    EventHeadOutOfOrder(String),
     #[error("metering sequence overflow for workload {0}")]
     MeteringSequenceOverflow(String),
     #[error("stored metering cursor for workload {0} is corrupt")]
@@ -163,13 +170,16 @@ pub struct SecurityGroupRule {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkloadRecord {
     pub workload_id: String,
-    /// The verified tenant whose network the workload's container is on
-    /// (ADR-079). `None`: the shared network, where it reaches no other
-    /// workload. Also the lease's consumer account that the snapshot order
-    /// caller checks (ADR-057 Amendment 4, addition rule 6). Optional so a record
-    /// written before this field still loads.
+    /// The verified consumer account of the workload's lease, set by the
+    /// tenant-aware deploy. The snapshot order caller checks it (ADR-057
+    /// Amendment 4, addition rule 6). Optional so a record written before this
+    /// field still loads.
     #[serde(default)]
     pub tenant: Option<[u8; 32]>,
+    /// The workload's container is on `tenant`'s own network (ADR-079).
+    /// Otherwise it is on the shared one, where it reaches no other workload.
+    #[serde(default)]
+    pub tenant_network: bool,
     /// The tenant key the Agent verified against the finalized lease when the spec
     /// was delivered (ADR-057 Amendment 4, addition rule 5). `None` for a record
     /// delivered earlier: the snapshot order caller refuses its orders.
@@ -358,6 +368,9 @@ pub struct LocalState {
     metering: sled::Tree,
     functions: sled::Tree,
     rotations: sled::Tree,
+    event_heads: sled::Tree,
+    event_outbox: sled::Tree,
+    pending_attestations: sled::Tree,
     workload_lock: Mutex<()>,
 }
 
@@ -368,14 +381,163 @@ impl LocalState {
         let metering = database.open_tree(METERING_TREE)?;
         let functions = database.open_tree(FUNCTION_TREE)?;
         let rotations = database.open_tree(ROTATION_TREE)?;
+        let event_heads = database.open_tree(EVENT_HEAD_TREE)?;
+        let event_outbox = database.open_tree(EVENT_OUTBOX_TREE)?;
+        let pending_attestations = database.open_tree(PENDING_ATTESTATION_TREE)?;
         Ok(Self {
             database,
             workloads,
             metering,
             functions,
             rotations,
+            event_heads,
+            event_outbox,
+            pending_attestations,
             workload_lock: Mutex::new(()),
         })
+    }
+
+    /// ADR-039 Amendment 1 (issue #339): the head of this Agent's own event
+    /// chain for one subject, as (sequence, event_id). `None` means no entry
+    /// has been accepted yet. A stored value of the wrong shape is an error,
+    /// never a silent restart at sequence 1.
+    pub fn event_head(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+    ) -> Result<Option<(u64, [u8; 32])>, LocalStateError> {
+        let key = event_head_key(subject_type, subject_id);
+        let Some(value) = self.event_heads.get(&key)? else {
+            return Ok(None);
+        };
+        if value.len() != 8 + 32 {
+            return Err(LocalStateError::CorruptEventHead(describe_key(&key)));
+        }
+        let mut sequence = [0u8; 8];
+        sequence.copy_from_slice(&value[..8]);
+        let mut event_id = [0u8; 32];
+        event_id.copy_from_slice(&value[8..]);
+        Ok(Some((u64::from_be_bytes(sequence), event_id)))
+    }
+
+    /// Stores the one signed entry of a subject that the Control Plane has
+    /// not acknowledged yet, with the bytes that were signed. The Agent signs
+    /// no further entry for the subject until this is cleared, and every
+    /// resend sends these same bytes. Durable when it returns.
+    pub fn put_event_outbox(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+        record: &[u8],
+    ) -> Result<(), LocalStateError> {
+        self.event_outbox
+            .insert(event_head_key(subject_type, subject_id), record)?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// The unacknowledged signed entry of a subject, if there is one.
+    pub fn event_outbox(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+    ) -> Result<Option<Vec<u8>>, LocalStateError> {
+        Ok(self
+            .event_outbox
+            .get(event_head_key(subject_type, subject_id))?
+            .map(|value| value.to_vec()))
+    }
+
+    /// Clears the unacknowledged entry of a subject. Durable when it returns.
+    pub fn clear_event_outbox(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+    ) -> Result<(), LocalStateError> {
+        self.event_outbox
+            .remove(event_head_key(subject_type, subject_id))?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// Sets the head to an entry the Control Plane holds and that the Agent
+    /// has verified as its own signature. Used only when local state is
+    /// missing or behind after a restore; the caller has checked the proof.
+    pub fn adopt_event_head(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+        sequence: u64,
+        event_id: [u8; 32],
+    ) -> Result<(), LocalStateError> {
+        let mut value = Vec::with_capacity(8 + 32);
+        value.extend_from_slice(&sequence.to_be_bytes());
+        value.extend_from_slice(&event_id);
+        self.event_heads
+            .insert(event_head_key(subject_type, subject_id), value)?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// Persists one attestation request before it is queued, so a crash
+    /// between the RPC and the send cannot lose it. Returns an id that orders
+    /// the requests. Durable when it returns.
+    pub fn push_pending_attestation(&self, record: &[u8]) -> Result<u64, LocalStateError> {
+        let id = self.database.generate_id()?;
+        self.pending_attestations.insert(id.to_be_bytes(), record)?;
+        self.database.flush()?;
+        Ok(id)
+    }
+
+    /// Removes a pending attestation once the Control Plane has accepted it.
+    pub fn remove_pending_attestation(&self, id: u64) -> Result<(), LocalStateError> {
+        self.pending_attestations.remove(id.to_be_bytes())?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// Every pending attestation, oldest first.
+    pub fn pending_attestations(&self) -> Result<Vec<(u64, Vec<u8>)>, LocalStateError> {
+        let mut out = Vec::new();
+        for item in self.pending_attestations.iter() {
+            let (key, value) = item?;
+            let mut id = [0u8; 8];
+            if key.len() != 8 {
+                return Err(LocalStateError::CorruptEventHead(
+                    "pending attestation key".to_string(),
+                ));
+            }
+            id.copy_from_slice(&key);
+            out.push((u64::from_be_bytes(id), value.to_vec()));
+        }
+        Ok(out)
+    }
+
+    /// Records the accepted head for one subject and flushes it to disk
+    /// before returning (sled's flush is an fsync). The head may only move
+    /// forward by exactly one sequence, so a replayed or skipped advance is
+    /// refused.
+    pub fn advance_event_head(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+        sequence: u64,
+        event_id: [u8; 32],
+    ) -> Result<(), LocalStateError> {
+        let key = event_head_key(subject_type, subject_id);
+        let expected_previous = match self.event_head(subject_type, subject_id)? {
+            Some((previous, _)) => previous.checked_add(1),
+            None => Some(1),
+        };
+        if expected_previous != Some(sequence) {
+            return Err(LocalStateError::EventHeadOutOfOrder(describe_key(&key)));
+        }
+        let mut value = Vec::with_capacity(8 + 32);
+        value.extend_from_slice(&sequence.to_be_bytes());
+        value.extend_from_slice(&event_id);
+        self.event_heads.insert(key, value)?;
+        self.database.flush()?;
+        Ok(())
     }
 
     /// Reserves the next monotonic sequence and bounded usage window for
@@ -824,74 +986,66 @@ impl LocalState {
     }
 }
 
+/// Longest `LocalState::open_bounded` waits for sled's asynchronous release
+/// of the database-file lock before it returns the contention error (#283).
+const LOCK_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Pause between retries while the database-file lock is still held.
+const LOCK_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+
+impl LocalState {
+    /// Opens the store like [`LocalState::open`], but waits a bounded time for
+    /// sled's asynchronous release of the database-file lock (#283).
+    ///
+    /// sled releases its exclusive lock on the db file only after a queued
+    /// write task finishes, so a drop-then-reopen in the same process can see
+    /// `WouldBlock` for a moment. Only that contention error is retried, and
+    /// only until [`LOCK_RELEASE_WAIT`]. Every other error, and a lock that is
+    /// never released, is returned at once. One handle per process remains
+    /// the real fix; this is the safety net for the paths that still reopen.
+    ///
+    /// The retry blocks the calling thread, so keep it off busy async paths.
+    pub fn open_bounded(path: impl AsRef<Path>) -> Result<Self, LocalStateError> {
+        let path = path.as_ref();
+        let deadline = std::time::Instant::now() + LOCK_RELEASE_WAIT;
+        loop {
+            match Self::open(path) {
+                Ok(state) => return Ok(state),
+                Err(err)
+                    if is_sled_db_lock_contention(&err) && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(LOCK_RETRY_PAUSE);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+/// The contention signal sled surfaces through `LocalStateError`: its failed
+/// `try_lock_exclusive` reads `could not acquire lock on "<path>": ... WouldBlock`,
+/// wrapped as `local state storage failed: ...`. The inner `io::Error` has no
+/// discriminating kind, so the text is the only precise signal. If sled rewords
+/// it, the retry never engages and the open fails as before; it cannot fail silently.
+fn is_sled_db_lock_contention(err: &LocalStateError) -> bool {
+    matches!(err, LocalStateError::Storage(_)) && err.to_string().contains("could not acquire lock")
+}
+
+/// Whether `err` means another process holds the state directory's lock. The
+/// running Agent holds it for its whole life, so a bond step that finds it held
+/// knows the Agent is there to record the marker on its next tick.
+pub fn is_lock_held_elsewhere(err: &LocalStateError) -> bool {
+    is_sled_db_lock_contention(err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Issue #283: opens the sled-backed `LocalState` at `path`, waiting
-    /// bounded on sled's *asynchronous* release of the database-file lock.
-    ///
-    /// sled's drop path never joins its global write threadpool: the last
-    /// `Arc<File>` -- and with it the exclusive `fs2` lock on the db file
-    /// -- can still be held by a queued `write_to_log` task for a sliver
-    /// after the final `Db` handle is dropped. A restart-shaped test that
-    /// drops one `LocalState` and immediately reopens the same directory
-    /// can therefore meet sled's non-blocking `try_lock_exclusive` still
-    /// holding `WouldBlock` under CI load -- the #283 flake class, observed
-    /// in CI (run 48224883320, job "Provider Agent / Rust") on
-    /// `workload_mapping_survives_reopen_and_enforces_conflicts` below
-    /// (`could not acquire lock on "/tmp/.tmp3aetrc/db": WouldBlock`), and
-    /// reproduced under load on `renewal_nonce_survives_reopen...` here.
-    ///
-    /// The retry engages only for that exact contention error and is
-    /// bounded by a hard deadline, so no assertion is weakened: every
-    /// other storage error -- and a lock that is genuinely never released
-    /// -- still fails the test loudly. (sled's own `testing` feature makes
-    /// the same trade for the same reason: it blocks on `lock_exclusive`
-    /// instead of `try_lock_exclusive` "because during testing there are
-    /// many filesystem race condition[s] ... causing locks to be held for
-    /// long periods of time".) The brief `thread::sleep` only ever blocks
-    /// the current test thread while that contention window is open.
-    ///
-    /// This is the canonical, regression-tested copy of the helper (see
-    /// `open_local_state_waits_out_a_briefly_held_db_lock` below); the
-    /// agent-executor test suite carries a deliberate twin
-    /// (`tests::open_local_state`) because `cfg(test)` items do not cross
-    /// crate boundaries, and promoting test-only logic into agent-core's
-    /// production API was rejected: production opens `LocalState` once per
-    /// process and `flock` is per-fd, so a same-process drop->reopen is the
-    /// only shape that can hit this race.
+    /// Test wrapper over the production [`LocalState::open_bounded`] (#283):
+    /// reopens of a just-dropped directory wait out sled's lock release.
     fn open_local_state(path: &Path) -> LocalState {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            match LocalState::open(path) {
-                Ok(state) => return state,
-                Err(err) if is_sled_db_lock_contention(&err) => {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "sled db lock at {} still held after 10s: {err}",
-                        path.display()
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(err) => panic!("open local state at {}: {err}", path.display()),
-            }
-        }
-    }
-
-    /// The contention signal sled surfaces through `LocalStateError`:
-    /// its failed `try_lock_exclusive` is an `io::Error` whose Display
-    /// reads `could not acquire lock on "<path>": ... WouldBlock ...`
-    /// (wrapped by sled as `IO error: ...`, then by `LocalStateError` as
-    /// `local state storage failed: ...`). The inner `io::Error` carries
-    /// no discriminating kind (`ErrorKind::Other` around the formatted
-    /// message), so the text is the only precise signal; the matcher is
-    /// kept byte-identical to the agent-executor twin's. Should sled ever
-    /// reword it, the retry simply never engages and the test behaves
-    /// exactly as before; it can never fail silently.
-    fn is_sled_db_lock_contention(err: &LocalStateError) -> bool {
-        matches!(err, LocalStateError::Storage(_))
-            && err.to_string().contains("could not acquire lock")
+        LocalState::open_bounded(path).expect("open local state")
     }
 
     /// Regression guard for [`open_local_state`]'s retry path (#283): the
@@ -947,6 +1101,42 @@ mod tests {
                 .next_heartbeat_sequence()
                 .expect("heartbeat survives reopen"),
             3
+        );
+    }
+
+    /// #283 / join-and-bond in one process: the bond-satisfied marker and the
+    /// leaf certificate are written through ONE handle (as `agent-cli` does
+    /// now), and both survive a bounded reopen. Before the fix the join
+    /// dropped the marker's handle and reopened the directory while sled's
+    /// lock was still releasing, which failed with "could not acquire lock".
+    #[test]
+    fn bond_marker_and_leaf_store_share_one_handle_in_one_process() {
+        const GENESIS: [u8; 32] = [0xddu8; 32];
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let certificate = LeafCertificate {
+            private_key_pem: "-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----\n"
+                .to_string(),
+            certificate_pem: "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----\n"
+                .to_string(),
+            serial: "424242".to_string(),
+            expires_at_unix: 1_700_200_000,
+        };
+        {
+            let state = LocalState::open_bounded(directory.path()).expect("open once");
+            state
+                .record_bond_satisfied_observed(&GENESIS)
+                .expect("bond marker through the one handle");
+            state
+                .store_leaf_certificate(&certificate)
+                .expect("leaf store through the same handle");
+        }
+        let reopened = LocalState::open_bounded(directory.path()).expect("bounded reopen");
+        assert!(reopened
+            .bond_satisfied_observed(&GENESIS)
+            .expect("read marker after reopen"));
+        assert_eq!(
+            reopened.leaf_certificate().expect("read leaf after reopen"),
+            Some(certificate)
         );
     }
 
@@ -1082,6 +1272,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let record = WorkloadRecord {
             tenant: None,
+            tenant_network: false,
             volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
@@ -1130,6 +1321,7 @@ mod tests {
         let state = LocalState::open(directory.path()).expect("open state");
         let record = |workload_id: &str, lease_id: &str| WorkloadRecord {
             tenant: None,
+            tenant_network: false,
             volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
@@ -1176,6 +1368,7 @@ mod tests {
         let state = LocalState::open(directory.path()).expect("open state");
         let record = |id: &str, phase: WorkloadPhase| WorkloadRecord {
             tenant: None,
+            tenant_network: false,
             volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
@@ -1235,6 +1428,7 @@ mod tests {
         let state = LocalState::open(directory.path()).expect("open state");
         let container_record = |id: &str| WorkloadRecord {
             tenant: None,
+            tenant_network: false,
             volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
@@ -1255,6 +1449,7 @@ mod tests {
         };
         let vm_record = |id: &str| WorkloadRecord {
             tenant: None,
+            tenant_network: false,
             volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
@@ -1433,7 +1628,7 @@ mod rotation_binding_tests {
                 Err(LocalStateError::RotationBindingConflict(_))
             ));
         }
-        let reopened = LocalState::open(&path).expect("reopen");
+        let reopened = LocalState::open_bounded(&path).expect("reopen local state");
         assert_eq!(
             reopened.rotation_binding("lease-1").unwrap(),
             Some(binding(7))
@@ -1459,5 +1654,97 @@ mod rotation_binding_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = LocalState::open(dir.path().join("state")).expect("open");
         assert_eq!(state.rotation_binding("never-deployed").unwrap(), None);
+    }
+}
+
+fn event_head_key(subject_type: &str, subject_id: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(subject_type.len() + 1 + subject_id.len());
+    key.extend_from_slice(subject_type.as_bytes());
+    key.push(0);
+    key.extend_from_slice(subject_id);
+    key
+}
+
+fn describe_key(key: &[u8]) -> String {
+    String::from_utf8_lossy(key).replace('\0', ":")
+}
+
+#[cfg(test)]
+mod event_head_tests {
+    use super::*;
+
+    #[test]
+    fn pending_attestations_survive_a_restart_in_order_until_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = {
+            let state = LocalState::open(dir.path()).unwrap();
+            let first = state.push_pending_attestation(b"one").unwrap();
+            let second = state.push_pending_attestation(b"two").unwrap();
+            state.remove_pending_attestation(first).unwrap();
+            (first, second)
+        };
+        let state = LocalState::open(dir.path()).unwrap();
+        let pending = state.pending_attestations().unwrap();
+        assert_eq!(pending, vec![(second, b"two".to_vec())]);
+        assert!(first < second);
+        state.remove_pending_attestation(second).unwrap();
+        assert!(state.pending_attestations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn heads_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let state = LocalState::open(dir.path()).unwrap();
+            state
+                .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 1, [1u8; 32])
+                .unwrap();
+            state
+                .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 2, [2u8; 32])
+                .unwrap();
+        }
+        let state = LocalState::open(dir.path()).unwrap();
+        assert_eq!(
+            state.event_head("PROVIDER_ATTESTED", b"p:w1").unwrap(),
+            Some((2, [2u8; 32]))
+        );
+        assert_eq!(
+            state.event_head("PROVIDER_ATTESTED", b"p:w2").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_head_moves_only_one_sequence_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = LocalState::open(dir.path()).unwrap();
+        assert!(state
+            .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 2, [1u8; 32])
+            .is_err());
+        state
+            .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 1, [1u8; 32])
+            .unwrap();
+        assert!(state
+            .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 1, [9u8; 32])
+            .is_err());
+        assert_eq!(
+            state.event_head("PROVIDER_ATTESTED", b"p:w1").unwrap(),
+            Some((1, [1u8; 32]))
+        );
+    }
+
+    #[test]
+    fn a_corrupt_stored_head_is_an_error_not_a_fresh_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = LocalState::open(dir.path()).unwrap();
+        let key = event_head_key("PROVIDER_ATTESTED", b"p:w1");
+        state.event_heads.insert(key, vec![0u8; 5]).unwrap();
+        assert!(matches!(
+            state.event_head("PROVIDER_ATTESTED", b"p:w1"),
+            Err(LocalStateError::CorruptEventHead(_))
+        ));
+        assert!(state
+            .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 1, [1u8; 32])
+            .is_err());
     }
 }
