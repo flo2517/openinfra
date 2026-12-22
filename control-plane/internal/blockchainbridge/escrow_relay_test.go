@@ -1485,3 +1485,30 @@ func TestRelayReleasesTheNonceMutexWhenTheRowEnds(t *testing.T) {
 	}
 	rf.relay.registrar.mu.Unlock()
 }
+
+// The extrinsic hash is on the row as soon as the pool accepts it, so a crash
+// before inclusion leaves the next attempt something to look for.
+func TestRelayRecordsTheSubmittedHashBeforeInclusion(t *testing.T) {
+	rf := newRelayFixture(t, testRelayConfig())
+	settlementID := rf.seedSettlement(1, settlementKindStream)
+	rf.chain.seedEscrow("A", 42, 0, escrowStateFunded)
+
+	wait := rf.runBatchAsync()
+	rf.waitUntil(func() bool { return rf.chain.pendingCount() > 0 }, "the relay to submit the settlement extrinsic")
+
+	var txHash []byte
+	if err := rf.db.pool.QueryRow(rf.ctx,
+		`SELECT tx_hash FROM escrow_settlements WHERE settlement_id = $1`, settlementID).Scan(&txHash); err != nil {
+		t.Fatalf("read tx_hash: %v", err)
+	}
+	if len(txHash) != 32 {
+		t.Fatalf("tx_hash on the row before inclusion has %d bytes, want 32", len(txHash))
+	}
+
+	rf.chain.seal()
+	rf.chain.finalize(rf.chain.tipNumber())
+	wait()
+	if status, _, _ := rf.settlementStatus(settlementID); status != settlementStatusFinalized {
+		t.Fatalf("row status = %s, want finalized", status)
+	}
+}

@@ -717,6 +717,17 @@ func (s *settlementStore) recordConversion(ctx context.Context, id string, start
 		id, int64(start), int64(end), settlementStatusSubmitting)
 }
 
+// recordSubmission persists the hash of the extrinsic as soon as the pool
+// accepts it, before any wait. A crash or a timed-out wait then leaves the
+// hash on the row, so the next attempt can find the earlier extrinsic.
+func (s *settlementStore) recordSubmission(ctx context.Context, id string, txHash []byte) error {
+	return s.execGuarded(ctx, `
+		UPDATE escrow_settlements
+		SET tx_hash = $2, updated_at = now()
+		WHERE settlement_id = $1 AND status = $3`,
+		id, txHash, settlementStatusSubmitting)
+}
+
 // recordInclusion persists the block that included our extrinsic once
 // the relay has located it (still submitting: inclusion is not
 // finality).
@@ -1089,6 +1100,10 @@ func (r *SettlementRelay) processSettlementRow(ctx context.Context, claimed clai
 		// with the attempt already spent; the bounded-attempt rule
 		// terminates anything hopeless.
 		return r.requeueRow(ctx, settlement, "submission failed: "+err.Error())
+	}
+
+	if err := r.store.recordSubmission(ctx, settlement.SettlementID, txHash[:]); err != nil {
+		return r.requeueRow(ctx, settlement, "submission hash not recorded: "+err.Error())
 	}
 
 	inclusionNumber, inclusionHash, err := r.waitForInclusion(ctx, settlement, txHash, scanFloor)
