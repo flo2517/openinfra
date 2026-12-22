@@ -207,6 +207,11 @@ pub trait ContainerEngine: Send + Sync {
     ) -> Result<(), ExecutorError>;
     async fn stop(&self, container_id: &str) -> Result<(), ExecutorError>;
     async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError>;
+    /// Whether the container surely never started, so that nothing was written
+    /// to it. `false` when in doubt, which keeps its data (ADR-079 §4).
+    async fn never_started(&self, _container_id: &str) -> Result<bool, ExecutorError> {
+        Ok(false)
+    }
     async fn remove(&self, container_id: &str) -> Result<(), ExecutorError>;
     /// Untags one image reference (ADR-077 J3). Never forced: Docker refuses while a
     /// container still uses the image, and that refusal is kept as an error.
@@ -1552,6 +1557,20 @@ impl ContainerEngine for BollardEngine {
             .collect())
     }
 
+    async fn never_started(&self, container_id: &str) -> Result<bool, ExecutorError> {
+        let state = self
+            .docker
+            .inspect_container(container_id, None)
+            .await
+            .map_err(container_error)?
+            .state
+            .unwrap_or_default();
+        // Docker keeps this instant until a start succeeds. A start succeeds
+        // once the init process runs, even if the program then does not.
+        Ok(state.running != Some(true)
+            && state.started_at.as_deref() == Some("0001-01-01T00:00:00Z"))
+    }
+
     async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError> {
         let response = self
             .docker
@@ -2313,6 +2332,29 @@ impl DockerExecutor {
             }
             Err(error) => {
                 warn!(%container_id, %error, "failed to remove a failed workload's container");
+            }
+        }
+    }
+
+    /// A container that failed to start, or to stay up, while its lease runs.
+    /// One that never started is empty and goes, with its volumes. Any other is
+    /// left stopped and kept with them: a retry starts it again, and a stop or
+    /// the lease's end removes them (ADR-079 §4). In doubt, it is kept.
+    async fn abandon_failed_start(&self, record: &mut WorkloadRecord) {
+        let Some(container_id) = record.container_id.clone() else {
+            return;
+        };
+        if matches!(self.engine.never_started(&container_id).await, Ok(true)) {
+            self.discard_container(record).await;
+            return;
+        }
+        let stopped = matches!(
+            self.engine.inspect(&container_id).await,
+            Ok(observation) if !observation.running
+        );
+        if !stopped {
+            if let Err(error) = self.engine.stop(&container_id).await {
+                warn!(%container_id, %error, "failed to stop a failed workload's container");
             }
         }
     }
@@ -3124,7 +3166,20 @@ impl DockerExecutor {
         }
 
         let container_id = match record.container_id.clone() {
-            Some(container_id) => container_id,
+            Some(container_id) => {
+                // A failed attempt erased the secrets this container mounts.
+                if !request.secrets.is_empty() {
+                    if let Err(error) = self
+                        .secret_store
+                        .materialize(&request.workload_id, &request.secrets)
+                    {
+                        record.phase = WorkloadPhase::Failed;
+                        self.state.store_workload(&record)?;
+                        return Err(error.into());
+                    }
+                }
+                container_id
+            }
             None => {
                 // ADR-034 §1/§2: each attached volume must exist before
                 // `self.engine.create(&spec)` references it by name in
@@ -3221,7 +3276,7 @@ impl DockerExecutor {
             agent_core::gate::StartMounts::Volumes(&volume_names)
         };
         if let Err(error) = self.engine.start(&container_id, mounts).await {
-            self.discard_container(&mut record).await;
+            self.abandon_failed_start(&mut record).await;
             record.phase = WorkloadPhase::Failed;
             self.state.store_workload(&record)?;
             self.erase_secrets(&record.workload_id);
@@ -3229,7 +3284,7 @@ impl DockerExecutor {
         }
         let observation = self.engine.inspect(&container_id).await?;
         if !observation.running {
-            self.discard_container(&mut record).await;
+            self.abandon_failed_start(&mut record).await;
             record.phase = WorkloadPhase::Failed;
             self.state.store_workload(&record)?;
             self.erase_secrets(&record.workload_id);
@@ -3253,7 +3308,7 @@ impl DockerExecutor {
             .apply_security_groups_or_fail(&mut record, &container_id)
             .await
         {
-            self.discard_container(&mut record).await;
+            self.abandon_failed_start(&mut record).await;
             record.phase = WorkloadPhase::Failed;
             self.state.store_workload(&record)?;
             self.erase_secrets(&record.workload_id);
@@ -3504,7 +3559,7 @@ impl Executor for DockerExecutor {
             // between this check and the reservation of its name.
             let _guard = self.operation_lock.lock().await;
             let in_use = self.state.workloads()?.iter().any(|record| {
-                (record.phase.consumes_capacity() || record.phase == WorkloadPhase::Lost)
+                (record.holds_slot() || record.phase == WorkloadPhase::Lost)
                     && record
                         .volume_mounts
                         .iter()
@@ -3673,6 +3728,8 @@ mod tests {
         removed: StdMutex<Vec<String>>,
         dropped_volumes: StdMutex<Vec<String>>,
         fail_inspect: std::sync::atomic::AtomicBool,
+        // Docker cannot say whether a container ever started.
+        fail_never_started: std::sync::atomic::AtomicBool,
         observations: StdMutex<HashMap<String, ContainerObservation>>,
         // ADR-025 §2: per-container_id canned bandwidth outcome -- `Ok`
         // for a configured reading, `Err` (or simply absent) to exercise
@@ -3850,6 +3907,14 @@ mod tests {
                 },
             );
             Ok(())
+        }
+
+        async fn never_started(&self, container_id: &str) -> Result<bool, ExecutorError> {
+            if is_set(&self.fail_never_started) {
+                return Err(ExecutorError::Engine("daemon unavailable".to_string()));
+            }
+            let started = self.started.lock().expect("started lock");
+            Ok(!started.iter().any(|id| id == container_id))
         }
 
         async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError> {
@@ -5578,6 +5643,183 @@ mod tests {
             !secrets_dir.exists(),
             "stop must erase the secret directory"
         );
+    }
+
+    fn removed(engine: &FakeEngine) -> Vec<String> {
+        engine.removed.lock().expect("removed lock").clone()
+    }
+
+    #[tokio::test]
+    async fn a_container_that_never_started_is_removed_with_its_volumes() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = new_request();
+        let workload_id = request.workload_id.clone();
+        set(&engine.fail_start, true);
+
+        executor.deploy(request).await.expect_err("start fails");
+
+        assert_eq!(removed(&engine), ["container-1"]);
+        assert_eq!(dropped_volumes(&engine), std::slice::from_ref(&workload_id));
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Failed);
+        assert!(record.container_id.is_none() && !record.holds_slot());
+    }
+
+    #[tokio::test]
+    async fn in_doubt_a_failed_container_is_kept() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = new_request();
+        let workload_id = request.workload_id.clone();
+        set(&engine.fail_start, true);
+        set(&engine.fail_never_started, true);
+
+        executor.deploy(request).await.expect_err("start fails");
+
+        assert!(removed(&engine).is_empty() && dropped_volumes(&engine).is_empty());
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(record.container_id.as_deref(), Some("container-1"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_restart_keeps_the_container_and_its_volumes_until_the_lease_ends() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets_root = tempfile::tempdir().expect("secrets root");
+        std::fs::set_permissions(
+            secrets_root.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("owner-only secrets root");
+        let engine = Arc::new(FakeEngine::default());
+        let mut executor = executor(engine.clone(), directory.path(), 1);
+        executor.secret_store = SecretStore::allowing_disk(secrets_root.path());
+        let workload_id = Uuid::new_v4();
+        let mut request = request(workload_id, Uuid::new_v4());
+        let lease_end = 1_700_000_000i64;
+        request.lease_end = Some(prost_types::Timestamp {
+            seconds: lease_end,
+            nanos: 0,
+        });
+        request.secrets = vec![secret("db-password", "hunter2")];
+        let workload_id = workload_id.to_string();
+        let secret_file = secrets_root.path().join(&workload_id).join("db-password");
+        let exit = || {
+            engine
+                .observations
+                .lock()
+                .expect("observations lock")
+                .get_mut("container-1")
+                .expect("observed")
+                .running = false;
+        };
+        let id = executor.deploy(request.clone()).await.expect("deploy");
+
+        // It ran and wrote, exited, and does not start again.
+        exit();
+        set(&engine.fail_start, true);
+        executor
+            .deploy(request.clone())
+            .await
+            .expect_err("restart fails");
+        assert!(removed(&engine).is_empty() && dropped_volumes(&engine).is_empty());
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Failed);
+        assert_eq!(record.container_id.as_ref(), Some(&id));
+        // It keeps its slot.
+        executor
+            .deploy(new_request())
+            .await
+            .expect_err("the provider is full");
+
+        set(&engine.fail_start, false);
+        let again = executor.deploy(request.clone()).await.expect("retry");
+        assert_eq!(again, id, "the same container, with its data");
+        assert!(
+            secret_file.exists(),
+            "written again for the reused container"
+        );
+
+        exit();
+        set(&engine.fail_start, true);
+        executor.deploy(request).await.expect_err("fails again");
+        let end = UNIX_EPOCH + Duration::from_secs(lease_end as u64 + 121);
+        executor
+            .enforce_lease_expiry(end)
+            .await
+            .expect("expiry pass");
+        assert_eq!(removed(&engine), [id]);
+        assert_eq!(dropped_volumes(&engine), std::slice::from_ref(&workload_id));
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert!(record.container_id.is_none() && !record.holds_slot());
+    }
+
+    /// Against a real daemon: what `never_started` reads is what Docker writes.
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon and OPENINFRA_TEST_QUOTA_IMAGE"]
+    async fn docker_integration_only_a_started_container_counts_as_started() {
+        let Ok(image) = std::env::var("OPENINFRA_TEST_QUOTA_IMAGE") else {
+            return;
+        };
+        let mut engine = BollardEngine::connect().expect("connect Docker");
+        if let Ok(probe_image) = std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE") {
+            engine = engine.with_probe_image(probe_image);
+        }
+        let spec = |cmd: Vec<String>| ContainerSpec {
+            gpu_device_ids: Vec::new(),
+            network: None,
+            name: format!("openinfra-test-{}", Uuid::new_v4()),
+            image: image.clone(),
+            labels: HashMap::new(),
+            memory_bytes: 64 * MIB,
+            nano_cpus: 500_000_000,
+            pids_limit: 32,
+            egress_mbps: 0,
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            secrets_dir: None,
+            env: Vec::new(),
+            cmd,
+            disk_quota: None,
+        };
+        let no_mounts = || agent_core::gate::StartMounts::NoVolumes;
+
+        // Docker refuses this start: the directory to mount is gone.
+        let secrets = tempfile::tempdir().expect("directory");
+        let mut refused = spec(Vec::new());
+        refused.secrets_dir = Some(secrets.path().to_path_buf());
+        let broken = engine.create(&refused).await.expect("create");
+        assert!(engine.never_started(&broken).await.expect("created"));
+        drop(secrets);
+        engine
+            .start(&broken, no_mounts())
+            .await
+            .expect_err("no such directory");
+        assert!(engine.never_started(&broken).await.expect("start refused"));
+
+        // These containers run under Docker's init, which starts even when
+        // the program does not exist: Docker reports them started.
+        let missing = engine
+            .create(&spec(vec!["/does-not-exist".to_string()]))
+            .await
+            .expect("create");
+        engine
+            .start(&missing, no_mounts())
+            .await
+            .expect("init runs");
+        assert!(!engine.never_started(&missing).await.expect("started"));
+
+        let good = engine.create(&spec(Vec::new())).await.expect("create");
+        engine.start(&good, no_mounts()).await.expect("start");
+        assert!(!engine.never_started(&good).await.expect("running"));
+        engine.stop(&good).await.expect("stop");
+        assert!(!engine.never_started(&good).await.expect("stopped"));
+
+        for id in [broken, missing, good] {
+            engine.remove(&id).await.expect("remove");
+        }
     }
 
     #[tokio::test]

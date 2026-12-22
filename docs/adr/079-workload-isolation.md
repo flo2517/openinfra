@@ -59,11 +59,16 @@ Each workload container gets a size limit on its writable layer (`executor.max_c
 each volume the Agent creates one (`executor.max_volume_disk_mb`), including the anonymous volumes
 an image declares, and container logs are capped in size and number. The three files Docker mounts
 from its own data directory (`/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf`), where no limit
-applies, are read-only in the container. Failed containers and their
-anonymous volumes are removed. A container removed by someone else leaves its volumes behind: the
-Agent labels the ones it makes. They may be the tenant's only copy, so they stay while the lease
-runs and go when the workload is stopped or its lease ends; a named volume is never removed this
-way. A workload whose container is gone keeps no tenant network, which holds no data.
+applies, are read-only in the container.
+
+What a workload wrote is not destroyed while its lease runs. A container that never started and
+fails is removed with its volumes, which are empty. One that ran, or may have, and fails to start
+again is left stopped and kept with them: it keeps the workload's slot and its size limits, a retry
+starts it again, and a stop or the lease's end removes it. In doubt it is kept: a container runs
+under an init process, so one whose program is missing counts as started. A container removed by
+someone else leaves its volumes behind: the Agent labels the ones it makes, keeps them while the
+lease runs, and removes them when the workload is stopped or its lease ends. A named volume is never
+removed this way. A workload whose container is gone keeps no tenant network, which holds no data.
 
 A function container (ADR-061) has a read-only root, and a function image that declares a volume is
 refused. Every container, a probe included, is created through one check in the Agent: a network the
