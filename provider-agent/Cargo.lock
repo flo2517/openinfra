@@ -68,6 +68,8 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "hpke",
+ "prost",
+ "protoc-bin-vendored",
  "reqwest",
  "rustls",
  "rustls-pemfile",
@@ -79,6 +81,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tokio-rustls",
+ "tonic-build",
  "tracing",
  "twox-hash",
 ]
