@@ -109,21 +109,34 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 // reaches the system through a wallet login first. Requires an
 // Authorization: Bearer header carrying a still-valid key (a session key
 // from authLogin, or an existing long-lived one) -- reuses
-// userauth.Repository.Authenticate directly rather than a new
+// userauth.Repository.AuthenticateScoped directly rather than a new
 // verification path.
+//
+// A long-lived key outlives the credential that minted it, so it may only
+// come from an unscoped session. A project-scoped credential (the
+// short-lived token the OpenStack bridge issues) is refused, so a scoped
+// token cannot turn into a permanent credential. Every issuance attempt is
+// audited, and the key can be revoked with cmd/controlplane-admin revoke-key.
 func (s *Server) authIssueAPIKey(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	userID, ok := s.authenticatedUserID(ctx, r)
+	user, projectID, ok := s.authenticatedScopedUser(ctx, r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 		return
 	}
-	key, err := s.users.CreateAPIKey(ctx, userID)
+	if projectID != nil {
+		s.recordAudit(ctx, user, auditActionAPIKeyIssue, auditTargetUser, user.UserID, auditOutcomeDenied)
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "a project-scoped credential cannot issue a long-lived API key"})
+		return
+	}
+	key, err := s.users.CreateAPIKey(ctx, user.UserID)
 	if err != nil {
+		s.recordAudit(ctx, user, auditActionAPIKeyIssue, auditTargetUser, user.UserID, auditOutcomeError)
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "key issuance unavailable"})
 		return
 	}
+	s.recordAudit(ctx, user, auditActionAPIKeyIssue, auditTargetAPIKey, key.KeyID, auditOutcomeSuccess)
 	writeJSON(w, http.StatusOK, map[string]string{"api_key": key.Raw, "key_id": key.KeyID})
 }
 
@@ -182,20 +195,30 @@ func (s *Server) authenticatedUserID(ctx context.Context, r *http.Request) (stri
 // duplicating it, with authenticatedUserID as a thin wrapper so its
 // existing callers/behavior are unchanged.
 func (s *Server) authenticatedUser(ctx context.Context, r *http.Request) (userauth.User, bool) {
+	user, _, ok := s.authenticatedScopedUser(ctx, r)
+	return user, ok
+}
+
+// authenticatedScopedUser is authenticatedUser plus the presented key's
+// project scope: nil for an unscoped credential, the project ID for one
+// minted by the OpenStack token bridge. Callers that must tell the two
+// apart (authIssueAPIKey) use this; everything else keeps the narrower
+// authenticatedUser.
+func (s *Server) authenticatedScopedUser(ctx context.Context, r *http.Request) (userauth.User, *string, bool) {
 	const prefix = "Bearer "
 	header := r.Header.Get("Authorization")
 	if !strings.HasPrefix(header, prefix) {
-		return userauth.User{}, false
+		return userauth.User{}, nil, false
 	}
 	raw := strings.TrimPrefix(header, prefix)
 	if raw == "" {
-		return userauth.User{}, false
+		return userauth.User{}, nil, false
 	}
-	user, err := s.users.Authenticate(ctx, userauth.HashAPIKey(raw))
+	user, projectID, err := s.users.AuthenticateScoped(ctx, userauth.HashAPIKey(raw))
 	if err != nil {
-		return userauth.User{}, false
+		return userauth.User{}, nil, false
 	}
-	return user, true
+	return user, projectID, true
 }
 
 // allowRate applies the per-endpoint abuse rate limit, keyed by caller

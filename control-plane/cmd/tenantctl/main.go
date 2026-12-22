@@ -90,6 +90,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "keystore" {
 		return runKeystore(args[1:])
 	}
+	if len(args) > 0 && args[0] == "queue" {
+		return runQueue(args[1:], os.Stdout)
+	}
 	if len(args) == 0 || args[0] != "submit" {
 		fmt.Fprintln(os.Stderr, `usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]`)
 		fmt.Fprintln(os.Stderr, "   or: tenantctl account --wallet <seed-file>   (prints the tenant's chain account -- fund it first: deployments/scripts/fund-dev-providers.sh)")
@@ -189,21 +192,15 @@ func run(args []string) error {
 			tenantclient.MaxDeliveryLocators, len(locators))
 	}
 
-	var salt []byte
+	var explicitSalt []byte
 	if *saltHex != "" {
-		salt, err = hex.DecodeString(*saltHex)
+		explicitSalt, err = hex.DecodeString(*saltHex)
 		if err != nil {
 			return fmt.Errorf("--salt-hex is not hex: %w", err)
 		}
-		if len(salt) != tenantclient.SaltLen {
-			return fmt.Errorf("--salt-hex must be %d bytes, got %d", tenantclient.SaltLen, len(salt))
+		if len(explicitSalt) != tenantclient.SaltLen {
+			return fmt.Errorf("--salt-hex must be %d bytes, got %d", tenantclient.SaltLen, len(explicitSalt))
 		}
-	} else {
-		salt = make([]byte, tenantclient.SaltLen)
-		if _, err := rand.Read(salt); err != nil {
-			return fmt.Errorf("generate the spec salt: %w", err)
-		}
-		fmt.Printf("spec salt (hex -- SAVE IT: a retry needs the SAME bytes): %s\n", hex.EncodeToString(salt))
 	}
 
 	secrets, err := readSecretFlags(secretFlags)
@@ -230,6 +227,24 @@ func run(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// The salt is derived from the tenant key, the chain's genesis and the
+	// workload id (ADR-045 Amendment 4), so a retry needs only the seed and the
+	// id. --salt-hex is an explicit override for a salt the tenant keeps.
+	salt := explicitSalt
+	if salt == nil {
+		genesis, err := client.GenesisHash(ctx)
+		if err != nil {
+			return fmt.Errorf("read the chain genesis for the salt: %w", err)
+		}
+		salt, err = tenantclient.DeriveSpecSalt(seed, genesis, workload)
+		if err != nil {
+			return err
+		}
+	}
+	if len(salt) != tenantclient.SaltLen {
+		return fmt.Errorf("the spec salt must be %d bytes", tenantclient.SaltLen)
+	}
 
 	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
 		Spec: tenantclient.SpecInputs{

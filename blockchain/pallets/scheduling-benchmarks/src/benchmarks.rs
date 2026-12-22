@@ -161,8 +161,8 @@ mod scheduling {
         );
     }
 
-    /// The trusted-relayer confirmation writer: a real scheduled lease
-    /// (Created -- OQ6's gate passes), then the measured root-gated
+    /// The trusted-relayer confirmation writer: a real scheduled and
+    /// activated lease (OQ6's gate passes), then the measured root-gated
     /// confirmation.
     #[benchmark]
     fn confirm_deployed() {
@@ -237,9 +237,19 @@ mod scheduling {
             pallet_scheduling::SPEC_VERSION_V1,
             no_delivery(),
         ));
-        pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
+        let lease_id = pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
             .expect("setup scheduled")
-            .lease_id
+            .lease_id;
+        // OQ6's gate: only a started lease is confirmable, so the winner
+        // activates it first (unmeasured).
+        let provider = pallet_scheduling::ScheduledLeases::<T>::get(lease_id)
+            .expect("setup recorded")
+            .provider;
+        assert_ok!(pallet_openinfra_lease::Pallet::<T>::activate_lease(
+            RawOrigin::Signed(provider).into(),
+            lease_id
+        ));
+        lease_id
     }
 }
 

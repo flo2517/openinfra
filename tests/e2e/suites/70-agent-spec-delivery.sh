@@ -227,7 +227,12 @@ log "mailbox listening on 127.0.0.1:${mailbox_port}"
 # --- the disposable PULL-mode Agent (joins through the CP, then the CP stops) --
 agent_dir="$(mktemp -d)"
 agent_port=50130
-provider_id="$(start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
+# Placement zone (suite 60's approach): the chain picks any Active candidate
+# with capacity, and stopped Compose providers stay on chain. Without a zone the
+# tenant's lease can land on another provider, and this pull Agent only discovers
+# leases naming its own account. A per-run zone limits the candidate set to it.
+zone_70="e2e-70-$(date +%s)-$RANDOM"
+provider_id="$(E2E_AGENT_ZONE="$zone_70" start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
   || fail "pull agent failed to join/start"
 log "pull agent joined as $provider_id (chain_mode: pull, mailbox http://127.0.0.1:${mailbox_port}, port $agent_port)"
 
@@ -328,6 +333,7 @@ set +e
   --image "$row1_image" \
   --workload-id "$row1_workload" \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+  --zone "$zone_70" \
   --duration-blocks 20000 \
   --wait-secs 120 >"$tenant_out" 2>&1
 row1_rc=$?
@@ -391,6 +397,53 @@ if [[ "$container_count" != "1" ]]; then
 fi
 log "row 1: exactly one container for $row1_workload (Docker)"
 echo "row 1  submission with no Control Plane: PASS (tenant-signed schedule_workload -> mailbox -> Agent pull-deploy -> on-chain confirmation; CP stopped for the whole row)"
+
+# --- row 1, K5: the tenant stops its own running workload (ADR-043 K5, ADR-045
+# §5) with the Control Plane STILL stopped. The stop is the tenant's own signed
+# request_completion (`tenantctl stop`); the Agent, watching the finalized
+# lease, must stop and remove the container. `tenantctl stop` itself returns
+# only once the FINALIZED lease reads Completed. The lease was activated by
+# the Agent (`activate_lease`, ADR-045 Amendment 2), not by the Control Plane.
+row1_stop_out="$test_dir/tenant-row1-stop.out"
+set +e
+"$E2E_BIN_DIR/tenantctl" stop \
+  --wallet "$tenant_seed" \
+  --chain "$chain_rpc" \
+  --lease-id "$row1_lease" \
+  --wait-secs 120 >"$row1_stop_out" 2>&1
+row1_stop_rc=$?
+set -e
+if [[ "$row1_stop_rc" != "0" ]]; then
+  cat "$row1_stop_out" >&2
+  tail -30 "$agent_dir/start.log" >&2 || true
+  fail "row 1 K5: the tenant's signed stop did not complete (rc=$row1_stop_rc; see $row1_stop_out)"
+fi
+grep -q "Completed on the finalized head" "$row1_stop_out" || fail "row 1 K5: tenantctl stop did not report the finalized Completed state (see $row1_stop_out)"
+log "row 1 K5: the tenant's signed stop finalized (lease $row1_lease Completed, Control Plane still stopped)"
+
+# The Agent removes the container: the workload's container must be gone
+# (not merely stopped), bounded at 120 s.
+wait_until 120 3 "the Agent to remove the container of the stopped workload" \
+  bash -c "[[ -z \"\$(docker ps -a --filter name=openinfra-${row1_workload} --format '{{.ID}}')\" ]]" \
+  || { tail -30 "$agent_dir/start.log" >&2 || true; fail "row 1 K5: the Agent did not remove the container for $row1_workload after the tenant's stop (see $agent_dir/start.log)"; }
+echo "row 1 K5  tenant-signed stop with no Control Plane: PASS (request_completion signed by the consumer -> finalized Completed -> Agent removed the container)"
+
+# --- optional hook for suite 91 (ADR-043 K6/K7, issue #338) ------------------
+# Off by default: suite 70's behavior is unchanged unless E2E_SUITE70_HOOK
+# names a script. The hook runs here, with the lease still on chain and the
+# Agent still up (so it can fetch the signed usage summary), and before this
+# suite's cleanup stack tears the Agent down. Its exit status is logged, never
+# turned into a failure of suite 70: the hook reports its own rows.
+if [[ -n "${E2E_SUITE70_HOOK:-}" ]]; then
+  log "running the suite 70 hook $E2E_SUITE70_HOOK (lease $row1_lease, Agent still up)"
+  E2E_HOOK_LEASE="$row1_lease" \
+  E2E_HOOK_PROVIDER="$row1_provider" \
+  E2E_HOOK_WORKLOAD="$row1_workload" \
+  E2E_HOOK_AGENT_ENDPOINT="https://127.0.0.1:${agent_port}" \
+  E2E_HOOK_CHAIN_RPC="$chain_rpc" \
+  E2E_HOOK_TENANT_SEED="$tenant_seed" \
+    bash "$E2E_SUITE70_HOOK" || log "suite 70 hook exited non-zero (its own result file says why)"
+fi
 
 # --- row 2: mismatched spec refused ------------------------------------------
 # Schedule a lease committing spec A (tenantctl --no-deliver: sealed, not

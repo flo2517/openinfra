@@ -29,6 +29,8 @@ exit from a dispute is governance. The repository owner accepted it explicitly, 
 root-gated lease transitions; the runtime change is the next code PR and no code ships with this
 amendment.
 
+**Amendment 4 (Accepted, 2026-12-21).** The spec salt is derived from the tenant key instead of drawn at random, so no tenant tool stores it. §2's "32-byte random salt" is superseded by Amendment 4 below. The repository owner accepted it by choosing the recommended option on the decision card for ADR-062 Q4 (2026-12-21).
+
 This is the ADR that ADR-043 §5 names as the Stage 1 gate **"Tenant on-chain identity and
 workload-spec delivery"**. It lifts no `AGENTS.md` prohibition; it adds a mechanism.
 
@@ -508,8 +510,9 @@ chain) is aligned in the same change.
 ### Effect on the push (Control Plane dispatched) path
 
 In today's flow the Control Plane makes the lease `Active` *before* it dispatches the deploy.
-With provider activation the order becomes: lease created, deploy dispatched, the Agent confirms
-its own deployment, the Agent submits `activate_lease`, and the Control Plane (a Portal) waits for
+With provider activation the order becomes: lease created, deploy dispatched, the Agent deploys,
+submits `activate_lease`, then confirms its own deployment (only a started lease can be
+confirmed), and the Control Plane (a Portal) waits for
 `Active` in finalized state before reporting the workload `RUNNING`. That is the "real status only
 after the Agent confirms" rule the Control Plane already follows, with the Agent's signature as the
 evidence instead of the bridge's sudo call. Every Agent mode that can submit transactions (the
@@ -624,3 +627,35 @@ section list; ADR-012 §3–§4. Checked against source: `blockchain/pallets/lea
 `control-plane/migrations/000011_wallet_login.sql:1,20`; and `blockchain/pallets/scheduling/src/lib.rs`
 on branch `feat/onchain-scheduling-slice-1b-pallet-scheduling` (`:529-537,613-619`; not merged; line
 numbers refer to its head at the time of writing).
+
+## Amendment 4 — the spec salt is derived from the tenant key (Accepted, 2026-12-21)
+
+Accepted by the repository owner as ADR-062 Q4, by choosing the recommended option on the decision card of 2026-12-21. §2 said the salt is "32-byte random". This amendment replaces that with a derived value. The commitment formula and the encoding are unchanged.
+
+### The rule
+
+1. **Derivation.** `salt = HKDF-SHA256(IKM = seed, salt = empty, info = "openinfra-spec-salt-v1\0" ‖ genesis_hash ‖ u8(len(workload_id)) ‖ workload_id, L = 32)`, per RFC 5869, where the label ends with a NUL byte like every other domain label here, the genesis is the chain's block-0 hash (no cross-chain reuse of a salt), and the length byte fixes the field boundary. The pinned vector in `control-plane/pkg/tenantclient` is the reference for the CLI and the TypeScript SDK. Where:
+   - `seed` is the tenant's 32-byte Ed25519 seed (the wallet key of ADR-062 §3). It is the input keying material, not a password. The keystore's passphrase is never an input (ADR-062 §3.2 wraps the seed; the derivation uses the unwrapped seed).
+   - `empty` means a salt of HashLen zero bytes, as RFC 5869 §2.2 defines.
+   - `workload_id` is the canonical lower-case UUID the tenant validates (`tenantclient.ValidateWorkloadID`), as its UTF-8 bytes, after its one-byte length.
+   - `genesis_hash` is the 32-byte block-0 hash of the chain the workload is submitted to.
+   - The derivation is implemented once, in `control-plane/pkg/tenantclient` (`DeriveSpecSalt`), and pinned to the RFC 5869 test case 1 vector.
+2. **Why two workloads never share a salt.** Each workload has its own `workload_id`. HKDF-SHA256 behaves as a pseudorandom function on the label, so two different ids give unrelated salts, and the same key gives the same salt only for the same id. Two workloads therefore share a salt only if the tenant reuses an id. The rule that stops that is the tenant's: an id names one workload, and every tenant tool generates a fresh UUID for each new workload.
+3. **Retries.** A retry with the same seed and the same `workload_id` derives the same salt and so the same spec bytes and commitment (ADR-038 §2). A retry therefore needs the seed and the id, and nothing else. Nothing about the salt is stored, so Terraform state, the CLI's files and the chain hold no salt.
+4. **Key rotation.** A rotation (ADR-049 §4) gives the tenant a new key, and the new key derives different salts. It does not change any committed spec: a lease already scheduled keeps its `spec_hash`, and the Agent already holds the envelope. Two consequences follow:
+   - A retry of a delivery begun before the rotation needs the **old** seed, to re-derive the old salt. The tenant keeps the old seed until every lease scheduled under it is delivered or finalized.
+   - After the rotation, new workloads use the new seed, and their salts are unrelated to the old ones.
+5. **One workload id, one spec.** A workload id names one spec. The same seed, chain, id and spec give the same salt and so the same on-chain hash; a retry of the same workload is safe, and a new spec needs a new id. Workload ids are stored on chain, so a later seed compromise reveals every past salt for those ids, not only the current workload's.
+6. **Hiding after a key compromise.** The salt hides a spec only while the seed stays secret. Someone with the seed can derive the salts of that key's workloads and test guessed specs against the committed hashes. So a compromised key weakens the hiding of its own workloads, and a rotation (rule 4) limits the exposure to the workloads scheduled under the old key.
+
+### Where this applies
+
+- The Terraform provider (ADR-062 §7) derives the salt through `DeriveSpecSalt`, and nothing in its state carries a salt.
+- `tenantctl submit` derives the salt by this rule (rule 1) from the seed, the chain's genesis and the workload id. `--salt-hex` remains an explicit override for a salt the tenant keeps; a retry with the same bytes stays a valid retry. A random salt drawn before this amendment stays valid under §2's commitment.
+- The commitment `spec_hash = sha256("openinfra-spec-v2\0" ‖ spec_bytes)` is unchanged, so every existing golden vector stays valid.
+
+### What this does not change
+
+- It changes no on-chain storage, no runtime code and no Agent code. The Agent sees the same spec bytes whether the salt was drawn or derived.
+- It does not change who can read a spec; §4's mailbox and §3's envelope are unaffected.
+- The `WorkloadSpec` and the KEM text are still governed by Amendment 3.

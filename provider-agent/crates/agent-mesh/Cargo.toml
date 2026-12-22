@@ -1,0 +1,24 @@
+[package]
+name = "agent-mesh"
+version = "0.1.0"
+edition = "2021"
+
+# ADR-065: the Agent's side of the WireGuard mesh, and the privileged
+# openinfra-mesh-helper binary. Deliberately does not depend on agent-chain or
+# agent-executor, so that the privileged binary stays small.
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+bollard = "0.15"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0"
+tokio = { version = "1.0", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+zeroize = "1.9"
+
+[dev-dependencies]
+tempfile = "3"
