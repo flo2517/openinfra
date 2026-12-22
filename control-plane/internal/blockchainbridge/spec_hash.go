@@ -46,7 +46,11 @@ const SpecHashDomainV2 = "openinfra-spec-v2"
 // source; the production v1 computation stays in internal/orchestrator.
 const ResourceHashDomainV1 = "openinfra-resource-v1"
 
-// CanonicalSpecHashV2 returns ADR-045 §2's spec_hash for the exact
+// CanonicalSpecHashV2 is the v2 formula only, kept for the v2 vectors. It is NOT the
+// pinned commitment: use specdomain.Commitment, which chooses the domain from the spec's
+// own fields (ADR-045 Amendment 6).
+//
+// It returns ADR-045 §2's spec_hash for the exact
 // encoded WorkloadSpec bytes specBytes:
 // sha256("openinfra-spec-v2\0" || specBytes). See the package doc for
 // who computes it and why the Control Plane only anchors it.

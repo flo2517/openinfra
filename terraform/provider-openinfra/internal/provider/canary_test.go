@@ -91,6 +91,8 @@ func TestStateModelHasNoSecretField(t *testing.T) {
 		"id": true, "wallet_path": true, "chain": true, "mailboxes": true, "image": true,
 		"cpu_millicores": true, "ram_mb": true, "storage_gb": true, "duration_blocks": true,
 		"zone": true, "lease_id": true, "spec_hash": true,
+		// Public values: the chain's genesis hash and a flag. Neither is a secret.
+		"genesis": true, "accept_genesis": true,
 	}
 	typ := reflect.TypeOf(workloadModel{})
 	for i := 0; i < typ.NumField(); i++ {

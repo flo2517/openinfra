@@ -53,7 +53,7 @@
 //! DeployRequest` (the PR body names the decision and its reasoning; the
 //! salt is ADR-045 §2's hiding field, the payload carries every field the
 //! Agent acts on). The chain never sees any of it; the on-chain commitment
-//! is only the 32-byte [`spec_hash_v2`](crate::codec::spec_hash_v2).
+//! is only the 32-byte [`spec_commitment`](crate::codec::spec_commitment).
 //!
 //! **Verification, in order (every step a named refusal).**
 //!
@@ -63,7 +63,7 @@
 //!    commitment; the handler's check 3 bounds the spec's limits by it).
 //! 3. An envelope opens under `info(genesis, lease_id)` -- wrong key, wrong
 //!    lease, wrong chain, or tampering all fail here, by construction.
-//! 4. `spec_hash_v2(spec_bytes)` equals the finalized lease's
+//! 4. `spec_commitment(spec_bytes)` equals the finalized lease's
 //!    `resource_hash` -- ADR-045's "the Agent refuses any spec whose hash
 //!    does not match the finalized commitment". A mismatch is NOT a veto:
 //!    HPKE base mode is unauthenticated (anyone can seal any spec_bytes to
@@ -114,6 +114,12 @@ use tracing::{info, warn};
 use crate::codec::{self, Lease, LeaseState, SchedulingRecord};
 use crate::hybridkem::{self, PrivateKey};
 use crate::verifier::{ChainError, ChainVerifier};
+
+/// DeployRequest fields this build understands (agent.proto). No must-understand block is
+/// supported yet, so every v3 spec (one carrying 17, 18 or 19) is refused.
+/// The DeployRequest fields this build supports. Field 17 is not one of them until
+/// the mirror is wired: a spec carrying it is refused (ADR-077, F17-1).
+pub const SUPPORTED_DEPLOY_FIELDS: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16];
 
 /// The ADR-045 §4 size bound on an envelope (256 KiB): a larger answer is
 /// refused, never buffered (the mailbox enforces the same bound on Put;
@@ -467,7 +473,18 @@ impl SpecDelivery {
                     // moves to the next candidate (the no-veto semantics
                     // above), and the loop settles on Refused only when no
                     // candidate delivered a matching spec.
-                    let computed = codec::spec_hash_v2(&spec_bytes);
+                    // ADR-045 Amendment 6: the commitment's domain comes from the spec's own fields,
+                    // and a v3 spec this build does not fully support is refused before the compare.
+                    let admitted = codec::admit_spec_fields(&spec_bytes, SUPPORTED_DEPLOY_FIELDS);
+                    let computed = match admitted.and_then(|()| codec::spec_commitment(&spec_bytes))
+                    {
+                        Ok(hash) => hash,
+                        Err(reason) => {
+                            failures.push(format!("{base}: spec refused: {reason}"));
+                            saw_mismatch = true;
+                            continue;
+                        }
+                    };
                     if computed != lease.resource_hash {
                         warn!(
                             lease_id,
@@ -479,7 +496,7 @@ impl SpecDelivery {
                              or corrupt delivery); trying the next locator"
                         );
                         failures.push(format!(
-                            "{base}: SPEC HASH MISMATCH (spec_hash_v2 {} != the finalized \
+                            "{base}: SPEC HASH MISMATCH (spec_commitment {} != the finalized \
                              lease's resource_hash {})",
                             hex::encode(computed),
                             hex::encode(lease.resource_hash),
@@ -505,7 +522,7 @@ impl SpecDelivery {
                         lease_id,
                         spec_bytes = verified.spec_bytes.len(),
                         "spec delivered and verified: envelope opened under the bound info, \
-                         spec_hash_v2 matches the finalized lease's resource_hash"
+                         spec_commitment matches the finalized lease's resource_hash"
                     );
                     return Ok(Fetched::Verified(Box::new(verified)));
                 }
@@ -721,7 +738,7 @@ enum Fetch {
 /// | Documentation (RFC 5737 / RFC 3849) | `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32` |
 /// | Benchmarking (RFC 2544) | `198.18.0.0/15` |
 /// | Deprecated site-local (RFC 3879) | `fec0::/10` |
-/// | Multicast / reserved / broadcast | `224.0.0.0/4`, `240.0.0.0/4` (incl. `255.255.255.255`) |
+/// | Multicast / reserved / broadcast | `224.0.0.0/4`, `240.0.0.0/4` (incl. `255.255.255.255`), `ff00::/8` |
 /// | Unspecified | `::/128` |
 /// | Unique-local addresses (ULA) | `fc00::/7` |
 /// | NAT64 local-use (RFC 8215) | `64:ff9b:1::/48` |
@@ -832,6 +849,9 @@ fn non_public_v6_reason(ip: Ipv6Addr) -> Option<&'static str> {
     }
     if in6(0x0064_FF9B_0000_0000_0000_0000_0000_0000, 96) {
         return embedded_v4();
+    }
+    if in6(0xFF00_0000_0000_0000_0000_0000_0000_0000, 8) {
+        return Some("ff00::/8 (multicast)");
     }
     if in6(0xFC00_0000_0000_0000_0000_0000_0000_0000, 7) {
         return Some("fc00::/7 (unique-local address)");
@@ -1157,6 +1177,8 @@ mod tests {
             "fe80::1",
             "febf::9",
             "fec0::1",
+            "ff02::1",
+            "ff0e::1",
             "2001:db8::1",
             "64:ff9b:1::1",
             // ... and the IPv4-embedded shapes: mapped and
@@ -1429,7 +1451,11 @@ mod tests {
     #[tokio::test]
     async fn a_deploy_may_outlast_the_delivery_bound() {
         let lease_id = 7u64;
-        let (chain, private, envelope) = scheduled_lease(lease_id, &[0xa5; 64]);
+        // A payload that scans as proto3: field 1, 62 bytes.
+        let mut spec = vec![0xa5u8; 32];
+        spec.extend_from_slice(&[0x0a, 62]);
+        spec.extend_from_slice(&[b'x'; 62]);
+        let (chain, private, envelope) = scheduled_lease(lease_id, &spec);
         let port = spawn_mailbox("200 OK", envelope).await;
         let handler = Arc::new(SlowHandler {
             finished: std::sync::atomic::AtomicBool::new(false),
@@ -1522,7 +1548,7 @@ mod tests {
         let lease_id = 7u64;
         let spec: Vec<u8> = {
             let mut spec = vec![0xa5u8; 32];
-            spec.extend_from_slice(b"payload-bytes-for-the-delivery-test");
+            spec.extend_from_slice(&[0x0a, 0x04, b't', b'e', b's', b't']);
             spec
         };
         // The tenant's envelope: sealed to the Agent's key under the

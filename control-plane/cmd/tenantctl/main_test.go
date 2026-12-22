@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/openinfra/network/internal/compositesig"
+	tenantkeystore "github.com/openinfra/network/internal/tenantkeystore"
 	"github.com/openinfra/network/internal/walletlogin"
 	"github.com/openinfra/network/pkg/tenantclient"
 )
@@ -127,5 +129,84 @@ func TestLoginSignRefusesMissingOrMalformedInput(t *testing.T) {
 	}
 	if out.Len() != 0 {
 		t.Fatalf("a refused login-sign printed %q", out.String())
+	}
+}
+
+// T1 through the flag itself: a loose-mode or wrong-size --tsi-seed file is
+// refused at the read, after the wallet read and before any dial.
+func TestRunTSISeedFlagRefusesALooseOrShortSeedFile(t *testing.T) {
+	dir := t.TempDir()
+	wallet := filepath.Join(dir, "tenant.key")
+	if err := os.WriteFile(wallet, make([]byte, tenantkeystore.SeedLen), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loose := filepath.Join(dir, "tsi.seed")
+	if err := os.WriteFile(loose, make([]byte, compositesig.SeedSize), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(loose, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	args := append(submitArgs("67e55044-10b1-426f-9247-bb680e5fe0c8"), "--tsi-seed", loose)
+	args[2] = wallet
+	err := run(args)
+	if err == nil || !strings.Contains(err.Error(), "read --tsi-seed") {
+		t.Fatalf("a group-readable --tsi-seed must be refused at the read, got: %v", err)
+	}
+	short := filepath.Join(dir, "short.seed")
+	if err := os.WriteFile(short, make([]byte, compositesig.MLDSASeedSize), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args[len(args)-1] = short
+	err = run(args)
+	if err == nil || !strings.Contains(err.Error(), "read --tsi-seed") {
+		t.Fatalf("a 32-byte --tsi-seed must be refused at the read, got: %v", err)
+	}
+}
+
+// T1 success side: a 0600 64-byte seed passes the TSI step and the flow goes on.
+func TestRunTSISeedFlagAcceptsA0600CompositeSeed(t *testing.T) {
+	dir := t.TempDir()
+	wallet := filepath.Join(dir, "tenant.key")
+	if err := os.WriteFile(wallet, make([]byte, tenantkeystore.SeedLen), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tsi := filepath.Join(dir, "tsi.seed")
+	seed := make([]byte, compositesig.SeedSize)
+	for i := range seed {
+		seed[i] = byte(i + 3)
+	}
+	if err := os.WriteFile(tsi, seed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := append(submitArgs("67e55044-10b1-426f-9247-bb680e5fe0c8"), "--tsi-seed", tsi)
+	args[2] = wallet
+	err := run(args)
+	if err != nil && strings.Contains(err.Error(), "tsi-seed") {
+		t.Fatalf("a valid 0600 composite seed must pass the TSI step: %v", err)
+	}
+}
+
+// Every subcommand the usage text documents must be reachable from run(). A
+// command written and left unreachable is reported here, not in an E2E suite.
+func TestRunReachesEveryDocumentedSubcommand(t *testing.T) {
+	for _, name := range []string{
+		"account", "login-sign", "secrets", "object", "s3", "put-envelope", "status",
+		"stop", "keystore", "queue", "snapshot", "submit",
+	} {
+		err := run([]string{name})
+		if err != nil && strings.Contains(err.Error(), "unknown subcommand") {
+			t.Errorf("tenantctl %s is documented but run() does not dispatch it: %v", name, err)
+		}
+	}
+}
+
+func TestRunSnapshotIsDispatchedAndUnknownSnapshotCommandsAreRefused(t *testing.T) {
+	err := run([]string{"snapshot", "nope"})
+	if err == nil || !strings.Contains(err.Error(), "unknown `snapshot` command") {
+		t.Fatalf("snapshot dispatch: got %v", err)
+	}
+	if err := run([]string{"snapshot", "keygen"}); err == nil || strings.Contains(err.Error(), "unknown subcommand") {
+		t.Fatalf("snapshot keygen was not reached: %v", err)
 	}
 }
