@@ -93,7 +93,7 @@ export function encodeSchedulingAbandonUnstartedLeaseCall(args: { leaseId: bigin
 export function encodeSchedulingCancelUnstartedLeaseCall(args: { leaseId: bigint }): Uint8Array {
   return concatAll([
     Uint8Array.of(19, 6),
-    leBytes(args.leaseId, 8),
+    leBytes(args.leaseId, 8, "leaseId"),
   ]);
 }
 
