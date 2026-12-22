@@ -61,7 +61,7 @@ jobs:
         run: echo "node=$NODE_KEY" >> "$GITHUB_OUTPUT"
 
       - name: List the repository's caches (scheduled runs)
-        if: github.event_name == 'schedule'
+        if: github.event_name != 'push'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
