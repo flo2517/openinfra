@@ -759,7 +759,7 @@ PR #456 added ingest for provider-signed entries. It accepts only `WORKLOAD_LIFE
 
 - The Control Plane's `WORKLOAD_LIFECYCLE` chain and each provider's `PROVIDER_ATTESTED` chain have one writer each. No sequence collides across them.
 - A witness follows two chains per workload to rebuild its full history. This is the cost of separate writers.
-- Attestations on the Agent side carry no ChainAnchor until the Agent knows the lease's creation block. `DeployRequest.scheduling_block_hash` is the scheduling decision's block, not the lease's creation block, so it is not used as an anchor. Ingest accepts unanchored entries. This is a named gap.
+- *Superseded by the addendum below:* attestations are anchored. `DeployRequest.scheduling_block_hash` is the scheduling decision's block, not the lease's creation block, so it is not used as an anchor. Ingest accepts unanchored entries. This is a named gap.
 
 ### Tests required
 
@@ -771,6 +771,35 @@ PR #456 added ingest for provider-signed entries. It accepts only `WORKLOAD_LIFE
 ### Open questions
 
 - Should `PROVIDER_ATTESTED` entries carry ADR-050 composite signatures? Today they are dropped at ingest, as for all provider-signed entries.
+
+### Addendum: emission on deploy and stop (Proposed, 2026-12-22)
+
+Status: Proposed. The coordinator decides technical ADR changes under the repository owner's delegation. This addendum adds to Amendment 1. It does not change §1 to §6.
+
+Context. The subject class, ingest rule and persisted Agent heads above are on main. What was missing was the Agent emitting its deploy and stop outcomes, and an anchor for them. The consequence noted above, that attestations carry no anchor, is now closed by the decision below.
+
+Decision.
+
+1. **Emission is off by default.** The Agent emits `PROVIDER_ATTESTED` entries for deploy and stop outcomes only when `OPENINFRA_AGENT_ATTESTATION_ENABLED` is exactly `true`. Without it the Agent sends nothing new. Turning it on is a rollout step, not a code change.
+2. **Anchor from the chain, not from the scheduler.** Before it signs an attestation, the Agent reads the lease on chain at the finalized head, and anchors the entry to that finalized block (§5). The anchor shows that the lease existed at that block. It does not claim the lease's creation block. Without a chain verifier the Agent attests nothing, since there is no lease to anchor to.
+3. **Heads are persisted.** Each subject's head is written to disk before the call returns and moves forward by exactly one sequence. A corrupt stored head makes the Agent refuse to sign. It never restarts a chain at sequence 1.
+4. **Deploy and stop do not wait on the network.** The signed entry is written to the local queue inline. The queue sends it in the background, and a failed send is retried at the same position. This is the intended behaviour. The wiring that enforces it is part of the snapshot PR, not of the first emission PR.
+
+Consequences.
+
+- Attestation is now a deliberate, switchable behaviour of the Agent. Operators who have not enabled it see no change.
+- The anchor proves a lease existed at a finalized block. A verifier that needs the creation block still needs another source for it.
+
+Tests required.
+
+- With the flag unset, a deploy or stop produces no entry (Agent, unit test).
+- With the flag set, the entry carries an anchor from the finalized read, and its sequence links to the stored head (Agent, unit test).
+- A stored head that is corrupt makes signing refuse (Agent, unit test, already in place).
+- A deploy completes while the Control Plane is unreachable, and the entry is sent later (Agent, unit test with the queue; wiring PR).
+
+Open questions.
+
+- Whether the anchor should instead name the lease's creation block, once the Control Plane records it. This needs a decision by the coordinator.
 
 ## Amendment 2 — snapshots for the provider-attested class (Accepted 2026-12-22, decided by the coordinator under Florian's delegation)
 
