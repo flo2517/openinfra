@@ -59,10 +59,20 @@ Each workload container gets a size limit on its writable layer (`executor.max_c
 each volume the Agent creates one (`executor.max_volume_disk_mb`), including the anonymous volumes
 an image declares, and container logs are capped in size and number. The three files Docker mounts
 from its own data directory (`/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf`), where no limit
-applies, are read-only in the container. Failed containers and their
-anonymous volumes are removed. A container removed by someone else leaves its volumes behind: the
-Agent labels the ones it makes and removes them when the workload is stopped. A workload whose
-container is gone keeps no tenant network.
+applies, are read-only in the container.
+
+What a workload wrote is not destroyed while its lease runs. A container that never started and
+fails is removed with its volumes, which are empty. One that ran, or may have, and fails to start
+again is left stopped and kept with them: it keeps the workload's slot and its size limits, a retry
+starts it again where the deploy is accepted, and a stop or the lease's end removes it. On the
+tenant-signed path a confirmed lease whose workload failed is not deployed again, so there it stays
+until then. A container whose security rules cannot be installed is stopped and kept like any other;
+one that cannot be stopped is removed, and its volumes stay. In doubt it is kept: a container runs
+under an init process, so one whose program is missing counts as started. A container removed by
+someone else leaves its volumes behind: the Agent labels the ones it makes, keeps them while the
+lease runs, and removes them when the workload is stopped or its lease ends. A retry creates a new
+container and does not give it those volumes. A named volume is never removed this way. A workload
+whose container is gone keeps no tenant network, which holds no data.
 
 A function container (ADR-061) has a read-only root, and a function image that declares a volume is
 refused. Every container, a probe included, is created through one check in the Agent: a network the
