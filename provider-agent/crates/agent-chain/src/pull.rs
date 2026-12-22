@@ -58,10 +58,12 @@
 //! dedupe above makes push+pull converge on one deployment either way.
 //!
 //! **J3's activation question (docs/228-phase-a-design.md §8), stated
-//! honestly.** The push path's check 1 requires `Active` (J3's strictness).
-//! An on-chain-scheduled lease is created `Created` and reaches `Active`
-//! only through a transition today made by the Control Plane's bridge -- the
-//! CP authority ADR-043 removes in the end state. The watcher therefore
+//! honestly.** ADR-045 Amendment 2 (issue #337) settles it: the push path's
+//! check 1 accepts `Created | Active`, because an on-chain-scheduled lease is
+//! created `Created` and is activated by the PROVIDER's own signature
+//! (`activate_lease`, submitted by [`crate::submit::ConfirmationSubmitter`]
+//! once the workload is RUNNING, before `confirm_deployed_by_provider`) --
+//! the Control Plane's root-key activation is gone. The watcher therefore
 //! does NOT require `Active` for its own actions: abandonment works on a
 //! `Created` lease (the runtime's `abandon_unstarted_lease` checks no lease
 //! state), and an awaiting-spec `Created` lease is tracked, not refused.
@@ -69,9 +71,10 @@
 //! [`crate::delivery`]'s module doc: the chain's own finalized
 //! `schedule_workload` decision -- atomic capacity reservation + lease
 //! creation, read at the verified finalized head -- IS the authorization a
-//! `Created`-state on-chain lease carries; requiring a CP-signed activation
-//! would re-introduce the authority this path exists to remove. The runtime
-//! agrees (OQ6's confirmation gate: `Created` is confirmable).
+//! `Created`-state on-chain lease carries. A pull-triggered deploy reaches
+//! the same confirmation queue as a push, so it is activated and confirmed
+//! by the same worker. The runtime agrees (OQ6's confirmation gate:
+//! `Created` is confirmable).
 //!
 //! **Gates.** Slice 1's readiness gate (spec-version exact match + lag +
 //! wall-clock staleness) is applied to the pull path: a cycle runs only on

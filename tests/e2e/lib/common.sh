@@ -43,7 +43,10 @@ export E2E_RUN_ID="$run_id"
 suite_name="$(basename "${BASH_SOURCE[1]:-suite}" .sh)"
 
 log() {
-  printf '[%s] %s\n' "$suite_name" "$*"
+  # stderr, not stdout: the start_* helpers are called as $(...) and return
+  # their provider id on stdout, so a progress line on stdout would be
+  # captured into the id (issue-free regression seen on #430's suite 60).
+  printf '[%s] %s\n' "$suite_name" "$*" >&2
 }
 
 fail() {
@@ -177,6 +180,16 @@ unique_suffix() {
   printf '%s-%s' "$run_id" "$RANDOM"
 }
 
+# log_grep <file> <grep-args...> -- grep an Agent's start log with ANSI colour
+# codes removed. The tracing logger colours structured field names, so
+# `lease_id=N` in the raw file is `\e[..mlease_id\e[..m=N`: a plain grep for
+# `lease_id=` never matches. Plain message text is unaffected.
+log_grep() {
+  local file="$1"
+  shift
+  sed -e 's/\x1b\[[0-9;]*m//g' "$file" | grep "$@"
+}
+
 heartbeat_ttl_positive() {
   # heartbeat_ttl_positive <provider_id> -- exit 0 iff Redis has a live
   # (TTL > 0) heartbeat cache entry for the provider. Argv form so it
@@ -258,7 +271,7 @@ agent_server_tls_env() {
   cat <<EOF
 export AGENT_TLS_CERT_FILE="$repo_root/deployments/local/certs/agent-server.crt"
 export AGENT_TLS_KEY_FILE="$repo_root/deployments/local/certs/agent-server.key"
-export AGENT_TLS_CLIENT_CA_FILE="$repo_root/deployments/local/certs/ca.crt"
+export OPENINFRA_AGENT_PORTAL_KEYS_FILE="$repo_root/deployments/local/certs/portal-public.hex"
 EOF
 }
 
@@ -549,6 +562,78 @@ blockchain_node_peer_id() {
   echo "$peer_id"
 }
 
+# node_genesis_hash -- the running dev node's genesis block hash (chain_getBlockHash
+# at height 0), from its JSON-RPC on loopback. Empty when the node does not answer.
+node_genesis_hash() {
+  curl -sf -H 'content-type: application/json' \
+    --data '{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[0]}' \
+    http://127.0.0.1:9944/ 2>/dev/null | sed -n 's/.*"result":"\(0x[0-9a-f]\{64\}\)".*/\1/p'
+}
+
+# genesis_matches_agent <start_log> -- after an Agent has started, compares the
+# genesis block hash it loaded from its spec with the running node's
+# chain_getBlockHash(0). The block hash is never pruned, unlike state (a
+# :code read at genesis fails once the node has pruned it). Three outcomes,
+# kept distinct: match (0), a real mismatch (1, GENESIS MISMATCH), and
+# unreadable (1, CANNOT CHECK GENESIS).
+genesis_matches_agent() {
+  # The genesis gate. Three outcomes, each with its own message. A mismatch and
+  # an unreadable hash both fail the start: an unreadable hash must not pass,
+  # or the gate would check nothing.
+  #   0  the Agent's genesis (abbreviated or full) matches the node's block 0
+  #   1  GENESIS GATE: MISMATCH
+  #   2  GENESIS GATE: UNREADABLE (node RPC or Agent log gave no hash)
+  local start_log="$1" node parts prefix suffix
+  node="$(node_genesis_hash)"
+  if [[ -z "$node" ]]; then
+    log "GENESIS GATE: UNREADABLE -- the running node did not answer chain_getBlockHash(0) on 127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944). This is the gate, not the join."
+    return 2
+  fi
+  parts="$(agent_genesis_hash "$start_log")"
+  if [[ -z "$parts" ]]; then
+    log "GENESIS GATE: UNREADABLE -- the Agent's log in $start_log names no genesis hash. This is the gate, not the join."
+    return 2
+  fi
+  prefix="${parts% *}"
+  suffix="${parts#* }"
+  if [[ "$node" == "0x$prefix"* && "$node" == *"$suffix" ]]; then
+    log "the Agent's chain spec genesis matches the running node ($node)"
+    return 0
+  fi
+  log "GENESIS GATE: MISMATCH -- the running node's genesis is $node, the Agent logged 0x$prefix...$suffix. The Agent cannot peer with the node. This is the gate, not the join. Run make dev-clean after the build, then make dev-up again."
+  return 1
+}
+
+# agent_genesis_hash <start_log> -- the genesis hash an Agent's light client
+# printed at startup (smoldot initializes with it), ANSI-stripped. Empty when
+# the log has none yet.
+agent_genesis_hash() {
+  # Prints "<prefix> <suffix>" of the genesis hash the Agent logged. The Agent
+  # abbreviates it ("Genesis hash: 0xe1a6…0c1c": hex, U+2026, hex), so the
+  # check compares the ends; a full 64-hex hash is printed as "<full> <full>".
+  local line
+  line="$(log_grep "$1" 'Genesis hash:' 2>/dev/null | tail -1)"
+  [[ -n "$line" ]] || return 0
+  if [[ "$line" =~ Genesis\ hash:\ 0x([0-9a-f]{4,64})…([0-9a-f]{4,64}) ]]; then
+    echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+  elif [[ "$line" =~ Genesis\ hash:\ 0x([0-9a-f]{64}) ]]; then
+    echo "${BASH_REMATCH[1]} ${BASH_REMATCH[1]}"
+  fi
+}
+
+# genesis_mismatch_diagnostic <start_log> -- prints both genesis hashes and fails
+# loudly when an Agent's light client and the running node disagree on genesis.
+# A light client on another genesis never gets a peer (0 peers, no finalized
+# head), so this is the usual cause of a join that times out with no submit.
+genesis_mismatch_diagnostic() {
+  local node agent
+  node="$(node_genesis_hash)"
+  agent="$(agent_genesis_hash "$1")"
+  if [[ -n "$node" && -n "$agent" && "$node" != "$agent" ]]; then
+    log "GENESIS MISMATCH: the running node's genesis is $node, but the Agent's chain spec gives $agent. The Agent cannot peer with the node. Check that the exported spec came from the node's own image (export_dev_chain_spec), or run make dev-clean to reset the chain volume."
+  fi
+}
+
 export_dev_chain_spec() {
   # export_dev_chain_spec <out_path> <boot_multiaddr>
   # Exports the Agent's chain spec for the dev stack's chain (openinfra-dev
@@ -561,7 +646,11 @@ export_dev_chain_spec() {
   # mode is residual #274 (node-side gap), named here and in
   # deployments/provider-agent.md.
   local out="$1" boot_node="$2" node_image
-  node_image="$(docker inspect --format '{{.Config.Image}}' "$("${compose[@]}" ps -q blockchain-node)" 2>/dev/null)"
+  # The image ID of the container that is RUNNING, not its tag: a built
+  # service's tag moves on every rebuild, so a tag can name a newer image
+  # than the node that serves the chain, and a spec exported from it would
+  # carry a different runtime and genesis (suite 60's genesis mismatch).
+  node_image="$(docker inspect --format '{{.Image}}' "$("${compose[@]}" ps -q blockchain-node)" 2>/dev/null)"
   [[ -n "$node_image" ]] || { log "cannot determine the running blockchain-node image"; return 1; }
   "$repo_root/deployments/scripts/export-agent-chain-spec.sh" \
     --chain openinfra-dev \
@@ -638,6 +727,16 @@ start_chain_mode_agent() {
     grep -q "^  chain_mode: ${mode}$" config.yaml || { echo "config.yaml: chain_mode was not flipped to ${mode}" >&2; exit 1; }
     grep -q "^  chain_spec_path: '${chain_spec_path}'\$" config.yaml || { echo "config.yaml: chain_spec_path was not set" >&2; exit 1; }
     grep -q '^  source: light_client$' config.yaml || { echo "config.yaml: unexpected chain source (expected the light_client default)" >&2; exit 1; }
+    if [[ -n "${E2E_AGENT_ZONE:-}" ]]; then
+      # Optional placement zone (ADR-026): the Agent declares it in its join
+      # capabilities and in its on-chain offer (declare_offer_attributes), and a
+      # workload submitted with `workloadctl submit ... --zone <zone>` can only
+      # land here -- the way a suite steers the CHAIN's own scheduling decision
+      # (the on-chain candidate set has no liveness, so stopping the always-on
+      # Compose Agents does not remove them from it).
+      sed -i "s/^  zone: ''$/  zone: '${E2E_AGENT_ZONE}'/" config.yaml
+      grep -q "^  zone: '${E2E_AGENT_ZONE}'\$" config.yaml || { echo "config.yaml: zone was not set to ${E2E_AGENT_ZONE}" >&2; exit 1; }
+    fi
     if [[ -n "$mailboxes_url" ]]; then
       # ADR-045 §4's operator-configured mailbox: flip the init default's
       # empty `mailboxes: []` to the one URL (YAML flow style -- serde_yaml
@@ -705,6 +804,15 @@ start_chain_mode_agent() {
   local agent_pid=$!
   echo "$agent_pid" >"$pid_file"
   register_cleanup "kill $agent_pid >/dev/null 2>&1 || true; wait $agent_pid 2>/dev/null || true"
+  # The genesis gate runs once the Agent has logged its spec's genesis, before
+  # its join can time out for 15 minutes with no peer.
+  # Both a mismatch (1) and an unreadable hash (2) stop the start, each with
+  # its own GENESIS GATE message.
+  if ! wait_until 60 2 "the Agent's genesis hash line" grep -q "Genesis hash:" "$work_dir/start.log"; then
+    log "GENESIS GATE: UNREADABLE -- the Agent logged no genesis hash within 60s. This is the gate, not the join."
+    return 1
+  fi
+  genesis_matches_agent "$work_dir/start.log" || return 1
 
   if ! wait_until 15 1 "heartbeat TTL for $provider_id" heartbeat_ttl_positive "$provider_id"; then
     log "${mode} agent in $work_dir never reported a live heartbeat"

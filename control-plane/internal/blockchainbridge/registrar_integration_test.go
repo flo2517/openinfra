@@ -98,7 +98,7 @@ func TestRegistrarAgainstLocalNode(t *testing.T) {
 }
 
 // TestRegistrarLeaseLifecycleAgainstLocalNode exercises the lease half of
-// the registrar (EnsureLeaseActive/EnsureLeaseCompleted) against a real
+// the registrar (EnsureLeaseCreated/WaitLeaseActive/EnsureLeaseCompleted) against a real
 // node. It stays skipped until a bonded (Active) provider exists: pallet-
 // lease's create_lease gates on ProviderLookup::is_lease_eligible, and a
 // provider can only become Active with a bond that no production code path
@@ -117,9 +117,18 @@ func TestRegistrarLeaseLifecycleAgainstLocalNode(t *testing.T) {
 	}
 	leaseID := uint64(time.Now().UnixNano())
 	resourceHash := [32]byte{9, 8, 7}
-	lease, err := registrar.EnsureLeaseActive(ctx, leaseID, provider, resourceHash, 100)
+	lease, err := registrar.EnsureLeaseCreated(ctx, leaseID, provider, resourceHash, 100)
 	if err != nil {
-		t.Fatalf("activate lease: %v", err)
+		t.Fatalf("create lease: %v", err)
+	}
+	if lease.State != leaseStateCreated || lease.LeaseID != leaseID {
+		t.Fatalf("unexpected lease: %+v", lease)
+	}
+	// Activation is the provider's own signed activate_lease (ADR-045
+	// Amendment 2); once the Agent has submitted it, WaitLeaseActive sees it.
+	lease, err = registrar.WaitLeaseActive(ctx, leaseID, provider, resourceHash, 100)
+	if err != nil {
+		t.Fatalf("wait for the provider's activation: %v", err)
 	}
 	if lease.State != leaseStateActive || lease.LeaseID != leaseID {
 		t.Fatalf("unexpected lease: %+v", lease)
