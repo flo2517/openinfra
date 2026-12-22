@@ -65,7 +65,7 @@ import (
 
 // pinnedImage matches an OCI reference pinned by a lowercase sha256 digest
 // (ADR-052 §1; the same shape as internal/workloadapi's digestImage).
-var pinnedImage = regexp.MustCompile(`^[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$`)
+var pinnedImage = regexp.MustCompile(`^[a-z0-9]+([._-]+[a-z0-9]+)*(:[0-9]+)?(/[a-z0-9]+([._-]+[a-z0-9]+)*)*(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?@sha256:[a-f0-9]{64}$`) // IP1: the image name is validated strictly.
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {

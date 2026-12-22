@@ -325,6 +325,9 @@ fn volume_mount_path(requested: &str) -> Result<String, ExecutorError> {
 /// (e.g. `str::parse::<u8>` alone would silently accept a leading `+`,
 /// which this deliberately does not by checking every byte is an ASCII
 /// digit first).
+/// IP1: the longest wait for an image inspect.
+const IMAGE_INSPECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// ADR-052 §1: a container image is valid only as `name@sha256:<64 lowercase
 /// hex>`. Returns the name and the digest, or `None` for a tag-only,
 /// digest-less, or malformed reference.
@@ -334,7 +337,55 @@ fn pinned_image_parts(image: &str) -> Option<(&str, &str)> {
         && digest
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-    (!name.is_empty() && well_formed).then_some((name, digest))
+    (well_formed && valid_image_name(name)).then_some((name, digest))
+}
+
+/// IP1: the image name is validated strictly before it reaches the engine.
+fn valid_image_name(name: &str) -> bool {
+    fn component(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        let alnum = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+        !bytes.is_empty()
+            && bytes.first().is_some_and(|byte| alnum(*byte))
+            && bytes.last().is_some_and(|byte| alnum(*byte))
+            && bytes
+                .iter()
+                .all(|byte| alnum(*byte) || matches!(byte, b'.' | b'_' | b'-'))
+    }
+    // The tag is the part after the last colon, when that colon comes after the last slash.
+    let (path, tag) = match name.rfind(':') {
+        Some(index) if !name[index..].contains('/') => (&name[..index], Some(&name[index + 1..])),
+        _ => (name, None),
+    };
+    if let Some(tag) = tag {
+        let bytes = tag.as_bytes();
+        let first_ok = bytes
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+        if !first_ok
+            || bytes.len() > 128
+            || !bytes
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return false;
+        }
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    segments.iter().enumerate().all(|(index, segment)| {
+        if index == 0 {
+            match segment.split_once(':') {
+                Some((host, port)) => {
+                    !port.is_empty()
+                        && port.bytes().all(|byte| byte.is_ascii_digit())
+                        && component(host)
+                }
+                None => component(segment),
+            }
+        } else {
+            component(segment)
+        }
+    })
 }
 
 fn is_valid_cidr(value: &str) -> bool {
@@ -555,17 +606,20 @@ impl BollardEngine {
                 "image must be pinned as name@sha256:<64 lowercase hex>".to_string(),
             )
         })?;
-        match self.docker.inspect_image(image).await {
+        // IP1: the inspect calls are bounded.
+        let first = tokio::time::timeout(IMAGE_INSPECT_TIMEOUT, self.docker.inspect_image(image))
+            .await
+            .map_err(|_| ExecutorError::Engine("image inspect timed out".to_string()))?;
+        match first {
             Ok(_) => {}
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
             }) => self.pull_image(image).await?,
             Err(error) => return Err(ExecutorError::Engine(error.to_string())),
         }
-        let local = self
-            .docker
-            .inspect_image(image)
+        let local = tokio::time::timeout(IMAGE_INSPECT_TIMEOUT, self.docker.inspect_image(image))
             .await
+            .map_err(|_| ExecutorError::Engine("image inspect timed out".to_string()))?
             .map_err(|error| ExecutorError::Engine(error.to_string()))?;
         let expected = format!("@sha256:{digest}");
         let matches = local
@@ -5876,6 +5930,100 @@ mod image_pinning_tests {
             None
         );
         assert_eq!(pinned_image_parts(&format!("@sha256:{DIGEST}")), None);
+    }
+
+    // IP1: names outside the strict shape are refused.
+    #[test]
+    fn refuses_names_outside_the_strict_shape() {
+        for name in [
+            "a/../../containers/json?all=1&z=",
+            "a/../../volumes/some-volume#",
+            "a/../../events?z=",
+            "a//b",
+            "a%2fb",
+            "a b",
+            "-a",
+            "a:",
+            "a:99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+        ] {
+            assert_eq!(
+                pinned_image_parts(&format!("{name}@sha256:{DIGEST}")),
+                None,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_names_with_a_port_and_a_tag() {
+        for name in [
+            "busybox",
+            "localhost:5000/busybox",
+            "registry.example:443/team/app:1.2.3",
+            "ghcr.io/shopify/toxiproxy:2.9.0",
+        ] {
+            assert!(
+                pinned_image_parts(&format!("{name}@sha256:{DIGEST}")).is_some(),
+                "{name}"
+            );
+        }
+    }
+
+    // IP1: every digest-pinned reference in the E2E suites and compose files is still accepted.
+    #[test]
+    fn every_pinned_reference_in_the_e2e_and_compose_files_is_accepted() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        if !path.ends_with("target") && !path.ends_with(".git") {
+                            collect(&path, out);
+                        }
+                    } else {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+        let mut files = Vec::new();
+        collect(&root.join("tests/e2e"), &mut files);
+        collect(&root.join("deployments"), &mut files);
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    files.push(path);
+                }
+            }
+        }
+        let mut checked = 0;
+        for path in files.iter().filter(|p| p.is_file()) {
+            let Ok(text) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            for (index, _) in text.match_indices("@sha256:") {
+                let head = &text[..index];
+                let start = head
+                    .rfind(|c: char| !(c.is_ascii_alphanumeric() || "._/:-".contains(c)))
+                    .map_or(0, |at| at + 1);
+                let name = &head[start..];
+                let digest = &text[index + "@sha256:".len()..];
+                let digest = digest.get(..64).unwrap_or("");
+                if digest.len() != 64 || name.is_empty() {
+                    continue;
+                }
+                assert!(
+                    pinned_image_parts(&format!("{name}@sha256:{digest}")).is_some(),
+                    "{} refused in {}",
+                    name,
+                    path.display()
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 7, "found only {checked} pinned references");
     }
 }
 
