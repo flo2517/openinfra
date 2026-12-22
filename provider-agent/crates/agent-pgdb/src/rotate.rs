@@ -57,17 +57,57 @@ pub struct RotationPaths {
     pub state_file: PathBuf,
 }
 
-fn read_step(path: &Path) -> Result<Step, PgError> {
+/// The recorded state: the step, and a commitment to the password it belongs to. The commitment
+/// is a SHA-256 over a domain label and the password; the file is written owner-only.
+fn commitment(password: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"pgdb-rotation-v1\0");
+    h.update(password.as_bytes());
+    h.finalize().into()
+}
+
+fn hex32(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `Some((step, commitment))` for a recorded state, `None` when there is none or it predates the
+/// commitment (then the rotation restarts from its first step).
+fn read_state(path: &Path) -> Result<Option<(Step, String)>, PgError> {
     match std::fs::read_to_string(path) {
-        Ok(s) => Step::parse(&s).ok_or_else(|| PgError::Refused("corrupt rotation state".into())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Step::Start),
+        Ok(text) => {
+            let mut parts = text.split_whitespace();
+            match (parts.next(), parts.next()) {
+                (Some(step), Some(commit)) => {
+                    let step = Step::parse(step)
+                        .ok_or_else(|| PgError::Refused("corrupt rotation state".into()))?;
+                    Ok(Some((step, commit.to_string())))
+                }
+                _ => Ok(None),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(PgError::Refused(format!("rotation state unreadable: {e}"))),
     }
 }
 
-fn write_step(path: &Path, step: Step) -> Result<(), PgError> {
+fn write_state(path: &Path, step: Step, commit: &str) -> Result<(), PgError> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, step.as_str()).map_err(|e| PgError::Refused(e.to_string()))?;
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| PgError::Refused(e.to_string()))?;
+    file.write_all(format!("{} {commit}\n", step.as_str()).as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|e| PgError::Refused(e.to_string()))?;
+    drop(file);
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| PgError::Refused(e.to_string()))?;
     std::fs::rename(&tmp, path).map_err(|e| PgError::Refused(e.to_string()))
 }
 
@@ -153,13 +193,20 @@ pub async fn rotate(
     user: &str,
     new_password: &str,
 ) -> Result<(), PgError> {
+    crate::validate_ident("username", user)?;
     if new_password.is_empty() {
         return Err(PgError::Refused("an empty password is refused".into()));
     }
-    let mut step = read_step(&paths.state_file)?;
+    let commit = hex32(&commitment(new_password));
+    // A recorded step that belongs to another password is not resumed: the rotation restarts
+    // from its first step, so the file and the role are always set to the same new password.
+    let mut step = match read_state(&paths.state_file)? {
+        Some((recorded, recorded_commit)) if recorded_commit == commit => recorded,
+        _ => Step::Start,
+    };
     if step == Step::Start {
         write_password_atomic(&paths.password_file, new_password)?;
-        write_step(&paths.state_file, Step::SecretWritten)?;
+        write_state(&paths.state_file, Step::SecretWritten, &commit)?;
         step = Step::SecretWritten;
     }
     if step == Step::SecretWritten {
@@ -167,7 +214,7 @@ pub async fn rotate(
         rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut salt);
         let verifier = scram_verifier(new_password, &salt, SCRAM_ITERATIONS)?;
         admin.alter_password(user, &verifier).await?;
-        write_step(&paths.state_file, Step::RoleChanged)?;
+        write_state(&paths.state_file, Step::RoleChanged, &commit)?;
         step = Step::RoleChanged;
     }
     if step == Step::RoleChanged {
