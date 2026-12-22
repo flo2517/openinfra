@@ -250,4 +250,70 @@ mod tests {
         let later = t0 + Duration::from_secs(61);
         assert_eq!(g.admit(&a.0, &c2, &sign(&a.1, &a.0, &c2), later), Ok(()));
     }
+
+    fn hex32(s: &str) -> [u8; 32] {
+        let v: Vec<u8> = (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect();
+        v.try_into().unwrap()
+    }
+
+    fn hexvec(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// The Go gateway's signature, checked here (GP3b cross-language vector).
+    #[test]
+    fn verifies_the_go_auth_vector() {
+        let raw = include_str!("../testdata/gateway-auth-go.json");
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let s = |k: &str| v[k].as_str().unwrap().to_string();
+        let c = Challenge {
+            nonce: hex32(&s("nonce")),
+            genesis: hex32(&s("genesis")),
+            account: hex32(&s("account")),
+            lease: v["lease"].as_u64().unwrap(),
+            finalized_block: v["block"].as_u64().unwrap(),
+            finalized_block_hash: hex32(&s("block_hash")),
+            address: s("address"),
+        };
+        let account = hex32(&s("account"));
+        let vk = ed25519_dalek::VerifyingKey::from_bytes(&hex32(&s("public"))).unwrap();
+        assert_eq!(auth_message(&account, &c).unwrap(), hexvec(&s("message")));
+        let sig: [u8; 64] = hexvec(&s("signature")).try_into().unwrap();
+        vk.verify_strict(
+            &auth_message(&account, &c).unwrap(),
+            &Signature::from_bytes(&sig),
+        )
+        .expect("the Go vector verifies in Rust");
+    }
+
+    /// Rust signs the same message with the same seed and must reproduce the
+    /// Go signature byte for byte (Ed25519 is deterministic), so Go verifies
+    /// what Rust produces too.
+    #[test]
+    fn rust_reproduces_the_go_auth_signature() {
+        use ed25519_dalek::Signer;
+        let raw = include_str!("../testdata/gateway-auth-go.json");
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let s = |k: &str| v[k].as_str().unwrap().to_string();
+        let seed: [u8; 32] = hexvec(&s("seed")).try_into().unwrap();
+        let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let c = Challenge {
+            nonce: hex32(&s("nonce")),
+            genesis: hex32(&s("genesis")),
+            account: hex32(&s("account")),
+            lease: v["lease"].as_u64().unwrap(),
+            finalized_block: v["block"].as_u64().unwrap(),
+            finalized_block_hash: hex32(&s("block_hash")),
+            address: s("address"),
+        };
+        let account = hex32(&s("account"));
+        let sig = sk.sign(&auth_message(&account, &c).unwrap());
+        assert_eq!(sig.to_bytes().to_vec(), hexvec(&s("signature")));
+    }
 }
