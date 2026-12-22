@@ -54,6 +54,8 @@ pub struct LagStatus {
 #[derive(Debug)]
 pub(crate) struct FinalityTracker {
     last_number: u64,
+    /// The block hash at `last_number`, when the head was recorded with one.
+    last_hash: Option<[u8; 32]>,
     last_advance: Instant,
     initialized: bool,
 }
@@ -62,8 +64,28 @@ impl FinalityTracker {
     pub(crate) fn new() -> Self {
         Self {
             last_number: 0,
+            last_hash: None,
             last_advance: Instant::now(),
             initialized: false,
+        }
+    }
+
+    /// Records a finalized head by number and block hash. The hash is kept
+    /// with the floor, so a later head at the same number must be the same block.
+    pub(crate) fn record_head(&mut self, number: u64, hash: [u8; 32], now: Instant) -> Duration {
+        if !self.initialized || number > self.last_number {
+            self.last_hash = Some(hash);
+        }
+        self.observe(number, now)
+    }
+
+    /// The highest finalized head this source has trusted, once it has seen one:
+    /// its number and block hash. A rebuilt client may not report a head below it,
+    /// or a different block at the same number.
+    pub(crate) fn floor(&self) -> Option<(u64, [u8; 32])> {
+        match (self.initialized, self.last_hash) {
+            (true, Some(hash)) => Some((self.last_number, hash)),
+            _ => None,
         }
     }
 

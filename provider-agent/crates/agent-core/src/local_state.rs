@@ -288,6 +288,16 @@ pub struct WorkloadRecord {
     pub security_groups_applied: bool,
 }
 
+impl WorkloadRecord {
+    /// Whether the record holds one of the provider's slots: the workload runs
+    /// or may run, or it failed and its container is kept with its data
+    /// (ADR-079 §4).
+    pub fn holds_slot(&self) -> bool {
+        self.phase.consumes_capacity()
+            || (self.phase == WorkloadPhase::Failed && self.container_id.is_some())
+    }
+}
+
 /// ADR-027 §2/§3/§5: the Agent's current mTLS leaf identity, persisted by
 /// `LocalState::store_leaf_certificate` alongside the workload map and the
 /// heartbeat/renewal counters. `private_key_pem` never leaves this Agent
@@ -718,7 +728,9 @@ impl LocalState {
             // A Failed or Lost record holds no slot: retrying it needs a
             // free one again.
             if matches!(existing.phase, WorkloadPhase::Failed | WorkloadPhase::Lost) {
-                self.check_capacity(candidate.runtime, max_active)?;
+                if !existing.holds_slot() {
+                    self.check_capacity(candidate.runtime, max_active)?;
+                }
                 // Nothing was ever created for it, so the retry starts
                 // from the new request and takes the slot now.
                 if existing.container_id.is_none() && existing.vm_handle.is_none() {
@@ -754,7 +766,7 @@ impl LocalState {
             })
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
-            .filter(|record| record.runtime == runtime && record.phase.consumes_capacity())
+            .filter(|record| record.runtime == runtime && record.holds_slot())
             .count();
         if active >= max_active {
             return Err(LocalStateError::WorkloadCapacity(max_active));

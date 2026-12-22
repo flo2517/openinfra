@@ -94,7 +94,11 @@ function secretFile(s: SpecSecret): Uint8Array {
   return concat(stringField(1, s.name), bytesField(2, s.value));
 }
 
-/** The DeployRequest payload for BuildSpecBytes (the bytes after the salt). */
+/**
+ * The DeployRequest payload for BuildSpecBytes (the bytes after the salt).
+ * This encoder does not call checkSpecLimits: it gives the exact bytes, and the
+ * acceptance of the limits is checked separately (specLimits.ts).
+ */
 export function encodeSpecPayload(p: SpecPayloadInputs): Uint8Array {
   const parts: Uint8Array[] = [
     stringField(1, p.workloadId),

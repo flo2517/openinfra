@@ -53,6 +53,10 @@ impl ContainerEngine for FakeEngine {
         self.calls.lock().unwrap().push("remove".into());
         Ok(())
     }
+    async fn remove_keeping_volumes(&self, _id: &str) -> Result<(), ExecutorError> {
+        self.calls.lock().unwrap().push("remove".into());
+        Ok(())
+    }
     async fn bandwidth(&self, _id: &str) -> Result<WorkloadBandwidth, ExecutorError> {
         Err(ExecutorError::Engine("not used".into()))
     }
