@@ -24,6 +24,9 @@ pub enum Refusal {
     FinalityRegressed { verified: u64, offered: u64 },
     /// The epoch changed between the start of a write and its acknowledgement.
     EpochChangedDuringWrite { started: u32, now: u32 },
+    /// Two finalized reads name different writers for the same epoch. The chain cannot finalize
+    /// two records for one epoch, so the source is inconsistent and nothing is accepted from it.
+    ConflictingWriter { epoch: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +41,9 @@ pub struct Observation<A> {
 pub struct EpochFence<A> {
     me: A,
     max_staleness_ms: u64,
-    /// The last accepted finalized observation and the monotonic time it was read.
+    /// The last accepted finalized observation, and the monotonic time at which the finalized
+    /// height last advanced. A read that repeats the height does not restart the staleness clock,
+    /// so a stopped chain or a node cut off from the network makes the writer stale.
     verified: Option<(Observation<A>, u64)>,
 }
 
@@ -54,21 +59,33 @@ impl<A: Eq + Clone> EpochFence<A> {
     /// Record a successful finalized read taken at monotonic time `now_ms`.
     /// A read older than what is already verified is refused and changes nothing.
     pub fn observe(&mut self, obs: Observation<A>, now_ms: u64) -> Result<(), Refusal> {
-        if let Some((prev, _)) = &self.verified {
-            if obs.epoch < prev.epoch {
-                return Err(Refusal::EpochRegressed {
-                    verified: prev.epoch,
-                    offered: obs.epoch,
-                });
-            }
-            if obs.finalized_height < prev.finalized_height {
-                return Err(Refusal::FinalityRegressed {
-                    verified: prev.finalized_height,
-                    offered: obs.finalized_height,
-                });
-            }
+        let Some((prev, prev_at)) = &self.verified else {
+            self.verified = Some((obs, now_ms));
+            return Ok(());
+        };
+        if obs.epoch < prev.epoch {
+            return Err(Refusal::EpochRegressed {
+                verified: prev.epoch,
+                offered: obs.epoch,
+            });
         }
-        self.verified = Some((obs, now_ms));
+        if obs.finalized_height < prev.finalized_height {
+            return Err(Refusal::FinalityRegressed {
+                verified: prev.finalized_height,
+                offered: obs.finalized_height,
+            });
+        }
+        if obs.epoch == prev.epoch && obs.writer != prev.writer {
+            return Err(Refusal::ConflictingWriter { epoch: obs.epoch });
+        }
+        // Only a higher finalized height proves the chain is moving. A repeated height keeps the
+        // time of the last advance, so the staleness bound still applies.
+        let advanced_at = if obs.finalized_height > prev.finalized_height {
+            now_ms
+        } else {
+            *prev_at
+        };
+        self.verified = Some((obs, advanced_at));
         Ok(())
     }
 
@@ -265,5 +282,49 @@ mod gate_tests {
         let fence = EpochFence::new(1u64, 10_000);
         let cfg = EpochGateConfig { enabled: true };
         assert_eq!(gate_write(cfg, &fence, 0), Err(Refusal::NoVerifiedEpoch));
+    }
+}
+
+#[cfg(test)]
+mod staleness_and_conflict_tests {
+    use super::*;
+
+    fn read(epoch: u32, writer: &str, height: u64) -> Observation<String> {
+        Observation {
+            epoch,
+            writer: writer.to_string(),
+            finalized_height: height,
+        }
+    }
+
+    #[test]
+    fn repeated_reads_at_one_height_do_not_keep_the_writer_fresh() {
+        // ADR-058 §5.6: a stopped chain must make the writer stale.
+        let mut f = EpochFence::new("agent-a".to_string(), 10_000);
+        f.observe(read(1, "agent-a", 100), 0).unwrap();
+        for t in (1_000..=3_600_000).step_by(1_000) {
+            f.observe(read(1, "agent-a", 100), t).unwrap();
+        }
+        assert_eq!(f.check_write(3_600_000), Err(Refusal::Stale));
+    }
+
+    #[test]
+    fn an_advancing_height_keeps_the_writer_fresh() {
+        let mut f = EpochFence::new("agent-a".to_string(), 10_000);
+        for (height, t) in (0..20u64).map(|i| (100 + i, i * 5_000)) {
+            f.observe(read(1, "agent-a", height), t).unwrap();
+            assert_eq!(f.check_write(t), Ok(1));
+        }
+    }
+
+    #[test]
+    fn the_same_epoch_with_another_writer_is_refused_and_changes_nothing() {
+        let mut f = EpochFence::new("agent-a".to_string(), 10_000);
+        f.observe(read(4, "agent-a", 100), 0).unwrap();
+        assert_eq!(
+            f.observe(read(4, "agent-b", 101), 1),
+            Err(Refusal::ConflictingWriter { epoch: 4 })
+        );
+        assert_eq!(f.check_write(1), Ok(4));
     }
 }

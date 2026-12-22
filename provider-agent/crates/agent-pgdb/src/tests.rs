@@ -254,10 +254,8 @@ mod rotation {
         assert!(rotate(&admin, &p, "tenant", "new-pw").await.is_err());
         // The secret is written and the step is recorded; the role is not changed yet.
         assert_eq!(std::fs::read_to_string(&p.password_file).unwrap(), "new-pw");
-        assert_eq!(
-            std::fs::read_to_string(&p.state_file).unwrap(),
-            "secret-written"
-        );
+        let state = std::fs::read_to_string(&p.state_file).unwrap();
+        assert!(state.starts_with("secret-written "), "{state}");
         // Resume: the secret step is not repeated, the role change and session end run.
         rotate(&admin, &p, "tenant", "new-pw").await.unwrap();
         assert_eq!(
@@ -382,5 +380,140 @@ mod hardening {
         assert!(sent[0].starts_with("SCRAM-SHA-256$4096:"));
         assert!(!sent[0].contains("pw-XYZ-123"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+mod rotation_recovery {
+    use super::*;
+    use crate::rotate::{rotate, RoleAdmin, RotationPaths};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Fails the first `alter_failures` ALTERs and the first `end_failures` session endings.
+    #[derive(Default)]
+    struct Flaky {
+        alter_failures: AtomicUsize,
+        end_failures: AtomicUsize,
+        alters: AtomicUsize,
+        verifiers: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl RoleAdmin for Flaky {
+        async fn alter_password(&self, _user: &str, verifier: &str) -> Result<(), PgError> {
+            self.alters.fetch_add(1, Ordering::SeqCst);
+            self.verifiers.lock().unwrap().push(verifier.to_string());
+            if self.alter_failures.load(Ordering::SeqCst) > 0 {
+                self.alter_failures.fetch_sub(1, Ordering::SeqCst);
+                return Err(PgError::Refused("alter refused".into()));
+            }
+            Ok(())
+        }
+        async fn end_sessions(&self, _user: &str) -> Result<(), PgError> {
+            if self.end_failures.load(Ordering::SeqCst) > 0 {
+                self.end_failures.fetch_sub(1, Ordering::SeqCst);
+                return Err(PgError::Refused("sessions refused".into()));
+            }
+            Ok(())
+        }
+    }
+
+    fn paths() -> (RotationPaths, std::path::PathBuf) {
+        let dir =
+            std::path::PathBuf::from("/dev/shm").join(format!("pgrot-rec-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (
+            RotationPaths {
+                password_file: dir.join("pw"),
+                state_file: dir.join("state"),
+            },
+            dir,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_failed_last_step_does_not_let_a_new_password_return_ok_unchanged() {
+        // Probe A: the sessions step fails with password A. A later rotation to B must set both sides to B.
+        let (paths, dir) = paths();
+        let admin = Flaky::default();
+        admin.end_failures.store(1, Ordering::SeqCst);
+        assert!(rotate(&admin, &paths, "tenant", "pw-AAA-111")
+            .await
+            .is_err());
+        rotate(&admin, &paths, "tenant", "pw-BBB-222")
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&paths.password_file).unwrap(),
+            "pw-BBB-222"
+        );
+        assert_eq!(
+            admin.alters.load(Ordering::SeqCst),
+            2,
+            "B must reach the role"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_retry_with_another_password_after_a_failed_alter_sets_both_sides_to_it() {
+        // Probe B: the ALTER fails with A; the retry with B must leave the file and the role on B.
+        let (paths, dir) = paths();
+        let admin = Flaky::default();
+        admin.alter_failures.store(1, Ordering::SeqCst);
+        assert!(rotate(&admin, &paths, "tenant", "pw-AAA-111")
+            .await
+            .is_err());
+        rotate(&admin, &paths, "tenant", "pw-BBB-222")
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&paths.password_file).unwrap(),
+            "pw-BBB-222"
+        );
+        let last = admin.verifiers.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            last,
+            crate::rotate::scram_verifier("pw-BBB-222", &salt_of(&last), 4096).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_same_password_resumes_without_repeating_the_alter() {
+        let (paths, dir) = paths();
+        let admin = Flaky::default();
+        admin.end_failures.store(1, Ordering::SeqCst);
+        assert!(rotate(&admin, &paths, "tenant", "pw-AAA-111")
+            .await
+            .is_err());
+        rotate(&admin, &paths, "tenant", "pw-AAA-111")
+            .await
+            .unwrap();
+        assert_eq!(admin.alters.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_user_name_that_is_not_a_plain_identifier_is_refused_before_any_step() {
+        let (paths, dir) = paths();
+        let admin = Flaky::default();
+        assert!(rotate(&admin, &paths, "bad user; drop", "pw-AAA-111")
+            .await
+            .is_err());
+        assert_eq!(admin.alters.load(Ordering::SeqCst), 0);
+        assert!(!paths.password_file.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn salt_of(verifier: &str) -> Vec<u8> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let salt_b64 = verifier
+            .split('$')
+            .nth(1)
+            .unwrap()
+            .split(':')
+            .nth(1)
+            .unwrap();
+        STANDARD.decode(salt_b64).unwrap()
     }
 }
