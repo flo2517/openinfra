@@ -1274,6 +1274,8 @@ mod tests {
             fx.local_state
                 .reserve_workload(
                     &agent_core::local_state::WorkloadRecord {
+                        tenant: None,
+                        tenant_key: None,
                         workload_id: workload_id.clone(),
                         lease_id: lease_id.to_string(),
                         image: "busybox:1.36".to_string(),
