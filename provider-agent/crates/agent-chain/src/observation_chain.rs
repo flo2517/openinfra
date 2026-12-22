@@ -35,7 +35,8 @@ use thiserror::Error;
 
 use crate::hybridkem::PublicKey;
 use crate::observation_seal::{
-    batch_link, seal_batch_linked, BatchHeader, SealError, SealedBatch, NO_PREVIOUS_LINK,
+    batch_link, check_sealed, seal_batch_linked, BatchHeader, SealError, SealedBatch,
+    NO_PREVIOUS_LINK,
 };
 
 const MAGIC: &[u8] = b"OISB";
@@ -408,6 +409,9 @@ impl<S: BatchStore> BatchWriter<S> {
             return Ok(());
         }
         let sealed = decode_sealed(&fs::read(&path)?)?;
+        check_sealed(&self.signer.public_key(), &sealed).map_err(|_| {
+            ChainError::Mismatch("pending batch fails its own signature or digest check")
+        })?;
         let header = sealed.header;
         if header.lease_id != self.state.lease_id || header.stream != self.state.stream {
             return Err(ChainError::Mismatch(
@@ -690,6 +694,28 @@ mod tests {
             )),
             pending_before,
             "the stored bytes are the pending batch's own bytes"
+        );
+    }
+
+    #[test]
+    fn an_altered_pending_file_is_refused_at_restart_before_anything_is_put() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let store = MemoryStore::new();
+        store.fail_next_put();
+        let mut writer = open_writer(&f, store, true).unwrap();
+        assert!(writer.write(header(0, 0), &[record(0)], &[]).is_err());
+
+        let path = f.dir.path().join(PENDING_FILE);
+        let mut bytes = fs::read(&path).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0x01;
+        fs::write(&path, &bytes).unwrap();
+
+        let store = writer.store;
+        assert!(
+            open_writer(&f, store, true).is_err(),
+            "an altered pending batch is refused at once"
         );
     }
 

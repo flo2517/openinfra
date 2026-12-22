@@ -860,7 +860,9 @@ mod tests {
             LEASE,
             Stream::Stdout,
             config(2),
-        );
+            &slots(),
+        )
+        .unwrap();
         for sequence in 0..40 {
             running.sender.offer(record(sequence));
             thread::sleep(Duration::from_millis(3));
@@ -871,26 +873,6 @@ mod tests {
 
         let names = store.inner.names();
         assert_no_silent_gap(&f, &store.inner, &names, 39);
-    }
-
-    /// A store that keeps the first put but answers it as lost, so the writer sees a refusal
-    /// for a write that in fact landed.
-    struct LostAnswerStore {
-        inner: MemoryStore,
-        lost_once: AtomicBool,
-    }
-
-    impl BatchStore for LostAnswerStore {
-        fn put(&self, name: &str, bytes: &[u8]) -> Result<(), ChainError> {
-            self.inner.put(name, bytes)?;
-            if self.lost_once.swap(false, Ordering::SeqCst) {
-                return Err(ChainError::Store("the answer was lost".into()));
-            }
-            Ok(())
-        }
-        fn get(&self, name: &str) -> Result<Option<Vec<u8>>, ChainError> {
-            self.inner.get(name)
-        }
     }
 
     #[test]

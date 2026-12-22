@@ -171,6 +171,23 @@ pub fn seal_batch_linked(
 /// Order: signature (over the header and digest), then the digest over the
 /// received envelope, then the HPKE open (which binds the header through `info`).
 /// Any failure returns an error and no record.
+/// The checks a writer can make without the recipient's key: the signature over the header
+/// and digest, then the digest over the received envelope (OW8). Run on a pending file before
+/// its bytes are put, so an altered file is refused at once.
+pub fn check_sealed(signer_public_key: &[u8], sealed: &SealedBatch) -> Result<(), SealError> {
+    composite::verify(
+        signer_public_key,
+        SIGNATURE_CONTEXT,
+        &signed_message(&sealed.header, &sealed.digest),
+        &sealed.signature,
+    )
+    .map_err(|_| SealError::Signature)?;
+    if digest_of(&sealed.envelope, &sealed.header) != sealed.digest {
+        return Err(SealError::DigestMismatch);
+    }
+    Ok(())
+}
+
 pub fn open_batch(
     recipient: &PrivateKey,
     genesis_hash: &[u8; GENESIS_HASH_LEN],
