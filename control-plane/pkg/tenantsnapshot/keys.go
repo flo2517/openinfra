@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/openinfra/network/internal/tenantsecrets"
 )
@@ -36,19 +37,46 @@ func OpenKeyVault(dir string, root *tenantsecrets.Root) (*KeyVault, error) {
 	if root == nil {
 		return nil, errors.New("tenantsnapshot: a vault needs the tenant root")
 	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	v := &KeyVault{dir: dir, root: root}
+	unlock, err := v.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	// Under the lock: a temp wrapper is only stale when no Save is in flight. The
+	// leftovers of an interrupted Save hold wrappers, so they are destroyed.
 	stale, err := filepath.Glob(filepath.Join(dir, "*.dek.tmp"))
 	if err != nil && !errors.Is(err, filepath.ErrBadPattern) {
 		return nil, err
 	}
-	for _, p := range stale { // leftovers of an interrupted Save hold wrappers
+	for _, p := range stale {
 		if err := overwriteAndRemove(p); err != nil {
 			return nil, err
 		}
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	return v, nil
+}
+
+// lock takes the vault's exclusive lock, held for the whole of a Save, an Erase
+// and the stale cleanup. It is an flock, so a process that dies holding it does
+// not block later callers. Two handles or processes on one vault cannot remove
+// each other's temp wrapper (review U5).
+func (v *KeyVault) lock() (func(), error) {
+	f, err := os.OpenFile(filepath.Join(v.dir, ".vault.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
 		return nil, err
 	}
-	return &KeyVault{dir: dir, root: root}, nil
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }
 
 func (v *KeyVault) path(id [32]byte) string {
@@ -78,13 +106,32 @@ func vaultWrapInfo(id [32]byte) []byte {
 }
 
 // Save wraps the DEK and creates its wrapper, refusing an ID that already has
-// one. Call it before the upload, so the key exists before any ciphertext does.
+// one. Before it returns, it reads the wrapper back and opens it: a Save that
+// reports success always leaves a key that loads, so Create never uploads under a
+// key it cannot load. A wrapper that does not open is removed and the call fails.
+// Call Save before the upload, so the key exists before any ciphertext does.
 func (v *KeyVault) Save(id [32]byte, dek [32]byte) error {
 	wrapped, err := v.root.WrapBytes(vaultWrapInfo(id), dek[:])
 	if err != nil {
 		return err
 	}
-	return createDurable(v.path(id), wrapped)
+	unlock, err := v.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := createDurable(v.path(id), wrapped); err != nil {
+		return err
+	}
+	got, err := v.Load(id)
+	if err != nil || got != dek {
+		removeErr := overwriteAndRemove(v.path(id))
+		if err == nil {
+			err = errors.New("tenantsnapshot: the wrapper does not hold the key that was saved")
+		}
+		return errors.Join(fmt.Errorf("tenantsnapshot: read-back after save: %w", err), removeErr)
+	}
+	return nil
 }
 
 // Load unwraps the DEK. It returns ErrKeyErased when the wrapper is gone.
@@ -125,6 +172,11 @@ func (v *KeyVault) Load(id [32]byte) ([32]byte, error) {
 // longer being openable by anything that holds the root, and on the backup
 // rules in ADR-057 §4.2. Erasing an absent wrapper succeeds, so the call can be repeated.
 func (v *KeyVault) Erase(id [32]byte) error {
+	unlock, err := v.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	// A crash between the temp file's sync and its rename can leave a copy of the
 	// wrapper under the temp name, so both names are destroyed.
 	for _, p := range []string{v.path(id), v.path(id) + ".tmp"} {

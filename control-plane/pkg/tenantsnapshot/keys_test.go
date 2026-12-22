@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/openinfra/network/internal/tenantsecrets"
@@ -249,5 +250,66 @@ func TestOpenKeyVaultClearsStaleTempWrappers(t *testing.T) {
 	}
 	if _, err := os.Stat(stale); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("stale temp wrapper still present (%v)", err)
+	}
+}
+
+// Two handles save at once while a third keeps opening the vault (review U5).
+// Every Save that reports success must leave a key that loads; no temp wrapper
+// may be destroyed while its Save is in flight.
+func TestConcurrentHandlesLoseNoKey(t *testing.T) {
+	dir := t.TempDir()
+	root, err := tenantsecrets.GenerateRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1, err := OpenKeyVault(dir, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, err := OpenKeyVault(dir, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 120
+	ids := make([][32]byte, 2*n)
+	deks := make([][32]byte, 2*n)
+	for i := range ids {
+		ids[i] = [32]byte{byte(i), byte(i >> 8), 0xA5}
+		deks[i] = [32]byte{byte(i), 0x5A, byte(i >> 8)}
+	}
+	var wg sync.WaitGroup
+	failures := make(chan error, 4*n)
+	save := func(v *KeyVault, from, to int) {
+		defer wg.Done()
+		for i := from; i < to; i++ {
+			if err := v.Save(ids[i], deks[i]); err != nil {
+				failures <- err
+			}
+		}
+	}
+	wg.Add(3)
+	go save(v1, 0, n)
+	go save(v2, n, 2*n)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < n; i++ {
+			if _, err := OpenKeyVault(dir, root); err != nil {
+				failures <- err
+			}
+		}
+	}()
+	wg.Wait()
+	close(failures)
+	for err := range failures {
+		t.Fatalf("a save or open failed under concurrency: %v", err)
+	}
+	for i := range ids {
+		got, err := v1.Load(ids[i])
+		if err != nil || got != deks[i] {
+			t.Fatalf("key %d lost: load %v, equal %v", i, err, got == deks[i])
+		}
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.dek.tmp")); len(left) != 0 {
+		t.Fatalf("temp wrappers left behind: %v", left)
 	}
 }

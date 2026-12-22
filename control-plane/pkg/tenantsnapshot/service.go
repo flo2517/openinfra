@@ -26,6 +26,10 @@ type CreateParams struct {
 // exclusive create is the reuse gate). Then it seals an ARCHIVE_V1 stream,
 // uploads its chunks packed, and uploads the signed manifest and its signature.
 // The stream must parse as ARCHIVE_V1.
+//
+// After a failed upload, the snapshot's objects may be partly stored and its key
+// is in the vault. The caller calls Forget for that ID and takes a new ID for any
+// retry: an ID is never reused.
 func Create(ctx context.Context, vault *KeyVault, put ObjectPut, p CreateParams, stream []byte) (ManifestV1, error) {
 	if vault == nil {
 		return ManifestV1{}, errors.New("tenantsnapshot: Create needs the key vault")
