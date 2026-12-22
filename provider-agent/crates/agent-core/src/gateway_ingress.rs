@@ -35,26 +35,48 @@ pub struct IngressDeclaration {
     pub signature: Vec<u8>,
 }
 
-/// The first 128 bits of the BLAKE2b-256 of the composite public key.
-pub fn suffix_of(composite_public: &[u8]) -> [u8; SUFFIX_LEN] {
-    let h = composite::short_id(composite_public);
+/// Hash tag that separates the suffix from every other use of the key (GR4).
+const SUFFIX_TAG: &[u8] = b"openinfra/gateway-ingress-suffix/v1\0";
+
+/// The first 128 bits of the BLAKE2b-256 of a tag, the composite public key and
+/// the label (ADR-069 Amendment 2 §5, GR4). Must match the Go encoding.
+pub fn suffix_of(composite_public: &[u8], label: &str) -> [u8; SUFFIX_LEN] {
+    let mut b = Vec::new();
+    b.extend_from_slice(SUFFIX_TAG);
+    b.extend_from_slice(composite_public);
+    b.push(label.len() as u8);
+    b.extend_from_slice(label.as_bytes());
+    let h = composite::short_id_of_bytes(&b);
     let mut s = [0u8; SUFFIX_LEN];
     s.copy_from_slice(&h[..SUFFIX_LEN]);
     s
 }
 
+/// The label rules of ADR-069 Amendment 2 §5 (GR5), the same as the Go side.
+pub fn valid_label(label: &str) -> bool {
+    let b = label.as_bytes();
+    if b.is_empty() || b.len() > MAX_LABEL {
+        return false;
+    }
+    if !b
+        .iter()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+    {
+        return false;
+    }
+    if b[0] == b'-' || b[b.len() - 1] == b'-' {
+        return false;
+    }
+    !(b.len() >= 4 && b[2] == b'-' && b[3] == b'-')
+}
+
 impl IngressDeclaration {
     /// The canonical bytes the tenant signs. Must match the Go encoding byte for byte.
     pub fn message(&self) -> Result<Vec<u8>, IngressError> {
-        let label = self.label.as_bytes();
-        if label.is_empty()
-            || label.len() > MAX_LABEL
-            || !label
-                .iter()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
-        {
+        if !valid_label(&self.label) {
             return Err(IngressError::Refused("label"));
         }
+        let label = self.label.as_bytes();
         if self.gateways.is_empty() || self.gateways.len() > MAX_GATEWAYS {
             return Err(IngressError::Refused("gateway count"));
         }
@@ -87,7 +109,7 @@ impl IngressDeclaration {
                 "the key's Ed25519 half is not the tenant account",
             ));
         }
-        if suffix_of(&self.composite_key) != self.suffix {
+        if suffix_of(&self.composite_key, &self.label) != self.suffix {
             return Err(IngressError::Refused(
                 "the route suffix does not match the key",
             ));
@@ -159,6 +181,24 @@ mod tests {
             "the message encoding differs from Go"
         );
         d.verify().expect("the Go declaration verifies in Rust");
+    }
+
+    #[test]
+    fn hostile_labels_are_refused() {
+        for l in [
+            "-shop",
+            "shop-",
+            "xn--bank",
+            "ab--cd",
+            "Shop",
+            "bank login",
+            "",
+        ] {
+            assert!(!valid_label(l), "label {l:?} accepted");
+        }
+        for l in ["shop", "a-b", "shop-2", "a--b"] {
+            assert!(valid_label(l), "label {l:?} refused");
+        }
     }
 
     #[test]

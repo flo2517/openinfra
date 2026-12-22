@@ -233,3 +233,48 @@ func TestVerifiesTheGoIngressVector(t *testing.T) {
 		t.Fatal("the message encoding changed")
 	}
 }
+
+func TestLabelRulesRefuseHostileLabels(t *testing.T) {
+	for _, l := range []string{"-shop", "shop-", "xn--bank", "ab--cd", "Shop", "bank login", ""} {
+		if ValidLabel(l) {
+			t.Errorf("label %q accepted", l)
+		}
+	}
+	for _, l := range []string{"shop", "a-b", "shop-2", "a--b"} {
+		if !ValidLabel(l) {
+			t.Errorf("label %q refused", l)
+		}
+	}
+}
+
+// GR4: the suffix binds the label, so two sites of one tenant do not share it.
+func TestSuffixDependsOnTheLabel(t *testing.T) {
+	key := ingressKey(t)
+	pub := key.PublicKey()
+	if SuffixOf(pub, "shop") == SuffixOf(pub, "blog") {
+		t.Fatal("two labels of one key share a suffix")
+	}
+}
+
+func TestForgetDropsALeaseAndSurvivesARestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "revisions.json")
+	s, err := OpenRevisionStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Accept(7, 1)
+	_ = s.Accept(8, 1)
+	if err := s.Forget(7); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenRevisionStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reopened.Last(7); ok {
+		t.Fatal("a forgotten lease is still in the store")
+	}
+	if last, ok := reopened.Last(8); !ok || last != 1 {
+		t.Fatal("another lease was dropped")
+	}
+}
