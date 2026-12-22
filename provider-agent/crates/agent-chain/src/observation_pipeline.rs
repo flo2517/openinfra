@@ -574,11 +574,18 @@ mod tests {
             thread::sleep(Duration::from_millis(3));
         }
         // Give the retry clock time to run after the last record.
-        thread::sleep(Duration::from_millis(200));
+        // Let the retry clock clear the frozen batch, then send records that reach the writer:
+        // records dropped while frozen are declared with the next accepted record.
+        thread::sleep(Duration::from_millis(100));
+        for sequence in 40..46 {
+            running.sender.offer(record(sequence));
+            thread::sleep(Duration::from_millis(3));
+        }
+        thread::sleep(Duration::from_millis(100));
         running.finish();
 
         let names = store.inner.names();
-        assert_no_silent_gap(&f, &store.inner, &names, 39);
+        assert_no_silent_gap(&f, &store.inner, &names, 45);
     }
 
     /// A store that keeps the first put but answers it as lost, so the writer sees a refusal
