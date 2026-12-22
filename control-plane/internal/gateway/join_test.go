@@ -13,12 +13,21 @@ func joinedBuilder(t *testing.T, view FinalizedView, d *Declared) (*Gateway, *Ro
 	if err != nil {
 		t.Fatal(err)
 	}
-	g, b := builderFor(t, j, &fakeProber{})
-	return g, b
+	return builderFor(t, j, &fakeProber{})
 }
 
 func chainView(number uint64) FinalizedView {
 	return viewWith(number, map[uint64]Target{7: target("127.0.0.1:443", 1)})
+}
+
+func joinedView(t *testing.T, d *Declared, number uint64) FinalizedView {
+	t.Helper()
+	j := &Joined{inner: &fakeView{view: chainView(number), found: true}, declared: d}
+	v, _, err := j.FinalizedView(context.Background(), [32]byte{7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
 }
 
 func TestNoDeclarationNoRoute(t *testing.T) {
@@ -30,12 +39,10 @@ func TestNoDeclarationNoRoute(t *testing.T) {
 
 func TestAnAcceptedDeclarationRoutes(t *testing.T) {
 	c, _, d, _, _ := callerFixture(t, activeFacts())
-	dec, err := c.Decide(context.Background(), d, 100)
-	if err != nil || !dec.Open {
+	joined := NewDeclared()
+	if dec, err := joined.Decide(context.Background(), c, d, 100); err != nil || !dec.Open {
 		t.Fatalf("decision = %+v, %v; want open", dec, err)
 	}
-	joined := NewDeclared()
-	joined.Apply(d, dec)
 	_, b := joinedBuilder(t, chainView(100), joined)
 	if err := b.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
@@ -45,11 +52,10 @@ func TestAnAcceptedDeclarationRoutes(t *testing.T) {
 	}
 }
 
-func TestAWithdrawalStopsTheRouteAtOnce(t *testing.T) {
+func TestAWithdrawalStopsTheRouteAtTheNextRefresh(t *testing.T) {
 	c, _, d, _, key := callerFixture(t, activeFacts())
 	joined := NewDeclared()
-	dec, _ := c.Decide(context.Background(), d, 100)
-	joined.Apply(d, dec)
+	joined.Decide(context.Background(), c, d, 100)
 
 	w := d
 	w.Revision = d.Revision + 1
@@ -58,27 +64,59 @@ func TestAWithdrawalStopsTheRouteAtOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wdec, err := c.Decide(context.Background(), w, 100)
+	wdec, err := joined.Decide(context.Background(), c, w, 100)
 	if err != nil || wdec.Open || !wdec.Recorded {
 		t.Fatalf("withdrawal = %+v, %v; want closed and recorded", wdec, err)
 	}
-	joined.Apply(w, wdec)
+	if v := joinedView(t, joined, 100); len(v.Targets) != 0 {
+		t.Fatal("after a withdrawal the chain view still lists the lease")
+	}
+}
 
-	view, found, err := (&Joined{inner: &fakeView{view: chainView(100), found: true}, declared: joined}).FinalizedView(context.Background(), [32]byte{7})
-	if err != nil || !found || len(view.Targets) != 0 {
-		t.Fatalf("after withdrawal the view still lists targets: %+v", view.Targets)
+// GJ1: an opening at revision N applied after the withdrawal at N+1 must not
+// reopen the route, whatever order the decisions arrive in.
+func TestAnOlderOpeningAppliedAfterAWithdrawalDoesNotReopen(t *testing.T) {
+	c, _, d, _, key := callerFixture(t, activeFacts())
+	joined := NewDeclared()
+	open, _ := joined.Decide(context.Background(), c, d, 100)
+
+	w := d
+	w.Revision = d.Revision + 1
+	w.Expiry = 99
+	w, _ = Sign(key, w)
+	withdrawal, _ := c.Decide(context.Background(), w, 100)
+
+	joined.mu.Lock()
+	joined.record(w, withdrawal)
+	joined.record(d, open) // the stale opening arrives second
+	joined.mu.Unlock()
+
+	if v := joinedView(t, joined, 100); len(v.Targets) != 0 {
+		t.Fatal("a stale opening reopened a withdrawn route (GJ1)")
+	}
+}
+
+func TestAnEqualRevisionCannotReplaceTheApplied(t *testing.T) {
+	c, _, d, _, _ := callerFixture(t, activeFacts())
+	joined := NewDeclared()
+	open, _ := joined.Decide(context.Background(), c, d, 100)
+
+	joined.mu.Lock()
+	joined.record(d, Decision{Recorded: true}) // same revision, closing
+	joined.record(d, open)                     // same revision, opening again
+	joined.mu.Unlock()
+
+	if v := joinedView(t, joined, 100); len(v.Targets) != 1 {
+		t.Fatal("a revision equal to the applied one must not change the route")
 	}
 }
 
 func TestAnExpiredDeclarationIsNotListedAtItsBlock(t *testing.T) {
 	c, _, d, _, _ := callerFixture(t, activeFacts())
 	joined := NewDeclared()
-	dec, _ := c.Decide(context.Background(), d, 100)
-	joined.Apply(d, dec)
+	joined.Decide(context.Background(), c, d, 100)
 
-	j := &Joined{inner: &fakeView{view: chainView(d.Expiry), found: true}, declared: joined}
-	view, _, _ := j.FinalizedView(context.Background(), [32]byte{7})
-	if len(view.Targets) != 0 {
+	if v := joinedView(t, joined, d.Expiry); len(v.Targets) != 0 {
 		t.Fatal("a lease must not route at or after its declaration's expiry")
 	}
 }
@@ -86,8 +124,7 @@ func TestAnExpiredDeclarationIsNotListedAtItsBlock(t *testing.T) {
 func TestAnEndpointOtherThanThePublishedOneIsNotListed(t *testing.T) {
 	c, _, d, _, _ := callerFixture(t, activeFacts())
 	joined := NewDeclared()
-	dec, _ := c.Decide(context.Background(), d, 100)
-	joined.Apply(d, dec)
+	joined.Decide(context.Background(), c, d, 100)
 
 	view := viewWith(100, map[uint64]Target{7: target("127.0.0.1:444", 1)})
 	j := &Joined{inner: &fakeView{view: view, found: true}, declared: joined}
@@ -100,17 +137,13 @@ func TestAnEndpointOtherThanThePublishedOneIsNotListed(t *testing.T) {
 func TestARefusedOlderRevisionLeavesTheRouteOpen(t *testing.T) {
 	c, _, d, _, _ := callerFixture(t, activeFacts())
 	joined := NewDeclared()
-	dec, _ := c.Decide(context.Background(), d, 100)
-	joined.Apply(d, dec)
+	joined.Decide(context.Background(), c, d, 100)
 
 	older := d
 	older.Revision = d.Revision - 1
-	odec, _ := c.Decide(context.Background(), older, 100)
-	joined.Apply(older, odec)
+	joined.Decide(context.Background(), c, older, 100)
 
-	j := &Joined{inner: &fakeView{view: chainView(100), found: true}, declared: joined}
-	got, _, _ := j.FinalizedView(context.Background(), [32]byte{7})
-	if len(got.Targets) != 1 {
+	if v := joinedView(t, joined, 100); len(v.Targets) != 1 {
 		t.Fatal("a refused older revision must not change the open route")
 	}
 }
@@ -128,5 +161,11 @@ func TestJoinNeedsBothSources(t *testing.T) {
 	}
 	if _, err := NewJoined(&fakeView{}, nil); err == nil {
 		t.Fatal("a join without a declared set must be refused")
+	}
+}
+
+func TestDecideNeedsACaller(t *testing.T) {
+	if _, err := NewDeclared().Decide(context.Background(), nil, IngressDeclaration{}, 1); err == nil {
+		t.Fatal("Decide without a caller must be refused")
 	}
 }

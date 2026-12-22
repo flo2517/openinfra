@@ -7,43 +7,71 @@ import (
 )
 
 // Declared joins the ingress caller to the route builder (ADR-069 Amendment 2).
-// A lease appears here only while the caller has opened its route with a
-// declaration that has not expired. The caller's decisions go in through Apply.
+// Decide is the only way a decision reaches the join: it runs the caller and
+// records the result under one lock, so decisions are applied in the order the
+// caller recorded them (GJ2).
+//
+// Per lease the join keeps the highest revision it has applied, open or
+// withdrawn. A decision at or below that revision changes nothing, so an
+// opening at revision N cannot reopen a route after a withdrawal at N+1 (GJ1).
+// The memory is kept for the life of the process. After a restart it starts
+// empty, and the revision store, which persists the highest revision recorded
+// per (lease, gateway) pair, refuses any older declaration before it reaches
+// the join. The store's crash window (see revstore.go) is the only gap.
 type Declared struct {
-	mu   sync.Mutex
-	open map[uint64]declaredRoute
+	mu     sync.Mutex
+	routes map[uint64]declaredRoute
 }
 
 type declaredRoute struct {
+	revision uint64
+	open     bool
 	endpoint string
 	expiry   uint64
 }
 
 // NewDeclared returns an empty join: no lease routes until a declaration opens it.
 func NewDeclared() *Declared {
-	return &Declared{open: map[uint64]declaredRoute{}}
+	return &Declared{routes: map[uint64]declaredRoute{}}
 }
 
-// Apply records one caller decision for the declaration that produced it.
-//   - An open decision sets the lease's endpoint and expiry.
-//   - A closed decision that recorded a newer revision removes the lease at
-//     once. A refusal cannot stop a withdrawal (GR6).
-//   - Any other refusal records nothing, so the state stays as it was.
-func (d *Declared) Apply(decl IngressDeclaration, dec Decision) {
+// Decide runs the caller on one declaration at the given head and applies its
+// decision to the join. An error leaves the join unchanged.
+//
+// A withdrawal takes effect at the next route refresh. If the chain cannot be
+// read, the route ends at its ttl (DefaultRouteTTL), the revocation bound.
+func (d *Declared) Decide(ctx context.Context, c *IngressCaller, decl IngressDeclaration, head uint64) (Decision, error) {
+	if c == nil {
+		return Decision{}, errors.New("declared join needs an ingress caller")
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	dec, err := c.Decide(ctx, decl, head)
+	if err != nil {
+		return dec, err
+	}
+	d.record(decl, dec)
+	return dec, nil
+}
+
+// record applies one decision. Callers hold d.mu.
+func (d *Declared) record(decl IngressDeclaration, dec Decision) {
+	cur, seen := d.routes[decl.Lease]
+	if seen && decl.Revision <= cur.revision {
+		return // GJ1: not above the highest revision applied for this lease
+	}
 	switch {
 	case dec.Open:
-		d.open[decl.Lease] = declaredRoute{endpoint: dec.Endpoint, expiry: decl.Expiry}
+		d.routes[decl.Lease] = declaredRoute{revision: decl.Revision, open: true, endpoint: dec.Endpoint, expiry: decl.Expiry}
 	case dec.Recorded:
-		delete(d.open, decl.Lease)
+		d.routes[decl.Lease] = declaredRoute{revision: decl.Revision}
 	}
 }
 
 // Joined is the RouteSource the route builder reads. It passes the chain's view
-// of a group through, but keeps only the leases the caller has opened, whose
-// declaration is still in force at the view's block (expiry after the block),
-// and whose chain endpoint is the one the Agent published for the declaration.
+// of a group through, but keeps only the leases whose latest applied declaration
+// is open, still in force at the view's block (expiry after the block), and
+// on the endpoint the Agent published for it.
 type Joined struct {
 	inner    RouteSource
 	declared *Declared
@@ -71,8 +99,8 @@ func (j *Joined) FinalizedView(ctx context.Context, commitment [32]byte) (Finali
 	defer j.declared.mu.Unlock()
 	kept := make(map[uint64]Target, len(view.Targets))
 	for lease, t := range view.Targets {
-		r, ok := j.declared.open[lease]
-		if !ok || r.expiry <= view.Number || r.endpoint != t.Endpoint {
+		r, ok := j.declared.routes[lease]
+		if !ok || !r.open || r.expiry <= view.Number || r.endpoint != t.Endpoint {
 			continue
 		}
 		kept[lease] = t
