@@ -68,8 +68,10 @@ pub enum PauseError {
     OtherWriter,
     #[error("the read needed longer than the {0:?} pause ceiling, so the pass failed and publishes nothing; this volume needs a longer ceiling than the Agent allows")]
     CeilingExceeded(Duration),
-    #[error("container {0} is paused for a snapshot pass and cannot be started or resumed until it ends")]
+    #[error("container {0} is paused for a snapshot pass, or mounts a volume that one reads, and cannot be started or resumed until the pass ends")]
     StartRefused(String),
+    #[error("a pause record already exists at {0:?}: run recovery first; this pass is refused and pauses nothing")]
+    RecordExists(PathBuf),
     #[error("runtime: {0}")]
     Runtime(String),
     #[error("read: {0}")]
@@ -79,6 +81,10 @@ pub enum PauseError {
     #[error("pause record: {0}")]
     Record(#[from] io::Error),
 }
+
+/// The error a runtime returns for a container that no longer exists. A record that
+/// names such a container has nothing left to resume, so the release counts it done.
+pub const CONTAINER_GONE: &str = "container is gone";
 
 /// The durable list of containers a pause intends to hold. Removed only when all
 /// of them have resumed.
@@ -91,12 +97,13 @@ impl PauseRecord {
         Self { path: path.into() }
     }
 
-    /// Writes the record and syncs it before any pause.
+    /// Writes the record and syncs it before any pause. The record is created
+    /// exclusively: a record that already exists makes the write fail with
+    /// `AlreadyExists`, so two passes can never share one record file.
     pub fn write(&self, ids: &[String]) -> io::Result<()> {
         let mut f = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&self.path)?;
         for id in ids {
             writeln!(f, "{id}")?;
@@ -144,11 +151,12 @@ fn release(rt: &dyn Runtime, record: &PauseRecord, ids: &[String]) -> Result<(),
     for id in ids {
         match rt.is_paused(id) {
             Ok(false) => {}
-            Ok(true) => {
-                if let Err(e) = rt.unpause(id) {
-                    failed.push(format!("{id}: {e}"));
-                }
-            }
+            Ok(true) => match rt.unpause(id) {
+                Ok(()) => {}
+                Err(e) if e == CONTAINER_GONE => {}
+                Err(e) => failed.push(format!("{id}: {e}")),
+            },
+            Err(e) if e == CONTAINER_GONE => {}
             Err(e) => failed.push(format!("{id}: {e}")),
         }
     }
@@ -166,12 +174,19 @@ pub fn recover(rt: &dyn Runtime, record: &PauseRecord) -> Result<(), PauseError>
     release(rt, record, &ids)
 }
 
-/// The containers a pass is holding. The Agent's start path must ask the gate
-/// before starting or resuming a container: a start of a held container is refused
-/// until the pass ends.
+/// What the passes hold: the containers they paused and the volumes they read. The
+/// Agent's start path must ask the gate before starting or resuming a container. A
+/// start is refused when the container is held, or when one of its mounts overlaps
+/// a volume being read, so a new container on that volume waits as well.
 #[derive(Clone, Default)]
 pub struct Gate {
-    held: Arc<Mutex<BTreeSet<String>>>,
+    held: Arc<Mutex<Held>>,
+}
+
+#[derive(Default)]
+struct Held {
+    containers: BTreeSet<String>,
+    volumes: Vec<PathBuf>,
 }
 
 impl Gate {
@@ -179,26 +194,58 @@ impl Gate {
         Self::default()
     }
 
-    /// Ok when the container is not held by a pass.
-    pub fn check_start(&self, container: &str) -> Result<(), PauseError> {
+    /// Ok when the container is not held and none of its mounts overlaps a volume
+    /// being read.
+    pub fn check_start(&self, container: &str, mounts: &[&Path]) -> Result<(), PauseError> {
         let held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        if held.contains(container) {
+        let blocked = held.containers.contains(container)
+            || mounts
+                .iter()
+                .any(|m| held.volumes.iter().any(|v| overlaps(v, m)));
+        if blocked {
             return Err(PauseError::StartRefused(container.to_owned()));
         }
         Ok(())
     }
 
-    fn hold(&self, ids: &[String]) {
+    fn hold(&self, ids: &[String], volume: &Path) {
         let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        held.extend(ids.iter().cloned());
+        held.containers.extend(ids.iter().cloned());
+        held.volumes.push(volume.to_path_buf());
     }
 
-    fn release_all(&self, ids: &[String]) {
+    fn release_all(&self, ids: &[String], volume: &Path) {
         let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
         for id in ids {
-            held.remove(id);
+            held.containers.remove(id);
+        }
+        if let Some(pos) = held.volumes.iter().position(|v| v == volume) {
+            held.volumes.remove(pos);
         }
     }
+}
+
+/// The volumes a container being started mounts. The caller must say which it is:
+/// `NoVolumes` is a claim that the container mounts none, so an empty list is never
+/// passed by accident.
+#[derive(Clone, Copy)]
+pub enum StartMounts<'a> {
+    Volumes(&'a [&'a Path]),
+    NoVolumes,
+}
+
+impl StartMounts<'_> {
+    pub fn paths(&self) -> &[&Path] {
+        match self {
+            StartMounts::Volumes(v) => v,
+            StartMounts::NoVolumes => &[],
+        }
+    }
+}
+
+/// True when one path is the other or lies beneath it.
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
 /// Runs one read of a volume in use under a pause. The workload is resumed before
@@ -214,6 +261,11 @@ pub fn read_in_one_moment<T, E: Display>(
     ceiling: Duration,
     read: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, PauseError> {
+    // A record left by a crash must be recovered first, even when its containers
+    // are already paused: otherwise the pass would run with the record still there.
+    if record.exists() {
+        return Err(PauseError::RecordExists(record.path.clone()));
+    }
     let mounts = rt.mounts(volume).map_err(PauseError::Runtime)?;
     if mounts.iter().any(|m| !m.agent_owned) {
         return Err(PauseError::OtherWriter);
@@ -236,45 +288,40 @@ pub fn read_in_one_moment<T, E: Display>(
         return read().map_err(|e| PauseError::Read(e.to_string()));
     }
 
-    record.write(&ids)?;
-    gate.hold(&ids);
+    match record.write(&ids) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(PauseError::RecordExists(record.path.clone()));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    gate.hold(&ids, volume);
     let guard = ResumeOnDrop {
         rt,
         record,
         ids: ids.clone(),
     };
-    let paused: Result<(), PauseError> = ids.iter().try_for_each(|id| {
-        rt.pause(id)
-            .map_err(|e| PauseError::Runtime(format!("pause {id}: {e}")))
-    });
-    if let Err(e) = paused {
-        let _ = guard.resume();
-        gate.release_all(&ids);
-        return Err(e);
-    }
 
     let expired = AtomicBool::new(false);
     let outcome: Result<Result<T, E>, PauseError> = std::thread::scope(|s| {
         let (cancel, cancelled) = mpsc::channel::<()>();
         let expired_ref = &expired;
         let guard_ref = &guard;
-        // A cancel or the read's end disconnects the channel: nothing to do then.
+        // The clock starts before the first pause, so a pause call that hangs is
+        // bounded too. A cancel or the end of the pass disconnects the channel.
         s.spawn(move || {
             if let Err(RecvTimeoutError::Timeout) = cancelled.recv_timeout(ceiling) {
                 expired_ref.store(true, Ordering::SeqCst);
                 let _ = guard_ref.resume();
             }
         });
-        let read_result = match flush.flush(volume) {
-            Ok(()) => Ok(read()),
-            Err(e) => Err(PauseError::Flush(e)),
-        };
+        let body = pause_then_read(rt, flush, volume, &ids, &expired, read);
         drop(cancel);
-        read_result
+        body
     });
 
     let resumed = guard.resume();
-    gate.release_all(&ids);
+    gate.release_all(&ids, volume);
     if expired.load(Ordering::SeqCst) {
         return Err(PauseError::CeilingExceeded(ceiling));
     }
@@ -284,6 +331,34 @@ pub fn read_in_one_moment<T, E: Display>(
         Ok(Err(e)) => Err(PauseError::Read(e.to_string())),
         Err(e) => Err(e),
     }
+}
+
+/// Pauses the containers, flushes, and reads. The read never starts once the ceiling
+/// has passed, because the watchdog has already resumed the workload.
+fn pause_then_read<T, E: Display>(
+    rt: &dyn Runtime,
+    flush: &dyn Flush,
+    volume: &Path,
+    ids: &[String],
+    expired: &AtomicBool,
+    read: impl FnOnce() -> Result<T, E>,
+) -> Result<Result<T, E>, PauseError> {
+    for id in ids {
+        rt.pause(id)
+            .map_err(|e| PauseError::Runtime(format!("pause {id}: {e}")))?;
+    }
+    if expired.load(Ordering::SeqCst) {
+        return Err(PauseError::Runtime(
+            "the ceiling passed during a pause call".into(),
+        ));
+    }
+    flush.flush(volume).map_err(PauseError::Flush)?;
+    if expired.load(Ordering::SeqCst) {
+        return Err(PauseError::Runtime(
+            "the ceiling passed during the flush".into(),
+        ));
+    }
+    Ok(read())
 }
 
 /// Resumes its containers when dropped, so a panic in the read cannot leave a
@@ -324,6 +399,7 @@ mod tests {
         unpause_calls: Mutex<Vec<String>>,
         fail_pause: Option<String>,
         fail_unpause: Mutex<BTreeSet<String>>,
+        pause_delay: Duration,
     }
 
     impl Fake {
@@ -365,12 +441,13 @@ mod tests {
                 .unwrap()
                 .get(c)
                 .copied()
-                .ok_or_else(|| "no such container".into())
+                .ok_or_else(|| CONTAINER_GONE.into())
         }
         fn pause(&self, c: &str) -> Result<(), String> {
             if self.fail_pause.as_deref() == Some(c) {
                 return Err("pause refused".into());
             }
+            std::thread::sleep(self.pause_delay);
             self.state.lock().unwrap().insert(c.to_string(), true);
             Ok(())
         }
@@ -615,6 +692,47 @@ mod tests {
     }
 
     #[test]
+    fn a_crash_mid_pass_is_cleared_by_recovery_before_the_next_pass() {
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        // The Agent died mid-pass: the record is on disk and "db" is paused.
+        let rt = Fake::with(&["db"], &["db"]);
+        record.write(&["db".into()]).unwrap();
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        let refused = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            &volume,
+            Duration::from_secs(5),
+            || Ok::<_, String>(()),
+        )
+        .unwrap_err();
+        assert!(matches!(refused, PauseError::RecordExists(_)));
+        // Recovery at start clears the record and resumes the paused container.
+        recover(rt.as_ref(), &record).unwrap();
+        assert!(!record.exists());
+        assert!(rt.paused_now().is_empty());
+        // The next pass now runs.
+        let out = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            &volume,
+            Duration::from_secs(5),
+            || Ok::<_, String>(9),
+        )
+        .unwrap();
+        assert_eq!(out, 9);
+        assert!(!record.exists());
+    }
+
+    #[test]
     fn a_volume_mounted_by_nothing_is_flushed_and_read_without_a_record() {
         let (_d, record, volume) = setup();
         let gate = Gate::new();
@@ -655,12 +773,12 @@ mod tests {
             &record,
             &volume,
             Duration::from_secs(5),
-            || Ok::<_, String>(gate_in_read.check_start("db").is_err()),
+            || Ok::<_, String>(gate_in_read.check_start("db", &[]).is_err()),
         )
         .unwrap();
         assert!(during, "a start of a held container was allowed mid-pass");
         assert!(
-            gate.check_start("db").is_ok(),
+            gate.check_start("db", &[]).is_ok(),
             "the hold ends with the pass"
         );
     }
@@ -706,5 +824,127 @@ mod tests {
     fn syncfs_on_a_real_directory_succeeds() {
         let (_d, _record, volume) = setup();
         SyncFs.flush(&volume).unwrap();
+    }
+
+    #[test]
+    fn pz1_an_existing_record_refuses_the_pass_and_is_left_alone() {
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let rt = Fake::with(&["db"], &[]);
+        record.write(&["earlier".to_string()]).unwrap();
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        let err = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            &volume,
+            Duration::from_secs(5),
+            || Ok::<_, String>(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PauseError::RecordExists(_)), "got {err:?}");
+        assert!(
+            rt.paused_now().is_empty(),
+            "a refused pass paused a container"
+        );
+        assert_eq!(record.read().unwrap(), vec!["earlier".to_string()]);
+        assert!(gate.check_start("db", &[]).is_ok());
+    }
+
+    #[test]
+    fn pz2_the_ceiling_clock_starts_before_the_first_pause() {
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let rt = Arc::new(Fake {
+            mounts: vec![Mount {
+                container: "db".into(),
+                agent_owned: true,
+            }],
+            state: Mutex::new(BTreeMap::from([("db".to_string(), false)])),
+            pause_delay: Duration::from_millis(400),
+            ..Default::default()
+        });
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        let read_ran = AtomicBool::new(false);
+        let err = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            &volume,
+            Duration::from_millis(100),
+            || {
+                read_ran.store(true, Ordering::SeqCst);
+                Ok::<_, String>(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PauseError::CeilingExceeded(_)),
+            "a slow pause call was not bounded: {err:?}"
+        );
+        assert!(
+            !read_ran.load(Ordering::SeqCst),
+            "the read ran past the ceiling"
+        );
+        assert!(rt.paused_now().is_empty(), "the workload stayed paused");
+        assert!(!record.exists());
+    }
+
+    #[test]
+    fn pz3_a_record_naming_a_vanished_container_is_cleared_by_recovery() {
+        let (_d, record, _volume) = setup();
+        record.write(&["vanished".to_string()]).unwrap();
+        let rt = Fake::with(&[], &[]);
+        recover(rt.as_ref(), &record).unwrap();
+        assert!(
+            !record.exists(),
+            "a vanished container kept the record forever"
+        );
+    }
+
+    #[test]
+    fn pz5_a_new_container_on_the_held_volume_waits_until_the_pass_ends() {
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let rt = Fake::with(&["db"], &[]);
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        let gate_in_read = gate.clone();
+        let volume_in_read = volume.clone();
+        let (refused_on_volume, allowed_elsewhere) = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            &volume,
+            Duration::from_secs(5),
+            || {
+                Ok::<_, String>((
+                    gate_in_read
+                        .check_start("new", &[volume_in_read.as_path()])
+                        .is_err(),
+                    gate_in_read
+                        .check_start("other", &[Path::new("/elsewhere")])
+                        .is_ok(),
+                ))
+            },
+        )
+        .unwrap();
+        assert!(
+            refused_on_volume,
+            "a new container on the held volume was allowed"
+        );
+        assert!(allowed_elsewhere, "a container on another path was refused");
+        assert!(gate.check_start("new", &[volume.as_path()]).is_ok());
     }
 }
