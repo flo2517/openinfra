@@ -741,7 +741,7 @@ Status: **Accepted 2026-12-21, decided by the coordinator under Florian's delega
 - Erasure still means destroying the wrapper: prune uses the same erase as `snapshot forget`.
 
 
-## Amendment 6 (Proposed): what CRASH_CONSISTENT means for a volume in use
+## Amendment 6 (Accepted 2026-12-21, decided by the coordinator under Florian's delegation): what CRASH_CONSISTENT means for a volume in use
 
 Status: **Proposed**. Corrects §6 (Consistency) and Amendment 4's CRASH rule. The default is kept; its meaning is made exact.
 
@@ -773,3 +773,7 @@ The manifest records the mode used. A CRASH_CONSISTENT snapshot means the one-mo
 - A snapshot of a busy volume pauses its workload for at least the read time, bounded by the ceiling. Operators set the ceiling; the default must be stated before the feature is turned on.
 - Until the Agent's pause path is wired in, the flag `OPENINFRA_AGENT_SNAPSHOTS_ENABLED` must stay off, since a CRASH pass without a pause does not meet this rule.
 
+**Accepted 2026-12-21, decided by the coordinator under Florian's delegation**, with two additions:
+
+1. No container that mounts the volume may be started or resumed by the Agent while the read runs. A container paused before the pass counts as stopped: it is not recorded, not paused, and not resumed.
+2. The default ceiling is 60 seconds, visible to the tenant before signing. A volume that needs longer fails with a clear message saying so. No tenant-set limit and no new order field in v1.

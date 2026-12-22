@@ -1,0 +1,244 @@
+//! The Docker side of the one-moment read (ADR-057 Amendment 6): finds the
+//! containers that mount a volume, and pauses, resumes and starts them.
+//!
+//! Only running or paused containers can write, so only those are considered. A
+//! container is Agent-owned when it carries the executor's `openinfra.managed=true`
+//! label. A container that mounts the volume without that label makes the pass
+//! refuse (see `pause::read_in_one_moment`).
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use bollard::container::{ListContainersOptions, StartContainerOptions};
+use bollard::Docker;
+
+use crate::pause::{Gate, Mount, Runtime};
+
+/// The label the executor puts on every container it runs.
+pub const MANAGED_LABEL: &str = "openinfra.managed";
+
+pub struct DockerRuntime {
+    docker: Docker,
+    tokio: tokio::runtime::Runtime,
+    gate: Gate,
+}
+
+impl DockerRuntime {
+    /// Connects through the local defaults, the same way the executor does.
+    pub fn connect(gate: Gate) -> Result<Self, String> {
+        let docker = Docker::connect_with_local_defaults().map_err(|e| e.to_string())?;
+        let tokio = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            docker,
+            tokio,
+            gate,
+        })
+    }
+
+    /// Whether the Docker daemon answers. Tests use it to skip without Docker.
+    pub fn available(&self) -> bool {
+        self.tokio.block_on(self.docker.ping()).is_ok()
+    }
+
+    /// Starts a container for the Agent's own start path. A container held by a
+    /// snapshot pass is refused until the pass ends.
+    pub fn start(&self, container: &str) -> Result<(), String> {
+        self.gate
+            .check_start(container)
+            .map_err(|e| e.to_string())?;
+        self.tokio
+            .block_on(
+                self.docker
+                    .start_container(container, None::<StartContainerOptions<String>>),
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    fn inspect(&self, id: &str) -> Result<bollard::models::ContainerInspectResponse, String> {
+        self.tokio
+            .block_on(self.docker.inspect_container(id, None))
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// True when one path is the other or contains it: a container that mounts a
+/// parent of the volume, or a directory inside it, can still write to it.
+fn overlaps(volume: &Path, source: &Path) -> bool {
+    volume.starts_with(source) || source.starts_with(volume)
+}
+
+impl Runtime for DockerRuntime {
+    fn mounts(&self, volume: &Path) -> Result<Vec<Mount>, String> {
+        let list = self
+            .tokio
+            .block_on(
+                self.docker
+                    .list_containers(Some(ListContainersOptions::<String> {
+                        all: true,
+                        ..Default::default()
+                    })),
+            )
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for summary in list {
+            let Some(id) = summary.id else { continue };
+            let info = self.inspect(&id)?;
+            let running = info.state.as_ref().and_then(|s| s.running).unwrap_or(false);
+            let paused = info.state.as_ref().and_then(|s| s.paused).unwrap_or(false);
+            if !running && !paused {
+                continue; // a stopped container cannot write
+            }
+            let touches = info.mounts.unwrap_or_default().iter().any(|m| {
+                m.source
+                    .as_deref()
+                    .is_some_and(|src| overlaps(volume, Path::new(src)))
+            });
+            if !touches {
+                continue;
+            }
+            let labels: HashMap<String, String> =
+                info.config.and_then(|c| c.labels).unwrap_or_default();
+            let agent_owned = labels.get(MANAGED_LABEL).map(String::as_str) == Some("true");
+            out.push(Mount {
+                container: id,
+                agent_owned,
+            });
+        }
+        Ok(out)
+    }
+
+    fn is_paused(&self, container: &str) -> Result<bool, String> {
+        let info = self.inspect(container)?;
+        Ok(info.state.and_then(|s| s.paused).unwrap_or(false))
+    }
+
+    fn pause(&self, container: &str) -> Result<(), String> {
+        self.tokio
+            .block_on(self.docker.pause_container(container))
+            .map_err(|e| e.to_string())
+    }
+
+    fn unpause(&self, container: &str) -> Result<(), String> {
+        self.tokio
+            .block_on(self.docker.unpause_container(container))
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlap_covers_parents_children_and_the_volume_itself() {
+        let v = Path::new("/var/lib/vol/a");
+        assert!(overlaps(v, Path::new("/var/lib/vol/a")));
+        assert!(overlaps(v, Path::new("/var/lib/vol")));
+        assert!(overlaps(v, Path::new("/var/lib/vol/a/sub")));
+        assert!(!overlaps(v, Path::new("/var/lib/vol/ab")));
+        assert!(!overlaps(v, Path::new("/var/lib/other")));
+    }
+
+    /// Runs against a real Docker daemon: pauses a container that mounts a
+    /// volume, reads the volume while it is paused, and checks the container
+    /// resumes. Skipped when Docker is absent or no small image is present.
+    #[test]
+    fn docker_pause_round_trip_when_docker_is_present() {
+        let Ok(rt) = DockerRuntime::connect(Gate::new()) else {
+            eprintln!("skipped: no Docker client");
+            return;
+        };
+        if !rt.available() {
+            eprintln!("skipped: the Docker daemon does not answer");
+            return;
+        }
+        // The round trip needs a container to pause; without an image we skip.
+        let images = rt
+            .tokio
+            .block_on(rt.docker.list_images::<String>(None))
+            .unwrap_or_default();
+        let image = images
+            .iter()
+            .flat_map(|i| i.repo_tags.iter())
+            .find(|t| t.starts_with("busybox") || t.starts_with("alpine"))
+            .cloned();
+        let Some(image) = image else {
+            eprintln!("skipped: no busybox or alpine image on this machine");
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let volume = std::env::temp_dir().join(format!("pause-docker-{nanos}"));
+        std::fs::create_dir_all(&volume).unwrap();
+        let name = format!("openinfra-pause-test-{nanos}");
+        let host = volume.to_string_lossy().to_string();
+        let config = bollard::container::Config {
+            image: Some(image),
+            cmd: Some(vec!["sleep".to_string(), "600".to_string()]),
+            labels: Some(HashMap::from([(
+                MANAGED_LABEL.to_string(),
+                "true".to_string(),
+            )])),
+            host_config: Some(bollard::models::HostConfig {
+                binds: Some(vec![format!("{host}:/data")]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let created = rt
+            .tokio
+            .block_on(rt.docker.create_container(
+                Some(bollard::container::CreateContainerOptions {
+                    name: name.clone(),
+                    platform: None,
+                }),
+                config,
+            ))
+            .expect("create the test container");
+        rt.start(&created.id).expect("start the test container");
+
+        let record_dir = std::env::temp_dir().join(format!("pause-docker-rec-{nanos}"));
+        std::fs::create_dir_all(&record_dir).unwrap();
+        let record = crate::pause::PauseRecord::new(record_dir.join("pause-record"));
+        let gate = rt.gate.clone();
+        let during = crate::pause::read_in_one_moment(
+            &rt,
+            &crate::pause::SyncFs,
+            &gate,
+            &record,
+            &volume,
+            crate::pause::DEFAULT_PAUSE_CEILING,
+            || {
+                let paused = rt.is_paused(&created.id)?;
+                let refused = gate.check_start(&created.id).is_err();
+                Ok::<_, String>((paused, refused))
+            },
+        )
+        .expect("the pass");
+        assert_eq!(
+            during,
+            (true, true),
+            "paused during the read, and a start is refused"
+        );
+        assert!(
+            !rt.is_paused(&created.id).unwrap(),
+            "resumed after the pass"
+        );
+
+        let _ = rt.tokio.block_on(rt.docker.remove_container(
+            &created.id,
+            Some(bollard::container::RemoveContainerOptions {
+                force: true,
+                ..Default::default()
+            }),
+        ));
+        let _ = std::fs::remove_dir_all(&volume);
+        let _ = std::fs::remove_dir_all(&record_dir);
+    }
+}
