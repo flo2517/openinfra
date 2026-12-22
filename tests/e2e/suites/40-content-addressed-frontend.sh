@@ -89,7 +89,8 @@ log "second gateway serves the same CID and bytes ($cid)"
 
 # --- 1c) §11(e): a real browser on the release page enforces its CSP -------
 csp_dir="$repo_root/tests/e2e/lib/csp-check"
-csp_image="${OPENINFRA_PLAYWRIGHT_IMAGE:-mcr.microsoft.com/playwright:v1.63.0-jammy@sha256:167d0506cfbe3c294fb214b2d11737326eeee028aa611fa1ba538e5057675847}"
+# Pinned by digest; the image-pinning test reads this literal.
+csp_image='mcr.microsoft.com/playwright:v1.63.0-jammy@sha256:167d0506cfbe3c294fb214b2d11737326eeee028aa611fa1ba538e5057675847'
 docker run --rm --network host --ipc=host --user "$(id -u):$(id -g)" -e HOME=/tmp \
   -v "$csp_dir:/pkg:ro" "$csp_image" \
   sh -c 'cp -r /pkg /tmp/check && cd /tmp/check && npm install --ignore-scripts --no-audit --no-fund playwright-core@1.63.0 >/tmp/npm.log 2>&1 || { cat /tmp/npm.log; exit 3; }; exec node check.mjs "$1"' _ \
