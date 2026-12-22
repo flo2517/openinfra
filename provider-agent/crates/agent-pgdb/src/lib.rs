@@ -119,6 +119,7 @@ pub fn container_spec(spec: &PgSpec, secrets_dir: std::path::PathBuf) -> Contain
         }],
         security_group_rules: None,
         secrets_dir: Some(secrets_dir),
+        gpu_device_ids: Vec::new(),
         env: vec![
             format!("{PASSWORD_FILE_ENV}={SECRETS_MOUNT_PATH}/{PASSWORD_SECRET_NAME}"),
             format!("POSTGRES_USER={}", spec.username),
