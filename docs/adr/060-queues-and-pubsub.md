@@ -548,3 +548,19 @@ Status: **Proposed**. Nothing merges on it, and no code for it is written yet, u
 **Limits.** The query is rate-bounded, it returns a digest and not the entry, and its signature covers the node, queue, producer, sequence and validity. These limits are what the security review must read before the PR.
 
 **Built on `claude/queue-create` (not merged; the RPC waits for the security read).** The security findings are in the "Replica list and quorum", "Finalized height and the lock", and "Caller limits" paragraphs above. Tests: one per finding, each failing without its fix (decision refusals, `TestRecoverTakesTheReplicaListFromThePolicyOnly`, `TestRecoverRefusesToAbandon`, `TestFinalizedHeightNeverGoesDown`, `TestHeightFloorSurvivesARestart`, `TestDefaultRecoverTTLLeavesClockSkew`). QR4 has no code and no test, because it is text only. `HeldEntry` in `protocol/proto/openinfra/queue/v1/queue.proto`; the node handler, the per-producer and per-node rate bounds and the binding checks in `internal/queuenode/held.go`; the shared query preimage in `internal/queuequery`; the decision in `internal/queuerecovery`; the client `tenantctl queue recover` in `cmd/tenantctl/queue_recover.go`, tested against three loopback nodes for each outcome. The node rule that refuses Append past the deadline is in `internal/queuenode/node.go`.
+
+## Amendment 5: consumer quorum read (Proposed, 2026-12-22)
+
+Status: **Proposed**. Built on `claude/queue-create` after the text is in, in its own commit, so Amendment 4's head stays as it is.
+
+**Rule.** A consumer reads the next message from the policy's replicas: M replicas, write quorum W, both taken from the owner's setup bundle as Amendment 4 takes them. It reads each answer as a (sequence, entry hash) pair, and the expected sequence is its last acknowledged sequence plus one.
+
+- **Deliver.** At least W replicas agree on the expected sequence and the same entry hash. The consumer opens the entry from one agreeing replica, checks its signature and its chain, and records the delivery. A replica that disagrees cannot change the result.
+- **Not delivered, not lost.** Fewer than W replicas agree. The consumer records nothing and acks nothing, reports "held by N of M; not delivered", and exits non-zero. The entry stays on the replicas, and a later read may deliver it.
+- **Fork.** Two different hashes each reach W at the expected sequence. The consumer refuses and changes nothing.
+- **Order.** A quorum on a sequence other than the expected one is refused, as a replay or a skip. The consumer never moves past an unacknowledged entry.
+- **Slow or silent replicas** count as no answer for that read. One replica that answers a different hash cannot deliver anything on its own, and the report names it.
+
+**Ack.** Acknowledging is still a single-node call in this slice. The ack quorum is a later slice. Until it exists, an ack reaches only the replica the consumer names, and the text says so.
+
+**What this does not prove.** W agreeing replicas are the protection. A read that finds fewer than W does not prove that the message does not exist. A lying majority can still deliver a false entry, as Amendment 3 already states.
