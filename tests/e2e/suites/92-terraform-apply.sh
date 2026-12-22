@@ -81,6 +81,10 @@ zone_92="e2e-92-$(date +%s)-$RANDOM"
 provider_id="$(E2E_AGENT_ZONE="$zone_92" start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}" | tail -n 1)" \
   || fail "pull agent failed to join/start (see $agent_dir/start.log)"
 register_cleanup "kill \"\$(cat '$agent_dir/agent.pid' 2>/dev/null)\" >/dev/null 2>&1 || true"
+# The lease's provider is the Agent's ACCOUNT (a T::AccountId, as suite 70 reads it
+# with agent-cli account), which is not the join's provider id. Compare with the account.
+agent_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account)" || fail "agent-cli account failed for the pull Agent"
+[[ "$agent_account" =~ ^[0-9a-f]{64}$ ]] || fail "agent-cli account did not print a 64-hex account: '$agent_account'"
 log "pull agent joined as $provider_id in zone $zone_92 (mailbox http://127.0.0.1:${mailbox_port}, port $agent_port)"
 
 wait_until 120 2 "the Agent's encryption key publication (start.log)" \
@@ -134,15 +138,15 @@ fi
 lease_id="$(tr -d '[:space:]' < "$lease_file")"
 status_out="$("$tenantctl" status --chain "$chain_rpc" --lease-id "$lease_id" 2>&1 || true)"
 placed_on="$(grep -oE 'provider: +[0-9a-f]+' <<<"$status_out" | grep -oE '[0-9a-f]+$' || true)"
-log "placement decision: lease $lease_id on provider ${placed_on:-unknown}, this suite's Agent is $provider_id"
-if [[ "$placed_on" != "$provider_id" ]]; then
+log "placement decision: lease $lease_id on provider ${placed_on:-unknown}, this suite's Agent account is $agent_account (provider id $provider_id)"
+if [[ "$placed_on" != "$agent_account" ]]; then
   echo "$status_out" >&2
   echo "placement diagnostics: zone $zone_92, Agent zone line: $(grep -E '^  zone:' "$agent_dir/config.yaml" 2>/dev/null || echo '<none>')" >&2
   echo "placement diagnostics: the workload asked for zone '$zone_92'; the chain's own offer for this Agent is in its start.log (DeclareAttributes lines below)" >&2
   grep -E "DeclareAttributes|declare_attributes|zone" "$agent_dir/start.log" 2>/dev/null | tail -n 8 >&2 || true
   echo "--- the Agent's last log lines ---" >&2
   tail -n 40 "$agent_dir/start.log" >&2 || true
-  fail "lease $lease_id went to provider '${placed_on:-unknown}', not this suite's Agent $provider_id"
+  fail "lease $lease_id went to provider '${placed_on:-unknown}', not this suite's Agent account $agent_account"
 fi
 
 [[ "$tf_status" -eq 0 ]] || fail "terraform run failed (exit $tf_status) after placement on this Agent"
