@@ -128,7 +128,7 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 	if err != nil {
 		return result, err
 	}
-	genesis, err := c.GenesisHash(ctx)
+	genesis, err := c.signingGenesis(ctx)
 	if err != nil {
 		return result, err
 	}

@@ -316,6 +316,9 @@ func callQueue(f *queueFlags, method string, msg proto.Message, resp proto.Messa
 		return err
 	}
 	path := queueFullMethodPrefix + method
+	if err := checkStoredGenesis(f.wallet, genesis); err != nil {
+		return err
+	}
 	headers, err := callerauth.SignedHeaders(key, genesis, provider, path, f.leaseID, f.ttl, time.Now(), callerauth.GRPCFrame(body))
 	if err != nil {
 		return err

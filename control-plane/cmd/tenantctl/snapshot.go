@@ -109,6 +109,7 @@ func snapshotRun(command string, args []string, stdout, stderr io.Writer) error 
 		destroyUnverified                                                 string
 	)
 	flags := flag.NewFlagSet("tenantctl snapshot "+command, flag.ContinueOnError)
+	genesisOpts := genesisFlags(flags)
 	flags.SetOutput(stderr)
 	flags.StringVar(&snapshotKey, "snapshot-key", "", "the snapshot signing key (`tenantctl snapshot keygen`)")
 	flags.StringVar(&keyFile, "key", "", "the storage client key: a keystore or seed file")
@@ -219,11 +220,14 @@ func snapshotRun(command string, args []string, stdout, stderr io.Writer) error 
 		return nil
 	}
 	chainGenesis := func(ctx context.Context) ([32]byte, error) {
+		if keyFile == "" {
+			return [32]byte{}, errors.New("the snapshot's chain genesis is pinned to the storage client key: pass --key")
+		}
 		client, err := tenantclient.NewClient(endpoints[0], seed, &http.Client{Timeout: 15 * time.Second})
 		if err != nil {
 			return [32]byte{}, err
 		}
-		return client.GenesisHash(ctx)
+		return resolveSigningGenesis(ctx, client, keyFile, *genesisOpts, stderr)
 	}
 
 	switch command {

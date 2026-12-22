@@ -123,6 +123,7 @@ func run(args []string) error {
 	}
 
 	flags := flag.NewFlagSet("tenantctl submit", flag.ExitOnError)
+	genesisOpts := genesisFlags(flags)
 	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file (the wallet that signs the request and becomes the lease's consumer)")
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint; a comma-separated list is tried in order with bounded failover (ADR-064 §4)")
 	mailboxesRaw := flags.String("mailboxes", "", "comma-separated mailbox locators (at most two, ADR-045 §4): the delivery argument AND the PUT targets")
@@ -269,12 +270,12 @@ func run(args []string) error {
 	// The salt is derived from the tenant key, the chain's genesis and the
 	// workload id (ADR-045 Amendment 4), so a retry needs only the seed and the
 	// id. --salt-hex is an explicit override for a salt the tenant keeps.
+	genesis, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr)
+	if err != nil {
+		return err
+	}
 	salt := explicitSalt
 	if salt == nil {
-		genesis, err := client.GenesisHash(ctx)
-		if err != nil {
-			return fmt.Errorf("read the chain genesis for the salt: %w", err)
-		}
 		salt, err = tenantclient.DeriveSpecSalt(seed, genesis, workload)
 		if err != nil {
 			return err
@@ -447,6 +448,7 @@ func runLoginSign(args []string, out io.Writer) error {
 // Prints the mailbox's HTTP status ("HTTP <code>"); exits 0 only on a 2xx.
 func runPutEnvelope(args []string) error {
 	flags := flag.NewFlagSet("tenantctl put-envelope", flag.ExitOnError)
+	genesisOpts := genesisFlags(flags)
 	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file (the lease's consumer -- the signer)")
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint, or a comma-separated list tried in order (the signature binds its genesis)")
 	mailboxURL := flags.String("mailbox", "", "the mailbox locator to PUT to (the base URL; the path is the mailbox's fixed surface)")
@@ -506,9 +508,9 @@ func runPutEnvelope(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	genesis, err := client.GenesisHash(ctx)
+	genesis, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr)
 	if err != nil {
-		return fmt.Errorf("read the chain's genesis (the signature binds it): %w", err)
+		return err
 	}
 	signature := client.SignEnvelope(genesis, *leaseID, envelope)
 	statusCode, err := tenantclient.PutEnvelope(ctx, client.HTTPClient(), *mailboxURL, *leaseID, envelope, signature)
