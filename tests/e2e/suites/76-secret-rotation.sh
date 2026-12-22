@@ -190,6 +190,13 @@ off_requests="$(grep -c "/secret-updates/" "$count_file" || true)"
 log "row 1: deployed with secret v1 (host file and container); setting OFF made 0 /secret-updates/ requests in 35 s"
 
 # --- row 2: restart with the setting ON; v2 is applied without restarting the workload ---
+# A SecretUpdate's deadline must be a real block within 14400 blocks past the finalized
+# head (tenantctl's SV3 bound). Read the head now and allow 2000 blocks beyond it.
+head_hash="$(curl -s -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"chain_getFinalizedHead","params":[]}' "$chain_rpc" | grep -oE '0x[0-9a-f]{64}' | head -1 || true)"
+[[ -n "$head_hash" ]] || fail "row 2: could not read the finalized head hash from $chain_rpc"
+head_number_hex="$(curl -s -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"chain_getHeader\",\"params\":[\"$head_hash\"]}" "$chain_rpc" | grep -oE '"number":"0x[0-9a-f]+"' | grep -oE '0x[0-9a-f]+' | head -1 || true)"
+[[ -n "$head_number_hex" ]] || fail "row 2: could not read the finalized head's number"
+secret_not_after=$(( head_number_hex + 2000 ))
 export OPENINFRA_SECRET_SYNC_ENABLED=true
 restart_agent
 "$E2E_BIN_DIR/tenantctl" secret-update \
@@ -202,7 +209,7 @@ restart_agent
   --secret-name db \
   --value-file "$test_dir/db-v2" \
   --version 2 \
-  --not-after 1000000000 \
+  --not-after "$secret_not_after" \
   || fail "row 2: tenantctl secret-update (version 2) failed"
 wait_until 120 3 "the host secret file to hold v2 (the sync pass applies it)" \
   bash -c "[[ \"\$(cat '$host_file')\" == value-two ]]" \
@@ -217,7 +224,7 @@ log "row 2: version 2 is live in the mount without restarting the workload ($on_
   --wallet "$tenant_seed" --tsi-seed "$tsi_seed" --chain "$chain_rpc" \
   --mailbox "http://127.0.0.1:${mailbox_port}" --lease-id "$row1_lease" \
   --provider "$row1_provider" --secret-name db \
-  --value-file "$test_dir/db-replay" --version 2 --not-after 1000000000 \
+  --value-file "$test_dir/db-replay" --version 2 --not-after "$secret_not_after" \
   || fail "row 3: tenantctl secret-update (replay) could not post the replay"
 sleep 30
 [[ "$(cat "$host_file")" == "value-two" ]] || fail "row 3: a replayed version 2 changed the host file"
@@ -230,7 +237,7 @@ forged_out="$("$E2E_BIN_DIR/tenantctl" secret-update \
   --wallet "$other_wallet" --tsi-seed "$tsi_seed" --chain "$chain_rpc" \
   --mailbox "http://127.0.0.1:${mailbox_port}" --lease-id "$row1_lease" \
   --provider "$row1_provider" --secret-name db \
-  --value-file "$test_dir/db-forged" --version 3 --not-after 1000000000 2>&1)"
+  --value-file "$test_dir/db-forged" --version 3 --not-after "$secret_not_after" 2>&1)"
 forged_rc=$?
 set -e
 [[ "$forged_rc" != "0" ]] || fail "row 4: an update under a different wallet was accepted by the mailbox"
