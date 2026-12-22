@@ -165,7 +165,11 @@ func runSeal(args []string) error {
 			return fmt.Errorf("write the envelope file: %w", err)
 		}
 	}
-	fmt.Printf("spec_hash: %x\n", tenantclient.SpecHash(specBytes))
+	specHash, err := tenantclient.SpecHash(specBytes)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("spec_hash: %x\n", specHash)
 	fmt.Printf("envelope: %s\n", hex.EncodeToString(envelope))
 	return nil
 }

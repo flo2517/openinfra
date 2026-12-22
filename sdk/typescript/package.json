@@ -1,19 +1,40 @@
 {
   "name": "@openinfra/tenant-sdk",
   "version": "0.1.0",
-  "description": "OpenInfra tenant SDK (ADR-062 Stage D): signs and encodes tenant requests with the tenant's own Ed25519 key. No runtime dependencies.",
+  "description": "OpenInfra tenant SDK (ADR-062 Stage D): signs and encodes tenant requests with the tenant's own Ed25519 key. One runtime dependency, @noble/post-quantum (pinned exactly), used only by the experimental HPKE entry point.",
   "private": true,
   "type": "module",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
-  "files": ["dist/src"],
-  "engines": { "node": ">=22" },
+  "files": [
+    "dist/src"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test dist/test/vectors.test.js"
+    "test": "npm run build && node --test \"dist/test/*.test.js\""
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "typescript": "^5.6.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    },
+    "./browser": {
+      "types": "./dist/src/browser.d.ts",
+      "default": "./dist/src/browser.js"
+    },
+    "./experimental/hpke": {
+      "types": "./dist/src/experimental/hpke.d.ts",
+      "default": "./dist/src/experimental/hpke.js"
+    }
+  },
+  "dependencies": {
+    "@noble/post-quantum": "0.6.1"
   }
 }

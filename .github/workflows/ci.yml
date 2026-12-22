@@ -163,6 +163,21 @@ jobs:
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: '22'
+      # The snapshot tests (pkg/tenantsnapshot) run the Rust archiver through
+      # its bridge binary. They fail, not skip, when the bridge is missing
+      # (OPENINFRA_REQUIRE_ARCHIVE_TO_FILE below), so the restore drill runs
+      # on every PR.
+      - name: Set up Rust for the snapshot bridge
+        if: steps.guard.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: "1.98.0"
+      - name: Build the snapshot archiver bridge
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        run: |
+          cargo build --locked -p agent-snapshot --bin archive-to-file
+          echo "OPENINFRA_ARCHIVE_TO_FILE=${PWD}/target/debug/archive-to-file" >> "${GITHUB_ENV}"
       - name: Check formatting
         if: steps.guard.outputs.run == 'true'
         working-directory: control-plane
@@ -179,6 +194,7 @@ jobs:
           # this database and applies the migrations itself, so no fixture
           # loading or ordering between packages is needed.
           OPENINFRA_TEST_DATABASE_URL: postgres://openinfra:openinfra@127.0.0.1:5432/openinfra_test?sslmode=disable
+          OPENINFRA_REQUIRE_ARCHIVE_TO_FILE: "1"
         # -count=1: setup-go's cache: true (default) restores GOCACHE
         # across runs keyed on go.sum, and blockchainbridge's spec_version
         # drift test reads a file outside the Go module that go test's
@@ -329,6 +345,22 @@ jobs:
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
         run: cargo test --workspace --locked
+      - name: Test the mesh tunnel on kernel WireGuard (ADR-065)
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        # The runner has the WireGuard module and Docker, which a provider
+        # host has and `cargo test` alone does not exercise: two real
+        # containers, the helper's kernel path, one tunnel. Built as the
+        # runner user, only the test binary runs as root.
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq wireguard-tools iputils-ping
+          docker pull -q alpine:3.20
+          bin="$(cargo test -p agent-mesh --test tunnel --no-run --locked --message-format=json \
+            | jq -r 'select(.target.name == "tunnel" and .executable != null) | .executable')"
+          sudo env OPENINFRA_MESH_TEST_LINK=kernel OPENINFRA_MESH_TEST_IMAGE=alpine:3.20 \
+            "$bin" --ignored
 
   protocol:
     name: Protocol / Protobuf
@@ -406,6 +438,16 @@ jobs:
         if: steps.guard.outputs.run == 'true'
         working-directory: protocol
         run: buf lint
+      - name: Breaking-change check against the base branch
+        # A pull request is compared with the base branch's protos, so a renumbered or removed
+        # field fails the job. Pushes to main have no base to compare with and skip this step.
+        if: steps.guard.outputs.run == 'true' && github.event_name == 'pull_request'
+        working-directory: protocol
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          buf breaking --against "../.git#ref=${BASE_SHA},subdir=protocol"
       - name: Regenerate bindings
         if: steps.guard.outputs.run == 'true'
         working-directory: protocol
@@ -601,7 +643,7 @@ jobs:
           # parity vectors (ADR-038 §7, issue #50) are read by this
           # workspace's pallet-scheduling tests too, so a vectors-only
           # change must run this job as well as the control-plane one.
-          if grep -qE "^(blockchain|provider-agent/crates/agent-chain/testdata|control-plane/internal/scheduler/testdata)/" "${CHANGED_FILE}"; then
+          if grep -qE "^(blockchain|sdk/metadata|provider-agent/crates/agent-chain/testdata|control-plane/internal/scheduler/testdata)/" "${CHANGED_FILE}"; then
             echo "Relevant paths changed: running in full."
             echo "run=true" >> "${GITHUB_OUTPUT}"
             exit 0
@@ -678,9 +720,72 @@ jobs:
         # dependency graph pulls in unrelated polkadot-sdk WASM/PolkaVM
         # test-fixture crates that do not tolerate SKIP_WASM_BUILD, so it
         # must not be set for "Check node compilation" below.
+        # OPENINFRA_METADATA_OUT makes dump_runtime_metadata write the built
+        # runtime's metadata for the comparison step below -- no second build.
         env:
           SKIP_WASM_BUILD: "1"
+          OPENINFRA_METADATA_OUT: ${{ runner.temp }}/runtime-metadata.hex
         run: cargo test --workspace --exclude openinfra-node --locked
+      - name: Compare the runtime metadata with the committed copy
+        if: steps.guard.outputs.run == 'true'
+        env:
+          EXPORTED: ${{ runner.temp }}/runtime-metadata.hex
+        run: |
+          COMMITTED=sdk/metadata/runtime-metadata.hex
+          if [ ! -f "${EXPORTED}" ]; then
+            echo "::error::dump_runtime_metadata did not write ${EXPORTED}"
+            exit 1
+          fi
+          if ! cmp -s "${EXPORTED}" "${COMMITTED}"; then
+            echo "::error::${COMMITTED} differs from the runtime built from this commit (ADR-062 §5)."
+            echo "Refresh it from the repository root:"
+            echo "  cd blockchain && OPENINFRA_METADATA_OUT=\"\$PWD/../${COMMITTED}\" cargo test -p openinfra-runtime dump_runtime_metadata"
+            echo "Or copy the runtime-metadata artifact from this run over ${COMMITTED}."
+            echo "Then run make sdk-sync from the repository root, which regenerates the version and manifests."
+            exit 1
+          fi
+          # The call manifest is generated from the same metadata (ADR-062 §5).
+          # It is compared too, so a call index or argument change fails here.
+          MANIFEST=sdk/metadata/tenant-calls.json
+          (cd blockchain && cargo run -q --locked -p tenant-codegen -- "${EXPORTED}") > "${RUNNER_TEMP}/tenant-calls.json"
+          if ! cmp -s "${RUNNER_TEMP}/tenant-calls.json" "${MANIFEST}"; then
+            echo "::error::${MANIFEST} differs from the manifest generated from this runtime (ADR-062 §5)."
+            echo "Refresh both files from the repository root:"
+            echo "  cd blockchain && OPENINFRA_METADATA_OUT=\"\$PWD/../${COMMITTED}\" cargo test -p openinfra-runtime dump_runtime_metadata"
+            echo "  cargo run -q -p tenant-codegen -- ../${COMMITTED} > ../${MANIFEST}"
+            echo "Or run make sdk-sync from the repository root, which regenerates every copy."
+            exit 1
+          fi
+          # The type graph of the calls is generated the same way, and the TypeScript
+          # encoders are generated from it (ADR-062 §5).
+          TYPES=sdk/metadata/tenant-call-types.json
+          (cd blockchain && cargo run -q --locked -p tenant-codegen -- --types "${EXPORTED}") > "${RUNNER_TEMP}/tenant-call-types.json"
+          if ! cmp -s "${RUNNER_TEMP}/tenant-call-types.json" "${TYPES}"; then
+            echo "::error::${TYPES} differs from the type graph generated from this runtime (ADR-062 §5)."
+            echo "Refresh it from the repository root:"
+            echo "  cd blockchain && cargo run -q -p tenant-codegen -- --types ../${COMMITTED} > ../${TYPES}"
+            echo "Or run make sdk-sync from the repository root, which regenerates every copy."
+            exit 1
+          fi
+          # The runtime's declared spec and transaction versions are read from the same
+          # metadata, so the SDKs pin the numbers the runtime itself declares.
+          VERSION=sdk/metadata/runtime-version.json
+          (cd blockchain && cargo run -q --locked -p tenant-codegen -- --version "${EXPORTED}") > "${RUNNER_TEMP}/runtime-version.json"
+          if ! cmp -s "${RUNNER_TEMP}/runtime-version.json" "${VERSION}"; then
+            echo "::error::${VERSION} differs from the runtime version read from this runtime's metadata."
+            echo "Refresh it from the repository root:"
+            echo "  cd blockchain && cargo run -q -p tenant-codegen -- --version ../${COMMITTED} > ../${VERSION}"
+            echo "Or run make sdk-sync from the repository root, which regenerates every copy."
+            exit 1
+          fi
+          echo "Runtime metadata, call manifest, type graph and runtime version match."
+      - name: Upload the runtime metadata
+        if: always() && steps.guard.outputs.run == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: runtime-metadata
+          path: ${{ runner.temp }}/runtime-metadata.hex
+          if-no-files-found: error
       - name: Check runtime builds for no_std (wasm32)
         if: steps.guard.outputs.run == 'true'
         working-directory: blockchain
@@ -919,8 +1024,8 @@ jobs:
   tenant-sdk:
     # ADR-062 Stages D and E: the TypeScript SDK and the Terraform provider
     # are client-side modules outside control-plane/, so the Control Plane
-    # job never runs them. The TypeScript tests also read the Go-generated
-    # vectors in sdk/vectors, so this job is the cross-language check.
+    # job never runs them. The TypeScript and Python tests also read the
+    # Go-generated vectors in sdk/vectors, so this job is the cross-language check.
     name: Tenant SDK / TypeScript and Terraform
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -941,9 +1046,20 @@ jobs:
       - name: Install TypeScript SDK dependencies
         working-directory: sdk/typescript
         run: npm ci
+      - name: Regenerate the TypeScript call encoders and check they are committed
+        working-directory: sdk/typescript
+        run: |
+          node tools/generate-calls.mjs
+          git diff --exit-code -- src/generated || { echo "::error::src/generated differs from the generator output. Run make sdk-sync from the repository root and commit the result."; exit 1; }
       - name: Build and test the TypeScript SDK against the Go vectors
         working-directory: sdk/typescript
         run: npm test
+      - name: Test the Python SDK against the Go vectors and the runtime manifest
+        working-directory: sdk/python
+        run: |
+          python3 -m venv "$RUNNER_TEMP/py-sdk"
+          "$RUNNER_TEMP/py-sdk/bin/pip" install --quiet -c constraints.txt -e ".[test]"
+          "$RUNNER_TEMP/py-sdk/bin/python" -m pytest -q
       - name: Verify the Go vectors are not stale
         working-directory: control-plane
         run: go test -count=1 ./pkg/tenantclient/ -run SDKVectors

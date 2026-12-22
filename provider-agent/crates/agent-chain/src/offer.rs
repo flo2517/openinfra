@@ -381,7 +381,7 @@ mod tests {
         let seed = [0x44u8; 32];
         let dir = tempfile::tempdir().expect("tempdir");
         let key_path = dir.path().join("identity.key");
-        std::fs::write(&key_path, seed).expect("write seed key");
+        agent_core::keyfile::write_private_key(&key_path, &seed).expect("write seed key");
         let identity = Ed25519IdentityManager::new(key_path).expect("identity");
         let account = ed25519_dalek::SigningKey::from_bytes(&seed)
             .verifying_key()

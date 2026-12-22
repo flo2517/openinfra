@@ -76,6 +76,7 @@
           <div><label for="tenant-ram">RAM (Mo)</label><input id="tenant-ram" type="number" min="1" step="1" value="512" required></div>
           <div><label for="tenant-storage">Stockage (Go)</label><input id="tenant-storage" type="number" min="0" step="1" value="5" required></div>
           <div><label for="tenant-duration">Durée (secondes)</label><input id="tenant-duration" type="number" min="1" step="1" value="3600" required></div>
+          <div><label for="tenant-profile">Profil</label><select id="tenant-profile"><option value="compute-intensive" selected>Calcul intensif (défaut)</option><option value="memory-intensive">Mémoire intensive</option><option value="storage-intensive">Stockage intensif</option><option value="latency-sensitive">Sensible à la latence</option></select></div>
         </div>
         <button id="tenant-submit" type="submit">Soumettre le workload</button>
       </form>

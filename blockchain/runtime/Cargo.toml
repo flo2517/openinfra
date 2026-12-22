@@ -55,6 +55,14 @@ polkadot-sdk = { version = "=2606.0.0", optional = true, features = ["substrate-
 
 [features]
 default = ["std"]
+# ADR-049 Amendment 3 (issue #337): shortens the governance voting period and
+# execution delay to a few blocks so the LOCAL development stack and the E2E
+# suites can verify a provider through a real governance proposal in about a
+# minute. Built ONLY into the local testnet image (deployments/docker-compose.yml
+# passes it through the node's feature of the same name); the default and
+# release builds, and the public testnet, never enable it -- a runtime test
+# pins the default constants.
+fast-governance = []
 # Issue #271: the operator-gate build's feature. `try-runtime` forwards the
 # polkadot-sdk umbrella's `try-runtime` (frame-support/frame-executive/
 # frame-system/frame-try-runtime/sp-runtime), which is what makes the

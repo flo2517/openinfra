@@ -1,0 +1,455 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/openinfra/network/internal/callerauth"
+	"github.com/openinfra/network/internal/hybridkem"
+	"github.com/openinfra/network/internal/queueregistry"
+	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
+)
+
+// `tenantctl queue receive` and `tenantctl queue ack` (ADR-060 Amendment 2).
+// The tenant signs each request with its own wallet key (ADR-067 format).
+// The Agent's gate verifies it and forwards it to the queue node, which
+// verifies it again. The Agent address must be loopback: the signature covers
+// the request, not its confidentiality, and TLS for the tenant path is not
+// built yet. create and send are not here: they wait on the queue registry
+// pallet and on composite producer keys.
+
+const queueFullMethodPrefix = "/openinfra.queue.v1.QueueService/"
+
+type queueFlags struct {
+	wallet        string
+	agent         string
+	genesisHex    string
+	providerHex   string
+	leaseID       uint64
+	queueID       string
+	producerHex   string
+	ttl           time.Duration
+	acceptGenesis bool
+}
+
+func registerQueueFlags(fs *flag.FlagSet, f *queueFlags) {
+	fs.StringVar(&f.wallet, "wallet", "", "tenant wallet seed file (required)")
+	fs.StringVar(&f.agent, "agent", "", "Agent queue endpoint, loopback host:port (required)")
+	fs.StringVar(&f.genesisHex, "genesis-hex", "", "chain genesis hash, 32 bytes hex (required)")
+	fs.StringVar(&f.providerHex, "provider-hex", "", "receiving Agent's provider account, 32 bytes hex (required)")
+	fs.Uint64Var(&f.leaseID, "lease-id", 0, "lease the consumer holds (required)")
+	fs.StringVar(&f.queueID, "queue-id", "", "queue name (required)")
+	fs.StringVar(&f.producerHex, "producer-hex", "", "producer short id, 32 bytes hex (required)")
+	fs.DurationVar(&f.ttl, "ttl", 5*time.Minute, "how long the signed request stays valid")
+	fs.BoolVar(&f.acceptGenesis, "accept-genesis", false, "re-pin this wallet to --genesis-hex (only when you mean to use that network)")
+}
+
+func (f *queueFlags) check() error {
+	if f.wallet == "" || f.agent == "" || f.genesisHex == "" || f.providerHex == "" || f.leaseID == 0 || f.queueID == "" || f.producerHex == "" {
+		return errors.New("--wallet, --agent, --genesis-hex, --provider-hex, --lease-id, --queue-id and --producer-hex are required")
+	}
+	host, _, err := net.SplitHostPort(f.agent)
+	if err != nil {
+		return fmt.Errorf("--agent: %w", err)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return errors.New("--agent must be a loopback address: the tenant path has no TLS yet")
+	}
+	return nil
+}
+
+func queueHex32(name, s string) ([32]byte, error) {
+	var out [32]byte
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != 32 {
+		return out, fmt.Errorf("%s must be 32 bytes of hex", name)
+	}
+	copy(out[:], b)
+	return out, nil
+}
+
+func runQueue(args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: tenantctl queue create|setup|consumer-key|genesis|version|send|receive|ack|dead-letters|recover [flags]")
+	}
+	switch args[0] {
+	case "receive":
+		return runQueueReceive(args[1:], out)
+	case "ack":
+		return runQueueAck(args[1:], out)
+	case "send":
+		return runQueueSend(args[1:], out)
+	case "create":
+		return runQueueCreate(args[1:], out)
+	case "setup":
+		return runQueueSetup(args[1:], out)
+	case "recover":
+		return runQueueRecover(args[1:], out)
+	case "dead-letters":
+		return runQueueDeadLetters(args[1:], out)
+	case "consumer-key":
+		return runQueueConsumerKey(args[1:], out)
+	case "genesis":
+		return runQueueGenesis(args[1:], out)
+	case "version":
+		return runQueueVersion(args[1:], out)
+	}
+	return fmt.Errorf("unknown queue command %q", args[0])
+}
+
+func runQueueReceive(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("queue receive", flag.ContinueOnError)
+	var f queueFlags
+	registerQueueFlags(fs, &f)
+	visibility := fs.Uint64("visibility-blocks", 10, "blocks a received message stays hidden")
+	maxReceives := fs.Uint64("max-receives", 3, "receives before the message is dead-lettered")
+	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex (use this for queues made by `queue create` and `queue send`)")
+	consumerPrivate := fs.String("consumer-private-file", "", "the consumer's hybrid private key (hex, mode 600): opens the payload and prints it")
+	producerPub := fs.String("producer-pub-file", "", "the producer's composite public key, pinned by the consumer (hex): required with --consumer-private-file")
+	src := quorumSource{timeout: defaultReplicaTimeout}
+	fs.StringVar(&src.bundlePath, "bundle", "", "the owner's setup bundle: reads from the policy's replicas and delivers only on a write quorum (ADR-060 Amendment 5)")
+	fs.StringVar(&src.chainURL, "chain-rpc", "", "the chain's JSON-RPC URL, to confirm the bundle at the finalized head")
+	fs.StringVar(&src.pallet, "pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
+	fs.DurationVar(&src.timeout, "replica-timeout", defaultReplicaTimeout, "how long to wait for each replica in a quorum read")
+	fs.Var(&src.addresses, "replica", "the address of a replica of the policy: provider-hex@host:port (quorum read; one per replica)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	queueBytes := []byte(f.queueID)
+	if *queueIDHex != "" {
+		b, err := hex.DecodeString(*queueIDHex)
+		if err != nil || len(b) == 0 {
+			return errors.New("--queue-id-hex must be hex")
+		}
+		queueBytes = b
+		f.queueID = *queueIDHex
+	}
+	if err := f.check(); err != nil {
+		return err
+	}
+	open := *consumerPrivate != "" || *producerPub != ""
+	if open && (*consumerPrivate == "" || *producerPub == "") {
+		return errors.New("opening needs both --consumer-private-file and --producer-pub-file")
+	}
+	req := &queuev1.ReceiveRequest{
+		QueueId:          queueBytes,
+		VisibilityBlocks: *visibility,
+		MaxReceives:      uint32(*maxReceives),
+	}
+	var err error
+	if req.ProducerKey, err = hexBytes32(f.producerHex, "--producer-hex"); err != nil {
+		return err
+	}
+	var sk *hybridkem.PrivateKey
+	var pinned []byte
+	if open {
+		// Read the keys before the node is asked: a bad key file refuses first.
+		if sk, err = readConsumerPrivateKey(*consumerPrivate); err != nil {
+			return err
+		}
+		if pinned, err = readPinnedProducerKey(*producerPub); err != nil {
+			return err
+		}
+	}
+	if src.bundlePath != "" {
+		if !open {
+			return errors.New("a quorum read opens the entry: pass --consumer-private-file and --producer-pub-file")
+		}
+		return receiveQuorum(out, &f, queueBytes, req, src, sk, pinned)
+	}
+	var resp queuev1.ReceiveResponse
+	if err := callQueue(&f, "Receive", req, &resp); err != nil {
+		return err
+	}
+	if !open {
+		return json.NewEncoder(out).Encode(map[string]any{
+			"sequence":          resp.Sequence,
+			"ciphertext_base64": base64.StdEncoding.EncodeToString(resp.Ciphertext),
+		})
+	}
+	producer := [32]byte(req.ProducerKey)
+	return recordAndOpen(out, consumerRecordPath(f.wallet, queueBytes), queueBytes, producer, &resp, pinned, sk)
+}
+
+// recordAndOpen opens a received entry, checks that it continues the consumer's
+// record, records the delivery and prints the plaintext. The delivery is
+// recorded before anything is printed, so an ack can only follow it.
+func recordAndOpen(out io.Writer, recPath string, queueBytes []byte, producer [32]byte,
+	resp *queuev1.ReceiveResponse, pinned []byte, sk *hybridkem.PrivateKey) error {
+	plaintext, err := openReceived(resp, queueBytes, producer, pinned, sk)
+	if err != nil {
+		// Nothing is printed, and nothing is acknowledged.
+		return fmt.Errorf("refused: %w", err)
+	}
+	// The entry must continue this consumer's acknowledged chain. The delivery
+	// is recorded before anything is printed, so an ack can only follow it.
+	eh, err := receivedEntryHash(resp, queueBytes, producer)
+	if err != nil {
+		return fmt.Errorf("refused: %w", err)
+	}
+	rec, err := loadConsumerRecord(recPath, queueBytes, producer)
+	if err != nil {
+		return fmt.Errorf("refused: %w", err)
+	}
+	if err := rec.acceptDelivery(resp.Sequence, eh, [32]byte(resp.PrevEntryHash)); err != nil {
+		return fmt.Errorf("refused: %w", err)
+	}
+	if err := saveConsumerRecord(recPath, rec); err != nil {
+		return fmt.Errorf("record the delivery; nothing printed: %w", err)
+	}
+	return writeOpened(out, resp.Sequence, plaintext)
+}
+
+func runQueueAck(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("queue ack", flag.ContinueOnError)
+	var f queueFlags
+	registerQueueFlags(fs, &f)
+	sequence := fs.Uint64("sequence", 0, "sequence to acknowledge (required)")
+	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex (use this for queues made by `queue create` and `queue send`)")
+	src := quorumSource{timeout: defaultReplicaTimeout}
+	fs.StringVar(&src.bundlePath, "bundle", "", "the owner's setup bundle: acknowledges at every replica and counts a write quorum (Amendment 5)")
+	fs.StringVar(&src.chainURL, "chain-rpc", "", "the chain's JSON-RPC URL, to confirm the bundle at the finalized head")
+	fs.StringVar(&src.pallet, "pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
+	fs.DurationVar(&src.timeout, "replica-timeout", defaultReplicaTimeout, "how long to wait for each replica")
+	fs.Var(&src.addresses, "replica", "the address of a replica of the policy: provider-hex@host:port (quorum ack; one per replica)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	queueBytes := []byte(f.queueID)
+	if *queueIDHex != "" {
+		b, err := hex.DecodeString(*queueIDHex)
+		if err != nil || len(b) == 0 {
+			return errors.New("--queue-id-hex must be hex")
+		}
+		queueBytes = b
+		f.queueID = *queueIDHex
+	}
+	if err := f.check(); err != nil {
+		return err
+	}
+	if *sequence == 0 {
+		return errors.New("--sequence is required")
+	}
+	producer, err := queueHex32("--producer-hex", f.producerHex)
+	if err != nil {
+		return err
+	}
+	if src.bundlePath != "" {
+		return ackQuorum(out, &f, queueBytes, producer, *sequence, src)
+	}
+	// Only an entry this consumer opened (and verified against its record) can
+	// be acknowledged. The check comes before the node is asked.
+	recPath := consumerRecordPath(f.wallet, queueBytes)
+	rec, err := loadConsumerRecord(recPath, queueBytes, producer)
+	if err != nil {
+		return err
+	}
+	// A queue this consumer has read through its policy is acked at a quorum
+	// only: the single-node ack would acknowledge at one replica (Amendment 5).
+	if rec.Quorum {
+		return errors.New("this queue is read through its policy: acknowledge with --bundle, which counts a write quorum")
+	}
+	if rec.Delivered == nil || rec.Delivered.Sequence != *sequence {
+		return fmt.Errorf("sequence %d was not opened by this consumer; open it with --consumer-private-file and --producer-pub-file first", *sequence)
+	}
+	// QA3b: the ack carries the hash the consumer delivered; the node checks it.
+	eh, err := hex.DecodeString(rec.Delivered.EntryHash)
+	if err != nil || len(eh) != 32 {
+		return errors.New("the consumer record has no entry hash for the opened sequence; refusing")
+	}
+	req := &queuev1.AckRequest{QueueId: queueBytes, ProducerKey: producer[:], Sequence: *sequence, EntryHash: eh}
+	var resp queuev1.AckResponse
+	if err := callQueue(&f, "Ack", req, &resp); err != nil {
+		return err
+	}
+	if err := rec.acknowledge(*sequence); err != nil {
+		return err
+	}
+	if err := saveConsumerRecord(recPath, rec); err != nil {
+		return fmt.Errorf("the node acknowledged sequence %d but the consumer record is not saved: %w", *sequence, err)
+	}
+	return json.NewEncoder(out).Encode(map[string]any{"result": resp.Result})
+}
+
+func hexBytes32(s, name string) ([]byte, error) {
+	v, err := queueHex32(name, s)
+	if err != nil {
+		return nil, err
+	}
+	return v[:], nil
+}
+
+// callQueue signs one request with the wallet key and sends it to the Agent.
+func callQueue(f *queueFlags, method string, msg proto.Message, resp proto.Message) error {
+	seed, err := loadWalletSeed(f.wallet)
+	if err != nil {
+		return fmt.Errorf("wallet: %w", err)
+	}
+	defer zeroBytes(seed)
+	key := ed25519.NewKeyFromSeed(seed)
+	var account [32]byte
+	copy(account[:], key.Public().(ed25519.PublicKey))
+
+	genesis, err := queueHex32("--genesis-hex", f.genesisHex)
+	if err != nil {
+		return err
+	}
+	provider, err := queueHex32("--provider-hex", f.providerHex)
+	if err != nil {
+		return err
+	}
+	body, err := proto.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	path := queueFullMethodPrefix + method
+	if err := checkStoredGenesis(f.wallet, genesis, f.acceptGenesis); err != nil {
+		return err
+	}
+	headers, err := callerauth.SignedHeaders(key, genesis, provider, path, f.leaseID, f.ttl, time.Now(), callerauth.GRPCFrame(body))
+	if err != nil {
+		return err
+	}
+	pairs := make([]string, 0, 2*len(headers))
+	for k, v := range headers {
+		pairs = append(pairs, k, v)
+	}
+	md := metadata.Pairs(pairs...)
+	conn, err := grpc.NewClient(f.agent, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(metadata.NewOutgoingContext(context.Background(), md), 30*time.Second)
+	defer cancel()
+	return conn.Invoke(ctx, path, msg, resp)
+}
+
+// runQueueDeadLetters lists and opens this consumer's dead-lettered entries
+// (ADR-060 Amendment 5). It is read-only: nothing is acknowledged or recorded.
+// With --replica it asks each replica and prints each sequence once.
+func runQueueDeadLetters(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("queue dead-letters", flag.ContinueOnError)
+	var f queueFlags
+	registerQueueFlags(fs, &f)
+	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex (use this for queues made by `queue create` and `queue send`)")
+	consumerPrivate := fs.String("consumer-private-file", "", "the consumer's hybrid private key (hex, mode 600): opens the bodies")
+	producerPub := fs.String("producer-pub-file", "", "the producer's composite public key, pinned by the consumer (hex)")
+	src := quorumSource{timeout: defaultReplicaTimeout}
+	fs.DurationVar(&src.timeout, "replica-timeout", defaultReplicaTimeout, "how long to wait for each replica")
+	fs.Var(&src.addresses, "replica", "a replica of the policy: provider-hex@host:port (one per replica; without it, --agent is asked)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	queueBytes := []byte(f.queueID)
+	if *queueIDHex != "" {
+		b, err := hex.DecodeString(*queueIDHex)
+		if err != nil || len(b) == 0 {
+			return errors.New("--queue-id-hex must be hex")
+		}
+		queueBytes = b
+		f.queueID = *queueIDHex
+	}
+	if err := f.check(); err != nil {
+		return err
+	}
+	if *consumerPrivate == "" || *producerPub == "" {
+		return errors.New("reading dead letters opens them: pass --consumer-private-file and --producer-pub-file")
+	}
+	producer, err := hexBytes32(f.producerHex, "--producer-hex")
+	if err != nil {
+		return err
+	}
+	sk, err := readConsumerPrivateKey(*consumerPrivate)
+	if err != nil {
+		return err
+	}
+	pinned, err := readPinnedProducerKey(*producerPub)
+	if err != nil {
+		return err
+	}
+	return readDeadLetters(out, &f, queueBytes, [32]byte(producer), sk, pinned, src.addresses)
+}
+
+// readDeadLetters asks each replica (or, with none, the agent in f) for the
+// consumer's dead letters and prints each sequence once, opened.
+func readDeadLetters(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]byte,
+	sk *hybridkem.PrivateKey, pinned []byte, replicas []replicaRef) error {
+	type target struct {
+		flags queueFlags
+	}
+	var targets []target
+	if len(replicas) == 0 {
+		targets = append(targets, target{*f})
+	}
+	for _, r := range replicas {
+		fr := *f
+		fr.agent = r.addr
+		fr.providerHex = r.providerHex
+		targets = append(targets, target{fr})
+	}
+	seen := map[uint64]bool{}
+	for _, t := range targets {
+		var after uint64
+		for {
+			req := &queuev1.DeadLetterReadRequest{QueueId: queueBytes, ProducerKey: producer[:], AfterSequence: after}
+			var resp queuev1.DeadLetterReadResponse
+			if err := callQueue(&t.flags, "DeadLetterRead", req, &resp); err != nil {
+				return fmt.Errorf("dead letters from %s: %w", t.flags.agent, err)
+			}
+			for _, e := range resp.Entries {
+				if seen[e.Sequence] {
+					continue
+				}
+				plaintext, err := openReceived(e, queueBytes, producer, pinned, sk)
+				if err != nil {
+					return fmt.Errorf("dead letter %d does not open: %w", e.Sequence, err)
+				}
+				seen[e.Sequence] = true
+				if err := writeOpened(out, e.Sequence, plaintext); err != nil {
+					return err
+				}
+			}
+			next, done, err := nextDeadLetterPage(after, &resp)
+			if err != nil {
+				return fmt.Errorf("dead letters from %s: %w", t.flags.agent, err)
+			}
+			if done {
+				break
+			}
+			after = next
+		}
+	}
+	return nil
+}
+
+// nextDeadLetterPage decides whether to ask for another page. It refuses a
+// page that says more follow but has no entries, and a page whose cursor does
+// not move past the one asked for, so a faulty node cannot make the read loop.
+func nextDeadLetterPage(after uint64, resp *queuev1.DeadLetterReadResponse) (next uint64, done bool, err error) {
+	if !resp.More {
+		return 0, true, nil
+	}
+	if len(resp.Entries) == 0 {
+		return 0, false, errors.New("a page is empty but says more follow; refusing")
+	}
+	if resp.NextAfter <= after {
+		return 0, false, errors.New("the page did not advance")
+	}
+	return resp.NextAfter, false, nil
+}

@@ -13,23 +13,54 @@ import (
 // MLDSASeedSize is the size of the ML-DSA half of a composite seed file.
 const MLDSASeedSize = SeedSize - 32
 
-// ReadSeedFile opens path and returns the 32-byte ML-DSA seed it holds, after
-// checking the mode and size of the file it actually opened (fstat, not a
+// ReadSeedFile opens path and returns the 32-byte ML-DSA seed it holds (the
+// ML-DSA half of a composite seed file, written by LoadOrCreateSeedFile).
+func ReadSeedFile(path string) ([]byte, error) {
+	return readSeedFile(path, MLDSASeedSize)
+}
+
+// ReadCompositeSeedFile opens path and returns the full 64-byte composite seed
+// (ed25519_seed || mldsa_seed) a tenant's TSI key is derived from. It applies
+// the same checks as ReadSeedFile.
+func ReadCompositeSeedFile(path string) ([]byte, error) {
+	return readSeedFile(path, SeedSize)
+}
+
+// readSeedFile opens path and returns exactly size bytes from it, after
+// checking the mode and type of the file it actually opened (fstat, not a
 // path-based stat, so the file cannot be swapped between the check and the
 // read). A missing file is os.ErrNotExist. The file must be a regular file with
 // no group or other permission bits (like ssh refusing a world-readable private
 // key): the seed is as sensitive as the Ed25519 key it extends, so a loosely
 // protected one is treated as already disclosed rather than used.
-func ReadSeedFile(path string) ([]byte, error) {
-	return readSeedFile(path, MLDSASeedSize, "ML-DSA seed file")
-}
-
-// ReadCompositeSeedFile returns the full 64-byte composite seed
-// (ed25519_seed || mldsa_seed) stored at path, with the same mode, type and
-// size checks as ReadSeedFile. Use it for a standalone composite key file;
-// the bridge's identity file holds only the ML-DSA half.
-func ReadCompositeSeedFile(path string) ([]byte, error) {
-	return readSeedFile(path, SeedSize, "composite seed file")
+func readSeedFile(path string, size int) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("open ML-DSA seed file: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat ML-DSA seed file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("ML-DSA seed file %s is not a regular file", path)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return nil, fmt.Errorf("ML-DSA seed file %s has mode %#o: it must not be accessible by group or others (chmod 600)", path, perm)
+	}
+	// One byte past the size, so a longer file is seen as too long, not cut.
+	seed, err := io.ReadAll(io.LimitReader(file, int64(size)+1))
+	if err != nil {
+		return nil, fmt.Errorf("read seed file: %w", err)
+	}
+	if len(seed) != size {
+		return nil, fmt.Errorf("seed file must be exactly %d bytes, got %d", size, len(seed))
+	}
+	return seed, nil
 }
 
 // CreateCompositeSeedFile durably creates path with a full 64-byte composite
@@ -40,35 +71,6 @@ func CreateCompositeSeedFile(path string, seed []byte) error {
 		return fmt.Errorf("compositesig: composite seed must be %d bytes, got %d", SeedSize, len(seed))
 	}
 	return CreateSeedFile(path, seed)
-}
-
-func readSeedFile(path string, size int, what string) ([]byte, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("open %s: %w", what, err)
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat %s: %w", what, err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s %s is not a regular file", what, path)
-	}
-	if perm := info.Mode().Perm(); perm&0o077 != 0 {
-		return nil, fmt.Errorf("%s %s has mode %#o: it must not be accessible by group or others (chmod 600)", what, path, perm)
-	}
-	seed, err := io.ReadAll(io.LimitReader(file, int64(size)+1))
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", what, err)
-	}
-	if len(seed) != size {
-		return nil, fmt.Errorf("%s must be exactly %d bytes, got %d", what, size, len(seed))
-	}
-	return seed, nil
 }
 
 // LoadOrCreateSeedFile returns the ML-DSA seed stored at path, creating it with

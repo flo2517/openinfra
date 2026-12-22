@@ -47,6 +47,7 @@ use crate::hybridkem::{self, PrivateKey, PublicKey};
 use crate::submit::sign_and_submit;
 use crate::verifier::{ChainError, ChainVerifier};
 use agent_core::identity::IdentityManager;
+use agent_core::keyfile;
 
 /// `set_encryption_key`'s `call_index` in pallet-provider-registry (#291:
 /// the pallet's call ordering -- the call rides the ProviderRegistry pallet
@@ -76,7 +77,7 @@ pub fn set_encryption_key_call(public_key: &PublicKey) -> Vec<u8> {
 /// whose length is not exactly 32 bytes is a refusal, never an overwrite.
 pub fn load_or_generate_key_pair(path: &Path) -> Result<(PrivateKey, PublicKey), KeyFileError> {
     if path.exists() {
-        let seed = std::fs::read(path).map_err(|error| KeyFileError::Io {
+        let seed = keyfile::read_private_key(path).map_err(|error| KeyFileError::Io {
             path: path.display().to_string(),
             error: error.to_string(),
         })?;
@@ -102,28 +103,10 @@ pub fn load_or_generate_key_pair(path: &Path) -> Result<(PrivateKey, PublicKey),
 
 /// Writes the seed file 0600 (the seed is the whole secret: ADR-045 §6).
 fn write_seed_private(path: &Path, private: &PrivateKey) -> Result<(), KeyFileError> {
-    use std::io::Write as _;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(|error| KeyFileError::Io {
+    keyfile::write_private_key(path, &private.to_bytes()).map_err(|error| KeyFileError::Io {
         path: path.display().to_string(),
         error: error.to_string(),
-    })?;
-    file.write_all(&private.to_bytes())
-        .map_err(|error| KeyFileError::Io {
-            path: path.display().to_string(),
-            error: error.to_string(),
-        })?;
-    file.flush().map_err(|error| KeyFileError::Io {
-        path: path.display().to_string(),
-        error: error.to_string(),
-    })?;
-    Ok(())
+    })
 }
 
 /// What one [`publish_until_finalized`] attempt concluded.
@@ -313,13 +296,25 @@ mod tests {
 
         // A wrong-length file is a refusal, never an overwrite.
         let bad = dir.path().join("bad.key");
-        std::fs::write(&bad, [0u8; 31]).expect("write bad seed");
+        agent_core::keyfile::write_private_key(&bad, &[0u8; 31]).expect("write bad seed");
         let error = load_or_generate_key_pair(&bad).expect_err("wrong length must refuse");
         assert!(
             matches!(error, KeyFileError::Invalid { .. }),
             "got {error:?}"
         );
         assert_eq!(std::fs::read(&bad).expect("read").len(), 31, "untouched");
+
+        // A seed that other users can access is a refusal too.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for mode in [0o640, 0o604, 0o666] {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                    .expect("loosen");
+                let error = load_or_generate_key_pair(&path).expect_err("exposed seed");
+                assert!(error.to_string().contains("chmod 600"), "{error}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -330,7 +325,7 @@ mod tests {
         let seed = [0x31; 32];
         let dir = tempfile::tempdir().expect("tempdir");
         let key_path = dir.path().join("identity.key");
-        std::fs::write(&key_path, seed).expect("write seed");
+        agent_core::keyfile::write_private_key(&key_path, &seed).expect("write seed");
         let identity = Ed25519IdentityManager::new(key_path).expect("identity");
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
         let account = signing_key.verifying_key().to_bytes();
@@ -395,7 +390,7 @@ mod tests {
         let seed = [0x41; 32];
         let dir = tempfile::tempdir().expect("tempdir");
         let key_path = dir.path().join("identity.key");
-        std::fs::write(&key_path, seed).expect("write seed");
+        agent_core::keyfile::write_private_key(&key_path, &seed).expect("write seed");
         let identity = Ed25519IdentityManager::new(key_path).expect("identity");
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
         let account = signing_key.verifying_key().to_bytes();

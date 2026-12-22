@@ -61,6 +61,9 @@ func (f *testFixture) signedResponse(sequence, periodEnd uint64) *agentv1.GetUsa
 
 func TestRecordUsageAcceptsAValidSignedSummary(t *testing.T) {
 	f := newTestFixture(t)
+	// An epoch covering the period prices it, and the owner has switched network charges on.
+	// (With the switch off, which is the default, network is measured but priced at zero.)
+	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour), NetworkCharges: true})
 	result, err := f.service.RecordUsage(context.Background(), f.providerID, f.signedResponse(1, uint64(f.now.Unix())))
 	if err != nil {
 		t.Fatalf("RecordUsage: %v", err)
@@ -74,6 +77,35 @@ func TestRecordUsageAcceptsAValidSignedSummary(t *testing.T) {
 	// price schedule v1's rates are all 1: total = 10+20+30+(5+5) = 70.
 	if result.TotalAmount != 70 {
 		t.Fatalf("total amount = %d, want 70", result.TotalAmount)
+	}
+}
+
+func TestRecordUsageWithUnsetEpochRecordsButDoesNotCharge(t *testing.T) {
+	f := newTestFixture(t)
+	result, err := f.service.RecordUsage(context.Background(), f.providerID, f.signedResponse(1, uint64(f.now.Unix())))
+	if err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+	if result.Outcome != OutcomeAccepted {
+		t.Fatalf("outcome = %s, want accepted", result.Outcome)
+	}
+	if result.TotalAmount != 0 {
+		t.Fatalf("total amount = %d, want 0 while the epoch is unset", result.TotalAmount)
+	}
+}
+
+func TestRecordUsageFutureEpochLeavesEarlierPeriodUncharged(t *testing.T) {
+	f := newTestFixture(t)
+	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(time.Hour)})
+	result, err := f.service.RecordUsage(context.Background(), f.providerID, f.signedResponse(1, uint64(f.now.Unix())))
+	if err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+	if result.Outcome != OutcomeAccepted {
+		t.Fatalf("outcome = %s, want accepted", result.Outcome)
+	}
+	if result.TotalAmount != 0 {
+		t.Fatalf("total amount = %d, want 0 for a period before the epoch", result.TotalAmount)
 	}
 }
 
@@ -255,6 +287,8 @@ func TestRecordUsageQuarantinesAStaleSequenceWithNoStoredEvidenceAtAll(t *testin
 // ComputeCharge in isolation).
 func TestRecordUsageQuarantinesChargeOverflow(t *testing.T) {
 	f := newTestFixture(t)
+	// Overflow is only reachable when the period is priced, so cover it.
+	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
 	response := f.signedResponse(1, uint64(f.now.Unix()))
 	// price schedule v1's rate is 1 per unit, so a near-max cpu counter
 	// plus a nonzero ram counter overflows the addition step.

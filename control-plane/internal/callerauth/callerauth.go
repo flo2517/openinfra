@@ -156,8 +156,8 @@ func SignSr25519(sk *schnorrkel.SecretKey, genesisHash [32]byte, provider [32]by
 }
 
 // Verify checks the signature of req against its account. It is the Go
-// mirror of the Agent's check, used by tests; the Agent's verifier is the
-// authority at runtime.
+// mirror of the Agent's check. The queue node runs it at runtime on its own
+// loopback listener; the Agent's verifier remains the authority for tenant RPCs.
 func Verify(req Request, genesisHash [32]byte, body []byte) error {
 	if sha256.Sum256(body) != req.BodyHash {
 		return errors.New("callerauth: body does not match the signed hash")

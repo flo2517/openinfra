@@ -227,7 +227,12 @@ log "mailbox listening on 127.0.0.1:${mailbox_port}"
 # --- the disposable PULL-mode Agent (joins through the CP, then the CP stops) --
 agent_dir="$(mktemp -d)"
 agent_port=50130
-provider_id="$(start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
+# Placement zone (suite 60's approach): the chain picks any Active candidate
+# with capacity, and stopped Compose providers stay on chain. Without a zone the
+# tenant's lease can land on another provider, and this pull Agent only discovers
+# leases naming its own account. A per-run zone limits the candidate set to it.
+zone_70="e2e-70-$(date +%s)-$RANDOM"
+provider_id="$(E2E_AGENT_ZONE="$zone_70" start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
   || fail "pull agent failed to join/start"
 log "pull agent joined as $provider_id (chain_mode: pull, mailbox http://127.0.0.1:${mailbox_port}, port $agent_port)"
 
@@ -324,7 +329,35 @@ docker pull -q docker.io/library/busybox:1.36 >/dev/null
 busybox_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/busybox:1.36)"
 docker pull -q docker.io/library/alpine:3.20 >/dev/null
 alpine_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/alpine:3.20)"
-row1_image="$busybox_ref"
+
+# On a row 1 deploy failure, keep what decides it: the container's inspect
+# state (status, exit code, error, OOM flag), its last log lines, and the
+# Agent's start.log. Written under the suite's log folder (E2E_LOG_DIR, which
+# the nightly run uploads through the filtered copy) so they survive cleanup.
+row1_deploy_diagnostics() {
+  local workload="$1" diag_dir="${E2E_LOG_DIR:-$test_dir}"
+  mkdir -p "$diag_dir" 2>/dev/null || return 0
+  {
+    echo "# row 1 container inspect (workload $workload)"
+    docker ps -a --filter "name=openinfra-${workload}" --format '{{.ID}} {{.Image}} {{.Status}}' || true
+    local id
+    for id in $(docker ps -a --filter "name=openinfra-${workload}" --format '{{.ID}}' || true); do
+      docker inspect --format 'status={{.State.Status}} running={{.State.Running}} exit_code={{.State.ExitCode}} oom_killed={{.State.OOMKilled}} error={{.State.Error}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}' "$id" 2>&1 || true
+      echo "# last container log lines ($id)"
+      docker logs --tail 50 "$id" 2>&1 || true
+    done
+  } >"$diag_dir/row1-container-inspect.log" 2>&1
+  cp -f "$agent_dir/start.log" "$diag_dir/row1-agent-start.log" 2>/dev/null || true
+  log "row 1 diagnostics written: $diag_dir/row1-container-inspect.log and row1-agent-start.log"
+  cat "$diag_dir/row1-container-inspect.log" >&2 || true
+}
+# registry.k8s.io/pause, not busybox: the workload carries no command (the
+# tenant submit has no command flag), so busybox's default `sh` reads EOF
+# and exits at once. The Agent's executor then finds the container not
+# running after start and fails with "did not reach the required state"
+# (agent-executor, deploy path). pause sits idle, as the other suites use it.
+docker pull -q registry.k8s.io/pause:3.9 >/dev/null
+row1_image="$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)"
 tenant_out="$test_dir/tenant-row1.out"
 set +e
 "$E2E_BIN_DIR/tenantctl" submit \
@@ -334,6 +367,7 @@ set +e
   --image "$row1_image" \
   --workload-id "$row1_workload" \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+  --zone "$zone_70" \
   --duration-blocks 20000 \
   --wait-secs 120 >"$tenant_out" 2>&1
 row1_rc=$?
@@ -346,6 +380,24 @@ fi
 row1_lease="$(sed -n 's/^lease: *//p' "$tenant_out" | head -1)"
 row1_provider="$(sed -n 's/^provider: *//p' "$tenant_out" | head -1)"
 [[ "$row1_lease" =~ ^[0-9]+$ ]] || fail "row 1: tenantctl did not report a lease id (see $tenant_out)"
+# The lease must name THIS pull Agent. A lease placed on another provider is
+# never delivered here (the watcher only handles leases naming its own account),
+# so fail at once with the two accounts instead of waiting for a deploy that
+# cannot happen.
+# provider_id above is the Control Plane's join id, sha256 of the Agent's public
+# key (providerjoin/service.go). The lease's provider is the chain account, which
+# is the raw public key itself (agent-cli account). Compare like with like.
+pull_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account 2>/dev/null | tr -d '[:space:]')"
+[[ "$pull_account" =~ ^[0-9a-f]{64}$ ]] || fail "row 1: agent-cli account did not print a 64-hex chain account in $agent_dir"
+if [[ "$row1_provider" != "$pull_account" ]]; then
+  log "row 1 diagnostics: submitted zone=$zone_70"
+  log "row 1 diagnostics: pull Agent join id=$provider_id, chain account=$pull_account, lease provider=$row1_provider"
+  log "row 1 diagnostics: Agent zone line: $(grep -E '^  zone:' "$agent_dir/config.yaml" 2>/dev/null || echo '<none>')"
+  log "row 1 diagnostics: Agent offer lines: $(grep -iE 'offer|zone' "$agent_dir/start.log" 2>/dev/null | tail -n 5 | tr '\n' ' ' || true)"
+  log "row 1 diagnostics: chainverify offer for the lease provider: $("$E2E_BIN_DIR/chainverify" offer --account "$row1_provider" --rpc "$chain_rpc" 2>&1 | tr '\n' ' ' || true)"
+  log "row 1 diagnostics: chainverify offer for the pull Agent: $("$E2E_BIN_DIR/chainverify" offer --account "$pull_account" --rpc "$chain_rpc" 2>&1 | tr '\n' ' ' || true)"
+  fail "row 1: the lease landed on provider $row1_provider, not on this suite's pull Agent (chain account $pull_account, zone $zone_70) -- the zone did not steer the chain's choice (see the tenantctl output in $tenant_out and the diagnostics above)"
+fi
 grep -q "delivery:.*HTTP 200" "$tenant_out" || fail "row 1: the envelope was not delivered (HTTP 200 expected; see $tenant_out)"
 log "row 1: tenant submitted + delivered (lease $row1_lease, provider $row1_provider) with NO Control Plane running"
 
@@ -361,6 +413,7 @@ wait_until 180 3 "the Agent to deploy the delivered spec (start.log)" \
     # scroll out of a plain tail -- surface it explicitly before the dump.
     grep -E "delivery refused|deploy hook refused|executor refused|SPEC HASH MISMATCH|failed to open" "$agent_dir/start.log" | head -5 >&2 || true
     tail -50 "$agent_dir/start.log" >&2
+    row1_deploy_diagnostics "$row1_workload"
     fail "row 1: the Agent never deployed the delivered spec (see $agent_dir/start.log)"
   }
 log "row 1: the Agent deployed the verified spec (pull-path deploy succeeded)"
@@ -398,6 +451,36 @@ fi
 log "row 1: exactly one container for $row1_workload (Docker)"
 echo "row 1  submission with no Control Plane: PASS (tenant-signed schedule_workload -> mailbox -> Agent pull-deploy -> on-chain confirmation; CP stopped for the whole row)"
 
+# --- row 1, K5: the tenant stops its own running workload (ADR-043 K5, ADR-045
+# §5) with the Control Plane STILL stopped. The stop is the tenant's own signed
+# request_completion (`tenantctl stop`); the Agent, watching the finalized
+# lease, must stop and remove the container. `tenantctl stop` itself returns
+# only once the FINALIZED lease reads Completed. The lease was activated by
+# the Agent (`activate_lease`, ADR-045 Amendment 2), not by the Control Plane.
+row1_stop_out="$test_dir/tenant-row1-stop.out"
+set +e
+"$E2E_BIN_DIR/tenantctl" stop \
+  --wallet "$tenant_seed" \
+  --chain "$chain_rpc" \
+  --lease-id "$row1_lease" \
+  --wait-secs 120 >"$row1_stop_out" 2>&1
+row1_stop_rc=$?
+set -e
+if [[ "$row1_stop_rc" != "0" ]]; then
+  cat "$row1_stop_out" >&2
+  tail -30 "$agent_dir/start.log" >&2 || true
+  fail "row 1 K5: the tenant's signed stop did not complete (rc=$row1_stop_rc; see $row1_stop_out)"
+fi
+grep -q "Completed on the finalized head" "$row1_stop_out" || fail "row 1 K5: tenantctl stop did not report the finalized Completed state (see $row1_stop_out)"
+log "row 1 K5: the tenant's signed stop finalized (lease $row1_lease Completed, Control Plane still stopped)"
+
+# The Agent removes the container: the workload's container must be gone
+# (not merely stopped), bounded at 120 s.
+wait_until 120 3 "the Agent to remove the container of the stopped workload" \
+  bash -c "[[ -z \"\$(docker ps -a --filter name=openinfra-${row1_workload} --format '{{.ID}}')\" ]]" \
+  || { tail -30 "$agent_dir/start.log" >&2 || true; fail "row 1 K5: the Agent did not remove the container for $row1_workload after the tenant's stop (see $agent_dir/start.log)"; }
+echo "row 1 K5  tenant-signed stop with no Control Plane: PASS (request_completion signed by the consumer -> finalized Completed -> Agent removed the container)"
+
 # --- row 2: mismatched spec refused ------------------------------------------
 # Schedule a lease committing spec A (tenantctl --no-deliver: sealed, not
 # PUT), then PUT spec B's envelope (specseal -- a DIFFERENT image => a
@@ -413,6 +496,7 @@ set +e
   --mailboxes "http://127.0.0.1:${mailbox_port}" \
   --image "$busybox_ref" \
   --workload-id "$row2_workload" \
+  --zone "$zone_70" \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
   --duration-blocks 20000 \
   --no-deliver \
@@ -488,6 +572,7 @@ set +e
   --mailboxes "$dead_mailbox" \
   --image "$busybox_ref" \
   --workload-id "$row3_workload" \
+  --zone "$zone_70" \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
   --duration-blocks 20000 \
   --wait-secs 120 >"$row3_out" 2>&1

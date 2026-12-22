@@ -16,7 +16,7 @@ func (r *Registrar) PublicKey() [ed25519.PublicKeySize]byte {
 
 // Sign implements eventlog.Signer: a raw Ed25519 signature over payload
 // using this Registrar's existing bridge-account private key -- the exact
-// key EnsureActive/EnsureLeaseActive/EnsureLeaseCompleted already use to
+// key EnsureActive/EnsureLeaseCreated/EnsureLeaseCompleted already use to
 // sign every on-chain extrinsic this Control Plane submits (registrar.go,
 // "Substrate signer key must use Ed25519"). ADR-039 §3 reuses this key
 // for Control-Plane-originated event_log entries specifically so no new

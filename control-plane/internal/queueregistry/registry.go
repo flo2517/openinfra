@@ -1,0 +1,187 @@
+// Package queueregistry is the queue node's admission check (ADR-073, policy
+// amendment, Proposed). The chain commits to a queue: queue_id_hash maps to
+// owner, commitment and retired. The full policy (the owner's producers and
+// consumers, bounded and sorted) is not on chain; the owner hands it to the
+// node, and the node accepts it only when the policy and the replica set hash
+// to the commitment the chain holds at a finalized block.
+//
+// The node trusts the chain read, and refuses whenever that read fails.
+package queueregistry
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+
+	"github.com/openinfra/network/pkg/tenantclient"
+)
+
+// Record is the on-chain entry for one queue_id_hash.
+type Record struct {
+	Found      bool
+	Owner      [32]byte
+	Commitment [32]byte
+	// Version counts the commitment's updates on chain (update_commitment).
+	Version uint32
+	Retired bool
+}
+
+// Chain reads the registry at the finalized head. An error means the read
+// failed, and the caller refuses.
+type Chain interface {
+	Queue(queueIDHash [32]byte) (Record, error)
+	FinalizedHeight() (uint64, error)
+}
+
+// Admitted is a queue the node has accepted, with the policy it runs under.
+type Admitted struct {
+	QueueID    []byte
+	Policy     tenantclient.QueuePolicy
+	Commitment [32]byte
+	// Version is the chain's version of the commitment the check matched.
+	Version uint32
+	// ReplicaSet is the replica set commitment the check used. The node keeps
+	// it so it can re-check the commitment without the owner.
+	ReplicaSet [32]byte
+	// AdmittedAt is the finalized height of the last successful check, the
+	// admission's own check or its last renewal.
+	AdmittedAt uint64
+	// lapsed is set for good when the admission is refused for a reason that
+	// cannot recover on its own.
+	lapsed error
+}
+
+// RenewEvery is how old, in finalized blocks, an admission gets before the
+// node re-reads the chain and renews it. The renewal needs no owner.
+const RenewEvery = 100
+
+// LapseAfter is the age, in finalized blocks since the last successful check,
+// at which an admission lapses for good if the chain still cannot be read.
+// A read failure before this point keeps the admission and is retried.
+const LapseAfter = 300
+
+var (
+	ErrUnknownQueue    = errors.New("queue is not in the registry")
+	ErrRetired         = errors.New("queue is retired")
+	ErrCommitment      = errors.New("policy and replica set do not match the on-chain commitment")
+	ErrChainUnreadable = errors.New("the registry cannot be read; refusing")
+	ErrLapsed          = errors.New("the admission has lapsed; the owner must re-admit")
+	ErrPolicyVersion   = errors.New("the policy's version is not the chain's current version")
+	ErrOlderPolicy     = errors.New("a newer policy is already installed for this queue; refusing the older one")
+)
+
+// Admit checks a policy the owner handed over. The owner must be the policy's
+// owner, and the commitment is recomputed here from the queue id, the policy
+// and the replica set hash, then compared with the chain.
+func Admit(chain Chain, queueID []byte, policy tenantclient.QueuePolicy, replicaSet [32]byte) (*Admitted, error) {
+	if err := policy.Validate(); err != nil {
+		return nil, err
+	}
+	idHash := tenantclient.QueueIDHash(policy.Owner, queueID)
+	rec, err := chain.Queue(idHash)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrChainUnreadable, err)
+	}
+	if !rec.Found {
+		return nil, ErrUnknownQueue
+	}
+	if rec.Retired {
+		return nil, ErrRetired
+	}
+	ph, err := tenantclient.PolicyHash(policy)
+	if err != nil {
+		return nil, err
+	}
+	commitment := tenantclient.QueueCommitment(queueID, policy.Owner, replicaSet, ph)
+	if commitment != rec.Commitment {
+		return nil, ErrCommitment
+	}
+	height, err := chain.FinalizedHeight()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrChainUnreadable, err)
+	}
+	return &Admitted{QueueID: append([]byte(nil), queueID...), Policy: policy, Commitment: commitment,
+		Version: rec.Version, ReplicaSet: replicaSet, AdmittedAt: height}, nil
+}
+
+// Current returns nil while the admission holds.
+//
+// Once the last successful check is RenewEvery blocks old, Current re-reads the
+// chain and renews the admission against the stored policy. Then:
+//   - a changed commitment, a retired queue or an unknown queue lapses the
+//     admission at once, for good;
+//   - a read failure keeps the admission and is retried on the next call, until
+//     LapseAfter blocks have passed since the last successful check, when it
+//     lapses for good;
+//   - an unreadable head refuses this call, since the age cannot be checked.
+func (a *Admitted) Current(chain Chain) error {
+	if a.lapsed != nil {
+		return a.lapsed
+	}
+	height, err := chain.FinalizedHeight()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrChainUnreadable, err)
+	}
+	if height < a.AdmittedAt+RenewEvery {
+		return nil
+	}
+	if err := a.renew(chain, height); err != nil {
+		if errors.Is(err, ErrChainUnreadable) {
+			if height >= a.AdmittedAt+LapseAfter {
+				a.lapsed = fmt.Errorf("%w: no successful check since block %d", ErrLapsed, a.AdmittedAt)
+				return a.lapsed
+			}
+			return nil
+		}
+		a.lapsed = err
+		return err
+	}
+	return nil
+}
+
+// renew re-reads the queue record and compares its commitment with the stored
+// policy. Only a read failure is ErrChainUnreadable; anything else is final.
+func (a *Admitted) renew(chain Chain, height uint64) error {
+	rec, err := chain.Queue(tenantclient.QueueIDHash(a.Policy.Owner, a.QueueID))
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrChainUnreadable, err)
+	}
+	if !rec.Found {
+		return ErrUnknownQueue
+	}
+	if rec.Retired {
+		return ErrRetired
+	}
+	ph, err := tenantclient.PolicyHash(a.Policy)
+	if err != nil {
+		return err
+	}
+	if tenantclient.QueueCommitment(a.QueueID, a.Policy.Owner, a.ReplicaSet, ph) != rec.Commitment {
+		return ErrCommitment
+	}
+	if rec.Version != a.Version {
+		return ErrPolicyVersion
+	}
+	a.AdmittedAt = height
+	return nil
+}
+
+// AllowsProducer reports whether the composite public key is listed.
+func (a *Admitted) AllowsProducer(compositePub []byte) bool {
+	for _, p := range a.Policy.Producers {
+		if bytes.Equal(p, compositePub) {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowsConsumer reports whether the account is listed.
+func (a *Admitted) AllowsConsumer(account [32]byte) bool {
+	for _, c := range a.Policy.Consumers {
+		if c == account {
+			return true
+		}
+	}
+	return false
+}

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openinfra-tenant-sdk"
+version = "0.1.0"
+description = "OpenInfra tenant SDK for Python (ADR-062 Stage D): encodes and signs the tenant's calls, checked against the Go vectors."
+requires-python = ">=3.10"
+# The one runtime dependency: Python's standard library has no Ed25519.
+dependencies = ["cryptography>=48"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.setuptools]
+packages = ["tenant_sdk"]

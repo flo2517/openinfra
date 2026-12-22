@@ -16,7 +16,11 @@ import (
 //
 // # Signed digest
 //
-//	digest = sha256("openinfra-secret-update-consumer-v1\0" || genesis || lease_id || secret_id || version || not_after_block || sha256(envelope))
+//	digest = sha256("openinfra-secret-update-consumer-v1\0" || genesis || lease_id || secret_id || version || not_after_block || sha256(envelope) || sha256(tsi_signature))
+//
+// The TSI signature is bound too. Without it, anyone who saw a valid PUT could
+// resend it with a different TSI signature, and the mailbox would store that
+// copy; the tenant's real PUT would then get 409 and the update would be lost.
 //
 // Integers are fixed 8-byte little-endian, as in Digest and the TSI digest. The
 // domain prefix differs from both the envelope and the TSI prefixes, so a
@@ -34,8 +38,9 @@ const ConsumerDomainPrefix = "openinfra-secret-update-consumer-v1\x00"
 const ConsumerSignatureLen = 1 + 64
 
 // ConsumerDigest is the 32-byte digest the consumer signs.
-func ConsumerDigest(genesis [32]byte, leaseID uint64, secretID [32]byte, version, notAfterBlock uint64, envelope []byte) [32]byte {
+func ConsumerDigest(genesis [32]byte, leaseID uint64, secretID [32]byte, version, notAfterBlock uint64, envelope, tsiSignature []byte) [32]byte {
 	inner := sha256.Sum256(envelope)
+	tsiHash := sha256.Sum256(tsiSignature)
 	h := sha256.New()
 	h.Write([]byte(ConsumerDomainPrefix))
 	h.Write(genesis[:])
@@ -44,6 +49,7 @@ func ConsumerDigest(genesis [32]byte, leaseID uint64, secretID [32]byte, version
 	h.Write(u64LE(version))
 	h.Write(u64LE(notAfterBlock))
 	h.Write(inner[:])
+	h.Write(tsiHash[:])
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
 	return out
@@ -52,7 +58,7 @@ func ConsumerDigest(genesis [32]byte, leaseID uint64, secretID [32]byte, version
 // VerifyConsumer reports whether signature is the lease consumer's signature
 // over the update's digest. consumer is the lease's recorded account, read from
 // finalized state. Any other key, scheme or length is refused.
-func VerifyConsumer(genesis [32]byte, leaseID uint64, secretID [32]byte, version, notAfterBlock uint64, envelope []byte, consumer [32]byte, signature []byte) bool {
+func VerifyConsumer(genesis [32]byte, leaseID uint64, secretID [32]byte, version, notAfterBlock uint64, envelope, tsiSignature []byte, consumer [32]byte, signature []byte) bool {
 	if len(signature) != ConsumerSignatureLen {
 		return false
 	}
@@ -60,14 +66,14 @@ func VerifyConsumer(genesis [32]byte, leaseID uint64, secretID [32]byte, version
 	if scheme != walletlogin.SchemeEd25519 && scheme != walletlogin.SchemeSr25519 {
 		return false
 	}
-	digest := ConsumerDigest(genesis, leaseID, secretID, version, notAfterBlock, envelope)
+	digest := ConsumerDigest(genesis, leaseID, secretID, version, notAfterBlock, envelope, tsiSignature)
 	return walletlogin.VerifySignature(scheme, consumer, digest[:], signature[1:])
 }
 
 // SignConsumer produces the consumer signature with an Ed25519 key. The tenant
 // client uses it; tests use it to build forgeries and real updates.
-func SignConsumer(key ed25519.PrivateKey, genesis [32]byte, leaseID uint64, secretID [32]byte, version, notAfterBlock uint64, envelope []byte) []byte {
-	digest := ConsumerDigest(genesis, leaseID, secretID, version, notAfterBlock, envelope)
+func SignConsumer(key ed25519.PrivateKey, genesis [32]byte, leaseID uint64, secretID [32]byte, version, notAfterBlock uint64, envelope, tsiSignature []byte) []byte {
+	digest := ConsumerDigest(genesis, leaseID, secretID, version, notAfterBlock, envelope, tsiSignature)
 	sig := ed25519.Sign(key, digest[:])
 	out := make([]byte, 0, ConsumerSignatureLen)
 	out = append(out, byte(walletlogin.SchemeEd25519))

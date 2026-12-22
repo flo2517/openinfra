@@ -1,12 +1,10 @@
 use crate::composite::{CompositeKeyPair, ParamSet, SEED_SIZE};
 use crate::errors::IdentityError;
+use crate::keyfile::{self, KeyFileError};
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
-use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
-use zeroize::Zeroizing;
+use std::path::{Path, PathBuf};
 
 #[async_trait]
 pub trait IdentityManager: Send + Sync {
@@ -43,18 +41,25 @@ pub struct Ed25519IdentityManager {
 impl Ed25519IdentityManager {
     pub fn new(key_path: PathBuf) -> Result<Self, IdentityError> {
         if key_path.exists() {
-            let key_data = fs::read(&key_path).map_err(|_| IdentityError::KeyNotFound)?;
+            let key_data = keyfile::read_private_key(&key_path).map_err(load_error)?;
             let signing_key = SigningKey::from_bytes(
                 key_data
                     .as_slice()
                     .try_into()
                     .map_err(|_| IdentityError::InvalidKey)?,
             );
-            Ok(Self {
+            let identity = Self {
                 signing_key,
                 key_path,
                 composite: std::sync::OnceLock::new(),
-            })
+            };
+            // The ML-DSA seed is only read at the first composite signature:
+            // check it now, so that the Agent refuses at start-up.
+            let seed_path = identity.mldsa_seed_path();
+            if seed_path.exists() {
+                keyfile::check_private_key(&seed_path).map_err(load_error)?;
+            }
+            Ok(identity)
         } else {
             Err(IdentityError::KeyNotFound)
         }
@@ -73,24 +78,21 @@ impl Ed25519IdentityManager {
         })
     }
 
-    /// The Ed25519 identity key as PKCS#8 v1 DER (RFC 8410 §7), for a TLS
-    /// certificate over this identity (ADR-068 §3). It is the private key:
-    /// the buffer wipes itself and must not be logged or written out.
-    pub fn tls_private_key_pkcs8(&self) -> Zeroizing<Vec<u8>> {
-        // SEQUENCE { version 0, AlgorithmIdentifier { id-Ed25519 },
-        // OCTET STRING { OCTET STRING (32-byte seed) } }
-        const PREFIX: [u8; 16] = [
-            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
-            0x04, 0x20,
-        ];
-        let mut der = Zeroizing::new(Vec::with_capacity(PREFIX.len() + 32));
-        der.extend_from_slice(&PREFIX);
-        der.extend_from_slice(&Zeroizing::new(self.signing_key.to_bytes())[..]);
-        der
+    /// Signs synchronously with the identity key, for the TLS handshake of the
+    /// storage node (ADR-068 §3): a TLS stack cannot await, and the key stays
+    /// here instead of being copied into it.
+    pub fn sign_tls(&self, message: &[u8]) -> [u8; 64] {
+        self.signing_key.sign(message).to_bytes()
     }
 
     /// Path of the ML-DSA seed that completes this identity into the
     /// ADR-050 composite key: the Ed25519 key file's path plus `.mldsa`.
+    /// The Ed25519 seed of the provider key. The tenant listener builds its
+    /// certificate from it (ADR-067 §1); nothing else reads it.
+    pub fn ed25519_seed(&self) -> [u8; 32] {
+        self.signing_key.to_bytes()
+    }
+
     pub fn mldsa_seed_path(&self) -> PathBuf {
         let mut path = self.key_path.clone().into_os_string();
         path.push(".mldsa");
@@ -114,7 +116,7 @@ impl Ed25519IdentityManager {
         use rand::RngCore;
         let path = self.mldsa_seed_path();
         let read = |path: &PathBuf| -> Result<[u8; 32], IdentityError> {
-            let data = fs::read(path).map_err(|_| IdentityError::KeyNotFound)?;
+            let data = keyfile::read_private_key(path).map_err(load_error)?;
             data.as_slice()
                 .try_into()
                 .map_err(|_| IdentityError::InvalidKey)
@@ -134,23 +136,17 @@ impl Ed25519IdentityManager {
     }
 }
 
-#[cfg(unix)]
-fn write_private_key(path: &PathBuf, bytes: &[u8]) -> Result<(), IdentityError> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|_| IdentityError::KeyGenFailure)?;
-    file.write_all(bytes)
-        .map_err(|_| IdentityError::KeyGenFailure)
+fn write_private_key(path: &Path, bytes: &[u8]) -> Result<(), IdentityError> {
+    keyfile::write_private_key(path, bytes).map_err(|_| IdentityError::KeyGenFailure)
 }
 
-#[cfg(not(unix))]
-fn write_private_key(path: &PathBuf, bytes: &[u8]) -> Result<(), IdentityError> {
-    fs::write(path, bytes).map_err(|_| IdentityError::KeyGenFailure)
+fn load_error(error: KeyFileError) -> IdentityError {
+    match error {
+        exposed @ KeyFileError::Exposed { .. } => {
+            IdentityError::ExposedKeyFile(exposed.to_string())
+        }
+        KeyFileError::Io(_) => IdentityError::KeyNotFound,
+    }
 }
 
 #[async_trait]
@@ -209,6 +205,7 @@ impl IdentityManager for Ed25519IdentityManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[tokio::test]
     async fn generated_identity_signs_and_verifies() {
@@ -274,7 +271,41 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let key_path = directory.path().join("identity.key");
         let identity = Ed25519IdentityManager::generate(key_path).unwrap();
-        fs::write(identity.mldsa_seed_path(), b"short").unwrap();
-        assert!(identity.composite_identity().is_err());
+        keyfile::write_private_key(&identity.mldsa_seed_path(), b"short").unwrap();
+        assert!(matches!(
+            identity.composite_identity(),
+            Err(IdentityError::InvalidKey)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_exposed_identity_key_or_seed_is_refused_at_load() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let set_mode = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let key_path = directory.path().join("identity.key");
+        let identity = Ed25519IdentityManager::generate(key_path.clone()).unwrap();
+        identity.composite_identity().unwrap();
+        let seed_path = identity.mldsa_seed_path();
+
+        for exposed in [&key_path, &seed_path] {
+            for mode in [0o640, 0o604, 0o620, 0o666] {
+                set_mode(exposed, mode);
+                let error = Ed25519IdentityManager::new(key_path.clone())
+                    .err()
+                    .expect("refused");
+                assert!(
+                    matches!(error, IdentityError::ExposedKeyFile(_)),
+                    "{error:?}"
+                );
+                assert!(error.to_string().contains("chmod 600"), "{error}");
+            }
+            set_mode(exposed, 0o600);
+        }
+        assert!(Ed25519IdentityManager::new(key_path).is_ok());
     }
 }

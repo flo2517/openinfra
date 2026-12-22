@@ -73,7 +73,52 @@ fi
 echo "== E2E run $E2E_RUN_ID: ${#suite_paths[@]} suite(s), ${suite_timeout}s each =="
 
 overall_start=$(date +%s)
+# Top up the Network Validators' accounts before every suite. Each validator is
+# funded 2500 and bonds 2000 at bootstrap, so it has about 500 free for fees.
+# Under a long run of suites (on-chain governance votes, the daemons' own
+# submissions) that margin runs out and a later suite's verify-provider fails
+# with "Inability to pay some fees" (batch 8, suite 75). fund-dev-providers.sh
+# verifies that each account's finalized free balance covers the amount; its
+# output is kept in the log, so the balances are visible per suite.
+topup_validators() {
+  local pub account
+  for pub in "$repo_root"/deployments/local/validators/*-public.hex; do
+    [[ -f "$pub" ]] || continue
+    account="$(tr -d '[:space:]' < "$pub")"
+    echo "validator top-up: $(basename "$pub" -public.hex) (account $account) before the next suite"
+    "$repo_root/deployments/scripts/fund-dev-providers.sh" "$account:validator-topup" 2>&1 \
+      | grep -E "verification|funded|short|FAIL|fail" | sed 's/^/  /' || true
+  done
+}
+
+# Print each Network Validator's finalized free balance, labelled. Read the way
+# deployments/scripts/fund-dev-providers.sh reads it (System::Account, u64 LE at
+# offset 16), so a run's log shows where a validator's money went, suite by suite.
+validator_balances() {
+  local label="$1" pub account
+  for pub in "$repo_root"/deployments/local/validators/*-public.hex; do
+    [[ -f "$pub" ]] || continue
+    account="$(tr -d '[:space:]' < "$pub")"
+    python3 - "${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}" "$account" "$(basename "$pub" -public.hex)" "$label" <<'PY' || true
+import hashlib, json, sys, urllib.request
+rpc, account, name, label = sys.argv[1:5]
+key = ("0x26aa394eea5630e07c48ae0c9558cef7" "b99d880ec681799c0cf30e8886371da9"
+       + hashlib.blake2b(bytes.fromhex(account), digest_size=16).hexdigest() + account)
+req = urllib.request.Request(rpc, data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "state_getStorage", "params": [key]}).encode(), headers={"Content-Type": "application/json"})
+try:
+    with urllib.request.urlopen(req, timeout=10) as r:
+        result = json.loads(r.read()).get("result")
+    free = int.from_bytes(bytes.fromhex(result[2:])[16:24], "little") if result else 0
+except Exception:
+    free = -1
+print(f"balance [{label}] {name} free={free}")
+PY
+  done
+}
+
 for path in "${suite_paths[@]}"; do
+  validator_balances "before $(basename "$path" .sh)"
+  topup_validators
   name="$(basename "$path" .sh)"
   echo
   echo "===== running suite: $name (timeout ${suite_timeout}s) ====="
@@ -81,6 +126,7 @@ for path in "${suite_paths[@]}"; do
   if timeout "${suite_timeout}s" bash "$path"; then
     elapsed=$(( $(date +%s) - start ))
     echo "===== suite $name PASSED (${elapsed}s) ====="
+    validator_balances "after $name"
   else
     status=$?
     elapsed=$(( $(date +%s) - start ))
@@ -89,6 +135,7 @@ for path in "${suite_paths[@]}"; do
     else
       echo "===== suite $name FAILED after ${elapsed}s (exit $status) =====" >&2
     fi
+    validator_balances "after $name (failed)"
     exit "$status"
   fi
 done
