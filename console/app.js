@@ -10,11 +10,14 @@ import { encodeScheduleWorkload } from '@openinfra/tenant-sdk/browser';
 import { preview } from './src/deploy-preview.js';
 import { readLease, remainingBlocks } from './src/lease.js';
 import { checkRuntime } from './src/verified-runtime.js';
+import { createRuntimeGate } from './src/runtime-gate.js';
 
 const statusElement = document.getElementById('status');
 const bodyElement = document.getElementById('catalogue-body');
 const catalogueStatus = document.getElementById('catalogue-status');
 const CATALOGUE_REFRESH_MS = 60_000;
+const RUNTIME_RECHECK_MS = 30_000;
+const ACTION_BUTTONS = () => [document.querySelector('#lease-form button'), document.querySelector('#deploy-form button')];
 
 function renderStatus(status) {
   statusElement.textContent = status.text;
@@ -45,13 +48,28 @@ function renderCatalogue(result) {
     : `${result.providers.length} offre(s), lues depuis le client léger.` + (result.truncated ? ' Liste tronquée : limite de pages atteinte.' : '');
 }
 
+// Removes every figure the page shows from chain data, when the gate closes.
+function clearFigures() {
+  bodyElement.textContent = '';
+  const detail = document.getElementById('lease-detail');
+  detail.hidden = true;
+  for (const id of ['lease-provider', 'lease-consumer', 'lease-start', 'lease-end', 'lease-state', 'lease-remaining']) {
+    document.getElementById(id).textContent = '';
+  }
+  const summary = document.getElementById('deploy-summary');
+  summary.hidden = true;
+  summary.textContent = '';
+  document.getElementById('deploy-call').textContent = '';
+  document.getElementById('deploy-errors').hidden = true;
+}
+
 async function main() {
   if (!NETWORK_CONFIGURED) {
     document.getElementById('network-notice').hidden = false;
     renderStatus({ state: 'error', text: 'Aucun réseau configuré : la console ne se connecte à rien.' });
     catalogueStatus.textContent = 'Catalogue indisponible sans réseau configuré.';
     document.getElementById('lease-status').textContent = 'Détail de bail indisponible sans réseau configuré.';
-    document.querySelector('#lease-form button').disabled = true;
+    for (const button of ACTION_BUTTONS()) button.disabled = true;
     return;
   }
   let chainSpec;
@@ -75,7 +93,6 @@ async function main() {
   let last = null;
   const tick = () => renderStatus(describeStatus(last, Date.now()));
   let refreshTimer = null;
-  const catalogueGate = { verified: false };
 
   const connection = connectChain({
     chainSpec,
@@ -94,6 +111,7 @@ async function main() {
   });
 
   const refreshCatalogue = async () => {
+    if (!gate.allowed()) return;
     try {
       const result = await listProviders((method, params) => connection.request(method, params), RESOURCE_MARKET_BOUNDS);
       renderCatalogue(result);
@@ -103,26 +121,38 @@ async function main() {
     }
   };
 
-  wireLeaseDetail(connection, () => last);
-
-  // ADR-063 §5: no amount, count or lease field is shown unless the chain's runtime
-  // is one the decoders were checked against. Otherwise the page says so and reads nothing.
+  // ADR-063 §5: no amount, count, lease or preview is shown unless the chain's runtime
+  // is one the decoders were checked against. The gate follows the runtime while the
+  // page is open (see src/runtime-gate.js).
   const gateRpc = (method, params) => connection.request(method, params);
-  checkRuntime(gateRpc)
-    .then((runtime) => {
-      catalogueGate.verified = runtime.verified;
+  const gate = createRuntimeGate({
+    onAllowedChange: (ok) => {
+      for (const button of ACTION_BUTTONS()) button.disabled = !ok;
+    },
+    onCleared: () => clearFigures(),
+  });
+  wireLeaseDetail(connection, () => last, gate);
+  wireDeployPreview(gate);
+
+  const checkGate = async () => {
+    try {
+      const runtime = await checkRuntime(gateRpc);
+      gate.update(runtime);
       if (!runtime.verified) {
         catalogueStatus.textContent = `Runtime non vérifié (spec_version ${runtime.specVersion}) : aucun chiffre affiché.`;
         document.getElementById('lease-status').textContent = `Runtime non vérifié (spec_version ${runtime.specVersion}) : aucun bail affiché.`;
-        document.querySelector('#lease-form button').disabled = true;
-        return;
+      } else if (catalogueStatus.textContent.startsWith('Runtime non vérifié')) {
+        refreshCatalogue();
       }
-      refreshCatalogue();
-    })
-    .catch((error) => {
+    } catch (error) {
+      gate.update(null);
       catalogueStatus.textContent = 'Version du runtime inconnue : ' + error.message;
-      document.querySelector('#lease-form button').disabled = true;
-    });
+    }
+  };
+  checkGate().then(() => {
+    if (gate.allowed()) refreshCatalogue();
+  });
+  const recheckTimer = setInterval(checkGate, RUNTIME_RECHECK_MS);
 
   connection
     .request('chain_subscribeFinalizedHeads', [])
@@ -130,24 +160,30 @@ async function main() {
     .catch((error) => renderStatus({ state: 'error', text: 'Abonnement aux têtes refusé : ' + error.message }));
 
   refreshTimer = setInterval(() => {
-    if (catalogueGate.verified) refreshCatalogue();
+    if (gate.allowed()) refreshCatalogue();
   }, CATALOGUE_REFRESH_MS);
   tick();
   setInterval(tick, 5_000);
   window.addEventListener('pagehide', () => {
     clearInterval(refreshTimer);
+    clearInterval(recheckTimer);
     connection.stop();
   });
 }
 
 // Lease detail (ADR-063 §5): reads Lease::Leases through the light client and shows
 // the blocks left against the finalized head. Everything is textContent.
-function wireLeaseDetail(connection, lastHead) {
+function wireLeaseDetail(connection, lastHead, gate) {
   const form = document.getElementById('lease-form');
   const status = document.getElementById('lease-status');
   const detail = document.getElementById('lease-detail');
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
+    if (!gate.allowed()) {
+      status.textContent = 'Runtime non vérifié : aucun bail lu.';
+      detail.hidden = true;
+      return;
+    }
     let leaseId;
     try {
       leaseId = BigInt(new FormData(form).get('leaseId'));
@@ -185,10 +221,15 @@ function wireLeaseDetail(connection, lastHead) {
 
 // Deploy preview: validates the form, encodes the call with the SDK's browser encoder,
 // and shows what would be signed. Nothing is signed or stored here (ADR-063 §2).
-function wireDeployPreview() {
+function wireDeployPreview(gate) {
   const form = document.getElementById('deploy-form');
   form.addEventListener('submit', (event) => {
     event.preventDefault();
+    if (!gate.allowed()) {
+      document.getElementById('deploy-errors').hidden = false;
+      document.getElementById('deploy-errors').textContent = 'Runtime non vérifié : aucun aperçu préparé.';
+      return;
+    }
     const data = new FormData(form);
     const raw = {
       specHashHex: data.get('specHashHex'),
@@ -219,6 +260,4 @@ function wireDeployPreview() {
     callElement.textContent = result.callHex;
   });
 }
-wireDeployPreview();
-
 main();

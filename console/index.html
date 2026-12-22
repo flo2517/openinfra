@@ -23,7 +23,7 @@
     <h2>Détail d’un bail (lecture seule)</h2>
     <form id="lease-form">
       <label>Identifiant du bail <input name="leaseId" inputmode="numeric" required></label>
-      <button type="submit">Lire le bail</button>
+      <button type="submit" disabled>Lire le bail</button>
     </form>
     <p id="lease-status" role="status"></p>
     <dl id="lease-detail" hidden>
@@ -45,7 +45,7 @@
       <label>Zone <input name="zone"></label>
       <label>Réputation minimale (points de base) <input name="minReputationBps" inputmode="numeric" value="0"></label>
       <label><input name="requiresVM" type="checkbox"> Machine virtuelle requise</label>
-      <button type="submit">Préparer l’aperçu</button>
+      <button type="submit" disabled>Préparer l’aperçu</button>
     </form>
     <p id="deploy-errors" role="alert" hidden></p>
     <pre id="deploy-summary" hidden></pre>
