@@ -7,23 +7,25 @@
 //!
 //! The node shares its process, and so its file descriptors, with the rest of
 //! the Agent: pending handshakes and live connections are bounded, in total and
-//! per source or tenant.
+//! per source (IPv6 sources by /64) or tenant.
 
 use std::collections::HashSet;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use agent_core::identity::Ed25519IdentityManager;
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{
-    CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, SubjectPublicKeyInfoDer, UnixTime,
-};
+use rustls::pki_types::{CertificateDer, SubjectPublicKeyInfoDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme};
+use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
+use rustls::{
+    DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureAlgorithm, SignatureScheme,
+};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -126,17 +128,71 @@ impl ClientCertVerifier for ListedTenants {
     }
 }
 
-/// The node's TLS configuration: a certificate over `identity_pkcs8` (the
-/// PKCS#8 DER of the Agent's Ed25519 identity key), and `tenants` as the only
-/// client keys.
+/// The Agent's identity key as the node's TLS key. It signs where it lives:
+/// the TLS stack never holds the private key.
+#[derive(Clone)]
+struct NodeKey {
+    identity: Arc<Ed25519IdentityManager>,
+    public: [u8; 32],
+}
+
+impl std::fmt::Debug for NodeKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NodeKey")
+    }
+}
+
+impl rcgen::RemoteKeyPair for NodeKey {
+    fn public_key(&self) -> &[u8] {
+        &self.public
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        Ok(self.identity.sign_tls(message).to_vec())
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ED25519
+    }
+}
+
+impl SigningKey for NodeKey {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        offered
+            .contains(&SignatureScheme::ED25519)
+            .then(|| Box::new(self.clone()) as Box<dyn Signer>)
+    }
+
+    fn algorithm(&self) -> SignatureAlgorithm {
+        SignatureAlgorithm::ED25519
+    }
+}
+
+impl Signer for NodeKey {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        Ok(self.identity.sign_tls(message).to_vec())
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme::ED25519
+    }
+}
+
+/// The node's TLS configuration: a certificate over the Agent's `identity`
+/// key, whose public half is `public_key`, and `tenants` as the only client
+/// keys.
 pub fn tls_config(
-    identity_pkcs8: &[u8],
+    identity: Arc<Ed25519IdentityManager>,
+    public_key: [u8; 32],
     tenants: HashSet<TenantKey>,
 ) -> anyhow::Result<ServerConfig> {
-    let pkcs8 = PrivatePkcs8KeyDer::from(identity_pkcs8.to_vec());
-    let key = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&pkcs8, &rcgen::PKCS_ED25519)?;
+    let key = NodeKey {
+        identity,
+        public: public_key,
+    };
     let certificate = rcgen::CertificateParams::new(vec!["openinfra-storage-node".to_string()])?
-        .self_signed(&key)?;
+        .self_signed(&rcgen::KeyPair::from_remote(Box::new(key.clone()))?)?;
+    let certified = CertifiedKey::new(vec![certificate.der().clone()], Arc::new(key));
 
     let provider = Arc::new(agent_tls::openinfra_crypto_provider());
     let verifier = Arc::new(ListedTenants {
@@ -146,9 +202,18 @@ pub fn tls_config(
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(vec![certificate.der().clone()], PrivateKeyDer::Pkcs8(pkcs8))?;
+        .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
     config.alpn_protocols = vec![b"h2".to_vec()];
     Ok(config)
+}
+
+/// What the pending-handshake limit counts by: an IPv4 address, or the /64 of
+/// an IPv6 one, which a single host usually holds whole.
+fn source_of(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX))),
+        v4 => v4,
+    }
 }
 
 /// An accepted connection, holding its places until it is closed.
@@ -245,7 +310,7 @@ fn incoming(
                     }
                 },
             };
-            let Some(source) = sources.take(peer.ip()) else {
+            let Some(source) = sources.take(source_of(peer.ip())) else {
                 continue;
             };
             let acceptor = acceptor.clone();
@@ -290,4 +355,23 @@ pub async fn serve(
         .add_service(service)
         .serve_with_incoming(incoming(listener, TlsAcceptor::from(Arc::new(config))))
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_is_an_ipv4_address_or_an_ipv6_network() {
+        let source = |a: &str| source_of(a.parse().unwrap());
+        assert_eq!(
+            source("2001:db8:1:2:aaaa::1"),
+            source("2001:db8:1:2:ffff::2")
+        );
+        assert_ne!(source("2001:db8:1:2::1"), source("2001:db8:1:3::1"));
+        assert_ne!(source("192.0.2.1"), source("192.0.2.2"));
+        // IPv4 carried in IPv6 is not one /64 for everybody.
+        assert_eq!(source("::ffff:192.0.2.1"), source("192.0.2.1"));
+        assert_ne!(source("::ffff:192.0.2.1"), source("::ffff:192.0.2.2"));
+    }
 }

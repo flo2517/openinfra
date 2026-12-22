@@ -33,18 +33,20 @@ func (f fakeLeases) Consumer(id uint64) ([32]byte, bool) {
 }
 
 type fixture struct {
-	node     *Node
-	conn     *grpc.ClientConn
-	genesis  [32]byte
-	provider [32]byte
-	caller   ed25519.PrivateKey
-	account  [32]byte
-	producer *compositesig.PrivateKey
-	queueID  []byte
-	now      time.Time
-	store    *queuestore.Store
-	replay   string
-	leases   fakeLeases
+	height    uint64
+	heightErr error
+	node      *Node
+	conn      *grpc.ClientConn
+	genesis   [32]byte
+	provider  [32]byte
+	caller    ed25519.PrivateKey
+	account   [32]byte
+	producer  *compositesig.PrivateKey
+	queueID   []byte
+	now       time.Time
+	store     *queuestore.Store
+	replay    string
+	leases    fakeLeases
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -63,6 +65,7 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f.queueID = []byte("orders")
+	f.height = 500
 	st, err := queuestore.Open(queuestore.Config{
 		Enabled: true, Dir: t.TempDir(),
 		Now:         func() time.Time { return f.now },
@@ -86,7 +89,7 @@ func (f *fixture) start(t *testing.T) {
 	n, err := New(Config{
 		Enabled: true, ListenAddr: "127.0.0.1:0", Store: f.store, Leases: f.leases,
 		Genesis: f.genesis, Provider: f.provider, Now: func() time.Time { return f.now },
-		ReplayDir: f.replay,
+		ReplayDir: f.replay, Height: func() (uint64, error) { return f.height, f.heightErr },
 	})
 	if err != nil {
 		t.Fatal(err)

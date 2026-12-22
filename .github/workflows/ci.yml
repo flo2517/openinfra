@@ -738,7 +738,17 @@ jobs:
             echo "  cd blockchain && cargo run -q -p tenant-codegen -- --types ../${COMMITTED} > ../${TYPES}"
             exit 1
           fi
-          echo "Runtime metadata, call manifest and type graph match."
+          # The runtime's declared spec and transaction versions are read from the same
+          # metadata, so the SDKs pin the numbers the runtime itself declares.
+          VERSION=sdk/metadata/runtime-version.json
+          (cd blockchain && cargo run -q --locked -p tenant-codegen -- --version "${EXPORTED}") > "${RUNNER_TEMP}/runtime-version.json"
+          if ! cmp -s "${RUNNER_TEMP}/runtime-version.json" "${VERSION}"; then
+            echo "::error::${VERSION} differs from the runtime version read from this runtime's metadata."
+            echo "Refresh it from the repository root:"
+            echo "  cd blockchain && cargo run -q -p tenant-codegen -- --version ../${COMMITTED} > ../${VERSION}"
+            exit 1
+          fi
+          echo "Runtime metadata, call manifest, type graph and runtime version match."
       - name: Upload the runtime metadata
         if: always() && steps.guard.outputs.run == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -1018,7 +1028,7 @@ jobs:
         working-directory: sdk/python
         run: |
           python3 -m venv "$RUNNER_TEMP/py-sdk"
-          "$RUNNER_TEMP/py-sdk/bin/pip" install --quiet -e ".[test]"
+          "$RUNNER_TEMP/py-sdk/bin/pip" install --quiet -c constraints.txt -e ".[test]"
           "$RUNNER_TEMP/py-sdk/bin/python" -m pytest -q
       - name: Verify the Go vectors are not stale
         working-directory: control-plane

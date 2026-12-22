@@ -8,6 +8,8 @@ edition = "2021"
 # no chain, keeps no database and never sees a plaintext or a key of an object.
 
 [dependencies]
+# The node presents the Agent's identity key, and signs with it in place.
+agent-core = { path = "../agent-core" }
 agent-tls = { path = "../agent-tls" }
 anyhow = "1.0"
 thiserror = "1.0"
@@ -24,9 +26,7 @@ sha2 = "0.10"
 hex = "0.4"
 
 [dev-dependencies]
-# Test-only: the client side of the TLS connection, and the identity whose key
-# the node presents in production.
-agent-core = { path = "../agent-core" }
+# Test-only: the client side of the TLS connection.
 hyper-util = { version = "0.1", features = ["tokio"] }
 rustls-pemfile = "2"
 tower-service = "0.3"

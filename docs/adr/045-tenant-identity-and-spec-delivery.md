@@ -658,3 +658,30 @@ Accepted by the repository owner as ADR-062 Q4, by choosing the recommended opti
 - It changes no on-chain storage, no runtime code and no Agent code. The Agent sees the same spec bytes whether the salt was drawn or derived.
 - It does not change who can read a spec; §4's mailbox and §3's envelope are unaffected.
 - The `WorkloadSpec` and the KEM text are still governed by Amendment 3.
+
+## Amendment 6 — one v3 commitment for every must-understand field (Accepted 2026-12-21, decided by the coordinator under Florian's delegation)
+
+Status: Accepted 2026-12-21. Decided by the coordinator under Florian's delegation for technical
+ADRs (Florian's "Oui", 2026-12-21 22:14 UTC). Florian's money, security and project-goal decisions are
+not covered by this delegation.
+
+Context. DeployRequest fields 17 (image layers, ADR-077), 18 (serverless function block) and 19
+(database block, ADR-058) add blocks that an Agent built before them would silently drop. Under the
+v2 commitment such an Agent would verify the spec and run it as an ordinary workload.
+
+Decision.
+
+1. A spec that carries any must-understand field (17, 18 or 19) is committed with
+   `sha256("openinfra-spec-v3\0" || spec_bytes)`. spec_bytes keep the form of §2 (salt || proto3
+   DeployRequest). Specs without those fields keep the v2 commitment, so no existing hash changes.
+2. The list of present fields is covered by spec_bytes, so no separate list hash is needed.
+3. A v3-aware Agent refuses the whole spec when a present must-understand field is not supported by
+   its build. It also refuses any top-level field number it does not know under v3, read from the raw
+   wire bytes, because generated types drop unknown fields silently. Malformed bytes are refused, never
+   skipped.
+4. Shared vectors: `provider-agent/crates/agent-chain/testdata/spec-v3-common-vectors.json` and
+   `spec-hash-v2-v3.json`. Rust (agent-chain) and Go (control-plane/internal/specdomain) must both pass.
+5. A v2 spec (no must-understand field) must verify exactly as before. A test asserts it.
+
+Consequence. An Agent that predates this amendment cannot verify any spec with fields 17, 18 or 19.
+That is the intended refusal. Such a spec is never run without its block.
