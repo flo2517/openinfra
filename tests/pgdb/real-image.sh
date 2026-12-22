@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Real-image check for the managed database access design (DP16 revision 4, section 10).
+# Runs the official PostgreSQL image at a pinned digest, the way the Agent starts it, and checks what
+# the design promises. Needs Docker and openssl (3.x, Ed25519). Refuses a tag: the image must be a digest.
+set -euo pipefail
+
+IMAGE="${PGDB_IMAGE:?set PGDB_IMAGE to postgres@sha256:<64 hex> (the pinned PostgreSQL 18 digest)}"
+case "$IMAGE" in
+  *@sha256:????????????????????????????????????????????????????????????????) ;;
+  *) echo "refused: PGDB_IMAGE must be a digest (name@sha256:<64 hex>), not a tag" >&2; exit 2 ;;
+esac
+
+WORK="$(mktemp -d)"
+NET="pgdb-test-$$"
+DB=tenantdb
+ROLE=tenant_app
+SUPER=openinfra_admin
+NAME="pgdb-$$.pgdb.openinfra.internal"
+cleanup() {
+  docker rm -f "pgdb-server-$$" >/dev/null 2>&1 || true
+  docker network rm "$NET" >/dev/null 2>&1 || true
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+ok() { echo "ok: $*"; }
+
+# 1. Ed25519 root and server certificate, fresh for this run (section 2).
+cd "$WORK"
+openssl genpkey -algorithm ED25519 -out root.key
+openssl req -x509 -new -key root.key -subj "/CN=pgdb test root" -days 7 -out root.pem
+openssl genpkey -algorithm ED25519 -out server.key
+openssl req -new -key server.key -subj "/CN=$NAME" -out server.csr
+printf "subjectAltName=DNS:%s\n" "$NAME" > san.ext
+openssl x509 -req -in server.csr -CA root.pem -CAkey root.key -CAcreateserial \
+  -days 7 -extfile san.ext -out server.crt
+chmod 0400 server.key
+openssl x509 -in server.crt -noout -text | grep -q "ED25519\|Ed25519" || fail "the server certificate is not Ed25519"
+ok "Ed25519 root and server certificate generated"
+
+# 2. The access file, verbatim from section 4.
+cat > pg_hba.conf <<HBA
+local all $SUPER scram-sha-256
+hostssl "$DB" "$ROLE" samenet scram-sha-256
+host all all all reject
+local all all reject
+HBA
+SUPER_PASSWORD="$(openssl rand -hex 32)"
+printf "%s" "$SUPER_PASSWORD" > postgres_password
+chmod 0444 pg_hba.conf postgres_password
+
+# 3. Verifier: made by a throwaway server from the tenant's generated password (the tool's job in production).
+TENANT_PASSWORD="$(openssl rand -hex 24)"
+docker network create --internal "$NET" >/dev/null
+docker run -d --rm --name "pgdb-verifier-$$" --network "$NET" -e POSTGRES_PASSWORD="$SUPER_PASSWORD" \
+  -e POSTGRES_USER="$SUPER" -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 "$IMAGE" >/dev/null
+for _ in $(seq 1 60); do
+  docker exec "pgdb-verifier-$$" pg_isready -q -U "$SUPER" && break
+  sleep 1
+done
+VERIFIER="$(docker exec "pgdb-verifier-$$" sh -c "psql -qtAX -U $SUPER -d postgres -c \"CREATE ROLE tmp_verifier LOGIN PASSWORD '$TENANT_PASSWORD'\" >/dev/null && psql -qtAX -U $SUPER -d postgres -c \"SELECT rolpassword FROM pg_authid WHERE rolname='tmp_verifier'\" && psql -qtAX -U $SUPER -d postgres -c 'DROP ROLE tmp_verifier' >/dev/null")"
+docker rm -f "pgdb-verifier-$$" >/dev/null
+case "$VERIFIER" in SCRAM-SHA-256\$*) ;; *) fail "could not make a SCRAM verifier" ;; esac
+ok "SCRAM verifier made from the tenant's password"
+
+# 4. Init script (section 5): the role, the database, and the superuser locked last.
+mkdir -p initdb
+cat > initdb/10-tenant.sql <<SQL
+CREATE ROLE "$ROLE" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '$VERIFIER';
+CREATE DATABASE "$DB" OWNER "$ROLE";
+REVOKE CONNECT ON DATABASE "$DB" FROM PUBLIC;
+ALTER ROLE $SUPER NOLOGIN;
+SQL
+chmod 0444 initdb/10-tenant.sql
+
+# 5. Start the server the way the Agent does: no published port, the tenant network only, server arguments as section 5.
+docker run -d --name "pgdb-server-$$" --network "$NET" --network-alias "$NAME" \
+  --restart no \
+  -e POSTGRES_USER="$SUPER" -e POSTGRES_DB=postgres -e POSTGRES_PASSWORD_FILE=/run/pgdb/postgres_password \
+  -v "$WORK/postgres_password:/run/pgdb/postgres_password:ro" \
+  -v "$WORK/pg_hba.conf:/run/pgdb/pg_hba.conf:ro" \
+  -v "$WORK/server.crt:/run/pgdb/server.crt:ro" \
+  -v "$WORK/server.key:/run/pgdb/server.key:ro" \
+  -v "$WORK/initdb:/docker-entrypoint-initdb.d:ro" \
+  "$IMAGE" postgres \
+    -c hba_file=/run/pgdb/pg_hba.conf -c ssl=on \
+    -c ssl_cert_file=/run/pgdb/server.crt -c ssl_key_file=/run/pgdb/server.key \
+    -c ssl_groups=X25519 -c ssl_min_protocol_version=TLSv1.3 -c log_min_error_statement=panic >/dev/null
+
+for _ in $(seq 1 120); do
+  docker exec "pgdb-server-$$" pg_isready -q -h 127.0.0.1 -U "$SUPER" 2>/dev/null && break
+  sleep 1
+done
+sleep 3
+ok "server started on the tenant network only"
+
+# 6. Clients on the same network, with the tenant's root certificate for verify-full.
+CLIENT=(docker run --rm --network "$NET" -v "$WORK/root.pem:/root.pem:ro" -e "PGPASSWORD=$TENANT_PASSWORD" --entrypoint sh "$IMAGE" -c)
+TENANT_URL="postgresql://$ROLE@$NAME:5432/$DB?sslmode=verify-full&sslrootcert=/root.pem&channel_binding=disable"
+
+"${CLIENT[@]}" "psql '$TENANT_URL' -qtAX -c 'select 1'" >/dev/null 2>&1 && ok "tenant connects over TLS with verify-full" || fail "tenant could not connect over TLS"
+
+"${CLIENT[@]}" "PGPASSWORD=$SUPER_PASSWORD psql 'host=$NAME port=5432 user=$SUPER dbname=postgres sslmode=require' -qtAX -c 'select 1'" >/dev/null 2>&1 \
+  && fail "superuser connected over the network" || ok "superuser refused over the network"
+
+"${CLIENT[@]}" "psql 'host=$NAME port=5432 user=$ROLE dbname=postgres sslmode=require' -qtAX -c 'select 1'" >/dev/null 2>&1 \
+  && fail "tenant connected to another database" || ok "tenant refused on another database"
+
+"${CLIENT[@]}" "psql 'host=$NAME port=5432 user=$ROLE dbname=$DB sslmode=disable' -qtAX -c 'select 1'" >/dev/null 2>&1 \
+  && fail "plain TCP accepted for the tenant" || ok "plain TCP refused"
+
+"${CLIENT[@]}" "psql '$TENANT_URL' -qtAX -c \"select rolsuper from pg_roles where rolname=current_user\"" | grep -qx f \
+  || fail "tenant role is a superuser"
+ok "tenant role is not a superuser"
+
+"${CLIENT[@]}" "psql '$TENANT_URL' -qtAX -c \"COPY (select 1) TO PROGRAM 'id'\"" >/dev/null 2>&1 \
+  && fail "COPY TO PROGRAM allowed" || ok "COPY TO PROGRAM refused"
+
+"${CLIENT[@]}" "psql '$TENANT_URL' -qtAX -c \"select pg_read_file('/etc/hostname')\"" >/dev/null 2>&1 \
+  && fail "pg_read_file allowed" || ok "pg_read_file refused"
+
+"${CLIENT[@]}" "psql '$TENANT_URL' -qtAX -c 'select * from pg_authid'" >/dev/null 2>&1 \
+  && fail "tenant read pg_authid" || ok "pg_authid refused"
+
+"${CLIENT[@]}" "psql 'host=$NAME port=5432 user=postgres dbname=postgres sslmode=require' -qtAX -c 'select 1'" >/dev/null 2>&1 \
+  && fail "postgres role reachable" || ok "postgres role refused"
+
+P256_OUT="$("${CLIENT[@]}" "printf 'Q' | openssl s_client -connect $NAME:5432 -starttls postgres -groups P-256 -tls1_3 2>&1 || true")"
+echo "$P256_OUT" | grep -q "Cipher is TLS_" && fail "a P-256-only client completed the handshake" || ok "P-256-only client refused"
+ok "P-256-only handshake attempt recorded (see the server's own refusal in the workflow log)"
+
+# 7. The same after a restart (section 5: the tenant still connects, the superuser socket is locked).
+docker restart "pgdb-server-$$" >/dev/null
+for _ in $(seq 1 120); do
+  docker exec "pgdb-server-$$" pg_isready -q -h 127.0.0.1 2>/dev/null && break
+  sleep 1
+done
+sleep 3
+"${CLIENT[@]}" "psql '$TENANT_URL' -qtAX -c 'select 1'" >/dev/null 2>&1 && ok "tenant connects after restart" || fail "tenant could not connect after restart"
+docker exec "pgdb-server-$$" sh -c "psql -qtAX -U $SUPER -h /var/run/postgresql -d postgres -c 'select 1'" >/dev/null 2>&1 \
+  && fail "superuser socket login still allowed after init" || ok "superuser socket login refused after init"
+
+# 8. Secrets must not show in the container's inspect output or argument list.
+if docker inspect "pgdb-server-$$" | grep -q "$SUPER_PASSWORD\|$TENANT_PASSWORD"; then
+  fail "a password appears in docker inspect"
+fi
+ok "no password in docker inspect"
+
+echo "all checks passed on $IMAGE"

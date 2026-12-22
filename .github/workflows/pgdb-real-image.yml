@@ -1,0 +1,27 @@
+name: Managed database / real image
+
+# DP16 revision 4, section 10: the access rules, TLS and the superuser lock, on the official PostgreSQL 18 image
+# at a pinned digest. Runs on manual dispatch only (it pulls an image and starts a server), with the digest as input.
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "PostgreSQL 18 image by digest: postgres@sha256:<64 hex>"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  real-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show the openssl version (needs 3.x for Ed25519)
+        run: openssl version
+      - name: Run the checks
+        env:
+          PGDB_IMAGE: ${{ inputs.image }}
+        run: bash tests/pgdb/real-image.sh
