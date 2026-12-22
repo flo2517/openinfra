@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-tonic = "0.12"
+tonic = { version = "0.12", features = ["tls"] }
 prost = "0.13"
 prost-types = "0.13"
 tokio = { version = "1.0", features = ["full"] }
@@ -33,6 +33,7 @@ x509-parser = "0.16"
 
 [dev-dependencies]
 tempfile = "3"
+serde_json = "1.0"
 # Builds a real self-signed Ed25519 certificate to exercise the
 # raw-public-key extraction helper against actual DER, the same fixture
 # style agent-cli/src/mtls.rs's tests already use.

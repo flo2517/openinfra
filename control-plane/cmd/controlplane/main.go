@@ -128,15 +128,11 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure Substrate registrar: %w", err)
 	}
-	// ADR-049 §8 rollback convenience: let the bridge activate a Verified, bonded
-	// provider whose Agent has no chain source (the dev stack's chain_mode: off
-	// Agent). Off by default; the production end state is the Agent's own
-	// activate(). Honoured by the runtime only while StatusOrigin keeps its root
-	// arm (issue #337 removes it, which makes this fail closed).
-	if os.Getenv("CONTROL_PLANE_ACTIVATE_ON_BEHALF") == "true" {
-		registrar.SetActivateOnBehalf(true)
-		slog.Warn("CONTROL_PLANE_ACTIVATE_ON_BEHALF is on: the Control Plane will activate bonded providers whose Agent cannot (ADR-049 §8 rollback convenience)")
-	}
+	// ADR-049 Amendment 3: the registrar's provider-join path (EnsureActive) is
+	// READ-ONLY. The Control Plane neither verifies nor activates a provider: the
+	// validators verify it through a governance proposal and the provider's own
+	// activate() makes it Active. The former activate-on-behalf
+	// convenience (an env switch) is gone with the runtime arm it relied on.
 
 	// ADR-050 stage 1: give the event-log signer its composite Ed25519 +
 	// ML-DSA-65 identity, built on the same bridge-account key, with the ML-DSA
@@ -226,7 +222,7 @@ func run() error {
 	// exactly the "operated, monitored, and rolled back independently"
 	// property ADR-039 §11 calls for. registrar already implements
 	// eventlog.Signer (blockchainbridge/eventsigning.go): the identical
-	// Ed25519 bridge-account key EnsureActive/EnsureLeaseActive/
+	// Ed25519 bridge-account key EnsureActive/EnsureLeaseCreated/
 	// EnsureLeaseCompleted already sign every on-chain extrinsic with,
 	// reused here for Control-Plane-originated event_log entries per
 	// ADR-039 §3 -- no new key infrastructure.
@@ -237,6 +233,8 @@ func run() error {
 	// whatever event_log history already exists even if this specific
 	// Control Plane process is presently not appending to it.
 	eventLogRepository := eventlog.NewPostgresRepository(pool)
+	// ADR-039 §8: acks from the Control Plane's own key never gate pruning.
+	eventLogRepository.SetControlPlaneKey(registrar.PublicKey())
 	// Parsed as a real boolean (strconv.ParseBool: 1/t/TRUE/true/... and
 	// their negatives), not compared against the literal "true": a
 	// case-sensitive equality check silently DISABLED the audit log for
@@ -337,6 +335,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure Provider Agent client: %w", err)
 	}
+	logPortalKey(os.Getenv("AGENT_CLIENT_TLS_CERT_FILE"))
 	// pallet-resource-market's on-chain Offers are published by each Agent with
 	// its own key (announce_offer, ADR-049 §2 / issue #337): the Control Plane
 	// has no offer writer.
@@ -780,4 +779,21 @@ func envIntOrDefault(name string, fallback int) int {
 		return fallback
 	}
 	return parsed
+}
+
+// logPortalKey prints the public key Agent operators pin to accept this Portal
+// (ADR-027 Amendment 1). It never stops the start-up: the same file was just
+// loaded as a working client identity.
+func logPortalKey(certificateFile string) {
+	certificate, err := os.ReadFile(certificateFile)
+	if err != nil {
+		slog.Warn("cannot read the Agent client certificate to report the Portal key", "error", err)
+		return
+	}
+	key, err := pki.PortalKey(certificate)
+	if err != nil {
+		slog.Warn("cannot derive the Portal key Agents pin", "error", err)
+		return
+	}
+	slog.Info("Agents accept this Portal once they list its key in control_plane.portal_keys", "portal_key", key)
 }

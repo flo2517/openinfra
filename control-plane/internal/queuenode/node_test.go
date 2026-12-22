@@ -1,11 +1,15 @@
 package queuenode
 
 import (
+	"errors"
+
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"github.com/openinfra/network/internal/queueregistry"
+	"github.com/openinfra/network/pkg/tenantclient"
 	"os"
 	"path/filepath"
 	"testing"
@@ -32,19 +36,47 @@ func (f fakeLeases) Consumer(id uint64) ([32]byte, bool) {
 	return c, ok
 }
 
+// fakeRegistry is a finalized head at a fixed height; Queue is not used here.
+type fakeRegistry struct{ height uint64 }
+
+func (r fakeRegistry) Queue([32]byte) (queueregistry.Record, error) {
+	return queueregistry.Record{}, errors.New("not used by the node tests")
+}
+
+func (r fakeRegistry) FinalizedHeight() (uint64, error) { return r.height, nil }
+
+// fakeAdmissions admits the queues it is given.
+type fakeAdmissions map[string]*queueregistry.Admitted
+
+func (f fakeAdmissions) Admitted(id []byte) (*queueregistry.Admitted, bool) {
+	a, ok := f[string(id)]
+	return a, ok
+}
+
+// admitFor returns an admission for queueID listing the given producer and consumer.
+func admitFor(queueID []byte, producer []byte, consumer [32]byte) fakeAdmissions {
+	return fakeAdmissions{string(queueID): &queueregistry.Admitted{
+		QueueID: queueID, AdmittedAt: 1000,
+		Policy: tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3,
+			Owner: [32]byte{1}, Producers: [][]byte{producer}, Consumers: [][32]byte{consumer}},
+	}}
+}
+
 type fixture struct {
-	node     *Node
-	conn     *grpc.ClientConn
-	genesis  [32]byte
-	provider [32]byte
-	caller   ed25519.PrivateKey
-	account  [32]byte
-	producer *compositesig.PrivateKey
-	queueID  []byte
-	now      time.Time
-	store    *queuestore.Store
-	replay   string
-	leases   fakeLeases
+	node       *Node
+	conn       *grpc.ClientConn
+	genesis    [32]byte
+	provider   [32]byte
+	caller     ed25519.PrivateKey
+	account    [32]byte
+	producer   *compositesig.PrivateKey
+	queueID    []byte
+	now        time.Time
+	store      *queuestore.Store
+	replay     string
+	leases     fakeLeases
+	admissions fakeAdmissions
+	registry   queueregistry.Chain
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -74,6 +106,8 @@ func newFixture(t *testing.T) *fixture {
 	t.Cleanup(st.Close)
 	f.store = st
 	f.leases = fakeLeases{7: f.account}
+	f.admissions = admitFor(f.queueID, f.producer.PublicKey(), f.account)
+	f.registry = fakeRegistry{height: 500}
 	f.replay = t.TempDir()
 	f.start(t)
 	return f
@@ -86,7 +120,7 @@ func (f *fixture) start(t *testing.T) {
 	n, err := New(Config{
 		Enabled: true, ListenAddr: "127.0.0.1:0", Store: f.store, Leases: f.leases,
 		Genesis: f.genesis, Provider: f.provider, Now: func() time.Time { return f.now },
-		ReplayDir: f.replay,
+		ReplayDir: f.replay, Admissions: f.admissions, Registry: f.registry,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -200,7 +234,7 @@ func TestHappyPathAppendReceiveAck(t *testing.T) {
 	if string(rresp.Ciphertext) != "ciphertext-1" || rresp.Sequence != 1 {
 		t.Fatalf("receive returned %+v", &rresp)
 	}
-	ar := &queuev1.AckRequest{QueueId: f.queueID, ProducerKey: e.ProducerKey[:], Sequence: 1}
+	ar := &queuev1.AckRequest{QueueId: f.queueID, ProducerKey: e.ProducerKey[:], Sequence: 1, EntryHash: entryHashOf(t, e)}
 	if err := f.signed(t, PathAck, ar, &queuev1.AckResponse{}, f.caller, 7); err != nil {
 		t.Fatalf("ack: %v", err)
 	}
@@ -285,7 +319,7 @@ func TestReplayRefusedAfterRestart(t *testing.T) {
 	if err := f.signed(t, PathReceive, rr, &queuev1.ReceiveResponse{}, f.caller, 7); err != nil {
 		t.Fatalf("receive before ack: %v", err)
 	}
-	ar := &queuev1.AckRequest{QueueId: f.queueID, ProducerKey: e.ProducerKey[:], Sequence: 1}
+	ar := &queuev1.AckRequest{QueueId: f.queueID, ProducerKey: e.ProducerKey[:], Sequence: 1, EntryHash: entryHashOf(t, e)}
 	body, _ := proto.Marshal(ar)
 	sreq, _ := callerauth.Sign(f.caller, f.genesis, f.provider, PathAck, 7, [16]byte{8}, uint64(f.now.Add(time.Minute).Unix()), frameOf(body))
 	if err := f.send(t, PathAck, sreq, body, &queuev1.AckResponse{}); err != nil {
@@ -373,4 +407,14 @@ func TestExpiredKeysPrunedWhileRunning(t *testing.T) {
 	if len(c.seen) != 2 {
 		t.Fatalf("want 2 live keys, got %d", len(c.seen))
 	}
+}
+
+// entryHashOf is the entry hash the node stores for e, as a consumer sends it in an ack.
+func entryHashOf(t *testing.T, e queueentry.Entry) []byte {
+	t.Helper()
+	h, err := queueentry.EntryHash(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h[:]
 }

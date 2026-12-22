@@ -1,11 +1,13 @@
 [workspace]
 members = [
     "crates/agent-core",
+    "crates/agent-pgdb",
     "crates/agent-api",
     "crates/agent-chain",
     "crates/agent-executor",
     "crates/agent-inventory",
     "crates/agent-mesh",
+    "crates/agent-snapshot",
     "crates/agent-storage",
     "crates/agent-tls",
     "crates/agent-cli",

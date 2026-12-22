@@ -64,8 +64,8 @@
 # Fixture note (why the Compose provider-agent is stopped here): the suite
 # must control WHICH provider receives the lease, because the restart row
 # needs the deploy to land on an Agent this suite owns and can kill. The
-# ranker is not steerable from a suite (no zone flag on workloadctl submit),
-# and a chain_mode=off Compose Agent would silently accept unverified pushes
+# ranker is steered by placement zone (workloadctl submit --zone, see the
+# zones below), and a chain_mode=off Compose Agent would silently accept unverified pushes
 # -- so the always-on provider-agent (and -2/-3 under the multi-node profile)
 # are stopped for the suite's duration and their heartbeat TTLs awaited out
 # (45 s default, providerjoin.DefaultReconcilerConfig's sibling TTL), which
@@ -98,6 +98,19 @@ ensure_chainverify_tool
 test_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$test_dir\""
 
+# --- precondition: the running Control Plane schedules on chain -------------
+# Row 4's confirmation (confirm_deployed_by_provider) fails UnknownLease for a
+# lease with no ScheduledLeases record, and only the on-chain scheduling path
+# writes one. A stack started without the orchestrator flag would otherwise
+# run for minutes and end in "the restarted Agent never confirmed the lease".
+# Read the flag from the container the stack is actually running.
+cp_container="$("${compose[@]}" ps -q control-plane 2>/dev/null | head -n1)"
+[[ -n "$cp_container" ]] || fail "the control-plane container is not running (make dev-up first)"
+cp_onchain_flag="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cp_container" \
+  | sed -n 's/^OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED=//p' | tr -d '[:space:]')"
+[[ "$cp_onchain_flag" == "true" ]] \
+  || fail "this suite needs the Control Plane to schedule on chain, but OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED='${cp_onchain_flag:-unset}' in the running container. Restart the stack with: OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED=true make dev-up (the off-chain create_lease path leaves no ScheduledLeases record, so row 4's confirmation cannot land)"
+
 # --- fixture: a deterministic candidate set (see the header note) -----------
 # Every always-on Compose provider is stopped for the suite's duration; the
 # ones actually running are remembered and restored by cleanup.
@@ -119,6 +132,25 @@ if [[ ${#stopped_services[@]} -gt 0 ]]; then
   log "stopped for this suite: ${stopped_services[*]} (cleanup restores them)"
 fi
 
+# --- placement zones: steering the CHAIN's scheduling decision ---------------
+# With on-chain scheduling the chain, not the Control Plane's ranker, picks the
+# provider, and its candidate set has no liveness: stopping the always-on
+# Compose Agents does not remove them from it (they stay Active with a
+# standing offer). Each disposable Agent therefore declares its own zone
+# (E2E_AGENT_ZONE, in its join capabilities and its on-chain offer), and the
+# submission names it (workloadctl submit ... --zone), so the decision can only
+# land on the Agent the row is about.
+#
+# The zone name carries a per-run suffix: the chain keeps every earlier run's
+# disposable Agents as Active providers with a standing offer (no liveness, and
+# nothing deregisters them), so a fixed zone name would let the pallet pick a
+# stale Agent from an earlier run of this very suite -- which is exactly what a
+# "placed on <some other provider>" failure looks like. A fresh name per run
+# leaves exactly one candidate in the zone. (<= 64 bytes, MaxZoneLen.)
+zone_run="$(date +%s)-$RANDOM"
+zone_a="e2e-60-a-$zone_run"
+zone_c="e2e-60-c-$zone_run"
+
 # --- the chain spec: the dev stack's own chain, exported from its node ------
 # openinfra-dev is the chain the Compose control-plane writes its leases to
 # (--chain=openinfra-dev on blockchain-node); a verify-mode Agent in this
@@ -137,7 +169,7 @@ log "chain spec exported (openinfra-dev, boot peer $peer_id, RAW genesis -- chec
 # way start_provider_agent does.)
 agent_a_dir="$(mktemp -d)"
 agent_a_port=50120
-provider_id_a="$(start_chain_verify_agent "$agent_a_dir" "$agent_a_port" "$chain_spec_path" "$agent_a_dir/agent.pid")" \
+provider_id_a="$(E2E_AGENT_ZONE="$zone_a" start_chain_verify_agent "$agent_a_dir" "$agent_a_port" "$chain_spec_path" "$agent_a_dir/agent.pid")" \
   || fail "verify agent A failed to join/start"
 log "verify agent A joined as $provider_id_a (chain_mode: verify, light_client, port $agent_a_port)"
 
@@ -203,7 +235,7 @@ docker pull -q "$deploy_image" >/dev/null
 deploy_image_ref="$(docker inspect --format='{{index .RepoDigests 0}}' "$deploy_image")"
 
 cd "$repo_root"
-submit_output="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" submit "$deploy_image_ref" 0.1 64 0 3600)"
+submit_output="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" submit "$deploy_image_ref" 0.1 64 0 3600 --zone "$zone_a")"
 workload_id="$(sed -n 's/^workload_id: //p' <<<"$submit_output")"
 [[ "$workload_id" =~ ^[0-9a-f-]{36}$ ]] || fail "submit did not return a workload_id"
 register_cleanup "psql_exec \"DELETE FROM workloads WHERE workload_id='$workload_id';\" >/dev/null 2>&1 || true"
@@ -290,7 +322,7 @@ cp_provider_id="$(sed -n 's/^provider_id: //p' <<<"$get_output")"
 register_cleanup "docker rm -f \"$container_id\" >/dev/null 2>&1 || true"
 [[ -n "$container_id" ]] || fail "RUNNING workload has no container_id"
 [[ "$cp_provider_id" == "$provider_id_a" ]] \
-  || fail "the workload was placed on $cp_provider_id, not on this suite's verify agent $provider_id_a -- the candidate-set fixture failed (was another provider restarted mid-suite?)"
+  || fail "the workload was placed on $cp_provider_id, not on this suite's verify agent $provider_id_a (zone $zone_a) -- the chain chose another candidate in that zone, or the zone was not on the offer; see the on-chain scheduling decision line in the Control Plane log (was another provider restarted mid-suite?)"
 [[ "$(docker inspect --format='{{.State.Running}}' "$container_id" 2>/dev/null)" == "true" ]] || fail "reported container is not actually running"
 log "the verified deploy is RUNNING in the Control Plane's view too (container $container_id on $cp_provider_id)"
 
@@ -344,7 +376,7 @@ log "row 1b: lease $lease_id (provider $provider_id_a) pushed to agent B ($provi
 # discipline the suite's header applies to the always-on Compose agents.
 agent_c_dir="$(mktemp -d)"
 agent_c_port=50122
-provider_id_c="$(start_chain_mode_agent "$agent_c_dir" "$agent_c_port" "$chain_spec_path" "$agent_c_dir/agent.pid" "pull")" \
+provider_id_c="$(E2E_AGENT_ZONE="$zone_c" start_chain_mode_agent "$agent_c_dir" "$agent_c_port" "$chain_spec_path" "$agent_c_dir/agent.pid" "pull")" \
   || fail "pull agent C failed to join/start"
 log "pull agent C joined as $provider_id_c (chain_mode: pull, light_client, port $agent_c_port)"
 wait_agent_chain_synced "$agent_c_port" "agent C" \
@@ -359,8 +391,12 @@ wait_until 60 1 "agent C's pull watcher started" \
 # workload below can only land on C.
 kill "$(cat "$agent_a_dir/agent.pid")" 2>/dev/null || true
 kill "$(cat "$agent_b_dir/agent.pid")" 2>/dev/null || true
+# A shell function is called directly, never through `bash -c`: a fresh bash
+# does not inherit heartbeat_ttl_expired, so the check would fail (127) on
+# every poll and the wait would time out even after the TTLs had expired.
+both_heartbeats_expired() { heartbeat_ttl_expired "$1" && heartbeat_ttl_expired "$2"; }
 wait_until 150 5 "agents A and B's heartbeat TTLs expire (C must be the only candidate)" \
-  bash -c "heartbeat_ttl_expired '$provider_id_a' && heartbeat_ttl_expired '$provider_id_b'" \
+  both_heartbeats_expired "$provider_id_a" "$provider_id_b" \
   || fail "agents A/B's heartbeats never expired after their stop -- is another candidate live?"
 
 # A fresh workload through the real Control Plane flow (the suite's user from
@@ -368,7 +404,7 @@ wait_until 150 5 "agents A and B's heartbeat TTLs expire (C must be the only can
 # pushes the DeployRequest -- the only spec-delivery channel until #229 lands
 # (ADR-044 §4's named boundary: the watcher tracks discovered leases as
 # awaiting-spec; the verified push remains the deploy trigger).
-submit_output_c="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" submit "$deploy_image_ref" 0.1 64 0 3600)"
+submit_output_c="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" submit "$deploy_image_ref" 0.1 64 0 3600 --zone "$zone_c")"
 workload_id_c="$(sed -n 's/^workload_id: //p' <<<"$submit_output_c")"
 [[ "$workload_id_c" =~ ^[0-9a-f-]{36}$ ]] || fail "submit did not return a workload_id"
 register_cleanup "psql_exec \"DELETE FROM workloads WHERE workload_id='$workload_id_c';\" >/dev/null 2>&1 || true"
@@ -386,8 +422,11 @@ wait_until 180 1 "agent C deployed the workload (verified push)" \
 # lease_id).
 lease_id_c="$(psql_exec "SELECT lease_id FROM workloads WHERE workload_id='$workload_id_c';" | tr -d '[:space:]')"
 [[ "$lease_id_c" =~ ^[0-9]+$ ]] || fail "the workload has no on-chain lease_id (lease_id='$lease_id_c')"
+# The logger colours structured field names, so the field is matched after
+# log_grep strips the colour codes (a raw grep for lease_id= never matches).
+converged_on_lease() { log_grep "$1" 'converged' | grep -q "lease_id=$2"; }
 wait_until 300 2 "agent C's pull watcher converged on lease $lease_id_c (push+pull -> one deployment)" \
-  bash -c "grep 'converged' '$agent_c_dir/start.log' | grep -q 'lease_id=$lease_id_c'" \
+  converged_on_lease "$agent_c_dir/start.log" "$lease_id_c" \
   || { cat "$agent_c_dir/start.log" >&2 || true; fail "agent C's watcher never converged on lease $lease_id_c (did it discover the lease at all? -- check the watcher's scan-cycle logs above)"; }
 log "row 3 (watcher half): agent C's pull watcher converged on lease $lease_id_c -- the pull side saw the finalized lease and did NOT create a second deployment"
 
@@ -405,7 +444,7 @@ cp_provider_id_c="$(sed -n 's/^provider_id: //p' <<<"$get_output_c")"
 register_cleanup "docker rm -f \"$container_id_c\" >/dev/null 2>&1 || true"
 [[ -n "$container_id_c" ]] || fail "RUNNING workload has no container_id"
 [[ "$cp_provider_id_c" == "$provider_id_c" ]] \
-  || fail "the workload was placed on $cp_provider_id_c, not on this suite's pull agent $provider_id_c -- the candidate-set fixture failed"
+  || fail "the workload was placed on $cp_provider_id_c, not on this suite's pull agent $provider_id_c (zone $zone_c) -- see the on-chain scheduling decision line in the Control Plane log"
 [[ "$(docker inspect --format='{{.State.Running}}' "$container_id_c" 2>/dev/null)" == "true" ]] || fail "reported container is not actually running"
 # Exactly ONE container for the workload: the executor names it
 # openinfra-{workload_id} deterministically, so the count IS the

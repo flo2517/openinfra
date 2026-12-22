@@ -8,9 +8,15 @@ package main
 // chain, and a non-dev chain is refused before anything is signed.
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -83,5 +89,82 @@ func TestSetOnChainSchedulingDevChainPassesTheGuard(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "signer key") {
 			t.Fatalf("run(--enable) against dev spec %q = %v, want the signer-key failure past the guard", name, err)
 		}
+	}
+}
+
+// ---- verify-provider (ADR-049 Amendment 3) --------------------------------
+
+func writeTestValidatorKey(t *testing.T) string {
+	t.Helper()
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "validator-key.pem")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestVerifyProviderArgumentValidation(t *testing.T) {
+	provider := strings.Repeat("07", 32)
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"no arguments", []string{"verify-provider"}, "usage: controlplane-admin verify-provider"},
+		{"no validator key", []string{"verify-provider", provider}, "--validator-key"},
+		{"no provider", []string{"verify-provider", "--validator-key", "k.pem"}, "usage: controlplane-admin verify-provider"},
+		{"unknown flag", []string{"verify-provider", provider, "--validator-key", "k.pem", "--bogus"}, "unknown argument"},
+		{"flag without value", []string{"verify-provider", provider, "--validator-key"}, "needs a value"},
+		{"bad provider hex", []string{"verify-provider", "zz", "--validator-key", "k.pem"}, "parse provider"},
+		{"short provider", []string{"verify-provider", "0707", "--validator-key", "k.pem"}, "want 32"},
+		{"bad timeout", []string{"verify-provider", provider, "--validator-key", "k.pem", "--timeout", "soon"}, "positive duration"},
+		{"extra argument", []string{"verify-provider", provider, provider, "--validator-key", "k.pem"}, "unexpected extra argument"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := run(c.args)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("run(%v) = %v, want an error containing %q", c.args, err, c.want)
+			}
+		})
+	}
+}
+
+func TestVerifyProviderRequiresEnvAndReadableKeys(t *testing.T) {
+	provider := strings.Repeat("07", 32)
+	t.Setenv("SUBSTRATE_RPC_URL", "")
+	err := run([]string{"verify-provider", provider, "--validator-key", "k.pem"})
+	if err == nil || !strings.Contains(err.Error(), "SUBSTRATE_RPC_URL is required") {
+		t.Fatalf("no RPC URL: %v", err)
+	}
+	server := systemChainServer(t, "OpenInfra Development")
+	t.Setenv("SUBSTRATE_RPC_URL", server.URL)
+	err = run([]string{"verify-provider", provider, "--validator-key", "/nonexistent/validator-key.pem"})
+	if err == nil || !strings.Contains(err.Error(), "validator key") {
+		t.Fatalf("a missing key file must fail before any chain write: %v", err)
+	}
+}
+
+func TestVerifyProviderRefusesNonDevChainWithNoOverride(t *testing.T) {
+	provider := "0x" + strings.Repeat("07", 32) // the 0x form is accepted
+	key := writeTestValidatorKey(t)
+	server := systemChainServer(t, "Polkadot")
+	t.Setenv("SUBSTRATE_RPC_URL", server.URL)
+	err := run([]string{"verify-provider", provider, "--validator-key", key})
+	if err == nil || !strings.Contains(err.Error(), "Polkadot") || !strings.Contains(err.Error(), "dev chain spec") {
+		t.Fatalf("a non-dev chain must be refused naming the chain, got %v", err)
+	}
+	// There is deliberately no --i-know-this-is-not-dev for this tool.
+	err = run([]string{"verify-provider", provider, "--validator-key", key, "--i-know-this-is-not-dev"})
+	if err == nil || !strings.Contains(err.Error(), "unknown argument") {
+		t.Fatalf("verify-provider must have no non-dev override, got %v", err)
 	}
 }

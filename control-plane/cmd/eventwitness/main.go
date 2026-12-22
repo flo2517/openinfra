@@ -15,12 +15,12 @@
 // verification failure so this is scriptable (e.g. by a CI job or a
 // monitoring cron), not merely a demo.
 //
+// chain_anchor verification (ADR-039 §5) runs against finalized chain state
+// through EVENTWITNESS_CHAIN_RPC_URL, using the same adapter the Control Plane
+// uses. Anchors that cannot be checked are reported as not verified.
+//
 // Deliberately out of scope for this first version, named honestly rather
-// than silently assumed: chain_anchor verification against real finalized
-// chain state (internal/eventlog.VerifyChainAnchors exists and is tested,
-// but no production ChainAnchorChecker implementation is wired in yet --
-// it needs a Substrate RPC adapter over blockchainbridge's client; tracked
-// as follow-up work, and this binary does not attempt it), persisting its
+// than silently assumed: persisting its
 // own append-only replica to disk (ADR-039 §9's "keeps its own
 // append-only copy" -- this version verifies and reports, it does not yet
 // durably store what it verified), calling RecordWitnessAck back to the
@@ -38,7 +38,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -152,6 +154,18 @@ func run() error {
 		}
 		fmt.Printf("eventwitness: verified %d events for %s/%s -- hash chain and every signature check out\n", len(entries), subjectType, subjectID)
 	}
+	// ADR-039 §5: each chain_anchor must be confirmed by real finalized chain
+	// state. Without an endpoint, or if the chain cannot be reached, the anchors
+	// are reported as NOT verified. They are never reported as a match.
+	checker, err := anchorChecker(entries, os.Getenv(chainRPCEnv))
+	if err != nil {
+		return err
+	}
+	verdict, err := verifyChainAnchors(entries, checker)
+	if err != nil {
+		return err
+	}
+	fmt.Println(verdict)
 	fmt.Printf("eventwitness: head event_id=%x sequence=%d\n", entries[len(entries)-1].EventID, entries[len(entries)-1].Sequence)
 	reportCompositeCoverage(entries, checked)
 	return nil
@@ -269,4 +283,90 @@ func connect(ctx context.Context) (controlplanev1.ControlPlaneServiceClient, fun
 		return nil, nil, fmt.Errorf("connect Control Plane: %w", err)
 	}
 	return controlplanev1.NewControlPlaneServiceClient(connection), connection.Close, nil
+}
+
+// chainRPCEnv names the Substrate RPC endpoint the witness checks anchors against.
+const chainRPCEnv = "EVENTWITNESS_CHAIN_RPC_URL"
+
+// anchorChecker builds the production chain-anchor checker when an entry
+// carries an anchor. With no anchors it returns nil: a pre-lease history
+// has nothing to check. With anchors and no endpoint it fails, so the witness
+// cannot report a match it never checked.
+func anchorChecker(entries []eventlog.Entry, endpoint string) (eventlog.ChainAnchorChecker, error) {
+	anchored := false
+	for _, entry := range entries {
+		if entry.ChainAnchor != nil {
+			anchored = true
+			break
+		}
+	}
+	if !anchored {
+		return nil, nil
+	}
+	if endpoint == "" {
+		return nil, fmt.Errorf("chain anchors NOT VERIFIED: %s is not set, so no finalized chain state can confirm them", chainRPCEnv)
+	}
+	client, err := blockchainbridge.NewRPCClient(endpoint, &http.Client{Timeout: 10 * time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("chain anchors NOT VERIFIED: %w", err)
+	}
+	return blockchainbridge.NewChainAnchorVerifier(client), nil
+}
+
+// requiresAnchor reports whether an entry must carry a chain anchor. The
+// provider-attested class always does (ADR-039 Amendment 1: each attestation
+// names a lease). A workload's events carry one from LEASE_PENDING onward
+// (ADR-039 §5), so the caller passes the first LEASE_PENDING sequence.
+func requiresAnchor(entry eventlog.Entry, firstLeasePending uint64, hasLeasePending bool) bool {
+	if entry.SubjectType == eventlog.SubjectProviderAttested {
+		return true
+	}
+	return entry.SubjectType == eventlog.SubjectWorkloadLifecycle && hasLeasePending && entry.Sequence >= firstLeasePending
+}
+
+// missingRequiredAnchors counts entries that must carry an anchor and do not.
+func missingRequiredAnchors(entries []eventlog.Entry) int {
+	var firstLeasePending uint64
+	hasLeasePending := false
+	for _, entry := range entries {
+		if entry.SubjectType == eventlog.SubjectWorkloadLifecycle && entry.EventType == "LEASE_PENDING" {
+			firstLeasePending = entry.Sequence
+			hasLeasePending = true
+			break
+		}
+	}
+	missing := 0
+	for _, entry := range entries {
+		if entry.ChainAnchor == nil && requiresAnchor(entry, firstLeasePending, hasLeasePending) {
+			missing++
+		}
+	}
+	return missing
+}
+
+// verifyChainAnchors returns the verdict line for the anchors in a history. A
+// history with no anchors at all gets an explicit third result, not silence. A
+// history where an entry that must carry an anchor has none is NOT VERIFIED. A
+// nil checker is only valid when there are no anchors.
+func verifyChainAnchors(entries []eventlog.Entry, checker eventlog.ChainAnchorChecker) (string, error) {
+	if missing := missingRequiredAnchors(entries); missing > 0 {
+		return "", fmt.Errorf("REJECTED: %d entr(y/ies) that must carry a chain anchor have none: chain anchors NOT VERIFIED", missing)
+	}
+	anchored := false
+	for _, entry := range entries {
+		if entry.ChainAnchor != nil {
+			anchored = true
+			break
+		}
+	}
+	if !anchored {
+		return "eventwitness: no chain anchor: not confirmed by the chain", nil
+	}
+	if checker == nil {
+		return "", fmt.Errorf("chain anchors NOT VERIFIED: %s is not set", chainRPCEnv)
+	}
+	if err := eventlog.VerifyChainAnchors(entries, checker); err != nil {
+		return "", fmt.Errorf("REJECTED: chain anchors NOT VERIFIED against finalized chain state: %w", err)
+	}
+	return "eventwitness: chain anchors verified against finalized chain state", nil
 }

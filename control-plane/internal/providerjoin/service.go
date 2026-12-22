@@ -293,6 +293,12 @@ func (s *Service) hasChannelBinding(ctx context.Context) bool {
 	return err == nil
 }
 
+// WaitingForValidatorVerificationMessage is CompleteJoin's FailedPrecondition
+// message while a registered provider waits for the validators to verify it
+// through a governance proposal (ADR-049 Amendment 3). Exported so the Agent's
+// message coupling is pinned by a test on both sides of the wire.
+const WaitingForValidatorVerificationMessage = "provider verification requires the validators' approval (ADR-049 Amendment 3): the validators must verify this provider through a governance proposal, then retry the join"
+
 func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.CompleteJoinRequest) (*controlplanev1.CompleteJoinResponse, error) {
 	if err := validateCompleteJoin(request); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -394,6 +400,17 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 				// join retry then sees the provider Active on chain.
 				return nil, status.Error(codes.FailedPrecondition,
 					"provider activation requires the provider's own activate (ADR-049); the Agent submits it, then retry")
+			}
+			if errors.Is(registerErr, blockchainbridge.ErrVerificationGoverned) {
+				// ADR-049 Amendment 3 (issue #337): Registered -> Verified is a
+				// governance act. The Control Plane signs no Sudo call and cannot
+				// verify the provider; the validators must, through a proposal.
+				// A waiting state (FailedPrecondition, like the other
+				// self-service waits), not a chain failure. The wording avoids
+				// "bond", "own activate" and "own register_provider": the Agent
+				// matches those substrings to pick its next step.
+				return nil, status.Error(codes.FailedPrecondition,
+					WaitingForValidatorVerificationMessage)
 			}
 			return nil, status.Error(codes.Unavailable, "provider registration is not finalized")
 		}

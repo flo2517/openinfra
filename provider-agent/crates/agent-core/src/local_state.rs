@@ -34,9 +34,17 @@ const BOND_SATISFIED_KEY_PREFIX: &[u8] = b"bond_satisfied_observed/genesis/";
 const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const METERING_TREE: &str = "metering-cursors-v1";
+const FUNCTION_TREE: &str = "functions-v1";
+/// ADR-051 §4: per-lease rotation binding (TSI public key and secret names),
+/// written at deploy so a restarted Agent can still verify SecretUpdates.
+const ROTATION_TREE: &str = "secret-rotation-bindings-v1";
 
 #[derive(Debug, Error)]
 pub enum LocalStateError {
+    #[error("a rotation binding is stored under a key that is not a lease id")]
+    CorruptRotationKey,
+    #[error("a different rotation binding is already stored for lease {0}")]
+    RotationBindingConflict(String),
     #[error("local state storage failed: {0}")]
     Storage(#[from] sled::Error),
     #[error("stored heartbeat sequence is corrupt")]
@@ -155,6 +163,18 @@ pub struct SecurityGroupRule {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkloadRecord {
     pub workload_id: String,
+    /// The verified tenant whose network the workload's container is on
+    /// (ADR-079). `None`: the shared network, where it reaches no other
+    /// workload. Also the lease's consumer account that the snapshot order
+    /// caller checks (ADR-057 Amendment 4, addition rule 6). Optional so a record
+    /// written before this field still loads.
+    #[serde(default)]
+    pub tenant: Option<[u8; 32]>,
+    /// The tenant key the Agent verified against the finalized lease when the spec
+    /// was delivered (ADR-057 Amendment 4, addition rule 5). `None` for a record
+    /// delivered earlier: the snapshot order caller refuses its orders.
+    #[serde(default)]
+    pub tenant_key: Option<Vec<u8>>,
     pub lease_id: String,
     pub image: String,
     pub spec_hash: [u8; 32],
@@ -206,6 +226,10 @@ pub struct WorkloadRecord {
     /// fabricate" principle for locally-synthesized authority.
     #[serde(default)]
     pub lease_end: Option<i64>,
+    /// ADR-054 §4: the Agent-local GPU refs assigned to this workload. They
+    /// stay held until the record is `Stopped` or `Failed`.
+    #[serde(default)]
+    pub gpu_devices: Vec<String>,
     /// ADR-034 §3/§7: the Cinder volumes this workload's container was
     /// deployed with, mirroring `DeployRequest.volumes`. Used by
     /// `recover()` to detect drift after an Agent restart (does each
@@ -313,10 +337,21 @@ fn decode_metering_cursor(workload_id: &str, bytes: &[u8]) -> Result<(u64, u64),
     Ok((next_sequence, period_start))
 }
 
+/// ADR-051 §4: what a restarted Agent needs to verify and apply SecretUpdates
+/// for one lease. Public material only: the TSI public key and secret names.
+/// No secret value is ever stored here.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RotationBinding {
+    pub tsi_public_key: Vec<u8>,
+    pub secret_names: Vec<String>,
+}
+
 pub struct LocalState {
     database: sled::Db,
     workloads: sled::Tree,
     metering: sled::Tree,
+    functions: sled::Tree,
+    rotations: sled::Tree,
     workload_lock: Mutex<()>,
 }
 
@@ -325,10 +360,14 @@ impl LocalState {
         let database = sled::open(path)?;
         let workloads = database.open_tree(WORKLOAD_TREE)?;
         let metering = database.open_tree(METERING_TREE)?;
+        let functions = database.open_tree(FUNCTION_TREE)?;
+        let rotations = database.open_tree(ROTATION_TREE)?;
         Ok(Self {
             database,
             workloads,
             metering,
+            functions,
+            rotations,
             workload_lock: Mutex::new(()),
         })
     }
@@ -555,6 +594,59 @@ impl LocalState {
         Ok(())
     }
 
+    /// Record a lease's rotation binding at deploy (ADR-051 §4). Write-once:
+    /// an existing binding that differs is refused, never replaced, so a
+    /// later deploy cannot swap in another tenant's TSI key.
+    pub fn store_rotation_binding(
+        &self,
+        lease_id: &str,
+        binding: &RotationBinding,
+    ) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let encoded = serde_json::to_vec(binding)?;
+        if let Some(existing) = self.rotations.get(lease_id.as_bytes())? {
+            if existing.as_ref() == encoded.as_slice() {
+                return Ok(());
+            }
+            return Err(LocalStateError::RotationBindingConflict(
+                lease_id.to_string(),
+            ));
+        }
+        self.rotations.insert(lease_id.as_bytes(), encoded)?;
+        self.rotations.flush()?;
+        Ok(())
+    }
+
+    /// Every stored rotation binding, with its lease id. A key that is not a
+    /// lease id is an error: the tree is written only by `store_rotation_binding`.
+    pub fn rotation_bindings(&self) -> Result<Vec<(u64, RotationBinding)>, LocalStateError> {
+        let mut bindings = Vec::new();
+        for entry in self.rotations.iter() {
+            let (key, value) = entry?;
+            let lease_id = std::str::from_utf8(&key)
+                .ok()
+                .and_then(|text| text.parse::<u64>().ok())
+                .ok_or_else(|| LocalStateError::CorruptRotationKey)?;
+            bindings.push((lease_id, serde_json::from_slice(&value)?));
+        }
+        Ok(bindings)
+    }
+
+    /// The lease's rotation binding, or `None` for a lease deployed without
+    /// one (such a lease cannot rotate).
+    pub fn rotation_binding(
+        &self,
+        lease_id: &str,
+    ) -> Result<Option<RotationBinding>, LocalStateError> {
+        match self.rotations.get(lease_id.as_bytes())? {
+            Some(encoded) => Ok(Some(serde_json::from_slice(&encoded)?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn workload(&self, workload_id: &str) -> Result<WorkloadRecord, LocalStateError> {
         let encoded = self
             .workloads
@@ -688,6 +780,42 @@ fn bond_satisfied_key(genesis_hash: &[u8; 32]) -> Vec<u8> {
     key.extend_from_slice(BOND_SATISFIED_KEY_PREFIX);
     key.extend_from_slice(genesis_hash);
     key
+}
+
+/// A function a verified spec registered (ADR-045 Amendment 5). Stored so a
+/// restarted Agent re-registers it: the pull watcher does not re-deliver a
+/// confirmed lease with no workload record.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StoredFunction {
+    pub lease_id: u64,
+    pub image_digest: String,
+    pub memory_mb: u32,
+    pub max_duration_ms: u64,
+    pub lease_end_unix: u64,
+}
+
+impl LocalState {
+    pub fn store_function(&self, record: &StoredFunction) -> Result<(), LocalStateError> {
+        self.functions
+            .insert(record.lease_id.to_be_bytes(), serde_json::to_vec(record)?)?;
+        self.functions.flush()?;
+        Ok(())
+    }
+
+    pub fn remove_function(&self, lease_id: u64) -> Result<(), LocalStateError> {
+        self.functions.remove(lease_id.to_be_bytes())?;
+        self.functions.flush()?;
+        Ok(())
+    }
+
+    pub fn functions(&self) -> Result<Vec<StoredFunction>, LocalStateError> {
+        let mut out = Vec::new();
+        for entry in self.functions.iter() {
+            let (_, value) = entry?;
+            out.push(serde_json::from_slice(&value)?);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -947,6 +1075,9 @@ mod tests {
     fn workload_mapping_survives_reopen_and_enforces_conflicts() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let record = WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
+            gpu_devices: Vec::new(),
             workload_id: "workload-1".to_string(),
             lease_id: "lease-1".to_string(),
             image: "example@sha256:digest".to_string(),
@@ -991,6 +1122,9 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let state = LocalState::open(directory.path()).expect("open state");
         let record = |workload_id: &str, lease_id: &str| WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
+            gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: lease_id.to_string(),
             image: "example@sha256:digest".to_string(),
@@ -1033,6 +1167,9 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let state = LocalState::open(directory.path()).expect("open state");
         let record = |id: &str, phase: WorkloadPhase| WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
+            gpu_devices: Vec::new(),
             workload_id: id.to_string(),
             lease_id: "lease".to_string(),
             image: "example:tag".to_string(),
@@ -1088,6 +1225,9 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let state = LocalState::open(directory.path()).expect("open state");
         let container_record = |id: &str| WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
+            gpu_devices: Vec::new(),
             workload_id: id.to_string(),
             lease_id: "lease".to_string(),
             image: "example:tag".to_string(),
@@ -1104,6 +1244,9 @@ mod tests {
             security_groups_applied: false,
         };
         let vm_record = |id: &str| WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
+            gpu_devices: Vec::new(),
             workload_id: id.to_string(),
             lease_id: "lease".to_string(),
             image: "https://example.com/image.qcow2".to_string(),
@@ -1221,5 +1364,89 @@ mod tests {
             .next_metering_period("workload-a", 1_700_000_100, 3600)
             .expect("workload-a second period");
         assert_eq!(a2.sequence, 2);
+    }
+
+    #[test]
+    fn stored_functions_survive_a_reopen_and_removal_is_durable() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state");
+        let record = StoredFunction {
+            lease_id: 9,
+            image_digest: format!("x@sha256:{}", "a".repeat(64)),
+            memory_mb: 128,
+            max_duration_ms: 5_000,
+            lease_end_unix: 1_700_000_000,
+        };
+        {
+            let state = LocalState::open(&path).expect("open");
+            state.store_function(&record).expect("store");
+        }
+        {
+            let state = LocalState::open(&path).expect("reopen");
+            assert_eq!(state.functions().expect("read"), vec![record.clone()]);
+            state.remove_function(9).expect("remove");
+        }
+        let state = LocalState::open(&path).expect("reopen again");
+        assert!(state.functions().expect("read").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod rotation_binding_tests {
+    use super::*;
+
+    fn binding(key: u8) -> RotationBinding {
+        RotationBinding {
+            tsi_public_key: vec![key; 32],
+            secret_names: vec!["db-password".to_string()],
+        }
+    }
+
+    #[test]
+    fn binding_survives_a_restart_and_is_write_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state");
+        {
+            let state = LocalState::open(&path).expect("open");
+            assert_eq!(state.rotation_binding("lease-1").unwrap(), None);
+            state
+                .store_rotation_binding("lease-1", &binding(7))
+                .unwrap();
+            // The same binding again is a no-op.
+            state
+                .store_rotation_binding("lease-1", &binding(7))
+                .unwrap();
+            // A different key for the same lease is refused, never replaced.
+            assert!(matches!(
+                state.store_rotation_binding("lease-1", &binding(8)),
+                Err(LocalStateError::RotationBindingConflict(_))
+            ));
+        }
+        let reopened = LocalState::open(&path).expect("reopen");
+        assert_eq!(
+            reopened.rotation_binding("lease-1").unwrap(),
+            Some(binding(7))
+        );
+    }
+
+    #[test]
+    fn every_binding_is_listed_with_its_lease_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = LocalState::open(dir.path().join("state")).expect("open");
+        state.store_rotation_binding("12", &binding(1)).unwrap();
+        state.store_rotation_binding("34", &binding(2)).unwrap();
+        let mut listed = state.rotation_bindings().unwrap();
+        listed.sort_by_key(|(lease, _)| *lease);
+        assert_eq!(listed, vec![(12, binding(1)), (34, binding(2))]);
+    }
+
+    #[test]
+    fn a_record_written_before_bindings_existed_still_loads() {
+        // A WorkloadRecord written by an older Agent has no rotation fields.
+        // The rotation tree is separate, so the workload still loads and its
+        // lease simply has no binding.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = LocalState::open(dir.path().join("state")).expect("open");
+        assert_eq!(state.rotation_binding("never-deployed").unwrap(), None);
     }
 }

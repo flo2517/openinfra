@@ -41,6 +41,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/openinfra/network/internal/pki"
+	"github.com/openinfra/network/internal/workloadapi"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 	"google.golang.org/grpc"
@@ -67,8 +68,14 @@ func run(args []string) error {
 	// unrelated TLS/dial error would otherwise mask the actual mistake.
 	switch args[0] {
 	case "submit":
-		if len(args) != 6 {
-			return errors.New("usage: workloadctl submit <image@sha256:digest> <cpu-cores> <ram-mb> <storage-gb> <duration-seconds>")
+		// Five positional arguments, then optional `--zone <zone>` and
+		// `--profile <name>` in any order: options are validated here, before
+		// connect(), so a typo is reported as a usage error.
+		if len(args) < 6 {
+			return errors.New(submitUsage)
+		}
+		if _, _, err := submitOptions(args[6:]); err != nil {
+			return err
 		}
 	case "get":
 		if len(args) != 2 {
@@ -96,7 +103,11 @@ func run(args []string) error {
 
 	switch args[0] {
 	case "submit":
-		return submit(ctx, client, apiKey, args[1], args[2], args[3], args[4], args[5])
+		zone, profile, err := submitOptions(args[6:])
+		if err != nil {
+			return err
+		}
+		return submit(ctx, client, apiKey, args[1], args[2], args[3], args[4], args[5], zone, profile)
 	case "get":
 		return get(ctx, client, apiKey, args[1])
 	case "stop":
@@ -106,8 +117,39 @@ func run(args []string) error {
 	}
 }
 
+// submitUsage is the one usage line for submit; it names both options.
+const submitUsage = "usage: workloadctl submit <image@sha256:digest> <cpu-cores> <ram-mb> <storage-gb> <duration-seconds> [--zone <zone>] [--profile compute-intensive|memory-intensive|storage-intensive|latency-sensitive]"
+
+// submitOptions parses the optional trailing `--zone <zone>` and
+// `--profile <name>` pairs of a submit command, in any order. Unknown flags,
+// a flag without a value, and an unknown profile are refused. The zone is
+// WorkloadConstraints.required_zone, a hard placement filter, so a suite can
+// steer a workload to the disposable Agent that declared that zone. The
+// profile defaults to the value submit always used before the flag existed.
+func submitOptions(extra []string) (string, sharedv1.WorkloadProfile, error) {
+	var zone, profileName string
+	for i := 0; i < len(extra); i += 2 {
+		if i+1 >= len(extra) || extra[i+1] == "" {
+			return "", 0, errors.New(submitUsage)
+		}
+		switch extra[i] {
+		case "--zone":
+			zone = extra[i+1]
+		case "--profile":
+			profileName = extra[i+1]
+		default:
+			return "", 0, errors.New(submitUsage)
+		}
+	}
+	profile, err := workloadapi.ParseProfile(profileName)
+	if err != nil {
+		return "", 0, err
+	}
+	return zone, profile, nil
+}
+
 func usageError() error {
-	return errors.New("usage: workloadctl {submit <image@sha256:digest> <cpu-cores> <ram-mb> <storage-gb> <duration-seconds> | get <workload-id> | stop <workload-id>}")
+	return errors.New("usage: workloadctl {submit <image@sha256:digest> <cpu-cores> <ram-mb> <storage-gb> <duration-seconds> [--zone <zone>] [--profile <name>] | get <workload-id> | stop <workload-id>}")
 }
 
 // connect dials the Control Plane over mTLS using the same
@@ -196,7 +238,7 @@ func withAuth(ctx context.Context, apiKey string) context.Context {
 	return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+apiKey)
 }
 
-func submit(ctx context.Context, client controlplanev1.ControlPlaneServiceClient, apiKey, image, cpuArg, ramArg, storageArg, durationArg string) error {
+func submit(ctx context.Context, client controlplanev1.ControlPlaneServiceClient, apiKey, image, cpuArg, ramArg, storageArg, durationArg, zone string, profile sharedv1.WorkloadProfile) error {
 	cpu, err := parseFloat32(cpuArg, "cpu-cores")
 	if err != nil {
 		return err
@@ -221,10 +263,10 @@ func submit(ctx context.Context, client controlplanev1.ControlPlaneServiceClient
 		Image:     image,
 		Definition: &sharedv1.WorkloadDefinition{
 			WorkloadId: workloadID,
-			// COMPUTE_INTENSIVE is an arbitrary but valid choice --
-			// this tool doesn't yet need to distinguish profiles; a
-			// profile of UNSPECIFIED is rejected by validateSubmission.
-			Profile: sharedv1.WorkloadProfile_WORKLOAD_PROFILE_COMPUTE_INTENSIVE,
+			// --profile picks the workload profile; without it the value is
+			// COMPUTE_INTENSIVE, as before the flag existed. UNSPECIFIED is
+			// rejected by validateSubmission, so submitOptions never returns it.
+			Profile: profile,
 			Requirements: &sharedv1.ResourceRequirements{
 				Cpu:       cpu,
 				RamMb:     ramMB,
@@ -232,6 +274,9 @@ func submit(ctx context.Context, client controlplanev1.ControlPlaneServiceClient
 			},
 			DurationSeconds: duration,
 		},
+	}
+	if zone != "" {
+		request.Definition.Constraints = &sharedv1.WorkloadConstraints{RequiredZone: zone}
 	}
 
 	callCtx, cancel := context.WithTimeout(withAuth(ctx, apiKey), 15*time.Second)

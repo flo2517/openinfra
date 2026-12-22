@@ -19,6 +19,11 @@ pub mod openinfra {
             tonic::include_proto!("openinfra.agent.v1");
         }
     }
+    pub mod functions {
+        pub mod v1 {
+            tonic::include_proto!("openinfra.functions.v1");
+        }
+    }
     pub mod controlplane {
         pub mod v1 {
             tonic::include_proto!("openinfra.controlplane.v1");
@@ -26,6 +31,8 @@ pub mod openinfra {
     }
 }
 
+pub mod functions;
+pub mod functionsweep;
 pub mod secrets;
 pub mod specdelivery;
 
@@ -498,6 +505,24 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         &self,
         request: Request<DeployRequest>,
     ) -> Result<Response<DeployResponse>, Status> {
+        // ADR-077 F17-3: the push path skips the spec admission, so an image-layers
+        // block is refused here outright until the mirror is wired.
+        if request.get_ref().image_layers.is_some() {
+            return Err(Status::failed_precondition(
+                "image layers (field 17) are not supported by this Agent yet",
+            ));
+        }
+        // ADR-057 Amendment 4: a tenant key arrives only through a verified spec (field 20),
+        // so the push path refuses it, as it refuses field 19.
+        if !request.get_ref().tenant_public_key.is_empty() {
+            return Err(Status::failed_precondition(
+                "a tenant public key (field 20) is accepted only in a verified spec, not on the push path",
+            ));
+        }
+        // ADR-058 (tenant side, amendment 3): the database block is refused on the push path too.
+        if let Err(message) = secrets::refuse_database_block(request.get_ref().database.as_ref()) {
+            return Err(Status::failed_precondition(message));
+        }
         // ADR-028 §2: refuse all new work while disconnected -- checked
         // before touching the event bus or the request body at all, so
         // this never depends on the executor/Docker being reachable
@@ -1057,11 +1082,14 @@ enum PreDeployRefusal {
     /// Control-Plane-pushes-another-provider's-lease case, ADR-044's threat
     /// table).
     LeaseProviderMismatch,
-    /// Check 1: the lease state is not Active -- only Active authorizes
-    /// deployment (design §3.3's J3 strictness: both lease paths pass
-    /// EnsureLeaseActive before dispatch, so every legitimate push finds an
-    /// Active lease).
-    LeaseNotActive(String),
+    /// Check 1: the lease state is neither `Created` nor `Active` -- a
+    /// `Completed`, `Expired` or `Disputed` lease authorizes nothing. Since
+    /// ADR-045 Amendment 2 the lease is still `Created` when the push
+    /// arrives (the Control Plane no longer activates it with a root key;
+    /// the Agent's own provider-signed `activate_lease` follows the local
+    /// RUNNING), so `Created | Active` both pass, exactly as the pull path
+    /// already accepts them.
+    LeaseNotLive(String),
     /// Check 1: the finalized block number is at or past the lease's `end`.
     LeaseExpired { finalized: u64, end: u32 },
     /// Check 2: `workload_definition` is empty -- the field is the hashed
@@ -1107,7 +1135,7 @@ impl PreDeployRefusal {
             Self::VerificationError(_) => "verification_error",
             Self::LeaseAbsent(_) => "lease_absent",
             Self::LeaseProviderMismatch => "lease_provider_mismatch",
-            Self::LeaseNotActive(_) => "lease_not_active",
+            Self::LeaseNotLive(_) => "lease_not_live",
             Self::LeaseExpired { .. } => "lease_expired",
             Self::WorkloadDefinitionMissing => "workload_definition_missing",
             Self::ResourceHashMismatch(_) => "resource_hash_mismatch",
@@ -1127,7 +1155,7 @@ impl PreDeployRefusal {
             Self::LeaseProviderMismatch => {
                 "the finalized lease names a different provider than this Agent".to_string()
             }
-            Self::LeaseNotActive(reason) => reason.clone(),
+            Self::LeaseNotLive(reason) => reason.clone(),
             Self::LeaseExpired { finalized, end } => {
                 format!("finalized block {finalized} is at or past the lease's end ({end})")
             }
@@ -1194,7 +1222,7 @@ async fn run_predeploy_verification(
     // The on-chain lease id: DeployRequest.lease_id carries the decimal
     // string of the u64 the Control Plane's bridge registered (the
     // orchestrator itself parses it with strconv.ParseUint before
-    // EnsureLeaseActive). An unparseable id can never match a finalized
+    // dispatching). An unparseable id can never match a finalized
     // lease: folded into lease_absent with the reason named.
     let lease_id: u64 = req.lease_id.parse().map_err(|_| {
         PreDeployRefusal::LeaseAbsent(format!(
@@ -1219,9 +1247,16 @@ async fn run_predeploy_verification(
     if lease.provider != *account {
         return Err(PreDeployRefusal::LeaseProviderMismatch);
     }
-    if lease.state != agent_chain::codec::LeaseState::Active {
-        return Err(PreDeployRefusal::LeaseNotActive(format!(
-            "lease state is {:?}: only Active authorizes deployment",
+    // ADR-045 Amendment 2: `Created` is live too -- the provider activates
+    // the lease itself after the workload is RUNNING (submit.rs), so the
+    // Control Plane's push finds it `Created`. Only terminal/disputed
+    // states are refused.
+    if !matches!(
+        lease.state,
+        agent_chain::codec::LeaseState::Created | agent_chain::codec::LeaseState::Active
+    ) {
+        return Err(PreDeployRefusal::LeaseNotLive(format!(
+            "lease state is {:?}: only a Created or Active lease authorizes deployment",
             lease.state
         )));
     }
@@ -1606,7 +1641,9 @@ mod tests {
         let request = Request::new(DeployRequest {
             workload_id: "11111111-1111-1111-1111-111111111111".to_string(),
             lease_id: "11111111-1111-1111-1111-111111111111".to_string(),
-            image: "busybox:1.36".to_string(),
+            image:
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                    .to_string(),
             limits: None,
             lease_end: None,
             ..Default::default()
@@ -1644,7 +1681,9 @@ mod tests {
         let request = Request::new(DeployRequest {
             workload_id: "11111111-1111-1111-1111-111111111111".to_string(),
             lease_id: "11111111-1111-1111-1111-111111111111".to_string(),
-            image: "busybox:1.36".to_string(),
+            image:
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                    .to_string(),
             limits: None,
             lease_end: None,
             ..Default::default()
@@ -1665,7 +1704,7 @@ mod tests {
             .deploy(Request::new(DeployRequest {
                 workload_id: "11111111-1111-1111-1111-111111111111".to_string(),
                 lease_id: "1".to_string(),
-                image: "busybox:1.36".to_string(),
+                image: "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
                 secrets: vec![SecretFile {
                     name: "db-password".to_string(),
                     value: b"CANARY-VALUE-123".to_vec(),
@@ -1677,6 +1716,30 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert!(status.message().contains("ADR-051"), "{}", status.message());
         assert!(!status.message().contains("CANARY-VALUE-123"));
+    }
+
+    /// ADR-057 Amendment 4: a tenant key arrives only through a verified spec. A push
+    /// carrying field 20 is refused before it reaches the executor.
+    #[tokio::test]
+    async fn deploy_over_the_push_path_refuses_a_tenant_key_and_never_reaches_the_executor() {
+        let (identity, _dir) = test_identity();
+        let (server, _dir) = test_server(identity);
+        let status = server
+            .deploy(Request::new(DeployRequest {
+                workload_id: "22222222-2222-2222-2222-222222222222".to_string(),
+                lease_id: "1".to_string(),
+                image: "busybox:1.36".to_string(),
+                tenant_public_key: vec![7u8; 1984],
+                ..Default::default()
+            }))
+            .await
+            .expect_err("a push carrying a tenant key must be refused");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            status.message().contains("field 20"),
+            "{}",
+            status.message()
+        );
     }
 
     #[tokio::test]
@@ -1732,7 +1795,9 @@ mod tests {
         let request = Request::new(DeployRequest {
             workload_id: "11111111-1111-1111-1111-111111111111".to_string(),
             lease_id: "11111111-1111-1111-1111-111111111111".to_string(),
-            image: "busybox:1.36".to_string(),
+            image:
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                    .to_string(),
             limits: None,
             lease_end: None,
             ..Default::default()
@@ -2534,6 +2599,7 @@ mod tests {
 
     fn limits(cpu_cores: f32, memory_mb: i64, egress_mbps: i32) -> ResourceLimits {
         ResourceLimits {
+            gpu_count: 0,
             cpu_cores,
             memory_mb,
             egress_mbps,
@@ -2542,9 +2608,14 @@ mod tests {
 
     fn workload_record(workload_id: &str, lease_id: &str, phase: WorkloadPhase) -> WorkloadRecord {
         WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
+            gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: lease_id.to_string(),
-            image: "busybox:1.36".to_string(),
+            image:
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                    .to_string(),
             spec_hash: [0x42; 32],
             container_id: Some(format!("container-{workload_id}")),
             vm_handle: None,
@@ -2687,7 +2758,7 @@ mod tests {
             Request::new(deploy_request(
                 "workload-7",
                 "7",
-                "busybox:1.36",
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 definition(2.0, 4096, None),
                 None,
             )),
@@ -2727,7 +2798,7 @@ mod tests {
             server.deploy(Request::new(deploy_request(
                 "workload-7",
                 "7",
-                "busybox:1.36",
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 definition(2.0, 4096, None),
                 None,
             ))),
@@ -2773,7 +2844,7 @@ mod tests {
             Request::new(deploy_request(
                 "workload-7",
                 "7",
-                "busybox:1.36",
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 definition(2.0, 4096, None),
                 None,
             )),
@@ -2799,7 +2870,7 @@ mod tests {
             Request::new(deploy_request(
                 "workload-7",
                 "not-a-u64",
-                "busybox:1.36",
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 definition(2.0, 4096, None),
                 None,
             )),
@@ -2820,7 +2891,11 @@ mod tests {
         let (identity, _dir) = test_identity();
         let account = account_of(&identity).await;
         let definition = definition(2.0, 4096, None);
-        let mut lease = lease_for(account, &definition, "busybox:1.36");
+        let mut lease = lease_for(
+            account,
+            &definition,
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        );
         lease.provider = [0x99; 32];
         let chain = Arc::new(MockChain::new());
         chain.with_lease(7, &lease);
@@ -2835,7 +2910,7 @@ mod tests {
             Request::new(deploy_request(
                 "workload-7",
                 "7",
-                "busybox:1.36",
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 definition,
                 None,
             )),
@@ -2845,39 +2920,84 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lease_that_is_not_active_is_refused_by_name() {
-        // Only Active authorizes deployment (design §3.3's J3 strictness:
-        // both lease paths pass EnsureLeaseActive before dispatch).
+    async fn a_created_lease_passes_check_one_and_deploys() {
+        // ADR-045 Amendment 2: the Control Plane no longer activates the
+        // lease before dispatching, so the push finds it `Created`. Check 1
+        // accepts it (the Agent's own provider-signed `activate_lease`
+        // follows the local RUNNING); the deploy reaches the executor.
         let (identity, _dir) = test_identity();
         let account = account_of(&identity).await;
         let definition = definition(2.0, 4096, None);
-        let mut lease = lease_for(account, &definition, "busybox:1.36");
+        let mut lease = lease_for(
+            account,
+            &definition,
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        );
         lease.state = LeaseState::Created;
         let chain = Arc::new(MockChain::new());
         chain.with_lease(7, &lease);
-        let (server, _receiver, _state_dir) = verify_test_server(
+        let (server, receiver, _state_dir) = verify_test_server(
             identity,
             Some(chain as Arc<dyn ChainVerifier>),
             None,
             AgentConfig::default(),
         );
-        let status = expect_named_refusal(
-            &server,
+        let response = drive_deploy(
+            server,
+            receiver,
             Request::new(deploy_request(
                 "workload-7",
                 "7",
-                "busybox:1.36",
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 definition,
                 None,
             )),
-            "lease_not_active",
         )
-        .await;
-        assert!(
-            status.message().contains("Created"),
-            "the actual state is named: {}",
-            status.message()
-        );
+        .await
+        .expect("a Created lease authorizes the push");
+        assert!(response.success);
+    }
+
+    #[tokio::test]
+    async fn a_terminal_or_disputed_lease_is_refused_by_name() {
+        // Completed, Expired and Disputed authorize nothing: refused as
+        // lease_not_live with the actual state named.
+        for state in [
+            LeaseState::Completed,
+            LeaseState::Expired,
+            LeaseState::Disputed,
+        ] {
+            let (identity, _dir) = test_identity();
+            let account = account_of(&identity).await;
+            let definition = definition(2.0, 4096, None);
+            let mut lease = lease_for(account, &definition, "busybox:1.36");
+            lease.state = state;
+            let chain = Arc::new(MockChain::new());
+            chain.with_lease(7, &lease);
+            let (server, _receiver, _state_dir) = verify_test_server(
+                identity,
+                Some(chain as Arc<dyn ChainVerifier>),
+                None,
+                AgentConfig::default(),
+            );
+            let status = expect_named_refusal(
+                &server,
+                Request::new(deploy_request(
+                    "workload-7",
+                    "7",
+                    "busybox:1.36",
+                    definition,
+                    None,
+                )),
+                "lease_not_live",
+            )
+            .await;
+            assert!(
+                status.message().contains(&format!("{state:?}")),
+                "the actual state is named: {}",
+                status.message()
+            );
+        }
     }
 
     #[tokio::test]
@@ -2886,7 +3006,11 @@ mod tests {
         let (identity, _dir) = test_identity();
         let account = account_of(&identity).await;
         let definition = definition(2.0, 4096, None);
-        let mut lease = lease_for(account, &definition, "busybox:1.36");
+        let mut lease = lease_for(
+            account,
+            &definition,
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        );
         lease.end = 50; // finalized head is 100
         let chain = Arc::new(MockChain::new());
         chain.with_lease(7, &lease);
@@ -2901,7 +3025,7 @@ mod tests {
             Request::new(deploy_request(
                 "workload-7",
                 "7",
-                "busybox:1.36",
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 definition,
                 None,
             )),
@@ -2921,7 +3045,11 @@ mod tests {
         let chain = Arc::new(MockChain::new());
         chain.with_lease(
             7,
-            &lease_for(account, &definition(2.0, 4096, None), "busybox:1.36"),
+            &lease_for(
+                account,
+                &definition(2.0, 4096, None),
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            ),
         );
         let (server, _receiver, _state_dir) = verify_test_server(
             identity,
@@ -2934,7 +3062,7 @@ mod tests {
             Request::new(deploy_request(
                 "workload-7",
                 "7",
-                "busybox:1.36",
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 Vec::new(),
                 None,
             )),
@@ -2951,7 +3079,14 @@ mod tests {
         let account = account_of(&identity).await;
         let definition = definition(2.0, 4096, None);
         let chain = Arc::new(MockChain::new());
-        chain.with_lease(7, &lease_for(account, &definition, "busybox:1.36"));
+        chain.with_lease(
+            7,
+            &lease_for(
+                account,
+                &definition,
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            ),
+        );
         let (server, _receiver, _state_dir) = verify_test_server(
             identity,
             Some(chain as Arc<dyn ChainVerifier>),
@@ -2980,7 +3115,14 @@ mod tests {
         let account = account_of(&identity).await;
         let definition = definition(2.0, 4096, None);
         let chain = Arc::new(MockChain::new());
-        chain.with_lease(7, &lease_for(account, &definition, "busybox:1.36"));
+        chain.with_lease(
+            7,
+            &lease_for(
+                account,
+                &definition,
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            ),
+        );
         let mut tampered = definition.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0xFF;
@@ -2995,7 +3137,7 @@ mod tests {
             Request::new(deploy_request(
                 "workload-7",
                 "7",
-                "busybox:1.36",
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 tampered,
                 None,
             )),
@@ -3019,8 +3161,13 @@ mod tests {
         chain.with_lease(7, &lease_for(account, &definition, "file:///vm.qcow2"));
 
         // Variant 1: a non-empty `image` on a RUNTIME_VM request.
-        let mut request =
-            deploy_request("workload-7", "7", "busybox:1.36", definition.clone(), None);
+        let mut request = deploy_request(
+            "workload-7",
+            "7",
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            definition.clone(),
+            None,
+        );
         request.runtime = 2; // RUNTIME_VM
         request.vm = Some(proto::VmSpec {
             vm_image_url: "file:///vm.qcow2".to_string(),
@@ -3139,7 +3286,7 @@ mod tests {
             // A fresh chain per case: the lease commits the case's own
             // definition bytes (check 2 passes; check 3 is what fires).
             let chain = Arc::new(MockChain::new());
-            chain.with_lease(7, &lease_for(account, &case_definition, "busybox:1.36"));
+            chain.with_lease(7, &lease_for(account, &case_definition, "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111"));
             let (server, _receiver, _state_dir) = verify_test_server(
                 identity.clone(),
                 Some(chain as Arc<dyn ChainVerifier>),
@@ -3151,7 +3298,7 @@ mod tests {
                 Request::new(deploy_request(
                     "workload-7",
                     "7",
-                    "busybox:1.36",
+                    "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                     case_definition,
                     Some(case_limits),
                 )),
@@ -3180,7 +3327,14 @@ mod tests {
         // on-chain record -- not the definition -- is the bound that fires.
         let definition = definition(4.0, 8192, None);
         let chain = Arc::new(MockChain::new());
-        chain.with_lease(7, &lease_for(account, &definition, "busybox:1.36"));
+        chain.with_lease(
+            7,
+            &lease_for(
+                account,
+                &definition,
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            ),
+        );
         chain.with_scheduled(
             7,
             &SchedulingRecord {
@@ -3206,7 +3360,7 @@ mod tests {
             Request::new(deploy_request(
                 "workload-7",
                 "7",
-                "busybox:1.36",
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 definition.clone(),
                 Some(limits(1.5, 2048, 0)),
             )),
@@ -3227,7 +3381,7 @@ mod tests {
             Request::new(deploy_request(
                 "workload-7",
                 "7",
-                "busybox:1.36",
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 definition.clone(),
                 Some(limits(1.5006, 2048, 0)),
             )),
@@ -3252,7 +3406,7 @@ mod tests {
             Request::new(deploy_request(
                 "workload-7",
                 "7",
-                "busybox:1.36",
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 definition,
                 Some(limits(1.0, 2049, 0)),
             )),
@@ -3273,7 +3427,14 @@ mod tests {
         let account = account_of(&identity).await;
         let definition = definition(2.0, 4096, None);
         let chain = Arc::new(MockChain::new());
-        chain.with_lease(7, &lease_for(account, &definition, "busybox:1.36"));
+        chain.with_lease(
+            7,
+            &lease_for(
+                account,
+                &definition,
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            ),
+        );
         chain.with_confirmation(7, 42);
         let (server, _receiver, _state_dir) = verify_test_server(
             identity,
@@ -3286,7 +3447,7 @@ mod tests {
             Request::new(deploy_request(
                 "workload-7",
                 "7",
-                "busybox:1.36",
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 definition,
                 None,
             )),
@@ -3303,7 +3464,14 @@ mod tests {
         let account = account_of(&identity).await;
         let definition = definition(2.0, 4096, None);
         let chain = Arc::new(MockChain::new());
-        chain.with_lease(7, &lease_for(account, &definition, "busybox:1.36"));
+        chain.with_lease(
+            7,
+            &lease_for(
+                account,
+                &definition,
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            ),
+        );
         chain.with_confirmation(7, 42);
         let (server, _receiver, state_dir) = verify_test_server(
             identity,
@@ -3323,7 +3491,7 @@ mod tests {
             Request::new(deploy_request(
                 "workload-7",
                 "7",
-                "busybox:1.36",
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 definition,
                 None,
             )),
@@ -3342,7 +3510,14 @@ mod tests {
         let account = account_of(&identity).await;
         let definition = definition(2.0, 4096, None);
         let chain = Arc::new(MockChain::new());
-        chain.with_lease(7, &lease_for(account, &definition, "busybox:1.36"));
+        chain.with_lease(
+            7,
+            &lease_for(
+                account,
+                &definition,
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            ),
+        );
         let (server, _receiver, _state_dir) = verify_test_server(
             identity,
             Some(chain as Arc<dyn ChainVerifier>),
@@ -3361,7 +3536,7 @@ mod tests {
             Request::new(deploy_request(
                 "workload-7",
                 "7",
-                "busybox:1.36",
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 definition,
                 None,
             )),
@@ -3382,7 +3557,14 @@ mod tests {
         let account = account_of(&identity).await;
         let definition = definition(2.0, 4096, None);
         let chain = Arc::new(MockChain::new());
-        chain.with_lease(7, &lease_for(account, &definition, "busybox:1.36"));
+        chain.with_lease(
+            7,
+            &lease_for(
+                account,
+                &definition,
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            ),
+        );
         chain.with_confirmation(7, 42);
         let (server, receiver, _state_dir) = verify_test_server(
             identity,
@@ -3403,7 +3585,7 @@ mod tests {
             Request::new(deploy_request(
                 "workload-7",
                 "7",
-                "busybox:1.36",
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 definition,
                 None,
             )),
@@ -3420,9 +3602,24 @@ mod tests {
         let (identity, _dir) = test_identity();
         let account = account_of(&identity).await;
         let definition = definition(2.0, 4096, None);
-        let image = "busybox:1.36";
+        let image =
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
         let chain = Arc::new(MockChain::new());
         chain.with_lease(7, &lease_for(account, &definition, image));
+        // An on-chain-scheduled lease: the confirmation is keyed on this
+        // record (an off-chain create_lease lease has none and is never
+        // confirmed -- the worker skips it).
+        chain.with_scheduled(
+            7,
+            &SchedulingRecord {
+                workload_id_hash: [0x44; 32],
+                provider: account,
+                cpu: 2000,
+                ram: 4096,
+                storage: 10,
+                scheduled_at: 42,
+            },
+        );
         let submitter = Arc::new(ConfirmationSubmitter::with_timing(
             Arc::clone(&chain) as Arc<dyn ChainVerifier>,
             Arc::clone(&identity),
@@ -3544,7 +3741,7 @@ mod tests {
             Request::new(deploy_request(
                 "workload-7",
                 "not-a-u64",
-                "busybox:1.36",
+                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 Vec::new(),
                 None,
             )),
@@ -3553,5 +3750,95 @@ mod tests {
         .expect("off mode changes nothing: the deploy proceeds untouched");
         assert!(response.success);
         assert_eq!(response.container_id, "container-1");
+    }
+}
+
+/// ADR-077 F17-2: the one check on an image-layers block. The digest is a strict
+/// `sha256:` with 64 lowercase hex digits, and an empty block is refused.
+pub fn validate_image_layers(block: &ImageLayers) -> Result<(), String> {
+    let digest = block.manifest_digest.as_str();
+    if digest.is_empty() {
+        return Err("the image layers block is empty".to_string());
+    }
+    let well_formed = digest.len() == 71
+        && digest.starts_with("sha256:")
+        && digest[7..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if well_formed {
+        Ok(())
+    } else {
+        Err("manifest_digest must be sha256 with 64 lowercase hex digits".to_string())
+    }
+}
+
+#[cfg(test)]
+mod image_layers_field_tests {
+    use super::*;
+
+    fn with_salt(request: &DeployRequest) -> Vec<u8> {
+        let mut bytes = vec![0u8; 32];
+        bytes.extend_from_slice(&request.encode_to_vec());
+        bytes
+    }
+
+    // F17-1: this build refuses a spec carrying field 17, with the real supported list
+    // and the generated type. Turning the mirror on means editing this test.
+    #[test]
+    fn a_spec_carrying_field_17_is_refused_by_this_build() {
+        let request = DeployRequest {
+            image_layers: Some(ImageLayers {
+                manifest_digest: format!("sha256:{}", "a".repeat(64)),
+            }),
+            ..Default::default()
+        };
+        let spec = with_salt(&request);
+        let refused = agent_chain::codec::admit_spec_fields(
+            &spec,
+            agent_chain::delivery::SUPPORTED_DEPLOY_FIELDS,
+        );
+        assert!(
+            matches!(refused, Err(ref e) if e.contains("17")),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_spec_without_field_17_is_admitted() {
+        let request = DeployRequest {
+            lease_id: "1".into(),
+            ..Default::default()
+        };
+        assert!(agent_chain::codec::admit_spec_fields(
+            &with_salt(&request),
+            agent_chain::delivery::SUPPORTED_DEPLOY_FIELDS
+        )
+        .is_ok());
+    }
+
+    // F17-2
+    #[test]
+    fn the_layers_block_is_validated() {
+        let good = format!("sha256:{}", "a".repeat(64));
+        assert!(validate_image_layers(&ImageLayers {
+            manifest_digest: good
+        })
+        .is_ok());
+        assert!(validate_image_layers(&ImageLayers {
+            manifest_digest: String::new()
+        })
+        .is_err());
+        assert!(validate_image_layers(&ImageLayers {
+            manifest_digest: format!("sha256:{}", "A".repeat(64))
+        })
+        .is_err());
+        assert!(validate_image_layers(&ImageLayers {
+            manifest_digest: "a".repeat(64)
+        })
+        .is_err());
+        assert!(validate_image_layers(&ImageLayers {
+            manifest_digest: format!("sha256:{}", "a".repeat(63))
+        })
+        .is_err());
     }
 }

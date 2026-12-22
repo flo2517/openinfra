@@ -236,6 +236,14 @@ Before finality the client reports `PENDING_FINALITY`, never `COMPLETE`.
 - **Deletion is key destruction.** The tenant destroys the DEK's TSR wrapper (ADR-051 §5). The ciphertext
   remains at storage nodes, and this residual is documented to the tenant before first use (ADR-055 §5.5).
 - The on-chain commitment cannot be deleted (ADR-012 §3). It holds no tenant data, so this is compliant.
+- **Erasure is best effort at the file level.** Overwriting a wrapper file does not guarantee that the old
+  bytes are gone on copy-on-write or journaling file systems. What holds is that the wrapper can no longer
+  be opened by anyone who holds the root, and that the tenant's client refuses a wrapper with loose permissions
+  (group or other read or write). It is not a guarantee against forensic recovery from the disk.
+- **Backups of the vault directory are part of the erasure.** A backup or copy of the vault holds the same
+  wrappers, so destroying the live wrapper does not destroy a copy. Erasure reports list vault backups as not
+  confirmed (`NotConfirmed`), and the tenant must destroy them by hand. Operators are told not to back up the
+  vault directory without the same key-destruction rule applied to the copy.
 
 #### 4.3 The commitment (on chain, gated)
 
@@ -281,8 +289,9 @@ The restored volume is a new volume on B. It is not added to `cinder_volumes` in
 
 ### 6. Consistency
 
-- **Default: `CRASH_CONSISTENT`.** The archive is taken from the running volume. The manifest records that, and
-  the tenant client shows it.
+- **Default: `CRASH_CONSISTENT`.** The archive is one moment: for a volume in use, every container that mounts it
+  is paused, the file system is flushed, the volume is read, and the containers resume (Amendment 6). The manifest
+  records that, and the tenant client shows it. This sentence replaces the earlier wording, which did not give one moment.
 - **`QUIESCED`** pauses the container for the archive pass. It is optional and is a separate rollout step
   (§9 stage 3). The Docker pause path must not weaken the container baseline (`cap_drop: ALL`,
   `no-new-privileges`, AGENTS.md).
@@ -637,15 +646,15 @@ The anchor is supplied by the verifier from its own source. The manifest never s
 
 **Vectors.** A pinned manifest encoding is a requirement before a second implementation relies on it. Until then, the Go round-trip tests stand in (`TestManifestEncodeDecodeRoundTrip`, `TestOpenSnapshotHappyPath`).
 
-**Restore limits (review E1, E2, E3).** A snapshot with a setuid or setgid mode is refused, not stripped, because the mode is hashed. Its record count is bounded at 2^20 before any write. A link's mode must be 0777.
+**Restore limits (review E1, E2, E3).** A snapshot with a setuid or setgid mode is refused, not stripped, because the mode is hashed. Its record count is bounded at 2^20 before any write. A link's mode must be 0777. The archiver applies the same two bounds when it writes, so a volume with a setuid or setgid file, or with more than 2^20 − 1 records (the root counts, the end marker does not), is refused before any chunk is sealed: such a volume cannot be snapshotted in v1, and no snapshot is produced that restore would refuse.
 
-## Amendment 3 (Proposed): v1 storage of sealed chunks, packed objects, tenant-client restore
+## Amendment 3 (Accepted): v1 storage of sealed chunks, packed objects, tenant-client restore
 
 Status: Accepted, decided by the coordinator under the owner's delegation of 2026-12-21 (the recommended option). It is a deviation from ADR-057 §2. Implementation: `pkg/tenantsnapshot/upload.go` and `packed.go` (the tenant service is on `claude/project-thread-g0fdo8-packing`; the ADR text is on this branch).
 
 **Decision requested.** Whether v1 restores snapshots only through the tenant's own client. Recommended: yes. Restore to another provider is a separate ADR (below).
 
-**Layout.** Sealed chunks are stored with the storage client's ordinary `Put`, not one per object. Each object holds up to 63 consecutive sealed chunks, concatenated in index order: 63 × 1,052,672 bytes = 66,060,096 bytes, just under 64 MiB, so the padding is about 1%. Objects are named `snapshots/<snapshot_id>/objects/<object number>`. The location of chunk `i` is derived from its index: object `i / 63`, offset `(i mod 63) × 1,052,672`. The manifest does not change. The manifest is written after the objects, and its signature after the manifest, so a snapshot without a manifest is never complete.
+**Layout.** Sealed chunks are stored with the storage client's ordinary `Put`, not one per object. Each object holds up to 63 consecutive sealed chunks, concatenated in index order: 63 × 1,052,672 bytes = 66,318,336 bytes, just under 64 MiB, so the padding is about 1%. Objects are named `snapshots/<snapshot_id>/objects/<object number>`. The location of chunk `i` is derived from its index: object `i / 63`, offset `(i mod 63) × 1,052,672`. The manifest does not change. The manifest is written after the objects, and its signature after the manifest, so a snapshot without a manifest is never complete.
 
 **What this means in practice.**
 
@@ -664,3 +673,109 @@ Status: Accepted, decided by the coordinator under the owner's delegation of 202
 - (b) Packed objects through the ordinary `Put`, as above. Chosen.
 
 **Next ADR (not written here).** Provider-to-provider restore: a tenant-signed read authorization for storage nodes, and the restore order that carries it.
+
+## Amendment 4 (Proposed): the snapshot order, its replay rule and its ledger
+
+Status: Accepted 2026-12-21, decided by the coordinator under the repository owner's delegation. It fixes the bytes of the tenant's order (§4.1 step 1), which §4.1 does not give, and the rules an Agent applies before it reads the volume. Implementation: `provider-agent/crates/agent-snapshot/src/order.rs`, `ledger.rs`, `run.rs` (the archiver PR; not wired to any caller yet).
+
+**Signed message.** The tenant signs, with its composite key under the context `openinfra-snapshot-order-v2`:
+
+```
+ORDER_DOMAIN ("openinfra-snapshot-order-v2\0")
+‖ chain_genesis (32)        ‖ provider_id (32)      ‖ lease_id (u64 LE)
+‖ volume_id (32)            ‖ snapshot_id (32)      ‖ sequence (u64 LE)
+‖ consistency (u8: 1 CRASH_CONSISTENT, 2 QUIESCED)
+‖ expires_at_block (u64 LE) ‖ SHA-256(dek_wrapper)
+```
+
+The order carries `dek_wrapper`, the snapshot DEK sealed to the provider (ADR-045 §3). The signature covers its hash, so a relay cannot attach another wrapper to a valid signature. The order's bytes outside the signed message are its `tenant_public_key` and the signature.
+
+**Checks, in this order, before the volume is read.**
+
+1. The Agent's own lease tenant key must match the order's `tenant_public_key`.
+2. `chain_genesis`, `provider_id`, `lease_id` and `volume_id` must equal the Agent's own values. A signed order moved to another lease or provider is refused.
+3. The consistency mode is 1 or 2. Mode 2 is refused until ADR-057 stage 3.
+4. `expires_at_block` is not below the finalized block height the Agent observes now (expired).
+5. `expires_at_block` is at most `now + MAX_ORDER_LIFETIME_BLOCKS` (14,400 blocks: 12 hours at the 3-second block time, `BLOCK_TIME_SECS`). A longer order is refused.
+6. The composite signature verifies (both halves, ADR-050 §1).
+7. **Replay.** `sequence` is strictly greater than the highest sequence recorded for the same `lease_id`. The rule is per lease, not per snapshot ID, so an older order cannot come back after a newer one whatever its snapshot ID, and another lease cannot use up this lease's sequence.
+
+**Ledger.** The highest sequence per lease is an append-only file of `"<lease_id> <sequence>\n"` lines. A record is synced to disk before the pass starts. A failed record refuses the pass. On load, bytes after the last newline are dropped: they were never synced, so no pass started under them. A malformed complete line fails the open, and the Agent refuses to snapshot rather than guess. The ledger is local to the Agent's state directory and is not replicated.
+
+**DEK unwrapping.** After the checks above and before the sequence is recorded, the Agent opens `dek_wrapper` with the provider's encryption key (ADR-045 §3 HPKE, X-Wing), under the label `dek_wrap_info(chain_genesis, lease_id, volume_id, snapshot_id)`: the domain `openinfra-snapshot-dek-wrap-v1\0` followed by those fields. The wrapper therefore opens only for this snapshot on this lease, chain and volume, and no other envelope opens as one (security review O3). The plaintext must be exactly 32 bytes. A wrapper that does not open, or is not 32 bytes, refuses the pass and burns no sequence. The DEK and the opened buffer are zeroed after the pass.
+
+**Ledger, marker and loss.** The ledger is an append-only file of `"<lease_id> <sequence>\n"` lines, synced before a pass starts. A failed record refuses the pass. On load, bytes after the last newline are dropped, since they were never synced. A malformed complete line fails the open. A marker file, written with the first ledger, tells a first start from a lost file. If the ledger is missing while the marker exists, the Agent records the block at which it noticed the loss plus `MAX_ORDER_LIFETIME_BLOCKS` in a loss file, refuses snapshots until that block, and then starts an empty ledger. By then every order that could be replayed has expired.
+
+**Limits.** (a) A copy of the whole state directory taken before a sequence was recorded still carries its ledger and marker, and the Agent cannot see it. (b) Deleting the marker and the ledger together looks like a first start, and the Agent cannot tell it from one. In both cases only the order's expiry bounds a replay, to at most 12 hours after the Agent first sees the order. The guard needs a finalized height from its caller and refuses to open without one. The ledger is local to the Agent's state directory and is not replicated.
+
+**Not decided here.** The value of the expiry cap and of the block time (design choices for the owner's review; the block time is taken from the runtime's slot duration), and how the Agent learns the finalized block height it compares with. Wiring rules, not yet written: one ledger writer per state directory (file lock), one pass at a time per lease, and a minimum interval between accepted orders, because each accepted order costs a full pass.
+
+Tenant key at delivery (field 20, rule 5): the Agent checks the Ed25519 half of the tenant's composite key against the lease consumer, and stores the key with the workload record. The ML-DSA-65 half is vouched for only by the spec commitment that the tenant's account put on chain. Nothing proves that the tenant holds the ML-DSA key; a wrong ML-DSA half only stops the tenant from ordering its own snapshots.
+
+## Amendment 5 (Accepted 2026-12-21, decided by the coordinator under Florian's delegation): scheduled backups and retention (v1)
+
+Status: **Accepted 2026-12-21, decided by the coordinator under Florian's delegation** (accepted with two changes, below). Scope: the tenant's client only, as the coordinator set for v1.
+
+## Decision
+
+1. **The tenant's client runs the schedule.** There is no daemon in our code and no Portal scheduler. Open question 8 (pre-signed orders for a Portal) stays open.
+2. **One backup per run.** `tenantctl snapshot run --volume <dir> --archiver <bridge> --keep-last N` creates one snapshot of the volume, verifies it, and then prunes. The cadence belongs to the operating system: a systemd timer or a cron line runs the command. The docs show both.
+3. **Pruning rules.**
+   - Only snapshots that verify count toward N.
+   - Pruning never leaves fewer than N verified snapshots. If fewer than N verify, nothing is pruned.
+   - **An unverified snapshot is never destroyed automatically.** A failure may be temporary (storage nodes down), and destroying its key would lose a good backup. `run` and `prune` leave it and report it. Destroying it needs `--destroy-unverified <ID>`, which names the ID.
+   - Pruning never runs if the new backup failed to create or to verify.
+   - Pruning destroys keys (ADR-057 §4.2), which cannot be undone. `snapshot prune` is a dry run by default and needs `--yes` to destroy. `snapshot run` prunes only when `--keep-last` is given explicitly; that flag is the tenant's consent for that run.
+4. **One run at a time.** A lock file in the vault directory, held with flock. A second run fails at once. The kernel releases an flock when its holder dies, so a crash or power cut does not block later runs (a test runs a real process that dies holding the lock).
+5. **Crash safety.** The catalog (the list of this tenant's snapshots with their public anchors) is written after each step: after the verified backup is added, and after each prune. A crash between the backup and the prune leaves the new snapshot in the catalog and prunes nothing; the next run prunes normally.
+6. **Catalog.** `catalog.json` in the vault directory holds, per snapshot, its ID and anchor (identifiers and public values only, no keys). It is written atomically (temp file, sync, rename).
+
+## Not decided here
+
+- Cadence and retention per tenant beyond `--keep-last` (for example, daily, weekly, monthly tiers).
+- Portal-driven schedules and pre-signed orders (open question 8).
+- Billing of storage held by snapshots (ADR-078 metering).
+- Cross-provider restore (ADR-057 Amendment 3 defers it to its own ADR).
+
+## Consequences
+
+- A volume backed up on a timer keeps its last N verified snapshots. A lost tenant machine keeps nothing: the catalog and the vault are the tenant's to back up, and the vault rule of §4.2 applies to any copy.
+- Erasure still means destroying the wrapper: prune uses the same erase as `snapshot forget`.
+
+
+## Amendment 6 (Accepted 2026-12-21, decided by the coordinator under Florian's delegation): what CRASH_CONSISTENT means for a volume in use
+
+Status: **Proposed**. Corrects §6 (Consistency) and Amendment 4's CRASH rule. The default is kept; its meaning is made exact.
+
+## Why
+
+§6 names the default `CRASH_CONSISTENT` and says "the archive is taken from the running volume". Reading the files one after another while the workload writes does not give a state a power cut could leave: the files come from different moments, so a database's log and data may not match, and its recovery can fail without a message. The name promised a single moment that the reading did not provide. This amendment makes CRASH_CONSISTENT mean exactly that, and it costs a short pause.
+
+## The rule
+
+1. **CRASH_CONSISTENT means one moment.** For a volume mounted by a running container, the Agent pauses every container that mounts it, flushes the file system, reads the volume, and resumes. Pausing and flushing happen while every writer is stopped, so the archive is what a power cut at that moment would leave.
+2. **The pause has a ceiling, set by the Agent.** The order format has no pause field, so the tenant cannot set the length. The Agent's own ceiling applies to every pass. When the read has not finished at the ceiling, the Agent resumes the containers, fails the pass, and publishes no manifest. There is never a silent partial backup.
+3. **The workload always resumes.** On error, on timeout, and after an Agent restart during a pause. The Agent keeps a durable record of the containers it paused, written before each pause and removed after each resume. At restart it resumes what the record names and is still paused. It never resumes a container that it did not pause.
+4. **Another writer means refusal.** If any container that mounts the volume is not run by the Agent, the pass is refused before anything is paused. A pause the Agent cannot account for is not allowed.
+5. **A volume mounted by nothing needs no pause.** The flush and the read still run, so the archive is still one moment.
+6. **QUIESCED stays refused** until copy-on-write storage exists (§9 stage 3). A tenant that asks for QUIESCED gets a refusal, never a CRASH_CONSISTENT pass in its place.
+
+## What the tenant sees
+
+The manifest records the mode used. A CRASH_CONSISTENT snapshot means the one-moment rule above, and the client shows the pause ceiling in force when it was taken.
+
+## Not decided here
+
+- A tenant-set pause limit. It would need a new order field, which changes signed bytes. Not proposed until the coordinator decides.
+- Application-consistent snapshots (flush hooks inside a workload). Out of scope, as §6 already says.
+- Copy-on-write storage, which would let the pause last an instant instead of the read.
+
+## Consequences
+
+- A snapshot of a busy volume pauses its workload for at least the read time, bounded by the ceiling. Operators set the ceiling; the default must be stated before the feature is turned on.
+- Until the Agent's pause path is wired in, the flag `OPENINFRA_AGENT_SNAPSHOTS_ENABLED` must stay off, since a CRASH pass without a pause does not meet this rule.
+
+**Accepted 2026-12-21, decided by the coordinator under Florian's delegation**, with two additions:
+
+1. No container that mounts the volume may be started or resumed by the Agent while the read runs. A container paused before the pass counts as stopped: it is not recorded, not paused, and not resumed.
+2. The default ceiling is 60 seconds, visible to the tenant before signing. A volume that needs longer fails with a clear message saying so. No tenant-set limit and no new order field in v1.

@@ -307,6 +307,7 @@ func TestPruneRequiresWitnessAcknowledgement(t *testing.T) {
 		return entry
 	}
 
+	repository.SetControlPlaneKey(signer.PublicKey())
 	appendOne("SCHEDULING")
 	appendOne("LEASE_PENDING")
 	snapshot := appendOne("SNAPSHOT")

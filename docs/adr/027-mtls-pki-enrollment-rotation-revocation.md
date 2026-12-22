@@ -323,3 +323,82 @@ deliberately diverges from for the Provider Agent, with reasoning stated), ADR-0
 protection convention reused for renewal), ADR-013 §3 (dual-trust-basis mTLS precedent), ADR-016 §4
 (break-glass admin-action precedent), ADR-028 (disconnected mode — composes with an unrenewed
 expired certificate as one path into disconnection).
+
+## Amendment 1: explicit Portal identity on the Agent's server (Accepted, 2026-12-21)
+
+The repository owner chose this design on 2026-12-21 (pinned Portal keys, over a separate client
+CA or chain-only authorization).
+
+### Scope
+
+§4 and the enrollment rules above cover the Agent-to-Control-Plane direction. This amendment sets
+the rule for the other direction: whom the Agent's own gRPC server (`ProviderAgentService`) takes
+requests from. It replaces "a client certificate chained to the Control Plane's CA" as a trust basis
+on that server. It changes nothing about enrollment, renewal, revocation or the Control Plane's own
+listener.
+
+A certificate chain states who issued a certificate, not which role its holder has, and the one CA
+of §1 issues certificates for more than one role. ADR-064 also allows several independent Portals,
+each with its own CA. So the Agent names its Portals by key.
+
+### Decision
+
+1. **A Portal is an Ed25519 public key the Agent's operator configured.** `control_plane.portal_keys`
+   lists keys as 64 hex characters. `control_plane.portal_keys_file` (or
+   `OPENINFRA_AGENT_PORTAL_KEYS_FILE`) adds one key per line. The key is that of the client
+   certificate the Portal presents to Agents (`AGENT_CLIENT_TLS_CERT_FILE`). The TLS handshake
+   proves possession; issuer and validity dates of that certificate are not consulted, so no client
+   CA is configured on the Agent (`AGENT_TLS_CLIENT_CA_FILE` is no longer read).
+2. **Two caller classes, checked per RPC, deny by default.**
+
+   | Caller | May call |
+   |---|---|
+   | Pinned Portal key | every RPC of `ProviderAgentService` |
+   | Active Network Validator key (ADR-013 §3) | `SolveChallenge`, `MeasureBandwidth`, `HealthCheck` |
+   | Anything else | nothing; the handshake is refused |
+
+   A new RPC is Portal-only until it is added to the validator row. The validator allowlist is
+   read on each request, not only at the handshake. Every pinned Portal has the same rights over
+   the whole node: it can stop any workload and delete any volume, whichever Portal placed it.
+   The validator list arrives with the heartbeat answer and expires 10 minutes after the last one,
+   so an Agent cut off from all its Portals stops answering validators after that. Validators
+   already find Agents through a Portal (ADR-013 §2), so this adds no Portal dependency of its own.
+3. **Several keys may be pinned at once** (at most 32). This covers several Portals and rotation:
+   add the new key to the Agents, switch the Portal's certificate, then remove the old key. The
+   running Agent re-reads `config.yaml` and the key file every 5 seconds, so both steps apply
+   without a restart, including to connections already open and to a running metrics stream, and
+   each key added or removed is logged. If a source cannot be read or parsed, or a read hangs, no
+   key is pinned until it can; a set that is not re-read for 30 seconds expires by itself. A key has
+   no expiry of its own: removing it is how it is revoked. Revoking a Portal entirely also means
+   removing its address from `control_plane.endpoints`, because the endpoint the Agent heartbeats
+   to supplies the validator list.
+   `config.yaml` and the key file must belong to the Agent's user or root and must not be writable
+   by group or others.
+4. **No key means no Portal.** An Agent in `chain_mode: off` or `verify` with no key refuses to
+   start. An Agent in `pull` mode, which takes its work from the chain (ADR-044), starts and refuses
+   every Portal RPC.
+5. **The operator copies the key; no protocol delivers it.** The Portal operator publishes it
+   (`controlplane-admin portal-key`, also logged at Control Plane start). Returning it in
+   `CompleteJoinResponse` was rejected: the Agent's operator, not an endpoint, decides who commands
+   the node.
+
+### Upgrade
+
+This is a breaking configuration change for every existing Agent. Before restarting it on the new
+version, add the key of each Portal it serves:
+
+```yaml
+control_plane:
+  endpoints: [https://portal.example:50051]
+  portal_keys: [<64 hex characters from `controlplane-admin portal-key`>]
+```
+
+Control Planes need no change. The development stack writes
+`deployments/local/certs/portal-public.hex` in `generate-dev-certs.sh` and points its Agents at it,
+so `make dev-up` needs no manual step.
+
+### Not covered
+
+Requests signed by a tenant (ADR-067) authenticate a different caller and are decided there. This
+server does not accept an unpinned caller, so that path needs its own listener or an amendment to
+rule 2 when it is wired in.

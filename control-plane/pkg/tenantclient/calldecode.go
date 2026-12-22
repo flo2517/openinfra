@@ -66,7 +66,10 @@ var manifestCalls = []callSpec{
 	{Name: "create_lease", Pallet: LeasePalletIndex, Index: 0, Args: []argSpec{
 		{"lease_id", kindU64}, {"provider", kindAccount}, {"resource_hash", kindBytes32}, {"duration", kindU32},
 	}},
-	{Name: "update_lease_state", Pallet: LeasePalletIndex, Index: 1, Args: []argSpec{{"lease_id", kindU64}, {"new_state", kindLeaseState}}},
+	{Name: "activate_lease", Pallet: LeasePalletIndex, Index: 3, Args: []argSpec{{"lease_id", kindU64}}},
+	{Name: "expire_lease", Pallet: LeasePalletIndex, Index: 4, Args: []argSpec{{"lease_id", kindU64}}},
+	{Name: "dispute_lease", Pallet: LeasePalletIndex, Index: 5, Args: []argSpec{{"lease_id", kindU64}, {"reason_hash", kindBytes32}}},
+	{Name: "resolve_lease_dispute", Pallet: LeasePalletIndex, Index: 6, Args: []argSpec{{"lease_id", kindU64}}},
 	{Name: "request_completion", Pallet: LeasePalletIndex, Index: RequestCompletionCallIndex, Args: []argSpec{{"lease_id", kindU64}}},
 }
 

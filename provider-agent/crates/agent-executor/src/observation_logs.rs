@@ -89,6 +89,9 @@ fn stream_index(stream: Stream) -> usize {
     match stream {
         Stream::Stdout => 0,
         Stream::Stderr => 1,
+        // Container frames only carry the two log streams; metrics never pass
+        // through this splitter. Index 2 exists so the match is total.
+        Stream::Metrics => 2,
     }
 }
 
@@ -112,6 +115,7 @@ where
         return Err(LogCaptureError::InvalidLineLimit);
     }
     let mut splitters = [
+        LineSplitter::new(max_line_bytes),
         LineSplitter::new(max_line_bytes),
         LineSplitter::new(max_line_bytes),
     ];

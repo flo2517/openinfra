@@ -82,6 +82,14 @@ func (r *WorkloadResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 				Description:   "The lease id, read from finalized chain state.",
 				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},
+			"genesis": schema.StringAttribute{
+				Optional:    true,
+				Description: "The chain's genesis hash (32 bytes of hex). The node must report it. Without it, the wallet's pin decides (or set OPENINFRA_GENESIS).",
+			},
+			"accept_genesis": schema.BoolAttribute{
+				Optional:    true,
+				Description: "Re-pin the wallet to the genesis the node reports. Set it only when you mean to use that network.",
+			},
 			"spec_hash": schema.StringAttribute{
 				Computed:      true,
 				Description:   "The spec commitment (hex).",

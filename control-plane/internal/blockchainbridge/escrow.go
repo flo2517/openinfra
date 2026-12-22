@@ -35,7 +35,7 @@ package blockchainbridge
 // Confirmation is storage-based, not event-based: after finality the
 // relay point-reads pallet-escrow's Escrows map at the finalized head
 // (last_evidence_sequence / state) -- the same decode-the-finalized-
-// storage approach EnsureLeaseActive/EnsureLeaseCompleted already use.
+// storage approach EnsureLeaseCreated/EnsureLeaseCompleted already use.
 // The design's "narrow event reader for EscrowStreamed/EscrowDegraded"
 // is satisfied observably (EscrowStreamed <=> last_evidence_sequence
 // advanced; EscrowDegraded <=> state == Degraded) without walking
@@ -101,6 +101,9 @@ const (
 	// contiguous. A wrong slot could at worst cause rejections -- which is
 	// why the honest, drift-guarded value is used anyway.
 	auraSlotSeconds int64 = 3
+	// BlockSeconds is the same figure for the tenant tooling, which turns the
+	// blocks left of a lease into time (ADR-068 Amendment 1).
+	BlockSeconds = auraSlotSeconds
 
 	// escrowMaxMeteringPeriodBlocks is the bridge's OWN pre-submission
 	// sanity bound on the CONVERTED period span (blocks) recorded in
@@ -478,11 +481,18 @@ func escrowStorageKey(leaseID uint64) string {
 // was never funded, or never existed) -- a state the relay must handle,
 // not an error.
 func (r *Registrar) finalizedEscrow(ctx context.Context, leaseID uint64) (onchainEscrow, bool, error) {
-	head, err := r.rpc.FinalizedHead(ctx)
+	return FinalizedEscrowAt(ctx, r.rpc, leaseID)
+}
+
+// FinalizedEscrowAt reads pallet-escrow's Escrows[lease_id] at the finalized
+// head, for callers that hold only the RPC client (tenant tooling, which has no
+// Registrar). found=false means the lease has no escrow.
+func FinalizedEscrowAt(ctx context.Context, rpc *RPCClient, leaseID uint64) (onchainEscrow, bool, error) {
+	head, err := rpc.FinalizedHead(ctx)
 	if err != nil {
 		return onchainEscrow{}, false, err
 	}
-	value, found, err := r.rpc.Storage(ctx, escrowStorageKey(leaseID), head)
+	value, found, err := rpc.Storage(ctx, escrowStorageKey(leaseID), head)
 	if err != nil || !found {
 		return onchainEscrow{}, found, err
 	}
@@ -670,14 +680,16 @@ func (s *settlementStore) setStatus(ctx context.Context, id, status, note string
 }
 
 // holdQueued returns a row to queued WITHOUT consuming its attempt
-// budget (the claim's increment is undone): a disputed escrow can become
-// settleable again the moment resolve_dispute lands, and burning the
-// bounded attempt budget on a hold would fail_terminal a row that was
-// never given a fair chance (design §3.6).
+// budget: the claim's increment is undone, but never below one. A row that
+// reached 'submitting' has already used an attempt, so a hold must not reset
+// the count to zero. Zero would make the row claimable on every poll, skipping
+// the backoff floor (attempts=0 rows are always claimable). A disputed escrow
+// can become settleable again once resolve_dispute lands, so the hold keeps the
+// row's earlier attempts (design §3.6).
 func (s *settlementStore) holdQueued(ctx context.Context, id, note string) error {
 	return s.execGuarded(ctx, `
 		UPDATE escrow_settlements
-		SET status = $2, attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+		SET status = $2, attempts = CASE WHEN attempts > 1 THEN attempts - 1 ELSE attempts END,
 		    last_error = $3, updated_at = now()
 		WHERE settlement_id = $1 AND status = $4`,
 		id, settlementStatusQueued, note, settlementStatusSubmitting)
@@ -1458,4 +1470,43 @@ func (r *SettlementRelay) failRow(ctx context.Context, settlement EscrowSettleme
 	slog.Error("settlement relay: row failed terminally (operator action required)",
 		"settlement_id", settlement.SettlementID, "lease_id", settlement.LeaseID, "note", note)
 	return outcomeFailedTerminal, r.store.setStatus(ctx, settlement.SettlementID, settlementStatusFailedTerminal, note)
+}
+
+// FinalizedEscrowStateAt is FinalizedEscrowAt reduced to the state name
+// ("Funded", "Completed", ...); found=false means the lease has no escrow.
+func FinalizedEscrowStateAt(ctx context.Context, rpc *RPCClient, leaseID uint64) (string, bool, error) {
+	escrow, found, err := FinalizedEscrowAt(ctx, rpc, leaseID)
+	if err != nil || !found {
+		return "", found, err
+	}
+	return escrow.stateName(), true, nil
+}
+
+// EscrowView is the part of a finalized escrow record a tenant needs to check
+// what was funded: who paid, for which provider, the cap, the prices and the
+// metering schema, plus the state name.
+type EscrowView struct {
+	Payer     [32]byte
+	Provider  [32]byte
+	MaxCharge uint64
+	Price     OnchainPriceSchedule
+	Schema    uint16
+	State     string
+}
+
+// FinalizedEscrowView reads Escrows[lease_id] at the finalized head as an
+// EscrowView. found=false means the lease has no escrow.
+func FinalizedEscrowView(ctx context.Context, rpc *RPCClient, leaseID uint64) (EscrowView, bool, error) {
+	escrow, found, err := FinalizedEscrowAt(ctx, rpc, leaseID)
+	if err != nil || !found {
+		return EscrowView{}, found, err
+	}
+	return EscrowView{
+		Payer:     escrow.Payer,
+		Provider:  escrow.Provider,
+		MaxCharge: escrow.MaxCharge,
+		Price:     escrow.Price,
+		Schema:    escrow.MeteringSchemaVersion,
+		State:     escrow.stateName(),
+	}, true, nil
 }

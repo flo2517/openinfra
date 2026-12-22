@@ -35,6 +35,7 @@ func runCall(args []string, in io.Reader, out, errOut io.Writer) error {
 	walletPath := flags.String("wallet", "", "the tenant's wallet seed file or keystore (the signer)")
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint (loopback, or remote with --trust-rpc)")
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (ADR-062 §4 Stage A; prints a warning on every run)")
+	genesisOpts := genesisFlags(flags)
 	flags.Usage = func() {
 		fmt.Fprintln(errOut, "usage: tenantctl call --call-hex <hex> --wallet <seed-file> --chain <json-rpc> [--trust-rpc]")
 		flags.PrintDefaults()
@@ -88,6 +89,10 @@ func runCall(args []string, in io.Reader, out, errOut io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// The signed call binds the chain's genesis (EF4): pin it before the key signs.
+	if _, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, errOut); err != nil {
+		return err
+	}
 	hash, err := client.SubmitCall(ctx, raw)
 	if err != nil {
 		return err

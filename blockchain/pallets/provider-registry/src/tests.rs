@@ -112,7 +112,13 @@ impl frame_support::traits::SortedMembers<u64> for Adjudicators {
 }
 
 impl crate::Config for Test {
-    type StatusOrigin = frame_system::EnsureRoot<u64>;
+    // ADR-049 Amendment 3: verification is a governance act. Root (the
+    // rollback arm) OR the adjudicator account standing in for the
+    // governance origin.
+    type VerificationOrigin = frame_support::traits::EitherOfDiverse<
+        frame_system::EnsureRoot<u64>,
+        frame_system::EnsureSignedBy<Adjudicators, u64>,
+    >;
     // ADR-049 stage C: root (rollback arm) OR the adjudicator account standing
     // in for the governance origin, so the tests can tell the two apart.
     type AdjudicationOrigin = frame_support::traits::EitherOfDiverse<
@@ -206,6 +212,31 @@ fn registration_is_the_providers_own_signed_call_and_emits_event() {
     });
 }
 
+/// ADR-049 Amendment 3's required test 6: a provider whose verification was
+/// not granted (rejected or expired proposal) stays `Registered` and can be
+/// verified later; nothing in the pallet latches a refusal.
+#[test]
+fn a_registered_provider_not_yet_verified_stays_registered_and_can_be_verified_later() {
+    new_test_ext().execute_with(|| {
+        register(PROVIDER, 1);
+        assert_noop!(
+            ProviderRegistry::set_status(
+                RuntimeOrigin::signed(OTHER_PROVIDER),
+                PROVIDER,
+                ProviderStatus::Verified
+            ),
+            sp_runtime::DispatchError::BadOrigin
+        );
+        assert_eq!(status_of(PROVIDER), ProviderStatus::Registered);
+        assert_ok!(ProviderRegistry::set_status(
+            RuntimeOrigin::signed(ADJUDICATOR),
+            PROVIDER,
+            ProviderStatus::Verified
+        ));
+        assert_eq!(status_of(PROVIDER), ProviderStatus::Verified);
+    });
+}
+
 #[test]
 fn a_self_registered_provider_still_needs_the_attested_verification_edge() {
     new_test_ext().execute_with(|| {
@@ -265,7 +296,7 @@ fn status_changes_require_root_and_follow_transition_graph() {
             sp_runtime::DispatchError::BadOrigin
         );
         assert_noop!(
-            ProviderRegistry::set_status(RuntimeOrigin::root(), 1, ProviderStatus::Active),
+            ProviderRegistry::activate(RuntimeOrigin::signed(1)),
             Error::<Test>::InvalidStatusTransition
         );
         assert_ok!(ProviderRegistry::set_status(
@@ -279,11 +310,7 @@ fn status_changes_require_root_and_follow_transition_graph() {
             RuntimeOrigin::signed(1),
             MinStake::get()
         ));
-        assert_ok!(ProviderRegistry::set_status(
-            RuntimeOrigin::root(),
-            1,
-            ProviderStatus::Active
-        ));
+        assert_ok!(ProviderRegistry::activate(RuntimeOrigin::signed(1)));
         assert!(<ProviderRegistry as ProviderInspector<u64>>::is_active(&1));
     });
 }
@@ -399,7 +426,7 @@ fn verified_to_active_requires_min_bond() {
     new_test_ext().execute_with(|| {
         register_and_verify(PROVIDER, 1);
         assert_noop!(
-            ProviderRegistry::set_status(RuntimeOrigin::root(), PROVIDER, ProviderStatus::Active),
+            ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)),
             Error::<Test>::InsufficientBondForActive
         );
     });
@@ -419,7 +446,7 @@ fn verified_to_active_rejects_bond_reduced_below_min_by_a_slash() {
         let (slashed, _) = ProviderRegistry::slash_bond(&PROVIDER, 1);
         assert_eq!(slashed, 1);
         assert_noop!(
-            ProviderRegistry::set_status(RuntimeOrigin::root(), PROVIDER, ProviderStatus::Active),
+            ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)),
             Error::<Test>::InsufficientBondForActive
         );
     });
@@ -433,11 +460,7 @@ fn active_transition_succeeds_once_bonded() {
             RuntimeOrigin::signed(PROVIDER),
             MinStake::get()
         ));
-        assert_ok!(ProviderRegistry::set_status(
-            RuntimeOrigin::root(),
-            PROVIDER,
-            ProviderStatus::Active
-        ));
+        assert_ok!(ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)));
     });
 }
 
@@ -650,11 +673,7 @@ fn slash_bond_force_suspends_active_provider_when_below_min_stake() {
             RuntimeOrigin::signed(PROVIDER),
             MinStake::get()
         ));
-        assert_ok!(ProviderRegistry::set_status(
-            RuntimeOrigin::root(),
-            PROVIDER,
-            ProviderStatus::Active
-        ));
+        assert_ok!(ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)));
         let (_, force_suspended) = ProviderRegistry::slash_bond(&PROVIDER, 1);
         assert!(force_suspended);
         let provider = ProviderRegistry::providers(PROVIDER).expect("provider exists");
@@ -676,11 +695,7 @@ fn slash_bond_does_not_suspend_when_stake_stays_at_or_above_min() {
             RuntimeOrigin::signed(PROVIDER),
             MinStake::get() + 50
         ));
-        assert_ok!(ProviderRegistry::set_status(
-            RuntimeOrigin::root(),
-            PROVIDER,
-            ProviderStatus::Active
-        ));
+        assert_ok!(ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)));
         let (_, force_suspended) = ProviderRegistry::slash_bond(&PROVIDER, 40);
         assert!(!force_suspended);
         let provider = ProviderRegistry::providers(PROVIDER).expect("provider exists");
@@ -791,11 +806,7 @@ fn rotating_the_key_overwrites_and_keeps_working_while_suspended() {
             RuntimeOrigin::signed(PROVIDER),
             MinStake::get()
         ));
-        assert_ok!(ProviderRegistry::set_status(
-            RuntimeOrigin::root(),
-            PROVIDER,
-            ProviderStatus::Active
-        ));
+        assert_ok!(ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)));
         assert_ok!(ProviderRegistry::set_status(
             RuntimeOrigin::root(),
             PROVIDER,
@@ -988,7 +999,7 @@ fn activate_requires_the_verified_status() {
     new_test_ext().execute_with(|| {
         register(PROVIDER, 1);
         bond(PROVIDER);
-        // Registered, not yet Verified by the Control Plane: refused.
+        // Registered, not yet Verified by governance: refused.
         assert_noop!(
             ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)),
             Error::<Test>::InvalidStatusTransition
@@ -1019,21 +1030,36 @@ fn status_edges_are_split_by_origin() {
         register(PROVIDER, 1);
         bond(PROVIDER);
 
-        // The CP-delegated edges refuse the adjudication origin ...
-        assert_noop!(
-            ProviderRegistry::set_status(adjudicator(), PROVIDER, ProviderStatus::Verified),
-            sp_runtime::DispatchError::BadOrigin
-        );
-        // ... and accept the CP's StatusOrigin.
+        // ADR-049 Amendment 3: verification goes through VerificationOrigin
+        // (governance, root for the rollback release). A plain signed account
+        // -- the provider included -- is refused.
+        for outsider in [PROVIDER, OTHER_PROVIDER] {
+            assert_noop!(
+                ProviderRegistry::set_status(
+                    RuntimeOrigin::signed(outsider),
+                    PROVIDER,
+                    ProviderStatus::Verified
+                ),
+                sp_runtime::DispatchError::BadOrigin
+            );
+        }
         assert_ok!(ProviderRegistry::set_status(
-            RuntimeOrigin::root(),
+            adjudicator(),
             PROVIDER,
             ProviderStatus::Verified
         ));
-        assert_noop!(
-            ProviderRegistry::set_status(adjudicator(), PROVIDER, ProviderStatus::Active),
-            sp_runtime::DispatchError::BadOrigin
-        );
+        // Verified -> Active is self-service only: root, governance and the
+        // provider through `set_status` are all refused, `activate()` works.
+        for origin in [
+            RuntimeOrigin::root(),
+            adjudicator(),
+            RuntimeOrigin::signed(PROVIDER),
+        ] {
+            assert_noop!(
+                ProviderRegistry::set_status(origin, PROVIDER, ProviderStatus::Active),
+                Error::<Test>::ActivationIsSelfService
+            );
+        }
         assert_ok!(ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)));
 
         // Punitive edges: a plain signed account (even the provider) is refused,
@@ -1098,6 +1124,7 @@ fn reinstatement_requires_the_bond_issue_192() {
             ),
             Error::<Test>::InsufficientBondForActive
         );
+        // Root is the rollback arm of the adjudication origin.
         assert_noop!(
             ProviderRegistry::set_status(RuntimeOrigin::root(), PROVIDER, ProviderStatus::Active),
             Error::<Test>::InsufficientBondForActive

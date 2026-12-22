@@ -130,7 +130,16 @@ impl WeightInfo for TestWeightInfo {
     fn create_lease() -> Weight {
         Weight::from_parts(10_000, 0)
     }
-    fn update_lease_state() -> Weight {
+    fn activate_lease() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+    fn expire_lease() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+    fn dispute_lease() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+    fn resolve_lease_dispute() -> Weight {
         Weight::from_parts(10_000, 0)
     }
     fn request_completion() -> Weight {
@@ -139,7 +148,9 @@ impl WeightInfo for TestWeightInfo {
 }
 
 impl Config for Test {
-    type LeaseOrigin = EnsureSignedBy<LeaseAuthority, AccountId>;
+    // Stands in for the runtime's governance origin: account 99 is the
+    // "executed governance proposal"; root and every other signer are refused.
+    type DisputeResolutionOrigin = EnsureSignedBy<LeaseAuthority, AccountId>;
     type ProviderLookup = EligibleProviders;
     type OnLeaseTerminal = FakeOnLeaseTerminal;
     type MaxDuration = ConstU64<100>;
@@ -153,6 +164,32 @@ fn new_test_ext() -> sp_io::TestExternalities {
         .into();
     ext.execute_with(|| System::set_block_number(10));
     ext
+}
+
+/// Drives a lease to `to` through the SIGNED calls of ADR-045 Amendment 2,
+/// each from the account the ADR names (the provider activates, the
+/// consumer stops or disputes, anyone expires, governance resolves). The
+/// pre-amendment tests used one root-gated call for every transition; this
+/// keeps their intent while every move now goes through its real
+/// authorization.
+fn set_state(lease_id: u64, to: LeaseState) -> DispatchResult {
+    let lease = Lease::leases(lease_id).ok_or(Error::<Test>::LeaseNotFound)?;
+    match (lease.state, to) {
+        (_, LeaseState::Active) => {
+            Lease::activate_lease(RuntimeOrigin::signed(lease.provider), lease_id)
+        }
+        (_, LeaseState::Expired) => Lease::expire_lease(RuntimeOrigin::signed(50), lease_id),
+        (_, LeaseState::Disputed) => {
+            Lease::dispute_lease(RuntimeOrigin::signed(lease.consumer), lease_id, [9; 32])
+        }
+        (LeaseState::Disputed, LeaseState::Completed) => {
+            Lease::resolve_lease_dispute(RuntimeOrigin::signed(LeaseAuthority::get()), lease_id)
+        }
+        (_, LeaseState::Completed) => {
+            Lease::request_completion(RuntimeOrigin::signed(lease.consumer), lease_id)
+        }
+        (_, LeaseState::Created) => Err(Error::<Test>::InvalidStateTransition.into()),
+    }
 }
 
 fn create() {
@@ -202,31 +239,218 @@ fn rejects_invalid_provider_and_duration() {
 fn state_changes_are_authorized_and_follow_the_state_machine() {
     new_test_ext().execute_with(|| {
         create();
+        // Created -> Completed is not an edge.
         assert_noop!(
-            Lease::update_lease_state(RuntimeOrigin::signed(1), 7, LeaseState::Active),
-            DispatchError::BadOrigin
-        );
-        assert_noop!(
-            Lease::update_lease_state(RuntimeOrigin::signed(99), 7, LeaseState::Completed),
+            Lease::request_completion(RuntimeOrigin::signed(1), 7),
             Error::<Test>::InvalidStateTransition
         );
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(99),
-            7,
-            LeaseState::Active
-        ));
+        assert_ok!(Lease::activate_lease(RuntimeOrigin::signed(2), 7));
+        assert_eq!(Lease::leases(7).unwrap().state, LeaseState::Active);
+        System::assert_last_event(RuntimeEvent::Lease(crate::Event::LeaseStateChanged {
+            lease_id: 7,
+            old_state: LeaseState::Created,
+            new_state: LeaseState::Active,
+        }));
+        // Before `end` nobody can expire it.
         assert_noop!(
-            Lease::update_lease_state(RuntimeOrigin::signed(99), 7, LeaseState::Expired),
+            Lease::expire_lease(RuntimeOrigin::signed(50), 7),
             Error::<Test>::LeaseNotYetExpired
         );
         System::set_block_number(30);
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(99),
-            7,
-            LeaseState::Expired
-        ));
+        assert_ok!(Lease::expire_lease(RuntimeOrigin::signed(50), 7));
+        // Terminal: no way back to Active, and a replay is refused.
         assert_noop!(
-            Lease::update_lease_state(RuntimeOrigin::signed(99), 7, LeaseState::Active),
+            Lease::activate_lease(RuntimeOrigin::signed(2), 7),
+            Error::<Test>::InvalidStateTransition
+        );
+        assert_noop!(
+            Lease::expire_lease(RuntimeOrigin::signed(50), 7),
+            Error::<Test>::InvalidStateTransition
+        );
+    });
+}
+
+// ---------------------------------------------------------------------
+// ADR-045 Amendment 2's required tests 1-5: the signed lifecycle
+// ---------------------------------------------------------------------
+
+#[test]
+fn only_the_provider_activates_and_only_a_created_lease_before_its_end() {
+    new_test_ext().execute_with(|| {
+        create();
+        // The consumer, a third party and root are all refused.
+        assert_noop!(
+            Lease::activate_lease(RuntimeOrigin::signed(1), 7),
+            Error::<Test>::NotTheProvider
+        );
+        assert_noop!(
+            Lease::activate_lease(RuntimeOrigin::signed(50), 7),
+            Error::<Test>::NotTheProvider
+        );
+        assert_noop!(
+            Lease::activate_lease(RuntimeOrigin::root(), 7),
+            DispatchError::BadOrigin
+        );
+        assert_noop!(
+            Lease::activate_lease(RuntimeOrigin::signed(2), 404),
+            Error::<Test>::LeaseNotFound
+        );
+        assert_ok!(Lease::activate_lease(RuntimeOrigin::signed(2), 7));
+        // Not Created any more.
+        assert_noop!(
+            Lease::activate_lease(RuntimeOrigin::signed(2), 7),
+            Error::<Test>::InvalidStateTransition
+        );
+
+        // At or after `end` a Created lease can no longer start.
+        assert_ok!(Lease::create_lease(
+            RuntimeOrigin::signed(1),
+            8,
+            2,
+            [3; 32],
+            5
+        ));
+        System::set_block_number(15);
+        assert_noop!(
+            Lease::activate_lease(RuntimeOrigin::signed(2), 8),
+            Error::<Test>::LeaseEnded
+        );
+        System::set_block_number(16);
+        assert_noop!(
+            Lease::activate_lease(RuntimeOrigin::signed(2), 8),
+            Error::<Test>::LeaseEnded
+        );
+    });
+}
+
+#[test]
+fn anyone_expires_an_active_lease_after_its_end_and_the_hook_fires_once() {
+    reset_hooks();
+    new_test_ext().execute_with(|| {
+        create();
+        seed_reservation();
+        // A Created lease is not expirable even past its end.
+        System::set_block_number(30);
+        assert_noop!(
+            Lease::expire_lease(RuntimeOrigin::signed(50), 7),
+            Error::<Test>::InvalidStateTransition
+        );
+        System::set_block_number(11);
+        assert_ok!(Lease::activate_lease(RuntimeOrigin::signed(2), 7));
+        System::set_block_number(29);
+        assert_noop!(
+            Lease::expire_lease(RuntimeOrigin::signed(50), 7),
+            Error::<Test>::LeaseNotYetExpired
+        );
+        // Signed only: root and unsigned are refused.
+        System::set_block_number(30);
+        assert_noop!(
+            Lease::expire_lease(RuntimeOrigin::root(), 7),
+            DispatchError::BadOrigin
+        );
+        assert_noop!(
+            Lease::expire_lease(RuntimeOrigin::none(), 7),
+            DispatchError::BadOrigin
+        );
+        // An unrelated account does it.
+        assert_ok!(Lease::expire_lease(RuntimeOrigin::signed(50), 7));
+        assert_eq!(Lease::leases(7).unwrap().state, LeaseState::Expired);
+        HOOK_STATE.with(|s| {
+            let st = s.borrow();
+            assert_eq!(st.releases, 1);
+            assert_eq!(st.terminal_blocks.get(&7), Some(&30));
+            assert_eq!(st.terminal_records, 1);
+        });
+        // A replay is refused (strict transition), the hook does not re-fire.
+        assert_noop!(
+            Lease::expire_lease(RuntimeOrigin::signed(50), 7),
+            Error::<Test>::InvalidStateTransition
+        );
+        HOOK_STATE.with(|s| assert_eq!(s.borrow().releases, 1));
+    });
+}
+
+#[test]
+fn only_the_consumer_disputes_an_active_lease_and_the_reason_hash_is_emitted() {
+    reset_hooks();
+    new_test_ext().execute_with(|| {
+        create();
+        // A Created lease cannot be disputed.
+        assert_noop!(
+            Lease::dispute_lease(RuntimeOrigin::signed(1), 7, [9; 32]),
+            Error::<Test>::InvalidStateTransition
+        );
+        assert_ok!(Lease::activate_lease(RuntimeOrigin::signed(2), 7));
+        // The provider, a third party and root are refused.
+        assert_noop!(
+            Lease::dispute_lease(RuntimeOrigin::signed(2), 7, [9; 32]),
+            Error::<Test>::NotTheConsumer
+        );
+        assert_noop!(
+            Lease::dispute_lease(RuntimeOrigin::signed(50), 7, [9; 32]),
+            Error::<Test>::NotTheConsumer
+        );
+        assert_noop!(
+            Lease::dispute_lease(RuntimeOrigin::root(), 7, [9; 32]),
+            DispatchError::BadOrigin
+        );
+        assert_ok!(Lease::dispute_lease(RuntimeOrigin::signed(1), 7, [9; 32]));
+        assert_eq!(Lease::leases(7).unwrap().state, LeaseState::Disputed);
+        System::assert_has_event(RuntimeEvent::Lease(crate::Event::LeaseDisputed {
+            lease_id: 7,
+            reason_hash: [9; 32],
+        }));
+        System::assert_has_event(RuntimeEvent::Lease(crate::Event::LeaseStateChanged {
+            lease_id: 7,
+            old_state: LeaseState::Active,
+            new_state: LeaseState::Disputed,
+        }));
+        // Disputed is not terminal: the hook did not fire.
+        HOOK_STATE.with(|s| assert_eq!(s.borrow().releases, 0));
+        // A second dispute is refused.
+        assert_noop!(
+            Lease::dispute_lease(RuntimeOrigin::signed(1), 7, [9; 32]),
+            Error::<Test>::InvalidStateTransition
+        );
+    });
+}
+
+#[test]
+fn only_the_dispute_resolution_origin_leaves_disputed() {
+    reset_hooks();
+    new_test_ext().execute_with(|| {
+        create();
+        seed_reservation();
+        assert_ok!(Lease::activate_lease(RuntimeOrigin::signed(2), 7));
+        // Not Disputed yet: even the resolution origin is refused.
+        assert_noop!(
+            Lease::resolve_lease_dispute(RuntimeOrigin::signed(LeaseAuthority::get()), 7),
+            Error::<Test>::InvalidStateTransition
+        );
+        assert_ok!(Lease::dispute_lease(RuntimeOrigin::signed(1), 7, [9; 32]));
+        // Neither party, a third party nor root can resolve it.
+        for who in [1u64, 2, 50] {
+            assert_noop!(
+                Lease::resolve_lease_dispute(RuntimeOrigin::signed(who), 7),
+                DispatchError::BadOrigin
+            );
+        }
+        assert_noop!(
+            Lease::resolve_lease_dispute(RuntimeOrigin::root(), 7),
+            DispatchError::BadOrigin
+        );
+        assert_ok!(Lease::resolve_lease_dispute(
+            RuntimeOrigin::signed(LeaseAuthority::get()),
+            7
+        ));
+        assert_eq!(Lease::leases(7).unwrap().state, LeaseState::Completed);
+        HOOK_STATE.with(|s| {
+            let st = s.borrow();
+            assert_eq!(st.releases, 1, "terminal effects exactly once");
+            assert_eq!(st.terminal_records, 1);
+        });
+        assert_noop!(
+            Lease::resolve_lease_dispute(RuntimeOrigin::signed(LeaseAuthority::get()), 7),
             Error::<Test>::InvalidStateTransition
         );
     });
@@ -259,17 +483,9 @@ fn each_terminal_transition_releases_the_record_and_records_the_block() {
     new_test_ext().execute_with(|| {
         create();
         seed_reservation();
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(99),
-            7,
-            LeaseState::Active
-        ));
+        assert_ok!(set_state(7, LeaseState::Active));
         System::set_block_number(30);
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(99),
-            7,
-            LeaseState::Completed
-        ));
+        assert_ok!(set_state(7, LeaseState::Completed));
         HOOK_STATE.with(|s| {
             let st = s.borrow();
             assert_eq!(st.releases, 1, "the hook released once");
@@ -297,17 +513,9 @@ fn each_terminal_transition_releases_the_record_and_records_the_block() {
     new_test_ext().execute_with(|| {
         create();
         seed_reservation();
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(99),
-            7,
-            LeaseState::Active
-        ));
+        assert_ok!(set_state(7, LeaseState::Active));
         System::set_block_number(30);
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(99),
-            7,
-            LeaseState::Expired
-        ));
+        assert_ok!(set_state(7, LeaseState::Expired));
         HOOK_STATE.with(|s| {
             let st = s.borrow();
             assert_eq!(st.releases, 1);
@@ -324,16 +532,8 @@ fn each_terminal_transition_releases_the_record_and_records_the_block() {
     new_test_ext().execute_with(|| {
         create();
         seed_reservation();
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(99),
-            7,
-            LeaseState::Active
-        ));
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(99),
-            7,
-            LeaseState::Disputed
-        ));
+        assert_ok!(set_state(7, LeaseState::Active));
+        assert_ok!(set_state(7, LeaseState::Disputed));
         HOOK_STATE.with(|s| {
             let st = s.borrow();
             assert_eq!(st.releases, 0, "Active -> Disputed is not terminal");
@@ -344,11 +544,7 @@ fn each_terminal_transition_releases_the_record_and_records_the_block() {
             );
         });
         System::set_block_number(42);
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(99),
-            7,
-            LeaseState::Completed
-        ));
+        assert_ok!(set_state(7, LeaseState::Completed));
         HOOK_STATE.with(|s| {
             let st = s.borrow();
             assert_eq!(st.releases, 1, "Disputed -> Completed fires the hook");
@@ -368,16 +564,8 @@ fn non_terminal_transitions_do_not_fire_the_hook() {
     new_test_ext().execute_with(|| {
         create();
         seed_reservation();
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(99),
-            7,
-            LeaseState::Active
-        ));
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(99),
-            7,
-            LeaseState::Disputed
-        ));
+        assert_ok!(set_state(7, LeaseState::Active));
+        assert_ok!(set_state(7, LeaseState::Disputed));
         HOOK_STATE.with(|s| {
             let st = s.borrow();
             assert_eq!(st.releases, 0);
@@ -405,27 +593,19 @@ fn transitions_into_terminal_states_from_other_states_are_rejected_without_firin
         seed_reservation();
         // Created -> Completed / Expired: not in the table.
         assert_noop!(
-            Lease::update_lease_state(RuntimeOrigin::signed(99), 7, LeaseState::Completed),
+            set_state(7, LeaseState::Completed),
             Error::<Test>::InvalidStateTransition
         );
         assert_noop!(
-            Lease::update_lease_state(RuntimeOrigin::signed(99), 7, LeaseState::Expired),
+            set_state(7, LeaseState::Expired),
             Error::<Test>::InvalidStateTransition
         );
         // Disputed's only exit is Completed: Disputed -> Expired is not
         // in the table either.
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(99),
-            7,
-            LeaseState::Active
-        ));
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(99),
-            7,
-            LeaseState::Disputed
-        ));
+        assert_ok!(set_state(7, LeaseState::Active));
+        assert_ok!(set_state(7, LeaseState::Disputed));
         assert_noop!(
-            Lease::update_lease_state(RuntimeOrigin::signed(99), 7, LeaseState::Expired),
+            set_state(7, LeaseState::Expired),
             Error::<Test>::InvalidStateTransition
         );
         HOOK_STATE.with(|s| {
@@ -460,17 +640,9 @@ fn a_lease_without_a_scheduling_record_releases_nothing_but_still_records_the_te
     reset_hooks();
     new_test_ext().execute_with(|| {
         create(); // no reservation seeded
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(99),
-            7,
-            LeaseState::Active
-        ));
+        assert_ok!(set_state(7, LeaseState::Active));
         System::set_block_number(30);
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(99),
-            7,
-            LeaseState::Completed
-        ));
+        assert_ok!(set_state(7, LeaseState::Completed));
         HOOK_STATE.with(|s| {
             let st = s.borrow();
             assert_eq!(st.releases, 0, "no record: nothing to release");
@@ -501,17 +673,9 @@ fn a_refired_hook_is_safe_saturating_release_and_first_write_wins() {
     new_test_ext().execute_with(|| {
         create();
         seed_reservation();
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(99),
-            7,
-            LeaseState::Active
-        ));
+        assert_ok!(set_state(7, LeaseState::Active));
         System::set_block_number(30);
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(99),
-            7,
-            LeaseState::Completed
-        ));
+        assert_ok!(set_state(7, LeaseState::Completed));
         HOOK_STATE.with(|s| {
             let st = s.borrow();
             assert_eq!(st.committed.get(&2), Some(&(0, 0, 0)));
@@ -547,11 +711,7 @@ fn a_refired_hook_is_safe_saturating_release_and_first_write_wins() {
 /// workload is in when its tenant stops it.
 fn create_and_activate() {
     create();
-    assert_ok!(Lease::update_lease_state(
-        RuntimeOrigin::signed(LeaseAuthority::get()),
-        7,
-        LeaseState::Active
-    ));
+    assert_ok!(set_state(7, LeaseState::Active));
 }
 
 #[test]
@@ -573,7 +733,7 @@ fn the_consumer_stops_its_own_active_lease_and_the_hook_fires() {
             new_state: LeaseState::Completed,
         }));
 
-        // The SAME terminal arm update_lease_state runs: issue #252's
+        // The SAME terminal arm every transition into Completed runs: issue #252's
         // hook fired once -- capacity released, terminal block recorded,
         // ADR-045 §4 delivery locators removed (issue #229 slice 2).
         HOOK_STATE.with(|s| {
@@ -604,7 +764,7 @@ fn request_completion_by_anyone_else_is_rejected() {
             Error::<Test>::NotTheConsumer
         );
         // The root origin is NOT a bypass: this call is consumer-signed
-        // by design (the custodial lever remains update_lease_state) --
+        // by design (a custodial lease's consumer is the bridge account) --
         // ensure_signed refuses it before the consumer check even runs.
         assert_noop!(
             Lease::request_completion(RuntimeOrigin::root(), 7),
@@ -629,11 +789,7 @@ fn request_completion_is_active_only_and_strict() {
         // no replay-Ok (judgment call, named in the PR -- the terminal
         // effects already ran; a second "completion" would be a lie the
         // event history would carry).
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(LeaseAuthority::get()),
-            7,
-            LeaseState::Active
-        ));
+        assert_ok!(set_state(7, LeaseState::Active));
         assert_ok!(Lease::request_completion(RuntimeOrigin::signed(1), 7));
         assert_noop!(
             Lease::request_completion(RuntimeOrigin::signed(1), 7),
@@ -650,16 +806,8 @@ fn request_completion_is_active_only_and_strict() {
             [3; 32],
             20
         ));
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(LeaseAuthority::get()),
-            8,
-            LeaseState::Active
-        ));
-        assert_ok!(Lease::update_lease_state(
-            RuntimeOrigin::signed(LeaseAuthority::get()),
-            8,
-            LeaseState::Disputed
-        ));
+        assert_ok!(set_state(8, LeaseState::Active));
+        assert_ok!(set_state(8, LeaseState::Disputed));
         assert_noop!(
             Lease::request_completion(RuntimeOrigin::signed(1), 8),
             Error::<Test>::InvalidStateTransition

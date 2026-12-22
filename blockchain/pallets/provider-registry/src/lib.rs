@@ -230,13 +230,16 @@ pub mod pallet {
 
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
-        /// Origin for the CP-delegated lifecycle edges of
-        /// [`Pallet::set_status`]: `Registered -> Verified` (the Control
-        /// Plane attests its off-chain identity check; transitional,
-        /// ADR-049 §3) and, for the one-release rollback window only,
-        /// `Verified -> Active` (the provider's own [`Pallet::activate`] is
-        /// the intended path).
-        type StatusOrigin: EnsureOrigin<Self::RuntimeOrigin>;
+        /// Origin for `Registered -> Verified` in [`Pallet::set_status`]
+        /// (ADR-049 Amendment 3, issue #337): provider verification is a
+        /// governance act -- a proposal approved by two thirds of the
+        /// active validators and executed after the timelock. The runtime
+        /// wires governance-or-root (root is the one-release rollback arm,
+        /// ADR-049 §8). The Control Plane holds no authority here: it
+        /// records the identity ceremony, validators turn it into a chain
+        /// fact. A later amendment swaps this for a validator attestation
+        /// behind the same slot.
+        type VerificationOrigin: EnsureOrigin<Self::RuntimeOrigin>;
         /// Origin for the adjudication edges of [`Pallet::set_status`]:
         /// `Active -> Suspended`, `Suspended -> Active` and every
         /// `-> Removed` (ADR-049 §3 stage C). The runtime wires
@@ -476,6 +479,10 @@ pub mod pallet {
         /// anti-spam price of the `EncryptionKeys` state, and fees alone
         /// (charged per call, not per state) would not bound it.
         InsufficientKeyDepositFunds,
+        /// ADR-049 Amendment 3 (issue #337): `set_status(Verified -> Active)`
+        /// is refused for every origin. A provider becomes `Active` only by
+        /// calling [`Pallet::activate`] itself, with its bond in place.
+        ActivationIsSelfService,
     }
 
     #[pallet::call]
@@ -505,10 +512,15 @@ pub mod pallet {
                 Error::<T>::InvalidStatusTransition
             );
             match (current, status) {
-                // CP-delegated, transitional edges.
-                (ProviderStatus::Registered, ProviderStatus::Verified)
-                | (ProviderStatus::Verified, ProviderStatus::Active) => {
-                    T::StatusOrigin::ensure_origin(origin)?;
+                // ADR-049 Amendment 3: verification is governed.
+                (ProviderStatus::Registered, ProviderStatus::Verified) => {
+                    T::VerificationOrigin::ensure_origin(origin)?;
+                }
+                // ADR-049 Amendment 3: no origin -- root and governance
+                // included -- makes a Verified provider Active. Only the
+                // provider's own bond-gated `activate()` does.
+                (ProviderStatus::Verified, ProviderStatus::Active) => {
+                    return Err(Error::<T>::ActivationIsSelfService.into());
                 }
                 // Adjudication: suspension, reinstatement, removal.
                 _ => {
@@ -523,9 +535,9 @@ pub mod pallet {
         /// `Verified -> Active`, signed by the provider's own account (the
         /// Agent key IS the account, owner decision 2026-12-08), gated on the
         /// exact precondition ADR-036 §1 enforces -- a bond of at least
-        /// `MinStake`. No privileged origin is involved: once the Control
-        /// Plane's `StatusOrigin` arm for this edge is retired it can no
-        /// longer make a provider Active unilaterally. Reinstatement from
+        /// `MinStake`. No privileged origin is involved: `set_status`
+        /// refuses this edge for every origin (ADR-049 Amendment 3), so
+        /// nobody can make a provider Active unilaterally. Reinstatement from
         /// `Suspended` stays an adjudication edge ([`Pallet::set_status`]).
         #[pallet::call_index(7)]
         #[pallet::weight(T::WeightInfo::activate())]

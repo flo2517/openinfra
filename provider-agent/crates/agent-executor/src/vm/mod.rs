@@ -246,6 +246,9 @@ impl VmExecutor {
         hasher.update(request.memory_mb.to_be_bytes());
         let spec_hash: [u8; 32] = hasher.finalize().into();
         Ok(WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
+            gpu_devices: Vec::new(),
             workload_id: request.workload_id.clone(),
             lease_id: request.lease_id.clone(),
             image: request.vm_image_url.clone(),
@@ -654,6 +657,13 @@ impl VmDeployRequest {
         // a duplicate integer field (see agent.proto's DeployRequest.vm
         // doc comment), so it must itself already be a positive whole
         // number here.
+        // ADR-054 §5: VM GPU passthrough (VFIO) is out of scope; refuse
+        // rather than boot a VM without the GPU it asked for.
+        if limits.gpu_count != 0 {
+            return Err(ExecutorError::InvalidRequest(
+                "GPUs are not supported for VM workloads".to_string(),
+            ));
+        }
         if !limits.cpu_cores.is_finite()
             || limits.cpu_cores <= 0.0
             || limits.cpu_cores.fract() != 0.0
@@ -1375,11 +1385,16 @@ mod tests {
 
     fn proto_vm_deploy_request(workload_id: &str, digest: &str) -> agent_api::proto::DeployRequest {
         agent_api::proto::DeployRequest {
+            tenant_public_key: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
             tsi_public_key: Vec::new(),
+            image_layers: None,
+            database: None,
+            function: None,
             image: String::new(),
             limits: Some(agent_api::proto::ResourceLimits {
+                gpu_count: 0,
                 cpu_cores: 2.0,
                 memory_mb: 1024,
                 egress_mbps: 0,
