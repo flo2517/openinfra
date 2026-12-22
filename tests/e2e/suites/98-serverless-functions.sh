@@ -48,7 +48,26 @@ fi
 . "$repo_root/tests/e2e/lib/common.sh"
 
 require_stack_up postgres control-plane blockchain-node docker-socket-proxy
-: "${E2E_FUNCTION_IMAGE:?E2E_FUNCTION_IMAGE must be the digest-pinned function image (see the header)}"
+# The function image: built here from tests/e2e/fn-image, pushed to a throwaway
+# registry on this runner's loopback, and referenced by digest. An operator can
+# still pass E2E_FUNCTION_IMAGE to use an image built elsewhere.
+if [[ -z "${E2E_FUNCTION_IMAGE:-}" ]]; then
+  fn_registry="oi-fn-registry-$$"
+  register_cleanup "docker rm -f $fn_registry >/dev/null 2>&1 || true"
+  docker run -d --rm --name "$fn_registry" -p 127.0.0.1:5000:5000 registry:2 >/dev/null \
+    || fail "98-serverless-functions: could not start the throwaway registry"
+  wait_until 30 1 "the throwaway registry" bash -c "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5000/v2/ | grep -q 200" \
+    || fail "98-serverless-functions: the throwaway registry never answered"
+  fn_ref="127.0.0.1:5000/e2e-function:local"
+  register_cleanup "docker image rm -f $fn_ref >/dev/null 2>&1 || true"
+  docker build -q -t "$fn_ref" "$repo_root/tests/e2e/fn-image" >/dev/null \
+    || fail "98-serverless-functions: the function image did not build"
+  docker push "$fn_ref" >/dev/null || fail "98-serverless-functions: the function image did not push"
+  E2E_FUNCTION_IMAGE="$(docker image inspect "$fn_ref" --format '{{index .RepoDigests 0}}')"
+  [[ "$E2E_FUNCTION_IMAGE" == *@sha256:* ]] || fail "98-serverless-functions: no digest for the pushed image"
+  export E2E_FUNCTION_IMAGE
+  log "98-serverless-functions: built and pushed the function image as $E2E_FUNCTION_IMAGE"
+fi
 ensure_shared_binaries
 
 chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
