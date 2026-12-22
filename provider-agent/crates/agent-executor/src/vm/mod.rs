@@ -1386,6 +1386,8 @@ mod tests {
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
             tsi_public_key: Vec::new(),
+            image_layers: None,
+            database: None,
             image: String::new(),
             limits: Some(agent_api::proto::ResourceLimits {
                 gpu_count: 0,

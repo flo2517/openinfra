@@ -156,6 +156,8 @@ type Client struct {
 	httpClient *http.Client
 	privateKey ed25519.PrivateKey
 	account    [32]byte
+	// pinned, when set, is the one chain genesis this client signs for (see PinGenesis).
+	pinned *[32]byte
 }
 
 // NewClient builds the client from a chain endpoint and the tenant's 32-byte
@@ -256,26 +258,12 @@ func (c *Client) EnsureVersion(ctx context.Context) error {
 	return nil
 }
 
-// AccountNonce reads the tenant account's nonce at the finalized head (the
-// bridge's own finalized-nonce pattern: the System::Account storage's first
-// four bytes; an absent account is nonce 0).
+// AccountNonce reads the next nonce the pool accepts for the tenant account:
+// system_accountNextIndex, which counts transactions still pending. The finalized
+// nonce would reuse the nonce of a pending transaction, and the pool would refuse
+// it as outdated. An absent account has nonce 0, which the node reports itself.
 func (c *Client) AccountNonce(ctx context.Context) (uint64, error) {
-	head, err := c.rpc.FinalizedHead(ctx)
-	if err != nil {
-		return 0, err
-	}
-	key := blockchainbridge.MapStorageKey("System", "Account", c.account[:])
-	value, found, err := c.rpc.Storage(ctx, key, head)
-	if err != nil {
-		return 0, err
-	}
-	if !found {
-		return 0, nil
-	}
-	if len(value) < 4 {
-		return 0, errors.New("tenantclient: system account storage is shorter than its nonce")
-	}
-	return uint64(binary.LittleEndian.Uint32(value[:4])), nil
+	return c.rpc.AccountNextIndex(ctx, SS58Address(c.account))
 }
 
 // ScheduleParams is schedule_workload's argument set (the tenant's request).
@@ -543,6 +531,7 @@ func (c *Client) WaitForScheduledWorkload(
 // FinalizedLease is the lease record the delivery step needs.
 type FinalizedLease struct {
 	Provider     [32]byte
+	Consumer     [32]byte
 	ResourceHash [32]byte
 	State        byte
 	Start, End   uint32
@@ -564,6 +553,7 @@ func (c *Client) Lease(ctx context.Context, leaseID uint64) (FinalizedLease, boo
 		return lease, false, fmt.Errorf("tenantclient: Leases[%d] is %d bytes, expected exactly 105", leaseID, len(value))
 	}
 	copy(lease.Provider[:], value[:32])
+	copy(lease.Consumer[:], value[32:64])
 	copy(lease.ResourceHash[:], value[64:96])
 	lease.Start = binary.LittleEndian.Uint32(value[96:100])
 	lease.End = binary.LittleEndian.Uint32(value[100:104])

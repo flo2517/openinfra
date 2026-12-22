@@ -52,11 +52,14 @@ Accepted as written, 2026-12-21, by the repository owner's decision (card): "Acc
 - Billing values change only through the accumulator. No code path changes a signed period.
 - GPU (`gpu_seconds`) follows ADR-054 and is out of scope here, except that it uses the same accumulator rule.
 
-## Open questions for the owner
+## Decisions on the open questions
 
-1. **Unit for CPU**: keep whole core-seconds in the invoice, with the sub-second remainder carried over by the cumulative rule (recommended), or bill in core-milliseconds with a new field?
-2. **Epoch**: the first period with real counters. Set it to the date the wiring is merged, or to a fixed date chosen now?
-3. **Restart loss**: accept the bounded loss between the last reading and a crash (recommended), or require a reading at a fixed short interval only?
+These answers were settled after acceptance. Each one is recorded with its source.
+
+1. **CPU unit** (owner's card, 2026-12-21). Whole core-seconds in the invoice, with the cumulative floor of §2 carrying the sub-second remainder. Core-milliseconds as a separate field was offered and not chosen.
+2. **Metering epoch** (coordinator's decision, not part of the owner's card). The epoch is a configuration value that the owner sets. It is empty by default. While it is empty, usage is measured, but invoices stay at zero. Merging the code never starts charging anyone; the owner does that on purpose by setting a date. A date in the past is refused. This refines §4 and does not contradict it: periods before the epoch stay at zero, and signed evidence is never rewritten.
+3. **Restart loss** (owner's card, 2026-12-21). The loss between the last reading and a crash is bounded, and it is never billed upward, as §3 states.
+4. **Memory unit** (owner's answer, accepted by Florian on 2026-12-22, after the coordinator's proposal). Memory is billed as the working set: the usage Docker reports minus the reclaimable file cache (`inactive_file` on cgroup v2, `total_inactive_file` on v1), never below zero. The file cache is not billed, because Linux frees it as soon as an application needs the memory. A sample without that breakdown records no memory and raises a warning. Nothing is billed until the metering epoch of item 2 is set.
 
 ## Tests required (for the implementation ADR or PR)
 

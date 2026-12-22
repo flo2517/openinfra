@@ -333,6 +333,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure Provider Agent client: %w", err)
 	}
+	logPortalKey(os.Getenv("AGENT_CLIENT_TLS_CERT_FILE"))
 	// pallet-resource-market's on-chain Offers are published by each Agent with
 	// its own key (announce_offer, ADR-049 §2 / issue #337): the Control Plane
 	// has no offer writer.
@@ -776,4 +777,21 @@ func envIntOrDefault(name string, fallback int) int {
 		return fallback
 	}
 	return parsed
+}
+
+// logPortalKey prints the public key Agent operators pin to accept this Portal
+// (ADR-027 Amendment 1). It never stops the start-up: the same file was just
+// loaded as a working client identity.
+func logPortalKey(certificateFile string) {
+	certificate, err := os.ReadFile(certificateFile)
+	if err != nil {
+		slog.Warn("cannot read the Agent client certificate to report the Portal key", "error", err)
+		return
+	}
+	key, err := pki.PortalKey(certificate)
+	if err != nil {
+		slog.Warn("cannot derive the Portal key Agents pin", "error", err)
+		return
+	}
+	slog.Info("Agents accept this Portal once they list its key in control_plane.portal_keys", "portal_key", key)
 }

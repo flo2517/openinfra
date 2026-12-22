@@ -146,7 +146,21 @@ bootstrap_one() {
       sleep 3
     done
     if [[ "$funded" -ne 1 ]]; then
-      echo "bootstrap-network-validators: $service funding failed after $attempt attempts; last \`fund-account\` output:" >&2
+      # Name the actual error, not just the attempt count: the last
+      # matching line is the RPC or runtime reason; the full output follows
+      # for anything the pattern misses. The runtime version is printed
+      # too, because a spec/transaction version mismatch between the
+      # Control Plane and the running runtime fails every attempt the same
+      # way.
+      local last_error runtime_version
+      last_error=$(grep -iE 'error|unsupported|refus|inability|banned|priority|invalid|failed' <<<"$fund_output" | tail -n 1 || true)
+      runtime_version=$(curl --silent --max-time 5 -H 'content-type: application/json' \
+        --data '{"jsonrpc":"2.0","id":1,"method":"state_getRuntimeVersion","params":[]}' \
+        "$SUBSTRATE_RPC_URL/" 2>/dev/null | grep -oE '"specVersion":[0-9]+|"transactionVersion":[0-9]+' | tr '\n' ' ' || true)
+      echo "bootstrap-network-validators: $service funding failed after $attempt attempts" >&2
+      echo "bootstrap-network-validators: last error: ${last_error:-<no matching line; see full output below>}" >&2
+      echo "bootstrap-network-validators: chain runtime: ${runtime_version:-<state_getRuntimeVersion unavailable>}" >&2
+      echo "bootstrap-network-validators: full last \`fund-account\` output:" >&2
       echo "$fund_output" >&2
       exit 1
     fi

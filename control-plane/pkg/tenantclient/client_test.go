@@ -258,8 +258,9 @@ func TestBuildSpecBytesIsSaltPlusPayload(t *testing.T) {
 func TestSpecHashIsTheV2Formula(t *testing.T) {
 	// The formula, recomputed independently here (the committed vectors file
 	// pins it cross-language; this pins THIS package's wiring to it).
-	specBytes := []byte("some spec bytes")
-	hash := SpecHash(specBytes)
+	// salt(32) || a valid proto payload (field 1, "x"): no must-understand field, so v2.
+	specBytes := append(make([]byte, SaltLen), 0x0a, 0x01, 'x')
+	hash := mustSpecHash(t, specBytes)
 	h := sha256.New()
 	h.Write([]byte("openinfra-spec-v2\x00"))
 	h.Write(specBytes)
@@ -340,6 +341,8 @@ type fakeChain struct {
 	storage     map[string][]byte
 	submitted   []string
 	methods     []string
+	pool        uint64 // the pool's next index for the account
+	expectSS58  string // the only account system_accountNextIndex accepts
 	specVersion uint32
 	txVersion   uint32
 	genesis     [32]byte
@@ -371,6 +374,20 @@ func (f *fakeChain) handler() http.HandlerFunc {
 		switch request.Method {
 		case "chain_getFinalizedHead":
 			result = "0x" + strings.Repeat("07", 32)
+		case "system_accountNextIndex":
+			// A node takes the account in SS58 form and refuses anything else.
+			var account string
+			_ = json.Unmarshal(request.Params[0], &account)
+			f.mu.Lock()
+			expect := f.expectSS58
+			f.mu.Unlock()
+			// With no expected account, any prefix-42 address (base58, starts with 5) passes.
+			ok := account == expect || (expect == "" && len(account) >= 47 && strings.HasPrefix(account, "5"))
+			if !ok {
+				http.Error(w, "Base 58 requirement is violated", http.StatusInternalServerError)
+				return
+			}
+			result = f.pool
 		case "chain_getHeader":
 			// The mortal-era anchor read (SignAndSubmit -> FinalizedEraAnchor):
 			// the header AT the finalized head, its number setting the era's
@@ -483,7 +500,7 @@ func TestFlowEndToEndOverFakeChainAndFakeMailboxes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	specHash := SpecHash(specBytes)
+	specHash := mustSpecHash(t, specBytes)
 
 	// Plant the chain state: the provider's key, the scheduling decision,
 	// and the lease (all exist by the time the flow reads them).
@@ -582,7 +599,7 @@ func TestFlowEndToEndOverFakeChainAndFakeMailboxes(t *testing.T) {
 	if hex.EncodeToString(plaintext) != hex.EncodeToString(specBytes) {
 		t.Fatal("the delivered plaintext must be the exact committed spec bytes")
 	}
-	if SpecHash(plaintext) != result.SpecHash {
+	if mustSpecHash(t, plaintext) != result.SpecHash {
 		t.Fatal("the delivered spec's hash must be the committed one")
 	}
 	// The extrinsic was submitted (exactly one).
@@ -628,7 +645,7 @@ func TestFlowRefusesAMismatchedLeaseHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	specHash := SpecHash(specBytes)
+	specHash := mustSpecHash(t, specBytes)
 	wrongHash := specHash
 	wrongHash[0] ^= 0xff
 
@@ -709,7 +726,7 @@ func TestFlowRefusesAProviderWithoutAnEncryptionKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	specHash := SpecHash(specBytes)
+	specHash := mustSpecHash(t, specBytes)
 
 	chain.mu.Lock()
 	account := client.Account()
@@ -874,6 +891,45 @@ func TestBuildSpecBytesCarriesTheGPUCountOnlyWhenAsked(t *testing.T) {
 		inputs.GPUCount = bad
 		if _, err := BuildSpecBytes(inputs, salt); err == nil {
 			t.Fatalf("a GPU count of %d must be refused", bad)
+		}
+	}
+}
+
+// mustSpecHash is SpecHash for tests: a spec that does not scan fails the test.
+func mustSpecHash(t testing.TB, specBytes []byte) [32]byte {
+	t.Helper()
+	h, err := SpecHash(specBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+// The nonce comes from the pool (system_accountNextIndex), not from the finalized
+// account storage: a transaction still pending must count toward the next nonce.
+func TestAccountNonceIsThePoolsNextIndexNotTheFinalizedOne(t *testing.T) {
+	chain := newFakeChain()
+	chain.pool = 7 // one transaction pending; the finalized account is absent (nonce 0)
+	server := httptest.NewServer(chain.handler())
+	t.Cleanup(server.Close)
+	client, err := NewClient(server.URL, make([]byte, 32), server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain.mu.Lock()
+	chain.expectSS58 = SS58Address(client.account)
+	chain.mu.Unlock()
+
+	nonce, err := client.AccountNonce(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nonce != 7 {
+		t.Fatalf("AccountNonce = %d, want the pool's 7", nonce)
+	}
+	for _, m := range chain.methods {
+		if m == "state_getStorage" {
+			t.Fatal("the nonce must not be read from finalized storage")
 		}
 	}
 }

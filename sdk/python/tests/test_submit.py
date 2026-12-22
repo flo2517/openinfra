@@ -13,6 +13,7 @@ from tenant_sdk.envelope import public_key_from_seed
 from tenant_sdk.extrinsic import EraAnchor, RuntimeVersion, blake2b256, build_signed_extrinsic, sign_payload, signing_payload
 from tenant_sdk.rpc import JsonRpc
 from tenant_sdk.runtime_version import SPEC_VERSION, TRANSACTION_VERSION
+from tenant_sdk.ss58 import SS58Error, ss58_decode
 from tenant_sdk.submit import submit_call
 
 GENESIS = bytes([0xAB]) * 32
@@ -34,6 +35,14 @@ def _serve(answers):
             elif method == "state_getRuntimeVersion":
                 reply = {"specVersion": answers.get("spec", SPEC_VERSION), "transactionVersion": answers.get("tx", TRANSACTION_VERSION)}
             elif method == "system_accountNextIndex":
+                # A node takes the account in SS58 form and refuses anything else.
+                try:
+                    accepted = ss58_decode(params[0]) == public_key_from_seed(SEED)
+                except (SS58Error, TypeError, IndexError):
+                    accepted = False
+                if not accepted:
+                    raw = json.dumps({"jsonrpc": "2.0", "id": body["id"], "error": {"code": -32602, "message": "Base 58 requirement is violated"}}).encode()
+                    return self._send(raw)
                 reply = 5
             elif method == "chain_getFinalizedHead":
                 reply = "0x" + HEAD.hex()

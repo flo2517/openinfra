@@ -127,6 +127,17 @@ for validator in validator validator-2 validator-3; do
   chmod 644 "$public_file"
 done
 
+# export_portal_key writes the public key of the Control Plane's Agent client
+# certificate (client.crt), which the dev stack's Agents pin to take commands
+# from it (ADR-027 Amendment 1, OPENINFRA_AGENT_PORTAL_KEYS_FILE). Public, and
+# rewritten on every run so it always follows the current client.crt.
+export_portal_key() {
+  openssl x509 -in "$cert_dir/client.crt" -noout -pubkey \
+    | openssl pkey -pubin -outform DER \
+    | tail -c 32 | xxd -p -c 64 > "$cert_dir/portal-public.hex"
+  chmod 644 "$cert_dir/portal-public.hex"
+}
+
 # generate_agent_server_cert (re)issues agent-server.crt/key from the
 # existing dev CA using the current $agent_server_san. Split out so it
 # can run both in the fresh-generation path below and, on its own, to
@@ -278,9 +289,11 @@ if [[ -f "$cert_dir/ca.crt" && -f "$cert_dir/ca.key" && -f "$cert_dir/server.crt
   elif ! agent_server_cert_is_current; then
     echo "generate-dev-certs: agent-server.crt is missing, its SAN doesn't cover the current provider-agent hostnames, it is not Ed25519 (ADR-048 §2), or agent-server.key is missing or does not match it -- regenerating it from the existing development CA"
     generate_agent_server_cert
+    export_portal_key
     echo "Development certificates and blockchain bridge identity exist in $cert_dir"
     exit 0
   else
+    export_portal_key
     echo "Development certificates and blockchain bridge identity exist in $cert_dir"
     exit 0
   fi
@@ -320,4 +333,5 @@ generate_agent_server_cert
 
 chmod 600 "$cert_dir"/*.key
 rm -f "$cert_dir"/*.csr "$cert_dir"/*.srl
+export_portal_key
 echo "Generated development mTLS certificates in $cert_dir"

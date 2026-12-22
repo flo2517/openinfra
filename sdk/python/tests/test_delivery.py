@@ -208,3 +208,34 @@ def test_a_bool_or_out_of_range_lease_id_is_refused(lease_id):
         sealing_key_for_lease(_chain({}, {}), lease_id, D1_SPEC, D1_CONSUMER)
     with pytest.raises(DeliveryError):
         put_envelope("http://127.0.0.1:1", lease_id, b"x", b"y")
+
+
+@pytest.mark.parametrize("locator", ["file:///etc/passwd", "ftp://example.invalid/box", "gopher://example.invalid/"])
+def test_put_refuses_any_scheme_but_http_and_https(locator):
+    # The locator is only ever a mailbox over http or https: other schemes never reach urllib.
+    with pytest.raises(DeliveryError, match="http or https"):
+        put_envelope(locator, 9, b"x", b"y")
+
+
+@pytest.mark.parametrize("bad", [7, "deadbeef", "0x", "0xzz", "0x" + "ab" * 1215 + "g"])
+def test_a_non_hex_or_malformed_key_answer_is_refused_loudly(bad):
+    provider = b"\x36" * 32
+    rpc = _chain({}, {})
+
+    def answering(method, params):
+        if method == "state_getStorage" and params[0] == "0x" + encryption_keys_storage_key(provider).hex():
+            return bad
+        return rpc(method, params)
+
+    with pytest.raises(DeliveryError):
+        encryption_key(answering, provider)
+
+
+def test_a_non_hex_lease_answer_is_refused_loudly():
+    def answering(method, params):
+        if method == "chain_getFinalizedHead":
+            return "0x" + "aa" * 32
+        return 42
+
+    with pytest.raises(DeliveryError, match="not 0x-hex"):
+        sealing_key_for_lease(answering, 9, D1_SPEC, D1_CONSUMER)

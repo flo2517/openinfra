@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.request
 from typing import Callable, Optional
+from urllib.parse import urlsplit
 
 from .calls import ScheduleParams, encode_schedule_workload
 from .hpke_seal import PUBLIC_KEY_SIZE
@@ -33,6 +34,16 @@ class DeliveryError(ValueError):
     pass
 
 
+def _hex_answer(raw: object, what: str) -> bytes:
+    """The bytes of a state_getStorage answer. Anything that is not 0x-hex is refused as a DeliveryError."""
+    if not isinstance(raw, str) or not raw.startswith("0x"):
+        raise DeliveryError(f"{what}: the node's answer is not 0x-hex")
+    try:
+        return bytes.fromhex(raw[2:])
+    except ValueError as err:
+        raise DeliveryError(f"{what}: the node's answer is not valid hex") from err
+
+
 def encryption_keys_storage_key(provider: bytes) -> bytes:
     """The full storage key of ProviderRegistry::EncryptionKeys[provider] (blake2_128_concat)."""
     if len(provider) != 32:
@@ -47,9 +58,7 @@ def encryption_key(rpc: RpcCall, provider: bytes) -> Optional[bytes]:
     raw = rpc("state_getStorage", ["0x" + encryption_keys_storage_key(provider).hex(), head])
     if raw is None:
         return None
-    if not isinstance(raw, str) or not raw.startswith("0x"):
-        raise DeliveryError("state_getStorage returned a value that is not 0x-hex")
-    value = bytes.fromhex(raw[2:])
+    value = _hex_answer(raw, "EncryptionKeys")
     if len(value) != PUBLIC_KEY_SIZE:
         raise DeliveryError(f"EncryptionKeys is {len(value)} bytes, expected {PUBLIC_KEY_SIZE}")
     return value
@@ -59,6 +68,8 @@ def put_envelope(locator: str, lease_id: int, envelope: bytes, signature: bytes,
     """PUTs the envelope to one locator; returns the HTTP status (the caller decides what each means)."""
     if not _is_lease_id(lease_id):
         raise DeliveryError("the lease id must be an integer in u64 (a bool is not one)")
+    if urlsplit(locator).scheme not in ("http", "https"):
+        raise DeliveryError("a delivery locator must be an http or https URL")
     url = f"{locator.rstrip('/')}/envelopes/{lease_id}"
     request = urllib.request.Request(
         url,
@@ -100,7 +111,7 @@ def sealing_key_for_lease(
     raw = rpc("state_getStorage", ["0x" + lease_storage_key(lease_id).hex(), head])
     if raw is None:
         raise DeliveryError(f"lease {lease_id} does not exist at the finalized head")
-    lease = decode_lease(bytes.fromhex(raw[2:]))
+    lease = decode_lease(_hex_answer(raw, f"Leases[{lease_id}]"))
     if lease.consumer != consumer_public:
         raise DeliveryError(f"lease {lease_id} names another consumer; refusing to seal")
     if lease.resource_hash != spec_hash:
@@ -108,7 +119,7 @@ def sealing_key_for_lease(
     key_raw = rpc("state_getStorage", ["0x" + encryption_keys_storage_key(lease.provider).hex(), head])
     if key_raw is None:
         raise DeliveryError(f"provider {lease.provider.hex()} (lease {lease_id}) has no published encryption key")
-    value = bytes.fromhex(key_raw[2:])
+    value = _hex_answer(key_raw, "EncryptionKeys")
     if len(value) != PUBLIC_KEY_SIZE:
         raise DeliveryError(f"EncryptionKeys is {len(value)} bytes, expected {PUBLIC_KEY_SIZE}")
     return lease.provider, value
@@ -150,9 +161,7 @@ def wait_for_scheduled_workload(
         head = rpc("chain_getFinalizedHead", [])
         raw = rpc("state_getStorage", ["0x" + key, head])
         if raw is not None:
-            if not isinstance(raw, str) or not raw.startswith("0x"):
-                raise DeliveryError("state_getStorage returned a value that is not 0x-hex")
-            value = bytes.fromhex(raw[2:])
+            value = _hex_answer(raw, "ScheduledWorkloads")
             if len(value) != 40:
                 raise DeliveryError(f"ScheduledWorkloads is {len(value)} bytes, expected 40")
             lease_id = int.from_bytes(value[:8], "little")

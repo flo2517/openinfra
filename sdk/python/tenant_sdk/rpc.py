@@ -4,10 +4,12 @@ timeout, so a stalled node cannot hold the tenant's process forever."""
 
 from __future__ import annotations
 
+import ipaddress
 import itertools
 import json
 import urllib.request
 from typing import Any
+from urllib.parse import urlsplit
 
 
 class RpcError(Exception):
@@ -16,8 +18,28 @@ class RpcError(Exception):
         self.code = code
 
 
+def is_loopback_endpoint(endpoint: str) -> bool:
+    """True for the host 'localhost' or an IP literal in a loopback range (127.0.0.0/8, ::1)."""
+    host = urlsplit(endpoint).hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class JsonRpc:
-    def __init__(self, endpoint: str, timeout: float = 15.0) -> None:
+    """A JSON-RPC client. Every finalized read is the node's word, so an endpoint that is not loopback
+    (a node the tenant does not run itself) is refused unless trust_rpc=True is passed explicitly, the same
+    rule as tenantctl's --trust-rpc."""
+
+    def __init__(self, endpoint: str, timeout: float = 15.0, trust_rpc: bool = False) -> None:
+        if not trust_rpc and not is_loopback_endpoint(endpoint):
+            raise ValueError(
+                "refusing a non-loopback chain endpoint: its answers are the node's word. "
+                "Pass trust_rpc=True to name a remote endpoint deliberately."
+            )
         self.endpoint = endpoint
         self.timeout = timeout
         self._ids = itertools.count(1)

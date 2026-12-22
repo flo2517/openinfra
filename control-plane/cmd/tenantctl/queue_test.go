@@ -1,12 +1,19 @@
 package main
 
 import (
+	"io"
+
+	"errors"
+	"github.com/openinfra/network/pkg/tenantwallet"
+
 	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/openinfra/network/internal/queueregistry"
+	"github.com/openinfra/network/pkg/tenantclient"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,7 +33,9 @@ func (l queueLeases) Consumer(id uint64) ([32]byte, bool) { return l.consumer, i
 // startNode runs the real loopback queue node with one signed entry stored for
 // queue "orders", produced by a fresh composite key. It returns the node's
 // address and the producer short id.
-func startNode(t *testing.T, consumer, genesis, provider [32]byte) (string, string) {
+// startNode starts a node that admits the test producer and the extra
+// producers (for example the wallet's own composite key) for consumer.
+func startNode(t *testing.T, consumer, genesis, provider [32]byte, extra ...[]byte) (string, string) {
 	t.Helper()
 	dir := t.TempDir()
 	store, err := queuestore.Open(queuestore.Config{
@@ -60,7 +69,12 @@ func startNode(t *testing.T, consumer, genesis, provider [32]byte) (string, stri
 	node, err := queuenode.New(queuenode.Config{
 		Enabled: true, ListenAddr: "127.0.0.1:0", Store: store, Leases: queueLeases{consumer: consumer},
 		Genesis: genesis, Provider: provider, ReplayDir: filepath.Join(dir, "replay"),
-		Height: func() (uint64, error) { return 100, nil },
+		Admissions: testAdmissions{admitted: &queueregistry.Admitted{
+			QueueID: []byte("orders"), AdmittedAt: 100,
+			Policy: tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3,
+				Owner: [32]byte{1}, Producers: append([][]byte{producer.PublicKey()}, extra...), Consumers: [][32]byte{consumer}},
+		}},
+		Registry: testHead{height: 100},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -108,12 +122,12 @@ func TestQueueReceiveAndAckThroughTheNode(t *testing.T) {
 		t.Fatalf("receive returned %+v", got)
 	}
 
+	// A raw receive verifies nothing, so it records no delivery, and ack refuses
+	// before it asks the node. The open path (round trip test) is the one that acks.
 	var ack bytes.Buffer
-	if err := runQueue(append([]string{"ack", "--sequence", "1"}, common...), &ack); err != nil {
-		t.Fatalf("ack: %v", err)
-	}
-	if !strings.Contains(ack.String(), `"acked"`) {
-		t.Fatalf("ack output %q", ack.String())
+	err := runQueue(append([]string{"ack", "--sequence", "1"}, common...), &ack)
+	if err == nil || !strings.Contains(err.Error(), "was not opened by this consumer") {
+		t.Fatalf("ack after a raw receive must be refused, got %v", err)
 	}
 }
 
@@ -146,4 +160,44 @@ func TestQueueRefusesNonLoopbackAgent(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "loopback") {
 		t.Fatalf("want a loopback refusal, got %v", err)
 	}
+}
+
+// testAdmissions admits every queue id the test asks for, with the same
+// producer and consumer lists. The lists are what the node checks here.
+type testAdmissions struct{ admitted *queueregistry.Admitted }
+
+func (a testAdmissions) Admitted(id []byte) (*queueregistry.Admitted, bool) {
+	cp := *a.admitted
+	cp.QueueID = append([]byte(nil), id...)
+	return &cp, true
+}
+
+// testHead is a finalized head at a fixed height; the registry is not read here.
+type testHead struct{ height uint64 }
+
+func (h testHead) Queue([32]byte) (queueregistry.Record, error) {
+	return queueregistry.Record{}, errors.New("not used by the node tests")
+}
+
+func (h testHead) FinalizedHeight() (uint64, error) { return h.height, nil }
+
+// senderPublicKey rebuilds the composite public key that the send command
+// derives from a plaintext wallet, so the node can admit it.
+func senderPublicKey(t *testing.T, wallet string) []byte {
+	t.Helper()
+	noPassphrase := func(string) ([]byte, error) { return nil, errors.New("plaintext wallet needs no passphrase") }
+	edSeed, err := tenantwallet.LoadSeed(wallet, noPassphrase, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mlSeed, err := loadOrCreateMLDSASeed(wallet, noPassphrase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := append(append([]byte(nil), edSeed...), mlSeed...)
+	ck, err := compositesig.NewPrivateKey(compositesig.Composite65, full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ck.PublicKey()
 }
