@@ -132,7 +132,15 @@ The script (1) discovers the chain node's p2p identity from its logs, (2) export
 
 `agent-cli init --chain-spec <path>` (ADR-044 Amendment 2) writes `chain_mode: pull` with the spec's absolute path, after loading and validating the spec; without `--chain-spec` it keeps `off` and logs why, since `pull` cannot start without a chain spec. An existing `config.yaml` is never rewritten by a later release.
 
-Rollout: the same opt-in machinery as `verify` (the exported chain spec, the `light_client` source against the chain's peers, the `./local/chain` mount) — flip `chain_mode: pull` in `deployments/local/agent/config.yaml` instead of `verify` and restart the Agent service. The enable script (`enable-agent-chain-verify.sh`) flips `verify`; for `pull`, edit that one line by hand (or re-run the script and change `verify` → `pull`). Rollback: `chain_mode: off` + restart.
+Rollout and upgrade path (ADR-044 Amendment 2). An install is in `off`, `verify` or `pull`, and any of the three moves to any other by one config edit and a restart. The machinery is the same for all of them: the exported chain spec, the `light_client` source against the chain's peers, the `./local/chain` mount.
+
+| From | To `pull` | Back |
+|---|---|---|
+| A fresh dev stack | `make dev-up AGENT_CHAIN_MODE=pull` | `make dev-up` (default `off`) after `make dev-clean`, or edit the line below |
+| A running stack in `off` or `verify` | `deployments/scripts/enable-agent-chain-verify.sh --mode pull`, then `docker compose restart provider-agent` | set `chain_mode: off` in `deployments/local/agent/config.yaml`, restart |
+| An Agent outside Compose | `agent-cli init --chain-spec <path>` for a new install; for an existing `config.yaml` set `chain.chain_mode: pull` and `chain.chain_spec_path` by hand (a later release never rewrites a config) | `chain.chain_mode: off`, restart |
+
+The script refuses a `chain_spec_path` that points somewhere else and a `chain_mode` line it does not know; it never guesses. Its `--self-test` proves those contracts on fixture configs. A pushed `DeployRequest` is still accepted in `pull` when it matches a finalized lease, so a Control Plane that still pushes keeps working during the move. The compose default stays `off` until suites 60, 70, 80 and 90 pass in `pull` on a fresh stack (the amendment's exit criteria); the manual workflow "E2E suites (manual)" takes an `agent_chain_mode` input to run them.
 
 ### Spec delivery — the tenant-signed path (ADR-045 §3-§4, issue #229 slice 2)
 

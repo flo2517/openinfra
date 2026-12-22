@@ -1,5 +1,10 @@
 # Extra compose files for CI only (e.g. -f deployments/docker-compose.ci-cache.yml).
 COMPOSE_EXTRA ?=
+# The Compose Provider Agent's chain mode (ADR-044 Amendment 2): off, verify or
+# pull. `off` stays the default until suites 60, 70, 80 and 90 pass in `pull`
+# on a fresh stack (the amendment's exit criteria); the default then becomes one
+# word here. `make dev-up AGENT_CHAIN_MODE=pull` runs it today.
+AGENT_CHAIN_MODE ?= off
 # Resolve the Go toolchain from PATH first: hosted runners (and some dev
 # machines) do not install Go under /usr/local/go, which made dev-up's
 # bootstrap fail with "go: No such file" (nightly kill test, #338).
@@ -60,6 +65,7 @@ proto: proto-tools
 
 dev-up:
 	test -f .env
+	@case "$(AGENT_CHAIN_MODE)" in off|verify|pull) ;; *) echo "dev-up: AGENT_CHAIN_MODE must be off, verify or pull, got $(AGENT_CHAIN_MODE)" >&2; exit 1 ;; esac
 	test -x deployments/scripts/generate-dev-certs.sh
 	deployments/scripts/generate-dev-certs.sh
 	docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) config --quiet
@@ -245,10 +251,20 @@ dev-up:
 		exit 1; \
 	}; \
 	run_agent_step activate; \
+	chain_mode_changed=0; \
+	if [ "$(AGENT_CHAIN_MODE)" != "off" ]; then \
+		echo "dev-up: moving the compose Provider Agent to chain_mode $(AGENT_CHAIN_MODE) (ADR-044 Amendment 2; its bond and activation are already on chain)..."; \
+		deployments/scripts/enable-agent-chain-verify.sh --mode $(AGENT_CHAIN_MODE) || { \
+			echo "dev-up: the core stack is up and healthy -- this failure is only in the Agent's chain mode switch." >&2; \
+			echo "dev-up: rerun make dev-up AGENT_CHAIN_MODE=$(AGENT_CHAIN_MODE) once the cause is addressed." >&2; \
+			exit 1; \
+		}; \
+		chain_mode_changed=1; \
+	fi; \
 	container_id=$$(docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) ps -q provider-agent); \
 	health=$$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$$container_id" 2>/dev/null || true); \
-	if [ "$$health" != "healthy" ]; then \
-		echo "dev-up: restarting provider-agent so its join completes against the placed bond..."; \
+	if [ "$$health" != "healthy" ] || [ "$$chain_mode_changed" = "1" ]; then \
+		echo "dev-up: restarting provider-agent so its join completes against the placed bond (and its chain mode applies)..."; \
 		docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) restart provider-agent || { \
 			echo "dev-up: could not restart provider-agent (see above)." >&2; \
 			exit 1; \
