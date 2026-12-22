@@ -163,6 +163,21 @@ jobs:
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: '22'
+      # The snapshot tests (pkg/tenantsnapshot) run the Rust archiver through
+      # its bridge binary. They fail, not skip, when the bridge is missing
+      # (OPENINFRA_REQUIRE_ARCHIVE_TO_FILE below), so the restore drill runs
+      # on every PR.
+      - name: Set up Rust for the snapshot bridge
+        if: steps.guard.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: "1.98.0"
+      - name: Build the snapshot archiver bridge
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        run: |
+          cargo build --locked -p agent-snapshot --bin archive-to-file
+          echo "OPENINFRA_ARCHIVE_TO_FILE=${PWD}/target/debug/archive-to-file" >> "${GITHUB_ENV}"
       - name: Check formatting
         if: steps.guard.outputs.run == 'true'
         working-directory: control-plane
@@ -179,6 +194,7 @@ jobs:
           # this database and applies the migrations itself, so no fixture
           # loading or ordering between packages is needed.
           OPENINFRA_TEST_DATABASE_URL: postgres://openinfra:openinfra@127.0.0.1:5432/openinfra_test?sslmode=disable
+          OPENINFRA_REQUIRE_ARCHIVE_TO_FILE: "1"
         # -count=1: setup-go's cache: true (default) restores GOCACHE
         # across runs keyed on go.sum, and blockchainbridge's spec_version
         # drift test reads a file outside the Go module that go test's
@@ -738,7 +754,17 @@ jobs:
             echo "  cd blockchain && cargo run -q -p tenant-codegen -- --types ../${COMMITTED} > ../${TYPES}"
             exit 1
           fi
-          echo "Runtime metadata, call manifest and type graph match."
+          # The runtime's declared spec and transaction versions are read from the same
+          # metadata, so the SDKs pin the numbers the runtime itself declares.
+          VERSION=sdk/metadata/runtime-version.json
+          (cd blockchain && cargo run -q --locked -p tenant-codegen -- --version "${EXPORTED}") > "${RUNNER_TEMP}/runtime-version.json"
+          if ! cmp -s "${RUNNER_TEMP}/runtime-version.json" "${VERSION}"; then
+            echo "::error::${VERSION} differs from the runtime version read from this runtime's metadata."
+            echo "Refresh it from the repository root:"
+            echo "  cd blockchain && cargo run -q -p tenant-codegen -- --version ../${COMMITTED} > ../${VERSION}"
+            exit 1
+          fi
+          echo "Runtime metadata, call manifest, type graph and runtime version match."
       - name: Upload the runtime metadata
         if: always() && steps.guard.outputs.run == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -984,8 +1010,8 @@ jobs:
   tenant-sdk:
     # ADR-062 Stages D and E: the TypeScript SDK and the Terraform provider
     # are client-side modules outside control-plane/, so the Control Plane
-    # job never runs them. The TypeScript tests also read the Go-generated
-    # vectors in sdk/vectors, so this job is the cross-language check.
+    # job never runs them. The TypeScript and Python tests also read the
+    # Go-generated vectors in sdk/vectors, so this job is the cross-language check.
     name: Tenant SDK / TypeScript and Terraform
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -1014,6 +1040,12 @@ jobs:
       - name: Build and test the TypeScript SDK against the Go vectors
         working-directory: sdk/typescript
         run: npm test
+      - name: Test the Python SDK against the Go vectors and the runtime manifest
+        working-directory: sdk/python
+        run: |
+          python3 -m venv "$RUNNER_TEMP/py-sdk"
+          "$RUNNER_TEMP/py-sdk/bin/pip" install --quiet -c constraints.txt -e ".[test]"
+          "$RUNNER_TEMP/py-sdk/bin/python" -m pytest -q
       - name: Verify the Go vectors are not stale
         working-directory: control-plane
         run: go test -count=1 ./pkg/tenantclient/ -run SDKVectors

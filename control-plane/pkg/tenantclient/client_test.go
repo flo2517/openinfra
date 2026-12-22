@@ -258,8 +258,9 @@ func TestBuildSpecBytesIsSaltPlusPayload(t *testing.T) {
 func TestSpecHashIsTheV2Formula(t *testing.T) {
 	// The formula, recomputed independently here (the committed vectors file
 	// pins it cross-language; this pins THIS package's wiring to it).
-	specBytes := []byte("some spec bytes")
-	hash := SpecHash(specBytes)
+	// salt(32) || a valid proto payload (field 1, "x"): no must-understand field, so v2.
+	specBytes := append(make([]byte, SaltLen), 0x0a, 0x01, 'x')
+	hash := mustSpecHash(t, specBytes)
 	h := sha256.New()
 	h.Write([]byte("openinfra-spec-v2\x00"))
 	h.Write(specBytes)
@@ -483,7 +484,7 @@ func TestFlowEndToEndOverFakeChainAndFakeMailboxes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	specHash := SpecHash(specBytes)
+	specHash := mustSpecHash(t, specBytes)
 
 	// Plant the chain state: the provider's key, the scheduling decision,
 	// and the lease (all exist by the time the flow reads them).
@@ -582,7 +583,7 @@ func TestFlowEndToEndOverFakeChainAndFakeMailboxes(t *testing.T) {
 	if hex.EncodeToString(plaintext) != hex.EncodeToString(specBytes) {
 		t.Fatal("the delivered plaintext must be the exact committed spec bytes")
 	}
-	if SpecHash(plaintext) != result.SpecHash {
+	if mustSpecHash(t, plaintext) != result.SpecHash {
 		t.Fatal("the delivered spec's hash must be the committed one")
 	}
 	// The extrinsic was submitted (exactly one).
@@ -628,7 +629,7 @@ func TestFlowRefusesAMismatchedLeaseHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	specHash := SpecHash(specBytes)
+	specHash := mustSpecHash(t, specBytes)
 	wrongHash := specHash
 	wrongHash[0] ^= 0xff
 
@@ -709,7 +710,7 @@ func TestFlowRefusesAProviderWithoutAnEncryptionKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	specHash := SpecHash(specBytes)
+	specHash := mustSpecHash(t, specBytes)
 
 	chain.mu.Lock()
 	account := client.Account()
@@ -839,4 +840,51 @@ func TestSubmitRefusesANonUUIDWorkloadIDBeforeSigning(t *testing.T) {
 	if !sawVersionRead {
 		t.Fatal("the flow must have started (the runtime-version read) before refusing the id")
 	}
+}
+
+func TestBuildSpecBytesCarriesTheGPUCountOnlyWhenAsked(t *testing.T) {
+	salt := make([]byte, SaltLen)
+	inputs := SpecInputs{
+		WorkloadID: "67e55044-10b1-426f-9247-bb680e5fe0c8",
+		Image:      "docker.io/library/nginx:latest",
+		CPUCores:   1,
+		MemoryMB:   256,
+		Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
+	}
+	without, err := BuildSpecBytes(inputs, salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs.GPUCount = 2
+	with, err := BuildSpecBytes(inputs, salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var request agentv1.DeployRequest
+	if err := proto.Unmarshal(with[SaltLen:], &request); err != nil {
+		t.Fatal(err)
+	}
+	if got := request.GetLimits().GetGpuCount(); got != 2 {
+		t.Fatalf("gpu_count = %d, want 2", got)
+	}
+	// Asking for no GPU must not change what was committed before.
+	if len(with) <= len(without) {
+		t.Fatalf("the GPU spec (%d bytes) should extend the plain one (%d)", len(with), len(without))
+	}
+	for _, bad := range []int32{-1, MaxGPUsPerWorkload + 1} {
+		inputs.GPUCount = bad
+		if _, err := BuildSpecBytes(inputs, salt); err == nil {
+			t.Fatalf("a GPU count of %d must be refused", bad)
+		}
+	}
+}
+
+// mustSpecHash is SpecHash for tests: a spec that does not scan fails the test.
+func mustSpecHash(t testing.TB, specBytes []byte) [32]byte {
+	t.Helper()
+	h, err := SpecHash(specBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
 }

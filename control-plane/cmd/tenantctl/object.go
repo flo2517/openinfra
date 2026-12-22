@@ -1,0 +1,229 @@
+package main
+
+// `tenantctl object` stores encrypted objects on storage nodes run by
+// providers (ADR-068). No Control Plane is in the path.
+//
+//	tenantctl keystore new --out storage.key        the storage client key, independent of the wallet
+//	tenantctl object key --key storage.key          its public half, for the node operators to list
+//	tenantctl object put    --name N --file F --nodes <account>@<host>:<port>,... [--replace]
+//	tenantctl object get    --name N --out F
+//	tenantctl object ls
+//	tenantctl object rm     --name N
+//	tenantctl object audit  --name N
+//	tenantctl object repair --name N --nodes ...
+//
+// All but `key` take --index; all that reach a node take --key and --chain; put
+// and get take --root (`tenantctl secrets init`).
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/tenantsecrets"
+	"github.com/openinfra/network/pkg/tenantclient"
+	"github.com/openinfra/network/pkg/tenantobjects"
+)
+
+const objectUsage = `usage: tenantctl object key    --key <file>
+   or: tenantctl object put    --index <file> --root <file> --key <file> --chain <json-rpc> --nodes <account>@<host>:<port>,... --name <name> --file <file> [--replace]
+   or: tenantctl object get    --index <file> --root <file> --key <file> --chain <json-rpc> --name <name> --out <file>
+   or: tenantctl object ls     --index <file>
+   or: tenantctl object rm     --index <file> --key <file> --chain <json-rpc> --name <name>
+   or: tenantctl object audit  --index <file> --key <file> --chain <json-rpc> --name <name>
+   or: tenantctl object repair --index <file> --key <file> --chain <json-rpc> --nodes ... --name <name>`
+
+type objectFlags struct {
+	index, root, key, chain, nodes, name, file, out string
+	replace, trustRPC                               bool
+}
+
+// objectRequired names the flags each command cannot run without.
+var objectRequired = map[string][]string{
+	"key":    {"key"},
+	"put":    {"index", "root", "key", "chain", "nodes", "name", "file"},
+	"get":    {"index", "root", "key", "chain", "name", "out"},
+	"ls":     {"index"},
+	"rm":     {"index", "key", "chain", "name"},
+	"audit":  {"index", "key", "chain", "name"},
+	"repair": {"index", "key", "chain", "nodes", "name"},
+}
+
+func runObject(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, objectUsage)
+		return errors.New("an `object` command is required")
+	}
+	command := args[0]
+	required, known := objectRequired[command]
+	if !known {
+		fmt.Fprintln(stderr, objectUsage)
+		return fmt.Errorf("unknown `object` command %q", command)
+	}
+
+	var f objectFlags
+	flags := flag.NewFlagSet("tenantctl object "+command, flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.StringVar(&f.index, "index", "", "the local object index; losing it loses the objects")
+	flags.StringVar(&f.root, "root", "", "the tenant secrets root seed file (`tenantctl secrets init`)")
+	flags.StringVar(&f.key, "key", "", "the storage client key: a keystore or seed file (`tenantctl keystore new`)")
+	flags.StringVar(&f.chain, "chain", "", "the chain's JSON-RPC endpoint (loopback, or remote with --trust-rpc)")
+	flags.BoolVar(&f.trustRPC, "trust-rpc", false, "accept a non-loopback --chain endpoint (ADR-062 §4 Stage A; prints a warning on every run)")
+	flags.StringVar(&f.nodes, "nodes", "", "storage nodes, comma-separated <account>@<host>:<port>")
+	flags.StringVar(&f.name, "name", "", "the object's name")
+	flags.StringVar(&f.file, "file", "", "the file to store")
+	flags.StringVar(&f.out, "out", "", "where to write the object")
+	flags.BoolVar(&f.replace, "replace", false, "replace an object of the same name")
+	if err := flags.Parse(args[1:]); err != nil {
+		return err
+	}
+	if flags.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	}
+	for _, name := range required {
+		if flags.Lookup(name).Value.String() == "" {
+			return fmt.Errorf("missing required flag: --%s", name)
+		}
+	}
+
+	var key ed25519.PrivateKey
+	if f.key != "" {
+		seed, err := loadWalletSeed(f.key)
+		if err != nil {
+			return err
+		}
+		key = ed25519.NewKeyFromSeed(seed)
+		zeroBytes(seed)
+	}
+	if command == "key" {
+		public, _ := key.Public().(ed25519.PublicKey)
+		fmt.Fprintln(stdout, hex.EncodeToString(public))
+		return nil
+	}
+
+	config := tenantobjects.Config{IndexPath: f.index}
+	if command != "ls" {
+		endpoints, err := tenantclient.ParseEndpoints(f.chain)
+		if err != nil {
+			return fmt.Errorf("--chain: %w", err)
+		}
+		if len(endpoints) != 1 {
+			return errors.New("--chain: `object` takes one endpoint")
+		}
+		if err := checkChainTrust(endpoints, f.trustRPC, stderr); err != nil {
+			return err
+		}
+		rpc, err := blockchainbridge.NewRPCClient(endpoints[0], &http.Client{Timeout: 15 * time.Second})
+		if err != nil {
+			return err
+		}
+		config.Key, config.Keys = key, tenantobjects.Registry{RPC: rpc}
+	}
+	if f.root != "" {
+		root, err := tenantsecrets.LoadRoot(f.root)
+		if err != nil {
+			return err
+		}
+		config.Root = root
+	}
+	var nodes []tenantobjects.NodeAddress
+	for _, value := range splitLocators(f.nodes) {
+		address, err := tenantobjects.ParseNodeAddress(value)
+		if err != nil {
+			return err
+		}
+		nodes = append(nodes, address)
+	}
+	store, err := tenantobjects.Open(config)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	warn := func(failed []tenantobjects.NodeFailure, what string) {
+		for _, failure := range failed {
+			fmt.Fprintf(stderr, "tenantctl: warning: %s: %v\n", what, failure)
+		}
+	}
+	switch command {
+	case "put":
+		source, err := os.Open(f.file)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = source.Close() }()
+		_, statErr := os.Stat(f.index)
+		result, err := store.Put(ctx, f.name, source, nodes, f.replace)
+		if err != nil {
+			return err
+		}
+		if errors.Is(statErr, fs.ErrNotExist) {
+			fmt.Fprintf(stderr, "Created the object index %s. Back it up: it holds the only copy of each object's wrapped key,\nand losing it loses the objects even if you still have the secrets root.\n", f.index)
+		}
+		warn(result.Failures, "node not used")
+		warn(result.Stale, "the replaced copy was not deleted")
+		fmt.Fprintf(stdout, "stored %q: %d/%d copies\n", f.name, len(result.Holders), tenantobjects.Replicas)
+		for _, holder := range result.Holders {
+			fmt.Fprintln(stdout, "  "+holder)
+		}
+	case "get":
+		failed, err := store.Get(ctx, f.name, f.out)
+		if err != nil {
+			return err
+		}
+		warn(failed, "holder skipped")
+		fmt.Fprintf(stdout, "wrote %q to %s\n", f.name, f.out)
+	case "ls":
+		objects, err := store.List()
+		if err != nil {
+			return err
+		}
+		for _, object := range objects {
+			fmt.Fprintf(stdout, "%d\t%d holders\t%q\n", object.Size, len(object.Holders), object.Name)
+		}
+	case "rm":
+		failed, err := store.Remove(ctx, f.name)
+		if err != nil {
+			return err
+		}
+		warn(failed, "did not confirm the deletion (its ciphertext can no longer be opened)")
+		fmt.Fprintf(stdout, "erased %q\n", f.name)
+	case "audit":
+		results, err := store.Audit(ctx, f.name)
+		if err != nil {
+			return err
+		}
+		failed := 0
+		for _, result := range results {
+			if result.Err != nil {
+				failed++
+				fmt.Fprintf(stdout, "FAIL\t%s\t%v\n", result.Node, result.Err)
+				continue
+			}
+			fmt.Fprintf(stdout, "ok\t%s\n", result.Node)
+		}
+		if failed > 0 {
+			return fmt.Errorf("%d of %d holders failed the audit; `tenantctl object repair` restores the copies", failed, len(results))
+		}
+	case "repair":
+		result, err := store.Repair(ctx, f.name, nodes)
+		warn(result.Failures, "node")
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "%q: %d good copies\n", f.name, len(result.Good))
+	}
+	return nil
+}

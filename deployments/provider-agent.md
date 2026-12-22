@@ -80,7 +80,7 @@ In `pull` mode the Agent also runs the **delivery side** of [ADR-045](../docs/ad
 
 ## Storage node (ADR-068)
 
-The Agent can hold tenants' encrypted blobs ([ADR-068](../docs/adr/068-storage-nodes-and-encrypted-objects.md), slice 1 of #58). It is **off by default**, meant for test networks, takes no payment and **promises no retention**. It only ever stores ciphertext. The tenant client is the next slice, so nothing in the repository talks to it yet apart from its tests.
+The Agent can hold tenants' encrypted blobs ([ADR-068](../docs/adr/068-storage-nodes-and-encrypted-objects.md), slice 1 of #58). It is **off by default**, meant for test networks, takes no payment and **promises no retention**. It only ever stores ciphertext. Tenants use it with `tenantctl object` ([tenant guide](object-storage.md)).
 
 ```yaml
 storage:
@@ -98,9 +98,30 @@ storage:
 - A mistake in the section (unknown key, zero quota, no tenant, a port already in use) stops the Agent's start.
 - The quota is subtracted from the storage capacity the Agent advertises. The figures are read at each heartbeat; the on-chain offer is read once at start.
 - Quotas count disk use: each blob counts its size and its leaf cache, rounded up to 4 KiB. A blob below 65,552 bytes (the smallest object) is refused. A held blob can be sent again to repair it even when the quota is full, one at a time per tenant.
-- The node shares the Agent's process, so it bounds itself: 8 connections and, with several tenants, half of the streams per tenant; 128 connections in total; 8 pending handshakes per source address. Tenants behind one address share that last limit.
+- The node shares the Agent's process, so it bounds itself: 8 connections and, with several tenants, half of the streams per tenant; 128 connections in total; 8 pending handshakes per source (an IPv4 address or an IPv6 /64). Tenants behind one source share that last limit.
 - Blobs are files under `<path>/blobs/<tenant key>/<blob id>`. Removing a tenant from the list stops serving their blobs but does not delete them: delete the tenant's directory to reclaim the space.
 - To turn it off, set `enabled: false` and restart.
+
+## Secrets directory (ADR-051 §5)
+
+The Agent writes tenant secrets under `OPENINFRA_AGENT_SECRETS_DIR` (default `/run/openinfra/secrets`).
+The directory must be memory-backed, and it must be owner-only: the Agent refuses a base that group or
+others can access. If you mount a tmpfs there by hand, give it the owner-only mode:
+
+    tmpfs /run/openinfra/secrets tmpfs size=16m,mode=0700 0 0
+
+An existing base with a wider mode is refused with the same message; fix it with `chmod 700 <base>`.
+
+## GPU passthrough (ADR-054)
+
+Off by default. To let workloads use GPUs, the host needs the NVIDIA driver, the NVIDIA Container Toolkit registered with Docker, and `nvidia-smi` visible to the Agent process. Then set in `config.yaml`:
+
+```yaml
+executor:
+  gpu_passthrough: true
+```
+
+A workload asks for whole GPUs by count (`tenantctl submit --gpu-count`); the Agent picks the devices and gives each to one workload at a time. If discovery fails, or too few GPUs are free, the deploy is refused. Scheduling does not place by GPU yet. This has not been exercised on GPU hardware.
 
 ## Operations
 

@@ -2,6 +2,7 @@ pub mod callerauth;
 pub mod composite;
 pub mod disconnect;
 pub mod endpoint_pool;
+pub mod epoch_fence;
 pub mod errors;
 pub mod eventlog;
 pub mod float;
@@ -458,6 +459,10 @@ pub struct ExecutorSettings {
     /// ignored (see `VmExecutor::deploy`).
     #[serde(default)]
     pub max_vm_workloads: usize,
+    /// ADR-054 §5: whether this Agent may hand GPUs to containers. Off unless
+    /// an operator turns it on; while off, a request for a GPU is refused.
+    #[serde(default)]
+    pub gpu_passthrough: bool,
     /// Policy ceiling on a VM workload's declared vcpu count, the same
     /// defense-in-depth role `max_cpu_cores` plays for Docker workloads.
     #[serde(default = "default_max_vm_vcpus")]
@@ -564,6 +569,7 @@ impl Default for ExecutorSettings {
             // ADR-033 §7: VM support is off by default, full stop --
             // even on hardware that would otherwise pass the KVM probe.
             max_vm_workloads: 0,
+            gpu_passthrough: false,
             max_vm_vcpus: default_max_vm_vcpus(),
             max_vm_memory_mb: default_max_vm_memory_mb(),
             vm_image_cache_dir: default_vm_image_cache_dir(),

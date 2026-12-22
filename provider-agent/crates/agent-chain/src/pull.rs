@@ -199,6 +199,10 @@ struct WatcherState {
     /// or decode error inside the delivery component: transient-looking,
     /// retried every cycle, logged once per lease per process lifetime).
     delivery_failed: HashSet<u64>,
+    /// On-chain leases logged once as awaiting a spec with no envelope found
+    /// at any candidate. Without this line a missing delivery was silent: a
+    /// 404 at every locator, or no candidate at all, looked like nothing.
+    delivery_pending: HashSet<u64>,
     /// Successful abandon enqueues per lease (capped at
     /// [`ABANDON_ENQUEUE_LIMIT`]).
     abandon_enqueues: HashMap<u64, u32>,
@@ -584,7 +588,16 @@ impl PullWatcher {
                         );
                     }
                 }
-                Ok(DeliveryOutcome::Nothing) => {}
+                Ok(DeliveryOutcome::Nothing) => {
+                    if self.mark_once(&WatcherSetsRef::DeliveryPending, lease_id) {
+                        info!(
+                            lease_id,
+                            "pull watcher: no envelope found yet at any candidate locator \
+                             (on-chain locators plus configured mailboxes); still polling, \
+                             and the DeploymentTimeout abandons the lease if none arrives"
+                        );
+                    }
+                }
                 Err(error) => {
                     // A chain read/decode failure inside the delivery
                     // component: retried every cycle (the next cycle's
@@ -756,6 +769,7 @@ impl PullWatcher {
             WatcherSetsRef::OffchainExpired => state.offchain_expired.insert(lease_id),
             WatcherSetsRef::DeliveryRefused => state.delivery_refused.insert(lease_id),
             WatcherSetsRef::DeliveryFailed => state.delivery_failed.insert(lease_id),
+            WatcherSetsRef::DeliveryPending => state.delivery_pending.insert(lease_id),
         }
     }
 }
@@ -770,6 +784,7 @@ enum WatcherSetsRef {
     OffchainExpired,
     DeliveryRefused,
     DeliveryFailed,
+    DeliveryPending,
 }
 
 /// Enumerates every key under a map prefix, bounded by
@@ -895,6 +910,7 @@ mod tests {
         local_state
             .reserve_workload(
                 &agent_core::local_state::WorkloadRecord {
+                    gpu_devices: Vec::new(),
                     workload_id: workload_id.to_string(),
                     lease_id: lease_id.to_string(),
                     image: "busybox:1.36".to_string(),
@@ -1422,11 +1438,10 @@ mod tests {
         // delivery locator pointing at the mailbox.
         let lease_id = 7u64;
         let spec = {
-            // The pinned serialization's payload is opaque to the delivery
-            // component (the hook decodes it): any bytes whose v2 hash the
-            // lease commits to will do -- the commitment check is the point.
+            // The pinned serialization's payload must scan as proto3 (a valid
+            // top-level field), and the lease commits to its v2 hash.
             let mut spec = vec![0xa5u8; 32];
-            spec.extend_from_slice(b"payload-bytes-for-the-delivery-test");
+            spec.extend_from_slice(&[0x0a, 0x04, b't', b'e', b's', b't']);
             spec
         };
         let mut lease = active_lease(account);
@@ -1506,7 +1521,7 @@ mod tests {
 
     fn delivery_spec_bytes() -> Vec<u8> {
         let mut spec = vec![0xa5u8; 32];
-        spec.extend_from_slice(b"payload-bytes-for-the-delivery-test");
+        spec.extend_from_slice(&[0x0a, 0x04, b't', b'e', b's', b't']);
         spec
     }
 
