@@ -28,7 +28,9 @@ import (
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/queueentry"
 	"github.com/openinfra/network/internal/queuenode"
+	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/internal/queuestore"
+	"github.com/openinfra/network/pkg/tenantclient"
 )
 
 // SeedCiphertext is the payload of the entry the harness stores. The Rust test
@@ -36,6 +38,24 @@ import (
 const SeedCiphertext = "ciphertext-seed"
 
 type leases struct{ consumer [32]byte }
+
+// admissions admits the one queue the harness serves, with the producer and the consumer listed.
+type admissions struct{ a *queueregistry.Admitted }
+
+func (a admissions) Admitted(id []byte) (*queueregistry.Admitted, bool) {
+	cp := *a.a
+	cp.QueueID = append([]byte(nil), id...)
+	return &cp, true
+}
+
+// head is a finalized head at a fixed height; the registry is not read here.
+type head struct{ height uint64 }
+
+func (h head) Queue([32]byte) (queueregistry.Record, error) {
+	return queueregistry.Record{}, fmt.Errorf("not used by the harness")
+}
+
+func (h head) FinalizedHeight() (uint64, error) { return h.height, nil }
 
 func (l leases) Consumer(id uint64) ([32]byte, bool) {
 	return l.consumer, id == 7
@@ -107,7 +127,12 @@ func main() {
 		Genesis:    genesis,
 		Provider:   provider,
 		ReplayDir:  filepath.Join(state, "replay"),
-		Height:     func() (uint64, error) { return 100, nil },
+		Admissions: admissions{&queueregistry.Admitted{
+			QueueID: queueID, AdmittedAt: 100,
+			Policy: tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3,
+				Owner: [32]byte{1}, Producers: [][]byte{producer.PublicKey()}, Consumers: [][32]byte{consumer}},
+		}},
+		Registry: head{height: 100},
 	})
 	if err != nil {
 		log.Fatal(err)

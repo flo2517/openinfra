@@ -186,3 +186,27 @@ func TestRunTSISeedFlagAcceptsA0600CompositeSeed(t *testing.T) {
 		t.Fatalf("a valid 0600 composite seed must pass the TSI step: %v", err)
 	}
 }
+
+// Every subcommand the usage text documents must be reachable from run(). A
+// command written and left unreachable is reported here, not in an E2E suite.
+func TestRunReachesEveryDocumentedSubcommand(t *testing.T) {
+	for _, name := range []string{
+		"account", "login-sign", "secrets", "object", "s3", "put-envelope", "status",
+		"stop", "keystore", "queue", "snapshot", "submit",
+	} {
+		err := run([]string{name})
+		if err != nil && strings.Contains(err.Error(), "unknown subcommand") {
+			t.Errorf("tenantctl %s is documented but run() does not dispatch it: %v", name, err)
+		}
+	}
+}
+
+func TestRunSnapshotIsDispatchedAndUnknownSnapshotCommandsAreRefused(t *testing.T) {
+	err := run([]string{"snapshot", "nope"})
+	if err == nil || !strings.Contains(err.Error(), "unknown `snapshot` command") {
+		t.Fatalf("snapshot dispatch: got %v", err)
+	}
+	if err := run([]string{"snapshot", "keygen"}); err == nil || strings.Contains(err.Error(), "unknown subcommand") {
+		t.Fatalf("snapshot keygen was not reached: %v", err)
+	}
+}

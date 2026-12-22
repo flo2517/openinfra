@@ -53,7 +53,7 @@
 //! DeployRequest` (the PR body names the decision and its reasoning; the
 //! salt is ADR-045 §2's hiding field, the payload carries every field the
 //! Agent acts on). The chain never sees any of it; the on-chain commitment
-//! is only the 32-byte [`spec_hash_v2`](crate::codec::spec_hash_v2).
+//! is only the 32-byte [`spec_commitment`](crate::codec::spec_commitment).
 //!
 //! **Verification, in order (every step a named refusal).**
 //!
@@ -63,7 +63,7 @@
 //!    commitment; the handler's check 3 bounds the spec's limits by it).
 //! 3. An envelope opens under `info(genesis, lease_id)` -- wrong key, wrong
 //!    lease, wrong chain, or tampering all fail here, by construction.
-//! 4. `spec_hash_v2(spec_bytes)` equals the finalized lease's
+//! 4. `spec_commitment(spec_bytes)` equals the finalized lease's
 //!    `resource_hash` -- ADR-045's "the Agent refuses any spec whose hash
 //!    does not match the finalized commitment". A mismatch is NOT a veto:
 //!    HPKE base mode is unauthenticated (anyone can seal any spec_bytes to
@@ -114,6 +114,10 @@ use tracing::{info, warn};
 use crate::codec::{self, Lease, LeaseState, SchedulingRecord};
 use crate::hybridkem::{self, PrivateKey};
 use crate::verifier::{ChainError, ChainVerifier};
+
+/// DeployRequest fields this build understands (agent.proto). No must-understand block is
+/// supported yet, so every v3 spec (one carrying 17, 18 or 19) is refused.
+const SUPPORTED_DEPLOY_FIELDS: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16];
 
 /// The ADR-045 §4 size bound on an envelope (256 KiB): a larger answer is
 /// refused, never buffered (the mailbox enforces the same bound on Put;
@@ -467,7 +471,18 @@ impl SpecDelivery {
                     // moves to the next candidate (the no-veto semantics
                     // above), and the loop settles on Refused only when no
                     // candidate delivered a matching spec.
-                    let computed = codec::spec_hash_v2(&spec_bytes);
+                    // ADR-045 Amendment 6: the commitment's domain comes from the spec's own fields,
+                    // and a v3 spec this build does not fully support is refused before the compare.
+                    let admitted = codec::admit_spec_fields(&spec_bytes, SUPPORTED_DEPLOY_FIELDS);
+                    let computed = match admitted.and_then(|()| codec::spec_commitment(&spec_bytes))
+                    {
+                        Ok(hash) => hash,
+                        Err(reason) => {
+                            failures.push(format!("{base}: spec refused: {reason}"));
+                            saw_mismatch = true;
+                            continue;
+                        }
+                    };
                     if computed != lease.resource_hash {
                         warn!(
                             lease_id,
@@ -479,7 +494,7 @@ impl SpecDelivery {
                              or corrupt delivery); trying the next locator"
                         );
                         failures.push(format!(
-                            "{base}: SPEC HASH MISMATCH (spec_hash_v2 {} != the finalized \
+                            "{base}: SPEC HASH MISMATCH (spec_commitment {} != the finalized \
                              lease's resource_hash {})",
                             hex::encode(computed),
                             hex::encode(lease.resource_hash),
@@ -505,7 +520,7 @@ impl SpecDelivery {
                         lease_id,
                         spec_bytes = verified.spec_bytes.len(),
                         "spec delivered and verified: envelope opened under the bound info, \
-                         spec_hash_v2 matches the finalized lease's resource_hash"
+                         spec_commitment matches the finalized lease's resource_hash"
                     );
                     return Ok(Fetched::Verified(Box::new(verified)));
                 }
@@ -1434,7 +1449,11 @@ mod tests {
     #[tokio::test]
     async fn a_deploy_may_outlast_the_delivery_bound() {
         let lease_id = 7u64;
-        let (chain, private, envelope) = scheduled_lease(lease_id, &[0xa5; 64]);
+        // A payload that scans as proto3: field 1, 62 bytes.
+        let mut spec = vec![0xa5u8; 32];
+        spec.extend_from_slice(&[0x0a, 62]);
+        spec.extend_from_slice(&[b'x'; 62]);
+        let (chain, private, envelope) = scheduled_lease(lease_id, &spec);
         let port = spawn_mailbox("200 OK", envelope).await;
         let handler = Arc::new(SlowHandler {
             finished: std::sync::atomic::AtomicBool::new(false),
@@ -1527,7 +1546,7 @@ mod tests {
         let lease_id = 7u64;
         let spec: Vec<u8> = {
             let mut spec = vec![0xa5u8; 32];
-            spec.extend_from_slice(b"payload-bytes-for-the-delivery-test");
+            spec.extend_from_slice(&[0x0a, 0x04, b't', b'e', b's', b't']);
             spec
         };
         // The tenant's envelope: sealed to the Agent's key under the

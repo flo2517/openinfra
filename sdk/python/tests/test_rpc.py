@@ -55,3 +55,28 @@ def test_an_answer_for_another_request_is_refused():
     finally:
         server.shutdown()
 
+
+
+import pytest  # noqa: E402
+
+from tenant_sdk.rpc import is_loopback_endpoint  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    ["http://127.0.0.1:9944", "http://localhost:9944", "http://[::1]:9944", "http://127.5.6.7/"],
+)
+def test_a_loopback_endpoint_needs_no_flag(endpoint):
+    assert is_loopback_endpoint(endpoint)
+    JsonRpc(endpoint)
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    ["http://203.0.113.9:9944", "https://rpc.example.invalid", "http://10.0.0.5:9944", "http://localhost.example.invalid"],
+)
+def test_a_remote_endpoint_is_refused_unless_trusted(endpoint):
+    assert not is_loopback_endpoint(endpoint)
+    with pytest.raises(ValueError, match="non-loopback"):
+        JsonRpc(endpoint)
+    assert JsonRpc(endpoint, trust_rpc=True).endpoint == endpoint

@@ -24,7 +24,8 @@ provider_dir="$(cd "$here/.." && pwd)"
 : "${OPENINFRA_KEYSTORE_PASSPHRASE:?set OPENINFRA_KEYSTORE_PASSPHRASE (read from the environment, never from state)}"
 : "${OPENINFRA_E2E_MAILBOX:?set OPENINFRA_E2E_MAILBOX to a delivery locator}"
 chain="${OPENINFRA_E2E_CHAIN:-http://127.0.0.1:9944/}"
-image="${OPENINFRA_E2E_IMAGE:-docker.io/library/alpine:3.20}"
+# alpine:3.20, pinned by digest (Amazon public registry copy of the official image)
+image="${OPENINFRA_E2E_IMAGE:-public.ecr.aws/docker/library/alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc}"
 
 command -v terraform >/dev/null || { echo "terraform is not on PATH" >&2; exit 1; }
 

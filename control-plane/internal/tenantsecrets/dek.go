@@ -123,3 +123,15 @@ func OpenValue(dek DEK, secretID [32]byte, version uint64, sealed []byte) ([]byt
 	}
 	return plain, nil
 }
+
+// WrapBytes seals plain to the TSR public key under the caller's HPKE info. It
+// is for other packages' own labels (the snapshot vault has one); the secret DEK
+// methods above keep the secrets' label.
+func (r *Root) WrapBytes(info, plain []byte) ([]byte, error) {
+	return hybridkem.Seal(r.PublicKey(), info, plain)
+}
+
+// UnwrapBytes opens a WrapBytes envelope under the same info.
+func (r *Root) UnwrapBytes(info, wrapped []byte) ([]byte, error) {
+	return hybridkem.Open(r.sk, info, wrapped)
+}
