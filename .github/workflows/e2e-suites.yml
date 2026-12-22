@@ -192,6 +192,8 @@ jobs:
           done
           # The compose tail is written before any check, so it is checked too.
           docker compose --env-file .env -f deployments/docker-compose.yml logs --no-color --tail=500 > "$out/compose-tail.log" 2>&1 || true
+          # The Network Validators' own logs (the daemons' submissions and fees), in a file of their own.
+          docker compose --env-file .env -f deployments/docker-compose.yml logs --no-color --tail=400 networkvalidator networkvalidator-2 networkvalidator-3 > "$out/networkvalidator-logs.log" 2>&1 || true
           # Refuse to upload anything else, or anything credential-like.
           if find "$out" -type f ! \( -name '*.log' -o -name '*.md' -o -name '*.err' -o -name '*.out' -o -name '*.json' \) | grep -q .; then
             echo "e2e-suites: a file outside the allowed extensions reached the artifact folder" >&2; exit 1
