@@ -1061,6 +1061,14 @@ fn validate_mailbox_base(raw: &str) -> Result<String, String> {
             ))
         }
     };
+    // SU4: the locator becomes request text, so every byte must be visible ASCII.
+    // Control bytes (CR, LF) and spaces would let a locator add lines or requests.
+    if !trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(format!(
+            "mailbox locator {raw:?} holds a control byte or a space: it is refused, since \
+             the locator is written into the request line and headers"
+        ));
+    }
     if rest.is_empty() || rest.contains('@') || rest.contains('?') || rest.contains('#') {
         return Err(format!(
             "mailbox locator {raw:?} must be http://host[:port] with no credentials, \
@@ -1096,6 +1104,20 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    #[test]
+    fn a_mailbox_locator_with_control_bytes_or_spaces_is_refused() {
+        // SU4: a CR, LF or space in a locator would be written into the request.
+        for bad in [
+            "http://h.example/x\r\nPOST /admin HTTP/1.1",
+            "http://h.example/a b",
+            "http://h.example/\tx",
+            "http://h.example/\x7f",
+        ] {
+            assert!(validate_mailbox_base(bad).is_err(), "accepted {bad:?}");
+        }
+        assert!(validate_mailbox_base("http://h.example:8081/prefix").is_ok());
+    }
 
     #[test]
     fn mailbox_base_validation() {

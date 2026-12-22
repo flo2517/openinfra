@@ -84,6 +84,13 @@ impl HttpUpdateSource {
             .host_header
             .clone()
             .unwrap_or_else(|| self.addr.to_string());
+        // SU4: the path and host are written into the request text, so each must
+        // be visible ASCII with no space. A value with CR, LF or a space is refused
+        // before anything is sent.
+        let safe = |t: &str| t.bytes().all(|b| (0x21..=0x7e).contains(&b));
+        if !safe(&self.path_prefix) || !safe(&host) {
+            return Err(Failed);
+        }
         let request = format!(
             "GET {}/secret-updates/{lease_id}/{} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n",
             self.path_prefix,
@@ -328,6 +335,20 @@ mod tests {
             ],
             &env,
         )
+    }
+
+    #[test]
+    fn a_locator_with_a_line_break_is_refused_before_any_request() {
+        // SU4: a path with CR LF would add lines to the request. The source refuses
+        // it without connecting, and the request text never carries the break.
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let source = HttpUpdateSource::new(addr, Duration::from_secs(1), 1024).with_locator(
+            "/x HTTP/1.1\r\nHost: victim.example\r\n\r\nPOST /admin",
+            "h.example",
+        );
+        assert!(source
+            .fetch(LEASE, &secret_update::secret_id("db-password"))
+            .is_err());
     }
 
     #[test]
