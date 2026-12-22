@@ -721,7 +721,7 @@ enum Fetch {
 /// | Documentation (RFC 5737 / RFC 3849) | `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32` |
 /// | Benchmarking (RFC 2544) | `198.18.0.0/15` |
 /// | Deprecated site-local (RFC 3879) | `fec0::/10` |
-/// | Multicast / reserved / broadcast | `224.0.0.0/4`, `240.0.0.0/4` (incl. `255.255.255.255`) |
+/// | Multicast / reserved / broadcast | `224.0.0.0/4`, `240.0.0.0/4` (incl. `255.255.255.255`), `ff00::/8` |
 /// | Unspecified | `::/128` |
 /// | Unique-local addresses (ULA) | `fc00::/7` |
 /// | NAT64 local-use (RFC 8215) | `64:ff9b:1::/48` |
@@ -832,6 +832,9 @@ fn non_public_v6_reason(ip: Ipv6Addr) -> Option<&'static str> {
     }
     if in6(0x0064_FF9B_0000_0000_0000_0000_0000_0000, 96) {
         return embedded_v4();
+    }
+    if in6(0xFF00_0000_0000_0000_0000_0000_0000_0000, 8) {
+        return Some("ff00::/8 (multicast)");
     }
     if in6(0xFC00_0000_0000_0000_0000_0000_0000_0000, 7) {
         return Some("fc00::/7 (unique-local address)");
@@ -1157,6 +1160,8 @@ mod tests {
             "fe80::1",
             "febf::9",
             "fec0::1",
+            "ff02::1",
+            "ff0e::1",
             "2001:db8::1",
             "64:ff9b:1::1",
             // ... and the IPv4-embedded shapes: mapped and
