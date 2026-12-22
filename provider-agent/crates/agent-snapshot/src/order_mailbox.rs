@@ -92,6 +92,23 @@ impl OrderMailbox {
         sequence: u64,
         deadline: Instant,
     ) -> Result<Option<Vec<u8>>, MailboxError> {
+        self.get(&format!("/snapshot-orders/{lease_id}/{sequence}"), deadline)
+    }
+
+    /// The lowest sequence the mailbox holds for `lease_id`, or `None` when it holds none.
+    /// The mailbox is not trusted for this: the caller uses it only as a scan start.
+    pub fn lowest(&self, lease_id: u64, deadline: Instant) -> Result<Option<u64>, MailboxError> {
+        let Some(body) = self.get(&format!("/snapshot-orders/{lease_id}"), deadline)? else {
+            return Ok(None);
+        };
+        let text = std::str::from_utf8(&body).map_err(|_| MailboxError::BadReply)?;
+        text.parse::<u64>()
+            .map(Some)
+            .map_err(|_| MailboxError::BadReply)
+    }
+
+    /// One GET of `path` under the mailbox's prefix, within `deadline`; a 404 is `None`.
+    fn get(&self, path: &str, deadline: Instant) -> Result<Option<Vec<u8>>, MailboxError> {
         let remaining = |now: Instant| -> Result<Duration, MailboxError> {
             deadline
                 .checked_duration_since(now)
@@ -105,7 +122,7 @@ impl OrderMailbox {
             .set_write_timeout(Some(remaining(Instant::now())?))
             .map_err(|_| MailboxError::Transport)?;
         let request = format!(
-            "GET {}/snapshot-orders/{lease_id}/{sequence} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            "GET {}{path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
             self.path_prefix, self.host_header
         );
         stream
@@ -181,6 +198,10 @@ pub struct Target<'a> {
     pub last_sequence: Option<u64>,
     /// The finalized block height the order is judged at.
     pub now_block: u64,
+    /// The lowest sequence the mailbox still holds (see [`OrderMailbox::lowest`]). Only a place
+    /// to start the scan after a long outage: the scan never starts below the ledger's next
+    /// sequence, and the ledger is not moved by it.
+    pub lowest_held: Option<u64>,
 }
 
 /// What one position of the mailbox holds, as far as the reader can tell (SO3).
@@ -291,6 +312,10 @@ fn scan(
             }
         },
     };
+    // The mailbox's lowest held sequence can only move the start up, never below the ledger.
+    if let Some(low) = t.lowest_held {
+        sequence = sequence.max(low);
+    }
     let mut used = 0usize;
     let mut stepped = 0u64;
     let mut dead_through: Option<u64> = None;
@@ -508,6 +533,7 @@ mod tests {
             tenant_key: key,
             last_sequence: last,
             now_block: NOW,
+            lowest_held: None,
         }
     }
 
@@ -580,6 +606,53 @@ mod tests {
         assert_eq!(
             requests.recv().unwrap(),
             "GET /v1/snapshot-orders/7/2 HTTP/1.1"
+        );
+    }
+
+    #[test]
+    fn the_lowest_held_hint_starts_the_scan_above_the_ledger_only() {
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (public, private) = provider();
+        let key = tenant.public_key();
+        // Hint above the ledger's next sequence (after an outage): the scan starts at the hint.
+        let (addr, requests) = server(vec![ok(&sealed_order(&public, &live_order(&tenant, 7, 9)))]);
+        let t = Target {
+            lowest_held: Some(9),
+            ..target(&key, Some(5))
+        };
+        read_next_order_by(&mailbox(addr), &private, &t).unwrap();
+        assert_eq!(
+            requests.recv().unwrap(),
+            "GET /v1/snapshot-orders/7/9 HTTP/1.1"
+        );
+        // Hint below the ledger's next sequence: ignored, the ledger position stands.
+        let (addr, requests) = server(vec![ok(&sealed_order(&public, &live_order(&tenant, 7, 6)))]);
+        let t = Target {
+            lowest_held: Some(2),
+            ..target(&key, Some(5))
+        };
+        read_next_order_by(&mailbox(addr), &private, &t).unwrap();
+        assert_eq!(
+            requests.recv().unwrap(),
+            "GET /v1/snapshot-orders/7/6 HTTP/1.1"
+        );
+    }
+
+    #[test]
+    fn the_mailbox_reports_its_lowest_held_sequence_or_none() {
+        let deadline = || Instant::now() + Duration::from_secs(10);
+        let (addr, requests) = server(vec![ok(b"5"), not_found()]);
+        assert_eq!(mailbox(addr).lowest(7, deadline()), Ok(Some(5)));
+        assert_eq!(
+            requests.recv().unwrap(),
+            "GET /v1/snapshot-orders/7 HTTP/1.1"
+        );
+        let (addr, _requests) = server(vec![not_found()]);
+        assert_eq!(mailbox(addr).lowest(7, deadline()), Ok(None));
+        let (addr, _requests) = server(vec![ok(b"five")]);
+        assert_eq!(
+            mailbox(addr).lowest(7, deadline()),
+            Err(MailboxError::BadReply)
         );
     }
 
