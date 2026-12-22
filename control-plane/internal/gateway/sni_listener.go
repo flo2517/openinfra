@@ -64,6 +64,7 @@ type SNIListener struct {
 	mu          sync.Mutex
 	routes      map[string]*sniRoute
 	ln          net.Listener
+	stopped     bool
 	live        int
 	liveBySrc   map[string]int
 	hellos      int
@@ -179,8 +180,9 @@ func (l *SNIListener) Serve(ctx context.Context) error {
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
+		l.stop()
 	}()
-	defer l.closeAll()
+	defer l.stop()
 
 	backoff := 5 * time.Millisecond
 	for {
@@ -200,8 +202,10 @@ func (l *SNIListener) Serve(ctx context.Context) error {
 	}
 }
 
-func (l *SNIListener) closeAll() {
+// stop refuses every new connection and closes every live one. It is idempotent.
+func (l *SNIListener) stop() {
 	l.mu.Lock()
+	l.stopped = true
 	var conns []*sniConn
 	for _, rt := range l.routes {
 		for sc := range rt.conns {
@@ -236,18 +240,28 @@ func (l *SNIListener) releaseHello(src string) {
 	}
 }
 
-// admitConn reserves a live connection for a route and source, or refuses.
-func (l *SNIListener) admitConn(src string, rt *sniRoute, client net.Conn) (*sniConn, bool) {
+// admitRoute looks up the name and reserves a live connection on its route, all
+// under one lock (SN4). A withdrawn name, a stopped listener, or a full cap
+// refuses the connection, so a connection cannot join a route after its
+// withdrawal has begun.
+func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *Gateway, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.stopped {
+		return nil, nil, false
+	}
+	rt := l.routes[name]
+	if rt == nil {
+		return nil, nil, false
+	}
 	if l.live >= l.cfg.MaxConns || l.liveBySrc[src] >= l.cfg.MaxConnsPerSource {
-		return nil, false
+		return nil, nil, false
 	}
 	sc := &sniConn{src: src, rt: rt, client: client}
 	l.live++
 	l.liveBySrc[src]++
 	rt.conns[sc] = struct{}{}
-	return sc, true
+	return sc, rt.gw, true
 }
 
 func (l *SNIListener) release(sc *sniConn) {
@@ -287,22 +301,13 @@ func (l *SNIListener) handle(client net.Conn) {
 	// the route are then enforced by the splice.
 	_ = client.SetReadDeadline(time.Now().Add(defaultSNIMaxLifetime))
 
-	l.mu.Lock()
-	rt := l.routes[name]
-	var gw *Gateway
-	if rt != nil {
-		gw = rt.gw
-	}
-	l.mu.Unlock()
-	if rt == nil {
-		return
-	}
-	_ = client.SetReadDeadline(time.Now().Add(gw.cfg.MaxLifetime))
-	sc, ok := l.admitConn(src, rt, client)
+	_ = client.SetReadDeadline(time.Now().Add(defaultSNIMaxLifetime))
+	sc, gw, ok := l.admitRoute(name, src, client)
 	if !ok {
-		return
+		return // unknown, withdrawn, stopped or over a cap: silent, like a malformed hello
 	}
 	defer l.release(sc)
+	_ = client.SetReadDeadline(time.Now().Add(gw.cfg.MaxLifetime))
 
 	target, err := gw.pick()
 	if err != nil {

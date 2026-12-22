@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -328,5 +329,93 @@ func TestSNILiveConnectionOutlivesTheHelloTimeout(t *testing.T) {
 	got := make([]byte, 5)
 	if _, err := io.ReadFull(c, got); err != nil || string(got) != "ping!" {
 		t.Fatalf("after the hello timeout: got %q, %v; want the echo", got, err)
+	}
+}
+
+// SN4: after the listener stops, no connection is admitted, even for a name
+// that still has a route.
+func TestAStoppedListenerAdmitsNothing(t *testing.T) {
+	clk := &clock{now: time.Unix(1_700_000_000, 0)}
+	a := startSNIReplica(t, "a")
+	l, err := NewSNIListener(SNIConfig{Enabled: true, ListenAddr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetRoute("a.example.test", sniGateway(t, a, clk)); err != nil {
+		t.Fatal(err)
+	}
+	l.stop()
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	if _, _, ok := l.admitRoute("a.example.test", "127.0.0.1", server); ok {
+		t.Fatal("a stopped listener admitted a connection (SN4)")
+	}
+}
+
+// SN4: withdrawals race with admissions under the race detector. Every
+// connection that got a reply is closed once its name is withdrawn, and no
+// live connection remains on a withdrawn route.
+func TestWithdrawalsRacingAdmissionsLeaveNothingBehind(t *testing.T) {
+	clk := &clock{now: time.Unix(1_700_000_000, 0)}
+	a := startSNIReplica(t, "a")
+	gw := sniGateway(t, a, clk)
+	l := startSNI(t, SNIConfig{MaxConns: 1000, MaxConnsPerSource: 1000, MaxHellos: 1000, MaxHellosPerSource: 1000})
+	if err := l.SetRoute("a.example.test", gw); err != nil {
+		t.Fatal(err)
+	}
+	raw := clientHelloFor("a.example.test")
+
+	stop := make(chan struct{})
+	var served atomic.Int64
+	var flood sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		flood.Add(1)
+		go func() {
+			defer flood.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				c, err := net.DialTimeout("tcp", l.Addr().String(), time.Second)
+				if err != nil {
+					continue
+				}
+				_ = c.SetDeadline(time.Now().Add(time.Second))
+				_, _ = c.Write(raw)
+				if _, err := io.ReadAtLeast(c, make([]byte, 8), 1); err == nil {
+					served.Add(1)
+				}
+				c.Close()
+			}
+		}()
+	}
+	for i := 0; i < 300; i++ {
+		l.RemoveRoute("a.example.test")
+		_ = l.SetRoute("a.example.test", gw)
+		time.Sleep(2 * time.Millisecond)
+	}
+	close(stop)
+	flood.Wait()
+	if served.Load() == 0 {
+		t.Fatal("the flood admitted nothing, so the race was not exercised")
+	}
+	t.Logf("%d connections were served while the route was withdrawn and restored", served.Load())
+
+	l.RemoveRoute("a.example.test")
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		l.mu.Lock()
+		live := l.live
+		l.mu.Unlock()
+		if live == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d connections remain after the final withdrawal (SN4)", live)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
