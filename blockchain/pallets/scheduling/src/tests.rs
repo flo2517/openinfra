@@ -10,6 +10,7 @@
 //! own mock-runtime tests use for provider-registry.
 
 use crate::{self as pallet_scheduling, *};
+use frame_support::traits::fungible::{Inspect as _, InspectHold as _};
 use frame_support::{assert_noop, assert_ok, derive_impl, traits::ConstU32, BoundedVec};
 use sp_runtime::{BuildStorage, DispatchError};
 
@@ -2726,4 +2727,315 @@ fn scoring_parity_cross_language_vectors() {
             );
         });
     }
+}
+
+// --- Issue #50 (ADR-038, acceptance list items 2, 3 and 5) -------------
+// The three cases the earlier tests did not name one by one: a censoring
+// primary relayer, a stale decision replayed after its lease was abandoned,
+// and a provider that stops answering between decision and deployment.
+
+#[test]
+fn a_censoring_primary_relayer_cannot_stop_a_second_relayer_or_the_provider() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [120u8; 32];
+        // The primary relayer (the Control Plane) never submits this workload.
+        // A second relayer with no privileged origin does.
+        System::set_block_number(5);
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(77),
+            hash,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+            BoundedDelivery::default(),
+        ));
+        let lease_id = Scheduling::scheduled_workload(hash).unwrap().lease_id;
+        assert_eq!(Scheduling::scheduled_lease(lease_id).unwrap().provider, 1);
+        set_lease_state(lease_id, pallet_openinfra_lease::LeaseState::Active);
+        // The provider confirms its deployment with no root call and no Control Plane.
+        System::set_block_number(7);
+        assert_ok!(Scheduling::confirm_deployed_by_provider(
+            RuntimeOrigin::signed(1),
+            lease_id
+        ));
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 7);
+        // Once confirmed, no one can abandon the lease and free its capacity.
+        System::set_block_number(200);
+        assert_noop!(
+            Scheduling::abandon_unstarted_lease(RuntimeOrigin::signed(9), lease_id),
+            pallet_scheduling::Error::<Test>::AlreadyDeployConfirmed
+        );
+        assert_eq!(committed(1), (1000, 100, 10));
+    });
+}
+
+#[test]
+fn a_stale_decision_replayed_after_abandonment_reserves_nothing_again() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [121u8; 32];
+        System::set_block_number(5);
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            hash,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+            BoundedDelivery::default(),
+        ));
+        let lease_id = Scheduling::scheduled_workload(hash).unwrap().lease_id;
+        System::set_block_number(15);
+        assert_ok!(Scheduling::abandon_unstarted_lease(
+            RuntimeOrigin::signed(7),
+            lease_id
+        ));
+        assert_eq!(committed(1), (0, 0, 0));
+        let scheduled_events = || {
+            System::events()
+                .into_iter()
+                .filter(|e| {
+                    matches!(
+                        e.event,
+                        RuntimeEvent::Scheduling(
+                            pallet_scheduling::Event::WorkloadScheduled { .. }
+                        )
+                    )
+                })
+                .count()
+        };
+        let events_before = scheduled_events();
+        // A relayer that lost its response replays the old decision, late.
+        System::set_block_number(40);
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            hash,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+            BoundedDelivery::default(),
+        ));
+        assert_eq!(
+            committed(1),
+            (0, 0, 0),
+            "an abandoned decision is not reserved again"
+        );
+        assert!(Scheduling::scheduled_lease(lease_id).is_none());
+        assert_eq!(
+            scheduled_events(),
+            events_before,
+            "the replay emits no event"
+        );
+    });
+}
+
+#[test]
+fn an_unresponsive_provider_releases_its_capacity_for_the_next_workload() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        // The provider is still eligible, but its Agent never confirms.
+        seed_provider(1, (4000, 4096, 512), (1000, 100, 10), b"", false, None);
+        let first = [122u8; 32];
+        System::set_block_number(5);
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            first,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+            BoundedDelivery::default(),
+        ));
+        let lease_id = Scheduling::scheduled_workload(first).unwrap().lease_id;
+        // The capacity is full, so a second workload of the same size is refused.
+        let second = [123u8; 32];
+        assert_noop!(
+            Scheduling::schedule_workload(
+                RuntimeOrigin::signed(43),
+                second,
+                PROFILE_COMPUTE_INTENSIVE,
+                req(1000, 100, 10),
+                no_constraints(),
+                100,
+                SPEC_VERSION_V1,
+                BoundedDelivery::default(),
+            ),
+            pallet_scheduling::Error::<Test>::NoEligibleProvider
+        );
+        // After the deployment timeout, the unconfirmed lease is abandoned...
+        System::set_block_number(15);
+        assert_ok!(Scheduling::abandon_unstarted_lease(
+            RuntimeOrigin::signed(7),
+            lease_id
+        ));
+        // ...and the freed capacity lets the second workload land on the same provider.
+        System::set_block_number(16);
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(43),
+            second,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+            BoundedDelivery::default(),
+        ));
+        assert_eq!(last_scheduled(&second).1, 1);
+        assert_eq!(committed(1), (1000, 100, 10));
+    });
+}
+
+#[test]
+#[ignore = "defect candidate for #50: confirm_deployed_by_provider does not check the provider is still schedulable; ignored until the owner decides"]
+fn a_provider_removed_from_the_schedulable_set_cannot_confirm_its_lease() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let lease_id = schedule_for_provider_1(&[124u8; 32]);
+        // The provider leaves the active set between decision and deployment.
+        STATE.with(|s| s.borrow_mut().active.remove(&1));
+        assert_ok!(Scheduling::on_eligibility_changed(&1));
+        System::set_block_number(7);
+        assert!(
+            Scheduling::confirm_deployed_by_provider(RuntimeOrigin::signed(1), lease_id).is_err(),
+            "a provider that is no longer schedulable must not confirm a deployment"
+        );
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 0);
+    });
+}
+
+// --- Issue #230 (ADR-046 §3, §4 and tests 5 and 6) -----------------------
+// The scheduling deposit and the per-consumer pending bound are in the pallet;
+// these tests pin them. Fees (ADR-046 §1) are not wired in the runtime, so
+// they are not covered here.
+
+#[test]
+fn an_unfunded_caller_cannot_schedule_and_commits_nothing() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [130u8; 32];
+        // Account 200 is not endowed by the suite, so it cannot hold the deposit.
+        assert!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(200),
+            hash,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(100, 10, 1),
+            no_constraints(),
+            10,
+            SPEC_VERSION_V1,
+            BoundedDelivery::default(),
+        )
+        .is_err());
+        assert!(Scheduling::scheduled_workload(hash).is_none());
+        // Capacity is reserved before the deposit is held, so the refusal's
+        // rollback of that reservation is the dispatch storage layer's job. The
+        // test ledger is a plain thread-local fake with no rollback, so the
+        // capacity is not asserted here (see the proof notes for #230).
+        assert!(PendingLeases::<Test>::get(200).is_empty());
+    });
+}
+
+#[test]
+fn the_scheduling_deposit_is_held_while_the_lease_is_pending_and_released_on_abandonment() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        let hash = [131u8; 32];
+        System::set_block_number(5);
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            hash,
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+            BoundedDelivery::default(),
+        ));
+        let lease_id = Scheduling::scheduled_workload(hash).unwrap().lease_id;
+        let deposit = SchedulingDeposits::<Test>::get(lease_id).expect("a deposit is recorded");
+        assert!(
+            deposit >= 10,
+            "the fixed part of the deposit is at least the configured 10"
+        );
+        assert_eq!(Balances::total_balance_on_hold(&42), deposit);
+        System::set_block_number(15);
+        assert_ok!(Scheduling::abandon_unstarted_lease(
+            RuntimeOrigin::signed(7),
+            lease_id
+        ));
+        assert!(SchedulingDeposits::<Test>::get(lease_id).is_none());
+        assert_eq!(
+            Balances::total_balance_on_hold(&42),
+            0,
+            "the deposit is released"
+        );
+    });
+}
+
+#[test]
+fn the_pending_bound_refuses_one_account_past_the_cap_and_leaves_others_unaffected() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        // The mock sets MaxPendingPerConsumer to 16.
+        for i in 0..16u8 {
+            assert_ok!(Scheduling::schedule_workload(
+                RuntimeOrigin::signed(42),
+                [140u8.wrapping_add(i); 32],
+                PROFILE_COMPUTE_INTENSIVE,
+                req(1, 1, 1),
+                no_constraints(),
+                100,
+                SPEC_VERSION_V1,
+                BoundedDelivery::default(),
+            ));
+        }
+        assert_noop!(
+            Scheduling::schedule_workload(
+                RuntimeOrigin::signed(42),
+                [200u8; 32],
+                PROFILE_COMPUTE_INTENSIVE,
+                req(1, 1, 1),
+                no_constraints(),
+                100,
+                SPEC_VERSION_V1,
+                BoundedDelivery::default(),
+            ),
+            pallet_scheduling::Error::<Test>::TooManyPendingLeases
+        );
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(43),
+            [201u8; 32],
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1, 1, 1),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+            BoundedDelivery::default(),
+        ));
+    });
 }
