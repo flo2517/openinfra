@@ -882,9 +882,13 @@ mod tests {
             running.sender.offer(record(sequence));
             thread::sleep(Duration::from_millis(3));
         }
-        // Wait for the retry clock to clear the frozen batch, then send records that reach the
-        // writer. Records dropped while frozen are declared with the next accepted record.
+        // Wait until the freeze is observed, then until the retry clock clears it, and only
+        // then send records that reach the writer. Records dropped while frozen are declared
+        // with the next accepted record.
         let deadline = Instant::now() + Duration::from_secs(5);
+        while running.sender.health().refusals == 0 && Instant::now() < deadline {
+            thread::sleep(FLUSH);
+        }
         while running.sender.health().frozen && Instant::now() < deadline {
             thread::sleep(FLUSH);
         }
@@ -984,6 +988,79 @@ mod tests {
         );
         assert_eq!(running.sender.health().refusals, u64::from(tried));
         running.finish();
+    }
+
+    /// The first put is kept but answered as lost. While `open` is false, every later put is
+    /// refused, so the test decides when the store takes writes again.
+    struct GatedStore {
+        inner: MemoryStore,
+        lost_once: AtomicBool,
+        open: AtomicBool,
+    }
+
+    impl BatchStore for GatedStore {
+        fn put(&self, name: &str, bytes: &[u8]) -> Result<(), ChainError> {
+            if self.lost_once.swap(false, Ordering::SeqCst) {
+                self.inner.put(name, bytes)?;
+                return Err(ChainError::Store("the answer was lost".into()));
+            }
+            if !self.open.load(Ordering::SeqCst) {
+                return Err(ChainError::Store("store is down".into()));
+            }
+            self.inner.put(name, bytes)
+        }
+        fn get(&self, name: &str) -> Result<Option<Vec<u8>>, ChainError> {
+            self.inner.get(name)
+        }
+    }
+
+    #[test]
+    fn records_offered_while_a_batch_is_frozen_are_counted_and_stay_undeclared_until_a_later_record(
+    ) {
+        // Forced order, no race: the first write lands and is answered as lost, so the
+        // worker is frozen. Records 2..=45 are offered while the store refuses. Each is
+        // counted as dropped; none is declared while nothing later arrives.
+        let f = fixture();
+        let store = Arc::new(GatedStore {
+            inner: MemoryStore::new(),
+            lost_once: AtomicBool::new(true),
+            open: AtomicBool::new(false),
+        });
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(2),
+            &slots(),
+        )
+        .unwrap();
+        running.sender.offer(record(0));
+        running.sender.offer(record(1));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store.inner.names().is_empty() && Instant::now() < deadline {
+            thread::sleep(FLUSH);
+        }
+        let mut dropped_bytes = 0;
+        for sequence in 2..46 {
+            dropped_bytes += record(sequence).payload.len() as u64;
+            running.sender.offer(record(sequence));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while running.sender.undeclared_drops().0 < 44 && Instant::now() < deadline {
+            thread::sleep(FLUSH);
+        }
+        assert_eq!(running.sender.undeclared_drops(), (44, dropped_bytes));
+
+        // The store takes writes again. Nothing later arrives, so nothing is declared.
+        store.open.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(100));
+        running.finish();
+        assert_eq!(
+            store.inner.names().len(),
+            1,
+            "only the first batch is stored"
+        );
     }
 
     #[test]
