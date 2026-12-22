@@ -15,13 +15,13 @@ const PREFIX: &str = "openinfra-tenant-";
 /// Which accounts get a network of their own on this host.
 ///
 /// ```
-/// use agent_executor::TenantNetworkPolicy;
+/// // Needs the `test-support` feature (or a test build of this crate).
 /// let settings = agent_core::ExecutorSettings {
 ///     tenant_networks: true,
 ///     tenant_network_denied_accounts: Some(Vec::new()),
 ///     ..Default::default()
 /// };
-/// let policy = TenantNetworkPolicy::from_settings(&settings).unwrap();
+/// let policy = agent_executor::policy_for_tests(&settings).unwrap();
 /// let tenant = agent_core::TenantAccount::from_committed_lease([1; 32]);
 /// let grant = policy.grant(Some(tenant)).expect("granted");
 /// assert!(grant.network().name().starts_with("openinfra-tenant-"));
@@ -55,7 +55,10 @@ impl TenantNetworkPolicy {
     /// With tenant networks on, the list of excluded accounts must have been
     /// written: the Agent cannot know which accounts submit for several people,
     /// so silence is not taken to mean none.
-    pub fn from_settings(settings: &ExecutorSettings) -> Result<Self, ExecutorError> {
+    /// Built only by the executor from its own settings (ADR-079 §6). Other crates get a policy
+    /// from the executor (`DockerExecutor::tenant_policy`), or in their tests through the
+    /// `test-support` feature, never from settings of their own.
+    pub(crate) fn from_settings(settings: &ExecutorSettings) -> Result<Self, ExecutorError> {
         let denied = match &settings.tenant_network_denied_accounts {
             Some(denied) => denied.as_slice(),
             None if settings.tenant_networks => {
@@ -132,4 +135,11 @@ pub(crate) fn account_of(name: &str) -> Option<TenantAccount> {
     let mut account = [0; 32];
     hex::decode_to_slice(name.strip_prefix(PREFIX)?, &mut account).ok()?;
     Some(TenantAccount::from_committed_lease(account))
+}
+
+/// Test support for other crates: a policy from settings. Compiled only with the `test-support`
+/// feature, which no production build enables.
+#[cfg(any(test, feature = "test-support"))]
+pub fn policy_for_tests(settings: &ExecutorSettings) -> Result<TenantNetworkPolicy, ExecutorError> {
+    TenantNetworkPolicy::from_settings(settings)
 }

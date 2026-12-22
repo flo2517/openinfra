@@ -42,6 +42,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tenant_network::name_of as tenant_network_name;
+#[cfg(any(test, feature = "test-support"))]
+pub use tenant_network::policy_for_tests;
 pub use tenant_network::{TenantNetwork, TenantNetworkGrant, TenantNetworkPolicy};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -1707,6 +1709,12 @@ impl Drop for VolumeDeletion {
 }
 
 impl DockerExecutor {
+    /// The one tenant-network policy of this executor (ADR-079 §6). A database is placed through
+    /// it, never through a policy the caller builds.
+    pub fn tenant_policy(&self) -> &TenantNetworkPolicy {
+        &self.tenant_policy
+    }
+
     pub async fn connect(
         state: Arc<LocalState>,
         settings: ExecutorSettings,

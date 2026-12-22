@@ -10,9 +10,10 @@
 use agent_api::proto::SecretFile;
 use agent_core::epoch_fence::{EpochFence, Refusal};
 use agent_core::local_state::VolumeMount;
+use agent_core::TenantAccount;
 use agent_executor::{
     ContainerEngine, ContainerSpec, ExecutorError, SecretStore, TenantNetwork, TenantNetworkGrant,
-    SECRETS_MOUNT_PATH,
+    TenantNetworkPolicy, SECRETS_MOUNT_PATH,
 };
 use std::collections::HashMap;
 use thiserror::Error;
@@ -147,7 +148,32 @@ pub fn container_spec(
 /// name the shared network or an account the Agent refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
-    pub grant: TenantNetworkGrant,
+    grant: TenantNetworkGrant,
+}
+
+impl Placement {
+    /// The placement of a database for a verified tenant, through the executor's own policy
+    /// (`DockerExecutor::tenant_policy`). Refused when the policy grants no network to that
+    /// tenant. The tenant is the one the verified lease names, so the network is that tenant's.
+    pub fn for_verified_tenant(
+        policy: &TenantNetworkPolicy,
+        tenant: TenantAccount,
+    ) -> Result<Self, PgError> {
+        policy
+            .grant(Some(tenant))
+            .map(|grant| Self { grant })
+            .ok_or_else(|| {
+                PgError::Refused(
+                    "a database needs its tenant's own network: executor.tenant_networks is off, or the account is denied (ADR-079 §6)"
+                        .into(),
+                )
+            })
+    }
+
+    /// The tenant this placement is for.
+    pub fn tenant(&self) -> TenantAccount {
+        self.grant.tenant()
+    }
 }
 
 /// Provision: validate, check the placement, store the password as a secret, ensure the volume,

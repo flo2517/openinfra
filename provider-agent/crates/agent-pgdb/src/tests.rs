@@ -1,9 +1,7 @@
 use super::*;
 use agent_core::epoch_fence::Observation;
 use agent_core::{ExecutorSettings, TenantAccount};
-use agent_executor::{
-    ContainerObservation, TenantNetwork, TenantNetworkGrant, TenantNetworkPolicy, WorkloadBandwidth,
-};
+use agent_executor::{ContainerObservation, TenantNetwork, TenantNetworkGrant, WorkloadBandwidth};
 use async_trait::async_trait;
 use std::sync::Mutex;
 
@@ -168,7 +166,7 @@ fn instance_for(s: &PgSpec) -> PgInstance {
 }
 
 fn grant_for(tenant: TenantAccount, networks_on: bool) -> Option<TenantNetworkGrant> {
-    TenantNetworkPolicy::from_settings(&ExecutorSettings {
+    agent_executor::policy_for_tests(&ExecutorSettings {
         tenant_networks: networks_on,
         tenant_network_denied_accounts: Some(Vec::new()),
         ..Default::default()
@@ -758,4 +756,29 @@ async fn real_path_create_attach_remove() {
         !gone.status.success(),
         "container still present after removal"
     );
+}
+
+#[test]
+fn a_placement_comes_only_from_the_executor_policy_for_the_verified_tenant() {
+    let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+    let other = TenantAccount::from_committed_lease([8u8; 32]);
+    let on = agent_executor::policy_for_tests(&ExecutorSettings {
+        tenant_networks: true,
+        tenant_network_denied_accounts: Some(Vec::new()),
+        ..Default::default()
+    })
+    .expect("policy");
+    let off = agent_executor::policy_for_tests(&ExecutorSettings {
+        tenant_networks: false,
+        tenant_network_denied_accounts: Some(Vec::new()),
+        ..Default::default()
+    })
+    .expect("policy");
+    let p = Placement::for_verified_tenant(&on, tenant).unwrap();
+    assert_eq!(p.tenant(), tenant);
+    assert_ne!(p.tenant(), other);
+    assert!(matches!(
+        Placement::for_verified_tenant(&off, tenant),
+        Err(PgError::Refused(_))
+    ));
 }
