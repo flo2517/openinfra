@@ -476,6 +476,53 @@ func escrowStorageKey(leaseID uint64) string {
 	return "0x" + hex.EncodeToString(key)
 }
 
+// escrowTermsStorageKey is pallet-escrow's EscrowTerms[lease_id] key, built
+// like escrowStorageKey.
+func escrowTermsStorageKey(leaseID uint64) string {
+	encoded := make([]byte, 8)
+	binary.LittleEndian.PutUint64(encoded, leaseID)
+	key := append(twox128([]byte("Escrow")), twox128([]byte("EscrowTerms"))...)
+	digest, _ := blake2b.New(16, nil)
+	_, _ = digest.Write(encoded)
+	key = append(key, digest.Sum(nil)...)
+	key = append(key, encoded...)
+	return "0x" + hex.EncodeToString(key)
+}
+
+// FinalizedEscrowLimits reads the usage limits of a lease's escrow at the
+// finalized head. found=false means there is none: no escrow, or one funded
+// before ADR-029 Amendment 1.
+func FinalizedEscrowLimits(ctx context.Context, rpc *RPCClient, leaseID uint64) (OnchainUsageLimits, bool, error) {
+	head, err := rpc.FinalizedHead(ctx)
+	if err != nil {
+		return OnchainUsageLimits{}, false, err
+	}
+	value, found, err := rpc.Storage(ctx, escrowTermsStorageKey(leaseID), head)
+	if err != nil || !found {
+		return OnchainUsageLimits{}, found, err
+	}
+	limits, err := decodeEscrowLimits(value)
+	if err != nil {
+		return OnchainUsageLimits{}, false, fmt.Errorf("decode escrow terms for lease %d: %w", leaseID, err)
+	}
+	return limits, true, nil
+}
+
+// decodeEscrowLimits reads BillingTerms: UsageLimits (u32, u64, u64, u64)
+// then funded_at_secs (u64).
+func decodeEscrowLimits(value []byte) (OnchainUsageLimits, error) {
+	const encodedLength = 4 + 4*8
+	if len(value) != encodedLength {
+		return OnchainUsageLimits{}, fmt.Errorf("billing terms are %d bytes, want %d", len(value), encodedLength)
+	}
+	return OnchainUsageLimits{
+		CPUMillicores:      binary.LittleEndian.Uint32(value[0:4]),
+		RAMMB:              binary.LittleEndian.Uint64(value[4:12]),
+		StorageGB:          binary.LittleEndian.Uint64(value[12:20]),
+		NetworkMBPerSecond: binary.LittleEndian.Uint64(value[20:28]),
+	}, nil
+}
+
 // finalizedEscrow point-reads one lease's escrow record at the current
 // finalized head. found=false means no escrow exists for the lease (it
 // was never funded, or never existed) -- a state the relay must handle,

@@ -234,9 +234,21 @@ func EncodeCompleteAndPayoutCall(leaseID uint64, summary OnchainMeteringSummary)
 	return append(call, EncodeMeteringSummary(summary)...), nil
 }
 
+// OnchainUsageLimits mirrors pallet-escrow's UsageLimits (ADR-029 Amendment
+// 1): the most one second of chain time can be billed. For a scheduled lease
+// the chain requires the CPU, RAM and storage figures to equal the lease's
+// committed resources. NetworkMBPerSecond covers egress and ingress together.
+type OnchainUsageLimits struct {
+	CPUMillicores      uint32
+	RAMMB              uint64
+	StorageGB          uint64
+	NetworkMBPerSecond uint64
+}
+
 // EncodeFundEscrowCall builds pallet-escrow's fund_escrow call bytes
 // (call index 0): lease_id u64, provider AccountId [u8;32], max_charge
-// u64, price PriceSchedule (four u64s), metering_schema_version u16.
+// u64, price PriceSchedule (four u64s), metering_schema_version u16, limits
+// UsageLimits (u32 then three u64s).
 //
 // Slice 1 encodes it for completeness and test coverage only: funding is
 // a slice-3 concern that requires a tenant-held key signing a real
@@ -251,6 +263,7 @@ func EncodeFundEscrowCall(
 	maxCharge uint64,
 	price OnchainPriceSchedule,
 	meteringSchemaVersion uint16,
+	limits OnchainUsageLimits,
 ) []byte {
 	call := []byte{escrowPalletIndex, fundEscrowCallIndex}
 	call = binary.LittleEndian.AppendUint64(call, leaseID)
@@ -262,7 +275,11 @@ func EncodeFundEscrowCall(
 	call = binary.LittleEndian.AppendUint64(call, price.NetworkMB)
 	schema := make([]byte, 2)
 	binary.LittleEndian.PutUint16(schema, meteringSchemaVersion)
-	return append(call, schema...)
+	call = append(call, schema...)
+	call = binary.LittleEndian.AppendUint32(call, limits.CPUMillicores)
+	call = binary.LittleEndian.AppendUint64(call, limits.RAMMB)
+	call = binary.LittleEndian.AppendUint64(call, limits.StorageGB)
+	return binary.LittleEndian.AppendUint64(call, limits.NetworkMBPerSecond)
 }
 
 // ErrUnsupportedSettlementKind guards the kind -> call mapping: any

@@ -199,7 +199,7 @@ func TestEncodeFundEscrowCallGoldenVector(t *testing.T) {
 	}
 	call := EncodeFundEscrowCall(42, provider, 1_000_000, OnchainPriceSchedule{
 		CPUCoreSecond: 1, RAMMBSecond: 2, StorageGBSecond: 3, NetworkMB: 4,
-	}, 1)
+	}, 1, OnchainUsageLimits{CPUMillicores: 500, RAMMB: 256, StorageGB: 10, NetworkMBPerSecond: 7})
 	want := []byte{
 		0x11, 0x00, // pallet-escrow fund_escrow
 		0x2a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // lease_id 42
@@ -214,6 +214,12 @@ func TestEncodeFundEscrowCallGoldenVector(t *testing.T) {
 		want = append(want, encoded...)
 	}
 	want = append(want, 0x01, 0x00) // metering_schema_version u16
+	want = append(want,
+		0xf4, 0x01, 0x00, 0x00, // cpu_millicores 500
+		0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // ram_mb 256
+		0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // storage_gb 10
+		0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // network_mb_per_second 7
+	)
 	if !bytes.Equal(call, want) {
 		t.Fatalf("fund_escrow call mismatch:\ngot  %x\nwant %x", call, want)
 	}
@@ -365,5 +371,23 @@ func TestEncodeSettlementCallWorkloadIDBounds(t *testing.T) {
 	atBound.WorkloadID = strings.Repeat("a", maxOnchainWorkloadIDLen)
 	if _, err := EncodeStreamSettleCall(goldenSummary.LeaseID, atBound); err != nil {
 		t.Fatalf("a workload_id at the bound was rejected: %v", err)
+	}
+}
+
+// BillingTerms is UsageLimits (u32, then three u64) and funded_at_secs (u64).
+func TestDecodeEscrowLimits(t *testing.T) {
+	value := binary.LittleEndian.AppendUint32(nil, 500)
+	for _, field := range []uint64{256, 10, 7, 1_700_000_000} {
+		value = binary.LittleEndian.AppendUint64(value, field)
+	}
+	got, err := decodeEscrowLimits(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (OnchainUsageLimits{CPUMillicores: 500, RAMMB: 256, StorageGB: 10, NetworkMBPerSecond: 7}); got != want {
+		t.Fatalf("limits %+v, want %+v", got, want)
+	}
+	if _, err := decodeEscrowLimits(value[:len(value)-1]); err == nil {
+		t.Fatal("a short value must be refused")
 	}
 }
