@@ -84,13 +84,22 @@ jobs:
       - name: Run suite 90 (K1-K9, row by row)
         run: |
           set -o pipefail
-          E2E_REPORT_DIR="$RUNNER_TEMP/kill-cp-reports" tests/e2e/run.sh 90-kill-control-plane
+          E2E_REPORT_DIR="$RUNNER_TEMP/kill-cp-reports" \
+            E2E_LOG_DIR="$RUNNER_TEMP/kill-cp-logs" \
+            tests/e2e/run.sh 90-kill-control-plane
 
       - name: Copy the report into the workspace
         if: always()
         run: |
+          # Everything the suite wrote goes into the artifact: the report, the
+          # K9 diagnostics folder (redacted Control Plane tail), and the full
+          # sub-suite logs (suites 91 and 70). Nothing here is a secret: API keys
+          # are redacted by the suite before they reach a file.
           mkdir -p tests/e2e/reports
-          cp "$RUNNER_TEMP"/kill-cp-reports/*.md tests/e2e/reports/ 2>/dev/null || true
+          cp -r "$RUNNER_TEMP"/kill-cp-reports/. tests/e2e/reports/ 2>/dev/null || true
+          if [ -d "$RUNNER_TEMP/kill-cp-logs" ]; then
+            cp -r "$RUNNER_TEMP/kill-cp-logs" tests/e2e/reports/logs
+          fi
 
       - name: Upload the K1-K9 report
         if: always()
