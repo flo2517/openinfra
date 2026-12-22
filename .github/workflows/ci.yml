@@ -1093,6 +1093,49 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/prune-caches.sh v1-bench-rust ci.yml e2e-suites.yml
 
+  console:
+    # ADR-063 (CR9): the web console's tests and the vendored SDK drift check
+    # were run by hand only. This job runs them when the console or the TypeScript
+    # SDK changes, and skips in a few seconds otherwise.
+    name: Console / tests and SDK vendor drift
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - name: Decide whether the console or the SDK changed
+        id: changed
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE_SHA" ] || git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            if git diff --quiet "$BASE_SHA" HEAD -- console sdk/typescript .github/workflows/ci.yml; then
+              echo "run=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "run=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up Node
+        if: steps.changed.outputs.run == 'true'
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: '22'
+      - name: Run the console tests
+        if: steps.changed.outputs.run == 'true'
+        working-directory: console
+        run: npm test
+      - name: Build the TypeScript SDK and check the vendored copy has no drift
+        if: steps.changed.outputs.run == 'true'
+        working-directory: sdk/typescript
+        run: |
+          npm ci
+          npm run build
+          cd ../../console && node scripts/check-sdk-vendor.mjs ../sdk/typescript/dist/src
+
   tenant-sdk:
     # ADR-062 Stages D and E: the TypeScript SDK and the Terraform provider
     # are client-side modules outside control-plane/, so the Control Plane
