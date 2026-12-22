@@ -7,10 +7,13 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/openinfra/network/internal/pki"
 )
 
 // clientHello returns the bytes a real crypto/tls client sends for a server name.
-// The handshake is never completed, so no verification setting is involved.
+// The handshake is never completed, so no verification setting is involved. The
+// curve list is the repository policy (ADR-048 section 2), which starts with the hybrid key share.
 func clientHello(t *testing.T, serverName string) []byte {
 	t.Helper()
 	return clientHelloFor(serverName)
@@ -21,7 +24,7 @@ func clientHelloFor(serverName string) []byte {
 	defer server.Close()
 	go func() {
 		defer client.Close()
-		tls.Client(client, &tls.Config{ServerName: serverName}).Handshake()
+		tls.Client(client, &tls.Config{ServerName: serverName, CurvePreferences: pki.CurvePreferences()}).Handshake()
 	}()
 	buf := make([]byte, 16384)
 	n, _ := server.Read(buf)
