@@ -984,3 +984,52 @@ async fn a_node_with_no_grant_key_lets_no_unlisted_key_connect() {
         assert_ne!(status.code(), Code::PermissionDenied);
     }
 }
+
+#[tokio::test]
+async fn a_put_is_accepted_when_two_of_three_nodes_hold_it_and_refused_below_that() {
+    use agent_storage::client::{put_replicated, ClientError, ClientIdentity as Identity, NodeTarget};
+
+    let tenant = Tenant::new();
+    let stranger = Tenant::new();
+    let holds_a = node(&[&tenant], 4, Timeouts::default()).await;
+    let holds_b = node(&[&tenant], 4, Timeouts::default()).await;
+    // This node lists only another tenant, so it refuses ours.
+    let refuses = node(&[&stranger], 4, Timeouts::default()).await;
+    let (certificate, key) = identity(&tenant.key);
+    let who = Identity { certificate, key };
+    let target = |n: &Node| NodeTarget {
+        address: n.address.clone(),
+        public_key: n.public_key,
+    };
+    let (bytes, id, _) = blob(2 * LEAF_BYTES + 5, 3);
+
+    let report = put_replicated(
+        &[target(&holds_a), target(&holds_b), target(&refuses)],
+        &who,
+        &bytes,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.blob_id, id);
+    assert_eq!(report.accepted.len(), 2);
+    assert_eq!(report.refused.len(), 1);
+    let mut client = connect(&holds_a, Some(identity(&tenant.key))).await.unwrap();
+    assert_eq!(get(&mut client, id).await.unwrap().1, bytes);
+
+    // With one acceptor out of three, the put fails and the copy it wrote is removed.
+    let error = put_replicated(
+        &[target(&holds_a), target(&refuses), target(&refuses)],
+        &who,
+        &bytes,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        ClientError::TooFewAccepted {
+            accepted: 1,
+            total: 3,
+            required: 2
+        }
+    ));
+}
