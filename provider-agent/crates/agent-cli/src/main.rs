@@ -1303,7 +1303,13 @@ async fn handle_start(dev: bool) -> Result<()> {
             // ADR-045 Amendment 5 / ADR-061: a function is removed when its lease
             // ends. The cadence matches the lease-expiry sweep (15 s).
             // Restart recovery: re-register every stored function. A lease that ended
-            // while the Agent was down is removed by the first expiry pass below.
+            // while the Agent was down is removed by the first expiry pass below. Each
+            // restored function is refused until its tenant is read from the chain and its
+            // image is fetched again (ADR-077 I2): the recovery pass below does that.
+            let mut restored_ties: std::collections::BTreeMap<
+                u64,
+                agent_api::functionsweep::PendingTie,
+            > = std::collections::BTreeMap::new();
             {
                 use agent_core::invocation_service::FunctionRegistry as _;
                 let registry = agent_executor::function_target::DockerFunctionRegistry::new(
@@ -1323,11 +1329,20 @@ async fn handle_start(dev: bool) -> Result<()> {
                     registry
                         .register(stored.lease_id, &declaration, stored.lease_end_unix)
                         .map_err(anyhow::Error::msg)?;
+                    restored_ties.insert(
+                        stored.lease_id,
+                        agent_api::functionsweep::PendingTie {
+                            declaration,
+                            lease_end_unix: stored.lease_end_unix,
+                        },
+                    );
                 }
             }
             let expiry = Arc::clone(&function_service);
             let expiry_state = Arc::clone(&local_state);
             let sweep_chain = function_sweep_chain.clone();
+            let tie_docker = docker.clone();
+            let tie_layers_for_pass = tie_layers.clone();
             let tie_end = image_layers
                 .as_ref()
                 .map(|(_, records)| (records.records.clone(), records.mirror.clone()));
@@ -1366,6 +1381,34 @@ async fn handle_start(dev: bool) -> Result<()> {
                         }
                         info!(lease_id, "function removed at its lease end");
                         ended.push(lease_id);
+                    }
+                    // ADR-077 I2: restored functions wait for their tenant's image. A pass reads
+                    // each lease from the finalized chain; the fetch is not wired yet, so none is
+                    // tied and each stays refused until it is.
+                    if let (Some(chain), false) = (sweep_chain.as_ref(), restored_ties.is_empty()) {
+                        let tie_registry =
+                            agent_executor::function_target::DockerFunctionRegistry::new(
+                                tie_docker.clone(),
+                                Arc::clone(&expiry),
+                                tie_layers_for_pass.clone(),
+                            );
+                        let report = agent_api::functionsweep::recover_ties(
+                            &mut restored_ties,
+                            &expiry,
+                            &expiry_state,
+                            chain.as_ref(),
+                            &agent_core::function_tie::NotWiredFetch,
+                            &tie_registry,
+                            now,
+                        )
+                        .await;
+                        if !report.tied.is_empty() || !report.refused.is_empty() {
+                            info!(?report, "restored function ties: pass done");
+                        }
+                        for (lease, reason) in &report.refused {
+                            error!(lease, %reason, "a restored function is refused for good");
+                        }
+                        ended.extend(report.ended.iter().copied());
                     }
                     // ADR-077: a lease that ended drops its layer record, so its tie ends with it.
                     if let (Some((layers, mirror)), false) = (&tie_end, ended.is_empty()) {
