@@ -186,6 +186,7 @@ func runEscrowFund(ctx context.Context, req escrowFundRequest, stdin io.Reader, 
 	if err != nil {
 		return fmt.Errorf("load wallet: %w", err)
 	}
+	defer zeroBytes(seed)
 	client, err := tenantclient.NewClient(req.chain, seed, &http.Client{Timeout: 30 * time.Second})
 	if err != nil {
 		return err
