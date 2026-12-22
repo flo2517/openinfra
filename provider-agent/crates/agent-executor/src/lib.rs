@@ -6136,6 +6136,59 @@ mod tests {
         assert_eq!(stopped, vec![workload_id]);
     }
 
+    /// DP9: a record's secrets are wiped when its lease ends, not only on an explicit stop. The
+    /// lease-end sweep reaches a database's record the same way as a workload's, so this covers
+    /// the database's wipe too.
+    #[tokio::test]
+    async fn lease_end_stops_the_container_and_wipes_its_secrets() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets_root = tempfile::tempdir().expect("secrets root");
+        std::fs::set_permissions(
+            secrets_root.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("owner-only secrets root");
+        let engine = Arc::new(FakeEngine::default());
+        let mut executor = executor(engine.clone(), directory.path(), 2);
+        executor.secret_store = SecretStore::allowing_disk(secrets_root.path());
+        let workload_id = Uuid::new_v4();
+        let mut request = request(workload_id, Uuid::new_v4());
+        request.secrets = vec![secret("db-password", "CANARY-LEASE-END")];
+        executor.deploy(request).await.expect("deploy with secrets");
+        let secrets_dir = {
+            let created = engine.created.lock().expect("created lock");
+            created[0]
+                .secrets_dir
+                .clone()
+                .expect("the secret directory is mounted")
+        };
+        assert!(secrets_dir.exists());
+        let lease_end = executor
+            .state
+            .workload(&workload_id.to_string())
+            .expect("record")
+            .lease_end
+            .expect("lease_end persisted");
+
+        let after = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs((lease_end + 3_600).max(0) as u64);
+        let stopped = executor
+            .enforce_lease_expiry(after)
+            .await
+            .expect("enforce_lease_expiry");
+
+        assert_eq!(stopped, vec![workload_id.to_string()]);
+        assert!(
+            !secrets_dir.exists(),
+            "the secret directory must be wiped at lease end"
+        );
+        let record = executor
+            .state
+            .workload(&workload_id.to_string())
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Stopped);
+    }
+
     #[tokio::test]
     async fn docker_integration_applies_mandatory_controls() {
         let image = match std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") {
