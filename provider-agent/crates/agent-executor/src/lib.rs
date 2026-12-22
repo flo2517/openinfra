@@ -61,6 +61,8 @@ const WORKLOAD_NETWORK_NAME: &str = "openinfra-isolated";
 
 /// Its value is the tenant's account, in hex.
 const TENANT_LABEL: &str = "openinfra.tenant";
+/// On a workload's containers and on the volumes made to limit their disk.
+const WORKLOAD_ID_LABEL: &str = "openinfra.workload_id";
 /// Docker's bridge-driver option for traffic between a bridge's containers.
 const ICC_OPTION: &str = "com.docker.network.bridge.enable_icc";
 /// Docker's bridge-driver option naming the host interface.
@@ -211,6 +213,11 @@ pub trait ContainerEngine: Send + Sync {
     async fn remove_image_reference(&self, reference: &str) -> Result<(), ExecutorError>;
     /// Every image reference Docker holds on this host.
     async fn image_references(&self) -> Result<Vec<String>, ExecutorError>;
+    /// Removes the quota volumes a workload's containers left behind: a
+    /// container removed by someone else does not take them with it.
+    async fn remove_workload_volumes(&self, _workload_id: &str) -> Result<(), ExecutorError> {
+        Ok(())
+    }
     /// ADR-025 §2: this workload's cumulative bandwidth counters, read
     /// from the host side of its veth pair. See `bandwidth::read_bandwidth`
     /// for the exact mechanism.
@@ -1201,7 +1208,11 @@ fn free_tenant_bridge(used: &HashSet<String>) -> Option<String> {
 
 /// An anonymous volume of at most `size_bytes` at `target`, removed with its
 /// container.
-fn quota_volume(target: &str, size_bytes: i64) -> bollard::models::Mount {
+fn quota_volume(
+    target: &str,
+    size_bytes: i64,
+    workload_id: Option<&String>,
+) -> bollard::models::Mount {
     bollard::models::Mount {
         target: Some(target.to_string()),
         typ: Some(bollard::models::MountTypeEnum::VOLUME),
@@ -1213,6 +1224,8 @@ fn quota_volume(target: &str, size_bytes: i64) -> bollard::models::Mount {
                     size_bytes.to_string(),
                 )])),
             }),
+            labels: workload_id
+                .map(|id| HashMap::from([(WORKLOAD_ID_LABEL.to_string(), id.clone())])),
             ..Default::default()
         }),
         ..Default::default()
@@ -1337,7 +1350,11 @@ impl ContainerEngine for BollardEngine {
                         .is_some_and(|target| Path::new(target) == Path::new(&path))
                 });
                 if !covered {
-                    mounts.push(quota_volume(&path, quota.volume_bytes));
+                    mounts.push(quota_volume(
+                        &path,
+                        quota.volume_bytes,
+                        spec.labels.get(WORKLOAD_ID_LABEL),
+                    ));
                 }
             }
         }
@@ -1409,7 +1426,7 @@ impl ContainerEngine for BollardEngine {
                 "size".to_string(),
                 DISK_PROBE_LIMIT_BYTES.to_string(),
             )])),
-            mounts: Some(vec![quota_volume("/v", DISK_PROBE_LIMIT_BYTES)]),
+            mounts: Some(vec![quota_volume("/v", DISK_PROBE_LIMIT_BYTES, None)]),
             ..Default::default()
         };
         let detail = match self.run_probe(disk_probe_script(), host_config).await {
@@ -1554,6 +1571,26 @@ impl ContainerEngine for BollardEngine {
             )
             .await
             .map_err(container_error)
+    }
+
+    async fn remove_workload_volumes(&self, workload_id: &str) -> Result<(), ExecutorError> {
+        let filters = HashMap::from([(
+            "label".to_string(),
+            vec![format!("{WORKLOAD_ID_LABEL}={workload_id}")],
+        )]);
+        let volumes = self
+            .docker
+            .list_volumes(Some(bollard::volume::ListVolumesOptions { filters }))
+            .await
+            .map_err(container_error)?;
+        for volume in volumes.volumes.unwrap_or_default() {
+            // Never forced: Docker keeps a volume a container still uses.
+            self.docker
+                .remove_volume(&volume.name, None)
+                .await
+                .map_err(container_error)?;
+        }
+        Ok(())
     }
 
     async fn bandwidth(&self, container_id: &str) -> Result<WorkloadBandwidth, ExecutorError> {
@@ -2026,6 +2063,7 @@ impl DockerExecutor {
         // them is gone (idempotent: a workload without secrets has no
         // directory).
         self.erase_secrets(workload_id);
+        self.drop_workload_volumes(workload_id).await;
         record.phase = WorkloadPhase::Stopped;
         self.state.store_workload(&record)?;
         info!(%workload_id, %container_id, "Docker confirmed workload stopped");
@@ -2259,10 +2297,19 @@ impl DockerExecutor {
             return;
         };
         match self.engine.remove(&container_id).await {
-            Ok(()) | Err(ExecutorError::NotFound(_)) => record.container_id = None,
+            Ok(()) | Err(ExecutorError::NotFound(_)) => {
+                record.container_id = None;
+                self.drop_workload_volumes(&record.workload_id).await;
+            }
             Err(error) => {
                 warn!(%container_id, %error, "failed to remove a failed workload's container");
             }
+        }
+    }
+
+    async fn drop_workload_volumes(&self, workload_id: &str) {
+        if let Err(error) = self.engine.remove_workload_volumes(workload_id).await {
+            warn!(%workload_id, %error, "failed to remove a workload's leftover volumes");
         }
     }
 
@@ -2580,10 +2627,7 @@ impl DockerExecutor {
         let spec_hash: [u8; 32] = hasher.finalize().into();
         let labels = HashMap::from([
             ("openinfra.managed".to_string(), "true".to_string()),
-            (
-                "openinfra.workload_id".to_string(),
-                request.workload_id.clone(),
-            ),
+            (WORKLOAD_ID_LABEL.to_string(), request.workload_id.clone()),
             ("openinfra.lease_id".to_string(), request.lease_id.clone()),
             ("openinfra.spec_hash".to_string(), hex::encode(spec_hash)),
         ]);
@@ -3195,21 +3239,31 @@ impl DockerExecutor {
     }
 
     /// Removes a tenant's network once none of their workloads has a
-    /// container left. Best effort: `recover()` retries what is missed.
+    /// container left. A record whose container is gone, lost or removed by
+    /// someone else, keeps nothing. Best effort: `recover()` retries what is
+    /// missed.
     async fn release_tenant_network(&self, account: [u8; 32]) {
-        let in_use = match self.state.workloads() {
-            Ok(records) => records.iter().any(|record| {
-                record.tenant == Some(account)
-                    && record.container_id.is_some()
-                    && record.phase != WorkloadPhase::Stopped
-            }),
+        let records = match self.state.workloads() {
+            Ok(records) => records,
             Err(error) => {
                 warn!(%error, "cannot tell whether a tenant network is still in use");
-                true
+                return;
             }
         };
-        if in_use {
-            return;
+        for record in records {
+            if record.tenant != Some(account) || record.phase == WorkloadPhase::Stopped {
+                continue;
+            }
+            let Some(container_id) = record.container_id else {
+                continue;
+            };
+            // Only Docker saying there is no such container counts as gone.
+            if !matches!(
+                self.engine.inspect(&container_id).await,
+                Err(ExecutorError::NotFound(_))
+            ) {
+                return;
+            }
         }
         let tenant = TenantAccount::from_committed_lease(account);
         if let Err(error) = self.engine.remove_tenant_network(tenant).await {
@@ -3588,6 +3642,8 @@ mod tests {
         started: StdMutex<Vec<String>>,
         stopped: StdMutex<Vec<String>>,
         removed: StdMutex<Vec<String>>,
+        dropped_volumes: StdMutex<Vec<String>>,
+        fail_inspect: std::sync::atomic::AtomicBool,
         observations: StdMutex<HashMap<String, ContainerObservation>>,
         // ADR-025 §2: per-container_id canned bandwidth outcome -- `Ok`
         // for a configured reading, `Err` (or simply absent) to exercise
@@ -3768,12 +3824,15 @@ mod tests {
         }
 
         async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError> {
+            if is_set(&self.fail_inspect) {
+                return Err(ExecutorError::Engine("daemon unavailable".to_string()));
+            }
             self.observations
                 .lock()
                 .expect("observations lock")
                 .get(container_id)
                 .cloned()
-                .ok_or_else(|| ExecutorError::Engine("container not found".to_string()))
+                .ok_or_else(|| ExecutorError::NotFound(container_id.to_string()))
         }
 
         async fn remove(&self, container_id: &str) -> Result<(), ExecutorError> {
@@ -3781,6 +3840,14 @@ mod tests {
                 .lock()
                 .expect("removed lock")
                 .push(container_id.to_string());
+            Ok(())
+        }
+
+        async fn remove_workload_volumes(&self, workload_id: &str) -> Result<(), ExecutorError> {
+            self.dropped_volumes
+                .lock()
+                .expect("dropped volumes lock")
+                .push(workload_id.to_string());
             Ok(())
         }
 
@@ -4415,6 +4482,44 @@ mod tests {
             .await
             .expect_err("no network");
         assert!(networks_of(&engine).is_empty(), "nothing was created");
+    }
+
+    #[tokio::test]
+    async fn a_lost_workload_frees_its_tenant_network_and_its_volumes_at_stop() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let request = new_request();
+        let workload_id = request.workload_id.clone();
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let id = executor
+            .deploy_for_tenant(request, tenant(1))
+            .await
+            .expect("deploy");
+
+        // Docker does not answer: the workload is Lost, and keeps its network.
+        set(&engine.fail_inspect, true);
+        executor.recover().await.expect("recover");
+        assert!(has_network(&engine, tenant(1)));
+        set(&engine.fail_inspect, false);
+
+        // Someone removes the container behind the Agent's back.
+        engine
+            .observations
+            .lock()
+            .expect("observations lock")
+            .remove(&id);
+        executor.recover().await.expect("recover");
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Lost);
+        assert!(!has_network(&engine, tenant(1)));
+
+        executor.stop(&workload_id).await.expect("stop");
+        let record = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Stopped);
+        assert_eq!(
+            engine.dropped_volumes.lock().expect("lock").as_slice(),
+            [workload_id]
+        );
     }
 
     #[tokio::test]
@@ -7878,7 +7983,7 @@ mod container_config_tests {
         let built = HostConfig {
             network_mode: Some(WORKLOAD_NETWORK_NAME.to_string()),
             storage_opt: Some(HashMap::from([("size".to_string(), "1".to_string())])),
-            mounts: Some(vec![quota_volume("/v", 1)]),
+            mounts: Some(vec![quota_volume("/v", 1, None)]),
             readonly_paths: Some(vec!["/etc/hosts".to_string()]),
             cap_drop: Some(vec!["ALL".to_string()]),
             security_opt: Some(vec!["no-new-privileges:true".to_string()]),
