@@ -53,7 +53,7 @@ func TestDeadLetterAckRefusesAForgedHashAndAReplay(t *testing.T) {
 	if _, err := s.Receive(queueID, producer(), other, 10, 5); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Ack(queueID, producer(), other, 1); err != nil {
+	if err := ackAt(t, s, queueID, producer(), other, 1); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.DeadLetterAck(queueID, producer(), other, 1, right); err == nil {

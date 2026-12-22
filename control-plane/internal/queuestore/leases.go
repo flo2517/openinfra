@@ -277,35 +277,9 @@ func (s *Store) Peek(queueID []byte, producer, consumer [32]byte) (Stored, error
 	return Stored{}, ErrNotFound
 }
 
-// Ack records that a consumer has processed a sequence. It is final.
-func (s *Store) Ack(queueID []byte, producer, consumer [32]byte, sequence uint64) error {
-	if s.cfg.BlockHeight == nil {
-		return ErrNoBlockSource
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	qh, key := chainKey(queueID, producer)
-	c := s.chains[key]
-	if c == nil || sequence < c.firstSeq || sequence > c.tipSeq {
-		return ErrNotFound
-	}
-	lk := leaseKey{queue: qh, producer: producer, consumer: consumer, seq: sequence}
-	st := s.leases[lk]
-	if st == nil {
-		return errors.New("ack without a lease")
-	}
-	if st.dead {
-		return errors.New("message is dead-lettered for this consumer")
-	}
-	if st.acked {
-		return nil
-	}
-	return s.writeLease(lk, leaseKindAcked, *st)
-}
-
 // DeadLetterAck moves one sequence to this consumer's dead letters (ADR-060
-// Amendment 5). The consumer must hold a lease on it, and entryHash must be the
-// hash of the entry the store holds: a forged or wrong hash is refused. A
+// Amendment 5). No lease is needed (QA3b): entryHash must be the hash of the
+// entry the store holds, and a forged or wrong hash is refused. A
 // sequence this consumer already acknowledged is refused, so a replayed
 // dead-letter cannot undo an ack. Repeating a dead-letter is idempotent. The
 // node counts no deliveries: the consumer's own record decides when to send it.
