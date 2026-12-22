@@ -9,10 +9,12 @@
 services:
   blockchain-node:
     build:
+      # Own directory, own actions/cache entry with an exact key (blockchain/
+      # and NODE_FEATURES only), so Go or suite changes never touch it.
       cache_from:
-        - type=local,src=${BUILDX_CACHE_DIR}/blockchain-node
+        - type=local,src=${BUILDX_NODE_CACHE_DIR:-${BUILDX_CACHE_DIR}}/blockchain-node
       cache_to:
-        - type=local,dest=${BUILDX_CACHE_DIR}/blockchain-node,mode=max
+        - type=local,dest=${BUILDX_NODE_CACHE_DIR:-${BUILDX_CACHE_DIR}}/blockchain-node,mode=max
 
   control-plane:
     build:
