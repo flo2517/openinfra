@@ -149,6 +149,14 @@ done
 echo "[92-terraform-apply] the Agent confirmed the deployment: container running"
 HOOK
 chmod 0755 "$before_destroy"
+# The container the Terraform workload runs: pause sits idle with no privileges (suite 00's
+# reason). alpine's shell exits at once without a terminal. The digest is read here, not
+# hard-coded, so the pinned reference is the one the runner pulled.
+e2e_image="registry.k8s.io/pause:3.9"
+docker pull -q "$e2e_image" >/dev/null || fail "could not pull $e2e_image"
+e2e_image_ref="$(docker inspect --format='{{index .RepoDigests 0}}' "$e2e_image")"
+[[ "$e2e_image_ref" == *@sha256:* ]] || fail "no digest for $e2e_image (got '$e2e_image_ref')"
+log "terraform workload image: $e2e_image_ref"
 tf_status=0
 PATH="$test_dir/bin:$PATH" TMPDIR="$test_dir" \
   OPENINFRA_E2E_WALLET="$tenant_key" \
@@ -157,6 +165,7 @@ PATH="$test_dir/bin:$PATH" TMPDIR="$test_dir" \
   OPENINFRA_E2E_ZONE="$zone_92" \
   OPENINFRA_E2E_LEASE_FILE="$lease_file" \
   OPENINFRA_E2E_BEFORE_DESTROY="$before_destroy" \
+  OPENINFRA_E2E_IMAGE="$e2e_image_ref" \
   bash "$repo_root/terraform/provider-openinfra/e2e/run.sh" || tf_status=$?
 
 # --- placement: the chain's provider for the lease must be this Agent ----------
