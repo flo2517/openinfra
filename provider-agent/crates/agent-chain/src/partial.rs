@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::identity::IdentityManager;
-use agent_core::local_state::{LocalState, MeteringFloor, UsageTotals, WorkloadPhase};
+use agent_core::local_state::{LocalState, UsageTotals, WorkloadPhase};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
@@ -22,7 +22,7 @@ use crate::codec::LeaseState;
 use crate::metering::{Statement, METERING_SCHEMA_VERSION};
 use crate::payout::{
     decode_funded_terms, escrow_paused_storage_key, escrow_storage_key, read_metering_floor,
-    read_standing, Price, ReleaseError,
+    read_standing, unsettled_charge, ReleaseError,
 };
 use crate::submit::sign_and_submit;
 use crate::verifier::{ChainError, ChainVerifier};
@@ -88,35 +88,6 @@ fn offset(genesis: &[u8; 32], lease_id: u64, period_secs: u64) -> u64 {
     let mut first = [0u8; 8];
     first.copy_from_slice(&digest[..8]);
     u64::from_le_bytes(first) % period_secs.max(1)
-}
-
-/// What a statement of `totals` would collect over what is already settled.
-fn charge(price: &Price, totals: &UsageTotals, settled: &MeteringFloor) -> u64 {
-    let network = totals
-        .network_egress_mb
-        .saturating_add(totals.network_ingress_mb);
-    [
-        (
-            totals.cpu_core_seconds,
-            settled.cpu_core_seconds,
-            price.cpu_core_second,
-        ),
-        (
-            totals.ram_mb_seconds,
-            settled.ram_mb_seconds,
-            price.ram_mb_second,
-        ),
-        (
-            totals.storage_gb_seconds,
-            settled.storage_gb_seconds,
-            price.storage_gb_second,
-        ),
-        (network, settled.network_mb, price.network_mb),
-    ]
-    .into_iter()
-    .fold(0u64, |sum, (total, before, unit)| {
-        sum.saturating_add(total.saturating_sub(before).saturating_mul(unit))
-    })
 }
 
 impl PartialSettler {
@@ -241,7 +212,7 @@ impl PartialSettler {
             .sample(workload_id, now_unix)
             .await
             .map_err(ReleaseError::Sample)?;
-        let charge = charge(&terms.price, &sample.totals, &settled);
+        let charge = unsettled_charge(&terms.price, &sample.totals, &settled);
         if charge == 0 || charge < self.policy.min_charge {
             return Ok(PartialOutcome::BelowMinimum { charge });
         }

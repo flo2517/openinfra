@@ -177,20 +177,30 @@ impl SpecDeliveryHandler {
     async fn check_payment(
         &self,
         lease_id: u64,
+        workload_id: Option<&str>,
         asked: &agent_chain::payout::Limits,
     ) -> Result<(), String> {
-        let Some((settings, account)) = self.payment.as_ref() else {
-            // No terms asked: only a lease whose money already ran out is
-            // refused. A chain that cannot be read refuses nothing here.
-            let Some(account) = self.exhausted_for.as_ref() else {
-                return Ok(());
+        // A lease whose money ran out is not started again. What this Agent
+        // already measured counts. A chain that cannot be read refuses
+        // nothing here.
+        if let Some(account) = self.exhausted_for.as_ref() {
+            let measured = match workload_id {
+                Some(workload_id) => self
+                    .local_state
+                    .metering_totals(workload_id, &lease_id.to_string())
+                    .map_err(|error| format!("local state read failed: {error}"))?,
+                None => Default::default(),
             };
-            return match agent_chain::terms::exhausted(&*self.verifier, lease_id, account).await {
-                Ok(true) => Err(format!(
+            let exhausted =
+                agent_chain::terms::exhausted(&*self.verifier, lease_id, account, &measured).await;
+            if matches!(exhausted, Ok(true)) {
+                return Err(format!(
                     "lease {lease_id} is not started, its escrow can pay nothing more"
-                )),
-                _ => Ok(()),
-            };
+                ));
+            }
+        }
+        let Some((settings, account)) = self.payment.as_ref() else {
+            return Ok(());
         };
         agent_chain::terms::check(&*self.verifier, settings, lease_id, account, asked)
             .await
@@ -272,7 +282,7 @@ impl SpecDeliveryHandler {
                 storage_gb: 0,
                 network_mb_per_second: 0,
             };
-            self.check_payment(lease_id, &asked).await?;
+            self.check_payment(lease_id, None, &asked).await?;
         }
         let _admission = self.function_gate.lock().await;
         // FC1: without both caps a delivered function is refused, whatever else the
@@ -484,8 +494,12 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             .iter()
             .any(|record| record.phase.consumes_capacity())
         {
-            self.check_payment(lease_id, &crate::asked_limits(&request))
-                .await?;
+            self.check_payment(
+                lease_id,
+                Some(&request.workload_id),
+                &crate::asked_limits(&request),
+            )
+            .await?;
         }
 
         // -- Deploy through the SAME executor the push path uses (its own

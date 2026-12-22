@@ -4424,6 +4424,16 @@ mod tests {
         }
     }
 
+    /// The Provider Agent mirrors these two windows
+    /// (`agent-chain/src/payout.rs`) and pins the same file.
+    #[test]
+    fn escrow_windows_are_those_the_agent_mirrors() {
+        let vector: serde_json::Value =
+            serde_json::from_str(include_str!("../../../sdk/vectors/escrow-windows.json")).unwrap();
+        assert_eq!(vector["dispute_window_blocks"], EscrowDisputeWindow::get());
+        assert_eq!(vector["dispute_lapse_blocks"], EscrowDisputeLapse::get());
+    }
+
     /// ADR-029 Amendment 1: the Provider Agent does not send `release_payout`
     /// for less than 8 units, on the premise that the call costs no more.
     #[test]

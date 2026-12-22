@@ -1,16 +1,19 @@
 //! ADR-029 Amendment 2 §3: a workload whose escrow can pay nothing more is
-//! warned about, then stopped `chain.exhausted_stop_secs` later. Only a chain
-//! that was read says so: an unreadable chain stops nothing, and a lease with
-//! no escrow is left alone.
+//! warned about, then stopped `chain.exhausted_stop_secs` later. The money is
+//! counted here too, from what is measured, so that an escrow under dispute,
+//! which takes no statement, cannot run unpaid. Only a chain that was read
+//! says so: an unreadable chain stops nothing, and a lease with no escrow is
+//! left alone.
 //!
 //! The wait is counted by this process, so a restart starts it again.
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use agent_chain::metering::MAX_METERING_PERIOD_SECONDS;
 use agent_chain::verifier::ChainVerifier;
-use agent_core::local_state::LocalState;
+use agent_core::local_state::{LocalState, UsageTotals};
 use tracing::{debug, info, warn};
 
 use crate::Executor;
@@ -53,6 +56,43 @@ impl EscrowWatch {
         }
     }
 
+    /// The lease's usage counted now. Nothing else measures a workload whose
+    /// escrow takes no statement. Only an escrow to this provider is worth
+    /// counting; a failed read leaves the totals as last stored.
+    async fn measure(&self, workload_id: &str, lease_id: u64) -> UsageTotals {
+        let lease = lease_id.to_string();
+        let floor =
+            agent_chain::payout::read_metering_floor(&*self.verifier, &self.account, lease_id)
+                .await;
+        if let Ok(Some(floor)) = floor {
+            // Never below what is settled, also for an Agent that lost its
+            // state.
+            if let Err(error) = self
+                .local_state
+                .raise_metering_floor(workload_id, &lease, floor)
+            {
+                warn!(lease_id, %error, "escrow watch: settled totals not stored");
+            }
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            if let Err(error) = self
+                .executor
+                .usage_summary(workload_id, now, MAX_METERING_PERIOD_SECONDS)
+                .await
+            {
+                debug!(lease_id, %error, "escrow watch: usage not measured");
+            }
+        }
+        self.local_state
+            .metering_totals(workload_id, &lease)
+            .unwrap_or_else(|error| {
+                warn!(lease_id, %error, "escrow watch: measured totals not read");
+                UsageTotals::default()
+            })
+    }
+
     /// One look at every running workload.
     pub async fn poll(&mut self, now: Instant) {
         let records = match self.local_state.workloads() {
@@ -73,7 +113,10 @@ impl EscrowWatch {
                 continue;
             };
             let id = record.workload_id;
-            match agent_chain::terms::exhausted(&*self.verifier, lease_id, &self.account).await {
+            let measured = self.measure(&id, lease_id).await;
+            match agent_chain::terms::exhausted(&*self.verifier, lease_id, &self.account, &measured)
+                .await
+            {
                 Err(error) => debug!(lease_id, %error, "escrow watch: not read"),
                 Ok(false) => {
                     self.exhausted_since.remove(&id);
@@ -84,7 +127,7 @@ impl EscrowWatch {
                             lease_id,
                             workload_id = %id,
                             stops_in_secs = self.grace.as_secs(),
-                            "the lease's escrow can pay nothing more: the workload will be stopped"
+                            "the lease's escrow cannot pay for more: the workload will be stopped"
                         );
                         self.exhausted_since.insert(id, now);
                     }

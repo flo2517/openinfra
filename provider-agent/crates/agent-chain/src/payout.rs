@@ -31,7 +31,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::identity::IdentityManager;
-use agent_core::local_state::{LocalState, LocalStateError, MeteringFloor, PayoutAttempt};
+use agent_core::local_state::{
+    LocalState, LocalStateError, MeteringFloor, PayoutAttempt, UsageTotals,
+};
 use tracing::{info, warn};
 
 use crate::codec::{self, CodecError};
@@ -254,6 +256,35 @@ pub fn decode_escrow_facts(bytes: &[u8]) -> Result<EscrowFacts, CodecError> {
         funded: state == 0,
         last_evidence_sequence,
         last_period_end,
+    })
+}
+
+/// What a statement of `totals` would collect over what is already settled.
+pub fn unsettled_charge(price: &Price, totals: &UsageTotals, settled: &MeteringFloor) -> u64 {
+    let network = totals
+        .network_egress_mb
+        .saturating_add(totals.network_ingress_mb);
+    [
+        (
+            totals.cpu_core_seconds,
+            settled.cpu_core_seconds,
+            price.cpu_core_second,
+        ),
+        (
+            totals.ram_mb_seconds,
+            settled.ram_mb_seconds,
+            price.ram_mb_second,
+        ),
+        (
+            totals.storage_gb_seconds,
+            settled.storage_gb_seconds,
+            price.storage_gb_second,
+        ),
+        (network, settled.network_mb, price.network_mb),
+    ]
+    .into_iter()
+    .fold(0u64, |sum, (total, before, unit)| {
+        sum.saturating_add(total.saturating_sub(before).saturating_mul(unit))
     })
 }
 
@@ -1134,6 +1165,17 @@ mod tests {
                 amount: 40
             }
         );
+    }
+
+    /// The runtime pins the same file: a runtime that changes a window fails
+    /// its own tests until the Agent follows.
+    #[test]
+    fn the_mirrored_windows_are_the_runtimes() {
+        let vector: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../sdk/vectors/escrow-windows.json"))
+                .unwrap();
+        assert_eq!(vector["dispute_window_blocks"], DISPUTE_WINDOW_BLOCKS);
+        assert_eq!(vector["dispute_lapse_blocks"], DISPUTE_LAPSE_BLOCKS);
     }
 
     #[test]

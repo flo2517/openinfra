@@ -508,14 +508,21 @@ impl AgentGrpcServer {
         };
         let account = self.chain_account().await?;
         let budget = Duration::from_secs(self.config.chain.verification_timeout_secs);
+        // A lease whose money ran out is not started again, also without terms.
+        // What this Agent already measured counts. A chain that cannot be read
+        // refuses nothing here.
+        if self.config.chain.exhausted_stop_secs > 0 {
+            let measured = self
+                .local_state
+                .metering_totals(&req.workload_id, &req.lease_id)
+                .map_err(|error| Status::internal(format!("local state read failed: {error}")))?;
+            let exhausted = agent_chain::terms::exhausted(&**chain, lease_id, &account, &measured);
+            if matches!(tokio::time::timeout(budget, exhausted).await, Ok(Ok(true))) {
+                return Err(refused("its escrow can pay nothing more".into()));
+            }
+        }
         let Some(settings) = payment else {
-            // No terms asked: only a lease whose money already ran out is
-            // refused. A chain that cannot be read refuses nothing here.
-            let exhausted = agent_chain::terms::exhausted(&**chain, lease_id, &account);
-            return match tokio::time::timeout(budget, exhausted).await {
-                Ok(Ok(true)) => Err(refused("its escrow can pay nothing more".into())),
-                _ => Ok(()),
-            };
+            return Ok(());
         };
         match tokio::time::timeout(
             budget,
@@ -541,6 +548,18 @@ impl AgentGrpcServer {
         let Some(chain) = self.chain.as_ref() else {
             return true;
         };
+        // A final statement ends the lease under anything else running on it.
+        let others_run = self
+            .local_state
+            .workloads_for_lease(lease_id)
+            .map_or(true, |records| {
+                records.iter().any(|record| {
+                    record.workload_id != workload_id && record.phase.consumes_capacity()
+                })
+            });
+        if others_run {
+            return false;
+        }
         if matches!(self.local_state.is_retired(workload_id), Ok(true)) {
             return true;
         }
@@ -4251,6 +4270,16 @@ mod tests {
             .retire_workload("workload-7")
             .expect("retire");
         assert!(server.may_sign_final("workload-7", "7").await);
+
+        // Another workload of the lease still runs.
+        server
+            .local_state
+            .reserve_workload(
+                &workload_record("workload-7b", "7", WorkloadPhase::Running),
+                4,
+            )
+            .expect("reserve");
+        assert!(!server.may_sign_final("workload-7", "7").await);
     }
 
     /// A `pallet_escrow::EscrowRecord` of lease 7 paying `provider`, in `state`.
@@ -4267,6 +4296,8 @@ mod tests {
     #[derive(Default)]
     struct StopRecorder {
         stops: std::sync::Mutex<Vec<String>>,
+        /// What a sample adds to the totals, and where.
+        measures: Option<(Arc<LocalState>, u64)>,
     }
 
     #[async_trait]
@@ -4283,11 +4314,72 @@ mod tests {
         }
         async fn usage_summary(
             &self,
-            _workload_id: &str,
+            workload_id: &str,
             _now: u64,
             _max_period_seconds: u64,
         ) -> anyhow::Result<UsageSample> {
-            anyhow::bail!("not used")
+            if let Some((local_state, cpu_core_seconds)) = self.measures.as_ref() {
+                let lease_id = local_state.workload(workload_id)?.lease_id;
+                local_state.add_metering_usage(
+                    workload_id,
+                    &lease_id,
+                    agent_core::local_state::UsageTotals {
+                        cpu_core_seconds: *cpu_core_seconds,
+                        ..Default::default()
+                    },
+                )?;
+            }
+            anyhow::bail!("the totals are read from local state")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_disputed_escrow_that_cannot_pay_for_the_usage_stops_the_workload() {
+        // 100 left at one unit a CPU second. Disputed: the chain takes no
+        // statement, so only the Agent's own count says when it runs out.
+        for (cpu_core_seconds, stopped) in [(60, false), (101, true)] {
+            let provider = [0x11; 32];
+            let chain = Arc::new(MockChain::new());
+            let dir = tempfile::tempdir().expect("tempdir");
+            let local_state =
+                Arc::new(LocalState::open(dir.path().join("state.json")).expect("local state"));
+            local_state
+                .reserve_workload(
+                    &workload_record("workload-7", "7", WorkloadPhase::Running),
+                    4,
+                )
+                .expect("reserve");
+            let mut escrow = escrow_of_lease_7(provider, 3);
+            // max_charge, then the CPU price.
+            escrow[72..80].copy_from_slice(&100u64.to_le_bytes());
+            escrow[80..88].copy_from_slice(&1u64.to_le_bytes());
+            chain
+                .storage
+                .lock()
+                .unwrap()
+                .insert(agent_chain::payout::escrow_storage_key(7), escrow);
+
+            // Each look measures the same again from nothing: the first one
+            // already tells.
+            let recorder = Arc::new(StopRecorder {
+                measures: Some((Arc::clone(&local_state), cpu_core_seconds)),
+                ..Default::default()
+            });
+            let mut watch = crate::escrowwatch::EscrowWatch::new(
+                Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+                Arc::clone(&local_state),
+                Arc::clone(&recorder) as Arc<dyn Executor>,
+                provider,
+                Duration::from_secs(3600),
+            );
+            let start = std::time::Instant::now();
+            watch.poll(start).await;
+            assert!(recorder.stops.lock().unwrap().is_empty());
+            if !stopped {
+                continue;
+            }
+            watch.poll(start + Duration::from_secs(3600)).await;
+            assert_eq!(*recorder.stops.lock().unwrap(), vec!["workload-7"]);
         }
     }
 

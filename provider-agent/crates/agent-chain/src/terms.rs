@@ -10,9 +10,10 @@ use agent_core::PaymentSettings;
 
 use crate::payout::{
     billing_limits_storage_key, decode_billing_limits, decode_funded_terms, escrow_storage_key,
-    FundedTerms, Limits, Price,
+    read_metering_floor, unsettled_charge, FundedTerms, Limits, Price,
 };
 use crate::verifier::{ChainError, ChainVerifier};
+use agent_core::local_state::UsageTotals;
 
 /// Why the escrow of a lease does not let this provider start it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -202,24 +203,42 @@ pub async fn check(
     )
 }
 
-/// Whether the lease's escrow to this provider can pay nothing more. A lease
-/// with no escrow, or one that pays someone else, is not exhausted: it never
-/// had money for this provider to run out of.
+/// Whether the lease's escrow to this provider can pay nothing more: it is
+/// closed, or what was `measured` and not yet collected is more than what is
+/// left in it. The second case counts whatever the escrow's state, since
+/// under a dispute the chain takes no statement while the workload runs.
+///
+/// A lease with no escrow, or one that pays someone else, is not exhausted: it
+/// never had money for this provider to run out of.
 pub async fn exhausted(
     verifier: &dyn ChainVerifier,
     lease_id: u64,
     provider: &[u8; 32],
+    measured: &UsageTotals,
 ) -> Result<bool, TermsRefusal> {
+    let unreadable = |error: String| TermsRefusal::Unreadable(error);
     let Some(escrow) = verifier
         .read_storage_finalized(&escrow_storage_key(lease_id))
         .await
-        .map_err(|error| TermsRefusal::Unreadable(error.to_string()))?
+        .map_err(|error| unreadable(error.to_string()))?
     else {
         return Ok(false);
     };
-    let terms = decode_funded_terms(&escrow)
-        .map_err(|error| TermsRefusal::Unreadable(error.to_string()))?;
-    Ok(terms.closed && terms.lease_id == lease_id && &terms.provider == provider)
+    let terms = decode_funded_terms(&escrow).map_err(|error| unreadable(error.to_string()))?;
+    if terms.lease_id != lease_id || &terms.provider != provider {
+        return Ok(false);
+    }
+    if terms.closed {
+        return Ok(true);
+    }
+    let Some(settled) = read_metering_floor(verifier, provider, lease_id)
+        .await
+        .map_err(|error| unreadable(error.to_string()))?
+    else {
+        return Ok(false);
+    };
+    let left = terms.max_charge.saturating_sub(terms.cumulative_charged);
+    Ok(unsettled_charge(&terms.price, measured, &settled) > left)
 }
 
 #[cfg(test)]
@@ -462,7 +481,10 @@ mod tests {
     #[tokio::test]
     async fn only_a_closed_escrow_to_this_provider_is_exhausted() {
         let chain = chain_with_lease();
-        assert_eq!(exhausted(&chain, 7, &PROVIDER).await, Ok(false));
+        assert_eq!(
+            exhausted(&chain, 7, &PROVIDER, &UsageTotals::default()).await,
+            Ok(false)
+        );
         for (state, over) in [(0u8, false), (1, true), (2, true), (3, false), (4, true)] {
             let mut value = record_bytes(&terms());
             // The state byte follows the sequence number.
@@ -472,13 +494,22 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(escrow_storage_key(7), value);
-            assert_eq!(exhausted(&chain, 7, &PROVIDER).await, Ok(over), "{state}");
-            assert_eq!(exhausted(&chain, 7, &[9; 32]).await, Ok(false));
+            assert_eq!(
+                exhausted(&chain, 7, &PROVIDER, &UsageTotals::default()).await,
+                Ok(over),
+                "{state}"
+            );
+            assert_eq!(
+                exhausted(&chain, 7, &[9; 32], &UsageTotals::default()).await,
+                Ok(false)
+            );
         }
         chain
             .fail_reads
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(exhausted(&chain, 7, &PROVIDER).await.is_err());
+        assert!(exhausted(&chain, 7, &PROVIDER, &UsageTotals::default())
+            .await
+            .is_err());
     }
 
     #[tokio::test]

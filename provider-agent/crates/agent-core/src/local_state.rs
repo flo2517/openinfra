@@ -790,6 +790,22 @@ impl LocalState {
         self.update_metering_totals(workload_id, lease_id, |totals| totals.saturating_add(usage))
     }
 
+    /// The running totals measured for this lease and workload so far.
+    pub fn metering_totals(
+        &self,
+        workload_id: &str,
+        lease_id: &str,
+    ) -> Result<UsageTotals, LocalStateError> {
+        match self
+            .metering_totals
+            .get(format!("{lease_id}/{workload_id}").as_bytes())?
+        {
+            Some(bytes) => UsageTotals::decode(&bytes)
+                .ok_or_else(|| LocalStateError::CorruptMeteringTotals(lease_id.to_string())),
+            None => Ok(UsageTotals::default()),
+        }
+    }
+
     /// Starts the lease's totals, and the workload's cursor, no lower than
     /// what the chain has already settled. Changes nothing on an Agent that
     /// kept its state, since the chain only settles what it signed.
