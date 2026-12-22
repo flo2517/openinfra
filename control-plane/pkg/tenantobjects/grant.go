@@ -69,7 +69,8 @@ type GrantTerms struct {
 	// key.
 	Reader [32]byte
 	// Lease is the lease the reader serves, on the chain of Genesis. The
-	// reader checks both; a node reads no chain.
+	// reader and the node check both; the node serves nothing once the lease
+	// is over.
 	Lease   uint64
 	Genesis [32]byte
 	// NotAfter is when nodes stop honouring the grant.

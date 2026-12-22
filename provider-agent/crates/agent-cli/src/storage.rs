@@ -5,12 +5,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
+use agent_chain::codec::{Lease, LeaseState};
+use agent_chain::verifier::{ChainVerifier, LagStatus};
 use agent_core::{
     identity::{Ed25519IdentityManager, IdentityManager},
     AgentConfig, StorageSettings,
 };
 use agent_inventory::{InventoryManager, SystemResources};
 use agent_storage::{
+    lease::Leases,
     server::{serve, tls_config},
     service::{Service, Timeouts},
     store::{held_bytes, Limits, Store, TenantKey},
@@ -18,7 +21,7 @@ use agent_storage::{
 };
 use anyhow::{bail, Context, Result};
 use tokio::net::TcpListener;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 /// The unit of the inventory's storage figures.
 const GB: u64 = 1_000_000_000;
@@ -111,29 +114,86 @@ pub(crate) fn host_inventory(
     Ok(resources)
 }
 
-/// Binds the storage port and serves it in the background.
+/// The Agent's chain source, as the storage node checks a grant's lease.
+struct ChainLeases(Arc<dyn ChainVerifier>);
+
+#[tonic::async_trait]
+impl Leases for ChainLeases {
+    async fn running_provider(
+        &self,
+        genesis: &[u8; 32],
+        id: u64,
+    ) -> Result<Option<[u8; 32]>, String> {
+        let chain = &self.0;
+        // The runtime this build reads, and a finalized view that is not stale.
+        chain.readiness().await.map_err(|error| error.to_string())?;
+        let own = chain
+            .signing_genesis_hash()
+            .await
+            .map_err(|error| error.to_string())?;
+        if own != *genesis {
+            return Ok(None);
+        }
+        let lease = chain
+            .read_lease(id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let heads = chain
+            .lag_status()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(running_provider(lease.as_ref(), &heads))
+    }
+}
+
+/// The lease's provider, unless the lease is over. Its end is compared with the
+/// newest block the source knows of, so that late finality does not lengthen it.
+fn running_provider(lease: Option<&Lease>, heads: &LagStatus) -> Option<[u8; 32]> {
+    let lease = lease?;
+    let newest = heads
+        .announced
+        .map_or(0, |head| head.number)
+        .max(heads.finalized.number);
+    let open = matches!(lease.state, LeaseState::Created | LeaseState::Active);
+    (open && newest < u64::from(lease.end)).then_some(lease.provider)
+}
+
+/// Binds the storage port and serves it in the background. `chain` is what a
+/// read grant's lease is checked on; without it no grant is served.
 pub(crate) async fn start(
     config: &AgentConfig,
     identity: &Arc<Ed25519IdentityManager>,
+    chain: Option<Arc<dyn ChainVerifier>>,
 ) -> Result<()> {
     let limits = limits(&config.storage)?;
     let tenants: HashSet<TenantKey> = limits.tenants.keys().copied().collect();
     let mut public_key = [0; 32];
     hex::decode_to_slice(identity.get_public_key().await?, &mut public_key)
         .context("the identity public key")?;
-    // Unknown keys get through TLS only if some tenant may grant them a read.
-    let readers = !limits.grant_keys.is_empty();
+    // Unknown keys get through TLS only if some tenant may grant them a read,
+    // and the node can check the grant's lease.
+    let granting = !limits.grant_keys.is_empty();
+    if granting && chain.is_none() {
+        warn!(
+            "storage.tenants lists a grant_key_id but chain.chain_mode is off: \
+             no read grant is served, as no lease can be checked"
+        );
+    }
+    let readers = granting && chain.is_some();
     let tls = tls_config(Arc::clone(identity), public_key, tenants, readers)?;
     let path = directory(config);
     let store = Store::open(&path, limits)
         .with_context(|| format!("opening the storage directory {}", path.display()))?;
     // `start` runs once per process; a second store would keep its own count.
     let _ = RUNNING.set(Arc::clone(&store));
-    let service = Service::new(
+    let mut service = Service::new(
         store,
         config.storage.max_concurrent_streams,
         Timeouts::default(),
     );
+    if let Some(chain) = chain {
+        service = service.with_leases(Arc::new(ChainLeases(chain)));
+    }
     let listener = TcpListener::bind(&config.storage.listen_address)
         .await
         .with_context(|| {
@@ -161,6 +221,7 @@ pub(crate) async fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_chain::verifier::FinalizedHead;
     use agent_core::StorageTenant;
 
     fn settings() -> StorageSettings {
@@ -207,6 +268,45 @@ mod tests {
             breakage(&mut broken);
             assert!(limits(&broken).is_err(), "case {index}");
         }
+    }
+
+    #[test]
+    fn a_lease_runs_until_its_end_block_by_the_newest_block_known() {
+        let lease = |state, end| Lease {
+            provider: [1; 32],
+            consumer: [2; 32],
+            resource_hash: [3; 32],
+            start: 10,
+            end,
+            state,
+        };
+        let head = |number| FinalizedHead {
+            hash: [0; 32],
+            number,
+        };
+        let heads = |finalized, announced: Option<u64>| LagStatus {
+            finalized: head(finalized),
+            announced: announced.map(head),
+            finalized_head_stale: None,
+        };
+        let runs = |state, heads: &LagStatus| {
+            running_provider(Some(&lease(state, 100)), heads) == Some([1; 32])
+        };
+        for state in [LeaseState::Created, LeaseState::Active] {
+            assert!(runs(state, &heads(99, Some(99))));
+            assert!(!runs(state, &heads(100, Some(100))));
+            // Finality is late: the newest block says the lease is over.
+            assert!(!runs(state, &heads(90, Some(100))));
+            assert!(runs(state, &heads(90, None)));
+        }
+        for state in [
+            LeaseState::Completed,
+            LeaseState::Expired,
+            LeaseState::Disputed,
+        ] {
+            assert!(!runs(state, &heads(50, Some(50))));
+        }
+        assert_eq!(running_provider(None, &heads(50, None)), None);
     }
 
     #[test]

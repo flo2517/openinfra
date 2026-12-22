@@ -24,8 +24,8 @@ const (
 	leaseActive  = 1
 )
 
-// leaseMarginBlocks is taken off what is left of a lease: the finalized head
-// trails the chain by a few blocks.
+// leaseMarginBlocks is taken off what is left of a lease, for the time between
+// reading it and the grant being used.
 const leaseMarginBlocks = 20
 
 // ErrNoLiveLease says that there is no lease a grant could be made for.
@@ -36,12 +36,16 @@ type Lease struct {
 	// Reader is the registered key of the lease's provider: its Agent's
 	// identity key, which the grant names.
 	Reader [32]byte
+	// Provider and Consumer are the accounts the lease binds. The consumer is
+	// who the lease belongs to.
+	Provider, Consumer [32]byte
 	// Remaining is what is left of the lease at the chain's block time, short
 	// of a margin. A slower chain makes the real lease longer, never shorter.
 	Remaining time.Duration
 }
 
-// Lease reads the lease and its provider at one finalized head.
+// Lease reads the lease and its provider at one finalized head. What is left of
+// it is counted from the best block, so that late finality does not lengthen it.
 func (r Registry) Lease(ctx context.Context, id uint64) (Lease, error) {
 	var lease Lease
 	head, err := r.RPC.FinalizedHead(ctx)
@@ -56,6 +60,15 @@ func (r Registry) Lease(ctx context.Context, id uint64) (Lease, error) {
 	if err != nil {
 		return lease, fmt.Errorf("read the finalized header: %w", err)
 	}
+	best, err := r.RPC.LatestHeader(ctx)
+	if err != nil {
+		return lease, fmt.Errorf("read the best header: %w", err)
+	}
+	newest, err := best.BlockNumber()
+	if err != nil {
+		return lease, fmt.Errorf("read the best header: %w", err)
+	}
+	now = max(now, newest)
 	record, found, err := r.RPC.Storage(ctx, blockchainbridge.LeaseStorageKey(id), head)
 	if err != nil {
 		return lease, fmt.Errorf("read lease %d: %w", id, err)
@@ -74,9 +87,9 @@ func (r Registry) Lease(ctx context.Context, id uint64) (Lease, error) {
 		return lease, fmt.Errorf("%w: lease %d has ended or is about to", ErrNoLiveLease, id)
 	}
 	lease.Remaining = time.Duration(end-now-leaseMarginBlocks) * time.Duration(blockchainbridge.BlockSeconds) * time.Second //nolint:gosec // end is a u32
-	var provider [32]byte
-	copy(provider[:], record[:32])
-	if lease.Reader, err = r.keyAt(ctx, provider, head); err != nil {
+	copy(lease.Provider[:], record[:32])
+	copy(lease.Consumer[:], record[32:64])
+	if lease.Reader, err = r.keyAt(ctx, lease.Provider, head); err != nil {
 		return lease, fmt.Errorf("the provider of lease %d: %w", id, err)
 	}
 	return lease, nil

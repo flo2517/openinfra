@@ -15,6 +15,7 @@
 //! tenant keys its operator lists, and the readers those tenants grant.
 
 pub mod grant;
+pub mod lease;
 mod limit;
 pub mod merkle;
 mod readers;

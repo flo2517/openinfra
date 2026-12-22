@@ -76,6 +76,9 @@ pub struct Granted {
     /// The grant, whatever signature it came with.
     pub digest: Hash,
     pub not_after: u64,
+    /// The chain and the lease the grant holds for.
+    pub genesis: [u8; 32],
+    pub lease: u64,
     /// The bytes the node may serve under it.
     pub allowance: u64,
 }
@@ -102,7 +105,12 @@ pub fn check(
         .as_slice()
         .try_into()
         .map_err(|_| GrantError::Malformed)?;
-    if body.blobs.len() > MAX_BLOBS || body.genesis_hash.len() != 32 {
+    let genesis: [u8; 32] = body
+        .genesis_hash
+        .as_slice()
+        .try_into()
+        .map_err(|_| GrantError::Malformed)?;
+    if body.blobs.len() > MAX_BLOBS {
         return Err(GrantError::Malformed);
     }
     // The cheap refusals come before the signatures.
@@ -132,6 +140,8 @@ pub fn check(
         tenant,
         digest: Sha256::digest(&grant.body).into(),
         not_after: body.not_after_unix,
+        genesis,
+        lease: body.lease_id,
         allowance: named.saturating_mul(ALLOWANCE_FACTOR),
     })
 }
@@ -194,6 +204,8 @@ mod tests {
             tenant: [tenant; 32],
             digest: [digest; 32],
             not_after,
+            genesis: [9; 32],
+            lease: 7,
             allowance,
         }
     }

@@ -14,6 +14,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::grant::{self, Allowances, GrantError, Granted};
+use crate::lease::{Gate, LeaseError, Leases};
 use crate::limit::{PerKey, Place};
 use crate::merkle::{Hash, LEAF_BYTES};
 use crate::readers::ReaderState;
@@ -41,6 +42,12 @@ pub struct Timeouts {
     /// How long such a connection stays after a grant last got something. No
     /// shorter than `download`, which it must not cut.
     pub reader_idle: Duration,
+    /// How long a new reader connection cannot be pushed out by another key's,
+    /// so that it has time to show its grant.
+    pub reader_protected: Duration,
+    /// One source gets at most as many new reader places in this time as it
+    /// may hold at once.
+    pub reader_window: Duration,
 }
 
 impl Default for Timeouts {
@@ -51,6 +58,8 @@ impl Default for Timeouts {
             download: Duration::from_secs(15 * 60),
             reader_grace: Duration::from_secs(5),
             reader_idle: Duration::from_secs(16 * 60),
+            reader_protected: Duration::from_secs(1),
+            reader_window: Duration::from_secs(4),
         }
     }
 }
@@ -84,6 +93,8 @@ pub struct Service {
     reader_streams: Arc<Semaphore>,
     calls_of_reader: Arc<PerKey<TenantKey>>,
     allowances: Arc<Allowances>,
+    /// The lease of every grant is checked here.
+    leases: Arc<Gate>,
     timeouts: Timeouts,
 }
 
@@ -103,8 +114,16 @@ impl Service {
             reader_streams: Arc::new(Semaphore::new((max_streams / 2).max(1))),
             calls_of_reader: PerKey::new(MAX_CALLS_PER_READER),
             allowances: Arc::default(),
+            leases: Arc::default(),
             timeouts,
         }
+    }
+
+    /// Serves read grants, checking each one's lease with `leases`. Without
+    /// this the node serves no grant.
+    pub fn with_leases(mut self, leases: Arc<dyn Leases>) -> Self {
+        self.leases = Arc::new(Gate::new(leases));
+        self
     }
 
     pub(crate) fn tenants(&self) -> HashSet<TenantKey> {
@@ -124,9 +143,9 @@ impl Service {
             .ok_or_else(|| Status::permission_denied("no listed tenant key was presented"))
     }
 
-    /// Who may read `blob`: its tenant, or the holder of a grant for it. A
-    /// call with no right to it takes no place.
-    fn reader<T>(
+    /// Who may read `blob`: its tenant, or the holder of a grant for it whose
+    /// lease runs.
+    async fn reader<T>(
         &self,
         request: &Request<T>,
         grant: Option<&ReadGrant>,
@@ -157,21 +176,27 @@ impl Service {
                 refusal(error)
             })?;
         let busy = || Status::resource_exhausted("the node is serving too many calls");
+        // Taken before the chain is asked, which bounds the reads of one caller.
+        let permit = Permit {
+            _caller: self.calls_of_reader.take(peer.key).ok_or_else(busy)?,
+            _readers: Some(
+                Arc::clone(&self.reader_streams)
+                    .try_acquire_owned()
+                    .map_err(|_| busy())?,
+            ),
+            _node: Arc::clone(&self.streams)
+                .try_acquire_owned()
+                .map_err(|_| busy())?,
+        };
+        self.leases
+            .check(&granted.genesis, granted.lease, &peer.key)
+            .await
+            .map_err(lease_refusal)?;
         Ok(Read {
             tenant: granted.tenant,
             granted: Some(granted),
             reader: peer.reader.clone(),
-            permit: Permit {
-                _caller: self.calls_of_reader.take(peer.key).ok_or_else(busy)?,
-                _readers: Some(
-                    Arc::clone(&self.reader_streams)
-                        .try_acquire_owned()
-                        .map_err(|_| busy())?,
-                ),
-                _node: Arc::clone(&self.streams)
-                    .try_acquire_owned()
-                    .map_err(|_| busy())?,
-            },
+            permit,
         })
     }
 
@@ -271,6 +296,20 @@ fn refusal(error: GrantError) -> Status {
     }
 }
 
+fn lease_refusal(error: LeaseError) -> Status {
+    match error {
+        LeaseError::NoChain => {
+            Status::permission_denied("this node reads no chain: it serves no read grant")
+        }
+        LeaseError::Unreadable => {
+            Status::unavailable("the lease of the grant cannot be read on the chain")
+        }
+        LeaseError::NotRunning => {
+            Status::permission_denied("the lease of the grant does not run for this key")
+        }
+    }
+}
+
 /// The status of a store failure. An input/output error keeps its detail in
 /// the node's log: it can name local paths.
 fn status(error: StoreError) -> Status {
@@ -318,7 +357,9 @@ impl StorageNodeService for Service {
         request: Request<GetBlobRequest>,
     ) -> Result<Response<Self::GetBlobStream>, Status> {
         let id = hash(&request.get_ref().blob_id)?;
-        let read = self.reader(&request, request.get_ref().grant.as_ref(), &id)?;
+        let read = self
+            .reader(&request, request.get_ref().grant.as_ref(), &id)
+            .await?;
         let mut blob = self
             .store
             .open_blob(&read.tenant, &id)
@@ -373,7 +414,9 @@ impl StorageNodeService for Service {
         request: Request<ChallengeBlobRequest>,
     ) -> Result<Response<ChallengeBlobResponse>, Status> {
         let id = hash(&request.get_ref().blob_id)?;
-        let read = self.reader(&request, request.get_ref().grant.as_ref(), &id)?;
+        let read = self
+            .reader(&request, request.get_ref().grant.as_ref(), &id)
+            .await?;
         let index = request.get_ref().leaf_index;
         // Charged before the leaf is read, so that a spent grant reads nothing.
         if read.granted.is_some() {

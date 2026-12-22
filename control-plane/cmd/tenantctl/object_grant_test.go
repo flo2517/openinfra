@@ -55,10 +55,14 @@ func (uploadSink) PutBlob(stream storagev1.StorageNodeService_PutBlobServer) err
 	}
 }
 
+// tenantAccount holds the leases of the fake chain.
+var tenantAccount = [32]byte{7}
+
 // fakeLease is the record pallet-lease keeps.
 func fakeLease(provider [32]byte, end uint32, state byte) string {
 	record := make([]byte, 105)
 	copy(record, provider[:])
+	copy(record[32:], tenantAccount[:])
 	binary.LittleEndian.PutUint32(record[100:], end)
 	record[104] = state
 	return "0x" + hex.EncodeToString(record)
@@ -66,8 +70,10 @@ func fakeLease(provider [32]byte, end uint32, state byte) string {
 
 // startChainAndNode serves three provider accounts from one node, and the JSON
 // RPC that registers them and answers the genesis hash. The finalized head is
-// block 1000; lease 7 of the first account runs long, lease 8 one hour and 20
-// blocks, lease 9 is over and lease 10 ends within the margin. It returns the
+// block 1000 and the best one 1100, finality being late; from the best one,
+// lease 7 of the first account runs long, lease 8 one hour and 20 blocks, lease
+// 9 is over, lease 10 ends within the margin and lease 12 ended after the
+// finalized head. It returns the
 // RPC's address, the --nodes value and the accounts' registered key.
 func startChainAndNode(t *testing.T, genesis [32]byte) (string, string, []byte) {
 	t.Helper()
@@ -107,10 +113,11 @@ func startChainAndNode(t *testing.T, genesis [32]byte) (string, string, []byte) 
 	}
 	first := [32]byte{1}
 	for id, lease := range map[uint64]string{
-		7:  fakeLease(first, 1000+1_000_000, 1),
-		8:  fakeLease(first, 1000+20+1200, 0),
-		9:  fakeLease(first, 1000+1_000_000, 2),
-		10: fakeLease(first, 1000+20, 1),
+		7:  fakeLease(first, 1100+1_000_000, 1),
+		8:  fakeLease(first, 1100+20+1200, 0),
+		9:  fakeLease(first, 1100+1_000_000, 2),
+		10: fakeLease(first, 1100+20, 1),
+		12: fakeLease(first, 1050, 1),
 	} {
 		records[blockchainbridge.LeaseStorageKey(id)] = lease
 	}
@@ -131,7 +138,12 @@ func startChainAndNode(t *testing.T, genesis [32]byte) (string, string, []byte) 
 		case "chain_getFinalizedHead":
 			result = "0x" + strings.Repeat("ab", 32)
 		case "chain_getHeader":
-			result = map[string]string{"number": "0x3e8"}
+			// With a hash, the finalized header; without, the best one.
+			number := "0x3e8"
+			if len(request.Params) == 0 {
+				number = "0x44c"
+			}
+			result = map[string]string{"number": number}
 		case "state_getStorage":
 			key, _ := request.Params[0].(string)
 			if record, ok := records[key]; ok {
@@ -175,7 +187,7 @@ func TestObjectGrantNamesTheReaderAndTheObjects(t *testing.T) {
 	}
 	reader := hex.EncodeToString(agentKey)
 	grantArgs := func(extra ...string) []string {
-		args := append([]string{"grant", "--lease", "7", "--out", path("grant")}, common...)
+		args := append([]string{"grant", "--lease", "7", "--account", hex.EncodeToString(tenantAccount[:]), "--out", path("grant")}, common...)
 		return append(args, extra...)
 	}
 
@@ -196,18 +208,21 @@ func TestObjectGrantNamesTheReaderAndTheObjects(t *testing.T) {
 	}
 
 	for what, args := range map[string][]string{
-		"an unknown name":      grantArgs("--name", "layer-c"),
-		"no name":              grantArgs(),
-		"a short reader":       grantArgs("--name", "layer-a", "--reader", "33"),
-		"another reader":       grantArgs("--name", "layer-a", "--reader", strings.Repeat("33", 32)),
-		"an unknown lease":     grantArgs("--name", "layer-a", "--lease", "11"),
-		"a lease that is over": grantArgs("--name", "layer-a", "--lease", "9"),
-		"a lease about to end": grantArgs("--name", "layer-a", "--lease", "10"),
-		"a ttl past the lease": grantArgs("--name", "layer-a", "--lease", "8", "--ttl", "2h"),
-		"a bad lease":          grantArgs("--name", "layer-a", "--lease", "-1"),
-		"too long a ttl":       grantArgs("--name", "layer-a", "--ttl", "721h"),
-		"no ttl":               grantArgs("--name", "layer-a", "--ttl", "0s"),
-		"another genesis":      grantArgs("--name", "layer-a", "--genesis", strings.Repeat("bb", 32)),
+		"an unknown name":               grantArgs("--name", "layer-c"),
+		"no name":                       grantArgs(),
+		"a short reader":                grantArgs("--name", "layer-a", "--reader", "33"),
+		"another reader":                grantArgs("--name", "layer-a", "--reader", strings.Repeat("33", 32)),
+		"an unknown lease":              grantArgs("--name", "layer-a", "--lease", "11"),
+		"a lease that is over":          grantArgs("--name", "layer-a", "--lease", "9"),
+		"a lease about to end":          grantArgs("--name", "layer-a", "--lease", "10"),
+		"a lease ended beyond finality": grantArgs("--name", "layer-a", "--lease", "12"),
+		"another's lease":               grantArgs("--name", "layer-a", "--account", strings.Repeat("33", 32)),
+		"a short account":               grantArgs("--name", "layer-a", "--account", "07"),
+		"a ttl past the lease":          grantArgs("--name", "layer-a", "--lease", "8", "--ttl", "2h"),
+		"a bad lease":                   grantArgs("--name", "layer-a", "--lease", "-1"),
+		"too long a ttl":                grantArgs("--name", "layer-a", "--ttl", "721h"),
+		"no ttl":                        grantArgs("--name", "layer-a", "--ttl", "0s"),
+		"another genesis":               grantArgs("--name", "layer-a", "--genesis", strings.Repeat("bb", 32)),
 	} {
 		if _, err := run(args...); err == nil {
 			t.Errorf("%s: accepted", what)

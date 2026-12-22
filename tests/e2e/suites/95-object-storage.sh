@@ -13,8 +13,8 @@
 # 2-of-3 write with one node's Agent stopped; a storage
 # key the operators did not list is refused; a key that is not listed reads an
 # object under the tenant's read grant (ADR-068 Amendment 1), and is refused
-# with an expired grant, with another key's and for an object outside it; `rm`
-# leaves no blob on any node.
+# with an expired grant, with another key's, for an object outside it and once
+# the lease has ended; `rm` leaves no blob on any node.
 #
 # Needs the Compose stack (`make dev-up`). Not in CI, like the other suites
 # that need it.
@@ -61,7 +61,10 @@ storage:
       quota_bytes: 500000000
       grant_key_id: "$grant_key_id"
 YAML
-  provider_id="$(start_provider_agent "$work/node-$i" "$((50183 + i))" "$work/storage-$i.yaml")" \
+  # Node 2 serves the read grant: it must read the chain.
+  chain_mode=""
+  if ((i == 2)); then chain_mode=verify; fi
+  provider_id="$(E2E_AGENT_CHAIN_MODE="$chain_mode" start_provider_agent "$work/node-$i" "$((50183 + i))" "$work/storage-$i.yaml")" \
     || fail "storage node $i did not join: $provider_id"
   account="$(cd "$work/node-$i" && "$E2E_BIN_DIR/agent-cli" account)"
   [[ "$account" =~ ^[0-9a-f]{64}$ ]] || fail "no account for node $i"
@@ -130,13 +133,14 @@ e2e_reader() {
 }
 lease=$((9000000000 + RANDOM))
 E2E_BRIDGE_KEY="$repo_root/deployments/local/certs/bridge-key.pem" E2E_PROVIDER="${accounts[2]}" \
-  E2E_LEASE="$lease" e2e_reader TestE2ECreateLease "no lease for node 3"
+  E2E_LEASE="$lease" E2E_CONSUMER_OUT="$work/consumer" e2e_reader TestE2ECreateLease "no lease for node 3"
+consumer="$(cat "$work/consumer")"
 (umask 077 && cp "$work/node-3/identity.key" "$work/reader.key")
 
 grant() {
   # grant <file> <object> <ttl>
   "$tenantctl" object grant --index "$work/index.json" --root "$work/root.seed" --key "$work/storage.key" \
-    --chain "$chain" --lease "$lease" --name "$2" --ttl "$3" --out "$work/$1" >/dev/null
+    --chain "$chain" --lease "$lease" --account "$consumer" --name "$2" --ttl "$3" --out "$work/$1" >/dev/null
 }
 read_under() {
   # read_under <reader> <grant> <grant naming the blob> <ok|refused>
@@ -154,6 +158,16 @@ read_under reader short.grant big.grant refused
 read_under stranger big.grant big.grant refused
 read_under reader big.grant small.grant refused
 log "a granted read works; an expired grant, another key and another object are refused"
+
+# The lease ends before its term: the node refuses the grant it served.
+E2E_CHAIN="$chain" E2E_BRIDGE_KEY="$repo_root/deployments/local/certs/bridge-key.pem" \
+  E2E_PROVIDER_SEED="$work/reader.key" E2E_LEASE="$lease" \
+  go test -C "$repo_root/control-plane" -tags e2e -count=1 -run '^TestE2EEndLease$' \
+  ./internal/blockchainbridge/ >"$work/grant.log" 2>&1 || fail "ending the lease: $(cat "$work/grant.log")"
+sleep 8 # longer than the node keeps an answer of the chain
+read_under reader big.grant big.grant refused
+grant after.grant big 10m 2>/dev/null && fail "a grant for a lease that is over was made"
+log "the grant ends with its lease"
 
 # The S3 gateway over the same nodes, driven by curl's own request signing.
 "$tenantctl" s3 credentials --out "$work/s3.credentials" >/dev/null

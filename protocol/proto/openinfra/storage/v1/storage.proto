@@ -102,7 +102,7 @@ message ReadGrant {
 }
 
 message ReadGrantBody {
-  // The chain the lease is on. The node reads no chain: the reader checks it.
+  // The chain the lease is on. The node and the reader both check it.
   bytes genesis_hash = 1;
   // The tenant's storage key, whose blobs are granted. 32 bytes.
   bytes tenant_key = 2;

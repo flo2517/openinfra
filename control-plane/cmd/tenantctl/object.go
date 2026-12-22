@@ -60,12 +60,12 @@ const objectUsage = `usage: tenantctl object key    --key <file>
    or: tenantctl object prune  --index <file> --root <file> --key <file> --chain <json-rpc>
    or: tenantctl object seal   --index <file> --root <file>
    or: tenantctl object grant-key --key <file>
-   or: tenantctl object grant  --index <file> --root <file> --key <file> --chain <json-rpc> --lease <id> --name <name> [--name <name>]... --out <file> [--ttl <duration>] [--reader <agent key>] [--genesis <hex>]`
+   or: tenantctl object grant  --index <file> --root <file> --key <file> --chain <json-rpc> --lease <id> --account <hex> --name <name> [--name <name>]... --out <file> [--ttl <duration>] [--reader <agent key>] [--genesis <hex>]`
 
 type objectFlags struct {
 	index, root, key, chain, nodes, name, file, out string
 	replace, trustRPC                               bool
-	reader, lease, genesis                          string
+	reader, lease, genesis, account                 string
 	names                                           nameList
 	ttl                                             time.Duration
 	ttlSet                                          bool
@@ -95,7 +95,7 @@ var objectRequired = map[string][]string{
 	"repair": {"index", "root", "key", "chain", "nodes", "name"},
 
 	"grant-key": {"key"},
-	"grant":     {"index", "root", "key", "chain", "lease", "name", "out"},
+	"grant":     {"index", "root", "key", "chain", "lease", "account", "name", "out"},
 }
 
 func runObject(args []string, stdout, stderr io.Writer) error {
@@ -125,6 +125,7 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	flags.StringVar(&f.reader, "reader", "", "`grant`: the key the lease's Agent must have, 64 hex digits; by default the one its provider registered")
 	flags.StringVar(&f.lease, "lease", "", "`grant`: the lease the reader serves")
 	flags.StringVar(&f.genesis, "genesis", "", "`grant`: the genesis hash the chain at --chain must have")
+	flags.StringVar(&f.account, "account", "", "`grant`: the account the lease must belong to, 64 hex digits (`tenantctl account` prints yours)")
 	flags.DurationVar(&f.ttl, "ttl", defaultGrantTTL, "`grant`: how long the grant lasts, up to the lease's end; by default the shorter of 24h and what is left of the lease")
 	flags.BoolVar(&f.replace, "replace", false, "replace an object of the same name")
 	if err := flags.Parse(args[1:]); err != nil {
@@ -360,6 +361,10 @@ func writeGrant(ctx context.Context, store *tenantobjects.Store, rpc *blockchain
 	if terms.Lease, err = strconv.ParseUint(f.lease, 10, 64); err != nil {
 		return fmt.Errorf("--lease: %q is not a lease id", f.lease)
 	}
+	owner, err := hex.DecodeString(strings.TrimPrefix(f.account, "0x"))
+	if err != nil || len(owner) != 32 {
+		return errors.New("--account must be an account, 64 hex digits")
+	}
 	var named []byte
 	if f.reader != "" {
 		if named, err = hex.DecodeString(strings.TrimPrefix(f.reader, "0x")); err != nil || len(named) != len(terms.Reader) {
@@ -409,6 +414,9 @@ func writeGrant(ctx context.Context, store *tenantobjects.Store, rpc *blockchain
 	if err != nil {
 		return err
 	}
+	if !bytes.Equal(owner, lease.Consumer[:]) {
+		return fmt.Errorf("lease %d belongs to account %x, not to --account: no grant made", terms.Lease, lease.Consumer)
+	}
 	if named != nil && !bytes.Equal(named, lease.Reader[:]) {
 		return fmt.Errorf("--reader is not the key of the provider of lease %d, which is %x", terms.Lease, lease.Reader)
 	}
@@ -435,7 +443,7 @@ func writeGrant(ctx context.Context, store *tenantobjects.Store, rpc *blockchain
 	if err := os.WriteFile(f.out, encoded, 0o600); err != nil {
 		return fmt.Errorf("write the grant: %w", err)
 	}
-	fmt.Fprintf(stdout, "wrote %s: reader %x may read %d object(s) for lease %d until %s\n",
-		f.out, terms.Reader, len(objects), terms.Lease, terms.NotAfter.UTC().Format(time.RFC3339))
+	fmt.Fprintf(stdout, "wrote %s: reader %x may read %d object(s) for lease %d (provider %x, consumer %x) until %s\n",
+		f.out, terms.Reader, len(objects), terms.Lease, lease.Provider, lease.Consumer, terms.NotAfter.UTC().Format(time.RFC3339))
 	return nil
 }

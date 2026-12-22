@@ -439,6 +439,14 @@ start_provider_agent() {
   register_cleanup "redis_exec DEL \"openinfra:heartbeat:$provider_id\" >/dev/null 2>&1 || true"
   register_cleanup "psql_exec \"DELETE FROM provider_chain_registrations WHERE provider_id='$provider_id'; DELETE FROM provider_join_completions WHERE provider_id='$provider_id'; DELETE FROM provider_join_challenges WHERE provider_id='$provider_id'; DELETE FROM providers WHERE provider_id='$provider_id';\" >/dev/null 2>&1 || true"
 
+  # A suite whose daemon must read the chain (95: the storage node checks a read
+  # grant's lease there) sets E2E_AGENT_CHAIN_MODE for that agent.
+  if [[ -n "${E2E_AGENT_CHAIN_MODE:-}" ]]; then
+    sed -i "s/^  chain_mode: off$/  chain_mode: ${E2E_AGENT_CHAIN_MODE}/" "$work_dir/config.yaml"
+    grep -q "^  chain_mode: ${E2E_AGENT_CHAIN_MODE}$" "$work_dir/config.yaml" \
+      || { log "config.yaml: chain_mode was not set to ${E2E_AGENT_CHAIN_MODE}"; return 1; }
+  fi
+
   eval "$(agent_server_tls_env)"
   # `exec` here, not `cd ... && agent-cli start`: without it, bash forks a
   # subshell process to run this pipeline and $! below would be *that*

@@ -1,8 +1,9 @@
 //! The connections of keys that are no tenant, let in to read under a grant
 //! (ADR-068 Amendment 1). Anyone can make such a key, so their places are few,
-//! and a connection that has shown no valid grant yields its place to a new one.
+//! and a connection that has shown no valid grant yields its place to a new one,
+//! though not before it had time to show one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
@@ -67,6 +68,7 @@ impl ReaderState {
 struct Slot {
     key: [u8; 32],
     source: IpAddr,
+    since: Instant,
     state: Arc<ReaderState>,
 }
 
@@ -75,6 +77,8 @@ struct Slots {
     next: u64,
     /// By order of arrival.
     open: BTreeMap<u64, Slot>,
+    /// The places given in the last window, oldest first.
+    admitted: VecDeque<(Instant, IpAddr)>,
 }
 
 /// The places of the reader connections.
@@ -84,28 +88,52 @@ pub(crate) struct Readers {
     grace: Duration,
     /// How long a connection stays after a grant last got something.
     idle: Duration,
+    /// How long a new connection cannot be pushed out by another key's.
+    protected: Duration,
+    /// The time over which the new places of a source are counted.
+    window: Duration,
 }
 
 impl Readers {
-    pub(crate) fn new(grace: Duration, idle: Duration) -> Arc<Self> {
+    pub(crate) fn new(
+        grace: Duration,
+        idle: Duration,
+        protected: Duration,
+        window: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             slots: Mutex::default(),
             grace,
             idle,
+            protected,
+            window,
         })
     }
 
     /// Takes a place. When a bound is reached, the oldest connection under it
-    /// that has shown no valid grant gives way; if all have, there is no place.
+    /// that has shown no valid grant gives way, once past its protected time
+    /// unless it is of the same key; if none can, there is no place. A source
+    /// also takes only so many new places in a window.
     pub(crate) fn admit(self: &Arc<Self>, key: [u8; 32], source: IpAddr) -> Option<Watch> {
         let mut slots = lock(&self.slots);
+        let now = Instant::now();
+        while slots
+            .admitted
+            .front()
+            .is_some_and(|(at, _)| now - *at >= self.window)
+        {
+            slots.admitted.pop_front();
+        }
+        let recent = slots.admitted.iter().filter(|(_, from)| *from == source);
+        if recent.count() >= MAX_READER_CONNECTIONS_PER_SOURCE {
+            return None;
+        }
         loop {
             let count = |counts: &dyn Fn(&Slot) -> bool| {
                 slots.open.values().filter(|slot| counts(slot)).count()
             };
-            let under: &dyn Fn(&Slot) -> bool = if count(&|slot| slot.key == key)
-                >= MAX_CONNECTIONS_PER_READER
-            {
+            let own = count(&|slot| slot.key == key) >= MAX_CONNECTIONS_PER_READER;
+            let under: &dyn Fn(&Slot) -> bool = if own {
                 &|slot| slot.key == key
             } else if count(&|slot| slot.source == source) >= MAX_READER_CONNECTIONS_PER_SOURCE {
                 &|slot| slot.source == source
@@ -117,7 +145,11 @@ impl Readers {
             let oldest = slots
                 .open
                 .iter()
-                .find(|(_, slot)| under(slot) && !slot.state.granted.load(Ordering::Acquire))
+                .find(|(_, slot)| {
+                    under(slot)
+                        && !slot.state.granted.load(Ordering::Acquire)
+                        && (own || now - slot.since >= self.protected)
+                })
                 .map(|(id, _)| *id)?;
             if let Some(evicted) = slots.open.remove(&oldest) {
                 evicted.state.close(Duration::ZERO);
@@ -132,11 +164,13 @@ impl Readers {
         });
         let id = slots.next;
         slots.next += 1;
+        slots.admitted.push_back((now, source));
         slots.open.insert(
             id,
             Slot {
                 key,
                 source,
+                since: now,
                 state: Arc::clone(&state),
             },
         );
@@ -216,7 +250,12 @@ mod tests {
     }
 
     fn readers() -> Arc<Readers> {
-        Readers::new(Duration::from_secs(5), Duration::from_secs(60))
+        Readers::new(
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+            Duration::from_secs(4),
+        )
     }
 
     #[tokio::test(start_paused = true)]
@@ -227,6 +266,9 @@ mod tests {
             .map(|n| readers.admit([n; 32], source(n / 4)).unwrap())
             .collect();
         held[0].state().granted();
+        // Too new to give way: each had no time to show a grant.
+        assert!(readers.admit([100; 32], source(100)).is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
         let _newcomer = readers.admit([100; 32], source(100)).unwrap();
         // The first has shown a grant: the second gave way.
         assert!(!closed(&mut held[0]));
@@ -256,6 +298,9 @@ mod tests {
             .collect();
         assert!(readers.admit([20; 32], source(9)).is_none());
         drop(granted);
+        // Nor any new one before the window has passed, though none is held.
+        assert!(readers.admit([20; 32], source(9)).is_none());
+        tokio::time::advance(Duration::from_secs(4)).await;
         assert!(readers.admit([20; 32], source(9)).is_some());
     }
 

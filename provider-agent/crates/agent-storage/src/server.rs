@@ -399,7 +399,12 @@ pub async fn serve(
 ) -> Result<(), tonic::transport::Error> {
     let listed = service.tenants();
     let timeouts = service.timeouts();
-    let readers = Readers::new(timeouts.reader_grace, timeouts.reader_idle);
+    let readers = Readers::new(
+        timeouts.reader_grace,
+        timeouts.reader_idle,
+        timeouts.reader_protected,
+        timeouts.reader_window,
+    );
     let service = StorageNodeServiceServer::new(service)
         // A data message holds at most one leaf, plus its framing.
         .max_decoding_message_size(LEAF_BYTES + 1024)

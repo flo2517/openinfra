@@ -6,14 +6,15 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_core::composite::{CompositeKeyPair, ParamSet};
 use agent_core::identity::{Ed25519IdentityManager, IdentityManager};
 use agent_storage::grant;
+use agent_storage::lease::Leases;
 use agent_storage::merkle::{self, Hash, LEAF_BYTES};
 use agent_storage::server::{serve, tls_config, MAX_CONNECTIONS_PER_TENANT};
 use agent_storage::service::{Service, Timeouts};
@@ -151,7 +152,48 @@ impl Drop for Node {
 }
 
 async fn node(tenants: &[&Tenant], streams: usize, timeouts: Timeouts) -> Node {
-    node_with_grant_keys(tenants, HashMap::new(), streams, timeouts).await
+    node_with_grant_keys(tenants, HashMap::new(), streams, timeouts, None).await
+}
+
+/// The chain of a test node: the provider of each running lease, or that it
+/// cannot be read.
+#[derive(Default)]
+struct Chain {
+    running: Mutex<HashMap<u64, [u8; 32]>>,
+    down: AtomicBool,
+}
+
+#[tonic::async_trait]
+impl Leases for Chain {
+    async fn running_provider(
+        &self,
+        genesis: &[u8; 32],
+        id: u64,
+    ) -> Result<Option<[u8; 32]>, String> {
+        if self.down.load(Ordering::Relaxed) {
+            return Err("down".to_string());
+        }
+        // The test grants are of this chain.
+        if genesis != &[9; 32] {
+            return Ok(None);
+        }
+        Ok(self.running.lock().unwrap().get(&id).copied())
+    }
+}
+
+/// Every connection of a test comes from one address: no bound on how often.
+fn reader_timeouts() -> Timeouts {
+    Timeouts {
+        reader_window: Duration::ZERO,
+        ..Timeouts::default()
+    }
+}
+
+/// A chain on which the reader runs the lease the test grants name.
+fn running(reader: &Tenant) -> Arc<Chain> {
+    let chain = Chain::default();
+    chain.running.lock().unwrap().insert(1, reader.public_key());
+    Arc::new(chain)
 }
 
 async fn node_with_grant_keys(
@@ -159,6 +201,7 @@ async fn node_with_grant_keys(
     grant_keys: HashMap<[u8; 32], [u8; 32]>,
     streams: usize,
     timeouts: Timeouts,
+    chain: Option<Arc<Chain>>,
 ) -> Node {
     let dir = tempfile::tempdir().unwrap();
     let identity = Ed25519IdentityManager::generate(dir.path().join("identity")).unwrap();
@@ -182,7 +225,10 @@ async fn node_with_grant_keys(
     let config = tls_config(Arc::new(identity), public_key, keys, readers).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
-    let service = Service::new(store, streams, timeouts);
+    let mut service = Service::new(store, streams, timeouts);
+    if let Some(chain) = chain {
+        service = service.with_leases(chain);
+    }
     let server = tokio::spawn(async move {
         serve(listener, config, service).await.unwrap();
     });
@@ -647,7 +693,8 @@ async fn a_reader_reads_what_it_is_granted_and_nothing_else() {
         &[&tenant, &other],
         HashMap::from([(tenant.public_key(), key.short_id())]),
         8,
-        Timeouts::default(),
+        reader_timeouts(),
+        Some(running(&reader)),
     )
     .await;
     let mut owner = connect(&node, Some(identity(&tenant.key))).await.unwrap();
@@ -739,7 +786,8 @@ async fn a_grant_is_served_up_to_four_times_what_it_names() {
         &[&tenant],
         HashMap::from([(tenant.public_key(), key.short_id())]),
         8,
-        Timeouts::default(),
+        reader_timeouts(),
+        Some(running(&reader)),
     )
     .await;
     let mut owner = connect(&node, Some(identity(&tenant.key))).await.unwrap();
@@ -793,13 +841,14 @@ async fn a_reader_connection_that_shows_no_grant_is_closed_or_gives_way() {
     let reader = Tenant::new();
     let timeouts = Timeouts {
         reader_grace: Duration::from_secs(2),
-        ..Timeouts::default()
+        ..reader_timeouts()
     };
     let node = node_with_grant_keys(
         &[&tenant],
         HashMap::from([(tenant.public_key(), key.short_id())]),
         8,
         timeouts,
+        Some(running(&reader)),
     )
     .await;
 
@@ -842,7 +891,8 @@ async fn a_forged_grant_ends_the_connection_and_no_other_is_looked_at() {
         &[&tenant],
         HashMap::from([(tenant.public_key(), key.short_id())]),
         8,
-        Timeouts::default(),
+        reader_timeouts(),
+        Some(running(&reader)),
     )
     .await;
     let mut owner = connect(&node, Some(identity(&tenant.key))).await.unwrap();
@@ -865,6 +915,61 @@ async fn a_forged_grant_ends_the_connection_and_no_other_is_looked_at() {
     let _ = read_under(&mut client, id, &good).await;
     read_under(&mut client, id, &good).await.unwrap();
     assert_eq!(dials.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn a_grant_holds_only_while_its_lease_runs_on_the_chain() {
+    let (tenant, key) = granting_tenant(6);
+    let reader = Tenant::new();
+    let elsewhere = Tenant::new();
+    let down = running(&reader);
+    down.down.store(true, Ordering::Relaxed);
+    let cases = [
+        ("the lease runs", Some(running(&reader)), None),
+        (
+            "the lease is over",
+            Some(Arc::default()),
+            Some(Code::PermissionDenied),
+        ),
+        (
+            "the lease is another provider's",
+            Some(running(&elsewhere)),
+            Some(Code::PermissionDenied),
+        ),
+        (
+            "the chain cannot be read",
+            Some(down),
+            Some(Code::Unavailable),
+        ),
+        (
+            "the node reads no chain",
+            None,
+            Some(Code::PermissionDenied),
+        ),
+    ];
+    for (what, chain, refused) in cases {
+        let node = node_with_grant_keys(
+            &[&tenant],
+            HashMap::from([(tenant.public_key(), key.short_id())]),
+            8,
+            reader_timeouts(),
+            chain,
+        )
+        .await;
+        let mut owner = connect(&node, Some(identity(&tenant.key))).await.unwrap();
+        let (bytes, id, _) = blob(100, 0);
+        put(&mut owner, &bytes, id).await.unwrap();
+        let grant = sign_grant(&key, &reader, unix_now() + 600, &[(id, 100)]);
+        let mut client = connect(&node, Some(identity(&reader.key))).await.unwrap();
+        for outcome in [
+            read_under(&mut client, id, &grant).await,
+            challenge_under(&mut client, id, &grant).await,
+        ] {
+            assert_eq!(outcome.err().map(|status| status.code()), refused, "{what}");
+        }
+        // The tenant's own reads do not depend on the chain.
+        get(&mut owner, id).await.unwrap();
+    }
 }
 
 #[tokio::test]

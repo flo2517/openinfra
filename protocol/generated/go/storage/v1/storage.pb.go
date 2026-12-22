@@ -673,7 +673,7 @@ func (x *ReadGrant) GetSignature() []byte {
 
 type ReadGrantBody struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The chain the lease is on. The node reads no chain: the reader checks it.
+	// The chain the lease is on. The node and the reader both check it.
 	GenesisHash []byte `protobuf:"bytes,1,opt,name=genesis_hash,json=genesisHash,proto3" json:"genesis_hash,omitempty"`
 	// The tenant's storage key, whose blobs are granted. 32 bytes.
 	TenantKey []byte `protobuf:"bytes,2,opt,name=tenant_key,json=tenantKey,proto3" json:"tenant_key,omitempty"`
