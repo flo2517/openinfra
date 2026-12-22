@@ -13,8 +13,17 @@
 //! skipped sequence is never replayed, and a sequence at or below the ledger's last is never
 //! taken again.
 //!
+//! A read that fails (a transport error or a reply that is not a 200 or 404) stops that lease's
+//! scan for the round: the position could not be read, so nothing above it is taken. A 404,
+//! or an entry that can never become valid, is a definitive answer and the scan goes on.
+//! One lease's failure does not stop the other leases in a round.
+//!
+//! A skipped order can still run later, if no sequence above it has run: an order can run at
+//! any time up to the expiry the tenant signed. The expiry cap is enforced by the tenant's
+//! client when it signs, not here.
+//!
 //! A hostile mailbox costs at most a timeout and a body cap per fetch, and at most
-//! [`MAX_FETCHES_PER_ROUND`] fetches per round. One lease's failure does not stop the others.
+//! [`MAX_FETCHES_PER_ROUND`] fetches per round.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -176,8 +185,8 @@ fn check_entry(
 }
 
 /// Scans the window for one lease, spending at most `budget` fetches. Returns the first
-/// acceptable order and the fetches used. A transport or reply error is kept and reported
-/// only when no order is found, so one bad reply does not hold the lease.
+/// acceptable order and the fetches used. A read that fails stops the scan and is returned
+/// as the error (SO1): the position was not read, so a later position is not taken past it.
 fn scan(
     mailbox: &OrderMailbox,
     key: &PrivateKey,
@@ -186,7 +195,6 @@ fn scan(
 ) -> (Result<Option<SnapshotOrder>, MailboxError>, usize) {
     let first = t.last_sequence.map_or(1, |last| last.saturating_add(1));
     let mut used = 0;
-    let mut failure = None;
     for sequence in first..first.saturating_add(MAX_LOOKAHEAD) {
         if used >= budget {
             break;
@@ -195,13 +203,10 @@ fn scan(
         match check_entry(mailbox, key, t, sequence) {
             Ok(Some(order)) => return (Ok(Some(order)), used),
             Ok(None) => {}
-            Err(e) => failure = Some(e),
+            Err(e) => return (Err(e), used),
         }
     }
-    match failure {
-        Some(e) => (Err(e), used),
-        None => (Ok(None), used),
-    }
+    (Ok(None), used)
 }
 
 /// The next acceptable order of one lease, within the look-ahead window.
@@ -500,19 +505,80 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_reply_does_not_hold_the_lease_when_a_later_sequence_is_valid() {
+    fn a_404_is_definitive_and_the_scan_goes_on_to_the_next_sequence() {
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
         let (public, private) = hybridkem::generate_keypair().unwrap();
         let valid = live_order(&tenant, 7, 2);
-        let (addr, _r) = server(vec![
-            b"garbage with no head end".to_vec(),
-            ok(&sealed_order(&public, &valid)),
-        ]);
+        let (addr, _r) = server(vec![not_found(), ok(&sealed_order(&public, &valid))]);
         let key = tenant.public_key();
         let got = read_next_order(&mailbox(addr), &private, &target(&key, None))
             .unwrap()
             .unwrap();
         assert_eq!(got.sequence, 2);
+    }
+
+    #[test]
+    fn a_bad_reply_stops_the_lease_for_the_round_and_nothing_above_is_read() {
+        let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let (public, private) = hybridkem::generate_keypair().unwrap();
+        let valid = live_order(&tenant, 7, 2);
+        let (addr, requests) = server(vec![
+            b"garbage with no head end".to_vec(),
+            ok(&sealed_order(&public, &valid)),
+        ]);
+        let key = tenant.public_key();
+        assert_eq!(
+            read_next_order(&mailbox(addr), &private, &target(&key, None)),
+            Err(MailboxError::BadReply)
+        );
+        assert_eq!(
+            requests.recv().unwrap(),
+            "GET /v1/snapshot-orders/7/1 HTTP/1.1"
+        );
+        assert!(
+            requests.recv_timeout(Duration::from_millis(300)).is_err(),
+            "sequence 2 must not be asked for past a position that could not be read"
+        );
+    }
+
+    #[test]
+    fn a_refused_connection_stops_the_lease_for_the_round() {
+        // Bind and drop a listener so the port is closed.
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let (_public, private) = hybridkem::generate_keypair().unwrap();
+        let key = [0u8; 1984];
+        assert_eq!(
+            read_next_order(&mailbox(addr), &private, &target(&key, None)),
+            Err(MailboxError::Transport)
+        );
+    }
+
+    #[test]
+    fn one_lease_that_cannot_be_read_does_not_stop_the_next_lease_in_the_round() {
+        let (_public, private) = hybridkem::generate_keypair().unwrap();
+        let (addr, _r) = server({
+            let mut replies = vec![b"garbage".to_vec()];
+            replies.extend(vec![not_found(); MAX_LOOKAHEAD as usize]);
+            replies
+        });
+        let key = [0u8; 1984];
+        let targets = vec![
+            Target {
+                lease_id: 1,
+                ..target(&key, None)
+            },
+            Target {
+                lease_id: 2,
+                ..target(&key, None)
+            },
+        ];
+        let results = read_round(&mailbox(addr), &private, &targets);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0], (1, Err(MailboxError::BadReply)));
+        assert_eq!(results[1], (2, Ok(None)));
     }
 
     #[test]

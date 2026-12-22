@@ -10,10 +10,7 @@ use agent_chain::hybridkem::{self, PrivateKey};
 
 /// NUL-terminated domain prefix of the HPKE info of an order envelope.
 pub const INFO_PREFIX: &[u8] = b"openinfra-snapshot-order-mailbox-v1\0";
-/// NUL-terminated domain prefix of the order's signed digest.
-pub const SIG_PREFIX: &[u8] = b"openinfra-snapshot-order-sig-v1\0";
-/// The composite signature's surface context for an order.
-pub const COMPOSITE_CONTEXT: &str = "openinfra/snapshot-order/v1";
+// The order is signed under order::ORDER_CONTEXT; this module adds only the HPKE info.
 
 /// The HPKE info of one order envelope: the chain, the lease and the sequence.
 pub fn info(genesis: &[u8; 32], lease_id: u64, sequence: u64) -> Vec<u8> {
@@ -52,9 +49,11 @@ mod tests {
     }
 
     #[test]
-    fn the_order_signature_prefix_and_context_differ_from_the_secret_update() {
-        assert_ne!(SIG_PREFIX, b"openinfra-secret-update-sig-v1\0".as_slice());
-        assert_ne!(COMPOSITE_CONTEXT, secret_update::COMPOSITE_CONTEXT);
+    fn the_order_context_differs_from_the_secret_update_context() {
+        assert_ne!(
+            crate::order::ORDER_CONTEXT,
+            secret_update::COMPOSITE_CONTEXT
+        );
     }
 
     #[test]
