@@ -1,4 +1,5 @@
 pub mod function_tie;
+pub mod function_wiring;
 pub mod image_layers_switch;
 pub mod layer_dir_source;
 pub mod layer_fetch;
