@@ -33,6 +33,8 @@ export function validateDeployForm(form) {
   if (storageGB === null || storageGB > MAX_U64) errors.push('stockage : un nombre entier de Go tenant sur 64 bits');
   const duration = toNonNegativeBigInt(form.durationBlocks);
   if (duration === null || duration === 0n || duration > MAX_U32) errors.push('durée : un nombre entier de blocs entre 1 et 4294967295');
+  const profile = toNonNegativeInt(form.profile ?? 0);
+  if (profile === null || profile > 255) errors.push('profil : un entier entre 0 et 255');
   const minReputationBps = toNonNegativeInt(form.minReputationBps ?? 0);
   if (minReputationBps === null || minReputationBps > 10_000) errors.push('réputation minimale : entre 0 et 10000 points de base');
   const locators = Array.isArray(form.locators) ? form.locators : [];
@@ -47,7 +49,7 @@ export function validateDeployForm(form) {
     ok: true,
     params: {
       specHashHex,
-      profile: Number(form.profile ?? 0),
+      profile,
       cpuMillicores: Number(cpu),
       ramMB,
       storageGB,
@@ -85,11 +87,127 @@ export function preview(form, encodeScheduleWorkload) {
   const validated = validateDeployForm(form);
   if (!validated.ok) return validated;
   const callBytes = encodeScheduleWorkload(validated.params);
+  // CR5: the summary shows what the bytes say, not what the form says. The bytes
+  // are decoded back, and a mismatch with the validated form refuses the preview.
+  let decoded;
+  try {
+    decoded = decodeScheduleWorkload(callBytes);
+  } catch (error) {
+    return { ok: false, errors: [`l'appel encodé ne se relit pas : ${error.message}`] };
+  }
+  if (!sameParams(decoded, validated.params)) {
+    return { ok: false, errors: ['l’appel encodé ne correspond pas au formulaire : aucun aperçu affiché'] };
+  }
   return {
     ok: true,
-    summary: summarize(validated.params),
+    summary: summarize(decoded),
     callHex: toHex(callBytes),
   };
+}
+
+// decodeScheduleWorkload reads the bytes of Scheduling::schedule_workload (pallet 19,
+// call 0) back into the page's parameter shape. It fails closed on truncation, on a
+// wrong pallet or call index, and on trailing bytes.
+export function decodeScheduleWorkload(bytes) {
+  const reader = new ByteReader(bytes);
+  if (reader.u8() !== 19 || reader.u8() !== 0) throw new Error('mauvais module ou mauvais appel');
+  const specHashHex = toHex(reader.take(32));
+  const profile = reader.u8();
+  const cpuMillicores = reader.u32();
+  const ramMB = reader.u64();
+  const storageGB = reader.u64();
+  const zoneBytes = reader.take(reader.compact());
+  const minReputationBps = reader.u16();
+  const requiresVM = reader.u8() === 1;
+  const durationBlocks = reader.u32();
+  reader.u8(); // spec version: fixed by the SDK (2), not a form field
+  const count = reader.compact();
+  const locators = [];
+  for (let i = 0; i < count; i += 1) {
+    const item = reader.take(MAX_LOCATOR_FIELD);
+    let end = item.length;
+    while (end > 0 && item[end - 1] === 0) end -= 1;
+    locators.push(new TextDecoder('utf-8', { fatal: true }).decode(item.subarray(0, end)));
+  }
+  reader.end();
+  return {
+    specHashHex,
+    profile,
+    cpuMillicores,
+    ramMB,
+    storageGB,
+    zone: new TextDecoder('utf-8', { fatal: true }).decode(zoneBytes),
+    minReputationBps,
+    requiresVM,
+    durationBlocks,
+    locators,
+  };
+}
+
+const MAX_LOCATOR_FIELD = 128;
+
+function sameParams(a, b) {
+  return a.specHashHex === b.specHashHex
+    && a.profile === b.profile
+    && a.cpuMillicores === b.cpuMillicores
+    && a.ramMB === b.ramMB
+    && a.storageGB === b.storageGB
+    && a.zone === b.zone
+    && a.minReputationBps === b.minReputationBps
+    && a.requiresVM === b.requiresVM
+    && a.durationBlocks === b.durationBlocks
+    && a.locators.length === b.locators.length
+    && a.locators.every((locator, i) => locator === b.locators[i]);
+}
+
+class ByteReader {
+  constructor(bytes) {
+    this.bytes = bytes;
+    this.pos = 0;
+  }
+
+  take(n) {
+    if (!Number.isSafeInteger(n) || n < 0 || this.pos + n > this.bytes.length) throw new Error('appel tronqué');
+    const out = this.bytes.subarray(this.pos, this.pos + n);
+    this.pos += n;
+    return out;
+  }
+
+  u8() {
+    return this.take(1)[0];
+  }
+
+  u16() {
+    const b = this.take(2);
+    return b[0] | (b[1] << 8);
+  }
+
+  u32() {
+    const b = this.take(4);
+    return (b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)) >>> 0;
+  }
+
+  u64() {
+    const b = this.take(8);
+    let v = 0n;
+    for (let i = 7; i >= 0; i -= 1) v = (v << 8n) | BigInt(b[i]);
+    return v;
+  }
+
+  // SCALE compact, single- and two- and four-byte modes only; the big-integer mode
+  // is never used for a length here, so it is refused.
+  compact() {
+    const first = this.bytes[this.pos];
+    const mode = first & 3;
+    if (mode === 0) return this.u8() >> 2;
+    if (mode === 1) return (this.u8() | (this.u8() << 8)) >> 2;
+    if (mode === 2) return this.u32() >>> 2;
+    throw new Error('longueur non prise en charge');
+  }
+
+  end() {
+    if (this.pos !== this.bytes.length) throw new Error('octets en trop');
+  }
 }
 
 function toHex(bytes) {

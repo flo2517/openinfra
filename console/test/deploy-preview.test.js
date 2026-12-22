@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { validateDeployForm, summarize, preview } from '../src/deploy-preview.js';
+import { validateDeployForm, summarize, preview, decodeScheduleWorkload } from '../src/deploy-preview.js';
+import { encodeScheduleWorkload } from '../vendor/tenant-sdk/browser.js';
 
 const GOOD = {
   specHashHex: '11'.repeat(32),
@@ -47,15 +48,14 @@ test('the summary states every argument in plain terms', () => {
   assert.ok(lines.includes('Localisateurs de livraison : mbox://a'));
 });
 
-test('preview passes the validated params to the injected encoder and returns its hex', () => {
+test('preview passes the validated params to the injected encoder and refuses bytes that do not decode', () => {
   let seen = null;
   const fakeEncoder = (params) => {
     seen = params;
     return new Uint8Array([0x13, 0x00, 0xff]);
   };
   const result = preview(GOOD, fakeEncoder);
-  assert.equal(result.ok, true);
-  assert.equal(result.callHex, '1300ff');
+  assert.equal(result.ok, false);
   assert.equal(seen.ramMB, 4096n);
 });
 
@@ -108,4 +108,35 @@ test('preview never calls the encoder for a wrapped value', () => {
   const result = preview({ ...GOOD, cpuMillicores: '4294968296' }, () => { called = true; return new Uint8Array(); });
   assert.equal(result.ok, false);
   assert.equal(called, false);
+});
+
+// CR5: the summary is built from the decoded bytes, and a call that does not
+// decode back to the form is refused.
+test('the summary is built from the decoded bytes of the real encoder', () => {
+  const form = { ...GOOD, locators: ['mbox://a', 'mbox://b'], zone: 'eu-1' };
+  const result = preview(form, encodeScheduleWorkload);
+  assert.equal(result.ok, true);
+  const decoded = decodeScheduleWorkload(encodeScheduleWorkload(validateDeployForm(form).params));
+  assert.deepEqual(result.summary, summarize(decoded));
+  assert.ok(result.summary.includes('CPU : 2000 millicores'));
+  assert.ok(result.summary.includes('Localisateurs de livraison : mbox://a, mbox://b'));
+});
+
+test('a call whose bytes differ from the form is refused, not shown', () => {
+  const wrong = (params) => encodeScheduleWorkload({ ...params, cpuMillicores: params.cpuMillicores + 1 });
+  const result = preview(GOOD, wrong);
+  assert.equal(result.ok, false);
+  assert.equal(result.summary, undefined);
+});
+
+test('a truncated or padded call does not decode', () => {
+  const bytes = encodeScheduleWorkload(validateDeployForm(GOOD).params);
+  assert.throws(() => decodeScheduleWorkload(bytes.subarray(0, bytes.length - 1)));
+  const padded = new Uint8Array([...bytes, 0]);
+  assert.throws(() => decodeScheduleWorkload(padded));
+});
+
+test('a profile above one byte is refused', () => {
+  assert.equal(validateDeployForm({ ...GOOD, profile: 256 }).ok, false);
+  assert.equal(validateDeployForm({ ...GOOD, profile: 255 }).ok, true);
 });
