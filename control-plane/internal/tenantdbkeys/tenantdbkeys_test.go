@@ -16,11 +16,11 @@ import (
 )
 
 func TestGenerateMakesAVerifiedEd25519ChainAndAMatchingPin(t *testing.T) {
-	m, err := Generate("0123abcd", time.Now())
+	m, err := Generate(testID1, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.Name != "0123abcd."+NameSuffix {
+	if m.Name != testID1+"."+NameSuffix {
 		t.Fatalf("name = %q", m.Name)
 	}
 	rootBlock, _ := pem.Decode(m.RootCertPEM)
@@ -62,11 +62,11 @@ func TestGenerateMakesAVerifiedEd25519ChainAndAMatchingPin(t *testing.T) {
 }
 
 func TestEveryDatabaseGetsNewKeysAndANewPassword(t *testing.T) {
-	a, err := Generate("aaaa", time.Now())
+	a, err := Generate(testID2, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := Generate("aaaa", time.Now())
+	b, err := Generate(testID2, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func TestEveryDatabaseGetsNewKeysAndANewPassword(t *testing.T) {
 }
 
 func TestPasswordIsSafeForTheVerifierPathAndLongEnough(t *testing.T) {
-	m, err := Generate("bbbb", time.Now())
+	m, err := Generate(testID3, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestConnectionStringNeverSkipsVerification(t *testing.T) {
 }
 
 func TestWriteFilesIsModeZeroSixHundredAndNeverOverwrites(t *testing.T) {
-	m, err := Generate("cccc", time.Now())
+	m, err := Generate(testID4, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +165,7 @@ func TestWriteFilesIsModeZeroSixHundredAndNeverOverwrites(t *testing.T) {
 		}
 	}
 	before, _ := os.ReadFile(filepath.Join(dir, "server.key"))
-	other, err := Generate("cccc", time.Now())
+	other, err := Generate(testID4, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,11 +179,54 @@ func TestWriteFilesIsModeZeroSixHundredAndNeverOverwrites(t *testing.T) {
 }
 
 func TestAMismatchedPinIsRefused(t *testing.T) {
-	a, _ := Generate("dddd", time.Now())
-	b, _ := Generate("dddd", time.Now())
+	a, _ := Generate(testID5, time.Now())
+	b, _ := Generate(testID5, time.Now())
 	if err := VerifyPin(a.ServerCertPEM, b.ServerKeyPin); err == nil {
 		t.Fatal("a pin from another database was accepted")
 	}
 }
 
 func bytesEqual(a, b []byte) bool { return string(a) == string(b) }
+
+func TestWorkloadIDMustBeALowerCaseUUID(t *testing.T) {
+	good := "0b6f2a4e-7c1d-4e8a-9f30-2d5c6b7a8e91"
+	if !ValidWorkloadID(good) {
+		t.Fatalf("a lower-case UUID must be accepted")
+	}
+	for _, bad := range []string{"", "*", "*.pgdb.openinfra.internal", "a,b", "a b", "0B6F2A4E-7C1D-4E8A-9F30-2D5C6B7A8E91", "0b6f2a4e-7c1d-4e8a-9f30-2d5c6b7a8e9", "0b6f2a4e-7c1d-4e8a-9f30-2d5c6b7a8e91x", "../x"} {
+		if ValidWorkloadID(bad) {
+			t.Fatalf("workload id %q must be refused", bad)
+		}
+		if _, err := Generate(bad, time.Now()); err == nil {
+			t.Fatalf("Generate must refuse workload id %q", bad)
+		}
+	}
+}
+
+func TestCertificatesOutlastALongLease(t *testing.T) {
+	now := time.Now()
+	m, err := Generate("0b6f2a4e-7c1d-4e8a-9f30-2d5c6b7a8e91", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(m.ServerCertPEM)
+	if block == nil {
+		t.Fatal("server certificate is not PEM")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cert.NotAfter.Before(now.AddDate(5, 0, 0)) {
+		t.Fatalf("certificate expires %v, too early for a long lease", cert.NotAfter)
+	}
+}
+
+// Valid workload ids for the tests (lower-case UUIDs, the only accepted form).
+const (
+	testID1 = "0123abcd-0000-4000-8000-000000000001"
+	testID2 = "0123abcd-0000-4000-8000-000000000002"
+	testID3 = "0123abcd-0000-4000-8000-000000000003"
+	testID4 = "0123abcd-0000-4000-8000-000000000004"
+	testID5 = "0123abcd-0000-4000-8000-000000000005"
+)

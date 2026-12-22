@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 )
 
@@ -34,9 +35,20 @@ const NameSuffix = "pgdb.openinfra.internal"
 // ScramIterations is the SCRAM iteration count the verifier uses (PostgreSQL's default).
 const ScramIterations = 4096
 
-// CertLifetime bounds the database certificates. The root and server certificates are short-lived and
-// regenerated with each database; the lease bounds the database itself.
-const CertLifetime = 8 * 24 * time.Hour
+// CertLifetime is the lifetime of the database's root and server certificates. It is long on purpose: each
+// database has its own root, whose private key is discarded after the server certificate is signed, and
+// nothing renews these certificates. A shorter lifetime would end a database whose lease is longer than the
+// certificate, so expiry protects nothing here. Trust rests on the pinned server key, not on the date.
+const CertLifetime = 10 * 365 * 24 * time.Hour
+
+// workloadIDPattern is the only accepted form of a workload id: a lower-case UUID. The id becomes part of a
+// DNS name and a certificate subject, so nothing else (wildcards, separators, spaces) may pass.
+var workloadIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// ValidWorkloadID reports whether id is a lower-case UUID.
+func ValidWorkloadID(id string) bool {
+	return workloadIDPattern.MatchString(id)
+}
 
 // Material is everything the tenant needs for one database. Secret fields are never printed by this package.
 type Material struct {
@@ -58,8 +70,8 @@ type Material struct {
 // Generate makes fresh material for one database. workloadID is the database's workload id (the DNS
 // label), the same id the signed spec names. Every call makes new keys and a new password.
 func Generate(workloadID string, now time.Time) (Material, error) {
-	if workloadID == "" {
-		return Material{}, errors.New("tenantdbkeys: a workload id is required")
+	if !ValidWorkloadID(workloadID) {
+		return Material{}, errors.New("tenantdbkeys: the workload id must be a lower-case UUID")
 	}
 	name := workloadID + "." + NameSuffix
 
