@@ -333,6 +333,11 @@ impl Worker {
                 }
                 continue;
             }
+            // A frozen batch is retried on its own clock (OW7), not only when the queue goes
+            // quiet: a busy stream would otherwise never retry. The wait is gated inside flush.
+            if pending.frozen {
+                self.flush(&mut writer, &mut pending);
+            }
             match rx.recv_timeout(self.config.flush_interval) {
                 Ok(record) => self.accept(&mut writer, &mut pending, &mut expected, record),
                 Err(RecvTimeoutError::Timeout) => self.flush(&mut writer, &mut pending),
@@ -838,6 +843,54 @@ mod tests {
             (1, (MAX_RECORD_BYTES + 1) as u64)
         );
         running.finish();
+    }
+
+    #[test]
+    fn a_busy_stream_retries_its_frozen_batch_on_its_own_clock() {
+        // OW7: records 3 ms apart never leave the queue quiet. The lost answer must still be
+        // retried, the stream must recover, and every sequence must be a record or a gap.
+        let f = fixture();
+        let store = Arc::new(LostAnswerStore {
+            inner: MemoryStore::new(),
+            lost_once: AtomicBool::new(true),
+        });
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(2),
+        );
+        for sequence in 0..40 {
+            running.sender.offer(record(sequence));
+            thread::sleep(Duration::from_millis(3));
+        }
+        // Give the retry clock time to run after the last record.
+        thread::sleep(Duration::from_millis(200));
+        running.finish();
+
+        let names = store.inner.names();
+        assert_no_silent_gap(&f, &store.inner, &names, 39);
+    }
+
+    /// A store that keeps the first put but answers it as lost, so the writer sees a refusal
+    /// for a write that in fact landed.
+    struct LostAnswerStore {
+        inner: MemoryStore,
+        lost_once: AtomicBool,
+    }
+
+    impl BatchStore for LostAnswerStore {
+        fn put(&self, name: &str, bytes: &[u8]) -> Result<(), ChainError> {
+            self.inner.put(name, bytes)?;
+            if self.lost_once.swap(false, Ordering::SeqCst) {
+                return Err(ChainError::Store("the answer was lost".into()));
+            }
+            Ok(())
+        }
+        fn get(&self, name: &str) -> Result<Option<Vec<u8>>, ChainError> {
+            self.inner.get(name)
+        }
     }
 
     #[test]
