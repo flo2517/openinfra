@@ -1016,7 +1016,7 @@ async fn handle_start(dev: bool) -> Result<()> {
     // ADR-068: the storage node, on its own port with its own TLS policy,
     // in dev mode too. A node that cannot start stops the Agent's start.
     if config.storage.enabled {
-        storage::start(&config, &identity_manager).await?;
+        storage::start(&config, &identity_manager, chain_verifier.clone()).await?;
     }
 
     let addr: SocketAddr = config.agent.listen_address.parse()?;

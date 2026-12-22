@@ -39,6 +39,30 @@ An S3 client can use the same storage through a gateway on your machine: see [S3
 - A `get` that is killed outright leaves a partial plaintext file `.download-*` beside `--out`.
 - The S3 gateway writes what it is about to send to a private temporary directory beside the bucket indexes and deletes it after the answer. Deleted is not overwritten: the plaintext may stay on the disk until the space is reused, so keep that disk encrypted.
 
+## Let one reader read some objects (read grant)
+
+Another key can read named objects, read only, until a date ([ADR-068 Amendment 1](../docs/adr/068-storage-nodes-and-encrypted-objects.md)): for example the Agent that runs one of your private images. Once per storage key:
+
+```bash
+tenantctl object grant-key --key storage.key   # creates storage.key.mldsa and prints the grant key id
+```
+
+Ask each node operator to list that id as your `grant_key_id` ([node setup](provider-agent.md#storage-node-adr-068)). Then, for each lease:
+
+```bash
+tenantctl object grant $base --root root.seed \
+  --lease <lease id> --account <account of the lease> \
+  --name <object> --name <object> --out read.grant
+```
+
+- The lease is read from `--chain`: it names the reader, which is the Agent of its provider (the registered key; `--reader` makes the command check it), and it must still be running.
+- `--account` is the account that holds the lease, and the command refuses a lease of any other: your wallet's (`tenantctl account`) for a lease you signed. A workload submitted through the Control Plane is held by its custodial account, so for it the check cannot tell one tenant's lease from another's: check the lease number. The command prints the provider and the consumer of the lease.
+- The grant expires after `--ttl`, at the end of the lease at the latest and 30 days at most. Without `--ttl` it lasts the shorter of 24 h and what is left of the lease. Only the holder of the reader's key can use it, and never to write or delete.
+- **A grant cannot be withdrawn**, and what a reader has downloaded stays with them. A node also checks the lease at each read: once the lease is over, it serves nothing more, whatever `--ttl` said. A node serves at most four times the bytes named, counted again after a restart, until the grant expires or its operator removes your `grant_key_id`.
+- The file does not contain the data keys: without them the reader gets ciphertext. Passing them sealed to the reader is the work of the client that deploys the workload, not of this command.
+- Keep `storage.key.mldsa` with `storage.key`. It is not encrypted, even when the key is a password-protected keystore. It signs nothing without the storage key. If you lose it, run `grant-key` again and give operators the new id.
+- The genesis hash in the grant is read from `--chain`; `--genesis` makes the command refuse any other.
+
 ## Upgrading
 
 The object index is now authenticated as a whole, not only entry by entry. For an index made by an earlier `tenantctl`:
