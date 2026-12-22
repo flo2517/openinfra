@@ -53,9 +53,9 @@ import (
 const objectUsage = `usage: tenantctl object key    --key <file>
    or: tenantctl object put    --index <file> --root <file> --key <file> --chain <json-rpc> --nodes <account>@<host>:<port>,... --name <name> --file <file> [--replace]
    or: tenantctl object get    --index <file> --root <file> --key <file> --chain <json-rpc> --name <name> --out <file>
-   or: tenantctl object ls     --index <file>
+   or: tenantctl object ls     --index <file> [--root <file>]
    or: tenantctl object rm     --index <file> --root <file> --key <file> --chain <json-rpc> --name <name>
-   or: tenantctl object audit  --index <file> --key <file> --chain <json-rpc> --name <name>
+   or: tenantctl object audit  --index <file> --key <file> --chain <json-rpc> --name <name> [--root <file>]
    or: tenantctl object repair --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --name <name>
    or: tenantctl object prune  --index <file> --root <file> --key <file> --chain <json-rpc>
    or: tenantctl object seal   --index <file> --root <file>
@@ -222,6 +222,12 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// Only the root can check the index. Without it these two still work, and
+	// say so: the output is whatever the file holds.
+	if config.Root == nil && (command == "ls" || command == "audit") {
+		fmt.Fprintln(stderr, "tenantctl: not verified: without --root, nothing checks that your secrets root wrote this index")
+	}
 
 	warn := func(failed []tenantobjects.NodeFailure, what string) {
 		for _, failure := range failed {

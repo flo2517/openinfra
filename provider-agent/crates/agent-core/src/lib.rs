@@ -10,6 +10,7 @@ pub mod errors;
 pub mod eventlog;
 pub mod float;
 pub mod gate;
+pub mod gateway_ingress;
 pub mod identity;
 pub mod invocation;
 pub mod invocation_service;
@@ -42,6 +43,10 @@ pub struct AgentConfig {
     /// changes nothing observable (design §7.2's boundary).
     #[serde(default)]
     pub chain: ChainSettings,
+    /// ADR-053 Amendment 4 (#343): tenant observation. Off by default; nothing is
+    /// captured, sealed or written until `enabled` is set.
+    #[serde(default)]
+    pub observation: ObservationSettings,
     /// ADR-068: the storage node. Off unless `storage.enabled` is set, so a
     /// config written before this field existed changes nothing.
     #[serde(default)]
@@ -892,6 +897,32 @@ impl Default for ExecutorSettings {
     }
 }
 
+/// Tenant observation (ADR-053 Amendment 4). Off by default.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct ObservationSettings {
+    /// Set only once a store backend is built into the Agent. Until then, startup
+    /// refuses `enabled = true` rather than run without an observation store.
+    pub enabled: bool,
+    /// Records the queue holds per stream. A full queue drops and declares the record.
+    pub queue_capacity: usize,
+    /// Records per sealed batch.
+    pub batch_records: usize,
+    /// Milliseconds before a partly filled batch is written anyway.
+    pub flush_interval_ms: u64,
+}
+
+impl Default for ObservationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            queue_capacity: 1024,
+            batch_records: 64,
+            flush_interval_ms: 1000,
+        }
+    }
+}
+
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
@@ -916,6 +947,7 @@ impl Default for AgentConfig {
             },
             executor: ExecutorSettings::default(),
             chain: ChainSettings::default(),
+            observation: ObservationSettings::default(),
             storage: StorageSettings::default(),
             tenant_callers: TenantCallersSettings::default(),
             functions: FunctionsSettings::default(),

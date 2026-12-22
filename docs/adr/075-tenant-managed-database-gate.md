@@ -86,8 +86,8 @@ is a docs-only change.
 ## Amendment 1: a database ends with its lease
 
 Status: Accepted 2026-12-22, decided by the coordinator under the owner's delegation for technical ADR
-acceptances (delegation given 2026-12-21). The 7-day retention and the cap of two retained volumes are the
-accepted values. Refs #350, #341 (findings DP8 and DP9).
+acceptances (delegation given 2026-12-21). The 7-day retention is the accepted value. The cap is revised
+by the same coordinator decision (DP12, see item 4). Refs #350, #341 (findings DP8, DP9, DP12, DP13, DP14, DP15).
 
 This amendment ties a managed database to its lease. No database may be placed for a tenant on any Agent
 until the code of items 1 to 7 and their tests are on main.
@@ -98,13 +98,27 @@ until the code of items 1 to 7 and their tests are on main.
    period is a fixed Stage 1 value, matching the 7-day backup retention in Q6 above.
 3. **Capacity.** A retained volume still counts against the provider's disk capacity until it is wiped, so the
    same capacity is not sold twice.
-4. **Per-tenant cap on retained volumes.** One tenant account may keep at most 2 retained volumes on one provider.
-   A tenant cannot get free storage by chaining short leases.
+4. **Per-tenant cap on database volumes.** At placement, one tenant account may hold at most 4 database volumes
+   on one provider, live and retained together. The tenant counted is the lease's consumer account, read from the
+   chain, never an identifier from the spec. Every volume that still uses disk counts towards the cap and towards the
+   capacity, including a volume left by a failed create or by a withdrawal. Counting and placing happen in one step,
+   under one lock, so two placements cannot both pass the count. This replaces the earlier cap of two retained volumes. It is a
+   provider capacity limit: it has no effect on price. Decided by the coordinator under the owner's delegation
+   (technical ADR decision, 2026-12-22). The count is taken when the database is placed, so leases that end
+   together cannot take the tenant past the cap. A tenant cannot get free storage by chaining short leases.
+   A retained volume holds only its disk: it takes no workload slot and no CPU or memory.
 5. **Same tenant only.** Within the 7 days, only the same tenant account may place a database that takes over the
-   retained volume. Any other account is refused. After 7 days the volume is wiped and the data is gone.
+   retained volume. Any other account is refused. After 7 days the volume is wiped and the data is gone. Until the
+   reuse path is accepted, the Agent refuses every reuse request. The request field is `reuse_lease_id`
+   (DatabaseBlock field 12); it is inside the signed block and empty by default.
 6. **Restart.** The stop and the wipe are recorded on disk before they are carried out. An Agent that restarts
    resumes both, so neither is lost to a restart.
 7. **Capacity of the database.** The database's CPU, memory and storage are counted with the workload's own
-   within the lease's on-chain commitment, and the database holds its own capacity slot on the Agent.
+   within the lease's on-chain commitment, and a live database holds its own capacity slot on the Agent.
+8. **Failure and withdrawal.** A database whose create fails keeps no slot. A database placed for a lease is
+   withdrawn when the workload's own deploy under the same lease fails. The volume of a failed create, or of a
+   withdrawn database, has an immediate deadline, not seven days: it holds nothing to keep. The wipe pass retries it
+   at every round until it is removed, and that volume is never reused. Until it is removed it still counts towards
+   the cap and the capacity (item 4), so a failed deployment cannot block a tenant for a week.
 
 Consequences: the first code stage for a database ships with items 1 to 7 and their tests.

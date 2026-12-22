@@ -11,6 +11,11 @@ import (
 type Epoch struct {
 	Set   bool
 	Start time.Time
+	// NetworkCharges is a separate switch, off by default. Network egress and ingress
+	// are not priced until traffic that stays on the host is excluded and the owner has
+	// set the network rate (ADR-078 §4, decision 5). While it is off, the network
+	// counters are still measured and signed, but their charge is zero.
+	NetworkCharges bool
 }
 
 // ErrEpochInPast refuses an epoch start before now, so an owner cannot back-date
@@ -35,6 +40,10 @@ func (e Epoch) Charges(periodStart time.Time) bool {
 func ChargeForPeriod(e Epoch, periodStart time.Time, schedule PriceSchedule, cpuCoreSeconds, ramMBSeconds, storageGBSeconds, networkEgressMB, networkIngressMB uint64) (Charge, error) {
 	if !e.Charges(periodStart) {
 		return Charge{}, nil
+	}
+	if !e.NetworkCharges {
+		// The measured network figures stay in the signed evidence; only their price is zero.
+		networkEgressMB, networkIngressMB = 0, 0
 	}
 	return ComputeCharge(schedule, cpuCoreSeconds, ramMBSeconds, storageGBSeconds, networkEgressMB, networkIngressMB)
 }

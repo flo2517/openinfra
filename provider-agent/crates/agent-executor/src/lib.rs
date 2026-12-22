@@ -1252,6 +1252,8 @@ pub struct DockerExecutor {
     /// Held in memory only: a restart re-baselines, which bills nothing for
     /// the gap (bounded loss, never billed upward).
     usage_meters: std::sync::Mutex<HashMap<String, usage_meter::UsageMeter>>,
+    /// #146: per-workload egress accumulators from the veth byte counter.
+    network_meters: std::sync::Mutex<HashMap<String, usage_meter::NetworkMeter>>,
 }
 
 type VolumeSet = Arc<std::sync::Mutex<HashSet<String>>>;
@@ -1314,6 +1316,7 @@ impl DockerExecutor {
             operation_lock: Mutex::new(()),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
+            network_meters: Default::default(),
         };
         executor.recover().await?;
         Ok(executor)
@@ -1335,6 +1338,7 @@ impl DockerExecutor {
             operation_lock: Mutex::new(()),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
+            network_meters: Default::default(),
         })
     }
 
@@ -2393,6 +2397,29 @@ impl Executor for DockerExecutor {
             }
             None => usage_meter::PeriodUsage::default(),
         };
+        // Egress comes from the workload's veth byte counter (the same host-side read the
+        // bandwidth limiter uses). A failed read bills nothing now, and the next sample's
+        // delta covers the gap, as CPU and RAM do.
+        let network_egress_mb = match record.container_id.as_deref() {
+            Some(container_id) => match self.engine.bandwidth(container_id).await {
+                Ok(bandwidth) => {
+                    let mut meters = self
+                        .network_meters
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let previous = meters.get(workload_id).copied();
+                    let (meter, mb) =
+                        usage_meter::observe_egress(previous, bandwidth.egress_bytes_total);
+                    meters.insert(workload_id.to_string(), meter);
+                    mb
+                }
+                Err(error) => {
+                    warn!(workload_id, error = %error, "egress sample failed; billing deferred to the next sample");
+                    0
+                }
+            },
+            None => 0,
+        };
         Ok(UsageSample {
             lease_id: record.lease_id,
             sequence: period.sequence,
@@ -2401,7 +2428,7 @@ impl Executor for DockerExecutor {
             cpu_core_seconds: usage.cpu_core_seconds,
             ram_mb_seconds: usage.ram_mb_seconds,
             storage_gb_seconds: 0,
-            network_egress_mb: 0,
+            network_egress_mb,
             network_ingress_mb: 0,
             gpu_seconds: 0,
         })
