@@ -549,7 +549,7 @@ Status: **Proposed**. Nothing merges on it, and no code for it is written yet, u
 
 **Built on `claude/queue-create` (not merged; the RPC waits for the security read).** The security findings are in the "Replica list and quorum", "Finalized height and the lock", and "Caller limits" paragraphs above. Tests: one per finding, each failing without its fix (decision refusals, `TestRecoverTakesTheReplicaListFromThePolicyOnly`, `TestRecoverRefusesToAbandon`, `TestFinalizedHeightNeverGoesDown`, `TestHeightFloorSurvivesARestart`, `TestDefaultRecoverTTLLeavesClockSkew`). QR4 has no code and no test, because it is text only. `HeldEntry` in `protocol/proto/openinfra/queue/v1/queue.proto`; the node handler, the per-producer and per-node rate bounds and the binding checks in `internal/queuenode/held.go`; the shared query preimage in `internal/queuequery`; the decision in `internal/queuerecovery`; the client `tenantctl queue recover` in `cmd/tenantctl/queue_recover.go`, tested against three loopback nodes for each outcome. The node rule that refuses Append past the deadline is in `internal/queuenode/node.go`.
 
-## Amendment 5: consumer quorum read (Proposed, 2026-12-22)
+## Amendment 5: consumer quorum read (Accepted 2026-12-22, decided by the coordinator under Florian's delegation)
 
 Status: **Proposed**. Built on `claude/queue-create` after the text is in, in its own commit, so Amendment 4's head stays as it is.
 
