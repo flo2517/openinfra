@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"net"
 	"sync"
 	"time"
@@ -18,13 +19,27 @@ type Prober struct {
 	allowLoopback bool
 	own           map[string]bool
 	state         map[string]*backoff
+	lastOK        map[string]time.Time // last successful probe, kept across back-off
 	timeout       time.Duration
 }
 
 type backoff struct {
-	failures int
-	next     time.Time
+	failures     int       // consecutive failures, all kinds
+	slowFailures int       // failures after the fast-retry window, drive the back-off
+	failingSince time.Time // first failure of the current run
+	next         time.Time
 }
+
+// Restart handling (ADR-069 Amendment 1, restart note): a replica that answered
+// in the last RecentlyHealthy is retried every FastRetryInterval (with jitter)
+// for FastRetryWindow after its first failure, before the growing back-off starts.
+// A replica that never answered keeps the growing back-off from its first failure.
+const (
+	RecentlyHealthy   = 5 * time.Minute
+	FastRetryWindow   = 2 * time.Minute
+	FastRetryInterval = 5 * time.Second
+	fastRetryJitter   = 1 * time.Second
+)
 
 // ErrBackingOff is returned while an endpoint is inside its back-off window.
 var ErrBackingOff = errors.New("endpoint is backing off after a failed probe")
@@ -36,7 +51,7 @@ const defaultProbeTimeout = 5 * time.Second
 // tests need no network.
 func NewProber(now func() time.Time, allowLoopback bool, own map[string]bool) *Prober {
 	return &Prober{now: now, allowLoopback: allowLoopback, own: own,
-		state: make(map[string]*backoff), timeout: defaultProbeTimeout}
+		state: make(map[string]*backoff), lastOK: make(map[string]time.Time), timeout: defaultProbeTimeout}
 }
 
 // backoffFor is 1s after the first failure, doubling, capped at 10 minutes.
@@ -75,16 +90,29 @@ func (p *Prober) Probe(ctx context.Context, endpoint string, key []byte, c Chall
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	now := p.now()
 	if err == nil {
 		delete(p.state, endpoint)
+		p.lastOK[endpoint] = now
 		return nil
 	}
 	if b == nil {
 		b = &backoff{}
 		p.state[endpoint] = b
 	}
+	if b.failures == 0 {
+		b.failingSince = now
+	}
 	b.failures++
-	b.next = p.now().Add(backoffFor(b.failures))
+	last, healthy := p.lastOK[endpoint]
+	inWindow := now.Sub(b.failingSince) < FastRetryWindow
+	if healthy && now.Sub(last) <= RecentlyHealthy && inWindow {
+		j := (rand.Float64()*2 - 1) * float64(fastRetryJitter)
+		b.next = now.Add(FastRetryInterval + time.Duration(j))
+		return err
+	}
+	b.slowFailures++
+	b.next = now.Add(backoffFor(b.slowFailures))
 	return err
 }
 
